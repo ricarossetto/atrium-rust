@@ -1,0 +1,1698 @@
+//! DataJud (API Pública do CNJ) — parser de processos, metadados e movimentos.
+//!
+//! Porta os contratos de `collector/adapters/datajud.mjs`:
+//! - normalização de alias de tribunal (`api_publica_*`) e derivação pelo CNJ;
+//! - requisições `POST/_search` com a chave pública fornecida em memória (sem
+//!   embutir chave padrão no código) e leitura da chave na página oficial do
+//!   CNJ;
+//! - interpretação de `hits.hits[]._source`, metadados, polos/partes,
+//!   advogados e movimentos;
+//! - classificação de falhas por categoria (sem expor payload ou segredo).
+//!
+//! Somente leitura: o módulo só monta consultas `_search` (GET da página da
+//! chave e leitura de resposta). Processos com `nivelSigilo > 0` são contados
+//! como restritos e não entram no resultado da busca pública.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::cnj::{clean_cnj, format_cnj};
+use crate::dates::DateOnly;
+use crate::error::{json_text, JudicialError};
+use crate::http::{parse_url, HttpRequest};
+use crate::identities::normalize_document_identity;
+use crate::text::collapse_whitespace;
+
+/// Base da API Pública do DataJud (CNJ).
+pub const DATAJUD_API_BASE: &str = "https://api-publica.datajud.cnj.jus.br";
+/// Página oficial de onde a chave pública é lida (nunca embutida aqui).
+pub const DATAJUD_KEY_PAGE: &str = "https://datajud-wiki.cnj.jus.br/api-publica/acesso/";
+/// Host oficial da API.
+pub const DATAJUD_API_HOST: &str = "api-publica.datajud.cnj.jus.br";
+/// Host oficial da wiki de acesso.
+pub const DATAJUD_KEY_PAGE_HOST: &str = "datajud-wiki.cnj.jus.br";
+
+const USER_AGENT: &str = "ATRIUM/1.0 (+monitoramento-judicial-readonly)";
+pub const DATAJUD_SEARCH_TIMEOUT_MS: u64 = 45_000;
+const DATAJUD_MAX_BATCH_SIZE: usize = 20;
+const DATAJUD_MIN_BATCH_SIZE: usize = 2;
+
+const STATE_ALIASES: [(&str, &str); 27] = [
+    ("01", "tjac"),
+    ("02", "tjal"),
+    ("03", "tjap"),
+    ("04", "tjam"),
+    ("05", "tjba"),
+    ("06", "tjce"),
+    ("07", "tjdft"),
+    ("08", "tjes"),
+    ("09", "tjgo"),
+    ("10", "tjma"),
+    ("11", "tjmt"),
+    ("12", "tjms"),
+    ("13", "tjmg"),
+    ("14", "tjpa"),
+    ("15", "tjpb"),
+    ("16", "tjpr"),
+    ("17", "tjpe"),
+    ("18", "tjpi"),
+    ("19", "tjrj"),
+    ("20", "tjrn"),
+    ("21", "tjrs"),
+    ("22", "tjro"),
+    ("23", "tjrr"),
+    ("24", "tjsc"),
+    ("25", "tjse"),
+    ("26", "tjsp"),
+    ("27", "tjto"),
+];
+
+const TRE_ALIASES: [(&str, &str); 27] = [
+    ("01", "tre-ac"),
+    ("02", "tre-al"),
+    ("03", "tre-ap"),
+    ("04", "tre-am"),
+    ("05", "tre-ba"),
+    ("06", "tre-ce"),
+    ("07", "tre-df"),
+    ("08", "tre-es"),
+    ("09", "tre-go"),
+    ("10", "tre-ma"),
+    ("11", "tre-mt"),
+    ("12", "tre-ms"),
+    ("13", "tre-mg"),
+    ("14", "tre-pa"),
+    ("15", "tre-pb"),
+    ("16", "tre-pr"),
+    ("17", "tre-pe"),
+    ("18", "tre-pi"),
+    ("19", "tre-rj"),
+    ("20", "tre-rn"),
+    ("21", "tre-rs"),
+    ("22", "tre-ro"),
+    ("23", "tre-rr"),
+    ("24", "tre-sc"),
+    ("25", "tre-se"),
+    ("26", "tre-sp"),
+    ("27", "tre-to"),
+];
+
+const STATE_MILITARY_ALIASES: [(&str, &str); 3] =
+    [("13", "tjmmg"), ("21", "tjmrs"), ("26", "tjmsp")];
+const SUPERIOR_ALIASES: [&str; 4] = ["tst", "tse", "stj", "stm"];
+const FEDERAL_ALIASES: [&str; 6] = ["trf1", "trf2", "trf3", "trf4", "trf5", "trf6"];
+
+static API_KEY_PREFIX_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?i)^\s*(?:authorization\s*:\s*)?apikey\s+").ok());
+static WIKI_KEY_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:authorization\s*:\s*)?apikey\s+([A-Za-z0-9_+/=.\-]{20,500})").ok()
+});
+
+fn lookup_tabela(tabela: &[(&'static str, &'static str)], chave: &str) -> Option<&'static str> {
+    tabela
+        .iter()
+        .find(|(codigo, _)| *codigo == chave)
+        .map(|(_, alias)| *alias)
+}
+
+fn aliases_trabalhistas() -> Vec<&'static str> {
+    // TRTs de 1 a 24; usamos strings estáticas via tabela explícita.
+    const TRTS: [&str; 24] = [
+        "trt1", "trt2", "trt3", "trt4", "trt5", "trt6", "trt7", "trt8", "trt9", "trt10", "trt11",
+        "trt12", "trt13", "trt14", "trt15", "trt16", "trt17", "trt18", "trt19", "trt20", "trt21",
+        "trt22", "trt23", "trt24",
+    ];
+    TRTS.to_vec()
+}
+
+/// Relação completa de aliases de tribunal aceitos pela API Pública do DataJud
+/// (inclui CJF; os códigos TR seguem a Resolução CNJ 65/2008).
+pub fn datajud_tribunal_aliases() -> Vec<&'static str> {
+    let mut aliases: Vec<&'static str> = Vec::with_capacity(92);
+    aliases.extend(SUPERIOR_ALIASES);
+    aliases.extend(FEDERAL_ALIASES);
+    aliases.extend(STATE_ALIASES.iter().map(|(_, alias)| *alias));
+    aliases.extend(aliases_trabalhistas());
+    aliases.extend(TRE_ALIASES.iter().map(|(_, alias)| *alias));
+    aliases.extend(STATE_MILITARY_ALIASES.iter().map(|(_, alias)| *alias));
+    aliases.push("cjf");
+    aliases
+}
+
+/// `true` quando o alias já normalizado pertence à relação oficial.
+pub fn is_known_datajud_alias(alias: &str) -> bool {
+    if alias == "cjf"
+        || SUPERIOR_ALIASES.contains(&alias)
+        || FEDERAL_ALIASES.contains(&alias)
+        || aliases_trabalhistas().contains(&alias)
+    {
+        return true;
+    }
+    STATE_ALIASES.iter().any(|(_, a)| *a == alias)
+        || TRE_ALIASES.iter().any(|(_, a)| *a == alias)
+        || STATE_MILITARY_ALIASES.iter().any(|(_, a)| *a == alias)
+}
+
+/// Endpoints públicos por alias (`https://api-publica.datajud.cnj.jus.br/api_publica_<alias>/_search`).
+pub fn datajud_public_endpoints() -> BTreeMap<String, String> {
+    datajud_tribunal_aliases()
+        .into_iter()
+        .map(|alias| {
+            (
+                alias.to_string(),
+                format!("{DATAJUD_API_BASE}/api_publica_{alias}/_search"),
+            )
+        })
+        .collect()
+}
+
+fn remover_prefixo_ci(valor: &str, prefixo: &str) -> Option<String> {
+    if valor.len() < prefixo.len() {
+        return None;
+    }
+    let inicio = valor.get(..prefixo.len())?;
+    if inicio.eq_ignore_ascii_case(prefixo) {
+        valor.get(prefixo.len()..).map(str::to_string)
+    } else {
+        None
+    }
+}
+
+/// Normaliza sigla, alias ou URL parcial para o alias vivo do DataJud
+/// (ex.: `TRE-RS`/`TRERS` → `tre-rs`; `tre-dft` → `tre-df`;
+/// `api_publica_tjrs` → `tjrs`). Devolve vazio quando desconhecido.
+pub fn normalize_datajud_alias(valor: &str) -> String {
+    let mut limpo = valor.trim().to_ascii_lowercase();
+    if limpo.is_empty() {
+        return String::new();
+    }
+    if limpo.starts_with("http://") || limpo.starts_with("https://") {
+        if let Some(url) = parse_url(&limpo) {
+            limpo = url.path;
+        } else {
+            return String::new();
+        }
+    }
+    if limpo.starts_with('/') {
+        limpo = limpo.trim_start_matches('/').to_string();
+    }
+    if let Some(sem_sufixo) = limpo.strip_suffix("/_search") {
+        limpo = sem_sufixo.to_string();
+    }
+    if let Some(sem_prefixo) = remover_prefixo_ci(&limpo, "api_publica_") {
+        limpo = sem_prefixo;
+    }
+    limpo = limpo.trim().to_string();
+    if matches!(limpo.as_str(), "tre-dft" | "tredft" | "tredf") {
+        return "tre-df".to_string();
+    }
+    if limpo.len() == 5 && limpo.starts_with("tre") {
+        let sufixo = &limpo[3..];
+        if sufixo.chars().all(|c| c.is_ascii_lowercase()) {
+            limpo = format!("tre-{sufixo}");
+        }
+    }
+    if is_known_datajud_alias(&limpo) {
+        limpo
+    } else {
+        String::new()
+    }
+}
+
+/// Remove prefixo `Authorization: APIKey ` de uma chave colada por engano e
+/// apara espaços; não altera o conteúdo do segredo em si.
+pub fn normalize_api_key(valor: &str) -> String {
+    let bruto = valor.trim();
+    if let Some(re) = API_KEY_PREFIX_RE.as_ref() {
+        if let Some(captura) = re.find(bruto) {
+            return bruto[captura.end()..].trim().to_string();
+        }
+    }
+    bruto.to_string()
+}
+
+/// Deriva o alias DataJud de um CNJ de 20 dígitos. Devolve `None` para
+/// segmentos sem índice público (STF, CNJ, CSJT, circunscrições militares).
+pub fn alias_for_process(cnj: &str) -> Option<String> {
+    let digitos = clean_cnj(cnj);
+    if digitos.len() != 20 {
+        return None;
+    }
+    let justica = &digitos[13..14];
+    let tribunal = &digitos[14..16];
+    let numero_tribunal: u32 = tribunal.parse().ok()?;
+    match justica {
+        "1" | "2" => None,
+        "3" => (tribunal == "00").then(|| "stj".to_string()),
+        "4" => {
+            if tribunal == "90" {
+                Some("cjf".to_string())
+            } else if (1..=6).contains(&numero_tribunal) {
+                Some(format!("trf{numero_tribunal}"))
+            } else {
+                None
+            }
+        }
+        "5" => {
+            if tribunal == "00" {
+                Some("tst".to_string())
+            } else if (1..=24).contains(&numero_tribunal) {
+                Some(format!("trt{numero_tribunal}"))
+            } else {
+                None
+            }
+        }
+        "6" => {
+            if tribunal == "00" {
+                Some("tse".to_string())
+            } else {
+                lookup_tabela(&TRE_ALIASES, tribunal).map(str::to_string)
+            }
+        }
+        "7" => (tribunal == "00").then(|| "stm".to_string()),
+        "8" => lookup_tabela(&STATE_ALIASES, tribunal).map(str::to_string),
+        "9" => lookup_tabela(&STATE_MILITARY_ALIASES, tribunal).map(str::to_string),
+        _ => None,
+    }
+}
+
+/// Extrai a chave pública da página oficial da wiki do CNJ, sem embutir valor
+/// padrão. Devolve vazio quando não encontrada.
+pub fn extract_public_key_from_wiki_html(html: &str) -> String {
+    let texto = crate::text::html_to_text(html);
+    let Some(re) = WIKI_KEY_RE.as_ref() else {
+        return String::new();
+    };
+    let Some(capturas) = re.captures(&texto) else {
+        return String::new();
+    };
+    let Some(candidato) = capturas.get(1) else {
+        return String::new();
+    };
+    normalize_api_key(candidato.as_str())
+}
+
+/// Endpoint de busca de um alias normalizado.
+pub fn datajud_search_endpoint(alias: &str) -> Option<String> {
+    let normalizado = normalize_datajud_alias(alias);
+    if normalizado.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "{DATAJUD_API_BASE}/api_publica_{normalizado}/_search"
+        ))
+    }
+}
+
+/// Requisição `GET` da página oficial da chave pública (HTTPS obrigatório).
+pub fn build_datajud_key_page_request(
+    url_override: Option<&str>,
+) -> Result<HttpRequest, JudicialError> {
+    let bruto = url_override.unwrap_or(DATAJUD_KEY_PAGE);
+    let url = parse_url(bruto).ok_or(JudicialError::EndpointNotAllowed)?;
+    if !url.is_https()
+        || url.host != DATAJUD_KEY_PAGE_HOST
+        || url.username.is_some()
+        || url.password.is_some()
+    {
+        return Err(JudicialError::EndpointNotAllowed);
+    }
+    Ok(HttpRequest::get(url.to_url_string())
+        .with_header("Accept", "text/html")
+        .with_header("User-Agent", USER_AGENT))
+}
+
+fn processo_digitos(valor: &str) -> Option<String> {
+    let digitos = clean_cnj(valor);
+    (digitos.len() == 20).then_some(digitos)
+}
+
+fn corpo_busca_datajud(aliases_e_numeros: &[(String, String)]) -> Value {
+    if aliases_e_numeros.len() == 1 {
+        json!({
+            "size": 10,
+            "query": { "match": { "numeroProcesso": aliases_e_numeros[0].1 } }
+        })
+    } else {
+        let should: Vec<Value> = aliases_e_numeros
+            .iter()
+            .map(|(_, digits)| json!({ "match": { "numeroProcesso": digits } }))
+            .collect();
+        json!({
+            "size": (aliases_e_numeros.len() * 5).clamp(10, 200),
+            "query": {
+                "bool": {
+                    "should": should,
+                    "minimum_should_match": 1
+                }
+            }
+        })
+    }
+}
+
+/// Monta a consulta `POST /api_publica_<alias>/_search` para um ou mais
+/// processos do mesmo tribunal. Exige alias conhecido, CNJs com 20 dígitos e
+/// chave pública não vazia (o segredo fica só em memória e é redigido no Debug).
+pub fn build_datajud_search_request(
+    alias: &str,
+    numbers: &[String],
+    api_key: &str,
+) -> Result<HttpRequest, JudicialError> {
+    let alias_normalizado = normalize_datajud_alias(alias);
+    if alias_normalizado.is_empty() {
+        return Err(JudicialError::UnknownSource);
+    }
+    if numbers.is_empty() {
+        return Err(JudicialError::InvalidTerm(
+            "Informe ao menos um número de processo (CNJ) para a consulta DataJud.".to_string(),
+        ));
+    }
+    let mut numeros = Vec::with_capacity(numbers.len());
+    for numero in numbers {
+        let Some(digitos) = processo_digitos(numero) else {
+            return Err(JudicialError::InvalidCnj);
+        };
+        numeros.push((alias_normalizado.clone(), digitos));
+    }
+    let chave = normalize_api_key(api_key);
+    if chave.is_empty() {
+        return Err(JudicialError::NotAuthenticated);
+    }
+    let url = format!("{DATAJUD_API_BASE}/api_publica_{alias_normalizado}/_search");
+    let corpo = serde_json::to_string(&corpo_busca_datajud(&numeros))
+        .map_err(|_| JudicialError::parse("DataJud", "Falha ao serializar consulta."))?;
+    Ok(HttpRequest::post_json(url, corpo)
+        .with_header("Accept", "application/json")
+        .with_header("Content-Type", "application/json")
+        .with_header("Authorization", format!("APIKey {chave}"))
+        .with_header("User-Agent", USER_AGENT)
+        .with_secret(chave))
+}
+
+/// Agrupa números por alias para consulta em lote. Números sem alias público
+/// são devolvidos à parte (`sem_alias`).
+pub fn group_datajud_queries(
+    numbers: &[String],
+    batch_size: usize,
+) -> (BTreeMap<String, Vec<Vec<String>>>, Vec<String>) {
+    let tamanho = batch_size.clamp(DATAJUD_MIN_BATCH_SIZE, DATAJUD_MAX_BATCH_SIZE);
+    let mut grupos: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut sem_alias = Vec::new();
+    let mut vistos = BTreeSet::new();
+    for numero in numbers {
+        let Some(digitos) = processo_digitos(numero) else {
+            sem_alias.push(numero.clone());
+            continue;
+        };
+        if !vistos.insert(digitos.clone()) {
+            continue;
+        }
+        let Some(alias) = alias_for_process(&digitos) else {
+            sem_alias.push(digitos);
+            continue;
+        };
+        grupos.entry(alias).or_default().push(digitos);
+    }
+    let lotes = grupos
+        .into_iter()
+        .map(|(alias, lista)| {
+            let mut lotes = Vec::new();
+            let mut cursor = 0;
+            while cursor < lista.len() {
+                let fim = (cursor + tamanho).min(lista.len());
+                lotes.push(lista[cursor..fim].to_vec());
+                cursor = fim;
+            }
+            (alias, lotes)
+        })
+        .collect();
+    (lotes, sem_alias)
+}
+
+// ---------------------------------------------------------------------
+// Normalização de datas/valores e parser de processo
+// ---------------------------------------------------------------------
+
+fn texto_ou_vazio(objeto: &Value, chaves: &[&str]) -> String {
+    for chave in chaves {
+        if let Some(valor) = objeto.get(*chave) {
+            let texto = json_text(valor);
+            if !texto.is_empty() {
+                return texto;
+            }
+        }
+    }
+    String::new()
+}
+
+fn normalizar_texto(valor: &str) -> String {
+    collapse_whitespace(valor, usize::MAX / 2)
+}
+
+/// Converte instante ISO/brasileiro simples em UTC fixo (`AAAA-MM-DDTHH:MM:SS.mmmZ`).
+/// Datas sem fuso são tratadas como UTC para manter o parser determinístico.
+pub fn normalize_datajud_datetime(valor: &str) -> Option<String> {
+    let texto = valor.trim();
+    if texto.is_empty() {
+        return None;
+    }
+    let data = DateOnly::parse_iso_prefix(texto)?;
+    let resto = if texto.len() >= 10 {
+        texto.get(10..).unwrap_or("")
+    } else {
+        ""
+    };
+    let resto = resto.trim_start_matches(['T', 't', ' ']);
+    let (hora_minuto_segundo, fuso) = separar_hora_fuso(resto);
+    let (horas, minutos, segundos, millis) = hora_minuto_segundo?;
+    let offset_segundos = fuso.unwrap_or(0);
+    let total = data.to_days() * 86_400
+        + i64::from(horas) * 3_600
+        + i64::from(minutos) * 60
+        + i64::from(segundos)
+        - offset_segundos;
+    let dias = total.div_euclid(86_400);
+    let segundos_dia = total.rem_euclid(86_400);
+    let data_utc = DateOnly::from_days(dias);
+    let h = segundos_dia / 3_600;
+    let m = (segundos_dia % 3_600) / 60;
+    let s = segundos_dia % 60;
+    Some(format!(
+        "{}T{:02}:{:02}:{:02}.{:03}Z",
+        data_utc.to_iso_string(),
+        h,
+        m,
+        s,
+        millis
+    ))
+}
+
+type HoraMinutoSegundoMillis = (u32, u32, u32, u32);
+
+fn separar_hora_fuso(resto: &str) -> (Option<HoraMinutoSegundoMillis>, Option<i64>) {
+    if resto.is_empty() {
+        return (Some((0, 0, 0, 0)), Some(0));
+    }
+    let mut fuso: Option<i64> = None;
+    let mut parte_tempo = resto;
+    for (indice, c) in resto.char_indices() {
+        if indice == 0 {
+            continue;
+        }
+        if matches!(c, 'Z' | 'z') {
+            fuso = Some(0);
+            parte_tempo = &resto[..indice];
+            break;
+        }
+        if c == '+' || c == '-' {
+            fuso = Some(parse_offset(&resto[indice..]).unwrap_or(i64::MAX));
+            parte_tempo = &resto[..indice];
+            break;
+        }
+    }
+    if fuso == Some(i64::MAX) {
+        return (None, None);
+    }
+    let (hms, fracao) = match parte_tempo.split_once('.') {
+        Some((hms, fracao)) => (hms, Some(fracao)),
+        None => (parte_tempo, None),
+    };
+    let partes: Vec<&str> = hms.split(':').collect();
+    if partes.len() < 2 || partes.len() > 3 {
+        return (None, None);
+    }
+    let horas = partes[0].trim().parse::<u32>().ok();
+    let minutos = partes[1].trim().parse::<u32>().ok();
+    let segundos = if partes.len() == 3 {
+        partes[2].trim().parse::<u32>().ok()
+    } else {
+        Some(0)
+    };
+    let millis = match fracao {
+        Some(digitos) => {
+            let limpo: String = digitos
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .take(3)
+                .collect();
+            if limpo.is_empty() {
+                Some(0)
+            } else {
+                format!("{limpo:0<3}").parse::<u32>().ok()
+            }
+        }
+        None => Some(0),
+    };
+    let Some(horas) = horas else {
+        return (None, None);
+    };
+    let Some(minutos) = minutos else {
+        return (None, None);
+    };
+    let Some(segundos) = segundos else {
+        return (None, None);
+    };
+    let Some(millis) = millis else {
+        return (None, None);
+    };
+    if horas > 23 || minutos > 59 || segundos > 59 {
+        return (None, None);
+    }
+    (Some((horas, minutos, segundos, millis)), fuso)
+}
+
+fn parse_offset(texto: &str) -> Option<i64> {
+    if !texto.is_ascii() {
+        return None;
+    }
+    let sinal = match texto.chars().next()? {
+        '+' => 1i64,
+        '-' => -1i64,
+        _ => return None,
+    };
+    let resto = texto.get(1..)?;
+    let (horas, minutos) = if let Some((h, m)) = resto.split_once(':') {
+        (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?)
+    } else if resto.len() >= 4 {
+        (
+            resto.get(..2)?.parse::<i64>().ok()?,
+            resto.get(2..4)?.parse::<i64>().ok()?,
+        )
+    } else if resto.len() == 2 {
+        (resto.parse::<i64>().ok()?, 0)
+    } else {
+        return None;
+    };
+    if horas > 23 || minutos > 59 {
+        return None;
+    }
+    Some(sinal * (horas * 3_600 + minutos * 60))
+}
+
+/// Converte `dataAjuizamento` (AAAAMMDD, opcionalmente com sufixo) para
+/// `AAAA-MM-DD`, validando o calendário. Vazio quando inválida.
+pub fn datajud_filed_at(valor: &str) -> String {
+    let bruto: String = valor.chars().filter(|c| c.is_ascii_digit()).collect();
+    if bruto.len() < 8 {
+        return String::new();
+    }
+    let ano = bruto[0..4].parse::<i32>().ok();
+    let mes = bruto[4..6].parse::<u32>().ok();
+    let dia = bruto[6..8].parse::<u32>().ok();
+    match (ano, mes, dia) {
+        (Some(ano), Some(mes), Some(dia)) => DateOnly::new(ano, mes, dia)
+            .map(|d| d.to_iso_string())
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+fn datajud_secrecy_level(record: &Value) -> u64 {
+    match record.get("nivelSigilo") {
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .or_else(|| n.as_f64().map(|v| v.max(0.0) as u64))
+            .unwrap_or(0),
+        Some(Value::String(s)) => s.trim().parse::<u64>().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn unique_strings(valores: Vec<String>) -> Vec<String> {
+    let mut vistos = BTreeSet::new();
+    let mut resultado = Vec::new();
+    for valor in valores {
+        let limpo = normalizar_texto(&valor);
+        if limpo.is_empty() {
+            continue;
+        }
+        if vistos.insert(limpo.clone()) {
+            resultado.push(limpo);
+        }
+    }
+    resultado
+}
+
+fn flatten_assuntos(raw: &Value) -> Vec<Value> {
+    let mut resultado = Vec::new();
+    match raw {
+        Value::Array(itens) => {
+            for item in itens {
+                if item.is_array() || item.is_object() {
+                    resultado.extend(flatten_assuntos(item));
+                }
+            }
+        }
+        Value::Object(_) => resultado.push(raw.clone()),
+        _ => {}
+    }
+    resultado
+}
+
+fn normalizar_lista_textos(raw: Option<&Value>) -> Vec<String> {
+    let itens: Vec<Value> = match raw {
+        Some(Value::Array(lista)) => lista.clone(),
+        Some(valor @ (Value::String(_) | Value::Number(_))) => vec![valor.clone()],
+        _ => Vec::new(),
+    };
+    unique_strings(itens.iter().map(json_text).collect())
+}
+
+fn process_format(record: &Value) -> Option<String> {
+    let nome = normalizar_texto(&json_text(
+        record
+            .get("formato")
+            .and_then(|f| f.get("nome"))
+            .unwrap_or(&Value::Null),
+    ));
+    (!nome.is_empty()).then_some(nome)
+}
+
+fn court_system(record: &Value) -> Option<String> {
+    let nome = normalizar_texto(&json_text(
+        record
+            .get("sistema")
+            .and_then(|s| s.get("nome"))
+            .unwrap_or(&Value::Null),
+    ));
+    if nome.is_empty() {
+        return None;
+    }
+    let minusculo: String = nome
+        .chars()
+        .map(crate::text::strip_accents_char)
+        .flat_map(char::to_lowercase)
+        .collect();
+    if minusculo == "invalido" {
+        None
+    } else {
+        Some(nome)
+    }
+}
+
+fn optional_string(valor: &Value) -> Option<String> {
+    match valor {
+        Value::String(s) if !s.trim().is_empty() => Some(normalizar_texto(s)),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Órgão julgador de um movimento.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataJudMovementOrgan {
+    pub code: String,
+    pub name: String,
+}
+
+/// Complemento tabelado de um movimento.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataJudMovementComplement {
+    pub code: String,
+    pub name: String,
+    pub value: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// Movimento processual normalizado.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataJudMovement {
+    pub code: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub organ: Option<DataJudMovementOrgan>,
+    pub complements: Vec<DataJudMovementComplement>,
+}
+
+/// Advogado declarado em uma parte do DataJud.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataJudLawyer {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oab: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uf: Option<String>,
+}
+
+/// Parte processual extraída de `dadosBasicos.polo`/`polos`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataJudParty {
+    pub pole: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rg: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mobile: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phone: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub city: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub district: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub zip: Option<String>,
+    pub lawyers: Vec<DataJudLawyer>,
+}
+
+/// Processo/metadados/movimentos normalizados do DataJud.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataJudProcess {
+    pub number: String,
+    pub process_digits: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub court: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub judicial_degree: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_class: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub class_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    pub subject_codes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filed_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_format: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub court_system: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub judicial_unit_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub municipality_ibge_code: Option<String>,
+    pub police_reports: Vec<String>,
+    pub police_inquiries: Vec<String>,
+    pub movements: Vec<DataJudMovement>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_movement: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_movement_at: Option<String>,
+    pub parties: Vec<DataJudParty>,
+    pub secrecy_level: u64,
+}
+
+fn parse_party_lawyers(party: &Value) -> Vec<DataJudLawyer> {
+    let mut brutos = Vec::new();
+    if let Some(lista) = party.get("advogado").and_then(Value::as_array) {
+        brutos.extend(lista.iter().cloned());
+    }
+    if let Some(lista) = party.get("advogados").and_then(Value::as_array) {
+        brutos.extend(lista.iter().cloned());
+    }
+    let mut advogados = Vec::new();
+    let mut vistos = BTreeSet::new();
+    for bruto in brutos {
+        let nome = normalizar_texto(&texto_ou_vazio(&bruto, &["nome"]));
+        let inscricao = texto_ou_vazio(&bruto, &["inscricao", "numero", "oab"]);
+        let oab: Option<String> = {
+            let digitos: String = inscricao.chars().filter(|c| c.is_ascii_digit()).collect();
+            (!digitos.is_empty()).then_some(digitos)
+        };
+        let uf_bruta = texto_ou_vazio(&bruto, &["uf", "oabUf"]);
+        let mut uf = normalizar_texto(&uf_bruta).to_ascii_uppercase();
+        if uf.len() != 2 || !uf.chars().all(|c| c.is_ascii_alphabetic()) {
+            uf = extrair_uf_oab(&inscricao).unwrap_or_default();
+        }
+        if nome.is_empty() && oab.is_none() {
+            continue;
+        }
+        let chave = format!(
+            "{}|{}|{}",
+            normalize_document_identity(&nome),
+            oab.as_deref().unwrap_or(""),
+            uf
+        );
+        if !vistos.insert(chave) {
+            continue;
+        }
+        advogados.push(DataJudLawyer {
+            name: nome,
+            oab,
+            uf: (!uf.is_empty()).then_some(uf),
+        });
+    }
+    advogados
+}
+
+fn extrair_uf_oab(texto: &str) -> Option<String> {
+    // Procura "OAB/RS 000000" ou "OAB RS 000000".
+    let maiusculo = texto.to_ascii_uppercase();
+    let indice = maiusculo.find("OAB")?;
+    let resto = maiusculo
+        .get(indice + 3..)?
+        .trim_start_matches(['/', ':', '-', ' ']);
+    let uf: String = resto
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .take(2)
+        .collect();
+    (uf.len() == 2).then_some(uf)
+}
+
+fn parse_parties(record: &Value) -> Vec<DataJudParty> {
+    let polos = record
+        .get("dadosBasicos")
+        .and_then(|basicos| basicos.get("polo"))
+        .and_then(Value::as_array)
+        .or_else(|| record.get("polos").and_then(Value::as_array));
+    let Some(polos) = polos else {
+        return Vec::new();
+    };
+    let mut partes = Vec::new();
+    for polo in polos {
+        let polo_nome =
+            normalizar_texto(&texto_ou_vazio(polo, &["polo", "tipoPolo"])).to_ascii_uppercase();
+        let Some(lista) = polo.get("partes").and_then(Value::as_array) else {
+            continue;
+        };
+        for parte in lista {
+            let pessoa = parte
+                .get("pessoa")
+                .filter(|valor| valor.is_object())
+                .unwrap_or(parte);
+            let nome = normalizar_texto(&texto_ou_vazio(pessoa, &["nome"]));
+            if nome.is_empty() {
+                continue;
+            }
+            let documento = {
+                let bruto = texto_ou_vazio(
+                    pessoa,
+                    &["numeroDocumentoPrincipal", "documento", "cpf", "cnpj"],
+                );
+                if bruto.is_empty() {
+                    texto_ou_vazio(parte, &["numeroDocumentoPrincipal", "documento"])
+                } else {
+                    bruto
+                }
+            };
+            let endereco = pessoa.get("endereco");
+            let endereco_texto = match endereco {
+                Some(Value::String(s)) => Some(normalizar_texto(s)),
+                Some(Value::Object(mapa)) => {
+                    let partes_endereco: Vec<String> = ["logradouro", "numero", "complemento"]
+                        .iter()
+                        .filter_map(|chave| {
+                            mapa.get(*chave)
+                                .map(json_text)
+                                .map(|v| v.trim().to_string())
+                                .filter(|v| !v.is_empty())
+                        })
+                        .collect();
+                    if partes_endereco.is_empty() {
+                        None
+                    } else {
+                        Some(partes_endereco.join(", "))
+                    }
+                }
+                _ => None,
+            };
+            let do_endereco = |chaves: &[&str]| -> Option<String> {
+                endereco
+                    .and_then(Value::as_object)
+                    .and_then(|mapa| chaves.iter().find_map(|chave| mapa.get(*chave)))
+                    .map(json_text)
+                    .map(|v| normalizar_texto(&v))
+                    .filter(|v| !v.is_empty())
+            };
+            let opt = |chaves: &[&str]| -> Option<String> {
+                let valor = texto_ou_vazio(pessoa, chaves);
+                let normalizado = normalizar_texto(&valor);
+                (!normalizado.is_empty()).then_some(normalizado)
+            };
+            let opt_com_endereco = |chaves: &[&str], chaves_endereco: &[&str]| -> Option<String> {
+                opt(chaves).or_else(|| do_endereco(chaves_endereco))
+            };
+            partes.push(DataJudParty {
+                pole: polo_nome.clone(),
+                name: nome,
+                document: (!documento.is_empty()).then_some(documento),
+                rg: opt(&["rg"]),
+                mobile: opt(&["celular"]),
+                phone: opt(&["telefone"]),
+                email: opt(&["email"]),
+                city: opt_com_endereco(&["cidade"], &["municipio"]),
+                state: opt_com_endereco(&["uf", "estado"], &["uf"]),
+                address: endereco_texto.filter(|v| !v.is_empty()),
+                district: opt_com_endereco(&["bairro"], &["bairro"]),
+                zip: opt_com_endereco(&["cep"], &["cep"]),
+                lawyers: parse_party_lawyers(parte),
+            });
+        }
+    }
+    partes
+}
+
+fn parse_movements(record: &Value) -> Vec<DataJudMovement> {
+    let Some(lista) = record.get("movimentos").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut movimentos: Vec<DataJudMovement> = lista
+        .iter()
+        .map(|item| {
+            let codigo = json_text(item.get("codigo").unwrap_or(&Value::Null));
+            let nome = normalizar_texto(&texto_ou_vazio(item, &["nome"]));
+            let at = normalize_datajud_datetime(&texto_ou_vazio(item, &["dataHora"]));
+            let organ = item
+                .get("orgaoJulgador")
+                .filter(|valor| valor.is_object())
+                .and_then(|orgao| {
+                    let codigo_orgao = orgao.get("codigoOrgao").map(json_text);
+                    let nome_orgao = normalizar_texto(&texto_ou_vazio(orgao, &["nomeOrgao"]));
+                    if codigo_orgao.is_none() && nome_orgao.is_empty() {
+                        return None;
+                    }
+                    Some(DataJudMovementOrgan {
+                        code: codigo_orgao.unwrap_or_default(),
+                        name: nome_orgao,
+                    })
+                });
+            let complements = item
+                .get("complementosTabelados")
+                .and_then(Value::as_array)
+                .map(|lista| {
+                    lista
+                        .iter()
+                        .take(5)
+                        .map(|complemento| {
+                            let descricao =
+                                normalizar_texto(&texto_ou_vazio(complemento, &["descricao"]));
+                            DataJudMovementComplement {
+                                code: json_text(complemento.get("codigo").unwrap_or(&Value::Null)),
+                                name: normalizar_texto(&texto_ou_vazio(complemento, &["nome"])),
+                                value: json_text(complemento.get("valor").unwrap_or(&Value::Null)),
+                                description: (!descricao.is_empty()).then_some(descricao),
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            DataJudMovement {
+                code: codigo,
+                name: nome,
+                at,
+                organ,
+                complements,
+            }
+        })
+        .collect();
+    movimentos.sort_by(|a, b| {
+        let at_a = a.at.as_deref().unwrap_or("");
+        let at_b = b.at.as_deref().unwrap_or("");
+        at_b.cmp(at_a)
+    });
+    movimentos
+}
+
+/// Interpreta um `_source` do DataJud. `fallback_number` é usado quando o
+/// documento não repete `numeroProcesso` (como no coletor do Senda).
+pub fn parse_datajud_record(
+    record: &Value,
+    fallback_number: Option<&str>,
+) -> Result<DataJudProcess, JudicialError> {
+    if !record.is_object() {
+        return Err(JudicialError::parse(
+            "DataJud",
+            "Registro de processo não é um objeto JSON.",
+        ));
+    }
+    let numero_bruto = texto_ou_vazio(record, &["numeroProcesso"]);
+    let numero_final = if !numero_bruto.is_empty() {
+        numero_bruto
+    } else {
+        fallback_number.unwrap_or("").to_string()
+    };
+    let digitos = processo_digitos(&numero_final).ok_or(JudicialError::InvalidCnj)?;
+    let number = format_cnj(&digitos);
+    let alias = alias_for_process(&digitos);
+    let updated_at = normalize_datajud_datetime(&texto_ou_vazio(
+        record,
+        &["dataHoraUltimaAtualizacao", "@timestamp"],
+    ));
+    let orgao = record.get("orgaoJulgador");
+    let tribunal = normalizar_texto(&texto_ou_vazio(record, &["tribunal"]));
+    let grau = normalizar_texto(&texto_ou_vazio(record, &["grau"]));
+    let orgao_nome = normalizar_texto(&texto_ou_vazio(orgao.unwrap_or(&Value::Null), &["nome"]));
+    let court_bruto = [tribunal, grau.clone(), orgao_nome]
+        .into_iter()
+        .filter(|parte| !parte.is_empty())
+        .collect::<Vec<_>>()
+        .join(" · ");
+    let court = (!court_bruto.is_empty()).then_some(court_bruto);
+
+    let classe = record.get("classe");
+    let action_class = {
+        let valor = normalizar_texto(&texto_ou_vazio(classe.unwrap_or(&Value::Null), &["nome"]));
+        (!valor.is_empty()).then_some(valor)
+    };
+    let class_code = classe
+        .and_then(|c| c.get("codigo"))
+        .and_then(optional_string);
+
+    let assuntos = record
+        .get("assuntos")
+        .map(flatten_assuntos)
+        .unwrap_or_default();
+    let subject = {
+        let nomes = assuntos
+            .iter()
+            .map(|item| normalizar_texto(&texto_ou_vazio(item, &["nome"])))
+            .filter(|nome| !nome.is_empty())
+            .collect();
+        let unidos = unique_strings(nomes).join(" · ");
+        (!unidos.is_empty()).then_some(unidos)
+    };
+    let subject_codes = {
+        let mut vistos = BTreeSet::new();
+        let mut codigos = Vec::new();
+        for item in &assuntos {
+            if let Some(valor) = item.get("codigo") {
+                if valor.is_null() {
+                    continue;
+                }
+                let texto = json_text(valor);
+                if !texto.is_empty() && vistos.insert(texto.clone()) {
+                    codigos.push(texto);
+                }
+            }
+        }
+        codigos
+    };
+
+    let filed = datajud_filed_at(&texto_ou_vazio(record, &["dataAjuizamento"]));
+    let filed_at = (!filed.is_empty()).then_some(filed);
+    let process_format = process_format(record);
+    let court_system = court_system(record);
+    let judicial_unit_code = orgao
+        .and_then(|o| o.get("codigo"))
+        .and_then(optional_string);
+    let municipality_ibge_code = orgao
+        .and_then(|o| o.get("codigoMunicipioIBGE"))
+        .and_then(optional_string);
+    let basico = record.get("dadosBasicos");
+    let police_reports = normalizar_lista_textos(
+        record
+            .get("numeroBoletimOcorrencia")
+            .or_else(|| basico.and_then(|b| b.get("numeroBoletimOcorrencia"))),
+    );
+    let police_inquiries = normalizar_lista_textos(
+        record
+            .get("numeroInqueritoPolicial")
+            .or_else(|| basico.and_then(|b| b.get("numeroInqueritoPolicial"))),
+    );
+    let movements = parse_movements(record);
+    let latest = movements.first();
+    let last_movement = latest
+        .map(|m| m.name.clone())
+        .filter(|nome| !nome.is_empty());
+    let last_movement_at = if last_movement.is_some() {
+        latest.and_then(|m| m.at.clone())
+    } else {
+        None
+    };
+    let parties = parse_parties(record);
+    let secrecy_level = datajud_secrecy_level(record);
+
+    Ok(DataJudProcess {
+        number,
+        process_digits: digitos,
+        alias,
+        updated_at,
+        court,
+        judicial_degree: (!grau.is_empty()).then_some(grau),
+        action_class,
+        class_code,
+        subject,
+        subject_codes,
+        filed_at,
+        process_format,
+        court_system,
+        judicial_unit_code,
+        municipality_ibge_code,
+        police_reports,
+        police_inquiries,
+        movements,
+        last_movement,
+        last_movement_at,
+        parties,
+        secrecy_level,
+    })
+}
+
+/// Resultado interpretado de uma consulta `_search` do DataJud.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataJudSearchResult {
+    pub shards_failed: u64,
+    pub hits: Vec<DataJudProcess>,
+    pub restricted: usize,
+    pub skipped_invalid: usize,
+}
+
+/// Interpreta a resposta `{hits:{hits:[{_source:...}], total}, _shards:{failed}}`.
+/// Processos com `nivelSigilo > 0` não entram em `hits` (apenas contabilizados).
+pub fn parse_datajud_search_response(
+    payload: &Value,
+    fallback_number: Option<&str>,
+) -> Result<DataJudSearchResult, JudicialError> {
+    let objeto = payload
+        .as_object()
+        .ok_or_else(|| JudicialError::parse("DataJud", "Resposta não é um objeto JSON."))?;
+    let shards_failed = objeto
+        .get("_shards")
+        .and_then(|s| s.get("failed"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let hits_valor = objeto
+        .get("hits")
+        .and_then(Value::as_object)
+        .ok_or_else(|| JudicialError::parse("DataJud", "Resposta sem o bloco de resultados."))?;
+    let hits_lista = hits_valor
+        .get("hits")
+        .and_then(Value::as_array)
+        .ok_or_else(|| JudicialError::parse("DataJud", "Resposta sem a lista de resultados."))?;
+    let mut hits = Vec::new();
+    let mut restricted = 0usize;
+    let mut skipped_invalid = 0usize;
+    for hit in hits_lista {
+        let Some(fonte) = hit.get("_source").filter(|valor| valor.is_object()) else {
+            skipped_invalid += 1;
+            continue;
+        };
+        match parse_datajud_record(fonte, fallback_number) {
+            Ok(processo) => {
+                if processo.secrecy_level > 0 {
+                    restricted += 1;
+                } else {
+                    hits.push(processo);
+                }
+            }
+            Err(_) => skipped_invalid += 1,
+        }
+    }
+    Ok(DataJudSearchResult {
+        shards_failed,
+        hits,
+        restricted,
+        skipped_invalid,
+    })
+}
+
+// ---------------------------------------------------------------------
+// Classificação de falhas (sem payload/segredo)
+// ---------------------------------------------------------------------
+
+/// Categoria pública de falha do DataJud (como `classifyDatajudFailure`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DataJudFailureKind {
+    Alias,
+    Forbidden,
+    Server,
+    Network,
+    Other,
+}
+
+impl DataJudFailureKind {
+    /// Nome estável para telemetria/resumo.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Alias => "alias",
+            Self::Forbidden => "forbidden",
+            Self::Server => "server",
+            Self::Network => "network",
+            Self::Other => "other",
+        }
+    }
+}
+
+static HTTP_5XX_RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"http 5\d\d").ok());
+
+/// Classifica uma mensagem de falha do DataJud sem expor payload: chave
+/// rejeitada/401/403 → `Forbidden`; 429/5xx/execução rejeitada → `Server`;
+/// rede/timeout → `Network`; demais → `Other`.
+pub fn classify_datajud_failure(mensagem: &str) -> DataJudFailureKind {
+    let minuscula = mensagem.to_ascii_lowercase();
+    if minuscula.contains("rejeitou a chave")
+        || minuscula.contains("401")
+        || minuscula.contains("403")
+    {
+        return DataJudFailureKind::Forbidden;
+    }
+    if minuscula.contains("429")
+        || minuscula.contains("es_rejected_execution_exception")
+        || HTTP_5XX_RE
+            .as_ref()
+            .map(|re| re.is_match(&minuscula))
+            .unwrap_or(false)
+    {
+        return DataJudFailureKind::Server;
+    }
+    let rede = [
+        "fetch failed",
+        "econn",
+        "enotfound",
+        "etimedout",
+        "timeout",
+        "aborted",
+        "network",
+        "socket",
+    ]
+    .iter()
+    .any(|marca| minuscula.contains(marca));
+    if rede {
+        DataJudFailureKind::Network
+    } else {
+        DataJudFailureKind::Other
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use serde_json::json;
+
+    const CNJ_TJRS: &str = "0001234-18.2024.8.21.0001";
+    const CNJ_TRF4: &str = "0000042-26.2025.4.04.0000";
+    const CNJ_TRE_DF: &str = "0031337-74.2021.8.07.0042";
+
+    #[test]
+    fn aliases_e_endpoints_oficiais() {
+        let aliases = datajud_tribunal_aliases();
+        assert!(aliases.len() >= 90);
+        assert!(is_known_datajud_alias("tjrs"));
+        assert!(is_known_datajud_alias("tre-df"));
+        assert!(is_known_datajud_alias("cjf"));
+        let endpoints = datajud_public_endpoints();
+        assert_eq!(
+            endpoints.get("tjrs").map(String::as_str),
+            Some("https://api-publica.datajud.cnj.jus.br/api_publica_tjrs/_search")
+        );
+        assert_eq!(normalize_datajud_alias("api_publica_tjrs"), "tjrs");
+        assert_eq!(normalize_datajud_alias("TRE-RS"), "tre-rs");
+        assert_eq!(normalize_datajud_alias("TRERS"), "tre-rs");
+        assert_eq!(normalize_datajud_alias("tre-dft"), "tre-df");
+        assert_eq!(normalize_datajud_alias("tredf"), "tre-df");
+        assert_eq!(
+            normalize_datajud_alias(
+                "https://api-publica.datajud.cnj.jus.br/api_publica_tjrs/_search"
+            ),
+            "tjrs"
+        );
+        assert_eq!(normalize_datajud_alias("inexistente"), "");
+        assert_eq!(alias_for_process(CNJ_TJRS).as_deref(), Some("tjrs"));
+        assert_eq!(alias_for_process(CNJ_TRF4).as_deref(), Some("trf4"));
+        assert_eq!(alias_for_process(CNJ_TRE_DF).as_deref(), Some("tjdft"));
+        assert_eq!(
+            alias_for_process("0001234-18.2024.5.04.0001").as_deref(),
+            Some("trt4")
+        );
+        assert_eq!(
+            alias_for_process("0001234-18.2024.8.07.0042").as_deref(),
+            Some("tjdft")
+        );
+        assert_eq!(
+            alias_for_process("0001234-18.2024.6.21.0001").as_deref(),
+            Some("tre-rs")
+        );
+        assert_eq!(
+            alias_for_process("0001234-18.2024.9.21.0001").as_deref(),
+            Some("tjmrs")
+        );
+        assert_eq!(alias_for_process("0001234-18.2024.1.00.0001"), None);
+        assert_eq!(alias_for_process("123"), None);
+        assert_eq!(
+            alias_for_process("0001234-18.2024.4.90.0001").as_deref(),
+            Some("cjf")
+        );
+    }
+
+    #[test]
+    fn chave_publica_e_requisicoes() {
+        let html = "<html><body><pre>Authorization: APIKey chavePublicaSintetica0000000001</pre></body></html>";
+        assert_eq!(
+            extract_public_key_from_wiki_html(html),
+            "chavePublicaSintetica0000000001"
+        );
+        assert_eq!(
+            normalize_api_key("  Authorization: APIKey chave-sintetica-0001 "),
+            "chave-sintetica-0001"
+        );
+        assert_eq!(
+            normalize_api_key("chave-sintetica-0002"),
+            "chave-sintetica-0002"
+        );
+        assert_eq!(
+            extract_public_key_from_wiki_html("<p>sem chave aqui</p>"),
+            ""
+        );
+
+        let req_um = build_datajud_search_request(
+            "api_publica_tjrs",
+            &[CNJ_TJRS.to_string()],
+            "chave-sintetica-0001",
+        )
+        .unwrap();
+        assert_eq!(
+            req_um.url,
+            "https://api-publica.datajud.cnj.jus.br/api_publica_tjrs/_search"
+        );
+        assert_eq!(req_um.header("Content-Type"), Some("application/json"));
+        assert_eq!(
+            req_um.header("Authorization"),
+            Some("APIKey chave-sintetica-0001")
+        );
+        let corpo: Value = serde_json::from_str(req_um.body.as_deref().unwrap()).unwrap();
+        assert_eq!(corpo["size"], 10);
+        assert_eq!(
+            corpo["query"]["match"]["numeroProcesso"],
+            "00012341820248210001"
+        );
+        let debug = format!("{req_um:?}");
+        assert!(!debug.contains("chave-sintetica-0001"));
+        assert!(debug.contains("***"));
+
+        let req_lote = build_datajud_search_request(
+            "tjrs",
+            &[
+                CNJ_TJRS.to_string(),
+                "0001234-18.2024.8.21.0001".to_string(),
+            ],
+            "chave-sintetica-0001",
+        )
+        .unwrap();
+        let corpo: Value = serde_json::from_str(req_lote.body.as_deref().unwrap()).unwrap();
+        assert_eq!(corpo["size"], 10);
+        assert_eq!(corpo["query"]["bool"]["minimum_should_match"], 1);
+        assert_eq!(
+            corpo["query"]["bool"]["should"].as_array().unwrap().len(),
+            2
+        );
+
+        assert!(matches!(
+            build_datajud_search_request("desconhecido", &[CNJ_TJRS.to_string()], "k"),
+            Err(JudicialError::UnknownSource)
+        ));
+        assert!(matches!(
+            build_datajud_search_request("tjrs", &["123".to_string()], "k"),
+            Err(JudicialError::InvalidCnj)
+        ));
+        assert!(matches!(
+            build_datajud_search_request("tjrs", &[CNJ_TJRS.to_string()], "   "),
+            Err(JudicialError::NotAuthenticated)
+        ));
+
+        let pagina = build_datajud_key_page_request(None).unwrap();
+        assert_eq!(pagina.url, DATAJUD_KEY_PAGE);
+        assert_eq!(pagina.header("Accept"), Some("text/html"));
+        assert!(matches!(
+            build_datajud_key_page_request(Some("http://datajud-wiki.cnj.jus.br/")),
+            Err(JudicialError::EndpointNotAllowed)
+        ));
+    }
+
+    #[test]
+    fn agrupamento_em_lotes_por_alias() {
+        let numeros = vec![
+            CNJ_TJRS.to_string(),
+            "00012341820248210001".to_string(),
+            CNJ_TRF4.to_string(),
+            "0001234-18.2024.1.00.0001".to_string(),
+            "invalido".to_string(),
+        ];
+        let (lotes, sem_alias) = group_datajud_queries(&numeros, 10);
+        assert_eq!(lotes.get("tjrs").map(Vec::len), Some(1));
+        assert_eq!(
+            lotes.get("tjrs").unwrap()[0].len(),
+            1,
+            "duplicatas são deduplicadas"
+        );
+        assert_eq!(lotes.get("trf4").map(Vec::len), Some(1));
+        assert_eq!(sem_alias.len(), 2);
+    }
+
+    #[test]
+    fn datas_e_filed_at() {
+        assert_eq!(
+            normalize_datajud_datetime("2024-03-05T10:30:00.000Z").as_deref(),
+            Some("2024-03-05T10:30:00.000Z")
+        );
+        assert_eq!(
+            normalize_datajud_datetime("2024-03-05T10:30:00-03:00").as_deref(),
+            Some("2024-03-05T13:30:00.000Z")
+        );
+        assert_eq!(
+            normalize_datajud_datetime("2024-03-05T10:30:00+00:00").as_deref(),
+            Some("2024-03-05T10:30:00.000Z")
+        );
+        assert_eq!(
+            normalize_datajud_datetime("2024-03-05").as_deref(),
+            Some("2024-03-05T00:00:00.000Z")
+        );
+        assert_eq!(
+            normalize_datajud_datetime("2024-03-05 10:30").as_deref(),
+            Some("2024-03-05T10:30:00.000Z")
+        );
+        assert!(normalize_datajud_datetime("2024-02-31T10:00:00Z").is_none());
+        assert!(normalize_datajud_datetime("texto").is_none());
+        assert_eq!(datajud_filed_at("20240210"), "2024-02-10");
+        assert_eq!(datajud_filed_at("20240210 extra"), "2024-02-10");
+        assert_eq!(datajud_filed_at("2024"), "");
+        assert_eq!(datajud_filed_at("20240231"), "");
+    }
+
+    fn registro_sintetico() -> Value {
+        json!({
+            "numeroProcesso": "00012341820248210001",
+            "dataHoraUltimaAtualizacao": "2024-03-05T12:00:00.000Z",
+            "tribunal": "TJRS",
+            "grau": "1º grau",
+            "nivelSigilo": 0,
+            "classe": {"codigo": 7, "nome": "Procedimento Comum Cível"},
+            "assuntos": [
+                {"codigo": 10, "nome": "Obrigação de fazer"},
+                {"codigo": 12, "nome": "Consumidor"}
+            ],
+            "dataAjuizamento": "20240210",
+            "formato": {"nome": "Eletrônico"},
+            "sistema": {"nome": "PJe"},
+            "orgaoJulgador": {
+                "codigo": 1234,
+                "nome": "1ª Vara Cível de Cidade Teste",
+                "codigoMunicipioIBGE": 4300000
+            },
+            "numeroBoletimOcorrencia": ["BO-0001"],
+            "numeroInqueritoPolicial": "INQ-0001",
+            "movimentos": [
+                {
+                    "codigo": 22,
+                    "nome": "Juntada de petição",
+                    "dataHora": "2024-03-04T09:00:00-03:00",
+                    "orgaoJulgador": {"codigoOrgao": 99, "nomeOrgao": "Cartório Teste"},
+                    "complementosTabelados": [
+                        {"codigo": 1, "nome": "Tipo", "valor": "Petição", "descricao": "Documento"}
+                    ]
+                },
+                {
+                    "codigo": 10,
+                    "nome": "Distribuição",
+                    "dataHora": "2024-02-10T16:00:00Z"
+                }
+            ],
+            "dadosBasicos": {
+                "polo": [
+                    {
+                        "polo": "AT",
+                        "partes": [
+                            {
+                                "pessoa": {
+                                    "nome": "Cliente Teste",
+                                    "numeroDocumentoPrincipal": "000.000.000-00",
+                                    "rg": "RG-TESTE",
+                                    "celular": "0000000000",
+                                    "telefone": "0000000001",
+                                    "email": "teste@example.test",
+                                    "cidade": "Cidade Teste",
+                                    "uf": "RS",
+                                    "bairro": "Centro",
+                                    "cep": "00000-000",
+                                    "endereco": {"logradouro": "Rua Teste", "numero": "1", "complemento": "Sala 2"}
+                                },
+                                "advogado": [
+                                    {"nome": "Advogada Teste", "inscricao": "OAB/RS 000000", "uf": "RS"}
+                                ]
+                            }
+                        ]
+                    },
+                    {
+                        "polo": "PA",
+                        "partes": [
+                            {
+                                "pessoa": {
+                                    "nome": "Empresa Teste S/A",
+                                    "numeroDocumentoPrincipal": "00.000.000/0001-00"
+                                }
+                            }
+                        ]
+                    }
+                ]
+            }
+        })
+    }
+
+    #[test]
+    fn parser_de_processo_metadados_movimentos_e_partes() {
+        let processo = parse_datajud_record(&registro_sintetico(), None).unwrap();
+        assert_eq!(processo.number, CNJ_TJRS);
+        assert_eq!(processo.process_digits, "00012341820248210001");
+        assert_eq!(processo.alias.as_deref(), Some("tjrs"));
+        assert_eq!(
+            processo.updated_at.as_deref(),
+            Some("2024-03-05T12:00:00.000Z")
+        );
+        assert_eq!(
+            processo.court.as_deref(),
+            Some("TJRS · 1º grau · 1ª Vara Cível de Cidade Teste")
+        );
+        assert_eq!(processo.judicial_degree.as_deref(), Some("1º grau"));
+        assert_eq!(
+            processo.action_class.as_deref(),
+            Some("Procedimento Comum Cível")
+        );
+        assert_eq!(processo.class_code.as_deref(), Some("7"));
+        assert_eq!(
+            processo.subject.as_deref(),
+            Some("Obrigação de fazer · Consumidor")
+        );
+        assert_eq!(processo.subject_codes, vec!["10", "12"]);
+        assert_eq!(processo.filed_at.as_deref(), Some("2024-02-10"));
+        assert_eq!(processo.process_format.as_deref(), Some("Eletrônico"));
+        assert_eq!(processo.court_system.as_deref(), Some("PJe"));
+        assert_eq!(processo.judicial_unit_code.as_deref(), Some("1234"));
+        assert_eq!(processo.municipality_ibge_code.as_deref(), Some("4300000"));
+        assert_eq!(processo.police_reports, vec!["BO-0001"]);
+        assert_eq!(processo.police_inquiries, vec!["INQ-0001"]);
+        assert_eq!(processo.movements.len(), 2);
+        assert_eq!(processo.movements[0].name, "Juntada de petição");
+        assert_eq!(
+            processo.movements[0].at.as_deref(),
+            Some("2024-03-04T12:00:00.000Z")
+        );
+        assert_eq!(
+            processo.movements[0]
+                .organ
+                .as_ref()
+                .map(|o| o.code.as_str()),
+            Some("99")
+        );
+        assert_eq!(processo.movements[0].complements.len(), 1);
+        assert_eq!(processo.movements[0].complements[0].value, "Petição");
+        assert_eq!(
+            processo.last_movement.as_deref(),
+            Some("Juntada de petição")
+        );
+        assert_eq!(
+            processo.last_movement_at.as_deref(),
+            Some("2024-03-04T12:00:00.000Z")
+        );
+        assert_eq!(processo.parties.len(), 2);
+        let cliente = &processo.parties[0];
+        assert_eq!(cliente.pole, "AT");
+        assert_eq!(cliente.name, "Cliente Teste");
+        assert_eq!(cliente.document.as_deref(), Some("000.000.000-00"));
+        assert_eq!(cliente.city.as_deref(), Some("Cidade Teste"));
+        assert_eq!(cliente.address.as_deref(), Some("Rua Teste, 1, Sala 2"));
+        assert_eq!(cliente.lawyers.len(), 1);
+        assert_eq!(cliente.lawyers[0].name, "Advogada Teste");
+        assert_eq!(cliente.lawyers[0].oab.as_deref(), Some("000000"));
+        assert_eq!(cliente.lawyers[0].uf.as_deref(), Some("RS"));
+        assert_eq!(processo.secrecy_level, 0);
+
+        let com_fallback =
+            parse_datajud_record(&json!({"grau": "1º grau"}), Some(CNJ_TJRS)).unwrap();
+        assert_eq!(com_fallback.number, CNJ_TJRS);
+        assert!(parse_datajud_record(&json!({"numeroProcesso": "123"}), None).is_err());
+        assert!(parse_datajud_record(&json!([]), None).is_err());
+    }
+
+    #[test]
+    fn busca_extrai_hits_e_ignora_restritos() {
+        let mut restrito = registro_sintetico();
+        restrito["nivelSigilo"] = json!(2);
+        let payload = json!({
+            "_shards": {"failed": 1},
+            "hits": {
+                "total": {"value": 3},
+                "hits": [
+                    {"_source": registro_sintetico()},
+                    {"_source": restrito},
+                    {"_source": {"numeroProcesso": "123"}},
+                    {"sem_source": true}
+                ]
+            }
+        });
+        let resultado = parse_datajud_search_response(&payload, None).unwrap();
+        assert_eq!(resultado.shards_failed, 1);
+        assert_eq!(resultado.hits.len(), 1);
+        assert_eq!(resultado.restricted, 1);
+        assert_eq!(resultado.skipped_invalid, 2);
+        assert!(parse_datajud_search_response(&json!({}), None).is_err());
+        assert!(parse_datajud_search_response(&json!([]), None).is_err());
+    }
+
+    #[test]
+    fn classificacao_de_falhas() {
+        assert_eq!(
+            classify_datajud_failure("DataJud rejeitou a chave pública (HTTP 403)."),
+            DataJudFailureKind::Forbidden
+        );
+        assert_eq!(
+            classify_datajud_failure("HTTP 401"),
+            DataJudFailureKind::Forbidden
+        );
+        assert_eq!(
+            classify_datajud_failure("HTTP 503 es_rejected_execution_exception"),
+            DataJudFailureKind::Server
+        );
+        assert_eq!(
+            classify_datajud_failure("HTTP 429"),
+            DataJudFailureKind::Server
+        );
+        assert_eq!(
+            classify_datajud_failure("fetch failed: socket hang up"),
+            DataJudFailureKind::Network
+        );
+        assert_eq!(
+            classify_datajud_failure("timeout ao consultar"),
+            DataJudFailureKind::Network
+        );
+        assert_eq!(
+            classify_datajud_failure("erro inesperado"),
+            DataJudFailureKind::Other
+        );
+    }
+}

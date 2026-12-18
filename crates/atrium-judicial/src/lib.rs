@@ -8,6 +8,7 @@
 //! substituídos pela autoridade de privacidade do `atrium-core` na integração.
 
 pub mod cnj;
+pub mod datajud;
 pub mod dates;
 pub mod djen;
 pub mod error;

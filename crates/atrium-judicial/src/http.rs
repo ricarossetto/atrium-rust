@@ -50,6 +50,7 @@ pub struct HttpRequest {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub form: Option<Vec<(String, String)>>,
+    pub body: Option<String>,
     pub secrets: Vec<String>,
 }
 
@@ -61,6 +62,7 @@ impl HttpRequest {
             url: url.into(),
             headers: Vec::new(),
             form: None,
+            body: None,
             secrets: Vec::new(),
         }
     }
@@ -72,6 +74,19 @@ impl HttpRequest {
             url: url.into(),
             headers: Vec::new(),
             form: Some(form),
+            body: None,
+            secrets: Vec::new(),
+        }
+    }
+
+    /// Requisição `POST` com corpo JSON já serializado (ex.: consulta DataJud).
+    pub fn post_json(url: impl Into<String>, corpo: impl Into<String>) -> Self {
+        Self {
+            method: HttpMethod::Post,
+            url: url.into(),
+            headers: Vec::new(),
+            form: None,
+            body: Some(corpo.into()),
             secrets: Vec::new(),
         }
     }
@@ -166,11 +181,16 @@ impl fmt::Debug for HttpRequest {
                 })
                 .collect()
         });
+        let body = self
+            .body
+            .as_ref()
+            .map(|texto| valor_redigido(texto, &self.secrets));
         f.debug_struct("HttpRequest")
             .field("method", &self.method)
             .field("url", &valor_redigido(&self.url, &self.secrets))
             .field("headers", &headers)
             .field("form", &form)
+            .field("body", &body)
             .finish()
     }
 }
