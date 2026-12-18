@@ -87,6 +87,29 @@ SOFTWARE.
   `startup.rs`) adaptados da casca do Senda para o binário `atrium-server`, sem
   Node e sem dados reais. Detalhes: `desktop/NOTICE.md`.
 
+## Dependências adicionais de pacotes Rust (Ondas 1 e 2)
+
+As entregas das Ondas 1 e 2 adicionaram apenas pacotes Rust públicos do
+registro crates.io (todos sob licenças permissivas MIT ou Apache-2.0, sem
+código-fonte de terceiros copiado para o repositório e conferidos via
+`cargo metadata --offline`):
+
+- `crates/atrium-calculos`: `base64` (`0.23.1`, MIT OR Apache-2.0), `calamine`
+  (`0.24.0`, MIT), `chrono` (`0.4.46`, MIT OR Apache-2.0), `flate2` (`1.1.11`,
+  MIT OR Apache-2.0), `lopdf` (`0.42.0`, MIT, compilado sem a feature `rayon`),
+  `pdf-extract` (`0.12.1`, MIT), `quick-xml` (`0.31.0`, MIT) e `zip` (`0.6.6`,
+  MIT).
+- `crates/atrium-judicial`: `x509-cert` (`0.3.2`, Apache-2.0 OR MIT), `der`
+  (`0.8.3`, Apache-2.0 OR MIT), `pkcs12` (`0.2.0-rc.0`, Apache-2.0 OR MIT),
+  `pkcs5` (`0.8.1`, Apache-2.0 OR MIT), `cbc` (`0.2.1`, MIT OR Apache-2.0),
+  `des` (`0.9.0`, MIT OR Apache-2.0), `rc2` (`0.9.0`, MIT OR Apache-2.0),
+  `hmac` (`0.13.0`, MIT OR Apache-2.0), `sha1` (`0.11.0`, MIT OR Apache-2.0),
+  `sha2` (`0.11.3`, MIT OR Apache-2.0) e `zeroize` (`1.9.2`, Apache-2.0 OR
+  MIT). Em `[dev-dependencies]` (apenas testes): `p12-keystore` (`0.4.3`,
+  MIT/Apache-2.0), `p256` (`0.14.0`, Apache-2.0 OR MIT), `pkcs8` (`0.11.0`,
+  Apache-2.0 OR MIT), `spki` (`0.8.1`, Apache-2.0 OR MIT) e `getrandom`
+  (`0.4.4`, MIT OR Apache-2.0).
+
 ## Licença do produto
 
 - O ATRIUM Senda e este port `atrium-rust` são licenciados sob

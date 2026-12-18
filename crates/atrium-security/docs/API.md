@@ -6,8 +6,11 @@ e `atrium-server`. Ele não substitui os specs do Senda; registra o que já est�
 pronto e o que pertence a outras camadas.
 
 - **Estado:** pronto para consumo por `atrium-storage` e `atrium-server` nas
-  primitivas abaixo; persistência de estado/backup, rotas HTTP, fluxo de
-  redefinição de senha e ledger de auditoria ficam fora deste crate.
+  primitivas abaixo; as rotas HTTP de gestão de conta, MFA, step-up,
+  troca/redefinição de senha, convites, aprovação, papéis, transferência de
+  titularidade e snapshot cifrado de sessões **ainda não estão ligadas** no
+  `atrium-server` (estado na `main c1a0285`). Persistência de estado/backup e
+  ledger de auditoria ficam fora deste crate.
 - **Dependências:** todas pure Rust (`aes-gcm`, `sha2`, `sha1`, `hmac`,
   `scrypt`, `base64`, `rand`, `subtle`, `serde`, `serde_json`, `thiserror`,
   `zeroize`, `qrcode` com apenas `std`+`svg`; dev: `proptest`, `tempfile`).
@@ -25,18 +28,24 @@ pronto e o que pertence a outras camadas.
 | Tokens e revisão/ETag | `tokens` | Pronto: tamanhos do Senda, `Revision`, conflito 409, ETag escopado por principal |
 | Senha e scrypt | `password` | Pronto: scrypt N=32768/r=8/p=1/keylen=64, salt 16 B, política de força; ajuda de chave de workspace (extensão) |
 | Recuperação de MFA | `recovery` | Pronto: 8 códigos `DDDDD-DDDDD`, HMAC-SHA256 com salt de 16 B obrigatório, consumo único, normalização de espaços |
-| Sessão/CSRF/step-up | `session` | Pronto: token 32 B, CSRF 24 B, TTLs 8 h/30 min/10 min, dispositivo confiável 48 B + `add_trusted_device` com cota, cookies, token de setup HMAC e `Debug` redigido |
+| Sessão/CSRF/step-up | `session` | Pronto: token 32 B, CSRF 24 B, TTLs 8 h/30 min/10 min, `step_up_valid_at` fail-closed contra skew futuro/zero, `revoke_all_for_user_in_workspace`, dispositivo confiável 48 B + `add_trusted_device` com cota, cookies, token de setup HMAC e `Debug` redigido |
 | TOTP RFC 6238 | `totp` | Pronto: HMAC-SHA1, 6 dígitos, 30 s, janela ±1, `TotpReplayGuard` monotônico |
 | RBAC | `rbac` | Pronto: 26 permissões, 9 papéis de fábrica, papéis próprios por workspace, titularidade, escalonamento, Secretaria legada |
 | Throttle persistente | `throttle` | Pronto: 3 barreiras, backoff progressivo, hidratação/serialização e leitura/escrita de `security.json` |
 | Lock de instância | `instance_lock` | Pronto: caminho por hash do data dir, exclusivo, takeover, PID órfão, liberação segura por PID/token; riscos operacionais documentados |
 | Credenciais judiciais | `judicial_credentials` | Pronto: modelo A1/PFX + senha + OAB/UF + TOTP/otpauth, envelope AES-256-GCM vinculado a schema/workspace, cofre por workspace, rotação por re-encrypt, QR SVG puro, redação de segredos |
-| Testes | `src/*` e `tests/*` | Pronto: vetores Node/RFC, tamper/chave errada/nonce, proptest, concorrência, persistência, `Debug` redigido, legado sem `revision`, contrato JSON de backup |
+| Tokens com domínio (interno) | `domain_token` | Pronto (privado ao crate): HMAC-SHA256 com prefixo de domínio `<domínio>.<base64url(JSON)>.<base64url(MAC)>`, segredo ≥ 32 B, teto de tamanho, comparação em tempo constante e `Zeroizing` |
+| MFA de conta | `mfa` | Pronto (primitiva; HTTP pendente): ativação/rotação (`begin_mfa_enroll`, `rotate_mfa_totp`, `confirm_mfa_enroll`), desativação, regeneração de códigos e verificação de segundo fator |
+| Provas de step-up | `step_up` | Pronto (primitiva; HTTP pendente): 5 escopos (`vault:write`, `account:mfa`, `account:password`, `office:ownership`, `backup:restore`), emissão/verificação/consumo com `StepUpReplayCache` limitado e `hydrate` validado |
+| Gestão de contas e convites | `account` | Pronto (primitiva; HTTP pendente): `WorkspaceAccounts`, troca/redefinição de senha uniforme, convites (`MAX_TOTAL_INVITES = 512`), aprovação/suspensão/reativação, alteração de papel com RBAC estrito, transferência de titularidade com step-up e getters de persistência |
+| Snapshot cifrado de sessões | `session_snapshot` | Pronto (primitiva; HTTP/disco pendentes): envelope AES-256-GCM `atrium-sessions-snapshot-v1`, teto `MAX_SNAPSHOT_BYTES = 4 MiB`, precedência de `WorkspaceMismatch` e descarte seletivo na hidratação |
+| Testes | `src/*` e `tests/*` | Pronto: vetores Node/RFC, tamper/chave errada/nonce, proptest, concorrência, persistência, `Debug` redigido, legado sem `revision`, contrato JSON de backup e `tests/account_security.rs` (regressões R1/R2 e matriz 5-way de confusão de domínio) |
 
-Nada foi feito para rotas HTTP, parsing de cookies/headers, ledger de auditoria,
-migração/validação de schema de estado, restauração de backup com migração
-(422 de schema futuro), fluxo completo de redefinição de senha (token/hash/
-revogação de sessões) ou snapshot de sessões em arquivo. Ver “O que falta”.
+Nada neste crate abre rotas HTTP, lê cookies/headers, grava ledger de
+auditoria, migra schema de estado ou entrega e-mails de redefinição/convite.
+As primitivas puras de gestão de conta, MFA, step-up, convites e snapshot de
+sessões estão prontas e revisadas (`7267c2c`, `REV-SECURITY-ACCOUNT-R2`); a
+ligação HTTP/disco no `atrium-server` fica em “O que falta”.
 
 ## Formatos compatíveis com o Senda
 
@@ -311,13 +320,15 @@ diferentes.
   `Faça login para acessar a Central.`) e depois confere o CSRF em tempo
   constante (403 `CsrfInvalid`, mensagem `Validação de segurança da sessão
   ausente ou inválida.`). `assert_csrf` valida só o token contra a sessão.
-- `mark_step_up`, `step_up_valid`, `revoke`, `revoke_all_for_user` (limpa
-  sessões do usuário, opcionalmente preservando a atual), `cleanup`,
+- `mark_step_up`, `step_up_valid`, `Session::step_up_valid_at` (exige
+  `at > 0 && now_ms >= at && now_ms - at <= STEP_UP_TTL_MS`, fail-closed contra
+  skew futuro/zero), `revoke`, `revoke_all_for_user`,
+  `revoke_all_for_user_in_workspace(workspace_id, username, except_token)`
+  (limpa apenas as sessões do usuário dentro do `workspace_id` informado,
+  preservando outros workspaces mesmo com o mesmo `username`), `cleanup`,
   `snapshot`/`restore_snapshot` (pares `[chave, sessão]`; sessão vencida não
-  volta). Para snapshot em arquivo: `encrypt_json` do vetor em
-  `sessions.snapshot.json` (0600); na leitura `decrypt_json::<Vec<(String,
-  Session)>>` e `restore_snapshot`; o arquivo vale uma vez e é apagado depois
-  (regra do Senda fica no servidor).
+  volta). Para snapshot versionado e cifrado com checagem de workspace, limites
+  e descarte seletivo na hidratação, ver a seção 19 (`session_snapshot`).
 - Dispositivo confiável: `create_trusted_device` cria token 48 B, id 12 B,
   `sha256(token)` e `sha256(User-Agent normalizado)` — corte em **500 unidades
   UTF-16** (`encode_utf16().take(500)`) seguido de `trim`, como
@@ -745,6 +756,133 @@ real é embutido no crate: testes usam apenas PFX/senhas/segredos sintéticos.
   arquivos/backups e troca coordenada da chave de workspace ficam no
   servidor/storage.
 
+### 15. Tokens HMAC com separação de domínio (`domain_token`, interno)
+
+Módulo interno compartilhado por `mfa`, `step_up`, `account` e
+`session_snapshot` para evitar confusão de tokens assinados com o mesmo
+`AUTH_SESSION_SECRET` / `ATRIUM_SESSION_SECRET`:
+
+- Formato: `<domínio>.<base64url(JSON)>.<base64url(HMAC-SHA256(segredo, "<domínio>.<corpo>"))>`.
+- Prefixo de domínio incluído tanto no texto quanto na entrada do MAC:
+  `atrium-mfa-enroll-v1`, `atrium-step-up-v1`, `atrium-pwd-reset-v1` e
+  `atrium-invite-v1` (todos distintos do token legado de `session::sign_setup_token`).
+- Exige segredo `>= 32` bytes (`InvalidSessionSecret`), teto de bytes antes do
+  decode base64url, ausência de caracteres de controle/whitespace, comparação em
+  tempo constante de prefixo e assinatura, recodificação exata de base64url e
+  `Zeroizing` para buffers transitórios. Qualquer falha na verificação devolve
+  `None` (fail-closed uniforme).
+
+### 16. Ciclo de vida de MFA de conta (`mfa`)
+
+Primitivas puras (sem I/O nem HTTP) para gerenciar ativação, rotação,
+desativação e verificação de segundo fator por conta:
+
+- Constantes: `MFA_ENROLL_TTL_MS` (10 min), `MFA_MAX_VERIFY_ATTEMPTS` (`5`),
+  `MAX_MFA_TOKEN_BYTES` (`2048`), `MFA_TOKEN_DOMAIN` (`"atrium-mfa-enroll-v1"`),
+  `DEFAULT_MFA_ISSUER` (`"ATRIUM"`).
+- Tipos principais: `MfaEnrollPurpose` (`Activate`, `Rotate`),
+  `MfaSecondFactor<'a>` (`Totp`, `RecoveryCode`, `Debug`/`Display` redigidos),
+  `PendingMfaEnroll` (inclui `issued_at_ms`, `expires_at_ms`,
+  `verification_attempts`, `encrypted_totp`, `nonce_hash`; `from_persisted`
+  valida TTL e move `nonce_hash` para `Zeroizing`), `MfaConfig` (estado
+  persistido por conta com `public_status()` → `PublicMfaStatus`),
+  `MfaEnrollChallenge` (`expose_enroll_token`, `expose_manual_secret`,
+  `expose_otpauth_uri`, `qr_svg()`) e `MfaActivationResult` (`recovery_codes`,
+  `last_used_step`, `rotated`; `serialize_struct` com 4 campos).
+- Funções:
+  - `begin_mfa_enroll` — inicia primeira ativação ou reativação.
+  - `rotate_mfa_totp` — valida `user_id`/`workspace_id` antes de consumir o
+    segundo fator e mantém o MFA ativo até a confirmação (o novo segredo herda
+    `totpLastUsedStep` anterior para monotonicidade).
+  - `confirm_mfa_enroll` — confere domínio, finalidade, `issued_at_ms`/TTL
+    (`is_valid_timestamp_pair`) e código TOTP com limite de tentativas.
+  - `verify_mfa_second_factor` — aceita TOTP anti-replay ou código de
+    recuperação de uso único.
+  - `disable_mfa` e `regenerate_recovery_codes`.
+
+### 17. Provas de step-up por escopo (`step_up`)
+
+- Constantes: `STEP_UP_MAX_TTL_MS` (`STEP_UP_TTL_MS`, 10 min),
+  `STEP_UP_RECOMMENDED_TTL_MS` (5 min), `STEP_UP_NONCE_BYTES` (`24`),
+  `MAX_STEP_UP_TOKEN_BYTES` (`2048`), `MAX_STEP_UP_CONSUMED_ENTRIES` (`4096`),
+  `STEP_UP_TOKEN_DOMAIN` (`"atrium-step-up-v1"`).
+- `StepUpScope` (allowlist fechada): `vault:write` (`VaultWrite`),
+  `account:mfa` (`AccountMfa`), `account:password` (`AccountPassword`),
+  `office:ownership` (`OfficeOwnership`) e `backup:restore` (`BackupRestore`).
+- Tipos: `StepUpContext<'a>` (`Debug` redige `session_id`), `StepUpProof`,
+  `VerifiedStepUp` e `StepUpReplayCache` (`hydrate` descarta vencidos, recusa
+  `expires_at_ms > MAX_SAFE_MS` ou acima de `STEP_UP_MAX_TTL_MS`, aplica teto e
+  faz merge pelo maior `expires_at_ms`).
+- Funções: `issue_step_up_proof`, `verify_step_up_proof`,
+  `verify_step_up_proof_with_cache` e `consume_step_up_proof` (uso único ligado
+  a sessão, usuário, workspace e escopo).
+
+### 18. Gestão de contas, senhas, convites e titularidade (`account`)
+
+- Constantes: `PASSWORD_RESET_DEFAULT_TTL_MS` (20 min),
+  `PASSWORD_RESET_MAX_TTL_MS` (30 min), `MAX_PASSWORD_RESET_TOKEN_BYTES`
+  (`2048`), `PASSWORD_RESET_TOKEN_DOMAIN` (`"atrium-pwd-reset-v1"`),
+  `INVITE_DEFAULT_TTL_MS` (7 dias), `INVITE_MAX_TTL_MS` (30 dias),
+  `MAX_INVITE_TOKEN_BYTES` (`2048`), `INVITE_TOKEN_DOMAIN`
+  (`"atrium-invite-v1"`), `MAX_ACCOUNTS_PER_WORKSPACE` (`512`),
+  `MAX_ACTIVE_INVITES` (`100`), `MAX_TOTAL_INVITES` (`512`),
+  `MAX_PENDING_PASSWORD_RESETS` (`256`) e `PASSWORD_RESET_UNIFORM_MESSAGE`.
+- Tipos: `AccountStatus`, `InviteStatus`, `PublicAccount`, `AccountRecord`,
+  `PublicInvite`, `InviteRecord`, `PendingPasswordReset`,
+  `IssuedPasswordReset`, `PasswordResetRequestOutcome` (resposta pública
+  idêntica para conta ativa, inexistente, pendente, suspensa ou desativada),
+  `IssuedInvite`, inputs/results tipados e `WorkspaceAccounts`.
+- Operações de `WorkspaceAccounts`: `change_password`, `request_password_reset`,
+  `confirm_password_reset`, `create_invite`, `accept_invite`, `revoke_invite`,
+  `approve_account`, `suspend_account`, `reactivate_account`,
+  `change_account_role` e `transfer_ownership` (exige step-up e titular único).
+- Garantias de segurança e persistência:
+  - Revogação de sessões em `change_password`, `confirm_password_reset`,
+    `suspend_account`, `change_account_role` e `transfer_ownership` usa sempre
+    `SessionStore::revoke_all_for_user_in_workspace`.
+  - RBAC em `revoke_invite`, `approve_account`, `suspend_account`,
+    `reactivate_account` e `change_account_role` exige `office.principal` para
+    alvo legado `role == "admin"`.
+  - `insert_account` recusa segundo titular (`PrincipalTransferRequired`);
+    `AccountRecord::from_persisted` valida `office_role_id`, overrides,
+    coerência de titularidade, tamanhos base64 de salt (16 B) e hash (64 B),
+    `updated_at_ms >= created_at_ms` e `Zeroizing` em campos transitórios.
+    Nota menor registrada em `REV-SECURITY-ACCOUNT-R2` (`S-R2-1`):
+    `InviteRecord::from_persisted` checa `office_role_id != "office_principal"`
+    sem chamar `validate_identifier` (a validação completa do papel ocorre em
+    `accept_invite` via `RoleCatalog`).
+  - `MAX_TOTAL_INVITES = 512` com poda que preserva convites pendentes ativos.
+  - Getters explícitos de persistência: `accounts_for_persistence`,
+    `invites_for_persistence`, `password_resets_for_persistence` e getters
+    individuais de `AccountRecord` e `InviteRecord`.
+
+### 19. Snapshot cifrado de sessões (`session_snapshot`)
+
+- Constantes: `SESSIONS_SNAPSHOT_VERSION` (`1`),
+  `SESSIONS_SNAPSHOT_SCHEMA` (`"atrium-sessions-snapshot-v1"`),
+  `MAX_SNAPSHOT_BYTES` (`4 MiB`), `MAX_SNAPSHOT_CIPHERTEXT_BASE64_BYTES`
+  (`4.193.280` B, múltiplo de 4), `MAX_SNAPSHOT_PLAINTEXT_BYTES` (`3.144.960` B
+  ≈ 3 MiB), `MAX_SNAPSHOT_SESSIONS` (`1024`), `MAX_SNAPSHOT_TRUSTED_DEVICES`
+  (`64`).
+- Funções: `seal_sessions_snapshot`, `seal_sessions_snapshot_bytes`,
+  `open_sessions_snapshot` e `open_sessions_snapshot_bytes`.
+- Comportamento e invariantes:
+  - Checagem `O(1)` de contagens (`sessions.len() > MAX_SNAPSHOT_SESSIONS * 4`
+    e `trusted_devices.len() > MAX_SNAPSHOT_TRUSTED_DEVICES`) antes de clonar
+    vetores; verifica `plaintext.len() <= MAX_SNAPSHOT_PLAINTEXT_BYTES` e
+    `envelope.to_json_bytes()?` antes de retornar `Ok`.
+  - Precedência estrita de `SecurityError::WorkspaceMismatch` (403,
+    `WORKSPACE_MISMATCH`) sobre erros de formato compatível, tanto no cabeçalho
+    quanto no payload e em cada sessão/dispositivo decifrado (sem AAD separado:
+    os campos do cabeçalho são duplicados no plaintext autenticado e
+    conferidos após decifrar).
+  - Na hidratação (`open_sessions_snapshot`), mantém fail-closed global para
+    `WorkspaceMismatch`, AEAD, cabeçalho, `payload.schema` e contagens, mas
+    descarta seletivamente sessões/dispositivos individuais expirados, ociosos,
+    corrompidos (incluindo `step_up_at_ms` inválido/futuro e
+    `TrustedDevice` acima de 30 dias) ou duplicados, contabilizando em
+    `discarded_sessions` e `discarded_trusted_devices`.
+
 ## Integração por crate
 
 ### `atrium-storage`
@@ -836,28 +974,24 @@ mutações no storage.
   estado/busca.
 - Erros HTTP: `SecurityError::status_code()` dá o código base (401, 403, 409,
   429, 400, 500) e `error_code()` os códigos de contrato
-  (`ROLE_ESCALATION`, `PRINCIPAL_TRANSFER_REQUIRED`); rotas de acesso a
-  processo podem usar `REVISION_CONFLICT_CODE` (`REVISION_CONFLICT`) para
-  `RevisionConflict`, lembrando que o 409 de `/api/state` não tem código.
+  (`ROLE_ESCALATION`, `PRINCIPAL_TRANSFER_REQUIRED`, `STEP_UP_REQUIRED`,
+  `WORKSPACE_MISMATCH`); `AccountConflict(String)` mapeia para 409 sem código
+  fixo; rotas de acesso a processo podem usar `REVISION_CONFLICT_CODE`
+  (`REVISION_CONFLICT`) para `RevisionConflict`, lembrando que o 409 de
+  `/api/state` não tem código.
 
 ## O que falta (fora deste crate)
 
-- `atrium-storage`: escrita atômica/fsync/rename, serialização de mutações e
-  resposta 409, validação/migração de schema 1→12, 422 de schema futuro,
-  backup com schema, quarentena/recuperação de estado corrompido, diretório
-  por workspace e `security.json` completo (usuários, papéis próprios,
-  dispositivos, tentativas, coletores).
-- `atrium-server`: rotas HTTP, parsing de cookie/`X-CSRF-Token`, sessão
-  restaurada de snapshot, ligação de conta/usuário/MFA, step-up de reauth com
-  senha+TOTP, rate limits de redefinição de senha, fluxo de redefinição de
-  senha (token 32 B persistido só como hash, expiração 30 min, uso único,
-  revogação de sessões e dispositivos), smoke tests HTTP e CSP/cabeçalhos.
+- `atrium-server`: ligar as rotas HTTP para os módulos já prontos neste crate
+  (`mfa`, `step_up`, `account`, `session_snapshot`): endpoints de MFA de conta,
+  step-up, troca/redefinição de senha, convites, aprovação, papéis,
+  transferência de titularidade e persistência/hidratação atômica `0600` de
+  sessões (cruzando sessões hidratadas com contas suspensas/alteradas no boot,
+  throttle persistido, entrega de e-mail fora-de-banda e equalização de
+  latência).
 - Ledger de auditoria (`specs/audit-policy.md`), minimização/redação de
   detalhes e paginação/exportação: pertencem ao servidor/`atrium-core`; este
   crate não cria eventos de auditoria.
-- Fluxo de MFA de contas (enroll/enable/disable/rotação legada com predicado
-  `hasActiveMfa`): as primitivas criptográficas/TOTP/recuperação estão
-  prontas, mas a máquina de estados de conta fica no servidor.
 - Migração/hidratação de `security.json` legado (usuário mestre sem lista
   `users`, `mfaEnabled` ausente etc.) e bridge de `loginAttempts` com os
   demais campos do arquivo em um único save serializado.
@@ -865,10 +999,12 @@ mutações no storage.
   omitidos por `Session`/`TrustedDevice`, ver seção 9) e conversão de
   `TrustedDevice.createdAt` para ISO; enquanto isso, o storage/servidor deve
   recompor os campos ao persistir.
-- Cofre judicial no produto: rotas HTTP/UI de cadastro/remoção/rotação,
-  validação real do PFX no sandbox A1, decodificação de imagem QR, fluxo de
+- Cofre judicial: rotas HTTP/CLI, validação pure-Rust do PFX e metadados
+  mascarados já estão implementados em `atrium-server`/`atrium-cli`/
+  `atrium-judicial`; permanecem fora deste crate decodificação de imagem QR
+  (UI), subcomando HTTP/CLI de rotação de chave, fluxo de
   `otpauth-migration://` e migração do arquivo legado do Senda para o envelope
-  `judicial_credentials` ficam no servidor/`atrium-storage`/UI.
+  `judicial_credentials`.
 - Risco residual do RNG: `random_bytes` usa `OsRng::fill_bytes` (a biblioteca
   `rand 0.8` pode entrar em pânico se o RNG do SO falhar); as funções de
   criptografia são fallíveis (`Result`), mas a geração síncrona de tokens/

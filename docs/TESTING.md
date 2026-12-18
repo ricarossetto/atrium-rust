@@ -8,8 +8,12 @@ do port para Rust. Todos os testes usam somente dados sintéticos.
 
 - Rust stable (`rust-toolchain.toml`) com os componentes `rustfmt` e `clippy` e o
   alvo `wasm32-unknown-unknown`.
-- `git`, `bash` e `python3` (usados apenas por scripts de CI/QA; o produto final
-  não usa Node/JS).
+- `git`, `bash` e `python3` (usados por scripts de CI/QA e pelo servidor mTLS
+  sintético em loopback de `wire_all_integration.rs`; o produto final não usa
+  Node/JS).
+- `openssl` no `PATH` para os testes de integração que geram PKI/PFX sintéticos
+  em `TempDir` em tempo de execução (`atrium-server`, `atrium-cli`,
+  `atrium-qa`).
 - Na VPS, garanta o PATH user-local:
 
 ```bash
@@ -59,10 +63,12 @@ Detalhes de execução:
 - Sem `--fast`/`--no-wasm`, se o alvo `wasm32-unknown-unknown` não estiver
   instalado o script falha com orientação para instalar (não há mais skip
   silencioso da checagem WASM).
-- Os testes de integração do servidor usam scrypt de produção e diretórios
-  temporários; em `debug` a etapa `test` pode levar dezenas de segundos. O
-  transporte judicial é testado contra servidor HTTP sintético em `127.0.0.1`;
-  nenhum teste acessa portal real ou rede externa.
+- Os testes de integração do servidor usam scrypt de produção, KDF PKCS#12 em
+  pure Rust, diretórios temporários e servidores HTTP/mTLS sintéticos em
+  `127.0.0.1`; nenhum teste acessa portal real ou rede externa.
+- Segundo `SERVER-WIRE-ALL-RELATORIO.md` (commit `828d81a`, integrado em
+  `c1a0285`), `cargo test --workspace --locked` registrou **837 testes
+  aprovados, 0 falhas e 1 ignorado**.
 
 ## Higiene do repositório
 
@@ -100,12 +106,9 @@ bash scripts/test-ci-scripts.sh
 
 Valida sintaxe shell, `py_compile` do script do Colab, ajuda e argumentos dos
 scripts, dry-run sem chamar o CLI do Colab (inclusive sem o binário instalado),
-validação do JSON de resultado pelo orquestrador (malformado, ausente,
-`ok=false` com `exec rc=0`, `ok=true` sem etapas e caminhos normais),
-encadeamento de etapas do script remoto (bundle sem marcadores, etapa ausente,
-marcador desconhecido, `--fast`, `--no-hygiene`, falha de etapa, ref esperada e
-symlink) e casos de falha/permissão do `check-hygiene.sh` em um repositório git
-temporário.
+validação do JSON de resultado pelo orquestrador, encadeamento de etapas do
+script remoto e casos de falha/permissão do `check-hygiene.sh` em um
+repositório git temporário.
 
 ## CI no GitHub Actions
 
@@ -117,167 +120,200 @@ completo o bastante para `git ls-files` funcionar (o checkout padrão já atende
 ## Colab
 
 Para builds mais pesados (por exemplo Tauri ou validações longas), use uma
-sessão Colab própria já existente e o protocolo de `docs/COLAB.md`. O script
-`scripts/run-colab-rust-ci.sh` apenas orquestra upload, execução, download e
-validação do JSON de resultado; ele não cria nem encerra sessões e nunca toca
-em sessões alheias. Use `--expected-ref <branch|commit>` para garantir que o
-bundle validado está na ref certa, mesmo que o `HEAD` do bundle aponte para
-outra branch.
+sessão Colab própria já existente e o protocolo de [`COLAB.md`](COLAB.md). O
+script `scripts/run-colab-rust-ci.sh` apenas orquestra upload, execução,
+download e validação do JSON de resultado; ele não cria nem encerra sessões e
+nunca toca em sessões alheias. Use `--expected-ref <branch|commit>` para
+garantir que o bundle validado está na ref certa, mesmo que o `HEAD` do bundle
+aponte para outra branch.
 
-## Testes específicos das frentes integradas
+## Testes específicos das frentes integradas (`main c1a0285`)
 
 ```bash
-# Integração real do servidor com storage/security/core (migração, quarentena,
-# schema futuro, lock, setup em duas etapas, TOTP/recuperação, RBAC, throttle)
+# Core: projeção por principal, escopo privado, segregação financeira e guardas de escrita
+cargo test -p atrium-core --test projection_guard --locked
+
+# Security: cofre judicial + gestão de conta/MFA/step-up/convites/snapshot de sessões
+cargo test -p atrium-security --test judicial_credentials --locked
+cargo test -p atrium-security --test judicial_credentials_property --locked
+cargo test -p atrium-security --test account_security --locked
+
+# Cálculos: PDF texto endurecido (inclui subprocessos sob ulimit), XLSX/CNIS, Fábrica e LC 142
+cargo test -p atrium-calculos --test cnis_pdf --locked
+cargo test -p atrium-calculos --release --test cnis_pdf --locked
+cargo test -p atrium-calculos --test cnis_planilha_xlsx --locked
+cargo test -p atrium-calculos --test cnis_oficial --locked
+cargo test -p atrium-calculos --test fabrica --locked
+cargo test -p atrium-calculos --test lc142_oracle --locked
+cargo test -p atrium-calculos --test lc142_overlays_extra --locked
+
+# Judicial: transporte sintético, A1/PFX pure-Rust, mTLS e multi-lote DJEN/DataJud/eproc TJRS
+cargo test -p atrium-judicial --test transporte_real_sintetico --locked
+cargo test -p atrium-judicial --test a1_mtls_lote_eproc --locked
+cargo test -p atrium-judicial --test regressions_rev_r1 --locked
+
+# Servidor: integração real, hardening, bootToken, cofre judicial, mTLS/TOTP e projeção
 cargo test -p atrium-server --test real_integration --locked
 cargo test -p atrium-server --test hardening --locked
 cargo test -p atrium-server --test boot_token --locked
 cargo test -p atrium-server --test http_api --locked
+cargo test -p atrium-server --test judicial_vault_and_collectors --locked
+cargo test -p atrium-server --test wire_all_integration --locked
 
-# CLI real (state inspect/migrate, backup create/list/restore, lock, código 98)
+# CLI real (state inspect/migrate, backup create/list/restore, judicial credentials/diagnose)
 cargo test -p atrium-cli --test cli --locked
+cargo test -p atrium-cli --test judicial_cli --locked
 
-# Transporte judicial concreto e fluxos read-only (servidor sintético 127.0.0.1)
-cargo test -p atrium-judicial --test transporte_real_sintetico --locked
-
-# UI real no host (estado real, setup em duas etapas/bootstrapToken, auth, CSRF, credenciais, fallback)
+# UI real no host (auth, setup, trusted device, POST /api/state ETag, cofre e diagnóstico)
 cargo test -p atrium-ui --test real_ui --locked
 cargo test -p atrium-ui --locked
+
+# Desktop (configuração e checagem standalone dos módulos puros; build Tauri completo exige libs nativas)
+bash desktop/scripts/validate-config.sh
 ```
 
 ## Critérios mínimos de aceitação do handoff
 
 Antes de considerar uma frente pronta para integração na `main`, o handoff deve
 comprovar (por testes automatizados e/ou evidência reproduzível em
-`<workspace>/entregas/atrium-rust/`) os itens abaixo. É esperado que cada frente
-detalhe no próprio relatório quais critérios já cobre; os que ainda dependem de
-crate em implementação ficam registrados como lacuna, não como concluídos.
+`<workspace>/entregas/atrium-rust/`) os itens abaixo.
 
 1. **Backup `.atrium-backup` schema 12**
    - Criar e restaurar backup com formato `atrium-encrypted-backup-v1`, estado
      cifrado, checksum SHA-256 e validação de `workspaceId`.
-   - Compatibilidade com schema 12 produzido pelo Senda; migrações
-     determinísticas 1→12 com backup pré-migração e recusa a schema futuro
-     (erro 422); recuperação de estado corrompido com quarentena sem apagar o
-     original.
-   - Fixtures sintéticas, sem dados reais.
+   - Migrações determinísticas 1→12 com backup pré-migração, recusa a schema
+     futuro (`422`) e recuperação de estado corrompido com quarentena sem
+     apagar o original. Fixtures sintéticas, sem dados reais.
 
-2. **Privacidade e ausência de automação de ciência/prazo/tarefa**
+2. **Privacidade, projeção por principal e ausência de automação de ciência/prazo**
    - Publicação particular visível apenas ao dono e que nunca vira pendência de
-     terceiros.
-   - Segredo de justiça mascara nomes; ACL e escopo privado são autoridade do
-     backend.
-   - Tratar publicação não equivale a ciência judicial. Nenhuma criação
-     automática de ciência, prazo fatal ou tarefa por regex/heurística a partir
-     do texto da publicação; prazo só por data declarada pela fonte oficial ou
-     confirmação humana (`auto`/`manual`).
+     terceiros; segredo de justiça mascara nomes; ACL, escopo privado,
+     `captureSuppressed` e segregação financeira aplicados pelo backend em
+     `GET/POST /api/state` (`atrium-core::projection`).
+   - Tratar publicação não equivale a ciência judicial; nenhuma criação
+     automática de ciência, prazo fatal ou tarefa por regex/heurística.
 
 3. **Cálculos sintéticos auditáveis**
    - Cível/Financeira, Trabalhista, Previdenciário/CNIS e tempo de
-     contribuição com aritmética decimal exata (sem ponto flutuante em
-     dinheiro), datas de calendário, índices e memória de cálculo auditável.
-   - Casos sintéticos e comparação com o oráculo JS quando possível; nunca
-     dados reais de cliente ou segurado.
-   - Na main atual (`2dd844b`), XLSX em base64, extração binária de PDF/OCR e
-     contratos Fábrica/CNIS oficial **não** são considerados critérios atendidos
-     (frente separada pendente de integração); o que existe é o portão de
-     qualidade de texto de PDF e o parser CSV de planilha.
+     contribuição com aritmética decimal exata, datas de calendário, índices e
+     memória de cálculo auditável; LC 142 **34/34**; fator previdenciário
+     `0,31`/`0,26` sem +5 anos.
+   - Na `main` atual (`c1a0285`), leitura XLSX em base64 (`calamine`),
+     extração textual de PDF endurecida (`lopdf` sem `rayon`, pré-contagem
+     linear de 200.000 tokens e `Content::decode` direto), contratos da Fábrica
+     e CNIS oficial **já estão integrados** (`cb265b1`). Permanecem fora: OCR,
+     `lerDocumento` multipart, métodos Fábrica não portados e geração de
+     PDF/relatórios, além das limitações declaradas (`Image XObject` `S-R7-2`,
+     `DecodeParms` array/ref, `BitsPerComponent < 8`, `MAX_XREF_ENTRIES = 16 000`).
 
-4. **Parsers e transporte judicial somente leitura**
-   - DJEN, DataJud, eproc (chave pública), PJe e Domicílio Eletrônico/Central
-     (PDPJ) sem qualquer escrita, ciência, peticionamento ou alteração em
-     portal; mutações bloqueadas por construção/guard.
-   - `ConcreteHttpClient` com TLS verificado (ureq 3 + rustls/rustls-rustcrypto),
-     allowlist fail-closed, HTTPS obrigatório, limite de corpo, timeouts,
-     redirects validados hop-a-hop, retry/backoff limitado com `Retry-After` e
-     redação de segredos; nenhum segredo/certificado em log, `Debug` ou erro.
-   - Fluxos read-only concretos testados com servidor sintético local
-     (`127.0.0.1`), parsers determinísticos com fixtures sintéticas e sem rede
-     externa nem portais reais nos testes.
-   - Normalização de CNJ, datas, órgãos e partes; privacidade e segredo de
-     justiça delegados a `atrium-core`.
-   - Fluxos autenticados A1/TOTP/navegador/sidecar permanecem fora até
-     implementação e revisão próprias.
+4. **Parsers, A1/mTLS e transporte judicial somente leitura**
+   - DJEN, DataJud, eproc, PJe e Domicílio Eletrônico/Central (PDPJ) sem escrita,
+     ciência, peticionamento ou alteração em portal; `ReadOnlyViolation` e
+     checagem manual de redirects em `diagnose_eproc_tjrs_read_only`.
+   - `ConcreteHttpClient` HTTPS (`ureq 3` + `rustls-rustcrypto`, mTLS opcional
+     com `A1Identity` decodificada em pure Rust sob `PfxBudget`, sem
+     `cc`/`ring`/`openssl-sys`/`aws-lc-sys`/`rayon` em deps normais), allowlist
+     fail-closed, timeouts, retry/`Retry-After` e redação de segredos.
+   - Testes locais com PKI/PFX sintéticos gerados em runtime e servidor mTLS em
+     `127.0.0.1` (`openssl`/`python3`). Permanecem fora: fluxos autenticados
+     ao vivo via navegador/sidecar para PJe SSO/PJeOffice `:8800`, Domicílio
+     sem sessão Bearer/tenant em memória, portais eproc fora do TJRS e validação
+     manual ao vivo de Ricardo no TJRS.
 
-5. **Servidor: health, version, auth e state**
-   - `ATRIUM_ENCRYPTION_KEY` obrigatória (falha fechado sem ela);
-     `/api/health` com `bootToken` opcional vindo de `ATRIUM_BOOT_TOKEN` e
-     `/api/version` sem expor o token.
-   - Rotas `/api/health`, `/api/version`, setup em duas etapas
-     (`setup`/`setup/verify` com TOTP/recuperação/`skipMfa`), login
-     (TOTP/recuperação/trusted device/throttle persistido com `429` +
-     `Retry-After`), logout/revogação com CSRF e `/api/state` com estado cifrado
-     AES-256-GCM, revisão otimista, `ETag`/`If-None-Match`/`If-Match` e
-     conflito 409 sem lost update, além de 413/422/423.
-   - Backend como autoridade para sessão, papel, CSRF, revisão e conteúdo de
-     publicação; CSP, cabeçalhos de segurança e allowlist de estáticos com
-     bloqueio de path traversal (`..`, `data/`, `.env`, `.git/`, `lib/`,
-     `tests/`).
-   - Lock de instância no boot e marcadores `[ATRIUM_INSTANCE_LOCKED]`/porta
-     ocupada (`98`); testes de integração com diretório temporário sintético.
-   - Lacunas declaradas: rotas de domínio/administrativas/cofre/backup HTTP,
-     projeção por principal/escopo privado e sessões persistentes.
+5. **Servidor: health, version, auth, state projetado e cofre judicial**
+   - `ATRIUM_ENCRYPTION_KEY` obrigatória; `bootToken` em `/api/health` omitido
+     de `/api/version`; setup em duas etapas, login/TOTP/recuperação/trusted
+     device/throttle persistido (`429` + `Retry-After`), logout/revogação com
+     CSRF.
+   - `GET/POST /api/state` com projeção por principal, `merge_projected_write`,
+     `ETag` por principal (`Vary: Cookie`, `Cache-Control: no-cache, private`),
+     `409`/`413`/`422`/`423` e guarda fail-closed em `NEW_INSTALL` admin.
+   - `/api/judicial/credentials` (`GET`/`POST`), `/{id}` (`DELETE`),
+     `/{id}/totp/verify` (`POST`) e `/api/judicial/collectors/diagnose` (`POST`)
+     com validação pure-Rust A1/PFX fora do `Mutex`, metadados mascarados, teto
+     `413 VAULT_TOO_LARGE`, leitura sem TOCTOU e persistência atômica
+     `0700`/`0600`.
+   - Lacunas declaradas: rotas HTTP de gestão de conta/MFA/step-up/troca-reset
+     de senha/convites/sessões persistentes (primitivas prontas em
+     `atrium-security`), `/api/system/backup*`, administração de usuários/papéis,
+     rotas dedicadas de `documents`/`communications` e famílias restantes do
+     Senda.
 
 6. **UI WASM**
-   - `cargo check -p atrium-ui --target wasm32-unknown-unknown` (e
-     `cargo test -p atrium-ui` no host) verdes via `scripts/ci.sh`.
-   - Escopo Basic: Dashboard, Processos, Publicações, Tarefas/Kanban, Agenda,
-     Contatos, Cálculos e Integrações/Fontes, mais Acesso e Credenciais; estado
-     único/fluxo unidirecional, sem duplicar permissões, prazo ou persistência
-     no cliente.
-   - Fallback de rede/401/403/404/409/422/429/5xx durável (nunca mascarado como
-     sucesso); sem Node/JS no produto final; sem emojis, com foco visível e
-     alvos de toque adequados no mobile.
-   - Cobertura host de estado real, setup em duas etapas (`POST /api/auth/setup`
-     → desafio `setupToken`/`manualSecret`/`otpauthUrl`/`expiresAt`/`qrDataUrl?`
-     → `POST /api/auth/setup/verify` com TOTP ou `skipMfa`), `bootstrapToken`
-     opcional apenas em memória (distinto de `ATRIUM_BOOT_TOKEN`/`bootToken`),
-     `recoveryCodes` exibidos uma vez, pré-visualização demo do desafio,
-     auth/CSRF/credenciais e fallback; a UI ainda não tem trusted device/
-     revogação na tela nem executa mutações reais (lacunas declaradas), e a
-     validação de navegador sob CSP continua fora do CI (evidências locais em
-     `ui-setup-browser.json` e `ui-real-browser.json`).
+   - `cargo check -p atrium-ui --target wasm32-unknown-unknown` e
+     `cargo test -p atrium-ui --locked` verdes via `scripts/ci.sh`.
+   - 8 telas Basic + Acesso + Credenciais; setup em duas etapas com
+     `bootstrapToken` opcional em memória, `trustedDevice` (`trustBrowser` +
+     revogação com CSRF), mutações reais em `POST /api/state` com
+     `If-Match`/ETag e rollback em `409`/`422`/`423`, cofre judicial alinhado e
+     painel de diagnóstico somente leitura com escape HTML e limpeza de
+     segredos no DOM.
+   - Evidências locais em Chromium headless sob CSP: `ui-real-browser.json`,
+     `ui-setup-browser.json` e `ui-ops-vault-browser.json` (em
+     `<workspace>/entregas/atrium-rust/`). Validação de navegador no CI,
+     decodificação de imagem QR e telas de conta/MFA/senha/usuários seguem
+     pendentes.
 
 7. **Qualidade transversal**
    - `bash scripts/ci.sh` e `bash scripts/check-hygiene.sh` verdes.
-   - Sem `unsafe` (`unsafe_code = "forbid"`), sem `unwrap()`/`expect()` em
-     caminho de produção sem justificativa, mensagens e docs em português do
-     Brasil, commits pequenos e revisão independente antes da `main`.
+   - Sem `unsafe` (`unsafe_code = "forbid"` no workspace), sem
+     `unwrap()`/`expect()` em caminho de produção sem justificativa, mensagens e
+     docs em português do Brasil, commits pequenos e revisão independente antes
+     da `main`.
 
-## QA (atrium-qa)
+## QA (`atrium-qa`)
 
 O crate `crates/atrium-qa` complementa as suítes dos crates (não substitui):
 
 ```bash
-# Propriedades/invariantes (security, server, core, storage, cálculos, judicial, UI host)
+# Propriedades e contratos (inclui projeção, cofre, PDF/XLSX/Fábrica e server/UI Wave 2)
 cargo test -p atrium-qa --locked
 
-# Fuzz determinístico (reprodutível por seed; 8 seções)
-cargo run --locked -p atrium-qa --bin qa-fuzz -- --iterations 1000 --seed 1
+# Fuzz determinístico (reprodutível por seed; 12 seções e 13 contadores)
+cargo run --locked -p atrium-qa --bin qa-fuzz -- --iterations 500 --seed 1
 
-# Microbenchmarks (use --release para números mais representativos)
+# Microbenchmarks (49 benchmarks; use --release para tempos representativos)
 cargo run --locked -p atrium-qa --bin qa-bench -- --small
 ```
 
-Cobertura atual:
-- `atrium-security`: AES-GCM/envelopes/tokens/revisão/ETag/TOTP/recovery/throttle/scrypt/política de senha/lock; o cofre de credenciais judiciais tem testes de integração e propriedades próprios no `atrium-security`.
-- `atrium-server`: estáticos/path adversarial/schema/contrato HTTP com portas em memória e parsing de configuração.
-- `atrium-core`: sanitização/validação, CNJ, privacidade, merge/dedupe e busca/segredo.
+Cobertura atual (`1d25c7f` + ajuste PFX sintético em `c1a0285`; ver
+[`../crates/atrium-qa/README.md`](../crates/atrium-qa/README.md)):
+
+- `atrium-security`: AES-GCM/envelopes/tokens/revisão/ETag/TOTP/recovery/throttle/scrypt/política
+  de senha/lock e **cofre judicial** (`vault_props.rs`: selagem/abertura,
+  isolamento de `workspaceId`, adulteração, rotação `reencrypt_credential_envelope`,
+  redação e `otpauth://` adversarial).
+- `atrium-server` + `atrium-ui`: estáticos/path adversarial/schema/contrato HTTP,
+  config e **contratos Wave 2** (`server_ui_wave2_props.rs`: rotas
+  `/api/judicial/*` com PFX EC P-256 sintético gerado em runtime via `openssl`,
+  anti-replay TOTP, diagnóstico `dry_run`, trusted device e parsers da UI).
+- `atrium-core`: sanitização/validação, CNJ, privacidade, merge/dedupe,
+  busca/segredo e **projeção multi-principal** (`projection_props.rs`: 12 papéis,
+  `Enforced`/`Shadow`, teto `MAX_CALCULATIONS`, colisões 409, injeção financeira
+  403 e proteção de `audit`).
 - `atrium-storage`: ciclo do store/revisão otimista/cifra em disco/backup/quarentena/schema futuro.
-- `atrium-calculos`: decimal/calendário/fator previdenciário e smoke Cível/LC 142.
-- `atrium-judicial`: parsers/normalizadores, guarda PJe default-deny, Domicílio (ciência/prazo como referência) e sigilo.
-- `atrium-ui` (host): escaping, renderização das 10 telas × temas × estados, instalação nova, fallback demo e segredo.
+- `atrium-calculos`: decimal/calendário/fator previdenciário, Cível/LC 142 e
+  **PDF/XLSX/Fábrica/CNIS** (`calculos_wave2_props.rs`: ZIP `STORED` sintético
+  em Rust puro, PDF mutado e allowlists da Fábrica).
+- `atrium-judicial`: parsers/normalizadores, guarda PJe default-deny, Domicílio e sigilo.
+- `atrium-ui` (host): escaping, renderização das 10 telas × temas × estados,
+  instalação nova, fallback demo e segredo.
 
-O fuzz determinístico (`qa-fuzz`) tem 8 seções (aes-gcm/json, static-path, tokens-schema, core-json, storage-backup, calculos-parse, judicial-parsers, ui-render) e imprime contadores de cobertura que provam a execução das invariantes condicionais. O `qa-bench` mede primitivas de segurança/servidor, core, storage/backup, cálculos, judicial e render da UI, sem rede.
+O fuzz determinístico (`qa-fuzz`) tem **12 seções** (`aes-gcm/json`,
+`static-path`, `tokens-schema`, `core-json`, `storage-backup`,
+`calculos-parse`, `judicial-parsers`, `ui-render`, `core-projection`,
+`security-vault`, `calculos-wave2` e `ui-contracts`) e **13 contadores de
+cobertura** (com `--iterations 500 --seed 1`, todas as 12 seções e 13
+contadores são exercitados segundo `QA-WAVE2-RELATORIO.md`). O `qa-bench` mede
+**49 benchmarks** com `std::time::Instant` cobrindo segurança, servidor, core e
+projeção, storage/backup, cofre judicial (`vault_seal_bytes`, `vault_open_bytes`,
+`vault_reencrypt`), cálculos (incluindo PDF, XLSX, previdenciário e LC 142),
+judicial e UI (incluindo parse de credenciais, diagnóstico e estado grande).
 
-Lacunas conhecidas: `atrium-qa` roda no host — não cobre DOM/navegador real nem portais/rede externa; não usa `libfuzzer`/AFL nem oráculo JS; benchmarks usam `std::time::Instant` (não substituem `criterion`); o cofre judicial ainda não tem fuzz/bench dedicado no `atrium-qa` e não há cobertura de rede/TLS externa para `atrium-judicial` (o teste sintético de transporte usa servidor local).
-
-Testes do cofre de credenciais judiciais (somente dados sintéticos):
-
-```bash
-cargo test -p atrium-security --test judicial_credentials
-cargo test -p atrium-security --test judicial_credentials_property
-```
+Lacunas conhecidas de QA: `atrium-qa` roda no host — não cobre DOM/navegador
+real nem portais/rede externa; não usa `libfuzzer`/AFL nem oráculo JS;
+benchmarks usam `std::time::Instant` em vez de `criterion` (para avaliar
+desempenho criptográfico, rodar com `--release`).
 
 ## Matriz de CI atual (resumo)
 
@@ -286,9 +322,9 @@ cargo test -p atrium-security --test judicial_credentials_property
 | Higiene | `bash scripts/check-hygiene.sh` | versionados; segredos/arquivos proibidos/termo vetado. |
 | Formatação | `cargo fmt --all -- --check` | workspace inteiro. |
 | Lint | `cargo clippy --workspace --all-targets -- -D warnings` | warnings viram erro. |
-| Testes | `cargo test --workspace` | inclui crates e testes de integração existentes (servidor real, CLI, transporte judicial sintético, UI host). |
+| Testes | `cargo test --workspace` | inclui servidor/CLI reais, projeção, PDF/XLSX/Fábrica, A1/mTLS loopback e QA Wave 2. |
 | WASM | `cargo check -p atrium-ui --target wasm32-unknown-unknown` | pula com `--fast/--no-wasm`. |
-| QA dedicado | `cargo test -p atrium-qa --locked` + bins `qa-fuzz`/`qa-bench` | executado conforme necessidade; fuzz/bench rápidos localmente. |
+| QA dedicado | `cargo test -p atrium-qa --locked` + bins `qa-fuzz`/`qa-bench` | 12 seções de fuzz, 49 benchmarks e proptests Wave 2. |
 | Scripts de CI | `bash scripts/test-ci-scripts.sh` | valida scripts de CI/Colab/higiene. |
 | GitHub Actions | `.github/workflows/ci.yml` | valida scripts e roda `bash scripts/ci.sh`. |
 | Colab | `scripts/run-colab-rust-ci.sh` | usa sessão própria existente; não cria/encerra sessões. |
@@ -296,30 +332,32 @@ cargo test -p atrium-security --test judicial_credentials_property
 ## Lacunas conhecidas desta frente de CI/QA
 
 - Testes de DOM/navegador real (WASM em Chromium sob CSP) não rodam no
-  `cargo test`; as validações locais da UI real e do setup em duas etapas estão
-  registradas em `<workspace>/entregas/atrium-rust/ui-real-browser.json` e
-  `<workspace>/entregas/atrium-rust/ui-setup-browser.json`, mas a cobertura no CI
+  `cargo test`; as validações locais estão em
+  `<workspace>/entregas/atrium-rust/ui-real-browser.json`,
+  `ui-setup-browser.json` e `ui-ops-vault-browser.json`, mas a cobertura no CI
   permanece pendente.
 - O instalador do `rustup` é baixado de `https://sh.rustup.rs` sem checksum ou
-  assinatura fixada no script (comportamento padrão do rustup); é um risco de
-  cadeia de suprimentos a considerar em endurecimento futuro.
+  assinatura fixada no script; risco conhecido de cadeia de suprimentos.
 - As actions do workflow (`actions/checkout`, `dtolnay/rust-toolchain`,
-  `Swatinem/rust-cache`) ainda usam tags/refs móveis; pinar por SHA de commit é
-  uma melhoria progressiva recomendada de cadeia de suprimentos.
-- A revisão independente de código e a validação funcional dos critérios acima
-  continuam sob responsabilidade das frentes de cada crate e do orquestrador;
-  esta frente entrega a infraestrutura de verificação executável.
-- O build Tauri permanece fora do workspace Cargo e só é validado no Colab
-  quando as bibliotecas de sistema estiverem disponíveis.
+  `Swatinem/rust-cache`) ainda usam tags/refs móveis; pinar por SHA é melhoria
+  recomendada.
+- O build Tauri completo permanece fora do workspace Cargo e exige runners
+  nativos com GTK/WebKit2GTK (Linux), MSVC/WebView2 (Windows) e Xcode (macOS).
 
-## Testes com credenciais reais (futuro, controlado)
+## Testes com credenciais reais (controlado — Item 43)
 
-Quando houver integração real com portais/serviços autenticados:
+O ambiente isolado já está disponível via
+[`../scripts/start-test-env.sh`](../scripts/start-test-env.sh) e documentado em
+[`TEST_ENV.md`](TEST_ENV.md):
 
-- a primitiva de cofre já existe em `atrium-security::judicial_credentials` (A1/PFX+TOTP/QR, envelope por workspace, rotação) e a UI tem a tela/contrato; faltam as rotas do servidor, persistência/auditoria e o ambiente isolado;
-- o transporte judicial concreto (`ConcreteHttpClient`) e os fluxos read-only públicos já existem, mas autenticação A1/TOTP/navegador/sidecar e coletores operacionais continuam pendentes;
-- usar **somente ambiente isolado** (máquina/conta dedicada), com cofre cifrado e menor privilégio;
-- carregar OAB/A1/certificado/senha/QR-TOTP por segredo local/variável de ambiente injetada no momento; nunca em arquivo versionado, fixture, log, screenshot ou relatório;
-- preferir primeiro ambiente de homologação/sandbox; em produção/read-only real, validar apenas consultas permitidas;
-- limpar artefatos temporários e revisar logs antes de compartilhar;
-- registrar evidência sem dados pessoais/segredos (hash/IDs sintéticos, horários, código HTTP).
+- as rotas HTTP/CLI do cofre judicial, validação pure-Rust de A1/PFX, metadados
+  mascarados, TOTP anti-replay, diagnóstico mTLS/TOTP eproc TJRS e projeção por
+  principal já estão implementados na `main` (`c1a0285`);
+- usar **somente diretório isolado fora do repositório** (`0700`, chaves `0600`)
+  e comandos sem segredos em `argv`, limpando tudo com `--wipe` ao final;
+- nunca gravar OAB/A1/PFX/senha/QR-TOTP em arquivo versionado, fixture, log,
+  screenshot ou relatório;
+- a validação manual ao vivo de Ricardo no TJRS com credenciais reais continua
+  pendente, assim como fluxos autenticados via navegador/sidecar para PJe
+  SSO/PJeOffice `:8800`, Domicílio Eletrônico sem sessão Bearer/tenant em
+  memória e portais eproc fora do TJRS.
