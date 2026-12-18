@@ -15,14 +15,30 @@
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
+use atrium_calculos::calendar as calc_calendar;
+use atrium_calculos::retorno::fator_previdenciario;
+use atrium_core::cnj as core_cnj;
+use atrium_core::entities::{Processo, Publicacao};
+use atrium_core::privacy::{can_access_publication, pending_publications_for};
+use atrium_core::roles::UserAccess;
+use atrium_core::search::{search_state, SearchOptions};
+use atrium_core::state::{sanitize_state, sanitize_value, validate_state, AppState};
+use atrium_judicial::datajud::parse_datajud_record;
+use atrium_judicial::djen::parse_djen_item;
 use atrium_qa::StaticFixture;
 use atrium_security::{
-    consume_recovery_code, decrypt_bytes, encrypt_bytes, etag_matches, generate_recovery_codes,
-    generate_totp, generate_totp_secret, hash_recovery_code, principal_tag, random_token_base64url,
-    sha256_hex, state_etag, totp_counter_at, verify_totp, EncryptionKey, LoginAttempts, Revision,
+    consume_recovery_code, create_encrypted_backup, decrypt_bytes, decrypt_encrypted_backup,
+    encrypt_bytes, etag_matches, generate_recovery_codes, generate_totp, generate_totp_secret,
+    hash_recovery_code, principal_tag, random_token_base64url, sha256_hex, state_etag,
+    totp_counter_at, verify_totp, BackupMetadata, EncryptedBackup, EncryptionKey, LoginAttempts,
+    Revision,
 };
 use atrium_server::ports::{SchemaVersionValidator, StateValidationError, StateValidator};
 use atrium_server::static_files::{resolve_static_file, StaticResolution};
+use atrium_storage::migrations::run_state_migrations;
+use atrium_storage::workspace::WorkspacePaths;
+use atrium_ui::render::render_app;
+use atrium_ui::state::{App, Screen};
 use serde_json::json;
 
 struct Args {
@@ -155,6 +171,125 @@ fn run() -> Result<(), String> {
     let etag = state_etag(revision_text, &tag);
     let static_dir = fixture.static_dir().to_path_buf();
 
+    // --- Frente QA 2: crates agora integrados na main ---
+
+    // Core: estado sintético com extensões e chaves perigosas para sanitização.
+    let messy_state = json!({
+        "schemaVersion": 12,
+        "appVersion": "3.5.1",
+        "__proto__": { "polluted": true },
+        "settings": { "officeName": "Escritório Sintético", "suspensions": [] },
+        "processes": [{
+            "id": "proc-qa-1",
+            "number": "0000001-00.2024.8.21.0001",
+            "client": "Cliente Teste",
+            "secrecy": true,
+            "constructor": { "prototype": [1, 2, 3] },
+        }],
+        "intimations": [{
+            "id": "pub-of-1",
+            "client": "Cliente Teste",
+            "process": "0000001-00.2024.8.21.0001",
+            "treatmentStatus": "untreated",
+        }],
+    });
+    let valid_state = AppState::default()
+        .to_value()
+        .map_err(|error| format!("estado padrão não serializa: {error}"))?;
+    let cnj_text = "0000001-00.2024.8.21.0001";
+
+    let ana = UserAccess {
+        user_id: "ana".to_string(),
+        username: "ana".to_string(),
+        ..UserAccess::default()
+    };
+    let privacy_state = AppState {
+        intimations: vec![Publicacao {
+            id: "pub-priv".to_string(),
+            scope: Some("private".to_string()),
+            private_owner_user_id: Some("ana".to_string()),
+            treatment_status: atrium_core::entities::TreatmentStatus::Untreated,
+            ..Publicacao::default()
+        }],
+        ..AppState::default()
+    };
+    let privacy_publication = privacy_state.intimations[0].clone();
+
+    let searchable_state = AppState {
+        processes: vec![Processo {
+            id: "proc-1".to_string(),
+            number: cnj_text.to_string(),
+            client: "Cliente Teste".to_string(),
+            ..Processo::default()
+        }],
+        intimations: vec![Publicacao {
+            id: "pub-1".to_string(),
+            client: "Cliente Teste".to_string(),
+            process: cnj_text.to_string(),
+            ..Publicacao::default()
+        }],
+        ..AppState::default()
+    };
+    let search_options = SearchOptions::default();
+
+    // Storage/backup: payload JSON sintético de ~1 KiB cifrado com chave de teste.
+    let backup_plaintext = json!({
+        "schemaVersion": 12,
+        "settings": { "officeName": "Escritório Sintético" },
+        "documents": [{ "id": "doc-1", "text": "a".repeat(900) }],
+    })
+    .to_string()
+    .into_bytes();
+    let backup = create_encrypted_backup(
+        &key,
+        &backup_plaintext,
+        BackupMetadata {
+            created_at: "2026-01-01T00:00:00.000Z".to_string(),
+            created_by: "qa-bench".to_string(),
+            app_version: "3.5.1".to_string(),
+            workspace_id: "ws-default".to_string(),
+            purpose: None,
+            source_revision: None,
+        },
+    )
+    .map_err(|error| format!("backup inicial falhou: {error}"))?;
+    let backup_json =
+        serde_json::to_string(&backup).map_err(|error| format!("backup não serializa: {error}"))?;
+    let workspace_dir = std::env::temp_dir();
+
+    // Judicial: item DJEN e registro DataJud sintéticos.
+    let djen_item = json!({
+        "id": "qa-item-1",
+        "numeroProcesso": cnj_text,
+        "texto": "<p>Intimação sintética de QA.</p>",
+        "dataDisponibilizacao": "2026-01-02",
+        "tipoComunicacao": "Intimação",
+        "destinatarios": [{ "nome": "Advogada Teste", "polo": "A" }],
+        "destinatarioadvogados": [{
+            "advogado": { "nome": "Advogada Teste", "numero_oab": "000000", "uf_oab": "RS" }
+        }],
+    });
+    let datajud_record = json!({
+        "numeroProcesso": "000000120248210001",
+        "tribunal": "TJRS",
+        "grau": "G1",
+        "dataAjuizamento": "2024-01-10T10:00:00.000Z",
+        "dataHoraUltimaAtualizacao": "2026-01-02T12:00:00.000Z",
+        "orgaoJulgador": { "nome": "1ª Vara Cível", "codigo": "123" },
+        "classe": { "nome": "Procedimento Comum", "codigo": "7" },
+        "assuntos": [{ "nome": "Obrigação", "codigo": "1" }],
+        "movimentos": [{
+            "nome": "Distribuição",
+            "dataHora": "2024-01-10T10:05:00.000Z",
+            "codigo": "1",
+        }],
+    });
+
+    let ui_app = App {
+        screen: Screen::Dashboard,
+        ..App::default()
+    };
+
     let mut results = Vec::new();
     results.push(measure(iterations, warmup, "aes_gcm_encrypt_1kib", || {
         encrypt_bytes(&key, &plaintext_1k).is_ok()
@@ -240,6 +375,110 @@ fn run() -> Result<(), String> {
             )
         },
     ));
+
+    // --- Frente QA 2: core, storage, cálculos, judicial e UI ---
+
+    results.push(measure(iterations, warmup, "core_sanitize_value", || {
+        sanitize_value(&messy_state)
+    }));
+    results.push(measure(iterations, warmup, "core_sanitize_state", || {
+        sanitize_state(&messy_state)
+    }));
+    results.push(measure(
+        iterations,
+        warmup,
+        "core_validate_state_ok",
+        || validate_state(&valid_state, Some(12)).is_ok(),
+    ));
+    results.push(measure(
+        iterations,
+        warmup,
+        "core_validate_state_future",
+        || {
+            matches!(
+                validate_state(&state_future, None),
+                Err(atrium_core::CoreError::FutureSchema { .. })
+            )
+        },
+    ));
+    results.push(measure(
+        iterations,
+        warmup,
+        "core_privacy_pending_count",
+        || pending_publications_for(&privacy_state, &ana, &[], 0),
+    ));
+    results.push(measure(
+        iterations,
+        warmup,
+        "core_privacy_can_access_private",
+        || can_access_publication(&ana, &privacy_publication, &[], &[], 0),
+    ));
+    results.push(measure(iterations, warmup, "core_search_state", || {
+        search_state(&searchable_state, "cliente", &search_options)
+    }));
+    results.push(measure(iterations, warmup, "core_cnj_describe", || {
+        core_cnj::describe(cnj_text)
+    }));
+    results.push(measure(iterations, warmup, "core_cnj_format", || {
+        core_cnj::format_cnj(cnj_text)
+    }));
+    results.push(measure(
+        iterations,
+        warmup,
+        "calc_calendar_add_days",
+        || calc_calendar::add_days("2026-01-30", 45),
+    ));
+    results.push(measure(
+        iterations,
+        warmup,
+        "calc_publication_derive",
+        || calc_calendar::derive_publication_date("2026-01-02"),
+    ));
+    results.push(measure(
+        iterations,
+        warmup,
+        "calc_fator_previdenciario",
+        || fator_previdenciario("feminino", 60.0, 360, Some("24")).is_ok(),
+    ));
+    results.push(measure(
+        iterations,
+        warmup,
+        "storage_workspace_resolve",
+        || WorkspacePaths::resolve(&workspace_dir, "ws-default").is_ok(),
+    ));
+    results.push(measure(
+        iterations,
+        warmup,
+        "storage_migration_noop",
+        || run_state_migrations(&valid_state, "3.5.1", "2026-01-01T00:00:00.000Z").is_ok(),
+    ));
+    results.push(measure(
+        iterations,
+        warmup,
+        "storage_backup_decrypt_1kib",
+        || decrypt_encrypted_backup(&key, &backup, Some("ws-default")).is_ok(),
+    ));
+    results.push(measure(
+        iterations,
+        warmup,
+        "storage_backup_parse_json",
+        || EncryptedBackup::parse_json(&backup_json).is_ok(),
+    ));
+    results.push(measure(
+        iterations,
+        warmup,
+        "judicial_djen_parse_item",
+        || parse_djen_item(&djen_item).is_ok(),
+    ));
+    results.push(measure(
+        iterations,
+        warmup,
+        "judicial_datajud_parse_record",
+        || parse_datajud_record(&datajud_record, None).is_ok(),
+    ));
+    results.push(measure(iterations, warmup, "ui_render_dashboard", || {
+        render_app(&ui_app)
+    }));
 
     if args.json {
         print_json(&args, &results);
