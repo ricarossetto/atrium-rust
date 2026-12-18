@@ -75,22 +75,39 @@
 /// Nome lógico do crate, usado em diagnósticos e na rota `/api/version`.
 pub const CRATE_NAME: &str = "atrium-core";
 
+pub mod act_remedies;
 pub mod calculations;
 pub mod calendar;
 pub mod cnj;
 pub mod contacts;
 pub mod deadline;
+pub mod duplicate_review;
 pub mod entities;
 pub mod error;
+pub mod financial_triage_suggestions;
 pub mod merge;
+pub mod monitoring_scope;
+pub mod office_insights;
 pub mod privacy;
+pub mod process_rows;
+pub mod publication_action_map;
+pub mod publication_funnel_weekly;
 pub mod recurrence;
 pub mod roles;
 pub mod search;
+pub mod source_status;
 pub mod state;
+pub mod task_insights;
+pub mod task_playbook;
+pub mod task_risk_suggestions;
+pub mod task_triage_suggestions;
 pub mod tasks;
 pub mod text;
 
+pub use act_remedies::{
+    act_kind_label, build_act_remedies, classify_act, detect_branch, find_model,
+    related_base_titles, ActClassification, ActRemedies, ActRemedyItem,
+};
 pub use calculations::{
     compact_resultado, sanitize_calculation_record, sanitize_calculations, summarize_calculation,
     validate_calculation_record, CalculationSummary, CALCULATION_TYPES, MAX_CALCULATIONS,
@@ -119,17 +136,45 @@ pub use deadline::{
     ResolvedDeadline, SourceDeadlineDeclaration, AUTO_APPLIED_DEADLINE_SOURCES,
     SOURCE_DECLARED_DEADLINE_SOURCES,
 };
+pub use duplicate_review::{
+    duplicate_review_pairs, duplicate_review_pending, normalize_duplicate_review_store, pair_key,
+    prune_duplicate_review_store, upsert_duplicate_review_entry, DuplicateReviewPair,
+    PendingDuplicateReviewPair, DUPLICATE_REVIEW_BATCH_LIMIT, DUPLICATE_REVIEW_LIMIT,
+    DUPLICATE_REVIEW_VERSION,
+};
 pub use entities::{
     AccessGrant, CalculoSalvo, Compromisso, Contato, Fonte, LancamentoFinanceiro, Processo,
     Publicacao, Tarefa, TreatmentAction, TreatmentStatus,
 };
 pub use error::{CoreError, Result};
+pub use financial_triage_suggestions::{
+    collect_financial_records, financial_triage_key, financial_triage_pending,
+    financial_triage_targets, financial_triage_text, is_financial_bucket,
+    is_financial_triage_eligible, normalize_financial_triage_store, prune_financial_triage_store,
+    record_from_office_expense, upsert_financial_triage_entry, FinancialTriageTarget,
+    FINANCIAL_BUCKETS, FINANCIAL_TRIAGE_BATCH_LIMIT, FINANCIAL_TRIAGE_LIMIT,
+    FINANCIAL_TRIAGE_VERSION,
+};
 pub use merge::{
     absorbed_intimation_keys, add_days_iso, choose_keeper, compute_identity, dedupe_publications,
     dedupe_state, fallback_candidates, group_auto_merge, keeper_score, merge_pair,
     near_date_candidates, resolve_publication_alias, select_new_publication_events, DuplicateGroup,
     FallbackCandidate, IntimationIdentity, MergeAlias, MergeConflictInfo, MergePlan, MergeRecord,
     MergeReport, NearDateCandidate, TaskLinkRewrite, DATE_TOLERANCE_DAYS, DUPLICATE_REASON,
+};
+pub use monitoring_scope::{
+    apply_monitoring_scopes, format_monitored_process_number, has_office_term_evidence,
+    is_process_monitoring_term, matches_term_evidence, monitoring_term_process_digits,
+    monitoring_terms_by_id, normalize_monitoring_terms, normalize_term_scope, owner_matches_user,
+    private_owner_for_record, process_digits, process_for_monitoring_record,
+    process_index_for_state, scope_from_term_ids, term_evidence, TermScope,
+};
+pub use office_insights::{
+    access_audit_page, finance_portfolio, merge_scoped_terms, office_stats,
+    orphan_team_assignments, restore_process_finance_fields,
+    restore_process_finance_fields_outcome, FinancePortfolio, FinancePortfolioRow,
+    FinancePortfolioTotals, OfficeStats, ProcessFinanceRestore, ScopedTermsError,
+    PROCESS_FINANCE_FIELDS,
 };
 pub use privacy::{
     can_access_agenda, can_access_calculation, can_access_contact, can_access_financial_entry,
@@ -138,6 +183,18 @@ pub use privacy::{
     mask_publication_secret, mask_secret_value, owner_matches, pending_publications_for,
     private_owner_of, process_for_record, process_is_secret, publication_is_secret,
     scope_partition, SECRET_MASK_KEYS, SEGREDO_PLACEHOLDER,
+};
+pub use process_rows::collapse_duplicate_process_rows;
+pub use publication_action_map::{
+    build_providencia_task, catalog_definitions, map_publication_action_to_task_definition,
+    publication_action_label, CatalogDefinition, MappedTaskDefinition, ProvidenciaTask,
+    PUBLICATION_ACTION_IDS, PUBLICATION_ACTION_LABELS,
+};
+pub use publication_funnel_weekly::{
+    compute_publication_funnel_snapshot, iso_week_of, iso_week_range,
+    normalize_publication_funnel_history, normalize_publication_funnel_snapshot,
+    sao_paulo_date_only, upsert_publication_funnel_snapshot, IsoWeek, IsoWeekRange,
+    PublicationFunnelHistory, PublicationFunnelSnapshot, PUBLICATION_FUNNEL_HISTORY_LIMIT,
 };
 pub use recurrence::{
     add_months, apply_recurrence_edit, describe_recurrence, expand_occurrences,
@@ -155,12 +212,35 @@ pub use search::{
     SearchEntry, SearchField, SearchOptions, SearchResult, SearchScopeFilter, SEARCH_INDEX_VERSION,
     SEARCH_MAX_LIMIT, SEARCH_RESULT_LIMIT,
 };
+pub use source_status::{
+    keep_newest_source_checks, merge_source_checks, without_retired_sources, SourceChecksMerge,
+    RETIRED_SOURCE_IDS,
+};
 pub use state::{
     find_dangerous_key, is_date_only, sanitize_array, sanitize_state, sanitize_value,
     standard_sources, validate_state, validate_state_current, AppState, ValidatedState,
     CURRENT_DATA_VERSION, CURRENT_RUNTIME_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION,
     CURRENT_UI_SCHEMA_VERSION, DANGEROUS_KEYS, MAX_COLLECTION_ITEMS, MAX_IMPORT_RULES,
     MAX_RECURRING_EXPENSES, MAX_SANITIZE_ARRAY_ITEMS, MAX_SUSPENSIONS,
+};
+pub use task_insights::{
+    build_portfolio_brief, plan_task_consistency, suggest_task_assignments, PortfolioBrief,
+    PortfolioCounts, TaskAssignmentSuggestion, TaskAssignmentSuggestions, TaskConsistencyFix,
+    TaskConsistencyPlan, TaskConsistencySuggestion,
+};
+pub use task_playbook::{
+    build_publication_playbook, map_act_to_playbook_actions, PlaybookDefinition, PlaybookDraft,
+    PublicationPlaybook, PublicationPlaybookItem, PLAYBOOK_MAX_ITEMS,
+};
+pub use task_risk_suggestions::{
+    is_task_risk_eligible, normalize_task_risk_store, prune_task_risk_store, task_risk_pending,
+    task_risk_targets, task_risk_text, upsert_task_risk_entry, TaskRiskTarget,
+    TASK_RISK_BATCH_LIMIT, TASK_RISK_LIMIT, TASK_RISK_VERSION,
+};
+pub use task_triage_suggestions::{
+    is_task_triage_eligible, normalize_task_triage_store, prune_task_triage_store,
+    task_triage_pending, task_triage_targets, task_triage_text, upsert_task_triage_entry,
+    TaskTriageTarget, TASK_TRIAGE_BATCH_LIMIT, TASK_TRIAGE_LIMIT, TASK_TRIAGE_VERSION,
 };
 pub use tasks::{
     apply_source_deadline_task_consolidation, apply_task_completion_treatment,
