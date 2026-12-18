@@ -3,7 +3,7 @@
 //! Nenhum certificado, senha ou segredo real é usado.
 
 use atrium_security::{
-    base64_decode, base64_encode, build_otpauth_uri, generate_credential_id,
+    base64_decode, base64_encode, build_otpauth_uri, encrypt_bytes, generate_credential_id,
     load_credential_envelope_file, open_credential_record, open_credential_record_bytes,
     open_credential_record_for, parse_otpauth_uri, parse_totp_qr_payload,
     reencrypt_credential_envelope, render_qr_svg, render_totp_qr_svg, render_totp_secret_qr_svg,
@@ -11,7 +11,7 @@ use atrium_security::{
     CertificateCredential, CertificateMetadata, CredentialMetadata, EncryptionKey,
     JudicialCredential, JudicialCredentialEnvelope, JudicialCredentialVault, NewJudicialCredential,
     SecretBytes, SecretString, SecurityError, TotpCredential, TotpReplayGuard, TotpUri,
-    MAX_PFX_BYTES,
+    CREDENTIAL_ENVELOPE_VERSION, CREDENTIAL_SCHEMA, MAX_CREDENTIALS_PER_VAULT, MAX_PFX_BYTES,
 };
 use tempfile::tempdir;
 
@@ -182,6 +182,12 @@ fn validacao_de_campos_e_limites() {
         CertificateCredential::from_pfx_base64("nao-e-base64!!!", "senha"),
         Err(SecurityError::InvalidCredential(_))
     ));
+    // S1: base64 excessivo é recusado pelo tamanho antes de decodificar.
+    let oversized_base64 = "A".repeat(MAX_PFX_BYTES.div_ceil(3) * 4 + 8);
+    assert!(matches!(
+        CertificateCredential::from_pfx_base64(&oversized_base64, "senha"),
+        Err(SecurityError::InvalidCredential(_))
+    ));
     // Senha vazia é permitida (PFX sem senha); acima do limite é recusada.
     let passwordless = CertificateCredential::new(PFX.to_vec(), "").unwrap();
     assert!(passwordless.password().is_empty());
@@ -257,10 +263,42 @@ fn validacao_de_campos_e_limites() {
     input.id = "cred-valido".into();
     assert!(JudicialCredential::create(input).is_ok());
 
-    let mut input = base();
-    input.id = "cred-valido".into();
-    input.created_at = "ontem".into();
-    assert!(JudicialCredential::create(input).is_err());
+    // S2: timestamps exigem estrutura ISO 8601 plausível, não só o alfabeto.
+    for invalid_timestamp in [
+        "ontem",
+        "----------",
+        "0000000000",
+        "2026-13-01",
+        "2026-01-32",
+        "2026-01-01T24:00:00Z",
+        "2026-01-01T00:60:00Z",
+        "2026-01-01 00:00:00Z",
+        "2026-01-01T00:00:00.Z",
+        "2026-01-01T00:00:00+99:00",
+        "2026-01-01T00:00:00Zx",
+    ] {
+        let mut input = base();
+        input.id = "cred-valido".into();
+        input.created_at = invalid_timestamp.into();
+        assert!(
+            JudicialCredential::create(input).is_err(),
+            "timestamp inválido aceito: {invalid_timestamp}"
+        );
+    }
+    for valid_timestamp in [
+        "2026-01-01",
+        "2026-01-01T00:00:00Z",
+        "2026-01-01t00:00:00.123456789+03:30",
+    ] {
+        let mut input = base();
+        input.id = "cred-valido".into();
+        input.created_at = valid_timestamp.into();
+        input.updated_at = valid_timestamp.into();
+        assert!(
+            JudicialCredential::create(input).is_ok(),
+            "timestamp válido recusado: {valid_timestamp}"
+        );
+    }
     let mut input = base();
     input.id = "cred-valido".into();
     input.updated_at = String::new();
@@ -480,6 +518,11 @@ fn registro_unico_e_envelope_json_e_arquivo_atomico() {
         JudicialCredentialVault::open(&envelope, &key, WORKSPACE),
         Err(SecurityError::InvalidCredential(_))
     ));
+    // S3: workspace errado tem precedência sobre o tipo cofre/registro.
+    assert!(matches!(
+        JudicialCredentialVault::open(&envelope, &key, OTHER_WORKSPACE),
+        Err(SecurityError::CredentialWorkspaceMismatch)
+    ));
     let opened = open_credential_record(&envelope, &key, WORKSPACE).unwrap();
     assert_eq!(opened, credential);
     let opened_for =
@@ -506,6 +549,10 @@ fn registro_unico_e_envelope_json_e_arquivo_atomico() {
     assert!(matches!(
         open_credential_record(&vault_envelope, &key, WORKSPACE),
         Err(SecurityError::InvalidCredential(_))
+    ));
+    assert!(matches!(
+        open_credential_record(&vault_envelope, &key, OTHER_WORKSPACE),
+        Err(SecurityError::CredentialWorkspaceMismatch)
     ));
 
     // Rotação de chave de registro único.
@@ -742,6 +789,15 @@ fn totp_uri_builder_parser_e_qr() {
     assert_eq!(raw.secret_base32(), OTHER_TOTP_SECRET);
     assert!(raw.otpauth_uri().is_none());
     assert!(parse_totp_qr_payload("otpauth-migration://offline?data=AAAA").is_err());
+    // S5: detecção de migração sem diferenciar maiúsculas/minúsculas.
+    let migration_err = parse_totp_qr_payload("OTPAUTH-MIGRATION://offline?data=AAAA").unwrap_err();
+    assert!(migration_err.to_string().contains("migração"));
+    assert!(
+        parse_totp_qr_payload("OtPaUtH-MiGrAtIoN://offline?data=AAAA")
+            .unwrap_err()
+            .to_string()
+            .contains("migração")
+    );
 
     // QR SVG puro em Rust: sem segredo em claro, XML/SVG válido e limites.
     let svg = render_totp_qr_svg(&uri).unwrap();
@@ -763,4 +819,118 @@ fn totp_uri_builder_parser_e_qr() {
     assert!(render_qr_svg("").is_err());
     assert!(render_qr_svg("linha\nquebrada").is_err());
     assert!(render_qr_svg(&"x".repeat(5000)).is_err());
+}
+
+#[test]
+fn limite_de_128_credenciais_recusa_insercao_e_permite_atualizacao() {
+    let key = key();
+    let mut vault = JudicialCredentialVault::new(WORKSPACE).unwrap();
+    let base = synthetic_credential("cred-000");
+    for index in 0..MAX_CREDENTIALS_PER_VAULT {
+        let id = format!("cred-{index:03}");
+        let mut credential = base.clone();
+        credential.id = id.clone();
+        credential.label = format!("Credencial {index}");
+        credential.created_at = NOW.to_owned();
+        credential.updated_at = NOW.to_owned();
+        vault.save(credential, NOW).unwrap();
+    }
+    assert_eq!(vault.count(), MAX_CREDENTIALS_PER_VAULT);
+
+    // 129ª com created_at vazio: o limite é conferido antes de preencher a data.
+    let mut over_cap_empty = base.clone();
+    over_cap_empty.id = "cred-129-empty".into();
+    over_cap_empty.created_at.clear();
+    over_cap_empty.updated_at.clear();
+    let err = vault.save(over_cap_empty, LATER).unwrap_err();
+    assert!(matches!(err, SecurityError::InvalidCredential(_)));
+    assert!(err.to_string().contains("limite"));
+    assert_eq!(vault.count(), MAX_CREDENTIALS_PER_VAULT);
+
+    // 129ª com created_at preenchido: também recusada.
+    let mut over_cap_filled = base.clone();
+    over_cap_filled.id = "cred-129-filled".into();
+    over_cap_filled.created_at = NOW.into();
+    assert!(matches!(
+        vault.save(over_cap_filled, LATER),
+        Err(SecurityError::InvalidCredential(_))
+    ));
+    assert_eq!(vault.count(), MAX_CREDENTIALS_PER_VAULT);
+    assert!(vault.get("cred-129-empty").is_none());
+    assert!(vault.get("cred-129-filled").is_none());
+
+    // Atualização de existente no teto continua permitida e preserva created_at.
+    let mut update = base.clone();
+    update.id = "cred-000".into();
+    update.label = "Atualizada no teto".into();
+    update.created_at = "2020-01-01T00:00:00.000Z".into();
+    vault.save(update, LATER).unwrap();
+    assert_eq!(vault.count(), MAX_CREDENTIALS_PER_VAULT);
+    let updated = vault.get("cred-000").unwrap();
+    assert_eq!(updated.label, "Atualizada no teto");
+    assert_eq!(updated.created_at, NOW);
+    assert_eq!(updated.updated_at, LATER);
+
+    // O cofre no teto continua selável e reabrível (nada de estado inválido).
+    let envelope = vault.seal(&key, LATER).unwrap();
+    let reopened = JudicialCredentialVault::open(&envelope, &key, WORKSPACE).unwrap();
+    assert_eq!(reopened.count(), MAX_CREDENTIALS_PER_VAULT);
+    assert_eq!(
+        reopened.get("cred-000").unwrap().label,
+        "Atualizada no teto"
+    );
+}
+
+#[test]
+fn json_invalido_apos_decifragem_retorna_invalid_credential() {
+    let key = key();
+    // Cabeçalho válido + payload autenticado pela chave, mas texto não-JSON.
+    let invalid_plaintext_envelope = JudicialCredentialEnvelope {
+        version: CREDENTIAL_ENVELOPE_VERSION,
+        schema: CREDENTIAL_SCHEMA.to_owned(),
+        algorithm: "aes-256-gcm".to_owned(),
+        workspace_id: WORKSPACE.to_owned(),
+        updated_at: NOW.to_owned(),
+        record_id: None,
+        encrypted: encrypt_bytes(&key, b"{nao-json-sintetico").unwrap(),
+    };
+    invalid_plaintext_envelope.validate_header().unwrap();
+    let err =
+        JudicialCredentialVault::open(&invalid_plaintext_envelope, &key, WORKSPACE).unwrap_err();
+    assert!(matches!(err, SecurityError::InvalidCredential(_)));
+    assert!(!err.to_string().contains("nao-json-sintetico"));
+    assert_eq!(err.status_code(), 400);
+
+    // Mesmo caso no envelope de registro único.
+    let invalid_record_envelope = JudicialCredentialEnvelope {
+        record_id: Some("cred-1".into()),
+        ..invalid_plaintext_envelope
+    };
+    let err = open_credential_record(&invalid_record_envelope, &key, WORKSPACE).unwrap_err();
+    assert!(matches!(err, SecurityError::InvalidCredential(_)));
+
+    // JSON válido porém estruturalmente incompatível também é InvalidCredential.
+    let structurally_invalid = JudicialCredentialEnvelope {
+        version: CREDENTIAL_ENVELOPE_VERSION,
+        schema: CREDENTIAL_SCHEMA.to_owned(),
+        algorithm: "aes-256-gcm".to_owned(),
+        workspace_id: WORKSPACE.to_owned(),
+        updated_at: NOW.to_owned(),
+        record_id: None,
+        encrypted: encrypt_bytes(&key, b"{\"outro\":true}").unwrap(),
+    };
+    assert!(matches!(
+        JudicialCredentialVault::open(&structurally_invalid, &key, WORKSPACE),
+        Err(SecurityError::InvalidCredential(_))
+    ));
+
+    // JSON inválido do próprio envelope (antes de decifrar) é InvalidCredential.
+    assert!(matches!(
+        JudicialCredentialEnvelope::from_json_str("{nao-json-sintetico"),
+        Err(SecurityError::InvalidCredential(_))
+    ));
+    assert!(matches!(
+        JudicialCredentialEnvelope::from_json_bytes(b"not-json"),
+        Err(SecurityError::InvalidCredential(_))
+    ));
 }
