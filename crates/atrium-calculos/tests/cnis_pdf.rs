@@ -2266,3 +2266,458 @@ fn pdf_objetos_duplicados_xobject_e_conteudo_valido_sob_ulimit() {
         executar_sob_ulimit_esperando_ok(&valido, 1_000_000);
     }
 }
+
+fn montar_pdf_r7_xobject_loop(stream_conteudo: &[u8]) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut mapa = HashMap::new();
+    mapa.insert(
+        1,
+        anexar_objeto(&mut pdf, 1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+    );
+    mapa.insert(
+        2,
+        anexar_objeto(&mut pdf, 2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+    );
+    mapa.insert(
+        3,
+        anexar_objeto(
+            &mut pdf,
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /X_LOOP 6 0 R /X_SAFE 7 0 R >> >> /Contents 4 0 R >>",
+        ),
+    );
+    mapa.insert(
+        4,
+        anexar_objeto(&mut pdf, 4, &corpo_stream_pdf("", stream_conteudo)),
+    );
+    mapa.insert(
+        6,
+        anexar_objeto(
+            &mut pdf,
+            6,
+            &corpo_stream_pdf(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /X_LOOP 6 0 R >> >>",
+                b"/X_LOOP Do\n",
+            ),
+        ),
+    );
+    mapa.insert(
+        7,
+        anexar_objeto(
+            &mut pdf,
+            7,
+            &corpo_stream_pdf("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", b""),
+        ),
+    );
+    let entradas: Vec<(u32, usize, u32)> =
+        mapa.iter().map(|(&id, &offset)| (id, offset, 0)).collect();
+    montar_xref_classica(&mut pdf, 8, &entradas, None, None, Some(1));
+    pdf
+}
+
+fn montar_pdf_r7_xobject_ciclo_indireto() -> Vec<u8> {
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut mapa = HashMap::new();
+    mapa.insert(
+        1,
+        anexar_objeto(&mut pdf, 1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+    );
+    mapa.insert(
+        2,
+        anexar_objeto(&mut pdf, 2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+    );
+    mapa.insert(
+        3,
+        anexar_objeto(
+            &mut pdf,
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /XA 6 0 R /XB 7 0 R >> >> /Contents 4 0 R >>",
+        ),
+    );
+    mapa.insert(
+        4,
+        anexar_objeto(&mut pdf, 4, &corpo_stream_pdf("", b"/XA Do\n")),
+    );
+    mapa.insert(
+        6,
+        anexar_objeto(
+            &mut pdf,
+            6,
+            &corpo_stream_pdf(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /XB 7 0 R >> >>",
+                b"/XB Do\n",
+            ),
+        ),
+    );
+    mapa.insert(
+        7,
+        anexar_objeto(
+            &mut pdf,
+            7,
+            &corpo_stream_pdf(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /XA 6 0 R >> >>",
+                b"/XA Do\n",
+            ),
+        ),
+    );
+    let entradas: Vec<(u32, usize, u32)> =
+        mapa.iter().map(|(&id, &offset)| (id, offset, 0)).collect();
+    montar_xref_classica(&mut pdf, 8, &entradas, None, None, Some(1));
+    pdf
+}
+
+fn montar_pdf_r7_xobject_bomb(stream_conteudo: &[u8], bomb15: &[u8]) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut mapa = HashMap::new();
+    mapa.insert(
+        1,
+        anexar_objeto(&mut pdf, 1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+    );
+    mapa.insert(
+        2,
+        anexar_objeto(&mut pdf, 2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+    );
+    mapa.insert(
+        3,
+        anexar_objeto(
+            &mut pdf,
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /X_BOMB 6 0 R /X_SAFE 7 0 R >> >> /Contents 4 0 R >>",
+        ),
+    );
+    mapa.insert(
+        4,
+        anexar_objeto(&mut pdf, 4, &corpo_stream_pdf("", stream_conteudo)),
+    );
+    mapa.insert(
+        6,
+        anexar_objeto(
+            &mut pdf,
+            6,
+            &corpo_stream_pdf(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Filter /FlateDecode",
+                bomb15,
+            ),
+        ),
+    );
+    mapa.insert(
+        7,
+        anexar_objeto(
+            &mut pdf,
+            7,
+            &corpo_stream_pdf("/Type /XObject /Subtype /Form /BBox [0 0 100 100]", b""),
+        ),
+    );
+    let entradas: Vec<(u32, usize, u32)> =
+        mapa.iter().map(|(&id, &offset)| (id, offset, 0)).collect();
+    montar_xref_classica(&mut pdf, 8, &entradas, None, None, Some(1));
+    pdf
+}
+
+fn montar_pdf_r7_cs_icc_bomb(repeticoes: usize, bomb15: &[u8]) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut mapa = HashMap::new();
+    mapa.insert(
+        1,
+        anexar_objeto(&mut pdf, 1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+    );
+    mapa.insert(
+        2,
+        anexar_objeto(&mut pdf, 2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+    );
+    mapa.insert(
+        3,
+        anexar_objeto(
+            &mut pdf,
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /ColorSpace << /CS_BOMB [ /ICCBased 6 0 R ] >> >> /Contents 4 0 R >>",
+        ),
+    );
+    let content = "/CS_BOMB /DeviceRGB cs\n".repeat(repeticoes).into_bytes();
+    mapa.insert(
+        4,
+        anexar_objeto(&mut pdf, 4, &corpo_stream_pdf("", &content)),
+    );
+    mapa.insert(
+        6,
+        anexar_objeto(
+            &mut pdf,
+            6,
+            &corpo_stream_pdf("/Filter /FlateDecode /N 3", bomb15),
+        ),
+    );
+    let entradas: Vec<(u32, usize, u32)> =
+        mapa.iter().map(|(&id, &offset)| (id, offset, 0)).collect();
+    montar_xref_classica(&mut pdf, 7, &entradas, None, None, Some(1));
+    pdf
+}
+
+fn montar_pdf_r7_fontes_bomb(quantidade: usize, colado: bool, bomb15: &[u8]) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut mapa = HashMap::new();
+    let mut entradas_font = String::from("/F_SAFE 8 0 R");
+    let mut content = String::from("BT\n");
+    for i in 0..quantidade {
+        entradas_font.push_str(&format!(" /FB{i} 6 0 R"));
+        if colado {
+            content.push_str(&format!("/FB{i} 12Tf\n"));
+        } else {
+            content.push_str(&format!("/FB{i} 12 /F_SAFE Tf\n"));
+        }
+    }
+    content.push_str("ET\n");
+    mapa.insert(
+        1,
+        anexar_objeto(&mut pdf, 1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+    );
+    mapa.insert(
+        2,
+        anexar_objeto(&mut pdf, 2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+    );
+    let page = format!(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << {entradas_font} >> >> /Contents 4 0 R >>"
+    );
+    mapa.insert(3, anexar_objeto(&mut pdf, 3, page.as_bytes()));
+    mapa.insert(
+        4,
+        anexar_objeto(&mut pdf, 4, &corpo_stream_pdf("", content.as_bytes())),
+    );
+    mapa.insert(
+        6,
+        anexar_objeto(
+            &mut pdf,
+            6,
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FontDescriptor 7 0 R >>",
+        ),
+    );
+    mapa.insert(
+        7,
+        anexar_objeto(
+            &mut pdf,
+            7,
+            b"<< /Type /FontDescriptor /FontName /Helvetica /FontFile 9 0 R >>",
+        ),
+    );
+    mapa.insert(
+        8,
+        anexar_objeto(
+            &mut pdf,
+            8,
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        ),
+    );
+    mapa.insert(
+        9,
+        anexar_objeto(
+            &mut pdf,
+            9,
+            &corpo_stream_pdf("/Filter /FlateDecode", bomb15),
+        ),
+    );
+    let entradas: Vec<(u32, usize, u32)> =
+        mapa.iter().map(|(&id, &offset)| (id, offset, 0)).collect();
+    montar_xref_classica(&mut pdf, 10, &entradas, None, None, Some(1));
+    pdf
+}
+
+fn montar_pdf_r7_conteudo_comprimido(conteudo: &[u8]) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut mapa = HashMap::new();
+    mapa.insert(
+        1,
+        anexar_objeto(&mut pdf, 1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+    );
+    mapa.insert(
+        2,
+        anexar_objeto(&mut pdf, 2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+    );
+    mapa.insert(
+        3,
+        anexar_objeto(
+            &mut pdf,
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+        ),
+    );
+    let comprimido = zlib_compress(conteudo);
+    mapa.insert(
+        4,
+        anexar_objeto(
+            &mut pdf,
+            4,
+            &corpo_stream_pdf("/Filter /FlateDecode", &comprimido),
+        ),
+    );
+    mapa.insert(
+        5,
+        anexar_objeto(
+            &mut pdf,
+            5,
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        ),
+    );
+    let entradas: Vec<(u32, usize, u32)> =
+        mapa.iter().map(|(&id, &offset)| (id, offset, 0)).collect();
+    montar_xref_classica(&mut pdf, 6, &entradas, None, None, Some(1));
+    pdf
+}
+
+#[test]
+fn pdf_r7_bypasses_de_parser_e_ciclos_sao_rejeitados() {
+    use std::time::{Duration, Instant};
+
+    let loops: [(&str, &[u8]); 5] = [
+        ("multi_op_do", b"/X_LOOP /X_SAFE Do\n"),
+        ("history_eviction", b"/X_LOOP 1 2 3 4 5 6 7 8 /X_SAFE Do\n"),
+        ("glued_0do", b"/X_LOOP 0Do\n"),
+        ("bi_prefix", b"0 BI /W 1 ID /X_LOOP Do EI\n"),
+        (
+            "bi_aei",
+            b"BI /W 1 /H 1 /BPC 8 /CS /Gray ID AEI /X_LOOP Do EI\n",
+        ),
+    ];
+    for (nome, stream) in loops {
+        let pdf = montar_pdf_r7_xobject_loop(stream);
+        let inicio = Instant::now();
+        let erro = extrair_texto_pdf_base64(&STANDARD.encode(&pdf)).unwrap_err();
+        assert!(
+            erro.0.contains("ciclo de XObject"),
+            "{nome}: erro inesperado: {}",
+            erro.0
+        );
+        assert!(inicio.elapsed() < Duration::from_secs(2), "{nome} lento");
+    }
+
+    let indireto = montar_pdf_r7_xobject_ciclo_indireto();
+    let erro = extrair_texto_pdf_base64(&STANDARD.encode(&indireto)).unwrap_err();
+    assert!(erro.0.contains("ciclo de XObject"), "{}", erro.0);
+
+    let bomb15 = zlib_bomb(15);
+    let bombs = [
+        (
+            "multi_op_do_bomb300",
+            montar_pdf_r7_xobject_bomb(&"/X_BOMB /X_SAFE Do\n".repeat(300).into_bytes(), &bomb15),
+        ),
+        (
+            "glued_0do_bomb300",
+            montar_pdf_r7_xobject_bomb(&"/X_BOMB 0Do\n".repeat(300).into_bytes(), &bomb15),
+        ),
+        (
+            "multi_op_cs_icc300",
+            montar_pdf_r7_cs_icc_bomb(300, &bomb15),
+        ),
+        (
+            "multi_op_tf_100",
+            montar_pdf_r7_fontes_bomb(100, false, &bomb15),
+        ),
+        (
+            "glued_12tf_100",
+            montar_pdf_r7_fontes_bomb(100, true, &bomb15),
+        ),
+    ];
+    for (nome, pdf) in &bombs {
+        let inicio = Instant::now();
+        let erro = extrair_texto_pdf_base64(&STANDARD.encode(pdf)).unwrap_err();
+        assert!(
+            erro.0.contains("limite de descompressão"),
+            "{nome}: erro inesperado: {}",
+            erro.0
+        );
+        assert!(inicio.elapsed() < Duration::from_secs(5), "{nome} lento");
+    }
+
+    let inline_valido = montar_pdf_r7_conteudo_comprimido(
+        b"BI /W 1 /H 1 /BPC 8 /CS /Gray ID A EI BT /F1 12 Tf 72 720 Td (Extrato CNIS 01/2024) Tj ET",
+    );
+    let extraido = extrair_texto_pdf_base64(&STANDARD.encode(&inline_valido)).unwrap();
+    assert!(extraido.texto.contains("01/2024"));
+}
+
+#[test]
+fn pdf_r7_explosao_de_operandos_e_rejeitada_antes_do_decode() {
+    use std::time::{Duration, Instant};
+
+    let mut payload_7m = "0 ".repeat(7_500_000).into_bytes();
+    payload_7m.extend_from_slice(b"q\n");
+    let casos = [
+        ("operands_7m", payload_7m),
+        (
+            "array_250k",
+            format!("[{}]", "0 ".repeat(250_000)).into_bytes(),
+        ),
+        ("strings_250k", "() ".repeat(250_000).into_bytes()),
+        ("names_250k", "/A ".repeat(250_000).into_bytes()),
+        (
+            "inline_quote_250k",
+            format!(
+                "BI /W 1 /H 1 /BPC 8 /CS /Gray ID (EI {} q\n",
+                "0 ".repeat(250_000)
+            )
+            .into_bytes(),
+        ),
+    ];
+    for (nome, payload) in &casos {
+        let pdf = montar_pdf_r7_conteudo_comprimido(payload);
+        let inicio = Instant::now();
+        let erro = extrair_texto_pdf_base64(&STANDARD.encode(&pdf)).unwrap_err();
+        assert!(
+            erro.0.contains("limite de tokens"),
+            "{nome}: erro inesperado: {}",
+            erro.0
+        );
+        assert!(
+            inicio.elapsed() < Duration::from_secs(3),
+            "{nome} lento demais: {:?}",
+            inicio.elapsed()
+        );
+    }
+
+    let mut op_5k = "0 ".repeat(5_000).into_bytes();
+    op_5k.extend_from_slice(b"q\n");
+    let pdf_op_5k = montar_pdf_r7_conteudo_comprimido(&op_5k);
+    let erro = extrair_texto_pdf_base64(&STANDARD.encode(&pdf_op_5k)).unwrap_err();
+    assert!(erro.0.contains("limite de operandos"), "{}", erro.0);
+}
+
+#[cfg(unix)]
+#[test]
+fn pdf_r7_bypasses_e_operandos_sob_ulimit() {
+    let bomb15 = zlib_bomb(15);
+    let loops: [&[u8]; 5] = [
+        b"/X_LOOP /X_SAFE Do\n",
+        b"/X_LOOP 1 2 3 4 5 6 7 8 /X_SAFE Do\n",
+        b"/X_LOOP 0Do\n",
+        b"0 BI /W 1 ID /X_LOOP Do EI\n",
+        b"BI /W 1 /H 1 /BPC 8 /CS /Gray ID AEI /X_LOOP Do EI\n",
+    ];
+    for stream in loops {
+        let pdf = montar_pdf_r7_xobject_loop(stream);
+        executar_sob_ulimit_com_limite(&pdf, "ciclo de XObject", 400_000);
+        executar_sob_ulimit_com_limite(&pdf, "ciclo de XObject", 1_000_000);
+    }
+
+    let bombs = [
+        montar_pdf_r7_xobject_bomb(&"/X_BOMB /X_SAFE Do\n".repeat(300).into_bytes(), &bomb15),
+        montar_pdf_r7_xobject_bomb(&"/X_BOMB 0Do\n".repeat(300).into_bytes(), &bomb15),
+        montar_pdf_r7_cs_icc_bomb(300, &bomb15),
+        montar_pdf_r7_fontes_bomb(100, false, &bomb15),
+        montar_pdf_r7_fontes_bomb(100, true, &bomb15),
+    ];
+    for pdf in &bombs {
+        executar_sob_ulimit_com_limite(pdf, "limite de descompressão", 400_000);
+        executar_sob_ulimit_com_limite(pdf, "limite de descompressão", 1_000_000);
+    }
+
+    let mut payload_7m = "0 ".repeat(7_500_000).into_bytes();
+    payload_7m.extend_from_slice(b"q\n");
+    let oom_casos = [
+        montar_pdf_r7_conteudo_comprimido(&payload_7m),
+        montar_pdf_r7_conteudo_comprimido(format!("[{}]", "0 ".repeat(250_000)).as_bytes()),
+        montar_pdf_r7_conteudo_comprimido("() ".repeat(250_000).as_bytes()),
+        montar_pdf_r7_conteudo_comprimido("/A ".repeat(250_000).as_bytes()),
+    ];
+    for pdf in &oom_casos {
+        executar_sob_ulimit_com_limite(pdf, "limite de tokens", 400_000);
+        executar_sob_ulimit_com_limite(pdf, "limite de tokens", 1_000_000);
+    }
+}

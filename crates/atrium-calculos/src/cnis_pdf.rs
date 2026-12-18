@@ -14,7 +14,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{Once, OnceLock};
+use std::sync::OnceLock;
 use unicode_normalization::UnicodeNormalization;
 
 /// Erro determinístico de CNIS PDF.
@@ -3166,6 +3166,8 @@ fn validar_streams_bruto(bytes: &[u8]) -> Result<(), CnisPdfError> {
 
 const MAX_PROFUNDIDADE_RECURSOS_PDF: usize = 32;
 const MAX_OPERACOES_CONTEUDO_PDF: usize = 100_000;
+const MAX_TOKENS_CONTEUDO_PDF: usize = 200_000;
+const MAX_OPERANDOS_POR_OPERACAO: usize = 4_096;
 const MAX_NOS_RECURSOS_PDF: usize = 200_000;
 
 struct StreamsParseadosDoc {
@@ -3350,164 +3352,160 @@ fn validar_contents_paginas(
     Ok(())
 }
 
-enum TokenConteudo {
-    Nome(Vec<u8>),
-    Outro,
-}
-
-enum EventoConteudo {
-    Do(Vec<u8>),
-    Fonte(Vec<u8>),
-    ColorSpace(Vec<u8>),
-}
-
 fn erro_conteudo_pdf() -> CnisPdfError {
     CnisPdfError::new("PDF malformado: conteúdo de página inválido.")
 }
 
-fn historico_conteudo_push(historico: &mut Vec<TokenConteudo>, token: TokenConteudo) {
-    if historico.len() >= 8 {
-        historico.remove(0);
+fn contar_token_conteudo(tokens: &mut usize) -> Result<(), CnisPdfError> {
+    *tokens = tokens.saturating_add(1);
+    if *tokens > MAX_TOKENS_CONTEUDO_PDF {
+        Err(CnisPdfError::new(
+            "PDF excede o limite de tokens de conteúdo.",
+        ))
+    } else {
+        Ok(())
     }
-    historico.push(token);
 }
 
-fn nome_operando_conteudo(historico: &[TokenConteudo]) -> Result<Vec<u8>, CnisPdfError> {
-    historico
-        .iter()
-        .rev()
-        .find_map(|token| match token {
-            TokenConteudo::Nome(nome) => Some(nome.clone()),
-            TokenConteudo::Outro => None,
-        })
-        .ok_or_else(|| CnisPdfError::new("PDF malformado: operando de conteúdo ausente."))
+fn janela_inline_image(bytes: &[u8]) -> Option<(usize, usize)> {
+    let inicio_bi = bytes.windows(2).position(|par| par == b"BI")?;
+    let fim_ei = bytes[inicio_bi + 2..]
+        .windows(2)
+        .rposition(|par| par == b"EI")?;
+    Some((inicio_bi, inicio_bi + 2 + fim_ei + 2))
 }
 
-fn pular_imagem_inline_conteudo(bytes: &[u8], pos: &mut usize) -> Result<(), CnisPdfError> {
-    let mut cursor = CursorPdf::new(bytes, *pos);
-    loop {
-        cursor.skip_ws_comments();
-        let Some(byte) = cursor.peek() else {
-            return Err(erro_conteudo_pdf());
-        };
-        if byte == b'(' {
-            cursor.pular_literal().map_err(|_| erro_conteudo_pdf())?;
+/// Pré-contagem linear O(n) de tokens totais (operadores e operandos,
+/// incluindo itens de arrays/dicionários e proteção conservadora para dados
+/// binários de inline images) antes de `lopdf::content::Content::decode`.
+fn contar_tokens_conteudo_limitado(bytes: &[u8], tokens: &mut usize) -> Result<(), CnisPdfError> {
+    let mut janela_cache: Option<Option<(usize, usize)>> = None;
+    let mut em_janela_inline = |pos: usize| {
+        let janela = *janela_cache.get_or_insert_with(|| janela_inline_image(bytes));
+        matches!(janela, Some((inicio, fim)) if pos >= inicio && pos < fim)
+    };
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let byte = bytes[pos];
+        if is_pdf_whitespace(byte) {
+            pos += 1;
             continue;
         }
-        if byte == b'<' || byte == b'[' {
-            cursor.pular_valor(64).map_err(|_| erro_conteudo_pdf())?;
-            continue;
-        }
-        if byte == b'/' {
-            let _ = cursor.ler_nome().map_err(|_| erro_conteudo_pdf())?;
-            continue;
-        }
-        if is_pdf_regular(byte) {
-            let Some((inicio, fim)) = cursor.token_regular() else {
-                return Err(erro_conteudo_pdf());
-            };
-            if &bytes[inicio..fim] == b"ID" {
-                break;
+        match byte {
+            b'%' => {
+                if em_janela_inline(pos) {
+                    contar_token_conteudo(tokens)?;
+                    pos += 1;
+                } else {
+                    pos += 1;
+                    while pos < bytes.len() && bytes[pos] != b'\r' && bytes[pos] != b'\n' {
+                        pos += 1;
+                    }
+                }
             }
-            continue;
-        }
-        cursor.pos += 1;
-    }
-    if matches!(
-        cursor.peek(),
-        Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n') | Some(b'\0') | Some(b'\x0C')
-    ) {
-        cursor.pos += 1;
-    }
-    let mut indice = cursor.pos.saturating_add(1);
-    while indice + 2 <= bytes.len() {
-        if bytes[indice] == b'E' && bytes[indice + 1] == b'I' {
-            let antes = indice > 0 && is_pdf_whitespace(bytes[indice - 1]);
-            let depois = indice + 2 == bytes.len() || is_pdf_whitespace(bytes[indice + 2]);
-            if antes && depois {
-                *pos = indice + 2;
-                return Ok(());
+            b'(' => {
+                contar_token_conteudo(tokens)?;
+                if em_janela_inline(pos) {
+                    pos += 1;
+                } else {
+                    pos = pular_string_literal_bytes(bytes, pos);
+                }
+            }
+            b'<' => {
+                contar_token_conteudo(tokens)?;
+                if bytes.get(pos + 1) == Some(&b'<') {
+                    pos += 2;
+                } else if em_janela_inline(pos) {
+                    pos += 1;
+                } else {
+                    pos += 1;
+                    while pos < bytes.len() && bytes[pos] != b'>' {
+                        pos += 1;
+                    }
+                    if pos < bytes.len() {
+                        pos += 1;
+                    }
+                }
+            }
+            b'>' => {
+                contar_token_conteudo(tokens)?;
+                if bytes.get(pos + 1) == Some(&b'>') {
+                    pos += 2;
+                } else {
+                    pos += 1;
+                }
+            }
+            b'/' => {
+                let inicio = pos;
+                contar_token_conteudo(tokens)?;
+                pos += 1;
+                if !em_janela_inline(inicio) {
+                    while pos < bytes.len() && is_pdf_regular(bytes[pos]) {
+                        pos += 1;
+                    }
+                }
+            }
+            b'[' | b']' | b')' | b'{' | b'}' => {
+                contar_token_conteudo(tokens)?;
+                pos += 1;
+            }
+            _ => {
+                contar_token_conteudo(tokens)?;
+                let resto = &bytes[pos..];
+                if resto.starts_with(b"true") || resto.starts_with(b"null") {
+                    pos += 4;
+                } else if resto.starts_with(b"false") {
+                    pos += 5;
+                } else if byte.is_ascii_digit() || matches!(byte, b'+' | b'-' | b'.') {
+                    let inicio = pos;
+                    if matches!(byte, b'+' | b'-') {
+                        pos += 1;
+                    }
+                    if pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                            pos += 1;
+                        }
+                        if bytes.get(pos) == Some(&b'.') {
+                            pos += 1;
+                            while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                                pos += 1;
+                            }
+                        }
+                    } else if bytes.get(pos) == Some(&b'.')
+                        && bytes.get(pos + 1).is_some_and(u8::is_ascii_digit)
+                    {
+                        pos += 1;
+                        while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                            pos += 1;
+                        }
+                    } else {
+                        pos = inicio + 1;
+                    }
+                } else if byte.is_ascii_alphabetic() || matches!(byte, b'*' | b'\'' | b'"') {
+                    while pos < bytes.len()
+                        && (bytes[pos].is_ascii_alphabetic()
+                            || matches!(bytes[pos], b'*' | b'\'' | b'"'))
+                    {
+                        pos += 1;
+                    }
+                } else {
+                    pos += 1;
+                }
             }
         }
-        indice += 1;
     }
-    Err(erro_conteudo_pdf())
+    Ok(())
 }
 
-fn escanear_eventos_conteudo(
-    bytes: &[u8],
-    operacoes: &mut usize,
-) -> Result<Vec<EventoConteudo>, CnisPdfError> {
-    let mut cursor = CursorPdf::new(bytes, 0);
-    let mut historico: Vec<TokenConteudo> = Vec::new();
-    let mut eventos: Vec<EventoConteudo> = Vec::new();
-    loop {
-        cursor.skip_ws_comments();
-        let Some(byte) = cursor.peek() else {
-            break;
-        };
-        if byte == b'(' {
-            cursor.pular_literal().map_err(|_| erro_conteudo_pdf())?;
-            historico_conteudo_push(&mut historico, TokenConteudo::Outro);
-            continue;
-        }
-        if byte == b'<' || byte == b'[' {
-            cursor.pular_valor(64).map_err(|_| erro_conteudo_pdf())?;
-            historico_conteudo_push(&mut historico, TokenConteudo::Outro);
-            continue;
-        }
-        if byte == b'/' {
-            let nome = cursor.ler_nome().map_err(|_| erro_conteudo_pdf())?;
-            historico_conteudo_push(&mut historico, TokenConteudo::Nome(nome));
-            continue;
-        }
-        if !is_pdf_regular(byte) {
-            cursor.pos += 1;
-            historico_conteudo_push(&mut historico, TokenConteudo::Outro);
-            continue;
-        }
-        let Some((inicio, fim)) = cursor.token_regular() else {
-            cursor.pos += 1;
-            continue;
-        };
-        let token = &bytes[inicio..fim];
-        if token == b"true" || token == b"false" || token == b"null" {
-            historico_conteudo_push(&mut historico, TokenConteudo::Outro);
-            continue;
-        }
-        let eh_operador = token
-            .iter()
-            .any(|byte| byte.is_ascii_alphabetic() || matches!(byte, b'\'' | b'"' | b'*'));
-        if !eh_operador {
-            historico_conteudo_push(&mut historico, TokenConteudo::Outro);
-            continue;
-        }
-        *operacoes = operacoes.saturating_add(1);
-        if *operacoes > MAX_OPERACOES_CONTEUDO_PDF {
-            return Err(CnisPdfError::new(
-                "PDF excede o limite de operações de conteúdo.",
-            ));
-        }
-        match token {
-            b"BI" => {
-                pular_imagem_inline_conteudo(bytes, &mut cursor.pos)?;
-            }
-            b"Do" => {
-                eventos.push(EventoConteudo::Do(nome_operando_conteudo(&historico)?));
-            }
-            b"Tf" => {
-                eventos.push(EventoConteudo::Fonte(nome_operando_conteudo(&historico)?));
-            }
-            b"cs" | b"CS" => {
-                eventos.push(EventoConteudo::ColorSpace(nome_operando_conteudo(
-                    &historico,
-                )?));
-            }
-            _ => {}
-        }
-        historico.clear();
-    }
-    Ok(eventos)
+fn primeiro_nome_operando(operation: &lopdf::content::Operation) -> Result<Vec<u8>, CnisPdfError> {
+    let primeiro = operation
+        .operands
+        .first()
+        .ok_or_else(|| CnisPdfError::new("PDF malformado: operando de conteúdo ausente."))?;
+    let nome = primeiro
+        .as_name()
+        .map_err(|_| CnisPdfError::new("PDF malformado: operando de conteúdo inválido."))?;
+    Ok(nome.to_vec())
 }
 
 fn resolver_dicionario_recursos<'a>(
@@ -3664,6 +3662,7 @@ fn coletar_streams_recursos<'a>(
 struct EstadoRecursos<'a> {
     orcamento: &'a mut OrcamentoPdf,
     operacoes: usize,
+    tokens: usize,
     nos: usize,
 }
 
@@ -3764,10 +3763,23 @@ fn processar_stream_recursos<'a>(
     fontes_carregadas: &mut HashSet<Vec<u8>>,
     profundidade: usize,
 ) -> Result<(), CnisPdfError> {
-    let eventos = escanear_eventos_conteudo(bytes, &mut estado.operacoes)?;
-    for evento in eventos {
-        match evento {
-            EventoConteudo::Do(nome) => {
+    contar_tokens_conteudo_limitado(bytes, &mut estado.tokens)?;
+    let content = lopdf::content::Content::decode(bytes).map_err(|_| erro_conteudo_pdf())?;
+    estado.operacoes = estado.operacoes.saturating_add(content.operations.len());
+    if estado.operacoes > MAX_OPERACOES_CONTEUDO_PDF {
+        return Err(CnisPdfError::new(
+            "PDF excede o limite de operações de conteúdo.",
+        ));
+    }
+    for operation in &content.operations {
+        if operation.operands.len() > MAX_OPERANDOS_POR_OPERACAO {
+            return Err(CnisPdfError::new(
+                "PDF excede o limite de operandos por operação.",
+            ));
+        }
+        match operation.operator.as_str() {
+            "Do" => {
+                let nome = primeiro_nome_operando(operation)?;
                 let Some(recursos) = recursos else {
                     return Err(CnisPdfError::new("PDF com /XObject ausente em /Do."));
                 };
@@ -3807,7 +3819,8 @@ fn processar_stream_recursos<'a>(
                 }
                 resultado?;
             }
-            EventoConteudo::Fonte(nome) => {
+            "Tf" => {
+                let nome = primeiro_nome_operando(operation)?;
                 if !fontes_carregadas.contains(&nome) {
                     let Some(recursos) = recursos else {
                         return Err(CnisPdfError::new("PDF com /Font ausente em Tf."));
@@ -3824,7 +3837,8 @@ fn processar_stream_recursos<'a>(
                     cobrar_streams_recursos(doc, tamanhos, estado, objeto)?;
                 }
             }
-            EventoConteudo::ColorSpace(nome) => {
+            "cs" | "CS" => {
+                let nome = primeiro_nome_operando(operation)?;
                 if matches!(
                     nome.as_slice(),
                     b"DeviceGray" | b"DeviceRGB" | b"DeviceCMYK" | b"Pattern"
@@ -3841,6 +3855,7 @@ fn processar_stream_recursos<'a>(
                     .map_err(|_| CnisPdfError::new("PDF com cs/CS para ColorSpace inexistente."))?;
                 cobrar_streams_recursos(doc, tamanhos, estado, objeto)?;
             }
+            _ => {}
         }
     }
     Ok(())
@@ -3855,6 +3870,7 @@ fn validar_recursos_paginas(
     let mut estado = EstadoRecursos {
         orcamento,
         operacoes: 0,
+        tokens: 0,
         nos: 0,
     };
     for page_id in doc.get_pages().values() {
@@ -4018,22 +4034,18 @@ pub fn extrair_texto_pdf_base64(base64: &str) -> Result<ExtratoPdfCnis, CnisPdfE
     extrair_texto_pdf_base64_com_opcoes(base64, &OpcoesExtracaoPdf::default())
 }
 
-fn limitar_pool_rayon_do_lopdf() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        if std::env::var_os("RAYON_NUM_THREADS").is_none() {
-            std::env::set_var("RAYON_NUM_THREADS", "1");
-        }
-    });
-}
-
 /// Decodifica o payload base64 e extrai o texto das páginas do PDF,
 /// aplicando os limites informados em `opcoes` antes de decodificar/extrair.
+///
+/// Neste crate, `lopdf` é compilado com `default-features = false` (sem
+/// `rayon`). Consumidores externos cujo grafo de dependências unifique a
+/// feature `rayon` do `lopdf` devem configurar `RAYON_NUM_THREADS` na
+/// inicialização do binário, antes de criar threads, sem chamar
+/// `std::env::set_var` em código de biblioteca multithread.
 pub fn extrair_texto_pdf_base64_com_opcoes(
     base64: &str,
     opcoes: &OpcoesExtracaoPdf,
 ) -> Result<ExtratoPdfCnis, CnisPdfError> {
-    limitar_pool_rayon_do_lopdf();
     let codificado = base64.trim();
     if codificado.is_empty() {
         return Err(CnisPdfError::new("Arquivo PDF vazio."));
@@ -4189,5 +4201,55 @@ mod tests {
         };
         let erro = validar_predictor(&acima_limite).unwrap_err();
         assert!(erro.0.contains("predictor"));
+    }
+
+    #[test]
+    fn contar_tokens_conteudo_limita_operandos_colados_e_inline_images() {
+        let mut tokens = 0usize;
+        assert!(contar_tokens_conteudo_limitado(
+            b"BT /F1 12 Tf (Extrato CNIS 01/2024) Tj ET",
+            &mut tokens
+        )
+        .is_ok());
+        assert_eq!(tokens, 7);
+
+        let mut tokens_colados = 0usize;
+        assert!(contar_tokens_conteudo_limitado(b"/X1 0Do /F1 12Tf", &mut tokens_colados).is_ok());
+        assert_eq!(tokens_colados, 6);
+
+        let mut tokens_inline_valido = 0usize;
+        assert!(contar_tokens_conteudo_limitado(
+            b"BI /W 1 /H 1 /BPC 8 /CS /Gray ID A EI BT /F1 12 Tf (Extrato CNIS) Tj ET",
+            &mut tokens_inline_valido
+        )
+        .is_ok());
+
+        for caso in [
+            "0 ".repeat(MAX_TOKENS_CONTEUDO_PDF + 1).into_bytes(),
+            format!("[{}]", "0 ".repeat(MAX_TOKENS_CONTEUDO_PDF)).into_bytes(),
+            "() ".repeat(MAX_TOKENS_CONTEUDO_PDF + 1).into_bytes(),
+            "/A ".repeat(MAX_TOKENS_CONTEUDO_PDF + 1).into_bytes(),
+            "true".repeat(MAX_TOKENS_CONTEUDO_PDF + 1).into_bytes(),
+            "-1".repeat(MAX_TOKENS_CONTEUDO_PDF + 1).into_bytes(),
+            format!(
+                "BI /W 1 /H 1 /BPC 8 /CS /Gray ID (EI {} q",
+                "0 ".repeat(MAX_TOKENS_CONTEUDO_PDF + 1)
+            )
+            .into_bytes(),
+            format!(
+                "BI /W 1 /H 1 /BPC 8 /CS /Gray ID %EI {} q",
+                "0 ".repeat(MAX_TOKENS_CONTEUDO_PDF + 1)
+            )
+            .into_bytes(),
+            format!(
+                "BI /W 1 /H 1 /BPC 8 /CS /Gray ID <EI {} q",
+                "0 ".repeat(MAX_TOKENS_CONTEUDO_PDF + 1)
+            )
+            .into_bytes(),
+        ] {
+            let mut contador = 0usize;
+            let erro = contar_tokens_conteudo_limitado(&caso, &mut contador).unwrap_err();
+            assert!(erro.0.contains("limite de tokens"), "{}", erro.0);
+        }
     }
 }
