@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -1651,6 +1651,418 @@ pub fn fetch_djen_page(
                 return Err(DjenFetchError::novo(kind, erro.mensagem).com_tentativas(tentativa));
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Coletor multi-página por workspace (OAB/UF e/ou CNJ)
+// ---------------------------------------------------------------------
+
+/// Termo monitorado de um workspace para coleta multi-página no DJEN.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DjenWorkspaceTerm {
+    pub term_id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oab_number: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oab_uf: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_number: Option<String>,
+    #[serde(default = "default_scope_office")]
+    pub scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub private_owner_user_id: Option<String>,
+}
+
+impl DjenWorkspaceTerm {
+    /// Cria um termo de monitoramento por OAB/UF explícita.
+    pub fn oab(
+        term_id: impl Into<String>,
+        oab_number: impl Into<String>,
+        oab_uf: impl Into<String>,
+    ) -> Self {
+        Self {
+            term_id: term_id.into(),
+            name: String::new(),
+            oab_number: Some(oab_number.into()),
+            oab_uf: Some(oab_uf.into()),
+            process_number: None,
+            scope: default_scope_office(),
+            private_owner_user_id: None,
+        }
+    }
+
+    /// Cria um termo de monitoramento por número de processo (CNJ).
+    pub fn process(term_id: impl Into<String>, process_number: impl Into<String>) -> Self {
+        Self {
+            term_id: term_id.into(),
+            name: String::new(),
+            oab_number: None,
+            oab_uf: None,
+            process_number: Some(process_number.into()),
+            scope: default_scope_office(),
+            private_owner_user_id: None,
+        }
+    }
+
+    fn to_query(&self, start: &str, end: &str) -> Result<DjenQuery, String> {
+        if let Some(processo) = self
+            .process_number
+            .as_deref()
+            .map(digits_only)
+            .filter(|d| !d.is_empty())
+        {
+            if processo.len() != 20 {
+                return Err("Termo DJEN por processo exige CNJ com 20 dígitos.".to_string());
+            }
+            return Ok(DjenQuery::by_process(&processo, start, end));
+        }
+        let numero = self
+            .oab_number
+            .as_deref()
+            .map(digits_only)
+            .unwrap_or_default();
+        let uf = self
+            .oab_uf
+            .as_deref()
+            .map(|v| v.trim().to_ascii_uppercase())
+            .unwrap_or_default();
+        if !numero.is_empty() && uf.len() == 2 && uf.chars().all(|c| c.is_ascii_alphabetic()) {
+            return Ok(DjenQuery::by_oab(&numero, &uf, start, end));
+        }
+        Err("Termo DJEN inválido: informe OAB/UF válida ou CNJ de 20 dígitos.".to_string())
+    }
+}
+
+/// Opções do coletor multi-página por workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DjenWorkspaceCollectionOptions {
+    /// Data civil final (injetada; sem relógio global implícito).
+    pub end_date: DateOnly,
+    /// Instante ISO UTC registrado no marcador e na fila de falhas.
+    pub completed_at: String,
+    /// Override opcional `ATRIUM_DJEN_TRACKING_SINCE`.
+    pub tracking_since_env: Option<String>,
+    /// Orçamento de termos por execução (`None` usa `DJEN_TERM_BUDGET_PER_RUN`).
+    pub term_budget: Option<usize>,
+    /// Tamanho de página (`1..=100`).
+    pub page_size: usize,
+    /// Limite de páginas por termo (`1..=DJEN_MAX_PAGES`).
+    pub max_pages: usize,
+    /// Limite de itens por termo (`1..=DJEN_MAX_ITEMS_PER_TERM`).
+    pub max_items_per_term: usize,
+    /// Espaçamento injetável entre páginas de um mesmo termo (`ZERO` nos testes).
+    pub inter_page_delay: Duration,
+    /// Espaçamento injetável entre termos consecutivos (`ZERO` nos testes).
+    pub inter_term_delay: Duration,
+    /// Opções de tentativa/backoff/loopback para cada página.
+    pub fetch_options: DjenFetchOptions,
+}
+
+impl DjenWorkspaceCollectionOptions {
+    /// Cria opções padrão ancoradas na data e instante informados.
+    pub fn new(end_date: DateOnly, completed_at: impl Into<String>) -> Self {
+        Self {
+            end_date,
+            completed_at: completed_at.into(),
+            tracking_since_env: None,
+            term_budget: None,
+            page_size: DJEN_PAGE_SIZE_MAX as usize,
+            max_pages: DJEN_MAX_PAGES,
+            max_items_per_term: DJEN_MAX_ITEMS_PER_TERM,
+            inter_page_delay: Duration::ZERO,
+            inter_term_delay: Duration::ZERO,
+            fetch_options: DjenFetchOptions::default(),
+        }
+    }
+}
+
+/// Resumo de coleta de um termo individual dentro da rodada.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DjenTermCollectionSummary {
+    pub term_id: String,
+    pub pages_fetched: usize,
+    pub items_collected: usize,
+    pub raw_received: usize,
+    pub duplicates_skipped: usize,
+    pub truncated_by_page_limit: bool,
+    pub truncated_by_item_limit: bool,
+    pub failed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+}
+
+/// Resultado consolidado da coleta multi-página de um workspace no DJEN.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DjenWorkspaceCollectionOutcome {
+    pub window: DjenCaptureWindow,
+    pub date_window: DjenDateWindow,
+    pub selected_term_count: usize,
+    pub total_terms_available: usize,
+    pub communications: Vec<DjenCommunication>,
+    pub term_results: Vec<DjenTermCollectionSummary>,
+    pub failed_terms: Vec<DjenCaptureErrorEntry>,
+    pub next_cursor: usize,
+    pub full_cycle_completed: bool,
+    pub next_marker: DjenMarker,
+    pub total_pages_fetched: usize,
+    pub duplicates_skipped: usize,
+    pub partial: bool,
+}
+
+fn djen_communication_dedup_key(item: &DjenCommunication) -> String {
+    let id = item.id.trim();
+    if !id.is_empty() {
+        return format!("id:{id}");
+    }
+    let ext = item.external_id.trim();
+    if !ext.is_empty() {
+        return format!("ext:{ext}");
+    }
+    let payload = format!(
+        "{}|{}|{}|{}",
+        item.process_digits, item.available_at, item.communication_type, item.text
+    );
+    format!("sha256:{}", crate::hash::sha256_hex_texto(&payload))
+}
+
+fn build_failed_term_entry(
+    term: &DjenWorkspaceTerm,
+    date_window: &DjenDateWindow,
+    message: &str,
+    attempts: u32,
+    completed_at: &str,
+) -> DjenCaptureErrorEntry {
+    let oab_uf = term
+        .oab_uf
+        .as_deref()
+        .map(|v| v.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    let oab_number = term
+        .oab_number
+        .as_deref()
+        .map(digits_only)
+        .unwrap_or_default();
+    let process_number = term
+        .process_number
+        .as_deref()
+        .map(digits_only)
+        .filter(|v| v.len() == 20);
+    let registration = if !oab_uf.is_empty() && !oab_number.is_empty() {
+        format!("{oab_number}/{oab_uf}")
+    } else {
+        String::new()
+    };
+    let scope = if term.scope.trim().eq_ignore_ascii_case("private") {
+        "private".to_string()
+    } else {
+        default_scope_office()
+    };
+    DjenCaptureErrorEntry {
+        term_id: term.term_id.clone(),
+        oab_uf,
+        oab_number,
+        process_number,
+        name: term.name.clone(),
+        registration,
+        scope,
+        private_owner_user_id: term.private_owner_user_id.clone(),
+        window_start: Some(date_window.start.clone()),
+        window_end: Some(date_window.end.clone()),
+        message: normalize_capture_error_message(message, DJEN_CAPTURE_ERROR_MESSAGE_MAX),
+        attempts: attempts.max(1),
+        first_failed_at: Some(completed_at.to_string()),
+        last_failed_at: Some(completed_at.to_string()),
+    }
+}
+
+/// Coleta múltiplas páginas e múltiplos termos (OAB/UF e/ou CNJ) de um
+/// workspace no DJEN, sem marca d'água global:
+/// - resolve janela de 60 dias na primeira captura ou 2 dias na rotina;
+/// - respeita orçamento de termos, `DJEN_MAX_PAGES` e `DJEN_MAX_ITEMS_PER_TERM`;
+/// - deduplica comunicações por identificador estável dentro da rodada;
+/// - preserva itens já coletados e registra falhas parciais em `failed_terms`
+///   sem interromper os demais termos.
+pub fn collect_djen_workspace_terms(
+    client: &dyn HttpClient,
+    endpoint: Option<&str>,
+    terms: &[DjenWorkspaceTerm],
+    marker: Option<&DjenMarker>,
+    options: &DjenWorkspaceCollectionOptions,
+) -> DjenWorkspaceCollectionOutcome {
+    let window = resolve_djen_capture_window(marker, options.tracking_since_env.as_deref());
+    let date_window = djen_query_window(
+        options.end_date,
+        Some(i64::from(window.lookback_days)),
+        window.intimation_tracking_since.as_deref(),
+    );
+    let selection = select_djen_terms_for_run(terms, marker, options.term_budget);
+    let page_size = options.page_size.clamp(1, DJEN_PAGE_SIZE_MAX as usize);
+    let max_pages = options.max_pages.clamp(1, DJEN_MAX_PAGES);
+    let max_items_per_term = options.max_items_per_term.clamp(1, DJEN_MAX_ITEMS_PER_TERM);
+
+    let mut communications = Vec::new();
+    let mut seen_keys = HashSet::new();
+    let mut term_results = Vec::with_capacity(selection.terms.len());
+    let mut failed_terms = Vec::new();
+    let mut total_pages_fetched = 0usize;
+    let mut total_duplicates_skipped = 0usize;
+
+    for (term_idx, term) in selection.terms.iter().enumerate() {
+        if term_idx > 0 && !options.inter_term_delay.is_zero() {
+            std::thread::sleep(options.inter_term_delay);
+        }
+
+        let query = match term.to_query(&date_window.start, &date_window.end) {
+            Ok(q) => q,
+            Err(msg) => {
+                let normalized =
+                    normalize_capture_error_message(&msg, DJEN_CAPTURE_ERROR_MESSAGE_MAX);
+                failed_terms.push(build_failed_term_entry(
+                    term,
+                    &date_window,
+                    &normalized,
+                    1,
+                    &options.completed_at,
+                ));
+                term_results.push(DjenTermCollectionSummary {
+                    term_id: term.term_id.clone(),
+                    pages_fetched: 0,
+                    items_collected: 0,
+                    raw_received: 0,
+                    duplicates_skipped: 0,
+                    truncated_by_page_limit: false,
+                    truncated_by_item_limit: false,
+                    failed: true,
+                    error_message: Some(normalized),
+                });
+                continue;
+            }
+        };
+
+        let mut pages_fetched = 0usize;
+        let mut items_collected = 0usize;
+        let mut raw_received = 0usize;
+        let mut duplicates_skipped = 0usize;
+        let mut truncated_by_page_limit = false;
+        let mut truncated_by_item_limit = false;
+        let mut failed = false;
+        let mut error_message = None;
+
+        for page in 1..=max_pages {
+            if page > 1 && !options.inter_page_delay.is_zero() {
+                std::thread::sleep(options.inter_page_delay);
+            }
+            match fetch_djen_page(
+                client,
+                endpoint,
+                &query,
+                page,
+                page_size,
+                &options.fetch_options,
+            ) {
+                Ok(outcome) => {
+                    pages_fetched += 1;
+                    total_pages_fetched += 1;
+                    raw_received += outcome.raw_received;
+
+                    for item in outcome.page.items {
+                        if items_collected >= max_items_per_term {
+                            truncated_by_item_limit = true;
+                            break;
+                        }
+                        let key = djen_communication_dedup_key(&item);
+                        if seen_keys.insert(key) {
+                            communications.push(item);
+                            items_collected += 1;
+                        } else {
+                            duplicates_skipped += 1;
+                            total_duplicates_skipped += 1;
+                        }
+                    }
+
+                    if truncated_by_item_limit {
+                        break;
+                    }
+                    if outcome.raw_received == 0 {
+                        break;
+                    }
+                    if outcome.page.announced_count > 0
+                        && raw_received >= outcome.page.announced_count
+                    {
+                        break;
+                    }
+                    if outcome.raw_received < page_size {
+                        break;
+                    }
+                    if page == max_pages {
+                        truncated_by_page_limit = true;
+                    }
+                }
+                Err(err) => {
+                    let msg = normalize_capture_error_message(
+                        &err.message,
+                        DJEN_CAPTURE_ERROR_MESSAGE_MAX,
+                    );
+                    failed = true;
+                    error_message = Some(msg.clone());
+                    failed_terms.push(build_failed_term_entry(
+                        term,
+                        &date_window,
+                        &msg,
+                        err.attempts.unwrap_or(1),
+                        &options.completed_at,
+                    ));
+                    break;
+                }
+            }
+        }
+
+        term_results.push(DjenTermCollectionSummary {
+            term_id: term.term_id.clone(),
+            pages_fetched,
+            items_collected,
+            raw_received,
+            duplicates_skipped,
+            truncated_by_page_limit,
+            truncated_by_item_limit,
+            failed,
+            error_message,
+        });
+    }
+
+    let initial_capture_completed = selection.full_cycle_completed && failed_terms.is_empty();
+    let next_marker = next_djen_marker(
+        marker,
+        &options.completed_at,
+        Some(selection.next_cursor),
+        initial_capture_completed,
+    );
+    let partial = !failed_terms.is_empty()
+        || !selection.full_cycle_completed
+        || term_results
+            .iter()
+            .any(|t| t.truncated_by_page_limit || t.truncated_by_item_limit);
+
+    DjenWorkspaceCollectionOutcome {
+        window,
+        date_window,
+        selected_term_count: selection.terms.len(),
+        total_terms_available: terms.len(),
+        communications,
+        term_results,
+        failed_terms,
+        next_cursor: selection.next_cursor,
+        full_cycle_completed: selection.full_cycle_completed,
+        next_marker,
+        total_pages_fetched,
+        duplicates_skipped: total_duplicates_skipped,
+        partial,
     }
 }
 

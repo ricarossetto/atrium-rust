@@ -18,11 +18,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use zeroize::Zeroizing;
 
 use crate::cnj::{clean_cnj, format_cnj};
 use crate::dates::DateOnly;
@@ -1838,7 +1839,14 @@ pub fn search_datajud_processes_at(
 /// allowlist.
 pub fn fetch_datajud_public_key(client: &dyn HttpClient) -> Result<String, DataJudFlowError> {
     let request = build_datajud_key_page_request(None).map_err(erro_datajud_de_judicial)?;
-    let resposta = client.execute(&request).map_err(|erro| {
+    executar_busca_chave_datajud(client, &request)
+}
+
+fn executar_busca_chave_datajud(
+    client: &dyn HttpClient,
+    request: &HttpRequest,
+) -> Result<String, DataJudFlowError> {
+    let resposta = client.execute(request).map_err(|erro| {
         DataJudFlowError::novo(classe_erro_transporte(erro.codigo), erro.mensagem, &[])
     })?;
     if !resposta.is_success() {
@@ -1862,6 +1870,425 @@ pub fn fetch_datajud_public_key(client: &dyn HttpClient) -> Result<String, DataJ
         .com_status(resposta.status));
     }
     Ok(chave)
+}
+
+fn fetch_datajud_public_key_for_run(
+    client: &dyn HttpClient,
+    key_page_url: Option<&str>,
+    allow_loopback_http_for_tests: bool,
+) -> Result<String, DataJudFlowError> {
+    match key_page_url {
+        None => fetch_datajud_public_key(client),
+        Some(url_bruta) => {
+            let url = parse_url(url_bruta).ok_or_else(|| {
+                DataJudFlowError::novo(
+                    DataJudFlowErrorKind::Policy,
+                    "URL da página de chave DataJud inválida.",
+                    &[],
+                )
+            })?;
+            let loopback_ok = allow_loopback_http_for_tests
+                && url.scheme.eq_ignore_ascii_case("http")
+                && url.host.eq_ignore_ascii_case("127.0.0.1");
+            let official_ok = url.is_https() && url.host == DATAJUD_KEY_PAGE_HOST;
+            if (!official_ok && !loopback_ok) || url.username.is_some() || url.password.is_some() {
+                return Err(DataJudFlowError::novo(
+                    DataJudFlowErrorKind::Policy,
+                    "Endpoint de atualização de chave DataJud bloqueado por política.",
+                    &[],
+                ));
+            }
+            let req = HttpRequest::get(url.to_url_string())
+                .with_header("Accept", "text/html")
+                .with_header("User-Agent", USER_AGENT);
+            executar_busca_chave_datajud(client, &req)
+        }
+    }
+}
+
+/// Opções da coleta multi-lote DataJud.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataJudBatchOptions {
+    /// Tamanho de lote por alias (`1..=20`).
+    pub batch_size: usize,
+    /// Teto de processos por execução (`1..=250`; valores maiores são limitados a 250).
+    pub max_processes: usize,
+    /// Opções por consulta `_search` (tentativas, backoff, `size`/`from`).
+    pub search_options: DataJudSearchOptions,
+    /// Orçamento total de tempo da execução multi-lote.
+    pub max_run_duration: Duration,
+    /// Espaçamento injetável entre lotes consecutivos (`Duration::ZERO` nos testes).
+    pub inter_batch_delay: Duration,
+    /// Atualiza a chave pública via [`fetch_datajud_public_key`] no máximo 1 vez
+    /// caso algum lote receba HTTP `401`/`403`.
+    pub refresh_key_on_auth_error: bool,
+}
+
+impl Default for DataJudBatchOptions {
+    fn default() -> Self {
+        Self {
+            batch_size: DATAJUD_MAX_BATCH_SIZE,
+            max_processes: DATAJUD_MAX_PROCESSES_PER_RUN,
+            search_options: DataJudSearchOptions::default(),
+            max_run_duration: Duration::from_secs(120),
+            inter_batch_delay: Duration::ZERO,
+            refresh_key_on_auth_error: false,
+        }
+    }
+}
+
+/// Falha registrada para um lote específico (sem chave pública nem payload bruto).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataJudBatchFailure {
+    pub alias: String,
+    pub batch_index: usize,
+    pub process_count: usize,
+    pub processes: Vec<String>,
+    pub error: DataJudFlowError,
+}
+
+/// Resultado consolidado de uma coleta multi-lote DataJud.
+///
+/// Nunca expõe a chave pública (inicial ou atualizada).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataJudBatchOutcome {
+    pub requested_count: usize,
+    pub accepted_count: usize,
+    pub truncated_count: usize,
+    pub truncated: Vec<String>,
+    pub unmapped: Vec<String>,
+    pub batches_planned: usize,
+    pub batches_executed: usize,
+    pub batches_succeeded: usize,
+    pub batches_failed: usize,
+    pub restricted_count: usize,
+    pub shards_failed: usize,
+    pub hits: Vec<DataJudProcess>,
+    pub outcomes: Vec<DataJudSearchOutcome>,
+    pub failed_batches: Vec<DataJudBatchFailure>,
+    pub key_refresh_attempted: bool,
+    pub key_refreshed: bool,
+    pub budget_exhausted: bool,
+    pub partial: bool,
+}
+
+fn sanitizar_erro_datajud(mut erro: DataJudFlowError, segredos: &[&str]) -> DataJudFlowError {
+    erro.message = sanitize_error_message(&erro.message, segredos);
+    erro
+}
+
+fn dormir_com_deadline(atraso: Duration, deadline: Instant) -> bool {
+    let agora = Instant::now();
+    if agora >= deadline {
+        return false;
+    }
+    if atraso.is_zero() {
+        return true;
+    }
+    let restante = deadline.saturating_duration_since(agora);
+    if atraso > restante {
+        return false;
+    }
+    std::thread::sleep(atraso);
+    Instant::now() < deadline
+}
+
+/// Executa coleta multi-lote DataJud no endpoint oficial (`DATAJUD_API_BASE`),
+/// respeitando o teto de 250 processos, lotes de até 20 por alias, orçamento
+/// de tempo, `Retry-After` e atualização opcional única da chave em `401/403`.
+pub fn run_datajud_batch_collection(
+    client: &dyn HttpClient,
+    numbers: &[String],
+    api_key: &str,
+    options: &DataJudBatchOptions,
+) -> DataJudBatchOutcome {
+    run_datajud_batch_collection_internal(
+        client,
+        DATAJUD_API_BASE,
+        None,
+        false,
+        numbers,
+        api_key,
+        options,
+    )
+}
+
+/// Variante com base explícita e URL opcional de refresh de chave para testes
+/// locais em `127.0.0.1` (sem rede externa).
+pub fn run_datajud_batch_collection_at(
+    client: &dyn HttpClient,
+    api_base: &str,
+    key_page_url: Option<&str>,
+    allow_loopback_http_for_tests: bool,
+    numbers: &[String],
+    api_key: &str,
+    options: &DataJudBatchOptions,
+) -> DataJudBatchOutcome {
+    run_datajud_batch_collection_internal(
+        client,
+        api_base,
+        key_page_url,
+        allow_loopback_http_for_tests,
+        numbers,
+        api_key,
+        options,
+    )
+}
+
+fn run_datajud_batch_collection_internal(
+    client: &dyn HttpClient,
+    api_base: &str,
+    key_page_url: Option<&str>,
+    allow_loopback_http_for_tests: bool,
+    numbers: &[String],
+    api_key: &str,
+    options: &DataJudBatchOptions,
+) -> DataJudBatchOutcome {
+    let deadline = Instant::now()
+        .checked_add(options.max_run_duration)
+        .unwrap_or_else(Instant::now);
+    let max_processes = options
+        .max_processes
+        .clamp(1, DATAJUD_MAX_PROCESSES_PER_RUN);
+    let batch_size = options
+        .batch_size
+        .clamp(DATAJUD_MIN_BATCH_SIZE, DATAJUD_MAX_BATCH_SIZE);
+
+    let mut accepted = Vec::new();
+    let mut truncated = Vec::new();
+    let mut unmapped = Vec::new();
+    let mut seen_cnj = BTreeSet::new();
+
+    for raw in numbers {
+        let Some(digitos) = processo_digitos(raw) else {
+            unmapped.push(raw.clone());
+            continue;
+        };
+        if alias_for_process(&digitos).is_none() {
+            unmapped.push(digitos);
+            continue;
+        }
+        if !seen_cnj.insert(digitos.clone()) {
+            continue;
+        }
+        if accepted.len() < max_processes {
+            accepted.push(digitos);
+        } else {
+            truncated.push(digitos);
+        }
+    }
+
+    let (grouped, mut extra_unmapped) = group_datajud_queries(&accepted, batch_size);
+    unmapped.append(&mut extra_unmapped);
+
+    let mut work: Vec<(String, usize, Vec<String>)> = Vec::new();
+    for (alias, lotes) in grouped {
+        for (idx, lote) in lotes.into_iter().enumerate() {
+            work.push((alias.clone(), idx, lote));
+        }
+    }
+
+    let batches_planned = work.len();
+    let initial_key = Zeroizing::new(normalize_api_key(api_key));
+    let mut current_key = initial_key.clone();
+    let mut refreshed_key: Option<Zeroizing<String>> = None;
+
+    let mut key_refresh_attempted = false;
+    let mut key_refreshed = false;
+    let mut budget_exhausted = false;
+    let mut batches_executed = 0usize;
+    let mut batches_succeeded = 0usize;
+    let mut batches_failed = 0usize;
+    let mut restricted_count = 0usize;
+    let mut shards_failed = 0usize;
+    let mut hits = Vec::new();
+    let mut seen_hits = BTreeSet::new();
+    let mut outcomes = Vec::new();
+    let mut failed_batches = Vec::new();
+
+    let mut pending_wait = Duration::ZERO;
+
+    for (pos, (alias, batch_index, lote)) in work.into_iter().enumerate() {
+        if pos > 0 {
+            let wait = pending_wait.max(options.inter_batch_delay);
+            pending_wait = Duration::ZERO;
+            if !dormir_com_deadline(wait, deadline) {
+                budget_exhausted = true;
+                let segredos = coletar_segredos_datajud(
+                    initial_key.as_str(),
+                    refreshed_key.as_ref().map(|k| k.as_str()),
+                );
+                failed_batches.push(DataJudBatchFailure {
+                    alias,
+                    batch_index,
+                    process_count: lote.len(),
+                    processes: lote,
+                    error: sanitizar_erro_datajud(
+                        DataJudFlowError::novo(
+                            DataJudFlowErrorKind::Timeout,
+                            "Orçamento de tempo da coleta multi-lote DataJud esgotado antes do lote.",
+                            &segredos,
+                        ),
+                        &segredos,
+                    ),
+                });
+                batches_failed += 1;
+                continue;
+            }
+        } else if Instant::now() >= deadline {
+            budget_exhausted = true;
+            let segredos = coletar_segredos_datajud(
+                initial_key.as_str(),
+                refreshed_key.as_ref().map(|k| k.as_str()),
+            );
+            failed_batches.push(DataJudBatchFailure {
+                alias,
+                batch_index,
+                process_count: lote.len(),
+                processes: lote,
+                error: sanitizar_erro_datajud(
+                    DataJudFlowError::novo(
+                        DataJudFlowErrorKind::Timeout,
+                        "Orçamento de tempo da coleta multi-lote DataJud esgotado.",
+                        &segredos,
+                    ),
+                    &segredos,
+                ),
+            });
+            batches_failed += 1;
+            continue;
+        }
+
+        batches_executed += 1;
+        let mut attempt_result = search_datajud_processes_at(
+            client,
+            api_base,
+            &alias,
+            &lote,
+            current_key.as_str(),
+            &options.search_options,
+        );
+
+        let should_try_refresh = options.refresh_key_on_auth_error
+            && !key_refresh_attempted
+            && matches!(
+                attempt_result.as_ref().err().and_then(|e| e.status_code),
+                Some(401 | 403)
+            );
+
+        if should_try_refresh && Instant::now() < deadline {
+            key_refresh_attempted = true;
+            if let Ok(nova_chave_bruta) = fetch_datajud_public_key_for_run(
+                client,
+                key_page_url,
+                allow_loopback_http_for_tests,
+            ) {
+                let nova_chave = Zeroizing::new(normalize_api_key(&nova_chave_bruta));
+                if !nova_chave.is_empty() && nova_chave.as_str() != current_key.as_str() {
+                    current_key = nova_chave.clone();
+                    refreshed_key = Some(nova_chave);
+                    key_refreshed = true;
+                    attempt_result = search_datajud_processes_at(
+                        client,
+                        api_base,
+                        &alias,
+                        &lote,
+                        current_key.as_str(),
+                        &options.search_options,
+                    );
+                }
+            }
+        }
+
+        match attempt_result {
+            Ok(outcome) => {
+                batches_succeeded += 1;
+                restricted_count = restricted_count.saturating_add(outcome.result.restricted);
+                shards_failed = shards_failed.saturating_add(
+                    usize::try_from(outcome.result.shards_failed).unwrap_or(usize::MAX),
+                );
+                for hit in &outcome.result.hits {
+                    let dedup_key = if !hit.process_digits.is_empty() {
+                        hit.process_digits.clone()
+                    } else {
+                        hit.number.clone()
+                    };
+                    if seen_hits.insert(dedup_key) {
+                        hits.push(hit.clone());
+                    }
+                }
+                outcomes.push(outcome);
+            }
+            Err(err) => {
+                let segredos = coletar_segredos_datajud(
+                    initial_key.as_str(),
+                    refreshed_key.as_ref().map(|k| k.as_str()),
+                );
+                let sanitized = sanitizar_erro_datajud(err, &segredos);
+                if let Some(secs) = sanitized.retry_after_seconds {
+                    let max_wait = Duration::from_millis(options.search_options.retry_max_delay_ms);
+                    let requested = Duration::from_secs(secs);
+                    pending_wait = if max_wait.is_zero() {
+                        Duration::ZERO
+                    } else {
+                        requested.min(max_wait)
+                    };
+                }
+                if sanitized.kind == DataJudFlowErrorKind::Timeout && Instant::now() >= deadline {
+                    budget_exhausted = true;
+                }
+                batches_failed += 1;
+                failed_batches.push(DataJudBatchFailure {
+                    alias,
+                    batch_index,
+                    process_count: lote.len(),
+                    processes: lote,
+                    error: sanitized,
+                });
+            }
+        }
+    }
+
+    let partial = batches_failed > 0
+        || !truncated.is_empty()
+        || budget_exhausted
+        || outcomes.iter().any(|o| o.partial);
+
+    DataJudBatchOutcome {
+        requested_count: numbers.len(),
+        accepted_count: accepted.len(),
+        truncated_count: truncated.len(),
+        truncated,
+        unmapped,
+        batches_planned,
+        batches_executed,
+        batches_succeeded,
+        batches_failed,
+        restricted_count,
+        shards_failed,
+        hits,
+        outcomes,
+        failed_batches,
+        key_refresh_attempted,
+        key_refreshed,
+        budget_exhausted,
+        partial,
+    }
+}
+
+fn coletar_segredos_datajud<'a>(inicial: &'a str, atualizada: Option<&'a str>) -> Vec<&'a str> {
+    let mut segredos = Vec::new();
+    if !inicial.is_empty() {
+        segredos.push(inicial);
+    }
+    if let Some(chave) = atualizada {
+        if !chave.is_empty() && !segredos.contains(&chave) {
+            segredos.push(chave);
+        }
+    }
+    segredos
 }
 
 #[cfg(test)]
