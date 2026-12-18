@@ -78,12 +78,12 @@ bash scripts/ci.sh --fast
 
 | Área | Propriedade verificada |
 |---|---|
-| Sanitização | `sanitize_value`/`sanitize_state` nunca entram em pânico com JSON arbitrário, removem `__proto__`/`constructor`/`prototype` em qualquer profundidade, limitam arrays e são idempotentes |
+| Sanitização | `sanitize_value`/`sanitize_state` nunca entram em pânico com JSON arbitrário, removem `__proto__`/`constructor`/`prototype` em qualquer profundidade e são idempotentes; teste explícito de array com 10.001 itens (corta em 10.000) e de profundidade 13/14 (vira `null`) |
 | Validação | schema futuro (`> 12`) é `FutureSchema`; schema 0 normaliza para 1 e 1..12 é aceito; estado padrão schema 12 valida; chave perigosa aninhada é `Corrupted` |
-| CNJ | formatação preserva dígitos e é idempotente com 20 dígitos; números legados permanecem livres; descritor/validade coerentes; DV sintético estável |
+| CNJ | vetores fixos independentes (`0001234-18.2024.8.21.0001` válido, DV trocado inválido), além do proptest: formatação preserva dígitos e é idempotente com 20 dígitos; números legados permanecem livres; descritor/validade coerentes |
 | Privacidade | particular é visível só ao dono, nunca vira pendência de terceiros e processo particular bloqueia publicação de terceiro |
 | Merge | `dedupe_publications` é idempotente e nunca funde particulares de donos diferentes |
-| Busca | determinística; particular de outro dono não aparece; nome sob segredo não vaza; material de credencial é descartado |
+| Busca | determinística; particular de outro dono não aparece; nome sob segredo não vaza (consulta completa nem parcial); material de credencial (`api_key`, `token`) não é indexado pelo fluxo real de `search_state` |
 
 ### `atrium-storage`
 
@@ -103,7 +103,7 @@ bash scripts/ci.sh --fast
 | Decimal | parse/format roundtrip em 18 casas, formato brasileiro de 2 casas volta ao arredondado, parsing arbitrário nunca panica, aritmética exata de dinheiro e divisão por zero tipada |
 | Calendário | todas as funções públicas com strings arbitrárias nunca panicam; datas bissextas, mês anterior/seguinte e duração 30/360 conhecidas |
 | Fator previdenciário | alfa 0,31 homem / 0,26 mulher; mulher 60a/360m/Es24 => `0.5454`; tempo efetivo igual ao tempo (sem +5 anos); combinações inválidas são erro |
-| Cível/LC142 | smoke com casos sintéticos (válidos e inválidos) sem pânico e determinístico |
+| Cível/LC142 | smoke de não pânico e determinismo com casos sintéticos (válidos e inválidos); não verifica resultado numérico de um cálculo completo |
 
 ### `atrium-judicial`
 
@@ -111,7 +111,7 @@ bash scripts/ci.sh --fast
 |---|---|
 | Parsers/normalizadores | texto/HTML, CNJ, datas, DJEN, DataJud, eproc, Domicílio, PJe, mascaramento e sanitização de erro recebem strings/bytes/HTML/JSON arbitrários e nunca entram em pânico |
 | Guarda PJe | default-deny para POST desconhecido (`blocked_unknown_mutation_risk`), bloqueio de token mutante, aceita GET em origem confiável, recusa método/origem inválidos e exige flag para o helper local |
-| Domicílio | `dataFinalCiencia` vira `noticeDeadlineAt` e `prazo` vira referência da fonte; nunca cria `deadline`/`fatalDeadline`; lote conta recebidas/normalizadas/ignoradas |
+| Domicílio | `dataFinalCiencia` vira `noticeDeadlineAt` e `prazo` vira referência da fonte; cada um isolado não inventa o outro; nunca cria `deadline`/`fatalDeadline`; lote conta recebidas/normalizadas/ignoradas |
 | Sigilo | mascaramento de nome/documento não preserva o valor bruto; sinal de sigilo distingue nível 0 |
 
 ### `atrium-ui` (host)
@@ -119,7 +119,7 @@ bash scripts/ci.sh --fast
 | Área | Propriedade verificada |
 |---|---|
 | Escaping | `escape_html` neutraliza `<`, `>`, `"`, `'` e só deixa entidades conhecidas; payloads sintéticos não viram `<script>` no HTML |
-| Renderização | todas as 8 telas × temas × estados de carga (inclusive erro/409/401) renderizam sem pânico e de forma determinística; coleções vazias também |
+| Renderização | todas as 8 telas × temas × estados de carga (inclusive erro/409/401) renderizam sem pânico e de forma determinística; a tela ativa é conferida por `aria-current="page"` e pelo `<h1 id="page-title">` do conteúdo principal; coleções vazias também |
 | Instalação nova | `NEW_INSTALL` com integridade ok é sucesso (`ApiReady`, "instalação nova"), sem banner de degradação |
 | Fallback demo | API indisponível mantém a demonstração identificada e registra o motivo, sem presumir sucesso |
 | Segredo | busca de Processos não casa nome bruto nem parcial sob segredo; número/área continuam pesquisáveis |
@@ -153,8 +153,12 @@ mutações. Cada iteração cai em uma das oito seções (distribuição aproxim
    escapado, sem `<script>` injetado, `NEW_INSTALL` como sucesso.
 
 Em falha (ou pânico) o harness imprime seed, iteração, seção, entrada e motivo,
-e sai com código diferente de zero. O resumo final traz a contagem por seção.
-500 iterações rodam em cerca de 7 segundos nesta máquina (perfil `dev`).
+e sai com código diferente de zero. O resumo final traz a contagem por seção e
+**contadores de cobertura** (`fator_previdenciario_ok`, `mask_secret_checked`,
+`workspace_path_rejected`, `file_name_rejected`, `backup_tamper_rejected`,
+`pje_get_allowed`, `pje_blocked_mutation`, `ui_rendered`) que provam que os
+blocos de invariantes foram efetivamente alcançados. 500 iterações rodam em
+cerca de 8–9 segundos nesta máquina (perfil `dev`; máquina compartilhada varia).
 
 ## Benchmarks (`qa-bench`)
 
@@ -169,7 +173,9 @@ previdenciário, workspace resolve, migração no-op, backup cifrado
 (decrypt/parse), parser DJEN, parser DataJud e render do Dashboard.
 
 Saída em tabela legível ou `--json`; `--small` = 100 iterações e 5 de
-aquecimento. Números do perfil `dev` (debug, sem otimização) não representam a
+aquecimento. Os benchmarks novos validam a operação antes e durante a medição:
+`Err`/`false` aborta com diagnóstico em vez de cronometrar um caminho de erro
+mascarado. Números do perfil `dev` (debug, sem otimização) não representam a
 produção — use `--release` para criptografia. Os resultados observados são
 registrados no relatório da frente (`<workspace>/entregas/atrium-rust/QA2-RELATORIO.md`).
 
