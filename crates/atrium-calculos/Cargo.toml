@@ -19,6 +19,9 @@ serde_json = "1"
 thiserror = "2"
 time = { version = "0.3", features = ["std"] }
 unicode-normalization = "0.1"
+base64 = "0.23"
+calamine = { version = "0.24", features = ["dates"] }
+pdf-extract = "0.12"
 
 [dev-dependencies]
 proptest = "1"

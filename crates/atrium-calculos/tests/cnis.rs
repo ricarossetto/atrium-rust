@@ -267,7 +267,7 @@ fn cnis_planilha_csv_matches_senda_vectors() {
         false
     )
     .is_err());
-    // Lacuna declarada: XLSX em base64 não é suportado neste port.
+    // Base64 agora é lido (XLSX); este payload não é um ZIP válido.
     let xlsx = parse_cnis_planilha(
         &CnisPlanilhaInput {
             content: None,

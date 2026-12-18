@@ -23,6 +23,7 @@ pub mod cnis;
 pub mod cnis_extrato;
 pub mod cnis_pdf;
 pub mod cnis_planilha;
+pub mod cnis_xlsx;
 pub mod dados;
 pub mod decimal;
 pub mod indices;
