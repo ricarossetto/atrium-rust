@@ -1,0 +1,9 @@
+# Binários/recursos montados localmente (nunca versionar)
+resources/bin/atrium-server
+resources/bin/atrium-server.exe
+resources/app/
+ui-dist/
+
+# Saída do Tauri gerada no build
+src-tauri/gen/
+src-tauri/target/

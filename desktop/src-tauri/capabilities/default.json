@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Tela local de abertura do ATRIUM (origem tauri://localhost). A UI principal em http://127.0.0.1:<porta> não recebe IPC/capabilities do shell.",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}
