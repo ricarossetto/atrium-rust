@@ -24,14 +24,17 @@ pub struct HealthResponse {
 }
 
 impl HealthResponse {
-    /// `Some(true)` somente para armazenamento `READY`/`INITIALIZING`.
+    fn normalized_store_status(&self) -> Option<String> {
+        self.store_status
+            .as_deref()
+            .map(|status| status.trim().to_ascii_uppercase())
+    }
+
+    /// `Some(true)` para status de armazenamento aceitos como operacionais:
+    /// `READY`, `INITIALIZING` e `NEW_INSTALL` (instalação nova válida).
     pub fn store_ready(&self) -> Option<bool> {
-        self.store_status.as_deref().map(|status| {
-            matches!(
-                status.trim().to_ascii_uppercase().as_str(),
-                "READY" | "INITIALIZING"
-            )
-        })
+        self.normalized_store_status()
+            .map(|status| matches!(status.as_str(), "READY" | "INITIALIZING" | "NEW_INSTALL"))
     }
 
     /// `Some(true)` quando o backend informa `storeIntegrity: "ok"`.
@@ -41,7 +44,14 @@ impl HealthResponse {
             .map(|value| value.trim().eq_ignore_ascii_case("ok"))
     }
 
+    /// Instalação nova aceita: `ok=true`, `storeStatus=NEW_INSTALL` e
+    /// integridade ausente ou `ok` (nunca com integridade degradada).
+    pub fn is_new_install(&self) -> bool {
+        self.is_operational() && self.normalized_store_status().as_deref() == Some("NEW_INSTALL")
+    }
+
     /// Saúde operacional: `ok` verdadeiro e armazenamento não degradado.
+    /// `NEW_INSTALL` com integridade ok é sucesso de instalação nova, não erro.
     /// Campos ausentes (backend mínimo) não são tratados como falha, mas o
     /// rótulo da UI informa que o estado do armazenamento não foi informado.
     pub fn is_operational(&self) -> bool {
@@ -49,6 +59,8 @@ impl HealthResponse {
     }
 
     /// Detalhe legível quando `/api/health` não está operacional (nunca sucesso).
+    /// `ok=false`, `storeStatus` desconhecido/recuperação/versão incompatível e
+    /// `storeIntegrity` diferente de `ok` continuam sendo falha explícita.
     pub fn degradation_detail(&self) -> Option<String> {
         if !self.ok {
             return Some(
@@ -59,7 +71,9 @@ impl HealthResponse {
             let status = self.store_status.as_deref().unwrap_or("não informado");
             let integrity = self.store_integrity.as_deref().unwrap_or("não informada");
             return Some(format!(
-                "O backend respondeu /api/health com saúde degradada                  (storeStatus={status}, storeIntegrity={integrity}). A interface não presume                  estado operacional saudável nem grava dados."
+                "O backend respondeu /api/health com saúde degradada (storeStatus={status}, \
+                 storeIntegrity={integrity}). A interface não presume estado operacional \
+                 saudável nem grava dados."
             ));
         }
         None
@@ -116,7 +130,7 @@ impl StateSummary {
     pub fn is_unavailable_status(&self) -> bool {
         matches!(
             self.normalized_status().as_deref(),
-            Some("RECOVERY_REQUIRED") | Some("FUTURE_SCHEMA_ERROR")
+            Some("RECOVERY_REQUIRED") | Some("RECOVERY") | Some("FUTURE_SCHEMA_ERROR")
         )
     }
 }
@@ -290,12 +304,12 @@ pub fn parse_state_summary(body: &str) -> Result<StateSummary, ApiError> {
                 contacts: 0,
             });
         }
-        Some("RECOVERY_REQUIRED") | Some("FUTURE_SCHEMA_ERROR") => {
+        Some("RECOVERY_REQUIRED") | Some("RECOVERY") | Some("FUTURE_SCHEMA_ERROR") => {
             let status = state_status.clone().unwrap_or_default();
-            let default_message = if status == "RECOVERY_REQUIRED" {
-                "O ATRIUM encontrou um problema ao abrir os dados existentes. Nenhum dado foi sobrescrito."
-            } else {
+            let default_message = if status == "FUTURE_SCHEMA_ERROR" {
                 "Versão de dados incompatível com esta versão do ATRIUM."
+            } else {
+                "O ATRIUM encontrou um problema ao abrir os dados existentes. Nenhum dado foi sobrescrito."
             };
             return Ok(StateSummary {
                 state_status,
@@ -426,10 +440,46 @@ mod tests {
         assert!(detail.contains("RECOVERY_REQUIRED"));
         assert!(detail.contains("degraded"));
 
-        let new_install =
+        let new_install_ok =
+            parse_health(r#"{"ok":true,"storeStatus":"NEW_INSTALL","storeIntegrity":"ok"}"#)
+                .expect("JSON válido");
+        assert!(new_install_ok.is_operational());
+        assert!(new_install_ok.is_new_install());
+        assert!(new_install_ok.degradation_detail().is_none());
+        assert!(!should_use_demo(Some(&new_install_ok)));
+
+        let new_install_degraded =
             parse_health(r#"{"ok":true,"storeStatus":"NEW_INSTALL","storeIntegrity":"degraded"}"#)
                 .expect("JSON válido");
-        assert!(!new_install.is_operational());
+        assert!(!new_install_degraded.is_operational());
+        assert!(!new_install_degraded.is_new_install());
+        assert!(new_install_degraded
+            .degradation_detail()
+            .expect("detalhe")
+            .contains("NEW_INSTALL"));
+
+        for status in [
+            "RECOVERY_REQUIRED",
+            "RECOVERY",
+            "FUTURE_SCHEMA_ERROR",
+            "DESCONHECIDO",
+        ] {
+            let response = parse_health(&format!(
+                r#"{{"ok":true,"storeStatus":"{status}","storeIntegrity":"ok"}}"#
+            ))
+            .expect("JSON válido");
+            assert!(!response.is_operational(), "status {status} deve falhar");
+            assert!(response
+                .degradation_detail()
+                .expect("detalhe")
+                .contains(status));
+        }
+
+        let bad_integrity =
+            parse_health(r#"{"ok":true,"storeStatus":"READY","storeIntegrity":"degraded"}"#)
+                .expect("JSON válido");
+        assert!(!bad_integrity.is_operational());
+        assert!(bad_integrity.degradation_detail().is_some());
 
         let minimal = parse_health(r#"{"ok":true}"#).expect("JSON mínimo");
         assert!(minimal.is_operational());
@@ -511,6 +561,17 @@ mod tests {
             .as_deref()
             .expect("msg")
             .contains("problema"));
+
+        let recovery_short = parse_state_summary(
+            r#"{"stateStatus":"RECOVERY","state":null,"revision":null,"message":"recuperação necessária"}"#,
+        )
+        .expect("RECOVERY válido");
+        assert!(recovery_short.is_unavailable_status());
+        assert!(recovery_short
+            .message
+            .as_deref()
+            .expect("msg")
+            .contains("recuperação necessária"));
 
         let future = parse_state_summary(
             r#"{"stateStatus":"FUTURE_SCHEMA_ERROR","state":null,"revision":null,"recoveryDetails":{"message":"schema 13 > 12"}}"#,

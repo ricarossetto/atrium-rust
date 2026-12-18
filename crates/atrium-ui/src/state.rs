@@ -366,7 +366,7 @@ impl App {
         self.api.state = Some(summary);
         self.source = DataSource::Demo;
         match status.as_deref() {
-            Some("RECOVERY_REQUIRED") | Some("FUTURE_SCHEMA_ERROR") => {
+            Some("RECOVERY_REQUIRED") | Some("RECOVERY") | Some("FUTURE_SCHEMA_ERROR") => {
                 let label = status.as_deref().unwrap_or("estado indisponível");
                 let message = message
                     .unwrap_or_else(|| "sem mensagem detalhada".to_string())

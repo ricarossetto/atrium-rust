@@ -449,6 +449,15 @@ fn health_status_label(app: &App) -> String {
         .map(|value| format!(" · storeIntegrity={value}"))
         .unwrap_or_default();
     match app.api.health_ok {
+        Some(true)
+            if app
+                .api
+                .store_status
+                .as_deref()
+                .is_some_and(|status| status.trim().eq_ignore_ascii_case("NEW_INSTALL")) =>
+        {
+            format!("ok=true (instalação nova){store_status}{store_integrity}")
+        }
         Some(true) if app.api.store_status.is_some() => {
             format!("ok=true (operacional){store_status}{store_integrity}")
         }

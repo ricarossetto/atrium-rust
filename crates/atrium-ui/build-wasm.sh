@@ -55,6 +55,7 @@ EOF
   wasm-bindgen --target web --out-dir "$DIST_DIR" --out-name atrium_ui \
     "$REPO_ROOT/target/wasm32-unknown-unknown/release/atrium_ui.wasm"
   cp "$CRATE_DIR/styles.css" "$DIST_DIR/styles.css"
+  cp "$CRATE_DIR/assets/favicon.ico" "$DIST_DIR/favicon.ico"
   cp -R "$CRATE_DIR/assets/." "$DIST_DIR/assets/"
   cat > "$DIST_DIR/bootstrap.js" <<'EOF'
 import init from "./atrium_ui.js";
@@ -65,6 +66,7 @@ EOF
     -e '/data-trunk rel="rust"/d' \
     -e 's/<link data-trunk rel="css" href="styles.css">/<link rel="stylesheet" href="styles.css">/' \
     -e '/data-trunk rel="copy-dir"/d' \
+    -e '/data-trunk rel="copy-file"/d' \
     "$CRATE_DIR/index.html" > "$DIST_DIR/index.html"
   awk '
     {

@@ -2,7 +2,7 @@
 //! Cobrem navegação nas 8 telas, renderização, filtros, privacidade,
 //! estados de erro/409, cálculo e integridade dos assets do crate.
 
-use atrium_ui::api::{parse_state_summary, ApiError};
+use atrium_ui::api::{parse_health, parse_state_summary, should_use_demo, ApiError};
 use atrium_ui::model::{format_brl, DemoData, Treatment, DEMO_USER};
 use atrium_ui::render::{
     parse_contact_role, parse_publication_filter, parse_screen_key, parse_task_mode,
@@ -367,6 +367,72 @@ fn api_exibe_state_status_e_store_status_honestos() {
 }
 
 #[test]
+fn instalacao_nova_no_health_e_sucesso_sem_banner_de_erro() {
+    let health = parse_health(
+        r#"{"ok":true,"service":"atrium-api","storeStatus":"NEW_INSTALL","storeIntegrity":"ok"}"#,
+    )
+    .expect("JSON válido");
+    assert!(health.is_operational());
+    assert!(health.is_new_install());
+    assert!(health.degradation_detail().is_none());
+    assert!(!should_use_demo(Some(&health)));
+
+    let summary = parse_state_summary(
+        r#"{"stateStatus":"NEW_INSTALL","state":null,"revision":null,"schemaVersion":12,"dataVersion":12}"#,
+    )
+    .expect("NEW_INSTALL válido");
+    let mut app = App::default();
+    app.navigate(Screen::Integracoes);
+    app.api_health_recorded(health.is_operational());
+    app.api_health_details(health.store_status.clone(), health.store_integrity.clone());
+    app.api_authenticated();
+    app.api_state_loaded(summary);
+    assert_eq!(app.load, LoadState::ApiReady);
+    assert!(app.api.connected());
+    let html = render_app(&app);
+    assert!(html.contains("Backend conectado e autenticado"));
+    assert!(html.contains("stateStatus=NEW_INSTALL (instalação nova"));
+    assert!(html.contains("storeStatus=NEW_INSTALL"));
+    assert!(html.contains("storeIntegrity=ok"));
+    assert!(html.contains("ok=true (instalação nova)"));
+    assert!(!html.contains("Não foi possível carregar os dados do backend"));
+    assert!(!html.contains("saúde degradada"));
+    assert!(!html.contains("role=\"alert\""));
+
+    // Continua sendo erro: ok=false, recuperação/versão incompatível e integridade ruim.
+    for payload in [
+        r#"{"ok":false,"storeStatus":"NEW_INSTALL","storeIntegrity":"ok"}"#,
+        r#"{"ok":true,"storeStatus":"RECOVERY_REQUIRED","storeIntegrity":"ok"}"#,
+        r#"{"ok":true,"storeStatus":"RECOVERY","storeIntegrity":"ok"}"#,
+        r#"{"ok":true,"storeStatus":"FUTURE_SCHEMA_ERROR","storeIntegrity":"ok"}"#,
+        r#"{"ok":true,"storeStatus":"NEW_INSTALL","storeIntegrity":"degraded"}"#,
+    ] {
+        let health = parse_health(payload).expect("JSON válido");
+        assert!(
+            !health.is_operational(),
+            "payload deveria falhar: {payload}"
+        );
+        assert!(
+            !health.is_new_install(),
+            "payload não é instalação nova válida: {payload}"
+        );
+        assert!(health.degradation_detail().is_some());
+        let mut app = App::default();
+        app.navigate(Screen::Integracoes);
+        app.api_health_recorded(false);
+        app.api_health_details(health.store_status.clone(), health.store_integrity.clone());
+        app.report_error(
+            &health
+                .degradation_detail()
+                .expect("detalhe de falha de saúde"),
+        );
+        let html = render_app(&app);
+        assert!(html.contains("Não foi possível carregar os dados do backend"));
+        assert!(html.contains("role=\"alert\""));
+    }
+}
+
+#[test]
 fn tema_densidade_e_dados_sinteticos_identificados() {
     let mut app = App::default();
     assert_eq!(app.theme, Theme::Light);
@@ -453,6 +519,8 @@ fn assets_do_crate_tem_sprite_completo_e_configuracao_wasm() {
     let notice = include_str!("../NOTICE.md");
     let ofl_inter = include_str!("../assets/fonts/OFL-Inter.txt");
     let ofl_playfair = include_str!("../assets/fonts/OFL-PlayfairDisplay.txt");
+    let favicon_svg = include_str!("../assets/favicon.svg");
+    let favicon_ico = include_bytes!("../assets/favicon.ico");
 
     assert!(index.contains("lang=\"pt-BR\""));
     assert!(index.contains("name=\"viewport\""));
@@ -462,6 +530,11 @@ fn assets_do_crate_tem_sprite_completo_e_configuracao_wasm() {
     assert!(!index.contains("<script"));
     assert!(!index.contains("onclick="));
     assert!(!index.contains("style=\"position:absolute"));
+    assert!(index.contains("rel=\"icon\" href=\"assets/favicon.svg\""));
+    assert!(index.contains("href=\"assets/favicon.ico\""));
+    assert!(index.contains("data-trunk rel=\"copy-file\" href=\"assets/favicon.ico\""));
+    assert!(favicon_svg.contains("<svg"));
+    assert!(!favicon_ico.is_empty());
 
     for name in ICONES_USADOS {
         let symbol = format!("id=\"atrium-icon-{name}\"");
@@ -493,6 +566,8 @@ fn assets_do_crate_tem_sprite_completo_e_configuracao_wasm() {
     assert!(build_script.contains("bootstrap.js"));
     assert!(build_script.contains("--version"));
     assert!(build_script.contains("locked_wasm_bindgen_version"));
+    assert!(build_script.contains("favicon.ico"));
+    assert!(build_script.contains("/data-trunk rel=\"copy-file\"/d"));
     assert!(!build_script.contains("<script type=\"module\">import init"));
     assert!(!build_script.contains("</script>\\n"));
     assert!(!build_script.contains("import init from \"./atrium_ui.js\"; init();</script>"));
