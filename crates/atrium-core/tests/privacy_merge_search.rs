@@ -22,7 +22,8 @@ use atrium_core::privacy::{
 };
 use atrium_core::roles::{TeamRef, UserAccess};
 use atrium_core::search::{
-    contains_secret_material, search_state, SearchEntityType, SearchOptions, SearchScopeFilter,
+    build_search_entries, contains_secret_material, search_state, SearchEntityType, SearchOptions,
+    SearchScopeFilter,
 };
 use atrium_core::state::AppState;
 use atrium_core::CoreError;
@@ -501,6 +502,37 @@ fn merge_detalhado_json() {
     let plan = merge_pair(&eproc_client, &djen_record, "2026-09-29T12:00:00.000Z").expect("fusão");
     assert_eq!(plan.merged.client, "Cliente Teste");
 
+    // clientName segue a precedência de contato do Senda: eproc/curadoria vence
+    // e DJEN pode preencher clientName (o bloqueio DJEN é só para `client`).
+    let mut djen_with_name = djen_record.clone();
+    djen_with_name
+        .extra
+        .insert("clientName".into(), json!("Cliente Nome DJEN"));
+    let mut eproc_no_name = eproc("ref-name", &process, "2026-09-10", event, "Texto eproc.");
+    eproc_no_name.client = "Cliente Teste".into();
+    let plan =
+        merge_pair(&eproc_no_name, &djen_with_name, "2026-09-29T12:00:00.000Z").expect("fusão");
+    assert_eq!(
+        plan.merged.extra.get("clientName").and_then(|v| v.as_str()),
+        Some("Cliente Nome DJEN"),
+        "clientName ausente no keeper eproc é preenchido pelo perdedor DJEN"
+    );
+    let mut eproc_with_name = eproc_no_name.clone();
+    eproc_with_name
+        .extra
+        .insert("clientName".into(), json!("Cliente Nome eproc"));
+    let mut djen_named = djen_record.clone();
+    djen_named
+        .extra
+        .insert("clientName".into(), json!("Cliente Nome DJEN"));
+    let plan =
+        merge_pair(&djen_named, &eproc_with_name, "2026-09-29T12:00:00.000Z").expect("fusão");
+    assert_eq!(
+        plan.merged.extra.get("clientName").and_then(|v| v.as_str()),
+        Some("Cliente Nome eproc"),
+        "eproc vence DJEN no clientName"
+    );
+
     // Texto integral: longer-wins sem sobrescrever text do DJEN.
     let mut djen_short = djen("9002", &process, "2026-09-10", event, "Texto curto DJEN.");
     djen_short.extra.insert("fullText".into(), json!("parcial"));
@@ -809,6 +841,9 @@ fn synthetic_state() -> AppState {
         };
         contact.extra.insert("city".into(), json!("Ijuí"));
         contact
+            .extra
+            .insert("document".into(), json!("000.111.222-33"));
+        contact
     }];
     state.intimations = vec![
         {
@@ -864,7 +899,7 @@ fn synthetic_state() -> AppState {
                 description: "Conferência humana obrigatória".into(),
                 process: process_b.clone(),
                 status: "triagem".into(),
-                priority: "normal".into(),
+                priority: "urgentissima".into(),
                 active: true,
                 ..Tarefa::default()
             };
@@ -1412,6 +1447,7 @@ fn segredo_de_justica_mascara_nomes_partes_e_dados_sensiveis() {
         "domicilioMeta".into(),
         json!({"segredoJustica": true, "nivelSigilo": 2}),
     );
+    publication.treatment_note = Some("Nota sensível com nome Cliente Teste".into());
     assert!(publication_is_secret(&publication));
     assert!(extra_is_secret(&publication.extra));
     let masked_pub = mask_publication_secret(&publication).expect("mascarar publicação");
@@ -1422,6 +1458,11 @@ fn segredo_de_justica_mascara_nomes_partes_e_dados_sensiveis() {
     assert_eq!(masked_pub.event, "Decisão");
     assert_eq!(masked_pub.published_at, "2026-09-10");
     assert_eq!(masked_pub.treatment_status, TreatmentStatus::InReview);
+    assert_eq!(
+        masked_pub.treatment_note.as_deref(),
+        Some(SEGREDO_PLACEHOLDER),
+        "nota de tratamento é mascarada em segredo de justiça"
+    );
     assert_eq!(publication.title, "Intimação Cliente Teste");
 
     let masked_json = mask_secret_value(&json!({
@@ -1727,4 +1768,398 @@ proptest! {
         prop_assert_eq!(&second.merged, &first.merged);
         prop_assert_eq!(compute_identity(&first.merged).strong, compute_identity(&keeper).strong);
     }
+}
+
+#[test]
+fn busca_nao_vaza_metadados_de_documento_e_extras_de_registro_secreto() {
+    let process_number = cnj("0000006", "2026", "8", "21", "0001");
+    let mut state = AppState::default();
+    let mut secret_process = Processo {
+        id: "proc-doc-secret".into(),
+        number: process_number.clone(),
+        client: "Cliente Secreto Documento Teste".into(),
+        court: "TJRS".into(),
+        secrecy: true,
+        ..Processo::default()
+    };
+    secret_process
+        .extra
+        .insert("lastMovement".into(), json!("MovimentoSecretoUnicoTeste"));
+    secret_process
+        .extra
+        .insert("subject".into(), json!("AssuntoSecretoUnicoTeste"));
+    secret_process.extra.insert(
+        "movements".into(),
+        json!([{
+            "id": "mv-secret",
+            "description": "DescricaoMovimentoSecretaTeste",
+            "detail": "DetalheMovimentoSecretoTeste",
+            "complement": "ComplementoMovimentoSecretoTeste",
+            "date": "2026-09-01"
+        }]),
+    );
+    state.processes.push(secret_process);
+    state.documents.push(json!({
+        "id": "doc-secret",
+        "name": "laudo-secreto-unico.pdf",
+        "originalName": "laudo-secreto-unico.pdf",
+        "secrecy": true,
+        "ownerType": "process",
+        "ownerId": "proc-doc-secret",
+        "documentType": "TipoDocumentoSecretoUnicoTeste",
+        "documentDate": "2026-09-01",
+        "sourceDocumentId": "OrigemDocumentoSecretaTeste",
+        "metadata": {
+            "origin": "OrigemSecretaUnicaTeste",
+            "tags": ["TagSecretaUnicaTeste"],
+            "summary": "ResumoSecretoUnicoTeste",
+            "context": "ContextoSecretoUnicoTeste",
+            "entities": [{
+                "type": "organization",
+                "label": "ParteSecretaUnicaTeste",
+                "identifier": "DocumentoSecretoUnicoTeste"
+            }]
+        }
+    }));
+    let mut secret_publication = Publicacao {
+        id: "pub-secret-note".into(),
+        title: "Intimação sigilosa".into(),
+        text: "Teor sigiloso".into(),
+        restricted: true,
+        treatment_note: Some("NotaSecretaTratamentoTeste".into()),
+        ..Publicacao::default()
+    };
+    secret_publication.extra.insert(
+        "lastMovement".into(),
+        json!("MovimentoPublicacaoSecretoTeste"),
+    );
+
+    let masked_doc = mask_secret_value(&state.documents[0]);
+    assert_eq!(masked_doc["name"], json!(SEGREDO_PLACEHOLDER));
+    assert_eq!(
+        masked_doc["metadata"]["summary"],
+        json!(SEGREDO_PLACEHOLDER)
+    );
+    assert_eq!(
+        masked_doc["metadata"]["context"],
+        json!(SEGREDO_PLACEHOLDER)
+    );
+    assert_eq!(
+        masked_doc["metadata"]["tags"][0],
+        json!(SEGREDO_PLACEHOLDER)
+    );
+    assert_eq!(
+        masked_doc["metadata"]["entities"][0]["label"],
+        json!(SEGREDO_PLACEHOLDER)
+    );
+    assert_eq!(
+        masked_doc["metadata"]["entities"][0]["identifier"],
+        json!(SEGREDO_PLACEHOLDER)
+    );
+    assert_eq!(masked_doc["metadata"]["origin"], json!(SEGREDO_PLACEHOLDER));
+    assert_eq!(
+        masked_doc["metadata"]["entities"][0]["type"],
+        json!("organization")
+    );
+
+    let masked_process = mask_process_secret(&state.processes[0]).expect("mascarar processo");
+    assert_eq!(
+        masked_process.extra.get("lastMovement"),
+        Some(&json!(SEGREDO_PLACEHOLDER))
+    );
+    assert_eq!(
+        masked_process.extra.get("subject"),
+        Some(&json!(SEGREDO_PLACEHOLDER))
+    );
+    let masked_publication =
+        mask_publication_secret(&secret_publication).expect("mascarar publicação");
+    assert_eq!(
+        masked_publication.treatment_note.as_deref(),
+        Some(SEGREDO_PLACEHOLDER)
+    );
+    assert_eq!(
+        masked_publication.extra.get("lastMovement"),
+        Some(&json!(SEGREDO_PLACEHOLDER))
+    );
+
+    let manager_user = manager();
+    let teams: Vec<TeamRef> = Vec::new();
+    let options = SearchOptions {
+        user: Some(&manager_user),
+        teams: &teams,
+        now_ms: 0,
+        ..SearchOptions::default()
+    };
+    let secret_queries = [
+        "ResumoSecretoUnicoTeste",
+        "ContextoSecretoUnicoTeste",
+        "ParteSecretaUnicaTeste",
+        "DocumentoSecretoUnicoTeste",
+        "OrigemSecretaUnicaTeste",
+        "TagSecretaUnicaTeste",
+        "TipoDocumentoSecretoUnicoTeste",
+        "OrigemDocumentoSecretaTeste",
+        "MovimentoSecretoUnicoTeste",
+        "AssuntoSecretoUnicoTeste",
+        "DescricaoMovimentoSecretaTeste",
+        "DetalheMovimentoSecretoTeste",
+        "ComplementoMovimentoSecretoTeste",
+        "Cliente Secreto Documento Teste",
+    ];
+    for query in secret_queries {
+        let results = search_state(&state, query, &options);
+        assert!(
+            results.is_empty(),
+            "consulta secreta não pode vazar conteúdo: {query} -> {results:?}"
+        );
+    }
+    let public_results = search_state(&state, &process_number, &options);
+    assert!(
+        public_results
+            .iter()
+            .any(|result| result.entity_type == SearchEntityType::Process),
+        "número CNJ do processo secreto continua localizável"
+    );
+    let serialized = serde_json::to_string(&public_results).expect("json");
+    for secret in secret_queries {
+        assert!(!serialized.contains(secret), "resultado vazou {secret}");
+    }
+}
+
+#[test]
+fn escopo_particular_exclusivo_do_dono_mesmo_contra_criador_e_gestor() {
+    let alice = UserAccess::with_permissions("u-alice", "alice.teste", Vec::<String>::new());
+    let bob = UserAccess::with_permissions(
+        "u-bob",
+        "bob.teste",
+        ["finance.read", "finance.write", "office.manage"],
+    );
+    let manager_user = manager();
+    let teams: Vec<TeamRef> = Vec::new();
+    let now = 1_780_000_000_000i64;
+
+    let entry = LancamentoFinanceiro {
+        id: "fin-owner-alice".into(),
+        description: "Honorários sintéticos".into(),
+        amount: 100.0,
+        status: "pendente".into(),
+        scope: Some("private".into()),
+        private_owner_user_id: Some(alice.user_id.clone()),
+        created_by_user_id: Some(bob.user_id.clone()),
+        ..LancamentoFinanceiro::default()
+    };
+    assert!(can_access_financial_entry(&alice, &entry, &[], &teams, now));
+    assert!(
+        !can_access_financial_entry(&bob, &entry, &[], &teams, now),
+        "criador não acessa financeiro particular de outro dono"
+    );
+    assert!(
+        !can_access_financial_entry(&manager_user, &entry, &[], &teams, now),
+        "gestor não acessa financeiro particular alheio"
+    );
+    let entry_owner_alt = LancamentoFinanceiro {
+        owner_user_id: Some(alice.user_id.clone()),
+        private_owner_user_id: None,
+        ..entry.clone()
+    };
+    assert!(can_access_financial_entry(
+        &alice,
+        &entry_owner_alt,
+        &[],
+        &teams,
+        now
+    ));
+    assert!(!can_access_financial_entry(
+        &bob,
+        &entry_owner_alt,
+        &[],
+        &teams,
+        now
+    ));
+    assert!(!can_access_financial_entry(
+        &manager_user,
+        &entry_owner_alt,
+        &[],
+        &teams,
+        now
+    ));
+
+    let entry_creator_fallback = LancamentoFinanceiro {
+        id: "fin-creator-only".into(),
+        scope: Some("private".into()),
+        private_owner_user_id: None,
+        owner_user_id: None,
+        created_by_user_id: Some(bob.user_id.clone()),
+        ..entry.clone()
+    };
+    assert!(
+        can_access_financial_entry(&bob, &entry_creator_fallback, &[], &teams, now),
+        "createdByUserId é fallback quando não há dono particular declarado"
+    );
+    assert!(!can_access_financial_entry(
+        &alice,
+        &entry_creator_fallback,
+        &[],
+        &teams,
+        now
+    ));
+    assert!(!can_access_financial_entry(
+        &manager_user,
+        &entry_creator_fallback,
+        &[],
+        &teams,
+        now
+    ));
+
+    let calc = CalculoSalvo {
+        id: "calc-owner-alice".into(),
+        tipo: "civel".into(),
+        scope: Some("private".into()),
+        private_owner_user_id: Some(alice.user_id.clone()),
+        created_by_user_id: Some(bob.user_id.clone()),
+        created_by: Some("bob.teste".into()),
+        ..CalculoSalvo::default()
+    };
+    assert!(can_access_calculation(&alice, &calc, &[], &teams, now));
+    assert!(
+        !can_access_calculation(&bob, &calc, &[], &teams, now),
+        "criador não acessa cálculo particular de outro dono"
+    );
+    assert!(
+        !can_access_calculation(&manager_user, &calc, &[], &teams, now),
+        "gestor não acessa cálculo particular alheio"
+    );
+    let calc_owner_alt = CalculoSalvo {
+        owner_user_id: Some(alice.user_id.clone()),
+        private_owner_user_id: None,
+        ..calc.clone()
+    };
+    assert!(can_access_calculation(
+        &alice,
+        &calc_owner_alt,
+        &[],
+        &teams,
+        now
+    ));
+    assert!(!can_access_calculation(
+        &bob,
+        &calc_owner_alt,
+        &[],
+        &teams,
+        now
+    ));
+    assert!(!can_access_calculation(
+        &manager_user,
+        &calc_owner_alt,
+        &[],
+        &teams,
+        now
+    ));
+    let calc_creator_fallback = CalculoSalvo {
+        id: "calc-creator-only".into(),
+        scope: Some("private".into()),
+        private_owner_user_id: None,
+        owner_user_id: None,
+        created_by_user_id: Some(bob.user_id.clone()),
+        created_by: None,
+        ..calc.clone()
+    };
+    assert!(can_access_calculation(
+        &bob,
+        &calc_creator_fallback,
+        &[],
+        &teams,
+        now
+    ));
+    assert!(!can_access_calculation(
+        &alice,
+        &calc_creator_fallback,
+        &[],
+        &teams,
+        now
+    ));
+    assert!(!can_access_calculation(
+        &manager_user,
+        &calc_creator_fallback,
+        &[],
+        &teams,
+        now
+    ));
+}
+
+#[test]
+fn eventos_novos_excluem_segredo_tipado_e_publicacao_restrita() {
+    let mut restricted = Publicacao {
+        id: "djen:restricted".into(),
+        external_id: "djen:restricted".into(),
+        restricted: true,
+        ..Publicacao::default()
+    };
+    restricted.extra.insert("secrecy".into(), json!(false));
+    let mut secrecy = Publicacao {
+        id: "djen:secrecy".into(),
+        external_id: "djen:secrecy".into(),
+        secrecy: true,
+        ..Publicacao::default()
+    };
+    secrecy.extra.insert("restricted".into(), json!(false));
+    let normal = Publicacao {
+        id: "djen:normal".into(),
+        external_id: "djen:normal".into(),
+        ..Publicacao::default()
+    };
+    let records = vec![restricted, secrecy, normal];
+    let selected = select_new_publication_events(&records, &[], &[]);
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].id, "djen:normal");
+
+    let mut private = Publicacao {
+        id: "djen:private".into(),
+        scope: Some("private".into()),
+        private_owner_user_id: Some("u-owner".into()),
+        ..Publicacao::default()
+    };
+    private.extra.insert("restricted".into(), json!(false));
+    let private_records = [private];
+    let selected = select_new_publication_events(&private_records, &[], &[]);
+    assert!(selected.is_empty());
+}
+
+#[test]
+fn busca_cobre_digitos_de_documento_prioridade_e_dono_de_documento() {
+    let state = synthetic_state();
+    let owner_user = owner();
+    let teams: Vec<TeamRef> = Vec::new();
+    let options = options_for(&owner_user, &teams, 0);
+
+    let cpf_results = search_state(&state, "00011122233", &options);
+    assert!(
+        cpf_results
+            .iter()
+            .any(|result| result.entity_type == SearchEntityType::Contact),
+        "CPF/documento sem pontuação deve localizar o contato"
+    );
+    let priority_results = search_state(&state, "urgentissima", &options);
+    assert_eq!(
+        priority_results
+            .iter()
+            .filter(|result| result.entity_type == SearchEntityType::Task)
+            .map(|result| result.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["task-1"],
+        "prioridade tipada da tarefa deve ser indexada"
+    );
+
+    let entries = build_search_entries(&state, &options);
+    let document_entry = entries
+        .iter()
+        .find(|entry| entry.entity_type == SearchEntityType::Document)
+        .expect("documento indexado");
+    let owner_field = document_entry
+        .fields
+        .iter()
+        .find(|field| field.name == "owner")
+        .expect("campo owner preenchido fora de segredo");
+    assert_eq!(owner_field.value, state.processes[0].number);
+    assert!(owner_field.value.trim().len() > 10);
 }

@@ -19,6 +19,7 @@ use atrium_core::deadline::{
     SourceDeadlineDeclaration,
 };
 use atrium_core::entities::{Processo, Publicacao, Tarefa, TreatmentAction, TreatmentStatus};
+use atrium_core::privacy::can_write_financial;
 use atrium_core::roles::{
     factory_role, factory_roles, has_office_permission, legacy_role_to_office_role,
     resolve_office_permissions, TeamRef, UserAccess, OFFICE_PERMISSIONS,
@@ -28,8 +29,8 @@ use atrium_core::tasks::{
     apply_source_deadline_task_consolidation, apply_task_completion_treatment,
     has_source_owned_deadline as task_has_source_owned_deadline, is_source_deadline_task,
     is_untouched_source_task, plan_source_deadline_task_consolidation,
-    plan_task_completion_treatment, source_act_label, SOURCE_DEADLINE_CONSOLIDATION_REASON,
-    TASK_COMPLETION_TREATMENT_SOURCE,
+    plan_task_completion_treatment, source_act_label, task_source_freshness_ms,
+    SOURCE_DEADLINE_CONSOLIDATION_REASON, TASK_COMPLETION_TREATMENT_SOURCE,
 };
 use atrium_core::CoreError;
 use serde_json::json;
@@ -481,6 +482,10 @@ fn suspensoes_normalizam_deduplicam_limitam_e_consultam_janela() {
         normalize_suspension(&json!({"start": "2026-09-22", "end": "2026-09-21"}), 0).is_none()
     );
     assert!(normalize_suspension(&json!({"start": "2026-02-30"}), 0).is_none());
+    assert!(
+        normalize_suspension(&json!({"start": "2026-09-21", "end": "2026-02-30"}), 0).is_none(),
+        "validação do estado é mais estrita que a normalização do Senda para fim inválido"
+    );
     assert!(normalize_suspension(&json!({"start": "21/09/2026"}), 0).is_none());
     assert!(normalize_suspension(&json!(null), 0).is_none());
 
@@ -964,4 +969,163 @@ fn entidades_serializam_campos_principais_e_preservam_extensoes() {
     done.status = "concluida".into();
     assert!(done.is_done());
     assert!(done.is_terminal());
+}
+
+#[test]
+fn restore_preserva_inicio_e_mark_treated_idempotente() {
+    let mut publication = Publicacao {
+        id: "pub-4".into(),
+        unread: true,
+        ..Publicacao::default()
+    };
+    publication
+        .apply_treatment_action(
+            TreatmentAction::StartReview,
+            "Advogada Teste",
+            "2026-09-16T10:00:00.000Z",
+            None,
+        )
+        .expect("inicia análise");
+    publication
+        .apply_treatment_action(
+            TreatmentAction::Discard,
+            "Advogada Teste",
+            "2026-09-17T10:00:00.000Z",
+            Some("Duplicada"),
+        )
+        .expect("descarta");
+    publication
+        .apply_treatment_action(
+            TreatmentAction::Restore,
+            "Advogada Teste",
+            "2026-09-18T10:00:00.000Z",
+            None,
+        )
+        .expect("restaura");
+    assert_eq!(publication.treatment_status, TreatmentStatus::Untreated);
+    assert_eq!(
+        publication.treatment_started_at.as_deref(),
+        Some("2026-09-16T10:00:00.000Z"),
+        "Restore preserva quem/quando iniciou a análise, como no servidor do Senda"
+    );
+    assert_eq!(
+        publication.treatment_started_by.as_deref(),
+        Some("Advogada Teste")
+    );
+    assert_eq!(publication.discarded_at, None);
+    assert_eq!(publication.discarded_by, None);
+
+    // mark_treated em publicação já tratada, sem nota, é idempotente.
+    let mut treated = Publicacao {
+        id: "pub-5".into(),
+        treatment_status: TreatmentStatus::Treated,
+        treated_at: Some("2026-09-10T10:00:00.000Z".into()),
+        treated_by: Some("Advogada Teste".into()),
+        unread: true,
+        ..Publicacao::default()
+    };
+    treated
+        .apply_treatment_action(
+            TreatmentAction::MarkTreated,
+            "Outra Pessoa",
+            "2026-09-20T10:00:00.000Z",
+            None,
+        )
+        .expect("idempotente sem nota");
+    assert_eq!(treated.treatment_status, TreatmentStatus::Treated);
+    assert!(!treated.unread, "idempotente ao menos garante leitura");
+    assert_eq!(
+        treated.treated_at.as_deref(),
+        Some("2026-09-10T10:00:00.000Z"),
+        "não reescreve autoria/data do tratamento existente"
+    );
+    assert_eq!(treated.treated_by.as_deref(), Some("Advogada Teste"));
+
+    let before = treated.clone();
+    let error = treated
+        .apply_treatment_action(
+            TreatmentAction::MarkTreated,
+            "Outra Pessoa",
+            "2026-09-21T10:00:00.000Z",
+            Some("nota nova"),
+        )
+        .expect_err("nota em já tratada continua transição inválida");
+    assert!(matches!(error, CoreError::Treatment(_)));
+    assert_eq!(error.status_code(), 409);
+    assert_eq!(treated, before);
+
+    treated
+        .transition_treatment(
+            TreatmentStatus::Treated,
+            "Outra Pessoa",
+            "2026-09-22T10:00:00.000Z",
+        )
+        .expect("atalho tratada → tratada idempotente");
+    assert_eq!(treated.treatment_status, TreatmentStatus::Treated);
+}
+
+#[test]
+fn bloqueio_financeiro_por_plano_nega_escrita() {
+    let mut blocked = UserAccess::with_permissions(
+        "u-fin",
+        "financeiro.teste",
+        ["finance.write", "office.manage"],
+    );
+    assert!(can_write_financial(&blocked));
+    blocked.finance_blocked_by_plan = true;
+    assert!(
+        !can_write_financial(&blocked),
+        "financeBlockedByPlan nega escrita mesmo com finance.write/office.manage"
+    );
+    let factory = UserAccess::from_factory_role("u-fin2", "financeiro2.teste", "finance")
+        .expect("papel financeiro");
+    assert!(!factory.finance_blocked_by_plan);
+    assert!(can_write_financial(&factory));
+}
+
+#[test]
+fn tarefas_frescor_priorizado_e_apontamento_qualquer_bloqueiam_absorcao() {
+    let cnj = synthetic_cnj("0000003", "2026", "8", "21", "0001");
+    let mut publication = Publicacao {
+        id: "eproc:fresh".into(),
+        process: cnj,
+        source: "eproc".into(),
+        event: "Prazo em aberto".into(),
+        source_reported_at: Some("2026-09-28T10:00:00.000Z".into()),
+        source_collected_at: Some("2026-09-29T10:00:00.000Z".into()),
+        extra: [(
+            "sourceDeadlineChangedAt".to_string(),
+            json!("2026-09-20T10:00:00.000Z"),
+        )]
+        .into_iter()
+        .collect(),
+        ..Publicacao::default()
+    };
+    let task = source_task(
+        "task-fresh",
+        "2026-09-30",
+        "eproc:fresh",
+        "Prazo eproc — Prazo em aberto",
+    );
+    let freshness = task_source_freshness_ms(&task, Some(&publication));
+    assert_eq!(
+        freshness,
+        atrium_core::calendar::parse_iso_timestamp_ms("2026-09-20T10:00:00.000Z")
+            .expect("timestamp"),
+        "sourceDeadlineChangedAt tem prioridade sobre report/coleta mesmo sendo mais antigo"
+    );
+
+    let mut zero_log = task.clone();
+    zero_log
+        .extra
+        .insert("timeLogs".into(), json!([{"id": "log", "minutes": 0}]));
+    assert!(
+        !is_untouched_source_task(&zero_log),
+        "qualquer apontamento humano (mesmo zero minutos) tira da absorção"
+    );
+    // Garante que a publicação de teste permanece sem prazo operativo inventado.
+    assert_eq!(publication.deadline, None);
+    publication.source_reported_deadline_at = Some("2026-09-30".into());
+    let plan = plan_source_deadline_task_consolidation(&[task], &[publication]);
+    assert!(plan.groups.is_empty(), "uma única tarefa não forma família");
 }

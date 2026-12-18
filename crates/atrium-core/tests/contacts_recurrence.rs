@@ -612,3 +612,57 @@ fn edicao_de_serie_por_escopo_e_recusa_sem_mutacao() {
     assert!(!invalid_date.ok);
     assert_eq!(invalid_date.items, items);
 }
+
+#[test]
+fn following_preserva_patch_de_data_e_prazo_quando_mestre_nao_tem_campos() {
+    let master = json!({
+        "id": "mestra-sem-data",
+        "title": "Compromisso sem data",
+        "recurrence": {
+            "rule": {"frequency": "weekly", "interval": 1},
+            "seriesId": "mestra-sem-data",
+            "startDate": "2026-03-03"
+        }
+    });
+    let result = apply_recurrence_edit(
+        std::slice::from_ref(&master),
+        RecurrenceEditRequest {
+            master_id: "mestra-sem-data",
+            occurrence_date: "2026-03-10",
+            scope: "following",
+            patch: &json!({"date": "2026-03-15", "deadline": "2026-03-20"}),
+            remove: false,
+            new_rule: None,
+            new_series_id: Some("series-sem-data"),
+        },
+    );
+    assert!(result.ok);
+    let new_master = result
+        .items
+        .iter()
+        .find(|item| item["id"] == json!("series-sem-data"))
+        .expect("novo mestre");
+    assert_eq!(new_master["date"], json!("2026-03-15"));
+    assert_eq!(new_master["deadline"], json!("2026-03-20"));
+    assert!(new_master["deadline"].as_str().is_some());
+
+    let dated_master = series_master();
+    let dated_result = apply_recurrence_edit(
+        &[dated_master],
+        RecurrenceEditRequest {
+            master_id: "master-1",
+            occurrence_date: "2026-02-28",
+            scope: "following",
+            patch: &json!({"title": "Série dividida"}),
+            remove: false,
+            new_rule: None,
+            new_series_id: Some("series-dated"),
+        },
+    );
+    let dated_new = dated_result
+        .items
+        .iter()
+        .find(|item| item["id"] == json!("series-dated"))
+        .expect("novo mestre datado");
+    assert_eq!(dated_new["date"], json!("2026-02-28"));
+}

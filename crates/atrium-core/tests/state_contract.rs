@@ -6,6 +6,7 @@ use atrium_core::calculations::{
     compact_resultado, sanitize_calculation_record, sanitize_calculations, summarize_calculation,
     validate_calculation_record, MAX_CALCULATIONS, MAX_RECORD_CHARS,
 };
+use atrium_core::entities::TreatmentStatus;
 use atrium_core::state::{
     find_dangerous_key, sanitize_array, sanitize_state, sanitize_value, validate_state,
     validate_state_current, AppState, CURRENT_DATA_VERSION, CURRENT_RUNTIME_SCHEMA_VERSION,
@@ -519,4 +520,219 @@ proptest! {
             prop_assert_eq!(compactado["memoriaCompactada"].as_bool(), Some(true));
         }
     }
+}
+
+#[test]
+fn roundtrip_de_despesa_zero_concessao_numerica_e_tratamento_nulo() {
+    let mut value = minimal_state();
+    value["officeExpenses"] = json!([
+        {"id": "e1", "description": "Sintetica", "amount": 0, "status": "pendente"},
+        {"id": "e2", "description": "Sintetica valor", "amount": 12.5, "status": "pago"}
+    ]);
+    value["processes"] = json!([{
+        "id": "p1",
+        "number": "0000001-00.2026.8.21.0001",
+        "accessGrants": [{"userId": "u1", "expiresAt": 1_790_000_000_123_i64}]
+    }]);
+    value["intimations"] = json!([
+        {"id": "i-null", "treatmentStatus": null},
+        {"id": "i-absent"},
+        {"id": "i-ok", "treatmentStatus": "in_review"}
+    ]);
+    validate_state_current(&value).expect("estado schema 12 válido");
+
+    let state = AppState::from_current_value(&value).expect("deserialização tolerante");
+    assert_eq!(state.office_expenses[0].amount, 0.0);
+    assert_eq!(
+        state.processes[0].access_grants[0].expires_at.as_deref(),
+        Some("1790000000123")
+    );
+    assert_eq!(
+        state.intimations[0].treatment_status,
+        TreatmentStatus::Untreated
+    );
+    assert_eq!(
+        state.intimations[1].treatment_status,
+        TreatmentStatus::Untreated
+    );
+    assert_eq!(
+        state.intimations[2].treatment_status,
+        TreatmentStatus::InReview
+    );
+    let serialized = state.to_value().expect("serializar");
+    assert_eq!(serialized["officeExpenses"][0]["amount"], json!(0));
+    assert_eq!(serialized["officeExpenses"][1]["amount"], json!(12.5));
+    validate_state_current(&serialized).expect("round-trip revalidado");
+    let again = AppState::from_current_value(&serialized).expect("segunda desserialização");
+    assert_eq!(again.to_value().expect("serializar de novo"), serialized);
+
+    let mut invalid_status = value.clone();
+    invalid_status["intimations"] = json!([{"id": "i-bad", "treatmentStatus": "invalido"}]);
+    assert!(validate_state_current(&invalid_status).is_err());
+    assert!(AppState::from_current_value(&invalid_status).is_err());
+
+    let mut negative_amount = minimal_state();
+    negative_amount["officeExpenses"] = json!([
+        {"id": "e1", "description": "Sintetica", "amount": -1, "status": "pendente"}
+    ]);
+    assert!(validate_state_current(&negative_amount).is_err());
+}
+
+#[test]
+fn versao_de_schema_tolera_nulo_e_decimal_inteiro_como_o_senda() {
+    let mut state = minimal_state();
+    state["schemaVersion"] = Value::Null;
+    state["version"] = json!(12);
+    let summary = validate_state_current(&state).expect("nulo cai para version");
+    assert_eq!(summary.schema_version, 12);
+
+    let mut decimal_string = minimal_state();
+    decimal_string["schemaVersion"] = json!("12.0");
+    assert_eq!(
+        validate_state(&decimal_string, Some(12))
+            .expect("12.0 inteiro")
+            .schema_version,
+        12
+    );
+
+    let mut fractional = minimal_state();
+    fractional["schemaVersion"] = json!("12.5");
+    assert!(validate_state(&fractional, None).is_err());
+
+    let mut empty_without_expected = minimal_state();
+    empty_without_expected["schemaVersion"] = json!("");
+    assert_eq!(
+        validate_state(&empty_without_expected, None)
+            .expect("string vazia equivale a 0 e normaliza para 1")
+            .schema_version,
+        1
+    );
+}
+
+#[test]
+fn resumo_de_calculo_usa_fallback_nullish_e_vazio() {
+    let record = json!({
+        "id": "calc-fallback",
+        "tipo": "civel",
+        "titulo": "Cálculo sintético",
+        "entrada": {},
+        "resultado": {
+            "resumo": {"total": null, "liquido": "10.00", "rmi": "5.00"},
+            "atualizacaoAte": "",
+            "ultimaCompetencia": "2024-12",
+            "desligamento": "2024-11"
+        }
+    });
+    let summary = summarize_calculation(&record).expect("resumo");
+    assert_eq!(summary.valor, json!("10.00"));
+    assert_eq!(summary.referencia, json!("2024-12"));
+
+    let empty_total = json!({
+        "id": "calc-fallback-vazio",
+        "tipo": "civel",
+        "entrada": {},
+        "resultado": {"resumo": {"total": "   ", "rmi": "7.50"}}
+    });
+    let summary = summarize_calculation(&empty_total).expect("resumo vazio");
+    assert_eq!(summary.valor, json!("7.50"));
+
+    let zero_total = json!({
+        "id": "calc-fallback-zero",
+        "tipo": "civel",
+        "entrada": {},
+        "resultado": {"resumo": {"total": 0}}
+    });
+    let summary = summarize_calculation(&zero_total).expect("resumo zero");
+    assert_eq!(summary.valor, json!(0));
+}
+
+#[test]
+fn validacao_rejeita_mes_com_sinal_e_vinculo_financeiro_vazio() {
+    let mut state = minimal_state();
+    state["officeRecurringExpenses"] = json!([{
+        "id": "rec-1",
+        "description": "Aluguel sintético",
+        "amount": 100.0,
+        "dayOfMonth": 5,
+        "startMonth": "2026-+1",
+        "active": true
+    }]);
+    assert!(
+        validate_state_current(&state).is_err(),
+        "mês com sinal rejeitado"
+    );
+    for invalid_month in ["2026-00", "2026-13", "2026-1", "2026-aa"] {
+        state["officeRecurringExpenses"][0]["startMonth"] = json!(invalid_month);
+        assert!(
+            validate_state_current(&state).is_err(),
+            "mês inválido: {invalid_month}"
+        );
+    }
+    state["officeRecurringExpenses"][0]["startMonth"] = json!("2026-01");
+    assert!(validate_state_current(&state).is_ok());
+
+    let rule = json!({
+        "id": "rule-1",
+        "pattern": "tarifa sintética",
+        "direction": "out",
+        "linkId": "process:",
+        "tags": ["financeiro"]
+    });
+    let mut state = minimal_state();
+    state["officeImportRules"] = json!([rule]);
+    assert!(
+        validate_state_current(&state).is_err(),
+        "process: sem sufixo"
+    );
+    state["officeImportRules"][0]["linkId"] = json!("contact:");
+    assert!(
+        validate_state_current(&state).is_err(),
+        "contact: sem sufixo"
+    );
+    state["officeImportRules"][0]["linkId"] = json!("process:proc-1");
+    assert!(validate_state_current(&state).is_ok());
+}
+
+#[test]
+fn defaults_seguros_normalizam_configuracao_sem_perder_dados() {
+    let mut state = AppState {
+        configuration: json!({
+            "notificationAssignments": [
+                {"kind": "publication", "responsibles": "Advogada Teste, Outra Pessoa"},
+                {"kind": "task", "responsibles": [" Advogada Teste ", "", "Outra Pessoa"]}
+            ],
+            "integrations": [{"name": "DJEN / CNJ Oficial", "status": "Ativo"}]
+        }),
+        ..AppState::default()
+    };
+    state.apply_safe_defaults();
+    let assignments = state.configuration["notificationAssignments"]
+        .as_array()
+        .expect("atribuições");
+    assert_eq!(
+        assignments[0]["responsibles"],
+        json!(["Advogada Teste", "Outra Pessoa"])
+    );
+    assert_eq!(
+        assignments[1]["responsibles"],
+        json!(["Advogada Teste", "Outra Pessoa"])
+    );
+    let integrations = state.configuration["integrations"]
+        .as_array()
+        .expect("integrações");
+    assert_eq!(integrations.len(), 2);
+    assert_eq!(integrations[1]["name"], json!("INPI / RPI Marcas"));
+    assert_eq!(state.settings["documentLetterhead"], Value::Null);
+    assert_eq!(state.extra["documentTemplates"], json!([]));
+
+    // Integração INPI existente não é duplicada; demais dados são preservados.
+    let mut again = state.clone();
+    again.apply_safe_defaults();
+    assert_eq!(
+        again.configuration["integrations"]
+            .as_array()
+            .expect("integrações")
+            .len(),
+        2
+    );
 }
