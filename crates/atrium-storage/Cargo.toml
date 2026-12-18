@@ -9,3 +9,14 @@ repository.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+atrium-core = { path = "../atrium-core" }
+atrium-security = { path = "../atrium-security" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"
