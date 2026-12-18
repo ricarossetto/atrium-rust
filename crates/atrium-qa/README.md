@@ -32,8 +32,8 @@ cargo run --locked -p atrium-qa --bin qa-fuzz -- --iterations 1000 --seed 1
 cargo run -p atrium-qa --bin qa-fuzz -- --iterations 500 --seed 42
 
 # Benchmarks: amostra curta em tabela legível ou em JSON
-cargo run -p atrium-qa --bin qa-bench -- --small
-cargo run -p atrium-qa --bin qa-bench -- --iterations 1000 --warmup 50 --json
+cargo run --locked -p atrium-qa --bin qa-bench -- --small
+cargo run --locked -p atrium-qa --bin qa-bench -- --iterations 20 --warmup 5 --json
 
 # Para tempos representativos de criptografia, compile com otimização
 cargo run --release -p atrium-qa --bin qa-bench -- --small
@@ -63,6 +63,7 @@ bash scripts/ci.sh --fast
 | scrypt | perfil reduzido determinístico (poucas amostras) + **uma** amostra do perfil real `SENDA_PASSWORD` (hash/verify), sem enfraquecer a produção |
 | Política de senha | espelho das regras do Senda (10–128 unidades UTF-16, ao menos 3 grupos) |
 | Lock de instância | hash de caminho determinístico, normalização lexical e caminhos `lock`/`takeover` coerentes |
+| Cofre judicial (`judicial_credentials`) | selagem/abertura de cofre e registro único (`open_credential_record_for`), isolamento de `workspaceId`, adulteração de ciphertext/cabeçalho, rotação `reencrypt_credential_envelope`, redação de `Debug`/`Display`/`Serialize`, roundtrip e recusa estrita de `otpauth://` / `otpauth-migration://` (`vault_props.rs`) |
 
 ### `atrium-server`
 
@@ -72,6 +73,7 @@ bash scripts/ci.sh --fast
 | Decodificação | `decode_static_path` nunca entra em pânico e é idempotente quando aceita; `normalize_route` remove barras/backslash e é idempotente |
 | Schema | `schemaVersion`/`dataVersion` ≤ 12 aceitos; > 12 vira `FutureSchema` |
 | HTTP | schema futuro responde 422 `FUTURE_SCHEMA` (sem gravar); schema 12 responde 200; revisão divergente e `If-Match` errado respondem 409 `REVISION_CONFLICT`; estado não-objeto responde 400; sessão ausente 401 e CSRF ausente/errado 403; `ETag`/`If-None-Match` respondem 304 (forte e `W/`) só para o mesmo principal |
+| Cofre e diagnóstico | rotas `/api/judicial/credentials*` e `/api/judicial/collectors/diagnose` exigem sessão (401) e CSRF (403), gravam cofre cifrado em disco sem texto claro, verificam TOTP com anti-replay, executam diagnóstico em `dry_run: true` (sem rede externa) e interoperam com os parsers de `atrium-ui` (`server_ui_wave2_props.rs`); `Debug` de `UpsertCredentialInput` e `DiagnoseRequest` redige segredos |
 | Config | parsing de `ATRIUM_*` e aliases históricos do Senda, precedência, padrões e recusa de host/porta inválidos (em processo de teste isolado) |
 
 ### `atrium-core`
@@ -84,6 +86,7 @@ bash scripts/ci.sh --fast
 | Privacidade | particular é visível só ao dono, nunca vira pendência de terceiros e processo particular bloqueia publicação de terceiro |
 | Merge | `dedupe_publications` é idempotente e nunca funde particulares de donos diferentes |
 | Busca | determinística; particular de outro dono não aparece; nome sob segredo não vaza (consulta completa nem parcial); material de credencial (`api_key`, `token`) não é indexado pelo fluxo real de `search_state` |
+| Projeção multi-principal | `project_state_for_principal` gera saída sempre válida sob `validate_state`, determinística, sem vazamento de privado alheio/outra equipe/`captureSuppressed`/outro `workspaceId`/financeiro/segredos residuais (`projection_props.rs`); `merge_projected_write` preserva 100% dos registros ocultos (inclusive cálculos no teto `MAX_CALCULATIONS` e recusa fail-closed acima dele) e rejeita colisão de ID/CNJ (409), injeção financeira (403) e remoção de `audit` (403) |
 
 ### `atrium-storage`
 
@@ -103,7 +106,8 @@ bash scripts/ci.sh --fast
 | Decimal | parse/format roundtrip em 18 casas, formato brasileiro de 2 casas volta ao arredondado, parsing arbitrário nunca panica, aritmética exata de dinheiro e divisão por zero tipada |
 | Calendário | todas as funções públicas com strings arbitrárias nunca panicam; datas bissextas, mês anterior/seguinte e duração 30/360 conhecidas |
 | Fator previdenciário | alfa 0,31 homem / 0,26 mulher; mulher 60a/360m/Es24 => `0.5454`; tempo efetivo igual ao tempo (sem +5 anos); combinações inválidas são erro |
-| Cível/LC142 | smoke de não pânico e determinismo com casos sintéticos (válidos e inválidos); não verifica resultado numérico de um cálculo completo |
+| Cível/LC142 | smoke de não pânico e determinismo com casos sintéticos (válidos e inválidos); `build_previdenciario_calculation` e `calculate_case` (LC 142) determinísticos e sempre com `legal_validation_performed = false`; `coeficiente_progressivo` monotônico |
+| PDF/XLSX/Fábrica/CNIS | `extrair_texto_pdf_base64*`, `analisar_pdf_cnis_base64*`, `avaliar_qualidade_texto`, `matriz_de_base64`, `parse_cnis_xlsx_base64` (ZIP STORED sintético em Rust puro), `read_fabrica_envelope`, `describe_fabrica_error`, `validar_indice`/`validar_tipo_documento`, `map_fabrica_cnis_result` e `parse_cnis_extrato` sem pânico sob entradas malformadas/adversariais (`calculos_wave2_props.rs`) |
 
 ### `atrium-judicial`
 
@@ -123,42 +127,55 @@ bash scripts/ci.sh --fast
 | Instalação nova | `NEW_INSTALL` com integridade ok é sucesso (`ApiReady`, "instalação nova"), sem banner de degradação |
 | Fallback demo | API indisponível mantém a demonstração identificada e registra o motivo, sem presumir sucesso |
 | Segredo | busca de Processos não casa nome bruto nem parcial sob segredo; número/área continuam pesquisáveis |
+| Contratos Wave 2 | `CredentialMetadata` (aliases sem `duplicate field`), `PublicationDto` legado/mutado, `sanitize_qr_data_url` (aceita apenas `png`/`jpeg`/`gif`/`webp` em base64 estrito), `parse_totp_verify_response` fail-closed, `parse_collector_diagnose_response` (recusa HTML bruto), `parse_revoke_trusted_device`, `map_state_mutation_error`/ETag e redação de `Debug` em segredos (`server_ui_wave2_props.rs`) |
 
 ## Fuzz determinístico (`qa-fuzz`)
 
 Sem `libfuzzer`/AFL: um RNG SplitMix64 reproduzível gera as entradas e as
-mutações. Cada iteração cai em uma das oito seções (distribuição aproximada em
+mutações. Cada iteração cai em uma das doze seções (distribuição aproximada em
 100 baldes):
 
-1. **aes-gcm/json** (20) — roundtrip, determinismo de nonce explícito,
+1. **aes-gcm/json** (10) — roundtrip, determinismo de nonce explícito,
    unicidade de nonce de produção, mutação de um byte em `iv`/`tag`/`ciphertext`,
    chave errada, campos inválidos e parsing/decrypt de envelopes JSON
    arbitrários (`AesGcmPayload`, `StateEnvelope`, `LegacyTenantStateEnvelope`,
    `VersionedEnvelope`, `EncryptedBackup`) sem pânico;
-2. **static-path** (15) — resolução de estáticos com caminhos adversariais
+2. **static-path** (8) — resolução de estáticos com caminhos adversariais
    contra a árvore sintética, conferindo raiz/allowlist/conteúdo privado;
-3. **tokens-schema** (10) — revisão/ETag/base64url e validação de schema;
-4. **core-json** (15) — CNJ, sanitização/validação de estado JSON arbitrário
+3. **tokens-schema** (6) — revisão/ETag/base64url e validação de schema;
+4. **core-json** (8) — CNJ, sanitização/validação de estado JSON arbitrário
    (schema futuro recusado, sem chave perigosa sobrevivente), máscara de
    segredo e busca determinística;
-5. **storage-backup** (10) — workspace/nome de arquivo arbitrários, parsing e
+5. **storage-backup** (7) — workspace/nome de arquivo arbitrários, parsing e
    decifragem de backup JSON, criação/roundtrip/adulteração de backup sintético
    e migração cuja saída precisa validar no schema 12;
-6. **calculos-parse** (10) — decimal parse/format, calendário e fator
+6. **calculos-parse** (7) — decimal parse/format, calendário e fator
    previdenciário (alfa coerente com o sexo, sem +5 anos);
-7. **judicial-parsers** (12) — parsers/normalizadores judiciais com texto,
+7. **judicial-parsers** (8) — parsers/normalizadores judiciais com texto,
    HTML e JSON arbitrários; Domicílio sem converter ciência em prazo; guard
    PJe nega POST mutante;
-8. **ui-render** (8) — render de tela/estado sintéticos com texto arbitrário
-   escapado, sem `<script>` injetado, `NEW_INSTALL` como sucesso.
+8. **ui-render** (6) — render de tela/estado sintéticos com texto arbitrário
+   escapado, sem `<script>` injetado, `NEW_INSTALL` como sucesso;
+9. **core-projection** (12) — isolamento multi-principal em 6 papéis e 2 modos
+   (`enforced`/`shadow`), validade sob `validate_state`, roundtrip preservando
+   100% dos registros ocultos e recusa 409 em colisão de ID oculto;
+10. **security-vault** (8) — parsing adversarial de `otpauth://`/QR, abertura
+    de bytes arbitrários como cofre/registro, isolamento de `workspaceId` e
+    rotação de chave (`reencrypt_credential_envelope`);
+11. **calculos-wave2** (10) — PDF texto base64 e XLSX base64 adversariais com
+    limites de tamanho/páginas, além de Fábrica/CNIS sem pânico;
+12. **ui-contracts** (10) — `CredentialMetadata`, `PublicationDto`, QR data URL
+    estrita, `parse_totp_verify_response`, diagnóstico, trusted device e erros
+    ETag/409 sem pânico.
 
 Em falha (ou pânico) o harness imprime seed, iteração, seção, entrada e motivo,
 e sai com código diferente de zero. O resumo final traz a contagem por seção e
 **contadores de cobertura** (`fator_previdenciario_ok`, `mask_secret_checked`,
 `workspace_path_rejected`, `file_name_rejected`, `backup_tamper_rejected`,
-`pje_get_allowed`, `pje_blocked_mutation`, `ui_rendered`) que provam que os
-blocos de invariantes foram efetivamente alcançados. 500 iterações rodam em
-cerca de 8–9 segundos nesta máquina (perfil `dev`; máquina compartilhada varia).
+`pje_get_allowed`, `pje_blocked_mutation`, `ui_rendered`,
+`projection_roundtrip_ok`, `projection_attack_blocked`, `vault_rotated_ok`,
+`pdf_or_xlsx_ok`, `ui_contract_checked`) que provam que os
+blocos de invariantes foram efetivamente alcançados.
 
 ## Benchmarks (`qa-bench`)
 
@@ -170,14 +187,23 @@ travessia negada), validação de schema, sanitização/validação de estado,
 privacidade (pendências e acesso a particular), busca full-text, CNJ
 (descrever/formatar), calendário (somar dias e derivar publicação), fator
 previdenciário, workspace resolve, migração no-op, backup cifrado
-(decrypt/parse), parser DJEN, parser DataJud e render do Dashboard.
+(decrypt/parse), parser DJEN, parser DataJud, render do Dashboard e, na Wave 2:
+projeção/mesclagem em estado grande (`core_projection_large`,
+`core_projection_merge_large`), cofre judicial (`vault_seal_bytes`,
+`vault_open_bytes`, `vault_reencrypt`), extração sintética PDF/XLSX
+(`calc_pdf_extract_synthetic`, `calc_xlsx_parse_synthetic`), motor
+previdenciário/LC 142 (`calc_previdenciario_build`, `calc_lc142_case`) e
+parsers de contrato da UI (`ui_parse_credentials`, `ui_parse_diagnose`,
+`ui_parse_state_large`).
 
 Saída em tabela legível ou `--json`; `--small` = 100 iterações e 5 de
 aquecimento. Os benchmarks novos validam a operação antes e durante a medição:
 `Err`/`false` aborta com diagnóstico em vez de cronometrar um caminho de erro
 mascarado. Números do perfil `dev` (debug, sem otimização) não representam a
 produção — use `--release` para criptografia. Os resultados observados são
-registrados no relatório da frente (`<workspace>/entregas/atrium-rust/QA2-RELATORIO.md`).
+registrados no relatório da frente
+(`<workspace>/entregas/atrium-rust/QA-WAVE2-RELATORIO.md`, além do histórico em
+`QA2-RELATORIO.md`).
 
 ## Estrutura
 
@@ -186,23 +212,28 @@ crates/atrium-qa/
 ├── Cargo.toml
 ├── README.md
 ├── src/
-│   ├── lib.rs            # geradores, fixture e tipos de apoio
-│   ├── rng.rs            # SplitMix64 determinístico
-│   ├── corpus.rs         # caminhos/envelopes/schema/texto/JSON sintéticos
-│   ├── static_fixture.rs  # árvore de estáticos + invariantes de resolução
+│   ├── lib.rs                 # geradores, fixture e tipos de apoio
+│   ├── rng.rs                 # SplitMix64 determinístico
+│   ├── corpus.rs              # caminhos/envelopes/schema/texto/JSON sintéticos
+│   ├── static_fixture.rs      # árvore de estáticos + invariantes de resolução
+│   ├── wave2_fixtures.rs      # fixtures sintéticas da Wave 2 (ZIP STORED/PDF/cofre/projeção)
 │   └── bin/
 │       ├── qa-fuzz.rs
 │       └── qa-bench.rs
 └── tests/
-    ├── security_props.rs # proptest/invariantes de atrium-security
-    ├── server_props.rs   # proptest/invariantes de atrium-server
-    ├── server_config.rs  # parsing de ambiente (processo isolado)
-    ├── http_contract.rs  # contrato HTTP com portas em memória
-    ├── core_props.rs     # estado/CNJ/privacidade/merge/busca do atrium-core
-    ├── storage_props.rs  # store/backup/quarentena do atrium-storage
-    ├── calculos_props.rs # decimal/calendário/fator previdenciário
-    ├── judicial_props.rs # parsers judiciais e guarda PJe
-    └── ui_props.rs       # escaping/render/estados da UI no host
+    ├── security_props.rs      # proptest/invariantes de atrium-security
+    ├── vault_props.rs         # cofre judicial (seal/open/rotação/redação/otpauth)
+    ├── server_props.rs        # proptest/invariantes de atrium-server
+    ├── server_config.rs       # parsing de ambiente (processo isolado)
+    ├── http_contract.rs       # contrato HTTP com portas em memória
+    ├── server_ui_wave2_props.rs # cofre/diagnóstico HTTP + contratos/redação de atrium-ui
+    ├── core_props.rs          # estado/CNJ/privacidade/merge/busca do atrium-core
+    ├── projection_props.rs    # projeção multi-principal e guarda de escrita
+    ├── storage_props.rs       # store/backup/quarentena do atrium-storage
+    ├── calculos_props.rs      # decimal/calendário/fator previdenciário
+    ├── calculos_wave2_props.rs # PDF/XLSX/Fábrica/CNIS/previdenciário/LC 142
+    ├── judicial_props.rs      # parsers judiciais e guarda PJe
+    └── ui_props.rs            # escaping/render/estados da UI no host
 ```
 
 ## Limites e lacunas
@@ -215,11 +246,16 @@ crates/atrium-qa/
 - Sem oráculo JavaScript: os vetores de referência vêm dos testes/docs do
   próprio workspace; comparação direta com o Senda fica para quando o Node for
   aceitável no CI (hoje o produto é Rust puro).
+- Sem testes de navegador/DOM real nem rede/portais externos; diagnósticos de
+  coletores em `atrium-qa` exercitam `dry_run: true`.
 - Benchmarks usam `std::time::Instant` (resolução de nanossegundos, mas ruído de
   máquina compartilhada); não substituem medições estatísticas do `criterion`.
 - `scrypt` no perfil real é caro em debug: os testes usam perfil reduzido para
   as propriedades e uma única amostra do perfil de produção.
 - O storage usa AES-GCM (rápido); os testes de backup/restauração usam
   diretórios temporários e chaves sintéticas, sem scrypt no caminho.
+- `docs/TESTING.md` não é editado por esta frente (fora do escopo exclusivo);
+  a atualização da frase sobre falta de fuzz/bench do cofre judicial fica
+  pendente para sincronização de docs.
 - A execução longa opcional no Colab segue o protocolo de `docs/COLAB.md`; o
   fuzz e os benchmarks são rápidos o suficiente para rodar localmente.

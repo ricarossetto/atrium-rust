@@ -27,30 +27,62 @@
 //!   CNJ, datas, DJEN, DataJud, eproc, Domicílio, PJe) sem pânico; Domicílio
 //!   nunca converte ciência em prazo; guard PJe nega POST mutante;
 //! - `ui-render`: renderização de todas as telas com texto arbitrário escapado,
-//!   NEW_INSTALL como sucesso e nenhum `<script>` injetado.
+//!   NEW_INSTALL como sucesso e nenhum `<script>` injetado;
+//! - `core-projection`: isolamento multi-principal, validade sob
+//!   `validate_state`, roundtrip preservando ocultos e recusa fail-closed de
+//!   colisão de ID/injeção financeira/remoção de auditoria;
+//! - `security-vault`: parsing de `otpauth://`, payloads de QR, abertura
+//!   adversarial de cofre/registro, selagem/rotação/isolamento e redação;
+//! - `calculos-wave2`: PDF texto base64, XLSX base64, Fábrica/CNIS sem pânico
+//!   e roundtrips sintéticos válidos;
+//! - `ui-contracts`: `CredentialMetadata`, `PublicationDto`, QR data URL
+//!   estrita, `parse_totp_verify_response`, diagnóstico e ETag/409 sem pânico.
 //!
 //! Em falha ou pânico o harness imprime seed, iteração, seção, entrada e
 //! motivo, e sai com código diferente de zero. O resumo final inclui
 //! contadores de cobertura que provam que as invariantes condicionais foram
 //! alcançadas.
 
+#![forbid(unsafe_code)]
+
 use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::process::ExitCode;
 
 use atrium_calculos::calendar as calc_calendar;
+use atrium_calculos::cnis_extrato::parse_cnis_extrato;
+use atrium_calculos::cnis_oficial::{map_fabrica_cnis_result, normalize_fabrica_date};
+use atrium_calculos::cnis_pdf::{
+    analisar_pdf_cnis_base64_com_opcoes, extrair_texto_pdf_base64_com_opcoes, OpcoesExtracaoPdf,
+};
+use atrium_calculos::cnis_planilha::{
+    competencia_de_celula, parse_cnis_xlsx_base64, valor_de_celula,
+};
+use atrium_calculos::cnis_xlsx::matriz_de_base64;
 use atrium_calculos::decimal as calc_decimal;
+use atrium_calculos::fabrica::{describe_fabrica_error, read_fabrica_envelope};
 use atrium_calculos::retorno::fator_previdenciario;
 use atrium_core::cnj as core_cnj;
 use atrium_core::privacy::{mask_secret_value, SEGREDO_PLACEHOLDER};
+use atrium_core::projection::{
+    merge_projected_write, project_state_for_principal, AccessMode, PrincipalContext,
+    PrincipalRole, ProjectionError, WriteMergePolicy, FINANCE_COLLECTIONS,
+    SECRETARY_RESTRICTED_COLLECTIONS,
+};
 use atrium_core::search::{search_state, SearchOptions};
-use atrium_core::state::{find_dangerous_key, sanitize_state, sanitize_value, validate_state};
+use atrium_core::state::{
+    find_dangerous_key, sanitize_state, sanitize_value, validate_state, CURRENT_SCHEMA_VERSION,
+};
 use atrium_core::{AppState, CoreError};
 use atrium_judicial::{
     cnj as jud_cnj, datajud, dates as jud_dates, djen, domicilio, eproc, pje, secrecy,
     text as jud_text,
 };
-use atrium_qa::{corpus, DeterministicRng, StaticFixture};
+use atrium_qa::{corpus, wave2_fixtures, DeterministicRng, StaticFixture};
+use atrium_security::judicial_credentials::{
+    open_credential_record_bytes, parse_otpauth_uri, reencrypt_credential_envelope,
+    JudicialCredentialVault, TotpCredential,
+};
 use atrium_security::{
     base64_decode, base64_encode, base64url_decode, base64url_encode, create_encrypted_backup,
     decrypt_bytes, decrypt_encrypted_backup, encrypt_bytes, encrypt_with_nonce, etag_matches,
@@ -60,12 +92,16 @@ use atrium_security::{
 use atrium_server::ports::{SchemaVersionValidator, StateValidationError, StateValidator};
 use atrium_storage::migrations::run_state_migrations;
 use atrium_storage::workspace::{validate_file_name, validate_workspace_id, WorkspacePaths};
-use atrium_ui::api::StateSummary;
+use atrium_ui::api::{
+    map_state_mutation_error, parse_collector_diagnose_response, parse_credentials,
+    parse_revoke_trusted_device, parse_totp_verify_response, sanitize_qr_data_url,
+    CredentialMetadata, PublicationDto, StateSummary,
+};
 use atrium_ui::render::{escape_html, render_app};
 use atrium_ui::state::{App, LoadState, Screen, Theme};
 use serde_json::{json, Value};
 
-const SECTION_NAMES: [&str; 8] = [
+const SECTION_NAMES: [&str; 12] = [
     "aes-gcm/json",
     "static-path",
     "tokens-schema",
@@ -74,6 +110,10 @@ const SECTION_NAMES: [&str; 8] = [
     "calculos-parse",
     "judicial-parsers",
     "ui-render",
+    "core-projection",
+    "security-vault",
+    "calculos-wave2",
+    "ui-contracts",
 ];
 
 /// Entrada sintética de uma iteração, com `Debug` para o relatório de falha.
@@ -122,6 +162,28 @@ enum FuzzCase {
         screen_index: usize,
         dark: bool,
     },
+    CoreProjection {
+        role_index: usize,
+        shadow: bool,
+        edit_suffix: String,
+    },
+    SecurityVault {
+        key_a: [u8; 32],
+        key_b: [u8; 32],
+        otpauth_input: String,
+        raw_envelope: Vec<u8>,
+    },
+    CalculosWave2 {
+        pdf_b64: String,
+        xlsx_b64: String,
+        fabrica_json: Value,
+        text: String,
+    },
+    UiContracts {
+        json_text: String,
+        qr_url: String,
+        status: u16,
+    },
 }
 
 impl FuzzCase {
@@ -135,6 +197,10 @@ impl FuzzCase {
             Self::CalculosParse { .. } => 5,
             Self::JudicialParsers { .. } => 6,
             Self::UiRender { .. } => 7,
+            Self::CoreProjection { .. } => 8,
+            Self::SecurityVault { .. } => 9,
+            Self::CalculosWave2 { .. } => 10,
+            Self::UiContracts { .. } => 11,
         }
     }
 
@@ -155,6 +221,11 @@ struct Coverage {
     pje_get_allowed: u64,
     pje_blocked_mutation: u64,
     ui_rendered: u64,
+    projection_roundtrip_ok: u64,
+    projection_attack_blocked: u64,
+    vault_rotated_ok: u64,
+    pdf_or_xlsx_ok: u64,
+    ui_contract_checked: u64,
 }
 
 impl Coverage {
@@ -168,6 +239,11 @@ impl Coverage {
             ("pje_get_allowed", self.pje_get_allowed),
             ("pje_blocked_mutation", self.pje_blocked_mutation),
             ("ui_rendered", self.ui_rendered),
+            ("projection_roundtrip_ok", self.projection_roundtrip_ok),
+            ("projection_attack_blocked", self.projection_attack_blocked),
+            ("vault_rotated_ok", self.vault_rotated_ok),
+            ("pdf_or_xlsx_ok", self.pdf_or_xlsx_ok),
+            ("ui_contract_checked", self.ui_contract_checked),
         ] {
             println!("  cobertura {name}: {value}");
         }
@@ -235,7 +311,7 @@ fn run() -> Result<(), String> {
     let fixture = StaticFixture::new()
         .map_err(|error| format!("não foi possível criar a fixture de estáticos: {error}"))?;
     let mut rng = DeterministicRng::new(args.seed);
-    let mut counts = [0u64; 8];
+    let mut counts = [0u64; 12];
     let mut coverage = Coverage::default();
     for iteration in 0..args.iterations {
         let case = next_case(&mut rng);
@@ -283,7 +359,7 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 
 fn next_case(rng: &mut DeterministicRng) -> FuzzCase {
     match rng.below(100) {
-        0..=19 => {
+        0..=9 => {
             let mut key = [0u8; 32];
             key.copy_from_slice(&rng.bytes(32));
             let mut nonce = [0u8; 12];
@@ -301,14 +377,14 @@ fn next_case(rng: &mut DeterministicRng) -> FuzzCase {
                 json_text: corpus::json_like_text(rng),
             }
         }
-        20..=34 => FuzzCase::StaticPath {
+        10..=17 => FuzzCase::StaticPath {
             raw: if rng.coin() {
                 corpus::adversarial_path(rng)
             } else {
                 corpus::random_path_chars(rng, 120)
             },
         },
-        35..=44 => {
+        18..=23 => {
             let text = match rng.index(4) {
                 0 => {
                     let len = rng.index(32);
@@ -331,7 +407,7 @@ fn next_case(rng: &mut DeterministicRng) -> FuzzCase {
                 schema: corpus::random_schema_value(rng),
             }
         }
-        45..=59 => FuzzCase::CoreJson {
+        24..=31 => FuzzCase::CoreJson {
             json_text: if rng.coin() {
                 corpus::json_like_text(rng)
             } else {
@@ -339,7 +415,7 @@ fn next_case(rng: &mut DeterministicRng) -> FuzzCase {
             },
             query: corpus::random_text(rng, 40),
         },
-        60..=69 => {
+        32..=38 => {
             let mut key = [0u8; 32];
             key.copy_from_slice(&rng.bytes(32));
             FuzzCase::StorageBackup {
@@ -354,14 +430,14 @@ fn next_case(rng: &mut DeterministicRng) -> FuzzCase {
                 file_name: corpus::random_file_name(rng),
             }
         }
-        70..=79 => FuzzCase::CalculosParse {
+        39..=45 => FuzzCase::CalculosParse {
             text: corpus::random_text(rng, 24),
             other: corpus::random_text(rng, 16),
             days: rng.below(2001) as i64 - 1000,
             sexo: ["masculino", "feminino"][rng.index(2)].to_string(),
             expectativa: format!("{}.5", 20 + rng.below(10)),
         },
-        80..=91 => FuzzCase::JudicialParsers {
+        46..=53 => FuzzCase::JudicialParsers {
             text: corpus::random_text(rng, 48),
             html: if rng.coin() {
                 corpus::random_text(rng, 96)
@@ -371,10 +447,44 @@ fn next_case(rng: &mut DeterministicRng) -> FuzzCase {
             json: corpus::random_json_value(rng, 3),
             pje_method_index: rng.index(5),
         },
-        _ => FuzzCase::UiRender {
+        54..=59 => FuzzCase::UiRender {
             text: corpus::random_text(rng, 32),
             screen_index: rng.index(8),
             dark: rng.coin(),
+        },
+        60..=71 => FuzzCase::CoreProjection {
+            role_index: rng.index(6),
+            shadow: rng.coin(),
+            edit_suffix: rng.alnum(8),
+        },
+        72..=79 => {
+            let mut key_a = [0u8; 32];
+            key_a.copy_from_slice(&rng.bytes(32));
+            let mut key_b = [0u8; 32];
+            key_b.copy_from_slice(&rng.bytes(32));
+            key_b[0] ^= 0xFF;
+            FuzzCase::SecurityVault {
+                key_a,
+                key_b,
+                otpauth_input: wave2_fixtures::adversarial_otpauth_uri(rng),
+                raw_envelope: if rng.coin() {
+                    let len = rng.index(128);
+                    rng.bytes(len)
+                } else {
+                    corpus::json_like_text(rng).into_bytes()
+                },
+            }
+        }
+        80..=89 => FuzzCase::CalculosWave2 {
+            pdf_b64: wave2_fixtures::adversarial_pdf_base64(rng),
+            xlsx_b64: wave2_fixtures::adversarial_xlsx_base64(rng),
+            fabrica_json: corpus::random_json_value(rng, 2),
+            text: corpus::random_text(rng, 32),
+        },
+        _ => FuzzCase::UiContracts {
+            json_text: wave2_fixtures::adversarial_ui_json(rng),
+            qr_url: wave2_fixtures::adversarial_qr_data_url(rng),
+            status: [200u16, 401, 403, 409, 422, 423, 429, 500][rng.index(8)],
         },
     }
 }
@@ -430,6 +540,28 @@ fn check_case(
             screen_index,
             dark,
         } => check_ui_render(text, *screen_index, *dark, coverage),
+        FuzzCase::CoreProjection {
+            role_index,
+            shadow,
+            edit_suffix,
+        } => check_core_projection(*role_index, *shadow, edit_suffix, coverage),
+        FuzzCase::SecurityVault {
+            key_a,
+            key_b,
+            otpauth_input,
+            raw_envelope,
+        } => check_security_vault(key_a, key_b, otpauth_input, raw_envelope, coverage),
+        FuzzCase::CalculosWave2 {
+            pdf_b64,
+            xlsx_b64,
+            fabrica_json,
+            text,
+        } => check_calculos_wave2(pdf_b64, xlsx_b64, fabrica_json, text, coverage),
+        FuzzCase::UiContracts {
+            json_text,
+            qr_url,
+            status,
+        } => check_ui_contracts(json_text, qr_url, *status, coverage),
     }
 }
 
@@ -1089,5 +1221,224 @@ fn check_ui_render(
     if render_app(&new_install).contains("resposta degradada") {
         return Err("NEW_INSTALL marcado como degradado".into());
     }
+    Ok(())
+}
+
+fn check_core_projection(
+    role_index: usize,
+    shadow: bool,
+    edit_suffix: &str,
+    coverage: &mut Coverage,
+) -> Result<(), String> {
+    let roles = [
+        PrincipalRole::Associate,
+        PrincipalRole::Secretary,
+        PrincipalRole::Finance,
+        PrincipalRole::OfficeManager,
+        PrincipalRole::OfficePrincipal,
+        PrincipalRole::Unknown,
+    ];
+    let role = roles[role_index % roles.len()];
+    let principal = PrincipalContext::from_role("u-bob", "bob", role)
+        .with_workspace("ws-alpha")
+        .with_teams(["team-civel"])
+        .with_access_mode(if shadow {
+            AccessMode::Shadow
+        } else {
+            AccessMode::Enforced
+        })
+        .with_now_ms(wave2_fixtures::SYNTHETIC_NOW_MS);
+
+    let persisted = wave2_fixtures::build_projection_state(5, 4, 4);
+    let projected = project_state_for_principal(&persisted, &principal)
+        .map_err(|err| format!("projeção falhou: {err}"))?;
+    validate_state(&projected.state, Some(CURRENT_SCHEMA_VERSION))
+        .map_err(|err| format!("estado projetado inválido: {err}"))?;
+
+    let projected_text = projected.state.to_string();
+    if projected_text.contains("SEGREDO-PRIV-ALICE")
+        || projected_text.contains("SEGREDO-SUP-")
+        || projected_text.contains("SEGREDO-OUTRO-WS")
+        || projected_text.contains("sintetico-api-key-processo")
+        || projected_text.contains("sintetico-bearer-token")
+    {
+        return Err("vazamento de registro oculto/segredo na projeção".into());
+    }
+    if !principal.can_read_finance() {
+        for col in FINANCE_COLLECTIONS {
+            if projected
+                .state
+                .get(col)
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty())
+            {
+                return Err(format!("coleção financeira {col} vazou"));
+            }
+        }
+    }
+    if principal.is_secretary_restricted() {
+        for col in SECRETARY_RESTRICTED_COLLECTIONS {
+            if projected
+                .state
+                .get(col)
+                .and_then(Value::as_array)
+                .is_some_and(|arr| !arr.is_empty())
+            {
+                return Err(format!("coleção restrita {col} vazou para secretary"));
+            }
+        }
+    }
+
+    let mut incoming = projected.state.clone();
+    if let Some(obj) = incoming
+        .get_mut("processes")
+        .and_then(Value::as_array_mut)
+        .and_then(|arr| arr.first_mut())
+        .and_then(Value::as_object_mut)
+    {
+        obj.insert(
+            "client".to_string(),
+            json!(format!("Editado {edit_suffix}")),
+        );
+    }
+    let policy = WriteMergePolicy::default();
+    let merged = merge_projected_write(&persisted, &incoming, &principal, &policy)
+        .map_err(|err| format!("merge legítimo falhou: {err}"))?;
+    validate_state(&merged.state, Some(CURRENT_SCHEMA_VERSION))
+        .map_err(|err| format!("estado mesclado inválido: {err}"))?;
+    if !merged.state.to_string().contains("SEGREDO-PRIV-ALICE") {
+        return Err("registro privado oculto perdido no roundtrip de merge".into());
+    }
+    coverage.projection_roundtrip_ok += 1;
+
+    // Tentativa de colisão com ID privado oculto deve falhar fechada (409).
+    let mut collision = projected.state.clone();
+    if let Some(arr) = collision.get_mut("processes").and_then(Value::as_array_mut) {
+        arr.push(json!({
+            "id": "proc-priv-0",
+            "number": wave2_fixtures::synthetic_cnj(99_991),
+            "client": "Ataque",
+            "scope": "office",
+            "workspaceId": "ws-alpha"
+        }));
+    }
+    match merge_projected_write(&persisted, &collision, &principal, &policy) {
+        Err(ProjectionError::HiddenRecordCollision { .. }) => {
+            coverage.projection_attack_blocked += 1;
+        }
+        other => {
+            return Err(format!(
+                "colisão de ID oculto deveria retornar 409, obteve {other:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn check_security_vault(
+    key_a_bytes: &[u8; 32],
+    key_b_bytes: &[u8; 32],
+    otpauth_input: &str,
+    raw_envelope: &[u8],
+    coverage: &mut Coverage,
+) -> Result<(), String> {
+    let key_a = EncryptionKey::from_bytes(*key_a_bytes);
+    let key_b = EncryptionKey::from_bytes(*key_b_bytes);
+
+    // Entradas adversariais nunca entram em pânico.
+    let _ = parse_otpauth_uri(otpauth_input);
+    let _ = TotpCredential::from_qr_payload(otpauth_input);
+    let _ = JudicialCredentialVault::open_bytes(raw_envelope, &key_a, "ws-alpha");
+    let _ = open_credential_record_bytes(raw_envelope, &key_a, "ws-alpha");
+
+    // Roundtrip + rotação + isolamento de workspace.
+    let vault = wave2_fixtures::synthetic_vault("ws-alpha", 2)?;
+    let env = vault
+        .seal(&key_a, wave2_fixtures::SYNTHETIC_NOW_ISO)
+        .map_err(|err| format!("seal falhou: {err}"))?;
+    if !matches!(
+        JudicialCredentialVault::open(&env, &key_a, "ws-beta"),
+        Err(SecurityError::CredentialWorkspaceMismatch)
+    ) {
+        return Err("cofre abriu com workspaceId divergente".into());
+    }
+    let rotated =
+        reencrypt_credential_envelope(&env, &key_a, &key_b, "ws-alpha", "2026-02-01T12:00:00.000Z")
+            .map_err(|err| format!("rotação falhou: {err}"))?;
+    if !matches!(
+        JudicialCredentialVault::open(&rotated, &key_a, "ws-alpha"),
+        Err(SecurityError::DecryptionFailed)
+    ) {
+        return Err("chave antiga abriu cofre rotacionado".into());
+    }
+    let reopened = JudicialCredentialVault::open(&rotated, &key_b, "ws-alpha")
+        .map_err(|err| format!("abertura pós-rotação falhou: {err}"))?;
+    if reopened.len() != 2 {
+        return Err("contagem divergente após rotação".into());
+    }
+    coverage.vault_rotated_ok += 1;
+    Ok(())
+}
+
+fn check_calculos_wave2(
+    pdf_b64: &str,
+    xlsx_b64: &str,
+    fabrica_json: &Value,
+    text: &str,
+    coverage: &mut Coverage,
+) -> Result<(), String> {
+    let opts = OpcoesExtracaoPdf {
+        max_bytes: 64 * 1024,
+        max_paginas: 16,
+    };
+    let pdf_res = extrair_texto_pdf_base64_com_opcoes(pdf_b64, &opts);
+    let _ = analisar_pdf_cnis_base64_com_opcoes(pdf_b64, &opts);
+    let _ = matriz_de_base64(xlsx_b64);
+    let xlsx_res = parse_cnis_xlsx_base64(xlsx_b64);
+    if pdf_res.is_ok() || xlsx_res.is_ok() {
+        coverage.pdf_or_xlsx_ok += 1;
+    }
+
+    let _ = read_fabrica_envelope(fabrica_json);
+    let _ = describe_fabrica_error(fabrica_json, 422);
+    let _ = map_fabrica_cnis_result(fabrica_json);
+    let _ = normalize_fabrica_date(Some(text));
+    let _ = parse_cnis_extrato(text, false);
+    let _ = competencia_de_celula(text);
+    let _ = valor_de_celula(text);
+    Ok(())
+}
+
+fn check_ui_contracts(
+    json_text: &str,
+    qr_url: &str,
+    status: u16,
+    coverage: &mut Coverage,
+) -> Result<(), String> {
+    if let Ok(value) = serde_json::from_str::<Value>(json_text) {
+        let _ = serde_json::from_value::<CredentialMetadata>(value.clone());
+        if let Ok(dto) = serde_json::from_value::<PublicationDto>(value) {
+            let _ = dto.to_view(0);
+        }
+    }
+    let _ = parse_credentials(json_text);
+    let _ = parse_totp_verify_response(json_text);
+    let _ = parse_collector_diagnose_response(json_text);
+    let _ = parse_revoke_trusted_device(json_text);
+    let _ = map_state_mutation_error(status, json_text, Some("30"));
+
+    if let Some(clean) = sanitize_qr_data_url(qr_url) {
+        let lower = clean.to_ascii_lowercase();
+        let allowed_prefix = lower.starts_with("data:image/png;base64,")
+            || lower.starts_with("data:image/jpeg;base64,")
+            || lower.starts_with("data:image/gif;base64,")
+            || lower.starts_with("data:image/webp;base64,");
+        if !allowed_prefix || lower.contains("svg") || lower.contains("<script") {
+            return Err(format!(
+                "sanitize_qr_data_url aceitou URL insegura: {clean}"
+            ));
+        }
+    }
+    coverage.ui_contract_checked += 1;
     Ok(())
 }

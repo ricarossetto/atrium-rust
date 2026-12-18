@@ -67,6 +67,18 @@ pub enum SecurityError {
     #[error("Validação de segurança da sessão ausente ou inválida.")]
     CsrfInvalid,
 
+    /// Ação sensível exige prova de step-up recente e válida para o escopo (HTTP 403).
+    #[error("Confirme sua identidade novamente para concluir esta ação sensível.")]
+    StepUpRequired,
+
+    /// Conteúdo pertence a outro escritório/workspace (HTTP 403).
+    #[error("O conteúdo pertence a outro escritório e não pode ser acessado neste workspace.")]
+    WorkspaceMismatch,
+
+    /// Conflito de estado ou unicidade na gestão de conta/convite (HTTP 409).
+    #[error("{0}")]
+    AccountConflict(String),
+
     /// Bloqueio temporário por excesso de tentativas (HTTP 429).
     #[error("Muitas tentativas. Aguarde antes de tentar novamente.")]
     Throttled {
@@ -130,8 +142,12 @@ impl SecurityError {
     pub fn status_code(&self) -> u16 {
         match self {
             SecurityError::Unauthenticated => 401,
-            SecurityError::CsrfInvalid | SecurityError::CredentialWorkspaceMismatch => 403,
+            SecurityError::CsrfInvalid
+            | SecurityError::StepUpRequired
+            | SecurityError::WorkspaceMismatch
+            | SecurityError::CredentialWorkspaceMismatch => 403,
             SecurityError::RevisionConflict
+            | SecurityError::AccountConflict(_)
             | SecurityError::PrincipalProtected(_)
             | SecurityError::PrincipalTransferRequired
             | SecurityError::RoleEscalation => 409,
@@ -165,6 +181,8 @@ impl SecurityError {
         match self {
             SecurityError::RoleEscalation => Some("ROLE_ESCALATION"),
             SecurityError::PrincipalTransferRequired => Some("PRINCIPAL_TRANSFER_REQUIRED"),
+            SecurityError::StepUpRequired => Some("STEP_UP_REQUIRED"),
+            SecurityError::WorkspaceMismatch => Some("WORKSPACE_MISMATCH"),
             _ => None,
         }
     }

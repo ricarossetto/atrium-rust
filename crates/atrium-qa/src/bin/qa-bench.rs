@@ -6,20 +6,29 @@
 //! cargo run -p atrium-qa --bin qa-bench -- --iterations 1000 --warmup 50 --json
 //! ```
 //!
-//! Mede primitivas de `atrium-security` e `atrium-server` já integradas na main:
-//! AES-256-GCM (1 KiB/64 KiB, encrypt/decrypt), SHA-256, token base64url,
-//! revisão/ETag, verificação TOTP, hash/consumo de código de recuperação,
-//! throttle, resolução de estáticos e validação de schema. Sem rede e sem
-//! dados reais; os tempos são os observados nesta máquina.
+//! Mede primitivas de `atrium-security`, `atrium-server`, `atrium-core`,
+//! `atrium-storage`, `atrium-calculos`, `atrium-judicial` e `atrium-ui`,
+//! incluindo projeção/mesclagem em estado grande, cofre judicial (seal/open/
+//! rotação), extração sintética de PDF/XLSX, previdenciário/LC 142 e parsers
+//! de contrato da UI. Sem rede e sem dados reais.
+
+#![forbid(unsafe_code)]
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use atrium_calculos::calendar as calc_calendar;
+use atrium_calculos::cnis_pdf::extrair_texto_pdf_base64;
+use atrium_calculos::cnis_planilha::parse_cnis_xlsx_base64;
+use atrium_calculos::lc142::calculate_case;
+use atrium_calculos::previdenciario::build_previdenciario_calculation;
 use atrium_calculos::retorno::fator_previdenciario;
 use atrium_core::cnj as core_cnj;
 use atrium_core::entities::{Processo, Publicacao};
 use atrium_core::privacy::{can_access_publication, pending_publications_for};
+use atrium_core::projection::{
+    merge_projected_write, project_state_for_principal, WriteMergePolicy,
+};
 use atrium_core::roles::UserAccess;
 use atrium_core::search::{search_state, SearchOptions};
 use atrium_core::state::{
@@ -27,7 +36,10 @@ use atrium_core::state::{
 };
 use atrium_judicial::datajud::parse_datajud_record;
 use atrium_judicial::djen::parse_djen_item;
-use atrium_qa::StaticFixture;
+use atrium_qa::{wave2_fixtures, StaticFixture};
+use atrium_security::judicial_credentials::{
+    reencrypt_credential_envelope, JudicialCredentialVault,
+};
 use atrium_security::{
     consume_recovery_code, create_encrypted_backup, decrypt_bytes, decrypt_encrypted_backup,
     encrypt_bytes, etag_matches, generate_recovery_codes, generate_totp, generate_totp_secret,
@@ -39,6 +51,7 @@ use atrium_server::ports::{SchemaVersionValidator, StateValidationError, StateVa
 use atrium_server::static_files::{resolve_static_file, StaticResolution};
 use atrium_storage::migrations::run_state_migrations;
 use atrium_storage::workspace::WorkspacePaths;
+use atrium_ui::api::{parse_collector_diagnose_response, parse_credentials, parse_state};
 use atrium_ui::render::render_app;
 use atrium_ui::state::{App, Screen};
 use serde_json::json;
@@ -539,6 +552,105 @@ fn run() -> Result<(), String> {
     results.push(measure(iterations, warmup, "ui_render_dashboard", || {
         render_app(&ui_app)
     }));
+
+    // --- Frente QA Wave 2: projeção, cofre judicial, PDF/XLSX/LC142 e UI ---
+    let proj_large = wave2_fixtures::build_projection_state(60, 20, 40);
+    let proj_bob = wave2_fixtures::associate_bob_principal();
+    let proj_view = project_state_for_principal(&proj_large, &proj_bob)
+        .map_err(|err| format!("projeção inicial wave2 falhou: {err}"))?;
+    let proj_policy = WriteMergePolicy::default();
+
+    let vault_key_new = EncryptionKey::from_bytes([19u8; 32]);
+    let vault = wave2_fixtures::synthetic_vault("ws-alpha", 4)?;
+    let vault_env = vault
+        .seal(&key, wave2_fixtures::SYNTHETIC_NOW_ISO)
+        .map_err(|err| format!("seal inicial do cofre falhou: {err}"))?;
+    let vault_bytes = vault_env
+        .to_json_bytes()
+        .map_err(|err| format!("serialização inicial do cofre falhou: {err}"))?;
+
+    let pdf_b64 = wave2_fixtures::build_synthetic_pdf_base64(&[
+        "Extrato Previdenciario CNIS sintetico QA",
+        "Empresa Exemplo Alfa Ltda 01/2024 1.234,56 PEXT",
+        "Empresa Exemplo Beta S/A 02/2024 2.345,67",
+    ]);
+    let xlsx_b64 =
+        wave2_fixtures::build_synthetic_xlsx_base64(&wave2_fixtures::default_cnis_xlsx_rows());
+    let prev_input = wave2_fixtures::synthetic_previdenciario_input(60);
+    let lc142_case = wave2_fixtures::synthetic_lc142_case();
+
+    let creds_json = wave2_fixtures::synthetic_credentials_json(6);
+    let diag_json = wave2_fixtures::synthetic_diagnose_json();
+    let state_large_json = json!({
+        "state": proj_large,
+        "revision": revision_text,
+        "schemaVersion": 12
+    })
+    .to_string();
+
+    results.push(measure_ok(
+        iterations,
+        warmup,
+        "core_projection_large",
+        || project_state_for_principal(&proj_large, &proj_bob),
+    ));
+    results.push(measure_ok(
+        iterations,
+        warmup,
+        "core_projection_merge_large",
+        || merge_projected_write(&proj_large, &proj_view.state, &proj_bob, &proj_policy),
+    ));
+    results.push(measure_ok(iterations, warmup, "vault_seal_bytes", || {
+        vault.seal_bytes(&key, wave2_fixtures::SYNTHETIC_NOW_ISO)
+    }));
+    results.push(measure_ok(iterations, warmup, "vault_open_bytes", || {
+        JudicialCredentialVault::open_bytes(&vault_bytes, &key, "ws-alpha")
+    }));
+    results.push(measure_ok(iterations, warmup, "vault_reencrypt", || {
+        reencrypt_credential_envelope(
+            &vault_env,
+            &key,
+            &vault_key_new,
+            "ws-alpha",
+            "2026-02-01T12:00:00.000Z",
+        )
+    }));
+    results.push(measure_ok(
+        iterations,
+        warmup,
+        "calc_pdf_extract_synthetic",
+        || extrair_texto_pdf_base64(&pdf_b64),
+    ));
+    results.push(measure_ok(
+        iterations,
+        warmup,
+        "calc_xlsx_parse_synthetic",
+        || parse_cnis_xlsx_base64(&xlsx_b64),
+    ));
+    results.push(measure_ok(
+        iterations,
+        warmup,
+        "calc_previdenciario_build",
+        || build_previdenciario_calculation(&prev_input),
+    ));
+    results.push(measure_ok(iterations, warmup, "calc_lc142_case", || {
+        calculate_case(&lc142_case)
+    }));
+    results.push(measure_ok(
+        iterations,
+        warmup,
+        "ui_parse_credentials",
+        || parse_credentials(&creds_json),
+    ));
+    results.push(measure_ok(iterations, warmup, "ui_parse_diagnose", || {
+        parse_collector_diagnose_response(&diag_json)
+    }));
+    results.push(measure_ok(
+        iterations,
+        warmup,
+        "ui_parse_state_large",
+        || parse_state(&state_large_json),
+    ));
 
     if args.json {
         print_json(&args, &results);
