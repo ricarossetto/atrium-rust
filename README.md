@@ -17,7 +17,7 @@ Port incremental, guiado por paridade com o Senda (`<workspace>/projetos/Atrium-
 | `crates/atrium-cli` | Binário `atrium` para operação local (`version`, `doctor`, `serve`, `state inspect`). | Implementado parcialmente, testado (REV-SERVER). Comandos de backup/restore/migração/usuários/TOTP pendentes. |
 | `crates/atrium-ui` | Interface em Rust compilada para WASM (escopo Basic: Dashboard, Processos, Publicações, Tarefas/Kanban, Agenda, Contatos, Cálculos, Integrações/Fontes). | Demo funcional no host/wasm-check, revisada (REV-UI-R2). **Sem auth real, sem mutações/CSRF, sem consumo real das coleções do `/api/state`**. |
 | `crates/atrium-qa` | QA: testes de propriedades (proptest), fuzz determinístico e microbenchmarks (std::time). | Implementado para `atrium-security` e `atrium-server`, revisado (REV-QA). Cobertura de core/calculos/judicial/ui fica para rodada futura. |
-| `desktop/` | Casca Tauri 2 (fora do workspace Cargo): sobe `atrium-server`, espera `/api/health` com token de abertura e abre a UI local. | Casca implementada e revisada (REV-DESKTOP-R2). **Não compilada na VPS** (faltam pkg-config/gcc/webkit2gtk-4.1-dev); build/teste Tauri no Colab/runner. |
+| `desktop/` | Casca Tauri 2 (fora do workspace Cargo): sobe `atrium-server` e espera o contrato `ATRIUM_BOOT_TOKEN`/`bootToken` no `/api/health` para abrir a UI local. | Casca implementada e revisada (REV-DESKTOP-R2). **O `atrium-server` atual ainda não implementa esse contrato** (pendente da Fase A) e a casca **não foi compilada na VPS** (faltam pkg-config/gcc/webkit2gtk-4.1-dev); build/teste Tauri no Colab/runner. |
 
 Detalhes em [`ARCHITECTURE.md`](ARCHITECTURE.md), matriz honesta em [`docs/PARITY.md`](docs/PARITY.md) e plano em [`docs/ROADMAP.md`](docs/ROADMAP.md).
 

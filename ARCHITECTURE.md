@@ -28,7 +28,7 @@ Este documento descreve as fronteiras entre crates e os invariantes que todo por
 - `atrium-security` expõe primitivas criptográficas e de autenticação independentes de domínio (operam sobre bytes/JSON e metadados de usuário).
 - `atrium-storage` compõe `atrium-core` + `atrium-security` para persistir, migrar, versionar e restaurar o estado.
 - `atrium-calculos` e `atrium-judicial` são independentes entre si e do servidor; recebem entradas sintéticas e não fazem efeitos colaterais.
-- `atrium-server` é a única camada que abre socket, serve estáticos e orquestra rotas HTTP. `atrium-cli` usa os mesmos serviços sem duplicar regra de negócio.
+- `atrium-server` é a única camada de domínio/servidor que abre socket, serve estáticos e orquestra rotas HTTP; `atrium-cli` usa os mesmos serviços sem duplicar regra de negócio (o `doctor` só testa bind de porta) e o desktop faz bind/sondagem de porta para lançar o servidor local.
 
 ## Mapa de crates
 
@@ -44,11 +44,11 @@ Este documento descreve as fronteiras entre crates e os invariantes que todo por
 
 ### `atrium-security` — segurança
 
-- AES-256-GCM para envelopes de estado, documentos e credenciais (formato e formato de envelope compatíveis com o Senda; ver `lib/security.mjs`, `lib/documents/document-storage-provider.mjs`, `server.mjs`).
+- AES-256-GCM para envelopes de estado, documentos e credenciais (formato e envelope compatíveis com o Senda; ver `lib/security.mjs`, `lib/documents/document-storage-provider.mjs`, `server.mjs`).
 - Derivação de chave (scrypt) e hash de senha; nunca armazenar senha em claro.
 - Revisão opaca em base64url e tokens aleatórios; verificação em tempo constante.
 - Sessões, CSRF obrigatório em toda mutação autenticada, TOTP RFC 6238 com anti-replay monotônico, códigos de recuperação, RBAC (`master_admin`, `admin`, papéis finos do Senda).
-- Throttle de autenticação persistido em `security.json`; decisões por socket/identidade, nunca por `X-Forwarded-For` espufado.
+- Throttle de autenticação persistido em `security.json`; decisões por socket/identidade, nunca por `X-Forwarded-For` forjado.
 - Lock de instância única por diretório de dados (chave derivada do hash do caminho, recuperação de lock órfão por PID morto).
 - Cofre de credenciais judiciais (`judicial_credentials`): envelope versionado `atrium-judicial-credentials-v1` por workspace (AES-256-GCM), certificado A1/PFX + senha, OAB/UF e titular opcionais, segredo TOTP/URI `otpauth`/payload de QR e geração de QR SVG; segredos em `SecretBytes`/`SecretString` zeráveis e redigidos, rotação por re-encrypt e helpers de arquivo atômico `0600`. O crate não valida criptograficamente o PFX (sandbox A1 do servidor/portal) nem decodifica imagem de QR (UI/servidor); a integração deve entregar o envelope ao `atrium-storage`.
 
@@ -68,7 +68,7 @@ Este documento descreve as fronteiras entre crates e os invariantes que todo por
 ### `atrium-judicial`
 
 - DJEN (comunicações/Publicações), DataJud (metadados processuais), eproc (consulta por chave de acesso), PJe (pipeline nacional) e Domicílio Eletrônico (PDPJ).
-- Somente leitura: nenhuma função de escrita, ciência, peticionamento ou alteração em portal. Clientes HTTP com limites, timeouts, retry/backoff e parser determinístico.
+- Somente leitura: nenhuma função de escrita, ciência, peticionamento ou alteração em portal. Transporte HTTP abstrato/injetável (`HttpClient`), sem cliente TLS/rede concreto no crate; limites, timeouts, retry/backoff e allowlist de hosts são contrato para a integração concreta (Fase B), com parser determinístico.
 - Normalização de números CNJ, datas, órgãos e partes; segredo de justiça e privacidade delegados a `atrium-core`.
 - Fixtures sintéticas para cada parser; o domínio nunca depende de rede em testes.
 
@@ -94,8 +94,8 @@ Este documento descreve as fronteiras entre crates e os invariantes que todo por
 
 ### `desktop/` (Tauri)
 
-- Casca desktop Tauri 2 adaptada de `Atrium-Senda/desktop/src-tauri` (janela, single-instance, ciclo do servidor local, token de abertura no health), fora do workspace Cargo para não pesar o CI básico.
-- **Estado atual:** código/config/scripts revisados (REV-DESKTOP-R2), mas não compilado/executado na VPS por falta de dependências de sistema (`pkg-config`, compilador C, `webkit2gtk-4.1-dev` no Linux). O contrato depende do `atrium-server` final e do dist da UI WASM; updater/assinatura próprios permanecem pendentes.
+- Casca desktop Tauri 2 adaptada de `Atrium-Senda/desktop/src-tauri` (janela, single-instance, ciclo do servidor local, espera do contrato `ATRIUM_BOOT_TOKEN`/`bootToken` no health), fora do workspace Cargo para não pesar o CI básico.
+- **Estado atual:** código/config/scripts revisados (REV-DESKTOP-R2), mas o `atrium-server` atual ainda não implementa o contrato `ATRIUM_BOOT_TOKEN`/`bootToken` (pendente da Fase A) e a casca não foi compilada/executada na VPS por falta de dependências de sistema (`pkg-config`, compilador C, `webkit2gtk-4.1-dev` no Linux). O contrato depende do `atrium-server` final e do dist da UI WASM; updater/assinatura próprios permanecem pendentes.
 
 ## Estado de integração (realidade atual)
 
@@ -126,7 +126,7 @@ Este documento descreve as fronteiras entre crates e os invariantes que todo por
 - **Server ↔ Core:** `StateValidator` e projeções devem usar `atrium-core` (validação/sanitização, privacidade/escopo, regras de prazo/publicação/tarefa, merge/auditoria). A validação atual só checa objeto/schema básico.
 - **CLI ↔ Storage/Security:** `state inspect/migrate`, `backup create/restore`, `user/totp` devem chamar crates reais, sem duplicar regra.
 - **UI ↔ Server:** UI consome apenas contratos HTTP; nunca grava estado localmente como autoridade. Mutação real exige CSRF + revisão (`If-Match`/`expectedRevision`) e tratamento visível de 401/403/409/423.
-- **Desktop ↔ Server/UI:** desktop só abre UI após `/api/health` válido com token de abertura; não duplica regra de negócio; empacota binário do servidor e dist da UI.
+- **Desktop ↔ Server/UI:** o desktop deverá abrir a UI somente após `/api/health` válido com `bootToken` (contrato `ATRIUM_BOOT_TOKEN`); hoje o `atrium-server` ainda não implementa esse contrato (Fase A). Não duplica regra de negócio; empacota binário do servidor e dist da UI.
 
 ## Paridade com o Senda
 

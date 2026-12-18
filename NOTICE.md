@@ -71,10 +71,13 @@ SOFTWARE.
 
 ## Ícones e tela local (UI/desktop)
 
-- Sprite/ícones da UI: `crates/atrium-ui/assets/icons.svg` e favicons derivam de
-  `Atrium-Senda/assets/icons/atrium-ui-icons.svg` (mesmo projeto). 28 símbolos
-  idênticos ao material do Senda; `atrium-icon-emblem` desenhado para o crate UI.
-  Sem bibliotecas de ícones externas. Detalhes: `crates/atrium-ui/NOTICE.md`.
+- Sprite/ícones da UI: `crates/atrium-ui/assets/icons.svg` contém 28 símbolos
+  derivados de `Atrium-Senda/assets/icons/atrium-ui-icons.svg` (mesmo projeto)
+  mais `atrium-icon-emblem`, desenhado para o crate UI. Sem bibliotecas de
+  ícones externas. Detalhes: `crates/atrium-ui/NOTICE.md`.
+- Favicons da UI: `crates/atrium-ui/assets/favicon.ico` e `favicon.svg` são
+  cópias sem alteração de `Atrium-Senda/assets/icons/favicon.ico` e
+  `favicon.svg` (mesmo projeto). Detalhes: `crates/atrium-ui/NOTICE.md`.
 - Ícones desktop: `desktop/src-tauri/icons/*` copiados de
   `Atrium-Senda/desktop/src-tauri/icons/` (mesmo projeto ATRIUM, arquivos
   idênticos verificados por comparação byte a byte segundo `desktop/NOTICE.md`).
