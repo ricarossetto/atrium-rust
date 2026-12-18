@@ -242,6 +242,24 @@ fn strip_log_label(line: &str) -> &str {
         .unwrap_or(line)
 }
 
+/// Confere que o corpo JSON de `/api/health` pertence a esta abertura do
+/// servidor local, comparando o token sortado pelo shell (`ATRIUM_BOOT_TOKEN`).
+/// Contrato esperado do `atrium-server`: `{"ok":true,"bootToken":"<token>"}`.
+pub fn health_body_has_token(body: &str, expected_token: &str) -> bool {
+    if expected_token.is_empty() {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("bootToken")
+                .and_then(serde_json::Value::as_str)
+                .map(|token| token == expected_token)
+        })
+        .unwrap_or(false)
+}
+
 /// Estado da abertura lido pela tela local (`www/startup.js`).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -416,6 +434,21 @@ mod tests {
             decide(&Attempt::Ready, &mut budget, |_| false),
             Decision::Ready
         );
+    }
+
+    #[test]
+    fn health_body_requires_matching_boot_token() {
+        assert!(health_body_has_token(
+            r#"{"ok":true,"bootToken":"abc123"}"#,
+            "abc123"
+        ));
+        assert!(!health_body_has_token(
+            r#"{"ok":true,"bootToken":"outro"}"#,
+            "abc123"
+        ));
+        assert!(!health_body_has_token(r#"{"ok":true}"#, "abc123"));
+        assert!(!health_body_has_token("não é json", "abc123"));
+        assert!(!health_body_has_token(r#"{"ok":true,"bootToken":""}"#, ""));
     }
 
     #[test]
