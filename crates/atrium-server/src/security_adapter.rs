@@ -1220,10 +1220,10 @@ impl AuthService for SecurityAuthService {
         let now = self.now_ms();
         let normalized = input.username.trim().to_ascii_lowercase();
         let index = Self::find_user_index(&inner.state, &normalized);
-        let canonical_username = index
+        let resolved_username = index
             .map(|position| inner.state.users[position].username.to_ascii_lowercase())
             .unwrap_or_else(|| normalized.clone());
-        let keys = atrium_security::login_keys(ctx.remote_address.as_deref(), &canonical_username);
+        let keys = atrium_security::login_keys(ctx.remote_address.as_deref(), &resolved_username);
         let key_refs = [
             keys.attempt.as_str(),
             keys.account.as_str(),

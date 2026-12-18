@@ -418,7 +418,7 @@ fn context_from_request(request: &Request) -> AuthContext {
     let remote_address = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|connect| canonical_peer_ip(connect.0.ip()).to_string());
+        .map(|connect| normalized_peer_ip(connect.0.ip()).to_string());
     AuthContext {
         session_tokens,
         trusted_token,
@@ -428,7 +428,7 @@ fn context_from_request(request: &Request) -> AuthContext {
 }
 
 /// Normaliza IPv4-mapeado em IPv6 (`::ffff:a.b.c.d`) para o IPv4 textual.
-fn canonical_peer_ip(ip: IpAddr) -> IpAddr {
+fn normalized_peer_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V6(v6) => v6
             .to_ipv4_mapped()
