@@ -1,8 +1,87 @@
 //! Primitivas de segurança do ATRIUM em Rust.
 //!
-//! Cobre AES-256-GCM e envelopes de estado/documento/credencial, revisão
-//! base64url, sessão/CSRF, TOTP RFC 6238 anti-replay, RBAC, throttle de
-//! autenticação persistido e lock de instância por diretório de dados.
+//! Cobre AES-256-GCM e envelopes de estado/documento/credencial/backup
+//! (compatíveis com `lib/security.mjs`, `lib/documents/document-storage-provider.mjs`,
+//! `lib/email/email-service.mjs`, `lib/judicial/credential-manager.mjs` e
+//! `server.mjs`), revisão opaca base64url e ETag por principal, sessão/CSRF,
+//! TOTP RFC 6238 anti-replay, códigos de recuperação, RBAC do escritório,
+//! throttle de autenticação persistido em `security.json` e lock de instância
+//! única por diretório de dados.
+//!
+//! Documentação de integração e formatos: `crates/atrium-security/docs/API.md`.
+//!
+//! A camada de segurança é independente de domínio e de HTTP; tempo é sempre
+//! parâmetro explícito (`now_ms`) e a única primitiva com efeito em disco é o
+//! lock de instância (arquivo em diretório temporário) e o auxiliar de
+//! persistência de `loginAttempts` em `security.json`.
+//!
+//! ```no_run
+//! use atrium_security::{EncryptionKey, Revision, StateEnvelope};
+//!
+//! # fn main() -> atrium_security::Result<()> {
+//! let key = EncryptionKey::from_base64("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")?;
+//! let revision = Revision::generate();
+//! let envelope = StateEnvelope::encrypt(
+//!     &key,
+//!     br#"{"schemaVersion":12}"#,
+//!     12,
+//!     "3.5.1",
+//!     revision,
+//!     "2026-01-01T00:00:00.000Z",
+//! )?;
+//! let plaintext = envelope.decrypt(&key)?;
+//! assert_eq!(plaintext, br#"{"schemaVersion":12}"#);
+//! # Ok(())
+//! # }
+//! ```
+
+pub mod crypto;
+pub mod encoding;
+pub mod error;
+pub mod password;
+pub mod recovery;
+pub mod session;
+pub mod tokens;
+pub mod totp;
+
+pub use crypto::{
+    create_encrypted_backup, decrypt_bytes, decrypt_document_bytes, decrypt_encrypted_backup,
+    decrypt_json, decrypt_text, encrypt_bytes, encrypt_document_bytes, encrypt_json, encrypt_text,
+    encrypt_with_nonce, AesGcmPayload, BackupMetadata, EncryptedBackup, EncryptionKey,
+    StateEnvelope, VersionedEnvelope, ENCRYPTED_BACKUP_FORMAT, ENVELOPE_ALGORITHM,
+};
+pub use encoding::{
+    base32_decode, base32_encode, base64_decode, base64_encode, base64url_decode, base64url_encode,
+    hex_lower,
+};
+pub use error::{Result, SecurityError};
+pub use password::{
+    derive_key_scrypt, derive_workspace_key, generate_salt_base64, hash_password,
+    validate_password_strength, verify_password, ScryptParams,
+};
+pub use recovery::{
+    consume_recovery_code, generate_recovery_codes, hash_recovery_code, is_recovery_code_format,
+    validate_recovery_code_format, GeneratedRecoveryCodes, RECOVERY_CODE_COUNT,
+};
+pub use session::{
+    assert_csrf, clear_cookie_header, clear_session_cookie_headers,
+    clear_trusted_device_cookie_header, create_trusted_device, find_trusted_device,
+    normalize_user_agent, retain_trusted_devices, session_cookie_header, sign_setup_token,
+    sign_setup_token_with_env_secret, trusted_device_cookie_header, verify_setup_token,
+    CreatedSession, NewSession, Session, SessionStore, SetupTokenPayload, TrustedDevice,
+    LEGACY_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME, SESSION_IDLE_MS, SESSION_MAX_AGE_MS,
+    STEP_UP_TTL_MS, TRUSTED_DEVICES_MAX, TRUSTED_DEVICE_COOKIE_NAME, TRUSTED_DEVICE_MAX_AGE_MS,
+};
+pub use tokens::{
+    check_expected_revision, check_expected_revision_str, constant_time_eq, constant_time_eq_str,
+    etag_matches, principal_tag, random_bytes, random_token_base64url, sha256_base64url,
+    sha256_hex, state_etag, Revision, CSRF_TOKEN_BYTES, REVISION_BYTES, SALT_BYTES,
+    SESSION_TOKEN_BYTES, SETUP_NONCE_BYTES, TRUSTED_DEVICE_TOKEN_BYTES,
+};
+pub use totp::{
+    generate_totp, generate_totp_secret, hotp, match_totp_step, now_unix_ms, totp_counter_at,
+    verify_totp, TotpReplayGuard, TOTP_DIGITS, TOTP_SECRET_BYTES, TOTP_STEP_SECS,
+};
 
 /// Nome lógico do crate, usado em diagnósticos e na rota `/api/version`.
 pub const CRATE_NAME: &str = "atrium-security";
