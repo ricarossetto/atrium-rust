@@ -1,5 +1,8 @@
-//! Binário inicial da CLI `atrium`.
+//! Binário `atrium`: operação local do ATRIUM.
 
-fn main() {
-    println!("atrium (em construção)");
+use std::process::ExitCode;
+
+#[tokio::main(flavor = "multi_thread")]
+async fn main() -> ExitCode {
+    atrium_cli::run().await
 }
