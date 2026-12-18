@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Testes rápidos dos próprios scripts de CI/QA (não executam builds Rust).
+# Testes rápidos dos próprios scripts de CI/QA (não compilam crates Rust).
 # Uso: bash scripts/test-ci-scripts.sh
 set -euo pipefail
 
@@ -36,7 +36,7 @@ assert_exit() {
     pass "$label"
   else
     fail_test "$label (esperado código $expected, obtido $rc)"
-    sed -n '1,20p' "$TMP_DIR/err" >&2
+    sed -n '1,30p' "$TMP_DIR/err" >&2
   fi
 }
 
@@ -53,7 +53,7 @@ assert_output_contains() {
 
 # 1. Sintaxe dos scripts shell e compilação do script Python.
 assert_exit 0 "bash -n dos scripts shell" \
-  bash -n scripts/ci.sh scripts/check-hygiene.sh scripts/run-colab-rust-ci.sh
+  bash -n scripts/ci.sh scripts/check-hygiene.sh scripts/run-colab-rust-ci.sh scripts/test-ci-scripts.sh
 PYTHONPYCACHEPREFIX="$TMP_DIR/pycache" python3 -m py_compile scripts/colab-rust-ci.py
 pass "py_compile de scripts/colab-rust-ci.py"
 
@@ -66,6 +66,7 @@ assert_output_contains "$TMP_DIR/err" "opção desconhecida" "ci.sh informa opç
 # 3. Higiene: ajuda e execução no repositório atual.
 assert_exit 0 "check-hygiene.sh --help" bash scripts/check-hygiene.sh --help
 assert_output_contains "$TMP_DIR/out" "Uso: bash scripts/check-hygiene.sh" "check-hygiene --help mostra uso"
+assert_exit 0 "check-hygiene.sh no repositório atual" bash scripts/check-hygiene.sh
 
 # 4. run-colab-rust-ci.sh: ajuda, validação de argumentos e dry-run sem chamar o Colab.
 assert_exit 0 "run-colab --help" bash scripts/run-colab-rust-ci.sh --help
@@ -74,16 +75,22 @@ assert_exit 2 "run-colab sem argumentos" bash scripts/run-colab-rust-ci.sh
 assert_exit 1 "run-colab bundle inexistente" bash scripts/run-colab-rust-ci.sh /caminho/inexistente.bundle sessao-teste
 
 printf 'bundle sintetico de teste\n' >"$TMP_DIR/fake.bundle"
-cat >"$TMP_DIR/colab-falso" <<'EOF'
+assert_exit 2 "run-colab rejeita sessão com caractere inválido" \
+  bash scripts/run-colab-rust-ci.sh "$TMP_DIR/fake.bundle" 'sessao]x'
+assert_exit 2 "run-colab rejeita --expected-ref inválido" \
+  bash scripts/run-colab-rust-ci.sh --expected-ref 'ref com espaço' "$TMP_DIR/fake.bundle" sessao-teste
+
+FAKE_COLAB_DRY="$TMP_DIR/colab-falso-dry"
+cat >"$FAKE_COLAB_DRY" <<'EOF'
 #!/usr/bin/env bash
 echo "CHAMADO: $*" >>"${FAKE_COLAB_LOG:?}"
 exit 99
 EOF
-chmod +x "$TMP_DIR/colab-falso"
-FAKE_COLAB_LOG="$TMP_DIR/colab-chamadas.log"
+chmod +x "$FAKE_COLAB_DRY"
+FAKE_COLAB_LOG="$TMP_DIR/colab-chamadas-dry.log"
 export FAKE_COLAB_LOG
 rc=0
-COLAB_BIN="$TMP_DIR/colab-falso" bash scripts/run-colab-rust-ci.sh --dry-run "$TMP_DIR/fake.bundle" sessao-teste >"$TMP_DIR/out" 2>"$TMP_DIR/err" || rc=$?
+COLAB_BIN="$FAKE_COLAB_DRY" bash scripts/run-colab-rust-ci.sh --dry-run "$TMP_DIR/fake.bundle" sessao-teste >"$TMP_DIR/out" 2>"$TMP_DIR/err" || rc=$?
 if [[ "$rc" -eq 0 && ! -e "$FAKE_COLAB_LOG" ]]; then
   pass "run-colab --dry-run não chama o CLI do Colab"
 else
@@ -95,10 +102,403 @@ assert_output_contains "$TMP_DIR/out" "exec -s sessao-teste --file" "run-colab -
 assert_output_contains "$TMP_DIR/out" "download -s sessao-teste" "run-colab --dry-run mostra download"
 assert_output_contains "$TMP_DIR/out" "<workspace>/bateria/atrium-rust-" "run-colab --dry-run mostra destino do resultado"
 
-# 5. check-hygiene.sh em repositório git temporário (não mexe no repo real).
-cp scripts/check-hygiene.sh "$TMP_REPO/scripts-check-hygiene.sh"
+# Dry-run deve funcionar mesmo sem o CLI do Colab instalado/caminho válido.
+rm -f "$FAKE_COLAB_LOG"
+rc=0
+COLAB_BIN="$TMP_DIR/colab-nao-existe" bash scripts/run-colab-rust-ci.sh --dry-run --expected-ref feat/ci \
+  "$TMP_DIR/fake.bundle" sessao-teste >"$TMP_DIR/out" 2>"$TMP_DIR/err" || rc=$?
+if [[ "$rc" -eq 0 ]]; then
+  pass "run-colab --dry-run funciona sem binário do Colab"
+else
+  fail_test "run-colab --dry-run deveria funcionar sem binário do Colab (rc=$rc)"
+  sed -n '1,20p' "$TMP_DIR/err" >&2
+fi
+assert_output_contains "$TMP_DIR/out" "ATRIUM_CI_EXPECTED_REF=feat/ci" "run-colab --dry-run mostra ref esperada"
+
+# 5. run-colab-rust-ci.sh com CLI falsa: validação do JSON de resultado.
+FAKE_COLAB="$TMP_DIR/colab-falso"
+cat >"$FAKE_COLAB" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "CHAMADO: $*" >>"${FAKE_COLAB_LOG:?}"
+cmd="${1:-}"
+case "$cmd" in
+  sessions)
+    printf '[sessao-teste] endpoint-falso | Hardware: CPU | Shape: Standard | Variant: DEFAULT\n'
+    printf '[outra-sessao] endpoint-outro | Hardware: CPU | Shape: Standard | Variant: DEFAULT\n'
+    ;;
+  upload)
+    exit 0
+    ;;
+  exec)
+    exit "${FAKE_EXEC_RC:-0}"
+    ;;
+  download)
+    if [[ "${FAKE_DOWNLOAD_RC:-0}" -ne 0 ]]; then
+      exit "$FAKE_DOWNLOAD_RC"
+    fi
+    if [[ "${FAKE_DOWNLOAD_MISSING:-0}" == "1" ]]; then
+      exit 0
+    fi
+    local_path="${!#}"
+    cp "${FAKE_JSON_FILE:?}" "$local_path"
+    ;;
+  *)
+    echo "comando inesperado: $*" >&2
+    exit 64
+    ;;
+esac
+EOF
+chmod +x "$FAKE_COLAB"
+FAKE_COLAB_LOG="$TMP_DIR/colab-chamadas.log"
+RUNNER_OUT="$TMP_DIR/runner.out"
+RUNNER_ERR="$TMP_DIR/runner.err"
+RUNNER_OUT_DIR="$TMP_DIR/runner-out"
+
+cat >"$TMP_DIR/result-ok.json" <<'JSON'
+{
+  "schema": "atrium-rust-ci-result-v1",
+  "ok": true,
+  "exit_code": 0,
+  "duration_seconds": 0.25,
+  "commit": "abc123",
+  "branch": "feat/ci",
+  "stages": [
+    {"name": "higiene", "status": "pass", "duration_seconds": 0.01},
+    {"name": "fmt", "status": "pass", "duration_seconds": 0.01},
+    {"name": "clippy", "status": "pass", "duration_seconds": 0.01},
+    {"name": "test", "status": "pass", "duration_seconds": 0.01},
+    {"name": "wasm", "status": "skipped", "duration_seconds": 0.0, "reason": "pulada por --fast/--no-wasm"}
+  ]
+}
+JSON
+cat >"$TMP_DIR/result-fail.json" <<'JSON'
+{
+  "schema": "atrium-rust-ci-result-v1",
+  "ok": false,
+  "exit_code": 5,
+  "duration_seconds": 0.1,
+  "commit": "abc123",
+  "branch": "feat/ci",
+  "error": "etapas obrigatórias não concluídas: fmt.",
+  "stages": [
+    {"name": "fmt", "status": "fail", "exit_code": 5},
+    {"name": "clippy", "status": "skipped", "reason": "não alcançada (etapa anterior falhou)"}
+  ]
+}
+JSON
+cat >"$TMP_DIR/result-empty-stages.json" <<'JSON'
+{"ok": true, "exit_code": 0, "stages": []}
+JSON
+printf '{not json\n' >"$TMP_DIR/result-malformado.json"
+
+runner_case() {
+  local expected_rc="$1"
+  local label="$2"
+  local expect_success="$3"
+  shift 3
+  local rc=0
+  : >"$FAKE_COLAB_LOG"
+  env \
+    COLAB_BIN="$FAKE_COLAB" \
+    ATRIUM_CI_OUT_DIR="$RUNNER_OUT_DIR" \
+    FAKE_COLAB_LOG="$FAKE_COLAB_LOG" \
+    FAKE_EXEC_RC="${FAKE_EXEC_RC:-0}" \
+    FAKE_DOWNLOAD_RC="${FAKE_DOWNLOAD_RC:-0}" \
+    FAKE_DOWNLOAD_MISSING="${FAKE_DOWNLOAD_MISSING:-0}" \
+    FAKE_JSON_FILE="${FAKE_JSON_FILE:-}" \
+    "$@" >"$RUNNER_OUT" 2>"$RUNNER_ERR" || rc=$?
+  if [[ "$rc" -eq "$expected_rc" ]]; then
+    pass "$label (código $rc)"
+  else
+    fail_test "$label: esperado código $expected_rc, obtido $rc"
+    sed -n '1,30p' "$RUNNER_ERR" >&2
+  fi
+  if [[ "$expect_success" == "1" ]]; then
+    if grep -Fq "CI concluída com sucesso" "$RUNNER_OUT"; then
+      pass "$label anuncia sucesso"
+    else
+      fail_test "$label não anunciou sucesso"
+    fi
+  else
+    if grep -Fq "CI concluída com sucesso" "$RUNNER_OUT" "$RUNNER_ERR"; then
+      fail_test "$label anunciou sucesso indevidamente"
+    else
+      pass "$label não anuncia sucesso"
+    fi
+  fi
+}
+
+FAKE_EXEC_RC=0
+FAKE_DOWNLOAD_RC=0
+FAKE_DOWNLOAD_MISSING=0
+FAKE_JSON_FILE="$TMP_DIR/result-ok.json"
+runner_case 0 "run-colab caminho normal ok=true" 1 \
+  bash scripts/run-colab-rust-ci.sh --expected-ref feat/ci "$TMP_DIR/fake.bundle" sessao-teste
+if compgen -G "$RUNNER_OUT_DIR/atrium-rust-*.json" >/dev/null; then
+  pass "run-colab salva o JSON no diretório de saída"
+else
+  fail_test "run-colab não salvou o JSON no diretório de saída"
+fi
+if grep -Fq -- "--env ATRIUM_CI_EXPECTED_REF=feat/ci" "$FAKE_COLAB_LOG"; then
+  pass "run-colab encaminha --expected-ref via ATRIUM_CI_EXPECTED_REF"
+else
+  fail_test "run-colab não encaminhou ATRIUM_CI_EXPECTED_REF"
+fi
+if grep -Eq '(^| )new( |$)|(^| )stop( |$)' "$FAKE_COLAB_LOG"; then
+  fail_test "run-colab chamou new/stop indevidamente"
+else
+  pass "run-colab não cria nem encerra sessões"
+fi
+
+FAKE_JSON_FILE="$TMP_DIR/result-malformado.json"
+FAKE_EXEC_RC=0
+runner_case 1 "run-colab JSON malformado com exec rc=0" 0 \
+  bash scripts/run-colab-rust-ci.sh "$TMP_DIR/fake.bundle" sessao-teste
+assert_output_contains "$RUNNER_ERR" "JSON" "run-colab informa erro de JSON malformado"
+
+FAKE_JSON_FILE="$TMP_DIR/result-fail.json"
+FAKE_EXEC_RC=0
+runner_case 5 "run-colab JSON ok=false com exec rc=0" 0 \
+  bash scripts/run-colab-rust-ci.sh "$TMP_DIR/fake.bundle" sessao-teste
+
+FAKE_JSON_FILE="$TMP_DIR/result-fail.json"
+FAKE_EXEC_RC=2
+runner_case 2 "run-colab JSON de falha com exec rc=2 preserva exec" 0 \
+  bash scripts/run-colab-rust-ci.sh "$TMP_DIR/fake.bundle" sessao-teste
+FAKE_EXEC_RC=0
+
+FAKE_JSON_FILE="$TMP_DIR/result-empty-stages.json"
+FAKE_EXEC_RC=0
+runner_case 1 "run-colab JSON ok=true sem stages" 0 \
+  bash scripts/run-colab-rust-ci.sh "$TMP_DIR/fake.bundle" sessao-teste
+
+FAKE_JSON_FILE="$TMP_DIR/result-ok.json"
+FAKE_EXEC_RC=0
+FAKE_DOWNLOAD_MISSING=1
+runner_case 1 "run-colab JSON ausente após download" 0 \
+  bash scripts/run-colab-rust-ci.sh "$TMP_DIR/fake.bundle" sessao-teste
+FAKE_DOWNLOAD_MISSING=0
+
+FAKE_JSON_FILE="$TMP_DIR/result-ok.json"
+FAKE_EXEC_RC=0
+FAKE_DOWNLOAD_RC=3
+runner_case 1 "run-colab falha no download do JSON" 0 \
+  bash scripts/run-colab-rust-ci.sh "$TMP_DIR/fake.bundle" sessao-teste
+FAKE_DOWNLOAD_RC=0
+
+FAKE_JSON_FILE="$TMP_DIR/result-ok.json"
+FAKE_EXEC_RC=0
+runner_case 1 "run-colab sessão inexistente" 0 \
+  bash scripts/run-colab-rust-ci.sh "$TMP_DIR/fake.bundle" sessao-inexistente
+
+# 6. Validação de etapas obrigatórias e extração de bundle no script remoto.
+python_rc=0
+PYTHONPYCACHEPREFIX="$TMP_DIR/pycache" python3 - "$REPO_ROOT" "$TMP_DIR" <<'PY' || python_rc=$?
+import importlib.util
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+repo_root = Path(sys.argv[1])
+tmp_root = Path(sys.argv[2])
+base = tmp_root / "colab-unit"
+base.mkdir(parents=True, exist_ok=True)
+
+spec = importlib.util.spec_from_file_location(
+    "colab_rust_ci", repo_root / "scripts" / "colab-rust-ci.py"
+)
+assert spec and spec.loader
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+
+STAGES = ["higiene", "fmt", "clippy", "test", "wasm"]
+
+
+def markers(names):
+    lines = ["#!/usr/bin/env bash"]
+    for name in names:
+        lines.append(f'echo "== [etapa:{name}] teste =="')
+    return "\n".join(lines) + "\nexit 0\n"
+
+
+MARKERS_ALL = markers(STAGES)
+MARKERS_FAST = markers(["higiene", "fmt", "clippy", "test"])
+MARKERS_NO_HYGIENE = markers(["fmt", "clippy", "test", "wasm"])
+MARKERS_MISSING_FMT = markers(["higiene", "clippy", "test", "wasm"])
+MARKERS_UNKNOWN = markers(STAGES + ["etapa-extra"])
+MARKERS_FAIL_FMT = (
+    '#!/usr/bin/env bash\n'
+    'echo "== [etapa:higiene] teste =="\n'
+    'echo "== [etapa:fmt] teste =="\n'
+    'exit 7\n'
+)
+NO_MARKERS_OK = "#!/usr/bin/env bash\nexit 0\n"
+NO_MARKERS_FAIL = "#!/usr/bin/env bash\nexit 5\n"
+
+
+def make_repo(name: str, script_body: str) -> Path:
+    repo = base / name
+    (repo / "scripts").mkdir(parents=True, exist_ok=True)
+    (repo / "scripts" / "ci.sh").write_text(script_body, encoding="utf-8")
+    return repo
+
+
+def run_case(name: str, script_body: str, ci_args=None):
+    repo = make_repo(name, script_body)
+    env = os.environ.copy()
+    result = {}
+    rc = mod.run_ci(repo, env, result, list(ci_args or []), base / f"{name}.log")
+    return rc, result
+
+
+# Bundle sem marcadores: exit 0 não pode virar sucesso.
+rc, result = run_case("sem-marcadores", NO_MARKERS_OK)
+assert rc != 0, f"sem marcadores deveria falhar, rc={rc}"
+assert result.get("ok") is False, result
+assert "marcador" in str(result.get("error", "")).lower(), result.get("error")
+assert not any(s.get("status") == "pass" for s in result.get("stages", [])), result
+
+# Bundle sem marcadores com exit != 0 preserva o código e falha.
+rc, result = run_case("sem-marcadores-falha", NO_MARKERS_FAIL)
+assert rc == 5, rc
+assert result.get("ok") is False, result
+assert any(s.get("name") == "ci" and s.get("status") == "fail" for s in result["stages"])
+
+# Caminho normal: todas as etapas obrigatórias observadas e aprovadas.
+rc, result = run_case("normal", MARKERS_ALL)
+assert rc == 0, (rc, result)
+assert result.get("ok") is True, result
+assert all(
+    s["status"] == "pass" for s in result["stages"] if s["name"] in STAGES
+), result
+
+# --fast dispensa wasm, mas exige as demais etapas.
+rc, result = run_case("fast-ok", MARKERS_FAST, ["--fast"])
+assert rc == 0 and result.get("ok") is True, (rc, result)
+wasm = next(s for s in result["stages"] if s["name"] == "wasm")
+assert wasm["status"] == "skipped" and "--fast" in wasm.get("reason", ""), wasm
+
+# --fast sem marcadores continua sendo falha.
+rc, result = run_case("fast-sem-marcadores", NO_MARKERS_OK, ["--fast"])
+assert rc != 0 and result.get("ok") is False, (rc, result)
+
+# --no-hygiene dispensa higiene com motivo explícito.
+rc, result = run_case("no-hygiene", MARKERS_NO_HYGIENE, ["--no-hygiene"])
+assert rc == 0 and result.get("ok") is True, (rc, result)
+higiene = next(s for s in result["stages"] if s["name"] == "higiene")
+assert higiene["status"] == "skipped" and "--no-hygiene" in higiene.get(
+    "reason", ""
+), higiene
+
+# Etapa obrigatória ausente mesmo com exit 0 deve falhar.
+rc, result = run_case("falta-fmt", MARKERS_MISSING_FMT)
+assert rc != 0 and result.get("ok") is False, (rc, result)
+assert "fmt" in result.get("error", ""), result.get("error")
+
+# Marcador de etapa desconhecido deve falhar.
+rc, result = run_case("marcador-desconhecido", MARKERS_UNKNOWN)
+assert rc != 0 and result.get("ok") is False, (rc, result)
+assert "desconhecid" in result.get("error", "").lower(), result.get("error")
+
+# Falha real em etapa preserva o código e marca as seguintes como puladas.
+rc, result = run_case("falha-fmt", MARKERS_FAIL_FMT)
+assert rc == 7 and result.get("ok") is False, (rc, result)
+fmt = next(s for s in result["stages"] if s["name"] == "fmt")
+assert fmt["status"] == "fail" and fmt["exit_code"] == 7, fmt
+clippy = next(s for s in result["stages"] if s["name"] == "clippy")
+assert clippy["status"] == "skipped" and "anterior" in clippy.get("reason", ""), clippy
+
+# Extração real de bundle sem marcadores: exit 0 sem etapas observadas falha.
+src = base / "src-repo"
+(src / "scripts").mkdir(parents=True)
+(src / "scripts" / "ci.sh").write_text(NO_MARKERS_OK, encoding="utf-8")
+git_common = ["git", "-C", str(src)]
+
+
+def git(*args):
+    subprocess.run(
+        ["git", "-C", str(src), "-c", "user.name=Teste", "-c", "user.email=teste@example.test", *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+git("init", "-q", "-b", "main")
+git("add", "-A")
+git("commit", "-qm", "base sem marcadores")
+git("checkout", "-qb", "feat/ci")
+(src / "scripts" / "ci.sh").write_text(MARKERS_ALL, encoding="utf-8")
+git("add", "-A")
+git("commit", "-qm", "feat/ci com marcadores")
+git("checkout", "-q", "main")
+
+bundle = base / "atrium-rust.bundle"
+subprocess.run(
+    ["git", "-C", str(src), "bundle", "create", str(bundle), "--all"],
+    check=True,
+    capture_output=True,
+    text=True,
+)
+
+workdir = base / "work"
+workdir.mkdir()
+env = os.environ.copy()
+mod.BUNDLE_PATH = bundle
+mod.REPO_DIR = base / "repo-clone"
+mod.FULL_LOG_PATH = base / "bundle-ci.log"
+mod.RESULT_PATH = base / "bundle-result.json"
+
+repo = mod.ensure_repo(env, workdir, "")
+result = {}
+rc = mod.run_ci(repo, env, result, [], base / "bundle-sem-marcadores.log")
+assert rc != 0 and result.get("ok") is False, (rc, result)
+assert "marcador" in str(result.get("error", "")).lower(), result.get("error")
+
+# Ref esperada força o checkout da branch certa, mesmo com HEAD do bundle em main.
+repo = mod.ensure_repo(env, workdir, "feat/ci")
+branch = subprocess.run(
+    ["git", "-C", str(repo), "rev-parse", "--abbrev-ref", "HEAD"],
+    env=env, text=True, capture_output=True, check=True,
+).stdout.strip()
+assert branch == "feat/ci", branch
+result = {}
+rc = mod.run_ci(repo, env, result, [], base / "bundle-ref-ok.log")
+assert rc == 0 and result.get("ok") is True, (rc, result)
+
+# Ref esperada inexistente deve falhar.
+try:
+    mod.ensure_repo(env, workdir, "ref-inexistente")
+except RuntimeError as exc:
+    assert "ref esperada" in str(exc)
+else:
+    raise AssertionError("ref inexistente deveria falhar")
+
+# Symlink no caminho do repo é recusado.
+symlink_repo = base / "repo-symlink"
+symlink_repo.symlink_to(base / "alvo-qualquer")
+mod.REPO_DIR = symlink_repo
+try:
+    mod.ensure_repo(env, workdir, "")
+except RuntimeError as exc:
+    assert "symlink" in str(exc)
+else:
+    raise AssertionError("symlink em REPO_DIR deveria ser recusado")
+
+print("OK: validação de etapas, bundle sem marcadores, ref esperada e symlink")
+PY
+
+if [[ "$python_rc" -eq 0 ]]; then
+  pass "colab-rust-ci.py exige etapas obrigatórias e valida bundle/ref/symlink"
+else
+  fail_test "colab-rust-ci.py falhou nos testes de etapas/bundle/ref/symlink (código $python_rc)"
+fi
+
+# 7. check-hygiene.sh em repositório git temporário (não mexe no repo real).
 mkdir -p "$TMP_REPO/scripts"
-mv "$TMP_REPO/scripts-check-hygiene.sh" "$TMP_REPO/scripts/check-hygiene.sh"
+cp scripts/check-hygiene.sh "$TMP_REPO/scripts/check-hygiene.sh"
 printf 'conteudo sintetico limpo\n' >"$TMP_REPO/README.md"
 (
   cd "$TMP_REPO"
@@ -129,38 +529,79 @@ run_hygiene_fail_case() {
   )
 }
 
+run_hygiene_ok_case() {
+  local label="$1"
+  local setup_cmd="$2"
+  local cleanup_cmd="$3"
+  (
+    cd "$TMP_REPO"
+    eval "$setup_cmd"
+    git add -A
+    local rc=0
+    bash scripts/check-hygiene.sh >"$TMP_DIR/out" 2>"$TMP_DIR/err" || rc=$?
+    eval "$cleanup_cmd"
+    if [[ "$rc" -eq 0 ]]; then
+      pass "check-hygiene permite $label"
+    else
+      fail_test "check-hygiene rejeitou $label (código $rc)"
+      sed -n '1,20p' "$TMP_DIR/err" >&2
+      exit 1
+    fi
+  )
+}
+
 run_hygiene_fail_case ".env versionado" "printf 'X=1\n' > .env" "git rm -q -f .env"
+run_hygiene_fail_case ".env.* aninhado" \
+  "mkdir -p config && printf 'X=1\n' > config/.env.production" \
+  "git rm -q -f config/.env.production; rmdir config 2>/dev/null || true"
 run_hygiene_fail_case "chave .pem versionada" "printf 'sintetico\n' > chave.pem" "git rm -q -f chave.pem"
+run_hygiene_fail_case "cabeçalho PEM de chave privada em texto" \
+  "python3 -c 'from pathlib import Path; Path(\"cabecalho.txt\").write_text(\"-----BE\" + \"GIN RSA PRIVATE KEY-----\\n\", encoding=\"utf-8\")'" \
+  "git rm -q -f cabecalho.txt"
 run_hygiene_fail_case "arquivo > 5 MiB" \
   "python3 -c 'from pathlib import Path; Path(\"grande.bin\").write_bytes(b\"0\" * (5 * 1024 * 1024 + 1))'" \
   "git rm -q -f grande.bin"
+run_hygiene_ok_case "arquivo exatamente no limite de 5 MiB" \
+  "python3 -c 'from pathlib import Path; Path(\"limite.bin\").write_bytes(b\"0\" * (5 * 1024 * 1024))'" \
+  "git rm -q -f limite.bin"
 run_hygiene_fail_case "token óbvio" \
   "python3 -c 'from pathlib import Path; Path(\"token.txt\").write_text(\"gh\" + \"p_\" + \"A\" * 36 + \"\\n\", encoding=\"utf-8\")'" \
   "git rm -q -f token.txt"
-run_hygiene_fail_case "termo proibido" \
+run_hygiene_fail_case "termo proibido no conteúdo" \
   "python3 -c 'from pathlib import Path; Path(\"termo.txt\").write_text(\"ca\" + \"n\" + chr(0xf4) + \"nic\\n\", encoding=\"utf-8\")'" \
   "git rm -q -f termo.txt"
+FORBIDDEN_PATH="$(python3 -c 'print("ca" + "n" + chr(0xf4) + "nic.txt")')"
+run_hygiene_fail_case "termo proibido no caminho" \
+  "printf 'x\n' > \"$FORBIDDEN_PATH\"" \
+  "git rm -q -f -- \"$FORBIDDEN_PATH\""
 run_hygiene_fail_case "diretório target versionado" \
   "mkdir -p target && printf 'x\n' > target/artefato.txt" \
   "git rm -q -f target/artefato.txt; rmdir target 2>/dev/null || true"
+run_hygiene_fail_case "diretório node_modules versionado" \
+  "mkdir -p node_modules/pkg && printf 'x\n' > node_modules/pkg/index.js" \
+  "git rm -q -f node_modules/pkg/index.js; rmdir node_modules/pkg node_modules 2>/dev/null || true"
 
-# Exceção documentada: ícone grande em desktop/src-tauri/icons/ deve passar.
+# Segredo no índice mesmo com working tree limpo (git grep --cached).
 (
   cd "$TMP_REPO"
-  mkdir -p desktop/src-tauri/icons
-  python3 -c 'from pathlib import Path; Path("desktop/src-tauri/icons/icone.png").write_bytes(b"0" * (5 * 1024 * 1024 + 1))'
-  git add -A
+  python3 -c 'from pathlib import Path; Path("indexado.txt").write_text("gh" + "p_" + "A" * 36 + "\n", encoding="utf-8")'
+  git add indexado.txt
+  printf 'conteudo limpo no working tree\n' > indexado.txt
   rc=0
   bash scripts/check-hygiene.sh >"$TMP_DIR/out" 2>"$TMP_DIR/err" || rc=$?
-  git rm -q -f desktop/src-tauri/icons/icone.png
-  rmdir desktop/src-tauri/icons desktop/src-tauri desktop 2>/dev/null || true
-  if [[ "$rc" -eq 0 ]]; then
-    pass "check-hygiene permite ícone grande justificado"
+  git rm -q -f indexado.txt
+  if [[ "$rc" -eq 1 ]]; then
+    pass "check-hygiene detecta segredo no índice mesmo com working tree limpo"
   else
-    fail_test "check-hygiene rejeitou ícone grande justificado (código $rc)"
+    fail_test "check-hygiene não detectou segredo no índice (código $rc)"
     sed -n '1,20p' "$TMP_DIR/err" >&2
   fi
 )
+
+# Exceção documentada: ícone grande em desktop/src-tauri/icons/ deve passar.
+run_hygiene_ok_case "ícone grande justificado" \
+  "mkdir -p desktop/src-tauri/icons && python3 -c 'from pathlib import Path; Path(\"desktop/src-tauri/icons/icone.png\").write_bytes(b\"0\" * (5 * 1024 * 1024 + 1))'" \
+  "git rm -q -f desktop/src-tauri/icons/icone.png; rmdir desktop/src-tauri/icons desktop/src-tauri desktop 2>/dev/null || true"
 
 echo
 if (( FAILED > 0 )); then
