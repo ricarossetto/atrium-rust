@@ -38,6 +38,7 @@
 pub mod crypto;
 pub mod encoding;
 pub mod error;
+pub mod instance_lock;
 pub mod password;
 pub mod rbac;
 pub mod recovery;
@@ -57,6 +58,10 @@ pub use encoding::{
     hex_lower,
 };
 pub use error::{Result, SecurityError};
+pub use instance_lock::{
+    instance_lock_hash, instance_lock_path, instance_takeover_path, lexical_absolute_path,
+    process_is_alive, InstanceLock, InstanceLockOptions,
+};
 pub use password::{
     derive_key_scrypt, derive_workspace_key, generate_salt_base64, hash_password,
     validate_password_strength, verify_password, ScryptParams,
