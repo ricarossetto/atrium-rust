@@ -39,6 +39,7 @@ pub mod crypto;
 pub mod encoding;
 pub mod error;
 pub mod password;
+pub mod rbac;
 pub mod recovery;
 pub mod session;
 pub mod tokens;
@@ -58,6 +59,14 @@ pub use error::{Result, SecurityError};
 pub use password::{
     derive_key_scrypt, derive_workspace_key, generate_salt_base64, hash_password,
     validate_password_strength, verify_password, ScryptParams,
+};
+pub use rbac::{
+    assert_no_exclusive_principal_permission, assert_principal_mutation_allowed,
+    factory_role_by_id, factory_roles, is_factory_office_role, is_office_permission,
+    is_office_principal_member, is_secretary_allowed_search_type,
+    is_secretary_workspace_restricted, legacy_role_to_office_role, permission_catalog,
+    public_role_catalog, CustomOfficeRole, OfficeRole, PermissionInfo, PublicOfficeRole,
+    RoleCatalog, OFFICE_PERMISSIONS, PRINCIPAL_PROTECTION_MESSAGE,
 };
 pub use recovery::{
     consume_recovery_code, generate_recovery_codes, hash_recovery_code, is_recovery_code_format,
