@@ -187,6 +187,9 @@ dependencies = [
 name = "atrium-server"
 version = "0.1.0"
 dependencies = [
+ "atrium-core",
+ "atrium-security",
+ "atrium-storage",
  "axum",
  "base64",
  "rand 0.9.5",

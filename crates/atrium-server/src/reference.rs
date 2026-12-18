@@ -392,6 +392,21 @@ struct StoredUser {
 }
 
 impl StoredUser {
+    fn office_role_id(&self) -> String {
+        atrium_security::legacy_role_to_office_role(&self.role).to_string()
+    }
+
+    fn permissions(&self) -> Vec<String> {
+        let role_id = self.office_role_id();
+        atrium_security::factory_role_by_id(&role_id)
+            .map(|role| role.default_permissions)
+            .unwrap_or_default()
+    }
+
+    fn is_principal(&self) -> bool {
+        self.role == "master_admin" || self.office_role_id() == "office_principal"
+    }
+
     fn public_profile(&self) -> AuthUser {
         AuthUser {
             id: self.id.clone(),
@@ -402,6 +417,11 @@ impl StoredUser {
             oab: self.oab.clone(),
             oab_uf: self.oab_uf.clone(),
             judicial_monitoring_enabled: self.judicial_monitoring_enabled,
+            workspace_id: "ws-default".to_string(),
+            office_role_id: self.office_role_id(),
+            permissions: self.permissions(),
+            is_principal: self.is_principal(),
+            team_ids: Vec::new(),
         }
     }
 }
@@ -482,16 +502,25 @@ impl ReferenceAuthService {
     fn create_session(&self, inner: &mut AuthInner, user: StoredUser) -> LoginOutcome {
         let token = new_token();
         let csrf_token = b64_encode(&random_bytes::<24>());
+        let profile = user.public_profile();
         let session = SessionInfo {
-            user: user.public_profile(),
+            user: profile.clone(),
             csrf_token: csrf_token.clone(),
             expires_at_unix: self.clock.now_unix() + SESSION_TTL_SECONDS,
+            workspace_id: profile.workspace_id.clone(),
+            access_mode: "shadow".to_string(),
+            office_role_id: profile.office_role_id.clone(),
+            permissions: profile.permissions.clone(),
+            is_principal: profile.is_principal,
+            team_ids: profile.team_ids.clone(),
         };
         inner.sessions.insert(sha256_hex(token.as_bytes()), session);
         LoginOutcome {
             token,
             csrf_token,
-            user: user.public_profile(),
+            user: profile,
+            recovery_codes: Vec::new(),
+            trusted_token: None,
         }
     }
 

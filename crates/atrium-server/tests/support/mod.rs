@@ -16,6 +16,12 @@ pub const USERNAME: &str = "admin";
 pub const DISPLAY_NAME: &str = "Administradora Sintética";
 pub const EMAIL: &str = "admin@example.test";
 pub const PASSWORD: &str = "Senha-Forte-2026!";
+/// Chave sintética de 32 bytes (base64) exclusiva dos testes em diretórios
+/// temporários; nunca é usada fora deles.
+pub const TEST_ENCRYPTION_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+/// Segredo HMAC sintético de setup (base64url, 48 bytes) para testes.
+pub const TEST_SESSION_SECRET: &str =
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 pub struct TestEnv {
     pub _temp: TempDir,
@@ -31,6 +37,12 @@ pub fn test_config(data_dir: &Path, static_dir: &Path) -> ServerConfig {
         .parse()
         .expect("endereço de teste precisa ser válido");
     config.commit_sha = "commit-sintetico".to_string();
+    config = config
+        .with_encryption_key(TEST_ENCRYPTION_KEY)
+        .expect("chave sintética válida");
+    config = config
+        .with_session_secret(TEST_SESSION_SECRET)
+        .expect("segredo sintético válido");
     config
 }
 
@@ -276,13 +288,45 @@ pub async fn setup_admin(router: &Router) -> Session {
         "setup falhou: {}",
         response.text()
     );
-    let body = response.json();
+    let begin = response.json();
+    if begin["authenticated"] == true {
+        // Adaptadores de referência (um passo) ainda usados nos testes de contrato.
+        let csrf = begin["csrfToken"]
+            .as_str()
+            .expect("csrfToken no setup")
+            .to_string();
+        return Session {
+            cookie: response.session_cookie(),
+            csrf,
+        };
+    }
+    // Fluxo real em duas etapas: conclui sem MFA (skipMfa) para os testes
+    // gerais; o fluxo TOTP/recuperação tem testes dedicados.
+    let setup_token = begin["setupToken"]
+        .as_str()
+        .expect("setupToken no desafio de setup")
+        .to_string();
+    let verify = post_json(
+        router,
+        "/api/auth/setup/verify",
+        None,
+        None,
+        &json!({ "setupToken": setup_token, "skipMfa": true }),
+    )
+    .await;
+    assert_eq!(
+        verify.status,
+        StatusCode::OK,
+        "setup/verify falhou: {}",
+        verify.text()
+    );
+    let body = verify.json();
     let csrf = body["csrfToken"]
         .as_str()
-        .expect("csrfToken no setup")
+        .expect("csrfToken no setup/verify")
         .to_string();
     Session {
-        cookie: response.session_cookie(),
+        cookie: verify.session_cookie(),
         csrf,
     }
 }
