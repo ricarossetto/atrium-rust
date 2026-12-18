@@ -3,6 +3,19 @@
 //! Porta os cálculos do ATRIUM Senda conforme `specs/calculations*.md`:
 //! Cível/Financeira, Trabalhista, Previdenciário/CNIS e tempo de contribuição.
 //! Aritmética decimal exata, datas de calendário e memória de cálculo auditável.
+//!
+//! Justificativa de `expect` em produção: as únicas ocorrências são a compilação
+//! de expressões regulares literais constantes em `OnceLock`; o padrão é fixo no
+//! código e coberto pelos testes, nunca vem de entrada do usuário.
 
 /// Nome lógico do crate, usado em diagnósticos e na rota `/api/version`.
 pub const CRATE_NAME: &str = "atrium-calculos";
+
+pub mod calendar;
+pub mod dados;
+pub mod decimal;
+pub mod indices;
+pub mod plural;
+pub mod regimes;
+pub mod tabelas;
+pub mod tabelas_atualizacao;
