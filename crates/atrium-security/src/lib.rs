@@ -6,8 +6,11 @@
 //! `server.mjs`), revisão opaca base64url e ETag por principal, sessão/CSRF,
 //! TOTP RFC 6238 anti-replay, códigos de recuperação, RBAC do escritório,
 //! throttle de autenticação persistido em `security.json`, lock de instância
-//! única por diretório de dados e cofre de credenciais judiciais por workspace
-//! (A1/PFX, OAB/UF, TOTP/otpauth/QR, sem vazamento de segredos).
+//! única por diretório de dados, cofre de credenciais judiciais por workspace
+//! (A1/PFX, OAB/UF, TOTP/otpauth/QR, sem vazamento de segredos), ciclo de vida
+//! de MFA da conta, provas de step-up por escopo, gestão de contas (troca e
+//! redefinição de senha, convites, aprovação, papéis e transferência de
+//! titularidade) e snapshot cifrado persistente de sessões/dispositivos.
 //!
 //! Documentação de integração e formatos: `crates/atrium-security/docs/API.md`.
 //!
@@ -36,18 +39,37 @@
 //! # }
 //! ```
 
+#![forbid(unsafe_code)]
+
+pub mod account;
 pub mod crypto;
+mod domain_token;
 pub mod encoding;
 pub mod error;
 pub mod instance_lock;
 pub mod judicial_credentials;
+pub mod mfa;
 pub mod password;
 pub mod rbac;
 pub mod recovery;
 pub mod session;
+pub mod session_snapshot;
+pub mod step_up;
 pub mod throttle;
 pub mod tokens;
 pub mod totp;
+
+pub use account::{
+    AcceptInviteInput, AccountRecord, AccountStatus, AccountStatusChangeResult, CreateInviteInput,
+    InviteRecord, InviteStatus, IssuedInvite, IssuedPasswordReset, NewAccountInput,
+    OwnershipTransferInput, OwnershipTransferResult, PasswordChangeInput, PasswordChangeResult,
+    PasswordResetRequestOutcome, PasswordResetResult, PendingPasswordReset, PersistedAccountInput,
+    PersistedInviteInput, PublicAccount, PublicInvite, RoleChangeInput, RoleChangeResult,
+    WorkspaceAccounts, INVITE_DEFAULT_TTL_MS, INVITE_MAX_TTL_MS, INVITE_TOKEN_DOMAIN,
+    MAX_ACCOUNTS_PER_WORKSPACE, MAX_ACTIVE_INVITES, MAX_INVITE_TOKEN_BYTES,
+    MAX_PASSWORD_RESET_TOKEN_BYTES, MAX_PENDING_PASSWORD_RESETS, PASSWORD_RESET_DEFAULT_TTL_MS,
+    PASSWORD_RESET_MAX_TTL_MS, PASSWORD_RESET_TOKEN_DOMAIN, PASSWORD_RESET_UNIFORM_MESSAGE,
+};
 
 pub use crypto::{
     create_encrypted_backup, decrypt_bytes, decrypt_document_bytes, decrypt_encrypted_backup,
@@ -81,6 +103,12 @@ pub use judicial_credentials::{
     MAX_QR_PAYLOAD_BYTES, MAX_TIMESTAMP_CHARS, MAX_WORKSPACE_ID_CHARS, MIN_OAB_DIGITS,
     SUPPORTED_PORTALS,
 };
+pub use mfa::{
+    begin_mfa_enroll, confirm_mfa_enroll, disable_mfa, regenerate_recovery_codes, rotate_mfa_totp,
+    verify_mfa_second_factor, MfaActivationResult, MfaConfig, MfaEnrollChallenge, MfaEnrollPurpose,
+    MfaSecondFactor, PendingMfaEnroll, PublicMfaStatus, DEFAULT_MFA_ISSUER, MAX_MFA_TOKEN_BYTES,
+    MFA_ENROLL_TTL_MS, MFA_MAX_VERIFY_ATTEMPTS, MFA_TOKEN_DOMAIN,
+};
 pub use password::{
     derive_key_scrypt, derive_workspace_key, generate_salt_base64, hash_password,
     validate_password_strength, verify_password, ScryptParams,
@@ -108,6 +136,18 @@ pub use session::{
     CreatedSession, NewSession, Session, SessionStore, SetupTokenPayload, TrustedDevice,
     LEGACY_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME, SESSION_IDLE_MS, SESSION_MAX_AGE_MS,
     STEP_UP_TTL_MS, TRUSTED_DEVICES_MAX, TRUSTED_DEVICE_COOKIE_NAME, TRUSTED_DEVICE_MAX_AGE_MS,
+};
+pub use session_snapshot::{
+    open_sessions_snapshot, open_sessions_snapshot_bytes, seal_sessions_snapshot,
+    seal_sessions_snapshot_bytes, OpenedSessionsSnapshot, SessionsSnapshotEnvelope,
+    MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_SESSIONS, MAX_SNAPSHOT_TRUSTED_DEVICES,
+    SESSIONS_SNAPSHOT_SCHEMA, SESSIONS_SNAPSHOT_VERSION,
+};
+pub use step_up::{
+    consume_step_up_proof, issue_step_up_proof, verify_step_up_proof,
+    verify_step_up_proof_with_cache, StepUpContext, StepUpProof, StepUpReplayCache, StepUpScope,
+    VerifiedStepUp, MAX_STEP_UP_CONSUMED_ENTRIES, MAX_STEP_UP_TOKEN_BYTES, STEP_UP_MAX_TTL_MS,
+    STEP_UP_NONCE_BYTES, STEP_UP_RECOMMENDED_TTL_MS, STEP_UP_TOKEN_DOMAIN,
 };
 pub use throttle::{
     factory_reset_key, load_login_attempts_from_security_file, login_bucket_spec, login_keys,
