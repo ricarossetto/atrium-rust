@@ -7,7 +7,7 @@
 //! malformadas retornem erro tipado em vez de derrubar o processo.
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use lopdf::{Dictionary, Document, Object};
+use lopdf::{Dictionary, Document, Object, ObjectId};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -32,6 +32,8 @@ impl CnisPdfError {
 /// Limites da extração textual de PDF (espelham as opções do Senda).
 pub const MAX_BYTES_PDF: usize = 12_000_000;
 pub const MAX_PAGINAS_PDF: usize = 400;
+pub const MAX_REFS_CONTENTS_POR_PAGINA: usize = 256;
+pub const MAX_REFS_CONTENTS_PDF: usize = 8_192;
 /// Teto de bytes descompactados no total e por stream (proteção contra
 /// streams `FlateDecode` que expandem muito a partir de um PDF pequeno).
 pub const MAX_BYTES_PDF_DESCOMPRIMIDOS: usize = 32 * 1024 * 1024;
@@ -484,6 +486,180 @@ fn executar_pipeline<'a>(
     Ok(Some(atual))
 }
 
+const ERRO_PREDICTOR_INVALIDO: &str = "PDF com DecodeParms/predictor inválido.";
+
+fn erro_predictor_invalido() -> CnisPdfError {
+    CnisPdfError::new(ERRO_PREDICTOR_INVALIDO)
+}
+
+fn predizer_paeth(esquerda: u8, acima: u8, diagonal: u8) -> u8 {
+    let esquerda_i = i16::from(esquerda);
+    let acima_i = i16::from(acima);
+    let diagonal_i = i16::from(diagonal);
+    let estimativa = esquerda_i + acima_i - diagonal_i;
+    let dist_esquerda = (estimativa - esquerda_i).abs();
+    let dist_acima = (estimativa - acima_i).abs();
+    let dist_diagonal = (estimativa - diagonal_i).abs();
+    if dist_esquerda <= dist_acima && dist_esquerda <= dist_diagonal {
+        esquerda
+    } else if dist_acima <= dist_diagonal {
+        acima
+    } else {
+        diagonal
+    }
+}
+
+fn decodificar_linha_png(
+    filtro: u8,
+    bytes_por_pixel: usize,
+    anterior: &[u8],
+    atual: &mut [u8],
+) -> Result<(), CnisPdfError> {
+    let len = atual.len();
+    let bpp = bytes_por_pixel.min(len);
+    match filtro {
+        0 => {}
+        1 => {
+            for i in bpp..len {
+                atual[i] = atual[i].wrapping_add(atual[i - bpp]);
+            }
+        }
+        2 => {
+            for i in 0..len {
+                atual[i] = atual[i].wrapping_add(anterior[i]);
+            }
+        }
+        3 => {
+            for i in 0..bpp {
+                atual[i] = atual[i].wrapping_add(anterior[i] / 2);
+            }
+            for i in bpp..len {
+                atual[i] = atual[i]
+                    .wrapping_add((i16::from(atual[i - bpp]) + i16::from(anterior[i]) / 2) as u8);
+            }
+        }
+        4 => {
+            for i in 0..bpp {
+                atual[i] = atual[i].wrapping_add(predizer_paeth(0, anterior[i], 0));
+            }
+            for i in bpp..len {
+                atual[i] = atual[i].wrapping_add(predizer_paeth(
+                    atual[i - bpp],
+                    anterior[i],
+                    anterior[i - bpp],
+                ));
+            }
+        }
+        _ => return Err(erro_predictor_invalido()),
+    }
+    Ok(())
+}
+
+fn aplicar_predictor_png(
+    dados: Vec<u8>,
+    params: &PredictorPdf,
+    limite: usize,
+) -> Result<Vec<u8>, CnisPdfError> {
+    validar_predictor(params)?;
+    let predictor = params.predictor.unwrap_or(1);
+    if !(10..=15).contains(&predictor) {
+        return Ok(dados);
+    }
+    let columns_i = params.columns.unwrap_or(1).max(1);
+    let colors_i = params.colors.unwrap_or(1).max(1);
+    let bits_i = params.bits.unwrap_or(8).max(8);
+    let columns = usize::try_from(columns_i).map_err(|_| erro_predictor_invalido())?;
+    let colors = usize::try_from(colors_i).map_err(|_| erro_predictor_invalido())?;
+    let bits = usize::try_from(bits_i).map_err(|_| erro_predictor_invalido())?;
+    let bytes_por_pixel = colors
+        .checked_mul(bits)
+        .ok_or_else(erro_predictor_invalido)?
+        / 8;
+    if bytes_por_pixel == 0 {
+        return Err(erro_predictor_invalido());
+    }
+    let bytes_por_linha = bytes_por_pixel
+        .checked_mul(columns)
+        .ok_or_else(erro_predictor_invalido)?;
+    if bytes_por_linha == 0 || bytes_por_linha > MAX_PREDICTOR_ROW_PDF {
+        return Err(CnisPdfError::new(
+            "PDF excede o limite de DecodeParms/predictor.",
+        ));
+    }
+    let mut anterior = vec![0u8; bytes_por_linha];
+    let mut atual = vec![0u8; bytes_por_linha];
+    let mut saida = Vec::new();
+    let mut pos = 0usize;
+    while pos < dados.len() {
+        let filtro = dados[pos];
+        pos += 1;
+        let fim = pos
+            .checked_add(bytes_por_linha)
+            .ok_or_else(erro_predictor_invalido)?;
+        if fim > dados.len() {
+            return Err(erro_predictor_invalido());
+        }
+        atual.copy_from_slice(&dados[pos..fim]);
+        pos = fim;
+        decodificar_linha_png(
+            filtro,
+            bytes_por_pixel.min(bytes_por_linha),
+            &anterior,
+            &mut atual,
+        )?;
+        if saida.len().saturating_add(bytes_por_linha) > limite {
+            return Err(CnisPdfError::new(
+                "PDF excede o limite de DecodeParms/predictor.",
+            ));
+        }
+        saida.extend_from_slice(&atual);
+        std::mem::swap(&mut anterior, &mut atual);
+    }
+    Ok(saida)
+}
+
+fn executar_pipeline_com_predictor(
+    filtros: &[FiltroPdf],
+    content: &[u8],
+    predictor: Option<&PredictorPdf>,
+    orcamento: &mut OrcamentoPdf,
+    limite_max: usize,
+) -> Result<Option<Vec<u8>>, CnisPdfError> {
+    if filtros.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let mut atual = content.to_vec();
+    for filtro in filtros {
+        let limite = orcamento.restante().min(limite_max);
+        match filtro {
+            FiltroPdf::Flate => {
+                let mut saida = decode_flate_limitado(&atual, limite)
+                    .map_err(|_| CnisPdfError::new("PDF excede o limite de descompressão."))?;
+                orcamento.cobrar(saida.len())?;
+                if let Some(params) = predictor {
+                    saida = aplicar_predictor_png(saida, params, limite_max)?;
+                }
+                atual = saida;
+            }
+            FiltroPdf::Ascii85 => match decode_ascii85_limitado(&atual, limite) {
+                Ok(saida) => {
+                    orcamento.cobrar(saida.len())?;
+                    atual = saida;
+                }
+                Err(ErroDescompressao::Invalido) => return Ok(None),
+                Err(ErroDescompressao::Excedeu) => {
+                    return Err(CnisPdfError::new("PDF excede o limite de descompressão."))
+                }
+            },
+            FiltroPdf::Lzw => {
+                return Err(CnisPdfError::new("PDF usa filtro LZWDecode não suportado."))
+            }
+            FiltroPdf::Outro => return Ok(None),
+        }
+    }
+    Ok(Some(atual))
+}
+
 fn validar_predictor(params: &PredictorPdf) -> Result<(), CnisPdfError> {
     let predictor = params.predictor.unwrap_or(1);
     if !(10..=15).contains(&predictor) {
@@ -491,14 +667,23 @@ fn validar_predictor(params: &PredictorPdf) -> Result<(), CnisPdfError> {
     }
     let columns = params.columns.unwrap_or(1).max(1) as u128;
     let colors = params.colors.unwrap_or(1).max(1) as u128;
-    let bits = params.bits.unwrap_or(8).max(1) as u128;
-    let bits_por_linha = colors
-        .checked_mul(bits)
-        .ok_or_else(|| CnisPdfError::new("PDF com DecodeParms/predictor inválido."))?
+    let bits_spec = params.bits.unwrap_or(8).max(1) as u128;
+    let bits_lopdf = params.bits.unwrap_or(8).max(8) as u128;
+    let bits_spec_total = colors
+        .checked_mul(bits_spec)
+        .ok_or_else(erro_predictor_invalido)?
         .checked_mul(columns)
-        .ok_or_else(|| CnisPdfError::new("PDF com DecodeParms/predictor inválido."))?;
-    let bytes_per_row = bits_por_linha.div_ceil(8);
-    if bytes_per_row == 0 || bytes_per_row > MAX_PREDICTOR_ROW_PDF as u128 {
+        .ok_or_else(erro_predictor_invalido)?;
+    let bytes_spec = bits_spec_total.div_ceil(8);
+    let bytes_por_pixel_lopdf = colors
+        .checked_mul(bits_lopdf)
+        .ok_or_else(erro_predictor_invalido)?
+        / 8;
+    let bytes_lopdf = bytes_por_pixel_lopdf
+        .checked_mul(columns)
+        .ok_or_else(erro_predictor_invalido)?;
+    let bytes_por_linha = bytes_spec.max(bytes_lopdf);
+    if bytes_por_linha == 0 || bytes_por_linha > MAX_PREDICTOR_ROW_PDF as u128 {
         return Err(CnisPdfError::new(
             "PDF excede o limite de DecodeParms/predictor.",
         ));
@@ -537,11 +722,11 @@ fn contar_tokens_objstm(index_block: &[u8]) -> Result<usize, CnisPdfError> {
     Ok(total)
 }
 
-fn validar_objstm_efetivo(
+fn validar_indice_objstm(
     content: &[u8],
     first: Option<i64>,
     orcamento: &mut OrcamentoPdf,
-) -> Result<(), CnisPdfError> {
+) -> Result<Vec<(u32, usize)>, CnisPdfError> {
     if content.len() > MAX_BYTES_PDF_OBJSTM {
         return Err(CnisPdfError::new("PDF excede o limite de ObjStm."));
     }
@@ -551,13 +736,79 @@ fn validar_objstm_efetivo(
     if first < 0 {
         return Err(CnisPdfError::new("PDF com ObjStm com /First inválido."));
     }
-    let first = usize::try_from(first)
+    let primeira = usize::try_from(first)
         .map_err(|_| CnisPdfError::new("PDF com ObjStm com /First inválido."))?;
-    if first > content.len() {
+    if primeira > content.len() {
         return Err(CnisPdfError::new("PDF com ObjStm com /First inválido."));
     }
-    let tokens = contar_tokens_objstm(&content[..first])?;
+    let tokens = contar_tokens_objstm(&content[..primeira])?;
     orcamento.cobrar_tokens_objstm(tokens)?;
+    let texto = std::str::from_utf8(&content[..primeira])
+        .map_err(|_| CnisPdfError::new("PDF com índice de ObjStm inválido."))?;
+    let tokens_vetor: Vec<&str> = texto.split_whitespace().collect();
+    let mut pares = Vec::with_capacity(tokens / 2);
+    let mut ids_vistos: HashSet<u32> = HashSet::new();
+    let mut offsets_vistos: HashSet<usize> = HashSet::new();
+    for par in tokens_vetor.as_chunks::<2>().0 {
+        let id = par[0]
+            .parse::<u32>()
+            .map_err(|_| CnisPdfError::new("PDF com índice de ObjStm inválido."))?;
+        let desloc = par[1]
+            .parse::<usize>()
+            .map_err(|_| CnisPdfError::new("PDF com índice de ObjStm inválido."))?;
+        if !ids_vistos.insert(id) {
+            return Err(CnisPdfError::new(
+                "PDF com índice de ObjStm com id duplicado.",
+            ));
+        }
+        let inicio = primeira
+            .checked_add(desloc)
+            .ok_or_else(|| CnisPdfError::new("PDF com índice de ObjStm inválido."))?;
+        if inicio >= content.len() {
+            return Err(CnisPdfError::new(
+                "PDF com índice de ObjStm com offset inválido.",
+            ));
+        }
+        if !offsets_vistos.insert(desloc) {
+            return Err(CnisPdfError::new(
+                "PDF com índice de ObjStm com offset duplicado.",
+            ));
+        }
+        pares.push((id, desloc));
+    }
+    Ok(pares)
+}
+
+fn validar_objstm_bruto_fallback(
+    content: &[u8],
+    first: Option<i64>,
+    orcamento: &mut OrcamentoPdf,
+) -> Result<(usize, Vec<(u32, usize)>), CnisPdfError> {
+    let Some(first_i64) = first else {
+        return Ok((0, Vec::new()));
+    };
+    let Ok(primeira) = usize::try_from(first_i64) else {
+        return Ok((0, Vec::new()));
+    };
+    if primeira > content.len() {
+        return Ok((0, Vec::new()));
+    }
+    let Some(index_block) = content.get(..primeira) else {
+        return Ok((0, Vec::new()));
+    };
+    if std::str::from_utf8(index_block).is_err() {
+        return Ok((0, Vec::new()));
+    }
+    let pares = validar_indice_objstm(content, Some(first_i64), orcamento)?;
+    Ok((primeira, pares))
+}
+
+fn validar_objstm_efetivo(
+    content: &[u8],
+    first: Option<i64>,
+    orcamento: &mut OrcamentoPdf,
+) -> Result<(), CnisPdfError> {
+    let _ = validar_indice_objstm(content, first, orcamento)?;
     Ok(())
 }
 
@@ -619,6 +870,21 @@ impl<'a> CursorPdf<'a> {
     fn byte_seguinte_delimitado(&self) -> bool {
         self.pos.saturating_add(1) >= self.limite
             || !is_pdf_regular(self.bytes[self.pos.saturating_add(1)])
+    }
+
+    fn limite_atingido_antes_do_fim(&self) -> bool {
+        self.limite < self.bytes.len() && self.pos >= self.limite
+    }
+
+    fn decisao_truncada_pelo_limite(&self) -> bool {
+        if self.limite >= self.bytes.len() || self.pos >= self.limite {
+            return false;
+        }
+        let resto = &self.bytes[self.pos..self.limite];
+        if resto == b"<" {
+            return true;
+        }
+        resto.iter().all(|byte| is_pdf_regular(*byte)) && !resto.is_empty()
     }
 
     fn skip_ws_comments(&mut self) {
@@ -1427,6 +1693,10 @@ struct StreamBruto {
     data_start: usize,
 }
 
+fn erro_limite_dicionario_stream() -> CnisPdfError {
+    CnisPdfError::new("PDF excede o limite de dicionário/stream no pré-scan.")
+}
+
 fn extrair_stream_bruto(
     bytes: &[u8],
     after_obj: usize,
@@ -1436,6 +1706,9 @@ fn extrair_stream_bruto(
         .min(bytes.len());
     let mut cursor = CursorPdf::limitado(bytes, after_obj, limite);
     cursor.skip_ws_comments();
+    if cursor.limite_atingido_antes_do_fim() || cursor.decisao_truncada_pelo_limite() {
+        return Err(erro_limite_dicionario_stream());
+    }
     if !cursor.rest().starts_with(b"<<") {
         return Ok(None);
     }
@@ -1446,6 +1719,9 @@ fn extrair_stream_bruto(
         return Err(CnisPdfError::new("PDF cifrado não é suportado."));
     }
     cursor.skip_ws_comments();
+    if cursor.limite_atingido_antes_do_fim() || cursor.decisao_truncada_pelo_limite() {
+        return Err(erro_limite_dicionario_stream());
+    }
     if !token_especial(cursor.rest(), b"stream") {
         return Ok(None);
     }
@@ -2165,8 +2441,14 @@ fn parse_xref_stream_obj(
                 validar_predictor(params)?;
             }
             let filtros = filtros_de_nomes(nomes);
-            match executar_pipeline(&filtros, content, orcamento_xref, MAX_BYTES_PDF_XREF)? {
-                Some(cow) => cow.into_owned(),
+            match executar_pipeline_com_predictor(
+                &filtros,
+                content,
+                stream.info.predictor.as_ref(),
+                orcamento_xref,
+                MAX_BYTES_PDF_XREF,
+            )? {
+                Some(saida) => saida,
                 None => return Err(CnisPdfError::new("PDF com xref stream de filtro inválido.")),
             }
         }
@@ -2566,52 +2848,46 @@ impl<'a> EstadoValidacao<'a> {
                     validar_predictor(params)?;
                 }
                 let filtros = filtros_de_nomes(nomes);
-                match executar_pipeline(
+                match executar_pipeline_com_predictor(
                     &filtros,
                     content,
+                    stream.info.predictor.as_ref(),
                     &mut self.orcamento,
                     MAX_BYTES_PDF_OBJSTM,
-                )? {
-                    Some(cow) => cow.into_owned(),
-                    None => return Err(CnisPdfError::new("PDF com ObjStm de filtro inválido.")),
+                ) {
+                    Ok(Some(saida)) => saida,
+                    Ok(None) => {
+                        return Err(CnisPdfError::new("PDF com ObjStm de filtro inválido."))
+                    }
+                    Err(erro) if erro.0 == ERRO_PREDICTOR_INVALIDO => {
+                        let (primeira, pares) = validar_objstm_bruto_fallback(
+                            content,
+                            stream.info.first,
+                            &mut self.orcamento,
+                        )?;
+                        self.objstms.insert(
+                            container,
+                            ObjStmValidado {
+                                offset_cabecalho: offset,
+                                data_start: stream.data_start,
+                                comprimento,
+                                conteudo: content.to_vec(),
+                                primeira,
+                                pares,
+                            },
+                        );
+                        return Ok(());
+                    }
+                    Err(erro) => return Err(erro),
                 }
             }
         };
         if efetivo.len() > MAX_BYTES_PDF_OBJSTM {
             return Err(CnisPdfError::new("PDF excede o limite de ObjStm."));
         }
-        let Some(first_i64) = stream.info.first else {
-            return Err(CnisPdfError::new("PDF com ObjStm sem /First válido."));
-        };
-        if first_i64 < 0 {
-            return Err(CnisPdfError::new("PDF com ObjStm com /First inválido."));
-        }
-        let primeira = usize::try_from(first_i64)
+        let pares = validar_indice_objstm(&efetivo, stream.info.first, &mut self.orcamento)?;
+        let primeira = usize::try_from(stream.info.first.unwrap_or(0))
             .map_err(|_| CnisPdfError::new("PDF com ObjStm com /First inválido."))?;
-        if primeira > efetivo.len() {
-            return Err(CnisPdfError::new("PDF com ObjStm com /First inválido."));
-        }
-        let tokens = contar_tokens_objstm(&efetivo[..primeira])?;
-        self.orcamento.cobrar_tokens_objstm(tokens)?;
-        let texto = std::str::from_utf8(&efetivo[..primeira])
-            .map_err(|_| CnisPdfError::new("PDF com índice de ObjStm inválido."))?;
-        let tokens_vetor: Vec<&str> = texto.split_whitespace().collect();
-        let mut pares = Vec::with_capacity(tokens / 2);
-        for par in tokens_vetor.as_chunks::<2>().0 {
-            let id = par[0]
-                .parse::<u32>()
-                .map_err(|_| CnisPdfError::new("PDF com índice de ObjStm inválido."))?;
-            let desloc = par[1]
-                .parse::<usize>()
-                .map_err(|_| CnisPdfError::new("PDF com índice de ObjStm inválido."))?;
-            let inicio = primeira
-                .checked_add(desloc)
-                .ok_or_else(|| CnisPdfError::new("PDF com índice de ObjStm inválido."))?;
-            if inicio > efetivo.len() {
-                return Err(CnisPdfError::new("PDF com índice de ObjStm inválido."));
-            }
-            pares.push((id, desloc));
-        }
         self.objstms.insert(
             container,
             ObjStmValidado {
@@ -2661,26 +2937,49 @@ fn validar_stream_com_tamanho(
     } else {
         MAX_BYTES_PDF_STREAM
     };
+    let usa_predictor = info.eh_objstm || info.suspeito_xref();
+    let mut predictor_falhou = false;
     let saida_nomes: Option<Option<Vec<u8>>> = if let Some(filtros) = &filtros_nomes {
         if !filtros.is_empty() {
             if let Some(params) = &info.predictor {
                 validar_predictor(params)?;
             }
         }
-        let saida = executar_pipeline(filtros, content, orcamento, limite_max)?;
-        Some(saida.map(|cow| cow.into_owned()))
+        if usa_predictor {
+            match executar_pipeline_com_predictor(
+                filtros,
+                content,
+                info.predictor.as_ref(),
+                orcamento,
+                limite_max,
+            ) {
+                Ok(saida) => Some(saida),
+                Err(erro) if info.eh_objstm && erro.0 == ERRO_PREDICTOR_INVALIDO => {
+                    predictor_falhou = true;
+                    None
+                }
+                Err(erro) => return Err(erro),
+            }
+        } else {
+            let saida = executar_pipeline(filtros, content, orcamento, limite_max)?;
+            Some(saida.map(|cow| cow.into_owned()))
+        }
     } else {
         None
     };
     if info.eh_objstm {
-        let efetivo: &[u8] = match info.filtros.as_ref() {
-            Some(FiltrosPdf::Nomes(_)) => match &saida_nomes {
-                Some(Some(valor)) => valor.as_slice(),
+        if predictor_falhou {
+            let _ = validar_objstm_bruto_fallback(content, info.first, orcamento)?;
+        } else {
+            let efetivo: &[u8] = match info.filtros.as_ref() {
+                Some(FiltrosPdf::Nomes(_)) => match &saida_nomes {
+                    Some(Some(valor)) => valor.as_slice(),
+                    _ => content,
+                },
                 _ => content,
-            },
-            _ => content,
-        };
-        validar_objstm_efetivo(efetivo, info.first, orcamento)?;
+            };
+            validar_objstm_efetivo(efetivo, info.first, orcamento)?;
+        }
     }
     if info.suspeito_xref() {
         let efetivo_xref: &[u8] = match info.filtros.as_ref() {
@@ -2819,19 +3118,31 @@ fn validar_streams_bruto(bytes: &[u8]) -> Result<(), CnisPdfError> {
     Ok(())
 }
 
-fn validar_streams_parseados(doc: &Document) -> Result<(), CnisPdfError> {
+fn validar_streams_parseados(doc: &Document) -> Result<HashMap<ObjectId, usize>, CnisPdfError> {
     let mut orcamento = OrcamentoPdf::default();
-    for objeto in doc.objects.values() {
+    let mut tamanhos: HashMap<ObjectId, usize> = HashMap::new();
+    for (id_objeto, objeto) in &doc.objects {
         let Object::Stream(stream) = objeto else {
             continue;
         };
         let filtros = match stream.filters() {
             Ok(filtros) if !filtros.is_empty() => filtros,
-            _ => continue,
+            Ok(_) => {
+                tamanhos.insert(*id_objeto, 0);
+                continue;
+            }
+            Err(_) => {
+                tamanhos.insert(*id_objeto, stream.content.len());
+                continue;
+            }
         };
         let nomes: Vec<Vec<u8>> = filtros.iter().map(|nome| nome.to_vec()).collect();
-        if let Ok(params_dict) = stream.dict.get(b"DecodeParms").and_then(Object::as_dict) {
-            let params = PredictorPdf {
+        let params = stream
+            .dict
+            .get(b"DecodeParms")
+            .ok()
+            .and_then(|valor| valor.as_dict().ok())
+            .map(|params_dict| PredictorPdf {
                 predictor: params_dict
                     .get(b"Predictor")
                     .ok()
@@ -2848,8 +3159,9 @@ fn validar_streams_parseados(doc: &Document) -> Result<(), CnisPdfError> {
                     .get(b"BitsPerComponent")
                     .ok()
                     .and_then(|valor| valor.as_i64().ok()),
-            };
-            validar_predictor(&params)?;
+            });
+        if let Some(params) = &params {
+            validar_predictor(params)?;
         }
         orcamento.cobrar_raw(stream.content.len())?;
         let filtros = filtros_de_nomes(&nomes);
@@ -2859,7 +3171,17 @@ fn validar_streams_parseados(doc: &Document) -> Result<(), CnisPdfError> {
         } else {
             MAX_BYTES_PDF_STREAM
         };
-        let saida = executar_pipeline(&filtros, &stream.content, &mut orcamento, limite_max)?;
+        let saida = executar_pipeline_com_predictor(
+            &filtros,
+            &stream.content,
+            params.as_ref(),
+            &mut orcamento,
+            limite_max,
+        )?;
+        let tamanho = match &saida {
+            Some(valor) => valor.len(),
+            None => stream.content.len(),
+        };
         if eh_objstm {
             let first = stream
                 .dict
@@ -2868,6 +3190,94 @@ fn validar_streams_parseados(doc: &Document) -> Result<(), CnisPdfError> {
                 .and_then(|valor| valor.as_i64().ok());
             let efetivo = saida.as_deref().unwrap_or(&stream.content);
             validar_objstm_efetivo(efetivo, first, &mut orcamento)?;
+        }
+        tamanhos.insert(*id_objeto, tamanho);
+    }
+    Ok(tamanhos)
+}
+
+fn referencias_contents_limitadas(
+    doc: &Document,
+    page: &Dictionary,
+) -> Result<Vec<ObjectId>, CnisPdfError> {
+    let mut streams = Vec::new();
+    let Ok(mut contents) = page.get(b"Contents") else {
+        return Ok(streams);
+    };
+    let mut num_deref = 0usize;
+    loop {
+        match contents {
+            Object::Reference(id) => match doc.objects.get(id) {
+                None | Some(Object::Stream(_)) => {
+                    if streams.len() >= MAX_REFS_CONTENTS_POR_PAGINA {
+                        return Err(CnisPdfError::new(
+                            "PDF excede o limite de referências em /Contents por página.",
+                        ));
+                    }
+                    streams.push(*id);
+                }
+                Some(objeto) => {
+                    num_deref += 1;
+                    if num_deref < 128 {
+                        contents = objeto;
+                        continue;
+                    }
+                }
+            },
+            Object::Array(array) => {
+                for conteudo in array {
+                    if let Ok(id) = conteudo.as_reference() {
+                        if streams.len() >= MAX_REFS_CONTENTS_POR_PAGINA {
+                            return Err(CnisPdfError::new(
+                                "PDF excede o limite de referências em /Contents por página.",
+                            ));
+                        }
+                        streams.push(id);
+                    }
+                }
+            }
+            _ => {}
+        }
+        break;
+    }
+    Ok(streams)
+}
+
+fn validar_contents_paginas(
+    doc: &Document,
+    tamanhos: &HashMap<ObjectId, usize>,
+) -> Result<(), CnisPdfError> {
+    let mut orcamento_conteudos = OrcamentoPdf::default();
+    let mut total_referencias = 0usize;
+    for page_id in doc.get_pages().values() {
+        let page = doc
+            .get_dictionary(*page_id)
+            .map_err(|_| CnisPdfError::new("Não foi possível abrir o PDF: página inválida."))?;
+        let referencias = referencias_contents_limitadas(doc, page)?;
+        if referencias.len() > MAX_REFS_CONTENTS_POR_PAGINA {
+            return Err(CnisPdfError::new(
+                "PDF excede o limite de referências em /Contents por página.",
+            ));
+        }
+        total_referencias = total_referencias.saturating_add(referencias.len());
+        if total_referencias > MAX_REFS_CONTENTS_PDF {
+            return Err(CnisPdfError::new(
+                "PDF excede o limite de referências em /Contents.",
+            ));
+        }
+        for referencia in referencias {
+            let Some(stream) = doc
+                .get_object(referencia)
+                .ok()
+                .and_then(|objeto| objeto.as_stream().ok())
+            else {
+                continue;
+            };
+            let tamanho = tamanhos
+                .get(&referencia)
+                .copied()
+                .unwrap_or(stream.content.len());
+            orcamento_conteudos.cobrar(tamanho)?;
         }
     }
     Ok(())
@@ -2918,9 +3328,11 @@ fn media_box_herdada_valida(doc: &Document, page: &Dictionary) -> bool {
 /// Pré-valida a estrutura do PDF: primeiro percorre os streams brutos (todos
 /// os filtros, pipelines compostos, predictors, `ObjStm` e recusa de PDFs
 /// cifrados/LZW) antes de qualquer descompressão do `lopdf`; depois abre o
-/// documento com lopdf para checar páginas, `/MediaBox` (direta ou herdada) e
-/// revalidar os streams parseados. Evita que entradas malformadas derrubem o
-/// processo via `panic`/OOM do pdf-extract.
+/// documento com lopdf para checar páginas, `/MediaBox` (direta ou herdada),
+/// revalidar os streams parseados e limitar as referências de `/Contents`
+/// (quantidade e bytes descompactados por ocorrência) antes da extração.
+/// Evita que entradas malformadas derrubem o processo via `panic`/OOM do
+/// pdf-extract.
 fn validar_pdf_estrutura(bytes: &[u8], max_paginas: usize) -> Result<(), CnisPdfError> {
     validar_streams_bruto(bytes)?;
     let doc = Document::load_mem(bytes).map_err(|_| {
@@ -2945,7 +3357,8 @@ fn validar_pdf_estrutura(bytes: &[u8], max_paginas: usize) -> Result<(), CnisPdf
             ));
         }
     }
-    validar_streams_parseados(&doc)
+    let tamanhos = validar_streams_parseados(&doc)?;
+    validar_contents_paginas(&doc, &tamanhos)
 }
 
 fn extrair_paginas_seguro(
@@ -3116,18 +3529,33 @@ mod tests {
     fn validar_predictor_considera_bits_menores_que_8() {
         let ok = PredictorPdf {
             predictor: Some(12),
-            columns: Some(8_000_000),
+            columns: Some(2_000_000),
             colors: Some(1),
             bits: Some(1),
         };
         assert!(validar_predictor(&ok).is_ok());
-        let grande = PredictorPdf {
+        let no_limite = PredictorPdf {
             predictor: Some(12),
-            columns: Some(40_000_000),
+            columns: Some(MAX_PREDICTOR_ROW_PDF as i64),
             colors: Some(1),
             bits: Some(1),
         };
-        let erro = validar_predictor(&grande).unwrap_err();
+        assert!(validar_predictor(&no_limite).is_ok());
+        let consumidor_33m = PredictorPdf {
+            predictor: Some(12),
+            columns: Some(33_000_000),
+            colors: Some(1),
+            bits: Some(1),
+        };
+        let erro = validar_predictor(&consumidor_33m).unwrap_err();
+        assert!(erro.0.contains("predictor"));
+        let acima_limite = PredictorPdf {
+            predictor: Some(12),
+            columns: Some(MAX_PREDICTOR_ROW_PDF as i64 + 1),
+            colors: Some(1),
+            bits: Some(1),
+        };
+        let erro = validar_predictor(&acima_limite).unwrap_err();
         assert!(erro.0.contains("predictor"));
     }
 }

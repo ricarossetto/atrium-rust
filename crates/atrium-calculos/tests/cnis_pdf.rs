@@ -546,6 +546,11 @@ fn shell_quote(valor: &str) -> String {
 
 #[cfg(unix)]
 fn executar_sob_ulimit(bytes: &[u8], esperado: &str) {
+    executar_sob_ulimit_com_limite(bytes, esperado, 400_000);
+}
+
+#[cfg(unix)]
+fn executar_sob_ulimit_com_limite(bytes: &[u8], esperado: &str, limite_kb: u32) {
     use std::process::Command;
 
     let seq = ULIMIT_ARQUIVO_SEQ.fetch_add(1, Ordering::SeqCst);
@@ -557,7 +562,8 @@ fn executar_sob_ulimit(bytes: &[u8], esperado: &str) {
     std::fs::write(&caminho, bytes).unwrap();
     let exe = std::env::current_exe().unwrap();
     let comando = format!(
-        "ulimit -v 400000; exec {} --exact auxiliar_ulimit_extrai_pdf_e_espera_erro --test-threads=1",
+        "ulimit -v {}; exec {} --exact auxiliar_ulimit_extrai_pdf_e_espera_erro --test-threads=1",
+        limite_kb,
         shell_quote(&exe.to_string_lossy())
     );
     let saida = Command::new("bash")
@@ -570,7 +576,8 @@ fn executar_sob_ulimit(bytes: &[u8], esperado: &str) {
     let _ = std::fs::remove_file(&caminho);
     assert!(
         saida.status.success(),
-        "processo filho abortou/falhou sob ulimit -v 400000 (esperado {:?}): {:?}\nstdout={}\nstderr={}",
+        "processo filho abortou/falhou sob ulimit -v {} (esperado {:?}): {:?}\nstdout={}\nstderr={}",
+        limite_kb,
         esperado,
         saida.status,
         String::from_utf8_lossy(&saida.stdout),
@@ -786,6 +793,10 @@ fn montar_pdf_length_spoof_oculto(bomb_mb: usize) -> Vec<u8> {
 }
 
 fn montar_pdf_length_comprimido_em_objstm() -> Vec<u8> {
+    montar_pdf_length_comprimido_em_objstm_com_predictor(false)
+}
+
+fn montar_pdf_length_comprimido_em_objstm_com_predictor(usar_predictor: bool) -> Vec<u8> {
     let conteudo = b"BT /F1 12 Tf 72 720 Td (Extrato CNIS 01/2024 1.234,56) Tj ET";
     let comprimido = zlib_compress(conteudo);
     let mut pdf = b"%PDF-1.5\n".to_vec();
@@ -808,13 +819,30 @@ fn montar_pdf_length_comprimido_em_objstm() -> Vec<u8> {
     );
     let objstm_content = format!("7 0 {}", comprimido.len()).into_bytes();
     let first = b"7 0 ".len();
-    let mut objstm_dict = format!(
-        "<< /Type /ObjStm /N 1 /First {first} /Length {} >>\nstream\n",
-        objstm_content.len()
-    )
-    .into_bytes();
-    objstm_dict.extend_from_slice(&objstm_content);
-    objstm_dict.extend_from_slice(b"\nendstream");
+    let objstm_dict = if usar_predictor {
+        let columns = objstm_content.len();
+        let mut png = Vec::with_capacity(columns + 1);
+        png.push(0u8);
+        png.extend_from_slice(&objstm_content);
+        let comp_png = zlib_compress(&png);
+        let mut corpo = format!(
+            "<< /Type /ObjStm /N 1 /First {first} /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns {columns} /Colors 1 /BitsPerComponent 8 >> /Length {} >>\nstream\n",
+            comp_png.len()
+        )
+        .into_bytes();
+        corpo.extend_from_slice(&comp_png);
+        corpo.extend_from_slice(b"\nendstream");
+        corpo
+    } else {
+        let mut corpo = format!(
+            "<< /Type /ObjStm /N 1 /First {first} /Length {} >>\nstream\n",
+            objstm_content.len()
+        )
+        .into_bytes();
+        corpo.extend_from_slice(&objstm_content);
+        corpo.extend_from_slice(b"\nendstream");
+        corpo
+    };
     offsets[6] = anexar_objeto(&mut pdf, 6, &objstm_dict);
     offsets[8] = pdf.len();
     let total = 9usize;
@@ -948,12 +976,21 @@ fn montar_pdf_objstm_com_indice(
         0,
     ));
     let mut prefixo = String::new();
+    let mut corpo = String::new();
     for indice in 0..pares_por_stream {
-        prefixo.push_str(&format!("{}{}0{}", indice + 1, separador, separador));
+        let desloc = corpo.len();
+        prefixo.push_str(&format!(
+            "{}{}{}{}",
+            indice + 1,
+            separador,
+            desloc,
+            separador
+        ));
+        corpo.push_str("0 ");
     }
-    let mut content = prefixo.as_bytes().to_vec();
-    content.extend_from_slice(b"(x)");
     let first = prefixo.len();
+    let mut content = prefixo.into_bytes();
+    content.extend_from_slice(corpo.as_bytes());
     let comp = zlib_compress(&content);
     let mut max_id = 5u32;
     for i in 0..streams {
@@ -1315,4 +1352,461 @@ fn pdf_casos_maliciosos_e_limites_sob_ulimit_real() {
         &montar_pdf_objstm_com_indice(2, 22_500, "\u{00A0}"),
         "ObjStm",
     );
+}
+
+fn criar_padding_pdf(tamanho: usize, comentarios: bool) -> Vec<u8> {
+    if comentarios {
+        let mut padding = Vec::with_capacity(tamanho + 1);
+        padding.push(b'%');
+        padding.extend(std::iter::repeat_n(b'A', tamanho.saturating_sub(1)));
+        padding.push(b'\n');
+        padding
+    } else {
+        vec![b' '; tamanho]
+    }
+}
+
+fn montar_pdf_stream_com_padding(
+    eh_objstm: bool,
+    antes_dict: bool,
+    comentarios: bool,
+    corte_token: bool,
+    conteudo: &[u8],
+) -> Vec<u8> {
+    let (mut pdf, offsets) = objetos_pdf_minimos();
+    let mut mapa: HashMap<u32, usize> = offsets.into_iter().collect();
+    let dict = if eh_objstm {
+        format!(
+            "<< /Type /ObjStm /N 0 /First 0 /Filter /FlateDecode /Length {} >>",
+            conteudo.len()
+        )
+    } else {
+        format!("<< /Filter /FlateDecode /Length {} >>", conteudo.len())
+    };
+    let offset8 = pdf.len();
+    let after_obj = offset8 + b"8 0 obj".len();
+    let mut corpo = Vec::new();
+    if antes_dict {
+        corpo.extend_from_slice(&criar_padding_pdf(70 * 1024, comentarios));
+        corpo.extend_from_slice(dict.as_bytes());
+        corpo.extend_from_slice(b"stream\n");
+    } else if corte_token {
+        corpo.extend_from_slice(dict.as_bytes());
+        let pos_apos_dict = offset8 + b"8 0 obj\n".len() + corpo.len();
+        let limite = after_obj + 64 * 1024;
+        let inicio_stream = limite.saturating_sub(2);
+        let pad_len = inicio_stream.saturating_sub(pos_apos_dict);
+        assert!(pad_len > 0);
+        corpo.extend_from_slice(&vec![b' '; pad_len]);
+        corpo.extend_from_slice(b"stream\n");
+    } else {
+        corpo.extend_from_slice(dict.as_bytes());
+        corpo.extend_from_slice(&criar_padding_pdf(70 * 1024, comentarios));
+        corpo.extend_from_slice(b"stream\n");
+    }
+    corpo.extend_from_slice(conteudo);
+    corpo.extend_from_slice(b"\nendstream");
+    pdf.extend_from_slice(b"8 0 obj\n");
+    pdf.extend_from_slice(&corpo);
+    pdf.extend_from_slice(b"\nendobj\n");
+    mapa.insert(8, offset8);
+    let entradas: Vec<(u32, usize, u32)> =
+        mapa.iter().map(|(&id, &offset)| (id, offset, 0)).collect();
+    let max_id = mapa.keys().copied().max().unwrap_or(1);
+    montar_xref_classica(&mut pdf, max_id + 1, &entradas, None, None, Some(1));
+    pdf
+}
+
+fn codificar_png_filtro_none(dados: &[u8], columns: usize) -> Vec<u8> {
+    assert!(columns > 0 && dados.len().is_multiple_of(columns));
+    let mut saida = Vec::with_capacity(dados.len() + dados.len() / columns);
+    for linha in dados.chunks(columns) {
+        saida.push(0u8);
+        saida.extend_from_slice(linha);
+    }
+    saida
+}
+
+fn montar_pdf_xref_predictor_valido() -> Vec<u8> {
+    let conteudo = b"BT /F1 12 Tf 72 720 Td (Extrato CNIS 01/2024 1.234,56) Tj ET";
+    let comprimido = zlib_compress(conteudo);
+    let mut pdf = b"%PDF-1.5\n".to_vec();
+    let mut offsets = [0usize; 7];
+    offsets[1] = anexar_objeto(&mut pdf, 1, b"<< /Type /Catalog /Pages 2 0 R >>");
+    offsets[2] = anexar_objeto(&mut pdf, 2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    offsets[3] = anexar_objeto(
+        &mut pdf,
+        3,
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+    );
+    offsets[4] = anexar_objeto(
+        &mut pdf,
+        4,
+        &corpo_stream_pdf("/Filter /FlateDecode", &comprimido),
+    );
+    offsets[5] = anexar_objeto(
+        &mut pdf,
+        5,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    );
+    offsets[6] = pdf.len();
+    let total = 7usize;
+    let mut xref_data = Vec::new();
+    for (id, &offset) in offsets.iter().enumerate().take(total) {
+        if id == 0 {
+            xref_data.push(0u8);
+            xref_data.extend_from_slice(&0u32.to_be_bytes());
+            xref_data.extend_from_slice(&65535u16.to_be_bytes());
+        } else {
+            xref_data.push(1u8);
+            xref_data.extend_from_slice(&(offset as u32).to_be_bytes());
+            xref_data.extend_from_slice(&0u16.to_be_bytes());
+        }
+    }
+    let png = codificar_png_filtro_none(&xref_data, 7);
+    let comp_png = zlib_compress(&png);
+    let xref_offset = offsets[6];
+    let mut xref_body = format!(
+        "<< /Type /XRef /Size {total} /Root 1 0 R /W [1 4 2] /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 7 /Colors 1 /BitsPerComponent 8 >> /Length {} >>\nstream\n",
+        comp_png.len()
+    )
+    .into_bytes();
+    xref_body.extend_from_slice(&comp_png);
+    xref_body.extend_from_slice(b"\nendstream");
+    anexar_objeto(&mut pdf, 6, &xref_body);
+    pdf.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
+    pdf
+}
+
+fn montar_pdf_xref_predictor_malicioso(bomb: &[u8]) -> Vec<u8> {
+    let (mut pdf, offsets) = objetos_pdf_minimos();
+    let mut mapa: HashMap<u32, usize> = offsets.into_iter().collect();
+    let payload = {
+        let mut p = format!(
+            "8 0 obj\n<< /Type /ObjStm /N 0 /First 0 /Length {} /Filter /FlateDecode >>\nstream\n",
+            bomb.len()
+        )
+        .into_bytes();
+        p.extend_from_slice(bomb);
+        p.extend_from_slice(b"\nendstream\nendobj\n");
+        p
+    };
+    let prefixo_outer = format!("<< /Length {} >>\nstream\n", payload.len()).into_bytes();
+    let offset7 = pdf.len();
+    let hidden_offset = offset7 + b"7 0 obj\n".len() + prefixo_outer.len();
+    let mut outer = prefixo_outer;
+    outer.extend_from_slice(&payload);
+    outer.extend_from_slice(b"\nendstream");
+    let offset7_real = anexar_objeto(&mut pdf, 7, &outer);
+    assert_eq!(offset7, offset7_real);
+    mapa.insert(7, offset7);
+    mapa.insert(8, hidden_offset);
+    let xref_id = 9u32;
+    let xref_offset = pdf.len();
+    mapa.insert(xref_id, xref_offset);
+    let total = 10usize;
+    let mut xref_data = Vec::new();
+    for id in 0..total {
+        if id == 0 || id == 6 {
+            xref_data.push(0u8);
+            xref_data.extend_from_slice(&0u32.to_be_bytes());
+            xref_data.extend_from_slice(&65535u16.to_be_bytes());
+        } else {
+            let offset = mapa[&(id as u32)];
+            xref_data.push(1u8);
+            xref_data.extend_from_slice(&(offset as u32).to_be_bytes());
+            xref_data.extend_from_slice(&0u16.to_be_bytes());
+        }
+    }
+    let png = codificar_png_filtro_none(&xref_data, 7);
+    let comp_png = zlib_compress(&png);
+    let xref_body = {
+        let mut corpo = format!(
+            "<< /Type /XRef /Size {total} /Root 1 0 R /W [1 4 2] /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns 7 /Colors 1 /BitsPerComponent 8 >> /Length {} >>\nstream\n",
+            comp_png.len()
+        )
+        .into_bytes();
+        corpo.extend_from_slice(&comp_png);
+        corpo.extend_from_slice(b"\nendstream");
+        corpo
+    };
+    anexar_objeto(&mut pdf, xref_id, &xref_body);
+    pdf.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
+    pdf
+}
+
+fn montar_pdf_objstm_predictor_duplicado() -> Vec<u8> {
+    let (mut pdf, offsets) = objetos_pdf_minimos();
+    let mut mapa: HashMap<u32, usize> = offsets.into_iter().collect();
+    let content = b"7 0 7 2 0 1".to_vec();
+    let columns = content.len();
+    let mut png = Vec::with_capacity(columns + 1);
+    png.push(0u8);
+    png.extend_from_slice(&content);
+    let comp = zlib_compress(&png);
+    let mut dict = format!(
+        "<< /Type /ObjStm /N 2 /First 8 /Filter /FlateDecode /DecodeParms << /Predictor 12 /Columns {columns} /Colors 1 /BitsPerComponent 8 >> /Length {} >>\nstream\n",
+        comp.len()
+    )
+    .into_bytes();
+    dict.extend_from_slice(&comp);
+    dict.extend_from_slice(b"\nendstream");
+    mapa.insert(6, anexar_objeto(&mut pdf, 6, &dict));
+    let entradas: Vec<(u32, usize, u32)> =
+        mapa.iter().map(|(&id, &offset)| (id, offset, 0)).collect();
+    let max_id = mapa.keys().copied().max().unwrap_or(1);
+    montar_xref_classica(&mut pdf, max_id + 1, &entradas, None, None, Some(1));
+    pdf
+}
+
+fn montar_pdf_objstm_duplicado_simples() -> Vec<u8> {
+    let (mut pdf, offsets) = objetos_pdf_minimos();
+    let mut mapa: HashMap<u32, usize> = offsets.into_iter().collect();
+    let content = b"10 0 10 2 0 1".to_vec();
+    let corpo = corpo_stream_pdf("/Type /ObjStm /N 2 /First 10", &content);
+    mapa.insert(6, anexar_objeto(&mut pdf, 6, &corpo));
+    let entradas: Vec<(u32, usize, u32)> =
+        mapa.iter().map(|(&id, &offset)| (id, offset, 0)).collect();
+    let max_id = mapa.keys().copied().max().unwrap_or(1);
+    montar_xref_classica(&mut pdf, max_id + 1, &entradas, None, None, Some(1));
+    pdf
+}
+
+fn montar_pdf_objstm_duplicado_spoof(n_streams: usize, bomb: &[u8]) -> Vec<u8> {
+    let (mut pdf, offsets) = objetos_pdf_minimos();
+    let mut mapa: HashMap<u32, usize> = offsets.into_iter().collect();
+    let mut container_content = b"7 0 7 2 10 ".to_vec();
+    container_content.extend_from_slice(bomb.len().to_string().as_bytes());
+    let corpo6 = corpo_stream_pdf("/Type /ObjStm /N 2 /First 8", &container_content);
+    mapa.insert(6, anexar_objeto(&mut pdf, 6, &corpo6));
+    for i in 0..n_streams {
+        let id = 8 + i as u32;
+        let mut corpo =
+            b"<< /Type /ObjStm /N 0 /First 0 /Length 7 0 R /Filter /FlateDecode >>\nstream\n"
+                .to_vec();
+        corpo.extend_from_slice(bomb);
+        corpo.extend_from_slice(b"\nendstream");
+        mapa.insert(id, anexar_objeto(&mut pdf, id, &corpo));
+    }
+    let xref_id = 30u32;
+    let xref_offset = pdf.len();
+    mapa.insert(xref_id, xref_offset);
+    let total = xref_id as usize + 1;
+    let mut xref_data = Vec::new();
+    for id in 0..total {
+        if id == 0 {
+            xref_data.push(0u8);
+            xref_data.extend_from_slice(&0u32.to_be_bytes());
+            xref_data.extend_from_slice(&65535u16.to_be_bytes());
+        } else if id == 7 {
+            xref_data.push(2u8);
+            xref_data.extend_from_slice(&6u32.to_be_bytes());
+            xref_data.extend_from_slice(&0u16.to_be_bytes());
+        } else if let Some(&offset) = mapa.get(&(id as u32)) {
+            xref_data.push(1u8);
+            xref_data.extend_from_slice(&(offset as u32).to_be_bytes());
+            xref_data.extend_from_slice(&0u16.to_be_bytes());
+        } else {
+            xref_data.push(0u8);
+            xref_data.extend_from_slice(&0u32.to_be_bytes());
+            xref_data.extend_from_slice(&65535u16.to_be_bytes());
+        }
+    }
+    let xref_body = {
+        let mut corpo = format!(
+            "<< /Type /XRef /Size {total} /Root 1 0 R /W [1 4 2] /Length {} >>\nstream\n",
+            xref_data.len()
+        )
+        .into_bytes();
+        corpo.extend_from_slice(&xref_data);
+        corpo.extend_from_slice(b"\nendstream");
+        corpo
+    };
+    anexar_objeto(&mut pdf, xref_id, &xref_body);
+    pdf.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
+    pdf
+}
+
+fn montar_pdf_contents_repetido(conteudo_comprimido: &[u8], referencias: usize) -> Vec<u8> {
+    let comprimido = conteudo_comprimido.to_vec();
+    let lista = (0..referencias)
+        .map(|_| "4 0 R")
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut mapa = HashMap::new();
+    mapa.insert(
+        1u32,
+        anexar_objeto(&mut pdf, 1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+    );
+    mapa.insert(
+        2u32,
+        anexar_objeto(&mut pdf, 2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+    );
+    let pagina = format!(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents [{lista}] >>"
+    );
+    mapa.insert(3, anexar_objeto(&mut pdf, 3, pagina.as_bytes()));
+    mapa.insert(
+        4,
+        anexar_objeto(
+            &mut pdf,
+            4,
+            &corpo_stream_pdf("/Filter /FlateDecode", &comprimido),
+        ),
+    );
+    mapa.insert(
+        5,
+        anexar_objeto(
+            &mut pdf,
+            5,
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        ),
+    );
+    let entradas: Vec<(u32, usize, u32)> =
+        mapa.iter().map(|(&id, &offset)| (id, offset, 0)).collect();
+    montar_xref_classica(&mut pdf, 6, &entradas, None, None, Some(1));
+    pdf
+}
+
+#[test]
+fn pdf_padding_maior_que_64k_em_stream_e_objstm_e_rejeitado() {
+    use std::time::{Duration, Instant};
+
+    let bomb = zlib_bomb(8);
+    let casos = [
+        montar_pdf_stream_com_padding(true, true, false, false, &bomb),
+        montar_pdf_stream_com_padding(true, true, true, false, &bomb),
+        montar_pdf_stream_com_padding(true, false, false, false, &bomb),
+        montar_pdf_stream_com_padding(true, false, true, false, &bomb),
+        montar_pdf_stream_com_padding(false, true, false, false, &bomb),
+        montar_pdf_stream_com_padding(false, false, true, false, &bomb),
+        montar_pdf_stream_com_padding(true, false, false, true, &bomb),
+    ];
+    for (indice, pdf) in casos.iter().enumerate() {
+        let inicio = Instant::now();
+        let erro = extrair_texto_pdf_base64(&STANDARD.encode(pdf)).unwrap_err();
+        assert!(
+            erro.0.contains("limite de dicionário/stream"),
+            "caso {indice}: {}",
+            erro.0
+        );
+        assert!(
+            inicio.elapsed() < Duration::from_secs(2),
+            "caso {indice} lento demais: {:?}",
+            inicio.elapsed()
+        );
+    }
+}
+
+#[test]
+fn pdf_xref_e_objstm_com_predictor_valido_e_malicioso() {
+    let valido = STANDARD.encode(montar_pdf_xref_predictor_valido());
+    let extraido = extrair_texto_pdf_base64(&valido).unwrap();
+    assert!(extraido.texto.contains("01/2024"));
+
+    let objstm_valido = STANDARD.encode(montar_pdf_length_comprimido_em_objstm_com_predictor(true));
+    let extraido = extrair_texto_pdf_base64(&objstm_valido).unwrap();
+    assert!(extraido.texto.contains("01/2024"));
+
+    let bomb = zlib_bomb(4);
+    let malicioso = STANDARD.encode(montar_pdf_xref_predictor_malicioso(&bomb));
+    let erro = extrair_texto_pdf_base64(&malicioso).unwrap_err();
+    assert!(erro.0.contains("payload de stream"), "{}", erro.0);
+
+    let predictor_duplicado = STANDARD.encode(montar_pdf_objstm_predictor_duplicado());
+    let erro = extrair_texto_pdf_base64(&predictor_duplicado).unwrap_err();
+    assert!(erro.0.contains("id duplicado"), "{}", erro.0);
+}
+
+#[test]
+fn pdf_objstm_com_id_duplicado_e_rejeitado() {
+    let simples = STANDARD.encode(montar_pdf_objstm_duplicado_simples());
+    let erro = extrair_texto_pdf_base64(&simples).unwrap_err();
+    assert!(erro.0.contains("id duplicado"), "{}", erro.0);
+
+    let bomb = zlib_bomb(16);
+    let spoof = STANDARD.encode(montar_pdf_objstm_duplicado_spoof(8, &bomb));
+    let erro = extrair_texto_pdf_base64(&spoof).unwrap_err();
+    assert!(erro.0.contains("id duplicado"), "{}", erro.0);
+}
+
+#[test]
+fn pdf_contents_repetido_e_limitado_sem_bypass() {
+    use std::time::{Duration, Instant};
+
+    let conteudo = b"BT /F1 12 Tf 72 720 Td (Extrato CNIS 01/2024 1.234,56) Tj ET";
+    let pequeno = STANDARD.encode(montar_pdf_contents_repetido(&zlib_compress(conteudo), 2));
+    let extraido = extrair_texto_pdf_base64(&pequeno).unwrap();
+    assert!(extraido.texto.contains("01/2024"));
+
+    let bomb = zlib_bomb(15);
+    let repetido = montar_pdf_contents_repetido(&bomb, 40);
+    assert!(repetido.len() < 25_000);
+    let inicio = Instant::now();
+    let erro = extrair_texto_pdf_base64(&STANDARD.encode(&repetido)).unwrap_err();
+    assert!(
+        erro.0.contains("limite de descompressão"),
+        "erro inesperado: {}",
+        erro.0
+    );
+    assert!(
+        inicio.elapsed() < Duration::from_secs(3),
+        "rejeição lenta: {:?}",
+        inicio.elapsed()
+    );
+}
+
+#[test]
+fn pdf_predictor_bits_menor_que_8_com_columns_grande_e_rejeitado() {
+    let pdf = pdf_stream_base64(
+        "/FlateDecode",
+        &zlib_compress(b"texto"),
+        "/DecodeParms << /Predictor 12 /Columns 33000000 /Colors 1 /BitsPerComponent 1 >>",
+    );
+    let inicio = std::time::Instant::now();
+    let erro = extrair_texto_pdf_base64(&pdf).unwrap_err();
+    assert!(
+        erro.0.contains("predictor") || erro.0.contains("DecodeParms"),
+        "{}",
+        erro.0
+    );
+    assert!(inicio.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[cfg(unix)]
+#[test]
+fn pdf_novos_casos_sob_ulimit_real() {
+    let bomb8 = zlib_bomb(8);
+    executar_sob_ulimit(
+        &montar_pdf_stream_com_padding(true, true, false, false, &bomb8),
+        "limite de dicionário/stream",
+    );
+    executar_sob_ulimit(
+        &montar_pdf_stream_com_padding(true, false, false, false, &bomb8),
+        "limite de dicionário/stream",
+    );
+    executar_sob_ulimit(
+        &montar_pdf_stream_com_padding(false, true, false, false, &bomb8),
+        "limite de dicionário/stream",
+    );
+    executar_sob_ulimit(
+        &montar_pdf_stream_com_padding(true, false, false, true, &bomb8),
+        "limite de dicionário/stream",
+    );
+    let bomb4 = zlib_bomb(4);
+    executar_sob_ulimit(
+        &montar_pdf_xref_predictor_malicioso(&bomb4),
+        "payload de stream",
+    );
+    executar_sob_ulimit(&montar_pdf_objstm_predictor_duplicado(), "id duplicado");
+    let bomb16 = zlib_bomb(16);
+    executar_sob_ulimit(
+        &montar_pdf_objstm_duplicado_spoof(8, &bomb16),
+        "id duplicado",
+    );
+    let bomb15 = zlib_bomb(15);
+    let contents = montar_pdf_contents_repetido(&bomb15, 40);
+    executar_sob_ulimit_com_limite(&contents, "limite de descompressão", 400_000);
+    executar_sob_ulimit_com_limite(&contents, "limite de descompressão", 1_000_000);
 }
