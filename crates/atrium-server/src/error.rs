@@ -3,7 +3,7 @@
 //! Mensagens internas e detalhes de filesystem nunca são devolvidos ao cliente;
 //! falhas inesperadas viram `500` genérico (o detalhe fica no `stderr` do servidor).
 
-use axum::http::StatusCode;
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde_json::json;
@@ -15,6 +15,7 @@ pub struct ApiError {
     message: String,
     code: Option<String>,
     extra: serde_json::Map<String, serde_json::Value>,
+    retry_after: Option<u64>,
 }
 
 impl ApiError {
@@ -25,6 +26,7 @@ impl ApiError {
             message: message.into(),
             code: None,
             extra: serde_json::Map::new(),
+            retry_after: None,
         }
     }
 
@@ -53,9 +55,31 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, message)
     }
 
+    /// `413` — carga acima do limite aceito.
+    pub fn payload_too_large(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::PAYLOAD_TOO_LARGE, message)
+    }
+
+    /// `415` — mídia não suportada (ex.: `Content-Type` não JSON).
+    pub fn unsupported_media_type(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, message)
+    }
+
     /// `422` — conteúdo compreendido, mas semanticamente recusado (ex.: schema futuro).
     pub fn unprocessable(message: impl Into<String>) -> Self {
         Self::new(StatusCode::UNPROCESSABLE_ENTITY, message)
+    }
+
+    /// `423` — operação bloqueada em modo de recuperação/schema futuro.
+    pub fn locked(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::LOCKED, message)
+    }
+
+    /// `429` — excesso de tentativas com `Retry-After` opcional.
+    pub fn too_many_requests(message: impl Into<String>, retry_after_secs: Option<u64>) -> Self {
+        let mut error = Self::new(StatusCode::TOO_MANY_REQUESTS, message);
+        error.retry_after = retry_after_secs;
+        error
     }
 
     /// `500` genérico, sem vazar detalhe interno.
@@ -75,6 +99,12 @@ impl ApiError {
     /// Anexa um campo extra seguro ao corpo (ex.: `currentRevision` em `409`).
     pub fn with_field(mut self, key: &str, value: serde_json::Value) -> Self {
         self.extra.insert(key.to_string(), value);
+        self
+    }
+
+    /// Define o cabeçalho `Retry-After` para respostas `429`.
+    pub fn with_retry_after(mut self, retry_after_secs: Option<u64>) -> Self {
+        self.retry_after = retry_after_secs;
         self
     }
 
@@ -103,7 +133,19 @@ impl From<crate::ports::AuthError> for ApiError {
                 ApiError::unauthorized("Usuário ou senha inválidos.")
                     .with_code("INVALID_CREDENTIALS")
             }
+            crate::ports::AuthError::MfaRequired => {
+                ApiError::unauthorized("Informe o código do autenticador para continuar.")
+                    .with_code("MFA_REQUIRED")
+                    .with_field("mfaRequired", json!(true))
+            }
             crate::ports::AuthError::Validation(message) => ApiError::bad_request(message),
+            crate::ports::AuthError::Unauthorized(message) => ApiError::unauthorized(message),
+            crate::ports::AuthError::Forbidden(message) => ApiError::forbidden(message),
+            crate::ports::AuthError::Throttled {
+                message,
+                retry_after_secs,
+            } => ApiError::too_many_requests(message, retry_after_secs)
+                .with_code("TOO_MANY_ATTEMPTS"),
             crate::ports::AuthError::Internal => ApiError::internal(),
         }
     }
@@ -121,6 +163,24 @@ impl From<crate::ports::StateRepositoryError> for ApiError {
                 }
                 api_error
             }
+            crate::ports::StateRepositoryError::FutureSchema {
+                found_version,
+                current_version,
+            } => ApiError::unprocessable(format!(
+                "Estes dados foram criados por uma versão mais nova do ATRIUM \
+                 (schema {found_version} > {current_version}). Atualize o ATRIUM."
+            ))
+            .with_code("FUTURE_SCHEMA"),
+            crate::ports::StateRepositoryError::InvalidState(message) => {
+                ApiError::bad_request(message)
+            }
+            crate::ports::StateRepositoryError::PayloadTooLarge { .. } => {
+                ApiError::payload_too_large("Carga maior que o limite permitido.")
+            }
+            crate::ports::StateRepositoryError::RecoveryRequired => ApiError::locked(
+                "O sistema está em Modo de Recuperação. Não é permitido sobrescrever \
+                 dados corrompidos sem restauração prévia.",
+            ),
             crate::ports::StateRepositoryError::Corrupt => ApiError::internal(),
             crate::ports::StateRepositoryError::Io => ApiError::internal(),
         }
@@ -137,6 +197,12 @@ impl IntoResponse for ApiError {
         for (key, value) in self.extra {
             body.insert(key, value);
         }
-        (self.status, Json(serde_json::Value::Object(body))).into_response()
+        let mut response = (self.status, Json(serde_json::Value::Object(body))).into_response();
+        if let Some(retry_after) = self.retry_after {
+            if let Ok(value) = HeaderValue::from_str(&retry_after.to_string()) {
+                response.headers_mut().insert(header::RETRY_AFTER, value);
+            }
+        }
+        response
     }
 }

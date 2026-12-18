@@ -2,10 +2,12 @@
 #![allow(dead_code)]
 
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use atrium_server::{build_router, ServerConfig};
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::Router;
 use serde_json::{json, Value};
@@ -16,6 +18,12 @@ pub const USERNAME: &str = "admin";
 pub const DISPLAY_NAME: &str = "Administradora Sintética";
 pub const EMAIL: &str = "admin@example.test";
 pub const PASSWORD: &str = "Senha-Forte-2026!";
+/// Chave sintética de 32 bytes (base64) exclusiva dos testes em diretórios
+/// temporários; nunca é usada fora deles.
+pub const TEST_ENCRYPTION_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+/// Segredo HMAC sintético de setup (base64url, 48 bytes) para testes.
+pub const TEST_SESSION_SECRET: &str =
+    "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 pub struct TestEnv {
     pub _temp: TempDir,
@@ -31,6 +39,12 @@ pub fn test_config(data_dir: &Path, static_dir: &Path) -> ServerConfig {
         .parse()
         .expect("endereço de teste precisa ser válido");
     config.commit_sha = "commit-sintetico".to_string();
+    config = config
+        .with_encryption_key(TEST_ENCRYPTION_KEY)
+        .expect("chave sintética válida");
+    config = config
+        .with_session_secret(TEST_SESSION_SECRET)
+        .expect("segredo sintético válido");
     config
 }
 
@@ -169,6 +183,19 @@ pub async fn send(
     extra_headers: &[(String, String)],
     body: Vec<u8>,
 ) -> TestResponse {
+    send_with_peer(router, method, uri, None, extra_headers, body).await
+}
+
+/// Envia requisição injetando `ConnectInfo` (IP/porta do socket) como no
+/// servidor real, permitindo testar chaves de throttle derivadas do peer.
+pub async fn send_with_peer(
+    router: &Router,
+    method: &str,
+    uri: &str,
+    peer: Option<SocketAddr>,
+    extra_headers: &[(String, String)],
+    body: Vec<u8>,
+) -> TestResponse {
     let parsed_method = Method::from_bytes(method.as_bytes()).expect("método HTTP válido");
     let mut builder = Request::builder().method(parsed_method).uri(uri);
     let mut has_content_type = false;
@@ -181,9 +208,12 @@ pub async fn send(
     if !body.is_empty() && !has_content_type {
         builder = builder.header(header::CONTENT_TYPE, "application/json");
     }
-    let request = builder
+    let mut request = builder
         .body(Body::from(body))
         .expect("requisição HTTP de teste válida");
+    if let Some(peer) = peer {
+        request.extensions_mut().insert(ConnectInfo(peer));
+    }
     let response = router
         .clone()
         .oneshot(request)
@@ -276,13 +306,45 @@ pub async fn setup_admin(router: &Router) -> Session {
         "setup falhou: {}",
         response.text()
     );
-    let body = response.json();
+    let begin = response.json();
+    if begin["authenticated"] == true {
+        // Adaptadores de referência (um passo) ainda usados nos testes de contrato.
+        let csrf = begin["csrfToken"]
+            .as_str()
+            .expect("csrfToken no setup")
+            .to_string();
+        return Session {
+            cookie: response.session_cookie(),
+            csrf,
+        };
+    }
+    // Fluxo real em duas etapas: conclui sem MFA (skipMfa) para os testes
+    // gerais; o fluxo TOTP/recuperação tem testes dedicados.
+    let setup_token = begin["setupToken"]
+        .as_str()
+        .expect("setupToken no desafio de setup")
+        .to_string();
+    let verify = post_json(
+        router,
+        "/api/auth/setup/verify",
+        None,
+        None,
+        &json!({ "setupToken": setup_token, "skipMfa": true }),
+    )
+    .await;
+    assert_eq!(
+        verify.status,
+        StatusCode::OK,
+        "setup/verify falhou: {}",
+        verify.text()
+    );
+    let body = verify.json();
     let csrf = body["csrfToken"]
         .as_str()
-        .expect("csrfToken no setup")
+        .expect("csrfToken no setup/verify")
         .to_string();
     Session {
-        cookie: response.session_cookie(),
+        cookie: verify.session_cookie(),
         csrf,
     }
 }

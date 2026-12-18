@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use atrium_server::{ConfigError, ServerConfig, SCHEMA_VERSION};
+use atrium_server::{
+    encryption_key_from_env, ops, ConfigError, EncryptionKey, ServerConfig, APP_STATE_FILE_NAME,
+    SCHEMA_VERSION,
+};
 use clap::{Arg, ArgAction, Args, CommandFactory, FromArgMatches, Parser, Subcommand};
 
 /// Nome lógico do crate, usado em diagnósticos.
@@ -53,6 +56,8 @@ enum Commands {
     Serve(ServeArgs),
     #[command(about = "Operações sobre o estado persistido", subcommand)]
     State(StateCommands),
+    #[command(about = "Backups cifrados .atrium-backup", subcommand)]
+    Backup(BackupCommands),
 }
 
 #[derive(Debug, Args)]
@@ -87,6 +92,8 @@ struct ServeArgs {
 enum StateCommands {
     #[command(about = "Lê metadados do estado sem imprimir o conteúdo")]
     Inspect(StateInspectArgs),
+    #[command(about = "Executa o boot/migrações 1→12 do store real (com backup/quarentena)")]
+    Migrate(StateMigrateArgs),
 }
 
 #[derive(Debug, Args)]
@@ -97,6 +104,82 @@ struct StateInspectArgs {
         help = "Diretório de dados do ATRIUM (padrão: ATRIUM_DATA_DIR ou ./data)"
     )]
     data_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct StateMigrateArgs {
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Diretório de dados do ATRIUM (padrão: ATRIUM_DATA_DIR ou ./data)"
+    )]
+    data_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+enum BackupCommands {
+    #[command(about = "Cria um backup cifrado do estado atual em backups/")]
+    Create(BackupCreateArgs),
+    #[command(about = "Lista backups cifrados em backups/")]
+    List(BackupListArgs),
+    #[command(about = "Restaura um backup cifrado (por nome em backups/ ou caminho)")]
+    Restore(BackupRestoreArgs),
+}
+
+#[derive(Debug, Args)]
+struct BackupCreateArgs {
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Diretório de dados do ATRIUM (padrão: ATRIUM_DATA_DIR ou ./data)"
+    )]
+    data_dir: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "AUTOR",
+        help = "Autor registrado no backup (padrão: atrium-cli)"
+    )]
+    created_by: Option<String>,
+}
+
+#[derive(Debug, Args)]
+struct BackupListArgs {
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Diretório de dados do ATRIUM (padrão: ATRIUM_DATA_DIR ou ./data)"
+    )]
+    data_dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct BackupRestoreArgs {
+    #[arg(
+        long,
+        value_name = "DIR",
+        help = "Diretório de dados do ATRIUM (padrão: ATRIUM_DATA_DIR ou ./data)"
+    )]
+    data_dir: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "ARQUIVO",
+        conflicts_with = "path",
+        help = "Nome do arquivo em backups/ (somente nome, sem barras)"
+    )]
+    file: Option<String>,
+    #[arg(
+        long,
+        value_name = "CAMINHO",
+        conflicts_with = "file",
+        help = "Caminho de um arquivo .atrium-backup externo"
+    )]
+    path: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "AUTOR",
+        help = "Ator registrado no snapshot pré-restauração (padrão: atrium-cli)"
+    )]
+    actor: Option<String>,
 }
 
 /// Aplica o template de ajuda em pt-BR e os textos dos sinalizadores embutidos
@@ -146,11 +229,17 @@ pub async fn run() -> ExitCode {
         Commands::Version => {
             println!("atrium {}", env!("CARGO_PKG_VERSION"));
             println!("schema de estado: {SCHEMA_VERSION}");
+            println!("persistência: app-state.json cifrado AES-256-GCM (atrium-storage)");
+            println!("segurança: security.json com scrypt/TOTP/RBAC/throttle (atrium-security)");
             ExitCode::SUCCESS
         }
         Commands::Doctor => run_doctor(),
         Commands::Serve(args) => run_serve(args).await,
         Commands::State(StateCommands::Inspect(args)) => run_state_inspect(args),
+        Commands::State(StateCommands::Migrate(args)) => run_state_migrate(args),
+        Commands::Backup(BackupCommands::Create(args)) => run_backup_create(args),
+        Commands::Backup(BackupCommands::List(args)) => run_backup_list(args),
+        Commands::Backup(BackupCommands::Restore(args)) => run_backup_restore(args),
     }
 }
 
@@ -288,6 +377,68 @@ fn run_doctor() -> ExitCode {
     );
     println!("[ok] Schema de estado: {SCHEMA_VERSION}");
     let mut failures = 0usize;
+    match config.encryption_key() {
+        Ok(key) => {
+            println!("[ok] Chave de criptografia: configurada (32 bytes)");
+            match ops::inspect_state(&config.data_dir, Some(&key)) {
+                Ok(summary) if !summary.exists => {
+                    println!(
+                        "[ok] Estado persistido ({}): nenhum estado salvo (instalação nova)",
+                        summary.path.display()
+                    );
+                }
+                Ok(summary) if summary.decryptable == Some(true) => {
+                    let schema = summary.schema_version.unwrap_or(SCHEMA_VERSION);
+                    let path = summary.path.display();
+                    let revision = summary.revision.as_deref().unwrap_or("(ausente)");
+                    if schema > SCHEMA_VERSION {
+                        println!(
+                            "[falha] Estado persistido ({path}): cifrado AES-256-GCM, \
+                             schema futuro {schema} > {SCHEMA_VERSION}; o servidor bloqueará \
+                             leitura/escrita até o ATRIUM ser atualizado"
+                        );
+                        failures += 1;
+                    } else if schema < SCHEMA_VERSION {
+                        println!(
+                            "[aviso] Estado persistido ({path}): cifrado AES-256-GCM, \
+                             schema {schema} < {SCHEMA_VERSION} será migrado no próximo boot \
+                             (backup pré-migração automático), revisão {revision}"
+                        );
+                    } else {
+                        println!(
+                            "[ok] Estado persistido ({path}): cifrado AES-256-GCM, \
+                             schema {schema}, revisão {revision}"
+                        );
+                    }
+                }
+                Ok(summary) => {
+                    println!(
+                        "[falha] Estado persistido ({}): não foi possível abrir o conteúdo com a chave configurada",
+                        summary.path.display()
+                    );
+                    failures += 1;
+                }
+                Err(atrium_server::ports::StateRepositoryError::PayloadTooLarge { .. }) => {
+                    println!(
+                        "[falha] Estado persistido ({}): arquivo acima do limite de inspeção",
+                        config.data_dir.join(APP_STATE_FILE_NAME).display()
+                    );
+                    failures += 1;
+                }
+                Err(_) => {
+                    println!(
+                        "[falha] Estado persistido ({}): arquivo inválido ou corrompido",
+                        config.data_dir.join(APP_STATE_FILE_NAME).display()
+                    );
+                    failures += 1;
+                }
+            }
+        }
+        Err(error) => {
+            println!("[falha] Chave de criptografia: {error}");
+            failures += 1;
+        }
+    }
     if print_check(
         &format!("Diretório de dados ({})", config.data_dir.display()),
         check_data_directory(&config.data_dir),
@@ -315,11 +466,35 @@ fn run_doctor() -> ExitCode {
     }
 }
 
+fn load_encryption_key(operation: &str) -> Result<EncryptionKey, ExitCode> {
+    match encryption_key_from_env() {
+        Ok(Some(key)) => Ok(key),
+        Ok(None) => {
+            eprintln!(
+                "[falha] ATRIUM_ENCRYPTION_KEY ausente; defina uma chave de 32 bytes em \
+                 base64/base64url/hexadecimal para {operation}."
+            );
+            Err(ExitCode::from(1))
+        }
+        Err(error) => {
+            eprintln!("[falha] {error}");
+            Err(ExitCode::from(1))
+        }
+    }
+}
+
 fn run_state_inspect(args: StateInspectArgs) -> ExitCode {
     let data_dir = args
         .data_dir
         .unwrap_or_else(atrium_server::default_data_dir);
-    match atrium_server::inspect_state_file(&data_dir) {
+    let key = match encryption_key_from_env() {
+        Ok(key) => key,
+        Err(error) => {
+            eprintln!("[falha] {error}");
+            return ExitCode::from(1);
+        }
+    };
+    match ops::inspect_state(&data_dir, key.as_ref()) {
         Ok(summary) => {
             println!("Diretório de dados: {}", data_dir.display());
             println!("Arquivo de estado: {}", summary.path.display());
@@ -351,6 +526,24 @@ fn run_state_inspect(args: StateInspectArgs) -> ExitCode {
                 if summary.state_present { "sim" } else { "não" }
             );
             println!("Tamanho do arquivo: {} bytes", summary.file_bytes);
+            if summary.legacy_envelope {
+                println!("Envelope: legado de tenant (será regravado no formato atual)");
+            } else {
+                println!("Envelope: cifrado AES-256-GCM (formato atual)");
+                if let Some(algorithm) = &summary.algorithm {
+                    println!("Algoritmo: {algorithm}");
+                }
+                if let Some(app_version) = &summary.app_version {
+                    println!("Versão do app: {app_version}");
+                }
+            }
+            match summary.decryptable {
+                Some(true) => println!("Decifrável com a chave configurada: sim"),
+                Some(false) => println!("Decifrável com a chave configurada: não"),
+                None => {
+                    println!("Decifrável com a chave configurada: não verificada (chave ausente)")
+                }
+            }
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -358,12 +551,186 @@ fn run_state_inspect(args: StateInspectArgs) -> ExitCode {
                 atrium_server::ports::StateRepositoryError::Corrupt => {
                     "arquivo inválido ou corrompido"
                 }
+                atrium_server::ports::StateRepositoryError::PayloadTooLarge { .. } => {
+                    "arquivo de estado excede o limite de inspeção"
+                }
                 _ => "não foi possível ler o arquivo de estado",
             };
             eprintln!(
                 "[falha] {detail} em {}.",
-                data_dir.join(atrium_server::STATE_FILE_NAME).display()
+                data_dir.join(APP_STATE_FILE_NAME).display()
             );
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn report_ops_error(prefix: &str, error: &ops::OpsError) {
+    if let Some(pid) = error.locked_holder_pid() {
+        eprintln!("[ATRIUM_INSTANCE_LOCKED] pid={pid}");
+    }
+    eprintln!("[falha] {prefix}: {error}");
+}
+
+fn run_state_migrate(args: StateMigrateArgs) -> ExitCode {
+    let data_dir = args
+        .data_dir
+        .unwrap_or_else(atrium_server::default_data_dir);
+    let key = match load_encryption_key("executar o boot/migração do estado") {
+        Ok(key) => key,
+        Err(code) => return code,
+    };
+    match ops::migrate_state(
+        &data_dir,
+        key,
+        env!("CARGO_PKG_VERSION"),
+        Default::default(),
+    ) {
+        Ok(report) => {
+            println!("Diretório de dados: {}", data_dir.display());
+            println!("Status do store: {}", report.status);
+            match (report.from_version, report.to_version) {
+                (Some(from), Some(to)) => {
+                    println!("Migração de schema: {from} -> {to}");
+                    println!(
+                        "Passos aplicados: {}",
+                        if report.migrations_applied.is_empty() {
+                            "nenhum".to_string()
+                        } else {
+                            report.migrations_applied.join(", ")
+                        }
+                    );
+                }
+                _ => println!("Migração de schema: nenhuma pendente"),
+            }
+            if let Some(revision) = report.revision.as_deref() {
+                println!("Revisão: {revision}");
+            }
+            if let Some(updated_at) = report.updated_at.as_deref() {
+                println!("Atualizado em: {updated_at}");
+            }
+            if let Some(reason) = report.recovery_reason.as_deref() {
+                eprintln!("[falha] Recuperação exigida: {reason}");
+                if let Some(message) = report.recovery_message.as_deref() {
+                    eprintln!("{message}");
+                }
+            }
+            if report.status == "READY" || report.status == "NEW_INSTALL" {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
+        Err(error) => {
+            report_ops_error("Não foi possível migrar/abrir o estado", &error);
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_backup_create(args: BackupCreateArgs) -> ExitCode {
+    let data_dir = args
+        .data_dir
+        .unwrap_or_else(atrium_server::default_data_dir);
+    let key = match load_encryption_key("criar backup") {
+        Ok(key) => key,
+        Err(code) => return code,
+    };
+    let created_by = args.created_by.as_deref().unwrap_or("atrium-cli");
+    match ops::create_backup_file(
+        &data_dir,
+        key,
+        env!("CARGO_PKG_VERSION"),
+        Default::default(),
+        created_by,
+    ) {
+        Ok(summary) => {
+            println!("Backup criado: {}", summary.file_name);
+            println!("Caminho: {}", summary.path.display());
+            println!("Tamanho: {} bytes", summary.size_bytes);
+            println!("Criado em: {}", summary.created_at);
+            if let Some(checksum) = summary.checksum.as_deref() {
+                println!("Checksum SHA-256: {checksum}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            report_ops_error("Não foi possível criar o backup", &error);
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_backup_list(args: BackupListArgs) -> ExitCode {
+    let data_dir = args
+        .data_dir
+        .unwrap_or_else(atrium_server::default_data_dir);
+    match ops::list_backup_files(&data_dir) {
+        Ok(backups) => {
+            println!("Diretório de dados: {}", data_dir.display());
+            if backups.is_empty() {
+                println!("Nenhum backup encontrado.");
+            } else {
+                for backup in backups {
+                    println!("{} ({} bytes)", backup.file_name, backup.size_bytes);
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            report_ops_error("Não foi possível listar backups", &error);
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_backup_restore(args: BackupRestoreArgs) -> ExitCode {
+    let data_dir = args
+        .data_dir
+        .unwrap_or_else(atrium_server::default_data_dir);
+    let key = match load_encryption_key("restaurar backup") {
+        Ok(key) => key,
+        Err(code) => return code,
+    };
+    let actor = args.actor.as_deref().unwrap_or("atrium-cli");
+    let result = match (args.file.as_deref(), args.path.as_deref()) {
+        (Some(file), None) => ops::restore_backup_by_name(
+            &data_dir,
+            key,
+            env!("CARGO_PKG_VERSION"),
+            Default::default(),
+            file,
+            actor,
+        ),
+        (None, Some(path)) => ops::restore_backup_from_path(
+            &data_dir,
+            key,
+            env!("CARGO_PKG_VERSION"),
+            Default::default(),
+            path,
+            actor,
+        ),
+        _ => {
+            eprintln!("[falha] Informe --file (nome em backups/) ou --path (arquivo externo).");
+            return ExitCode::from(1);
+        }
+    };
+    match result {
+        Ok(outcome) => {
+            println!("Backup restaurado.");
+            println!("Revisão: {}", outcome.revision);
+            println!("Schema: {}", outcome.schema_version);
+            println!("Atualizado em: {}", outcome.updated_at);
+            if let Some(from) = outcome.migrated_from {
+                println!("Migrado do schema: {from}");
+            }
+            if let Some(snapshot) = outcome.safety_snapshot.as_deref() {
+                println!("Snapshot pré-restauração: {snapshot}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            report_ops_error("Não foi possível restaurar o backup", &error);
             ExitCode::from(1)
         }
     }
@@ -387,6 +754,13 @@ async fn run_serve(args: ServeArgs) -> ExitCode {
         Err(error) if error.is_addr_in_use() => {
             eprintln!("[ATRIUM_PORT_IN_USE] {error}");
             ExitCode::from(98)
+        }
+        Err(error) if error.locked_holder_pid().is_some() => {
+            if let Some(pid) = error.locked_holder_pid() {
+                eprintln!("[ATRIUM_INSTANCE_LOCKED] pid={pid}");
+            }
+            eprintln!("{error}");
+            ExitCode::FAILURE
         }
         Err(error) => {
             eprintln!("Não foi possível executar o servidor: {error}");

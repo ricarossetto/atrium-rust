@@ -1,19 +1,23 @@
-//! Roteador HTTP, handlers e inicialização do servidor.
+//! Roteador HTTP, handlers e inicialização do servidor com os crates reais.
 //!
-//! Rotas desta primeira etapa (contratos equivalentes ao Senda):
+//! Rotas desta integração (contratos equivalentes ao Senda):
 //! `GET /api/health`, `GET /api/version`, `GET /api/auth/status`,
-//! `POST /api/auth/setup|login|logout`, `GET|POST /api/state`,
+//! `POST /api/auth/setup|setup/verify|login|logout`,
+//! `POST /api/auth/trusted-device/revoke`, `GET|POST /api/state`,
 //! `GET /api/system/api-metadata` (autenticado) e estáticos com allowlist.
-//! As demais famílias do Senda (judicial, e-mail, cálculos, documentos, …)
-//! entram quando os crates de domínio/`atrium-storage`/`atrium-security`
-//! estiverem prontos; são registradas como lacuna no relatório de entrega.
+//! O estado usa `atrium-storage` + `atrium-core`; a autenticação usa
+//! `atrium-security` + `security.json`; o lock de instância é adquirido em
+//! `serve` antes de abrir o socket. As demais famílias do Senda (judicial,
+//! e-mail, cálculos, documentos, credenciais, backups HTTP, …) permanecem como
+//! lacunas documentadas no relatório de entrega.
 
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 
 use axum::body::{to_bytes, Body, Bytes};
-use axum::extract::{Request, State};
+use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -22,20 +26,28 @@ use axum::{Json, Router};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::config::ServerConfig;
+use atrium_security::{
+    clear_trusted_device_cookie_header, etag_matches, principal_tag, state_etag,
+    trusted_device_cookie_header, SecurityError, TRUSTED_DEVICE_COOKIE_NAME,
+};
+use atrium_storage::{StorageLimits, WorkspaceLock, MAX_BACKUP_RESTORE_BYTES};
+
+use crate::config::{ConfigError, ServerConfig};
 use crate::error::ApiError;
 use crate::ports::{
-    AuthError, AuthService, Clock, LoginOutcome, SessionInfo, SetupInput, StateRepository,
-    StateValidator, SystemClock, AUTH_FILE_NAME, SCHEMA_VERSION, STATE_FILE_NAME,
+    AuthContext, AuthError, AuthService, Clock, LoginInput, LoginOutcome, SessionInfo,
+    SetupBeginOutcome, SetupInput, SetupVerifyInput, StateRepository, StateRepositoryError,
+    StateValidator, StoreHealthInfo, SystemClock, SCHEMA_VERSION,
 };
-use crate::reference::{FileStateRepository, ReferenceAuthService};
+use crate::security_adapter::SecurityAuthService;
 use crate::static_files::{
     decode_static_path, mime_type_for, resolve_static_file, StaticResolution,
 };
+use crate::storage_adapter::StorageStateRepository;
 use crate::timefmt::format_iso8601_utc;
+use crate::validator::CoreStateValidator;
 
 /// Versão do contrato interno da API, a mesma do Senda (`lib/api/api-contract.mjs`).
 pub const API_CONTRACT_VERSION: &str = "2026-09-01";
@@ -50,7 +62,8 @@ const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self' 'wa
     connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; \
     frame-ancestors 'none'";
 
-/// Nome principal do cookie de sessão (o Senda também aceita o legado abaixo).
+/// Nome principal do cookie de sessão emitido pelo servidor (o Senda também
+/// aceita o legado abaixo).
 pub const SESSION_COOKIE_NAME: &str = "atrium_session";
 const LEGACY_SESSION_COOKIE_NAME: &str = "keller_session";
 /// Vida máxima do cookie de sessão, em segundos (8 horas, como no Senda).
@@ -58,12 +71,24 @@ const SESSION_COOKIE_MAX_AGE: u64 = 8 * 3600;
 /// Limite do corpo JSON das rotas de autenticação (64 KiB).
 const AUTH_BODY_LIMIT: usize = 64 * 1024;
 
-/// Erro ao montar o roteador com os adaptadores de arquivo padrão.
+/// Erro ao montar o roteador com os adaptadores reais padrão.
 #[derive(Debug, Error)]
 pub enum BuildError {
-    /// A autenticação de referência não pôde ser aberta no diretório de dados.
-    #[error("não foi possível preparar a autenticação de referência")]
+    /// A autenticação real (`security.json`) não pôde ser aberta.
+    #[error(transparent)]
     Auth(#[from] AuthError),
+    /// Configuração inválida (chave de workspace ausente/inválida etc.).
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    /// O armazenamento real não pôde ser preparado/inicializado.
+    #[error("não foi possível preparar o armazenamento real: {0}")]
+    Storage(String),
+}
+
+impl From<atrium_storage::StorageError> for BuildError {
+    fn from(error: atrium_storage::StorageError) -> Self {
+        BuildError::Storage(error.to_string())
+    }
 }
 
 /// Erro ao executar o servidor.
@@ -75,12 +100,32 @@ pub enum ServeError {
     /// Falha de rede/disco ao escutar ou servir.
     #[error("falha ao executar o servidor: {0}")]
     Io(#[from] io::Error),
+    /// Outra instância viva mantém o lock do diretório de dados.
+    #[error(
+        "ATRIUM já está em execução neste diretório de dados (PID {holder_pid}). \
+         Encerrando para evitar perda de dados."
+    )]
+    InstanceLocked {
+        /// PID do processo que segura o lock.
+        holder_pid: i64,
+    },
+    /// Falha de lock não atribuível a outro PID vivo.
+    #[error("não foi possível adquirir a trava de instância: {0}")]
+    InstanceLock(String),
 }
 
 impl ServeError {
     /// `true` quando a porta já está em uso (o Senda sai com código `98` nesse caso).
     pub fn is_addr_in_use(&self) -> bool {
         matches!(self, ServeError::Io(error) if error.kind() == io::ErrorKind::AddrInUse)
+    }
+
+    /// PID que mantém o lock, quando houver (para o log `[ATRIUM_INSTANCE_LOCKED]`).
+    pub fn locked_holder_pid(&self) -> Option<i64> {
+        match self {
+            ServeError::InstanceLocked { holder_pid } => Some(*holder_pid),
+            _ => None,
+        }
     }
 }
 
@@ -99,29 +144,48 @@ pub struct AppState {
     inner: Arc<AppInner>,
 }
 
-/// Monta o roteador com adaptadores de referência em arquivo, dentro de
-/// `config.data_dir` (`state.reference.json`/`auth.reference.json`).
+/// Monta o roteador com os adaptadores reais: `atrium-storage` para estado,
+/// `atrium-security` para autenticação e `atrium-core` para validação.
+///
+/// Exige a chave de workspace (`ATRIUM_ENCRYPTION_KEY`/`AUTH_ENCRYPTION_KEY` ou
+/// `ServerConfig::with_encryption_key`). O store executa `init()` no boot; a
+/// falha de schema futuro/recuperação é refletida em `/api/health` e
+/// `/api/state`, não impede o servidor de subir.
 pub fn build_router(config: ServerConfig) -> Result<Router, BuildError> {
-    let states: Arc<dyn StateRepository> = Arc::new(FileStateRepository::with_clock(
-        config.data_dir.join(STATE_FILE_NAME),
+    let storage_key = config.encryption_key()?;
+    let auth_key = config.encryption_key()?;
+    let limits = StorageLimits {
+        max_state_bytes: config.max_state_bytes.max(1),
+        max_backup_bytes: MAX_BACKUP_RESTORE_BYTES,
+    };
+    let repository = StorageStateRepository::new(
+        &config.data_dir,
+        storage_key,
+        config.version.clone(),
+        limits,
+    )?;
+    repository.init()?;
+    let session_secret = match config.session_secret_bytes() {
+        Some(bytes) => bytes.to_vec(),
+        None => atrium_security::random_bytes(48),
+    };
+    let auth = SecurityAuthService::new(
+        &config.data_dir,
+        auth_key,
+        session_secret,
         Arc::new(SystemClock),
-    ));
-    let auth: Arc<dyn AuthService> = Arc::new(ReferenceAuthService::with_clock(
-        config.data_dir.join(AUTH_FILE_NAME),
-        Arc::new(SystemClock),
-    )?);
+    )?;
     Ok(build_router_with_ports(
         config,
-        states,
-        auth,
-        Arc::new(crate::ports::SchemaVersionValidator),
+        Arc::new(repository),
+        Arc::new(auth),
+        Arc::new(CoreStateValidator),
         Arc::new(SystemClock),
     ))
 }
 
-/// Monta o roteador com portas explícitas — o ponto de integração futuro:
-/// `atrium-storage` fornecerá `states`, `atrium-security` fornecerá `auth` e
-/// `atrium-core` fornecerá `validator`.
+/// Monta o roteador com portas explícitas — ponto de injeção para testes e
+/// para o `atrium-qa`.
 pub fn build_router_with_ports(
     config: ServerConfig,
     states: Arc<dyn StateRepository>,
@@ -141,11 +205,16 @@ pub fn build_router_with_ports(
     };
     Router::new()
         .route("/api/health", get(health).head(health))
-        .route("/api/version", get(health).head(health))
+        .route("/api/version", get(version).head(version))
         .route("/api/auth/status", get(auth_status))
         .route("/api/auth/setup", post(auth_setup))
+        .route("/api/auth/setup/verify", post(auth_setup_verify))
         .route("/api/auth/login", post(auth_login))
         .route("/api/auth/logout", post(auth_logout))
+        .route(
+            "/api/auth/trusted-device/revoke",
+            post(auth_trusted_device_revoke),
+        )
         .route("/api/state", get(get_state).post(post_state))
         .route("/api/system/api-metadata", get(api_metadata))
         .fallback(static_or_unknown_api)
@@ -154,17 +223,70 @@ pub fn build_router_with_ports(
         .with_state(app_state)
 }
 
-/// Cria o diretório de dados, se preciso, escuta na `bind_addr` configurada e
-/// serve até o processo terminar (ou a porta estar ocupada).
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut signal) => {
+                let _ = signal.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
+}
+
+/// Cria o diretório de dados, adquire o lock de instância, inicializa o store
+/// real e escuta na `bind_addr` configurada até SIGINT/SIGTERM.
 pub async fn serve(config: ServerConfig) -> Result<(), ServeError> {
     std::fs::create_dir_all(&config.data_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&config.data_dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let mut lock = match WorkspaceLock::acquire(&config.data_dir) {
+        Ok(lock) => lock,
+        Err(SecurityError::InstanceLocked { holder_pid }) => {
+            return Err(ServeError::InstanceLocked { holder_pid });
+        }
+        Err(error) => return Err(ServeError::InstanceLock(error.to_string())),
+    };
     let bind_addr = config.bind_addr;
     let version = config.version.clone();
-    let router = build_router(config)?;
-    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    let router = match build_router(config) {
+        Ok(router) => router,
+        Err(error) => {
+            let _ = lock.release();
+            return Err(ServeError::Build(error));
+        }
+    };
+    let listener = match tokio::net::TcpListener::bind(bind_addr).await {
+        Ok(listener) => listener,
+        Err(error) => {
+            let _ = lock.release();
+            return Err(ServeError::Io(error));
+        }
+    };
     let local_addr = listener.local_addr().unwrap_or(bind_addr);
     println!("ATRIUM {version} — servidor em http://{local_addr} (schema {SCHEMA_VERSION})");
-    axum::serve(listener, router).await?;
+    let result = axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await;
+    let _ = lock.release();
+    result?;
     Ok(())
 }
 
@@ -268,33 +390,71 @@ fn session_tokens_from(headers: &HeaderMap) -> Vec<String> {
     tokens
 }
 
-fn resolve_session(state: &AppState, headers: &HeaderMap) -> Option<(String, SessionInfo)> {
-    for token in session_tokens_from(headers) {
-        if let Some(session) = state.inner.auth.resolve(&token) {
-            return Some((token, session));
+fn trusted_token_from(headers: &HeaderMap) -> Option<String> {
+    let cookie = headers
+        .get(header::COOKIE)
+        .and_then(|value| value.to_str().ok())?;
+    for part in cookie.split(';') {
+        let part = part.trim();
+        if let Some((name, value)) = part.split_once('=') {
+            let value = value.trim();
+            if name.trim() == TRUSTED_DEVICE_COOKIE_NAME && !value.is_empty() {
+                return Some(value.to_string());
+            }
         }
     }
     None
 }
 
-fn require_session(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Result<(String, SessionInfo), ApiError> {
-    resolve_session(state, headers).ok_or_else(|| {
+fn context_from_request(request: &Request) -> AuthContext {
+    let headers = request.headers();
+    let session_tokens = session_tokens_from(headers);
+    let trusted_token = trusted_token_from(headers);
+    let user_agent = headers
+        .get(header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let remote_address = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|connect| normalized_peer_ip(connect.0.ip()).to_string());
+    AuthContext {
+        session_tokens,
+        trusted_token,
+        user_agent,
+        remote_address,
+    }
+}
+
+/// Normaliza IPv4-mapeado em IPv6 (`::ffff:a.b.c.d`) para o IPv4 textual.
+fn normalized_peer_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        other => other,
+    }
+}
+
+fn resolve_session(state: &AppState, ctx: &AuthContext) -> Option<(String, SessionInfo)> {
+    state.inner.auth.resolve_with_context(ctx)
+}
+
+fn require_session(state: &AppState, ctx: &AuthContext) -> Result<(String, SessionInfo), ApiError> {
+    resolve_session(state, ctx).ok_or_else(|| {
         ApiError::unauthorized("Faça login para acessar a Central.").with_code("NOT_AUTHENTICATED")
     })
 }
 
 fn require_mutation_session(
     state: &AppState,
-    headers: &HeaderMap,
+    ctx: &AuthContext,
+    csrf: Option<&str>,
 ) -> Result<(String, SessionInfo), ApiError> {
-    let (token, session) = require_session(state, headers)?;
-    let supplied = headers
-        .get("x-csrf-token")
-        .and_then(|value| value.to_str().ok());
-    if !state.inner.auth.validate_csrf(&session, supplied) {
+    let (token, session) = require_session(state, ctx)?;
+    if !state.inner.auth.validate_csrf(&session, csrf) {
         return Err(
             ApiError::forbidden("Validação de segurança da sessão ausente ou inválida.")
                 .with_code("INVALID_CSRF_TOKEN"),
@@ -317,43 +477,70 @@ fn clear_cookie_value(name: &str, secure: bool) -> String {
     )
 }
 
+fn append_set_cookie(response: &mut Response, value: &str) {
+    if let Ok(header_value) = HeaderValue::from_str(value) {
+        response
+            .headers_mut()
+            .append(header::SET_COOKIE, header_value);
+    }
+}
+
 fn login_response(state: &AppState, outcome: &LoginOutcome) -> Response {
-    let mut response = Json(json!({
-        "authenticated": true,
-        "csrfToken": outcome.csrf_token,
-        "user": outcome.user,
-        "mfaRequired": false,
-        "trustedDevice": false,
-    }))
-    .into_response();
-    if let Ok(value) = HeaderValue::from_str(&session_cookie_value(
-        &outcome.token,
-        state.inner.config.secure_cookie,
-    )) {
-        response.headers_mut().insert(header::SET_COOKIE, value);
+    let mut body = serde_json::Map::new();
+    body.insert("authenticated".to_string(), json!(true));
+    body.insert("csrfToken".to_string(), json!(outcome.csrf_token));
+    body.insert(
+        "user".to_string(),
+        serde_json::to_value(&outcome.user).unwrap_or(Value::Null),
+    );
+    body.insert("mfaRequired".to_string(), json!(false));
+    body.insert(
+        "trustedDevice".to_string(),
+        json!(outcome.trusted_token.is_some()),
+    );
+    if !outcome.recovery_codes.is_empty() {
+        body.insert("recoveryCodes".to_string(), json!(outcome.recovery_codes));
+    }
+    let mut response = Json(Value::Object(body)).into_response();
+    append_set_cookie(
+        &mut response,
+        &session_cookie_value(&outcome.token, state.inner.config.secure_cookie),
+    );
+    if let Some(trusted_token) = &outcome.trusted_token {
+        append_set_cookie(
+            &mut response,
+            &trusted_device_cookie_header(trusted_token, state.inner.config.secure_cookie),
+        );
     }
     response
 }
 
-fn etag_for(revision: &str, session: &SessionInfo) -> String {
-    // A etiqueta inclui o principal: sem isso, cache reutilizaria o corpo
-    // projetado para outro usuário (o Senda faz o mesmo com mais campos).
-    let principal = format!(
-        "{}:{}:{}",
-        session.user.id, session.user.username, session.user.role
-    );
-    let mut hasher = Sha256::new();
-    hasher.update(format!("{revision}:{principal}"));
-    let digest = hex_lower(&hasher.finalize());
-    format!("\"{}\"", &digest[..32])
+fn setup_challenge_response(
+    setup_token: &str,
+    manual_secret: &str,
+    otpauth_url: &str,
+    expires_at_ms: u64,
+) -> Response {
+    Json(json!({
+        "setupToken": setup_token,
+        "manualSecret": manual_secret,
+        "otpauthUrl": otpauth_url,
+        "expiresAt": expires_at_ms,
+    }))
+    .into_response()
 }
 
-fn hex_lower(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len() * 2);
-    for byte in data {
-        out.push_str(&format!("{byte:02x}"));
-    }
-    out
+fn etag_for(revision: &str, session: &SessionInfo) -> String {
+    let principal = principal_tag(
+        &session.workspace_id,
+        &session.user.username,
+        &session.access_mode,
+        &session.office_role_id,
+        session.is_principal,
+        &session.team_ids,
+        &session.permissions,
+    );
+    state_etag(revision, &principal)
 }
 
 fn revision_conflict(current_revision: Option<String>) -> ApiError {
@@ -380,6 +567,20 @@ fn json_with_headers(
         }
     }
     response
+}
+
+/// Compara `If-None-Match` aceitando igualdade forte/fraca, `*` e lista
+/// separada por vírgulas (em cima de `atrium_security::etag_matches`).
+fn if_none_match_matches(raw: Option<&str>, etag: &str) -> bool {
+    let Some(raw) = raw else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed == "*" {
+        return true;
+    }
+    raw.split(',')
+        .any(|candidate| etag_matches(Some(candidate.trim()), etag))
 }
 
 fn not_modified(etag: &str) -> Response {
@@ -413,55 +614,285 @@ fn parse_json_body<T: DeserializeOwned>(
     serde_json::from_slice(bytes).map_err(|_| ApiError::bad_request(invalid_message))
 }
 
+fn ensure_json_content_type(headers: &HeaderMap) -> Result<(), ApiError> {
+    let raw = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    let mime = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let is_json =
+        mime == "application/json" || (mime.starts_with("application/") && mime.ends_with("+json"));
+    if !is_json {
+        return Err(ApiError::unsupported_media_type(
+            "Content-Type inválido. Envie application/json.",
+        )
+        .with_code("UNSUPPORTED_MEDIA_TYPE"));
+    }
+    Ok(())
+}
+
+fn origin_rejected() -> ApiError {
+    ApiError::forbidden("Origem da requisição não permitida.").with_code("ORIGIN_NOT_ALLOWED")
+}
+
+/// Valida `Origin`/`Sec-Fetch-Site` quando presentes (mesma origem do `Host`)
+/// sem exigir cabeçalhos que clientes não-navegador não enviam.
+fn ensure_allowed_origin(headers: &HeaderMap) -> Result<(), ApiError> {
+    if let Some(site) = headers
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+    {
+        if !site.is_empty()
+            && !site.eq_ignore_ascii_case("same-origin")
+            && !site.eq_ignore_ascii_case("none")
+        {
+            return Err(origin_rejected());
+        }
+    }
+    let Some(raw_origin) = headers.get(header::ORIGIN) else {
+        return Ok(());
+    };
+    let origin = raw_origin
+        .to_str()
+        .map_err(|_| origin_rejected())?
+        .trim()
+        .trim_end_matches('/');
+    if origin.is_empty() || origin.eq_ignore_ascii_case("null") {
+        return Err(origin_rejected());
+    }
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return Err(origin_rejected());
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(origin_rejected());
+    }
+    if authority.is_empty()
+        || authority.contains(['/', '?', '#', '@'])
+        || authority.chars().any(char::is_whitespace)
+    {
+        return Err(origin_rejected());
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(origin_rejected)?;
+    if !authority.eq_ignore_ascii_case(host) {
+        return Err(origin_rejected());
+    }
+    Ok(())
+}
+
+fn validate_setup_bootstrap(
+    config: &ServerConfig,
+    ctx: &AuthContext,
+    provided: Option<&str>,
+) -> Result<(), ApiError> {
+    let provided = provided.map(str::trim).filter(|value| !value.is_empty());
+    match config.setup_bootstrap_token() {
+        Some(expected) => match provided {
+            Some(token)
+                if crate::ports::constant_time_eq(expected.as_bytes(), token.as_bytes()) =>
+            {
+                Ok(())
+            }
+            Some(_) => Err(ApiError::forbidden("Token de bootstrap inválido.")
+                .with_code("INVALID_BOOTSTRAP_TOKEN")),
+            None => Err(ApiError::forbidden(
+                "Token de bootstrap obrigatório para configurar esta instalação.",
+            )
+            .with_code("BOOTSTRAP_TOKEN_REQUIRED")),
+        },
+        None => {
+            if provided.is_some() {
+                return Err(ApiError::bad_request(
+                    "Token de bootstrap não está configurado neste servidor.",
+                )
+                .with_code("BOOTSTRAP_TOKEN_UNCONFIGURED"));
+            }
+            if let Some(remote) = ctx.remote_address.as_deref() {
+                let is_loopback = remote
+                    .parse::<IpAddr>()
+                    .map(|ip| ip.is_loopback())
+                    .unwrap_or(false);
+                if !is_loopback {
+                    return Err(ApiError::forbidden(
+                        "A configuração inicial só é permitida em endereço local (loopback) \
+                         sem token de bootstrap.",
+                    )
+                    .with_code("SETUP_LOCAL_ONLY"));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn public_recovery_details(details: Option<&Value>) -> Option<Value> {
+    let source = details?.as_object()?;
+    let mut output = serde_json::Map::new();
+    for key in ["reason", "at", "foundVersion", "expectedVersion", "message"] {
+        if let Some(value) = source.get(key).filter(|value| !value.is_null()) {
+            output.insert(key.to_string(), value.clone());
+        }
+    }
+    if let Some(Value::String(file)) = source.get("file") {
+        let safe = !file.is_empty()
+            && !file.contains(['/', '\\'])
+            && !file.contains("..")
+            && !file.starts_with('.');
+        if safe {
+            output.insert("file".to_string(), Value::String(file.clone()));
+        }
+    }
+    Some(Value::Object(output))
+}
+
+async fn repo_load(
+    states: Arc<dyn StateRepository>,
+) -> Result<Option<crate::ports::StateEnvelope>, StateRepositoryError> {
+    match tokio::task::spawn_blocking(move || states.load()).await {
+        Ok(result) => result,
+        Err(_) => Err(StateRepositoryError::Io),
+    }
+}
+
+async fn repo_save(
+    states: Arc<dyn StateRepository>,
+    expected_revision: Option<String>,
+    next_state: Value,
+) -> Result<crate::ports::StateEnvelope, StateRepositoryError> {
+    match tokio::task::spawn_blocking(move || states.save(expected_revision.as_deref(), next_state))
+        .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(StateRepositoryError::Io),
+    }
+}
+
+async fn repo_health(
+    states: Arc<dyn StateRepository>,
+) -> Result<StoreHealthInfo, StateRepositoryError> {
+    match tokio::task::spawn_blocking(move || states.health()).await {
+        Ok(result) => result,
+        Err(_) => Err(StateRepositoryError::Io),
+    }
+}
+
+async fn auth_setup_begin_blocking(
+    auth: Arc<dyn AuthService>,
+    input: SetupInput,
+    ctx: AuthContext,
+) -> Result<SetupBeginOutcome, AuthError> {
+    match tokio::task::spawn_blocking(move || auth.setup_begin(input, &ctx)).await {
+        Ok(result) => result,
+        Err(_) => Err(AuthError::Internal),
+    }
+}
+
+async fn auth_setup_verify_blocking(
+    auth: Arc<dyn AuthService>,
+    input: SetupVerifyInput,
+    ctx: AuthContext,
+) -> Result<LoginOutcome, AuthError> {
+    match tokio::task::spawn_blocking(move || auth.setup_verify(input, &ctx)).await {
+        Ok(result) => result,
+        Err(_) => Err(AuthError::Internal),
+    }
+}
+
+async fn auth_login_blocking(
+    auth: Arc<dyn AuthService>,
+    input: LoginInput,
+    ctx: AuthContext,
+) -> Result<LoginOutcome, AuthError> {
+    match tokio::task::spawn_blocking(move || auth.login_with_context(input, &ctx)).await {
+        Ok(result) => result,
+        Err(_) => Err(AuthError::Internal),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Handlers
 // ---------------------------------------------------------------------------
 
 async fn health(State(state): State<AppState>) -> Response {
-    let (store_status, store_integrity) = match state.inner.states.load() {
-        Ok(Some(_)) => ("READY", "ok"),
-        Ok(None) => ("NEW_INSTALL", "ok"),
-        Err(_) => ("RECOVERY_REQUIRED", "degraded"),
+    health_payload(state, true).await
+}
+
+/// `/api/version` mantém o mesmo payload de saúde do Senda, porém sem expor o
+/// `bootToken` (contrato desktop reserva o token a `GET /api/health`).
+async fn version(State(state): State<AppState>) -> Response {
+    health_payload(state, false).await
+}
+
+async fn health_payload(state: AppState, include_boot_token: bool) -> Response {
+    let health = repo_health(state.inner.states.clone())
+        .await
+        .unwrap_or_else(|_| StoreHealthInfo {
+            store_status: "RECOVERY_REQUIRED".to_string(),
+            store_integrity: "degraded".to_string(),
+            recovery_details: None,
+            last_migration_at: None,
+        });
+    // Contrato HTTP preservado com a UI/desktop: instalação nova é sucesso
+    // operacional com `storeIntegrity: ok` (o store interno ainda reporta
+    // `NEW_INSTALL`/`degraded` antes da primeira gravação).
+    let store_integrity = if health.store_status == "NEW_INSTALL" {
+        "ok"
+    } else {
+        health.store_integrity.as_str()
     };
     let uptime = state.inner.started_at.elapsed().as_secs();
     let version = state.inner.config.version.clone();
-    Json(json!({
-        "ok": true,
-        "service": "atrium-api",
-        "status": "ok",
-        "version": version,
-        "appVersion": version,
-        "commitSha": state.inner.config.commit_sha,
-        "gitSha": state.inner.config.commit_sha,
-        "schemaVersion": SCHEMA_VERSION,
-        "runtimeVersion": "rust",
-        "uptime": uptime,
-        "uptimeSeconds": uptime,
-        "storeIntegrity": store_integrity,
-        "storeStatus": store_status,
-        "environment": state.inner.config.environment,
-        "timestamp": format_iso8601_utc(state.inner.clock.now_unix()),
-    }))
-    .into_response()
+    let mut body = serde_json::Map::new();
+    body.insert("ok".to_string(), json!(true));
+    body.insert("service".to_string(), json!("atrium-api"));
+    body.insert("status".to_string(), json!("ok"));
+    body.insert("version".to_string(), json!(version));
+    body.insert("appVersion".to_string(), json!(version));
+    body.insert(
+        "commitSha".to_string(),
+        json!(state.inner.config.commit_sha),
+    );
+    body.insert("gitSha".to_string(), json!(state.inner.config.commit_sha));
+    body.insert("schemaVersion".to_string(), json!(SCHEMA_VERSION));
+    body.insert("runtimeVersion".to_string(), json!("rust"));
+    body.insert("uptime".to_string(), json!(uptime));
+    body.insert("uptimeSeconds".to_string(), json!(uptime));
+    body.insert("storeIntegrity".to_string(), json!(store_integrity));
+    body.insert("storeStatus".to_string(), json!(health.store_status));
+    body.insert(
+        "environment".to_string(),
+        json!(state.inner.config.environment),
+    );
+    body.insert(
+        "timestamp".to_string(),
+        json!(format_iso8601_utc(state.inner.clock.now_unix())),
+    );
+    if include_boot_token {
+        if let Some(boot_token) = state.inner.config.boot_token() {
+            body.insert("bootToken".to_string(), json!(boot_token));
+        }
+    }
+    Json(Value::Object(body)).into_response()
 }
 
 async fn auth_status(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    request: Request,
 ) -> Result<Json<Value>, ApiError> {
-    let tokens = session_tokens_from(&headers);
-    let status = tokens
-        .iter()
-        .find_map(|token| {
-            let candidate = state.inner.auth.status(Some(token));
-            if candidate.authenticated {
-                Some(candidate)
-            } else {
-                None
-            }
-        })
-        .unwrap_or_else(|| state.inner.auth.status(None));
-    // `AuthStatus` serializa com os nomes do contrato do Senda (csrfToken etc.).
+    let ctx = context_from_request(&request);
+    let first = ctx.session_tokens.first().cloned();
+    let status = state.inner.auth.status_with_context(first.as_deref(), &ctx);
     let value = serde_json::to_value(status).map_err(|_| ApiError::internal())?;
     Ok(Json(value))
 }
@@ -484,11 +915,20 @@ struct SetupRequest {
     oab_uf: Option<String>,
     #[serde(default, alias = "enableMonitoring", alias = "enable_monitoring")]
     enable_monitoring: bool,
+    #[serde(default, alias = "workspaceName", alias = "workspace_name")]
+    workspace_name: Option<String>,
+    #[serde(default, alias = "bootstrapToken", alias = "bootstrap_token")]
+    bootstrap_token: Option<String>,
 }
 
 async fn auth_setup(State(state): State<AppState>, request: Request) -> Result<Response, ApiError> {
+    let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    ensure_json_content_type(&headers)?;
     let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
     let body: SetupRequest = parse_json_body(&bytes, "JSON inválido.")?;
+    validate_setup_bootstrap(&state.inner.config, &ctx, body.bootstrap_token.as_deref())?;
     if let Some(confirm) = &body.confirm_password {
         if *confirm != body.password {
             return Err(ApiError::bad_request("As senhas informadas não conferem."));
@@ -502,15 +942,68 @@ async fn auth_setup(State(state): State<AppState>, request: Request) -> Result<R
             "Informe a OAB e a UF para ativar o monitoramento automático.",
         ));
     }
-    let outcome = state.inner.auth.setup(SetupInput {
-        username: body.username,
-        display_name: body.display_name,
-        email: body.email,
-        password: body.password,
-        oab: body.oab,
-        oab_uf: body.oab_uf,
-        enable_monitoring: body.enable_monitoring,
-    })?;
+    let outcome = auth_setup_begin_blocking(
+        state.inner.auth.clone(),
+        SetupInput {
+            username: body.username,
+            display_name: body.display_name,
+            email: body.email,
+            password: body.password,
+            oab: body.oab,
+            oab_uf: body.oab_uf,
+            enable_monitoring: body.enable_monitoring,
+            workspace_name: body.workspace_name,
+            bootstrap_token: body.bootstrap_token,
+        },
+        ctx,
+    )
+    .await?;
+    match outcome {
+        SetupBeginOutcome::Session(outcome) => Ok(login_response(&state, &outcome)),
+        SetupBeginOutcome::Challenge {
+            setup_token,
+            manual_secret,
+            otpauth_url,
+            expires_at_ms,
+        } => Ok(setup_challenge_response(
+            &setup_token,
+            &manual_secret,
+            &otpauth_url,
+            expires_at_ms,
+        )),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SetupVerifyRequest {
+    #[serde(default, alias = "setupToken", alias = "setup_token")]
+    setup_token: String,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default, alias = "skipMfa", alias = "skip_mfa")]
+    skip_mfa: bool,
+}
+
+async fn auth_setup_verify(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    ensure_json_content_type(&headers)?;
+    let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
+    let body: SetupVerifyRequest = parse_json_body(&bytes, "JSON inválido.")?;
+    let outcome = auth_setup_verify_blocking(
+        state.inner.auth.clone(),
+        SetupVerifyInput {
+            setup_token: body.setup_token,
+            code: body.code,
+            skip_mfa: body.skip_mfa,
+        },
+        ctx,
+    )
+    .await?;
     Ok(login_response(&state, &outcome))
 }
 
@@ -520,42 +1013,113 @@ struct LoginRequest {
     username: String,
     #[serde(default)]
     password: String,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default, alias = "recoveryCode", alias = "recovery_code")]
+    recovery_code: Option<String>,
+    #[serde(default, alias = "trustBrowser", alias = "trust_browser")]
+    trust_browser: bool,
 }
 
 async fn auth_login(State(state): State<AppState>, request: Request) -> Result<Response, ApiError> {
+    let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    ensure_json_content_type(&headers)?;
     let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
     let body: LoginRequest = parse_json_body(&bytes, "JSON inválido.")?;
-    let outcome = state.inner.auth.login(&body.username, &body.password)?;
+    let outcome = auth_login_blocking(
+        state.inner.auth.clone(),
+        LoginInput {
+            username: body.username,
+            password: body.password,
+            code: body.code,
+            recovery_code: body.recovery_code,
+            trust_browser: body.trust_browser,
+        },
+        ctx,
+    )
+    .await?;
     Ok(login_response(&state, &outcome))
 }
 
 async fn auth_logout(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    request: Request,
 ) -> Result<Response, ApiError> {
-    let (token, session) = require_mutation_session(&state, &headers)?;
-    state.inner.auth.logout(&token);
-    for extra in session_tokens_from(&headers) {
-        state.inner.auth.logout(&extra);
+    let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    let csrf = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok());
+    let (token, session) = require_mutation_session(&state, &ctx, csrf)?;
+    state.inner.auth.try_logout_with_context(&token, &ctx)?;
+    for extra in &ctx.session_tokens {
+        if extra != &token {
+            state.inner.auth.logout(extra);
+        }
     }
     let secure = state.inner.config.secure_cookie;
     let mut response = Json(json!({ "ok": true, "user": session.user.username })).into_response();
     for name in [SESSION_COOKIE_NAME, LEGACY_SESSION_COOKIE_NAME] {
-        if let Ok(value) = HeaderValue::from_str(&clear_cookie_value(name, secure)) {
-            response.headers_mut().append(header::SET_COOKIE, value);
-        }
+        append_set_cookie(&mut response, &clear_cookie_value(name, secure));
     }
+    append_set_cookie(&mut response, &clear_trusted_device_cookie_header(secure));
     Ok(response)
 }
 
-async fn get_state(
+async fn auth_trusted_device_revoke(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    request: Request,
 ) -> Result<Response, ApiError> {
-    let (_, session) = require_session(&state, &headers)?;
-    let envelope = state.inner.states.load()?;
+    let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    let csrf = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok());
+    require_mutation_session(&state, &ctx, csrf)?;
+    let revoked = state.inner.auth.try_revoke_trusted_device(&ctx)?;
+    let secure = state.inner.config.secure_cookie;
+    let mut response = Json(json!({ "ok": true, "revoked": revoked })).into_response();
+    append_set_cookie(&mut response, &clear_trusted_device_cookie_header(secure));
+    Ok(response)
+}
+
+async fn get_state(State(state): State<AppState>, request: Request) -> Result<Response, ApiError> {
+    let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    let (_, session) = require_session(&state, &ctx)?;
+    let health = repo_health(state.inner.states.clone()).await?;
+    if health.is_blocked() {
+        let public_details = public_recovery_details(health.recovery_details.as_ref());
+        let message = if health.store_status == "FUTURE_SCHEMA_ERROR" {
+            public_details
+                .as_ref()
+                .and_then(|details| details.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("Versão de dados incompatível.")
+                .to_string()
+        } else {
+            "O ATRIUM encontrou um problema ao abrir os dados existentes. Nenhum dado foi sobrescrito."
+                .to_string()
+        };
+        return Ok(Json(json!({
+            "stateStatus": health.store_status,
+            "state": Value::Null,
+            "revision": Value::Null,
+            "schemaVersion": SCHEMA_VERSION,
+            "updatedAt": Value::Null,
+            "recoveryDetails": public_details,
+            "message": message,
+        }))
+        .into_response());
+    }
+    let envelope = repo_load(state.inner.states.clone()).await?;
     let Some(envelope) = envelope else {
         return Ok(Json(json!({
+            "stateStatus": "NEW_INSTALL",
             "state": Value::Null,
             "revision": Value::Null,
             "schemaVersion": SCHEMA_VERSION,
@@ -567,14 +1131,14 @@ async fn get_state(
     let etag = etag_for(&revision, &session);
     let if_none_match = headers
         .get(header::IF_NONE_MATCH)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .trim();
-    if if_none_match == etag || if_none_match == format!("W/{etag}") {
+        .and_then(|value| value.to_str().ok());
+    if if_none_match_matches(if_none_match, &etag) {
         return Ok(not_modified(&etag));
     }
+    let state_value = envelope.state.as_ref().map(atrium_core::sanitize_state);
     let payload = json!({
-        "state": envelope.state,
+        "stateStatus": "READY",
+        "state": state_value,
         "revision": envelope.revision,
         "schemaVersion": envelope.schema_version,
         "updatedAt": if envelope.updated_at.is_empty() {
@@ -615,12 +1179,15 @@ fn parse_if_match(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
     Ok(Some(value.to_string()))
 }
 
-async fn post_state(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    request: Request,
-) -> Result<Response, ApiError> {
-    let (_, session) = require_mutation_session(&state, &headers)?;
+async fn post_state(State(state): State<AppState>, request: Request) -> Result<Response, ApiError> {
+    let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    ensure_json_content_type(&headers)?;
+    let csrf = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok());
+    let (_, session) = require_mutation_session(&state, &ctx, csrf)?;
 
     let bytes = read_body_limited(request, state.inner.config.max_state_bytes).await?;
     let body: Value = parse_json_body(&bytes, "JSON inválido.")?;
@@ -645,6 +1212,7 @@ async fn post_state(
             }
             crate::ports::StateValidationError::Invalid(message) => ApiError::bad_request(message),
         })?;
+    let next_state = atrium_core::sanitize_state(&next_state);
 
     let body_expected = match body
         .get("expectedRevision")
@@ -659,10 +1227,28 @@ async fn post_state(
         }
     };
     let header_raw = parse_if_match(&headers)?;
-    let current_envelope = state.inner.states.load()?;
+    let health = repo_health(state.inner.states.clone()).await?;
+    if health.is_blocked() {
+        return Err(if health.is_future_schema() {
+            let found_version = health
+                .recovery_details
+                .as_ref()
+                .and_then(|details| details.get("foundVersion"))
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::from(SCHEMA_VERSION) + 1);
+            StateRepositoryError::FutureSchema {
+                found_version,
+                current_version: SCHEMA_VERSION,
+            }
+            .into()
+        } else {
+            StateRepositoryError::RecoveryRequired.into()
+        });
+    }
+    let current_envelope = repo_load(state.inner.states.clone()).await?;
     let current_revision = current_envelope
         .as_ref()
-        .and_then(|env| env.revision.clone());
+        .and_then(|envelope| envelope.revision.clone());
     let header_constraint = match header_raw {
         None => None,
         Some(token) if token == "*" => match current_revision.clone() {
@@ -690,7 +1276,7 @@ async fn post_state(
         (None, None) => None,
     };
 
-    let saved = state.inner.states.save(expected.as_deref(), next_state)?;
+    let saved = repo_save(state.inner.states.clone(), expected, next_state).await?;
     let revision = saved.revision.clone().unwrap_or_default();
     let etag = etag_for(&revision, &session);
     Ok(json_with_headers(
@@ -707,9 +1293,10 @@ async fn post_state(
 
 async fn api_metadata(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    request: Request,
 ) -> Result<Json<Value>, ApiError> {
-    require_session(&state, &headers)?;
+    let ctx = context_from_request(&request);
+    require_session(&state, &ctx)?;
     Ok(Json(json!({
         "product": "ATRIUM",
         "applicationVersion": state.inner.config.version,
@@ -743,7 +1330,6 @@ fn is_versioned_api_path(path: &str) -> bool {
 
 async fn static_or_unknown_api(
     State(state): State<AppState>,
-    headers: HeaderMap,
     request: Request,
 ) -> Result<Response, ApiError> {
     let raw_path = request.uri().path().to_string();
@@ -756,7 +1342,8 @@ async fn static_or_unknown_api(
     if api_like {
         if is_versioned_api_path(&decoded_path) {
             // Falha fechada, como na spec de evolução da API do Senda.
-            require_session(&state, &headers)?;
+            let ctx = context_from_request(&request);
+            require_session(&state, &ctx)?;
             return Err(ApiError::not_found("Versão de API não suportada.")
                 .with_code("UNSUPPORTED_API_VERSION"));
         }

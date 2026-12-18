@@ -2,10 +2,11 @@ use std::fs;
 use std::net::TcpListener;
 use std::process::Command;
 
-use atrium_server::{FileStateRepository, StateRepository, STATE_FILE_NAME};
+use atrium_server::{ServerConfig, StateRepository, StorageStateRepository, APP_STATE_FILE_NAME};
 use serde_json::json;
 
 const BIN: &str = env!("CARGO_BIN_EXE_atrium");
+const TEST_KEY: &str = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
 
 fn clean_command() -> Command {
     let mut command = Command::new(BIN);
@@ -24,10 +25,25 @@ fn clean_command() -> Command {
         "COMMIT_SHA",
         "GIT_SHA",
         "ATRIUM_ENV",
+        "ATRIUM_ENCRYPTION_KEY",
+        "AUTH_ENCRYPTION_KEY",
+        "ATRIUM_SESSION_SECRET",
+        "AUTH_SESSION_SECRET",
+        "ATRIUM_BOOT_TOKEN",
+        "SETUP_BOOTSTRAP_TOKEN",
+        "ATRIUM_SETUP_BOOTSTRAP_TOKEN",
     ] {
         command.env_remove(key);
     }
     command
+}
+
+fn test_key() -> atrium_server::EncryptionKey {
+    ServerConfig::new("dados-sinteticos", "ui-sintetica")
+        .with_encryption_key(TEST_KEY)
+        .expect("chave sintética")
+        .encryption_key()
+        .expect("chave sintética abre")
 }
 
 fn combined(output: &std::process::Output) -> String {
@@ -131,6 +147,7 @@ fn doctor_ok_invalido_porta_ocupada_e_avisos() {
         .env("ATRIUM_STATIC_DIR", &static_dir)
         .env("ATRIUM_HOST", "127.0.0.1")
         .env("ATRIUM_PORT", "0")
+        .env("ATRIUM_ENCRYPTION_KEY", TEST_KEY)
         .output()
         .expect("executa atrium doctor");
     assert!(
@@ -141,6 +158,8 @@ fn doctor_ok_invalido_porta_ocupada_e_avisos() {
     let stdout = String::from_utf8_lossy(&ok.stdout);
     assert!(stdout.contains("ATRIUM — diagnóstico local"));
     assert!(stdout.contains("Schema de estado: 12"));
+    assert!(stdout.contains("Chave de criptografia: configurada"));
+    assert!(stdout.contains("Nenhum estado salvo") || stdout.contains("nenhum estado salvo"));
     assert!(stdout.contains("Diretório de dados"));
     assert!(stdout.contains("existe e é gravável"));
     assert!(stdout.contains("Diretório de estáticos"));
@@ -148,10 +167,24 @@ fn doctor_ok_invalido_porta_ocupada_e_avisos() {
     assert!(stdout.contains("disponível"));
     assert!(stdout.contains("sem falhas"));
 
+    let missing_key = clean_command()
+        .arg("doctor")
+        .env("ATRIUM_DATA_DIR", &data_dir)
+        .env("ATRIUM_STATIC_DIR", &static_dir)
+        .env("ATRIUM_PORT", "0")
+        .output()
+        .expect("executa atrium doctor sem chave");
+    assert!(!missing_key.status.success());
+    assert_eq!(missing_key.status.code(), Some(1));
+    let output = combined(&missing_key);
+    assert!(output.contains("Chave de criptografia"));
+    assert!(output.contains("ATRIUM_ENCRYPTION_KEY"));
+
     let invalid_port = clean_command()
         .arg("doctor")
         .env("ATRIUM_DATA_DIR", &data_dir)
         .env("ATRIUM_STATIC_DIR", &static_dir)
+        .env("ATRIUM_ENCRYPTION_KEY", TEST_KEY)
         .env("ATRIUM_PORT", "nao-e-numero")
         .output()
         .expect("executa atrium doctor com porta inválida");
@@ -167,6 +200,7 @@ fn doctor_ok_invalido_porta_ocupada_e_avisos() {
         .arg("doctor")
         .env("ATRIUM_DATA_DIR", &data_dir)
         .env("ATRIUM_STATIC_DIR", &static_dir)
+        .env("ATRIUM_ENCRYPTION_KEY", TEST_KEY)
         .env("ATRIUM_PORT", occupied_port.to_string())
         .output()
         .expect("executa atrium doctor com porta ocupada");
@@ -182,6 +216,7 @@ fn doctor_ok_invalido_porta_ocupada_e_avisos() {
         .arg("doctor")
         .env("ATRIUM_DATA_DIR", &missing_dir)
         .env("ATRIUM_STATIC_DIR", &static_dir)
+        .env("ATRIUM_ENCRYPTION_KEY", TEST_KEY)
         .env("ATRIUM_PORT", "0")
         .output()
         .expect("executa atrium doctor com diretório ausente");
@@ -200,6 +235,7 @@ fn doctor_ok_invalido_porta_ocupada_e_avisos() {
         .arg("doctor")
         .env("ATRIUM_DATA_DIR", &file_as_dir)
         .env("ATRIUM_STATIC_DIR", &static_dir)
+        .env("ATRIUM_ENCRYPTION_KEY", TEST_KEY)
         .env("ATRIUM_PORT", "0")
         .output()
         .expect("executa atrium doctor com arquivo no lugar do diretório");
@@ -208,13 +244,15 @@ fn doctor_ok_invalido_porta_ocupada_e_avisos() {
 }
 
 #[test]
-fn state_inspect_mostra_metadados_sem_conteudo_sensivel() {
+fn state_inspect_mostra_metadados_do_store_real_sem_conteudo_sensivel() {
     let temp = tempfile::tempdir().expect("tempdir");
     let data_dir = temp.path().join("data");
     fs::create_dir_all(&data_dir).expect("data dir");
-    let state_path = data_dir.join(STATE_FILE_NAME);
-    let repository = FileStateRepository::new(&state_path);
     let secret = "CONTEUDO-SINTETICO-NAO-EXIBIR";
+    let repository =
+        StorageStateRepository::new(&data_dir, test_key(), "0.1.0-sintetico", Default::default())
+            .expect("store real");
+    repository.init().expect("init real");
     let saved = repository
         .save(
             None,
@@ -226,10 +264,13 @@ fn state_inspect_mostra_metadados_sem_conteudo_sensivel() {
         )
         .expect("grava estado sintético");
     let revision = saved.revision.expect("revisão");
+    assert!(data_dir.join(APP_STATE_FILE_NAME).is_file());
+    assert!(!data_dir.join("state.reference.json").exists());
 
     let inspect = clean_command()
         .args(["state", "inspect", "--data-dir"])
         .arg(&data_dir)
+        .env("ATRIUM_ENCRYPTION_KEY", TEST_KEY)
         .output()
         .expect("executa atrium state inspect");
     assert!(
@@ -243,6 +284,8 @@ fn state_inspect_mostra_metadados_sem_conteudo_sensivel() {
     assert!(stdout.contains("Atualizado em:"));
     assert!(stdout.contains("Estado presente: sim"));
     assert!(stdout.contains("Tamanho do arquivo:"));
+    assert!(stdout.contains("cifrado AES-256-GCM"));
+    assert!(stdout.contains("Decifrável com a chave configurada: sim"));
     assert!(!stdout.contains(secret));
     assert!(!stdout.contains("officeName"));
     assert!(!stdout.contains("tasks"));
@@ -250,12 +293,24 @@ fn state_inspect_mostra_metadados_sem_conteudo_sensivel() {
     let via_env = clean_command()
         .args(["state", "inspect"])
         .env("ATRIUM_DATA_DIR", &data_dir)
+        .env("ATRIUM_ENCRYPTION_KEY", TEST_KEY)
         .output()
         .expect("executa atrium state inspect via ambiente");
     assert!(via_env.status.success());
     let stdout_env = String::from_utf8_lossy(&via_env.stdout);
     assert!(stdout_env.contains(&format!("Revisão: {revision}")));
     assert!(!stdout_env.contains(secret));
+
+    let without_key = clean_command()
+        .args(["state", "inspect", "--data-dir"])
+        .arg(&data_dir)
+        .output()
+        .expect("executa inspect sem chave");
+    assert!(without_key.status.success());
+    let stdout_no_key = String::from_utf8_lossy(&without_key.stdout);
+    assert!(stdout_no_key.contains(&format!("Revisão: {revision}")));
+    assert!(stdout_no_key.contains("não verificada"));
+    assert!(!stdout_no_key.contains(secret));
 
     let empty_dir = temp.path().join("vazio");
     fs::create_dir_all(&empty_dir).expect("vazio");
@@ -271,7 +326,8 @@ fn state_inspect_mostra_metadados_sem_conteudo_sensivel() {
 
     let corrupt_dir = temp.path().join("corrompido");
     fs::create_dir_all(&corrupt_dir).expect("corrompido");
-    fs::write(corrupt_dir.join(STATE_FILE_NAME), b"isto-nao-e-json").expect("arquivo corrompido");
+    fs::write(corrupt_dir.join(APP_STATE_FILE_NAME), b"isto-nao-e-json")
+        .expect("arquivo corrompido");
     let corrupt = clean_command()
         .args(["state", "inspect", "--data-dir"])
         .arg(&corrupt_dir)
@@ -282,6 +338,123 @@ fn state_inspect_mostra_metadados_sem_conteudo_sensivel() {
     let output = combined(&corrupt);
     assert!(output.contains("corrompido"));
     assert!(!output.contains("isto-nao-e-json"));
+}
+
+#[test]
+fn state_migrate_e_backup_create_list_restore_reais() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    let repository =
+        StorageStateRepository::new(&data_dir, test_key(), "0.1.0-sintetico", Default::default())
+            .expect("store real");
+    repository.init().expect("init real");
+    let original_marker = "MARCADOR-BACKUP-SINTETICO";
+    let saved = repository
+        .save(
+            None,
+            json!({
+                "schemaVersion": 12,
+                "settings": { "officeName": original_marker },
+                "tasks": [],
+            }),
+        )
+        .expect("grava estado inicial");
+    let revision1 = saved.revision.expect("revisão 1");
+
+    let migrate = clean_command()
+        .args(["state", "migrate", "--data-dir"])
+        .arg(&data_dir)
+        .env("ATRIUM_ENCRYPTION_KEY", TEST_KEY)
+        .output()
+        .expect("executa state migrate");
+    assert!(
+        migrate.status.success(),
+        "migrate deveria passar: {}",
+        combined(&migrate)
+    );
+    let stdout = String::from_utf8_lossy(&migrate.stdout);
+    assert!(stdout.contains("Status do store: READY"));
+    assert!(stdout.contains("nenhuma pendente"));
+    assert!(!stdout.contains(original_marker));
+
+    let created = clean_command()
+        .args(["backup", "create", "--data-dir"])
+        .arg(&data_dir)
+        .args(["--created-by", "teste-sintetico"])
+        .env("ATRIUM_ENCRYPTION_KEY", TEST_KEY)
+        .output()
+        .expect("executa backup create");
+    assert!(
+        created.status.success(),
+        "backup create deveria passar: {}",
+        combined(&created)
+    );
+    let stdout = String::from_utf8_lossy(&created.stdout);
+    assert!(stdout.contains("Backup criado:"));
+    assert!(stdout.contains("Checksum SHA-256:"));
+    assert!(!stdout.contains(original_marker));
+    let backups_dir = data_dir.join("backups");
+    let backup_files: Vec<String> = fs::read_dir(&backups_dir)
+        .expect("backups dir")
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".atrium-backup"))
+        .collect();
+    assert_eq!(backup_files.len(), 1);
+    let backup_file = backup_files[0].clone();
+    assert!(backup_file.starts_with("atrium-backup-"));
+
+    let listed = clean_command()
+        .args(["backup", "list", "--data-dir"])
+        .arg(&data_dir)
+        .output()
+        .expect("executa backup list sem chave");
+    assert!(listed.status.success(), "{}", combined(&listed));
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    assert!(stdout.contains(&backup_file));
+    assert!(stdout.contains("bytes"));
+
+    let changed = repository
+        .save(
+            Some(&revision1),
+            json!({
+                "schemaVersion": 12,
+                "settings": { "officeName": "ALTERADO-DEPOIS-BACKUP" },
+                "tasks": [],
+            }),
+        )
+        .expect("grava estado alterado");
+    assert_ne!(changed.revision.as_deref(), Some(revision1.as_str()));
+
+    let restored = clean_command()
+        .args(["backup", "restore", "--data-dir"])
+        .arg(&data_dir)
+        .args(["--file", &backup_file])
+        .env("ATRIUM_ENCRYPTION_KEY", TEST_KEY)
+        .output()
+        .expect("executa backup restore");
+    assert!(
+        restored.status.success(),
+        "backup restore deveria passar: {}",
+        combined(&restored)
+    );
+    let stdout = String::from_utf8_lossy(&restored.stdout);
+    assert!(stdout.contains("Backup restaurado."));
+    assert!(stdout.contains("Revisão:"));
+    assert!(stdout.contains("Snapshot pré-restauração:"));
+    assert!(!stdout.contains(original_marker));
+
+    let loaded = repository
+        .load()
+        .expect("load pós-restore")
+        .expect("estado");
+    let loaded_state = loaded.state.expect("conteúdo do estado");
+    assert_eq!(
+        loaded_state["settings"]["officeName"],
+        json!(original_marker)
+    );
+    assert_ne!(loaded.revision.as_deref(), Some(revision1.as_str()));
 }
 
 #[test]
@@ -297,6 +470,8 @@ fn serve_porta_em_uso_retorna_codigo_98() {
         .env("ATRIUM_STATIC_DIR", &static_dir)
         .env("ATRIUM_HOST", "127.0.0.1")
         .env("ATRIUM_PORT", port.to_string())
+        .env("ATRIUM_ENCRYPTION_KEY", TEST_KEY)
+        .env("ATRIUM_BOOT_TOKEN", "token-sintetico-serve")
         .output()
         .expect("executa atrium serve");
     drop(listener);
@@ -308,10 +483,24 @@ fn serve_porta_em_uso_retorna_codigo_98() {
     );
     let combined_output = combined(&output);
     assert!(combined_output.contains("ATRIUM_PORT_IN_USE"));
+    assert!(!combined_output.contains("token-sintetico-serve"));
     assert!(
         data_dir.is_dir(),
         "serve cria o diretório de dados antes de escutar"
     );
+
+    let missing_key = clean_command()
+        .arg("serve")
+        .env("ATRIUM_DATA_DIR", &data_dir)
+        .env("ATRIUM_STATIC_DIR", &static_dir)
+        .env("ATRIUM_HOST", "127.0.0.1")
+        .env("ATRIUM_PORT", "0")
+        .output()
+        .expect("executa atrium serve sem chave");
+    assert!(!missing_key.status.success());
+    let output = combined(&missing_key);
+    assert!(output.contains("ATRIUM_ENCRYPTION_KEY"));
+    assert!(output.contains("ausente"));
 
     let invalid = clean_command()
         .arg("serve")
@@ -321,4 +510,93 @@ fn serve_porta_em_uso_retorna_codigo_98() {
     assert_eq!(invalid.status.code(), Some(2));
     assert!(combined(&invalid).contains("Configuração inválida"));
     assert!(combined(&invalid).contains("Porta inválida"));
+}
+
+#[test]
+fn cli_de_escrita_adquire_lock_de_instancia_e_falha_com_marcador() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    let lock = atrium_server::WorkspaceLock::acquire(&data_dir).expect("lock de instância");
+    let pid = std::process::id();
+
+    let migrate = clean_command()
+        .args(["state", "migrate", "--data-dir"])
+        .arg(&data_dir)
+        .env("ATRIUM_ENCRYPTION_KEY", TEST_KEY)
+        .output()
+        .expect("executa state migrate com lock");
+    assert!(!migrate.status.success());
+    assert_eq!(migrate.status.code(), Some(1));
+    let out_migrate = combined(&migrate);
+    assert!(out_migrate.contains("[ATRIUM_INSTANCE_LOCKED] pid="));
+    assert!(out_migrate.contains(&format!("pid={pid}")));
+    assert!(out_migrate.contains("já está em execução"));
+    assert!(!out_migrate.contains(TEST_KEY));
+
+    let create = clean_command()
+        .args(["backup", "create", "--data-dir"])
+        .arg(&data_dir)
+        .env("ATRIUM_ENCRYPTION_KEY", TEST_KEY)
+        .output()
+        .expect("executa backup create com lock");
+    assert!(!create.status.success());
+    assert_eq!(create.status.code(), Some(1));
+    let out_create = combined(&create);
+    assert!(out_create.contains("[ATRIUM_INSTANCE_LOCKED] pid="));
+    assert!(out_create.contains(&format!("pid={pid}")));
+    assert!(!out_create.contains(TEST_KEY));
+
+    let restore = clean_command()
+        .args(["backup", "restore", "--data-dir"])
+        .arg(&data_dir)
+        .args(["--file", "atrium-backup-inexistente.atrium-backup"])
+        .env("ATRIUM_ENCRYPTION_KEY", TEST_KEY)
+        .output()
+        .expect("executa backup restore com lock");
+    assert!(!restore.status.success());
+    assert_eq!(restore.status.code(), Some(1));
+    let out_restore = combined(&restore);
+    assert!(out_restore.contains("[ATRIUM_INSTANCE_LOCKED] pid="));
+    assert!(out_restore.contains(&format!("pid={pid}")));
+    assert!(!out_restore.contains(TEST_KEY));
+
+    drop(lock);
+    let unlocked = clean_command()
+        .args(["state", "migrate", "--data-dir"])
+        .arg(&data_dir)
+        .env("ATRIUM_ENCRYPTION_KEY", TEST_KEY)
+        .output()
+        .expect("executa state migrate sem lock");
+    assert!(
+        unlocked.status.success(),
+        "migrate deveria liberar após soltar o lock: {}",
+        combined(&unlocked)
+    );
+}
+
+#[test]
+fn backup_restore_sem_origem_e_falha_clara() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    let output = clean_command()
+        .args(["backup", "restore", "--data-dir"])
+        .arg(&data_dir)
+        .env("ATRIUM_ENCRYPTION_KEY", TEST_KEY)
+        .output()
+        .expect("executa backup restore sem origem");
+    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(1));
+    assert!(combined(&output).contains("--file"));
+    assert!(combined(&output).contains("--path"));
+
+    let list = clean_command()
+        .args(["backup", "list", "--data-dir"])
+        .arg(&data_dir)
+        .env("ATRIUM_ENCRYPTION_KEY", TEST_KEY)
+        .output()
+        .expect("lista backups vazio");
+    assert!(list.status.success());
+    assert!(String::from_utf8_lossy(&list.stdout).contains("Nenhum backup encontrado."));
 }

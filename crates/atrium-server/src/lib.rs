@@ -3,33 +3,44 @@
 //! Expõe as rotas equivalentes do ATRIUM Senda (`/api/health`, `/api/version`,
 //! autenticação, `/api/state`, etc.), CSP e estáticos com allowlist.
 //!
-//! # Integração futura
+//! # Integração real
 //!
-//! Este crate não depende dos crates irmãos ainda não implementados. As
-//! fronteiras estão declaradas em [`ports`] e preenchidas aqui por
-//! adaptadores de referência ([`reference`]):
+//! O roteador padrão ([`build_router`]) usa os crates reais do workspace:
 //!
-//! - `atrium-storage` substituirá [`ports::StateRepository`]
-//!   (persistência cifrada, migrações e backup);
-//! - `atrium-security` substituirá [`ports::AuthService`]
-//!   (hash forte de senha, TOTP, RBAC fino, throttle persistido);
-//! - `atrium-core` fornecerá o [`ports::StateValidator`] de domínio.
+//! - `atrium-storage` ([`StorageStateRepository`]) para persistência cifrada
+//!   AES-256-GCM, revisão/409, migrações 1→12, backup, quarentena e saúde;
+//! - `atrium-security` ([`SecurityAuthService`]) para scrypt/senha,
+//!   sessão/CSRF, TOTP/anti-replay/recuperação, RBAC, dispositivo confiável e
+//!   throttle persistido em `security.json`;
+//! - `atrium-core` ([`CoreStateValidator`]) para validação/sanitização do
+//!   estado na fronteira HTTP.
 //!
-//! Ver `SERVER-RELATORIO.md` na entrega desta etapa para o mapa completo.
+//! Os adaptadores de [`reference`] permanecem para testes unitários e para os
+//! testes de contrato do `atrium-qa` que injetam portas em memória em
+//! [`build_router_with_ports`].
 
 pub mod app;
 pub mod config;
 pub mod error;
+pub mod ops;
 pub mod ports;
 pub mod reference;
+pub mod security_adapter;
 pub mod static_files;
+pub mod storage_adapter;
 pub mod timefmt;
+pub mod validator;
 
 pub use app::{
     build_router, build_router_with_ports, serve, AppState, BuildError, ServeError,
     API_CONTRACT_VERSION, API_STABILITY,
 };
-pub use config::{default_data_dir, default_static_dir, ConfigError, ServerConfig};
+pub use atrium_security::EncryptionKey;
+pub use atrium_storage::{WorkspaceLock, APP_STATE_FILE_NAME};
+pub use config::{
+    default_data_dir, default_static_dir, encryption_key_from_env, ConfigError, SecretText,
+    ServerConfig,
+};
 pub use error::ApiError;
 pub use ports::{
     AuthStatus, AuthUser, LoginOutcome, SessionInfo, SetupInput, StateEnvelope, StateRepository,
@@ -39,7 +50,10 @@ pub use reference::{
     inspect_state_file, FileStateRepository, InMemoryStateRepository, ReferenceAuthService,
     StateFileSummary,
 };
+pub use security_adapter::SecurityAuthService;
 pub use static_files::StaticPathError;
+pub use storage_adapter::StorageStateRepository;
+pub use validator::CoreStateValidator;
 
 /// Nome lógico do crate, usado em diagnósticos e na rota `/api/version`.
 pub const CRATE_NAME: &str = "atrium-server";

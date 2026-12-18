@@ -19,6 +19,13 @@ async fn main() -> ExitCode {
             eprintln!("[ATRIUM_PORT_IN_USE] {error}");
             ExitCode::from(98)
         }
+        Err(error) if error.locked_holder_pid().is_some() => {
+            if let Some(pid) = error.locked_holder_pid() {
+                eprintln!("[ATRIUM_INSTANCE_LOCKED] pid={pid}");
+            }
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
         Err(error) => {
             eprintln!("Não foi possível executar o servidor: {error}");
             ExitCode::FAILURE

@@ -6,7 +6,7 @@ use std::sync::Arc;
 use atrium_server::ports::{SchemaVersionValidator, StateRepositoryError};
 use atrium_server::{
     build_router, build_router_with_ports, FileStateRepository, InMemoryStateRepository,
-    ReferenceAuthService, StateRepository, SystemClock, SCHEMA_VERSION, STATE_FILE_NAME,
+    ReferenceAuthService, StateRepository, SystemClock, APP_STATE_FILE_NAME, SCHEMA_VERSION,
 };
 use axum::http::StatusCode;
 use serde_json::{json, Value};
@@ -214,23 +214,66 @@ async fn setup_validacao_status_login_logout_e_arquivo_de_auth() {
     assert_eq!(setup.status, StatusCode::OK, "setup: {}", setup.text());
     assert_security_headers(&setup);
     assert_api_headers(&setup);
-    let setup_body = setup.json();
+    let challenge = setup.json();
+    assert_eq!(challenge["authenticated"], Value::Null);
+    let setup_token = challenge["setupToken"]
+        .as_str()
+        .expect("setupToken no desafio")
+        .to_string();
+    assert!(!setup_token.is_empty());
+    let manual_secret = challenge["manualSecret"]
+        .as_str()
+        .expect("manualSecret no desafio");
+    assert_eq!(manual_secret.len(), 32);
+    assert!(challenge["otpauthUrl"]
+        .as_str()
+        .is_some_and(|value| value.starts_with("otpauth://totp/ATRIUM:admin?")));
+    assert!(challenge["expiresAt"].as_u64().is_some());
+    assert!(setup.set_cookies().is_empty());
+    let serialized = setup.text();
+    assert!(!serialized.contains(PASSWORD));
+    assert!(!serialized.contains("password_hash"));
+    assert!(!serialized.contains("salt"));
+
+    let verify = post_json(
+        &env.router,
+        "/api/auth/setup/verify",
+        None,
+        None,
+        &json!({ "setupToken": setup_token, "skipMfa": true }),
+    )
+    .await;
+    assert_eq!(
+        verify.status,
+        StatusCode::OK,
+        "setup/verify: {}",
+        verify.text()
+    );
+    assert_security_headers(&verify);
+    assert_api_headers(&verify);
+    let setup_body = verify.json();
     assert_eq!(setup_body["authenticated"], true);
     assert_eq!(setup_body["mfaRequired"], false);
     assert_eq!(setup_body["user"]["username"], USERNAME);
     assert_eq!(setup_body["user"]["displayName"], support::DISPLAY_NAME);
     assert_eq!(setup_body["user"]["email"], EMAIL);
     assert_eq!(setup_body["user"]["role"], "master_admin");
+    assert_eq!(setup_body["user"]["officeRoleId"], "office_principal");
+    assert_eq!(setup_body["user"]["workspaceId"], "ws-default");
+    assert_eq!(setup_body["user"]["isPrincipal"], true);
+    assert!(setup_body["user"]["permissions"]
+        .as_array()
+        .is_some_and(|items| !items.is_empty()));
     assert_eq!(setup_body["user"]["oab"], "000400");
     assert_eq!(setup_body["user"]["oabUf"], "RS");
     assert_eq!(setup_body["user"]["judicialMonitoringEnabled"], true);
     let csrf = setup_body["csrfToken"].as_str().expect("csrf no setup");
     assert!(csrf.len() >= 16);
-    let serialized = setup.text();
+    let serialized = verify.text();
     assert!(!serialized.contains(PASSWORD));
     assert!(!serialized.contains("password_hash"));
     assert!(!serialized.contains("salt"));
-    let set_cookies = setup.set_cookies();
+    let set_cookies = verify.set_cookies();
     assert_eq!(set_cookies.len(), 1);
     let cookie_header = &set_cookies[0];
     assert!(cookie_header.contains("atrium_session="));
@@ -240,7 +283,7 @@ async fn setup_validacao_status_login_logout_e_arquivo_de_auth() {
     assert!(cookie_header.contains("Max-Age=28800"));
     assert!(!cookie_header.contains("Secure"));
     let session = support::Session {
-        cookie: setup.session_cookie(),
+        cookie: verify.session_cookie(),
         csrf: csrf.to_string(),
     };
 
@@ -264,10 +307,21 @@ async fn setup_validacao_status_login_logout_e_arquivo_de_auth() {
     assert_eq!(legacy_status.json()["authenticated"], true);
 
     let auth_file =
-        fs::read_to_string(env.data_dir.join("auth.reference.json")).expect("arquivo de auth");
-    assert!(auth_file.contains("password_hash_b64"));
-    assert!(auth_file.contains("salt_b64"));
+        fs::read_to_string(env.data_dir.join("security.json")).expect("security.json real");
+    assert!(auth_file.contains("passwordHash"));
+    assert!(auth_file.contains("salt"));
     assert!(!auth_file.contains(PASSWORD));
+    assert!(!auth_file.contains(manual_secret));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(env.data_dir.join("security.json"))
+            .expect("metadata security")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 
     let logout_without_csrf = post_json(
         &env.router,
@@ -471,17 +525,7 @@ async fn cookie_seguro_configuravel() {
     let mut config = test_config(&data_dir, &temp.path().join("ui"));
     config.secure_cookie = true;
     let router = build_router(config).expect("router");
-    let response = post_json(&router, "/api/auth/setup", None, None, &setup_payload()).await;
-    assert_eq!(response.status, StatusCode::OK);
-    let cookie = &response.set_cookies()[0];
-    assert!(cookie.contains("; Secure"));
-    let session = support::Session {
-        cookie: response.session_cookie(),
-        csrf: response.json()["csrfToken"]
-            .as_str()
-            .expect("csrf")
-            .to_string(),
-    };
+    let session = setup_admin(&router).await;
     let logout = post_json(
         &router,
         "/api/auth/logout",
@@ -491,10 +535,22 @@ async fn cookie_seguro_configuravel() {
     )
     .await;
     assert_eq!(logout.status, StatusCode::OK);
-    assert!(logout
-        .set_cookies()
-        .iter()
-        .all(|cookie| cookie.contains("; Secure")));
+    let cleared = logout.set_cookies();
+    assert!(!cleared.is_empty());
+    assert!(cleared.iter().all(|cookie| cookie.contains("; Secure")));
+
+    let login = post_json(
+        &router,
+        "/api/auth/login",
+        None,
+        None,
+        &json!({ "username": USERNAME, "password": PASSWORD }),
+    )
+    .await;
+    assert_eq!(login.status, StatusCode::OK, "login: {}", login.text());
+    let cookie = &login.set_cookies()[0];
+    assert!(cookie.contains("atrium_session="));
+    assert!(cookie.contains("; Secure"));
 }
 
 #[tokio::test]
@@ -585,9 +641,18 @@ async fn state_csrf_revisao_etag_if_match_e_metadados() {
 
     let fetched = get(&env.router, "/api/state", Some(&session.cookie)).await;
     assert_eq!(fetched.status, StatusCode::OK);
-    assert_eq!(fetched.json()["state"], state1);
-    assert_eq!(fetched.json()["revision"], revision1);
-    assert_eq!(fetched.json()["schemaVersion"], SCHEMA_VERSION);
+    let fetched_body = fetched.json();
+    let fetched_state = &fetched_body["state"];
+    assert_eq!(fetched_state["schemaVersion"], SCHEMA_VERSION);
+    assert_eq!(fetched_state["dataVersion"], SCHEMA_VERSION);
+    assert_eq!(
+        fetched_state["settings"]["officeName"],
+        "Escritório Sintético"
+    );
+    assert_eq!(fetched_state["tasks"], json!([]));
+    assert!(fetched_state["settings"]["documentNamingTemplate"].is_string());
+    assert_eq!(fetched_body["revision"], revision1);
+    assert_eq!(fetched_body["schemaVersion"], SCHEMA_VERSION);
     assert_eq!(fetched.header("etag"), Some(etag1.as_str()));
     assert!(fetched
         .header("vary")
@@ -613,6 +678,23 @@ async fn state_csrf_revisao_etag_if_match_e_metadados() {
     )
     .await;
     assert_eq!(weak_not_modified.status, StatusCode::NOT_MODIFIED);
+    let wildcard_not_modified = get_with_headers(
+        &env.router,
+        "/api/state",
+        &[("cookie", &session.cookie), ("if-none-match", "*")],
+    )
+    .await;
+    assert_eq!(wildcard_not_modified.status, StatusCode::NOT_MODIFIED);
+    let list_not_modified = get_with_headers(
+        &env.router,
+        "/api/state",
+        &[
+            ("cookie", &session.cookie),
+            ("if-none-match", &format!("\"outro\", {etag1}")),
+        ],
+    )
+    .await;
+    assert_eq!(list_not_modified.status, StatusCode::NOT_MODIFIED);
     let different = get_with_headers(
         &env.router,
         "/api/state",
@@ -621,13 +703,25 @@ async fn state_csrf_revisao_etag_if_match_e_metadados() {
     .await;
     assert_eq!(different.status, StatusCode::OK);
 
-    let state_file = env.data_dir.join(STATE_FILE_NAME);
-    let persisted: Value =
-        serde_json::from_str(&fs::read_to_string(&state_file).expect("arquivo de estado"))
-            .expect("JSON persistido");
+    let state_file = env.data_dir.join(APP_STATE_FILE_NAME);
+    let persisted_raw = fs::read_to_string(&state_file).expect("arquivo de estado");
+    assert!(!persisted_raw.contains("officeName"));
+    assert!(!persisted_raw.contains("Escritório Sintético"));
+    let persisted: Value = serde_json::from_str(&persisted_raw).expect("JSON persistido");
     assert_eq!(persisted["schemaVersion"], SCHEMA_VERSION);
     assert_eq!(persisted["revision"], revision1);
-    assert_eq!(persisted["state"], state1);
+    assert_eq!(persisted["algorithm"], "aes-256-gcm");
+    assert_eq!(persisted["version"], 1);
+    assert!(persisted.get("state").is_none());
+    assert!(persisted["encrypted"]["ciphertext"]
+        .as_str()
+        .is_some_and(|value| !value.is_empty()));
+    assert!(persisted["encrypted"]["iv"]
+        .as_str()
+        .is_some_and(|value| !value.is_empty()));
+    assert!(persisted["encrypted"]["tag"]
+        .as_str()
+        .is_some_and(|value| !value.is_empty()));
     assert!(fs::read_dir(&env.data_dir)
         .expect("lista data dir")
         .filter_map(Result::ok)
@@ -641,8 +735,8 @@ async fn state_csrf_revisao_etag_if_match_e_metadados() {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
-        let auth_mode = fs::metadata(env.data_dir.join("auth.reference.json"))
-            .expect("metadata auth")
+        let auth_mode = fs::metadata(env.data_dir.join("security.json"))
+            .expect("metadata security")
             .permissions()
             .mode()
             & 0o777;
@@ -779,6 +873,17 @@ async fn state_csrf_revisao_etag_if_match_e_metadados() {
     .await;
     assert_eq!(future_schema.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(future_schema.json()["code"], "FUTURE_SCHEMA");
+    let outdated_schema = save_state(
+        &env.router,
+        &session,
+        json!({ "schemaVersion": SCHEMA_VERSION - 1, "settings": {} }),
+        Some(&revision5),
+    )
+    .await;
+    assert_eq!(outdated_schema.status, StatusCode::BAD_REQUEST);
+    assert!(outdated_schema.json()["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("desatualizado")));
     let still_revision5 = get(&env.router, "/api/state", Some(&session.cookie)).await;
     assert_eq!(still_revision5.json()["revision"], revision5);
 
@@ -854,13 +959,13 @@ async fn limite_de_corpo_e_erro_json_em_413() {
     let data_dir = temp.path().join("data");
     fs::create_dir_all(&data_dir).expect("data dir");
     let mut config = test_config(&data_dir, &temp.path().join("ui"));
-    config.max_state_bytes = 256;
+    config.max_state_bytes = 4096;
     let router = build_router(config).expect("router");
     let session = setup_admin(&router).await;
 
     let big_state = json!({
         "schemaVersion": SCHEMA_VERSION,
-        "notes": "x".repeat(1024),
+        "notes": "x".repeat(5000),
     });
     let oversized = save_state(&router, &session, big_state, None).await;
     assert_eq!(oversized.status, StatusCode::PAYLOAD_TOO_LARGE);
@@ -935,7 +1040,11 @@ async fn auth_e_estado_persistem_entre_reinicios() {
     };
     let fetched = get(&router2, "/api/state", Some(&new_session.cookie)).await;
     assert_eq!(fetched.status, StatusCode::OK);
-    assert_eq!(fetched.json()["state"], state);
+    assert_eq!(
+        fetched.json()["state"]["settings"]["officeName"],
+        "Persistente"
+    );
+    assert_eq!(fetched.json()["schemaVersion"], SCHEMA_VERSION);
     assert_eq!(fetched.json()["revision"], revision);
 
     let state2 = sample_state("Persistente 2");
@@ -985,7 +1094,10 @@ async fn escritas_concorrentes_com_mesma_revisao_geram_200_e_409() {
     let final_state = get(&env.router, "/api/state", Some(&session.cookie)).await;
     assert_eq!(final_state.status, StatusCode::OK);
     assert_eq!(final_state.json()["revision"], winner_revision);
-    assert_eq!(final_state.json()["state"], winner_state);
+    assert_eq!(
+        final_state.json()["state"]["settings"]["officeName"],
+        winner_state["settings"]["officeName"]
+    );
 }
 
 #[tokio::test]

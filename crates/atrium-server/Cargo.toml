@@ -15,6 +15,9 @@ name = "atrium-server"
 path = "src/main.rs"
 
 [dependencies]
+atrium-core = { path = "../atrium-core" }
+atrium-security = { path = "../atrium-security" }
+atrium-storage = { path = "../atrium-storage" }
 axum = "0.8"
 base64 = "0.22"
 rand = "0.9"
