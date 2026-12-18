@@ -16,7 +16,7 @@
 //!   ciência/status da fonte em tratamento humano;
 //! - `communication.status` jamais vira `treatmentStatus`.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{LazyLock, Mutex};
 
 use regex::Regex;
@@ -56,6 +56,7 @@ pub const PJE_TJMT_1G_PANEL: &str =
 /// Portal PJe com rotas confirmadas e metadados públicos (extrato do registry
 /// nacional; não inclui segredos nem credenciais).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PjePortal {
     pub id: &'static str,
     pub name: &'static str,
@@ -66,6 +67,7 @@ pub struct PjePortal {
     pub collector_key: Option<&'static str>,
     pub url: &'static str,
     pub route_status: &'static str,
+    #[serde(serialize_with = "serializar_rotas_confirmadas")]
     pub confirmed_routes: &'static [(&'static str, &'static str)],
     pub trusted_auth_origins: &'static [&'static str],
     pub requires_headed: bool,
@@ -251,6 +253,17 @@ pub const PJE_CONFIRMED_PORTALS: &[PjePortal] = &[
     },
 ];
 
+fn serializar_rotas_confirmadas<S>(
+    rotas: &&'static [(&'static str, &'static str)],
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let mapa: BTreeMap<&str, &str> = rotas.iter().copied().collect();
+    serde::Serialize::serialize(&mapa, serializer)
+}
+
 impl PjePortal {
     /// Origem do portal (esquema://host[:porta]).
     pub fn origin(&self) -> String {
@@ -366,7 +379,7 @@ pub const PJE_MUTATION_TOKENS: [&str; 48] = [
 ];
 
 /// Tokens de navegação/consulta permitidos em POSTs JSF/Seam.
-pub const PJE_READ_ONLY_TOKENS: [&str; 24] = [
+pub const PJE_READ_ONLY_TOKENS: [&str; 22] = [
     "listar",
     "pesquisar",
     "consultar",
@@ -389,8 +402,6 @@ pub const PJE_READ_ONLY_TOKENS: [&str; 24] = [
     "ajax",
     "partial",
     "refresh",
-    "acervo",
-    "expedientes",
 ];
 
 /// Normaliza texto de ação para comparação (camelCase separado, sem acentos,
@@ -517,6 +528,11 @@ fn veredito(
     }
 }
 
+fn eh_caminho_local_helper(path: &str) -> bool {
+    let minusculo = path.to_ascii_lowercase();
+    minusculo == "/pjeoffice" || minusculo.starts_with("/pjeoffice/")
+}
+
 fn eh_origem_local_helper(parsed: &UrlParts) -> bool {
     let origem = parsed.origin();
     [
@@ -528,7 +544,7 @@ fn eh_origem_local_helper(parsed: &UrlParts) -> bool {
         "wss://127.0.0.1:8800",
     ]
     .contains(&origem.as_str())
-        && (parsed.path.starts_with("/pjeOffice") && parsed.path.len() >= 9)
+        && eh_caminho_local_helper(&parsed.path)
 }
 
 fn caminho_login_sso_esperado(parsed: &UrlParts) -> bool {
@@ -1734,6 +1750,19 @@ pub struct PjeCommunication {
     pub deleted_at: Option<String>,
 }
 
+/// Aplica a preferência de prazo do workspace às comunicações PJe:
+/// em `manual`, remove `deadline`/`deadline_source` operativos e preserva
+/// apenas `source_reported_deadline_at` como referência da fonte. Em `auto`
+/// (ou valor ausente), mantém o comportamento da fonte.
+pub fn apply_pje_deadline_mode(communications: &mut [PjeCommunication], deadline_mode: &str) {
+    if deadline_mode.trim().eq_ignore_ascii_case("manual") {
+        for communication in communications {
+            communication.deadline.clear();
+            communication.deadline_source = None;
+        }
+    }
+}
+
 /// Id da comunicação PJe por workspace/portal/expediente.
 pub fn communication_id_for(
     workspace_id: &str,
@@ -1816,11 +1845,11 @@ pub fn build_pje_communications(
         .cloned()
         .unwrap_or_default();
     let portal_id = campo_texto(inventory, &["portalId"]);
-    let portal_name = campo_texto(inventory, &["portalName"]);
-    let portal_or_id = if portal_name.is_empty() {
+    let portal_name_bruto = campo_texto(inventory, &["portalName"]);
+    let portal_name = if portal_name_bruto.trim().is_empty() {
         portal_id.clone()
     } else {
-        portal_name.clone()
+        portal_name_bruto
     };
     let rota = campo_texto(
         inventory.get("routes").unwrap_or(&Value::Null),
@@ -1868,7 +1897,7 @@ pub fn build_pje_communications(
             portal_id: portal_id.clone(),
             source_communication_id: source_id,
             process_number: campo_texto(&record, &["processNumber"]),
-            source: portal_or_id.clone(),
+            source: portal_name.clone(),
             portal_name: portal_name.clone(),
             source_reported_at,
             kind: campo_texto(&record, &["tipo"]),
@@ -2313,6 +2342,47 @@ mod test {
         });
         assert!(passivo.allowed);
         assert_eq!(passivo.reason, "passive_subresource");
+
+        for corpo in [
+            "acao=executarOculto&modulo=expedientes",
+            "acao=executarOculto&aba=acervo",
+            "acao=executarOculto&query=expedientes",
+        ] {
+            let desconhecido = classify_pje_request(&PjeRequestInput {
+                method: "POST",
+                url: PJE_TJMT_1G_PANEL,
+                body: corpo,
+                portal: Some(tjmt),
+                resource_type: "xhr",
+                allow_local_helper: true,
+            });
+            assert!(
+                !desconhecido.allowed,
+                "POST desconhecido com {corpo:?} deve cair em default-deny"
+            );
+            assert_eq!(desconhecido.reason, "blocked_unknown_mutation_risk");
+        }
+
+        let helper_quase = classify_pje_request(&PjeRequestInput {
+            method: "GET",
+            url: "http://127.0.0.1:8800/pjeOfficeevil/status",
+            body: "",
+            portal: Some(tjmt),
+            resource_type: "",
+            allow_local_helper: true,
+        });
+        assert!(!helper_quase.allowed);
+        assert_eq!(helper_quase.reason, "blocked_untrusted_origin");
+        let helper_maiusculo = classify_pje_request(&PjeRequestInput {
+            method: "GET",
+            url: "http://127.0.0.1:8800/pjeoffice/status",
+            body: "",
+            portal: Some(tjmt),
+            resource_type: "",
+            allow_local_helper: true,
+        });
+        assert!(helper_maiusculo.allowed);
+        assert_eq!(helper_maiusculo.reason, "local_helper");
     }
 
     #[test]
@@ -2693,5 +2763,58 @@ mod test {
         assert_eq!(com_outra.len(), 2);
         assert_eq!(counters.pje_intimations_created, 1);
         assert_eq!(com_outra[0]["externalId"], "djen:123");
+    }
+
+    #[test]
+    fn serde_camel_case_e_deadline_mode_manual() {
+        let portal = get_pje_portal_by_id("pje-trt4-1g").unwrap();
+        let valor = serde_json::to_value(portal).unwrap();
+        assert_eq!(valor["layoutFamily"], "trabalhista");
+        assert_eq!(valor["collectorKey"], "trabalhista");
+        assert_eq!(valor["routeStatus"], "confirmed");
+        assert_eq!(valor["requiresHeaded"], true);
+        assert_eq!(
+            valor["trustedAuthOrigins"][0],
+            "https://sso.cloud.pje.jus.br"
+        );
+        assert!(valor["confirmedRoutes"].is_object());
+        assert!(valor["confirmedRoutes"].get("panel").is_some());
+        assert!(valor["confirmedRoutes"].get("acervo").is_some());
+        assert!(valor.get("layout_family").is_none());
+        assert!(valor.get("confirmed_routes").is_none());
+        assert!(valor.get("requires_headed").is_none());
+
+        let inventory = inventario_sintetico();
+        let comunicacoes =
+            build_pje_communications(&inventory, "ws-teste", "2026-10-03T12:00:00.000Z");
+        let mut manual = comunicacoes.clone();
+        apply_pje_deadline_mode(&mut manual, "manual");
+        assert_eq!(manual[0].deadline, "");
+        assert!(manual[0].deadline_source.is_none());
+        assert_eq!(manual[0].source_reported_deadline_at, "2026-10-10");
+        let mut auto = comunicacoes.clone();
+        apply_pje_deadline_mode(&mut auto, "auto");
+        assert_eq!(auto[0].deadline, "2026-10-10");
+        assert_eq!(auto[0].deadline_source.as_deref(), Some("pje"));
+
+        let sem_portal_name = json!({
+            "portalId": "pje-fallback-1g",
+            "expedientes": {
+                "expedientes": [{
+                    "expedienteIdentity": "id:1",
+                    "processNumber": CNJ,
+                    "lastDate": "30/09/2026",
+                    "situation": "Sem prazo",
+                    "summary": "Expediente sem nome de portal."
+                }]
+            }
+        });
+        let comunicacoes =
+            build_pje_communications(&sem_portal_name, "ws", "2026-10-03T12:00:00.000Z");
+        assert_eq!(comunicacoes[0].portal_name, "pje-fallback-1g");
+        assert_eq!(comunicacoes[0].source, "pje-fallback-1g");
+        let projecao =
+            project_pje_communications_to_intimations(&comunicacoes, "2026-10-03T12:00:00.000Z");
+        assert_eq!(projecao[0].court, "pje-fallback-1g");
     }
 }
