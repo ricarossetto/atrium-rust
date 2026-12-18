@@ -983,10 +983,44 @@ fn pcd_e_retorno_match_senda_vectors() {
 
     let fator = fator_previdenciario("masculino", 55.0, 420, Some("25")).unwrap();
     assert_eq!(fator.tempo_contribuicao_anos, "35.0000");
+    assert_eq!(fator.alfa, "0.31");
     assert_eq!(fator.fator, "0.7198");
+    assert_eq!(fator.acrescimo_mulher_anos, 0.0);
+    assert_eq!(
+        fator.tempo_contribuicao_efetivo_anos,
+        fator.tempo_contribuicao_anos
+    );
     let fator_mulher = fator_previdenciario("feminino", 60.0, 360, Some("24")).unwrap();
-    assert_eq!(fator_mulher.alfa, "0.31");
-    assert_eq!(fator_mulher.fator, "0.7724");
+    assert_eq!(fator_mulher.alfa, "0.26");
+    assert_eq!(fator_mulher.fator, "0.5454");
+    assert_eq!(fator_mulher.tempo_contribuicao_anos, "30.0000");
+    assert_eq!(fator_mulher.acrescimo_mulher_anos, 0.0);
+    assert_eq!(fator_mulher.tempo_contribuicao_efetivo_anos, "30.0000");
+    assert!(!fator_mulher
+        .avisos
+        .iter()
+        .any(|aviso| aviso.contains("5 anos")));
+    assert!(!fator_mulher
+        .avisos
+        .iter()
+        .any(|aviso| aviso.contains("acréscimo legal")));
+    // Alfa depende do sexo também em outras idades/tempos (sem +5 anos artificiais).
+    let mulher_outra = fator_previdenciario("feminino", 55.0, 300, Some("25")).unwrap();
+    assert_eq!(mulher_outra.alfa, "0.26");
+    assert_eq!(mulher_outra.tempo_contribuicao_anos, "25.0000");
+    assert_eq!(mulher_outra.tempo_contribuicao_efetivo_anos, "25.0000");
+    assert_eq!(mulher_outra.acrescimo_mulher_anos, 0.0);
+    assert_eq!(mulher_outra.fator, "0.4199");
+    let homem_outro = fator_previdenciario("masculino", 60.0, 360, Some("24")).unwrap();
+    assert_eq!(homem_outro.alfa, "0.31");
+    assert_eq!(homem_outro.tempo_contribuicao_anos, "30.0000");
+    assert_eq!(homem_outro.tempo_contribuicao_efetivo_anos, "30.0000");
+    assert_eq!(homem_outro.acrescimo_mulher_anos, 0.0);
+    assert_eq!(homem_outro.fator, "0.6560");
+    assert_eq!(
+        homem_outro.formula,
+        "(Tc × a / Es) × [1 + (Id + Tc × a) / 100]"
+    );
     assert!(fator_previdenciario("outro", 55.0, 420, Some("25")).is_err());
     assert!(fator_previdenciario("masculino", 55.0, 420, Some("0")).is_err());
 
