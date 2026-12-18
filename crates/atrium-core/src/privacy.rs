@@ -36,7 +36,11 @@ use serde_json::{Map, Value};
 pub const SEGREDO_PLACEHOLDER: &str = "••• segredo de justiça •••";
 
 /// Chaves JSON cujos valores são mascarados sob segredo de justiça.
-pub const SECRET_MASK_KEYS: [&str; 36] = [
+///
+/// O mascaramento de registros usa também uma lista de metadados seguros
+/// (número do processo, datas, status, fonte, evento): qualquer outro texto
+/// em um registro secreto é substituído por [`SEGREDO_PLACEHOLDER`].
+pub const SECRET_MASK_KEYS: [&str; 53] = [
     "client",
     "clientName",
     "contactName",
@@ -73,6 +77,23 @@ pub const SECRET_MASK_KEYS: [&str; 36] = [
     "rawHtml",
     "fullText",
     "workNotes",
+    "treatmentNote",
+    "lastMovement",
+    "subject",
+    "detail",
+    "complement",
+    "metadata",
+    "summary",
+    "context",
+    "tags",
+    "origin",
+    "entities",
+    "label",
+    "identifier",
+    "movements",
+    "linkedWorkActions",
+    "documentType",
+    "sourceDocumentId",
 ];
 
 /// Partição de escopo de um registro: `"office"` ou `"private:<dono>"`.
@@ -140,6 +161,23 @@ pub fn is_owned_by(
         return false;
     }
     owner_matches(private_owner.or(owner), user)
+}
+
+/// Verdadeiro quando o registro particular pertence ao usuário, usando a
+/// ordem do Senda para o dono: `privateOwnerUserId` → `ownerUserId` →
+/// `createdByUserId`. O criador só vale como dono quando não há dono
+/// particular declarado; nunca o sobrescreve.
+fn private_owner_matches(
+    scope: Option<&str>,
+    private_owner: Option<&str>,
+    owner: Option<&str>,
+    creator: Option<&str>,
+    user: &UserAccess,
+) -> bool {
+    if !is_private_scope(scope, private_owner, owner) {
+        return false;
+    }
+    owner_matches(first_non_empty(&[private_owner, owner, creator]), user)
 }
 
 /// Localiza o processo vinculado a um registro dependente, por id ou
@@ -565,7 +603,13 @@ pub fn can_manage_finance(user: &UserAccess) -> bool {
 }
 
 /// O usuário pode escrever lançamentos financeiros?
+///
+/// O bloqueio por plano (`financeBlockedByPlan`) nega a escrita mesmo que o
+/// usuário possua `finance.write`/`office.manage`.
 pub fn can_write_financial(user: &UserAccess) -> bool {
+    if user.finance_blocked_by_plan {
+        return false;
+    }
     user.has_permission(PERM_FINANCE_WRITE) || user.has_permission(PERM_OFFICE_MANAGE)
 }
 
@@ -620,12 +664,13 @@ pub fn can_access_financial_entry(
         entry.private_owner_user_id.as_deref(),
         entry.owner_user_id.as_deref(),
     ) {
-        return is_owned_by(
+        return private_owner_matches(
             entry.scope.as_deref(),
             entry.private_owner_user_id.as_deref(),
             entry.owner_user_id.as_deref(),
+            entry.created_by_user_id.as_deref(),
             user,
-        ) || owner_matches(entry.created_by_user_id.as_deref(), user);
+        );
     }
     if can_manage_finance(user) {
         return true;
@@ -652,12 +697,13 @@ pub fn can_access_calculation(
         calc.private_owner_user_id.as_deref(),
         calc.owner_user_id.as_deref(),
     ) {
-        return is_owned_by(
+        return private_owner_matches(
             calc.scope.as_deref(),
             calc.private_owner_user_id.as_deref(),
             calc.owner_user_id.as_deref(),
+            calc.created_by_user_id.as_deref(),
             user,
-        ) || owner_matches(calc.created_by_user_id.as_deref(), user);
+        );
     }
     let process_number = map_str(&calc.extra, "process").unwrap_or("");
     let process_number = if process_number.is_empty() {
@@ -804,22 +850,45 @@ fn is_safe_metadata_key(key: &str) -> bool {
             | "secret"
             | "secrecy"
             | "restricted"
+            | "originNumbers"
+            | "deadline"
+            | "fatalDeadline"
+            | "deadlineSource"
+            | "sourceReportedDeadlineAt"
+            | "sourceReportedDeadlineSource"
+            | "dataFinalCiencia"
+            | "noticeDeadlineAt"
+            | "treatmentStartedAt"
+            | "treatedAt"
+            | "discardedAt"
+            | "treatmentSource"
+            | "treatmentTaskId"
+            | "taskId"
+            | "intimationId"
+            | "intimationKey"
+            | "sourceIntimationId"
+            | "publicationId"
+            | "ownerType"
+            | "active"
+            | "unread"
     )
+}
+
+fn mask_object(map: &Map<String, Value>, force: bool) -> Value {
+    let mut out = Map::with_capacity(map.len());
+    for (key, item) in map {
+        if key_is_sensitive(key) || (force && !is_safe_metadata_key(key)) {
+            out.insert(key.clone(), mask_inner(item, true));
+        } else {
+            out.insert(key.clone(), mask_inner(item, false));
+        }
+    }
+    Value::Object(out)
 }
 
 fn mask_inner(value: &Value, force: bool) -> Value {
     match value {
-        Value::Object(map) => {
-            let mut out = Map::with_capacity(map.len());
-            for (key, item) in map {
-                if key_is_sensitive(key) || (force && !is_safe_metadata_key(key)) {
-                    out.insert(key.clone(), mask_inner(item, true));
-                } else {
-                    out.insert(key.clone(), mask_inner(item, false));
-                }
-            }
-            Value::Object(out)
-        }
+        Value::Object(map) => mask_object(map, force),
         Value::Array(items) => {
             Value::Array(items.iter().map(|item| mask_inner(item, force)).collect())
         }
@@ -837,30 +906,25 @@ fn mask_inner(value: &Value, force: bool) -> Value {
 /// Mascara nomes/partes e dados sensíveis de um valor JSON sob segredo de
 /// justiça.
 ///
-/// Substitui por [`SEGREDO_PLACEHOLDER`] os valores de chaves sensíveis
-/// ([`SECRET_MASK_KEYS`]) e, dentro delas, todos os textos que não sejam
-/// metadados seguros (número do processo, datas, status, fonte, evento).
-/// O número do processo, datas e eventos permanecem visíveis, como na leitura
-/// do Senda. A máscara é uma cópia: nunca altera o registro persistido.
+/// No topo do registro (objeto ou array), qualquer texto fora da allowlist de
+/// metadados seguros ([`is_safe_metadata_key`]) ou em chave sensível
+/// ([`SECRET_MASK_KEYS`]) é substituído por [`SEGREDO_PLACEHOLDER`]. O número
+/// do processo, datas, status, fonte e evento permanecem visíveis, como na
+/// leitura do Senda; metadados documentais (`metadata`, `summary`, `context`,
+/// `tags`, `origin`, `entities[].label/identifier`), notas de tratamento,
+/// andamentos e partes são mascarados. A máscara é uma cópia: nunca altera o
+/// registro persistido.
 pub fn mask_secret_value(value: &Value) -> Value {
-    let masked = match value {
-        Value::Object(map) => {
-            let mut out = Map::with_capacity(map.len());
-            for (key, item) in map {
-                if key_is_sensitive(key) {
-                    out.insert(key.clone(), mask_inner(item, true));
-                } else {
-                    out.insert(key.clone(), mask_inner(item, false));
-                }
-            }
-            Value::Object(out)
-        }
+    match value {
+        Value::Object(map) => mask_object(map, true),
         Value::Array(items) => {
-            Value::Array(items.iter().map(|item| mask_inner(item, false)).collect())
+            Value::Array(items.iter().map(|item| mask_inner(item, true)).collect())
+        }
+        Value::String(text) if !text.trim().is_empty() => {
+            Value::String(SEGREDO_PLACEHOLDER.to_string())
         }
         other => other.clone(),
-    };
-    masked
+    }
 }
 
 /// Cópia mascarada de um processo sob segredo de justiça.

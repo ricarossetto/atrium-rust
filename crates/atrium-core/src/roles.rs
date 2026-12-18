@@ -247,6 +247,9 @@ pub struct UserAccess {
     pub workspace_id: Option<String>,
     /// Permissões resolvidas do escritório.
     pub permissions: HashSet<String>,
+    /// Bloqueio de escrita financeira por política/plano do workspace
+    /// (`financeBlockedByPlan` do Senda).
+    pub finance_blocked_by_plan: bool,
 }
 
 impl UserAccess {
@@ -286,6 +289,7 @@ impl UserAccess {
                 .iter()
                 .map(|p| p.to_string())
                 .collect(),
+            finance_blocked_by_plan: false,
         })
     }
 
@@ -301,6 +305,7 @@ impl UserAccess {
             display_name: None,
             workspace_id: None,
             permissions: permissions.into_iter().map(Into::into).collect(),
+            finance_blocked_by_plan: false,
         }
     }
 }

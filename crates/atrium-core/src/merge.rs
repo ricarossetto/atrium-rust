@@ -27,7 +27,7 @@ use crate::calendar::parse_iso_timestamp_ms;
 use crate::cnj::clean_cnj;
 use crate::entities::{Publicacao, TreatmentStatus};
 use crate::error::{CoreError, Result};
-use crate::privacy::{extra_is_secret, is_private_scope, scope_partition};
+use crate::privacy::{is_private_scope, publication_is_secret, scope_partition};
 use crate::state::AppState;
 use crate::text::normalize_identity_text;
 use serde_json::{Map, Value};
@@ -763,8 +763,8 @@ fn is_authoritative_contact_source(record: &Publicacao, identity: &IntimationIde
 }
 
 fn choose_contact_value(
-    keeper_value: Option<&String>,
-    loser_value: Option<&String>,
+    keeper_value: Option<&str>,
+    loser_value: Option<&str>,
     keeper_auth: bool,
     loser_auth: bool,
     keeper_is_djen: bool,
@@ -775,22 +775,22 @@ fn choose_contact_value(
     let lv = loser_value.filter(|s| nonempty(s));
     if keeper_auth {
         if let Some(v) = kv {
-            return Some(v.clone());
+            return Some(v.to_string());
         }
     }
     if loser_auth {
         if let Some(v) = lv {
-            return Some(v.clone());
+            return Some(v.to_string());
         }
     }
     if !is_djen_client_raw(keeper_is_djen, field) {
         if let Some(v) = kv {
-            return Some(v.clone());
+            return Some(v.to_string());
         }
     }
     if !is_djen_client_raw(loser_is_djen, field) {
         if let Some(v) = lv {
-            return Some(v.clone());
+            return Some(v.to_string());
         }
     }
     None
@@ -961,8 +961,8 @@ pub fn merge_pair(keeper: &Publicacao, loser: &Publicacao, merged_at: &str) -> R
     let keeper_auth = is_authoritative_contact_source(keeper, &k_id);
     let loser_auth = is_authoritative_contact_source(loser, &l_id);
     if let Some(v) = choose_contact_value(
-        Some(&keeper.client),
-        Some(&loser.client),
+        Some(keeper.client.as_str()),
+        Some(loser.client.as_str()),
         keeper_auth,
         loser_auth,
         keeper_is_djen,
@@ -972,8 +972,26 @@ pub fn merge_pair(keeper: &Publicacao, loser: &Publicacao, merged_at: &str) -> R
         merged.client = v;
     }
     if let Some(v) = choose_contact_value(
-        keeper.contact_id.as_ref(),
-        loser.contact_id.as_ref(),
+        extra_str(keeper, "clientName"),
+        extra_str(loser, "clientName"),
+        keeper_auth,
+        loser_auth,
+        keeper_is_djen,
+        loser_is_djen,
+        "clientName",
+    ) {
+        merged.extra.insert("clientName".into(), Value::String(v));
+    } else if merged
+        .extra
+        .get("clientName")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.trim().is_empty())
+    {
+        merged.extra.remove("clientName");
+    }
+    if let Some(v) = choose_contact_value(
+        keeper.contact_id.as_deref(),
+        loser.contact_id.as_deref(),
         keeper_auth,
         loser_auth,
         keeper_is_djen,
@@ -989,8 +1007,8 @@ pub fn merge_pair(keeper: &Publicacao, loser: &Publicacao, merged_at: &str) -> R
         merged.contact_id = None;
     }
     if let Some(v) = choose_contact_value(
-        keeper.process_id.as_ref(),
-        loser.process_id.as_ref(),
+        keeper.process_id.as_deref(),
+        loser.process_id.as_deref(),
         keeper_auth,
         loser_auth,
         keeper_is_djen,
@@ -1212,8 +1230,8 @@ pub fn merge_pair(keeper: &Publicacao, loser: &Publicacao, merged_at: &str) -> R
         }
     }
 
-    // Aliases absorvidos.
-    let absorbed: Vec<String> = [
+    // Aliases absorvidos (deduplicados e sem repetir a identidade externa).
+    let absorbed_raw: Vec<String> = [
         loser.source_aliases.clone(),
         vec![loser.external_id.clone(), loser.id.clone()],
     ]
@@ -1222,6 +1240,7 @@ pub fn merge_pair(keeper: &Publicacao, loser: &Publicacao, merged_at: &str) -> R
     .map(|value| value.trim().to_string())
     .filter(|value| !value.is_empty() && value != &merged.external_id.trim().to_string())
     .collect();
+    let absorbed = union_strings(&[], &absorbed_raw);
     merged.source_aliases = union_strings(&keeper.source_aliases, &absorbed);
 
     // Tratamento: evento mais recente vence (conflito já recusado acima).
@@ -1340,14 +1359,12 @@ fn source_label(record: &Publicacao) -> String {
     } else if key.starts_with("pje:") || key.starts_with("intimation:pje:") {
         "pje".to_string()
     } else {
-        record
-            .source
-            .trim()
-            .to_string()
-            .chars()
-            .take(40)
-            .collect::<String>()
-            .to_string()
+        let source = record.source.trim();
+        if source.is_empty() {
+            "desconhecida".to_string()
+        } else {
+            source.chars().take(40).collect::<String>()
+        }
     }
 }
 
@@ -1721,7 +1738,7 @@ pub fn select_new_publication_events<'a>(
                     record.private_owner_user_id.as_deref(),
                     record.owner_user_id.as_deref(),
                 )
-                || extra_is_secret(&record.extra)
+                || publication_is_secret(record)
             {
                 return false;
             }

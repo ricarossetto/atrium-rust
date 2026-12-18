@@ -1055,6 +1055,22 @@ pub fn build_search_entries(state: &AppState, options: &SearchOptions<'_>) -> Ve
                 ],
                 " · ",
             );
+            let raw_document = ["document", "cpf", "cnpj", "cpfCnpj"]
+                .iter()
+                .find_map(|key| {
+                    let value = extra_text(extra, key);
+                    (!value.trim().is_empty()).then_some(value)
+                })
+                .unwrap_or_default();
+            let document_key: String = if secret {
+                String::new()
+            } else {
+                raw_document
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .map(|c| c.to_ascii_lowercase())
+                    .collect()
+            };
             let raw_fields = vec![
                 RawField::new("name", "Nome", redact(&contact.name), 10),
                 RawField::new(
@@ -1070,6 +1086,12 @@ pub fn build_search_entries(state: &AppState, options: &SearchOptions<'_>) -> Ve
                     6,
                 ),
                 RawField::new("document", "Documento cadastral", document, 6),
+                RawField::new(
+                    "cpfCnpjDigits",
+                    "CPF ou CNPJ sem pontuação",
+                    document_key,
+                    7,
+                ),
                 RawField::new("contact", "Contato", contacts, 5),
                 RawField::new(
                     "location",
@@ -1386,7 +1408,7 @@ pub fn build_search_entries(state: &AppState, options: &SearchOptions<'_>) -> Ve
                     join_nonempty(
                         &[
                             task.status.clone(),
-                            extra_text(extra, "priority"),
+                            task.priority.clone(),
                             task.deadline.clone().unwrap_or_default(),
                         ],
                         " · ",
@@ -1792,14 +1814,28 @@ pub fn build_search_entries(state: &AppState, options: &SearchOptions<'_>) -> Ve
             };
             let owner_type = obj_text(document, "ownerType");
             let owner_id = obj_text(document, "ownerId");
-            let owner = if owner_type == "process" {
+            let owner = if secret {
+                SEGREDO_PLACEHOLDER.to_string()
+            } else if owner_type == "process" {
                 process_for_record(&state.processes, Some(&owner_id), "")
-                    .map(|process| process_context(Some(process)))
+                    .map(|process| {
+                        let rendered = match mask_process_secret(process) {
+                            Ok(value) => value,
+                            Err(_) => process.clone(),
+                        };
+                        if process_is_secret(process) {
+                            SEGREDO_PLACEHOLDER.to_string()
+                        } else if !rendered.number.trim().is_empty() {
+                            rendered.number.clone()
+                        } else {
+                            rendered.client.clone()
+                        }
+                    })
                     .unwrap_or_default()
             } else if owner_type == "contact" {
                 contact_index(state, &owner_id)
                     .map(|contact| {
-                        if secret {
+                        if extra_is_secret(&contact.extra) {
                             SEGREDO_PLACEHOLDER.to_string()
                         } else {
                             contact.name.clone()
@@ -1816,21 +1852,36 @@ pub fn build_search_entries(state: &AppState, options: &SearchOptions<'_>) -> Ve
                     .or_else(|| obj_str(document, "processNumber"))
                     .unwrap_or(""),
             );
-            let process_ctx = process_context(process);
-            let metadata = document.get("metadata").cloned().unwrap_or(Value::Null);
+            let process_ctx = if secret {
+                process
+                    .map(|process| {
+                        let rendered = match mask_process_secret(process) {
+                            Ok(value) => value,
+                            Err(_) => process.clone(),
+                        };
+                        if process_is_secret(process) {
+                            join_nonempty(&[rendered.number, rendered.court], " · ")
+                        } else if !rendered.number.trim().is_empty() {
+                            rendered.number
+                        } else {
+                            SEGREDO_PLACEHOLDER.to_string()
+                        }
+                    })
+                    .unwrap_or_default()
+            } else {
+                process_context(process)
+            };
+            let metadata = effective.get("metadata").cloned().unwrap_or(Value::Null);
             let metadata_tags = metadata
                 .get("tags")
                 .map(array_strings)
                 .unwrap_or_default()
                 .join(", ");
-            let metadata_origin = obj_text(
-                &effective.get("metadata").cloned().unwrap_or(Value::Null),
-                "origin",
-            );
+            let metadata_origin = obj_text(&metadata, "origin");
             let context = join_nonempty(
                 &[
                     process_ctx.clone(),
-                    owner,
+                    owner.clone(),
                     obj_text(&effective, "documentType"),
                     date_part(&obj_text(&effective, "documentDate")),
                     metadata_origin.clone(),
@@ -1845,20 +1896,7 @@ pub fn build_search_entries(state: &AppState, options: &SearchOptions<'_>) -> Ve
                     obj_text(&effective, "originalName"),
                     7,
                 ),
-                RawField::new(
-                    "owner",
-                    "Proprietário",
-                    if secret {
-                        if owner_type == "process" {
-                            process_ctx.clone()
-                        } else {
-                            SEGREDO_PLACEHOLDER.to_string()
-                        }
-                    } else {
-                        String::new()
-                    },
-                    7,
-                ),
+                RawField::new("owner", "Proprietário", owner, 7),
                 RawField::new(
                     "processContext",
                     "Processo e cliente",
