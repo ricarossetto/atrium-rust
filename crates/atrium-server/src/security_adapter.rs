@@ -8,19 +8,19 @@
 //! o segredo TOTP cifrado nunca aparecem em respostas ou logs.
 
 use std::collections::HashMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use atrium_security::{
     add_trusted_device, consume_recovery_code, decrypt_text, encrypt_text, find_trusted_device,
-    generate_recovery_codes, generate_salt_base64, generate_totp_secret, hash_password, hex_lower,
-    legacy_role_to_office_role, random_bytes, random_token_base64url, sign_setup_token,
-    verify_password, verify_setup_token, AesGcmPayload, CustomOfficeRole, EncryptionKey,
-    LoginAttempts, NewSession, RoleCatalog, SecurityError, Session, SessionStore,
-    SetupTokenPayload, TotpReplayGuard, TrustedDevice,
+    generate_recovery_codes, generate_salt_base64, generate_totp_secret, hash_password,
+    legacy_role_to_office_role, random_token_base64url, sign_setup_token, verify_password,
+    verify_setup_token, AesGcmPayload, CustomOfficeRole, EncryptionKey, LoginAttempts, NewSession,
+    RoleCatalog, SecurityError, Session, SessionStore, SetupTokenPayload, TotpReplayGuard,
+    TrustedDevice,
 };
+use atrium_storage::atomic::atomic_write_json_pretty;
 use atrium_storage::{format_iso8601_ms, parse_iso8601_ms};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -319,61 +319,6 @@ impl SecurityState {
     }
 }
 
-fn ensure_parent_private(path: &Path) -> Result<(), AuthError> {
-    let Some(parent) = path.parent() else {
-        return Ok(());
-    };
-    if parent.as_os_str().is_empty() {
-        return Ok(());
-    }
-    fs::create_dir_all(parent).map_err(|_| AuthError::Internal)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-    }
-    Ok(())
-}
-
-fn write_private_json(path: &Path, value: &Value) -> Result<(), AuthError> {
-    ensure_parent_private(path)?;
-    let bytes = serde_json::to_vec_pretty(value).map_err(|_| AuthError::Internal)?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or(AuthError::Internal)?;
-    let suffix = hex_lower(&random_bytes(6));
-    let temporary = path.with_file_name(format!(".{file_name}.tmp-{suffix}"));
-    let result = (|| -> std::io::Result<()> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temporary)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, path)?;
-        #[cfg(unix)]
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                if let Ok(directory) = OpenOptions::new().read(true).open(parent) {
-                    let _ = directory.sync_all();
-                }
-            }
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-        return Err(AuthError::Internal);
-    }
-    Ok(())
-}
-
 fn normalize_state(state: &mut SecurityState, now_ms: u64) {
     if state.default_workspace_id.trim().is_empty() {
         state.default_workspace_id = default_workspace_id();
@@ -548,13 +493,29 @@ impl SecurityAuthService {
         self.inner.lock().map_err(|_| AuthError::Internal)
     }
 
-    fn persist_locked(&self, inner: &AuthInner) -> Result<(), AuthError> {
-        let mut value = serde_json::to_value(&inner.state).map_err(|_| AuthError::Internal)?;
-        inner
-            .attempts
+    fn persist_parts(
+        &self,
+        state: &SecurityState,
+        attempts: &LoginAttempts,
+    ) -> Result<(), AuthError> {
+        let mut value = serde_json::to_value(state).map_err(|_| AuthError::Internal)?;
+        attempts
             .write_to_security_state(&mut value)
             .map_err(|_| AuthError::Internal)?;
-        write_private_json(&self.security_path, &value)
+        atomic_write_json_pretty(&self.security_path, &value).map_err(|_| AuthError::Internal)
+    }
+
+    fn record_failures_locked(
+        &self,
+        inner: &mut AuthInner,
+        keys: &[&str],
+        now: u64,
+    ) -> Result<(), AuthError> {
+        let mut next_attempts = inner.attempts.clone();
+        next_attempts.record_failures(keys, now);
+        self.persist_parts(&inner.state, &next_attempts)?;
+        inner.attempts = next_attempts;
+        Ok(())
     }
 
     fn find_user_index(state: &SecurityState, identifier: &str) -> Option<usize> {
@@ -1005,8 +966,10 @@ impl AuthService for SecurityAuthService {
         if let Err(error) = inner.attempts.assert_allowed(&setup_key, now) {
             return Err(throttled_from(error));
         }
-        inner.attempts.register_login_attempt(&setup_key, now);
-        self.persist_locked(&inner)?;
+        let mut next_attempts = inner.attempts.clone();
+        next_attempts.register_login_attempt(&setup_key, now);
+        self.persist_parts(&inner.state, &next_attempts)?;
+        inner.attempts = next_attempts;
 
         let (username, display_name, email, oab, oab_uf, workspace_name) =
             Self::validate_setup_input(&input)?;
@@ -1045,9 +1008,12 @@ impl AuthService for SecurityAuthService {
             verification_attempts: 0,
             created_at: self.iso_now(),
         };
-        inner.state.pending = Some(pending);
-        inner.state.updated_at = Some(self.iso_now());
-        self.persist_locked(&inner)?;
+        let mut next_state = inner.state.clone();
+        let updated_at = self.iso_now();
+        next_state.pending = Some(pending);
+        next_state.updated_at = Some(updated_at);
+        self.persist_parts(&next_state, &inner.attempts)?;
+        inner.state = next_state;
         let otpauth_url = format!(
             "otpauth://totp/ATRIUM:{username}?secret={totp_secret}&issuer=ATRIUM&algorithm=SHA1&digits=6&period=30"
         );
@@ -1090,10 +1056,12 @@ impl AuthService for SecurityAuthService {
                 retry_after_secs: None,
             });
         }
-        if let Some(current) = inner.state.pending.as_mut() {
+        let mut next_state = inner.state.clone();
+        if let Some(current) = next_state.pending.as_mut() {
             current.verification_attempts = current.verification_attempts.saturating_add(1);
         }
-        self.persist_locked(&inner)?;
+        self.persist_parts(&next_state, &inner.attempts)?;
+        inner.state = next_state;
 
         let mut mfa_enabled = false;
         let mut encrypted_totp = None;
@@ -1144,21 +1112,6 @@ impl AuthService for SecurityAuthService {
         } else {
             pending.workspace_name.clone()
         };
-        if !inner
-            .state
-            .workspaces
-            .iter()
-            .any(|workspace| workspace.id == workspace_id)
-        {
-            let workspace = StoredWorkspace {
-                id: workspace_id.clone(),
-                name: workspace_name,
-                created_at: Some(iso.clone()),
-                updated_at: Some(iso.clone()),
-                ..Default::default()
-            };
-            inner.state.workspaces.push(workspace);
-        }
         let user = StoredUser {
             id: "usr-master-1".to_string(),
             username: pending.username.clone(),
@@ -1186,13 +1139,29 @@ impl AuthService for SecurityAuthService {
             updated_at: Some(iso.clone()),
             extra: Map::new(),
         };
-        inner.state.users = vec![user.clone()];
-        inner.state.pending = None;
-        inner.state.default_workspace_id = workspace_id.clone();
-        inner.state.created_at.get_or_insert_with(|| iso.clone());
-        inner.state.updated_at = Some(iso.clone());
-        Self::sync_master_legacy(&mut inner.state);
-        self.persist_locked(&inner)?;
+        let mut next_state = inner.state.clone();
+        if !next_state
+            .workspaces
+            .iter()
+            .any(|workspace| workspace.id == workspace_id)
+        {
+            let workspace = StoredWorkspace {
+                id: workspace_id.clone(),
+                name: workspace_name,
+                created_at: Some(iso.clone()),
+                updated_at: Some(iso.clone()),
+                ..Default::default()
+            };
+            next_state.workspaces.push(workspace);
+        }
+        next_state.users = vec![user.clone()];
+        next_state.pending = None;
+        next_state.default_workspace_id = workspace_id.clone();
+        next_state.created_at.get_or_insert_with(|| iso.clone());
+        next_state.updated_at = Some(iso.clone());
+        Self::sync_master_legacy(&mut next_state);
+        self.persist_parts(&next_state, &inner.attempts)?;
+        inner.state = next_state;
 
         let office_role_id = Self::effective_office_role(&user);
         let permissions = inner.roles.resolve_permissions(
@@ -1250,7 +1219,11 @@ impl AuthService for SecurityAuthService {
         let mut inner = self.lock_inner()?;
         let now = self.now_ms();
         let normalized = input.username.trim().to_ascii_lowercase();
-        let keys = atrium_security::login_keys(ctx.remote_address.as_deref(), &normalized);
+        let index = Self::find_user_index(&inner.state, &normalized);
+        let canonical_username = index
+            .map(|position| inner.state.users[position].username.to_ascii_lowercase())
+            .unwrap_or_else(|| normalized.clone());
+        let keys = atrium_security::login_keys(ctx.remote_address.as_deref(), &canonical_username);
         let key_refs = [
             keys.attempt.as_str(),
             keys.account.as_str(),
@@ -1260,33 +1233,24 @@ impl AuthService for SecurityAuthService {
             return Err(throttled_from(error));
         }
 
-        let Some(index) = Self::find_user_index(&inner.state, &normalized) else {
+        let Some(index) = index else {
+            // Usuário inexistente: custo de scrypt equivalente ao de uma
+            // verificação real, falha registrada e mesma resposta genérica.
             let _ = hash_password(&input.password, &generate_salt_base64());
-            inner.attempts.record_failures(&key_refs, now);
-            let _ = self.persist_locked(&inner);
+            self.record_failures_locked(&mut inner, &key_refs, now)?;
             return Err(AuthError::InvalidCredentials);
         };
         let user = inner.state.users[index].clone();
-        match user.status.as_str() {
-            "active" => {}
-            "pending_approval" => return Err(AuthError::Forbidden(
-                "Sua solicitação de acesso está em análise e aguarda aprovação do administrador."
-                    .to_string(),
-            )),
-            "inactive" | "suspended" | "disabled" => {
-                return Err(AuthError::Forbidden(
-                    "Esta conta foi suspensa ou desativada pelo Administrador Master.".to_string(),
-                ))
-            }
-            _ => {
-                return Err(AuthError::Forbidden(
-                    "Esta conta não está ativa.".to_string(),
-                ))
-            }
-        }
+        // Verifica a credencial antes de qualquer decisão sobre status/MFA,
+        // para não permitir enumeração de contas sem senha válida.
         if !verify_password(&input.password, &user.salt, &user.password_hash) {
-            inner.attempts.record_failures(&key_refs, now);
-            let _ = self.persist_locked(&inner);
+            self.record_failures_locked(&mut inner, &key_refs, now)?;
+            return Err(AuthError::InvalidCredentials);
+        }
+        if user.status != "active" {
+            // Contas pendentes/suspensas/inativas recebem o mesmo erro
+            // genérico (sem revelar existência/status) e contam no throttle.
+            self.record_failures_locked(&mut inner, &key_refs, now)?;
             return Err(AuthError::InvalidCredentials);
         }
 
@@ -1298,9 +1262,18 @@ impl AuthService for SecurityAuthService {
             let candidate = input
                 .code
                 .as_deref()
-                .filter(|value| !value.trim().is_empty())
-                .or(input.recovery_code.as_deref())
-                .unwrap_or("");
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .or_else(|| {
+                    input
+                        .recovery_code
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                });
+            let Some(candidate) = candidate else {
+                return Err(AuthError::MfaRequired);
+            };
             let clean: String = candidate
                 .chars()
                 .filter(|character| !character.is_whitespace())
@@ -1316,7 +1289,7 @@ impl AuthService for SecurityAuthService {
                         }
                     }
                 }
-            } else if !clean.is_empty() {
+            } else {
                 if let Some(salt) = user.recovery_salt.as_deref() {
                     if !user.recovery_hashes.is_empty() {
                         let mut hashes = user.recovery_hashes.clone();
@@ -1328,8 +1301,7 @@ impl AuthService for SecurityAuthService {
                 }
             }
             if !ok {
-                inner.attempts.record_failures(&key_refs, now);
-                let _ = self.persist_locked(&inner);
+                self.record_failures_locked(&mut inner, &key_refs, now)?;
                 return Err(AuthError::InvalidCredentials);
             }
             second_factor_ok = true;
@@ -1337,22 +1309,21 @@ impl AuthService for SecurityAuthService {
 
         let workspace_id = Self::effective_workspace_id(&inner.state, &user);
         let iso = self.iso_now();
+        let mut next_state = inner.state.clone();
         {
-            let stored = &mut inner.state.users[index];
+            let stored = &mut next_state.users[index];
             stored.totp_last_used_step = updated_totp_step;
             stored.recovery_hashes = updated_recovery_hashes;
             stored.updated_at = Some(iso.clone());
         }
-        inner
-            .attempts
-            .clear_keys(&[keys.attempt.as_str(), keys.account.as_str()]);
-        inner.state.updated_at = Some(iso.clone());
-        Self::sync_master_legacy(&mut inner.state);
+        let mut next_attempts = inner.attempts.clone();
+        next_attempts.clear_keys(&[keys.attempt.as_str(), keys.account.as_str()]);
+        next_state.updated_at = Some(iso.clone());
+        Self::sync_master_legacy(&mut next_state);
 
         let mut trusted_token = None;
         if input.trust_browser {
-            let mut devices: Vec<TrustedDevice> = inner
-                .state
+            let mut devices: Vec<TrustedDevice> = next_state
                 .trusted_devices
                 .iter()
                 .map(TrustedDevicePersisted::to_device)
@@ -1365,13 +1336,15 @@ impl AuthService for SecurityAuthService {
                 now,
             )
             .map_err(|_| AuthError::Internal)?;
-            inner.state.trusted_devices = devices
+            next_state.trusted_devices = devices
                 .iter()
                 .map(TrustedDevicePersisted::from_device)
                 .collect();
             trusted_token = Some(token);
         }
-        self.persist_locked(&inner)?;
+        self.persist_parts(&next_state, &next_attempts)?;
+        inner.state = next_state;
+        inner.attempts = next_attempts;
 
         let office_role_id = Self::effective_office_role(&user);
         let permissions = inner.roles.resolve_permissions(
@@ -1432,35 +1405,46 @@ impl AuthService for SecurityAuthService {
     }
 
     fn logout_with_context(&self, session_token: &str, ctx: &AuthContext) {
-        let Ok(mut inner) = self.inner.lock() else {
-            return;
-        };
-        inner.sessions.revoke(session_token);
-        inner
-            .trusted_sessions
-            .retain(|_, value| value != session_token);
+        let _ = self.try_logout_with_context(session_token, ctx);
+    }
+
+    fn try_logout_with_context(
+        &self,
+        session_token: &str,
+        ctx: &AuthContext,
+    ) -> Result<(), AuthError> {
+        let mut inner = self.lock_inner()?;
         let now = self.now_ms();
-        let mut changed = false;
+        let mut removed_token_hash = None;
+        let mut next_state = inner.state.clone();
         if let Some((index, _, token_hash)) = Self::find_trusted_index(
             &inner.state,
             ctx.trusted_token.as_deref(),
             &ctx.user_agent,
             now,
         ) {
-            inner.state.trusted_devices.remove(index);
+            next_state.trusted_devices.remove(index);
+            next_state.updated_at = Some(self.iso_now());
+            removed_token_hash = Some(token_hash);
+            self.persist_parts(&next_state, &inner.attempts)?;
+            inner.state = next_state;
+        }
+        inner.sessions.revoke(session_token);
+        inner
+            .trusted_sessions
+            .retain(|_, value| value != session_token);
+        if let Some(token_hash) = removed_token_hash {
             inner.trusted_sessions.remove(&token_hash);
-            changed = true;
         }
-        if changed {
-            inner.state.updated_at = Some(self.iso_now());
-            let _ = self.persist_locked(&inner);
-        }
+        Ok(())
     }
 
     fn revoke_trusted_device(&self, ctx: &AuthContext) -> bool {
-        let Ok(mut inner) = self.inner.lock() else {
-            return false;
-        };
+        self.try_revoke_trusted_device(ctx).unwrap_or(false)
+    }
+
+    fn try_revoke_trusted_device(&self, ctx: &AuthContext) -> Result<bool, AuthError> {
+        let mut inner = self.lock_inner()?;
         let now = self.now_ms();
         let Some((index, _, token_hash)) = Self::find_trusted_index(
             &inner.state,
@@ -1468,13 +1452,15 @@ impl AuthService for SecurityAuthService {
             &ctx.user_agent,
             now,
         ) else {
-            return false;
+            return Ok(false);
         };
-        inner.state.trusted_devices.remove(index);
+        let mut next_state = inner.state.clone();
+        next_state.trusted_devices.remove(index);
+        next_state.updated_at = Some(self.iso_now());
+        self.persist_parts(&next_state, &inner.attempts)?;
+        inner.state = next_state;
         inner.trusted_sessions.remove(&token_hash);
-        inner.state.updated_at = Some(self.iso_now());
-        let _ = self.persist_locked(&inner);
-        true
+        Ok(true)
     }
 
     fn status_with_context(&self, _session_token: Option<&str>, ctx: &AuthContext) -> AuthStatus {

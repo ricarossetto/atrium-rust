@@ -2,10 +2,12 @@
 #![allow(dead_code)]
 
 use std::fs;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use atrium_server::{build_router, ServerConfig};
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::Router;
 use serde_json::{json, Value};
@@ -181,6 +183,19 @@ pub async fn send(
     extra_headers: &[(String, String)],
     body: Vec<u8>,
 ) -> TestResponse {
+    send_with_peer(router, method, uri, None, extra_headers, body).await
+}
+
+/// Envia requisição injetando `ConnectInfo` (IP/porta do socket) como no
+/// servidor real, permitindo testar chaves de throttle derivadas do peer.
+pub async fn send_with_peer(
+    router: &Router,
+    method: &str,
+    uri: &str,
+    peer: Option<SocketAddr>,
+    extra_headers: &[(String, String)],
+    body: Vec<u8>,
+) -> TestResponse {
     let parsed_method = Method::from_bytes(method.as_bytes()).expect("método HTTP válido");
     let mut builder = Request::builder().method(parsed_method).uri(uri);
     let mut has_content_type = false;
@@ -193,9 +208,12 @@ pub async fn send(
     if !body.is_empty() && !has_content_type {
         builder = builder.header(header::CONTENT_TYPE, "application/json");
     }
-    let request = builder
+    let mut request = builder
         .body(Body::from(body))
         .expect("requisição HTTP de teste válida");
+    if let Some(peer) = peer {
+        request.extensions_mut().insert(ConnectInfo(peer));
+    }
     let response = router
         .clone()
         .oneshot(request)

@@ -60,6 +60,11 @@ impl ApiError {
         Self::new(StatusCode::PAYLOAD_TOO_LARGE, message)
     }
 
+    /// `415` — mídia não suportada (ex.: `Content-Type` não JSON).
+    pub fn unsupported_media_type(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, message)
+    }
+
     /// `422` — conteúdo compreendido, mas semanticamente recusado (ex.: schema futuro).
     pub fn unprocessable(message: impl Into<String>) -> Self {
         Self::new(StatusCode::UNPROCESSABLE_ENTITY, message)
@@ -127,6 +132,11 @@ impl From<crate::ports::AuthError> for ApiError {
             crate::ports::AuthError::InvalidCredentials => {
                 ApiError::unauthorized("Usuário ou senha inválidos.")
                     .with_code("INVALID_CREDENTIALS")
+            }
+            crate::ports::AuthError::MfaRequired => {
+                ApiError::unauthorized("Informe o código do autenticador para continuar.")
+                    .with_code("MFA_REQUIRED")
+                    .with_field("mfaRequired", json!(true))
             }
             crate::ports::AuthError::Validation(message) => ApiError::bad_request(message),
             crate::ports::AuthError::Unauthorized(message) => ApiError::unauthorized(message),

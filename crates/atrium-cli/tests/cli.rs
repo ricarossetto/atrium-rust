@@ -30,6 +30,8 @@ fn clean_command() -> Command {
         "ATRIUM_SESSION_SECRET",
         "AUTH_SESSION_SECRET",
         "ATRIUM_BOOT_TOKEN",
+        "SETUP_BOOTSTRAP_TOKEN",
+        "ATRIUM_SETUP_BOOTSTRAP_TOKEN",
     ] {
         command.env_remove(key);
     }
@@ -406,10 +408,9 @@ fn state_migrate_e_backup_create_list_restore_reais() {
     let listed = clean_command()
         .args(["backup", "list", "--data-dir"])
         .arg(&data_dir)
-        .env("ATRIUM_ENCRYPTION_KEY", TEST_KEY)
         .output()
-        .expect("executa backup list");
-    assert!(listed.status.success());
+        .expect("executa backup list sem chave");
+    assert!(listed.status.success(), "{}", combined(&listed));
     let stdout = String::from_utf8_lossy(&listed.stdout);
     assert!(stdout.contains(&backup_file));
     assert!(stdout.contains("bytes"));
@@ -509,6 +510,69 @@ fn serve_porta_em_uso_retorna_codigo_98() {
     assert_eq!(invalid.status.code(), Some(2));
     assert!(combined(&invalid).contains("Configuração inválida"));
     assert!(combined(&invalid).contains("Porta inválida"));
+}
+
+#[test]
+fn cli_de_escrita_adquire_lock_de_instancia_e_falha_com_marcador() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    let lock = atrium_server::WorkspaceLock::acquire(&data_dir).expect("lock de instância");
+    let pid = std::process::id();
+
+    let migrate = clean_command()
+        .args(["state", "migrate", "--data-dir"])
+        .arg(&data_dir)
+        .env("ATRIUM_ENCRYPTION_KEY", TEST_KEY)
+        .output()
+        .expect("executa state migrate com lock");
+    assert!(!migrate.status.success());
+    assert_eq!(migrate.status.code(), Some(1));
+    let out_migrate = combined(&migrate);
+    assert!(out_migrate.contains("[ATRIUM_INSTANCE_LOCKED] pid="));
+    assert!(out_migrate.contains(&format!("pid={pid}")));
+    assert!(out_migrate.contains("já está em execução"));
+    assert!(!out_migrate.contains(TEST_KEY));
+
+    let create = clean_command()
+        .args(["backup", "create", "--data-dir"])
+        .arg(&data_dir)
+        .env("ATRIUM_ENCRYPTION_KEY", TEST_KEY)
+        .output()
+        .expect("executa backup create com lock");
+    assert!(!create.status.success());
+    assert_eq!(create.status.code(), Some(1));
+    let out_create = combined(&create);
+    assert!(out_create.contains("[ATRIUM_INSTANCE_LOCKED] pid="));
+    assert!(out_create.contains(&format!("pid={pid}")));
+    assert!(!out_create.contains(TEST_KEY));
+
+    let restore = clean_command()
+        .args(["backup", "restore", "--data-dir"])
+        .arg(&data_dir)
+        .args(["--file", "atrium-backup-inexistente.atrium-backup"])
+        .env("ATRIUM_ENCRYPTION_KEY", TEST_KEY)
+        .output()
+        .expect("executa backup restore com lock");
+    assert!(!restore.status.success());
+    assert_eq!(restore.status.code(), Some(1));
+    let out_restore = combined(&restore);
+    assert!(out_restore.contains("[ATRIUM_INSTANCE_LOCKED] pid="));
+    assert!(out_restore.contains(&format!("pid={pid}")));
+    assert!(!out_restore.contains(TEST_KEY));
+
+    drop(lock);
+    let unlocked = clean_command()
+        .args(["state", "migrate", "--data-dir"])
+        .arg(&data_dir)
+        .env("ATRIUM_ENCRYPTION_KEY", TEST_KEY)
+        .output()
+        .expect("executa state migrate sem lock");
+    assert!(
+        unlocked.status.success(),
+        "migrate deveria liberar após soltar o lock: {}",
+        combined(&unlocked)
+    );
 }
 
 #[test]

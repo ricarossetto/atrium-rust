@@ -5,6 +5,7 @@
 mod support;
 
 use std::fs;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
@@ -21,8 +22,8 @@ use axum::Router;
 use serde_json::{json, Value};
 
 use support::{
-    assert_security_headers, get, post_json, setup_admin, setup_payload, test_config, Session,
-    PASSWORD, USERNAME,
+    assert_security_headers, get, post_json, send_with_peer, setup_admin, setup_payload,
+    test_config, Session, PASSWORD, USERNAME,
 };
 
 #[derive(Debug)]
@@ -259,6 +260,23 @@ async fn estado_corrompido_em_quarentena_bloqueia_escrita() {
     assert!(state_body["message"]
         .as_str()
         .is_some_and(|message| message.contains("Nenhum dado foi sobrescrito")));
+    if let Some(details) = state_body["recoveryDetails"].as_object() {
+        assert!(!details.contains_key("error"));
+        for key in details.keys() {
+            assert!(
+                [
+                    "reason",
+                    "at",
+                    "file",
+                    "foundVersion",
+                    "expectedVersion",
+                    "message"
+                ]
+                .contains(&key.as_str()),
+                "detalhe interno não deve vazar: {key}"
+            );
+        }
+    }
 
     let blocked = post_json(
         &router,
@@ -303,6 +321,10 @@ async fn schema_futuro_reporta_422_na_escrita_e_423_em_recuperacao_sem_sobrescre
     assert_eq!(state_body["recoveryDetails"]["reason"], "FUTURE_SCHEMA");
     assert_eq!(state_body["recoveryDetails"]["foundVersion"], 13);
     assert_eq!(state_body["recoveryDetails"]["expectedVersion"], 12);
+    assert!(!state_body["recoveryDetails"]
+        .as_object()
+        .expect("detalhes")
+        .contains_key("error"));
     assert!(state_body["message"]
         .as_str()
         .is_some_and(|message| message.contains("schema 13 > 12")));
@@ -423,6 +445,22 @@ async fn mfa_totp_anti_replay_recuperacao_rbac_e_security_json_reais() {
             & 0o777;
         assert_eq!(mode, 0o600);
     }
+
+    // Sem código, conta com MFA recebe o desafio explícito reconhecido pela UI
+    // (`mfaRequired: true` / `MFA_REQUIRED`), sempre depois da senha conferida.
+    let challenge = post_json(
+        &router,
+        "/api/auth/login",
+        None,
+        None,
+        &json!({ "username": USERNAME, "password": PASSWORD }),
+    )
+    .await;
+    assert_eq!(challenge.status, axum::http::StatusCode::UNAUTHORIZED);
+    let challenge_body = challenge.json();
+    assert_eq!(challenge_body["code"], "MFA_REQUIRED");
+    assert_eq!(challenge_body["mfaRequired"], true);
+    assert!(!challenge.text().contains("suspens"));
 
     // Anti-replay: o código TOTP usado no setup/verify não pode ser reutilizado.
     let replay = post_json(
@@ -560,8 +598,14 @@ async fn throttle_persistido_em_security_json_devolve_429_com_retry_after() {
     let seeded = json!({
         "configured": false,
         "loginAttempts": {
-            "attempt:unknown:admin": {
+            "attempt:127.0.0.1:admin": {
                 "count": 5,
+                "resetAt": now + 900_000,
+                "blockedUntil": now + 900_000,
+                "strikes": 1
+            },
+            "address:127.0.0.1": {
+                "count": 20,
                 "resetAt": now + 900_000,
                 "blockedUntil": now + 900_000,
                 "strikes": 1
@@ -574,20 +618,32 @@ async fn throttle_persistido_em_security_json_devolve_429_com_retry_after() {
     )
     .expect("grava security.json sintético");
 
-    for attempt in 0..2 {
+    let peers: [SocketAddr; 3] = [
+        "127.0.0.1:40001".parse().expect("peer IPv4 porta 1"),
+        "127.0.0.1:40002".parse().expect("peer IPv4 porta 2"),
+        "[::ffff:127.0.0.1]:40003"
+            .parse()
+            .expect("peer IPv4-mapeado porta 3"),
+    ];
+    let body = serde_json::to_vec(&json!({ "username": USERNAME, "password": PASSWORD }))
+        .expect("JSON de login");
+    for (attempt, peer) in peers.into_iter().enumerate() {
+        // Reconstrói o roteador entre tentativas (persistência) e usa portas
+        // efêmeras distintas: o throttle deve compartilhar o IP do socket.
         let router = router_with_real_security(config.clone(), clock.clone());
-        let response = post_json(
+        let response = send_with_peer(
             &router,
+            "POST",
             "/api/auth/login",
-            None,
-            None,
-            &json!({ "username": USERNAME, "password": PASSWORD }),
+            Some(peer),
+            &[("content-type".to_string(), "application/json".to_string())],
+            body.clone(),
         )
         .await;
         assert_eq!(
             response.status,
             axum::http::StatusCode::TOO_MANY_REQUESTS,
-            "tentativa {attempt}"
+            "tentativa {attempt} peer {peer}"
         );
         let body = response.json();
         assert_eq!(body["code"], "TOO_MANY_ATTEMPTS");
@@ -606,4 +662,6 @@ async fn throttle_persistido_em_security_json_devolve_429_com_retry_after() {
     let raw = fs::read_to_string(security_json_path(&data_dir)).expect("security.json");
     assert!(!raw.contains(PASSWORD));
     assert!(raw.contains("loginAttempts"));
+    assert!(raw.contains("attempt:127.0.0.1:admin"));
+    assert!(!raw.contains("127.0.0.1:40001"));
 }

@@ -678,6 +678,23 @@ async fn state_csrf_revisao_etag_if_match_e_metadados() {
     )
     .await;
     assert_eq!(weak_not_modified.status, StatusCode::NOT_MODIFIED);
+    let wildcard_not_modified = get_with_headers(
+        &env.router,
+        "/api/state",
+        &[("cookie", &session.cookie), ("if-none-match", "*")],
+    )
+    .await;
+    assert_eq!(wildcard_not_modified.status, StatusCode::NOT_MODIFIED);
+    let list_not_modified = get_with_headers(
+        &env.router,
+        "/api/state",
+        &[
+            ("cookie", &session.cookie),
+            ("if-none-match", &format!("\"outro\", {etag1}")),
+        ],
+    )
+    .await;
+    assert_eq!(list_not_modified.status, StatusCode::NOT_MODIFIED);
     let different = get_with_headers(
         &env.router,
         "/api/state",
@@ -856,6 +873,17 @@ async fn state_csrf_revisao_etag_if_match_e_metadados() {
     .await;
     assert_eq!(future_schema.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(future_schema.json()["code"], "FUTURE_SCHEMA");
+    let outdated_schema = save_state(
+        &env.router,
+        &session,
+        json!({ "schemaVersion": SCHEMA_VERSION - 1, "settings": {} }),
+        Some(&revision5),
+    )
+    .await;
+    assert_eq!(outdated_schema.status, StatusCode::BAD_REQUEST);
+    assert!(outdated_schema.json()["message"]
+        .as_str()
+        .is_some_and(|message| message.contains("desatualizado")));
     let still_revision5 = get(&env.router, "/api/state", Some(&session.cookie)).await;
     assert_eq!(still_revision5.json()["revision"], revision5);
 

@@ -76,22 +76,26 @@ impl Drop for EnvGuard {
     }
 }
 
-async fn get_health(router: &Router) -> Value {
+async fn get_token_body(router: &Router, uri: &str) -> Value {
     let request = Request::builder()
         .method(Method::GET)
-        .uri("/api/health")
+        .uri(uri)
         .body(Body::empty())
         .expect("requisição válida");
     let response = router
         .clone()
         .oneshot(request)
         .await
-        .expect("resposta de saúde");
+        .expect("resposta JSON");
     assert_eq!(response.status(), StatusCode::OK);
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
-        .expect("corpo de saúde");
-    serde_json::from_slice(&body).expect("JSON de saúde")
+        .expect("corpo JSON");
+    serde_json::from_slice(&body).expect("JSON válido")
+}
+
+async fn get_health(router: &Router) -> Value {
+    get_token_body(router, "/api/health").await
 }
 
 #[tokio::test]
@@ -133,4 +137,8 @@ async fn boot_token_de_env_aparece_somente_quando_definido_e_nao_vaza_em_debug()
     assert_eq!(body["bootToken"], token);
     assert_eq!(body["storeStatus"], "NEW_INSTALL");
     assert_eq!(body["storeIntegrity"], "ok");
+    // O `/api/version` mantém o payload de saúde sem expor o token.
+    let version = get_token_body(&router, "/api/version").await;
+    assert_eq!(version["ok"], true);
+    assert!(version.get("bootToken").is_none());
 }

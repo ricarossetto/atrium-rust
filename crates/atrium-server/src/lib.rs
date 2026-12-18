@@ -36,7 +36,7 @@ pub use app::{
     API_CONTRACT_VERSION, API_STABILITY,
 };
 pub use atrium_security::EncryptionKey;
-pub use atrium_storage::APP_STATE_FILE_NAME;
+pub use atrium_storage::{WorkspaceLock, APP_STATE_FILE_NAME};
 pub use config::{
     default_data_dir, default_static_dir, encryption_key_from_env, ConfigError, SecretText,
     ServerConfig,

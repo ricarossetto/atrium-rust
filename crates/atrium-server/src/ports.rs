@@ -415,7 +415,7 @@ pub struct AuthContext {
     pub trusted_token: Option<String>,
     /// `User-Agent` bruto do cabeçalho.
     pub user_agent: String,
-    /// Endereço do socket formatado, quando disponível.
+    /// Endereço IP do socket (`peer_addr`), sem porta, quando disponível.
     pub remote_address: Option<String>,
 }
 
@@ -428,6 +428,9 @@ pub enum AuthError {
     /// Credencial recusada (mensagem genérica, sem distinguir usuário/senha).
     #[error("credenciais inválidas")]
     InvalidCredentials,
+    /// Senha correta, mas a conta exige segundo fator (TOTP/recuperação).
+    #[error("segundo fator obrigatório")]
+    MfaRequired,
     /// Entrada inválida, com mensagem em português segura para o cliente.
     #[error("{0}")]
     Validation(String),
@@ -544,9 +547,26 @@ pub trait AuthService: Send + Sync {
         self.logout(session_token);
     }
 
+    /// Variante fallível do logout: a implementação real propaga falhas de
+    /// persistência (`security.json`) antes de revogar sessão/dispositivo.
+    fn try_logout_with_context(
+        &self,
+        session_token: &str,
+        ctx: &AuthContext,
+    ) -> Result<(), AuthError> {
+        self.logout_with_context(session_token, ctx);
+        Ok(())
+    }
+
     /// Revoga o dispositivo confiável apresentado no contexto; `false` se ausente.
     fn revoke_trusted_device(&self, _ctx: &AuthContext) -> bool {
         false
+    }
+
+    /// Variante fallível da revogação do dispositivo confiável; propaga erro
+    /// de persistência em `security.json` sem alegar sucesso.
+    fn try_revoke_trusted_device(&self, ctx: &AuthContext) -> Result<bool, AuthError> {
+        Ok(self.revoke_trusted_device(ctx))
     }
 
     /// RBAC básico: consulta se a sessão possui a permissão.

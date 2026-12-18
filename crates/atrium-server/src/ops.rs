@@ -6,14 +6,59 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use atrium_security::{EncryptionKey, LegacyTenantStateEnvelope, StateEnvelope};
+use atrium_security::{EncryptionKey, LegacyTenantStateEnvelope, SecurityError, StateEnvelope};
 use atrium_storage::{
-    BackupFileInfo, RestoreOutcome, StateStore, StorageError, StorageLimits, WorkspacePaths,
-    DEFAULT_WORKSPACE_ID,
+    BackupFileInfo, RestoreOutcome, StateStore, StorageError, StorageLimits, WorkspaceLock,
+    WorkspacePaths, BACKUP_SUFFIX, DEFAULT_WORKSPACE_ID,
 };
 use serde_json::Value;
+use thiserror::Error;
 
 use crate::ports::StateRepositoryError;
+
+/// Teto de leitura de metadados do `state inspect`/`doctor` (32 MiB), evitando
+/// carregar arquivos arbitrariamente grandes só para inspecionar o envelope.
+const MAX_INSPECT_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Falha das operações de estado/backup da CLI/`ops`.
+#[derive(Debug, Error)]
+pub enum OpsError {
+    /// Falha do store real (`atrium-storage`).
+    #[error(transparent)]
+    Storage(#[from] StorageError),
+    /// Outra instância viva mantém o lock do diretório de dados.
+    #[error(
+        "ATRIUM já está em execução neste diretório de dados (PID {holder_pid}). \
+         Encerrando para evitar perda de dados."
+    )]
+    InstanceLocked {
+        /// PID do processo que segura o lock.
+        holder_pid: i64,
+    },
+    /// Falha de lock não atribuível a outro PID vivo.
+    #[error("não foi possível adquirir a trava de instância: {0}")]
+    InstanceLock(String),
+}
+
+impl OpsError {
+    /// PID que mantém o lock, quando houver.
+    pub fn locked_holder_pid(&self) -> Option<i64> {
+        match self {
+            OpsError::InstanceLocked { holder_pid } => Some(*holder_pid),
+            _ => None,
+        }
+    }
+}
+
+fn acquire_instance_lock(data_dir: &Path) -> Result<WorkspaceLock, OpsError> {
+    match WorkspaceLock::acquire(data_dir) {
+        Ok(lock) => Ok(lock),
+        Err(SecurityError::InstanceLocked { holder_pid }) => {
+            Err(OpsError::InstanceLocked { holder_pid })
+        }
+        Err(error) => Err(OpsError::InstanceLock(error.to_string())),
+    }
+}
 
 /// Metadados públicos do estado cifrado, sem expor o conteúdo decifrado.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +153,11 @@ pub fn inspect_state(
     if !metadata.is_file() {
         return Err(StateRepositoryError::Corrupt);
     }
+    if metadata.len() > MAX_INSPECT_BYTES {
+        return Err(StateRepositoryError::PayloadTooLarge {
+            limit_bytes: MAX_INSPECT_BYTES as usize,
+        });
+    }
     let raw_bytes = fs::read(&path).map_err(|_| StateRepositoryError::Io)?;
     let text = std::str::from_utf8(&raw_bytes).map_err(|_| StateRepositoryError::Corrupt)?;
     let value: Value = serde_json::from_str(text).map_err(|_| StateRepositoryError::Corrupt)?;
@@ -190,7 +240,8 @@ pub fn migrate_state(
     key: EncryptionKey,
     app_version: &str,
     limits: StorageLimits,
-) -> Result<StateMigrationReport, StorageError> {
+) -> Result<StateMigrationReport, OpsError> {
+    let _lock = acquire_instance_lock(data_dir)?;
     let store = build_store(data_dir, key, app_version, limits)?;
     let outcome = store.init()?;
     Ok(StateMigrationReport {
@@ -237,7 +288,8 @@ pub fn create_backup_file(
     app_version: &str,
     limits: StorageLimits,
     created_by: &str,
-) -> Result<BackupFileSummary, StorageError> {
+) -> Result<BackupFileSummary, OpsError> {
+    let _lock = acquire_instance_lock(data_dir)?;
     let store = build_store(data_dir, key, app_version, limits)?;
     let _ = store.init()?;
     let record = store.create_backup(created_by)?;
@@ -259,9 +311,41 @@ pub fn list_backups(
     key: EncryptionKey,
     app_version: &str,
     limits: StorageLimits,
-) -> Result<Vec<BackupFileInfo>, StorageError> {
+) -> Result<Vec<BackupFileInfo>, OpsError> {
     let store = build_store(data_dir, key, app_version, limits)?;
-    store.list_backups()
+    Ok(store.list_backups()?)
+}
+
+/// Lista backups `.atrium-backup` em `backups/` sem exigir a chave de
+/// criptografia (apenas metadados de nomes/tamanhos).
+pub fn list_backup_files(data_dir: &Path) -> Result<Vec<BackupFileInfo>, OpsError> {
+    let paths = default_paths(data_dir)?;
+    let directory = paths.backups_dir();
+    let entries = match fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(StorageError::io("listar backups", error).into()),
+    };
+    let mut backups = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| StorageError::io("listar backups", error))?;
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if !file_name.ends_with(BACKUP_SUFFIX) {
+            continue;
+        }
+        let metadata = entry
+            .metadata()
+            .map_err(|error| StorageError::io("listar backups", error))?;
+        if !metadata.is_file() {
+            continue;
+        }
+        backups.push(BackupFileInfo {
+            file_name,
+            size_bytes: metadata.len(),
+        });
+    }
+    backups.sort_by(|left, right| left.file_name.cmp(&right.file_name));
+    Ok(backups)
 }
 
 /// Restaura um backup a partir do texto JSON (limite de transporte do store).
@@ -272,10 +356,11 @@ pub fn restore_backup_text(
     limits: StorageLimits,
     backup_json: &str,
     actor: &str,
-) -> Result<RestoreOutcome, StorageError> {
+) -> Result<RestoreOutcome, OpsError> {
+    let _lock = acquire_instance_lock(data_dir)?;
     let store = build_store(data_dir, key, app_version, limits)?;
     let _ = store.init()?;
-    store.restore_backup_text(backup_json, actor)
+    Ok(store.restore_backup_text(backup_json, actor)?)
 }
 
 /// Restaura um arquivo de `backups/` pelo nome.
@@ -286,10 +371,11 @@ pub fn restore_backup_by_name(
     limits: StorageLimits,
     file_name: &str,
     actor: &str,
-) -> Result<RestoreOutcome, StorageError> {
+) -> Result<RestoreOutcome, OpsError> {
+    let _lock = acquire_instance_lock(data_dir)?;
     let store = build_store(data_dir, key, app_version, limits)?;
     let _ = store.init()?;
-    store.restore_backup_file(file_name, actor)
+    Ok(store.restore_backup_file(file_name, actor)?)
 }
 
 /// Lê um arquivo de backup externo com limite de bytes e restaura pelo texto.
@@ -300,16 +386,20 @@ pub fn restore_backup_from_path(
     limits: StorageLimits,
     path: &Path,
     actor: &str,
-) -> Result<RestoreOutcome, StorageError> {
+) -> Result<RestoreOutcome, OpsError> {
     let metadata = fs::metadata(path).map_err(|error| StorageError::io("ler backup", error))?;
     if !metadata.is_file() {
-        return Err(StorageError::backup("Arquivo de backup inválido."));
+        return Err(StorageError::backup("Arquivo de backup inválido.").into());
     }
     if metadata.len() > limits.max_backup_bytes as u64 {
         return Err(StorageError::PayloadTooLarge {
             limit_bytes: limits.max_backup_bytes,
-        });
+        }
+        .into());
     }
     let text = fs::read_to_string(path).map_err(|error| StorageError::io("ler backup", error))?;
-    restore_backup_text(data_dir, key, app_version, limits, &text, actor)
+    let _lock = acquire_instance_lock(data_dir)?;
+    let store = build_store(data_dir, key, app_version, limits)?;
+    let _ = store.init()?;
+    Ok(store.restore_backup_text(&text, actor)?)
 }

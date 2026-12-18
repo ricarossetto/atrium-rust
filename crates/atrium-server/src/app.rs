@@ -12,7 +12,7 @@
 //! lacunas documentadas no relatório de entrega.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -205,7 +205,7 @@ pub fn build_router_with_ports(
     };
     Router::new()
         .route("/api/health", get(health).head(health))
-        .route("/api/version", get(health).head(health))
+        .route("/api/version", get(version).head(version))
         .route("/api/auth/status", get(auth_status))
         .route("/api/auth/setup", post(auth_setup))
         .route("/api/auth/setup/verify", post(auth_setup_verify))
@@ -418,12 +418,23 @@ fn context_from_request(request: &Request) -> AuthContext {
     let remote_address = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
-        .map(|connect| connect.0.to_string());
+        .map(|connect| canonical_peer_ip(connect.0.ip()).to_string());
     AuthContext {
         session_tokens,
         trusted_token,
         user_agent,
         remote_address,
+    }
+}
+
+/// Normaliza IPv4-mapeado em IPv6 (`::ffff:a.b.c.d`) para o IPv4 textual.
+fn canonical_peer_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        other => other,
     }
 }
 
@@ -558,6 +569,20 @@ fn json_with_headers(
     response
 }
 
+/// Compara `If-None-Match` aceitando igualdade forte/fraca, `*` e lista
+/// separada por vírgulas (em cima de `atrium_security::etag_matches`).
+fn if_none_match_matches(raw: Option<&str>, etag: &str) -> bool {
+    let Some(raw) = raw else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed == "*" {
+        return true;
+    }
+    raw.split(',')
+        .any(|candidate| etag_matches(Some(candidate.trim()), etag))
+}
+
 fn not_modified(etag: &str) -> Response {
     let mut response = Response::new(Body::empty());
     *response.status_mut() = StatusCode::NOT_MODIFIED;
@@ -587,6 +612,148 @@ fn parse_json_body<T: DeserializeOwned>(
     invalid_message: &str,
 ) -> Result<T, ApiError> {
     serde_json::from_slice(bytes).map_err(|_| ApiError::bad_request(invalid_message))
+}
+
+fn ensure_json_content_type(headers: &HeaderMap) -> Result<(), ApiError> {
+    let raw = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    let mime = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let is_json =
+        mime == "application/json" || (mime.starts_with("application/") && mime.ends_with("+json"));
+    if !is_json {
+        return Err(ApiError::unsupported_media_type(
+            "Content-Type inválido. Envie application/json.",
+        )
+        .with_code("UNSUPPORTED_MEDIA_TYPE"));
+    }
+    Ok(())
+}
+
+fn origin_rejected() -> ApiError {
+    ApiError::forbidden("Origem da requisição não permitida.").with_code("ORIGIN_NOT_ALLOWED")
+}
+
+/// Valida `Origin`/`Sec-Fetch-Site` quando presentes (mesma origem do `Host`)
+/// sem exigir cabeçalhos que clientes não-navegador não enviam.
+fn ensure_allowed_origin(headers: &HeaderMap) -> Result<(), ApiError> {
+    if let Some(site) = headers
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+    {
+        if !site.is_empty()
+            && !site.eq_ignore_ascii_case("same-origin")
+            && !site.eq_ignore_ascii_case("none")
+        {
+            return Err(origin_rejected());
+        }
+    }
+    let Some(raw_origin) = headers.get(header::ORIGIN) else {
+        return Ok(());
+    };
+    let origin = raw_origin
+        .to_str()
+        .map_err(|_| origin_rejected())?
+        .trim()
+        .trim_end_matches('/');
+    if origin.is_empty() || origin.eq_ignore_ascii_case("null") {
+        return Err(origin_rejected());
+    }
+    let Some((scheme, authority)) = origin.split_once("://") else {
+        return Err(origin_rejected());
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(origin_rejected());
+    }
+    if authority.is_empty()
+        || authority.contains(['/', '?', '#', '@'])
+        || authority.chars().any(char::is_whitespace)
+    {
+        return Err(origin_rejected());
+    }
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .ok_or_else(origin_rejected)?;
+    if !authority.eq_ignore_ascii_case(host) {
+        return Err(origin_rejected());
+    }
+    Ok(())
+}
+
+fn validate_setup_bootstrap(
+    config: &ServerConfig,
+    ctx: &AuthContext,
+    provided: Option<&str>,
+) -> Result<(), ApiError> {
+    let provided = provided.map(str::trim).filter(|value| !value.is_empty());
+    match config.setup_bootstrap_token() {
+        Some(expected) => match provided {
+            Some(token)
+                if crate::ports::constant_time_eq(expected.as_bytes(), token.as_bytes()) =>
+            {
+                Ok(())
+            }
+            Some(_) => Err(ApiError::forbidden("Token de bootstrap inválido.")
+                .with_code("INVALID_BOOTSTRAP_TOKEN")),
+            None => Err(ApiError::forbidden(
+                "Token de bootstrap obrigatório para configurar esta instalação.",
+            )
+            .with_code("BOOTSTRAP_TOKEN_REQUIRED")),
+        },
+        None => {
+            if provided.is_some() {
+                return Err(ApiError::bad_request(
+                    "Token de bootstrap não está configurado neste servidor.",
+                )
+                .with_code("BOOTSTRAP_TOKEN_UNCONFIGURED"));
+            }
+            if let Some(remote) = ctx.remote_address.as_deref() {
+                let is_loopback = remote
+                    .parse::<IpAddr>()
+                    .map(|ip| ip.is_loopback())
+                    .unwrap_or(false);
+                if !is_loopback {
+                    return Err(ApiError::forbidden(
+                        "A configuração inicial só é permitida em endereço local (loopback) \
+                         sem token de bootstrap.",
+                    )
+                    .with_code("SETUP_LOCAL_ONLY"));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn public_recovery_details(details: Option<&Value>) -> Option<Value> {
+    let source = details?.as_object()?;
+    let mut output = serde_json::Map::new();
+    for key in ["reason", "at", "foundVersion", "expectedVersion", "message"] {
+        if let Some(value) = source.get(key).filter(|value| !value.is_null()) {
+            output.insert(key.to_string(), value.clone());
+        }
+    }
+    if let Some(Value::String(file)) = source.get("file") {
+        let safe = !file.is_empty()
+            && !file.contains(['/', '\\'])
+            && !file.contains("..")
+            && !file.starts_with('.');
+        if safe {
+            output.insert("file".to_string(), Value::String(file.clone()));
+        }
+    }
+    Some(Value::Object(output))
 }
 
 async fn repo_load(
@@ -658,6 +825,16 @@ async fn auth_login_blocking(
 // ---------------------------------------------------------------------------
 
 async fn health(State(state): State<AppState>) -> Response {
+    health_payload(state, true).await
+}
+
+/// `/api/version` mantém o mesmo payload de saúde do Senda, porém sem expor o
+/// `bootToken` (contrato desktop reserva o token a `GET /api/health`).
+async fn version(State(state): State<AppState>) -> Response {
+    health_payload(state, false).await
+}
+
+async fn health_payload(state: AppState, include_boot_token: bool) -> Response {
     let health = repo_health(state.inner.states.clone())
         .await
         .unwrap_or_else(|_| StoreHealthInfo {
@@ -701,8 +878,10 @@ async fn health(State(state): State<AppState>) -> Response {
         "timestamp".to_string(),
         json!(format_iso8601_utc(state.inner.clock.now_unix())),
     );
-    if let Some(boot_token) = state.inner.config.boot_token() {
-        body.insert("bootToken".to_string(), json!(boot_token));
+    if include_boot_token {
+        if let Some(boot_token) = state.inner.config.boot_token() {
+            body.insert("bootToken".to_string(), json!(boot_token));
+        }
     }
     Json(Value::Object(body)).into_response()
 }
@@ -744,8 +923,12 @@ struct SetupRequest {
 
 async fn auth_setup(State(state): State<AppState>, request: Request) -> Result<Response, ApiError> {
     let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    ensure_json_content_type(&headers)?;
     let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
     let body: SetupRequest = parse_json_body(&bytes, "JSON inválido.")?;
+    validate_setup_bootstrap(&state.inner.config, &ctx, body.bootstrap_token.as_deref())?;
     if let Some(confirm) = &body.confirm_password {
         if *confirm != body.password {
             return Err(ApiError::bad_request("As senhas informadas não conferem."));
@@ -806,6 +989,9 @@ async fn auth_setup_verify(
     request: Request,
 ) -> Result<Response, ApiError> {
     let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    ensure_json_content_type(&headers)?;
     let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
     let body: SetupVerifyRequest = parse_json_body(&bytes, "JSON inválido.")?;
     let outcome = auth_setup_verify_blocking(
@@ -837,6 +1023,9 @@ struct LoginRequest {
 
 async fn auth_login(State(state): State<AppState>, request: Request) -> Result<Response, ApiError> {
     let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    ensure_json_content_type(&headers)?;
     let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
     let body: LoginRequest = parse_json_body(&bytes, "JSON inválido.")?;
     let outcome = auth_login_blocking(
@@ -860,11 +1049,12 @@ async fn auth_logout(
 ) -> Result<Response, ApiError> {
     let ctx = context_from_request(&request);
     let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
     let csrf = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
     let (token, session) = require_mutation_session(&state, &ctx, csrf)?;
-    state.inner.auth.logout_with_context(&token, &ctx);
+    state.inner.auth.try_logout_with_context(&token, &ctx)?;
     for extra in &ctx.session_tokens {
         if extra != &token {
             state.inner.auth.logout(extra);
@@ -885,11 +1075,12 @@ async fn auth_trusted_device_revoke(
 ) -> Result<Response, ApiError> {
     let ctx = context_from_request(&request);
     let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
     let csrf = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
     require_mutation_session(&state, &ctx, csrf)?;
-    let revoked = state.inner.auth.revoke_trusted_device(&ctx);
+    let revoked = state.inner.auth.try_revoke_trusted_device(&ctx)?;
     let secure = state.inner.config.secure_cookie;
     let mut response = Json(json!({ "ok": true, "revoked": revoked })).into_response();
     append_set_cookie(&mut response, &clear_trusted_device_cookie_header(secure));
@@ -902,9 +1093,9 @@ async fn get_state(State(state): State<AppState>, request: Request) -> Result<Re
     let (_, session) = require_session(&state, &ctx)?;
     let health = repo_health(state.inner.states.clone()).await?;
     if health.is_blocked() {
+        let public_details = public_recovery_details(health.recovery_details.as_ref());
         let message = if health.store_status == "FUTURE_SCHEMA_ERROR" {
-            health
-                .recovery_details
+            public_details
                 .as_ref()
                 .and_then(|details| details.get("message"))
                 .and_then(Value::as_str)
@@ -920,7 +1111,7 @@ async fn get_state(State(state): State<AppState>, request: Request) -> Result<Re
             "revision": Value::Null,
             "schemaVersion": SCHEMA_VERSION,
             "updatedAt": Value::Null,
-            "recoveryDetails": health.recovery_details,
+            "recoveryDetails": public_details,
             "message": message,
         }))
         .into_response());
@@ -941,7 +1132,7 @@ async fn get_state(State(state): State<AppState>, request: Request) -> Result<Re
     let if_none_match = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok());
-    if etag_matches(if_none_match, &etag) {
+    if if_none_match_matches(if_none_match, &etag) {
         return Ok(not_modified(&etag));
     }
     let state_value = envelope.state.as_ref().map(atrium_core::sanitize_state);
@@ -991,6 +1182,8 @@ fn parse_if_match(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
 async fn post_state(State(state): State<AppState>, request: Request) -> Result<Response, ApiError> {
     let ctx = context_from_request(&request);
     let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    ensure_json_content_type(&headers)?;
     let csrf = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());

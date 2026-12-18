@@ -20,6 +20,10 @@
 //! - `ATRIUM_BOOT_TOKEN`: token opcional de abertura passado pelo shell
 //!   desktop; quando definido e não vazio, é devolvido em `bootToken` por
 //!   `GET /api/health` (nunca registrado em log nem exibido em `Debug`).
+//! - `SETUP_BOOTSTRAP_TOKEN` (ou `ATRIUM_SETUP_BOOTSTRAP_TOKEN`): token
+//!   opcional exigido em `POST /api/auth/setup` (`bootstrapToken`); quando
+//!   ausente, o setup inicial só é aceito de endereços loopback e o campo
+//!   `bootstrapToken` é recusado explicitamente se enviado.
 //!
 //! A chave sintética de testes nunca vive no repositório fora de testes: os
 //! testes de integração usam valores fixos apenas em diretórios temporários.
@@ -241,6 +245,11 @@ where
             None => None,
         };
     let boot_token = value_first(lookup, &["ATRIUM_BOOT_TOKEN"]).map(SecretText::new);
+    let setup_bootstrap_token = value_first(
+        lookup,
+        &["SETUP_BOOTSTRAP_TOKEN", "ATRIUM_SETUP_BOOTSTRAP_TOKEN"],
+    )
+    .map(SecretText::new);
 
     Ok(ServerConfig {
         bind_addr: SocketAddr::new(host, port),
@@ -255,6 +264,7 @@ where
         encryption_key,
         session_secret,
         boot_token,
+        setup_bootstrap_token,
     })
 }
 
@@ -283,6 +293,8 @@ pub struct ServerConfig {
     session_secret: Option<SecretBytes>,
     /// Token opcional de abertura do shell desktop (`Debug` redigido).
     boot_token: Option<SecretText>,
+    /// Token opcional de bootstrap exigido no setup inicial (`Debug` redigido).
+    setup_bootstrap_token: Option<SecretText>,
 }
 
 impl ServerConfig {
@@ -304,6 +316,7 @@ impl ServerConfig {
             encryption_key: None,
             session_secret: None,
             boot_token: None,
+            setup_bootstrap_token: None,
         }
     }
 
@@ -335,6 +348,20 @@ impl ServerConfig {
     /// Token de abertura a devolver em `/api/health`, quando configurado.
     pub fn boot_token(&self) -> Option<&str> {
         self.boot_token.as_ref().map(SecretText::expose)
+    }
+
+    /// Define o token de bootstrap exigido em `POST /api/auth/setup` (vazio
+    /// remove a exigência e volta à restrição de loopback).
+    pub fn with_setup_bootstrap_token(mut self, value: &str) -> Self {
+        let trimmed = value.trim();
+        self.setup_bootstrap_token =
+            (!trimmed.is_empty()).then(|| SecretText::new(trimmed.to_string()));
+        self
+    }
+
+    /// Token de bootstrap exigido no setup inicial, quando configurado.
+    pub fn setup_bootstrap_token(&self) -> Option<&str> {
+        self.setup_bootstrap_token.as_ref().map(SecretText::expose)
     }
 
     /// `true` quando há uma chave de workspace configurada (sem expor o valor).
@@ -416,6 +443,7 @@ mod tests {
                 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             ),
             ("ATRIUM_BOOT_TOKEN", "token-abertura-sintetico"),
+            ("SETUP_BOOTSTRAP_TOKEN", "token-bootstrap-sintetico"),
         ]))
         .unwrap_or_else(|error| panic!("configuração deveria ser válida: {error}"));
         assert_eq!(config.bind_addr.to_string(), "127.0.0.2:0");
@@ -428,9 +456,14 @@ mod tests {
         assert!(config.has_encryption_key());
         assert!(config.has_session_secret());
         assert_eq!(config.boot_token(), Some("token-abertura-sintetico"));
+        assert_eq!(
+            config.setup_bootstrap_token(),
+            Some("token-bootstrap-sintetico")
+        );
         let debug = format!("{config:?}");
         assert!(!debug.contains("AAECAwQ"));
         assert!(!debug.contains("token-abertura-sintetico"));
+        assert!(!debug.contains("token-bootstrap-sintetico"));
     }
 
     #[test]
