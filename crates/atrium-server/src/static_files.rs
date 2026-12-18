@@ -74,8 +74,18 @@ const PUBLIC_EXTENSIONS: &[&str] = &[
 /// Diretórios públicos dentro da raiz de estáticos (somente com extensão permitida).
 const PUBLIC_DIRECTORIES: &[&str] = &["assets/", "css/", "js/"];
 
-/// Arquivos públicos na raiz.
-const PUBLIC_FILES: &[&str] = &["index.html", "favicon.ico", "robots.txt"];
+/// Arquivos públicos na raiz. Inclui exatamente os artefatos do bundle WASM
+/// gerados por `crates/atrium-ui/build-wasm.sh`; qualquer outro `.js`, `.wasm`,
+/// `.css` ou `.html` na raiz continua recusado.
+const PUBLIC_FILES: &[&str] = &[
+    "index.html",
+    "favicon.ico",
+    "robots.txt",
+    "atrium_ui.js",
+    "atrium_ui_bg.wasm",
+    "bootstrap.js",
+    "styles.css",
+];
 
 /// Resultado da resolução de um caminho requisitado.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -374,5 +384,59 @@ mod tests {
         let expected =
             resolve_real_path(&ui.join("index.html")).unwrap_or_else(|error| panic!("{error}"));
         assert_eq!(resolved, expected);
+    }
+
+    #[test]
+    fn allowlist_raiz_aceita_apenas_arquivos_publicos_e_bundle_wasm() {
+        assert_eq!(
+            PUBLIC_FILES,
+            &[
+                "index.html",
+                "favicon.ico",
+                "robots.txt",
+                "atrium_ui.js",
+                "atrium_ui_bg.wasm",
+                "bootstrap.js",
+                "styles.css",
+            ]
+        );
+        let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+        let ui = temp.path().join("ui");
+        std::fs::create_dir_all(&ui).unwrap_or_else(|error| panic!("{error}"));
+        let bundle = [
+            "atrium_ui.js",
+            "atrium_ui_bg.wasm",
+            "bootstrap.js",
+            "styles.css",
+        ];
+        for file in PUBLIC_FILES {
+            std::fs::write(ui.join(file), b"conteudo sintetico")
+                .unwrap_or_else(|error| panic!("{error}"));
+        }
+        for file in bundle {
+            let resolved = resolve_static_file(&ui, &format!("/{file}"));
+            assert!(
+                matches!(resolved, StaticResolution::File(_)),
+                "bundle {file} deveria ser permitido, obtido {resolved:?}"
+            );
+        }
+        let denied = [
+            "app.js",
+            "evil.wasm",
+            "config.css",
+            "outro.html",
+            "atrium_ui.d.ts",
+            "outro.js",
+            "outro.wasm",
+            "outro.css",
+        ];
+        for file in denied {
+            std::fs::write(ui.join(file), b"nao servir").unwrap_or_else(|error| panic!("{error}"));
+            assert_eq!(
+                resolve_static_file(&ui, &format!("/{file}")),
+                StaticResolution::NotFound,
+                "arquivo arbitrário {file} deveria ser recusado"
+            );
+        }
     }
 }

@@ -370,6 +370,73 @@ async fn setup_validacao_status_login_logout_e_arquivo_de_auth() {
 }
 
 #[tokio::test]
+async fn bundle_wasm_na_raiz_e_servido_e_nomes_arbitrarios_sao_recusados() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let root = temp.path();
+    let data_dir = root.join("data");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    let static_dir = root.join("ui");
+    fs::create_dir_all(&static_dir).expect("ui dir");
+    let bundle = [
+        (
+            "atrium_ui.js",
+            "export default function init() {}",
+            "text/javascript; charset=utf-8",
+        ),
+        ("atrium_ui_bg.wasm", "\0asm\u{1}\0\0\0", "application/wasm"),
+        (
+            "bootstrap.js",
+            "console.log('bootstrap sintetico');",
+            "text/javascript; charset=utf-8",
+        ),
+        (
+            "styles.css",
+            "body { margin: 0; }",
+            "text/css; charset=utf-8",
+        ),
+    ];
+    for (name, content, _) in bundle {
+        fs::write(static_dir.join(name), content).expect("grava bundle");
+    }
+    let denied = [
+        "app.js",
+        "evil.wasm",
+        "config.css",
+        "outro.html",
+        "atrium_ui.d.ts",
+    ];
+    for name in denied {
+        fs::write(static_dir.join(name), "NAO_PODE_SER_SERVIDO").expect("grava negado");
+    }
+    let router = build_router(test_config(&data_dir, &static_dir)).expect("router");
+
+    for (name, content, mime) in bundle {
+        let response = get(&router, &format!("/{name}"), None).await;
+        assert_eq!(response.status, StatusCode::OK, "bundle {name}");
+        assert_eq!(response.header("content-type"), Some(mime), "mime {name}");
+        assert!(response.text().contains(content), "conteúdo {name}");
+        assert_eq!(response.header("cache-control"), Some("no-store, private"));
+        assert_security_headers(&response);
+    }
+    for name in denied {
+        let response = get(&router, &format!("/{name}"), None).await;
+        assert_eq!(response.status, StatusCode::NOT_FOUND, "nome {name}");
+        assert!(response.is_json());
+        assert_eq!(response.json()["message"], "Arquivo não encontrado.");
+        assert!(!response.text().contains("NAO_PODE_SER_SERVIDO"));
+        assert_security_headers(&response);
+    }
+    for traversal in ["/../atrium_ui.js", "/%2e%2e/atrium_ui_bg.wasm"] {
+        let response = get(&router, traversal, None).await;
+        assert_eq!(
+            response.status,
+            StatusCode::NOT_FOUND,
+            "travessia {traversal}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn csp_permite_wasm_e_preserva_demais_diretivas() {
     let env = env_without_static();
     let health = get(&env.router, "/api/health", None).await;
