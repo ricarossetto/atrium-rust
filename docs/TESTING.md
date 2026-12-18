@@ -140,8 +140,9 @@ cargo test -p atrium-cli --test cli --locked
 # Transporte judicial concreto e fluxos read-only (servidor sintético 127.0.0.1)
 cargo test -p atrium-judicial --test transporte_real_sintetico --locked
 
-# UI real no host (estado real, auth, CSRF, credenciais, fallback)
+# UI real no host (estado real, setup em duas etapas/bootstrapToken, auth, CSRF, credenciais, fallback)
 cargo test -p atrium-ui --test real_ui --locked
+cargo test -p atrium-ui --locked
 ```
 
 ## Critérios mínimos de aceitação do handoff
@@ -177,10 +178,10 @@ crate em implementação ficam registrados como lacuna, não como concluídos.
      dinheiro), datas de calendário, índices e memória de cálculo auditável.
    - Casos sintéticos e comparação com o oráculo JS quando possível; nunca
      dados reais de cliente ou segurado.
-   - Na main `8b8ae3a`, XLSX em base64, extração binária de PDF/OCR e contratos
-     Fábrica/CNIS oficial **não** são considerados critérios atendidos (frente
-     separada pendente de integração); o que existe é o portão de qualidade de
-     texto de PDF e o parser CSV de planilha.
+   - Na main atual (`2dd844b`), XLSX em base64, extração binária de PDF/OCR e
+     contratos Fábrica/CNIS oficial **não** são considerados critérios atendidos
+     (frente separada pendente de integração); o que existe é o portão de
+     qualidade de texto de PDF e o parser CSV de planilha.
 
 4. **Parsers e transporte judicial somente leitura**
    - DJEN, DataJud, eproc (chave pública), PJe e Domicílio Eletrônico/Central
@@ -227,9 +228,15 @@ crate em implementação ficam registrados como lacuna, não como concluídos.
    - Fallback de rede/401/403/404/409/422/429/5xx durável (nunca mascarado como
      sucesso); sem Node/JS no produto final; sem emojis, com foco visível e
      alvos de toque adequados no mobile.
-   - Cobertura host de estado real/auth/CSRF/credenciais e fallback; a UI ainda
-     não acompanha o setup em duas etapas do servidor nem executa mutações reais
-     (lacunas declaradas).
+   - Cobertura host de estado real, setup em duas etapas (`POST /api/auth/setup`
+     → desafio `setupToken`/`manualSecret`/`otpauthUrl`/`expiresAt`/`qrDataUrl?`
+     → `POST /api/auth/setup/verify` com TOTP ou `skipMfa`), `bootstrapToken`
+     opcional apenas em memória (distinto de `ATRIUM_BOOT_TOKEN`/`bootToken`),
+     `recoveryCodes` exibidos uma vez, pré-visualização demo do desafio,
+     auth/CSRF/credenciais e fallback; a UI ainda não tem trusted device/
+     revogação na tela nem executa mutações reais (lacunas declaradas), e a
+     validação de navegador sob CSP continua fora do CI (evidências locais em
+     `ui-setup-browser.json` e `ui-real-browser.json`).
 
 7. **Qualidade transversal**
    - `bash scripts/ci.sh` e `bash scripts/check-hygiene.sh` verdes.
@@ -289,8 +296,9 @@ cargo test -p atrium-security --test judicial_credentials_property
 ## Lacunas conhecidas desta frente de CI/QA
 
 - Testes de DOM/navegador real (WASM em Chromium sob CSP) não rodam no
-  `cargo test`; a validação local da UI real está registrada em
-  `<workspace>/entregas/atrium-rust/ui-real-browser.json`, mas a cobertura no CI
+  `cargo test`; as validações locais da UI real e do setup em duas etapas estão
+  registradas em `<workspace>/entregas/atrium-rust/ui-real-browser.json` e
+  `<workspace>/entregas/atrium-rust/ui-setup-browser.json`, mas a cobertura no CI
   permanece pendente.
 - O instalador do `rustup` é baixado de `https://sh.rustup.rs` sem checksum ou
   assinatura fixada no script (comportamento padrão do rustup); é um risco de
