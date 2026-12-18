@@ -128,3 +128,184 @@ fn pdf_opcoes_de_tamanho_e_serializacao_camelcase() {
         serde_json::from_value(serde_json::json!({"total_paginas": 2, "texto": "y"})).unwrap();
     assert_eq!(desserializado.total_paginas, 2);
 }
+
+fn montar_pdf_objetos(objetos: &[Vec<u8>], root: usize) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets: Vec<usize> = vec![0];
+    for (indice, corpo) in objetos.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", indice + 1).as_bytes());
+        pdf.extend_from_slice(corpo);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = pdf.len();
+    let total = objetos.len() + 1;
+    pdf.extend_from_slice(format!("xref\n0 {total}\n0000000000 65535 f \n").as_bytes());
+    for offset in offsets.iter().skip(1) {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size {total} /Root {root} 0 R >>\nstartxref\n{xref}\n%%EOF\n")
+            .as_bytes(),
+    );
+    pdf
+}
+
+fn montar_pdf_com_stream(
+    filtro: &str,
+    conteudo: &[u8],
+    decode_parms: &str,
+    root: usize,
+) -> Vec<u8> {
+    let mut stream = format!(
+        "<< /Length {} /Filter {} {} >>\nstream\n",
+        conteudo.len(),
+        filtro,
+        decode_parms
+    )
+    .into_bytes();
+    stream.extend_from_slice(conteudo);
+    stream.extend_from_slice(b"\nendstream");
+    let objetos = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents 4 0 R >>"
+            .to_vec(),
+        stream,
+    ];
+    montar_pdf_objetos(&objetos, root)
+}
+
+fn zlib_compress(data: &[u8]) -> Vec<u8> {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+    assert!(encoder.write_all(data).is_ok());
+    encoder.finish().unwrap()
+}
+
+fn zlib_bomb(megabytes: usize) -> Vec<u8> {
+    use flate2::write::ZlibEncoder;
+    use flate2::Compression;
+    use std::io::Write;
+    let bloco = vec![0u8; 1024 * 1024];
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+    for _ in 0..megabytes {
+        assert!(encoder.write_all(&bloco).is_ok());
+    }
+    encoder.finish().unwrap()
+}
+
+fn ascii85_encode(bytes: &[u8]) -> Vec<u8> {
+    let mut saida = Vec::new();
+    for bloco in bytes.chunks(4) {
+        let mut buf = [0u8; 4];
+        buf[..bloco.len()].copy_from_slice(bloco);
+        let mut valor = u32::from_be_bytes(buf);
+        if bloco.len() == 4 && valor == 0 {
+            saida.push(b'z');
+            continue;
+        }
+        let mut digitos = [0u8; 5];
+        for indice in (0..5).rev() {
+            digitos[indice] = b'!' + (valor % 85) as u8;
+            valor /= 85;
+        }
+        let quantos = if bloco.len() == 4 { 5 } else { bloco.len() + 1 };
+        saida.extend_from_slice(&digitos[..quantos]);
+    }
+    saida.extend_from_slice(b"~>");
+    saida
+}
+
+fn pdf_stream_base64(filtro: &str, conteudo: &[u8], decode_parms: &str) -> String {
+    STANDARD.encode(montar_pdf_com_stream(filtro, conteudo, decode_parms, 1))
+}
+
+#[test]
+fn pdf_com_filtros_compostos_e_objstm_bomb_falha_sem_oom() {
+    let bomb = zlib_bomb(18);
+    let composto = pdf_stream_base64("[/ASCII85Decode /FlateDecode]", &ascii85_encode(&bomb), "");
+    let erro = extrair_texto_pdf_base64(&composto).unwrap_err();
+    assert!(erro.0.contains("limite"));
+
+    let duplo = pdf_stream_base64("[/FlateDecode /FlateDecode]", &zlib_compress(&bomb), "");
+    let erro = extrair_texto_pdf_base64(&duplo).unwrap_err();
+    assert!(erro.0.contains("limite"));
+
+    let objstm_bomb = zlib_bomb(2);
+    let stream_objstm = {
+        let mut stream = format!(
+            "<< /Type /ObjStm /N 0 /First 0 /Length {} /Filter /FlateDecode >>\nstream\n",
+            objstm_bomb.len()
+        )
+        .into_bytes();
+        stream.extend_from_slice(&objstm_bomb);
+        stream.extend_from_slice(b"\nendstream");
+        stream
+    };
+    let objetos = vec![
+        stream_objstm,
+        b"<< /Type /Catalog /Pages 3 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [4 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 3 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents 5 0 R >>"
+            .to_vec(),
+        b"<< /Length 0 >>\nstream\n\nendstream".to_vec(),
+    ];
+    let objstm = STANDARD.encode(montar_pdf_objetos(&objetos, 2));
+    let erro = extrair_texto_pdf_base64(&objstm).unwrap_err();
+    assert!(erro.0.contains("limite"));
+}
+
+#[test]
+fn pdf_lzw_predictor_abusivo_e_cifrado_sao_recusados() {
+    let lzw = pdf_stream_base64("/LZWDecode", b"abc", "");
+    let erro = extrair_texto_pdf_base64(&lzw).unwrap_err();
+    assert!(erro.0.contains("LZWDecode"));
+
+    let predictor = pdf_stream_base64(
+        "/FlateDecode",
+        &zlib_compress(b"texto"),
+        "/DecodeParms << /Predictor 12 /Columns 1000000000 >>",
+    );
+    let erro = extrair_texto_pdf_base64(&predictor).unwrap_err();
+    assert!(erro.0.contains("predictor") || erro.0.contains("DecodeParms"));
+
+    let mut falso_cifrado = montar_pdf_com_stream("/FlateDecode", &zlib_compress(b"texto"), "", 1);
+    let trailer_pos = falso_cifrado
+        .windows(b"trailer\n<< ".len())
+        .rposition(|janela| janela == b"trailer\n<< ")
+        .unwrap();
+    let posicao = trailer_pos + b"trailer\n<< ".len();
+    falso_cifrado.splice(posicao..posicao, b"/Encrypt 9 0 R ".iter().copied());
+    let cifrado = STANDARD.encode(falso_cifrado);
+    let erro = extrair_texto_pdf_base64(&cifrado).unwrap_err();
+    assert!(erro.0.contains("cifrado"));
+}
+
+#[test]
+fn pdf_compresso_valido_extrai_texto_com_flate_e_filtro_composto() {
+    let conteudo =
+        b"BT /F1 12 Tf 72 720 Td (Extrato CNIS 01/2024 1.234,56 Empresa Exemplo Alfa Ltda) Tj ET";
+    let comprimido = zlib_compress(conteudo);
+    for (filtro, dados) in [
+        ("/FlateDecode", comprimido.clone()),
+        ("[/ASCII85Decode /FlateDecode]", ascii85_encode(&comprimido)),
+    ] {
+        let mut stream =
+            format!("<< /Length {} /Filter {filtro} >>\nstream\n", dados.len()).into_bytes();
+        stream.extend_from_slice(&dados);
+        stream.extend_from_slice(b"\nendstream");
+        let objetos = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+            stream,
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        ];
+        let base64 = STANDARD.encode(montar_pdf_objetos(&objetos, 1));
+        let extraido = extrair_texto_pdf_base64(&base64).unwrap();
+        assert!(extraido.texto.contains("01/2024"));
+    }
+}

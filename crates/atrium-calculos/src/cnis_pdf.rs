@@ -10,6 +10,7 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use lopdf::{Dictionary, Document, Object};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::io::Read;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::OnceLock;
@@ -34,6 +35,19 @@ pub const MAX_PAGINAS_PDF: usize = 400;
 /// streams `FlateDecode` que expandem muito a partir de um PDF pequeno).
 pub const MAX_BYTES_PDF_DESCOMPRIMIDOS: usize = 32 * 1024 * 1024;
 pub const MAX_BYTES_PDF_STREAM: usize = 16 * 1024 * 1024;
+/// Teto específico de conteúdo efetivo de um `ObjStm` e de tokens no seu
+/// índice (limita a quantidade de objetos que o `lopdf` materializa).
+pub const MAX_BYTES_PDF_OBJSTM: usize = 1024 * 1024;
+pub const MAX_TOKENS_OBJSTM_STREAM: usize = 40_000;
+pub const MAX_TOKENS_OBJSTM_TOTAL: usize = 80_000;
+/// Teto da linha Materializada por predictors PNG (`DecodeParms`).
+pub const MAX_PREDICTOR_ROW_PDF: usize = 4 * 1024 * 1024;
+/// Teto de bytes brutos de streams no conjunto do PDF (evita sobreposição
+/// abusiva de objetos que o parse copia para a memória).
+pub const MAX_BYTES_PDF_RAW_STREAMS: usize = 32 * 1024 * 1024;
+pub const MAX_STREAMS_PDF: usize = 8_192;
+/// Teto do conteúdo efetivo de um stream de xref (`/Type /XRef`).
+pub const MAX_BYTES_PDF_XREF: usize = 1024 * 1024;
 
 /// Opções de extração (equivalem a `options.maxBytes`/`options.maxPaginas`
 /// do Senda).
@@ -205,33 +219,1036 @@ enum ErroDescompressao {
     Excedeu,
 }
 
-fn contar_ate(mut leitor: impl Read, limite: usize) -> Result<usize, ErroDescompressao> {
-    let mut total = 0usize;
-    let mut buf = [0u8; 8192];
-    loop {
-        let lidos = leitor
-            .read(&mut buf)
-            .map_err(|_| ErroDescompressao::Invalido)?;
-        if lidos == 0 {
-            return Ok(total);
+#[derive(Default)]
+struct OrcamentoPdf {
+    descomprimidos: usize,
+    raw_streams: usize,
+    tokens_objstm: usize,
+}
+
+impl OrcamentoPdf {
+    fn restante(&self) -> usize {
+        MAX_BYTES_PDF_DESCOMPRIMIDOS.saturating_sub(self.descomprimidos)
+    }
+
+    fn cobrar(&mut self, bytes: usize) -> Result<(), CnisPdfError> {
+        self.descomprimidos = self.descomprimidos.saturating_add(bytes);
+        if self.descomprimidos > MAX_BYTES_PDF_DESCOMPRIMIDOS {
+            Err(CnisPdfError::new("PDF excede o limite de descompressão."))
+        } else {
+            Ok(())
         }
-        total = total.saturating_add(lidos);
-        if total > limite {
-            return Err(ErroDescompressao::Excedeu);
+    }
+
+    fn cobrar_raw(&mut self, bytes: usize) -> Result<(), CnisPdfError> {
+        self.raw_streams = self.raw_streams.saturating_add(bytes);
+        if self.raw_streams > MAX_BYTES_PDF_RAW_STREAMS {
+            Err(CnisPdfError::new(
+                "PDF excede o limite de bytes brutos de streams.",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn cobrar_tokens_objstm(&mut self, tokens: usize) -> Result<(), CnisPdfError> {
+        self.tokens_objstm = self.tokens_objstm.saturating_add(tokens);
+        if self.tokens_objstm > MAX_TOKENS_OBJSTM_TOTAL {
+            Err(CnisPdfError::new(
+                "PDF excede o limite de objetos em ObjStm.",
+            ))
+        } else {
+            Ok(())
         }
     }
 }
 
-fn verificar_flate(content: &[u8], limite: usize) -> Result<usize, ErroDescompressao> {
-    let zlib = flate2::read::ZlibDecoder::new(content);
-    match contar_ate(zlib, limite) {
-        Ok(total) => Ok(total),
-        Err(ErroDescompressao::Excedeu) => Err(ErroDescompressao::Excedeu),
-        Err(ErroDescompressao::Invalido) => {
-            let raw = flate2::read::DeflateDecoder::new(content);
-            contar_ate(raw, limite)
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FiltroPdf {
+    Flate,
+    Ascii85,
+    Lzw,
+    Outro,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FiltrosPdf {
+    Nomes(Vec<Vec<u8>>),
+    Complexo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValorNumerico {
+    Inteiro(i64),
+    Referencia,
+    Outro,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TamanhoPdf {
+    Inteiro(i64),
+    Referencia,
+    Outro,
+}
+
+#[derive(Default, Clone, Copy)]
+struct PredictorPdf {
+    predictor: Option<i64>,
+    columns: Option<i64>,
+    colors: Option<i64>,
+    bits: Option<i64>,
+}
+
+#[derive(Default)]
+struct InfoDictStream {
+    filtros: Option<FiltrosPdf>,
+    length: Option<TamanhoPdf>,
+    predictor: Option<PredictorPdf>,
+    first: Option<i64>,
+    eh_objstm: bool,
+    eh_xref: bool,
+    w: Option<Vec<i64>>,
+    tem_encrypt: bool,
+}
+
+fn tentar_decodificador(
+    mut leitor: impl Read,
+    limite: usize,
+) -> (Vec<u8>, Result<(), ErroDescompressao>) {
+    let mut saida = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match leitor.read(&mut buf) {
+            Ok(0) => return (saida, Ok(())),
+            Ok(lidos) => {
+                if saida.len().saturating_add(lidos) > limite {
+                    return (saida, Err(ErroDescompressao::Excedeu));
+                }
+                saida.extend_from_slice(&buf[..lidos]);
+            }
+            Err(_) => return (saida, Err(ErroDescompressao::Invalido)),
         }
     }
+}
+
+fn decode_flate_limitado(input: &[u8], limite: usize) -> Result<Vec<u8>, ErroDescompressao> {
+    let (saida, resultado) = tentar_decodificador(flate2::read::ZlibDecoder::new(input), limite);
+    match resultado {
+        Ok(()) => Ok(saida),
+        Err(ErroDescompressao::Excedeu) => Err(ErroDescompressao::Excedeu),
+        Err(ErroDescompressao::Invalido) => {
+            if !saida.is_empty() || input.len() <= 2 {
+                return Ok(saida);
+            }
+            let (saida_raw, resultado_raw) =
+                tentar_decodificador(flate2::read::DeflateDecoder::new(&input[2..]), limite);
+            match resultado_raw {
+                Ok(()) | Err(ErroDescompressao::Invalido) => Ok(saida_raw),
+                Err(ErroDescompressao::Excedeu) => Err(ErroDescompressao::Excedeu),
+            }
+        }
+    }
+}
+
+fn decode_ascii85_limitado(input: &[u8], limite: usize) -> Result<Vec<u8>, ErroDescompressao> {
+    let dados = if input.len() >= 2 && &input[input.len() - 2..] == b"~>" {
+        &input[..input.len() - 2]
+    } else {
+        input
+    };
+    let mut saida = Vec::new();
+    let mut buffer: u32 = 0;
+    let mut count: u32 = 0;
+    for &ch in dados {
+        if ch == b'z' {
+            if count != 0 {
+                return Err(ErroDescompressao::Invalido);
+            }
+            if saida.len().saturating_add(4) > limite {
+                return Err(ErroDescompressao::Excedeu);
+            }
+            saida.extend_from_slice(&[0, 0, 0, 0]);
+            continue;
+        }
+        if ch.is_ascii_whitespace() {
+            continue;
+        }
+        if !(b'!'..=b'u').contains(&ch) {
+            break;
+        }
+        buffer = buffer.checked_mul(85).ok_or(ErroDescompressao::Invalido)?;
+        buffer = buffer
+            .checked_add(u32::from(ch - b'!'))
+            .ok_or(ErroDescompressao::Invalido)?;
+        count += 1;
+        if count == 5 {
+            let bytes = buffer.to_be_bytes();
+            if saida.len().saturating_add(4) > limite {
+                return Err(ErroDescompressao::Excedeu);
+            }
+            saida.extend_from_slice(&bytes);
+            buffer = 0;
+            count = 0;
+        }
+    }
+    if count > 0 {
+        for _ in count..5 {
+            buffer = buffer.checked_mul(85).ok_or(ErroDescompressao::Invalido)?;
+            buffer = buffer.checked_add(84).ok_or(ErroDescompressao::Invalido)?;
+        }
+        let bytes = buffer.to_be_bytes();
+        let quantidade = (count - 1) as usize;
+        if saida.len().saturating_add(quantidade) > limite {
+            return Err(ErroDescompressao::Excedeu);
+        }
+        saida.extend_from_slice(&bytes[..quantidade]);
+    }
+    Ok(saida)
+}
+
+fn filtros_de_nomes(nomes: &[Vec<u8>]) -> Vec<FiltroPdf> {
+    nomes
+        .iter()
+        .map(|nome| match nome.as_slice() {
+            b"FlateDecode" => FiltroPdf::Flate,
+            b"ASCII85Decode" => FiltroPdf::Ascii85,
+            b"LZWDecode" => FiltroPdf::Lzw,
+            _ => FiltroPdf::Outro,
+        })
+        .collect()
+}
+
+fn executar_pipeline<'a>(
+    filtros: &[FiltroPdf],
+    content: &'a [u8],
+    orcamento: &mut OrcamentoPdf,
+    limite_max: usize,
+) -> Result<Option<Cow<'a, [u8]>>, CnisPdfError> {
+    if filtros.is_empty() {
+        return Ok(Some(Cow::Owned(Vec::new())));
+    }
+    let mut atual: Cow<'a, [u8]> = Cow::Borrowed(content);
+    for filtro in filtros {
+        let limite = orcamento.restante().min(limite_max);
+        match filtro {
+            FiltroPdf::Flate => {
+                let saida = decode_flate_limitado(&atual, limite)
+                    .map_err(|_| CnisPdfError::new("PDF excede o limite de descompressão."))?;
+                orcamento.cobrar(saida.len())?;
+                atual = Cow::Owned(saida);
+            }
+            FiltroPdf::Ascii85 => match decode_ascii85_limitado(&atual, limite) {
+                Ok(saida) => {
+                    orcamento.cobrar(saida.len())?;
+                    atual = Cow::Owned(saida);
+                }
+                Err(ErroDescompressao::Invalido) => return Ok(None),
+                Err(ErroDescompressao::Excedeu) => {
+                    return Err(CnisPdfError::new("PDF excede o limite de descompressão."))
+                }
+            },
+            FiltroPdf::Lzw => {
+                return Err(CnisPdfError::new("PDF usa filtro LZWDecode não suportado."))
+            }
+            FiltroPdf::Outro => return Ok(None),
+        }
+    }
+    Ok(Some(atual))
+}
+
+fn validar_predictor(params: &PredictorPdf) -> Result<(), CnisPdfError> {
+    let predictor = params.predictor.unwrap_or(1);
+    if !(10..=15).contains(&predictor) {
+        return Ok(());
+    }
+    let columns = params.columns.unwrap_or(1).max(1) as u128;
+    let colors = params.colors.unwrap_or(1).max(1) as u128;
+    let bits = params.bits.unwrap_or(8).max(8) as u128;
+    let bytes_per_pixel = colors
+        .checked_mul(bits)
+        .ok_or_else(|| CnisPdfError::new("PDF com DecodeParms/predictor inválido."))?
+        / 8;
+    let bytes_per_row = bytes_per_pixel
+        .checked_mul(columns)
+        .ok_or_else(|| CnisPdfError::new("PDF com DecodeParms/predictor inválido."))?;
+    if bytes_per_row == 0 || bytes_per_row > MAX_PREDICTOR_ROW_PDF as u128 {
+        return Err(CnisPdfError::new(
+            "PDF excede o limite de DecodeParms/predictor.",
+        ));
+    }
+    Ok(())
+}
+
+fn contar_tokens_objstm(bytes: &[u8], max: usize) -> usize {
+    let mut total = 0usize;
+    let mut em_token = false;
+    for &byte in bytes {
+        if is_pdf_whitespace(byte) {
+            em_token = false;
+        } else if !em_token {
+            em_token = true;
+            total = total.saturating_add(1);
+            if total > max {
+                return total;
+            }
+        }
+    }
+    total
+}
+
+fn validar_objstm_efetivo(
+    content: &[u8],
+    first: Option<i64>,
+    orcamento: &mut OrcamentoPdf,
+) -> Result<(), CnisPdfError> {
+    if content.len() > MAX_BYTES_PDF_OBJSTM {
+        return Err(CnisPdfError::new("PDF excede o limite de ObjStm."));
+    }
+    if let Some(first) = first {
+        if first >= 0 {
+            let first = first as usize;
+            if first <= content.len() {
+                let tokens = contar_tokens_objstm(&content[..first], MAX_TOKENS_OBJSTM_STREAM);
+                if tokens > MAX_TOKENS_OBJSTM_STREAM {
+                    return Err(CnisPdfError::new(
+                        "PDF excede o limite de objetos em ObjStm.",
+                    ));
+                }
+                orcamento.cobrar_tokens_objstm(tokens)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_pdf_whitespace(byte: u8) -> bool {
+    matches!(byte, b'\0' | b'\t' | b'\n' | b'\r' | b'\x0C' | b' ')
+}
+
+fn is_pdf_delimiter(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+    )
+}
+
+fn is_pdf_regular(byte: u8) -> bool {
+    !is_pdf_whitespace(byte) && !is_pdf_delimiter(byte)
+}
+
+#[derive(Clone, Copy)]
+struct CursorPdf<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> CursorPdf<'a> {
+    fn new(bytes: &'a [u8], pos: usize) -> Self {
+        Self { bytes, pos }
+    }
+
+    fn rest(&self) -> &'a [u8] {
+        &self.bytes[self.pos..]
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn skip_ws_comments(&mut self) {
+        loop {
+            while let Some(byte) = self.peek() {
+                if is_pdf_whitespace(byte) {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+            if self.peek() != Some(b'%') {
+                return;
+            }
+            self.pos += 1;
+            while let Some(byte) = self.peek() {
+                if byte == b'\r' || byte == b'\n' {
+                    break;
+                }
+                self.pos += 1;
+            }
+        }
+    }
+
+    fn token_regular(&mut self) -> Option<(usize, usize)> {
+        let inicio = self.pos;
+        while let Some(byte) = self.peek() {
+            if is_pdf_regular(byte) {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == inicio {
+            None
+        } else {
+            Some((inicio, self.pos))
+        }
+    }
+
+    fn ler_nome(&mut self) -> Result<Vec<u8>, ()> {
+        if self.peek() != Some(b'/') {
+            return Err(());
+        }
+        self.pos += 1;
+        let mut nome = Vec::new();
+        while let Some(byte) = self.peek() {
+            if byte == b'#' {
+                if self.pos + 2 >= self.bytes.len() {
+                    break;
+                }
+                let h1 = hex_decimal(self.bytes[self.pos + 1]);
+                let h2 = hex_decimal(self.bytes[self.pos + 2]);
+                if let (Some(h1), Some(h2)) = (h1, h2) {
+                    nome.push((h1 << 4) | h2);
+                    self.pos += 3;
+                    continue;
+                }
+                break;
+            }
+            if is_pdf_regular(byte) {
+                nome.push(byte);
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        Ok(nome)
+    }
+
+    fn pular_hex(&mut self) -> Result<(), ()> {
+        if self.peek() != Some(b'<') {
+            return Err(());
+        }
+        self.pos += 1;
+        while let Some(byte) = self.peek() {
+            self.pos += 1;
+            if byte == b'>' {
+                return Ok(());
+            }
+        }
+        Err(())
+    }
+
+    fn pular_literal(&mut self) -> Result<(), ()> {
+        if self.peek() != Some(b'(') {
+            return Err(());
+        }
+        self.pos += 1;
+        let mut profundidade = 1usize;
+        while let Some(byte) = self.peek() {
+            self.pos += 1;
+            match byte {
+                b'\\' => {
+                    if self.pos < self.bytes.len() {
+                        self.pos += 1;
+                    }
+                }
+                b'(' => profundidade = profundidade.saturating_add(1),
+                b')' => {
+                    profundidade = profundidade.saturating_sub(1);
+                    if profundidade == 0 {
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Err(())
+    }
+
+    fn pular_token(&mut self) -> Result<(), ()> {
+        let Some((inicio, fim)) = self.token_regular() else {
+            return Err(());
+        };
+        let texto = std::str::from_utf8(&self.bytes[inicio..fim]).map_err(|_| ())?;
+        if texto.parse::<i64>().is_ok() {
+            let depois = self.pos;
+            let mut eh_referencia = false;
+            self.skip_ws_comments();
+            if let Some((i2, f2)) = self.token_regular() {
+                if std::str::from_utf8(&self.bytes[i2..f2])
+                    .map_err(|_| ())?
+                    .parse::<u64>()
+                    .is_ok()
+                {
+                    self.skip_ws_comments();
+                    if self.peek() == Some(b'R')
+                        && self
+                            .bytes
+                            .get(self.pos + 1)
+                            .map(|byte| !is_pdf_regular(*byte))
+                            .unwrap_or(true)
+                    {
+                        self.pos += 1;
+                        eh_referencia = true;
+                    }
+                }
+            }
+            if !eh_referencia {
+                self.pos = depois;
+            }
+        }
+        Ok(())
+    }
+
+    fn pular_valor(&mut self, profundidade: usize) -> Result<(), ()> {
+        if profundidade == 0 {
+            return Err(());
+        }
+        self.skip_ws_comments();
+        match self.peek().ok_or(())? {
+            b'<' => {
+                if self.bytes.get(self.pos + 1) == Some(&b'<') {
+                    self.pos += 2;
+                    loop {
+                        self.skip_ws_comments();
+                        if self.rest().starts_with(b">>") {
+                            self.pos += 2;
+                            return Ok(());
+                        }
+                        if self.peek() != Some(b'/') {
+                            return Err(());
+                        }
+                        let _ = self.ler_nome()?;
+                        self.pular_valor(profundidade - 1)?;
+                    }
+                } else {
+                    self.pular_hex()
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                loop {
+                    self.skip_ws_comments();
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                        return Ok(());
+                    }
+                    if self.peek().is_none() {
+                        return Err(());
+                    }
+                    self.pular_valor(profundidade - 1)?;
+                }
+            }
+            b'(' => self.pular_literal(),
+            b'/' => {
+                let _ = self.ler_nome()?;
+                Ok(())
+            }
+            b')' | b'>' | b']' | b'}' | b'{' => Err(()),
+            _ => self.pular_token(),
+        }
+    }
+
+    fn ler_valor_numerico(&mut self) -> Result<ValorNumerico, ()> {
+        self.skip_ws_comments();
+        let Some(byte) = self.peek() else {
+            return Err(());
+        };
+        if byte.is_ascii_digit() || byte == b'+' || byte == b'-' || byte == b'.' {
+            let Some((inicio, fim)) = self.token_regular() else {
+                return Err(());
+            };
+            let texto = std::str::from_utf8(&self.bytes[inicio..fim]).map_err(|_| ())?;
+            if texto.contains('.') {
+                return Ok(ValorNumerico::Outro);
+            }
+            let Ok(primeiro) = texto.parse::<i64>() else {
+                return Ok(ValorNumerico::Outro);
+            };
+            if primeiro >= 0 {
+                let depois = self.pos;
+                self.skip_ws_comments();
+                let mut eh_referencia = false;
+                if let Some((i2, f2)) = self.token_regular() {
+                    if std::str::from_utf8(&self.bytes[i2..f2])
+                        .map_err(|_| ())?
+                        .parse::<u64>()
+                        .is_ok()
+                    {
+                        self.skip_ws_comments();
+                        if self.peek() == Some(b'R')
+                            && self
+                                .bytes
+                                .get(self.pos + 1)
+                                .map(|byte| !is_pdf_regular(*byte))
+                                .unwrap_or(true)
+                        {
+                            self.pos += 1;
+                            eh_referencia = true;
+                        }
+                    }
+                }
+                if eh_referencia {
+                    return Ok(ValorNumerico::Referencia);
+                }
+                self.pos = depois;
+            }
+            return Ok(ValorNumerico::Inteiro(primeiro));
+        }
+        self.pular_valor(64)?;
+        Ok(ValorNumerico::Outro)
+    }
+
+    fn ler_inteiro_simples(&mut self) -> Result<Option<i64>, ()> {
+        match self.ler_valor_numerico()? {
+            ValorNumerico::Inteiro(valor) => Ok(Some(valor)),
+            ValorNumerico::Referencia | ValorNumerico::Outro => Ok(None),
+        }
+    }
+
+    fn parse_filtros(&mut self) -> Result<FiltrosPdf, ()> {
+        self.skip_ws_comments();
+        match self.peek().ok_or(())? {
+            b'/' => {
+                let nome = self.ler_nome()?;
+                Ok(FiltrosPdf::Nomes(vec![nome]))
+            }
+            b'[' => {
+                self.pos += 1;
+                let mut nomes = Vec::new();
+                let mut complexo = false;
+                loop {
+                    self.skip_ws_comments();
+                    match self.peek() {
+                        Some(b']') => {
+                            self.pos += 1;
+                            return Ok(if complexo {
+                                FiltrosPdf::Complexo
+                            } else {
+                                FiltrosPdf::Nomes(nomes)
+                            });
+                        }
+                        Some(b'/') if !complexo => {
+                            if nomes.len() >= 64 {
+                                return Err(());
+                            }
+                            nomes.push(self.ler_nome()?);
+                        }
+                        Some(_) => {
+                            complexo = true;
+                            self.pular_valor(64)?;
+                        }
+                        None => return Err(()),
+                    }
+                }
+            }
+            _ => {
+                self.pular_valor(64)?;
+                Ok(FiltrosPdf::Complexo)
+            }
+        }
+    }
+
+    fn parse_length(&mut self) -> Result<TamanhoPdf, ()> {
+        match self.ler_valor_numerico()? {
+            ValorNumerico::Inteiro(valor) => Ok(TamanhoPdf::Inteiro(valor)),
+            ValorNumerico::Referencia => Ok(TamanhoPdf::Referencia),
+            ValorNumerico::Outro => Ok(TamanhoPdf::Outro),
+        }
+    }
+
+    fn parse_type_pdf(&mut self) -> Result<Option<Vec<u8>>, ()> {
+        self.skip_ws_comments();
+        if self.peek() == Some(b'/') {
+            Ok(Some(self.ler_nome()?))
+        } else {
+            self.pular_valor(64)?;
+            Ok(None)
+        }
+    }
+
+    fn parse_w_array(&mut self) -> Result<Option<Vec<i64>>, ()> {
+        self.skip_ws_comments();
+        if self.peek() != Some(b'[') {
+            self.pular_valor(64)?;
+            return Ok(None);
+        }
+        self.pos += 1;
+        let mut valores = Vec::new();
+        let mut valido = true;
+        loop {
+            self.skip_ws_comments();
+            match self.peek() {
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(if valido { Some(valores) } else { None });
+                }
+                None => return Err(()),
+                Some(_) => match self.ler_valor_numerico()? {
+                    ValorNumerico::Inteiro(valor) => {
+                        if valores.len() < 16 {
+                            valores.push(valor);
+                        } else {
+                            valido = false;
+                        }
+                    }
+                    ValorNumerico::Referencia | ValorNumerico::Outro => valido = false,
+                },
+            }
+        }
+    }
+
+    fn parse_decode_parms(&mut self) -> Result<Option<PredictorPdf>, ()> {
+        self.skip_ws_comments();
+        if !self.rest().starts_with(b"<<") {
+            self.pular_valor(64)?;
+            return Ok(None);
+        }
+        self.pos += 2;
+        let mut params = PredictorPdf::default();
+        loop {
+            self.skip_ws_comments();
+            if self.rest().starts_with(b">>") {
+                self.pos += 2;
+                return Ok(Some(params));
+            }
+            if self.peek() != Some(b'/') {
+                return Err(());
+            }
+            let chave = self.ler_nome()?;
+            self.skip_ws_comments();
+            match chave.as_slice() {
+                b"Predictor" => params.predictor = self.ler_inteiro_simples()?,
+                b"Columns" => params.columns = self.ler_inteiro_simples()?,
+                b"Colors" => params.colors = self.ler_inteiro_simples()?,
+                b"BitsPerComponent" => params.bits = self.ler_inteiro_simples()?,
+                _ => self.pular_valor(64)?,
+            }
+        }
+    }
+
+    fn parse_stream_dict(&mut self) -> Result<InfoDictStream, ()> {
+        if !self.rest().starts_with(b"<<") {
+            return Err(());
+        }
+        self.pos += 2;
+        let mut info = InfoDictStream::default();
+        loop {
+            self.skip_ws_comments();
+            if self.rest().starts_with(b">>") {
+                self.pos += 2;
+                return Ok(info);
+            }
+            if self.peek() != Some(b'/') {
+                return Err(());
+            }
+            let chave = self.ler_nome()?;
+            self.skip_ws_comments();
+            match chave.as_slice() {
+                b"Filter" => info.filtros = Some(self.parse_filtros()?),
+                b"Length" => info.length = Some(self.parse_length()?),
+                b"DecodeParms" => info.predictor = self.parse_decode_parms()?,
+                b"First" => info.first = self.ler_inteiro_simples()?,
+                b"Type" => {
+                    let tipo = self.parse_type_pdf()?;
+                    info.eh_objstm = tipo.as_deref() == Some(b"ObjStm");
+                    info.eh_xref = tipo.as_deref() == Some(b"XRef");
+                }
+                b"W" => info.w = self.parse_w_array()?,
+                b"Encrypt" => {
+                    info.tem_encrypt = true;
+                    self.pular_valor(64)?;
+                }
+                _ => self.pular_valor(64)?,
+            }
+        }
+    }
+}
+
+fn hex_decimal(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn retroceder_ws_comentarios(bytes: &[u8], mut pos: usize) -> usize {
+    loop {
+        let antes = pos;
+        while pos > 0 && is_pdf_whitespace(bytes[pos - 1]) {
+            pos -= 1;
+        }
+        if pos == 0 {
+            return 0;
+        }
+        let mut inicio_linha = pos;
+        while inicio_linha > 0
+            && bytes[inicio_linha - 1] != b'\n'
+            && bytes[inicio_linha - 1] != b'\r'
+        {
+            inicio_linha -= 1;
+        }
+        let mut comentario = None;
+        for (indice, byte) in bytes[inicio_linha..pos].iter().enumerate() {
+            if *byte == b'%' {
+                comentario = Some(inicio_linha + indice);
+                break;
+            }
+        }
+        if let Some(indice) = comentario {
+            if indice == antes {
+                return pos;
+            }
+            pos = indice;
+            continue;
+        }
+        return pos;
+    }
+}
+
+fn cabecalho_objeto(bytes: &[u8], obj_pos: usize) -> Option<usize> {
+    let mut pos = retroceder_ws_comentarios(bytes, obj_pos);
+    let gen_fim = pos;
+    let mut gen_inicio = pos;
+    while gen_inicio > 0 && bytes[gen_inicio - 1].is_ascii_digit() {
+        gen_inicio -= 1;
+    }
+    if gen_inicio == gen_fim || gen_fim - gen_inicio > 5 {
+        return None;
+    }
+    std::str::from_utf8(&bytes[gen_inicio..gen_fim])
+        .ok()?
+        .parse::<u16>()
+        .ok()?;
+    pos = retroceder_ws_comentarios(bytes, gen_inicio);
+    let num_fim = pos;
+    let mut num_inicio = pos;
+    while num_inicio > 0 && bytes[num_inicio - 1].is_ascii_digit() {
+        num_inicio -= 1;
+    }
+    if num_inicio == num_fim || num_fim - num_inicio > 10 {
+        return None;
+    }
+    std::str::from_utf8(&bytes[num_inicio..num_fim])
+        .ok()?
+        .parse::<u32>()
+        .ok()?;
+    Some(obj_pos + 3)
+}
+
+fn token_especial(rest: &[u8], palavra: &[u8]) -> bool {
+    rest.starts_with(palavra)
+        && (rest.len() == palavra.len() || !is_pdf_regular(rest[palavra.len()]))
+}
+
+fn contem_encrypt_em_trailer(bytes: &[u8]) -> bool {
+    let palavra = b"trailer";
+    let mut indice = 0usize;
+    while indice + palavra.len() <= bytes.len() {
+        if &bytes[indice..indice + palavra.len()] == palavra
+            && (indice == 0 || !bytes[indice - 1].is_ascii_alphabetic())
+            && (indice + palavra.len() == bytes.len()
+                || !bytes[indice + palavra.len()].is_ascii_alphabetic())
+        {
+            let mut cursor = CursorPdf::new(bytes, indice + palavra.len());
+            cursor.skip_ws_comments();
+            if cursor.rest().starts_with(b"<<") {
+                if let Ok(info) = cursor.parse_stream_dict() {
+                    if info.tem_encrypt {
+                        return true;
+                    }
+                }
+            }
+        }
+        indice += 1;
+    }
+    false
+}
+
+fn validar_stream_info(
+    bytes: &[u8],
+    data_start: usize,
+    info: &InfoDictStream,
+    orcamento: &mut OrcamentoPdf,
+) -> Result<(), CnisPdfError> {
+    let length = match info.length {
+        Some(TamanhoPdf::Inteiro(valor)) if valor >= 0 => usize::try_from(valor)
+            .map_err(|_| CnisPdfError::new("PDF malformado: comprimento de stream inválido."))?,
+        _ => {
+            return Err(CnisPdfError::new(
+                "PDF com stream sem comprimento direto válido.",
+            ))
+        }
+    };
+    let fim = data_start
+        .checked_add(length)
+        .ok_or_else(|| CnisPdfError::new("PDF malformado: comprimento de stream inválido."))?;
+    if fim > bytes.len() {
+        return Err(CnisPdfError::new(
+            "PDF malformado: stream fora dos limites do arquivo.",
+        ));
+    }
+    let content = &bytes[data_start..fim];
+    orcamento.cobrar_raw(content.len())?;
+    if info.eh_xref {
+        if content.len() > MAX_BYTES_PDF_XREF {
+            return Err(CnisPdfError::new("PDF excede o limite de xref stream."));
+        }
+        if let Some(larguras) = &info.w {
+            if larguras.len() < 3 || larguras.iter().any(|valor| !(0..=8).contains(valor)) {
+                return Err(CnisPdfError::new(
+                    "PDF com xref stream de largura inválida.",
+                ));
+            }
+        }
+    }
+    if info.eh_objstm && content.len() > MAX_BYTES_PDF_OBJSTM {
+        return Err(CnisPdfError::new("PDF excede o limite de ObjStm."));
+    }
+    let filtros = match info.filtros.as_ref() {
+        Some(FiltrosPdf::Nomes(nomes)) if !nomes.is_empty() => Some(filtros_de_nomes(nomes)),
+        _ => None,
+    };
+    if let Some(filtros) = &filtros {
+        if let Some(params) = &info.predictor {
+            validar_predictor(params)?;
+        }
+        let limite_max = if info.eh_objstm {
+            MAX_BYTES_PDF_OBJSTM
+        } else if info.eh_xref {
+            MAX_BYTES_PDF_XREF
+        } else {
+            MAX_BYTES_PDF_STREAM
+        };
+        let saida = executar_pipeline(filtros, content, orcamento, limite_max)?;
+        if info.eh_objstm {
+            let efetivo = saida.as_deref().unwrap_or(content);
+            validar_objstm_efetivo(efetivo, info.first, orcamento)?;
+        }
+    } else if info.eh_objstm {
+        let efetivo = match info.filtros.as_ref() {
+            Some(FiltrosPdf::Nomes(nomes)) if nomes.is_empty() => &[][..],
+            _ => content,
+        };
+        validar_objstm_efetivo(efetivo, info.first, orcamento)?;
+    }
+    Ok(())
+}
+
+fn validar_streams_bruto(bytes: &[u8]) -> Result<(), CnisPdfError> {
+    if contem_encrypt_em_trailer(bytes) {
+        return Err(CnisPdfError::new("PDF cifrado não é suportado."));
+    }
+    let mut orcamento = OrcamentoPdf::default();
+    let mut total_streams = 0usize;
+    let mut indice = 0usize;
+    while indice + 3 <= bytes.len() {
+        if &bytes[indice..indice + 3] == b"obj" {
+            let anterior_ok = indice == 0 || !bytes[indice - 1].is_ascii_alphabetic();
+            let posterior_ok =
+                indice + 3 == bytes.len() || !bytes[indice + 3].is_ascii_alphabetic();
+            if anterior_ok && posterior_ok {
+                if let Some(after_obj) = cabecalho_objeto(bytes, indice) {
+                    let mut cursor = CursorPdf::new(bytes, after_obj);
+                    cursor.skip_ws_comments();
+                    if cursor.rest().starts_with(b"<<") {
+                        let info = cursor.parse_stream_dict().map_err(|_| {
+                            CnisPdfError::new("PDF malformado: dicionário de stream inválido.")
+                        })?;
+                        if info.tem_encrypt {
+                            return Err(CnisPdfError::new("PDF cifrado não é suportado."));
+                        }
+                        cursor.skip_ws_comments();
+                        if token_especial(cursor.rest(), b"stream") {
+                            total_streams = total_streams.saturating_add(1);
+                            if total_streams > MAX_STREAMS_PDF {
+                                return Err(CnisPdfError::new("PDF excede o limite de streams."));
+                            }
+                            cursor.pos += 6;
+                            while matches!(
+                                cursor.peek(),
+                                Some(b' ') | Some(b'\t') | Some(b'\0') | Some(b'\x0C')
+                            ) {
+                                cursor.pos += 1;
+                            }
+                            match cursor.peek() {
+                                Some(b'\r') => {
+                                    cursor.pos += 1;
+                                    if cursor.peek() == Some(b'\n') {
+                                        cursor.pos += 1;
+                                    }
+                                }
+                                Some(b'\n') => cursor.pos += 1,
+                                _ => {
+                                    return Err(CnisPdfError::new(
+                                        "PDF malformado: stream sem EOL válido.",
+                                    ))
+                                }
+                            }
+                            validar_stream_info(bytes, cursor.pos, &info, &mut orcamento)?;
+                        }
+                    }
+                }
+            }
+        }
+        indice += 1;
+    }
+    Ok(())
+}
+
+fn validar_streams_parseados(doc: &Document) -> Result<(), CnisPdfError> {
+    let mut orcamento = OrcamentoPdf::default();
+    for objeto in doc.objects.values() {
+        let Object::Stream(stream) = objeto else {
+            continue;
+        };
+        let filtros = match stream.filters() {
+            Ok(filtros) if !filtros.is_empty() => filtros,
+            _ => continue,
+        };
+        let nomes: Vec<Vec<u8>> = filtros.iter().map(|nome| nome.to_vec()).collect();
+        if let Ok(params_dict) = stream.dict.get(b"DecodeParms").and_then(Object::as_dict) {
+            let params = PredictorPdf {
+                predictor: params_dict
+                    .get(b"Predictor")
+                    .ok()
+                    .and_then(|valor| valor.as_i64().ok()),
+                columns: params_dict
+                    .get(b"Columns")
+                    .ok()
+                    .and_then(|valor| valor.as_i64().ok()),
+                colors: params_dict
+                    .get(b"Colors")
+                    .ok()
+                    .and_then(|valor| valor.as_i64().ok()),
+                bits: params_dict
+                    .get(b"BitsPerComponent")
+                    .ok()
+                    .and_then(|valor| valor.as_i64().ok()),
+            };
+            validar_predictor(&params)?;
+        }
+        orcamento.cobrar_raw(stream.content.len())?;
+        let filtros = filtros_de_nomes(&nomes);
+        let eh_objstm = stream.dict.has_type(b"ObjStm");
+        let limite_max = if eh_objstm {
+            MAX_BYTES_PDF_OBJSTM
+        } else {
+            MAX_BYTES_PDF_STREAM
+        };
+        let saida = executar_pipeline(&filtros, &stream.content, &mut orcamento, limite_max)?;
+        if eh_objstm {
+            let first = stream
+                .dict
+                .get(b"First")
+                .ok()
+                .and_then(|valor| valor.as_i64().ok());
+            let efetivo = saida.as_deref().unwrap_or(&stream.content);
+            validar_objstm_efetivo(efetivo, first, &mut orcamento)?;
+        }
+    }
+    Ok(())
 }
 
 fn objeto_resolvido<'a>(doc: &'a Document, mut objeto: &'a Object) -> Option<&'a Object> {
@@ -276,52 +1293,14 @@ fn media_box_herdada_valida(doc: &Document, page: &Dictionary) -> bool {
     false
 }
 
-fn validar_streams(doc: &Document) -> Result<(), CnisPdfError> {
-    if doc.is_encrypted() {
-        // Streams cifrados não podem ser inspecionados sem a senha; o
-        // pdf-extract tenta a decifração e continua protegido por catch_unwind.
-        return Ok(());
-    }
-    let mut total_descomprimido = 0usize;
-    for objeto in doc.objects.values() {
-        let Object::Stream(stream) = objeto else {
-            continue;
-        };
-        let filtros = match stream.filters() {
-            Ok(filtros) => filtros,
-            Err(_) => continue,
-        };
-        if filtros.first().copied() != Some(b"FlateDecode".as_slice()) {
-            continue;
-        }
-        let restante = MAX_BYTES_PDF_DESCOMPRIMIDOS.saturating_sub(total_descomprimido);
-        let limite = restante.min(MAX_BYTES_PDF_STREAM);
-        match verificar_flate(&stream.content, limite) {
-            Ok(tamanho) => {
-                total_descomprimido = total_descomprimido.saturating_add(tamanho);
-                if total_descomprimido > MAX_BYTES_PDF_DESCOMPRIMIDOS {
-                    return Err(CnisPdfError::new("PDF excede o limite de descompressão."));
-                }
-            }
-            Err(ErroDescompressao::Excedeu) => {
-                return Err(CnisPdfError::new("PDF excede o limite de descompressão."));
-            }
-            Err(ErroDescompressao::Invalido) => {
-                return Err(CnisPdfError::new(
-                    "Não foi possível abrir o PDF: fluxo comprimido inválido.",
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Pré-valida a estrutura do PDF com lopdf: documento abre, há páginas,
-/// quantidade dentro do limite, cada página tem `/MediaBox` (direta ou
-/// herdada) com 4 números e os streams FlateDecode respeitam o teto de
-/// descompressão. Evita que entradas malformadas derrubem o processo via
-/// `panic`/OOM do pdf-extract.
+/// Pré-valida a estrutura do PDF: primeiro percorre os streams brutos (todos
+/// os filtros, pipelines compostos, predictors, `ObjStm` e recusa de PDFs
+/// cifrados/LZW) antes de qualquer descompressão do `lopdf`; depois abre o
+/// documento com lopdf para checar páginas, `/MediaBox` (direta ou herdada) e
+/// revalidar os streams parseados. Evita que entradas malformadas derrubem o
+/// processo via `panic`/OOM do pdf-extract.
 fn validar_pdf_estrutura(bytes: &[u8], max_paginas: usize) -> Result<(), CnisPdfError> {
+    validar_streams_bruto(bytes)?;
     let doc = Document::load_mem(bytes).map_err(|_| {
         CnisPdfError::new("Não foi possível abrir o PDF: conteúdo inválido.".to_string())
     })?;
@@ -344,7 +1323,7 @@ fn validar_pdf_estrutura(bytes: &[u8], max_paginas: usize) -> Result<(), CnisPdf
             ));
         }
     }
-    validar_streams(&doc)
+    validar_streams_parseados(&doc)
 }
 
 fn extrair_paginas_seguro(
@@ -491,7 +1470,7 @@ mod tests {
         }
         let comprimido: Vec<u8> = encoder.finish().unwrap_or_default();
         assert!(matches!(
-            verificar_flate(&comprimido, MAX_BYTES_PDF_STREAM),
+            decode_flate_limitado(&comprimido, MAX_BYTES_PDF_STREAM),
             Err(ErroDescompressao::Excedeu)
         ));
     }
