@@ -1,6 +1,6 @@
 # Arquitetura — atrium-rust
 
-Este documento descreve as fronteiras entre crates e os invariantes que todo port deve preservar em relação ao ATRIUM Senda (`Atrium-Senda`, main `d1b2aa7`, v3.5.1, schema de estado 12).
+Este documento descreve as fronteiras entre crates e os invariantes que todo port deve preservar em relação ao ATRIUM Senda (`Atrium-Senda`, main `d1b2aa7`, v3.5.1, schema de estado 12), no estado real da `main` do `atrium-rust` (`8b8ae3a`, 2026-12-18).
 
 ## Visão em camadas
 
@@ -27,8 +27,8 @@ Este documento descreve as fronteiras entre crates e os invariantes que todo por
 - `atrium-core` não depende de rede, disco, relógio de sistema ou crates de segurança. É o contrato de domínio e de estado.
 - `atrium-security` expõe primitivas criptográficas e de autenticação independentes de domínio (operam sobre bytes/JSON e metadados de usuário).
 - `atrium-storage` compõe `atrium-core` + `atrium-security` para persistir, migrar, versionar e restaurar o estado.
-- `atrium-calculos` e `atrium-judicial` são independentes entre si e do servidor; recebem entradas sintéticas e não fazem efeitos colaterais.
-- `atrium-server` é a única camada de domínio/servidor que abre socket, serve estáticos e orquestra rotas HTTP; `atrium-cli` usa os mesmos serviços sem duplicar regra de negócio (o `doctor` só testa bind de porta) e o desktop faz bind/sondagem de porta para lançar o servidor local.
+- `atrium-calculos` e `atrium-judicial` são independentes entre si e do servidor; calculam/interpretam entradas sintéticas e não fazem efeitos colaterais no domínio. O `atrium-judicial` concentra o único cliente HTTP(S) de rede concreto, somente leitura e com TLS/allowlist.
+- `atrium-server` é a única camada de domínio/servidor que abre socket HTTP e orquestra rotas; `atrium-cli` reutiliza `atrium-server::ops` e o `atrium-storage` sem duplicar regra de negócio (o `doctor` só testa configuração/estado e bind de porta pontualmente) e o desktop faz bind/sondagem de porta para lançar o servidor local.
 
 ## Mapa de crates
 
@@ -41,6 +41,7 @@ Este documento descreve as fronteiras entre crates e os invariantes que todo por
 - Privacidade e merge: publicação particular visível somente ao dono e nunca vira pendência de outros; segredo de justiça mascara nomes; deduplicação por identidades estáveis preservando associações e campos manuais melhores.
 - Busca full-text determinística sobre coleções do estado.
 - Regras de prazo: nunca inferir prazo por regex/heurística a partir de texto de publicação; somente data declarada pela fonte oficial ou confirmação humana (modelo `auto`/`manual`).
+- **13 módulos puros de paridade de domínio presentes na main `8b8ae3a`** (incorporados pelo merge de paridade de domínio `119dac9`; determinísticos, sem rede/disco/relógio implícito, com `now` injetado quando necessário): `act_remedies`, `duplicate_review`, `financial_triage_suggestions`, `monitoring_scope`, `office_insights`, `process_rows`, `publication_action_map`, `publication_funnel_weekly`, `source_status`, `task_insights`, `task_playbook`, `task_risk_suggestions` e `task_triage_suggestions`. Eles produzem sugestões/playbooks/arquivos derivados e nunca criam prazo, ciência, tratamento ou tarefa por si sós; a persistência dos derivados e as rotas HTTP ficam no servidor.
 
 ### `atrium-security` — segurança
 
@@ -54,57 +55,66 @@ Este documento descreve as fronteiras entre crates e os invariantes que todo por
 
 ### `atrium-storage` — persistência
 
-- Escrita atômica: arquivo temporário + fsync + rename; serialização de mutações; revisão esperada e resposta de conflito 409 sem lost update.
-- Backup `.atrium-backup`: formato `atrium-encrypted-backup-v1`, estado cifrado, checksum SHA-256, validação de `workspaceId`, restauração validada e migração; compatível com schema 12 produzido pelo Senda.
-- Migrações determinísticas 1→12 (espelho de `lib/state-migrations.mjs`), com backup pré-migração e recusa a schema futuro (422).
-- Recuperação de estado corrompido e diretório de dados por workspace.
+- Escrita atômica: arquivo temporário `0600` + fsync + rename; serialização de mutações; revisão esperada e resposta de conflito 409 sem lost update.
+- Backup `.atrium-backup`: formato `atrium-encrypted-backup-v1`, estado cifrado, checksum SHA-256, validação de `workspaceId`, restauração validada e migração; compatível com schema 12 produzido pelo Senda. Limites padrão: 16.000.000 bytes de estado (`MAX_STATE_PAYLOAD_BYTES`) e 10.000.000 bytes de restauração de backup (`MAX_BACKUP_RESTORE_BYTES`).
+- Migrações determinísticas 1→12 (espelho de `lib/state-migrations.mjs`), com backup pré-migração em `migrations/pre-migration/` e recusa a schema futuro (422).
+- Recuperação de estado corrompido (quarentena em `recovery/` sem apagar o original) e diretório de dados por workspace; o lock de instância não é adquirido pelo store, e sim por quem o opera (servidor/`ops` da CLI).
 
 ### `atrium-calculos`
 
 - Cível/Financeira (atualização monetária, juros, multa, honorários, sucumbência conforme specs `calculations-civel.md` e `calculations.md`), Trabalhista (`calculations-trabalhista.md`), Previdenciário/CNIS e tempo de contribuição (`calculations-previdenciario.md`, `calculations-tempo.md`).
 - Aritmética decimal exata (sem binário de ponto flutuante em dinheiro), datas de calendário e índices; resultados com memória de cálculo auditável.
+- CNIS: parser de texto, extrato estruturado, CSV de planilha e portão de qualidade de texto de PDF; catálogos puros de séries, fontes e tabelas de atualização.
 - Casos sintéticos e comparação com o oráculo JS sempre que possível; nunca usar dados reais.
+- **Lacunas na main:** leitura de XLSX em base64, extração binária de PDF (o módulo `cnis_pdf` só avalia qualidade de texto já extraído), OCR, contratos da Fábrica de Cálculos e do CNIS oficial não estão no crate nesta main (a frente separada registrada no `CALCULOS2-RELATORIO.md` ainda não foi integrada). O crate não abre rede e não gera PDF/relatórios.
 
-### `atrium-judicial`
+### `atrium-judicial` — integrações somente leitura
 
-- DJEN (comunicações/Publicações), DataJud (metadados processuais), eproc (consulta por chave de acesso), PJe (pipeline nacional) e Domicílio Eletrônico (PDPJ).
-- Somente leitura: nenhuma função de escrita, ciência, peticionamento ou alteração em portal. Transporte HTTP abstrato/injetável (`HttpClient`), sem cliente TLS/rede concreto no crate; limites, timeouts, retry/backoff e allowlist de hosts são contrato para a integração concreta (Fase B), com parser determinístico.
+- DJEN (comunicações/Publicações), DataJud (metadados processuais), eproc (consulta por chave de acesso), PJe (pipeline nacional) e Domicílio Eletrônico/Central (PDPJ).
+- Somente leitura: o enum de método só admite `GET` e `POST` de consulta; nenhuma função de escrita, ciência, peticionamento ou alteração em portal existe. Requisições e fluxos reais passam pelo trait `HttpClient` e pelo `ConcreteHttpClient`:
+  - **Transporte concreto:** `ureq 3` + `rustls 0.23` com provider pure-Rust `rustls-rustcrypto` e raízes WebPKI/Mozilla; TLS sempre verificado; HTTPS obrigatório e allowlist de hosts fail-closed (allowlist vazia bloqueia tudo; HTTP só em `127.0.0.1` com flag explícita de teste); timeouts separados (conexão/leitura/escrita e teto total monotônico), limite de corpo (padrão 2 MiB pós-descompressão) e de cabeçalhos; redirecionamentos manuais hop-a-hop revalidando HTTPS/allowlist, bloqueando downgrade e preservando segredos (cross-origin limpa cabeçalhos sensíveis/cookies e bloqueia 307/308 de POST); cookies em memória por origem; retry/backoff limitado para 429/5xx/transporte com `Retry-After` em segundos/data HTTP; `Debug`/erros/URL/query redigidos e segredos removidos por valor exato.
+  - **Fluxos concretos:** eproc público por chave em dois passos (GET do formulário, detecção de CAPTCHA sem POST, POST da consulta com cookies/Referer, resultado redigido); DataJud `_search` com chave pública fornecida em runtime (sem chave embutida), paginação/limites (`size` 1..=200, `from` 0..=10000, lote até 20), leitura opcional da chave na wiki oficial e exclusão de hits com sigilo; DJEN `fetch_djen_page` no endpoint oficial HTTPS com janela por workspace (60/2 dias) e fila de falhas; Domicílio/Central com listagem, ticket, API JSON, HTML e coleta paginada via GET, Bearer/tenant em memória e sem transformar ciência em prazo; PJe com guard default-deny, bloqueio de mutações e `GET` apenas em rotas confirmadas do registro.
 - Normalização de números CNJ, datas, órgãos e partes; segredo de justiça e privacidade delegados a `atrium-core`.
-- Fixtures sintéticas para cada parser; o domínio nunca depende de rede em testes.
+- Fixtures sintéticas para cada parser e servidor HTTP local sintético (`127.0.0.1`) para o transporte; o domínio nunca depende de rede externa em testes.
+- **Pendências:** fluxos autenticados A1/TOTP/navegador/sidecar (eproc autenticado, PJe autenticado/PJeOffice, obtenção de sessão PDPJ), CAPTCHA assistido por humano, agendamento/coletores duráveis, orquestração multi-lote do DataJud (teto de 250 processos) e qualquer rota HTTP no servidor.
 
 ### `atrium-server`
 
-- axum + tokio; rotas reais implementadas: `GET/HEAD /api/health`, `GET/HEAD /api/version`, `GET /api/auth/status`, `POST /api/auth/setup`, `POST /api/auth/login`, `POST /api/auth/logout`, `GET/POST /api/state`, `GET /api/system/api-metadata`, mais fallback de estáticos/404 de API.
+- axum + tokio; rotas reais implementadas na main: `GET/HEAD /api/health`, `GET/HEAD /api/version`, `GET /api/auth/status`, `POST /api/auth/setup`, `POST /api/auth/setup/verify`, `POST /api/auth/login`, `POST /api/auth/logout`, `POST /api/auth/trusted-device/revoke`, `GET/POST /api/state` e `GET /api/system/api-metadata` (autenticado), mais fallback de estáticos/404 de API e 405.
+- **Integração real:** `build_router` instancia `StorageStateRepository` (`atrium-storage::StateStore`, com `init()` no boot), `SecurityAuthService` (`security.json` 0600 atômico) e `CoreStateValidator` (`atrium_core::validate_state` + `sanitize_state`). Exige `ATRIUM_ENCRYPTION_KEY` (32 bytes em base64/base64url/hex; alias `AUTH_ENCRYPTION_KEY`) e falha fechado sem ela; `ATRIUM_SESSION_SECRET`/`AUTH_SESSION_SECRET` preserva os desafios de setup; `ATRIUM_BOOT_TOKEN` é devolvido somente em `GET /api/health` como `bootToken` (nunca em `/api/version`, logs ou `Debug`); `SETUP_BOOTSTRAP_TOKEN`/`ATRIUM_SETUP_BOOTSTRAP_TOKEN` restringe o setup inicial e, sem ele, o setup só é aceito de endereço loopback (e `bootstrapToken` enviado é recusado).
+- **Autenticação real:** setup em duas etapas (`/api/auth/setup` devolve `setupToken`/`manualSecret`/`otpauthUrl`/`expiresAt`; `/api/auth/setup/verify` confirma TOTP ou `skipMfa`, gera até 8 códigos de recuperação exibidos uma vez e cria a sessão do responsável `master_admin`/`office_principal`); login com scrypt, TOTP anti-replay persistido, códigos de recuperação de uso único, `trustBrowser`/dispositivo confiável (`keller_trusted`) e throttle persistido por IP do socket em `security.json` (`429` + `Retry-After`); respostas genéricas sem enumeração; `Origin`/`Sec-Fetch-Site` validados quando presentes e `Content-Type: application/json` validado nas mutações públicas; sessão `HttpOnly`/`SameSite=Strict` (`atrium_session` + legado `keller_session`) com CSRF obrigatório em mutações autenticadas; permissões de escritório resolvidas via `RoleCatalog` do `atrium-security`.
+- **Estado real:** `app-state.json` cifrado AES-256-GCM; `GET /api/state` exige sessão, devolve `stateStatus` (`NEW_INSTALL`/`READY`/`RECOVERY_REQUIRED`/`FUTURE_SCHEMA_ERROR`), estado sanitizado, revisão, `ETag` forte por principal (`state_etag` + `principal_tag`), `If-None-Match` forte/fraco/`*`/lista com `304` e `Vary: Cookie`; `POST /api/state` exige CSRF/JSON e valida `Origin`/`Sec-Fetch-Site` quando presentes, valida/sanitiza pelo `atrium-core`, aceita `expectedRevision`/`revision`/`If-Match`, grava com revisão otimista e responde `409 REVISION_CONFLICT` com `currentRevision`, `413` por limite (padrão 10 MiB via `ATRIUM_MAX_STATE_BYTES`), `422 FUTURE_SCHEMA` e `423` em recuperação sem sobrescrever; recuperação/schema futuro expõem `recoveryDetails` whitelistados. O boot executa `init()` (migrações 1→12 com backup pré-migração e quarentena); o `serve` adquire `WorkspaceLock` antes de abrir o socket, e os binários `atrium-server`/`atrium serve` imprimem `[ATRIUM_INSTANCE_LOCKED] pid=<pid>` e `[ATRIUM_PORT_IN_USE]` com código 98 de porta em uso.
 - CSP, cabeçalhos de segurança e allowlist de estáticos (bloqueio de `..`, `/data/`, `.env`, `.git/`, `.github/`, `lib/`, `tests/`, `scripts/`, segmentos ocultos, extensões sensíveis e symlink para fora/área privada). `script-src` inclui `'wasm-unsafe-eval'` para o bundle WASM sob CSP `self`.
-- Backend como autoridade: sessão, CSRF obrigatório em mutação autenticada, revisão/`ETag`/`If-Match`/`If-None-Match`, conflito 409 sem lost update.
-- **Estado atual (importante):** usa portas/adaptadores de referência (`FileStateRepository` + `ReferenceAuthService` + validador de schema). Não há integração real concluída com `atrium-storage`, `atrium-security` completo nem projeções de domínio do `atrium-core`. O estado de referência não é cifrado; a auth de referência não cobre TOTP/recovery/RBAC fino/throttle persistido/scrypt de produção.
+- **Estado atual (importante):** a integração real está concluída para o fluxo principal, mas o servidor ainda não expõe as demais famílias do Senda (judicial, cofre de credenciais, backup/restore HTTP, administração de usuários/papéis, recuperação/alteração de senha, MFA management, busca, tarefas, publicações, importação/sync, cálculos, documentos, IA e integrações externas). `GET /api/state` não projeta o estado por principal/escopo privado/`captureSuppressed`; permissões são resolvidas na sessão, porém não há guardas finas por rota; apenas `ws-default` é servido; sessões ficam em memória (não sobrevivem a reinício). Os adaptadores `FileStateRepository`/`ReferenceAuthService`/`SchemaVersionValidator` de `reference.rs` permanecem apenas para testes unitários e injeção de portas em `build_router_with_ports`.
 
 ### `atrium-cli`
 
-- Binário `atrium`: `version`/`--version`, `doctor`, `serve` (com `--host/--port/--data-dir/--static-dir`) e `state inspect --data-dir` (metadados somente; nunca imprime conteúdo sensível).
-- **Estado atual:** não existem ainda subcomandos `state migrate`, `backup create|restore`, `user`/`totp`; dependem da integração com storage/security reais.
+- Binário `atrium`: `version`/`--version`, `doctor` (configuração, chave, estado cifrado/decifrabilidade/schema, diretórios e porta), `serve` (com `--host/--port/--data-dir/--static-dir`), `state inspect --data-dir` (metadados; nunca imprime conteúdo) e `state migrate --data-dir` (boot/migrações 1→12/quarentena), `backup create|list|restore` (por nome em `backups/` ou `--path` externo, com snapshot pré-restauração).
+- Operações de escrita (`migrate`, backup/restore) exigem `ATRIUM_ENCRYPTION_KEY`, adquirem o lock de instância via `atrium-server::ops` e falham com `[ATRIUM_INSTANCE_LOCKED] pid=<pid>` se outro processo detiver o diretório; `serve` retorna código 98 com `[ATRIUM_PORT_IN_USE]` em porta ocupada.
+- **Estado atual:** não existem ainda subcomandos `user`/`totp`/`password`/rotação de chaves; backup/restore existem apenas na CLI (sem rota HTTP equivalente) e operam no workspace padrão `ws-default`.
 
 ### `atrium-ui` (WASM)
 
-- UI em Rust para `wasm32-unknown-unknown`, sem Node/JS no produto final. Escopo Basic: Dashboard, Processos, Publicações, Tarefas/Kanban, Agenda, Contatos, Cálculos, Integrações/Fontes.
+- UI em Rust para `wasm32-unknown-unknown`, sem Node/JS no produto final. Escopo Basic: Dashboard, Processos, Publicações, Tarefas/Kanban, Agenda, Contatos, Cálculos, Integrações/Fontes, mais as telas de Acesso e Credenciais judiciais.
 - Um único store/estado na UI (fluxo unidirecional); nenhuma regra de permissão, prazo ou persistência duplicada no cliente.
 - Tokens e direção visual do Senda (`docs/ui-v2/VISUAL_IMPLEMENTATION_GUIDE.md`, `specs/ui-mode.md`): editorial jurídico, SVG próprio, sem emojis, light/dark, responsivo 390/860/desktop, foco visível, alvos de toque ≥ 44px no mobile.
-- Estado real: falha de rede, 401/403/409/5xx e persistência nunca são mascarados como sucesso.
-- **Estado atual:** demo com dados sintéticos; sonda read-only (`GET /api/health`, `/api/auth/status`, `/api/state`) e resumo honesto do envelope. Não faz login real, não carrega coleções reais do estado e não envia mutações/CSRF.
+- Estado real: falha de rede, 401/403/404/409/422/429/5xx e persistência nunca são mascarados como sucesso.
+- **Estado real na main:** sessão real via `GET /api/auth/status`, `POST /api/auth/setup`, `POST /api/auth/login` (com etapa TOTP quando `mfaRequired`/`requiresMfa`), `POST /api/auth/logout` com `X-CSRF-Token`; CSRF/senha/TOTP ficam apenas em memória; consome as coleções de `GET /api/state` (envelope/revisão/`stateStatus`) e exibe fallback sintético identificado quando não há sessão/backend; tela de Credenciais administrativa cobre o contrato `GET|POST /api/judicial/credentials` e `DELETE /api/judicial/credentials/{id}`, mas o servidor atual responde 404 e a UI mostra o erro honesto. Ações de tratamento/leitura/kanban seguem locais com aviso.
+- **Pendências:** acompanhar o setup em duas etapas do servidor (`setupToken`/`manualSecret`/`otpauthUrl` + `/api/auth/setup/verify` com TOTP/`skipMfa`); a UI já tem o painel de exibição dos códigos de recuperação e consome `recoveryCodes`, mas o fluxo de setup em duas etapas e o trusted device ainda não estão ligados na tela. Também faltam consumir rotas reais de mutação com CSRF/revisão quando existirem, deep-link/`history.pushState`, e validação HTTP completa sob CSP no CI (a validação em Chromium local está registrada em `ui-real-browser.json`).
 
 ### `desktop/` (Tauri)
 
 - Casca desktop Tauri 2 adaptada de `Atrium-Senda/desktop/src-tauri` (janela, single-instance, ciclo do servidor local, espera do contrato `ATRIUM_BOOT_TOKEN`/`bootToken` no health), fora do workspace Cargo para não pesar o CI básico.
-- **Estado atual:** código/config/scripts revisados (REV-DESKTOP-R2), mas o `atrium-server` atual ainda não implementa o contrato `ATRIUM_BOOT_TOKEN`/`bootToken` (pendente da Fase A) e a casca não foi compilada/executada na VPS por falta de dependências de sistema (`pkg-config`, compilador C, `webkit2gtk-4.1-dev` no Linux). O contrato depende do `atrium-server` final e do dist da UI WASM; updater/assinatura próprios permanecem pendentes.
+- **Estado atual:** código/config/scripts revisados (REV-DESKTOP-R2) e o contrato de `bootToken` já está implementado no `atrium-server` (`GET /api/health`); a casca ainda não foi compilada/executada na VPS por falta de dependências de sistema (`pkg-config`, compilador C, `webkit2gtk-4.1-dev` no Linux). O shell não gera/injeta `ATRIUM_ENCRYPTION_KEY` nem `ATRIUM_SESSION_SECRET` (sem a chave o servidor falha fechado); o `desktop/README.md` ainda descreve o servidor como esqueleto e precisa ser sincronizado. Empacotamento do dist da UI WASM, assinatura e updater próprios permanecem pendentes.
 
 ## Estado de integração (realidade atual)
 
-- `atrium-core`, `atrium-security`, `atrium-storage`, `atrium-calculos` e `atrium-judicial` estão implementados/testados/revisados como crates, mas **não estão totalmente integrados** ao servidor/CLI/UI.
-- `atrium-server` expõe rotas úteis de referência (health/version/auth/state/metadata/estáticos), porém persiste estado em arquivo de referência não cifrado e usa auth simplificada; **não é produção nem integração real completa**.
-- `atrium-ui` é uma demo Basic com dados sintéticos e sondagem read-only da API.
-- O cofre de credenciais judiciais existe como primitiva revisada em `atrium-security`, mas ainda não é exposto por rotas do servidor, CLI ou UI.
-- `desktop/` é casca Tauri pronta em código, pendente de build com libs de sistema e de integração com servidor/UI finais.
-- Antes de declarar "pronto", cada integração precisa de wiring real, testes de contrato e revisão independente.
+- `atrium-server` e `atrium-cli` usam `atrium-storage`, `atrium-security` e `atrium-core` reais no fluxo principal (estado cifrado com ETag/409, setup em duas etapas, TOTP/recuperação/trusted device/throttle, migrações/quarentena/backup, validação/sanitização e lock).
+- `atrium-calculos` está implementado e revisado, mas a paridade restante (XLSX base64, extração de PDF, Fábrica/CNIS oficial) não está na `main`.
+- `atrium-judicial` tem cliente HTTPS concreto e fluxos read-only concretos, porém autenticação A1/navegador/sidecar, coletores agendados e rotas HTTP no servidor ainda não existem.
+- O cofre de credenciais judiciais existe como primitiva revisada em `atrium-security` e como tela/contrato na UI, mas não é exposto por rotas do servidor nem usado pela CLI; não há integração de persistência/RBAC/revogação/auditoria no produto.
+- `atrium-ui` já opera sessão e estado real no fluxo básico, mas o setup em duas etapas do servidor ainda não é acompanhado pela tela e as mutações de domínio permanecem locais.
+- `desktop/` é casca Tauri com contrato de boot token compatível, pendente de libs de sistema, injeção de chaves, empacotamento e release.
 
 ## Invariantes globais (não negociáveis)
 
@@ -121,12 +131,12 @@ Este documento descreve as fronteiras entre crates e os invariantes que todo por
 
 ## Contratos e fronteiras de integração (próximas fases)
 
-- **Server ↔ Storage:** `StateRepository` deve ser implementado por `atrium-storage::StateStore` (init no boot, load/save revisionado, 409/413/422/423/500, health recovery). O arquivo `state.reference.json` é temporário.
-- **Server ↔ Security:** `AuthService` deve ser implementado por `atrium-security` (scrypt, TOTP, recovery, RBAC fino, throttle persistido, sessões/CSRF seguros). O `ReferenceAuthService` é temporário. O cofre de credenciais judiciais (`judicial_credentials`) deve atender os fluxos de cadastro/uso de A1/TOTP, com referência opaca na UI e segredo exposto só na fronteira do sandbox.
-- **Server ↔ Core:** `StateValidator` e projeções devem usar `atrium-core` (validação/sanitização, privacidade/escopo, regras de prazo/publicação/tarefa, merge/auditoria). A validação atual só checa objeto/schema básico.
-- **CLI ↔ Storage/Security:** `state inspect/migrate`, `backup create/restore`, `user/totp` devem chamar crates reais, sem duplicar regra.
-- **UI ↔ Server:** UI consome apenas contratos HTTP; nunca grava estado localmente como autoridade. Mutação real exige CSRF + revisão (`If-Match`/`expectedRevision`) e tratamento visível de 401/403/409/423.
-- **Desktop ↔ Server/UI:** o desktop deverá abrir a UI somente após `/api/health` válido com `bootToken` (contrato `ATRIUM_BOOT_TOKEN`); hoje o `atrium-server` ainda não implementa esse contrato (Fase A). Não duplica regra de negócio; empacota binário do servidor e dist da UI.
+- **Server ↔ Storage (concluído no fluxo principal):** `StorageStateRepository` implementa `StateRepository` sobre `atrium_storage::StateStore`; `init` no boot, load/save revisionado, 409/413/422/423/500, quarentena e saúde. Restam rotas HTTP de backup/restore/migração e seleção de workspaces.
+- **Server ↔ Security (parcial):** `SecurityAuthService` implementa `AuthService` com `atrium-security` (scrypt, TOTP/anti-replay, recovery, trusted device, RBAC resolvido, throttle persistido, sessões/CSRF). Restam rotas de administração de usuários/papéis, `password/forgot|reset|change`, gestão de MFA/step-up, persistência de sessões entre reinícios, guardas finas por rota/projeção e o cofre de credenciais (`judicial_credentials`) no fluxo HTTP/CLI/UI/storage com RBAC por usuário, revogação e auditoria.
+- **Server ↔ Core (parcial):** `CoreStateValidator` e `sanitize_state` aplicam validação e sanitização em `/api/state`; ainda faltam projeções por principal/escopo privado/`captureSuppressed`, regras de secretaria/financeiro e fluxos de domínio (publicações/tarefas/merge/prazos) nas rotas HTTP.
+- **CLI ↔ Storage/Security:** `state inspect/migrate` e `backup create/list/restore` já chamam os crates reais com lock; `user`/`totp`/`password`/rotação de chave continuam pendentes.
+- **UI ↔ Server:** a UI consome apenas contratos HTTP; sessão/estado reais já funcionam no fluxo básico, mas o setup em duas etapas, mutações com CSRF/revisão (`If-Match`/`expectedRevision`), tratamento visível de 401/403/409/423/429 e as rotas do cofre ainda dependem do servidor e da própria UI.
+- **Desktop ↔ Server/UI:** o contrato `/api/health` com `bootToken` (`ATRIUM_BOOT_TOKEN`) já está implementado no servidor; faltam o shell gerar/injetar as chaves (`ATRIUM_ENCRYPTION_KEY`/`ATRIUM_SESSION_SECRET`), empacotar servidor + dist da UI e validar o build Tauri em runner/Colab.
 
 ## Paridade com o Senda
 

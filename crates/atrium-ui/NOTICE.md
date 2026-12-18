@@ -23,10 +23,11 @@ contém os seguintes materiais de terceiros/same-project:
 ## Ícones
 
 - `assets/icons.svg` e o sprite embutido em `index.html` derivam do sprite
-  `Atrium-Senda/assets/icons/atrium-ui-icons.svg` (mesmo projeto). 28 dos 29
-  símbolos são idênticos ao material do Senda; o símbolo `atrium-icon-emblem`
-  foi desenhado para este crate. São SVG próprio do produto, sem bibliotecas de
-  ícones externas e sem emojis.
+  `Atrium-Senda/assets/icons/atrium-ui-icons.svg` (mesmo projeto). São 32
+  símbolos: 28 derivados do material do Senda e 4 desenhados para este crate
+  (`atrium-icon-emblem`, `atrium-icon-login`, `atrium-icon-logout` e
+  `atrium-icon-shield`). São SVG próprio do produto, sem bibliotecas de ícones
+  externas e sem emojis.
 - `assets/favicon.ico` e `assets/favicon.svg` derivam de
   `Atrium-Senda/assets/icons/favicon.{ico,svg}` (mesmo projeto), copiados sem
   alteração para evitar 404 em `/favicon.ico` no carregamento da aplicação.

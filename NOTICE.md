@@ -18,8 +18,9 @@ proprietário.
   - os **códigos de bloqueio** e a semântica de envelope
     (`blocked` com `data: null` / `experimental` com `native_result`);
   - o **oráculo sintético** de 34 cenários, copiado para
-    `tests/fixtures/lc142-rust-oracle.json`, gerado pelo motor Rust do commit
-    acima. Os 34 casos são inteiramente fictícios e não contêm dado de segurado.
+    `crates/atrium-calculos/tests/fixtures/lc142-rust-oracle.json`, gerado pelo
+    motor Rust do commit acima. Os 34 casos são inteiramente fictícios e não
+    contêm dado de segurado.
 - O que **não** foi copiado: código Rust, React/TypeScript, shell Tauri, tema,
   assets visuais, esquema de persistência DPAPI, dados de casos privados,
   credenciais e nomes proprietários.
@@ -71,10 +72,11 @@ SOFTWARE.
 
 ## Ícones e tela local (UI/desktop)
 
-- Sprite/ícones da UI: `crates/atrium-ui/assets/icons.svg` contém 28 símbolos
-  derivados de `Atrium-Senda/assets/icons/atrium-ui-icons.svg` (mesmo projeto)
-  mais `atrium-icon-emblem`, desenhado para o crate UI. Sem bibliotecas de
-  ícones externas. Detalhes: `crates/atrium-ui/NOTICE.md`.
+- Sprite/ícones da UI: `crates/atrium-ui/assets/icons.svg` contém 32 símbolos,
+  sendo 28 derivados de `Atrium-Senda/assets/icons/atrium-ui-icons.svg` (mesmo
+  projeto) e 4 próprios do crate UI: `atrium-icon-emblem`, `atrium-icon-login`,
+  `atrium-icon-logout` e `atrium-icon-shield`. Sem bibliotecas de ícones
+  externas. Detalhes: `crates/atrium-ui/NOTICE.md`.
 - Favicons da UI: `crates/atrium-ui/assets/favicon.ico` e `favicon.svg` são
   cópias sem alteração de `Atrium-Senda/assets/icons/favicon.ico` e
   `favicon.svg` (mesmo projeto). Detalhes: `crates/atrium-ui/NOTICE.md`.
