@@ -41,6 +41,7 @@ use crate::judicial_diagnose::{
 };
 use crate::judicial_vault::{
     JudicialVaultService, UpsertCredentialInput, VaultError, CREDENTIALS_BODY_LIMIT,
+    MAX_ENVELOPE_BYTES,
 };
 use crate::ports::{
     AuthContext, AuthError, AuthService, Clock, LoginInput, LoginOutcome, SessionInfo,
@@ -180,11 +181,13 @@ pub fn build_router(config: ServerConfig) -> Result<Router, BuildError> {
     };
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let auth = SecurityAuthService::new(&config.data_dir, auth_key, session_secret, clock.clone())?;
-    let vault = Arc::new(JudicialVaultService::new(
-        &config.data_dir,
-        vault_key,
-        clock.clone(),
-    ));
+    let max_vault_bytes = config
+        .max_state_bytes
+        .clamp(CREDENTIALS_BODY_LIMIT, MAX_ENVELOPE_BYTES);
+    let vault = Arc::new(
+        JudicialVaultService::new(&config.data_dir, vault_key, clock.clone())
+            .with_max_envelope_bytes(max_vault_bytes),
+    );
     let collector_runtime = Arc::new(CollectorRuntime::from_env());
     Ok(build_router_with_ports_and_judicial(
         config,
@@ -206,12 +209,14 @@ pub fn build_router_with_ports(
     validator: Arc<dyn StateValidator>,
     clock: Arc<dyn Clock>,
 ) -> Router {
+    let max_vault_bytes = config
+        .max_state_bytes
+        .clamp(CREDENTIALS_BODY_LIMIT, MAX_ENVELOPE_BYTES);
     let vault = config.encryption_key().ok().map(|key| {
-        Arc::new(JudicialVaultService::new(
-            &config.data_dir,
-            key,
-            clock.clone(),
-        ))
+        Arc::new(
+            JudicialVaultService::new(&config.data_dir, key, clock.clone())
+                .with_max_envelope_bytes(max_vault_bytes),
+        )
     });
     let collector_runtime = Arc::new(CollectorRuntime::from_env());
     build_router_with_ports_and_judicial(
@@ -1415,6 +1420,10 @@ fn map_vault_error(error: VaultError) -> ApiError {
             ApiError::forbidden("Cofre de credenciais incompatível com o workspace da sessão.")
                 .with_code("WORKSPACE_MISMATCH")
         }
+        VaultError::VaultTooLarge => ApiError::payload_too_large(
+            "O cofre de credenciais excedeu o limite seguro de tamanho. Remova credenciais antigas antes de adicionar novas.",
+        )
+        .with_code("VAULT_TOO_LARGE"),
         VaultError::DecryptionFailed | VaultError::Io => ApiError::internal(),
     }
 }

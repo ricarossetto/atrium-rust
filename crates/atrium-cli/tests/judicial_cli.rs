@@ -125,12 +125,16 @@ fn cli_credentials_crud_sem_vazar_segredos_e_respeitando_lock() {
     assert_no_secrets(&add_out, "add stdout");
     assert_no_secrets(&add_err, "add stderr");
     let created: Value = serde_json::from_str(&add_out).expect("json add");
+    assert_eq!(created["credential"]["oab"], "000001");
+    assert!(created["credential"].get("oabNumber").is_none());
+    assert_eq!(created["credential"]["hasPfx"], true);
+    assert!(created["credential"].get("hasCertificate").is_none());
     let cred_id = created["credential"]["id"]
         .as_str()
         .expect("id")
         .to_string();
 
-    // Arquivo cifrado em disco com 0600 e sem segredos.
+    // Arquivo cifrado em disco com 0600 (data_dir, workspaces e ws-default 0700) e sem segredos.
     let vault_path = vault_file_path(&data_dir, "ws-default").expect("vault path");
     assert!(vault_path.is_file());
     assert_no_secrets(
@@ -140,12 +144,24 @@ fn cli_credentials_crud_sem_vazar_segredos_e_respeitando_lock() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let ws_dir = vault_path.parent().expect("ws dir");
+        let workspaces_dir = ws_dir.parent().expect("workspaces dir");
         let mode = fs::metadata(&vault_path)
             .expect("stat")
             .permissions()
             .mode()
             & 0o777;
+        let ws_mode = fs::metadata(ws_dir).expect("stat").permissions().mode() & 0o777;
+        let workspaces_mode = fs::metadata(workspaces_dir)
+            .expect("stat")
+            .permissions()
+            .mode()
+            & 0o777;
+        let data_mode = fs::metadata(&data_dir).expect("stat").permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        assert_eq!(ws_mode, 0o700);
+        assert_eq!(workspaces_mode, 0o700);
+        assert_eq!(data_mode, 0o700);
     }
 
     // Lista em JSON somente metadados.

@@ -41,18 +41,27 @@ BASE="http://127.0.0.1:4179"
 COOKIES="$(mktemp)"
 chmod 600 "$COOKIES"
 
-# Etapa 1: inicia o setup inicial (use uma senha forte; não grave em arquivo no repo)
-curl -sS -X POST "$BASE/api/auth/setup" \
-  -H "Content-Type: application/json" \
-  -d '{"username":"admin","displayName":"Administrador Local","email":"admin@example.test","password":"<DEFINA_SENHA_FORTE>","oab":"000000","oabUf":"RS","enableMonitoring":true}'
+# Etapa 1: inicia o setup inicial sem colocar a senha na linha de comando (argv)
+read -r -s -p "Senha forte do admin: " ADMIN_PASS && echo
+ADMIN_PASS="$ADMIN_PASS" jq -n \
+  '{username:"admin",displayName:"Administrador Local",email:"admin@example.test",password:env.ADMIN_PASS,oab:"000000",oabUf:"RS",enableMonitoring:true}' \
+  | curl -sS -X POST "$BASE/api/auth/setup" \
+      -H "Content-Type: application/json" \
+      --data-binary @-
+unset ADMIN_PASS
 ```
 
 Copie o `setupToken` retornado na etapa 1 e conclua a etapa 2 (com código do autenticador ou `"skipMfa":true` apenas para ambiente local descartável):
 
 ```bash
-curl -sS -c "$COOKIES" -X POST "$BASE/api/auth/setup/verify" \
-  -H "Content-Type: application/json" \
-  -d '{"setupToken":"<SETUP_TOKEN>","code":"<CODIGO_6_DIGITOS>"}'
+read -r -s -p "Setup token: " SETUP_TOKEN && echo
+read -r -s -p "Código 6 dígitos do autenticador: " SETUP_CODE && echo
+SETUP_TOKEN="$SETUP_TOKEN" SETUP_CODE="$SETUP_CODE" jq -n \
+  '{setupToken:env.SETUP_TOKEN,code:env.SETUP_CODE}' \
+  | curl -sS -c "$COOKIES" -X POST "$BASE/api/auth/setup/verify" \
+      -H "Content-Type: application/json" \
+      --data-binary @-
+unset SETUP_TOKEN SETUP_CODE
 ```
 
 Guarde o `csrfToken` retornado em memória (apenas na variável do shell):
@@ -72,26 +81,33 @@ Os dados ficam cifrados com AES-256-GCM em:
 Portais aceitos no cofre: `tjrs`, `eproc`, `pje`, `domicilio`.
 Todas as rotas do cofre exigem sessão autenticada e papel administrativo (`master_admin`/`office_principal` ou permissão compatível do `RoleCatalog`). Mutações exigem `Content-Type: application/json`, `Origin`/`Sec-Fetch-Site` válidos quando presentes e `X-CSRF-Token`.
 
+Envie o corpo via stdin (`--data-binary @-`) usando `jq --rawfile` e variáveis de ambiente (`env.*`), para nunca expor PFX, senha ou segredo TOTP em `argv`/`ps` nem esbarrar em `E2BIG`:
+
 ```bash
-PFX_B64="$(base64 -w0 /caminho/privado/certificado.pfx)"
+umask 077
+PFX_TMP="$(mktemp)"
+chmod 600 "$PFX_TMP"
+base64 /caminho/privado/certificado.pfx | tr -d '\n' > "$PFX_TMP"
+
 read -r -s -p "Senha do A1: " A1_PASS && echo
 read -r -s -p "URI otpauth ou segredo base32 (opcional): " TOTP_VAL && echo
 
-curl -sS -b "$COOKIES" -X POST "$BASE/api/judicial/credentials" \
-  -H "Content-Type: application/json" \
-  -H "X-CSRF-Token: $CSRF" \
-  -d "$(jq -n \
-    --arg label "TJRS Principal" \
-    --arg portal "tjrs" \
-    --arg oab "000000" \
-    --arg oabUf "RS" \
-    --arg holder "Nome do Titular" \
-    --arg pfx "$PFX_B64" \
-    --arg pass "$A1_PASS" \
-    --arg qr "$TOTP_VAL" \
-    '{label:$label,portal:$portal,oab:$oab,oabUf:$oabUf,holderName:$holder,pfxBase64:$pfx,certificatePassword:$pass,qrPayload:$qr}')"
+A1_PASS="$A1_PASS" TOTP_VAL="$TOTP_VAL" jq -n \
+  --arg label "TJRS Principal" \
+  --arg portal "tjrs" \
+  --arg oab "000000" \
+  --arg oabUf "RS" \
+  --arg holder "Nome do Titular" \
+  --rawfile pfx "$PFX_TMP" \
+  '{label:$label,portal:$portal,oab:$oab,oabUf:$oabUf,holderName:$holder,pfxBase64:$pfx,certificatePassword:env.A1_PASS}
+   + (if (env.TOTP_VAL // "") != "" then {qrPayload:env.TOTP_VAL} else {} end)' \
+  | curl -sS -b "$COOKIES" -X POST "$BASE/api/judicial/credentials" \
+      -H "Content-Type: application/json" \
+      -H "X-CSRF-Token: $CSRF" \
+      --data-binary @-
 
-unset PFX_B64 A1_PASS TOTP_VAL
+rm -f "$PFX_TMP"
+unset A1_PASS TOTP_VAL
 ```
 
 Também são aceitos `password`, `totpSecret`, `totpUri` (`otpauthUri`) e `totpCode` (opcional, para validar um código inicial antes de gravar).
@@ -108,10 +124,11 @@ Nunca retorna bytes do PFX, senha, segredo base32 ou URI `otpauth://`.
 
 ```bash
 read -r -s -p "Código TOTP atual (6 dígitos): " CODE && echo
-curl -sS -b "$COOKIES" -X POST "$BASE/api/judicial/credentials/<CRED_ID>/totp/verify" \
-  -H "Content-Type: application/json" \
-  -H "X-CSRF-Token: $CSRF" \
-  -d "{\"code\":\"$CODE\"}"
+CODE="$CODE" jq -n '{code: env.CODE}' \
+  | curl -sS -b "$COOKIES" -X POST "$BASE/api/judicial/credentials/<CRED_ID>/totp/verify" \
+      -H "Content-Type: application/json" \
+      -H "X-CSRF-Token: $CSRF" \
+      --data-binary @-
 unset CODE
 ```
 
@@ -221,4 +238,4 @@ unset CSRF
 bash scripts/start-test-env.sh --wipe --dir /tmp/atrium-test-env
 ```
 
-O script exige o marcador `.atrium-test-env` e recusa apagar caminhos do sistema ou dentro do repositório git.
+O script exige o marcador `.atrium-test-env`, recusa remover enquanto houver instância ativa (lock em `${TMPDIR:-/tmp}/atrium-instance-*.lock`) e bloqueia caminhos do sistema, o repositório git, subdiretórios ou ancestrais dele.

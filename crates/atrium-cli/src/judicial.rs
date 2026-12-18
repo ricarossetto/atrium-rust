@@ -375,6 +375,16 @@ fn acquire_lock(data_dir: &Path) -> Result<WorkspaceLock, ExitCode> {
         eprintln!("[falha] Não foi possível criar o diretório de dados: {error}");
         return Err(ExitCode::from(1));
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(error) = fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700)) {
+            eprintln!(
+                "[falha] Não foi possível ajustar permissão 0700 no diretório de dados: {error}"
+            );
+            return Err(ExitCode::from(1));
+        }
+    }
     match WorkspaceLock::acquire(data_dir) {
         Ok(lock) => Ok(lock),
         Err(error) => {

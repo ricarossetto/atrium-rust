@@ -51,8 +51,8 @@ pub use judicial_diagnose::{
 pub use judicial_vault::{
     mask_oab, vault_audit_path, vault_file_path, vault_totp_state_path, workspace_vault_dir,
     JudicialVaultService, PublicCredentialMetadata, UpsertCredentialInput, VaultAuditEntry,
-    VaultError, CREDENTIALS_BODY_LIMIT, VAULT_AUDIT_FILE_NAME, VAULT_FILE_NAME,
-    VAULT_TOTP_STATE_FILE_NAME,
+    VaultError, CREDENTIALS_BODY_LIMIT, DEFAULT_MAX_VAULT_ENVELOPE_BYTES, MAX_ENVELOPE_BYTES,
+    VAULT_AUDIT_FILE_NAME, VAULT_FILE_NAME, VAULT_TOTP_STATE_FILE_NAME,
 };
 pub use ports::{
     AuthStatus, AuthUser, LoginOutcome, SessionInfo, SetupInput, StateEnvelope, StateRepository,

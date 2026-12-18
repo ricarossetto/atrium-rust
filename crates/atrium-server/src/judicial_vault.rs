@@ -13,14 +13,16 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+pub use atrium_security::MAX_ENVELOPE_BYTES;
 use atrium_security::{
-    constant_time_eq_str, generate_credential_id, load_credential_envelope_file,
-    save_credential_envelope_file, CertificateCredential, CertificateMetadata, CredentialMetadata,
-    EncryptionKey, JudicialCredential, JudicialCredentialVault, NewJudicialCredential,
-    SecretString, SecurityError, TotpCredential, TotpReplayGuard,
+    constant_time_eq_str, generate_credential_id, CertificateCredential, CertificateMetadata,
+    CredentialMetadata, EncryptionKey, JudicialCredential, JudicialCredentialEnvelope,
+    JudicialCredentialVault, NewJudicialCredential, SecretString, SecurityError, TotpCredential,
+    TotpReplayGuard,
 };
 use atrium_storage::atomic::{atomic_write_bytes, ensure_private_dir, read_to_string_limited};
 use atrium_storage::{validate_workspace_id, DEFAULT_WORKSPACE_ID};
@@ -41,6 +43,10 @@ pub const WORKSPACES_DIR_NAME: &str = "workspaces";
 /// Limite do corpo JSON de `POST /api/judicial/credentials` (2 MiB, comporta
 /// certificado A1/PFX de até 1 MiB em base64 + metadados).
 pub const CREDENTIALS_BODY_LIMIT: usize = 2 * 1024 * 1024;
+/// Teto padrão seguro do envelope cifrado do cofre (10 MiB, alinhado a
+/// `ServerConfig::DEFAULT_MAX_STATE_BYTES` e estritamente abaixo de
+/// [`MAX_ENVELOPE_BYTES`]).
+pub const DEFAULT_MAX_VAULT_ENVELOPE_BYTES: usize = 10 * 1024 * 1024;
 /// Limite de linhas mantidas na trilha de auditoria do cofre.
 pub const MAX_AUDIT_ENTRIES: usize = 1000;
 const MAX_AUDIT_FILE_BYTES: usize = 2 * 1024 * 1024;
@@ -62,6 +68,9 @@ pub enum VaultError {
     /// Envelope pertence a outro workspace (HTTP 403).
     #[error("Cofre de credenciais incompatível com o workspace da sessão.")]
     WorkspaceMismatch,
+    /// Envelope do cofre excedeu o teto seguro configurado (HTTP 413).
+    #[error("O cofre de credenciais excedeu o limite seguro de tamanho.")]
+    VaultTooLarge,
     /// Falha interna de E/S ou trava (HTTP 500).
     #[error("Não foi possível acessar o cofre de credenciais.")]
     Io,
@@ -70,23 +79,22 @@ pub enum VaultError {
 /// Metadados públicos de uma credencial judicial (sem PFX, senha, segredo
 /// base32 ou URI `otpauth://`).
 ///
-/// Expõe simultaneamente os nomes esperados pela `atrium-ui` (`oab`, `hasPfx`)
-/// e os nomes de [`atrium_security::CredentialMetadata`] (`oabNumber`,
-/// `hasCertificate`) para manter compatibilidade total entre UI, servidor e
-/// contratos internos.
+/// Emite um único nome por conceito (`oab`, `hasPfx`) — sem duplicar aliases no
+/// mesmo objeto JSON — e aceita `oabNumber`/`hasCertificate` apenas na
+/// desserialização, evitando erros `duplicate field` em consumidores `serde`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublicCredentialMetadata {
     pub id: String,
     pub label: String,
     pub portal: String,
+    #[serde(alias = "oabNumber")]
     pub oab: String,
-    pub oab_number: String,
     pub oab_uf: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub holder_name: Option<String>,
+    #[serde(alias = "hasCertificate")]
     pub has_pfx: bool,
-    pub has_certificate: bool,
     pub has_totp: bool,
     #[serde(skip_serializing_if = "CertificateMetadata::is_empty", default)]
     pub certificate: CertificateMetadata,
@@ -100,12 +108,10 @@ impl From<CredentialMetadata> for PublicCredentialMetadata {
             id: meta.id,
             label: meta.label,
             portal: meta.portal,
-            oab: meta.oab_number.clone(),
-            oab_number: meta.oab_number,
+            oab: meta.oab_number,
             oab_uf: meta.oab_uf,
             holder_name: meta.holder_name,
             has_pfx: meta.has_certificate,
-            has_certificate: meta.has_certificate,
             has_totp: meta.has_totp,
             certificate: meta.certificate,
             created_at: meta.created_at,
@@ -386,6 +392,41 @@ fn parse_certificate_input(
     Ok(Some(credential))
 }
 
+/// Garante permissão `0700` (no Unix) em `data_dir`, `data_dir/workspaces` e
+/// `data_dir/workspaces/<workspaceId>`.
+fn ensure_vault_dirs(data_dir: &Path, workspace_id: &str) -> Result<PathBuf, VaultError> {
+    let dir = workspace_vault_dir(data_dir, workspace_id)?;
+    let workspaces_root = data_dir.join(WORKSPACES_DIR_NAME);
+    ensure_private_dir(data_dir).map_err(|_| VaultError::Io)?;
+    ensure_private_dir(&workspaces_root).map_err(|_| VaultError::Io)?;
+    ensure_private_dir(&dir).map_err(|_| VaultError::Io)?;
+    Ok(dir)
+}
+
+/// Lê no máximo `max_bytes` de um arquivo regular sem TOCTOU entre `stat` e
+/// `read`. Retorna `Ok(None)` se o arquivo não existir e `Err(VaultTooLarge)` se
+/// exceder `max_bytes`.
+fn read_file_bytes_limited(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, VaultError> {
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(VaultError::Io),
+    };
+    let meta = file.metadata().map_err(|_| VaultError::Io)?;
+    if !meta.is_file() {
+        return Err(VaultError::Io);
+    }
+    let mut bytes = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut bytes)
+        .map_err(|_| VaultError::Io)?;
+    if bytes.len() > max_bytes {
+        return Err(VaultError::VaultTooLarge);
+    }
+    Ok(Some(bytes))
+}
+
 /// Serviço thread-safe do cofre de credenciais judiciais.
 ///
 /// Para mutações fora do servidor (ex.: CLI), o chamador deve adquirir
@@ -395,6 +436,7 @@ pub struct JudicialVaultService {
     data_dir: PathBuf,
     key: EncryptionKey,
     clock: Arc<dyn Clock>,
+    max_envelope_bytes: usize,
     lock: Mutex<()>,
 }
 
@@ -402,19 +444,34 @@ impl std::fmt::Debug for JudicialVaultService {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("JudicialVaultService")
             .field("data_dir", &self.data_dir)
+            .field("max_envelope_bytes", &self.max_envelope_bytes)
             .finish_non_exhaustive()
     }
 }
 
 impl JudicialVaultService {
-    /// Cria o serviço com o diretório de dados, chave AES-256-GCM e relógio.
+    /// Cria o serviço com o diretório de dados, chave AES-256-GCM, relógio e
+    /// teto padrão seguro ([`DEFAULT_MAX_VAULT_ENVELOPE_BYTES`]).
     pub fn new(data_dir: impl Into<PathBuf>, key: EncryptionKey, clock: Arc<dyn Clock>) -> Self {
         Self {
             data_dir: data_dir.into(),
             key,
             clock,
+            max_envelope_bytes: DEFAULT_MAX_VAULT_ENVELOPE_BYTES,
             lock: Mutex::new(()),
         }
+    }
+
+    /// Ajusta o teto máximo do envelope cifrado gravado em `upsert`, sempre
+    /// limitado a `1..=MAX_ENVELOPE_BYTES`.
+    pub fn with_max_envelope_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_envelope_bytes = max_bytes.clamp(1, MAX_ENVELOPE_BYTES);
+        self
+    }
+
+    /// Teto configurado para gravação do envelope cifrado em bytes.
+    pub fn max_envelope_bytes(&self) -> usize {
+        self.max_envelope_bytes
     }
 
     fn now_iso(&self) -> String {
@@ -431,15 +488,12 @@ impl JudicialVaultService {
     ) -> Result<(JudicialCredentialVault, bool), VaultError> {
         let valid_ws = normalize_workspace(workspace_id)?;
         let path = vault_file_path(&self.data_dir, &valid_ws)?;
-        match fs::metadata(&path) {
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let empty = JudicialCredentialVault::new(&valid_ws).map_err(map_security_error)?;
-                return Ok((empty, false));
-            }
-            Err(_) => return Err(VaultError::Io),
-        }
-        let envelope = load_credential_envelope_file(&path).map_err(map_security_error)?;
+        let Some(bytes) = read_file_bytes_limited(&path, MAX_ENVELOPE_BYTES)? else {
+            let empty = JudicialCredentialVault::new(&valid_ws).map_err(map_security_error)?;
+            return Ok((empty, false));
+        };
+        let envelope =
+            JudicialCredentialEnvelope::from_json_bytes(&bytes).map_err(map_security_error)?;
         let vault = JudicialCredentialVault::open(&envelope, &self.key, &valid_ws)
             .map_err(map_security_error)?;
         Ok((vault, true))
@@ -450,14 +504,19 @@ impl JudicialVaultService {
         workspace_id: &str,
         vault: &JudicialCredentialVault,
         updated_at: &str,
+        max_bytes: usize,
     ) -> Result<(), VaultError> {
-        let dir = workspace_vault_dir(&self.data_dir, workspace_id)?;
-        ensure_private_dir(&dir).map_err(|_| VaultError::Io)?;
-        let path = dir.join(VAULT_FILE_NAME);
+        let path = vault_file_path(&self.data_dir, workspace_id)?;
         let envelope = vault
             .seal(&self.key, updated_at)
             .map_err(map_security_error)?;
-        save_credential_envelope_file(&path, &envelope).map_err(map_security_error)?;
+        let bytes = envelope.to_json_bytes().map_err(map_security_error)?;
+        let effective_limit = max_bytes.min(MAX_ENVELOPE_BYTES);
+        if bytes.len() > effective_limit {
+            return Err(VaultError::VaultTooLarge);
+        }
+        ensure_vault_dirs(&self.data_dir, workspace_id)?;
+        atomic_write_bytes(&path, &bytes).map_err(|_| VaultError::Io)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -484,8 +543,7 @@ impl JudicialVaultService {
         workspace_id: &str,
         steps: &BTreeMap<String, u64>,
     ) -> Result<(), VaultError> {
-        let dir = workspace_vault_dir(&self.data_dir, workspace_id)?;
-        ensure_private_dir(&dir).map_err(|_| VaultError::Io)?;
+        let dir = ensure_vault_dirs(&self.data_dir, workspace_id)?;
         let path = dir.join(VAULT_TOTP_STATE_FILE_NAME);
         let bytes = serde_json::to_vec_pretty(steps).map_err(|_| VaultError::Io)?;
         atomic_write_bytes(&path, &bytes).map_err(|_| VaultError::Io)
@@ -496,8 +554,7 @@ impl JudicialVaultService {
         workspace_id: &str,
         entry: VaultAuditEntry,
     ) -> Result<(), VaultError> {
-        let dir = workspace_vault_dir(&self.data_dir, workspace_id)?;
-        ensure_private_dir(&dir).map_err(|_| VaultError::Io)?;
+        let dir = ensure_vault_dirs(&self.data_dir, workspace_id)?;
         let path = dir.join(VAULT_AUDIT_FILE_NAME);
         let existing =
             read_to_string_limited(&path, MAX_AUDIT_FILE_BYTES).map_err(|_| VaultError::Io)?;
@@ -668,7 +725,7 @@ impl JudicialVaultService {
         vault
             .save(credential, &now_iso)
             .map_err(map_security_error)?;
-        self.save_vault_locked(&valid_ws, &vault, &now_iso)?;
+        self.save_vault_locked(&valid_ws, &vault, &now_iso, self.max_envelope_bytes)?;
         if steps_dirty {
             self.save_totp_steps_locked(&valid_ws, &steps)?;
         }
@@ -708,7 +765,7 @@ impl JudicialVaultService {
             return Ok(false);
         }
         let now_iso = self.now_iso();
-        self.save_vault_locked(&valid_ws, &vault, &now_iso)?;
+        self.save_vault_locked(&valid_ws, &vault, &now_iso, MAX_ENVELOPE_BYTES)?;
         let mut steps = self.load_totp_steps_locked(&valid_ws)?;
         if steps.remove(&existing.id).is_some() {
             self.save_totp_steps_locked(&valid_ws, &steps)?;
@@ -917,5 +974,46 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let svc = JudicialVaultService::new(temp.path(), key, Arc::new(SystemClock));
         assert!(svc.list("ws-default").expect("lista vazia").is_empty());
+    }
+
+    #[test]
+    fn metadados_publicos_sem_campos_duplicados_e_leitura_limitada() {
+        let meta = PublicCredentialMetadata {
+            id: "cred-1".to_string(),
+            label: "TJRS".to_string(),
+            portal: "tjrs".to_string(),
+            oab: "000123".to_string(),
+            oab_uf: "RS".to_string(),
+            holder_name: None,
+            has_pfx: true,
+            has_totp: false,
+            certificate: CertificateMetadata::default(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+        let value = serde_json::to_value(&meta).expect("serializa");
+        assert_eq!(value.get("oab").and_then(|v| v.as_str()), Some("000123"));
+        assert!(value.get("oabNumber").is_none());
+        assert_eq!(value.get("hasPfx").and_then(|v| v.as_bool()), Some(true));
+        assert!(value.get("hasCertificate").is_none());
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let file = temp.path().join("grande.json");
+        fs::write(&file, vec![b'a'; 64]).expect("grava");
+        assert!(matches!(
+            read_file_bytes_limited(&file, 32),
+            Err(VaultError::VaultTooLarge)
+        ));
+        assert_eq!(
+            read_file_bytes_limited(&file, 64)
+                .expect("dentro do limite")
+                .expect("presente")
+                .len(),
+            64
+        );
+        let key = EncryptionKey::from_base64(SYNTHETIC_KEY).expect("chave");
+        let svc = JudicialVaultService::new(temp.path(), key, Arc::new(SystemClock))
+            .with_max_envelope_bytes(MAX_ENVELOPE_BYTES.saturating_add(1024));
+        assert_eq!(svc.max_envelope_bytes(), MAX_ENVELOPE_BYTES);
     }
 }

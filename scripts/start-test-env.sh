@@ -10,7 +10,7 @@
 #   --port <PORTA>  Porta TCP em 127.0.0.1 (padrão: 4179)
 #   --no-build      Reaproveita target/debug/atrium-server se já compilado
 #   --init-only     Cria o diretório 0700 e o arquivo 0600 de chaves sem subir o servidor
-#   --clean|--wipe  Encerra (se marcado) e apaga com segurança todo o diretório isolado
+#   --clean|--wipe  Recusa se houver instância ativa (lock) e apaga o diretório isolado
 #   -h, --help      Exibe esta ajuda
 #
 # Segurança:
@@ -37,7 +37,7 @@ Opções:
   --port <PORTA>    Porta TCP em 127.0.0.1 (padrão: 4179)
   --no-build        Não recompila se target/debug/atrium-server já existir
   --init-only       Apenas prepara o diretório 0700 e o arquivo 0600 de chaves
-  --clean, --wipe   Apaga com segurança o diretório isolado e suas chaves
+  --clean, --wipe   Recusa se houver instância ativa (lock) e apaga o diretório isolado
   -h, --help        Exibe esta ajuda
 
 As chaves nunca são exibidas no terminal; ficam apenas em <DIR>/env.sh (modo 0600).
@@ -83,8 +83,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-[[ "$PORT" =~ ^[0-9]+$ ]] && (( PORT >= 1 && PORT <= 65535 )) \
+[[ -n "$ENV_DIR" ]] || die "--dir não pode ser vazio."
+
+[[ "$PORT" =~ ^[0-9]+$ ]] && (( 10#$PORT >= 1 && 10#$PORT <= 65535 )) \
   || die "porta inválida: '$PORT' (use 1..65535)."
+PORT="$((10#$PORT))"
 
 resolve_abs() {
   if command -v readlink >/dev/null 2>&1; then
@@ -96,15 +99,36 @@ resolve_abs() {
   fi
 }
 
+compute_lock_file() {
+  local data_dir="$1"
+  local hash=""
+  if command -v sha256sum >/dev/null 2>&1; then
+    hash="$(printf '%s' "$data_dir" | sha256sum | cut -c1-16)"
+  elif command -v openssl >/dev/null 2>&1; then
+    hash="$(printf '%s' "$data_dir" | openssl dgst -sha256 | awk '{print substr($NF, 1, 16)}')"
+  elif command -v python3 >/dev/null 2>&1; then
+    hash="$(python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:16])' "$data_dir")"
+  fi
+  if [[ -n "$hash" ]]; then
+    local tmp_base="${TMPDIR:-/tmp}"
+    tmp_base="${tmp_base%/}"
+    printf '%s/atrium-instance-%s.lock\n' "$tmp_base" "$hash"
+  fi
+}
+
 REPO_ABS="$(resolve_abs "$REPO_ROOT")"
 TARGET_ABS="$(resolve_abs "$ENV_DIR")"
+HOME_ABS=""
+if [[ -n "${HOME:-}" ]]; then
+  HOME_ABS="$(resolve_abs "$HOME")"
+fi
 
-if [[ -z "$TARGET_ABS" || "$TARGET_ABS" == "/" || "$TARGET_ABS" == "/tmp" || "$TARGET_ABS" == "/home" || "$TARGET_ABS" == "${HOME:-}" ]]; then
+if [[ -z "$TARGET_ABS" || "$TARGET_ABS" == "/" || "$TARGET_ABS" == "/tmp" || "$TARGET_ABS" == "/var/tmp" || "$TARGET_ABS" == "/home" || ( -n "$HOME_ABS" && "$TARGET_ABS" == "$HOME_ABS" ) ]]; then
   die "diretório inseguro recusado: '$TARGET_ABS'."
 fi
 
-if [[ "$TARGET_ABS" == "$REPO_ABS" || "$TARGET_ABS" == "$REPO_ABS/"* ]]; then
-  die "o diretório isolado deve ficar fora do repositório git ('$REPO_ABS')."
+if [[ "$TARGET_ABS" == "$REPO_ABS" || "$TARGET_ABS" == "$REPO_ABS/"* || "$REPO_ABS" == "$TARGET_ABS/"* ]]; then
+  die "o diretório isolado deve ficar fora do repositório git e não pode ser ancestral dele ('$REPO_ABS')."
 fi
 
 if [[ "$MODE" == "wipe" ]]; then
@@ -114,6 +138,15 @@ if [[ "$MODE" == "wipe" ]]; then
   fi
   if [[ ! -f "$TARGET_ABS/$MARKER_FILE" ]]; then
     die "recusando remover '$TARGET_ABS': marcador $MARKER_FILE ausente."
+  fi
+  LOCK_FILE="$(compute_lock_file "$TARGET_ABS/data")"
+  if [[ -n "$LOCK_FILE" && -f "$LOCK_FILE" ]]; then
+    LOCK_PID="$(tr -d '[:space:]' < "$LOCK_FILE" 2>/dev/null || true)"
+    if [[ "$LOCK_PID" =~ ^[0-9]+$ ]] && (( 10#$LOCK_PID > 0 )); then
+      if [[ -d "/proc/$LOCK_PID" ]] || kill -0 "$LOCK_PID" 2>/dev/null; then
+        die "recusando remover '$TARGET_ABS': instância ativa (PID $LOCK_PID) detectada em $LOCK_FILE. Encerre o servidor antes."
+      fi
+    fi
   fi
   rm -rf -- "$TARGET_ABS"
   echo "Ambiente isolado removido com segurança: $TARGET_ABS"

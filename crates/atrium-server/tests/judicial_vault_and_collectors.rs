@@ -313,13 +313,39 @@ async fn crud_completo_do_cofre_cifrado_0600_totp_antireplay_e_auditoria_sem_seg
         .to_string();
     assert_eq!(cred_json["credential"]["portal"], "tjrs");
     assert_eq!(cred_json["credential"]["oab"], "000000");
-    assert_eq!(cred_json["credential"]["oabNumber"], "000000");
+    assert!(
+        cred_json["credential"].get("oabNumber").is_none(),
+        "oabNumber duplicado quebra consumidores serde(alias)"
+    );
     assert_eq!(cred_json["credential"]["oabUf"], "RS");
     assert_eq!(cred_json["credential"]["hasPfx"], true);
-    assert_eq!(cred_json["credential"]["hasCertificate"], true);
+    assert!(
+        cred_json["credential"].get("hasCertificate").is_none(),
+        "hasCertificate duplicado quebra consumidores serde(alias)"
+    );
     assert_eq!(cred_json["credential"]["hasTotp"], true);
 
-    // Verifica arquivo cifrado em disco e permissão 0600 (diretório 0700).
+    // Contrato espelho com serde(alias) (como atrium-ui@017cb74): não pode dar duplicate field.
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct AliasUiCredentialMetadata {
+        id: String,
+        #[serde(default, alias = "oabNumber")]
+        oab: String,
+        #[serde(default, alias = "hasCertificate")]
+        has_pfx: bool,
+        #[serde(default)]
+        has_totp: bool,
+    }
+    let parsed_post: AliasUiCredentialMetadata =
+        serde_json::from_value(cred_json["credential"].clone())
+            .expect("POST deve desserializar em struct com alias sem duplicate field");
+    assert_eq!(parsed_post.id, cred_id);
+    assert_eq!(parsed_post.oab, "000000");
+    assert!(parsed_post.has_pfx);
+    assert!(parsed_post.has_totp);
+
+    // Verifica arquivo cifrado em disco e permissão 0600 (data_dir, workspaces e ws-default 0700).
     let vault_path = vault_file_path(&data_dir, "ws-default").expect("vault path");
     assert!(vault_path.is_file());
     let vault_disk = fs::read_to_string(&vault_path).expect("ler cofre");
@@ -332,23 +358,36 @@ async fn crud_completo_do_cofre_cifrado_0600_totp_antireplay_e_auditoria_sem_seg
             .permissions()
             .mode()
             & 0o777;
-        let dir_mode = fs::metadata(vault_path.parent().expect("dir"))
+        let ws_dir = vault_path.parent().expect("dir");
+        let workspaces_dir = ws_dir.parent().expect("workspaces dir");
+        let dir_mode = fs::metadata(ws_dir).expect("stat").permissions().mode() & 0o777;
+        let workspaces_mode = fs::metadata(workspaces_dir)
             .expect("stat")
             .permissions()
             .mode()
             & 0o777;
+        let data_mode = fs::metadata(&data_dir).expect("stat").permissions().mode() & 0o777;
         assert_eq!(file_mode, 0o600);
         assert_eq!(dir_mode, 0o700);
+        assert_eq!(workspaces_mode, 0o700);
+        assert_eq!(data_mode, 0o700);
     }
 
-    // GET lista apenas metadados redigidos.
+    // GET lista apenas metadados redigidos e compatíveis com serde(alias).
     let listed = get(&router, "/api/judicial/credentials", Some(&admin.cookie)).await;
     assert_eq!(listed.status, StatusCode::OK);
     assert_no_secrets(&listed.text(), "GET list", &[&initial_code]);
-    assert_eq!(
-        listed.json()["credentials"].as_array().expect("arr").len(),
-        1
-    );
+    let listed_items = listed.json()["credentials"]
+        .as_array()
+        .expect("arr")
+        .clone();
+    assert_eq!(listed_items.len(), 1);
+    let parsed_get: AliasUiCredentialMetadata = serde_json::from_value(listed_items[0].clone())
+        .expect("GET deve desserializar em struct com alias sem duplicate field");
+    assert_eq!(parsed_get.id, cred_id);
+    assert_eq!(parsed_get.oab, "000000");
+    assert!(parsed_get.has_pfx);
+    assert!(parsed_get.has_totp);
 
     // Anti-replay: o código consumido no cadastro é recusado em /totp/verify.
     let replay_initial = send_json_with_session(
@@ -1245,4 +1284,149 @@ async fn diagnose_eproc_captcha_e_pje_login_e_domicilio_sem_sessao() {
     .await;
     assert_eq!(dj.json()["status"], "config_missing");
     assert_eq!(dj.json()["ok"], false);
+}
+
+#[tokio::test]
+async fn rejeita_envelope_acima_do_teto_com_413_sem_corromper_cofre() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("data_dir");
+    let config = test_config(&data_dir, &temp.path().join("ui"));
+    let clock = Arc::new(ManualClock::new(1_760_000_040_000));
+    let repository = StorageStateRepository::new(
+        &config.data_dir,
+        config.encryption_key().expect("chave storage"),
+        config.version.clone(),
+        Default::default(),
+    )
+    .expect("storage");
+    repository.init().expect("init");
+    let auth = SecurityAuthService::new(
+        &config.data_dir,
+        config.encryption_key().expect("chave auth"),
+        config
+            .session_secret_bytes()
+            .map(Vec::from)
+            .unwrap_or_else(|| atrium_security::random_bytes(48)),
+        clock.clone(),
+    )
+    .expect("auth");
+    // Teto reduzido para exercitar a recusa 413 antes de gravar sem alocar >64 MiB.
+    let vault = JudicialVaultService::new(
+        &config.data_dir,
+        config.encryption_key().expect("chave vault"),
+        clock.clone(),
+    )
+    .with_max_envelope_bytes(2048);
+    let router = build_router_with_ports_and_judicial(
+        config,
+        Arc::new(repository),
+        Arc::new(auth),
+        Arc::new(CoreStateValidator),
+        clock,
+        Some(Arc::new(vault)),
+        Arc::new(CollectorRuntime::default()),
+    );
+    let admin = setup_admin(&router).await;
+
+    // 1. Primeira credencial cabe com folga no teto de 2048 bytes.
+    let first = send_json_with_session(
+        &router,
+        "POST",
+        "/api/judicial/credentials",
+        &admin,
+        &[],
+        Some(json!({
+            "label": "Credencial Inicial",
+            "portal": "tjrs",
+            "oab": "000000",
+            "oabUf": "RS",
+            "pfxBase64": base64_encode(SYNTHETIC_PFX_BYTES),
+            "certificatePassword": SYNTHETIC_PFX_PASSWORD,
+        })),
+    )
+    .await;
+    assert_eq!(first.status, StatusCode::CREATED, "{}", first.text());
+    let first_id = first.json()["credential"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    let vault_path = vault_file_path(&data_dir, "ws-default").expect("vault path");
+    let snapshot_before = fs::read(&vault_path).expect("ler cofre");
+    assert!(snapshot_before.len() <= 2048);
+
+    // 2. Segunda credencial excederia o teto -> 413 VAULT_TOO_LARGE antes de gravar.
+    let large_pfx = vec![b'P'; 2048];
+    let rejected = send_json_with_session(
+        &router,
+        "POST",
+        "/api/judicial/credentials",
+        &admin,
+        &[],
+        Some(json!({
+            "label": "Credencial Grande",
+            "portal": "eproc",
+            "oab": "000001",
+            "oabUf": "RS",
+            "pfxBase64": base64_encode(&large_pfx),
+            "certificatePassword": SYNTHETIC_PFX_PASSWORD,
+        })),
+    )
+    .await;
+    assert_eq!(
+        rejected.status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "{}",
+        rejected.text()
+    );
+    assert_eq!(rejected.json()["code"], "VAULT_TOO_LARGE");
+    assert_no_secrets(&rejected.text(), "413 VAULT_TOO_LARGE", &[]);
+
+    // 3. Atualização da primeira credencial também é recusada com 413 se estourar o teto.
+    let rejected_update = send_json_with_session(
+        &router,
+        "POST",
+        "/api/judicial/credentials",
+        &admin,
+        &[],
+        Some(json!({
+            "id": first_id,
+            "label": "Credencial Inicial",
+            "portal": "tjrs",
+            "oab": "000000",
+            "oabUf": "RS",
+            "pfxBase64": base64_encode(&large_pfx),
+            "certificatePassword": SYNTHETIC_PFX_PASSWORD,
+        })),
+    )
+    .await;
+    assert_eq!(rejected_update.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(rejected_update.json()["code"], "VAULT_TOO_LARGE");
+
+    // 4. O arquivo em disco permanece intacto e o cofre segue legível e removível.
+    assert_eq!(fs::read(&vault_path).expect("ler cofre"), snapshot_before);
+    let listed = get(&router, "/api/judicial/credentials", Some(&admin.cookie)).await;
+    assert_eq!(listed.status, StatusCode::OK);
+    let items = listed.json()["credentials"]
+        .as_array()
+        .expect("arr")
+        .clone();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], first_id);
+
+    let deleted = send(
+        &router,
+        "DELETE",
+        &format!("/api/judicial/credentials/{first_id}"),
+        &[
+            ("cookie".to_string(), admin.cookie.clone()),
+            ("x-csrf-token".to_string(), admin.csrf.clone()),
+        ],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.text());
+    let after = get(&router, "/api/judicial/credentials", Some(&admin.cookie)).await;
+    assert_eq!(after.json()["credentials"], json!([]));
 }
