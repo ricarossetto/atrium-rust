@@ -24,9 +24,25 @@
 //! chamadas no mesmo processo). No Linux a vida do PID é verificada por
 //! `/proc/<pid>`; em outros Unix há fallback `kill -0`; nas demais
 //! plataformas a verificação falha fechada (considera vivo).
+//!
+//! Riscos operacionais conhecidos (herdados do Senda, documentados em
+//! `docs/API.md`):
+//! - processo zumbi no Linux continua existindo em `/proc/<pid>` e é tratado
+//!   como vivo (fail-closed); exige limpeza manual do lock após colher o zumbi;
+//! - se o processo cair entre criar `<lock>.takeover` e removê-lo, o diretório
+//!   fica órfão e os boots seguintes falham fechados (`InstanceLockUnavailable`)
+//!   após as tentativas; o Senda tem o mesmo comportamento e a limpeza é
+//!   manual (`rm -rf <lock>.takeover`) depois de confirmar que não há instância
+//!   em recuperação;
+//! - no Windows `process_is_alive` é fail-closed (não recupera lock órfão);
+//! - em Unix não-Linux o fallback usa o comando externo `kill -0` do `PATH`;
+//! - em Linux com `/proc` oculto (`hidepid=2`) um PID de outro usuário pode
+//!   aparecer como inexistente; o arquivo 0600 normalmente impede a leitura e
+//!   o caminho vira `InstanceLockUnverifiable` (fail-closed).
 
 use crate::error::{Result, SecurityError};
 use crate::tokens::{constant_time_eq_str, random_token_base64url, sha256_hex};
+use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
@@ -142,8 +158,7 @@ impl InstanceLockOptions {
 /// Guarda do lock de instância; libera no `Drop` (equivalente ao
 /// `releaseInstanceLock` no `process.on('exit')` do Senda). O servidor deve
 /// chamar [`InstanceLock::release`] em SIGINT/SIGTERM antes de encerrar, se
-/// quiser liberar antes do exit.
-#[derive(Debug)]
+/// quiser liberar antes do exit. `Debug` redige o token local.
 pub struct InstanceLock {
     lock_path: PathBuf,
     takeover_path: PathBuf,
@@ -151,6 +166,20 @@ pub struct InstanceLock {
     owner: String,
     token: String,
     active: bool,
+}
+
+impl fmt::Debug for InstanceLock {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("InstanceLock")
+            .field("lock_path", &self.lock_path)
+            .field("takeover_path", &self.takeover_path)
+            .field("pid", &self.pid)
+            .field("owner", &self.owner)
+            .field("token", &"<redigido>")
+            .field("active", &self.active)
+            .finish()
+    }
 }
 
 struct TakeoverGuard {
@@ -480,6 +509,9 @@ mod tests {
         assert_eq!(lock.pid(), i64::from(std::process::id()));
         assert_eq!(lock.owner(), DEFAULT_OWNER);
         assert_eq!(lock.token().len(), 22); // 16 bytes base64url
+        let debug = format!("{lock:?}");
+        assert!(debug.contains("<redigido>"));
+        assert!(!debug.contains(lock.token()));
         assert!(lock.is_held());
         assert_eq!(lock.lock_path(), lock_path.as_path());
         assert_eq!(
@@ -584,6 +616,33 @@ mod tests {
             assert!(!takeover_path.exists());
         }
         cleanup(&lock_path, &takeover_path);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn zumbi_e_tratado_como_vivo_ate_ser_colhido() {
+        use std::process::Command;
+        let mut child = Command::new("sh").arg("-c").arg("exit 0").spawn().unwrap();
+        let pid = i64::from(child.id());
+        // Espera o processo terminar sem colhê-lo (fica zumbi no /proc).
+        let mut zombie_ready = false;
+        for _ in 0..200 {
+            if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+                if stat.split_whitespace().nth(2) == Some("Z") {
+                    zombie_ready = true;
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if zombie_ready {
+            // Mesmo zumbi é fail-closed (existência em /proc), como o
+            // process.kill(pid, 0) do Senda.
+            assert!(process_is_alive(pid));
+        }
+        let _ = child.wait();
+        // Depois de colhido e reaped, o PID deixa de existir.
+        assert!(!process_is_alive(pid));
     }
 
     #[test]

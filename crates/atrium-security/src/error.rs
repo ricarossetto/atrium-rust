@@ -7,6 +7,12 @@
 
 use thiserror::Error;
 
+/// Código de contrato de rotas de acesso a processo para conflito de revisão
+/// (`REVISION_CONFLICT`, 409). O 409 genérico de `/api/state` no Senda não
+/// devolve código próprio; `SecurityError::error_code()` mantém `None` para
+/// `RevisionConflict` e a rota de processo pode usar esta constante.
+pub const REVISION_CONFLICT_CODE: &str = "REVISION_CONFLICT";
+
 /// Erro retornado pelas primitivas criptográficas, de sessão, RBAC, throttle
 /// e de lock de instância.
 #[derive(Debug, Error)]
@@ -22,7 +28,7 @@ pub enum SecurityError {
     EncryptionFailed,
 
     /// Chave de criptografia fora dos 32 bytes exigidos (`AUTH_ENCRYPTION_KEY`).
-    #[error("A chave de criptografia deve conter exatamente 32 bytes.")]
+    #[error("AUTH_ENCRYPTION_KEY deve conter exatamente 32 bytes em base64.")]
     InvalidEncryptionKey,
 
     /// Segredo de sessão curto demais (mínimo de 32 bytes em base64url).
@@ -142,7 +148,9 @@ impl SecurityError {
     ///
     /// A rota pode devolver `{ "code": ... }` junto da mensagem. Variantes sem
     /// código retornam `None`, como o 409 de proteção do titular sem código
-    /// próprio no Senda.
+    /// próprio no Senda e o 409 de `/api/state` (`RevisionConflict`); rotas de
+    /// acesso a processo podem usar [`REVISION_CONFLICT_CODE`] para o 409 de
+    /// revisão.
     pub fn error_code(&self) -> Option<&'static str> {
         match self {
             SecurityError::RoleEscalation => Some("ROLE_ESCALATION"),

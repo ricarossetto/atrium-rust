@@ -147,6 +147,12 @@ impl TotpReplayGuard {
     /// Verifica o código e, se válido e nunca consumido, registra o passo e
     /// devolve-o. Código inválido ou reapresentado rende o mesmo erro
     /// genérico do Senda, sem distinguir os casos.
+    ///
+    /// O erro é `SecurityError::InvalidInput` (`Código de autenticação
+    /// inválido.`, status 400 na primitiva); a rota de login do Senda devolve
+    /// 401 uniforme `Usuário ou senha inválido.` e as rotas de MFA/step-up
+    /// devolvem 401/403 conforme o fluxo — cabe ao servidor remapear o status
+    /// e a mensagem de fronteira.
     pub fn verify_and_consume(
         &mut self,
         secret_base32: &str,

@@ -2,8 +2,8 @@
 //!
 //! Tamanhos em bytes usados pelo Senda (`lib/security.mjs`/`server.mjs`):
 //! salt e nonce de setup 16/18, CSRF e convites 24, sessão/coletor/reset 32,
-//! dispositivo confiável 48. A revisão do estado é `randomBytes(18)` em
-//! base64url (24 caracteres), distinta a cada gravação.
+//! dispositivo confiável 48 e id de dispositivo 12. A revisão do estado é
+//! `randomBytes(18)` em base64url (24 caracteres), distinta a cada gravação.
 
 use crate::encoding::{base64url_decode, base64url_encode, hex_lower};
 use crate::error::{Result, SecurityError};
@@ -26,6 +26,8 @@ pub const CSRF_TOKEN_BYTES: usize = 24;
 pub const SESSION_TOKEN_BYTES: usize = 32;
 /// Token de dispositivo confiável: 48 bytes.
 pub const TRUSTED_DEVICE_TOKEN_BYTES: usize = 48;
+/// ID aleatório do dispositivo confiável: 12 bytes (16 caracteres base64url).
+pub const TRUSTED_DEVICE_ID_BYTES: usize = 12;
 
 /// Bytes aleatórios de `OsRng`.
 pub fn random_bytes(len: usize) -> Vec<u8> {
@@ -224,8 +226,8 @@ mod tests {
 
     #[test]
     fn token_tamanhos_do_senda() {
-        // 16→22, 18→24, 24→32, 32→43, 48→64 caracteres sem padding.
-        for (bytes, chars) in [(16, 22), (18, 24), (24, 32), (32, 43), (48, 64)] {
+        // 12→16, 16→22, 18→24, 24→32, 32→43, 48→64 caracteres sem padding.
+        for (bytes, chars) in [(12, 16), (16, 22), (18, 24), (24, 32), (32, 43), (48, 64)] {
             let token = random_token_base64url(bytes).unwrap();
             assert_eq!(token.len(), chars, "bytes={bytes}");
             assert!(!token.contains('='));
@@ -287,6 +289,8 @@ mod tests {
             Err(SecurityError::RevisionConflict)
         ));
         assert_eq!(SecurityError::RevisionConflict.status_code(), 409);
+        assert_eq!(SecurityError::RevisionConflict.error_code(), None);
+        assert_eq!(crate::error::REVISION_CONFLICT_CODE, "REVISION_CONFLICT");
 
         // Serialização JSON é apenas o texto base64url.
         let json = serde_json::to_string(&revision).unwrap();

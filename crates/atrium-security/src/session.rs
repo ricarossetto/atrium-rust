@@ -12,7 +12,8 @@
 //!   confiável usa token de 48 bytes guardado como hash, amarrado ao
 //!   `User-Agent` normalizado (primeiros 500 caracteres, depois trim), por
 //!   até 30 dias; a lista persistida retém no máximo 10 dispositivos no total,
-//!   descartando os mais antigos (igual ao `slice(-10)` do Senda);
+//!   descartando os mais antigos (igual ao `slice(-10)` do Senda) — use
+//!   [`add_trusted_device`] para criar+inserir+reter atomicamente;
 //! - step-up de 10 min para operações sensíveis (`stepUpAt`).
 //!
 //! Tempo é sempre parâmetro (`now_ms`, milissegundos Unix), nunca relógio
@@ -26,12 +27,13 @@ use crate::encoding::base64url_encode;
 use crate::error::{Result, SecurityError};
 use crate::tokens::{
     constant_time_eq_str, random_token_base64url, sha256_base64url, CSRF_TOKEN_BYTES,
-    SESSION_TOKEN_BYTES, TRUSTED_DEVICE_TOKEN_BYTES,
+    SESSION_TOKEN_BYTES, TRUSTED_DEVICE_ID_BYTES, TRUSTED_DEVICE_TOKEN_BYTES,
 };
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::HashMap;
+use std::fmt;
 
 /// Validade absoluta da sessão: 8 horas.
 pub const SESSION_MAX_AGE_MS: u64 = 8 * 60 * 60 * 1000;
@@ -53,7 +55,9 @@ pub const LEGACY_SESSION_COOKIE_NAME: &str = "atrium_session";
 pub const TRUSTED_DEVICE_COOKIE_NAME: &str = "keller_trusted";
 
 /// Sessão autenticada (o token em claro nunca é guardado aqui).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `Debug` redige o `csrf_token` para não vazar o segredo em logs.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     /// ID do usuário no workspace (pode ser vazio no usuário mestre legado).
     #[serde(rename = "id", default)]
@@ -98,6 +102,29 @@ pub struct Session {
     /// Marca do último step-up bem-sucedido (ms Unix), se houve.
     #[serde(rename = "stepUpAt", default, skip_serializing_if = "Option::is_none")]
     pub step_up_at_ms: Option<u64>,
+}
+
+impl fmt::Debug for Session {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Session")
+            .field("user_id", &self.user_id)
+            .field("username", &self.username)
+            .field("role", &self.role)
+            .field("office_role_id", &self.office_role_id)
+            .field("workspace_id", &self.workspace_id)
+            .field("permissions", &self.permissions)
+            .field("is_principal", &self.is_principal)
+            .field("team_ids", &self.team_ids)
+            .field("csrf_token", &"<redigido>")
+            .field("created_at_ms", &self.created_at_ms)
+            .field("last_seen_at_ms", &self.last_seen_at_ms)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("mfa_verified", &self.mfa_verified)
+            .field("trusted_device", &self.trusted_device)
+            .field("step_up_at_ms", &self.step_up_at_ms)
+            .finish()
+    }
 }
 
 impl Session {
@@ -158,12 +185,24 @@ impl Default for NewSession {
 }
 
 /// Resultado da criação: token e CSRF em claro (só aqui) + a sessão guardada.
-#[derive(Debug, Clone)]
+///
+/// `Debug` redige o token e delega para o `Debug` redigido de [`Session`].
+#[derive(Clone)]
 pub struct CreatedSession {
     /// Token de sessão em claro (vai no cookie `HttpOnly`).
     pub token: String,
     /// Sessão armazenada.
     pub session: Session,
+}
+
+impl fmt::Debug for CreatedSession {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CreatedSession")
+            .field("token", &"<redigido>")
+            .field("session", &self.session)
+            .finish()
+    }
 }
 
 /// Loja de sessões em memória, chaveada por `sha256(token)`.
@@ -175,9 +214,18 @@ pub struct CreatedSession {
 /// [`SessionStore::restore_snapshot`]. Para o snapshot, cifre `snapshot()` com
 /// `crypto::encrypt_json` e grave em `sessions.snapshot.json` (0600); na
 /// leitura, `crypto::decrypt_json::<Vec<(String, Session)>>` → `restore_snapshot`.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct SessionStore {
     sessions: HashMap<String, Session>,
+}
+
+impl fmt::Debug for SessionStore {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SessionStore")
+            .field("sessions", &self.sessions.len())
+            .finish()
+    }
 }
 
 impl SessionStore {
@@ -342,7 +390,8 @@ pub fn assert_csrf(session: &Session, presented: Option<&str>) -> Result<()> {
 /// ao `User-Agent`, por até 30 dias. Diferença de formato em relação ao
 /// Senda: aqui os instantes são ms Unix (números); lá `createdAt` é ISO 8601
 /// e `expiresAt` é número — o servidor converte na fronteira de `security.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `Debug` redige `token_hash` e `user_agent_hash`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustedDevice {
     /// ID aleatório (12 bytes em base64url no Senda).
     pub id: String,
@@ -365,19 +414,39 @@ pub struct TrustedDevice {
     pub expires_at_ms: u64,
 }
 
-/// Normaliza o `User-Agent` como o Senda: corta em 500 caracteres e depois
-/// remove espaços nas bordas (`String(value).slice(0, 500).trim()`).
+impl fmt::Debug for TrustedDevice {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TrustedDevice")
+            .field("id", &self.id)
+            .field("token_hash", &"<redigido>")
+            .field("user_agent_hash", &"<redigido>")
+            .field("username", &self.username)
+            .field("workspace_id", &self.workspace_id)
+            .field("created_at_ms", &self.created_at_ms)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
+}
+
+/// Normaliza o `User-Agent` como o Senda: corta em 500 unidades UTF-16
+/// (`String(value).slice(0, 500)`) e depois remove espaços nas bordas.
+///
+/// Cortar em unidades UTF-16 preserva a paridade do hash com o Node mesmo
+/// quando há caracteres fora do BMP (emoji) perto do limite; um par substituto
+/// cortado vira U+FFFD, como no encoding UTF-8 do Node.
 pub fn normalize_user_agent(user_agent: &str) -> String {
-    user_agent
-        .chars()
-        .take(500)
-        .collect::<String>()
-        .trim()
-        .to_owned()
+    let units: Vec<u16> = user_agent.encode_utf16().take(500).collect();
+    String::from_utf16_lossy(&units).trim().to_owned()
 }
 
 /// Cria um dispositivo confiável; devolve o token em claro (uma única vez, para
 /// o cookie) e o registro persistível (só hashes).
+///
+/// Esta função não altera a lista persistida. O chamador DEVE inserir o
+/// registro e chamar [`retain_trusted_devices`] (ou usar
+/// [`add_trusted_device`], que faz criação + inserção + retenção de forma
+/// atômica) para garantir a cota global de 10 dispositivos do Senda.
 pub fn create_trusted_device(
     username: &str,
     workspace_id: &str,
@@ -385,7 +454,7 @@ pub fn create_trusted_device(
     now_ms: u64,
 ) -> Result<(String, TrustedDevice)> {
     let token = random_token_base64url(TRUSTED_DEVICE_TOKEN_BYTES)?;
-    let id = random_token_base64url(12)?;
+    let id = random_token_base64url(TRUSTED_DEVICE_ID_BYTES)?;
     let device = TrustedDevice {
         id,
         token_hash: sha256_base64url(token.as_bytes()),
@@ -406,6 +475,22 @@ pub fn retain_trusted_devices(devices: &mut Vec<TrustedDevice>, now_ms: u64) {
         let excess = devices.len() - TRUSTED_DEVICES_MAX;
         devices.drain(0..excess);
     }
+}
+
+/// Cria o dispositivo, insere na lista persistida e aplica expiração + cota
+/// global de forma atômica, reproduzindo `createTrustedDevice` do Senda
+/// (`filter(...).slice(-9)` + `push`). Caminho recomendado para o servidor.
+pub fn add_trusted_device(
+    devices: &mut Vec<TrustedDevice>,
+    username: &str,
+    workspace_id: &str,
+    user_agent: &str,
+    now_ms: u64,
+) -> Result<(String, TrustedDevice)> {
+    let (token, device) = create_trusted_device(username, workspace_id, user_agent, now_ms)?;
+    devices.push(device.clone());
+    retain_trusted_devices(devices, now_ms);
+    Ok((token, device))
 }
 
 /// Localiza o dispositivo confiável para token+UA apresentados, comparando
@@ -503,7 +588,7 @@ pub fn sign_setup_token_with_env_secret(
     payload: &SetupTokenPayload,
 ) -> Result<String> {
     let secret = EncryptionKey::parse_session_secret(session_secret_base64url)?;
-    sign_setup_token(&secret, payload)
+    sign_setup_token(secret.as_slice(), payload)
 }
 
 /// Cabeçalho `Set-Cookie` da sessão, idêntico ao `sessionCookie` do Senda.
@@ -576,6 +661,19 @@ mod tests {
         // O token em claro não aparece na sessão serializada.
         let snapshot_json = serde_json::to_string(&created.session).unwrap();
         assert!(!snapshot_json.contains(&created.token));
+
+        // Debug redigido não vaza token nem CSRF (sessão, criação e loja).
+        let created_debug = format!("{created:?}");
+        assert!(created_debug.contains("<redigido>"));
+        assert!(!created_debug.contains(&created.token));
+        assert!(!created_debug.contains(&created.session.csrf_token));
+        let session_debug = format!("{:?}", created.session);
+        assert!(session_debug.contains("<redigido>"));
+        assert!(!session_debug.contains(&created.session.csrf_token));
+        let store_debug = format!("{store:?}");
+        assert!(store_debug.contains("sessions: 1"));
+        assert!(!store_debug.contains(&created.token));
+        assert!(!store_debug.contains(&created.session.csrf_token));
 
         // Autentica e toca o lastSeen.
         let later = now + 5 * 60 * 1000;
@@ -698,10 +796,22 @@ mod tests {
             device.user_agent_hash,
             sha256_base64url(b"Navegador-Sintetico/1.0")
         );
-        // Normalização corta em 500 e depois faz trim.
+        // Normalização corta em 500 unidades UTF-16 e depois faz trim.
         let long = format!("{}  x", "a".repeat(500));
         assert_eq!(normalize_user_agent(&long).len(), 500);
         assert_eq!(normalize_user_agent("  curto \n"), "curto");
+        // Emoji ocupa 2 unidades UTF-16; o corte em 500 parte o par substituto,
+        // que vira U+FFFD como no encoding UTF-8 do Node.
+        let with_emoji = format!("{}😀x", "a".repeat(499));
+        let normalized_emoji = normalize_user_agent(&with_emoji);
+        assert_eq!(normalized_emoji.chars().count(), 500);
+        assert!(normalized_emoji.ends_with('\u{FFFD}'));
+        assert!(!normalized_emoji.contains('😀'));
+        // Debug do dispositivo redige os hashes.
+        let device_debug = format!("{device:?}");
+        assert!(device_debug.contains("<redigido>"));
+        assert!(!device_debug.contains(&device.token_hash));
+        assert!(!device_debug.contains(&device.user_agent_hash));
 
         let devices = vec![device];
         assert!(find_trusted_device(&devices, &token, "Navegador-Sintetico/1.0", now).is_some());
@@ -735,6 +845,32 @@ mod tests {
         assert!(many.iter().all(|d| d.username == "ana"));
         assert_eq!(many.first().unwrap().created_at_ms, now + 5);
         assert_eq!(many.last().unwrap().created_at_ms, now + 14);
+    }
+
+    #[test]
+    fn add_trusted_device_aplica_cota_global() {
+        let now = 1_700_000_000_000;
+        let mut devices = Vec::new();
+        let mut last_token = String::new();
+        for index in 0..12u64 {
+            let (token, device) =
+                add_trusted_device(&mut devices, "ana", "ws1", "Navegador", now + index * 1000)
+                    .unwrap();
+            assert_eq!(device.id.len(), 16);
+            last_token = token;
+            assert!(devices.len() <= TRUSTED_DEVICES_MAX);
+        }
+        assert_eq!(devices.len(), TRUSTED_DEVICES_MAX);
+        // O mais novo continua na lista e é encontrado pelo token.
+        assert_eq!(devices.last().unwrap().created_at_ms, now + 11_000);
+        assert!(find_trusted_device(&devices, &last_token, "Navegador", now + 12_000).is_some());
+        // Dispositivos expirados são descartados na próxima criação.
+        devices[0].expires_at_ms = now;
+        add_trusted_device(&mut devices, "ana", "ws1", "Navegador", now + 13_000).unwrap();
+        assert_eq!(devices.len(), TRUSTED_DEVICES_MAX);
+        assert!(devices
+            .iter()
+            .all(|device| device.expires_at_ms > now + 13_000));
     }
 
     #[test]
