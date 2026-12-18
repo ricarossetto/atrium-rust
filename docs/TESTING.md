@@ -1,0 +1,205 @@
+# Testes e CI — atrium-rust
+
+Este documento explica como rodar a verificação local, o que cada etapa cobre e
+quais são os critérios mínimos de aceitação para integrar o trabalho das frentes
+do port para Rust. Todos os testes usam somente dados sintéticos.
+
+## Pré-requisitos
+
+- Rust stable (`rust-toolchain.toml`) com os componentes `rustfmt` e `clippy` e o
+  alvo `wasm32-unknown-unknown`.
+- `git`, `bash` e `python3` (usados apenas por scripts de CI/QA; o produto final
+  não usa Node/JS).
+- Na VPS, garanta o PATH user-local:
+
+```bash
+export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+```
+
+Se faltar componente ou alvo:
+
+```bash
+rustup component add rustfmt clippy
+rustup target add wasm32-unknown-unknown
+```
+
+## Verificação completa local
+
+```bash
+bash scripts/ci.sh
+```
+
+Etapas executadas, nesta ordem:
+
+| Etapa | Comando | O que verifica |
+|---|---|---|
+| higiene | `bash scripts/check-hygiene.sh` | segredos, arquivos proibidos, binários grandes e termo vetado nos arquivos versionados |
+| fmt | `cargo fmt --all -- --check` | formatação obrigatória do workspace |
+| clippy | `cargo clippy --workspace --all-targets -- -D warnings` | lints em todos os alvos, tratando warning como erro |
+| test | `cargo test --workspace` | testes unitários, de integração e doc-tests do workspace |
+| wasm | `cargo check -p atrium-ui --target wasm32-unknown-unknown` | compilação da UI para WebAssembly |
+
+Opções aceitas por `scripts/ci.sh`:
+
+- `--fast` ou `--no-wasm`: roda higiene, fmt, clippy e testes, sem a checagem
+  WASM (útil em máquina sem o alvo instalado ou para retorno rápido).
+- `--no-hygiene`: pula apenas `scripts/check-hygiene.sh` (use em casos
+  excepcionais, por exemplo fora de um clone git; o normal é manter ligado).
+- `--help`: mostra o uso.
+
+Detalhes de execução:
+
+- O script usa `set -euo pipefail` e encerra com o código da etapa que falhou
+  (uso inválido retorna `2`). Cada etapa imprime um marcador estável
+  `== [etapa:<nome>] ... ==`, também consumido pelo executor do Colab.
+- Se `Cargo.lock` existir, clippy/test/check usam `--locked`; se o lock não
+  existir, rodam sem a opção. `cargo fmt` não aceita `--locked`.
+- Se `CARGO_TARGET_DIR` já estiver definido no ambiente, ele é respeitado; caso
+  contrário, o script exporta `$PWD/target`.
+- Sem `--fast`/`--no-wasm`, se o alvo `wasm32-unknown-unknown` não estiver
+  instalado o script falha com orientação para instalar (não há mais skip
+  silencioso da checagem WASM).
+
+## Higiene do repositório
+
+```bash
+bash scripts/check-hygiene.sh
+```
+
+O script examina apenas arquivos versionados (`git ls-files`) e retorna `0` se
+estiver limpo, `1` se houver violação e `2` em erro de uso/ambiente. Ele falha
+se encontrar:
+
+- `.env` ou `.env.*` versionado;
+- chave/certificado privado com extensão `.pem`, `.key`, `.pfx`, `.p12`, `.p8`,
+  `.jks` ou `.keystore`, ou cabeçalho PEM de chave privada em arquivo texto;
+- arquivo versionado maior que 5 MiB (5.242.880 bytes). **Exceção explícita:**
+  ícones justificados em `desktop/src-tauri/icons/` com extensão `.png`, `.ico`,
+  `.icns`, `.jpg`, `.jpeg` ou `.webp`;
+- diretório `target/` ou `node_modules/` versionado;
+- tokens óbvios em arquivo texto (prefixos conhecidos de GitHub, GitLab, AWS,
+  Google API, Slack, OpenAI, npm, PyPI e JWT);
+- termo proibido derivado da raiz `can[oô]nic` (regex, sem escrever o adjetivo)
+  no conteúdo ou no caminho dos arquivos versionados.
+
+A saída lista os caminhos afetados sem imprimir o conteúdo das linhas
+encontradas, para não vazar segredos em logs. Se um segredo real for detectado,
+remova-o do versionamento, rotacione a credencial e avalie a limpeza do
+histórico; nunca copie `.env`, certificados, dumps ou dados reais para fixtures,
+testes ou logs.
+
+## Testes dos próprios scripts de CI
+
+```bash
+bash scripts/test-ci-scripts.sh
+```
+
+Valida sintaxe shell, `py_compile` do script do Colab, ajuda e argumentos dos
+scripts, dry-run sem chamar o CLI do Colab (inclusive sem o binário instalado),
+validação do JSON de resultado pelo orquestrador (malformado, ausente,
+`ok=false` com `exec rc=0`, `ok=true` sem etapas e caminhos normais),
+encadeamento de etapas do script remoto (bundle sem marcadores, etapa ausente,
+marcador desconhecido, `--fast`, `--no-hygiene`, falha de etapa, ref esperada e
+symlink) e casos de falha/permissão do `check-hygiene.sh` em um repositório git
+temporário.
+
+## CI no GitHub Actions
+
+`.github/workflows/ci.yml` instala a toolchain stable com `rustfmt`, `clippy` e
+`wasm32-unknown-unknown`, valida a sintaxe dos scripts de CI e roda
+`bash scripts/ci.sh` (incluindo a higiene). O runner precisa do checkout git
+completo o bastante para `git ls-files` funcionar (o checkout padrão já atende).
+
+## Colab
+
+Para builds mais pesados (por exemplo Tauri ou validações longas), use uma
+sessão Colab própria já existente e o protocolo de `docs/COLAB.md`. O script
+`scripts/run-colab-rust-ci.sh` apenas orquestra upload, execução, download e
+validação do JSON de resultado; ele não cria nem encerra sessões e nunca toca
+em sessões alheias. Use `--expected-ref <branch|commit>` para garantir que o
+bundle validado está na ref certa, mesmo que o `HEAD` do bundle aponte para
+outra branch.
+
+## Critérios mínimos de aceitação do handoff
+
+Antes de considerar uma frente pronta para integração na `main`, o handoff deve
+comprovar (por testes automatizados e/ou evidência reproduzível em
+`<workspace>/entregas/atrium-rust/`) os itens abaixo. É esperado que cada frente
+detalhe no próprio relatório quais critérios já cobre; os que ainda dependem de
+crate em implementação ficam registrados como lacuna, não como concluídos.
+
+1. **Backup `.atrium-backup` schema 12**
+   - Criar e restaurar backup com formato `atrium-encrypted-backup-v1`, estado
+     cifrado, checksum SHA-256 e validação de `workspaceId`.
+   - Compatibilidade com schema 12 produzido pelo Senda; migrações
+     determinísticas 1→12 com backup pré-migração e recusa a schema futuro
+     (erro 422); recuperação de estado corrompido.
+   - Fixtures sintéticas, sem dados reais.
+
+2. **Privacidade e ausência de automação de ciência/prazo/tarefa**
+   - Publicação particular visível apenas ao dono e que nunca vira pendência de
+     terceiros.
+   - Segredo de justiça mascara nomes; ACL e escopo privado são autoridade do
+     backend.
+   - Tratar publicação não equivale a ciência judicial. Nenhuma criação
+     automática de ciência, prazo fatal ou tarefa por regex/heurística a partir
+     do texto da publicação; prazo só por data declarada pela fonte oficial ou
+     confirmação humana (`auto`/`manual`).
+
+3. **Cálculos sintéticos auditáveis**
+   - Cível/Financeira, Trabalhista, Previdenciário/CNIS e tempo de
+     contribuição com aritmética decimal exata (sem ponto flutuante em
+     dinheiro), datas de calendário, índices e memória de cálculo auditável.
+   - Casos sintéticos e comparação com o oráculo JS quando possível; nunca
+     dados reais de cliente ou segurado.
+
+4. **Parsers judiciais somente leitura (DJEN, eproc, Domicílio etc.)**
+   - DJEN, DataJud, eproc (chave pública), PJe e Domicílio Eletrônico (PDPJ)
+     sem qualquer escrita, ciência, peticionamento ou alteração em portal.
+   - Clientes HTTP com limites, timeouts e retry/backoff quando houver rede;
+     parsers determinísticos e testados com fixtures sintéticas, sem rede nos
+     testes de domínio.
+   - Normalização de CNJ, datas, órgãos e partes; privacidade e segredo de
+     justiça delegados a `atrium-core`.
+
+5. **Servidor: health, version, auth e state**
+   - Rotas `/api/health`, `/api/version`, autenticação/sessão/CSRF e
+     `/api/state` com revisão otimista (conflito 409 sem lost update).
+   - Backend como autoridade para sessão, papel, CSRF, revisão e conteúdo de
+     publicação; CSP, cabeçalhos de segurança e allowlist de estáticos com
+     bloqueio de path traversal (`..`, `data/`, `.env`, `.git/`, `lib/`,
+     `tests/`).
+   - Testes de integração com diretório temporário sintético.
+
+6. **UI WASM**
+   - `cargo check -p atrium-ui --target wasm32-unknown-unknown` (e
+     `cargo test -p atrium-ui` no host) verdes via `scripts/ci.sh`.
+   - Escopo Basic: Dashboard, Processos, Publicações, Tarefas/Kanban, Agenda,
+     Contatos, Cálculos e Integrações/Fontes; estado único/fluxo unidirecional,
+     sem duplicar permissões, prazo ou persistência no cliente.
+   - Falha de rede, 409 e erro de persistência visíveis (nunca mascarados como
+     sucesso); sem Node/JS no produto final; sem emojis, com foco visível e
+     alvos de toque adequados no mobile.
+
+7. **Qualidade transversal**
+   - `bash scripts/ci.sh` e `bash scripts/check-hygiene.sh` verdes.
+   - Sem `unsafe` (`unsafe_code = "forbid"`), sem `unwrap()`/`expect()` em
+     caminho de produção sem justificativa, mensagens e docs em português do
+     Brasil, commits pequenos e revisão independente antes da `main`.
+
+## Lacunas conhecidas desta frente de CI/QA
+
+- Fuzz, benchmarks e property-based testing (proptest) ainda não foram
+  adicionados: dependem dos crates de domínio/parser/criptografia estarem
+  implementados para ter alvos reais.
+- O instalador do `rustup` é baixado de `https://sh.rustup.rs` sem checksum ou
+  assinatura fixada no script (comportamento padrão do rustup); é um risco de
+  cadeia de suprimentos a considerar em endurecimento futuro.
+- As actions do workflow (`actions/checkout`, `dtolnay/rust-toolchain`,
+  `Swatinem/rust-cache`) ainda usam tags/refs móveis; pinar por SHA de commit é
+  uma melhoria progressiva recomendada de cadeia de suprimentos.
+- A revisão independente de código e a validação funcional dos critérios acima
+  continuam sob responsabilidade das frentes de cada crate e do orquestrador;
+  esta frente entrega a infraestrutura de verificação executável.
+- O build Tauri permanece fora do workspace Cargo e só é validado no Colab
+  quando as bibliotecas de sistema estiverem disponíveis.
