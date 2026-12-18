@@ -324,7 +324,7 @@ fn sondagem_api_percorre_estados_sem_fingir_dados_do_servidor() {
         html.contains("As telas operacionais desta entrega continuam exibindo dados sintéticos")
     );
 
-    app.apply_api_error(&ApiError::Forbidden);
+    app.apply_api_error(&ApiError::Forbidden { detail: None });
     assert!(matches!(app.load, LoadState::Error(_)));
     assert!(render_app(&app).contains("403"));
 }

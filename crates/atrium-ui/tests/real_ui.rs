@@ -80,12 +80,12 @@ fn real_app() -> App {
 }
 
 #[test]
-fn estado_real_alimenta_as_oito_telas_e_nao_esconde_item_autorizado() {
+fn estado_real_alimenta_as_oito_telas_e_nao_esconde_item_devolvido_pelo_backend() {
     let mut app = real_app();
     assert_eq!(app.source, DataSource::Api);
     assert_eq!(app.load, LoadState::ApiReady);
-    // O backend é a autoridade: a publicação particular devolvida por ele
-    // aparece mesmo com dono diferente da demonstração.
+    // A UI não replica ACL: exibe o que o backend devolveu. O atrium-server de
+    // referência ainda não projeta o estado por principal (lacuna documentada).
     assert_eq!(app.visible_publications().len(), 1);
     assert_eq!(app.visible_publications()[0].id, "i-real-1");
     // Processo em segredo continua com número visível e nome mascarado.
@@ -227,8 +227,8 @@ fn credenciais_respeitam_papel_e_mapeiam_404_sem_sucesso_ficticio() {
 #[test]
 fn falhas_401_403_404_409_429_viram_estado_duravel_com_fallback_identificado() {
     let cases = [
-        (ApiError::Unauthorized, "401"),
-        (ApiError::Forbidden, "403"),
+        (ApiError::Unauthorized { detail: None }, "401"),
+        (ApiError::Forbidden { detail: None }, "403"),
         (ApiError::NotFound("rota".to_string()), "404"),
         (ApiError::Conflict("revisão 1 x 2".to_string()), "409"),
         (
@@ -252,6 +252,25 @@ fn falhas_401_403_404_409_429_viram_estado_duravel_com_fallback_identificado() {
             "fallback identificado em {marker}"
         );
     }
+}
+
+#[test]
+fn detalhe_do_backend_aparece_em_401_e_403() {
+    let mut app = App::default();
+    app.state_load_failed(&ApiError::Unauthorized {
+        detail: Some("Usuário ou senha inválido.".to_string()),
+    });
+    let html = render_app(&app);
+    assert!(html.contains("Usuário ou senha inválido."));
+    assert!(html.contains("401"));
+
+    let mut app = App::default();
+    app.state_load_failed(&ApiError::Forbidden {
+        detail: Some("Validação de segurança da sessão ausente ou inválida.".to_string()),
+    });
+    let html = render_app(&app);
+    assert!(html.contains("Validação de segurança da sessão ausente ou inválida."));
+    assert!(html.contains("403"));
 }
 
 #[test]

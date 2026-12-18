@@ -202,7 +202,8 @@ impl AuthUser {
 }
 
 /// Resposta mínima de `/api/auth/status` (somente leitura de sessão).
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// `Debug` redige o token CSRF (nunca imprimir segredo de sessão).
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthStatus {
     pub authenticated: bool,
@@ -218,8 +219,25 @@ pub struct AuthStatus {
     pub trusted_device: Option<bool>,
 }
 
+impl std::fmt::Debug for AuthStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthStatus")
+            .field("authenticated", &self.authenticated)
+            .field("configured", &self.configured)
+            .field("user", &self.user)
+            .field(
+                "csrf_token",
+                &self.csrf_token.as_ref().map(|_| "[redigido]"),
+            )
+            .field("mfa_required", &self.mfa_required)
+            .field("trusted_device", &self.trusted_device)
+            .finish()
+    }
+}
+
 /// Resposta de login/setup/logout (campos extras são ignorados).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+/// `Debug` redige o token CSRF e os códigos de recuperação.
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuthSessionResponse {
     #[serde(default)]
@@ -238,6 +256,47 @@ pub struct AuthSessionResponse {
     pub recovery_codes: Vec<String>,
     #[serde(default)]
     pub message: Option<String>,
+}
+
+impl std::fmt::Debug for AuthSessionResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthSessionResponse")
+            .field("ok", &self.ok)
+            .field("authenticated", &self.authenticated)
+            .field(
+                "csrf_token",
+                &self.csrf_token.as_ref().map(|_| "[redigido]"),
+            )
+            .field("user", &self.user)
+            .field("mfa_required", &self.mfa_required)
+            .field("trusted_device", &self.trusted_device)
+            .field(
+                "recovery_codes",
+                &format!("[{} código(s) redigido(s)]", self.recovery_codes.len()),
+            )
+            .field("message", &self.message)
+            .finish()
+    }
+}
+
+/// Regra pura: a resposta de login pede segundo fator?
+///
+/// Reconhece somente sinais explícitos do contrato (`mfaRequired: true`,
+/// `requiresMfa: true` ou código conhecido), nunca texto livre adivinhado.
+/// Vale para respostas 2xx de challenge e para erros 401/428.
+pub fn login_requires_mfa(body: &str) -> bool {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .is_some_and(|value| {
+            value.get("mfaRequired").and_then(Value::as_bool) == Some(true)
+                || value.get("requiresMfa").and_then(Value::as_bool) == Some(true)
+                || value
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .is_some_and(|code| {
+                        matches!(code, "MFA_REQUIRED" | "TOTP_REQUIRED" | "MFA_CODE_REQUIRED")
+                    })
+        })
 }
 
 /// Corpo do login (nunca impresso em log; `Debug` redige a senha).
@@ -435,10 +494,10 @@ impl ApiInfo {
 pub enum ApiError {
     /// Servidor inacessível ou resposta ilegível.
     Unavailable(String),
-    /// Sem sessão válida (401).
-    Unauthorized,
-    /// Sem permissão (403).
-    Forbidden,
+    /// Sem sessão válida (401), com a mensagem segura do backend quando houver.
+    Unauthorized { detail: Option<String> },
+    /// Sem permissão (403), com a mensagem segura do backend quando houver.
+    Forbidden { detail: Option<String> },
     /// Rota ou registro ausente (404).
     NotFound(String),
     /// Conflito de revisão (409): outra revisão venceu no servidor.
@@ -454,6 +513,15 @@ pub enum ApiError {
     Server(u16, String),
 }
 
+fn optional_detail(detail: String) -> Option<String> {
+    let trimmed = detail.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 impl ApiError {
     /// Mensagem durável em português, sem prometer sucesso.
     pub fn message(&self) -> String {
@@ -461,12 +529,16 @@ impl ApiError {
             ApiError::Unavailable(detail) => {
                 format!("Não foi possível alcançar o backend. {detail} Nenhum dado foi salvo.")
             }
-            ApiError::Unauthorized => {
-                "Sessão não autenticada (401). Faça login no backend para continuar.".to_string()
-            }
-            ApiError::Forbidden => {
-                "Permissão negada (403). Esta ação exige um papel que você não possui.".to_string()
-            }
+            ApiError::Unauthorized { detail } => match detail {
+                Some(detail) => format!("Sessão não autenticada (401). {detail}"),
+                None => "Sessão não autenticada (401). Faça login no backend para continuar."
+                    .to_string(),
+            },
+            ApiError::Forbidden { detail } => match detail {
+                Some(detail) => format!("Permissão negada (403). {detail}"),
+                None => "Permissão negada (403). Esta ação exige um papel que você não possui."
+                    .to_string(),
+            },
             ApiError::NotFound(detail) => format!(
                 "Recurso não encontrado (404). {} Nada foi presumido como disponível.",
                 detail.trim()
@@ -501,8 +573,8 @@ impl ApiError {
     /// Código HTTP associado, quando houver.
     pub fn status_code(&self) -> Option<u16> {
         match self {
-            ApiError::Unauthorized => Some(401),
-            ApiError::Forbidden => Some(403),
+            ApiError::Unauthorized { .. } => Some(401),
+            ApiError::Forbidden { .. } => Some(403),
             ApiError::NotFound(_) => Some(404),
             ApiError::Conflict(_) => Some(409),
             ApiError::Throttled { .. } => Some(429),
@@ -515,12 +587,16 @@ impl ApiError {
     /// Verdadeiro quando a falha é de sessão (o formulário de acesso deve
     /// continuar disponível).
     pub fn is_auth_failure(&self) -> bool {
-        matches!(self, ApiError::Unauthorized | ApiError::Forbidden)
+        matches!(
+            self,
+            ApiError::Unauthorized { .. } | ApiError::Forbidden { .. }
+        )
     }
 }
 
-/// Mensagem segura de um corpo de erro do backend: usa `message`/`error`
-/// quando existirem e descarta JSON/HTML estranho sem vazar segredos.
+/// Mensagem segura de um corpo de erro do backend: usa `message`/`error`/
+/// `detail` de JSON conhecido; HTML e texto puro não são ecoados (evita
+/// refletir conteúdo arbitrário do servidor na interface).
 pub fn describe_error_body(body: &str) -> String {
     let trimmed = body.trim();
     if trimmed.is_empty() {
@@ -540,7 +616,7 @@ pub fn describe_error_body(body: &str) -> String {
     if trimmed.starts_with('<') {
         return String::new();
     }
-    truncate_chars(trimmed, 300)
+    "O backend respondeu sem detalhe estruturado.".to_string()
 }
 
 /// Mapeia um status HTTP para erro tipado. `None` significa sucesso (2xx).
@@ -557,8 +633,12 @@ pub fn map_status_with_retry_after(
     let detail = describe_error_body(body);
     match status {
         200..=299 => None,
-        401 => Some(ApiError::Unauthorized),
-        403 => Some(ApiError::Forbidden),
+        401 => Some(ApiError::Unauthorized {
+            detail: optional_detail(detail),
+        }),
+        403 => Some(ApiError::Forbidden {
+            detail: optional_detail(detail),
+        }),
         404 => Some(ApiError::NotFound(detail)),
         409 => Some(ApiError::Conflict(detail)),
         429 => Some(ApiError::Throttled {
@@ -1437,22 +1517,25 @@ pub fn parse_state(body: &str) -> Result<LoadedState, ApiError> {
             )));
         }
     }
-    let mut recognized = false;
+    // Mesma fonte para contagem e exibição: `intimations` (oficial) quando tem
+    // itens; senão o legado `publications` (inclusive quando `intimations`
+    // existe vazio). Nenhuma das duas some do reconhecimento do estado.
+    let intimations = json_count("intimations", &value);
+    let legacy_publications = json_count("publications", &value);
+    let publications = match (intimations, legacy_publications) {
+        (Some(count), _) if count > 0 => Some(count),
+        (Some(_), Some(legacy)) => Some(legacy),
+        (Some(count), None) => Some(count),
+        (None, legacy) => legacy,
+    };
     let processes = json_count("processes", &value);
-    let publications = json_count("intimations", &value).or_else(|| {
-        let count = json_count("publications", &value);
-        if count.is_some() {
-            recognized = true;
-        }
-        count
-    });
     let tasks = json_count("tasks", &value);
     let agenda = json_count("agenda", &value);
     let contacts = json_count("contacts", &value);
     let calculations = json_count("calculations", &value);
     let sources = json_count("sources", &value);
-    recognized = recognized
-        || processes.is_some()
+    let recognized = processes.is_some()
+        || publications.is_some()
         || tasks.is_some()
         || agenda.is_some()
         || contacts.is_some()
@@ -1934,8 +2017,14 @@ mod tests {
     fn status_mapeia_erros_honestos() {
         assert_eq!(map_status(200, "ok"), None);
         assert_eq!(map_status(204, ""), None);
-        assert_eq!(map_status(401, ""), Some(ApiError::Unauthorized));
-        assert_eq!(map_status(403, ""), Some(ApiError::Forbidden));
+        assert_eq!(
+            map_status(401, ""),
+            Some(ApiError::Unauthorized { detail: None })
+        );
+        assert_eq!(
+            map_status(403, ""),
+            Some(ApiError::Forbidden { detail: None })
+        );
         assert!(matches!(
             map_status(409, "revisão defasada"),
             Some(ApiError::Conflict(_))
@@ -1965,15 +2054,39 @@ mod tests {
         assert!(throttled.message().contains("429"));
         assert!(throttled.message().contains("30"));
         assert_eq!(throttled.status_code(), Some(429));
+        // 401/403 preservam a mensagem segura do backend (login/CSRF).
+        let unauthorized = map_status(401, r#"{"message":"Usuário ou senha inválido."}"#)
+            .expect("401 com detalhe");
+        assert!(unauthorized
+            .message()
+            .contains("Usuário ou senha inválido."));
+        assert_eq!(unauthorized.status_code(), Some(401));
+        let forbidden = map_status(
+            403,
+            r#"{"message":"Validação de segurança da sessão ausente ou inválida."}"#,
+        )
+        .expect("403 com detalhe");
+        assert!(forbidden
+            .message()
+            .contains("Validação de segurança da sessão"));
         assert!(ApiError::Conflict("x".into()).message().contains("409"));
         assert!(ApiError::Server(503, "fora".into())
             .message()
             .contains("503"));
-        assert!(ApiError::Unauthorized.message().contains("401"));
-        assert!(ApiError::Forbidden.message().contains("403"));
+        assert!(ApiError::Unauthorized { detail: None }
+            .message()
+            .contains("401"));
+        assert!(ApiError::Forbidden { detail: None }
+            .message()
+            .contains("403"));
         assert!(ApiError::NotFound("rota".into()).message().contains("404"));
         // Corpos estranhos não são ecoados em HTML/JSON de erro.
         assert_eq!(describe_error_body("<html>erro</html>"), "");
+        assert_eq!(
+            describe_error_body("texto puro com senha=abc"),
+            "O backend respondeu sem detalhe estruturado."
+        );
+        assert!(!describe_error_body("texto puro com senha=abc").contains("abc"));
         assert_eq!(
             describe_error_body(r#"{"message":"Falha segura."}"#),
             "Falha segura."
@@ -2109,6 +2222,42 @@ mod tests {
             parse_auth_status(r#"{"authenticated":false,"configured":false}"#).expect("mínimo");
         assert!(!minimal.authenticated);
         assert!(minimal.user.is_none());
+    }
+
+    #[test]
+    fn challenge_de_mfa_e_reconhecido_antes_de_tratar_2xx_como_sucesso() {
+        assert!(login_requires_mfa(r#"{"mfaRequired":true}"#));
+        assert!(login_requires_mfa(r#"{"requiresMfa":true}"#));
+        assert!(login_requires_mfa(r#"{"code":"MFA_REQUIRED"}"#));
+        assert!(login_requires_mfa(r#"{"code":"TOTP_REQUIRED"}"#));
+        assert!(!login_requires_mfa(r#"{"mfaRequired":false}"#));
+        assert!(!login_requires_mfa(r#"{"message":"informe o código"}"#));
+        assert!(!login_requires_mfa("não é JSON"));
+        assert!(!login_requires_mfa(""));
+    }
+
+    #[test]
+    fn debug_de_tipos_publicos_redige_csrf_e_recuperacao() {
+        let status = AuthStatus {
+            authenticated: true,
+            configured: Some(true),
+            user: None,
+            csrf_token: Some("CSRF-SECRET".to_string()),
+            mfa_required: None,
+            trusted_device: None,
+        };
+        assert!(!format!("{status:?}").contains("CSRF-SECRET"));
+        assert!(format!("{status:?}").contains("redigido"));
+        let session = AuthSessionResponse {
+            authenticated: true,
+            csrf_token: Some("CSRF-SESSION".to_string()),
+            recovery_codes: vec!["RECOVERY-SECRET".to_string()],
+            ..AuthSessionResponse::default()
+        };
+        let debug = format!("{session:?}");
+        assert!(!debug.contains("CSRF-SESSION"));
+        assert!(!debug.contains("RECOVERY-SECRET"));
+        assert!(debug.contains("1 código(s) redigido(s)"));
     }
 
     #[test]
@@ -2445,6 +2594,42 @@ mod tests {
         assert_eq!(legacy.data.agenda[0].kind, "Compromisso");
         assert_eq!(legacy.data.calculations[0].id, "calc");
         assert_eq!(legacy.data.sources[0].status_label, "Somente leitura");
+    }
+
+    #[test]
+    fn estado_minimo_com_cada_colecao_isolada_e_aceito() {
+        let only_intimations = parse_state(r#"{"intimations":[{"id":"i1"}]}"#)
+            .expect("intimations isoladas é estado válido");
+        assert_eq!(only_intimations.summary.publications, 1);
+        assert_eq!(only_intimations.data.publications.len(), 1);
+        assert_eq!(only_intimations.data.publications[0].id, "i1");
+
+        // `intimations` vazio + legado `publications`: contagem e exibição
+        // usam a mesma fonte (o legado).
+        let legacy = parse_state(r#"{"intimations":[],"publications":[{"id":"p1"}]}"#)
+            .expect("legado publications");
+        assert_eq!(legacy.summary.publications, 1);
+        assert_eq!(legacy.data.publications.len(), 1);
+        assert_eq!(legacy.data.publications[0].id, "p1");
+
+        // Com ambas preenchidas, a oficial vence nas duas etapas.
+        let both = parse_state(r#"{"intimations":[{"id":"i1"}],"publications":[{"id":"p2"}]}"#)
+            .expect("ambas");
+        assert_eq!(both.summary.publications, 1);
+        assert_eq!(both.data.publications.len(), 1);
+        assert_eq!(both.data.publications[0].id, "i1");
+
+        for body in [
+            r#"{"processes":[]}"#,
+            r#"{"tasks":[]}"#,
+            r#"{"agenda":[]}"#,
+            r#"{"contacts":[]}"#,
+            r#"{"calculations":[]}"#,
+            r#"{"sources":[]}"#,
+        ] {
+            assert!(parse_state(body).is_ok(), "coleção isolada: {body}");
+        }
+        assert!(parse_state(r#"{"intimations":"não é array"}"#).is_err());
     }
 
     #[test]

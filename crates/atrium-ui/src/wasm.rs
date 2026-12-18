@@ -23,12 +23,12 @@ use web_sys::{
 };
 
 use crate::api::{
-    build_credential_payload, credential_delete_path, encode_base64, map_status_with_retry_after,
-    parse_auth_session, parse_auth_status, parse_credential_saved, parse_credentials, parse_health,
-    parse_state, ApiError, CredentialPayload, CredentialSecrets, ForgotPasswordRequest,
-    LoginRequest, ResetPasswordRequest, SetupRequest, AUTH_FORGOT_PATH, AUTH_LOGIN_PATH,
-    AUTH_LOGOUT_PATH, AUTH_RESET_PATH, AUTH_SETUP_PATH, AUTH_STATUS_PATH,
-    JUDICIAL_CREDENTIALS_PATH, STATE_PATH,
+    build_credential_payload, credential_delete_path, encode_base64, login_requires_mfa,
+    map_status_with_retry_after, normalize_pfx_file_name, parse_auth_session, parse_auth_status,
+    parse_credential_saved, parse_credentials, parse_health, parse_state, ApiError,
+    CredentialPayload, CredentialSecrets, ForgotPasswordRequest, LoginRequest,
+    ResetPasswordRequest, SetupRequest, AUTH_FORGOT_PATH, AUTH_LOGIN_PATH, AUTH_LOGOUT_PATH,
+    AUTH_RESET_PATH, AUTH_SETUP_PATH, AUTH_STATUS_PATH, JUDICIAL_CREDENTIALS_PATH, STATE_PATH,
 };
 use crate::render::{
     parse_auth_mode, parse_contact_role, parse_publication_filter, parse_screen_key,
@@ -351,30 +351,6 @@ fn input_checked(form: &Element, selector: &str) -> bool {
         .is_some_and(|input| input.checked())
 }
 
-/// Detecta exigência explícita de segundo fator na resposta do login
-/// (`mfaRequired`/`requiresMfa` verdadeiros ou código conhecido). Nunca adivinha
-/// por texto livre.
-fn mfa_required_response(body: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .is_some_and(|value| {
-            value
-                .get("mfaRequired")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-                || value
-                    .get("requiresMfa")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true)
-                || value
-                    .get("code")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|code| {
-                        matches!(code, "MFA_REQUIRED" | "TOTP_REQUIRED" | "MFA_CODE_REQUIRED")
-                    })
-        })
-}
-
 // ---------------------------------------------------------------------------
 // Fluxos assíncronos
 // ---------------------------------------------------------------------------
@@ -419,34 +395,36 @@ async fn run_login(username: String, password: String, code: Option<String>) {
         return;
     };
     match http_request("POST", AUTH_LOGIN_PATH, Some(body), None).await {
-        Ok(outcome) if (200..300).contains(&outcome.status) => {
-            match parse_auth_session(&outcome.body) {
-                Ok(session) => match session.user {
-                    Some(user) => {
-                        let recovery = session.recovery_codes.clone();
-                        with_app(|app| {
-                            app.auth_signed_in(user, session.csrf_token.clone());
-                            if !recovery.is_empty() {
-                                app.set_recovery_codes(recovery);
-                            }
-                        });
-                        load_state().await;
-                    }
-                    None => with_app(|app| {
-                        app.auth_failed(
-                            "O backend autenticou sem devolver o perfil público. Recarregue o status.",
-                        )
-                    }),
-                },
-                Err(error) => with_app(|app| app.auth_failed(error.message())),
-            }
-        }
-        Ok(outcome) if mfa_required_response(&outcome.body) => {
-            with_app(|app| app.auth_requires_totp(&username))
-        }
         Ok(outcome) => {
-            let error = http_error(&outcome);
-            with_app(|app| app.auth_failed(error.message()));
+            // Challenge de segundo fator pode vir com 2xx ou erro: decidir
+            // antes de tratar o status como sucesso.
+            if login_requires_mfa(&outcome.body) {
+                with_app(|app| app.auth_requires_totp(&username));
+            } else if (200..300).contains(&outcome.status) {
+                match parse_auth_session(&outcome.body) {
+                    Ok(session) => match session.user {
+                        Some(user) => {
+                            let recovery = session.recovery_codes.clone();
+                            with_app(|app| {
+                                app.auth_signed_in(user, session.csrf_token.clone());
+                                if !recovery.is_empty() {
+                                    app.set_recovery_codes(recovery);
+                                }
+                            });
+                            load_state().await;
+                        }
+                        None => with_app(|app| {
+                            app.auth_failed(
+                                "O backend respondeu sem o perfil público. Recarregue o status.",
+                            )
+                        }),
+                    },
+                    Err(error) => with_app(|app| app.auth_failed(error.message())),
+                }
+            } else {
+                let error = http_error(&outcome);
+                with_app(|app| app.auth_failed(error.message()));
+            }
         }
         Err(detail) => with_app(|app| {
             app.auth_failed(format!(
@@ -645,6 +623,21 @@ fn spawn_logout() {
 
 // ----- Cofre judicial -----
 
+/// Falha do cofre: 401 encerra a sessão local (a UI não pode continuar
+/// exibindo “Sessão ativa” com credencial inválida); os demais status ficam
+/// duráveis no estado do cofre.
+fn credential_http_failure(outcome: &HttpOutcome) {
+    let error = http_error(outcome);
+    with_app(|app| {
+        if matches!(&error, ApiError::Unauthorized { .. }) {
+            app.session_expired(
+                "A sessão expirou ao acessar o cofre judicial. Entre novamente como administrador.",
+            );
+        }
+        app.credentials_failed(&error);
+    });
+}
+
 async fn load_credentials() {
     let gate = with_app(|app| app.admin_gate());
     if gate != AdminGate::Allowed {
@@ -663,10 +656,7 @@ async fn load_credentials() {
                 Err(error) => with_app(|app| app.credentials_failed(&error)),
             }
         }
-        Ok(outcome) => {
-            let error = http_error(&outcome);
-            with_app(|app| app.credentials_failed(&error));
-        }
+        Ok(outcome) => credential_http_failure(&outcome),
         Err(detail) => with_app(|app| app.credentials_failed(&ApiError::Unavailable(detail))),
     }
     finish_async();
@@ -695,18 +685,32 @@ async fn run_save_credential(payload: CredentialPayload, csrf: Option<String>) {
     .await
     {
         Ok(outcome) if (200..300).contains(&outcome.status) => {
-            saved_ok = true;
-            match parse_credential_saved(&outcome.body) {
-                Ok(saved) => with_app(|app| {
-                    app.credential_submitted(saved.metadata, saved.qr_data_url, saved.otpauth_uri)
-                }),
-                Err(_) => with_app(|app| app.credential_submitted(None, None, None)),
+            if outcome.body.trim().is_empty() {
+                saved_ok = true;
+                with_app(|app| app.credential_submitted(None, None, None));
+            } else {
+                match parse_credential_saved(&outcome.body) {
+                    Ok(saved) => {
+                        saved_ok = true;
+                        with_app(|app| {
+                            app.credential_submitted(
+                                saved.metadata,
+                                saved.qr_data_url,
+                                saved.otpauth_uri,
+                            )
+                        });
+                    }
+                    Err(_) => with_app(|app| {
+                        app.credential_failed(format!(
+                            "O servidor respondeu {} mas o corpo da credencial não pôde ser lido. \
+                             Consulte o cofre antes de repetir o envio.",
+                            outcome.status
+                        ))
+                    }),
+                }
             }
         }
-        Ok(outcome) => {
-            let error = http_error(&outcome);
-            with_app(|app| app.credentials_failed(&error));
-        }
+        Ok(outcome) => credential_http_failure(&outcome),
         Err(detail) => with_app(|app| app.credentials_failed(&ApiError::Unavailable(detail))),
     }
     if saved_ok {
@@ -729,10 +733,7 @@ async fn run_delete_credential(id: String) {
         Ok(outcome) if (200..300).contains(&outcome.status) => {
             with_app(|app| app.credential_deleted(&id));
         }
-        Ok(outcome) => {
-            let error = http_error(&outcome);
-            with_app(|app| app.credentials_failed(&error));
-        }
+        Ok(outcome) => credential_http_failure(&outcome),
         Err(detail) => with_app(|app| app.credentials_failed(&ApiError::Unavailable(detail))),
     }
     finish_async();
@@ -745,11 +746,16 @@ fn spawn_delete_credential(id: String) {
 }
 
 /// Lê o PFX escolhido no seletor de arquivo como bytes e guarda apenas o
-/// base64 em memória; o conteúdo nunca é exibido.
+/// base64 em memória; o conteúdo nunca é exibido. A extensão é validada antes
+/// (o backend continua sendo a autoridade do formato).
 fn handle_pfx_file(input: &HtmlInputElement) {
     let Some(files) = input.files() else { return };
     let Some(file) = files.get(0) else { return };
-    let name = file.name();
+    let Some(name) = normalize_pfx_file_name(&file.name()) else {
+        with_app(|app| app.credential_failed("Selecione um certificado .pfx ou .p12."));
+        render_preserving_focus();
+        return;
+    };
     let promise = web_sys::Blob::array_buffer(file.unchecked_ref::<web_sys::Blob>());
     wasm_bindgen_futures::spawn_local(async move {
         match JsFuture::from(promise).await {

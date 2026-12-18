@@ -1845,6 +1845,7 @@ fn credential_field(
          value=\"{value}\" autocomplete=\"{autocomplete}\" spellcheck=\"false\"{described}>\
          {hint_html}</div>",
         label = escape_html(label),
+        value = escape_html(value),
         name = escape_html(id.trim_start_matches("credential-")),
     )
 }
@@ -2077,13 +2078,6 @@ fn credential_list(app: &App) -> String {
             escape_html(message)
         ),
     };
-    let loaded_ids: String = app
-        .credentials
-        .items()
-        .iter()
-        .map(|item| item.id.clone())
-        .collect::<Vec<_>>()
-        .join(",");
     format!(
         "<section class=\"card credential-vault\" aria-labelledby=\"credential-vault-title\">\
          <h2 id=\"credential-vault-title\">Credenciais no cofre</h2>\
@@ -2091,8 +2085,8 @@ fn credential_list(app: &App) -> String {
          nunca devolve senha, PFX, segredo TOTP ou QR nesta listagem.</p>\
          {items_html}\
          <div class=\"button-row\"><button type=\"button\" id=\"credentials-refresh\" \
-         class=\"button button-secondary\" data-action=\"credentials-refresh\" \
-         data-known=\"{loaded_ids}\">{icon} Consultar cofre</button></div></section>",
+         class=\"button button-secondary\" data-action=\"credentials-refresh\">{icon} Consultar \
+         cofre</button></div></section>",
         icon = icon("refresh"),
     )
 }
@@ -2653,6 +2647,38 @@ mod tests {
         assert!(html.contains("A1 + TOTP"));
         assert!(html.contains("Confirmar remoção"));
         assert!(html.contains("Cancelar"));
+    }
+
+    #[test]
+    fn campos_de_credencial_escapam_html_no_value() {
+        let payload = "x\"><img src=x onerror=alert(1)><input value=\"";
+        let mut app = App::default();
+        app.navigate(Screen::Credenciais);
+        app.credential_draft.label = payload.to_string();
+        app.credential_draft.oab = payload.to_string();
+        app.credential_draft.oab_uf = payload.to_string();
+        let html = render_app(&app);
+        assert!(
+            !html.contains("<img"),
+            "payload de credencial não pode virar tag"
+        );
+        assert!(html.contains("&quot;&gt;&lt;img"));
+        assert!(!html.contains("value=\"x\">"));
+    }
+
+    #[test]
+    fn id_de_credencial_malicioso_e_escapado_na_lista() {
+        let mut app = App::default();
+        app.navigate(Screen::Credenciais);
+        app.credentials_loaded(vec![crate::api::CredentialMetadata {
+            id: "c\"><img src=x onerror=alert(1)>".to_string(),
+            label: "TJRS".to_string(),
+            portal: "tjrs".to_string(),
+            ..crate::api::CredentialMetadata::default()
+        }]);
+        let html = render_app(&app);
+        assert!(!html.contains("<img"), "id do backend não pode virar tag");
+        assert!(html.contains("&quot;&gt;&lt;img"));
     }
 
     #[test]

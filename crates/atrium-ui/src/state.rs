@@ -296,8 +296,9 @@ impl AuthMode {
 /// Campos do formulário de acesso.
 ///
 /// `password`, `confirm_password`, `totp_code`, `new_password` e `reset_token`
-/// são sensíveis: nunca são re-renderizados no HTML e são limpos após o envio.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// são sensíveis: nunca são re-renderizados no HTML, são limpos após o envio e
+/// o `Debug` os redige.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct AuthForm {
     pub username: String,
     pub display_name: String,
@@ -311,6 +312,32 @@ pub struct AuthForm {
     pub identifier: String,
     pub reset_token: String,
     pub new_password: String,
+}
+
+impl std::fmt::Debug for AuthForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthForm")
+            .field("username", &self.username)
+            .field("display_name", &self.display_name)
+            .field("email", &self.email)
+            .field("password", &"[redigida]")
+            .field("confirm_password", &"[redigida]")
+            .field(
+                "totp_code",
+                &if self.totp_code.is_empty() {
+                    "[vazio]"
+                } else {
+                    "[redigido]"
+                },
+            )
+            .field("oab", &self.oab)
+            .field("oab_uf", &self.oab_uf)
+            .field("enable_monitoring", &self.enable_monitoring)
+            .field("identifier", &self.identifier)
+            .field("reset_token", &"[redigido]")
+            .field("new_password", &"[redigida]")
+            .finish()
+    }
 }
 
 impl AuthForm {
@@ -362,7 +389,10 @@ pub enum AdminGate {
 }
 
 /// Estado completo da aplicação (único store da UI).
-#[derive(Debug, Clone)]
+///
+/// `Debug` é redigido para os segredos de sessão (CSRF, códigos de recuperação
+/// e campos sensíveis de [`AuthForm`]); o restante do estado é diagnóstico.
+#[derive(Clone)]
 pub struct App {
     pub screen: Screen,
     pub theme: Theme,
@@ -474,6 +504,35 @@ impl Default for App {
             credential_qr: None,
             credential_otpauth: None,
         }
+    }
+}
+
+impl std::fmt::Debug for App {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("App")
+            .field("screen", &self.screen)
+            .field("theme", &self.theme)
+            .field("source", &self.source)
+            .field("load", &self.load)
+            .field("api", &self.api)
+            .field("auth_checked", &self.auth_checked)
+            .field("auth_configured", &self.auth_configured)
+            .field("auth_user", &self.auth_user)
+            .field("auth_mfa_required", &self.auth_mfa_required)
+            .field("auth_error", &self.auth_error)
+            .field("auth_busy", &self.auth_busy)
+            .field("auth_mode", &self.auth_mode)
+            .field("auth_form", &self.auth_form)
+            .field(
+                "csrf_token",
+                &self.csrf_token.as_ref().map(|_| "[redigido]"),
+            )
+            .field(
+                "recovery_codes",
+                &format!("[{} código(s) redigido(s)]", self.recovery_codes.len()),
+            )
+            .field("credentials", &self.credentials)
+            .finish_non_exhaustive()
     }
 }
 
@@ -805,16 +864,25 @@ impl App {
     pub fn apply_api_error(&mut self, error: &ApiError) {
         match error {
             ApiError::Conflict(detail) => self.report_conflict(detail),
-            ApiError::Unauthorized => self.api_unauthenticated(error.message()),
+            ApiError::Unauthorized { .. } => self.api_unauthenticated(error.message()),
             ApiError::Throttled { .. } => self.report_throttled(&error.message()),
             ApiError::Unavailable(_)
-            | ApiError::Forbidden
+            | ApiError::Forbidden { .. }
             | ApiError::NotFound(_)
             | ApiError::Validation(_)
             | ApiError::Server(_, _) => {
                 self.report_error(&error.message());
             }
         }
+    }
+
+    /// Sessão expirada/recusada: limpa identidade e CSRF em memória sem
+    /// apagar os dados já exibidos (o próximo carregamento revalida).
+    pub fn session_expired(&mut self, detail: impl Into<String>) {
+        let detail = detail.into();
+        self.auth_signed_out(Some(detail.clone()));
+        self.api.authenticated = Some(false);
+        self.api.detail = Some(detail);
     }
 
     /// Garante que a seleção aponte para um item existente.
@@ -842,8 +910,10 @@ impl App {
 
     /// Publicações visíveis para a pessoa usuária atual. Na demonstração,
     /// particulares de terceiros nunca aparecem (reflexo do escopo). Com dados
-    /// reais, o backend já aplicou ACL/escopo: nenhum item devolvido é
-    /// escondido pelo cliente.
+    /// reais, a UI não replica ACL/escopo: exibe o que o backend devolveu. O
+    /// `atrium-server` de referência deste repositório ainda devolve o estado
+    /// bruto, sem projeção por principal; essa lacuna é do servidor e está
+    /// documentada no README e no relatório da entrega.
     pub fn visible_publications(&self) -> Vec<&Publication> {
         self.data
             .publications
@@ -1153,8 +1223,8 @@ impl App {
                 "O servidor ainda não expõe o cofre judicial ({message}). Disponível quando o \
                  servidor integrar o cofre."
             )),
-            ApiError::Forbidden => CredentialsState::Forbidden(message),
-            ApiError::Unauthorized => CredentialsState::Forbidden(format!(
+            ApiError::Forbidden { .. } => CredentialsState::Forbidden(message),
+            ApiError::Unauthorized { .. } => CredentialsState::Forbidden(format!(
                 "{message} Entre novamente como administrador."
             )),
             ApiError::Conflict(_) => CredentialsState::Conflict(message),
@@ -1499,7 +1569,7 @@ mod tests {
 
         app.apply_api_error(&ApiError::Conflict("revisão 3 x 4".to_string()));
         assert!(matches!(app.load, LoadState::Conflict(_)));
-        app.apply_api_error(&ApiError::Unauthorized);
+        app.apply_api_error(&ApiError::Unauthorized { detail: None });
         assert!(matches!(app.load, LoadState::Unauthorized(_)));
         app.apply_api_error(&ApiError::Server(500, "falha".to_string()));
         assert!(matches!(app.load, LoadState::Error(_)));
@@ -1543,7 +1613,7 @@ mod tests {
     #[test]
     fn falha_de_estado_volta_a_demonstracao_com_mensagem_duravel() {
         let mut app = App::default();
-        app.state_load_failed(&ApiError::Forbidden);
+        app.state_load_failed(&ApiError::Forbidden { detail: None });
         assert_eq!(app.source, DataSource::Demo);
         assert!(matches!(app.load, LoadState::Error(_)));
         assert!(app.data.processes.iter().any(|item| item.id == "proc-1"));
@@ -1640,7 +1710,7 @@ mod tests {
                 || debug.contains("404")
         );
 
-        app.credentials_failed(&ApiError::Forbidden);
+        app.credentials_failed(&ApiError::Forbidden { detail: None });
         assert!(matches!(app.credentials, CredentialsState::Forbidden(_)));
         app.credentials_failed(&ApiError::Throttled {
             retry_after: None,
@@ -1680,6 +1750,49 @@ mod tests {
         assert_eq!(app.credential_pending_delete.as_deref(), Some("cred-2"));
         app.credential_deleted("cred-2");
         assert_eq!(app.credentials.items().len(), 1);
+    }
+
+    #[test]
+    fn debug_do_app_e_do_formulario_redige_segredos_de_sessao() {
+        let mut app = App::default();
+        app.auth_form.password = "PASSWORD-SECRET".to_string();
+        app.auth_form.totp_code = "TOTP-SECRET".to_string();
+        app.auth_form.reset_token = "RESET-SECRET".to_string();
+        app.csrf_token = Some("CSRF-SECRET".to_string());
+        app.recovery_codes = vec!["RECOVERY-SECRET".to_string()];
+        let debug = format!("{app:?}");
+        for secret in [
+            "PASSWORD-SECRET",
+            "TOTP-SECRET",
+            "RESET-SECRET",
+            "CSRF-SECRET",
+            "RECOVERY-SECRET",
+        ] {
+            assert!(!debug.contains(secret), "segredo vazou no Debug: {secret}");
+        }
+        assert!(debug.contains("redigid"));
+        let form_debug = format!("{:?}", app.auth_form);
+        assert!(!form_debug.contains("PASSWORD-SECRET"));
+        assert!(!form_debug.contains("TOTP-SECRET"));
+    }
+
+    #[test]
+    fn sessao_expirada_limpa_identidade_e_csrf() {
+        let mut app = App::default();
+        app.auth_signed_in(
+            AuthUser {
+                username: "admin".to_string(),
+                role: "admin".to_string(),
+                ..AuthUser::default()
+            },
+            Some("csrf-em-memoria".to_string()),
+        );
+        assert!(app.is_authenticated());
+        app.session_expired("Sessão expirada no cofre.");
+        assert!(!app.is_authenticated());
+        assert!(app.csrf_token.is_none());
+        assert_eq!(app.admin_gate(), AdminGate::DemoPreview);
+        assert_eq!(app.api.authenticated, Some(false));
     }
 
     #[test]
