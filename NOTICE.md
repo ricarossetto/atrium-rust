@@ -23,8 +23,8 @@ proprietário.
 - O que **não** foi copiado: código Rust, React/TypeScript, shell Tauri, tema,
   assets visuais, esquema de persistência DPAPI, dados de casos privados,
   credenciais e nomes proprietários.
-- O port em JavaScript deste repositório é implementação própria, escrita a
-  partir do contrato observado e verificada contra o oráculo por diferenciação.
+- O port em Rust do oráculo/perfil LC 142 vive em `crates/atrium-calculos` e é
+  verificado contra o fixture sintético por teste (`lc142_oracle`).
 
 O perfil é **convenção comparativa versionada**, não regra universal de cálculo
 previdenciário e não certifica concessão, deficiência, carência jurídica ou
@@ -55,3 +55,37 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+
+## Fontes (UI WASM)
+
+- **Inter** (Inter Project Authors, 2020, https://github.com/rsms/inter) e
+  **Playfair Display** (Playfair Display Project Authors, 2017, https://github.com/clauseggers/Playfair-Display;
+  Reserved Font Name "Playfair Display").
+- Licença: SIL Open Font License 1.1. Textos integrais versionados em
+  `crates/atrium-ui/assets/fonts/OFL-Inter.txt` e
+  `crates/atrium-ui/assets/fonts/OFL-PlayfairDisplay.txt`.
+- Arquivos: `crates/atrium-ui/assets/fonts/*.woff2` (copiados de
+  `Atrium-Senda/assets/fonts/`, mesmo projeto, sem modificação).
+- Detalhes: `crates/atrium-ui/NOTICE.md`.
+
+## Ícones e tela local (UI/desktop)
+
+- Sprite/ícones da UI: `crates/atrium-ui/assets/icons.svg` contém 28 símbolos
+  derivados de `Atrium-Senda/assets/icons/atrium-ui-icons.svg` (mesmo projeto)
+  mais `atrium-icon-emblem`, desenhado para o crate UI. Sem bibliotecas de
+  ícones externas. Detalhes: `crates/atrium-ui/NOTICE.md`.
+- Favicons da UI: `crates/atrium-ui/assets/favicon.ico` e `favicon.svg` são
+  cópias sem alteração de `Atrium-Senda/assets/icons/favicon.ico` e
+  `favicon.svg` (mesmo projeto). Detalhes: `crates/atrium-ui/NOTICE.md`.
+- Ícones desktop: `desktop/src-tauri/icons/*` copiados de
+  `Atrium-Senda/desktop/src-tauri/icons/` (mesmo projeto ATRIUM, arquivos
+  idênticos verificados por comparação byte a byte segundo `desktop/NOTICE.md`).
+- Tela local desktop (`desktop/www/*`) e guardas de processo (`process_guard.rs`,
+  `startup.rs`) adaptados da casca do Senda para o binário `atrium-server`, sem
+  Node e sem dados reais. Detalhes: `desktop/NOTICE.md`.
+
+## Licença do produto
+
+- O ATRIUM Senda e este port `atrium-rust` são licenciados sob
+  **Functional Source License 1.1 (FSL-1.1-ALv2)**. Ver `LICENSE` na raiz.

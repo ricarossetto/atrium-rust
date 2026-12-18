@@ -10,7 +10,8 @@ pronto e o que pertence a outras camadas.
   redefinição de senha e ledger de auditoria ficam fora deste crate.
 - **Dependências:** todas pure Rust (`aes-gcm`, `sha2`, `sha1`, `hmac`,
   `scrypt`, `base64`, `rand`, `subtle`, `serde`, `serde_json`, `thiserror`,
-  `zeroize`; dev: `proptest`, `tempfile`). Nada exige compilador C.
+  `zeroize`, `qrcode` com apenas `std`+`svg`; dev: `proptest`, `tempfile`).
+  Nada exige compilador C.
 - **Sem `unsafe`** (`unsafe_code = "forbid"` no workspace) e sem
   `unwrap()`/`expect()` em caminho de produção.
 
@@ -29,6 +30,7 @@ pronto e o que pertence a outras camadas.
 | RBAC | `rbac` | Pronto: 26 permissões, 9 papéis de fábrica, papéis próprios por workspace, titularidade, escalonamento, Secretaria legada |
 | Throttle persistente | `throttle` | Pronto: 3 barreiras, backoff progressivo, hidratação/serialização e leitura/escrita de `security.json` |
 | Lock de instância | `instance_lock` | Pronto: caminho por hash do data dir, exclusivo, takeover, PID órfão, liberação segura por PID/token; riscos operacionais documentados |
+| Credenciais judiciais | `judicial_credentials` | Pronto: modelo A1/PFX + senha + OAB/UF + TOTP/otpauth, envelope AES-256-GCM vinculado a schema/workspace, cofre por workspace, rotação por re-encrypt, QR SVG puro, redação de segredos |
 | Testes | `src/*` e `tests/*` | Pronto: vetores Node/RFC, tamper/chave errada/nonce, proptest, concorrência, persistência, `Debug` redigido, legado sem `revision`, contrato JSON de backup |
 
 Nada foi feito para rotas HTTP, parsing de cookies/headers, ledger de auditoria,
@@ -132,15 +134,17 @@ Usado por runtime, documentos, e-mail, segredos, IA e cofre judicial:
 { "version": 1, "algorithm": "aes-256-gcm", "encrypted": { ... } }
 ```
 
-O cofre judicial (`lib/judicial/credential-manager.mjs`) grava
-`version: 2`, `algorithm: "aes-256-gcm"`, `updatedAt` ISO e `encrypted`.
-`VersionedEnvelope::with_updated_at(2, payload, "2026-...")` reproduz esse
-formato; `new(1, payload)` omite `updatedAt`; `validate(expected_version)` e
-`decrypt_text/decrypt_bytes` exigem a versão esperada. Ao ler arquivos do
-Senda, o servidor deve passar a versão esperada do arquivo (1 ou 2) e mapear
-`DecryptionFailed` para a mensagem da fronteira (`O conteúdo documental
-criptografado não pôde ser aberto.`, `Falha ao abrir as credenciais judiciais
-criptografadas.`, `O estado criptografado não pôde ser aberto.`).
+O cofre judicial legado do Senda (`lib/judicial/credential-manager.mjs`)
+grava `version: 2`, `algorithm: "aes-256-gcm"`, `updatedAt` ISO e `encrypted`
+e continua legível com `VersionedEnvelope::with_updated_at(2, payload,
+"2026-...")`; `new(1, payload)` omite `updatedAt`; `validate(expected_version)`
+e `decrypt_text/decrypt_bytes` exigem a versão esperada. O módulo novo
+`judicial_credentials` usa um envelope próprio com `schema` e `workspaceId`
+(seção 14) e **não** regrava automaticamente arquivos legados do Senda. Ao
+ler arquivos do Senda, o servidor deve passar a versão esperada do arquivo
+(1 ou 2) e mapear `DecryptionFailed` para a mensagem da fronteira (`O conteúdo
+documental criptografado não pôde ser aberto.`, `Falha ao abrir as credenciais
+judiciais criptografadas.`, `O estado criptografado não pôde ser aberto.`).
 
 ### 4. Documentos, e-mail e arquivos de segredo
 
@@ -151,9 +155,10 @@ criptografadas.`, `O estado criptografado não pôde ser aberto.`).
 - **E-mail/segredos** (`email-service.mjs`, `server.mjs`): mesmo envelope
   versionado 1 com `encrypted` contendo JSON. Use `encrypt_json` /
   `decrypt_json` + `VersionedEnvelope`.
-- **Cofre judicial** (`credential-manager.mjs`): `version: 2` com `updatedAt`;
-  um arquivo por escritório (`judicial-integrations.json`), escrita atômica
-  0600 fica a cargo do chamador (o Senda serializa mutações por arquivo).
+- **Cofre judicial legado** (`credential-manager.mjs`): `version: 2` com
+  `updatedAt`; um arquivo por escritório (`judicial-integrations.json`),
+  escrita atômica 0600 fica a cargo do chamador (o Senda serializa mutações
+  por arquivo). O cofre novo em Rust está na seção 14.
 
 ### 5. Backup `.atrium-backup` (`EncryptedBackup`)
 
@@ -520,6 +525,226 @@ quando `officeRoles` mudar.
     inexistente; o lock 0600 normalmente impede a leitura e o resultado é
     `InstanceLockUnverifiable` (fail-closed).
 
+### 14. Credenciais judiciais (`judicial_credentials`)
+
+Cofre de credenciais judiciais por workspace para o ambiente de testes com
+credenciais reais (item 43): certificado A1/PFX + senha, OAB/UF, nome do
+titular opcional, segredo TOTP e/ou URI `otpauth://`/payload de QR, com
+metadados não sensíveis do certificado. Nenhum certificado, senha ou segredo
+real é embutido no crate: testes usam apenas PFX/senhas/segredos sintéticos.
+
+**Modelo e validação**
+
+- `JudicialCredential` (criado por `JudicialCredential::create(NewJudicialCredential)`):
+  `id`, `label`, `portal`, `oab_number`, `oab_uf`, `holder_name`,
+  `certificate` (`CertificateCredential`), `totp` (`TotpCredential`),
+  `metadata` (`CertificateMetadata`), `created_at` e `updated_at` (ISO 8601).
+  Exige ao menos certificado ou TOTP e normaliza todos os campos na criação,
+  no `save` e ao abrir o envelope.
+- `portal`: allowlist `SUPPORTED_PORTALS = ["domicilio", "eproc", "pje",
+  "tjrs"]`, normalizada para minúsculas; qualquer outro valor é recusado.
+- `oab_number`/`oab_uf`: par opcional (ambos vazios ou ambos preenchidos).
+  Número com 3–12 dígitos após remover espaços/`.`/`-`/`/`; UF em
+  `BRAZILIAN_UFS` (27 unidades). Número `000000` é aceito para dados
+  sintéticos; a UI/servidor decide regras adicionais de negócio.
+- `id`: 1–128 caracteres ASCII alfanuméricos ou `-_.:`, sem espaços nas bordas
+  e sem `.`/`..`; `generate_credential_id()` cria `cred-<12 bytes base64url>`.
+- `label`: 1–120 caracteres sem controle; `holder_name`: até 120 caracteres,
+  vazio vira `None`; `created_at`/`updated_at`: subconjunto estrutural ISO 8601
+  — `YYYY-MM-DD` ou `YYYY-MM-DDTHH:MM:SS[.fração até 9 dígitos][Z|±HH:MM]` —
+  com faixas de mês (1–12), dia (1–31), hora (0–23), minuto/segundo (0–59),
+  ano diferente de zero e até 64 caracteres; não valida calendário real nem
+  fuso/ordenação temporal, e o relógio é fornecido pelo chamador.
+- Limites: PFX não vazio e `<= MAX_PFX_BYTES` (1 MiB); senha até 1024 bytes
+  UTF-8 **sem** byte nulo. Senha vazia é permitida para PFX sem senha; a
+  validação criptográfica do PFX e da senha (sandbox A1) fica no
+  servidor/portal, fora deste crate. Base64 inválido no upload
+  (`CertificateCredential::from_pfx_base64`) é recusado; o tamanho máximo do
+  texto base64 (~4/3 de `MAX_PFX_BYTES` + padding) é pré-checado antes de
+  decodificar.
+- OAB/UF e metadados são publicamente visíveis; `metadata` é
+  `CertificateMetadata` (algoritmo, `not_before`, `not_after`, titular
+  mascarado, emissor, fingerprint SHA-256 mascarado, `has_private_key`),
+  validado em tamanho/conteúdo e nunca contém chave privada.
+
+**Segredos e provas de não vazamento**
+
+- `SecretString` e `SecretBytes` embrulham `Zeroizing<String>`/`Zeroizing<Vec<u8>>`,
+  têm `Debug`/`Display`/`Serialize` como `<redigido>` e comparação em tempo
+  constante (`constant_time_eq`). `CertificateCredential` e `TotpCredential`
+  também redigem `Debug`/`Serialize`; `JudicialCredential` só serializa
+  metadados/booleanos (`hasCertificate`, `hasTotp`) e marcadores redigidos.
+- `JudicialCredentialVault::list_metadata()` devolve somente
+  `CredentialMetadata` (sem PFX, senha, segredo TOTP ou URI com segredo);
+  `Serialize` do cofre usa apenas `workspaceId` + lista de metadados.
+  `Debug` do cofre mostra apenas workspace e quantidade.
+- Mensagens de erro são sanitizadas em pt-BR e não ecoam portal, id, URI,
+  segredo, senha ou conteúdo do PFX. `unwrap`/`expect` não existem no código de
+  produção; `unsafe_code = "forbid"` continua valendo no workspace.
+- Acesso ao segredo é explícito: `CertificateCredential::pfx()`/`password()`,
+  `TotpCredential::secret_base32()`; use somente na fronteira do servidor/sandbox
+  e nunca em logs, estado, resposta de API ou auditoria.
+
+**Envelope e criptografia**
+
+- Formato persistido (`JudicialCredentialEnvelope`):
+
+```json
+{
+  "version": 1,
+  "schema": "atrium-judicial-credentials-v1",
+  "algorithm": "aes-256-gcm",
+  "workspaceId": "ws-...",
+  "updatedAt": "2026-01-01T00:00:00.000Z",
+  "recordId": "cred-...",
+  "encrypted": { "iv": "<base64 12 B>", "tag": "<base64 16 B>", "ciphertext": "<base64>" }
+}
+```
+
+- `recordId` só existe no envelope de registro único (`seal_credential_record`);
+  o cofre (`JudicialCredentialVault::seal`) o omite. `encrypted` é o payload
+  interno do módulo `crypto` (AES-256-GCM com chave de 32 bytes do workspace e
+  nonce novo de `OsRng` em cada selagem; `encrypt_bytes`/`decrypt_bytes`).
+- O texto puro JSON contém `schema`, `workspaceId`, `kind`
+  (`vault`/`credential`), `updatedAt` e `credentials`; no envelope de registro
+  há exatamente uma credencial cujo `id` confere com `recordId`. PFX em base64,
+  senha e segredo/URI TOTP existem apenas dentro do texto cifrado; o buffer
+  descriptografado é `Zeroizing`, os campos sensíveis intermediários são
+  zerados no drop e os temporários internos de normalização/URI TOTP (em
+  `TotpCredential::validate`, `build_otpauth_uri_parts` e helpers de QR) usam
+  `Zeroizing<String>`; as APIs públicas que devolvem `String` de URI/QR ficam
+  sob controle do chamador.
+- `validate_header()` confere versão `1`, schema, algoritmo `aes-256-gcm`,
+  `workspaceId` válido/presente, timestamp, `recordId` e presença dos campos
+  cifrados. Abrir confere o `workspaceId` do cabeçalho contra o workspace
+  esperado **antes** de decifrar (e antes de recusar tipo de envelope
+  cofre/registro, portanto workspace errado sempre vence com
+  `CredentialWorkspaceMismatch`) e confere de novo o `workspaceId`, `schema`,
+  `updatedAt` e `kind` do texto puro. Cofre/registro de outro workspace retorna
+  `SecurityError::CredentialWorkspaceMismatch` (403). Chave errada, tag/IV/
+  ciphertext adulterados ou base64 inválido nos campos cifrados retornam
+  `SecurityError::DecryptionFailed` sem distinguir a etapa. JSON inválido do
+  envelope (`from_json_bytes`/`from_json_str`) e plaintext autenticado porém
+  estruturalmente inválido (JSON inválido, schema/`updatedAt`/`kind`/campos
+  inconsistentes ou `recordId` divergente) retornam
+  `SecurityError::InvalidCredential` (400) com mensagem genérica sem ecoar o
+  conteúdo; versão/algoritmo errados usam
+  `UnsupportedEnvelopeVersion`/`UnsupportedAlgorithm`; payload cifrado vazio
+  usa `InvalidEnvelope` (400).
+- `to_json_bytes()`/`from_json_bytes()` (limite de 64 MiB na leitura),
+  `to_json_str`/`from_json_str` e os atalhos de cofre/registro em bytes
+  permitem ao storage gravar o envelope sem
+  acoplar este crate a disco. `save_credential_envelope_file`/
+  `load_credential_envelope_file` são helpers opcionais de escrita atômica
+  (temporário 0600 no mesmo diretório + json + `fsync` + rename + `fsync`
+  best-effort do diretório), sem fila/lock entre processos: o chamador deve
+  serializar mutações.
+- **Rotação de chave:** `reencrypt_credential_envelope(&envelope, &old_key,
+  &new_key, expected_workspace_id, updated_at)` abre com a chave antiga, exige
+  o workspace e sela com a chave nova (nonce e `updatedAt` novos; funciona para
+  cofre e registro). Depois valide a reabertura e substitua o arquivo
+  atomicamente; a chave de workspace antiga deixa de abrir o novo envelope.
+  A derivação/rotação da chave de workspace em si continua no servidor/storage
+  (ex.: `derive_workspace_key`/`AUTH_ENCRYPTION_KEY`).
+
+**APIs principais**
+
+- `JudicialCredential::create`, `validate`, `metadata`; `CertificateCredential::new`,
+  `from_pfx_base64`, `pfx`, `password`, `password_matches`;
+  `TotpCredential::from_secret`, `from_otpauth_uri`, `from_qr_payload`,
+  `generate_code`, `verify_and_consume`, `check`, `uri_for`, `qr_svg`,
+  `qr_svg_for`; `generate_credential_id`.
+- `parse_otpauth_uri`, `build_otpauth_uri`, `parse_totp_qr_payload`,
+  `render_qr_svg`, `render_totp_qr_svg`, `render_totp_secret_qr_svg`.
+- `JudicialCredentialVault::new(workspace_id)`, `save(credential, now_iso)`
+  (insere/atualiza por id, preservando `created_at` na atualização),
+  `get`, `get_mut`, `remove`, `contains`, `list_metadata`, `count`/`len`,
+  `seal(key, updated_at)`, `seal_bytes`, `open(envelope, key,
+  expected_workspace_id)`, `open_bytes`.
+- `seal_credential_record`, `seal_credential_record_bytes`,
+  `open_credential_record`, `open_credential_record_bytes`,
+  `open_credential_record_for`, `reencrypt_credential_envelope`,
+  `save_credential_envelope_file`, `load_credential_envelope_file`.
+
+**TOTP, otpauth e QR**
+
+- `build_otpauth_uri(issuer, account, secret)` gera
+  `otpauth://totp/<emissor%3Aconta>?secret=<base32>&issuer=<emissor>&algorithm=SHA1&digits=6&period=30`
+  (ordem de parâmetros do Senda e `encodeURIComponent` em rótulo/emissor,
+  UTF-8 em percentual). O rótulo inclui `emissor:conta`; o gerador de
+  enrollment do Senda usa apenas a conta no caminho e `issuer` como parâmetro
+  — ambas as formas são URIs padrão aceitas pelo parser do Senda e pelo
+  `parse_otpauth_uri` (não há promessa de igualdade byte a byte com o gerador
+  de enrollment). `parse_otpauth_uri` aceita apenas `otpauth://totp/...`, segredo
+  base32 (normalizado para maiúsculas, sem espaços/hífens/padding), emissor no
+  parâmetro e/ou prefixo do rótulo (se ambos, precisam coincidir), e
+  `algorithm=SHA1`, `digits=6`, `period=30` (padrões aplicados quando
+  ausentes). Parâmetros desconhecidos, duplicados, esquema/tipo diferentes ou
+  valores inseguros (ex.: `SHA256`, 8 dígitos, 60 s, `hotp`) são recusados sem
+  ecoar valores. `TotpUri::to_uri()` devolve a forma normalizada e
+  `TotpUri::qr_svg()`/`render_totp_qr_svg` geram o SVG da URI.
+- `TotpCredential::from_secret` aceita 8–128 caracteres base32; integra com
+  `totp::generate_totp` (SHA-1, 6 dígitos, passo 30 s) e
+  `TotpReplayGuard::verify_and_consume` (anti-replay monotônico). Testes
+  cobrem o vetor RFC 6238 (`287082` em 59 s) e o parser/builder.
+- `parse_totp_qr_payload`/`TotpCredential::from_qr_payload` aceitam payload
+  colado de QR: URI `otpauth://totp/...` ou segredo base32 direto (sem URI
+  associada). `otpauth-migration://` (formato protobuf do Google
+  Authenticator, detectado sem diferenciar maiúsculas/minúsculas) retorna erro
+  tipado e fica fora do escopo; a UI pode orientar
+  exportação como URI otpauth padrão.
+- QR SVG é puro Rust (`qrcode` com `std`+`svg`, sem C, nível de correção M,
+  SVG inline com dimensão mínima de 240 px e zona silenciosa — o múltiplo de
+  módulo pode resultar em ~240–265 px conforme o payload). A **decodificação**
+  de imagem QR (PNG/câmera/colagem) exige dependência pesada e fica na
+  UI/servidor; o crate só valida o payload textual colado. O SVG contém o
+  segredo codificado: deve ser devolvido apenas uma vez à UI autenticada no
+  cadastro, sem cache/log.
+
+**Fluxo de integração (storage/servidor/UI)**
+
+1. UI/servidor recebe upload A1/PFX (bytes ou base64), senha, portal, OAB/UF,
+   nome do titular e segredo/URI/payload de QR; cria `CertificateCredential` e
+   `TotpCredential` (para QR/URI, valide um código atual com `TotpReplayGuard`
+   antes de gravar) e `JudicialCredential::create`.
+2. Servidor abre o arquivo do cofre do workspace com
+   `load_credential_envelope_file`/`from_json_bytes` →
+   `JudicialCredentialVault::open(&envelope, &key, workspace_id)`. Cofre ausente
+   inicia `JudicialCredentialVault::new(workspace_id)`; workspace errado falha
+   fechado (`CredentialWorkspaceMismatch`). `EncryptionKey` vem de
+   `AUTH_ENCRYPTION_KEY`/chave do workspace já existente; nunca fica no cofre.
+3. Mutações (salvar/remover/rotacionar) rodam sob a fila/lock do storage:
+   `save(credential, now_iso)`/`remove(id)` → `seal(&key, now_iso)` → escrita
+   atômica 0600 (preferencialmente pelo `atrium-storage`) no arquivo do
+   workspace. Nunca gravar PFX/senha/segredo em claro nem em backup não
+   cifrado.
+4. Leituras para UI usam somente `list_metadata()`/`CredentialMetadata`
+   (inclusive `hasCertificate`/`hasTotp`/metadados mascarados); a UI nunca
+   recebe PFX, senha ou TOTP de volta. A resolução de segredo para o coletor
+   acontece no servidor no ponto de uso (`pfx()`, `password()`,
+   `secret_base32()`/`generate_code`/`verify_and_consume`).
+5. Remoção: `remove(id)` no cofre + `seal`/gravação atômica apaga o registro
+   (o histórico/backup cifrado segue a política de retenção do storage);
+   rotação: `reencrypt_credential_envelope` e substituição atômica.
+6. Ledger de auditoria registra apenas ação/ator/id/rótulo/portal, nunca
+   segredo; mensagens de fronteira sanitizadas (não logar `Debug` de segredos
+   reais nem corpo de erro com payload).
+
+**Limitações/gaps declarados**
+
+- O crate não valida cadeia/ICP-Brasil, vigência real ou assinatura do PFX
+  (isso é do sandbox A1/servidor, como em `a1-sandbox.mjs`); `metadata` é
+  informado pelo chamador e deve ser preenchido só com dados mascarados.
+- Não há decodificação de imagem QR nem suporte a `otpauth-migration://`;
+  ambas ficam na UI/servidor/missão futura.
+- O cofre novo usa envelope próprio (`schema` + `workspaceId`); a migração do
+  `judicial-integrations.json` legado do Senda (`version: 2`) é manual e fica
+  no servidor/storage (que pode abrir o legado com `VersionedEnvelope` e
+  regravar no formato novo).
+- Rotação de chave é re-encrypt do envelope; orquestração de múltiplos
+  arquivos/backups e troca coordenada da chave de workspace ficam no
+  servidor/storage.
+
 ## Integração por crate
 
 ### `atrium-storage`
@@ -568,6 +793,9 @@ Backup:
 
 Documentos/cofre/e-mail: `VersionedEnvelope` (`version 1` ou `2`) +
 `encrypt_document_bytes`/`encrypt_json`, com escrita atômica 0600 no storage.
+Cofre judicial novo: `judicial_credentials::JudicialCredentialVault` +
+`JudicialCredentialEnvelope` (seção 14), com escrita atômica 0600 e fila de
+mutações no storage.
 
 ### `atrium-server`
 
@@ -637,6 +865,10 @@ Documentos/cofre/e-mail: `VersionedEnvelope` (`version 1` ou `2`) +
   omitidos por `Session`/`TrustedDevice`, ver seção 9) e conversão de
   `TrustedDevice.createdAt` para ISO; enquanto isso, o storage/servidor deve
   recompor os campos ao persistir.
+- Cofre judicial no produto: rotas HTTP/UI de cadastro/remoção/rotação,
+  validação real do PFX no sandbox A1, decodificação de imagem QR, fluxo de
+  `otpauth-migration://` e migração do arquivo legado do Senda para o envelope
+  `judicial_credentials` ficam no servidor/`atrium-storage`/UI.
 - Risco residual do RNG: `random_bytes` usa `OsRng::fill_bytes` (a biblioteca
   `rand 0.8` pode entrar em pânico se o RNG do SO falhar); as funções de
   criptografia são fallíveis (`Result`), mas a geração síncrona de tokens/
