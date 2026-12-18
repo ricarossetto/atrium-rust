@@ -1,0 +1,54 @@
+{
+  "count": 2,
+  "items": [
+    {
+      "id": 910101,
+      "numeroprocessocommascara": "0001234-18.2024.8.21.0001",
+      "siglaTribunal": "TJRS",
+      "nomeOrgao": "1ª Vara Cível de Cidade Teste",
+      "tipoComunicacao": "Intimação",
+      "tipoDocumento": "Despacho",
+      "nomeClasse": "Procedimento Comum Cível",
+      "data_disponibilizacao": "2024-03-28",
+      "texto": "<p>Fica a parte intimada &amp; consulte os autos.</p><script>alert(1)</script>",
+      "hash": "hashSinteticoDjen0001",
+      "link": "https://www.tjrs.jus.br/processos/910101",
+      "destinatarios": [
+        {
+          "nome": "Advogada Teste",
+          "polo": "P"
+        },
+        {
+          "nome": "Cliente Teste",
+          "polo": "A"
+        }
+      ],
+      "destinatarioadvogados": [
+        {
+          "advogado": {
+            "nome": "Advogada Teste",
+            "numero_oab": "000000",
+            "uf_oab": "RS"
+          }
+        },
+        {
+          "nome": "Advogado Teste",
+          "numero_oab": "000001",
+          "uf_oab": "RS"
+        }
+      ]
+    },
+    {
+      "id": 910102,
+      "numeroProcesso": "0031337-74.2021.8.07.0042",
+      "siglaTribunal": "TJDFT",
+      "nomeOrgao": "2ª Vara Cível de Cidade Teste",
+      "tipoComunicacao": "Publicação judicial",
+      "data_disponibilizacao": "2024-03-28",
+      "texto": "Publicação sintética de teste.",
+      "link": "http://link-inseguro.test/nao-usar",
+      "destinatarios": [],
+      "destinatarioadvogados": []
+    }
+  ]
+}

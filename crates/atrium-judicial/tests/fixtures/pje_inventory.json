@@ -1,0 +1,34 @@
+{
+  "portalId": "pje-tjmt-2g",
+  "portalName": "TJMT 2º Grau",
+  "routes": {
+    "expedientes": "https://pje2.tjmt.jus.br/pje2/painel"
+  },
+  "expedientes": {
+    "url": "https://pje2.tjmt.jus.br/pje2/painel",
+    "expedientes": [
+      {
+        "expedienteIdentity": "id:90000001",
+        "processNumber": "5000000-91.2026.8.12.0001",
+        "lastDate": "30/09/2026",
+        "cienciaAt": "29/09/2026",
+        "prazoFinal": "10/10/2026",
+        "situations": [
+          "Pendentes de ciência ou de resposta"
+        ],
+        "tipo": "Intimação",
+        "orgaoJulgador": "2ª Vara Cível",
+        "summary": "Intimação sintética para conferência."
+      },
+      {
+        "identity": "fp:expediente-sintetico-0002",
+        "processNumber": "5000001-79.2026.8.21.0016",
+        "lastDate": "01/10/2026",
+        "situation": "Sem prazo",
+        "tipo": "Despacho",
+        "orgaoJulgador": "1ª Vara Cível",
+        "summary": "Outro expediente sintético."
+      }
+    ]
+  }
+}

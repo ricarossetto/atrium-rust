@@ -1,0 +1,29 @@
+{
+  "dadosResposta": {
+    "items": [
+      {
+        "numeroComunicacao": "DOM-CENTRAL-1",
+        "numeroprocessocommascara": "0001234-18.2024.8.21.0001",
+        "siglaTribunal": "TJRS",
+        "tipoDocumento": "Intimação",
+        "nomeClasse": "Procedimento Comum Cível",
+        "datadisponibilizacao": "2026-09-18",
+        "prazo": "2026-09-30",
+        "dataFinalCiencia": "2026-09-25",
+        "texto": "<p>Teor sintético capturado na Central.</p>",
+        "hash": "hashCentralSintetico0001",
+        "link": "https://www.tjrs.jus.br/comunicacao/DOM-CENTRAL-1",
+        "meio": "DOMICILIO_ELETRONICO",
+        "destinatarioadvogados": [
+          {
+            "nome": "Advogada Teste",
+            "numeroOab": "000000",
+            "ufOab": "RS"
+          }
+        ]
+      }
+    ],
+    "count": 1,
+    "hasNext": false
+  }
+}
