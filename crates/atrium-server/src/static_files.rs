@@ -1,0 +1,289 @@
+//! Serviço de arquivos estáticos com allowlist.
+//!
+//! Espelha as regras do Senda (`serveStatic`/`isPrivateStaticPath`): somente
+//! arquivos explicitamente permitidos dentro do diretório de estáticos são
+//! servidos; `..`, segmentos ocultos (`.env`, `.git/`, …), diretórios privados
+//! (`data/`, `lib/`, `tests/`, …) e extensões sensíveis são recusados, inclusive
+//! quando o alvo real (após resolver link simbólico) sai da raiz permitida.
+//! O fallback de SPA (`index.html`) vale apenas para as rotas do painel.
+
+use std::path::{Path, PathBuf};
+
+/// Rotas do painel (mesmas do Senda, `VIEW_PATHS`) que recebem o `index.html`.
+pub const PANEL_ROUTES: &[&str] = &[
+    "",
+    "app",
+    "login",
+    "visao-geral",
+    "trabalho/processos",
+    "trabalho/publicacoes",
+    "trabalho/tarefas",
+    "trabalho/agenda",
+    "relacionamento/contatos",
+    "relacionamento/atendimentos",
+    "gestao/financeiro",
+    "gestao/relatorios",
+    "calculos",
+    "gestao/documentos",
+    "inteligencia/assistente",
+    "inteligencia/prompts",
+    "sistema/monitoramento",
+    "sistema/integracoes",
+    "sistema/configuracoes",
+    "sistema/importador",
+    "sistema/auditoria",
+    "sistema/links",
+];
+
+/// Prefixos de diretório privado, recusados mesmo dentro da raiz de estáticos.
+const PRIVATE_PREFIXES: &[&str] = &[
+    "data/",
+    ".git/",
+    ".github/",
+    "lib/",
+    "tests/",
+    "scripts/",
+    "collector/",
+    "vendor/",
+    "src/",
+];
+
+/// Arquivos privados na raiz da área servida.
+const PRIVATE_FILES: &[&str] = &[
+    ".env",
+    "package.json",
+    "pnpm-lock.yaml",
+    "package-lock.json",
+    "yarn.lock",
+    "Cargo.toml",
+    "Cargo.lock",
+];
+
+/// Extensões sensíveis, nunca servidas.
+const PRIVATE_EXTENSIONS: &[&str] = &["key", "pem", "pfx", "p12", "crt", "env"];
+
+/// Extensões permitidas para arquivos explícitos dentro dos diretórios públicos.
+const PUBLIC_EXTENSIONS: &[&str] = &[
+    "html", "css", "js", "mjs", "json", "svg", "png", "jpg", "jpeg", "gif", "ico", "webp", "ttf",
+    "woff", "woff2", "wasm", "txt", "mp4", "webm",
+];
+
+/// Diretórios públicos dentro da raiz de estáticos (somente com extensão permitida).
+const PUBLIC_DIRECTORIES: &[&str] = &["assets/", "css/", "js/"];
+
+/// Arquivos públicos na raiz.
+const PUBLIC_FILES: &[&str] = &["index.html", "favicon.ico", "robots.txt"];
+
+/// Resultado da resolução de um caminho requisitado.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StaticResolution {
+    /// Arquivo permitido e existente, pronto para leitura.
+    File(PathBuf),
+    /// Caminho inválido (codificação excessiva ou caractere nulo).
+    InvalidPath,
+    /// Arquivo fora da allowlist, privado, inexistente ou rota não-painel.
+    NotFound,
+}
+
+/// Erro de decodificação de caminho estático.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum StaticPathError {
+    /// Percent-encoding inválido ou aninhado além do limite aceito.
+    #[error("caminho com codificação inválida")]
+    InvalidEncoding,
+}
+
+/// Decodifica percent-encoding repetidamente (até 4 níveis, como no Senda),
+/// recusando codificação excessiva.
+pub fn decode_static_path(raw_path: &str) -> Result<String, StaticPathError> {
+    let mut decoded = raw_path.to_string();
+    for _ in 0..4 {
+        let next = percent_decode(&decoded).ok_or(StaticPathError::InvalidEncoding)?;
+        if next == decoded {
+            return Ok(decoded);
+        }
+        decoded = next;
+    }
+    Err(StaticPathError::InvalidEncoding)
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok()?;
+            let value = u8::from_str_radix(hex, 16).ok()?;
+            out.push(value);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn extension_of(relative: &str) -> &str {
+    relative
+        .rsplit('.')
+        .next()
+        .filter(|_| relative.contains('.'))
+        .unwrap_or("")
+}
+
+fn is_private_static_path(relative: &str) -> bool {
+    let segments: Vec<&str> = relative
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if segments.iter().any(|segment| segment.starts_with('.')) {
+        return true;
+    }
+    if PRIVATE_FILES.contains(&relative) {
+        return true;
+    }
+    if PRIVATE_PREFIXES
+        .iter()
+        .any(|prefix| relative.starts_with(prefix))
+    {
+        return true;
+    }
+    let extension = extension_of(relative).to_ascii_lowercase();
+    PRIVATE_EXTENSIONS.contains(&extension.as_str())
+}
+
+fn is_allowed_static_path(relative: &str) -> bool {
+    if PUBLIC_FILES.contains(&relative) {
+        return true;
+    }
+    if PUBLIC_DIRECTORIES
+        .iter()
+        .any(|directory| relative.starts_with(directory))
+    {
+        let extension = extension_of(relative).to_ascii_lowercase();
+        return PUBLIC_EXTENSIONS.contains(&extension.as_str());
+    }
+    false
+}
+
+/// Normaliza a rota requisitada (sem barras das pontas) para comparação com o painel.
+pub fn normalize_route(raw_path: &str) -> String {
+    raw_path
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_string()
+}
+
+/// Resolve `raw_path` dentro de `static_dir` aplicando allowlist, bloqueio de
+/// travessia e conferência do alvo real (links simbólicos).
+pub fn resolve_static_file(static_dir: &Path, raw_path: &str) -> StaticResolution {
+    let decoded = match decode_static_path(raw_path) {
+        Ok(decoded) => decoded,
+        Err(StaticPathError::InvalidEncoding) => return StaticResolution::InvalidPath,
+    };
+    let normalized = decoded.replace('\\', "/");
+    if normalized.contains('\0') {
+        return StaticResolution::NotFound;
+    }
+    let segments: Vec<&str> = normalized
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    if segments
+        .iter()
+        .any(|segment| *segment == "." || *segment == "..")
+    {
+        return StaticResolution::NotFound;
+    }
+    let clean_route = normalize_route(&normalized);
+    let is_panel_route = PANEL_ROUTES.contains(&clean_route.as_str());
+    let relative = if is_panel_route {
+        "index.html".to_string()
+    } else {
+        clean_route
+    };
+    if !is_allowed_static_path(&relative) || is_private_static_path(&relative) {
+        return StaticResolution::NotFound;
+    }
+    let candidate = static_dir.join(&relative);
+    let Ok(real_root) = std::fs::canonicalize(static_dir) else {
+        return StaticResolution::NotFound;
+    };
+    let Ok(target) = std::fs::canonicalize(&candidate) else {
+        return StaticResolution::NotFound;
+    };
+    if !target.starts_with(&real_root) {
+        return StaticResolution::NotFound;
+    }
+    let target_relative = target
+        .strip_prefix(&real_root)
+        .map(|path| path.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_default();
+    if is_private_static_path(&target_relative) {
+        return StaticResolution::NotFound;
+    }
+    match std::fs::metadata(&target) {
+        Ok(info) if info.is_file() => StaticResolution::File(target),
+        _ => StaticResolution::NotFound,
+    }
+}
+
+/// Tipo de conteúdo pelo nome do arquivo (extensão em minúsculas).
+pub fn mime_type_for(path: &Path) -> &'static str {
+    let extension = path
+        .extension()
+        .map(|value| value.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    match extension.as_str() {
+        "html" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "json" => "application/json; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "ico" => "image/x-icon",
+        "webp" => "image/webp",
+        "ttf" => "font/ttf",
+        "woff" => "font/woff",
+        "woff2" => "font/woff2",
+        "wasm" => "application/wasm",
+        "txt" => "text/plain; charset=utf-8",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rotas_do_painel_e_uniformes() {
+        assert!(PANEL_ROUTES.contains(&"trabalho/processos"));
+        assert_eq!(
+            normalize_route("/trabalho/processos/"),
+            "trabalho/processos"
+        );
+        assert_eq!(normalize_route("\\app\\"), "app");
+    }
+
+    #[test]
+    fn decode_repetido_e_limitado() {
+        assert_eq!(
+            decode_static_path("/%252e%252e/x").unwrap_or_default(),
+            "/../x"
+        );
+        assert!(decode_static_path("/%2525252525252e").is_err());
+    }
+}
