@@ -95,8 +95,13 @@ bash scripts/test-ci-scripts.sh
 ```
 
 Valida sintaxe shell, `py_compile` do script do Colab, ajuda e argumentos dos
-scripts, dry-run sem chamar o CLI do Colab e casos de falha/permissão do
-`check-hygiene.sh` em um repositório git temporário.
+scripts, dry-run sem chamar o CLI do Colab (inclusive sem o binário instalado),
+validação do JSON de resultado pelo orquestrador (malformado, ausente,
+`ok=false` com `exec rc=0`, `ok=true` sem etapas e caminhos normais),
+encadeamento de etapas do script remoto (bundle sem marcadores, etapa ausente,
+marcador desconhecido, `--fast`, `--no-hygiene`, falha de etapa, ref esperada e
+symlink) e casos de falha/permissão do `check-hygiene.sh` em um repositório git
+temporário.
 
 ## CI no GitHub Actions
 
@@ -109,8 +114,11 @@ completo o bastante para `git ls-files` funcionar (o checkout padrão já atende
 
 Para builds mais pesados (por exemplo Tauri ou validações longas), use uma
 sessão Colab própria já existente e o protocolo de `docs/COLAB.md`. O script
-`scripts/run-colab-rust-ci.sh` apenas orquestra upload, execução e download do
-resultado; ele não cria nem encerra sessões e nunca toca em sessões alheias.
+`scripts/run-colab-rust-ci.sh` apenas orquestra upload, execução, download e
+validação do JSON de resultado; ele não cria nem encerra sessões e nunca toca
+em sessões alheias. Use `--expected-ref <branch|commit>` para garantir que o
+bundle validado está na ref certa, mesmo que o `HEAD` do bundle aponte para
+outra branch.
 
 ## Critérios mínimos de aceitação do handoff
 
@@ -184,6 +192,12 @@ crate em implementação ficam registrados como lacuna, não como concluídos.
 - Fuzz, benchmarks e property-based testing (proptest) ainda não foram
   adicionados: dependem dos crates de domínio/parser/criptografia estarem
   implementados para ter alvos reais.
+- O instalador do `rustup` é baixado de `https://sh.rustup.rs` sem checksum ou
+  assinatura fixada no script (comportamento padrão do rustup); é um risco de
+  cadeia de suprimentos a considerar em endurecimento futuro.
+- As actions do workflow (`actions/checkout`, `dtolnay/rust-toolchain`,
+  `Swatinem/rust-cache`) ainda usam tags/refs móveis; pinar por SHA de commit é
+  uma melhoria progressiva recomendada de cadeia de suprimentos.
 - A revisão independente de código e a validação funcional dos critérios acima
   continuam sob responsabilidade das frentes de cada crate e do orquestrador;
   esta frente entrega a infraestrutura de verificação executável.
