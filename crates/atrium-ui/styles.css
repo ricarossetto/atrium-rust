@@ -692,6 +692,13 @@ h3 {
   height: 14px;
 }
 
+.banner-actions {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: var(--v2-space-2);
+}
+
 /* ----- Conteúdo / cabeçalho de página ----- */
 
 .app-main {
@@ -1830,12 +1837,73 @@ h3 {
 }
 
 .credential-form,
-.credential-vault {
+.credential-vault,
+.diagnose-panel,
+.task-add-form {
   margin-bottom: var(--v2-space-4);
 }
 
-.credential-form .form-grid {
+.credential-form .form-grid,
+.diagnose-form .form-grid {
   grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.totp-verify-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--v2-space-2);
+}
+
+.totp-verify-form input {
+  width: 112px;
+  min-height: 34px;
+  padding: 4px 8px;
+  color: var(--v2-color-foreground);
+  background: var(--v2-color-surface);
+  border: 1px solid var(--v2-color-border);
+  border-radius: var(--v2-radius-sm);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.diagnose-result {
+  margin-top: var(--v2-space-4);
+  padding-top: var(--v2-space-3);
+  border-top: 1px solid var(--v2-color-border-subtle);
+}
+
+.diagnose-result h3 {
+  margin: 0 0 var(--v2-space-2);
+  font-size: 15px;
+}
+
+.diagnose-result dl {
+  display: grid;
+  grid-template-columns: minmax(140px, 200px) minmax(0, 1fr);
+  gap: var(--v2-space-1-5) var(--v2-space-3);
+  margin: var(--v2-space-3) 0;
+}
+
+.diagnose-result dt {
+  color: var(--v2-color-foreground-secondary);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.diagnose-result dd {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.diagnose-list {
+  display: grid;
+  gap: var(--v2-space-1-5);
+  margin: var(--v2-space-2) 0 0;
+  padding-left: 1.15rem;
+  font-size: 13px;
+  line-height: 1.45;
 }
 
 .credential-form textarea,
@@ -2235,8 +2303,18 @@ h3 {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .credential-form .form-grid {
+  .credential-form .form-grid,
+  .diagnose-form .form-grid,
+  .diagnose-result dl {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .banner {
+    flex-wrap: wrap;
+  }
+
+  .totp-verify-form input {
+    min-height: 44px;
   }
 
   .topbar .session-chip,
