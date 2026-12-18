@@ -11,6 +11,7 @@
 //! das requisições e nunca aparece em resultado, erro ou metadado.
 
 use std::collections::{BTreeSet, HashMap};
+use std::fmt;
 use std::sync::{LazyLock, Mutex};
 
 use regex::Regex;
@@ -20,7 +21,7 @@ use serde_json::Value;
 use crate::cnj::{clean_cnj, format_cnj, is_valid_cnj};
 use crate::error::{redact_secrets, sanitize_error_message, JudicialError};
 use crate::http::{
-    normalize_allowlist, parse_url, resolve_url, validate_https_url_against_allowlist, HttpClient,
+    parse_url, resolve_url, validate_https_url_against_allowlist, CookieJar, HttpClient,
     HttpMethod, HttpRequest, TransportErrorCode,
 };
 use crate::text::{collapse_whitespace, decode_html_entities, html_to_text};
@@ -47,6 +48,7 @@ pub const EPROC_MAX_ERROR_CHARS: usize = 300;
 
 /// Portal eproc conhecido, com os dados públicos de consulta (sem credenciais).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EprocPortal {
     pub id: &'static str,
     pub name: &'static str,
@@ -621,7 +623,7 @@ pub fn build_eproc_public_key_form_request(
 }
 
 /// Formulário de consulta por chave reconhecido na página HTML.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EprocPublicKeyForm {
     pub action: String,
@@ -629,6 +631,50 @@ pub struct EprocPublicKeyForm {
     pub fields: Vec<(String, String)>,
     pub process_field: String,
     pub key_field: String,
+}
+
+fn campo_form_sensivel(nome: &str) -> bool {
+    let minusculo = nome.to_ascii_lowercase();
+    minusculo.starts_with('_')
+        || [
+            "csrf",
+            "token",
+            "segredo",
+            "secret",
+            "senha",
+            "password",
+            "viewstate",
+            "cookie",
+            "jsessionid",
+            "chave",
+            "accesskey",
+            "totp",
+        ]
+        .iter()
+        .any(|marca| minusculo.contains(marca))
+}
+
+impl fmt::Debug for EprocPublicKeyForm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let campos: Vec<(&str, &str)> = self
+            .fields
+            .iter()
+            .map(|(nome, valor)| {
+                if campo_form_sensivel(nome) {
+                    (nome.as_str(), "***")
+                } else {
+                    (nome.as_str(), valor.as_str())
+                }
+            })
+            .collect();
+        f.debug_struct("EprocPublicKeyForm")
+            .field("action", &self.action)
+            .field("method", &self.method)
+            .field("fields", &campos)
+            .field("process_field", &self.process_field)
+            .field("key_field", &self.key_field)
+            .finish()
+    }
 }
 
 impl EprocPublicKeyForm {
@@ -826,6 +872,7 @@ impl EprocSearchFailureReason {
 
 /// Falha tipada e sanitizada da consulta pública (nunca contém a chave).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(rename_all = "camelCase")]
 #[error("{error}")]
 pub struct EprocSearchFailure {
     pub reason: EprocSearchFailureReason,
@@ -1133,6 +1180,9 @@ pub struct EprocCaseDetails {
 /// Interpreta a capa do processo. Nunca inclui a Chave do Processo: para
 /// extração autenticada use `extract_eproc_access_key` e trate como segredo.
 pub fn parse_eproc_case_details(html: &str) -> EprocCaseDetails {
+    if html.trim().is_empty() {
+        return EprocCaseDetails::default();
+    }
     let number = find_cnj(html);
     let cnj = number.replace(|c: char| !c.is_ascii_digit(), "");
     let action_class = {
@@ -1596,9 +1646,13 @@ pub fn parse_eproc_movements(html: &str) -> Vec<EprocMovement> {
             desc_raw = re.replace_all(&desc_raw, " ").into_owned();
         }
         let description = clean_text_eproc(&desc_raw);
-        let user = col_user
-            .and_then(|indice| cells.get(indice).cloned())
-            .unwrap_or_else(|| cells.get(3).cloned().unwrap_or_default());
+        let user = if let Some(indice) = col_user {
+            cells.get(indice).cloned().unwrap_or_default()
+        } else if cells.len() > 4 {
+            cells.get(3).cloned().unwrap_or_default()
+        } else {
+            String::new()
+        };
 
         let mut documents: Vec<EprocMovementDocument> = Vec::new();
         if let (Some(link_re), Some(href_re)) = (link_re.as_ref(), href_re.as_ref()) {
@@ -1676,6 +1730,7 @@ impl EprocDocumentAvailability {
 pub struct EprocDocument {
     pub id: String,
     pub title: String,
+    #[serde(rename = "type")]
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access_url: Option<String>,
@@ -1948,7 +2003,7 @@ pub fn interpret_eproc_key_search_response(
         }
     }
 
-    if returned_cnj.is_empty() && !structure_recognized {
+    if !structure_recognized {
         return Err(EprocSearchFailure::new(
             EprocSearchFailureReason::ParseError,
             "Estrutura da consulta pública não reconhecida.",
@@ -1971,7 +2026,7 @@ pub fn interpret_eproc_key_search_response(
     }
 
     let structure = EprocSearchStructure {
-        cover_recognized: structure_recognized || !returned_cnj.is_empty(),
+        cover_recognized: structure_recognized,
         events_recognized: !movements.is_empty(),
         party_count: parties.len(),
         movement_count: movements.len(),
@@ -2060,13 +2115,31 @@ fn fail_sanitized(
         .with_redaction(segredos)
 }
 
+fn armazenar_cookies_da_resposta(
+    jar: &mut CookieJar,
+    request_url: &str,
+    response: &crate::http::HttpResponse,
+) {
+    let host = parse_url(request_url)
+        .map(|url| url.host)
+        .unwrap_or_default();
+    let cookies = response.set_cookie_headers();
+    if !cookies.is_empty() {
+        jar.store_from_set_cookie(&host, &cookies);
+    }
+}
+
 /// Executa a consulta pública por chave em dois passos sobre o [`HttpClient`]
 /// injetado: `GET` da página do formulário, detecção de CAPTCHA (encerra sem
-/// POST) e `POST` do formulário com `Referer`. Não há cliente TLS concreto
-/// neste crate e nenhum teste acessa a rede.
+/// POST) e `POST` do formulário com `Referer` e cookies da sessão de consulta
+/// propagados em memória (`CookieJar`). Formulário irreconhecível falha com
+/// `PARSE_ERROR` sem POST; página HTTP 200 com apenas CNJ não é sucesso.
 ///
-/// A chave de acesso entra apenas em memória; o resultado e qualquer falha
-/// passam por redação por valor exato.
+/// O `HttpClient` injetado deve aplicar HTTPS/allowlist do portal, limites de
+/// timeout/tamanho de resposta, redirecionamentos controlados e nunca registrar
+/// segredos; a chave de acesso entra apenas em memória e o resultado e qualquer
+/// falha passam por redação por valor exato. Não há cliente TLS concreto neste
+/// crate e nenhum teste acessa a rede.
 pub fn search_eproc_public_key(
     client: &dyn HttpClient,
     portal_id: &str,
@@ -2127,6 +2200,7 @@ pub fn search_eproc_public_key(
         }
     };
 
+    let mut cookie_jar = CookieJar::new();
     let form_response = match client.execute(&form_request) {
         Ok(resp) => resp,
         Err(erro) => {
@@ -2140,6 +2214,7 @@ pub fn search_eproc_public_key(
             );
         }
     };
+    armazenar_cookies_da_resposta(&mut cookie_jar, &form_request.url, &form_response);
 
     if let Some(captcha) = detect_eproc_captcha(&form_response.body) {
         return Err(EprocSearchFailure::new(
@@ -2153,12 +2228,22 @@ pub fn search_eproc_public_key(
     }
 
     let form = parse_eproc_public_key_form(&form_response.body, portal.base_url);
-    let mut source_response = form_response;
-    if let Some(form) = form {
-        let search_request =
-            match build_eproc_public_key_search_request(portal, &digitos, secret, Some(&form)) {
-                Ok(req) => req.with_header("Referer", form_request.url.clone()),
-                Err(_) => return Err(fail_sanitized(
+    let Some(form) = form else {
+        return Err(fail_sanitized(
+            EprocSearchFailureReason::ParseError,
+            "Formulário de consulta pública não reconhecido na resposta do portal.",
+            Some(portal.id),
+            Some(&digitos),
+            &segredos,
+        )
+        .with_error_code("FORM_NOT_RECOGNIZED")
+        .boxed());
+    };
+    let mut search_request =
+        match build_eproc_public_key_search_request(portal, &digitos, secret, Some(&form)) {
+            Ok(req) => req.with_header("Referer", form_request.url.clone()),
+            Err(_) => {
+                return Err(fail_sanitized(
                     EprocSearchFailureReason::Unsupported,
                     "Não foi possível montar a requisição de consulta pública para este portal.",
                     Some(portal.id),
@@ -2166,22 +2251,28 @@ pub fn search_eproc_public_key(
                     &segredos,
                 )
                 .with_error_code("INVALID_SEARCH_REQUEST")
-                .boxed()),
-            };
-        match client.execute(&search_request) {
-            Ok(resp) => source_response = resp,
-            Err(erro) => {
-                let reason = transport_failure_reason(erro.codigo);
-                return Err(
-                    EprocSearchFailure::new(reason, erro.mensagem.replace(secret, "***"))
-                        .with_context(Some(portal.id), Some(&digitos))
-                        .with_error_code(erro.codigo.as_str())
-                        .with_redaction(&segredos)
-                        .boxed(),
-                );
+                .boxed())
             }
-        }
+        };
+    let host_post = parse_url(&search_request.url)
+        .map(|url| url.host)
+        .unwrap_or_default();
+    if let Some(cookie) = cookie_jar.cookie_header(&host_post) {
+        search_request = search_request.with_header("Cookie", cookie);
     }
+    let source_response = match client.execute(&search_request) {
+        Ok(resp) => resp,
+        Err(erro) => {
+            let reason = transport_failure_reason(erro.codigo);
+            return Err(
+                EprocSearchFailure::new(reason, erro.mensagem.replace(secret, "***"))
+                    .with_context(Some(portal.id), Some(&digitos))
+                    .with_error_code(erro.codigo.as_str())
+                    .with_redaction(&segredos)
+                    .boxed(),
+            );
+        }
+    };
 
     let interpretacao = match interpret_eproc_key_search_response(
         &source_response.body,
@@ -2235,20 +2326,12 @@ pub fn search_eproc_public_key(
     })
 }
 
-/// Atalho: `HttpClient` concreto que só aceita requisições `GET`/`POST`
-/// (todos os builders deste crate). O método `execute` é responsabilidade da
-/// integração de transporte; não há implementação de rede aqui.
-pub fn is_read_only_eproc_request(request: &HttpRequest) -> bool {
+/// Verifica se a requisição usa método `GET`/`POST` e destino HTTPS na
+/// allowlist do portal informado. A allowlist vem do portal, nunca do próprio
+/// host da URL.
+pub fn is_read_only_eproc_request(request: &HttpRequest, portal: &EprocPortal) -> bool {
     matches!(request.method, HttpMethod::Get | HttpMethod::Post)
-        && validate_https_url_against_allowlist(
-            &request.url,
-            &normalize_allowlist(&[request_url_host(&request.url)]),
-        )
-        .is_ok()
-}
-
-fn request_url_host(url: &str) -> String {
-    parse_url(url).map(|u| u.host).unwrap_or_default()
+        && validate_https_url_against_allowlist(&request.url, &portal.allowlist()).is_ok()
 }
 
 // ---------------------------------------------------------------------
@@ -2568,7 +2651,7 @@ mod test {
         assert!(ok.structure.cover_recognized);
         assert!(ok.structure.events_recognized);
 
-        let casos: [(&str, EprocSearchFailureReason); 10] = [
+        let casos: [(&str, EprocSearchFailureReason); 11] = [
             (
                 "<p>Chave de acesso inválida. Confira a chave informada e tente novamente.</p>",
                 EprocSearchFailureReason::KeyInvalid,
@@ -2608,6 +2691,10 @@ mod test {
             (
                 "<table class='infraTable'><tr><th>Classe</th><td id='txtClasse'>X</td></tr></table><p>Número do processo: 5000001-79.2026.8.21.0016</p><p>Processo em segredo de justiça. Acesso restrito às partes.</p>",
                 EprocSearchFailureReason::DocumentRestricted,
+            ),
+            (
+                "<html><body><p>Número do processo: 5000001-79.2026.8.21.0016</p></body></html>",
+                EprocSearchFailureReason::ParseError,
             ),
         ];
         for (html, esperado) in casos {
@@ -2674,7 +2761,12 @@ mod test {
 
     #[test]
     fn fluxo_completo_com_transporte_sintetico_e_sem_chave_no_resultado() {
-        let transport = FakeTransport::new(vec![HttpResponse::new(200, FORM_PLAIN), resposta_ok()]);
+        let mut form_com_cookie = HttpResponse::new(200, FORM_PLAIN);
+        form_com_cookie.headers.push((
+            "Set-Cookie".to_string(),
+            "JSESSIONID=sessao-sintetica; Path=/".to_string(),
+        ));
+        let transport = FakeTransport::new(vec![form_com_cookie, resposta_ok()]);
         let resultado = search_eproc_public_key(
             &transport,
             PORTAL_ID,
@@ -2715,9 +2807,15 @@ mod test {
             chamadas[1].header("Referer"),
             Some(chamadas[0].url.as_str())
         );
+        assert_eq!(
+            chamadas[1].header("Cookie"),
+            Some("JSESSIONID=sessao-sintetica"),
+            "cookies do GET do formulário devem seguir no POST da consulta"
+        );
         assert_eq!(resultado.metadata.secrecy_level, 0);
         let json = serde_json::to_string(&resultado).unwrap();
         assert!(!json.contains(RAW_KEY));
+        assert!(!json.contains("sessao-sintetica"));
     }
 
     #[test]
@@ -2809,9 +2907,13 @@ mod test {
     fn requisicao_somente_leitura_e_allowlist() {
         let portal = get_eproc_portal(PORTAL_ID).unwrap();
         let req = build_eproc_public_key_form_request(portal).unwrap();
-        assert!(is_read_only_eproc_request(&req));
+        assert!(is_read_only_eproc_request(&req, portal));
         let post = build_eproc_public_key_search_request(portal, CNJ, RAW_KEY, None).unwrap();
-        assert!(is_read_only_eproc_request(&post));
+        assert!(is_read_only_eproc_request(&post, portal));
+        let outro_host = HttpRequest::get("https://eproc2g.tjrs.jus.br/eproc/");
+        assert!(!is_read_only_eproc_request(&outro_host, portal));
+        let exemplo = HttpRequest::get("https://exemplo.test/");
+        assert!(!is_read_only_eproc_request(&exemplo, portal));
 
         let hostil = EprocPortal {
             base_url: "http://eproc1g.tjrs.jus.br/eproc/",
@@ -2826,5 +2928,138 @@ mod test {
             ..*portal
         };
         assert!(build_eproc_public_key_form_request(&sem_path).is_ok());
+    }
+
+    #[test]
+    fn regressao_formulario_irreconhecido_e_cnj_sozinho_nao_sao_sucesso() {
+        let so_cnj =
+            "<html><body><p>Número do processo: 5000001-79.2026.8.21.0016</p></body></html>";
+        let falha = interpret_eproc_key_search_response(so_cnj, CNJ, 200)
+            .expect_err("HTML só com CNJ não pode ser sucesso");
+        assert_eq!(falha.reason, EprocSearchFailureReason::ParseError);
+        assert_eq!(
+            falha.error,
+            "Estrutura da consulta pública não reconhecida."
+        );
+
+        let transport = FakeTransport::new(vec![HttpResponse::new(200, so_cnj)]);
+        let falha_fluxo = search_eproc_public_key(
+            &transport,
+            PORTAL_ID,
+            CNJ,
+            RAW_KEY,
+            "2026-09-18T12:00:00.000Z",
+        )
+        .expect_err("GET sem formulário reconhecido deve falhar");
+        assert_eq!(falha_fluxo.reason, EprocSearchFailureReason::ParseError);
+        assert_eq!(
+            falha_fluxo.error_code.as_deref(),
+            Some("FORM_NOT_RECOGNIZED")
+        );
+        assert_eq!(
+            transport.calls.borrow().len(),
+            1,
+            "não pode haver POST cego"
+        );
+        assert!(!falha_fluxo.error.contains(RAW_KEY));
+        assert!(!format!("{falha_fluxo:?}").contains(RAW_KEY));
+    }
+
+    #[test]
+    fn debug_de_formulario_redige_hidden_e_chave() {
+        let html = r#"<form action="controlador.php?acao=x">
+<input type="hidden" name="javax.faces.ViewState" value="ESTADO-OCULTO-123" />
+<input type="hidden" name="_csrf" value="CSRF-OCULTO-456" />
+<input type="hidden" name="hdnInfraPrefixoCookie" value="COOKIE-PREFIXO-789" />
+<input type="text" name="txtNumProcesso" value="" />
+<input type="text" name="txtNumChaveDocumento" value="" />
+</form>"#;
+        let form = parse_eproc_public_key_form(html, "https://eproc1g.tjrs.jus.br/eproc/").unwrap();
+        let debug = format!("{form:?}");
+        assert!(!debug.contains("ESTADO-OCULTO-123"));
+        assert!(!debug.contains("CSRF-OCULTO-456"));
+        assert!(!debug.contains("COOKIE-PREFIXO-789"));
+        assert!(debug.contains("txtNumChaveDocumento"));
+        let req = build_eproc_public_key_search_request(
+            get_eproc_portal(PORTAL_ID).unwrap(),
+            CNJ,
+            "CHAVE-OCULTA-999",
+            Some(&form),
+        )
+        .unwrap();
+        let debug_req = format!("{req:?}");
+        assert!(!debug_req.contains("CHAVE-OCULTA-999"));
+    }
+
+    #[test]
+    fn serde_camel_case_dos_contratos_eproc() {
+        let falha = EprocSearchFailure::new(
+            EprocSearchFailureReason::PortalUnavailable,
+            "falha sintética",
+        )
+        .with_context(Some("tjrs-eproc-1g"), Some(CNJ_DIGITS))
+        .with_error_code("TIMEOUT")
+        .with_captcha(CaptchaType::Image);
+        let valor = serde_json::to_value(&falha).unwrap();
+        assert_eq!(valor["reason"], "PORTAL_UNAVAILABLE");
+        assert_eq!(valor["portalId"], "tjrs-eproc-1g");
+        assert_eq!(valor["errorCode"], "TIMEOUT");
+        assert_eq!(valor["captchaType"], "image");
+        assert!(valor.get("portal_id").is_none());
+        assert!(valor.get("error_code").is_none());
+        assert!(valor.get("captcha_type").is_none());
+
+        let documento = EprocDocument {
+            id: "1".to_string(),
+            title: "PET1".to_string(),
+            kind: "PDF".to_string(),
+            access_url: Some("https://eproc1g.tjrs.jus.br/eproc/doc.pdf".to_string()),
+            availability: EprocDocumentAvailability::Available,
+        };
+        let valor_doc = serde_json::to_value(&documento).unwrap();
+        assert_eq!(valor_doc["type"], "PDF");
+        assert!(valor_doc.get("kind").is_none());
+        assert_eq!(
+            valor_doc["accessUrl"],
+            "https://eproc1g.tjrs.jus.br/eproc/doc.pdf"
+        );
+
+        let portal = get_eproc_portal("tjrs-eproc-1g").unwrap();
+        let valor_portal = serde_json::to_value(portal).unwrap();
+        assert_eq!(
+            valor_portal["baseUrl"],
+            "https://eproc1g.tjrs.jus.br/eproc/"
+        );
+        assert_eq!(
+            valor_portal["publicSearchPath"],
+            "externo_controlador.php?acao=processo_consulta_publica"
+        );
+        assert_eq!(valor_portal["liveSyncVerified"], true);
+        assert_eq!(valor_portal["publicCaptcha"], "image");
+        assert!(valor_portal.get("base_url").is_none());
+        assert!(valor_portal.get("public_search_path").is_none());
+        assert!(valor_portal.get("live_sync_verified").is_none());
+    }
+
+    #[test]
+    fn parsers_eproc_bordas_e_html_vazio() {
+        let vazio = parse_eproc_case_details("");
+        assert_eq!(vazio, EprocCaseDetails::default());
+        assert_eq!(vazio.status, "");
+        let pagina =
+            parse_eproc_case_details("<p>Número do processo: 5000001-79.2026.8.21.0016</p>");
+        assert_eq!(pagina.status, "ATIVO");
+
+        let quatro_celulas = "<table id='tblEventos'><tr><th>Seq.</th><th>Data</th><th>Evento</th><th>Documento</th></tr><tr><td>1</td><td>10/02/2026 12:00</td><td>Distribuição</td><td>Sistema</td></tr></table>";
+        let mov = parse_eproc_movements(quatro_celulas);
+        assert_eq!(mov.len(), 1);
+        assert_eq!(
+            mov[0].user, "",
+            "sem coluna de usuário e sem 5 células não inventa usuário"
+        );
+        let cinco_celulas = "<table id='tblEventos'><tr><td>2</td><td>10/02/2026 12:00</td><td>Despacho</td><td>Servidor Teste</td><td>DEC1</td></tr></table>";
+        let mov5 = parse_eproc_movements(cinco_celulas);
+        assert_eq!(mov5.len(), 1);
+        assert_eq!(mov5[0].user, "Servidor Teste");
     }
 }
