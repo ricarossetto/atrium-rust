@@ -146,6 +146,7 @@ fn campo_sensivel(nome: &str) -> bool {
         "accesskey",
         "access_key",
         "chave",
+        "tenant",
     ]
     .iter()
     .any(|marca| minusculo.contains(marca))
@@ -154,6 +155,22 @@ fn campo_sensivel(nome: &str) -> bool {
 fn valor_redigido(valor: &str, segredos: &[String]) -> String {
     let referencias: Vec<&str> = segredos.iter().map(String::as_str).collect();
     redact_secrets(valor, &referencias)
+}
+
+fn url_debug_segura(url: &str, segredos: &[String]) -> String {
+    let sanitizada = match parse_url(url) {
+        Some(mut partes) => {
+            if partes.username.is_some() {
+                partes.username = Some("***".to_string());
+            }
+            if partes.password.is_some() {
+                partes.password = Some("***".to_string());
+            }
+            partes.to_url_string()
+        }
+        None => url.to_string(),
+    };
+    valor_redigido(&sanitizada, segredos)
 }
 
 impl fmt::Debug for HttpRequest {
@@ -187,7 +204,7 @@ impl fmt::Debug for HttpRequest {
             .map(|texto| valor_redigido(texto, &self.secrets));
         f.debug_struct("HttpRequest")
             .field("method", &self.method)
-            .field("url", &valor_redigido(&self.url, &self.secrets))
+            .field("url", &url_debug_segura(&self.url, &self.secrets))
             .field("headers", &headers)
             .field("form", &form)
             .field("body", &body)
@@ -196,13 +213,52 @@ impl fmt::Debug for HttpRequest {
 }
 
 /// Resposta bruta de um [`HttpClient`] (corpo textual limitado pelo transporte).
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// O `Debug` é redigido: nunca imprime o corpo da resposta nem valores de
+/// cabeçalhos sensíveis (`Set-Cookie`, `Authorization`, tokens etc.); a URL
+/// final é reduzida a origem + caminho.
+#[derive(Clone, PartialEq, Eq)]
 pub struct HttpResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: String,
     pub final_url: Option<String>,
     pub hops: u32,
+}
+
+impl fmt::Debug for HttpResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let headers: Vec<(String, String)> = self
+            .headers
+            .iter()
+            .map(|(nome, valor)| {
+                if campo_sensivel(nome) {
+                    (nome.clone(), "***".to_string())
+                } else {
+                    (nome.clone(), valor.clone())
+                }
+            })
+            .collect();
+        let final_url = self.final_url.as_deref().map(|url| {
+            parse_url(url)
+                .map(|partes| {
+                    let path = if partes.path.is_empty() {
+                        "/"
+                    } else {
+                        &partes.path
+                    };
+                    format!("{}{}", partes.origin(), path)
+                })
+                .unwrap_or_else(|| "invalid-url".to_string())
+        });
+        f.debug_struct("HttpResponse")
+            .field("status", &self.status)
+            .field("headers", &headers)
+            .field("body_len", &self.body.len())
+            .field("final_url", &final_url)
+            .field("hops", &self.hops)
+            .finish()
+    }
 }
 
 impl HttpResponse {
@@ -223,6 +279,23 @@ impl HttpResponse {
             .iter()
             .find(|(chave, _)| chave.eq_ignore_ascii_case(nome))
             .map(|(_, valor)| valor.as_str())
+    }
+
+    /// Todas as ocorrências de um cabeçalho pelo nome (insensível à caixa).
+    pub fn headers_all(&self, nome: &str) -> Vec<&str> {
+        self.headers
+            .iter()
+            .filter(|(chave, _)| chave.eq_ignore_ascii_case(nome))
+            .map(|(_, valor)| valor.as_str())
+            .collect()
+    }
+
+    /// Valores de todos os cabeçalhos `Set-Cookie` recebidos.
+    pub fn set_cookie_headers(&self) -> Vec<String> {
+        self.headers_all("set-cookie")
+            .into_iter()
+            .map(str::to_string)
+            .collect()
     }
 
     /// `true` para status 2xx.
@@ -296,6 +369,13 @@ impl TransportError {
 
 /// Cliente HTTP abstrato: a implementação concreta (TLS/egresso) fica fora do
 /// crate. Testes usam implementações sintéticas em memória, sem rede.
+///
+/// Contrato para implementações concretas de integração: exigir HTTPS e
+/// allowlist oficial de hosts (inclusive após redirecionamentos), impor
+/// timeouts e limite de bytes, não persistir segredos, não registrar a chave de
+/// acesso em log/telemetria e preservar cookies de sessão em memória conforme o
+/// fluxo de consulta do portal. Este crate não fornece transporte de rede
+/// concreto (evita dependências C na VPS).
 pub trait HttpClient {
     fn execute(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError>;
 
@@ -691,9 +771,25 @@ pub fn validate_https_url_against_allowlist(
 
 /// Cookie jar simples em memória por host, útil para a sessão de consulta
 /// pública do eproc (nunca persistido; nunca inclui segredos em log).
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct CookieJar {
     por_host: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl fmt::Debug for CookieJar {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let hosts: Vec<(&str, Vec<&str>)> = self
+            .por_host
+            .iter()
+            .map(|(host, cookies)| {
+                (
+                    host.as_str(),
+                    cookies.keys().map(String::as_str).collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        f.debug_struct("CookieJar").field("hosts", &hosts).finish()
+    }
 }
 
 impl CookieJar {
@@ -863,6 +959,12 @@ mod test {
             jar.cookie_header("eproc1g.tjrs.jus.br").as_deref(),
             Some("JSESSIONID=abc123; outro=1")
         );
+        let debug = format!("{jar:?}");
+        assert!(
+            !debug.contains("abc123"),
+            "CookieJar Debug não vaza valores"
+        );
+        assert!(debug.contains("JSESSIONID"));
         assert!(jar.cookie_header("outro.host").is_none());
         jar.store_from_set_cookie(
             "eproc1g.tjrs.jus.br",
@@ -872,5 +974,36 @@ mod test {
             jar.cookie_header("eproc1g.tjrs.jus.br").as_deref(),
             Some("outro=1")
         );
+    }
+
+    #[test]
+    fn debug_de_resposta_e_url_redige_segredos() {
+        let mut resposta = HttpResponse::new(200, "conteúdo judicial sintético");
+        resposta.headers.push((
+            "Set-Cookie".to_string(),
+            "JSESSIONID=COOKIE-SECRETO-123; Path=/".to_string(),
+        ));
+        resposta.headers.push((
+            "Authorization".to_string(),
+            "Bearer HEADER-SECRETO-456".to_string(),
+        ));
+        resposta
+            .headers
+            .push(("Content-Type".to_string(), "application/json".to_string()));
+        resposta.final_url =
+            Some("https://eproc1g.tjrs.jus.br/eproc/x?token=QUERY-SECRETO-789".to_string());
+        let debug = format!("{resposta:?}");
+        assert!(!debug.contains("COOKIE-SECRETO-123"));
+        assert!(!debug.contains("HEADER-SECRETO-456"));
+        assert!(!debug.contains("QUERY-SECRETO-789"));
+        assert!(!debug.contains("conteúdo judicial sintético"));
+        assert!(debug.contains("body_len"));
+        assert!(debug.contains("application/json"));
+
+        let req = HttpRequest::get("https://usuario:senha@exemplo.test/path?k=segredo");
+        let debug_req = format!("{req:?}");
+        assert!(!debug_req.contains("usuario"));
+        assert!(!debug_req.contains("senha"));
+        assert!(debug_req.contains("***"));
     }
 }

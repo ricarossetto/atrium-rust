@@ -136,11 +136,13 @@ pub fn normalize_document_identity(valor: &str) -> String {
 
 /// Identidade determinística de uma intimação para agrupamento de duplicatas.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct IntimationIdentity {
     pub external_id: String,
     pub source: String,
     pub scope_partition: String,
     pub cnj: String,
+    #[serde(rename = "dataISO")]
     pub data_iso: Option<String>,
     pub event_key: String,
     pub text_key: String,
@@ -925,5 +927,35 @@ mod test {
         assert!(vazio.groups.is_empty());
         assert_eq!(vazio.stats.total, 1);
         assert_eq!(vazio.stats.eligible, 0);
+    }
+
+    #[test]
+    fn identidade_serializa_contrato_camel_case() {
+        let record = json!({
+            "externalId": "djen:1001",
+            "process": CNJ_A,
+            "publishedAt": "2026-09-10",
+            "title": "Intimação · Decisão",
+            "text": "Texto sintético."
+        });
+        let valor = serde_json::to_value(compute_intimation_identity(&record)).unwrap();
+        assert_eq!(valor["externalId"], "djen:1001");
+        assert_eq!(valor["scopePartition"], "office");
+        assert_eq!(valor["dataISO"], "2026-09-10");
+        assert_eq!(valor["eventKey"], "intimacao decisao");
+        assert!(valor["textKey"]
+            .as_str()
+            .unwrap()
+            .starts_with("texto sintetico"));
+        assert!(valor["fullTextKey"].is_string());
+        assert!(valor["strong"].is_string());
+        assert!(valor["fallback"].is_string());
+        assert!(valor.get("external_id").is_none());
+        assert!(valor.get("scope_partition").is_none());
+        assert!(valor.get("data_iso").is_none());
+        assert!(valor.get("dataIso").is_none());
+        assert!(valor.get("event_key").is_none());
+        assert!(valor.get("text_key").is_none());
+        assert!(valor.get("full_text_key").is_none());
     }
 }

@@ -126,15 +126,18 @@ pub fn suggest_cnj_correction(value: &str) -> Option<String> {
 
 /// Grau/competência derivados exclusivamente da unidade de origem (OOOO).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum CnjDegree {
     /// OOOO diferente de 0000/9999 e sem começar por 9: 1º grau.
+    #[serde(rename = "primeiro_grau")]
     FirstDegree,
     /// OOOO = 0000: competência originária do tribunal.
+    #[serde(rename = "originaria")]
     OriginalJurisdiction,
     /// OOOO = 9999: recurso em autos principais, competência delegada.
+    #[serde(rename = "delegada")]
     DelegatedAppeal,
     /// OOOO com primeiro dígito 9 (exceto 9999): turma recursal.
+    #[serde(rename = "turma_recursal")]
     RecursalPanel,
 }
 
@@ -162,6 +165,7 @@ impl CnjDegree {
 
 /// Seis campos do CNJ e derivados de tribunal/segmento/grau.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CnjInfo {
     pub sequential: String,
     pub check_digits: String,
@@ -350,6 +354,53 @@ mod test {
         assert_eq!(
             court_from_cnj("00056782820238210002").as_deref(),
             Some("TJRS")
+        );
+    }
+
+    #[test]
+    fn descritor_serializa_contrato_camel_case_e_graus() {
+        let info = describe_cnj(VALIDO).unwrap();
+        let valor = serde_json::to_value(&info).unwrap();
+        assert_eq!(valor["sequential"], "0001234");
+        assert_eq!(valor["checkDigits"], "18");
+        assert_eq!(valor["year"], "2024");
+        assert_eq!(valor["justice"], "8");
+        assert_eq!(valor["tribunal"], "21");
+        assert_eq!(valor["origin"], "0001");
+        assert_eq!(valor["segment"], "8.21");
+        assert_eq!(valor["formatted"], VALIDO);
+        assert_eq!(valor["unmasked"], "00012341820248210001");
+        assert_eq!(valor["valid"], true);
+        assert_eq!(
+            valor["segmentName"],
+            "Justiça dos Estados e do Distrito Federal e Territórios"
+        );
+        assert_eq!(valor["segmentShort"], "JE-Estados");
+        assert_eq!(valor["court"], "TJRS");
+        assert_eq!(valor["courtName"], "Tribunal de Justiça (RS)");
+        assert_eq!(valor["degree"], "primeiro_grau");
+        assert_eq!(valor["delegated"], false);
+        assert_eq!(valor["unitOfOrigin"], "0001");
+        assert!(valor.get("check_digits").is_none());
+        assert!(valor.get("segment_name").is_none());
+        assert!(valor.get("court_name").is_none());
+        assert!(valor.get("unit_of_origin").is_none());
+
+        assert_eq!(
+            serde_json::to_value(CnjDegree::FirstDegree).unwrap(),
+            "primeiro_grau"
+        );
+        assert_eq!(
+            serde_json::to_value(CnjDegree::OriginalJurisdiction).unwrap(),
+            "originaria"
+        );
+        assert_eq!(
+            serde_json::to_value(CnjDegree::DelegatedAppeal).unwrap(),
+            "delegada"
+        );
+        assert_eq!(
+            serde_json::to_value(CnjDegree::RecursalPanel).unwrap(),
+            "turma_recursal"
         );
     }
 }

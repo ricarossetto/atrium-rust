@@ -17,6 +17,7 @@
 //! - qualquer escrita/ciência no portal é proibida; só existem requisições `GET`.
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -27,7 +28,9 @@ use crate::cnj::format_cnj;
 use crate::dates::DateOnly;
 use crate::error::{json_field, json_text};
 use crate::hash::sha256_hex_texto;
-use crate::http::{encode_query_pairs, parse_url, HttpRequest};
+use crate::http::{
+    encode_query_pairs, parse_url, percent_encode_component, HttpClient, HttpRequest,
+};
 use crate::text::{collapse_whitespace, digits_only, html_to_text, truncate_chars};
 
 /// Base oficial da API do Domicílio Eletrônico (gateway PDPJ).
@@ -70,6 +73,7 @@ pub const DOMICILIO_TEXT_MAX_CHARS: usize = 200_000;
 
 /// Erro tipado do Domicílio Eletrônico (sem segredos nem conteúdo judicial).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(rename_all = "camelCase")]
 #[error("{message}")]
 pub struct DomicilioError {
     pub code: String,
@@ -449,7 +453,8 @@ pub fn normalize_domicilio_sync_state(raw: Option<&Value>) -> DomicilioSyncState
         objeto
             .get(chave)
             .and_then(Value::as_str)
-            .map(|texto| texto.chars().take(limite).collect())
+            .map(|texto| texto.chars().take(limite).collect::<String>())
+            .filter(|texto| !texto.is_empty())
     };
     DomicilioSyncState {
         version: 1,
@@ -495,7 +500,12 @@ pub fn compute_domicilio_window(state: &DomicilioSyncState, now_date: DateOnly) 
     if let Some(pendente) = normalizado.pending_window {
         return pendente;
     }
-    let primeira = normalizado.first_captured_at.is_none();
+    let primeira = normalizado
+        .first_captured_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|valor| !valor.is_empty())
+        .is_none();
     capture_window(now_date, primeira)
 }
 
@@ -596,11 +606,20 @@ pub fn mark_domicilio_captured(
 // ---------------------------------------------------------------------
 
 /// Sessão em memória do Domicílio (Bearer do próprio usuário + tenantId do
-/// escritório). Nunca sai do crate em resultado/log.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// escritório). Nunca sai do crate em resultado/log e o `Debug` é redigido.
+#[derive(Clone, PartialEq, Eq)]
 pub struct DomicilioSession {
     pub access_token: String,
     pub tenant_id: String,
+}
+
+impl fmt::Debug for DomicilioSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DomicilioSession")
+            .field("access_token", &"***")
+            .field("tenant_id", &"***")
+            .finish()
+    }
 }
 
 /// Devolve a URL validada quando HTTPS, sem credenciais embutidas e na origem
@@ -754,15 +773,21 @@ pub fn build_domicilio_ticket_request(
     let (token, tenant) = validar_sessao(session)?;
     let processo = digits_only(numero_processo);
     let comunicacao = numero_comunicacao.trim();
-    if processo.is_empty() || comunicacao.is_empty() {
+    let comunicacao_valida = (1..=120).contains(&comunicacao.len())
+        && comunicacao
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if processo.is_empty() || !comunicacao_valida {
         return Err(DomicilioError::new(
             "DOMICILIO_TICKET_INVALID",
             400,
-            "Informe processo e comunicação para consultar o ticket oficial.",
+            "Informe processo e comunicação válidos para consultar o ticket oficial.",
         ));
     }
+    let comunicacao_segmento = percent_encode_component(comunicacao);
     let base = url_base_domicilio(base_url)?;
-    let url = format!("{base}/api/v1/processo/{processo}/comunicacao/{comunicacao}/ticket");
+    let url =
+        format!("{base}/api/v1/processo/{processo}/comunicacao/{comunicacao_segmento}/ticket");
     if allowed_domicilio_api_url(&url).is_none() {
         return Err(sanitize_domicilio_error(
             "DOMICILIO_CENTRAL_ORIGIN_BLOCKED",
@@ -799,8 +824,18 @@ pub fn build_domicilio_central_api_request(
         assert_domicilio_window(data_inicio, data_fim, DOMICILIO_MAX_WINDOW_DAYS)?;
     let base = allowed_domicilio_api_url(base_api_url)
         .ok_or_else(|| sanitize_domicilio_error("DOMICILIO_CENTRAL_ORIGIN_BLOCKED", None))?;
-    let base_sem_query = base.split('?').next().unwrap_or(&base).to_string();
-    let is_tab_api = base_sem_query.ends_with(DOMICILIO_TAB_API);
+    let base_parte = parse_url(&base)
+        .ok_or_else(|| sanitize_domicilio_error("DOMICILIO_CENTRAL_ORIGIN_BLOCKED", None))?;
+    let caminho_oficial =
+        base_parte.path == DOMICILIO_CENTRAL_API || base_parte.path == DOMICILIO_TAB_API;
+    if !caminho_oficial {
+        return Err(sanitize_domicilio_error(
+            "DOMICILIO_CENTRAL_ORIGIN_BLOCKED",
+            None,
+        ));
+    }
+    let base_sem_query = format!("{}{}", base_parte.origin(), base_parte.path);
+    let is_tab_api = base_parte.path == DOMICILIO_TAB_API;
     let pagina = pagina_index.to_string();
     let query = if is_tab_api {
         let inicio_iso = format!("{inicio}T00:00:00Z");
@@ -957,6 +992,123 @@ pub fn parse_domicilio_listing_response(
     })
 }
 
+/// Resumo de uma página lida do Domicílio.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomicilioPageSummary {
+    /// Número da página devolvido pela API (base 0).
+    pub page: i64,
+    /// Quantidade de comunicações na página.
+    pub items: usize,
+}
+
+/// Resultado do laço de paginação da listagem do Domicílio (GET somente leitura).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DomicilioListingResult {
+    pub data_inicio: String,
+    pub data_fim: String,
+    pub days: i64,
+    pub items: Vec<Value>,
+    pub pages: Vec<DomicilioPageSummary>,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_pages: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_elements: Option<i64>,
+}
+
+fn erro_de_resposta_domicilio(resposta: &crate::http::HttpResponse) -> DomicilioError {
+    let retry = resposta
+        .header("retry-after")
+        .and_then(|valor| valor.trim().parse::<u64>().ok())
+        .filter(|valor| *valor > 0);
+    domicilio_error_from_status(resposta.status, retry)
+}
+
+fn erro_resposta_invalida_domicilio() -> DomicilioError {
+    DomicilioError::new(
+        "DOMICILIO_RESPONSE_INVALID",
+        502,
+        "O Domicílio Eletrônico retornou uma lista em formato inesperado. Tente novamente mais tarde.",
+    )
+}
+
+/// Percorre páginas da API de comunicações do representante sobre o
+/// [`HttpClient`] injetado, respeitando o teto de páginas. Marca `truncated`
+/// quando a paginação não fechou em `loaded`/última página (coleta parcial,
+/// nunca sucesso silencioso). Somente `GET`, com Bearer + tenantId em memória.
+pub fn list_domicilio_communications(
+    client: &dyn HttpClient,
+    base_url: &str,
+    session: &DomicilioSession,
+    params: &DomicilioListingParams,
+    max_pages: u32,
+) -> Result<DomicilioListingResult, DomicilioError> {
+    let (data_inicio, data_fim, days) = assert_domicilio_window(
+        &params.data_inicio,
+        &params.data_fim,
+        DOMICILIO_MAX_WINDOW_DAYS,
+    )?;
+    let limite = max_pages.max(1);
+    let mut itens: Vec<Value> = Vec::new();
+    let mut paginas: Vec<DomicilioPageSummary> = Vec::new();
+    let mut pagina_atual = params.pagina as i64;
+    let mut total_pages: Option<i64> = None;
+    let mut total_elements: Option<i64> = None;
+    let mut last = false;
+    let mut lidas: u32 = 0;
+    while !last && lidas < limite {
+        let mut params_pagina = params.clone();
+        params_pagina.pagina = pagina_atual.max(0) as u32;
+        let requisicao = build_domicilio_listing_request(base_url, session, &params_pagina)?;
+        let resposta = client.execute(&requisicao).map_err(|_| {
+            DomicilioError::new(
+                "DOMICILIO_NETWORK",
+                502,
+                "Falha de rede ao consultar o Domicílio Eletrônico (listarComunicacoes).",
+            )
+        })?;
+        if !resposta.is_success() {
+            return Err(erro_de_resposta_domicilio(&resposta));
+        }
+        let payload = if resposta.status == 204 {
+            Value::Array(Vec::new())
+        } else if resposta.body.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str::<Value>(&resposta.body)
+                .map_err(|_| erro_resposta_invalida_domicilio())?
+        };
+        let pagina = parse_domicilio_listing_response(&payload, pagina_atual)?;
+        let quantidade = pagina.items.len();
+        itens.extend(pagina.items);
+        paginas.push(DomicilioPageSummary {
+            page: pagina.info.page,
+            items: quantidade,
+        });
+        if pagina.info.total_pages.is_some() {
+            total_pages = pagina.info.total_pages;
+        }
+        if pagina.info.total_elements.is_some() {
+            total_elements = pagina.info.total_elements;
+        }
+        last = pagina.info.last || quantidade == 0;
+        pagina_atual += 1;
+        lidas += 1;
+    }
+    let truncated = !last && lidas >= limite;
+    Ok(DomicilioListingResult {
+        data_inicio,
+        data_fim,
+        days,
+        items: itens,
+        pages: paginas,
+        truncated,
+        total_pages,
+        total_elements,
+    })
+}
+
 fn reported_total(value: Option<&Value>) -> Option<u64> {
     match value? {
         Value::Number(n) => n
@@ -1052,7 +1204,7 @@ fn pagina_reportada(info: &Value, pagina_atual: u64) -> bool {
 }
 
 /// Formulário HTML (Spring/JSP) extraído da Central de Comunicações.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DomicilioCentralHtmlForm {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1064,8 +1216,51 @@ pub struct DomicilioCentralHtmlForm {
     pub has_search_button: bool,
 }
 
+fn campo_html_sensivel(nome: &str) -> bool {
+    let minusculo = nome.to_ascii_lowercase();
+    minusculo.starts_with('_')
+        || [
+            "csrf",
+            "token",
+            "segredo",
+            "secret",
+            "senha",
+            "password",
+            "viewstate",
+            "cookie",
+            "jsessionid",
+            "tenant",
+            "captcha",
+        ]
+        .iter()
+        .any(|marca| minusculo.contains(marca))
+}
+
+impl fmt::Debug for DomicilioCentralHtmlForm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let campos: Vec<(&str, &str)> = self
+            .fields
+            .iter()
+            .map(|(nome, valor)| {
+                if campo_html_sensivel(nome) {
+                    (nome.as_str(), "***")
+                } else {
+                    (nome.as_str(), valor.as_str())
+                }
+            })
+            .collect();
+        f.debug_struct("DomicilioCentralHtmlForm")
+            .field("id", &self.id)
+            .field("action", &self.action)
+            .field("method", &self.method)
+            .field("fields", &campos)
+            .field("has_search_button", &self.has_search_button)
+            .finish()
+    }
+}
+
 /// Leitura da página HTML Spring da Central (sem executar scripts nem gravar).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DomicilioCentralHtml {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1075,6 +1270,19 @@ pub struct DomicilioCentralHtml {
     pub suggests_auth: bool,
     pub suggests_captcha: bool,
     pub api_paths: Vec<String>,
+}
+
+impl fmt::Debug for DomicilioCentralHtml {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DomicilioCentralHtml")
+            .field("title", &self.title)
+            .field("forms", &self.forms)
+            .field("has_central_marker", &self.has_central_marker)
+            .field("suggests_auth", &self.suggests_auth)
+            .field("suggests_captcha", &self.suggests_captcha)
+            .field("api_paths", &self.api_paths)
+            .finish()
+    }
 }
 
 fn regex_cached_local(padrao: &str) -> Option<Regex> {
@@ -1132,9 +1340,12 @@ pub fn parse_domicilio_central_html(html: &str) -> DomicilioCentralHtml {
                         let corpo = captura.get(2).map(|m| m.as_str()).unwrap_or("");
                         let action = atributo_html(&format!("<form {attrs}>"), "action")
                             .filter(|v| !v.is_empty());
-                        let method = atributo_html(&format!("<form {attrs}>"), "method")
-                            .unwrap_or_else(|| "GET".to_string())
-                            .to_ascii_uppercase();
+                        let method_bruto =
+                            atributo_html(&format!("<form {attrs}>"), "method").unwrap_or_default();
+                        let method = match method_bruto.trim().to_ascii_lowercase().as_str() {
+                            "post" => "POST".to_string(),
+                            _ => "GET".to_string(),
+                        };
                         let id = atributo_html(&format!("<form {attrs}>"), "id")
                             .filter(|v| !v.is_empty());
                         let mut fields: Vec<(String, String)> = Vec::new();
@@ -1812,25 +2023,40 @@ pub fn summarize_domicilio_intimation(intimation: &DomicilioIntimation) -> Domic
     }
 }
 
+fn primeiro_texto_nao_vazio(item: &Value, chaves: &[&str]) -> String {
+    for chave in chaves {
+        if let Some(valor) = item.get(*chave) {
+            if valor.is_null() {
+                continue;
+            }
+            let texto = json_text(valor);
+            if !texto.is_empty() {
+                return texto;
+            }
+        }
+    }
+    String::new()
+}
+
 /// Mapeia um item bruto da Central para o contrato do normalizador, preservando
-/// o texto integral e os campos declarados pela fonte.
+/// o texto integral e os campos declarados pela fonte. Campos vazios caem para
+/// a próxima chave (semântica `||` do adaptador do Senda).
 pub fn map_domicilio_portal_item(item: &Value) -> Value {
-    let campo =
-        |chaves: &[&str]| -> String { json_field(item, chaves).map(json_text).unwrap_or_default() };
-    let processo = first_non_null(item, &["numeroprocessocommascara", "numero_processo"])
-        .map(|valor| digits_only(&json_text(valor)))
-        .unwrap_or_default();
-    let numero_comunicacao = first_non_null(item, &["numeroComunicacao", "hash"])
-        .map(json_text)
-        .unwrap_or_default();
+    let campo = |chaves: &[&str]| -> String { primeiro_texto_nao_vazio(item, chaves) };
+    let processo = digits_only(&primeiro_texto_nao_vazio(
+        item,
+        &["numeroprocessocommascara", "numero_processo"],
+    ));
+    let numero_comunicacao = primeiro_texto_nao_vazio(item, &["numeroComunicacao", "hash"]);
     let mut mapa = Map::new();
     mapa.insert("numeroComunicacao".to_string(), json!(numero_comunicacao));
     mapa.insert("numeroProcesso".to_string(), json!(processo));
     mapa.insert(
         "tribunalOrigem".to_string(),
-        json!(first_non_null(item, &["siglaTribunal", "tribunal"])
-            .map(json_text)
-            .unwrap_or_default()),
+        json!(primeiro_texto_nao_vazio(
+            item,
+            &["siglaTribunal", "tribunal"]
+        )),
     );
     let tipo_doc = campo(&["tipoDocumento"]);
     let nome_classe = campo(&["nomeClasse"]);
@@ -1847,11 +2073,10 @@ pub fn map_domicilio_portal_item(item: &Value) -> Value {
     mapa.insert("tipoIntimacao".to_string(), json!(tipo_doc));
     mapa.insert(
         "dataComunicacao".to_string(),
-        json!(
-            first_non_null(item, &["datadisponibilizacao", "dataDisponibilizacao"])
-                .map(json_text)
-                .unwrap_or_default()
-        ),
+        json!(primeiro_texto_nao_vazio(
+            item,
+            &["datadisponibilizacao", "dataDisponibilizacao"]
+        )),
     );
     let prazo = item
         .get("prazo")
@@ -1871,9 +2096,7 @@ pub fn map_domicilio_portal_item(item: &Value) -> Value {
     );
     mapa.insert(
         "meioEnvio".to_string(),
-        json!(first_non_null(item, &["meio", "meiocompleto"])
-            .map(json_text)
-            .unwrap_or_default()),
+        json!(primeiro_texto_nao_vazio(item, &["meio", "meiocompleto"])),
     );
     mapa.insert(
         "link".to_string(),
@@ -2002,6 +2225,13 @@ mod test {
         assert_eq!(
             normalize_domicilio_sync_state(Some(&json!({ "captures": -3, "firstCapturedAt": 42 }))),
             empty_domicilio_sync_state()
+        );
+        let com_vazio = normalize_domicilio_sync_state(Some(&json!({ "firstCapturedAt": "" })));
+        assert!(com_vazio.first_captured_at.is_none());
+        assert_eq!(
+            compute_domicilio_window(&com_vazio, now1).days,
+            7,
+            "firstCapturedAt vazio conta como primeira captura"
         );
 
         let pendente = mark_domicilio_pending(&marcado, &rotina).unwrap();
@@ -2259,6 +2489,11 @@ mod test {
         assert_eq!(form.id.as_deref(), Some("formBusca"));
         assert_eq!(form.action.as_deref(), Some("/central-comunicacoes/buscar"));
         assert_eq!(form.method, "POST");
+        let debug_html = format!("{pagina:?}");
+        let debug_form = format!("{form:?}");
+        assert!(!debug_html.contains("token-sintetico"));
+        assert!(!debug_form.contains("token-sintetico"));
+        assert!(debug_form.contains("_csrf"));
         assert_eq!(
             form.fields,
             vec![
@@ -2281,6 +2516,10 @@ mod test {
         let vazia = parse_domicilio_central_html("");
         assert!(vazia.forms.is_empty());
         assert!(!vazia.has_central_marker);
+        let metodo_invalido = parse_domicilio_central_html(
+            r#"<form method="delete" action="/x"><input name="ufOab" value="RS"></form>"#,
+        );
+        assert_eq!(metodo_invalido.forms[0].method, "GET");
     }
 
     #[test]
@@ -2342,6 +2581,11 @@ mod test {
             "/api/v1/processo/{CNJ_DIGITS}/comunicacao/998877/ticket"
         )));
         assert!(build_domicilio_ticket_request("", &sessao(), "", "").is_err());
+        for invalida in ["1?x=y/../../outro", "1/2", "..", "a b", "1#frag", "1%2F2"] {
+            let erro_ticket = build_domicilio_ticket_request("", &sessao(), CNJ_DIGITS, invalida)
+                .expect_err("número de comunicação inseguro deve ser rejeitado");
+            assert_eq!(erro_ticket.code, "DOMICILIO_TICKET_INVALID");
+        }
 
         let central = build_domicilio_central_api_request(
             "https://portaldeservicos.pdpj.jus.br/api/v1/comunicacao",
@@ -2386,6 +2630,29 @@ mod test {
         assert!(allowed_domicilio_api_url("http://portaldeservicos.pdpj.jus.br/x").is_none());
         assert!(allowed_domicilio_api_url("https://exemplo.test/x").is_none());
         assert!(allowed_domicilio_api_url("https://u:p@portaldeservicos.pdpj.jus.br/x").is_none());
+
+        let caminho_ruim = build_domicilio_central_api_request(
+            "https://portaldeservicos.pdpj.jus.br/api/v1/outro",
+            &sessao(),
+            "RS",
+            "000000",
+            "2026-09-15",
+            "2026-09-21",
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(caminho_ruim.code, "DOMICILIO_CENTRAL_ORIGIN_BLOCKED");
+        let origem_ruim = build_domicilio_central_api_request(
+            "https://exemplo.test/api/v1/comunicacao",
+            &sessao(),
+            "RS",
+            "000000",
+            "2026-09-15",
+            "2026-09-21",
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(origem_ruim.code, "DOMICILIO_CENTRAL_ORIGIN_BLOCKED");
     }
 
     #[test]
@@ -2419,5 +2686,139 @@ mod test {
         assert_eq!(desconhecido.code, "DESCONHECIDO");
         assert!(desconhecido.message.contains("HTTP 200"));
         assert!(!desconhecido.message.contains("token"));
+
+        let valor = serde_json::to_value(&erro).unwrap();
+        assert_eq!(valor["statusCode"], 429);
+        assert_eq!(valor["retryAfterSeconds"], 12);
+        assert!(valor.get("status_code").is_none());
+        assert!(valor.get("retry_after_seconds").is_none());
+
+        let sessao_debug = DomicilioSession {
+            access_token: "TOKEN-SECRETO-DEBUG".to_string(),
+            tenant_id: "TENANT-SECRETO-DEBUG".to_string(),
+        };
+        let debug = format!("{sessao_debug:?}");
+        assert!(!debug.contains("TOKEN-SECRETO-DEBUG"));
+        assert!(!debug.contains("TENANT-SECRETO-DEBUG"));
+        assert!(debug.contains("***"));
+    }
+
+    #[test]
+    fn mapeamento_campos_vazios_cai_para_proxima_chave() {
+        let item = json!({
+            "numeroComunicacao": "",
+            "hash": "HASH-SINTETICO-1",
+            "numeroprocessocommascara": "",
+            "numero_processo": CNJ_DIGITS,
+            "datadisponibilizacao": "",
+            "dataDisponibilizacao": "2026-09-18",
+            "tipoDocumento": "",
+            "nomeClasse": "Intimação",
+            "meio": "",
+            "meiocompleto": "DOMICILIO_ELETRONICO"
+        });
+        let mapeado = map_domicilio_portal_item(&item);
+        assert_eq!(mapeado["numeroComunicacao"], "HASH-SINTETICO-1");
+        assert_eq!(mapeado["numeroProcesso"], CNJ_DIGITS);
+        assert_eq!(mapeado["dataComunicacao"], "2026-09-18");
+        assert_eq!(mapeado["tipoComunicacao"], "Intimação");
+        assert_eq!(mapeado["meioEnvio"], "DOMICILIO_ELETRONICO");
+        let normalizado = normalize_domicilio_comunicacao(&mapeado, COLETADO).unwrap();
+        assert_eq!(normalizado.external_id, "domicilio:HASH-SINTETICO-1");
+        assert_eq!(normalizado.process, CNJ);
+    }
+
+    struct ClienteListagem {
+        respostas: Vec<crate::http::HttpResponse>,
+        chamadas: std::cell::RefCell<Vec<crate::http::HttpRequest>>,
+    }
+
+    impl crate::http::HttpClient for ClienteListagem {
+        fn execute(
+            &self,
+            request: &crate::http::HttpRequest,
+        ) -> Result<crate::http::HttpResponse, crate::http::TransportError> {
+            self.chamadas.borrow_mut().push(request.clone());
+            let indice = self.chamadas.borrow().len() - 1;
+            self.respostas.get(indice).cloned().ok_or_else(|| {
+                crate::http::TransportError::new(
+                    crate::http::TransportErrorCode::NetworkError,
+                    "sem resposta sintética",
+                )
+            })
+        }
+    }
+
+    #[test]
+    fn paginacao_lista_e_trunca_com_transporte_sintetico() {
+        let cliente = ClienteListagem {
+            respostas: vec![
+                crate::http::HttpResponse::new(
+                    200,
+                    json!({
+                        "content": [{"numeroComunicacao": "1"}, {"numeroComunicacao": "2"}],
+                        "number": 0, "totalPages": 2, "totalElements": 3, "last": false
+                    })
+                    .to_string(),
+                ),
+                crate::http::HttpResponse::new(
+                    200,
+                    json!({
+                        "content": [{"numeroComunicacao": "3"}],
+                        "number": 1, "totalPages": 2, "totalElements": 3, "last": true
+                    })
+                    .to_string(),
+                ),
+            ],
+            chamadas: std::cell::RefCell::new(Vec::new()),
+        };
+        let params = DomicilioListingParams {
+            numero_processo: Some(CNJ_DIGITS.to_string()),
+            ..DomicilioListingParams::for_window("2026-09-15", "2026-09-21", 0)
+        };
+        let resultado = list_domicilio_communications(&cliente, "", &sessao(), &params, 5).unwrap();
+        assert_eq!(resultado.items.len(), 3);
+        assert_eq!(resultado.pages.len(), 2);
+        assert_eq!(resultado.pages[0].items, 2);
+        assert_eq!(resultado.total_pages, Some(2));
+        assert_eq!(resultado.total_elements, Some(3));
+        assert!(!resultado.truncated);
+        assert_eq!(cliente.chamadas.borrow().len(), 2);
+        assert!(cliente.chamadas.borrow()[0].url.contains("pagina=0"));
+        assert!(cliente.chamadas.borrow()[1].url.contains("pagina=1"));
+        assert_eq!(cliente.chamadas.borrow()[0].method.to_string(), "GET");
+
+        let truncado = ClienteListagem {
+            respostas: vec![crate::http::HttpResponse::new(
+                200,
+                json!({
+                    "content": [{"numeroComunicacao": "9"}],
+                    "number": 0, "last": false
+                })
+                .to_string(),
+            )],
+            chamadas: std::cell::RefCell::new(Vec::new()),
+        };
+        let resultado_truncado =
+            list_domicilio_communications(&truncado, "", &sessao(), &params, 1).unwrap();
+        assert!(
+            resultado_truncado.truncated,
+            "teto de páginas marca coleta parcial"
+        );
+        assert_eq!(resultado_truncado.items.len(), 1);
+
+        let erro_http = ClienteListagem {
+            respostas: vec![crate::http::HttpResponse::new(503, "")],
+            chamadas: std::cell::RefCell::new(Vec::new()),
+        };
+        let erro =
+            list_domicilio_communications(&erro_http, "", &sessao(), &params, 1).unwrap_err();
+        assert_eq!(erro.code, "DOMICILIO_UNAVAILABLE");
+        assert_eq!(erro.status_code, 503);
+        let debug_resp = format!(
+            "{:?}",
+            crate::http::HttpResponse::new(503, "corpo-sigiloso")
+        );
+        assert!(!debug_resp.contains("corpo-sigiloso"));
     }
 }

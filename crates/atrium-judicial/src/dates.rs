@@ -7,10 +7,10 @@
 //! A conversão civil usa o algoritmo de Howard Hinnant
 //! (`days_from_civil`/`civil_from_days`), determinístico e sem tabelas de mês.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Data de calendário (ano, mês, dia), sempre válida.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct DateOnly {
     pub year: i32,
     pub month: u32,
@@ -103,6 +103,26 @@ impl DateOnly {
     /// `true` para sábado ou domingo.
     pub fn is_weekend(self) -> bool {
         matches!(self.weekday_sunday0(), 0 | 6)
+    }
+}
+
+impl Serialize for DateOnly {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(&self.to_iso_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for DateOnly {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let texto = String::deserialize(deserializer)?;
+        DateOnly::parse_iso(&texto)
+            .ok_or_else(|| serde::de::Error::custom("data de calendário inválida"))
     }
 }
 
@@ -336,6 +356,7 @@ pub const PUBLICATION_DERIVATION_NOTE: &str = "Primeiro dia útil seguinte à di
 
 /// Resultado da derivação informativa da data de publicação.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PublicationDerivation {
     /// Data de disponibilização informada pela fonte.
     pub available_at: Option<DateOnly>,
@@ -470,5 +491,17 @@ mod test {
         let datas = find_br_dates("de 01/02/2024 até 29/02/2024 e 31/02/2024 inválida");
         assert_eq!(datas.len(), 2);
         assert_eq!(datas[1].to_iso_string(), "2024-02-29");
+    }
+
+    #[test]
+    fn derivacao_serializa_contrato_camel_case() {
+        let derivacao = derive_publication_date("2024-03-28");
+        let valor = serde_json::to_value(&derivacao).unwrap();
+        assert_eq!(valor["availableAt"], "2024-03-28");
+        assert_eq!(valor["publishedAt"], "2024-04-01");
+        assert_eq!(valor["shifted"], true);
+        assert!(valor["note"].is_string());
+        assert!(valor.get("available_at").is_none());
+        assert!(valor.get("published_at").is_none());
     }
 }

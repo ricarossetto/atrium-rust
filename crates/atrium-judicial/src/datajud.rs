@@ -1174,7 +1174,11 @@ pub struct DataJudSearchResult {
 }
 
 /// Interpreta a resposta `{hits:{hits:[{_source:...}], total}, _shards:{failed}}`.
-/// Processos com `nivelSigilo > 0` não entram em `hits` (apenas contabilizados).
+/// Agrupa por processo e escolhe o registro mais recente por
+/// `dataHoraUltimaAtualizacao`/`@timestamp` antes de aplicar a guarda de
+/// sigilo; o mais recente com `nivelSigilo > 0` é contado como restrito e não
+/// entra em `hits`. `fallback_number` aplica-se a hits sem `numeroProcesso` e
+/// destina-se a consulta de um único processo (em lote, use `None`).
 pub fn parse_datajud_search_response(
     payload: &Value,
     fallback_number: Option<&str>,
@@ -1195,8 +1199,8 @@ pub fn parse_datajud_search_response(
         .get("hits")
         .and_then(Value::as_array)
         .ok_or_else(|| JudicialError::parse("DataJud", "Resposta sem a lista de resultados."))?;
-    let mut hits = Vec::new();
-    let mut restricted = 0usize;
+    let mut selecionados: Vec<DataJudProcess> = Vec::new();
+    let mut indice_por_processo: BTreeMap<String, usize> = BTreeMap::new();
     let mut skipped_invalid = 0usize;
     for hit in hits_lista {
         let Some(fonte) = hit.get("_source").filter(|valor| valor.is_object()) else {
@@ -1204,14 +1208,30 @@ pub fn parse_datajud_search_response(
             continue;
         };
         match parse_datajud_record(fonte, fallback_number) {
-            Ok(processo) => {
-                if processo.secrecy_level > 0 {
-                    restricted += 1;
-                } else {
-                    hits.push(processo);
+            Ok(processo) => match indice_por_processo.get(&processo.process_digits) {
+                Some(indice) => {
+                    let atual = &selecionados[*indice];
+                    let mais_recente = processo.updated_at.as_deref().unwrap_or("")
+                        > atual.updated_at.as_deref().unwrap_or("");
+                    if mais_recente {
+                        selecionados[*indice] = processo;
+                    }
                 }
-            }
+                None => {
+                    indice_por_processo.insert(processo.process_digits.clone(), selecionados.len());
+                    selecionados.push(processo);
+                }
+            },
             Err(_) => skipped_invalid += 1,
+        }
+    }
+    let mut hits = Vec::new();
+    let mut restricted = 0usize;
+    for processo in selecionados {
+        if processo.secrecy_level > 0 {
+            restricted += 1;
+        } else {
+            hits.push(processo);
         }
     }
     Ok(DataJudSearchResult {
@@ -1643,6 +1663,7 @@ mod test {
     fn busca_extrai_hits_e_ignora_restritos() {
         let mut restrito = registro_sintetico();
         restrito["nivelSigilo"] = json!(2);
+        restrito["numeroProcesso"] = json!("00313377420218070042");
         let payload = json!({
             "_shards": {"failed": 1},
             "hits": {
@@ -1694,5 +1715,64 @@ mod test {
             classify_datajud_failure("erro inesperado"),
             DataJudFailureKind::Other
         );
+    }
+
+    #[test]
+    fn escolhe_registro_mais_recente_por_processo() {
+        let payload = json!({
+            "hits": {"hits": [
+                {"_source": {
+                    "numeroProcesso": "00012341820248210001",
+                    "dataHoraUltimaAtualizacao": "2024-03-01T10:00:00Z",
+                    "tribunal": "TJRS", "nivelSigilo": 0
+                }},
+                {"_source": {
+                    "numeroProcesso": "00012341820248210001",
+                    "dataHoraUltimaAtualizacao": "2024-03-05T10:00:00Z",
+                    "tribunal": "TJRS", "nivelSigilo": 0
+                }},
+                {"_source": {
+                    "numeroProcesso": "00313377420218070042",
+                    "dataHoraUltimaAtualizacao": "2024-03-01T10:00:00Z",
+                    "tribunal": "TJDFT", "nivelSigilo": 0
+                }},
+                {"_source": {
+                    "numeroProcesso": "00313377420218070042",
+                    "dataHoraUltimaAtualizacao": "2024-03-06T10:00:00Z",
+                    "tribunal": "TJDFT", "nivelSigilo": 2
+                }}
+            ]}
+        });
+        let resultado = parse_datajud_search_response(&payload, None).unwrap();
+        assert_eq!(resultado.hits.len(), 1, "um processo por CNJ");
+        assert_eq!(resultado.hits[0].process_digits, "00012341820248210001");
+        assert_eq!(
+            resultado.hits[0].updated_at.as_deref(),
+            Some("2024-03-05T10:00:00.000Z"),
+            "escolhe o hit mais recente, não o primeiro"
+        );
+        assert_eq!(
+            resultado.restricted, 1,
+            "mais recente restrito não entra em hits"
+        );
+        assert_eq!(resultado.skipped_invalid, 0);
+
+        let payload_restrito_antigo = json!({
+            "hits": {"hits": [
+                {"_source": {
+                    "numeroProcesso": "00012341820248210001",
+                    "dataHoraUltimaAtualizacao": "2024-03-01T10:00:00Z",
+                    "tribunal": "TJRS", "nivelSigilo": 2
+                }},
+                {"_source": {
+                    "numeroProcesso": "00012341820248210001",
+                    "dataHoraUltimaAtualizacao": "2024-03-05T10:00:00Z",
+                    "tribunal": "TJRS", "nivelSigilo": 0
+                }}
+            ]}
+        });
+        let resultado = parse_datajud_search_response(&payload_restrito_antigo, None).unwrap();
+        assert_eq!(resultado.hits.len(), 1, "o mais recente público prevalece");
+        assert_eq!(resultado.restricted, 0);
     }
 }

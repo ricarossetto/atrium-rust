@@ -133,6 +133,9 @@ pub struct DjenCommunication {
     pub class_name: String,
     pub title: String,
     pub text: String,
+    /// HTML original limitado da fonte. **Nunca inserir em DOM ativo sem
+    /// sandbox/sanitização**; a interface deve usar o texto simples como leitura
+    /// oficial ou iframe sandboxed/download sanitizado conforme a spec.
     pub raw_html: Option<String>,
     pub has_html: bool,
     pub description: String,
