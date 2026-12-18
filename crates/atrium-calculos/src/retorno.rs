@@ -1,5 +1,7 @@
 //! Fator previdenciário (Lei 9.876/1999) e retorno (ROI) da aposentadoria
-//! com 13º, isenção 65+ e IRRF exclusivo. Espelha `lib/calc/retorno.mjs`.
+//! com 13º, isenção 65+ e IRRF exclusivo. O ROI espelha `lib/calc/retorno.mjs`;
+//! o fator segue a regra da spec e a decisão do responsável (item 37): alfa
+//! 0,31 para homens e 0,26 para mulheres, sem o acréscimo artificial de 5 anos.
 
 use crate::decimal::{add, cmp, div, mul, parse_dec, sub, to_fixed_string, Decimal, RoundingMode};
 use crate::tabelas::{calcular_irrf, calcular_irrf_exclusivo, EntradaIrrf, EntradaIrrfExclusivo};
@@ -28,15 +30,17 @@ impl From<crate::tabelas::TabelaFiscalError> for RetornoError {
     }
 }
 
-// Divergência legal em aberto no Senda (main d1b2aa7): o código executável usa
-// alfa = 0.31 para ambos os sexos e soma 60 meses ao tempo da mulher. O teste
-// antigo do próprio Senda esperava alfa = 0.26 (coeficiente clássico da Lei
-// 9.876/1999), o que pode indicar regressão jurídica no JS, não apenas teste
-// defasado. Por decisão registrada no relatório, este port mantém paridade com
-// a produção do Senda; qualquer correção legal exige decisão humana, novo
-// oráculo e atualização conjunta dos testes.
-const ALFA: &str = "0.31";
-const ACRESCIMO_MULHER_MESES: i64 = 60;
+// Decisão do responsável (item 37): corrigir para 0,26 no Rust. Este port segue
+// a regra da spec (`specs/calculations-previdenciario.md` e Lei 9.876/1999):
+// a = 0,31 para homens e a = 0,26 para mulheres, sem acréscimo artificial de
+// 5 anos no tempo da mulher. A fórmula permanece
+// `(Tc × a / Es) × [1 + (Id + Tc × a) / 100]`.
+//
+// O JS do Senda (main d1b2aa7) ainda usa alfa = 0.31 para ambos os sexos e soma
+// 60 meses ao tempo da mulher; essa divergência no Senda permanece fora do
+// escopo deste repositório e não foi alterada aqui.
+const ALFA_MASCULINO: &str = "0.31";
+const ALFA_FEMININO: &str = "0.26";
 const ISENCAO_65: &str = "1903.98";
 
 fn fixed(value: &Decimal, decimals: u32) -> Result<String, RetornoError> {
@@ -95,7 +99,8 @@ pub struct FatorPrevidenciarioResult {
     pub idade_anos: f64,
     /// Tempo de contribuição em anos (4 casas).
     pub tempo_contribuicao_anos: String,
-    /// Acréscimo legal da mulher em anos.
+    /// Acréscimo de 5 anos no tempo da mulher (campo legado; sempre 0.0 após
+    /// a decisão do item 37, que removeu o acréscimo artificial).
     pub acrescimo_mulher_anos: f64,
     /// Tempo efetivo em anos (4 casas).
     pub tempo_contribuicao_efetivo_anos: String,
@@ -135,45 +140,34 @@ pub fn fator_previdenciario(
             "Expectativa de sobrevida deve ser informada em anos (fonte IBGE) e maior que zero.",
         ));
     };
-    let acrescimo_meses = if sexo == "feminino" {
-        ACRESCIMO_MULHER_MESES
+    let alfa_texto = if sexo == "feminino" {
+        ALFA_FEMININO
     } else {
-        0
+        ALFA_MASCULINO
     };
-    let tempo_efetivo_meses = tempo_contribuicao_meses + acrescimo_meses;
     let doze = Decimal::from_i64(12);
-    let tc_original = div(&Decimal::from_i64(tempo_contribuicao_meses), &doze)?;
-    let tc = div(&Decimal::from_i64(tempo_efetivo_meses), &doze)?;
-    let alfa = parse_dec(ALFA)?;
+    let tc = div(&Decimal::from_i64(tempo_contribuicao_meses), &doze)?;
+    let alfa = parse_dec(alfa_texto)?;
     let tc_alfa = mul(&tc, &alfa);
     let primeira_parte = div(&tc_alfa, &expectativa_dec)?;
     let idade_dec = parse_dec(&format!("{idade_anos}"))?;
     let cem = Decimal::from_i64(100);
     let segunda_parte = add(&Decimal::one(), &div(&add(&idade_dec, &tc_alfa), &cem)?);
     let fator = mul(&primeira_parte, &segunda_parte);
-    let mut avisos = Vec::new();
-    if acrescimo_meses > 0 {
-        avisos.push(
-            "Aplicado acréscimo legal de 5 anos no tempo de contribuição da mulher (Lei 8.213/1991, art. 29, § 9º, I)."
-                .to_string(),
-        );
-    }
-    avisos.push(
+    let avisos = vec![
         "Fator previdenciário é opcional e só se aplica às regras que o admitem; confirme a regra aplicável antes de usar."
             .to_string(),
-    );
-    avisos.push(
         "A expectativa de sobrevida deve vir da tábua IBGE vigente na data da DIB (fonte oficial), não de estimativa própria."
             .to_string(),
-    );
+    ];
     Ok(FatorPrevidenciarioResult {
         sexo: sexo.to_string(),
         idade_anos,
-        tempo_contribuicao_anos: fixed(&tc_original, 4)?,
-        acrescimo_mulher_anos: acrescimo_meses as f64 / 12.0,
+        tempo_contribuicao_anos: fixed(&tc, 4)?,
+        acrescimo_mulher_anos: 0.0,
         tempo_contribuicao_efetivo_anos: fixed(&tc, 4)?,
         expectativa_sobrevida_anos: expectativa_dec.to_f64(),
-        alfa: ALFA.to_string(),
+        alfa: alfa_texto.to_string(),
         fator: fixed(&fator, 4)?,
         formula: "(Tc × a / Es) × [1 + (Id + Tc × a) / 100]".to_string(),
         avisos,
