@@ -149,6 +149,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "atrium-qa"
+version = "0.1.0"
+dependencies = [
+ "atrium-security",
+ "atrium-server",
+ "axum",
+ "proptest",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tower",
+]
+
+[[package]]
 name = "atrium-security"
 version = "0.1.0"
 dependencies = [
