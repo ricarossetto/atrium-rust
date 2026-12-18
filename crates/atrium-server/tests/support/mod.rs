@@ -1,6 +1,8 @@
 //! Apoio comum aos testes de integração do servidor.
 #![allow(dead_code)]
 
+pub mod pki;
+
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};

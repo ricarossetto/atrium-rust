@@ -15,10 +15,9 @@ use std::sync::{Arc, Mutex};
 use atrium_security::{
     add_trusted_device, consume_recovery_code, decrypt_text, encrypt_text, find_trusted_device,
     generate_recovery_codes, generate_salt_base64, generate_totp_secret, hash_password,
-    legacy_role_to_office_role, random_token_base64url, sign_setup_token, verify_password,
-    verify_setup_token, AesGcmPayload, CustomOfficeRole, EncryptionKey, LoginAttempts, NewSession,
-    RoleCatalog, SecurityError, Session, SessionStore, SetupTokenPayload, TotpReplayGuard,
-    TrustedDevice,
+    random_token_base64url, sign_setup_token, verify_password, verify_setup_token, AesGcmPayload,
+    CustomOfficeRole, EncryptionKey, LoginAttempts, NewSession, RoleCatalog, SecurityError,
+    Session, SessionStore, SetupTokenPayload, TotpReplayGuard, TrustedDevice,
 };
 use atrium_storage::atomic::atomic_write_json_pretty;
 use atrium_storage::{format_iso8601_ms, parse_iso8601_ms};
@@ -319,6 +318,29 @@ impl SecurityState {
     }
 }
 
+/// Mapeamento estrito e fail-closed de papel legado para papel de escritório
+/// quando `officeRoleId` está ausente: preserva `secretary`, `intern`, etc.,
+/// mapeia `collaborator` para `associate` e devolve `unknown` para valores
+/// desconhecidos (nunca promove a `associate`).
+fn strict_legacy_office_role(role: &str) -> &'static str {
+    match role.trim().to_ascii_lowercase().as_str() {
+        "master_admin" => "office_principal",
+        "admin" => "office_manager",
+        "collaborator" => "associate",
+        "office_principal" => "office_principal",
+        "office_manager" => "office_manager",
+        "partner" => "partner",
+        "associate" => "associate",
+        "contractor" => "contractor",
+        "paralegal" => "paralegal",
+        "intern" => "intern",
+        "secretary" => "secretary",
+        "finance" => "finance",
+        "operations" => "operations",
+        _ => "unknown",
+    }
+}
+
 fn normalize_state(state: &mut SecurityState, now_ms: u64) {
     if state.default_workspace_id.trim().is_empty() {
         state.default_workspace_id = default_workspace_id();
@@ -385,7 +407,7 @@ fn normalize_state(state: &mut SecurityState, now_ms: u64) {
             user.role = default_role();
         }
         if user.office_role_id.trim().is_empty() {
-            user.office_role_id = legacy_role_to_office_role(&user.role).to_string();
+            user.office_role_id = strict_legacy_office_role(&user.role).to_string();
         }
         if user.status.trim().is_empty() {
             user.status = default_status();
@@ -585,7 +607,7 @@ impl SecurityAuthService {
 
     fn effective_office_role(user: &StoredUser) -> String {
         if user.office_role_id.trim().is_empty() {
-            legacy_role_to_office_role(&user.role).to_string()
+            strict_legacy_office_role(&user.role).to_string()
         } else {
             user.office_role_id.clone()
         }

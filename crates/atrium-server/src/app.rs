@@ -28,6 +28,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use thiserror::Error;
 
+use atrium_core::projection::{
+    merge_projected_write, project_state_for_principal, AccessMode, PrincipalContext,
+    PrincipalRole, ProjectionError, WriteMergePolicy,
+};
 use atrium_security::{
     clear_trusted_device_cookie_header, etag_matches, principal_tag, state_etag,
     trusted_device_cookie_header, SecurityError, TRUSTED_DEVICE_COOKIE_NAME,
@@ -596,8 +600,72 @@ fn setup_challenge_response(
     .into_response()
 }
 
-fn etag_for(revision: &str, session: &SessionInfo) -> String {
-    let principal = principal_tag(
+/// Constrói o [`PrincipalContext`] usado por [`project_state_for_principal`] e
+/// [`merge_projected_write`] a partir da sessão autenticada, em modo estritamente
+/// fail-closed para papéis e modos de acesso desconhecidos.
+pub fn principal_context_from_session(session: &SessionInfo, now_ms: i64) -> PrincipalContext {
+    let raw_office = session.office_role_id.trim();
+    let base_role = if !raw_office.is_empty() {
+        PrincipalRole::from_role_str(raw_office)
+    } else {
+        PrincipalRole::from_legacy_strict(&session.user.role)
+    };
+    let role = if session.user.role.trim().eq_ignore_ascii_case("secretary")
+        && base_role != PrincipalRole::Unknown
+        && !base_role.is_principal_role()
+    {
+        PrincipalRole::Secretary
+    } else {
+        base_role
+    };
+    let access_mode = match session.access_mode.trim().to_ascii_lowercase().as_str() {
+        "shadow" => AccessMode::Shadow,
+        "enforced" => AccessMode::Enforced,
+        _ => AccessMode::Enforced,
+    };
+    let mut ctx = PrincipalContext::with_permissions(
+        session.user.id.clone(),
+        session.user.username.clone(),
+        role,
+        session.permissions.iter().map(String::as_str),
+    )
+    .with_teams(session.team_ids.iter().map(String::as_str))
+    .with_access_mode(access_mode)
+    .with_now_ms(now_ms);
+    ctx.display_name = Some(session.user.display_name.clone()).filter(|s| !s.trim().is_empty());
+    let workspace_id = session.workspace_id.trim();
+    if !workspace_id.is_empty() {
+        ctx = ctx.with_workspace(workspace_id.to_string());
+    }
+    ctx.is_principal = session.is_principal && role.is_principal_role();
+    ctx
+}
+
+fn now_ms_i64(state: &AppState) -> i64 {
+    state.inner.clock.now_unix_ms().min(i64::MAX as u64) as i64
+}
+
+/// Converte falhas da projeção/guarda de escrita em respostas HTTP seguras em
+/// pt-BR sem expor IDs, CNJs, campos ou nomes de coleções ocultas (zero oráculo).
+fn map_projection_error(error: ProjectionError) -> ApiError {
+    match error {
+        ProjectionError::HiddenRecordCollision { .. } => ApiError::conflict(
+            "Não foi possível concluir a gravação devido a um conflito de identificador ou registro.",
+        )
+        .with_code("RECORD_CONFLICT"),
+        ProjectionError::UnauthorizedMutation { .. } => ApiError::forbidden(
+            "Você não tem permissão para realizar esta alteração no estado do escritório.",
+        )
+        .with_code("FORBIDDEN"),
+        ProjectionError::InvalidState(_) => ApiError::bad_request(
+            "Estado da aplicação inválido ou incompatível com as regras do servidor.",
+        )
+        .with_code("INVALID_STATE"),
+    }
+}
+
+fn etag_for(revision: &str, session: &SessionInfo, principal: &PrincipalContext) -> String {
+    let security_tag = principal_tag(
         &session.workspace_id,
         &session.user.username,
         &session.access_mode,
@@ -606,7 +674,8 @@ fn etag_for(revision: &str, session: &SessionInfo) -> String {
         &session.team_ids,
         &session.permissions,
     );
-    state_etag(revision, &principal)
+    let combined = format!("{security_tag}|{}", principal.principal_tag());
+    state_etag(revision, &combined)
 }
 
 fn revision_conflict(current_revision: Option<String>) -> ApiError {
@@ -1194,14 +1263,25 @@ async fn get_state(State(state): State<AppState>, request: Request) -> Result<Re
         .into_response());
     };
     let revision = envelope.revision.clone().unwrap_or_default();
-    let etag = etag_for(&revision, &session);
+    let principal = principal_context_from_session(&session, now_ms_i64(&state));
+    let etag = etag_for(&revision, &session, &principal);
     let if_none_match = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok());
     if if_none_match_matches(if_none_match, &etag) {
         return Ok(not_modified(&etag));
     }
-    let state_value = envelope.state.as_ref().map(atrium_core::sanitize_state);
+    let state_value = match envelope.state {
+        Some(raw) => {
+            let projected =
+                tokio::task::spawn_blocking(move || project_state_for_principal(&raw, &principal))
+                    .await
+                    .map_err(|_| ApiError::internal())?
+                    .map_err(map_projection_error)?;
+            Some(projected.state)
+        }
+        None => None,
+    };
     let payload = json!({
         "stateStatus": "READY",
         "state": state_value,
@@ -1278,7 +1358,7 @@ async fn post_state(State(state): State<AppState>, request: Request) -> Result<R
             }
             crate::ports::StateValidationError::Invalid(message) => ApiError::bad_request(message),
         })?;
-    let next_state = atrium_core::sanitize_state(&next_state);
+    let principal = principal_context_from_session(&session, now_ms_i64(&state));
 
     let body_expected = match body
         .get("expectedRevision")
@@ -1324,7 +1404,7 @@ async fn post_state(State(state): State<AppState>, request: Request) -> Result<R
         Some(token) => {
             let matches_etag = current_revision
                 .as_deref()
-                .map(|revision| etag_for(revision, &session))
+                .map(|revision| etag_for(revision, &session, &principal))
                 .is_some_and(|etag| etag.trim_matches('"') == token);
             if matches_etag {
                 current_revision.clone()
@@ -1342,9 +1422,63 @@ async fn post_state(State(state): State<AppState>, request: Request) -> Result<R
         (None, None) => None,
     };
 
-    let saved = repo_save(state.inner.states.clone(), expected, next_state).await?;
+    // Verifica conflito otimista antes da mesclagem projetada para evitar
+    // expor erro de projeção sobre uma revisão desatualizada.
+    if current_revision != expected {
+        return Err(revision_conflict(current_revision));
+    }
+
+    let state_to_save = match current_envelope.and_then(|envelope| envelope.state) {
+        Some(persisted_state) => {
+            let merge_principal = principal.clone();
+            let write_policy = WriteMergePolicy {
+                allow_private_creation: true,
+                allow_private_term_creation: true,
+                ..WriteMergePolicy::default()
+            };
+            tokio::task::spawn_blocking(move || {
+                merge_projected_write(
+                    &persisted_state,
+                    &next_state,
+                    &merge_principal,
+                    &write_policy,
+                )
+            })
+            .await
+            .map_err(|_| ApiError::internal())?
+            .map_err(map_projection_error)?
+            .state
+        }
+        None => {
+            if principal.is_unknown() || principal.is_secretary_restricted() {
+                return Err(ApiError::forbidden(
+                    "Você não tem permissão para realizar esta alteração no estado do escritório.",
+                )
+                .with_code("FORBIDDEN"));
+            }
+            if principal.can_manage_settings() && principal.can_write_finance() {
+                atrium_core::sanitize_state(&next_state)
+            } else {
+                let merge_principal = principal.clone();
+                let write_policy = WriteMergePolicy {
+                    allow_private_creation: true,
+                    allow_private_term_creation: true,
+                    ..WriteMergePolicy::default()
+                };
+                tokio::task::spawn_blocking(move || {
+                    merge_projected_write(&json!({}), &next_state, &merge_principal, &write_policy)
+                })
+                .await
+                .map_err(|_| ApiError::internal())?
+                .map_err(map_projection_error)?
+                .state
+            }
+        }
+    };
+
+    let saved = repo_save(state.inner.states.clone(), expected, state_to_save).await?;
     let revision = saved.revision.clone().unwrap_or_default();
-    let etag = etag_for(&revision, &session);
+    let etag = etag_for(&revision, &session, &principal);
     Ok(json_with_headers(
         StatusCode::OK,
         json!({
