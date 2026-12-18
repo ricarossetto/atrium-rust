@@ -952,6 +952,22 @@ fn spawn_credentials_load() {
     });
 }
 
+fn credential_mutation_http_failure(outcome: &HttpOutcome) {
+    let error = http_error(outcome);
+    let code = error_code(&outcome.body);
+    if matches!(&error, ApiError::Unauthorized { .. }) {
+        clear_pending_pfx();
+        with_app(|app| {
+            app.session_expired(
+                "A sessão expirou ao acessar o cofre judicial. Entre novamente como administrador.",
+            );
+            app.credentials_failed(&error);
+        });
+        return;
+    }
+    with_app(|app| app.credential_mutation_failed(&error, code.as_deref()));
+}
+
 async fn run_save_credential(payload: CredentialPayload, csrf: Option<String>) {
     let Some(body) = json_body(&payload) else {
         with_app(|app| app.credential_failed("Não foi possível preparar o envio da credencial."));
@@ -994,8 +1010,10 @@ async fn run_save_credential(payload: CredentialPayload, csrf: Option<String>) {
                 }
             }
         }
-        Ok(outcome) => credential_http_failure(&outcome),
-        Err(detail) => with_app(|app| app.credentials_failed(&ApiError::Unavailable(detail))),
+        Ok(outcome) => credential_mutation_http_failure(&outcome),
+        Err(detail) => {
+            with_app(|app| app.credential_mutation_failed(&ApiError::Unavailable(detail), None))
+        }
     }
     if saved_ok {
         load_credentials().await;
@@ -1017,8 +1035,10 @@ async fn run_delete_credential(id: String) {
         Ok(outcome) if (200..300).contains(&outcome.status) => {
             with_app(|app| app.credential_deleted(&id));
         }
-        Ok(outcome) => credential_http_failure(&outcome),
-        Err(detail) => with_app(|app| app.credentials_failed(&ApiError::Unavailable(detail))),
+        Ok(outcome) => credential_mutation_http_failure(&outcome),
+        Err(detail) => {
+            with_app(|app| app.credential_mutation_failed(&ApiError::Unavailable(detail), None))
+        }
     }
     finish_async();
 }
@@ -1059,6 +1079,7 @@ async fn run_totp_verify(id: String, payload: TotpVerifyRequest, csrf: Option<St
         }
         Ok(outcome) => {
             let error = http_error(&outcome);
+            let code = error_code(&outcome.body);
             if outcome.status == 401 {
                 clear_pending_pfx();
                 with_app(|app| {
@@ -1067,7 +1088,7 @@ async fn run_totp_verify(id: String, payload: TotpVerifyRequest, csrf: Option<St
                     )
                 });
             }
-            with_app(|app| app.credential_totp_verify_failed(&error));
+            with_app(|app| app.credential_totp_verify_failed_with_code(&error, code.as_deref()));
         }
         Err(detail) => {
             with_app(|app| app.credential_totp_verify_failed(&ApiError::Unavailable(detail)));
@@ -1136,13 +1157,33 @@ fn spawn_collector_diagnose(payload: DiagnoseRequest, csrf: Option<String>) {
 /// base64 em memória; o conteúdo nunca é exibido. A extensão e o limite de
 /// 1 MiB são validados antes (o backend continua sendo a autoridade).
 fn handle_pfx_file(input: &HtmlInputElement) {
+    let gate = with_app(|app| app.admin_gate());
+    if gate != AdminGate::Allowed {
+        clear_pending_pfx();
+        input.set_value("");
+        with_app(|app| {
+            app.credential_failed(
+                "Sem sessão administrativa: entre como administrador para anexar certificado.",
+            )
+        });
+        render_preserving_focus();
+        return;
+    }
     let Some(files) = input.files() else { return };
     let Some(file) = files.get(0) else { return };
     let Some(name) = normalize_pfx_file_name(&file.name()) else {
+        input.set_value("");
         with_app(|app| app.credential_failed("Selecione um certificado .pfx ou .p12."));
         render_preserving_focus();
         return;
     };
+    if file.size() > MAX_PFX_BYTES as f64 {
+        clear_pending_pfx();
+        input.set_value("");
+        with_app(|app| app.credential_failed("Certificado A1/PFX excede o limite de 1 MiB."));
+        render_preserving_focus();
+        return;
+    }
     let promise = web_sys::Blob::array_buffer(file.unchecked_ref::<web_sys::Blob>());
     wasm_bindgen_futures::spawn_local(async move {
         match JsFuture::from(promise).await {
@@ -1204,8 +1245,7 @@ fn submit_auth(form: &Element) {
             spawn_login(username, password, code, trust_browser);
         }
         "totp" => {
-            let trust_browser = input_checked(form, "#auth-trust-browser")
-                || with_app(|app| app.auth_form.trust_browser);
+            let trust_browser = input_checked(form, "#auth-trust-browser");
             clear_input_value(form, "input[name=\"password\"]");
             clear_input_value(form, "input[name=\"totp\"]");
             let stored = with_app(|app| app.auth_form.password.clone());
@@ -1349,6 +1389,10 @@ fn submit_auth(form: &Element) {
 fn submit_credential(form: &Element) {
     let gate = with_app(|app| app.admin_gate());
     if gate != AdminGate::Allowed {
+        clear_pending_pfx();
+        clear_textarea_value(form, "textarea[name=\"pfx\"]");
+        clear_input_value(form, "input[name=\"password\"]");
+        clear_textarea_value(form, "textarea[name=\"totp\"]");
         with_app(|app| {
             app.credential_failed(
                 "Sem sessão administrativa: nada foi enviado ao servidor. Entre como administrador.",
@@ -1444,11 +1488,29 @@ fn submit_collector_diagnose(form: &Element) {
     let totp_code = input_value(form, "input[name=\"totp-code\"]");
     clear_input_value(form, "input[name=\"access-key\"]");
     clear_input_value(form, "input[name=\"totp-code\"]");
+    let portal = form
+        .query_selector("select[name=\"portal\"]")
+        .ok()
+        .flatten()
+        .and_then(|el| el.dyn_into::<HtmlSelectElement>().ok())
+        .map(|select| select.value());
+    let credential_id = form
+        .query_selector("select[name=\"credential-id\"]")
+        .ok()
+        .flatten()
+        .and_then(|el| el.dyn_into::<HtmlSelectElement>().ok())
+        .map(|select| select.value());
     let oab_number = input_value(form, "input[name=\"oab-number\"]");
     let oab_uf = input_value(form, "input[name=\"oab-uf\"]");
     let cnj = input_value(form, "input[name=\"cnj\"]");
     let dry_run = input_checked(form, "#diagnose-dry-run");
     let (draft, csrf) = with_app(|app| {
+        if let Some(portal) = portal {
+            app.diagnose_draft.portal = portal;
+        }
+        if let Some(credential_id) = credential_id {
+            app.diagnose_draft.credential_id = credential_id;
+        }
         app.diagnose_draft.oab_number = oab_number;
         app.diagnose_draft.oab_uf = oab_uf;
         app.diagnose_draft.cnj = cnj;

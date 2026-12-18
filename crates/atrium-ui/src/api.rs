@@ -163,6 +163,12 @@ pub struct AuthUser {
     pub oab_uf: Option<String>,
     #[serde(default, deserialize_with = "de_bool")]
     pub judicial_monitoring_enabled: bool,
+    #[serde(default, deserialize_with = "de_string")]
+    pub office_role_id: String,
+    #[serde(default, deserialize_with = "de_bool")]
+    pub is_principal: bool,
+    #[serde(default, deserialize_with = "de_lenient_vec")]
+    pub permissions: Vec<String>,
 }
 
 impl AuthUser {
@@ -187,13 +193,23 @@ impl AuthUser {
         }
     }
 
-    /// Papéis administrativos reconhecidos pelo backend (RBAC é do servidor;
-    /// isto apenas decide o que a interface mostra).
+    /// Papéis/permissões administrativas alinhados a `is_judicial_admin` do
+    /// `atrium-server` (o backend permanece como autoridade final).
     pub fn is_admin(&self) -> bool {
-        matches!(
-            self.role.trim().to_ascii_lowercase().as_str(),
-            "master_admin" | "admin" | "office_principal" | "office_manager"
-        )
+        let role = self.role.trim().to_ascii_lowercase();
+        let office_role = self.office_role_id.trim().to_ascii_lowercase();
+        self.is_principal
+            || matches!(
+                role.as_str(),
+                "master_admin" | "admin" | "office_principal" | "office_manager"
+            )
+            || office_role == "office_principal"
+            || self.permissions.iter().any(|permission| {
+                matches!(
+                    permission.trim(),
+                    "office.principal" | "office.manage" | "integrations.manage"
+                )
+            })
     }
 
     /// Rótulo em português do papel declarado (o valor bruto continua no
@@ -890,16 +906,18 @@ fn find_publication_mut<'a>(state: &'a mut Value, target_id: &str) -> Option<&'a
     let items = map.get_mut(key)?.as_array_mut()?;
     items.iter_mut().enumerate().find_map(|(index, item)| {
         let obj = item.as_object()?;
-        let id = obj
-            .get("id")
-            .or_else(|| obj.get("key"))
-            .or_else(|| obj.get("externalId"))
-            .map(value_text)
-            .unwrap_or_default();
-        let effective = if id.trim().is_empty() {
+        let id_field = obj.get("id").map(value_text).unwrap_or_default();
+        let key_field = obj.get("key").map(value_text).unwrap_or_default();
+        let external_field = obj.get("externalId").map(value_text).unwrap_or_default();
+        let id = first_non_empty([
+            id_field.as_str(),
+            key_field.as_str(),
+            external_field.as_str(),
+        ]);
+        let effective = if id.is_empty() {
             format!("publication-{index}")
         } else {
-            id.trim().to_string()
+            id
         };
         if effective == target_id {
             Some(item)
@@ -921,7 +939,8 @@ pub fn apply_publication_read_to_json(state: &mut Value, id: &str, read: bool) -
     true
 }
 
-/// Atualiza o tratamento (`treatmentStatus`) no JSON bruto do estado.
+/// Atualiza o tratamento (`treatmentStatus`) no JSON bruto do estado,
+/// mantendo eventuais chaves legadas (`treatment`/`status`) coerentes.
 pub fn apply_publication_treatment_to_json(
     state: &mut Value,
     id: &str,
@@ -933,7 +952,10 @@ pub fn apply_publication_treatment_to_json(
     let value = Value::String(treatment.as_senda_str().to_string());
     item.insert("treatmentStatus".to_string(), value.clone());
     if item.contains_key("treatment") {
-        item.insert("treatment".to_string(), value);
+        item.insert("treatment".to_string(), value.clone());
+    }
+    if item.contains_key("status") {
+        item.insert("status".to_string(), value);
     }
     true
 }
@@ -1602,13 +1624,12 @@ pub struct PublicationDto {
     pub published_at: String,
     #[serde(default, deserialize_with = "de_opt_string")]
     pub disponibilizado_em: Option<String>,
-    #[serde(
-        default,
-        alias = "treatment",
-        alias = "status",
-        deserialize_with = "de_string"
-    )]
+    #[serde(default, deserialize_with = "de_string")]
     pub treatment_status: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub treatment: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub status: String,
     #[serde(default, deserialize_with = "de_opt_bool")]
     pub unread: Option<bool>,
     #[serde(default, deserialize_with = "de_opt_bool")]
@@ -1663,6 +1684,11 @@ impl PublicationDto {
             // O Senda trata `unread` ausente como falso (lida).
             (None, None) => true,
         };
+        let raw_treatment = first_non_empty([
+            self.treatment_status.as_str(),
+            self.treatment.as_str(),
+            self.status.as_str(),
+        ]);
         Publication {
             id,
             court,
@@ -1671,7 +1697,7 @@ impl PublicationDto {
             summary,
             published_on,
             read,
-            treatment: Treatment::from_senda_str(&self.treatment_status),
+            treatment: Treatment::from_senda_str(&raw_treatment),
             particular: self.scope.as_deref().is_some_and(|scope| {
                 scope.trim().eq_ignore_ascii_case("private")
                     || scope.trim().eq_ignore_ascii_case("particular")
@@ -2249,29 +2275,72 @@ pub fn parse_state_summary(body: &str) -> Result<StateSummary, ApiError> {
 
 /// Metadados públicos de uma credencial judicial (nunca inclui PFX, senha,
 /// segredo TOTP ou URI otpauth).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase")]
+///
+/// Aceita simultaneamente os nomes legados (`oab`, `hasPfx`) e os nomes novos
+/// (`oabNumber`, `hasCertificate`) emitidos por `PublicCredentialMetadata` do
+/// `atrium-server` real, sem erro `duplicate field`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CredentialMetadata {
-    #[serde(default, deserialize_with = "de_string")]
     pub id: String,
-    #[serde(default, deserialize_with = "de_string")]
     pub label: String,
-    #[serde(default, deserialize_with = "de_string")]
     pub portal: String,
-    #[serde(default, alias = "oabNumber", deserialize_with = "de_string")]
     pub oab: String,
-    #[serde(default, deserialize_with = "de_string")]
     pub oab_uf: String,
-    #[serde(default, alias = "holderName", deserialize_with = "de_opt_string")]
     pub holder_name: Option<String>,
-    #[serde(default, alias = "hasCertificate", deserialize_with = "de_bool")]
     pub has_pfx: bool,
-    #[serde(default, deserialize_with = "de_bool")]
     pub has_totp: bool,
-    #[serde(default, deserialize_with = "de_string")]
     pub created_at: String,
-    #[serde(default, deserialize_with = "de_string")]
     pub updated_at: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CredentialMetadataRaw {
+    #[serde(default, deserialize_with = "de_string")]
+    id: String,
+    #[serde(default, deserialize_with = "de_string")]
+    label: String,
+    #[serde(default, deserialize_with = "de_string")]
+    portal: String,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    oab: Option<String>,
+    #[serde(default, rename = "oabNumber", deserialize_with = "de_opt_string")]
+    oab_number: Option<String>,
+    #[serde(default, deserialize_with = "de_string")]
+    oab_uf: String,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    holder_name: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    has_pfx: Option<bool>,
+    #[serde(default, rename = "hasCertificate", deserialize_with = "de_opt_bool")]
+    has_certificate: Option<bool>,
+    #[serde(default, deserialize_with = "de_bool")]
+    has_totp: bool,
+    #[serde(default, deserialize_with = "de_string")]
+    created_at: String,
+    #[serde(default, deserialize_with = "de_string")]
+    updated_at: String,
+}
+
+impl<'de> Deserialize<'de> for CredentialMetadata {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = CredentialMetadataRaw::deserialize(deserializer)?;
+        Ok(Self {
+            id: raw.id,
+            label: raw.label,
+            portal: raw.portal,
+            oab: raw.oab.or(raw.oab_number).unwrap_or_default(),
+            oab_uf: raw.oab_uf,
+            holder_name: raw.holder_name,
+            has_pfx: raw.has_pfx.or(raw.has_certificate).unwrap_or(false),
+            has_totp: raw.has_totp,
+            created_at: raw.created_at,
+            updated_at: raw.updated_at,
+        })
+    }
 }
 
 impl CredentialMetadata {
@@ -2533,15 +2602,33 @@ pub fn encode_base64(bytes: &[u8]) -> String {
 
 /// Credencial devolvida por `POST /api/judicial/credentials`: metadados e,
 /// quando a API gerar, o QR/URI TOTP para exibição única.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// `Debug` redige `qr_data_url` e `otpauth_uri` (nunca expor segredo TOTP).
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct SavedCredential {
     pub metadata: Option<CredentialMetadata>,
     pub qr_data_url: Option<String>,
     pub otpauth_uri: Option<String>,
 }
 
+impl std::fmt::Debug for SavedCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SavedCredential")
+            .field("metadata", &self.metadata)
+            .field(
+                "qr_data_url",
+                &self.qr_data_url.as_ref().map(|_| "[redigido]"),
+            )
+            .field(
+                "otpauth_uri",
+                &self.otpauth_uri.as_ref().map(|_| "[redigido]"),
+            )
+            .finish()
+    }
+}
+
 /// Interpreta a resposta de cadastro de credencial. O QR só é aceito como
 /// data URL de imagem raster; a URI só é aceita com esquema `otpauth://`.
+/// Não cria metadados fantasma vazios em caso de erro no campo `credential`.
 pub fn parse_credential_saved(body: &str) -> Result<SavedCredential, ApiError> {
     let value: Value = serde_json::from_str(body).map_err(|err| {
         ApiError::Unavailable(format!(
@@ -2560,11 +2647,21 @@ pub fn parse_credential_saved(body: &str) -> Result<SavedCredential, ApiError> {
             .unwrap_or("O backend não confirmou o cadastro da credencial.");
         return Err(ApiError::Server(200, message.to_string()));
     }
-    let metadata = object
-        .get("credential")
-        .cloned()
-        .and_then(|item| serde_json::from_value(item).ok())
-        .or_else(|| serde_json::from_value(value.clone()).ok());
+    let metadata = if let Some(item) = object.get("credential") {
+        serde_json::from_value::<CredentialMetadata>(item.clone())
+            .ok()
+            .filter(|meta| !meta.id.trim().is_empty())
+    } else if object
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.trim().is_empty())
+    {
+        serde_json::from_value::<CredentialMetadata>(value.clone())
+            .ok()
+            .filter(|meta| !meta.id.trim().is_empty())
+    } else {
+        None
+    };
     let qr_data_url = object
         .get("qrDataUrl")
         .or_else(|| object.get("qrCode"))
@@ -2647,7 +2744,9 @@ pub struct TotpVerifyResponse {
     pub verified_at: Option<String>,
 }
 
-/// Interpreta a resposta de `POST /api/judicial/credentials/{id}/totp/verify`.
+/// Interpreta a resposta de `POST /api/judicial/credentials/{id}/totp/verify`
+/// de forma fail-closed: exige campo booleano explícito `valid` ou `matched`
+/// (salvo recusa explícita `ok: false`).
 pub fn parse_totp_verify_response(body: &str) -> Result<TotpVerifyResponse, ApiError> {
     let value: Value = serde_json::from_str(body).map_err(|err| {
         ApiError::Unavailable(format!("Resposta de verificação TOTP ilegível: {err}"))
@@ -2657,17 +2756,29 @@ pub fn parse_totp_verify_response(body: &str) -> Result<TotpVerifyResponse, ApiE
             "Resposta de verificação TOTP não é um objeto JSON.".to_string(),
         ));
     };
-    let ok = object.get("ok").and_then(Value::as_bool).unwrap_or(true);
-    let valid_flag = object
-        .get("valid")
-        .or_else(|| object.get("matched"))
-        .and_then(Value::as_bool);
-    let valid = ok && valid_flag.unwrap_or(ok);
+    let ok = object.get("ok").and_then(Value::as_bool);
     let message = first_json_string(object, &["message", "detail", "error"]);
     let verified_at = first_json_string(object, &["verifiedAt", "checkedAt"]);
+    if ok == Some(false) {
+        return Ok(TotpVerifyResponse {
+            ok: false,
+            valid: false,
+            message,
+            verified_at,
+        });
+    }
+    let Some(valid_flag) = object
+        .get("valid")
+        .or_else(|| object.get("matched"))
+        .and_then(Value::as_bool)
+    else {
+        return Err(ApiError::Unavailable(
+            "Resposta de verificação TOTP sem campo booleano valid/matched.".to_string(),
+        ));
+    };
     Ok(TotpVerifyResponse {
-        ok,
-        valid,
+        ok: ok.unwrap_or(true),
+        valid: valid_flag,
         message,
         verified_at,
     })
@@ -2847,12 +2958,16 @@ fn summarize_credential_value(value: Option<&Value>) -> Option<String> {
             if let Some(portal) = first_json_string(map, &["portal"]) {
                 parts.push(portal.to_ascii_uppercase());
             }
-            let oab = first_json_string(map, &["oabNumber", "oab"]);
-            let uf = first_json_string(map, &["oabUf"]);
-            match (oab, uf) {
-                (Some(number), Some(uf)) => parts.push(format!("OAB/{uf} {number}")),
-                (Some(number), None) => parts.push(format!("OAB {number}")),
-                _ => {}
+            if let Some(oab_masked) = first_json_string(map, &["oabMasked", "oab_masked"]) {
+                parts.push(oab_masked);
+            } else {
+                let oab = first_json_string(map, &["oabNumber", "oab"]);
+                let uf = first_json_string(map, &["oabUf"]);
+                match (oab, uf) {
+                    (Some(number), Some(uf)) => parts.push(format!("OAB/{uf} {number}")),
+                    (Some(number), None) => parts.push(format!("OAB {number}")),
+                    _ => {}
+                }
             }
             let has_pfx = map
                 .get("hasCertificate")
@@ -3006,31 +3121,30 @@ pub fn normalize_pfx_file_name(value: &str) -> Option<String> {
     Some(base.to_string())
 }
 
+fn is_strict_base64_text(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
+}
+
 /// Valida uma data URL de imagem de QR recebida da API (nunca HTML/SVG bruto).
-/// Aceita apenas `data:image/png|jpeg|gif|webp;base64,...`.
+/// Exige igualdade exata do prefixo `data:image/png|jpeg|gif|webp;base64` e
+/// payload em base64 padrão estrito (sem base64url nem parâmetros extras).
 pub fn sanitize_qr_data_url(value: &str) -> Option<String> {
     let trimmed = value.trim();
-    let lowercase = trimmed.to_ascii_lowercase();
-    if !lowercase.starts_with("data:image/") {
-        return None;
-    }
     let (prefix, payload) = trimmed.split_once(',')?;
     let prefix_lower = prefix.to_ascii_lowercase();
-    if !prefix_lower.ends_with(";base64") {
+    if !matches!(
+        prefix_lower.as_str(),
+        "data:image/png;base64"
+            | "data:image/jpeg;base64"
+            | "data:image/gif;base64"
+            | "data:image/webp;base64"
+    ) {
         return None;
     }
-    if ![
-        "data:image/png",
-        "data:image/jpeg",
-        "data:image/gif",
-        "data:image/webp",
-    ]
-    .iter()
-    .any(|allowed| prefix_lower.starts_with(allowed))
-    {
-        return None;
-    }
-    if payload.is_empty() || !is_base64_text(payload) {
+    if !is_strict_base64_text(payload) {
         return None;
     }
     Some(trimmed.to_string())
@@ -4137,5 +4251,237 @@ mod tests {
             ..diag_draft
         };
         assert!(build_diagnose_request(&bad_oab, &DiagnoseSecrets::default()).is_err());
+    }
+
+    #[test]
+    fn regressao_b1_credential_metadata_dupla_e_saved_sem_fantasma() {
+        // Payload exato de PublicCredentialMetadata em rust-vault-env:
+        // oab + oabNumber e hasPfx + hasCertificate no mesmo objeto JSON.
+        let real_json = r#"{
+            "ok": true,
+            "credentials": [{
+                "id": "cred-real-1",
+                "label": "TJRS Principal",
+                "portal": "tjrs",
+                "oab": "123456",
+                "oabNumber": "123456",
+                "oabUf": "RS",
+                "holderName": "Titular Sintético",
+                "hasPfx": true,
+                "hasCertificate": true,
+                "hasTotp": true,
+                "createdAt": "2026-12-18T12:00:00Z",
+                "updatedAt": "2026-12-18T12:00:00Z"
+            }]
+        }"#;
+        let list = parse_credentials(real_json).expect("lista real");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "cred-real-1");
+        assert_eq!(list[0].oab, "123456");
+        assert_eq!(list[0].oab_uf, "RS");
+        assert_eq!(list[0].holder_name.as_deref(), Some("Titular Sintético"));
+        assert!(list[0].has_pfx);
+        assert!(list[0].has_totp);
+
+        // Também aceita só o par antigo ou só o par novo, e oab vazia + oabNumber preenchida.
+        let fallback_oab = parse_credentials(
+            r#"[{"id":"c2","label":"Eproc","portal":"eproc","oab":"","oabNumber":"654321","oabUf":"SC","hasCertificate":true}]"#,
+        )
+        .expect("fallback oab");
+        assert_eq!(fallback_oab[0].oab, "654321");
+        assert!(fallback_oab[0].has_pfx);
+
+        // POST /api/judicial/credentials com PublicCredentialMetadata completo.
+        let saved = parse_credential_saved(
+            r#"{
+                "ok": true,
+                "credential": {
+                    "id": "cred-real-1",
+                    "label": "TJRS Principal",
+                    "portal": "tjrs",
+                    "oab": "123456",
+                    "oabNumber": "123456",
+                    "oabUf": "RS",
+                    "holderName": "Titular Sintético",
+                    "hasPfx": true,
+                    "hasCertificate": true,
+                    "hasTotp": true,
+                    "createdAt": "2026-12-18T12:00:00Z",
+                    "updatedAt": "2026-12-18T12:00:00Z"
+                }
+            }"#,
+        )
+        .expect("salva real");
+        assert_eq!(
+            saved.metadata.as_ref().map(|m| m.id.as_str()),
+            Some("cred-real-1")
+        );
+
+        // Chave credential inválida nunca cai para objeto raiz criando item fantasma vazio.
+        let bad_cred = parse_credential_saved(r#"{"ok":true,"credential":{"invalido":1}}"#)
+            .expect("sem fantasma");
+        assert!(bad_cred.metadata.is_none());
+        let no_id = parse_credential_saved(r#"{"ok":true}"#).expect("sem id");
+        assert!(no_id.metadata.is_none());
+    }
+
+    #[test]
+    fn regressao_b2_publicacao_legada_roundtrip_sem_perda_e_id_vazio() {
+        let initial = r#"{
+            "stateStatus": "READY",
+            "revision": "rev-1",
+            "schemaVersion": 12,
+            "state": {
+                "schemaVersion": 12,
+                "intimations": [
+                    {"id": "i-1", "title": "Atual", "treatmentStatus": "untreated"},
+                    {"id": "i-2", "title": "Legado status", "status": "untreated"},
+                    {"id": "i-3", "title": "Legado treatment", "treatment": "in_review"},
+                    {"id": "", "externalId": "ext-4", "title": "Sem id", "status": "untreated"}
+                ]
+            }
+        }"#;
+        let loaded = parse_state(initial).expect("estado inicial");
+        assert_eq!(loaded.data.publications.len(), 4);
+        let mut raw = ensure_state_object(loaded.raw_state.as_ref(), Some(12));
+        assert!(apply_publication_treatment_to_json(
+            &mut raw,
+            "i-2",
+            Treatment::Treated
+        ));
+        assert!(apply_publication_treatment_to_json(
+            &mut raw,
+            "i-3",
+            Treatment::Discarded
+        ));
+        assert!(apply_publication_treatment_to_json(
+            &mut raw,
+            "ext-4",
+            Treatment::Treated
+        ));
+        assert_eq!(raw["intimations"][1]["status"], "treated");
+        assert_eq!(raw["intimations"][2]["treatment"], "discarded");
+
+        let reloaded_json = serde_json::to_string(&serde_json::json!({
+            "stateStatus": "READY",
+            "revision": "rev-2",
+            "schemaVersion": 12,
+            "state": raw
+        }))
+        .expect("serializar");
+        let reloaded = parse_state(&reloaded_json).expect("recarregar");
+        assert_eq!(reloaded.data.publications.len(), 4);
+        assert_eq!(reloaded.data.publications[0].id, "i-1");
+        assert_eq!(reloaded.data.publications[1].id, "i-2");
+        assert_eq!(reloaded.data.publications[1].treatment, Treatment::Treated);
+        assert_eq!(reloaded.data.publications[2].id, "i-3");
+        assert_eq!(
+            reloaded.data.publications[2].treatment,
+            Treatment::Discarded
+        );
+        assert_eq!(reloaded.data.publications[3].id, "ext-4");
+        assert_eq!(reloaded.data.publications[3].treatment, Treatment::Treated);
+
+        // Precedência determinística: treatmentStatus > treatment > status.
+        let precedence = parse_state(
+            r#"{"intimations":[{"id":"p","treatmentStatus":"treated","treatment":"in_review","status":"untreated"}]}"#,
+        )
+        .expect("precedência");
+        assert_eq!(
+            precedence.data.publications[0].treatment,
+            Treatment::Treated
+        );
+    }
+
+    #[test]
+    fn regressao_i1_i2_i3_i4_i5() {
+        // I-1: SavedCredential redige qr_data_url e otpauth_uri em Debug.
+        let saved = SavedCredential {
+            metadata: None,
+            qr_data_url: Some("data:image/png;base64,QUJD".to_string()),
+            otpauth_uri: Some("otpauth://totp/ATRIUM:x?secret=SEGREDO-TOTP".to_string()),
+        };
+        let debug = format!("{saved:?}");
+        assert!(!debug.contains("SEGREDO-TOTP"));
+        assert!(!debug.contains("data:image/png"));
+        assert!(debug.contains("[redigido]"));
+
+        // I-2: parse_totp_verify_response é fail-closed em "{}" / {"ok":true} e aceita {"valid":bool} sem ok.
+        assert!(parse_totp_verify_response("{}").is_err());
+        assert!(parse_totp_verify_response(r#"{"ok":true}"#).is_err());
+        let refused = parse_totp_verify_response(r#"{"ok":false}"#).expect("recusa");
+        assert!(!refused.ok && !refused.valid);
+        let server_true = parse_totp_verify_response(r#"{"valid":true}"#).expect("valid true");
+        assert!(server_true.ok && server_true.valid);
+        let server_false = parse_totp_verify_response(r#"{"valid":false}"#).expect("valid false");
+        assert!(server_false.ok && !server_false.valid);
+
+        // I-3: sanitize_qr_data_url exige prefixo exato e base64 padrão estrito.
+        assert!(sanitize_qr_data_url("data:image/png;base64,QUJD+/==").is_some());
+        assert!(sanitize_qr_data_url("data:image/jpeg;base64,QUJD").is_some());
+        assert!(sanitize_qr_data_url("data:image/gif;base64,QUJD").is_some());
+        assert!(sanitize_qr_data_url("data:image/webp;base64,QUJD").is_some());
+        for bad in [
+            "data:image/png+svg+xml;base64,QUJD",
+            "data:image/png;x=\"onerror=1\";base64,QUJD",
+            "data:image/png;charset=utf-8;base64,QUJD",
+            "data:image/png;base64,QUJD-_",
+            "data:image/svg+xml;base64,PHN2Zz4=",
+        ] {
+            assert!(
+                sanitize_qr_data_url(bad).is_none(),
+                "QR deveria falhar: {bad}"
+            );
+        }
+
+        // I-4: DiagnoseCredentialSummary.oabMasked do servidor real.
+        let diag = parse_collector_diagnose_response(
+            r#"{
+                "ok": true,
+                "readOnly": true,
+                "portal": "tjrs",
+                "status": "ok",
+                "summary": "Conectividade OK",
+                "checkedAt": "2026-12-18T12:00:00Z",
+                "itemsFound": 2,
+                "credentialSummary": {
+                    "id": "cred-real-1",
+                    "portal": "tjrs",
+                    "label": "TJRS Principal",
+                    "hasCertificate": true,
+                    "hasTotp": true,
+                    "oabMasked": "OAB/RS ***456"
+                },
+                "diagnostics": [{"step": "auth", "status": "ok", "detail": "Sessão verificada"}]
+            }"#,
+        )
+        .expect("diag real");
+        assert!(diag
+            .credential_summary
+            .as_deref()
+            .expect("resumo")
+            .contains("OAB/RS ***456"));
+        assert_eq!(diag.diagnostics[0].message, "Sessão verificada");
+
+        // I-5: AuthUser::is_admin alinhado a is_judicial_admin do servidor real.
+        let principal_user: AuthUser = serde_json::from_str(
+            r#"{"id":"u1","username":"socia","displayName":"Sócia","role":"partner",
+                "officeRoleId":"office_principal","isPrincipal":true,
+                "permissions":["integrations.manage"]}"#,
+        )
+        .expect("user");
+        assert!(principal_user.is_admin());
+
+        let perm_user: AuthUser = serde_json::from_str(
+            r#"{"username":"gestor","role":"associate","permissions":["office.manage"]}"#,
+        )
+        .expect("perm user");
+        assert!(perm_user.is_admin());
+
+        let regular_user: AuthUser = serde_json::from_str(
+            r#"{"username":"estag","role":"intern","officeRoleId":"intern","isPrincipal":false,"permissions":["tasks.read"]}"#,
+        )
+        .expect("regular user");
+        assert!(!regular_user.is_admin());
     }
 }

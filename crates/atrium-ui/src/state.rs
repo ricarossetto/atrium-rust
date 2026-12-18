@@ -449,6 +449,7 @@ pub struct StateSnapshot {
     state_summary: Option<StateSummary>,
     state_etag: Option<String>,
     selected_publication: Option<String>,
+    task_draft: TaskDraft,
 }
 
 /// Plano pronto para envio em `POST /api/state` com `If-Match`/ETag.
@@ -890,6 +891,8 @@ impl App {
         self.auth_mode = AuthMode::Login;
         self.auth_form.clear_secrets();
         self.auth_form.trust_browser = false;
+        self.credentials = CredentialsState::NotLoaded;
+        self.credential_draft.reset();
         self.credential_pending_delete = None;
         self.credential_pending_totp_verify = None;
         self.credential_totp_busy = false;
@@ -897,6 +900,7 @@ impl App {
         self.credential_totp_error = None;
         self.credential_qr = None;
         self.credential_otpauth = None;
+        self.diagnose_draft = DiagnoseDraft::with_defaults();
         self.diagnose_state = DiagnoseState::NotRun;
         self.raw_state = None;
         self.state_etag = None;
@@ -1471,6 +1475,7 @@ impl App {
             state_summary: self.api.state.clone(),
             state_etag: self.state_etag.clone(),
             selected_publication: self.selected_publication.clone(),
+            task_draft: self.task_draft.clone(),
         });
     }
 
@@ -1680,6 +1685,7 @@ impl App {
             self.api.state = snapshot.state_summary;
             self.state_etag = snapshot.state_etag;
             self.selected_publication = snapshot.selected_publication;
+            self.task_draft = snapshot.task_draft;
         }
         self.state_save_busy = false;
         self.notice = None;
@@ -1843,9 +1849,43 @@ impl App {
         self.credential_pending_delete = None;
     }
 
+    /// Falha em mutação do cofre (`POST`/`DELETE`): preserva a lista já
+    /// carregada quando o erro é da operação/registro (ex.: `400` ou
+    /// `404 CREDENTIAL_NOT_FOUND`), evitando esconder credenciais válidas.
+    pub fn credential_mutation_failed(&mut self, error: &ApiError, code: Option<&str>) {
+        self.credential_busy = false;
+        if matches!(error, ApiError::NotFound(_)) && code == Some("CREDENTIAL_NOT_FOUND") {
+            self.credential_pending_delete = None;
+            self.credential_error = Some(error.message());
+            return;
+        }
+        let has_loaded = matches!(self.credentials, CredentialsState::Loaded(_));
+        if has_loaded
+            && matches!(
+                error,
+                ApiError::Validation(_)
+                    | ApiError::Conflict(_)
+                    | ApiError::Throttled { .. }
+                    | ApiError::Server(_, _)
+                    | ApiError::Unavailable(_)
+            )
+        {
+            self.credential_error = Some(error.message());
+            return;
+        }
+        self.credentials_failed(error);
+    }
+
     pub fn credential_deleted(&mut self, id: &str) {
         self.credential_pending_delete = None;
         self.credential_busy = false;
+        if self.credential_pending_totp_verify.as_deref() == Some(id) {
+            self.credential_pending_totp_verify = None;
+            self.credential_totp_busy = false;
+        }
+        if self.diagnose_draft.credential_id == id {
+            self.diagnose_draft.credential_id.clear();
+        }
         if let CredentialsState::Loaded(items) = &mut self.credentials {
             items.retain(|item| item.id != id);
         }
@@ -1893,10 +1933,21 @@ impl App {
     }
 
     pub fn credential_totp_verify_failed(&mut self, error: &ApiError) {
+        self.credential_totp_verify_failed_with_code(error, None);
+    }
+
+    /// Trata erro de `POST /api/judicial/credentials/{id}/totp/verify`
+    /// diferenciando `404 CREDENTIAL_NOT_FOUND` de rota ausente no servidor.
+    pub fn credential_totp_verify_failed_with_code(
+        &mut self,
+        error: &ApiError,
+        code: Option<&str>,
+    ) {
         self.credential_totp_busy = false;
         self.credential_totp_notice = None;
         self.credential_totp_error = Some(match error {
-            ApiError::NotFound(_) => {
+            ApiError::NotFound(_) if code == Some("CREDENTIAL_NOT_FOUND") => error.message(),
+            ApiError::NotFound(_) if code.is_none() || code == Some("NOT_FOUND") => {
                 "Rota de verificação TOTP ainda não habilitada neste servidor (404).".to_string()
             }
             _ => error.message(),
@@ -2841,5 +2892,78 @@ mod tests {
         app.auth_signed_out(None);
         assert!(matches!(app.diagnose_state, DiagnoseState::NotRun));
         assert!(app.credential_totp_notice.is_none());
+    }
+
+    #[test]
+    fn regressao_i2_s2_s3_totp_404_lista_preservada_e_limpeza_no_logout() {
+        let mut app = App::default();
+        app.auth_signed_in(
+            AuthUser {
+                username: "socia".to_string(),
+                role: "partner".to_string(),
+                office_role_id: "office_principal".to_string(),
+                is_principal: true,
+                permissions: vec!["integrations.manage".to_string()],
+                ..AuthUser::default()
+            },
+            Some("csrf".to_string()),
+        );
+        assert_eq!(app.admin_gate(), AdminGate::Allowed);
+
+        app.credentials_loaded(vec![CredentialMetadata {
+            id: "cred-1".to_string(),
+            label: "TJRS".to_string(),
+            portal: "tjrs".to_string(),
+            has_pfx: true,
+            has_totp: true,
+            ..CredentialMetadata::default()
+        }]);
+        // I-2: CREDENTIAL_NOT_FOUND preserva a mensagem do servidor, não "rota não habilitada".
+        app.credential_totp_verify_failed_with_code(
+            &ApiError::NotFound("Credencial judicial não encontrada.".to_string()),
+            Some("CREDENTIAL_NOT_FOUND"),
+        );
+        let msg = app.credential_totp_error.as_deref().expect("erro");
+        assert!(msg.contains("Credencial judicial não encontrada."));
+        assert!(!msg.contains("ainda não habilitada"));
+
+        // S-2: erro de mutação não apaga CredentialsState::Loaded.
+        app.credential_mutation_failed(
+            &ApiError::NotFound("Credencial judicial não encontrada.".to_string()),
+            Some("CREDENTIAL_NOT_FOUND"),
+        );
+        assert_eq!(app.credentials.items().len(), 1);
+        app.credential_mutation_failed(&ApiError::Validation("dados inválidos".to_string()), None);
+        assert_eq!(app.credentials.items().len(), 1);
+
+        // S-2: credential_deleted limpa diagnose_draft.credential_id e totp pending.
+        app.diagnose_draft.credential_id = "cred-1".to_string();
+        app.request_credential_totp_verify("cred-1");
+        app.credential_deleted("cred-1");
+        assert!(app.diagnose_draft.credential_id.is_empty());
+        assert!(app.credential_pending_totp_verify.is_none());
+
+        // S-2: auth_signed_out redefine cofre e rascunhos.
+        app.credential_draft.label = "Resíduo".to_string();
+        app.diagnose_draft.cnj = "0001234-56.2026.8.21.0001".to_string();
+        app.auth_signed_out(None);
+        assert!(matches!(app.credentials, CredentialsState::NotLoaded));
+        assert!(app.credential_draft.label.is_empty());
+        assert!(app.diagnose_draft.cnj.is_empty());
+
+        // S-3: task_draft é restaurado em rollback de POST /api/state.
+        let loaded = crate::api::parse_state(
+            r#"{"stateStatus":"READY","revision":"r1","schemaVersion":12,"state":{"schemaVersion":12,"tasks":[]}}"#,
+        )
+        .expect("estado");
+        app.api_loaded_state(loaded);
+        app.task_draft.title = "Rascunho importante".to_string();
+        let draft = app.task_draft.clone();
+        let _ = app
+            .prepare_add_task_save("t-new".to_string(), &draft)
+            .expect("plano");
+        assert!(app.task_draft.title.is_empty());
+        app.state_mutation_failed(&ApiError::Conflict("conflito".to_string()), false);
+        assert_eq!(app.task_draft.title, "Rascunho importante");
     }
 }
