@@ -13,7 +13,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
     Document, Element, Event, HtmlElement, HtmlInputElement, HtmlSelectElement, Request,
-    RequestCredentials, RequestInit, RequestMode, Response, Window,
+    RequestCache, RequestCredentials, RequestInit, RequestMode, Response, Window,
 };
 
 use crate::api::{map_status, parse_auth_status, parse_health, parse_state_summary};
@@ -507,21 +507,72 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
         let Some(key_event) = event.dyn_ref::<web_sys::KeyboardEvent>() else {
             return;
         };
-        if key_event.key() != "Escape" {
-            return;
-        }
         let open = with_app(|app| app.sidebar_open);
-        if open {
+        if key_event.key() == "Escape" && open {
             with_app(|app| app.close_sidebar());
             render_now();
             if let Some(current) = document() {
                 focus_id(&current, "menuToggle");
             }
             announce("Navegação fechada.");
+            return;
+        }
+        if key_event.key() == "Tab" && open {
+            trap_sidebar_focus(key_event);
         }
     });
     listen(&doc, "keydown", keydown)?;
     Ok(())
+}
+
+fn same_element(a: &Element, b: &Element) -> bool {
+    js_sys::Object::is(a.unchecked_ref::<JsValue>(), b.unchecked_ref::<JsValue>())
+}
+
+/// Mantém o foco contido no drawer móvel enquanto `sidebar_open` (Tab/Shift+Tab).
+fn trap_sidebar_focus(key_event: &web_sys::KeyboardEvent) {
+    let Some(doc) = document() else { return };
+    let Ok(Some(sidebar)) = doc.query_selector("#sidebar") else {
+        return;
+    };
+    let Ok(list) = sidebar.query_selector_all(
+        "button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), \
+         textarea:not([disabled]), [tabindex]:not([tabindex=\"-1\"])",
+    ) else {
+        return;
+    };
+    let mut items: Vec<Element> = Vec::new();
+    for index in 0..list.length() {
+        if let Some(node) = list.item(index) {
+            if let Ok(element) = node.dyn_into::<Element>() {
+                items.push(element);
+            }
+        }
+    }
+    let (Some(first), Some(last)) = (items.first(), items.last()) else {
+        return;
+    };
+    let active = doc.active_element();
+    let inside = active
+        .as_ref()
+        .is_some_and(|current| items.iter().any(|item| same_element(current, item)));
+    if key_event.shift_key() {
+        let at_first = active
+            .as_ref()
+            .is_some_and(|current| same_element(current, first));
+        if at_first || !inside {
+            key_event.prevent_default();
+            focus_element(last);
+        }
+    } else {
+        let at_last = active
+            .as_ref()
+            .is_some_and(|current| same_element(current, last));
+        if at_last || !inside {
+            key_event.prevent_default();
+            focus_element(first);
+        }
+    }
 }
 
 fn fetch_text(url: &str) -> impl std::future::Future<Output = Result<(u16, String), String>> {
@@ -531,6 +582,7 @@ fn fetch_text(url: &str) -> impl std::future::Future<Output = Result<(u16, Strin
         let init = RequestInit::new();
         init.set_method("GET");
         init.set_mode(RequestMode::SameOrigin);
+        init.set_cache(RequestCache::NoStore);
         init.set_credentials(RequestCredentials::SameOrigin);
         let request = Request::new_with_str_and_init(&url, &init).map_err(js_error_text)?;
         let promise = win.fetch_with_request(&request);
@@ -590,14 +642,18 @@ async fn probe_api() {
             return;
         }
     };
-    if !health.ok {
+    if let Some(detail) = health.degradation_detail() {
         with_app(|app| {
             app.api_health_recorded(false);
-            app.report_error("O backend respondeu /api/health com ok=false (saúde degradada).");
+            app.api_health_details(health.store_status.clone(), health.store_integrity.clone());
+            app.report_error(&detail);
         });
         return;
     }
-    with_app(|app| app.api_health_recorded(true));
+    with_app(|app| {
+        app.api_health_recorded(true);
+        app.api_health_details(health.store_status.clone(), health.store_integrity.clone());
+    });
 
     // 2. /api/auth/status
     let (status, body) = match fetch_text("/api/auth/status").await {

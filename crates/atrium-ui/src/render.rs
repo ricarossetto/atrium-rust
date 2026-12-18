@@ -5,6 +5,7 @@
 //! por `escape_html`. Ícones são SVG próprio (sprite em `index.html` e
 //! `assets/icons.svg`), sem bibliotecas externas e sem emojis.
 
+use crate::api::StateSummary;
 use crate::model::{
     format_brl, format_date_br, month_name_pt, ContactRole, TaskStatus, Treatment, DEMO_OAB,
     DEMO_USER_NAME,
@@ -78,7 +79,7 @@ fn nav_button(app: &App, screen: Screen, badge: Option<usize>) -> String {
         _ => String::new(),
     };
     format!(
-        "<button type=\"button\" class=\"nav-item{active}\" data-action=\"navigate\" \
+        "<button type=\"button\" id=\"nav-{key}\" class=\"nav-item{active}\" data-action=\"navigate\" \
          data-screen=\"{key}\" {current}>{icon}<span>{label}</span>{badge_html}</button>",
         active = if active { " is-active" } else { "" },
         key = screen_key(screen),
@@ -90,13 +91,18 @@ fn nav_button(app: &App, screen: Screen, badge: Option<usize>) -> String {
 fn sidebar(app: &App) -> String {
     let untreated = app.untreated_count();
     let open_class = if app.sidebar_open { " open" } else { "" };
+    let dialog_attrs = if app.sidebar_open {
+        " role=\"dialog\" aria-modal=\"true\""
+    } else {
+        ""
+    };
     let density_chip = if app.density_basic {
         "<span class=\"brand-density-chip\" aria-hidden=\"true\">Basic</span>"
     } else {
         ""
     };
     format!(
-        "<aside id=\"sidebar\" class=\"sidebar{open_class}\" aria-label=\"Navegação principal\">\
+        "<aside id=\"sidebar\" class=\"sidebar{open_class}\" aria-label=\"Navegação principal\"{dialog_attrs}>\
         <div class=\"brand\">\
           <span class=\"brand-mark\" aria-hidden=\"true\">{emblem}</span>\
           <span class=\"brand-text\"><strong>ATRIUM</strong><small>escritório jurídico</small></span>\
@@ -118,6 +124,7 @@ fn sidebar(app: &App) -> String {
         </div>\
         </aside>",
         open_class = open_class,
+        dialog_attrs = dialog_attrs,
         emblem = icon("emblem"),
         density_chip = density_chip,
         dashboard = nav_button(app, Screen::Dashboard, None),
@@ -192,15 +199,7 @@ fn banners(app: &App) -> String {
         }
         LoadState::ApiReady => {
             let summary = match &app.api.state {
-                Some(state) => format!(
-                    "schema {} · revisão {} · {}",
-                    state
-                        .schema_version
-                        .map(|value| value.to_string())
-                        .unwrap_or_else(|| "n/d".to_string()),
-                    state.revision.clone().unwrap_or_else(|| "n/d".to_string()),
-                    state.counts_label()
-                ),
+                Some(state) => state_summary_label(state),
                 None => "estado ainda não resumido".to_string(),
             };
             html.push_str(&format!(
@@ -271,7 +270,7 @@ fn mobile_nav(app: &App) -> String {
             ""
         };
         format!(
-            "<button type=\"button\" class=\"mobile-nav-item{active_class}\" \
+            "<button type=\"button\" id=\"mobile-nav-{key}\" class=\"mobile-nav-item{active_class}\" \
              data-action=\"navigate\" data-screen=\"{key}\"{current}>{icon}<span>{label}</span></button>",
             key = screen_key(screen),
             icon = icon(screen.icon()),
@@ -288,13 +287,15 @@ fn mobile_nav(app: &App) -> String {
         ""
     };
     let more_class = if more_active { " is-active" } else { "" };
+    let inert = if app.sidebar_open { " inert" } else { "" };
     format!(
-        "<nav class=\"mobile-nav\" aria-label=\"Navegação rápida\">\
+        "<nav class=\"mobile-nav\" aria-label=\"Navegação rápida\"{inert}>\
          {today}{tasks}{publications}{agenda}\
-         <button type=\"button\" class=\"mobile-nav-item{more_class}\" data-action=\"menu\" \
-           aria-label=\"Mais áreas\" aria-expanded=\"{expanded}\" \
+         <button type=\"button\" id=\"mobile-nav-more\" class=\"mobile-nav-item{more_class}\" \
+           data-action=\"menu\" aria-label=\"Mais áreas\" aria-expanded=\"{expanded}\" \
            aria-controls=\"sidebar\"{more_current}>{more}<span>Mais</span></button>\
          </nav>",
+        inert = inert,
         today = item(Screen::Dashboard, "Hoje"),
         tasks = item(Screen::Tarefas, "Tarefas"),
         publications = item(Screen::Publicacoes, "Publicações"),
@@ -395,14 +396,75 @@ fn privacy_badges(particular: bool, secrecy: bool) -> String {
     html
 }
 
+fn schema_label(summary: &StateSummary) -> String {
+    summary
+        .schema_version
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "n/d".to_string())
+}
+
+/// Texto honesto do envelope `/api/state`: distingue estado pronto,
+/// instalação nova e estados de recuperação/versão incompatível.
+pub fn state_summary_label(summary: &StateSummary) -> String {
+    let status = summary
+        .normalized_status()
+        .unwrap_or_else(|| "sem stateStatus".to_string());
+    if summary.is_new_install() {
+        return format!(
+            "stateStatus={status} (instalação nova; nenhum estado persistido) · schema {}",
+            schema_label(summary)
+        );
+    }
+    if summary.is_unavailable_status() {
+        return format!(
+            "stateStatus={status} · {}",
+            summary
+                .message
+                .clone()
+                .unwrap_or_else(|| "sem mensagem detalhada".to_string())
+        );
+    }
+    format!(
+        "stateStatus={status} · schema {} · revisão {} · {}",
+        schema_label(summary),
+        summary
+            .revision
+            .clone()
+            .unwrap_or_else(|| "n/d".to_string()),
+        summary.counts_label()
+    )
+}
+
+fn health_status_label(app: &App) -> String {
+    let store_status = app
+        .api
+        .store_status
+        .as_deref()
+        .map(|value| format!(" · storeStatus={value}"))
+        .unwrap_or_default();
+    let store_integrity = app
+        .api
+        .store_integrity
+        .as_deref()
+        .map(|value| format!(" · storeIntegrity={value}"))
+        .unwrap_or_default();
+    match app.api.health_ok {
+        Some(true) if app.api.store_status.is_some() => {
+            format!("ok=true (operacional){store_status}{store_integrity}")
+        }
+        Some(true) => "ok=true (storeStatus não informado)".to_string(),
+        Some(false) => format!("resposta degradada/falha{store_status}{store_integrity}"),
+        None => "não confirmada".to_string(),
+    }
+}
+
 fn dashboard(app: &App) -> String {
     let untreated = app.untreated_count();
     let unread = app.unread_count();
     let open_tasks = app.open_task_count();
     let fatal = app.fatal_open_task_count();
     let next_agenda = app
-        .filtered_agenda()
-        .first()
+        .next_agenda_item()
         .map(|item| format_date_br(item.date))
         .unwrap_or_else(|| "Livre".to_string());
     let mut html = page_head(
@@ -738,9 +800,9 @@ fn task_card(task: &crate::model::Task, mode: TaskViewMode) -> String {
         for status in TaskStatus::all() {
             if status != task.status {
                 buttons.push_str(&format!(
-                    "<button type=\"button\" class=\"button button-ghost button-small\" \
-                     data-action=\"task-move\" data-id=\"{id}\" data-value=\"{value}\">\
-                     Mover para {label}</button>",
+                    "<button type=\"button\" id=\"task-move-{id}-{value}\" \
+                     class=\"button button-ghost button-small\" data-action=\"task-move\" \
+                     data-id=\"{id}\" data-value=\"{value}\">Mover para {label}</button>",
                     id = escape_html(task.id),
                     value = task_status_value(status),
                     label = escape_html(status.label()),
@@ -1109,29 +1171,14 @@ fn integrations(app: &App) -> String {
             format!("Backend ativo, porém sem sessão autenticada: {detail}")
         }
     };
-    let health_label = match app.api.health_ok {
-        Some(true) => "ok=true (saudável)",
-        Some(false) => "resposta com falha",
-        None => "não confirmada",
-    };
+    let health_label = health_status_label(app);
     let auth_label = match app.api.authenticated {
         Some(true) => "sessão autenticada",
         Some(false) => "sem sessão autenticada",
         None => "sessão não verificada",
     };
     let state_label = match &app.api.state {
-        Some(summary) => format!(
-            "schema {} · revisão {} · {}",
-            summary
-                .schema_version
-                .map(|value| value.to_string())
-                .unwrap_or_else(|| "n/d".to_string()),
-            summary
-                .revision
-                .clone()
-                .unwrap_or_else(|| "n/d".to_string()),
-            summary.counts_label()
-        ),
+        Some(summary) => state_summary_label(summary),
         None => "estado do backend não carregado nesta sessão".to_string(),
     };
     html.push_str(&format!(
@@ -1147,7 +1194,7 @@ fn integrations(app: &App) -> String {
          <button type=\"button\" id=\"simulate-conflict\" class=\"button button-ghost\" data-action=\"simulate-conflict\">\
          Pré-visualizar conflito 409 (demonstração)</button></div></section>",
         api_status = escape_html(&api_status),
-        health_label = escape_html(health_label),
+        health_label = escape_html(&health_label),
         auth_label = escape_html(auth_label),
         state_label = escape_html(&state_label),
         icon = icon("refresh"),
@@ -1198,11 +1245,12 @@ pub fn render_app(app: &App) -> String {
     } else {
         ""
     };
+    let main_inert = if app.sidebar_open { " inert" } else { "" };
     format!(
         "<div class=\"atrium-app theme-{theme}\" data-theme=\"{theme_str}\" data-density=\"{density}\">\
         <a class=\"skip-link\" href=\"#appMain\">Pular para o conteúdo principal</a>\
         <div class=\"app-shell\">{sidebar}{scrim}\
-        <div class=\"shell-main\">{topbar}{banners}\
+        <div class=\"shell-main\"{main_inert}>{topbar}{banners}\
         <main id=\"appMain\" class=\"app-main\" tabindex=\"-1\">{content}</main>\
         </div></div>{mobile_nav}<div id=\"announcer\" class=\"sr-only\" \
         aria-live=\"polite\" role=\"status\"></div></div>",
@@ -1211,6 +1259,7 @@ pub fn render_app(app: &App) -> String {
         density = if app.density_basic { "basic" } else { "pro" },
         sidebar = sidebar(app),
         scrim = scrim,
+        main_inert = main_inert,
         topbar = topbar(app),
         banners = banners(app),
         content = screen_content(app),
@@ -1466,7 +1515,9 @@ mod tests {
         app.begin_api_check();
         assert!(render_app(&app).contains("Verificando /api/health"));
         app.api_health_recorded(true);
+        app.api_health_details(Some("READY".to_string()), Some("ok".to_string()));
         app.api_state_loaded(crate::api::StateSummary {
+            state_status: Some("READY".to_string()),
             revision: Some("9".to_string()),
             schema_version: Some(12),
             processes: 2,
@@ -1474,12 +1525,47 @@ mod tests {
             tasks: 1,
             agenda: 2,
             contacts: 4,
+            ..crate::api::StateSummary::default()
         });
         let html = render_app(&app);
         assert!(html.contains("Backend conectado e autenticado"));
+        assert!(html.contains("stateStatus=READY"));
         assert!(html.contains("revisão 9"));
         assert!(html.contains("2 processo(s)"));
+        assert!(html.contains("storeStatus=READY"));
         assert!(html.contains("dados sintéticos de demonstração"));
+
+        let mut app = App::default();
+        app.navigate(Screen::Integracoes);
+        app.api_health_recorded(false);
+        app.api_health_details(
+            Some("RECOVERY_REQUIRED".to_string()),
+            Some("degraded".to_string()),
+        );
+        app.api_authenticated();
+        app.api_state_loaded(crate::api::StateSummary {
+            state_status: Some("RECOVERY_REQUIRED".to_string()),
+            message: Some("O ATRIUM encontrou um problema ao abrir os dados.".to_string()),
+            ..crate::api::StateSummary::default()
+        });
+        let html = render_app(&app);
+        assert!(html.contains("stateStatus=RECOVERY_REQUIRED"));
+        assert!(html.contains("storeStatus=RECOVERY_REQUIRED"));
+        assert!(html.contains("storeIntegrity=degraded"));
+        assert!(html.contains("encontrou um problema"));
+        assert!(html.contains("role=\"alert\""));
+
+        let mut app = App::default();
+        app.navigate(Screen::Integracoes);
+        app.api_health_recorded(true);
+        app.api_state_loaded(crate::api::StateSummary {
+            state_status: Some("NEW_INSTALL".to_string()),
+            schema_version: Some(12),
+            ..crate::api::StateSummary::default()
+        });
+        let html = render_app(&app);
+        assert!(html.contains("stateStatus=NEW_INSTALL (instalação nova"));
+        assert!(html.contains("nenhum estado persistido"));
     }
 
     #[test]
@@ -1491,6 +1577,10 @@ mod tests {
         assert!(html.contains("class=\"sidebar open\""));
         assert!(html.contains("sidebar-scrim"));
         assert!(html.contains("aria-expanded=\"true\""));
+        assert!(html.contains("role=\"dialog\""));
+        assert!(html.contains("aria-modal=\"true\""));
+        assert!(html.contains("class=\"shell-main\" inert"));
+        assert!(html.contains("class=\"mobile-nav\" aria-label=\"Navegação rápida\" inert"));
         let more_pos = html.find("aria-label=\"Mais áreas\"").expect("botão Mais");
         let more_slice = &html[more_pos..];
         assert!(more_slice.contains("aria-current=\"page\""));

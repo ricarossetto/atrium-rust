@@ -305,10 +305,15 @@ pub struct CalcResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CalcError(pub &'static str);
 
-fn percent_of(base_cents: i64, hundredths: i64) -> i64 {
-    // Arredondamento metade para cima, somente com inteiros.
-    let numerator = base_cents.saturating_mul(hundredths);
-    (numerator + 5_000) / 10_000
+const CALC_OVERFLOW: &str = "Valores do cálculo excedem o limite suportado.";
+
+fn percent_of(base_cents: i64, hundredths: i64) -> Option<i64> {
+    if base_cents < 0 || hundredths < 0 {
+        return None;
+    }
+    // Arredondamento metade para cima, somente com inteiros e sem overflow.
+    let numerator = base_cents.checked_mul(hundredths)?.checked_add(5_000)?;
+    Some(numerator / 10_000)
 }
 
 /// Calcula a simulação demonstrativa: principal corrigido por juros simples
@@ -326,17 +331,21 @@ pub fn calculate(input: CalcInput) -> Result<CalcResult, CalcError> {
     if input.monthly_rate_hundredths < 0 || input.fine_hundredths < 0 || input.fees_hundredths < 0 {
         return Err(CalcError("Taxas e percentuais não podem ser negativos."));
     }
-    let interest = percent_of(
-        input.principal_cents,
-        input
-            .monthly_rate_hundredths
-            .saturating_mul(i64::from(input.months)),
-    );
-    let corrected = input.principal_cents + interest;
-    let fine = percent_of(corrected, input.fine_hundredths);
-    let subtotal = corrected + fine;
-    let fees = percent_of(subtotal, input.fees_hundredths);
-    let total = subtotal + fees;
+    let total_rate = input
+        .monthly_rate_hundredths
+        .checked_mul(i64::from(input.months))
+        .ok_or(CalcError(CALC_OVERFLOW))?;
+    let interest = percent_of(input.principal_cents, total_rate).ok_or(CalcError(CALC_OVERFLOW))?;
+    let corrected = input
+        .principal_cents
+        .checked_add(interest)
+        .ok_or(CalcError(CALC_OVERFLOW))?;
+    let fine = percent_of(corrected, input.fine_hundredths).ok_or(CalcError(CALC_OVERFLOW))?;
+    let subtotal = corrected
+        .checked_add(fine)
+        .ok_or(CalcError(CALC_OVERFLOW))?;
+    let fees = percent_of(subtotal, input.fees_hundredths).ok_or(CalcError(CALC_OVERFLOW))?;
+    let total = subtotal.checked_add(fees).ok_or(CalcError(CALC_OVERFLOW))?;
     Ok(CalcResult {
         lines: vec![
             CalcLine {
@@ -422,45 +431,97 @@ pub fn format_month_year_br(iso: &str) -> String {
     iso.to_string()
 }
 
-/// Converte valor em reais digitado (`1.234,56`, `1234.56` ou `1234`) em centavos.
-/// Não usa ponto flutuante; entradas vazias ou sem dígitos retornam `None`.
-pub fn parse_reais_to_cents(raw: &str) -> Option<i64> {
-    let cleaned: String = raw
-        .trim()
-        .chars()
-        .filter(|ch| ch.is_ascii_digit() || *ch == ',' || *ch == '.')
-        .collect();
-    if cleaned.is_empty() || !cleaned.chars().any(|ch| ch.is_ascii_digit()) {
+fn is_digits_nonempty(value: &str) -> bool {
+    !value.is_empty() && value.chars().all(|ch| ch.is_ascii_digit())
+}
+
+fn valid_thousands_int(value: &str) -> bool {
+    if !value.contains('.') {
+        return is_digits_nonempty(value);
+    }
+    let parts: Vec<&str> = value.split('.').collect();
+    let Some(first) = parts.first() else {
+        return false;
+    };
+    if first.is_empty() || first.len() > 3 || !first.chars().all(|ch| ch.is_ascii_digit()) {
+        return false;
+    }
+    parts
+        .iter()
+        .skip(1)
+        .all(|part| part.len() == 3 && part.chars().all(|ch| ch.is_ascii_digit()))
+}
+
+fn parse_reais_digits(value: &str) -> Option<i64> {
+    if value.is_empty() || !value.chars().all(|ch| ch.is_ascii_digit()) {
         return None;
     }
-    let (int_part, frac_part) = if let Some(pos) = cleaned.rfind(',') {
-        (&cleaned[..pos], &cleaned[pos + 1..])
-    } else if let Some(pos) = cleaned.rfind('.') {
-        // Ponto pode ser milhar (1.234) ou decimal (1234.56): decide pelo tamanho da fração.
-        let after = &cleaned[pos + 1..];
-        if after.len() == 3 && !cleaned[..pos].contains('.') {
-            return cleaned
-                .replace('.', "")
-                .parse::<i64>()
-                .ok()
-                .map(|reais| reais.saturating_mul(100));
-        }
-        (&cleaned[..pos], after)
-    } else {
-        (cleaned.as_str(), "")
-    };
-    let int_clean = int_part.replace('.', "");
-    let reais: i64 = if int_clean.is_empty() {
-        0
-    } else {
-        int_clean.parse().ok()?
-    };
-    let mut frac = frac_part.replace('.', "");
-    while frac.len() < 2 {
-        frac.push('0');
+    value.parse::<i64>().ok()
+}
+
+/// Converte valor em reais digitado (`R$ 1.234,56`, `1234.56`, `1.234` ou `1234`)
+/// em centavos, sem ponto flutuante.
+///
+/// Entradas com letras/símbolos extras, centavos com mais de 2 dígitos
+/// (`1,239`), separadores mal formados ou que estourem `i64` retornam `None`
+/// (rejeição explícita, sem truncamento silencioso).
+pub fn parse_reais_to_cents(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    let centavos: i64 = frac.get(..2)?.parse().ok()?;
-    Some(reais.saturating_mul(100).saturating_add(centavos))
+    let body = trimmed.strip_prefix("R$").map(str::trim).unwrap_or(trimmed);
+    if body.is_empty()
+        || !body
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || ch == ',' || ch == '.')
+        || !body.chars().any(|ch| ch.is_ascii_digit())
+    {
+        return None;
+    }
+    if body.matches(',').count() > 1 {
+        return None;
+    }
+    if let Some((int_part, frac_part)) = body.split_once(',') {
+        if frac_part.is_empty()
+            || frac_part.len() > 2
+            || !frac_part.chars().all(|ch| ch.is_ascii_digit())
+            || !valid_thousands_int(int_part)
+        {
+            return None;
+        }
+        let reais = parse_reais_digits(&int_part.replace('.', ""))?;
+        let mut frac = frac_part.to_string();
+        while frac.len() < 2 {
+            frac.push('0');
+        }
+        let centavos: i64 = frac.parse().ok()?;
+        return reais.checked_mul(100)?.checked_add(centavos);
+    }
+    if body.contains('.') {
+        let parts: Vec<&str> = body.split('.').collect();
+        if parts.len() == 2
+            && (1..=2).contains(&parts[1].len())
+            && is_digits_nonempty(parts[0])
+            && is_digits_nonempty(parts[1])
+        {
+            // Ponto decimal único com 1 ou 2 casas: 1234.56 / 1234.5.
+            let reais = parse_reais_digits(parts[0])?;
+            let mut frac = parts[1].to_string();
+            if frac.len() == 1 {
+                frac.push('0');
+            }
+            let centavos: i64 = frac.parse().ok()?;
+            return reais.checked_mul(100)?.checked_add(centavos);
+        }
+        if valid_thousands_int(body) {
+            // Pontos como separadores de milhar: 1.234 / 1.234.567.
+            let reais = parse_reais_digits(&body.replace('.', ""))?;
+            return reais.checked_mul(100);
+        }
+        return None;
+    }
+    parse_reais_digits(body)?.checked_mul(100)
 }
 
 /// Converte percentual digitado (`1,5` = 1,50%) em centésimos de por cento.
@@ -825,16 +886,45 @@ mod tests {
     #[test]
     fn parse_de_valores_respeita_formatos() {
         assert_eq!(parse_reais_to_cents("10.000,00"), Some(1_000_000));
+        assert_eq!(parse_reais_to_cents("R$ 10.000,00"), Some(1_000_000));
         assert_eq!(parse_reais_to_cents("1234.56"), Some(123_456));
         assert_eq!(parse_reais_to_cents("1.234"), Some(123_400));
+        assert_eq!(parse_reais_to_cents("1.234.567"), Some(123_456_700));
         assert_eq!(parse_reais_to_cents("0,50"), Some(50));
+        assert_eq!(parse_reais_to_cents("100"), Some(10_000));
         assert_eq!(parse_reais_to_cents(""), None);
         assert_eq!(parse_reais_to_cents("abc"), None);
+        assert_eq!(parse_reais_to_cents("12abc"), None);
+        assert_eq!(parse_reais_to_cents("1,239"), None);
+        assert_eq!(parse_reais_to_cents("1,2,3"), None);
+        assert_eq!(parse_reais_to_cents("1.23,45"), None);
+        assert_eq!(parse_reais_to_cents("-10"), None);
+        assert_eq!(parse_reais_to_cents("999999999999999999999"), None);
         assert_eq!(parse_percent_hundredths("1,5"), Some(150));
+        assert_eq!(parse_percent_hundredths("1,50"), Some(150));
         let parsed =
             parse_calc_form("10.000,00", "12", "1,00", "2,00", "10,00").expect("formulário válido");
         assert_eq!(parsed.months, 12);
         assert!(parse_calc_form("", "12", "1,00", "2,00", "10,00").is_err());
         assert!(parse_calc_form("100", "x", "1,00", "2,00", "10,00").is_err());
+    }
+
+    #[test]
+    fn calculo_rejeita_overflow_sem_envolver_ou_negativar() {
+        let huge = CalcInput {
+            principal_cents: i64::MAX,
+            ..CalcInput::default()
+        };
+        assert!(calculate(huge).is_err());
+        let huge_rate = CalcInput {
+            monthly_rate_hundredths: i64::MAX,
+            ..CalcInput::default()
+        };
+        assert!(calculate(huge_rate).is_err());
+        let huge_fine = CalcInput {
+            fine_hundredths: i64::MAX,
+            ..CalcInput::default()
+        };
+        assert!(calculate(huge_fine).is_err());
     }
 }

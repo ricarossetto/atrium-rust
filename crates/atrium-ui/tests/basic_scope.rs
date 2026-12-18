@@ -124,6 +124,34 @@ fn filtros_busca_e_mudanca_de_modo_funcionam() {
 }
 
 #[test]
+fn busca_de_processos_respeita_segredo_de_justica() {
+    let mut app = App::default();
+    app.navigate(Screen::Processos);
+    app.process_query = "Nome Protegido".to_string();
+    assert!(app.filtered_processes().is_empty());
+    let html = render_app(&app);
+    assert!(html.contains("Nenhum processo neste filtro"));
+    assert!(!html.contains("2005555-55.2026.8.21.8000"));
+
+    app.process_query = "nome".to_string();
+    assert!(app.filtered_processes().is_empty());
+
+    app.process_query = "Segredo de justiça".to_string();
+    let found = app.filtered_processes();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, "proc-3");
+    let html = render_app(&app);
+    assert!(html.contains("2005555-55.2026.8.21.8000"));
+    assert!(html.contains("Segredo de justiça"));
+    assert!(!html.contains("Nome Protegido"));
+
+    app.process_query = "Família".to_string();
+    assert_eq!(app.filtered_processes().len(), 1);
+    app.process_query = "2005555".to_string();
+    assert_eq!(app.filtered_processes().len(), 1);
+}
+
+#[test]
 fn privacidade_publica_coerente_com_demonstracao() {
     let app = App::default();
     assert!(app
@@ -146,6 +174,19 @@ fn privacidade_publica_coerente_com_demonstracao() {
     assert!(html.contains("Decisão de demonstração sob segredo"));
     assert!(!html.contains("Nome Protegido"));
     assert!(!html.contains("pub-4"));
+}
+
+#[test]
+fn dashboard_ignora_filtro_de_busca_da_agenda() {
+    let app = App {
+        agenda_query: "Reunião".to_string(),
+        ..App::default()
+    };
+    assert_eq!(app.filtered_agenda().len(), 1);
+    let html = render_app(&app);
+    assert!(html.contains("Próximo compromisso"));
+    assert!(html.contains("18/06/2026"));
+    assert_eq!(app.next_agenda_item().map(|item| item.id), Some("ag-1"));
 }
 
 #[test]
@@ -196,6 +237,19 @@ fn erro_e_409_ficam_visiveis_e_duram_entre_telas() {
     let html = render_app(&app);
     assert!(html.contains("Sessão não autenticada"));
     assert!(html.contains("dados sintéticos de demonstração"));
+}
+
+#[test]
+fn falha_5xx_fica_duravel_e_nao_vira_sucesso() {
+    let mut app = App::default();
+    app.navigate(Screen::Integracoes);
+    app.apply_api_error(&ApiError::Server(500, "falha interna".to_string()));
+    let html = render_app(&app);
+    assert!(html.contains("500"));
+    assert!(html.contains("falha interna"));
+    assert!(html.contains("role=\"alert\""));
+    assert!(html.contains("Modo demonstração"));
+    assert!(matches!(app.load, LoadState::Error(_)));
 }
 
 #[test]
@@ -267,6 +321,52 @@ fn sondagem_api_percorre_estados_sem_fingir_dados_do_servidor() {
 }
 
 #[test]
+fn api_exibe_state_status_e_store_status_honestos() {
+    let new_install = parse_state_summary(
+        r#"{"stateStatus":"NEW_INSTALL","state":null,"schemaVersion":12,"dataVersion":12}"#,
+    )
+    .expect("NEW_INSTALL");
+    let mut app = App::default();
+    app.navigate(Screen::Integracoes);
+    app.api_health_recorded(true);
+    app.api_health_details(Some("READY".to_string()), Some("ok".to_string()));
+    app.api_state_loaded(new_install);
+    let html = render_app(&app);
+    assert!(html.contains("stateStatus=NEW_INSTALL (instalação nova"));
+    assert!(html.contains("storeStatus=READY"));
+    assert!(html.contains("Backend conectado e autenticado"));
+
+    let recovery = parse_state_summary(
+        r#"{"stateStatus":"RECOVERY_REQUIRED","state":null,"recoveryDetails":{"message":"backup íntegro disponível"},"message":"Problema ao abrir os dados"}"#,
+    )
+    .expect("RECOVERY_REQUIRED");
+    let mut app = App::default();
+    app.navigate(Screen::Integracoes);
+    app.api_health_recorded(false);
+    app.api_health_details(
+        Some("RECOVERY_REQUIRED".to_string()),
+        Some("degraded".to_string()),
+    );
+    app.api_state_loaded(recovery);
+    let html = render_app(&app);
+    assert!(html.contains("stateStatus=RECOVERY_REQUIRED"));
+    assert!(html.contains("Problema ao abrir os dados"));
+    assert!(html.contains("storeIntegrity=degraded"));
+    assert!(html.contains("role=\"alert\""));
+
+    let future = parse_state_summary(
+        r#"{"stateStatus":"FUTURE_SCHEMA_ERROR","state":null,"recoveryDetails":{"message":"schema futuro"}}"#,
+    )
+    .expect("FUTURE_SCHEMA_ERROR");
+    assert!(future.is_unavailable_status());
+    assert!(future
+        .message
+        .as_deref()
+        .expect("msg")
+        .contains("schema futuro"));
+}
+
+#[test]
 fn tema_densidade_e_dados_sinteticos_identificados() {
     let mut app = App::default();
     assert_eq!(app.theme, Theme::Light);
@@ -334,6 +434,11 @@ fn css_tem_tokens_dos_dois_temas_e_chaves_balanceadas() {
     assert!(styles.contains("html[data-ui=\"v2\"][data-theme=\"light\"]"));
     assert!(styles.contains(".atrium-app[data-theme=\"light\"]"));
     assert!(styles.contains("--v2-color-danger-soft"));
+    assert!(styles.contains(".icon-sprite"));
+    let mobile_table = styles
+        .find(".table-link {\n    display: inline-flex;")
+        .is_some();
+    assert!(mobile_table, "alvo de toque mobile de .table-link ausente");
 }
 
 #[test]
@@ -343,13 +448,20 @@ fn assets_do_crate_tem_sprite_completo_e_configuracao_wasm() {
     let styles = include_str!("../styles.css");
     let readme = include_str!("../README.md");
     let cargo = include_str!("../Cargo.toml");
+    let build_script = include_str!("../build-wasm.sh");
+    let wasm_source = include_str!("../src/wasm.rs");
+    let notice = include_str!("../NOTICE.md");
+    let ofl_inter = include_str!("../assets/fonts/OFL-Inter.txt");
+    let ofl_playfair = include_str!("../assets/fonts/OFL-PlayfairDisplay.txt");
 
     assert!(index.contains("lang=\"pt-BR\""));
     assert!(index.contains("name=\"viewport\""));
     assert!(index.contains("data-trunk rel=\"rust\""));
     assert!(index.contains("id=\"app\""));
     assert!(!index.contains("https://fonts"));
-    assert!(!index.contains("<script src="));
+    assert!(!index.contains("<script"));
+    assert!(!index.contains("onclick="));
+    assert!(!index.contains("style=\"position:absolute"));
 
     for name in ICONES_USADOS {
         let symbol = format!("id=\"atrium-icon-{name}\"");
@@ -370,8 +482,35 @@ fn assets_do_crate_tem_sprite_completo_e_configuracao_wasm() {
     assert!(readme.contains("cargo test -p atrium-ui"));
     assert!(readme.contains("cargo check -p atrium-ui --target wasm32-unknown-unknown"));
     assert!(readme.contains("trunk build --release"));
+    assert!(readme.contains("OFL-Inter.txt"));
+    assert!(readme.contains("NOTICE.md"));
     assert!(cargo.contains("wasm-bindgen"));
     assert!(cargo.contains("crate-type = [\"cdylib\", \"rlib\"]"));
+    assert!(cargo.contains("RequestCache"));
+    assert!(cargo.contains("NodeList"));
+
+    // Build alternativo sem script inline (CSP script-src 'self') e sem \n literal.
+    assert!(build_script.contains("bootstrap.js"));
+    assert!(build_script.contains("--version"));
+    assert!(build_script.contains("locked_wasm_bindgen_version"));
+    assert!(!build_script.contains("<script type=\"module\">import init"));
+    assert!(!build_script.contains("</script>\\n"));
+    assert!(!build_script.contains("import init from \"./atrium_ui.js\"; init();</script>"));
+
+    assert!(notice.contains("SIL Open Font License"));
+    assert!(notice.contains("atrium-ui-icons.svg"));
+    assert!(ofl_inter.contains("SIL OPEN FONT LICENSE Version 1.1"));
+    assert!(ofl_inter.contains("Copyright 2020 The Inter Project Authors"));
+    assert!(ofl_playfair.contains("SIL OPEN FONT LICENSE Version 1.1"));
+    assert!(ofl_playfair.contains("Copyright 2017 The Playfair Display Project Authors"));
+    assert!(ofl_playfair.contains("Reserved Font Name \"Playfair Display\""));
+
+    // wasm: saúde honesta (storeStatus), cache no-store, trap de foco e sem unwrap.
+    assert!(wasm_source.contains("health.degradation_detail()"));
+    assert!(wasm_source.contains("RequestCache::NoStore"));
+    assert!(wasm_source.contains("trap_sidebar_focus"));
+    assert!(!wasm_source.contains(".unwrap()"));
+    assert!(!wasm_source.contains(".expect("));
 }
 
 trait ScreenKeyTest {

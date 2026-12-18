@@ -17,8 +17,53 @@ pub struct HealthResponse {
     pub version: Option<String>,
     #[serde(default, rename = "storeStatus")]
     pub store_status: Option<String>,
+    #[serde(default, rename = "storeIntegrity")]
+    pub store_integrity: Option<String>,
     #[serde(default, rename = "schemaVersion")]
     pub schema_version: Option<u64>,
+}
+
+impl HealthResponse {
+    /// `Some(true)` somente para armazenamento `READY`/`INITIALIZING`.
+    pub fn store_ready(&self) -> Option<bool> {
+        self.store_status.as_deref().map(|status| {
+            matches!(
+                status.trim().to_ascii_uppercase().as_str(),
+                "READY" | "INITIALIZING"
+            )
+        })
+    }
+
+    /// `Some(true)` quando o backend informa `storeIntegrity: "ok"`.
+    pub fn integrity_ok(&self) -> Option<bool> {
+        self.store_integrity
+            .as_deref()
+            .map(|value| value.trim().eq_ignore_ascii_case("ok"))
+    }
+
+    /// Saúde operacional: `ok` verdadeiro e armazenamento não degradado.
+    /// Campos ausentes (backend mínimo) não são tratados como falha, mas o
+    /// rótulo da UI informa que o estado do armazenamento não foi informado.
+    pub fn is_operational(&self) -> bool {
+        self.ok && self.store_ready() != Some(false) && self.integrity_ok() != Some(false)
+    }
+
+    /// Detalhe legível quando `/api/health` não está operacional (nunca sucesso).
+    pub fn degradation_detail(&self) -> Option<String> {
+        if !self.ok {
+            return Some(
+                "O backend respondeu /api/health com ok=false (saúde degradada).".to_string(),
+            );
+        }
+        if self.store_ready() == Some(false) || self.integrity_ok() == Some(false) {
+            let status = self.store_status.as_deref().unwrap_or("não informado");
+            let integrity = self.store_integrity.as_deref().unwrap_or("não informada");
+            return Some(format!(
+                "O backend respondeu /api/health com saúde degradada                  (storeStatus={status}, storeIntegrity={integrity}). A interface não presume                  estado operacional saudável nem grava dados."
+            ));
+        }
+        None
+    }
 }
 
 /// Resposta mínima de `/api/auth/status` (somente leitura de sessão).
@@ -35,6 +80,11 @@ pub struct AuthStatus {
 /// exibe contagens e metadados públicos do envelope recebido.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StateSummary {
+    /// `stateStatus` do envelope do Senda (`READY`, `NEW_INSTALL`,
+    /// `RECOVERY_REQUIRED`, `FUTURE_SCHEMA_ERROR`) ou `None` em resposta direta.
+    pub state_status: Option<String>,
+    /// Mensagem declarada pelo envelope (ex.: recuperação/versão incompatível).
+    pub message: Option<String>,
     pub revision: Option<String>,
     pub schema_version: Option<u64>,
     pub processes: usize,
@@ -52,13 +102,34 @@ impl StateSummary {
             self.processes, self.publications, self.tasks, self.agenda, self.contacts
         )
     }
+
+    pub fn normalized_status(&self) -> Option<String> {
+        self.state_status
+            .as_deref()
+            .map(|status| status.trim().to_ascii_uppercase())
+    }
+
+    pub fn is_new_install(&self) -> bool {
+        self.normalized_status().as_deref() == Some("NEW_INSTALL")
+    }
+
+    pub fn is_unavailable_status(&self) -> bool {
+        matches!(
+            self.normalized_status().as_deref(),
+            Some("RECOVERY_REQUIRED") | Some("FUTURE_SCHEMA_ERROR")
+        )
+    }
 }
 
 /// Últimas informações conhecidas da sondagem do backend (somente leitura).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ApiInfo {
-    /// Resultado de `/api/health`; `None` = não verificado ou indisponível.
+    /// Resultado operacional de `/api/health`; `None` = não verificado.
     pub health_ok: Option<bool>,
+    /// `storeStatus` declarado pelo backend (ex.: `READY`, `NEW_INSTALL`).
+    pub store_status: Option<String>,
+    /// `storeIntegrity` declarado pelo backend (ex.: `ok`, `degraded`).
+    pub store_integrity: Option<String>,
     /// Resultado de `/api/auth/status` quando a saúde respondeu.
     pub authenticated: Option<bool>,
     /// Resumo de `/api/state` quando a sessão estava autenticada.
@@ -127,7 +198,7 @@ pub fn map_status(status: u16, body: &str) -> Option<ApiError> {
 /// Quando o backend responde com erro (5xx, corpo inválido etc.), o erro é
 /// exibido; a demonstração só permanece como pano de fundo identificado.
 pub fn should_use_demo(health: Option<&HealthResponse>) -> bool {
-    !matches!(health, Some(response) if response.ok)
+    !matches!(health, Some(response) if response.is_operational())
 }
 
 /// Interpreta o corpo de `/api/health`.
@@ -177,6 +248,74 @@ pub fn parse_state_summary(body: &str) -> Result<StateSummary, ApiError> {
             "Resposta de estado não é um objeto JSON.".to_string(),
         ));
     }
+    let state_status = value
+        .get("stateStatus")
+        .and_then(serde_json::Value::as_str)
+        .map(|status| status.trim().to_ascii_uppercase());
+    let message = value
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            value
+                .get("recoveryDetails")
+                .and_then(|details| details.get("message"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        });
+    let state = value.get("state").unwrap_or(&value);
+    let schema_version = state
+        .get("schemaVersion")
+        .or_else(|| value.get("schemaVersion"))
+        .and_then(serde_json::Value::as_u64);
+    let revision = revision_label(
+        value
+            .get("revision")
+            .or_else(|| value.get("dataVersion"))
+            .or_else(|| state.get("dataVersion")),
+    );
+    match state_status.as_deref() {
+        Some("NEW_INSTALL") => {
+            return Ok(StateSummary {
+                state_status: Some("NEW_INSTALL".to_string()),
+                message: Some(message.unwrap_or_else(|| {
+                    "Instalação nova: ainda não há estado persistido no workspace.".to_string()
+                })),
+                revision: None,
+                schema_version,
+                processes: 0,
+                publications: 0,
+                tasks: 0,
+                agenda: 0,
+                contacts: 0,
+            });
+        }
+        Some("RECOVERY_REQUIRED") | Some("FUTURE_SCHEMA_ERROR") => {
+            let status = state_status.clone().unwrap_or_default();
+            let default_message = if status == "RECOVERY_REQUIRED" {
+                "O ATRIUM encontrou um problema ao abrir os dados existentes. Nenhum dado foi sobrescrito."
+            } else {
+                "Versão de dados incompatível com esta versão do ATRIUM."
+            };
+            return Ok(StateSummary {
+                state_status,
+                message: Some(message.unwrap_or_else(|| default_message.to_string())),
+                revision: None,
+                schema_version,
+                processes: 0,
+                publications: 0,
+                tasks: 0,
+                agenda: 0,
+                contacts: 0,
+            });
+        }
+        Some("READY") | None => {}
+        Some(other) => {
+            return Err(ApiError::Unavailable(format!(
+                "Resposta de estado com stateStatus desconhecido: {other}."
+            )));
+        }
+    }
     let mut recognized = false;
     let processes = json_count("processes", &value);
     let publications = json_count("publications", &value).or_else(|| {
@@ -195,22 +334,14 @@ pub fn parse_state_summary(body: &str) -> Result<StateSummary, ApiError> {
         || agenda.is_some()
         || contacts.is_some();
     if !recognized {
-        return Err(ApiError::Unavailable(
-            "Resposta de estado sem coleções reconhecíveis do ATRIUM.".to_string(),
-        ));
+        return Err(ApiError::Unavailable(match state_status.as_deref() {
+            Some("READY") => "Envelope READY sem coleções reconhecíveis do ATRIUM.".to_string(),
+            _ => "Resposta de estado sem coleções reconhecíveis do ATRIUM.".to_string(),
+        }));
     }
-    let state = value.get("state").unwrap_or(&value);
-    let schema_version = state
-        .get("schemaVersion")
-        .or_else(|| value.get("schemaVersion"))
-        .and_then(serde_json::Value::as_u64);
-    let revision = revision_label(
-        value
-            .get("revision")
-            .or_else(|| value.get("dataVersion"))
-            .or_else(|| state.get("dataVersion")),
-    );
     Ok(StateSummary {
+        state_status,
+        message,
         revision,
         schema_version,
         processes: processes.unwrap_or(0),
@@ -255,6 +386,7 @@ mod tests {
             service: None,
             version: None,
             store_status: None,
+            store_integrity: None,
             schema_version: None,
         })));
         assert!(!should_use_demo(Some(&HealthResponse {
@@ -262,14 +394,47 @@ mod tests {
             service: None,
             version: None,
             store_status: None,
+            store_integrity: None,
             schema_version: None,
         })));
-        let parsed = parse_health(r#"{"ok":true,"service":"atrium-api","storeStatus":"READY"}"#)
-            .expect("JSON válido");
+        assert!(should_use_demo(Some(&HealthResponse {
+            ok: true,
+            service: None,
+            version: None,
+            store_status: Some("RECOVERY_REQUIRED".to_string()),
+            store_integrity: Some("degraded".to_string()),
+            schema_version: None,
+        })));
+        let parsed = parse_health(
+            r#"{"ok":true,"service":"atrium-api","storeStatus":"READY","storeIntegrity":"ok"}"#,
+        )
+        .expect("JSON válido");
         assert!(parsed.ok);
         assert_eq!(parsed.service.as_deref(), Some("atrium-api"));
         assert_eq!(parsed.store_status.as_deref(), Some("READY"));
+        assert_eq!(parsed.store_integrity.as_deref(), Some("ok"));
+        assert!(parsed.is_operational());
+        assert!(parsed.degradation_detail().is_none());
         assert!(parse_health("não é JSON").is_err());
+
+        let degraded = parse_health(
+            r#"{"ok":true,"storeStatus":"RECOVERY_REQUIRED","storeIntegrity":"degraded"}"#,
+        )
+        .expect("JSON válido");
+        assert!(!degraded.is_operational());
+        let detail = degraded.degradation_detail().expect("detalhe");
+        assert!(detail.contains("RECOVERY_REQUIRED"));
+        assert!(detail.contains("degraded"));
+
+        let new_install =
+            parse_health(r#"{"ok":true,"storeStatus":"NEW_INSTALL","storeIntegrity":"degraded"}"#)
+                .expect("JSON válido");
+        assert!(!new_install.is_operational());
+
+        let minimal = parse_health(r#"{"ok":true}"#).expect("JSON mínimo");
+        assert!(minimal.is_operational());
+        assert_eq!(minimal.store_ready(), None);
+        assert_eq!(minimal.integrity_ok(), None);
     }
 
     #[test]
@@ -314,5 +479,58 @@ mod tests {
         assert!(parse_state_summary("não é JSON").is_err());
         assert!(parse_state_summary(r#"{"foo":"bar"}"#).is_err());
         assert!(parse_state_summary("[1,2]").is_err());
+    }
+
+    #[test]
+    fn envelopes_state_status_do_senda_sao_honestos() {
+        let new_install = parse_state_summary(
+            r#"{"stateStatus":"NEW_INSTALL","state":null,"revision":null,"schemaVersion":12,"dataVersion":12}"#,
+        )
+        .expect("NEW_INSTALL válido");
+        assert!(new_install.is_new_install());
+        assert_eq!(new_install.schema_version, Some(12));
+        assert_eq!(new_install.revision, None);
+        assert_eq!(new_install.processes, 0);
+        assert!(new_install
+            .message
+            .as_deref()
+            .expect("msg")
+            .contains("Instalação nova"));
+
+        let recovery = parse_state_summary(
+            r#"{"stateStatus":"RECOVERY_REQUIRED","state":null,"revision":null,"recoveryDetails":{"message":"backup íntegro disponível"},"message":"O ATRIUM encontrou um problema"}"#,
+        )
+        .expect("RECOVERY_REQUIRED válido");
+        assert!(recovery.is_unavailable_status());
+        assert_eq!(
+            recovery.normalized_status().as_deref(),
+            Some("RECOVERY_REQUIRED")
+        );
+        assert!(recovery
+            .message
+            .as_deref()
+            .expect("msg")
+            .contains("problema"));
+
+        let future = parse_state_summary(
+            r#"{"stateStatus":"FUTURE_SCHEMA_ERROR","state":null,"revision":null,"recoveryDetails":{"message":"schema 13 > 12"}}"#,
+        )
+        .expect("FUTURE_SCHEMA_ERROR válido");
+        assert!(future.is_unavailable_status());
+        assert!(future
+            .message
+            .as_deref()
+            .expect("msg")
+            .contains("schema 13"));
+
+        let ready = parse_state_summary(
+            r#"{"stateStatus":"READY","state":{"schemaVersion":12,"processes":[],"intimations":[],"tasks":[],"agenda":[],"contacts":[]},"revision":7}"#,
+        )
+        .expect("READY válido");
+        assert_eq!(ready.normalized_status().as_deref(), Some("READY"));
+        assert_eq!(ready.revision.as_deref(), Some("7"));
+
+        assert!(parse_state_summary(r#"{"stateStatus":"READY","state":null}"#).is_err());
+        assert!(parse_state_summary(r#"{"stateStatus":"QUALQUER"}"#).is_err());
     }
 }

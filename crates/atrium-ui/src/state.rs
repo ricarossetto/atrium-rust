@@ -342,6 +342,17 @@ impl App {
         }
     }
 
+    /// Registra `storeStatus`/`storeIntegrity` declarados por `/api/health`
+    /// para exibição honesta (sem inferir saúde a partir de `ok` isolado).
+    pub fn api_health_details(
+        &mut self,
+        store_status: Option<String>,
+        store_integrity: Option<String>,
+    ) {
+        self.api.store_status = store_status;
+        self.api.store_integrity = store_integrity;
+    }
+
     pub fn api_authenticated(&mut self) {
         self.api.authenticated = Some(true);
     }
@@ -349,11 +360,30 @@ impl App {
     /// `/api/state` respondeu com envelope reconhecível. As telas operacionais
     /// desta entrega continuam exibindo dados sintéticos identificados.
     pub fn api_state_loaded(&mut self, summary: StateSummary) {
+        let status = summary.normalized_status();
+        let message = summary.message.clone();
         self.api.authenticated = Some(true);
         self.api.state = Some(summary);
-        self.api.detail = None;
-        self.load = LoadState::ApiReady;
         self.source = DataSource::Demo;
+        match status.as_deref() {
+            Some("RECOVERY_REQUIRED") | Some("FUTURE_SCHEMA_ERROR") => {
+                let label = status.as_deref().unwrap_or("estado indisponível");
+                let message = message
+                    .unwrap_or_else(|| "sem mensagem detalhada".to_string())
+                    .trim_end_matches('.')
+                    .to_string();
+                let detail = format!(
+                    "O backend respondeu /api/state com {label}: {message}. \
+                     Nada foi sobrescrito; o backend é a autoridade."
+                );
+                self.api.detail = Some(detail.clone());
+                self.load = LoadState::Error(detail);
+            }
+            _ => {
+                self.api.detail = None;
+                self.load = LoadState::ApiReady;
+            }
+        }
     }
 
     /// Backend ativo, mas sem sessão autenticada (401 em auth ou state).
@@ -394,7 +424,10 @@ impl App {
             .processes
             .iter()
             .filter(|item| {
-                matches_query(item.client, &query)
+                // Em segredo de justiça, somente o rótulo exibido é pesquisável:
+                // o nome real não pode vazar por busca (nem por correspondência parcial).
+                let displayed_client = item.display_client();
+                matches_query(displayed_client, &query)
                     || matches_query(item.court, &query)
                     || matches_query(item.number, &query)
                     || matches_query(item.area, &query)
@@ -446,6 +479,15 @@ impl App {
                     || matches_query(item.kind, &query)
             })
             .collect()
+    }
+
+    /// Próximo compromisso declarado (ordem por data/hora), independente do
+    /// filtro de busca da tela Agenda. Sem relógio do sistema no host.
+    pub fn next_agenda_item(&self) -> Option<&AgendaEvent> {
+        self.data
+            .agenda
+            .iter()
+            .min_by(|a, b| a.date.cmp(b.date).then_with(|| a.time.cmp(b.time)))
     }
 
     pub fn filtered_contacts(&self) -> Vec<&Contact> {
@@ -764,6 +806,48 @@ mod tests {
     }
 
     #[test]
+    fn busca_de_processos_nao_casa_nome_bruto_sob_segredo() {
+        let mut app = App {
+            process_query: "Nome Protegido".to_string(),
+            ..App::default()
+        };
+        assert!(
+            app.filtered_processes().is_empty(),
+            "nome real mascarado não pode ser encontrado pela busca"
+        );
+        app.process_query = "nome".to_string();
+        assert!(
+            app.filtered_processes().is_empty(),
+            "correspondência parcial do nome mascarado também não pode casar"
+        );
+        app.process_query = "Segredo de justiça".to_string();
+        let found = app.filtered_processes();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "proc-3");
+        assert_eq!(found[0].display_client(), "Segredo de justiça");
+        for item in &found {
+            assert_ne!(item.display_client(), "Nome Protegido");
+        }
+        // Número/órgão/área continuam pesquisáveis e não expõem o nome.
+        app.process_query = "2005555".to_string();
+        assert_eq!(app.filtered_processes().len(), 1);
+        app.process_query = "Família".to_string();
+        assert_eq!(app.filtered_processes().len(), 1);
+    }
+
+    #[test]
+    fn dashboard_usa_proximo_compromisso_sem_filtro_da_agenda() {
+        let app = App {
+            agenda_query: "Reunião".to_string(),
+            ..App::default()
+        };
+        assert_eq!(app.filtered_agenda().len(), 1);
+        let next = app.next_agenda_item().expect("compromisso");
+        assert_eq!(next.id, "ag-1");
+        assert_eq!(next.date, "2026-06-18");
+    }
+
+    #[test]
     fn filtros_busca() {
         let mut app = App {
             process_query: "trabalhista".to_string(),
@@ -833,6 +917,7 @@ mod tests {
         assert!(!app.api.connected());
 
         app.api_health_recorded(true);
+        app.api_health_details(Some("READY".to_string()), Some("ok".to_string()));
         app.api_authenticated();
         app.api_state_loaded(StateSummary {
             revision: Some("7".to_string()),
@@ -843,6 +928,30 @@ mod tests {
         assert_eq!(app.load, LoadState::ApiReady);
         assert_eq!(app.source, DataSource::Demo);
         assert_eq!(app.api.state.as_ref().expect("resumo").processes, 2);
+        assert_eq!(app.api.store_status.as_deref(), Some("READY"));
+
+        app.api_state_loaded(StateSummary {
+            state_status: Some("NEW_INSTALL".to_string()),
+            message: Some("Instalação nova: ainda não há estado persistido.".to_string()),
+            schema_version: Some(12),
+            ..StateSummary::default()
+        });
+        assert_eq!(app.load, LoadState::ApiReady);
+        assert!(app.api.state.as_ref().expect("resumo").is_new_install());
+
+        app.api_state_loaded(StateSummary {
+            state_status: Some("RECOVERY_REQUIRED".to_string()),
+            message: Some("O ATRIUM encontrou um problema ao abrir os dados.".to_string()),
+            ..StateSummary::default()
+        });
+        assert!(matches!(app.load, LoadState::Error(_)));
+        assert!(app
+            .api
+            .detail
+            .as_deref()
+            .expect("detalhe")
+            .contains("RECOVERY_REQUIRED"));
+        assert!(!app.api.detail.as_deref().expect("detalhe").contains(".."));
 
         app.apply_api_error(&ApiError::Conflict("revisão 3 x 4".to_string()));
         assert!(matches!(app.load, LoadState::Conflict(_)));
