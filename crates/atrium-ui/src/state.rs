@@ -14,7 +14,7 @@
 
 use crate::api::{
     ApiError, ApiInfo, AuthStatus, AuthUser, CredentialDraft, CredentialMetadata, LoadedState,
-    StateSummary,
+    SetupChallenge, StateSummary,
 };
 use crate::model::{
     calculate, demo_data, format_brl, format_percent_hundredths, parse_calc_form, AgendaEvent,
@@ -262,6 +262,8 @@ pub enum AuthMode {
     Login,
     /// Cadastro do primeiro responsável (instalação nova).
     Setup,
+    /// Segunda etapa do primeiro acesso: código TOTP ou `skipMfa`.
+    SetupVerify,
     /// Segunda etapa: código TOTP.
     Totp,
     /// Solicitação de redefinição de senha.
@@ -275,6 +277,7 @@ impl AuthMode {
         match self {
             AuthMode::Login => "Entrar",
             AuthMode::Setup => "Criar o primeiro acesso",
+            AuthMode::SetupVerify => "Confirmar configuração",
             AuthMode::Totp => "Confirmar código TOTP",
             AuthMode::Forgot => "Recuperar senha",
             AuthMode::Reset => "Definir nova senha",
@@ -286,6 +289,7 @@ impl AuthMode {
         match self {
             AuthMode::Login => "login",
             AuthMode::Setup => "setup",
+            AuthMode::SetupVerify => "setup-verify",
             AuthMode::Totp => "totp",
             AuthMode::Forgot => "forgot",
             AuthMode::Reset => "reset",
@@ -312,6 +316,12 @@ pub struct AuthForm {
     pub identifier: String,
     pub reset_token: String,
     pub new_password: String,
+    /// Token de bootstrap do setup (memória apenas; nunca re-renderizado).
+    pub bootstrap_token: String,
+    /// Código da segunda etapa do setup (memória apenas).
+    pub setup_code: String,
+    /// Concluir setup sem ativar TOTP (`skipMfa: true`).
+    pub skip_mfa: bool,
 }
 
 impl std::fmt::Debug for AuthForm {
@@ -336,6 +346,23 @@ impl std::fmt::Debug for AuthForm {
             .field("identifier", &self.identifier)
             .field("reset_token", &"[redigido]")
             .field("new_password", &"[redigida]")
+            .field(
+                "bootstrap_token",
+                &if self.bootstrap_token.is_empty() {
+                    "[vazio]"
+                } else {
+                    "[redigido]"
+                },
+            )
+            .field(
+                "setup_code",
+                &if self.setup_code.is_empty() {
+                    "[vazio]"
+                } else {
+                    "[redigido]"
+                },
+            )
+            .field("skip_mfa", &self.skip_mfa)
             .finish()
     }
 }
@@ -348,6 +375,8 @@ impl AuthForm {
         self.totp_code.clear();
         self.new_password.clear();
         self.reset_token.clear();
+        self.bootstrap_token.clear();
+        self.setup_code.clear();
     }
 }
 
@@ -443,6 +472,8 @@ pub struct App {
     pub csrf_token: Option<String>,
     /// Códigos de recuperação exibidos uma única vez após o setup.
     pub recovery_codes: Vec<String>,
+    /// Desafio da segunda etapa do setup (setupToken/segredo TOTP), somente memória.
+    pub setup_challenge: Option<SetupChallenge>,
 
     // ----- Cofre judicial -----
     pub credentials: CredentialsState,
@@ -495,6 +526,7 @@ impl Default for App {
             auth_form: AuthForm::default(),
             csrf_token: None,
             recovery_codes: Vec::new(),
+            setup_challenge: None,
             credentials: CredentialsState::default(),
             credential_draft: CredentialDraft::with_defaults(),
             credential_busy: false,
@@ -531,6 +563,7 @@ impl std::fmt::Debug for App {
                 "recovery_codes",
                 &format!("[{} código(s) redigido(s)]", self.recovery_codes.len()),
             )
+            .field("setup_challenge", &self.setup_challenge)
             .field("credentials", &self.credentials)
             .finish_non_exhaustive()
     }
@@ -637,6 +670,7 @@ impl App {
             if let Some(user) = status.user {
                 self.auth_user = Some(user);
                 self.auth_error = None;
+                self.setup_challenge = None;
                 if self.auth_mode != AuthMode::Forgot && self.auth_mode != AuthMode::Reset {
                     self.auth_mode = AuthMode::Login;
                 }
@@ -656,7 +690,7 @@ impl App {
             self.csrf_token = None;
             if !matches!(
                 self.auth_mode,
-                AuthMode::Totp | AuthMode::Forgot | AuthMode::Reset
+                AuthMode::Totp | AuthMode::SetupVerify | AuthMode::Forgot | AuthMode::Reset
             ) {
                 self.auth_mode = if status.configured == Some(false) {
                     AuthMode::Setup
@@ -687,12 +721,14 @@ impl App {
     /// todos os segredos do formulário.
     pub fn auth_signed_in(&mut self, user: AuthUser, csrf_token: Option<String>) {
         self.auth_user = Some(user);
+        self.auth_configured = Some(true);
         if csrf_token.is_some() {
             self.csrf_token = csrf_token;
         }
         self.auth_busy = false;
         self.auth_error = None;
         self.auth_mfa_required = false;
+        self.setup_challenge = None;
         self.auth_form.clear_secrets();
         self.auth_mode = AuthMode::Login;
     }
@@ -702,12 +738,83 @@ impl App {
         self.auth_user = None;
         self.csrf_token = None;
         self.recovery_codes.clear();
+        self.setup_challenge = None;
         self.auth_busy = false;
         self.auth_mode = AuthMode::Login;
         self.auth_form.clear_secrets();
         if let Some(detail) = detail {
             self.auth_notice = Some(detail);
         }
+    }
+
+    /// Primeira etapa aceita: guarda o desafio somente em memória, limpa a
+    /// senha e o token de bootstrap do formulário e abre a confirmação.
+    pub fn auth_setup_challenge(&mut self, challenge: SetupChallenge) {
+        self.auth_mode = AuthMode::SetupVerify;
+        self.setup_challenge = Some(challenge);
+        self.recovery_codes.clear();
+        self.auth_busy = false;
+        self.auth_error = None;
+        self.auth_notice = None;
+        self.auth_form.clear_secrets();
+        self.auth_form.skip_mfa = false;
+    }
+
+    /// Desafio expirado ou tentativas esgotadas: volta ao formulário de setup
+    /// com mensagem durável; o usuário pode recomeçar/reenviar o cadastro.
+    pub fn auth_setup_expired(&mut self, message: impl Into<String>) {
+        self.setup_challenge = None;
+        self.auth_mode = AuthMode::Setup;
+        self.auth_busy = false;
+        self.auth_error = Some(message.into());
+        self.auth_form.clear_secrets();
+        self.auth_form.skip_mfa = false;
+    }
+
+    /// Recomeça o cadastro a partir da segunda etapa (mantém só campos não
+    /// sensíveis; senha, bootstrap e código são limpos).
+    pub fn auth_setup_restart(&mut self) {
+        self.setup_challenge = None;
+        self.auth_mode = AuthMode::Setup;
+        self.auth_busy = false;
+        self.auth_error = None;
+        self.auth_notice =
+            Some("Recomece o cadastro para gerar um novo desafio de configuração.".to_string());
+        self.auth_form.clear_secrets();
+        self.auth_form.skip_mfa = false;
+    }
+
+    /// Pré-visualização local da segunda etapa quando não há servidor.
+    pub fn preview_setup_challenge(&mut self) {
+        if self.is_authenticated() {
+            return;
+        }
+        self.auth_mode = AuthMode::SetupVerify;
+        self.setup_challenge = Some(SetupChallenge::demo_preview());
+        self.recovery_codes.clear();
+        self.auth_busy = false;
+        self.auth_error = None;
+        self.auth_notice = Some(
+            "Pré-visualização local (demonstração): nenhum desafio real foi emitido e nada será \
+             enviado ao servidor."
+                .to_string(),
+        );
+        self.auth_form.clear_secrets();
+        self.auth_form.skip_mfa = false;
+    }
+
+    /// `true` quando o desafio ativo em memória já expirou em `now_ms`.
+    pub fn setup_challenge_expired(&self, now_ms: u64) -> bool {
+        self.setup_challenge
+            .as_ref()
+            .is_some_and(|challenge| challenge.is_expired(now_ms))
+    }
+
+    /// `true` quando a segunda etapa exibida é apenas a pré-visualização demo.
+    pub fn is_setup_demo_preview(&self) -> bool {
+        self.setup_challenge
+            .as_ref()
+            .is_some_and(|challenge| challenge.demo_preview)
     }
 
     /// O backend exigiu TOTP: mantém apenas o necessário em memória para o
@@ -733,6 +840,9 @@ impl App {
         if self.auth_mode != mode {
             self.auth_form.clear_secrets();
         }
+        if mode != AuthMode::SetupVerify {
+            self.setup_challenge = None;
+        }
         self.auth_mode = mode;
         self.auth_error = None;
         self.auth_notice = None;
@@ -750,6 +860,9 @@ impl App {
     }
 
     pub fn dismiss_recovery_codes(&mut self) {
+        if !self.recovery_codes.is_empty() {
+            self.auth_notice = None;
+        }
         self.recovery_codes.clear();
     }
 
@@ -1758,8 +1871,18 @@ mod tests {
         app.auth_form.password = "PASSWORD-SECRET".to_string();
         app.auth_form.totp_code = "TOTP-SECRET".to_string();
         app.auth_form.reset_token = "RESET-SECRET".to_string();
+        app.auth_form.bootstrap_token = "BOOTSTRAP-SECRET".to_string();
+        app.auth_form.setup_code = "SETUPCODE".to_string();
         app.csrf_token = Some("CSRF-SECRET".to_string());
         app.recovery_codes = vec!["RECOVERY-SECRET".to_string()];
+        app.setup_challenge = Some(crate::api::SetupChallenge {
+            setup_token: "SETUP-TOKEN-SECRET".to_string(),
+            manual_secret: "TOTP-SECRET-SETUP".to_string(),
+            otpauth_url: "otpauth://totp/X?secret=TOTP-SECRET-SETUP".to_string(),
+            expires_at_ms: Some(1_700_000_000_000),
+            qr_data_url: Some("data:image/png;base64,QUJD".to_string()),
+            demo_preview: false,
+        });
         let debug = format!("{app:?}");
         for secret in [
             "PASSWORD-SECRET",
@@ -1767,6 +1890,11 @@ mod tests {
             "RESET-SECRET",
             "CSRF-SECRET",
             "RECOVERY-SECRET",
+            "BOOTSTRAP-SECRET",
+            "SETUPCODE",
+            "SETUP-TOKEN-SECRET",
+            "TOTP-SECRET-SETUP",
+            "data:image/png",
         ] {
             assert!(!debug.contains(secret), "segredo vazou no Debug: {secret}");
         }
@@ -1774,6 +1902,8 @@ mod tests {
         let form_debug = format!("{:?}", app.auth_form);
         assert!(!form_debug.contains("PASSWORD-SECRET"));
         assert!(!form_debug.contains("TOTP-SECRET"));
+        assert!(!form_debug.contains("BOOTSTRAP-SECRET"));
+        assert!(!form_debug.contains("SETUPCODE"));
     }
 
     #[test]
@@ -1802,6 +1932,152 @@ mod tests {
             ..AuthSessionResponse::default()
         };
         assert!(response.authenticated);
+    }
+
+    #[test]
+    fn setup_em_duas_etapas_mantem_desafio_apenas_em_memoria() {
+        let mut app = App::default();
+        app.apply_auth_status(AuthStatus {
+            authenticated: false,
+            configured: Some(false),
+            user: None,
+            csrf_token: None,
+            mfa_required: None,
+            trusted_device: None,
+        });
+        assert_eq!(app.auth_mode, AuthMode::Setup);
+        app.auth_form.username = "ana".to_string();
+        app.auth_form.display_name = "Ana Teste".to_string();
+        app.auth_form.password = "senha-sintetica".to_string();
+        app.auth_form.bootstrap_token = "bootstrap-sintetico".to_string();
+        app.begin_auth_submit();
+        app.auth_setup_challenge(crate::api::SetupChallenge {
+            setup_token: "setup-token-sintetico".to_string(),
+            manual_secret: "JBSWY3DPEHPK3PXP".to_string(),
+            otpauth_url: "otpauth://totp/ATRIUM:ana?secret=JBSWY3DPEHPK3PXP".to_string(),
+            expires_at_ms: Some(1_700_000_000_000),
+            qr_data_url: None,
+            demo_preview: false,
+        });
+        assert_eq!(app.auth_mode, AuthMode::SetupVerify);
+        assert!(app.setup_challenge.is_some());
+        assert!(app.auth_form.password.is_empty());
+        assert!(app.auth_form.bootstrap_token.is_empty());
+        assert_eq!(app.auth_form.username, "ana");
+        assert!(!app.setup_challenge_expired(1_699_999_999_999));
+        assert!(app.setup_challenge_expired(1_700_000_000_000));
+
+        // Falha de código inválido mantém o desafio para reenvio.
+        app.auth_form.setup_code = "000000".to_string();
+        app.auth_failed("Código de autenticação inválido.");
+        assert_eq!(app.auth_mode, AuthMode::SetupVerify);
+        assert!(app.setup_challenge.is_some());
+        assert!(app.auth_form.setup_code.is_empty());
+        assert!(app
+            .auth_error
+            .as_deref()
+            .expect("erro")
+            .contains("inválido"));
+
+        // Conclusão autentica, limpa o desafio e exibe recoveryCodes uma vez.
+        let user = AuthUser {
+            username: "ana".to_string(),
+            display_name: "Ana Teste".to_string(),
+            role: "master_admin".to_string(),
+            ..AuthUser::default()
+        };
+        app.auth_signed_in(user, Some("csrf-sintetico".to_string()));
+        assert!(app.setup_challenge.is_none());
+        assert_eq!(app.auth_mode, AuthMode::Login);
+        assert_eq!(app.auth_configured, Some(true));
+        assert!(app.is_authenticated());
+        assert_eq!(app.csrf_token.as_deref(), Some("csrf-sintetico"));
+        app.set_recovery_codes(vec!["11111-22222".to_string()]);
+        assert_eq!(app.recovery_codes.len(), 1);
+        assert!(app
+            .auth_notice
+            .as_deref()
+            .expect("aviso")
+            .contains("não são exibidos novamente"));
+        app.dismiss_recovery_codes();
+        assert!(app.recovery_codes.is_empty());
+        assert!(app.auth_notice.is_none());
+    }
+
+    #[test]
+    fn desafio_expirado_ou_reinicio_volta_ao_cadastro_sem_presumir_sessao() {
+        let mut app = App::default();
+        app.set_auth_mode(AuthMode::Setup);
+        app.auth_form.username = "ana".to_string();
+        app.auth_form.password = "senha-sintetica".to_string();
+        app.auth_form.bootstrap_token = "bootstrap-sintetico".to_string();
+        app.auth_form.setup_code = "123456".to_string();
+        app.auth_setup_challenge(crate::api::SetupChallenge {
+            setup_token: "setup-token".to_string(),
+            manual_secret: "SEG".to_string(),
+            otpauth_url: "otpauth://totp/X?secret=SEG".to_string(),
+            expires_at_ms: Some(10),
+            qr_data_url: None,
+            demo_preview: false,
+        });
+        app.auth_setup_expired("A configuração expirou. Recomece o cadastro.");
+        assert_eq!(app.auth_mode, AuthMode::Setup);
+        assert!(app.setup_challenge.is_none());
+        assert!(app.auth_error.as_deref().expect("erro").contains("expirou"));
+        assert!(app.auth_form.password.is_empty());
+        assert!(app.auth_form.bootstrap_token.is_empty());
+        assert!(app.auth_form.setup_code.is_empty());
+        assert_eq!(app.auth_form.username, "ana");
+        assert!(!app.is_authenticated());
+
+        app.auth_setup_challenge(crate::api::SetupChallenge {
+            setup_token: "setup-token".to_string(),
+            manual_secret: "SEG".to_string(),
+            otpauth_url: "otpauth://totp/X?secret=SEG".to_string(),
+            expires_at_ms: Some(20),
+            qr_data_url: None,
+            demo_preview: false,
+        });
+        app.auth_setup_restart();
+        assert_eq!(app.auth_mode, AuthMode::Setup);
+        assert!(app.setup_challenge.is_none());
+        assert!(app
+            .auth_notice
+            .as_deref()
+            .expect("aviso")
+            .contains("Recomece"));
+        assert_eq!(app.auth_form.username, "ana");
+    }
+
+    #[test]
+    fn pre_visualizacao_sem_servidor_e_identificada_e_nao_autentica() {
+        let mut app = App::default();
+        assert!(!app.api.connected());
+        app.preview_setup_challenge();
+        assert_eq!(app.auth_mode, AuthMode::SetupVerify);
+        assert!(app.is_setup_demo_preview());
+        assert!(!app.is_authenticated());
+        assert!(app
+            .auth_notice
+            .as_deref()
+            .expect("aviso")
+            .contains("demonstração"));
+        let challenge = app.setup_challenge.as_ref().expect("desafio demo");
+        assert!(challenge.demo_preview);
+        assert!(challenge.setup_token.is_empty());
+
+        app.auth_signed_in(
+            AuthUser {
+                username: "ana".to_string(),
+                role: "master_admin".to_string(),
+                ..AuthUser::default()
+            },
+            Some("csrf".to_string()),
+        );
+        app.preview_setup_challenge();
+        assert!(app.is_authenticated());
+        assert!(app.setup_challenge.is_none());
+        assert_eq!(app.auth_mode, AuthMode::Login);
     }
 
     #[test]

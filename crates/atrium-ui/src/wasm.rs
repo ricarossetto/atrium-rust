@@ -3,9 +3,12 @@
 //!
 //! - Sondagem somente leitura: `GET /api/health`, `GET /api/auth/status`,
 //!   `GET /api/state`.
+//! - Setup em duas etapas: `POST /api/auth/setup` devolve o desafio TOTP e
+//!   `POST /api/auth/setup/verify` conclui com `code` ou `skipMfa: true`.
 //! - Mutações autenticadas: `POST /api/auth/logout`, `POST /api/judicial/credentials`
 //!   e `DELETE /api/judicial/credentials/{id}` levam o cabeçalho
-//!   `X-CSRF-Token`; login/setup/recuperação são as rotas públicas de sessão.
+//!   `X-CSRF-Token`; login/setup/setup-verify/recuperação são as rotas públicas
+//!   de sessão.
 //! - Cookies com `credentials: same-origin`; nenhuma senha, PFX, segredo TOTP
 //!   ou token é gravada em `localStorage`, log ou console.
 //! - Nenhuma regra de permissão, prazo ou persistência é duplicada aqui: o
@@ -23,12 +26,14 @@ use web_sys::{
 };
 
 use crate::api::{
-    build_credential_payload, credential_delete_path, encode_base64, login_requires_mfa,
-    map_status_with_retry_after, normalize_pfx_file_name, parse_auth_session, parse_auth_status,
-    parse_credential_saved, parse_credentials, parse_health, parse_state, ApiError,
-    CredentialPayload, CredentialSecrets, ForgotPasswordRequest, LoginRequest,
-    ResetPasswordRequest, SetupRequest, AUTH_FORGOT_PATH, AUTH_LOGIN_PATH, AUTH_LOGOUT_PATH,
-    AUTH_RESET_PATH, AUTH_SETUP_PATH, AUTH_STATUS_PATH, JUDICIAL_CREDENTIALS_PATH, STATE_PATH,
+    build_credential_payload, credential_delete_path, encode_base64, error_code,
+    login_requires_mfa, map_status_with_retry_after, normalize_pfx_file_name, parse_auth_session,
+    parse_auth_status, parse_credential_saved, parse_credentials, parse_health,
+    parse_setup_response, parse_state, ApiError, AuthSessionResponse, CredentialPayload,
+    CredentialSecrets, ForgotPasswordRequest, LoginRequest, ResetPasswordRequest, SetupRequest,
+    SetupResponse, SetupVerifyRequest, AUTH_FORGOT_PATH, AUTH_LOGIN_PATH, AUTH_LOGOUT_PATH,
+    AUTH_RESET_PATH, AUTH_SETUP_PATH, AUTH_SETUP_VERIFY_PATH, AUTH_STATUS_PATH,
+    JUDICIAL_CREDENTIALS_PATH, STATE_PATH,
 };
 use crate::render::{
     parse_auth_mode, parse_contact_role, parse_publication_filter, parse_screen_key,
@@ -359,6 +364,37 @@ fn json_body<T: serde::Serialize>(payload: &T) -> Option<String> {
     serde_json::to_string(payload).ok()
 }
 
+/// Relógio do navegador em ms Unix (usado para checar expiração do desafio).
+fn now_ms() -> u64 {
+    let value = js_sys::Date::now();
+    if value.is_finite() && value > 0.0 {
+        value as u64
+    } else {
+        0
+    }
+}
+
+/// Aplica uma resposta de sessão autenticada (login ou setup/verify), sem
+/// duplicar segredos: CSRF e códigos de recuperação ficam só em memória.
+fn apply_session_success(session: AuthSessionResponse) -> bool {
+    let Some(user) = session.user else {
+        with_app(|app| {
+            app.auth_failed(
+                "O backend respondeu sem o perfil público. Recarregue o status antes de continuar.",
+            )
+        });
+        return false;
+    };
+    let recovery = session.recovery_codes.clone();
+    with_app(|app| {
+        app.auth_signed_in(user, session.csrf_token.clone());
+        if !recovery.is_empty() {
+            app.set_recovery_codes(recovery);
+        }
+    });
+    true
+}
+
 fn finish_async() {
     render_preserving_focus();
 }
@@ -402,23 +438,11 @@ async fn run_login(username: String, password: String, code: Option<String>) {
                 with_app(|app| app.auth_requires_totp(&username));
             } else if (200..300).contains(&outcome.status) {
                 match parse_auth_session(&outcome.body) {
-                    Ok(session) => match session.user {
-                        Some(user) => {
-                            let recovery = session.recovery_codes.clone();
-                            with_app(|app| {
-                                app.auth_signed_in(user, session.csrf_token.clone());
-                                if !recovery.is_empty() {
-                                    app.set_recovery_codes(recovery);
-                                }
-                            });
+                    Ok(session) => {
+                        if apply_session_success(session) {
                             load_state().await;
                         }
-                        None => with_app(|app| {
-                            app.auth_failed(
-                                "O backend respondeu sem o perfil público. Recarregue o status.",
-                            )
-                        }),
-                    },
+                    }
                     Err(error) => with_app(|app| app.auth_failed(error.message())),
                 }
             } else {
@@ -443,30 +467,78 @@ async fn run_setup(payload: SetupRequest) {
     };
     match http_request("POST", AUTH_SETUP_PATH, Some(body), None).await {
         Ok(outcome) if (200..300).contains(&outcome.status) => {
-            match parse_auth_session(&outcome.body) {
-                Ok(session) => match session.user {
-                    Some(user) => {
-                        let recovery = session.recovery_codes.clone();
-                        with_app(|app| {
-                            app.auth_signed_in(user, session.csrf_token.clone());
-                            if !recovery.is_empty() {
-                                app.set_recovery_codes(recovery);
-                            }
-                        });
+            match parse_setup_response(&outcome.body) {
+                Ok(SetupResponse::Challenge(challenge)) => {
+                    with_app(|app| app.auth_setup_challenge(challenge));
+                }
+                Ok(SetupResponse::Session(session)) => {
+                    if apply_session_success(session) {
                         load_state().await;
                     }
-                    None => with_app(|app| {
-                        app.auth_failed(
-                            "O backend criou o acesso sem devolver o perfil público. Recarregue o status.",
-                        )
-                    }),
-                },
+                }
                 Err(error) => with_app(|app| app.auth_failed(error.message())),
             }
         }
         Ok(outcome) => {
             let error = http_error(&outcome);
-            with_app(|app| app.auth_failed(error.message()));
+            let message = error.message();
+            let code = error_code(&outcome.body);
+            if outcome.status == 409 && code.as_deref() == Some("ALREADY_CONFIGURED") {
+                with_app(|app| {
+                    app.auth_configured = Some(true);
+                    app.set_auth_mode(AuthMode::Login);
+                    app.auth_failed(message);
+                });
+            } else {
+                with_app(|app| app.auth_failed(message));
+            }
+        }
+        Err(detail) => with_app(|app| {
+            app.auth_failed(format!(
+                "Não foi possível alcançar o backend: {detail}. Nada foi enviado ao servidor."
+            ))
+        }),
+    }
+    finish_async();
+}
+
+async fn run_setup_verify(setup_token: String, code: Option<String>, skip_mfa: bool) {
+    let payload = if skip_mfa {
+        SetupVerifyRequest::skip_mfa(&setup_token)
+    } else {
+        SetupVerifyRequest::with_code(&setup_token, code.as_deref().unwrap_or(""))
+    };
+    let Some(body) = json_body(&payload) else {
+        with_app(|app| app.auth_failed("Não foi possível preparar a confirmação do cadastro."));
+        finish_async();
+        return;
+    };
+    match http_request("POST", AUTH_SETUP_VERIFY_PATH, Some(body), None).await {
+        Ok(outcome) if (200..300).contains(&outcome.status) => {
+            match parse_auth_session(&outcome.body) {
+                Ok(session) => {
+                    if apply_session_success(session) {
+                        load_state().await;
+                    }
+                }
+                Err(error) => with_app(|app| app.auth_failed(error.message())),
+            }
+        }
+        Ok(outcome) => {
+            let error = http_error(&outcome);
+            let message = error.message();
+            let code = error_code(&outcome.body);
+            let lower = message.to_lowercase();
+            let expired_or_locked = (outcome.status == 401 && lower.contains("expir"))
+                || outcome.status == 429
+                || code.as_deref() == Some("SETUP_EXPIRED");
+            with_app(|app| {
+                if expired_or_locked && !app.is_setup_demo_preview() {
+                    app.auth_setup_expired(message);
+                } else {
+                    app.auth_failed(message);
+                }
+            });
         }
         Err(detail) => with_app(|app| {
             app.auth_failed(format!(
@@ -600,6 +672,12 @@ fn spawn_login(username: String, password: String, code: Option<String>) {
 fn spawn_setup(payload: SetupRequest) {
     wasm_bindgen_futures::spawn_local(async move {
         run_setup(payload).await;
+    });
+}
+
+fn spawn_setup_verify(setup_token: String, code: Option<String>, skip_mfa: bool) {
+    wasm_bindgen_futures::spawn_local(async move {
+        run_setup_verify(setup_token, code, skip_mfa).await;
     });
 }
 
@@ -826,6 +904,7 @@ fn submit_auth(form: &Element) {
             let oab = input_value(form, "input[name=\"oab\"]");
             let oab_uf = input_value(form, "input[name=\"oab-uf\"]");
             let enable_monitoring = input_checked(form, "#auth-enable-monitoring");
+            let bootstrap_token = input_value(form, "input[name=\"bootstrap-token\"]");
             with_app(|app| {
                 app.auth_form.username = username.clone();
                 app.auth_form.display_name = display_name.clone();
@@ -833,6 +912,7 @@ fn submit_auth(form: &Element) {
                 app.auth_form.oab = oab.clone();
                 app.auth_form.oab_uf = oab_uf.clone();
                 app.auth_form.enable_monitoring = enable_monitoring;
+                app.auth_form.bootstrap_token = bootstrap_token.clone();
                 app.begin_auth_submit();
             });
             if password != confirm {
@@ -841,24 +921,84 @@ fn submit_auth(form: &Element) {
                 return;
             }
             render_now();
-            spawn_setup(SetupRequest {
-                username,
-                display_name,
-                email,
-                password,
-                confirm_password: Some(confirm),
-                oab: if oab.trim().is_empty() {
-                    None
-                } else {
-                    Some(oab)
-                },
-                oab_uf: if oab_uf.trim().is_empty() {
-                    None
-                } else {
-                    Some(oab_uf)
-                },
-                enable_monitoring,
+            spawn_setup(
+                SetupRequest {
+                    username,
+                    display_name,
+                    email,
+                    password,
+                    confirm_password: Some(confirm),
+                    oab: if oab.trim().is_empty() {
+                        None
+                    } else {
+                        Some(oab)
+                    },
+                    oab_uf: if oab_uf.trim().is_empty() {
+                        None
+                    } else {
+                        Some(oab_uf)
+                    },
+                    enable_monitoring,
+                    bootstrap_token: None,
+                }
+                .with_bootstrap_token(Some(&bootstrap_token)),
+            );
+        }
+        "setup-verify" => {
+            let setup_code = input_value(form, "input[name=\"setup-code\"]");
+            let skip_mfa =
+                input_checked(form, "#auth-skip-mfa") || with_app(|app| app.auth_form.skip_mfa);
+            let (setup_token, demo_preview, expired) = with_app(|app| {
+                let demo = app.is_setup_demo_preview();
+                let expired = app.setup_challenge_expired(now_ms());
+                let token = app
+                    .setup_challenge
+                    .as_ref()
+                    .map(|challenge| challenge.setup_token.clone())
+                    .unwrap_or_default();
+                app.auth_form.setup_code = setup_code.clone();
+                app.auth_form.skip_mfa = skip_mfa;
+                app.begin_auth_submit();
+                (token, demo, expired)
             });
+            if demo_preview {
+                with_app(|app| {
+                    app.auth_failed(
+                        "Pré-visualização (demonstração): nenhum cadastro foi enviado ao servidor.",
+                    )
+                });
+                render_now();
+                return;
+            }
+            if expired {
+                with_app(|app| {
+                    app.auth_setup_expired(
+                        "O desafio de configuração expirou. Recomece o cadastro para gerar um novo.",
+                    )
+                });
+                render_now();
+                return;
+            }
+            if setup_token.trim().is_empty() {
+                with_app(|app| app.auth_failed("Desafio sem setupToken; recomece o cadastro."));
+                render_now();
+                return;
+            }
+            if !skip_mfa && setup_code.trim().is_empty() {
+                with_app(|app| {
+                    app.auth_failed(
+                        "Informe o código do autenticador ou marque a opção de concluir sem MFA.",
+                    )
+                });
+                render_now();
+                return;
+            }
+            render_now();
+            spawn_setup_verify(
+                setup_token,
+                if skip_mfa { None } else { Some(setup_code) },
+                skip_mfa,
+            );
         }
         "forgot" => {
             let identifier = input_value(form, "input[name=\"identifier\"]");
@@ -1073,6 +1213,63 @@ fn handle_action(element: &Element, action: &str) {
         "logout" => {
             spawn_logout();
         }
+        "setup-preview" => {
+            with_app(|app| app.preview_setup_challenge());
+            render_now();
+            if let Some(doc) = document() {
+                if !focus_id(&doc, "setup-challenge-title") {
+                    focus_id(&doc, "page-title");
+                }
+            }
+        }
+        "setup-restart" => {
+            with_app(|app| app.auth_setup_restart());
+            render_now();
+            if let Some(doc) = document() {
+                if !focus_id(&doc, "auth-username") {
+                    focus_id(&doc, "page-title");
+                }
+            }
+        }
+        "setup-skip-mfa" => {
+            let (token, demo_preview, expired) = with_app(|app| {
+                let demo = app.is_setup_demo_preview();
+                let expired = app.setup_challenge_expired(now_ms());
+                let token = app
+                    .setup_challenge
+                    .as_ref()
+                    .map(|challenge| challenge.setup_token.clone())
+                    .unwrap_or_default();
+                app.auth_form.skip_mfa = true;
+                app.begin_auth_submit();
+                (token, demo, expired)
+            });
+            if demo_preview {
+                with_app(|app| {
+                    app.auth_failed(
+                        "Pré-visualização (demonstração): nenhum cadastro foi enviado ao servidor.",
+                    )
+                });
+                render_now();
+                return;
+            }
+            if expired {
+                with_app(|app| {
+                    app.auth_setup_expired(
+                        "O desafio de configuração expirou. Recomece o cadastro para gerar um novo.",
+                    )
+                });
+                render_now();
+                return;
+            }
+            if token.trim().is_empty() {
+                with_app(|app| app.auth_failed("Desafio sem setupToken; recomece o cadastro."));
+                render_now();
+                return;
+            }
+            render_now();
+            spawn_setup_verify(token, None, true);
+        }
         "dismiss-recovery" => {
             with_app(|app| app.dismiss_recovery_codes());
             render_preserving_focus();
@@ -1213,6 +1410,18 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
             }
             "auth-totp" => {
                 app.auth_form.totp_code = value;
+                false
+            }
+            "auth-setup-code" => {
+                app.auth_form.setup_code = value;
+                false
+            }
+            "auth-bootstrap-token" => {
+                app.auth_form.bootstrap_token = value;
+                false
+            }
+            "auth-skip-mfa" => {
+                app.auth_form.skip_mfa = checked;
                 false
             }
             "credential-label" => {

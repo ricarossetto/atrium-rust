@@ -1536,12 +1536,25 @@ fn auth_links(app: &App) -> String {
     match app.auth_mode {
         AuthMode::Login => {
             links.push_str(&link("forgot", "Esqueci a senha"));
-            if app.auth_configured == Some(false) {
+            if app.auth_configured != Some(true) {
                 links.push_str(&link("setup", "Criar o primeiro acesso"));
             }
         }
         AuthMode::Totp => links.push_str(&link("login", "Voltar ao login")),
-        AuthMode::Setup => links.push_str(&link("login", "Já tenho acesso")),
+        AuthMode::Setup => {
+            links.push_str(&link("login", "Já tenho acesso"));
+            if !app.api.connected() {
+                links.push_str(
+                    r#"<button type="button" class="button button-ghost" data-action="setup-preview">Pré-visualizar desafio (demonstração)</button>"#,
+                );
+            }
+        }
+        AuthMode::SetupVerify => {
+            links.push_str(
+                r#"<button type="button" class="button button-ghost" data-action="setup-restart">Recomeçar cadastro</button>"#,
+            );
+            links.push_str(&link("login", "Já tenho acesso"));
+        }
         AuthMode::Forgot => {
             links.push_str(&link("login", "Voltar ao login"));
             links.push_str(&link("reset", "Já tenho um token de redefinição"));
@@ -1646,6 +1659,40 @@ fn auth_form(app: &App) -> String {
                     ""
                 },
             ));
+            fields.push_str(&field_secret(
+                "auth-bootstrap-token",
+                "Token de bootstrap (opcional)",
+                "password",
+                "off",
+                Some(
+                    "Enviado como bootstrapToken quando o servidor exige \
+                     SETUP_BOOTSTRAP_TOKEN/ATRIUM_SETUP_BOOTSTRAP_TOKEN. O bootToken do \
+                     desktop (ATRIUM_BOOT_TOKEN em /api/health) é outro valor e não deve ser \
+                     colado aqui. O valor fica apenas em memória.",
+                ),
+            ));
+        }
+        AuthMode::SetupVerify => {
+            fields.push_str(&field_secret(
+                "auth-setup-code",
+                "Código do autenticador (6 dígitos)",
+                "text",
+                "one-time-code",
+                Some(
+                    "Digite o código gerado pelo aplicativo autenticador a partir do segredo \
+                     exibido acima. Se o desafio expirar, recomece o cadastro.",
+                ),
+            ));
+            fields.push_str(&format!(
+                "<label class=\"field-check\"><input type=\"checkbox\" id=\"auth-skip-mfa\" \
+                 data-input=\"auth-skip-mfa\"{checked}> Concluir sem ativar segundo fator \
+                 (<code>skipMfa: true</code>)</label>",
+                checked = if app.auth_form.skip_mfa {
+                    " checked"
+                } else {
+                    ""
+                },
+            ));
         }
         AuthMode::Forgot => {
             fields.push_str(&field_text(
@@ -1677,24 +1724,98 @@ fn auth_form(app: &App) -> String {
     let submit_label = match mode {
         AuthMode::Login => "Entrar",
         AuthMode::Setup => "Criar acesso",
+        AuthMode::SetupVerify => "Confirmar configuração",
         AuthMode::Totp => "Confirmar código",
         AuthMode::Forgot => "Solicitar redefinição",
         AuthMode::Reset => "Definir senha",
+    };
+    let secondary_action = if mode == AuthMode::SetupVerify {
+        "<button type=\"button\" class=\"button button-secondary\" \
+         data-action=\"setup-skip-mfa\">Concluir sem MFA</button>"
+    } else {
+        ""
     };
     format!(
         "<form class=\"auth-form\" data-form=\"auth\" data-mode=\"{mode}\" novalidate>\
          <div class=\"form-grid\">{fields}</div>\
          <div class=\"button-row\"><button type=\"submit\" class=\"button button-primary\" \
-         data-action=\"auth-submit\">{icon} {label}</button>\
+         data-action=\"auth-submit\">{icon} {label}</button>{secondary_action}\
          {busy}</div></form>",
         mode = mode.key(),
         icon = icon(if app.auth_busy { "refresh" } else { "login" }),
         label = escape_html(submit_label),
+        secondary_action = secondary_action,
         busy = if app.auth_busy {
             "<span class=\"muted\" role=\"status\" aria-busy=\"true\">Enviando… aguarde a resposta do servidor.</span>"
         } else {
             ""
         },
+    )
+}
+
+fn setup_challenge_panel(app: &App) -> String {
+    if app.auth_mode != AuthMode::SetupVerify {
+        return String::new();
+    }
+    let Some(challenge) = &app.setup_challenge else {
+        return String::new();
+    };
+    let preview = if challenge.demo_preview {
+        "<p class=\"banner is-warning\" role=\"status\"><strong>Pré-visualização \
+         (demonstração).</strong> Nenhum desafio real foi emitido pelo servidor e a confirmação \
+         não é enviada. Com o backend em execução, o servidor devolve este desafio em duas \
+         etapas.</p>"
+    } else {
+        ""
+    };
+    let secret = if challenge.manual_secret.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<p class=\"record-meta\"><strong>Segredo manual (use se não puder ler o QR):</strong></p>\
+             <code class=\"secret-once\" id=\"setup-manual-secret\">{}</code>",
+            escape_html(&challenge.manual_secret)
+        )
+    };
+    let uri = if challenge.otpauth_url.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<p class=\"record-meta\"><strong>URI otpauth:</strong></p>\
+             <code class=\"secret-once\" id=\"setup-otpauth-url\">{}</code>",
+            escape_html(&challenge.otpauth_url)
+        )
+    };
+    let qr = match challenge
+        .qr_data_url
+        .as_deref()
+        .and_then(crate::api::sanitize_qr_data_url)
+    {
+        Some(qr) => format!(
+            "<div class=\"credential-qr\"><img src=\"{}\" \
+             alt=\"QR do autenticador para o desafio de configuração\" width=\"220\" height=\"220\">\
+             </div>",
+            escape_html(&qr)
+        ),
+        None => String::new(),
+    };
+    let expiry = match challenge.expires_label() {
+        Some(label) => format!("<p class=\"record-meta\">{}</p>", escape_html(&label)),
+        None => "<p class=\"record-meta\">O servidor não informou a validade deste desafio.</p>"
+            .to_string(),
+    };
+    format!(
+        "<section class=\"card auth-challenge\" aria-labelledby=\"setup-challenge-title\">\
+         <h3 id=\"setup-challenge-title\">Desafio de configuração em duas etapas</h3>\
+         <p class=\"record-meta\">Adicione a conta ao autenticador usando o segredo ou a URI \
+         abaixo, informe o código de 6 dígitos (ou conclua sem MFA). O segredo é exibido uma \
+         única vez; o setupToken, o segredo e o código ficam apenas em memória.</p>\
+         {preview}{secret}{uri}{qr}{expiry}",
+        preview = preview,
+        secret = secret,
+        uri = uri,
+        qr = qr,
+        expiry = expiry,
     )
 }
 
@@ -1782,7 +1903,7 @@ fn access(app: &App) -> String {
     html.push_str(&format!(
         "<section class=\"card auth-card\" aria-labelledby=\"auth-form-title\">\
          <h2 id=\"auth-form-title\">{title}</h2>\
-         <p class=\"record-meta\">{status}</p>{notice}{error}{form}{links}{recovery}</section>",
+         <p class=\"record-meta\">{status}</p>{notice}{error}{challenge}{form}{links}{recovery}</section>",
         title = escape_html(app.auth_mode_label()),
         status = escape_html(&status),
         notice = match &app.auth_notice {
@@ -1799,6 +1920,7 @@ fn access(app: &App) -> String {
             ),
             None => String::new(),
         },
+        challenge = setup_challenge_panel(app),
         form = auth_form(app),
         links = auth_links(app),
         recovery = recovery_codes_panel(app),
@@ -2249,6 +2371,7 @@ pub fn parse_auth_mode(value: &str) -> Option<AuthMode> {
     match value {
         "login" => Some(AuthMode::Login),
         "setup" => Some(AuthMode::Setup),
+        "setup-verify" => Some(AuthMode::SetupVerify),
         "totp" => Some(AuthMode::Totp),
         "forgot" => Some(AuthMode::Forgot),
         "reset" => Some(AuthMode::Reset),
@@ -2543,6 +2666,7 @@ mod tests {
             Some(Some(ContactRole::Perito))
         );
         assert_eq!(parse_auth_mode("setup"), Some(AuthMode::Setup));
+        assert_eq!(parse_auth_mode("setup-verify"), Some(AuthMode::SetupVerify));
         assert_eq!(parse_auth_mode("x"), None);
     }
 
@@ -2574,6 +2698,114 @@ mod tests {
         let html = render_app(&app);
         assert!(html.contains("auth-reset-token"));
         assert!(html.contains("auth-new-password"));
+    }
+
+    #[test]
+    fn setup_em_duas_etapas_renderiza_desafio_codigo_skip_e_qr_seguro() {
+        let mut app = App::default();
+        app.navigate(Screen::Acesso);
+        app.set_auth_mode(AuthMode::Setup);
+        app.auth_form.bootstrap_token = "BOOTSTRAP-NAO-RENDERIZAR".to_string();
+        let html = render_app(&app);
+        assert!(html.contains("auth-bootstrap-token"));
+        assert!(html.contains("Token de bootstrap"));
+        assert!(html.contains("SETUP_BOOTSTRAP_TOKEN"));
+        assert!(html.contains("ATRIUM_BOOT_TOKEN"));
+        assert!(!html.contains("BOOTSTRAP-NAO-RENDERIZAR"));
+        assert!(html.contains("value=\"\""));
+        assert!(html.contains("data-action=\"setup-preview\""));
+
+        app.auth_form.password = "senha-sintetica".to_string();
+        app.auth_setup_challenge(crate::api::SetupChallenge {
+            setup_token: "SETUP-TOKEN-NAO-RENDERIZAR".to_string(),
+            manual_secret: "JBSWY3DPEHPK3PXP".to_string(),
+            otpauth_url: "otpauth://totp/ATRIUM:ana?secret=JBSWY3DPEHPK3PXP".to_string(),
+            expires_at_ms: Some(1_700_000_000_000),
+            qr_data_url: Some("data:image/png;base64,QUJD".to_string()),
+            demo_preview: false,
+        });
+        let html = render_app(&app);
+        assert!(html.contains("data-mode=\"setup-verify\""));
+        assert!(html.contains("Desafio de configuração em duas etapas"));
+        assert!(html.contains("id=\"setup-manual-secret\""));
+        assert!(html.contains("JBSWY3DPEHPK3PXP"));
+        assert!(html.contains("otpauth://totp/ATRIUM:ana"));
+        assert!(html.contains("src=\"data:image/png;base64,QUJD\""));
+        assert!(html.contains("2023-11-14T22:13:20Z"));
+        assert!(html.contains("auth-setup-code"));
+        assert!(html.contains("auth-skip-mfa"));
+        assert!(html.contains("data-action=\"setup-skip-mfa\""));
+        assert!(html.contains("data-action=\"setup-restart\""));
+        assert!(!html.contains("SETUP-TOKEN-NAO-RENDERIZAR"));
+        assert!(!html.contains("BOOTSTRAP-NAO-RENDERIZAR"));
+        assert!(!html.contains("senha-sintetica"));
+
+        // QR ausente/inválido não vira tag img.
+        app.setup_challenge = Some(crate::api::SetupChallenge {
+            setup_token: "tok".to_string(),
+            manual_secret: String::new(),
+            otpauth_url: String::new(),
+            expires_at_ms: None,
+            qr_data_url: None,
+            demo_preview: false,
+        });
+        let html = render_app(&app);
+        assert!(!html.contains("<img"));
+        assert!(html.contains("auth-setup-code"));
+        assert!(html.contains("não informou a validade"));
+        app.setup_challenge = Some(crate::api::SetupChallenge {
+            setup_token: "tok".to_string(),
+            manual_secret: "SEG".to_string(),
+            otpauth_url: "otpauth://totp/X?secret=SEG".to_string(),
+            expires_at_ms: None,
+            qr_data_url: Some("data:text/html,<script>alert(1)</script>".to_string()),
+            demo_preview: false,
+        });
+        let html = render_app(&app);
+        assert!(!html.contains("<img"));
+        assert!(!html.contains("<script>alert(1)</script>"));
+
+        // Após autenticar, segredo/setupToken somem e recoveryCodes aparecem uma vez.
+        app.auth_signed_in(
+            crate::api::AuthUser {
+                username: "ana".to_string(),
+                display_name: "Ana Teste".to_string(),
+                role: "master_admin".to_string(),
+                ..crate::api::AuthUser::default()
+            },
+            Some("csrf-sintetico".to_string()),
+        );
+        app.set_recovery_codes(vec!["11111-22222".to_string()]);
+        let html = render_app(&app);
+        assert!(html.contains("Sessão ativa"));
+        assert!(html.contains("Códigos de recuperação"));
+        assert!(html.contains("11111-22222"));
+        assert!(!html.contains("data-mode=\"setup-verify\""));
+        assert!(!html.contains("setup-manual-secret"));
+        assert!(!html.contains("csrf-sintetico"));
+        app.dismiss_recovery_codes();
+        let html = render_app(&app);
+        assert!(!html.contains("11111-22222"));
+        assert!(!html.contains("Códigos de recuperação"));
+    }
+
+    #[test]
+    fn pre_visualizacao_demo_do_setup_e_rotulada_sem_fingir_servidor() {
+        let mut app = App::default();
+        app.navigate(Screen::Acesso);
+        let html = render_app(&app);
+        assert!(html.contains("Criar o primeiro acesso"));
+        app.set_auth_mode(AuthMode::Setup);
+        let html = render_app(&app);
+        assert!(html.contains("data-action=\"setup-preview\""));
+        app.preview_setup_challenge();
+        let html = render_app(&app);
+        assert!(html.contains("Pré-visualização"));
+        assert!(html.contains("demonstração"));
+        assert!(html.contains("data-mode=\"setup-verify\""));
+        assert!(html.contains("DEMO-NAO-USAR"));
+        assert!(html.contains("auth-setup-code"));
+        assert!(!html.contains("Sessão ativa"));
     }
 
     #[test]

@@ -5,8 +5,9 @@
 //! sintético no formato do schema 12.
 
 use atrium_ui::api::{
-    parse_auth_status, parse_credentials, parse_state, ApiError, AuthUser, CredentialMetadata,
-    LoadedState,
+    error_code, map_status_with_retry_after, parse_auth_session, parse_auth_status,
+    parse_credentials, parse_setup_response, parse_state, ApiError, AuthUser, CredentialMetadata,
+    LoadedState, SetupRequest, SetupResponse, SetupVerifyRequest,
 };
 use atrium_ui::render::render_app;
 use atrium_ui::state::{
@@ -168,6 +169,225 @@ fn acesso_mapeia_status_setup_sessao_e_csrf_sem_vazar_segredo() {
 }
 
 #[test]
+fn setup_em_duas_etapas_com_bootstrap_e_recovery_codes_uma_unica_vez() {
+    let mut app = App::default();
+    let status =
+        parse_auth_status(r#"{"configured":false,"authenticated":false,"mfaRequired":false}"#)
+            .expect("status não configurado");
+    app.apply_auth_status(status);
+    assert_eq!(app.auth_mode, AuthMode::Setup);
+
+    // Corpo real da primeira etapa: bootstrapToken opcional e redigido.
+    let setup_request = SetupRequest {
+        username: "advogada.teste".to_string(),
+        display_name: "Advogada Teste".to_string(),
+        email: "advogada@example.test".to_string(),
+        password: "Senha-Sintetica-2026!".to_string(),
+        confirm_password: Some("Senha-Sintetica-2026!".to_string()),
+        oab: Some("123456".to_string()),
+        oab_uf: Some("RS".to_string()),
+        enable_monitoring: true,
+        bootstrap_token: None,
+    }
+    .with_bootstrap_token(Some("bootstrap-sintetico"));
+    let setup_json = serde_json::to_string(&setup_request).expect("json do setup");
+    assert!(setup_json.contains(r#""bootstrapToken":"bootstrap-sintetico""#));
+    assert!(!format!("{setup_request:?}").contains("bootstrap-sintetico"));
+    assert!(!format!("{setup_request:?}").contains("Senha-Sintetica-2026!"));
+
+    // Desafio do servidor real (sem cookie/sessão).
+    let challenge_body = r#"{
+        "setupToken": "setup-token-sintetico",
+        "manualSecret": "JBSWY3DPEHPK3PXP",
+        "otpauthUrl": "otpauth://totp/ATRIUM:advogada.teste?secret=JBSWY3DPEHPK3PXP&issuer=ATRIUM",
+        "expiresAt": 1700000000000,
+        "qrDataUrl": "data:image/png;base64,QUJD"
+    }"#;
+    let challenge = match parse_setup_response(challenge_body).expect("desafio") {
+        SetupResponse::Challenge(challenge) => challenge,
+        SetupResponse::Session(_) => panic!("servidor real não deve abrir sessão na 1ª etapa"),
+    };
+    assert_eq!(challenge.setup_token, "setup-token-sintetico");
+    assert_eq!(challenge.expires_at_ms, Some(1_700_000_000_000));
+    app.auth_form.password = "Senha-Sintetica-2026!".to_string();
+    app.auth_form.bootstrap_token = "bootstrap-sintetico".to_string();
+    app.auth_setup_challenge(challenge.clone());
+    assert_eq!(app.auth_mode, AuthMode::SetupVerify);
+    assert!(app.auth_form.password.is_empty());
+    assert!(app.auth_form.bootstrap_token.is_empty());
+    assert!(!app.setup_challenge_expired(1_699_999_999_999));
+    assert!(app.setup_challenge_expired(1_700_000_000_000));
+    app.navigate(Screen::Acesso);
+    let html = render_app(&app);
+    assert!(html.contains("data-mode=\"setup-verify\""));
+    assert!(html.contains("JBSWY3DPEHPK3PXP"));
+    assert!(html.contains("otpauth://totp/ATRIUM:advogada.teste"));
+    assert!(html.contains("data:image/png;base64,QUJD"));
+    assert!(html.contains("auth-setup-code"));
+    assert!(html.contains("data-action=\"setup-skip-mfa\""));
+    assert!(!html.contains("bootstrap-sintetico"));
+    assert!(!html.contains("setup-token-sintetico"));
+
+    // Segunda etapa: código TOTP -> corpo `{setupToken, code}`; skipMfa -> `{setupToken, skipMfa:true}`.
+    let verify_code = SetupVerifyRequest::with_code(&challenge.setup_token, "123456");
+    let verify_json = serde_json::to_string(&verify_code).expect("json verify");
+    assert_eq!(
+        verify_json,
+        r#"{"setupToken":"setup-token-sintetico","code":"123456"}"#
+    );
+    assert!(!format!("{verify_code:?}").contains("setup-token-sintetico"));
+    assert!(!format!("{verify_code:?}").contains("123456"));
+    let skip = SetupVerifyRequest::skip_mfa(&challenge.setup_token);
+    assert_eq!(
+        serde_json::to_string(&skip).expect("json skip"),
+        r#"{"setupToken":"setup-token-sintetico","skipMfa":true}"#
+    );
+
+    // Resposta real de sucesso do verify: sessão + recoveryCodes uma única vez.
+    let verify_response = r#"{
+        "authenticated": true,
+        "csrfToken": "csrf-setup-sintetico",
+        "mfaRequired": false,
+        "trustedDevice": false,
+        "user": {"id":"usr-master-1","username":"advogada.teste",
+                 "displayName":"Advogada Teste","email":"advogada@example.test",
+                 "role":"master_admin","oab":"123456","oabUf":"RS",
+                 "judicialMonitoringEnabled":true},
+        "recoveryCodes": ["11111-22222", "33333-44444"]
+    }"#;
+    let session = parse_auth_session(verify_response).expect("sessão do verify");
+    assert_eq!(session.recovery_codes.len(), 2);
+    let recovery = session.recovery_codes.clone();
+    app.auth_signed_in(
+        session.user.expect("usuário público do verify"),
+        session.csrf_token.clone(),
+    );
+    app.set_recovery_codes(recovery);
+    assert!(app.is_authenticated());
+    assert!(app.setup_challenge.is_none());
+    assert!(app.is_admin());
+    assert_eq!(app.csrf_token.as_deref(), Some("csrf-setup-sintetico"));
+    let html = render_app(&app);
+    assert!(html.contains("Sessão ativa"));
+    assert!(html.contains("Advogada Teste"));
+    assert_eq!(html.matches("11111-22222").count(), 1);
+    assert_eq!(html.matches("33333-44444").count(), 1);
+    assert!(!html.contains("csrf-setup-sintetico"));
+    assert!(!html.contains("setup-token-sintetico"));
+    assert!(!html.contains("JBSWY3DPEHPK3PXP"));
+    app.dismiss_recovery_codes();
+    let html = render_app(&app);
+    assert!(!html.contains("11111-22222"));
+    assert!(!html.contains("Códigos de recuperação"));
+}
+
+#[test]
+fn erros_do_setup_sao_honestos_e_expiracao_permite_reenvio() {
+    for (status, body, expected_detail) in [
+        (
+            400,
+            r#"{"message":"Informe o código do autenticador para concluir a configuração inicial."}"#,
+            "Informe o código do autenticador",
+        ),
+        (
+            401,
+            r#"{"message":"A configuração expirou. Recomece o cadastro."}"#,
+            "A configuração expirou. Recomece o cadastro.",
+        ),
+        (
+            409,
+            r#"{"message":"A instalação já foi configurada. Faça login com a conta do responsável.","code":"ALREADY_CONFIGURED"}"#,
+            "A instalação já foi configurada",
+        ),
+        (
+            422,
+            r#"{"message":"Dados recusados pelo domínio."}"#,
+            "Dados recusados",
+        ),
+        (
+            429,
+            r#"{"message":"Recomece a configuração para gerar um novo código de configuração."}"#,
+            "Recomece a configuração",
+        ),
+        (
+            500,
+            r#"{"message":"Erro interno do servidor. Tente novamente em instantes."}"#,
+            "Erro interno do servidor",
+        ),
+    ] {
+        let error = map_status_with_retry_after(status, body, Some("30")).expect("erro mapeado");
+        if matches!(status, 400 | 422) {
+            assert!(matches!(error, ApiError::Validation(_)));
+        } else {
+            assert_eq!(error.status_code(), Some(status));
+        }
+        let message = error.message();
+        assert!(
+            message.contains(expected_detail),
+            "status {status}: {message}"
+        );
+        let mut app = App::default();
+        app.navigate(Screen::Acesso);
+        app.set_auth_mode(AuthMode::Setup);
+        app.auth_failed(message);
+        assert!(!app.auth_busy);
+        let html = render_app(&app);
+        assert!(html.contains("role=\"alert\""));
+        assert!(html.contains(expected_detail));
+        assert_eq!(app.auth_mode, AuthMode::Setup);
+        assert!(!app.is_authenticated());
+    }
+    assert_eq!(
+        error_code(r#"{"code":"ALREADY_CONFIGURED","message":"x"}"#).as_deref(),
+        Some("ALREADY_CONFIGURED")
+    );
+    assert_eq!(
+        error_code(r#"{"code":"BOOTSTRAP_TOKEN_REQUIRED","message":"x"}"#).as_deref(),
+        Some("BOOTSTRAP_TOKEN_REQUIRED")
+    );
+
+    // 403 de bootstrap mantém a mensagem segura do backend e permite corrigir o token.
+    let forbidden = map_status_with_retry_after(
+        403,
+        r#"{"message":"Token de bootstrap obrigatório para configurar esta instalação.","code":"BOOTSTRAP_TOKEN_REQUIRED"}"#,
+        None,
+    )
+    .expect("403");
+    let mut app = App::default();
+    app.navigate(Screen::Acesso);
+    app.set_auth_mode(AuthMode::Setup);
+    app.auth_form.bootstrap_token = "tentativa-sintetica".to_string();
+    app.auth_failed(forbidden.message());
+    let html = render_app(&app);
+    assert!(html.contains("Token de bootstrap obrigatório"));
+    assert!(html.contains("role=\"alert\""));
+    assert!(html.contains("auth-bootstrap-token"));
+    assert!(!html.contains("tentativa-sintetica"));
+
+    // Expiração: preserva mensagem e volta ao formulário para reenviar o cadastro.
+    let mut app = App::default();
+    app.navigate(Screen::Acesso);
+    app.set_auth_mode(AuthMode::Setup);
+    app.auth_form.username = "advogada.teste".to_string();
+    app.auth_setup_challenge(atrium_ui::api::SetupChallenge {
+        setup_token: "setup-token".to_string(),
+        manual_secret: "SEG".to_string(),
+        otpauth_url: "otpauth://totp/X?secret=SEG".to_string(),
+        expires_at_ms: Some(10),
+        qr_data_url: None,
+        demo_preview: false,
+    });
+    app.auth_setup_expired("A configuração expirou. Recomece o cadastro.");
+    assert_eq!(app.auth_mode, AuthMode::Setup);
+    assert!(app.setup_challenge.is_none());
+    let html = render_app(&app);
+    assert!(html.contains("A configuração expirou. Recomece o cadastro."));
+    assert!(html.contains("data-mode=\"setup\""));
+    assert!(html.contains("auth-bootstrap-token"));
+    assert!(html.contains("value=\"advogada.teste\""));
+}
+
+#[test]
 fn credenciais_respeitam_papel_e_mapeiam_404_sem_sucesso_ficticio() {
     let mut app = App::default();
     app.navigate(Screen::Credenciais);
@@ -310,6 +530,7 @@ fn css_e_sprite_cobrem_os_novos_componentes_e_alvos_mobile() {
     assert_eq!(styles.matches('{').count(), styles.matches('}').count());
     for marker in [
         ".auth-form",
+        ".auth-challenge",
         ".auth-recovery",
         ".recovery-codes",
         ".session-chip",
