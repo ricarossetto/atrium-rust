@@ -1,0 +1,127 @@
+{
+  "_shards": {
+    "failed": 0
+  },
+  "hits": {
+    "total": {
+      "value": 2
+    },
+    "hits": [
+      {
+        "_source": {
+          "numeroProcesso": "00012341820248210001",
+          "dataHoraUltimaAtualizacao": "2024-03-05T12:00:00.000Z",
+          "tribunal": "TJRS",
+          "grau": "1º grau",
+          "nivelSigilo": 0,
+          "classe": {
+            "codigo": 7,
+            "nome": "Procedimento Comum Cível"
+          },
+          "assuntos": [
+            {
+              "codigo": 10,
+              "nome": "Obrigação de fazer"
+            },
+            {
+              "codigo": 12,
+              "nome": "Consumidor"
+            }
+          ],
+          "dataAjuizamento": "20240210",
+          "formato": {
+            "nome": "Eletrônico"
+          },
+          "sistema": {
+            "nome": "PJe"
+          },
+          "orgaoJulgador": {
+            "codigo": 1234,
+            "nome": "1ª Vara Cível de Cidade Teste",
+            "codigoMunicipioIBGE": 4300000
+          },
+          "numeroBoletimOcorrencia": [
+            "BO-SINTETICO-0001"
+          ],
+          "movimentos": [
+            {
+              "codigo": 22,
+              "nome": "Juntada de petição",
+              "dataHora": "2024-03-04T09:00:00-03:00",
+              "orgaoJulgador": {
+                "codigoOrgao": 99,
+                "nomeOrgao": "Cartório Teste"
+              },
+              "complementosTabelados": [
+                {
+                  "codigo": 1,
+                  "nome": "Tipo",
+                  "valor": "Petição",
+                  "descricao": "Documento"
+                }
+              ]
+            },
+            {
+              "codigo": 10,
+              "nome": "Distribuição",
+              "dataHora": "2024-02-10T16:00:00Z"
+            }
+          ],
+          "dadosBasicos": {
+            "polo": [
+              {
+                "polo": "AT",
+                "partes": [
+                  {
+                    "pessoa": {
+                      "nome": "Cliente Teste",
+                      "numeroDocumentoPrincipal": "000.000.000-00",
+                      "rg": "RG-TESTE",
+                      "celular": "0000000000",
+                      "telefone": "0000000001",
+                      "email": "teste@example.test",
+                      "cidade": "Cidade Teste",
+                      "uf": "RS",
+                      "bairro": "Centro",
+                      "cep": "00000-000",
+                      "endereco": {
+                        "logradouro": "Rua Teste",
+                        "numero": "1",
+                        "complemento": "Sala 2"
+                      }
+                    },
+                    "advogado": [
+                      {
+                        "nome": "Advogada Teste",
+                        "inscricao": "OAB/RS 000000",
+                        "uf": "RS"
+                      }
+                    ]
+                  }
+                ]
+              },
+              {
+                "polo": "PA",
+                "partes": [
+                  {
+                    "pessoa": {
+                      "nome": "Empresa Teste S/A",
+                      "numeroDocumentoPrincipal": "00.000.000/0001-00"
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      },
+      {
+        "_source": {
+          "numeroProcesso": "00313377420218070042",
+          "nivelSigilo": 2,
+          "tribunal": "TJDFT"
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<!-- Fixture sintética ATRIUM — página Spring da Central de Comunicações. Sem dados reais. -->
+<html lang="pt-BR">
+<head><title>Central de Comunicações — PDPJ</title></head>
+<body>
+<div id="central-comunicacoes">
+  <form id="formBusca" method="post" action="/central-comunicacoes/buscar">
+    <input type="hidden" name="_csrf" value="csrf-sintetico-0001" />
+    <input type="text" name="ufOab" value="RS" />
+    <input type="text" name="numeroOab" value="000000" />
+    <select name="tipoComunicacao"><option value="">Todas</option><option value="Intimacao" selected>Intimação</option></select>
+    <button type="submit">Buscar</button>
+  </form>
+  <script>const endpoint = "/api/v1/comunicacao";</script>
+</div>
+</body>
+</html>

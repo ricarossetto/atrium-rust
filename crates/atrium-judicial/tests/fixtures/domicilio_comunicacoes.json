@@ -1,0 +1,52 @@
+{
+  "content": [
+    {
+      "numeroComunicacao": "DOM-9001",
+      "numeroProcesso": "00012341820248210001",
+      "tribunalOrigem": "TJRS",
+      "varaJudicial": "1ª Vara Cível",
+      "tipoComunicacao": "Intimação",
+      "tipoIntimacao": "Intimação para manifestação",
+      "dataComunicacao": "2026-09-18",
+      "dataFinalCiencia": "2026-09-25",
+      "prazo": "2026-09-30",
+      "texto": "<p>Intimação sintética da Advogada Teste.</p><script>ignorar()</script>",
+      "meioEnvio": "DOMICILIO_ELETRONICO",
+      "hash": "hashDomicilioSintetico0001",
+      "representantes": [
+        {
+          "nome": "Advogada Teste",
+          "numeroOab": "000000",
+          "ufOab": "RS"
+        }
+      ],
+      "linksDocumentos": [
+        "https://docs.exemplo.test/intimacao-sintetica.pdf",
+        "http://inseguro.test/x.pdf"
+      ],
+      "urgente": false,
+      "tutelaUrgencia": false,
+      "segredoJustica": false,
+      "nivelSigilo": 0,
+      "status": "NAO_CIENTE",
+      "ciente": false
+    },
+    {
+      "numeroComunicacao": "DOM-9002",
+      "numeroProcesso": "50000017920268210016",
+      "tribunalOrigem": "TJRS",
+      "tipoComunicacao": "Citação",
+      "dataComunicacao": "2026-09-19T08:00:00Z",
+      "dataFinalCiencia": "2026-09-26",
+      "texto": "Comunicação sintética sem prazo declarado.",
+      "urgente": true,
+      "ciente": true,
+      "dataCiente": "2026-09-20",
+      "representantes": []
+    }
+  ],
+  "number": 0,
+  "totalPages": 1,
+  "totalElements": 2,
+  "last": true
+}
