@@ -11,7 +11,13 @@ description = "Aplicativo desktop do ATRIUM (reescrita em Rust) para Windows, Li
 authors = ["ATRIUM"]
 license = "FSL-1.1-ALv2"
 edition = "2021"
-rust-version = "1.77.2"
+# Tauri 2.13.1 / tauri-build 2.8.1 (travados em Cargo.lock) exigem Rust 1.92.
+rust-version = "1.92"
+
+[lints.rust]
+# Código inseguro só é permitido no módulo process_guard (FFI de processo);
+# ver `#[allow(unsafe_code)] mod process_guard;` em src/lib.rs.
+unsafe_code = "deny"
 
 [lib]
 name = "atrium_rust_desktop_lib"
@@ -25,14 +31,15 @@ tauri = { version = "2", features = ["image-ico", "image-png"] }
 # Justificativas (só o necessário):
 # - single-instance: uma segunda abertura foca a janela existente em vez de
 #   disputar o mesmo diretório de dados com outro servidor local.
-# - shell: apenas abrir links externos no navegador do sistema
-#   (capability `shell:allow-open`); nenhum comando arbitrário é exposto.
+# - tauri-plugin-shell foi removido: a UI principal é servida em 127.0.0.1 e não
+#   herda capabilities da origem local; o plugin ficaria inerte. Reavaliar só se
+#   a UI precisar de comando nativo de abertura de links (ver README/TODO).
 # O atualizador do Senda foi removido de propósito: a chave pública e o
 # endpoint dele apontam para os releases do Atrium-Senda e não podem
 # assinar atualizações do atrium-rust. Ver desktop/README.md (TODO).
-tauri-plugin-shell = "2"
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
+# Usado também em produção para validar o corpo JSON de /api/health.
 serde_json = "1"
 
 [profile.release]

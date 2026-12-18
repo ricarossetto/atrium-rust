@@ -1,20 +1,27 @@
 //! Camada de biblioteca do ATRIUM desktop (Tauri 2).
 //!
-//! Sobe o servidor local Rust (`atrium-server`), espera `/api/health` e abre a
-//! janela na origem local. Se o servidor não responder em até 20 segundos ou for
-//! encerrado na abertura, a janela mostra a tela local de erro (`www/index.html`)
-//! com o motivo, o caminho completo do `server.log` e o botão "Tentar de novo" —
-//! nunca fecha calada.
+//! Sobe o servidor local Rust (`atrium-server`), espera `/api/health` (com o
+//! token de abertura da sessão) e abre a janela na origem local. Se o servidor
+//! não responder em até 20 segundos ou for encerrado na abertura, a janela mostra
+//! a tela local de erro (`www/index.html`) com o motivo, o caminho completo do
+//! `server.log` e o botão "Tentar de novo" — nunca fecha calada.
 //!
 //! O shell não implementa regra de negócio, autenticação nem segredos: isso é
-//! responsabilidade de `atrium-server` / `atrium-security`.
+//! responsabilidade de `atrium-server` / `atrium-security`. A UI principal em
+//! `http://127.0.0.1:<porta>/` roda fora da origem local do Tauri e, por padrão,
+//! não recebe IPC/capabilities do shell.
 
-mod process_guard;
 mod startup;
+
+// SAFETY: o único módulo do desktop autorizado a usar `unsafe` é o
+// `process_guard` (FFI de Job Object/kill/proc_pidpath); o lint do Cargo nega
+// `unsafe_code` no restante do crate.
+#[allow(unsafe_code)]
+mod process_guard;
 
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -36,12 +43,21 @@ use std::os::unix::process::CommandExt;
 #[cfg(windows)]
 pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Limite do `server.log` antes de rotacionar para `server.log.1`.
+const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+/// Teto por linha copiada do servidor para log/tela de erro.
+const MAX_LOG_LINE_BYTES: usize = 4096;
+/// Teto de leitura da resposta de `/api/health`.
+const MAX_HEALTH_RESPONSE_BYTES: u64 = 4096;
+
 /// Estado da abertura e do servidor local desta sessão.
 struct ShellState {
     child: Option<Child>,
     status: StartupStatus,
     /// Porta da tentativa atual, quando há um servidor iniciado.
     port: Option<u16>,
+    /// Token sortado por tentativa e exigido no corpo de `/api/health`.
+    boot_token: Option<String>,
     /// Cada abertura (inclusive "Tentar de novo") ganha uma geração nova; threads
     /// de aberturas antigas param ao perceber a troca.
     generation: u64,
@@ -65,6 +81,7 @@ impl Shell {
                 child: None,
                 status: StartupStatus::starting(server_log_path().display().to_string(), 0),
                 port: None,
+                boot_token: None,
                 generation: 0,
                 busy: false,
             }),
@@ -79,6 +96,8 @@ fn config_root() -> PathBuf {
     //   Windows  %APPDATA%\ATRIUM
     //   macOS    ~/Library/Application Support/ATRIUM
     //   Linux    $XDG_DATA_HOME/atrium (ou ~/.local/share/atrium)
+    // TODO: decidir diretório próprio do atrium-rust antes de instalar lado a
+    // lado com o Senda (hoje compartilha o mesmo caminho).
     #[cfg(windows)]
     {
         return std::env::var_os("APPDATA")
@@ -116,6 +135,45 @@ fn data_dir() -> PathBuf {
     config_root().join("data")
 }
 
+/// Cria diretório com permissão restrita ao usuário (0700 no Unix).
+fn ensure_private_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let _ = fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path);
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = fs::create_dir_all(path);
+    }
+}
+
+/// Grava arquivo de texto com permissão restrita ao usuário (0600 no Unix).
+fn write_private_file(path: &Path, contents: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent);
+    }
+    let mut options = OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    file.write_all(contents.as_bytes())?;
+    file.flush()
+}
+
 fn find_free_port() -> Option<u16> {
     let listener = TcpListener::bind(("127.0.0.1", 0)).ok()?;
     let port = listener.local_addr().ok()?.port();
@@ -134,13 +192,36 @@ fn server_record_path() -> PathBuf {
     config_root().join("server.pid")
 }
 
+fn rotate_log_if_needed() {
+    let path = server_log_path();
+    let too_big = fs::metadata(&path)
+        .map(|metadata| metadata.len() > MAX_LOG_BYTES)
+        .unwrap_or(false);
+    if !too_big {
+        return;
+    }
+    let rotated = logs_dir().join("server.log.1");
+    let _ = fs::remove_file(&rotated);
+    let _ = fs::rename(&path, &rotated);
+}
+
 fn try_open_log() -> Option<fs::File> {
-    let _ = fs::create_dir_all(logs_dir());
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(server_log_path())
-        .ok()
+    ensure_private_dir(&logs_dir());
+    rotate_log_if_needed();
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(server_log_path()).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(server_log_path(), fs::Permissions::from_mode(0o600));
+    }
+    Some(file)
 }
 
 /// Abre o `server.log` com novas tentativas curtas (arquivo preso por antivírus
@@ -163,8 +244,34 @@ fn shell_log(message: &str) {
     }
 }
 
-/// Verificação mínima de /api/health sem depender de cliente HTTP.
-fn http_health_ok(port: u16) -> bool {
+/// Token aleatório por tentativa de abertura (não é segredo de longo prazo;
+/// serve para o shell confirmar que `/api/health` é do próprio filho).
+fn generate_boot_token() -> String {
+    use std::fmt::Write as _;
+    use std::hash::{BuildHasher, Hasher};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let seed = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0)
+        ^ u128::from(std::process::id());
+    let mut token = String::with_capacity(64);
+    for round in 0..4u128 {
+        let state = std::hash::RandomState::new();
+        let mut hasher = state.build_hasher();
+        hasher.write_u128(seed.wrapping_add(round.wrapping_mul(0x9E37_79B9)));
+        hasher.write_u32(std::process::id());
+        let _ = write!(token, "{:016x}", hasher.finish());
+    }
+    token
+}
+
+/// Verificação de `/api/health` sem cliente HTTP externo: exige status 200 e o
+/// token da tentativa atual no corpo JSON (`bootToken`).
+fn http_health_ok(port: u16, token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
     let address = SocketAddr::from(([127, 0, 0, 1], port));
     let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_secs(1)) else {
         return false;
@@ -175,43 +282,93 @@ fn http_health_ok(port: u16) -> bool {
     if stream.write_all(request).is_err() {
         return false;
     }
-    let mut buf = [0u8; 512];
-    let Ok(n) = stream.read(&mut buf) else {
+    let mut response = Vec::new();
+    let mut limited = stream.take(MAX_HEALTH_RESPONSE_BYTES);
+    if limited.read_to_end(&mut response).is_err() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&response);
+    let Some((head, body)) = text.split_once("\r\n\r\n") else {
         return false;
     };
-    let head = String::from_utf8_lossy(&buf[..n]);
-    head.starts_with("HTTP/1.0 200") || head.starts_with("HTTP/1.1 200")
+    let Some(status_line) = head.lines().next() else {
+        return false;
+    };
+    if !(status_line.starts_with("HTTP/1.0 200") || status_line.starts_with("HTTP/1.1 200")) {
+        return false;
+    }
+    startup::health_body_has_token(body, token)
+}
+
+fn append_log_line(label: &str, line: &str, tail: &OutputTail, file: &mut Option<fs::File>) {
+    if file.is_none() {
+        *file = try_open_log();
+    }
+    let mut too_big = false;
+    if let Some(handle) = file.as_mut() {
+        let _ = writeln!(handle, "[{label}] {line}");
+        let _ = handle.flush();
+        // Fecha o handle ao passar do limite para que a próxima linha rotacione
+        // o arquivo em `try_open_log` (não só na abertura inicial).
+        too_big = handle
+            .metadata()
+            .map(|metadata| metadata.len() > MAX_LOG_BYTES)
+            .unwrap_or(false);
+    }
+    if too_big {
+        *file = None;
+    }
+    if let Ok(mut tail) = tail.lock() {
+        if tail.len() >= OUTPUT_TAIL_LINES {
+            tail.pop_front();
+        }
+        tail.push_back(format!("[{label}] {line}"));
+    }
+}
+
+fn flush_log_buffer(
+    pending: &mut Vec<u8>,
+    truncated: bool,
+    label: &'static str,
+    tail: &OutputTail,
+    file: &mut Option<fs::File>,
+) {
+    let text = String::from_utf8_lossy(pending);
+    let mut line = text.trim_end_matches('\r').to_string();
+    if truncated {
+        line.push_str("…[linha truncada]");
+    }
+    append_log_line(label, &line, tail, file);
+    pending.clear();
 }
 
 /// Copia a saída do servidor para o `server.log` e guarda as últimas linhas para
-/// a tela de erro. A leitura nunca para por falta de arquivo: pipe cheio travaria
-/// o servidor.
-fn drain_to_log<R: Read + Send + 'static>(reader: R, label: &'static str, tail: OutputTail) {
+/// a tela de erro. A leitura é limitada por linha (`MAX_LOG_LINE_BYTES`) e nunca
+/// para por falta de arquivo: pipe cheio travaria o servidor.
+fn drain_to_log<R: Read + Send + 'static>(mut reader: R, label: &'static str, tail: OutputTail) {
     thread::spawn(move || {
         let mut file = open_log_with_retry();
-        let mut reader = BufReader::new(reader);
-        let mut raw = Vec::new();
+        let mut chunk = [0u8; 2048];
+        let mut pending: Vec<u8> = Vec::with_capacity(512);
+        let mut truncated = false;
         loop {
-            raw.clear();
-            match reader.read_until(b'\n', &mut raw) {
+            let read = match reader.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-            let text = String::from_utf8_lossy(&raw);
-            let line = text.trim_end_matches(['\r', '\n']);
-            if file.is_none() {
-                file = try_open_log();
-            }
-            if let Some(file) = file.as_mut() {
-                let _ = writeln!(file, "[{label}] {line}");
-                let _ = file.flush();
-            }
-            if let Ok(mut tail) = tail.lock() {
-                if tail.len() >= OUTPUT_TAIL_LINES {
-                    tail.pop_front();
+                Ok(read) => read,
+            };
+            for &byte in &chunk[..read] {
+                if byte == b'\n' {
+                    flush_log_buffer(&mut pending, truncated, label, &tail, &mut file);
+                    truncated = false;
+                } else if pending.len() < MAX_LOG_LINE_BYTES {
+                    pending.push(byte);
+                } else {
+                    truncated = true;
                 }
-                tail.push_back(format!("[{label}] {line}"));
             }
+        }
+        if !pending.is_empty() || truncated {
+            flush_log_buffer(&mut pending, truncated, label, &tail, &mut file);
         }
     });
 }
@@ -224,20 +381,28 @@ fn server_bin_name() -> &'static str {
     }
 }
 
+fn absolute_or_original(path: PathBuf) -> PathBuf {
+    std::path::absolute(&path).unwrap_or(path)
+}
+
 /// Localiza o binário do servidor local. Ordem: override explícito de
-/// desenvolvimento (`ATRIUM_SERVER_BIN`), recurso empacotado (`resources/bin/`) e,
-/// por fim, irmão do executável atual (útil em `cargo run`/Colab).
+/// desenvolvimento (`ATRIUM_SERVER_BIN`, apenas em builds debug), recurso
+/// empacotado (`resources/bin/`) e, por fim, irmão do executável atual (útil em
+/// `cargo run`/Colab).
 fn bundled_server(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    if let Some(explicit) = std::env::var_os("ATRIUM_SERVER_BIN").filter(|value| !value.is_empty())
-    {
-        let path = PathBuf::from(explicit);
-        if path.is_file() {
-            return Ok(path);
+    if cfg!(debug_assertions) {
+        if let Some(explicit) =
+            std::env::var_os("ATRIUM_SERVER_BIN").filter(|value| !value.is_empty())
+        {
+            let path = PathBuf::from(explicit);
+            if path.is_file() {
+                return Ok(absolute_or_original(path));
+            }
+            return Err(format!(
+                "ATRIUM_SERVER_BIN aponta para um arquivo inexistente: {}",
+                path.display()
+            ));
         }
-        return Err(format!(
-            "ATRIUM_SERVER_BIN aponta para um arquivo inexistente: {}",
-            path.display()
-        ));
     }
 
     let name = server_bin_name();
@@ -245,14 +410,14 @@ fn bundled_server(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     if let Some(resource_dir) = resource_dir.as_ref() {
         let bundled = resource_dir.join("bin").join(name);
         if bundled.is_file() {
-            return Ok(bundled);
+            return Ok(absolute_or_original(bundled));
         }
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             let sibling = dir.join(name);
             if sibling.is_file() {
-                return Ok(sibling);
+                return Ok(absolute_or_original(sibling));
             }
         }
     }
@@ -264,10 +429,15 @@ fn bundled_server(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     ))
 }
 
-fn spawn_server(server: &Path, port: u16, tail: OutputTail) -> Result<Child, String> {
-    let _ = fs::create_dir_all(config_root());
-    let _ = fs::create_dir_all(data_dir());
-    let _ = fs::create_dir_all(logs_dir());
+fn spawn_server(
+    server: &Path,
+    port: u16,
+    boot_token: &str,
+    tail: OutputTail,
+) -> Result<Child, String> {
+    ensure_private_dir(&config_root());
+    ensure_private_dir(&data_dir());
+    ensure_private_dir(&logs_dir());
 
     let mut command = Command::new(server);
     command
@@ -278,6 +448,7 @@ fn spawn_server(server: &Path, port: u16, tail: OutputTail) -> Result<Child, Str
         .env("ATRIUM_HOST", "127.0.0.1")
         .env("ATRIUM_PORT", port.to_string())
         .env("ATRIUM_DATA_DIR", data_dir())
+        .env("ATRIUM_BOOT_TOKEN", boot_token)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -369,6 +540,7 @@ fn start_boot(app: &tauri::AppHandle) -> StartupStatus {
     guard.generation += 1;
     let generation = guard.generation;
     guard.port = None;
+    guard.boot_token = None;
     guard.status = StartupStatus::starting(log_path_text(), generation as u32);
     let previous = guard.child.take();
     let status = guard.status.clone();
@@ -401,20 +573,20 @@ fn run_boot(app: &tauri::AppHandle, generation: u64) {
     };
     cleanup_recorded_orphan(&server);
 
-    let deadline = Instant::now() + startup::STARTUP_TIMEOUT;
     let mut budget = RetryBudget::default();
     loop {
         let Some(port) = find_free_port() else {
             return finish_failed(app, generation, Failure::NoPort);
         };
+        let boot_token = generate_boot_token();
         let tail: OutputTail = Arc::default();
-        let child = match spawn_server(&server, port, tail.clone()) {
+        let child = match spawn_server(&server, port, &boot_token, tail.clone()) {
             Ok(child) => child,
             Err(message) => return finish_failed(app, generation, Failure::Spawn(message)),
         };
         let pid = child.id();
         attach_to_job(app, &child);
-        let _ = fs::write(server_record_path(), ServerRecord { pid, port }.to_text());
+        let _ = write_private_file(&server_record_path(), &ServerRecord { pid, port }.to_text());
         shell_log(&format!(
             "Servidor local iniciado (processo {pid}, porta {port})."
         ));
@@ -428,9 +600,14 @@ fn run_boot(app: &tauri::AppHandle, generation: u64) {
             }
             guard.child = Some(child);
             guard.port = Some(port);
+            guard.boot_token = Some(boot_token.clone());
         }
 
-        let Some(attempt) = wait_for_attempt(app, generation, port, deadline, &tail) else {
+        // Cada tentativa tem seu próprio prazo; retries/limpeza de órfão não
+        // consomem o orçamento da tentativa seguinte.
+        let deadline = Instant::now() + startup::STARTUP_TIMEOUT;
+        let Some(attempt) = wait_for_attempt(app, generation, port, &boot_token, deadline, &tail)
+        else {
             return;
         };
         let decision = startup::decide(&attempt, &mut budget, |holder| {
@@ -462,7 +639,7 @@ fn run_boot(app: &tauri::AppHandle, generation: u64) {
                 let keep_watching = failure == Failure::Timeout;
                 finish_failed(app, generation, failure);
                 if keep_watching {
-                    watch_late_ready(app, generation, port);
+                    watch_late_ready(app, generation, port, &boot_token);
                 }
                 return;
             }
@@ -482,6 +659,7 @@ fn wait_for_attempt(
     app: &tauri::AppHandle,
     generation: u64,
     port: u16,
+    boot_token: &str,
     deadline: Instant,
     tail: &OutputTail,
 ) -> Option<Attempt> {
@@ -498,6 +676,7 @@ fn wait_for_attempt(
             if let Some(status) = exited {
                 guard.child = None;
                 guard.port = None;
+                guard.boot_token = None;
                 drop(guard);
                 let _ = fs::remove_file(server_record_path());
                 // Dá tempo para os drenos gravarem as últimas linhas do processo.
@@ -508,7 +687,7 @@ fn wait_for_attempt(
                 });
             }
         }
-        if http_health_ok(port) {
+        if http_health_ok(port, boot_token) {
             return Some(Attempt::Ready);
         }
         if Instant::now() >= deadline {
@@ -535,6 +714,16 @@ fn finish_ready(app: &tauri::AppHandle, generation: u64, port: u16) {
     }
 }
 
+fn write_startup_error(failure: &Failure) {
+    let contents = format!(
+        "{} {}\nRegistro completo: {}\n",
+        startup::now_utc_timestamp(),
+        failure.reason(),
+        log_path_text()
+    );
+    let _ = write_private_file(&logs_dir().join("startup-error.log"), &contents);
+}
+
 fn finish_failed(app: &tauri::AppHandle, generation: u64, failure: Failure) {
     let reason = failure.reason();
     {
@@ -546,20 +735,12 @@ fn finish_failed(app: &tauri::AppHandle, generation: u64, failure: Failure) {
         guard.busy = false;
     }
     shell_log(&format!("Falha na abertura: {reason}"));
-    let _ = fs::create_dir_all(logs_dir());
-    let _ = fs::write(
-        logs_dir().join("startup-error.log"),
-        format!(
-            "{} {reason}\nRegistro completo: {}\n",
-            startup::now_utc_timestamp(),
-            log_path_text()
-        ),
-    );
+    write_startup_error(&failure);
 }
 
 /// Depois do prazo, se o servidor seguir vivo, a janela ainda abre sozinha quando
 /// ele ficar pronto; se ele cair, o motivo da tela de erro é atualizado.
-fn watch_late_ready(app: &tauri::AppHandle, generation: u64, port: u16) {
+fn watch_late_ready(app: &tauri::AppHandle, generation: u64, port: u16, boot_token: &str) {
     let start = Instant::now();
     while start.elapsed() < startup::LATE_READY_WINDOW {
         thread::sleep(Duration::from_millis(500));
@@ -576,6 +757,7 @@ fn watch_late_ready(app: &tauri::AppHandle, generation: u64, port: u16) {
                 (Some(status), _) => {
                     guard.child = None;
                     guard.port = None;
+                    guard.boot_token = None;
                     let failure = Failure::Exited {
                         code: status.code(),
                         detail: None,
@@ -585,13 +767,14 @@ fn watch_late_ready(app: &tauri::AppHandle, generation: u64, port: u16) {
                     drop(guard);
                     let _ = fs::remove_file(server_record_path());
                     shell_log(&format!("Falha na abertura: {}", failure.reason()));
+                    write_startup_error(&failure);
                     return;
                 }
                 (None, false) => return,
                 (None, true) => {}
             }
         }
-        if http_health_ok(port) {
+        if http_health_ok(port, boot_token) {
             shell_log(&format!(
                 "Servidor local respondeu depois do prazo (porta {port}); abrindo a janela."
             ));
@@ -637,8 +820,14 @@ pub struct ServerHealth {
 /// Sonda `/api/health` do servidor local desta sessão, sem expor dados.
 #[tauri::command]
 fn server_health(app: tauri::AppHandle) -> ServerHealth {
-    let port = lock_state(&app).port;
-    let ok = port.map(http_health_ok).unwrap_or(false);
+    let (port, token) = {
+        let guard = lock_state(&app);
+        (guard.port, guard.boot_token.clone())
+    };
+    let ok = match (port, token.as_deref()) {
+        (Some(port), Some(token)) => http_health_ok(port, token),
+        _ => false,
+    };
     ServerHealth {
         ok,
         port,
@@ -651,6 +840,7 @@ fn shutdown_server(app: &tauri::AppHandle) {
         let mut guard = lock_state(app);
         guard.generation += 1;
         guard.port = None;
+        guard.boot_token = None;
         guard.child.take()
     };
     if let Some(mut child) = child {
@@ -669,7 +859,6 @@ pub fn run() {
                 let _ = window.set_focus();
             }
         }))
-        .plugin(tauri_plugin_shell::init())
         .manage(Shell::new())
         .invoke_handler(tauri::generate_handler![
             startup_status,
