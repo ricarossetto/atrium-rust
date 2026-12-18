@@ -17,11 +17,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use axum::body::{to_bytes, Body, Bytes};
-use axum::extract::{ConnectInfo, Request, State};
+use axum::extract::{ConnectInfo, Path as AxumPath, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -36,6 +36,12 @@ use atrium_storage::{StorageLimits, WorkspaceLock, MAX_BACKUP_RESTORE_BYTES};
 
 use crate::config::{ConfigError, ServerConfig};
 use crate::error::ApiError;
+use crate::judicial_diagnose::{
+    run_collector_diagnose, CollectorRuntime, DiagnoseRequest, DIAGNOSE_BODY_LIMIT,
+};
+use crate::judicial_vault::{
+    JudicialVaultService, UpsertCredentialInput, VaultError, CREDENTIALS_BODY_LIMIT,
+};
 use crate::ports::{
     AuthContext, AuthError, AuthService, Clock, LoginInput, LoginOutcome, SessionInfo,
     SetupBeginOutcome, SetupInput, SetupVerifyInput, StateRepository, StateRepositoryError,
@@ -135,6 +141,8 @@ struct AppInner {
     auth: Arc<dyn AuthService>,
     validator: Arc<dyn StateValidator>,
     clock: Arc<dyn Clock>,
+    vault: Option<Arc<JudicialVaultService>>,
+    collector_runtime: Arc<CollectorRuntime>,
     started_at: Instant,
 }
 
@@ -154,6 +162,7 @@ pub struct AppState {
 pub fn build_router(config: ServerConfig) -> Result<Router, BuildError> {
     let storage_key = config.encryption_key()?;
     let auth_key = config.encryption_key()?;
+    let vault_key = config.encryption_key()?;
     let limits = StorageLimits {
         max_state_bytes: config.max_state_bytes.max(1),
         max_backup_bytes: MAX_BACKUP_RESTORE_BYTES,
@@ -169,18 +178,22 @@ pub fn build_router(config: ServerConfig) -> Result<Router, BuildError> {
         Some(bytes) => bytes.to_vec(),
         None => atrium_security::random_bytes(48),
     };
-    let auth = SecurityAuthService::new(
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let auth = SecurityAuthService::new(&config.data_dir, auth_key, session_secret, clock.clone())?;
+    let vault = Arc::new(JudicialVaultService::new(
         &config.data_dir,
-        auth_key,
-        session_secret,
-        Arc::new(SystemClock),
-    )?;
-    Ok(build_router_with_ports(
+        vault_key,
+        clock.clone(),
+    ));
+    let collector_runtime = Arc::new(CollectorRuntime::from_env());
+    Ok(build_router_with_ports_and_judicial(
         config,
         Arc::new(repository),
         Arc::new(auth),
         Arc::new(CoreStateValidator),
-        Arc::new(SystemClock),
+        clock,
+        Some(vault),
+        collector_runtime,
     ))
 }
 
@@ -193,6 +206,36 @@ pub fn build_router_with_ports(
     validator: Arc<dyn StateValidator>,
     clock: Arc<dyn Clock>,
 ) -> Router {
+    let vault = config.encryption_key().ok().map(|key| {
+        Arc::new(JudicialVaultService::new(
+            &config.data_dir,
+            key,
+            clock.clone(),
+        ))
+    });
+    let collector_runtime = Arc::new(CollectorRuntime::from_env());
+    build_router_with_ports_and_judicial(
+        config,
+        states,
+        auth,
+        validator,
+        clock,
+        vault,
+        collector_runtime,
+    )
+}
+
+/// Monta o roteador com portas explícitas, cofre judicial e runtime de
+/// coletores injetáveis (permite testes locais em `127.0.0.1` sem rede externa).
+pub fn build_router_with_ports_and_judicial(
+    config: ServerConfig,
+    states: Arc<dyn StateRepository>,
+    auth: Arc<dyn AuthService>,
+    validator: Arc<dyn StateValidator>,
+    clock: Arc<dyn Clock>,
+    vault: Option<Arc<JudicialVaultService>>,
+    collector_runtime: Arc<CollectorRuntime>,
+) -> Router {
     let app_state = AppState {
         inner: Arc::new(AppInner {
             config,
@@ -200,6 +243,8 @@ pub fn build_router_with_ports(
             auth,
             validator,
             clock,
+            vault,
+            collector_runtime,
             started_at: Instant::now(),
         }),
     };
@@ -217,6 +262,22 @@ pub fn build_router_with_ports(
         )
         .route("/api/state", get(get_state).post(post_state))
         .route("/api/system/api-metadata", get(api_metadata))
+        .route(
+            "/api/judicial/credentials",
+            get(list_judicial_credentials).post(upsert_judicial_credential),
+        )
+        .route(
+            "/api/judicial/credentials/{id}",
+            delete(delete_judicial_credential),
+        )
+        .route(
+            "/api/judicial/credentials/{id}/totp/verify",
+            post(verify_judicial_credential_totp),
+        )
+        .route(
+            "/api/judicial/collectors/diagnose",
+            post(diagnose_judicial_collector),
+        )
         .fallback(static_or_unknown_api)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(middleware::from_fn(security_headers))
@@ -1306,6 +1367,261 @@ async fn api_metadata(
         "publicApi": false,
         "supportedVersionPrefixes": [],
     })))
+}
+
+// ---------------------------------------------------------------------------
+// Cofre judicial e diagnóstico somente leitura de coletores
+// ---------------------------------------------------------------------------
+
+fn is_judicial_admin(auth: &dyn AuthService, session: &SessionInfo) -> bool {
+    let role = session.user.role.trim().to_ascii_lowercase();
+    let office_role = session.office_role_id.trim().to_ascii_lowercase();
+    session.is_principal
+        || role == "master_admin"
+        || office_role == "office_principal"
+        || auth.has_permission(session, "office.principal")
+        || auth.has_permission(session, "office.manage")
+        || auth.has_permission(session, "integrations.manage")
+}
+
+fn require_judicial_admin(state: &AppState, session: &SessionInfo) -> Result<(), ApiError> {
+    if !is_judicial_admin(state.inner.auth.as_ref(), session) {
+        return Err(ApiError::forbidden(
+            "Esta operação exige permissão administrativa do escritório.",
+        )
+        .with_code("FORBIDDEN"));
+    }
+    Ok(())
+}
+
+fn require_vault(state: &AppState) -> Result<Arc<JudicialVaultService>, ApiError> {
+    state.inner.vault.clone().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Cofre judicial indisponível sem ATRIUM_ENCRYPTION_KEY configurada.",
+        )
+        .with_code("VAULT_UNAVAILABLE")
+    })
+}
+
+fn map_vault_error(error: VaultError) -> ApiError {
+    match error {
+        VaultError::InvalidInput(message) => {
+            ApiError::bad_request(message).with_code("INVALID_CREDENTIAL")
+        }
+        VaultError::NotFound => ApiError::not_found("Credencial judicial não encontrada.")
+            .with_code("CREDENTIAL_NOT_FOUND"),
+        VaultError::WorkspaceMismatch => {
+            ApiError::forbidden("Cofre de credenciais incompatível com o workspace da sessão.")
+                .with_code("WORKSPACE_MISMATCH")
+        }
+        VaultError::DecryptionFailed | VaultError::Io => ApiError::internal(),
+    }
+}
+
+fn session_workspace(session: &SessionInfo) -> String {
+    let trimmed = session.workspace_id.trim();
+    if trimmed.is_empty() {
+        atrium_storage::DEFAULT_WORKSPACE_ID.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+async fn list_judicial_credentials(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Json<Value>, ApiError> {
+    let ctx = context_from_request(&request);
+    let (_, session) = require_session(&state, &ctx)?;
+    require_judicial_admin(&state, &session)?;
+    let vault = require_vault(&state)?;
+    let workspace_id = session_workspace(&session);
+    let credentials = tokio::task::spawn_blocking(move || vault.list(&workspace_id))
+        .await
+        .map_err(|_| ApiError::internal())?
+        .map_err(map_vault_error)?;
+    Ok(Json(json!({
+        "ok": true,
+        "credentials": credentials,
+    })))
+}
+
+async fn upsert_judicial_credential(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    ensure_json_content_type(&headers)?;
+    let csrf = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok());
+    let (_, session) = require_mutation_session(&state, &ctx, csrf)?;
+    require_judicial_admin(&state, &session)?;
+    let vault = require_vault(&state)?;
+
+    let bytes = read_body_limited(request, CREDENTIALS_BODY_LIMIT).await?;
+    let input: UpsertCredentialInput = parse_json_body(&bytes, "JSON de credencial inválido.")?;
+    let workspace_id = session_workspace(&session);
+    let actor = session.user.username.clone();
+    let (credential, created) =
+        tokio::task::spawn_blocking(move || vault.upsert(&workspace_id, input, &actor))
+            .await
+            .map_err(|_| ApiError::internal())?
+            .map_err(map_vault_error)?;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status,
+        Json(json!({
+            "ok": true,
+            "credential": credential,
+        })),
+    )
+        .into_response())
+}
+
+async fn delete_judicial_credential(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    let csrf = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok());
+    let (_, session) = require_mutation_session(&state, &ctx, csrf)?;
+    require_judicial_admin(&state, &session)?;
+    let vault = require_vault(&state)?;
+
+    let content_type_present = headers.contains_key(header::CONTENT_TYPE);
+    let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
+    if !bytes.is_empty() || content_type_present {
+        ensure_json_content_type(&headers)?;
+    }
+
+    let workspace_id = session_workspace(&session);
+    let actor = session.user.username.clone();
+    let target_id = id.clone();
+    let deleted =
+        tokio::task::spawn_blocking(move || vault.remove(&workspace_id, &target_id, &actor))
+            .await
+            .map_err(|_| ApiError::internal())?
+            .map_err(map_vault_error)?;
+    if !deleted {
+        return Err(ApiError::not_found("Credencial judicial não encontrada.")
+            .with_code("CREDENTIAL_NOT_FOUND"));
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "deleted": true,
+        "id": id,
+    }))
+    .into_response())
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VerifyTotpRequest {
+    #[serde(default, alias = "totpCode", alias = "totp_code")]
+    code: String,
+}
+
+impl std::fmt::Debug for VerifyTotpRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifyTotpRequest")
+            .field("code", &"<redigido>")
+            .finish()
+    }
+}
+
+impl Drop for VerifyTotpRequest {
+    fn drop(&mut self) {
+        self.code.clear();
+    }
+}
+
+async fn verify_judicial_credential_totp(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    request: Request,
+) -> Result<Json<Value>, ApiError> {
+    let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    ensure_json_content_type(&headers)?;
+    let csrf = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok());
+    let (_, session) = require_mutation_session(&state, &ctx, csrf)?;
+    require_judicial_admin(&state, &session)?;
+    let vault = require_vault(&state)?;
+
+    let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
+    let body: VerifyTotpRequest = parse_json_body(&bytes, "JSON inválido.")?;
+    let workspace_id = session_workspace(&session);
+    let actor = session.user.username.clone();
+    let code = body.code.clone();
+    let valid =
+        tokio::task::spawn_blocking(move || vault.verify_totp(&workspace_id, &id, &code, &actor))
+            .await
+            .map_err(|_| ApiError::internal())?
+            .map_err(map_vault_error)?;
+    Ok(Json(json!({ "valid": valid })))
+}
+
+async fn diagnose_judicial_collector(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Json<Value>, ApiError> {
+    let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    ensure_json_content_type(&headers)?;
+    let csrf = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok());
+    let (_, session) = require_mutation_session(&state, &ctx, csrf)?;
+    require_judicial_admin(&state, &session)?;
+
+    let bytes = read_body_limited(request, DIAGNOSE_BODY_LIMIT).await?;
+    let input: DiagnoseRequest = parse_json_body(&bytes, "JSON de diagnóstico inválido.")?;
+    let workspace_id = session_workspace(&session);
+    let actor = session.user.username.clone();
+    let vault = state.inner.vault.clone();
+    let runtime = state.inner.collector_runtime.clone();
+    let clock = state.inner.clock.clone();
+
+    let response = tokio::task::spawn_blocking(move || {
+        let outcome = run_collector_diagnose(
+            vault.as_deref(),
+            &workspace_id,
+            &input,
+            &runtime,
+            clock.as_ref(),
+        );
+        if let Some(vault_svc) = &vault {
+            vault_svc.record_diagnose_audit(
+                &workspace_id,
+                &actor,
+                input.credential_id.as_deref(),
+                &outcome.portal,
+                outcome.status.as_str(),
+            );
+        }
+        outcome
+    })
+    .await
+    .map_err(|_| ApiError::internal())?;
+    let value = serde_json::to_value(response).map_err(|_| ApiError::internal())?;
+    Ok(Json(value))
 }
 
 // ---------------------------------------------------------------------------
