@@ -5,8 +5,9 @@
 //! `lib/email/email-service.mjs`, `lib/judicial/credential-manager.mjs` e
 //! `server.mjs`), revisão opaca base64url e ETag por principal, sessão/CSRF,
 //! TOTP RFC 6238 anti-replay, códigos de recuperação, RBAC do escritório,
-//! throttle de autenticação persistido em `security.json` e lock de instância
-//! única por diretório de dados.
+//! throttle de autenticação persistido em `security.json`, lock de instância
+//! única por diretório de dados e cofre de credenciais judiciais por workspace
+//! (A1/PFX, OAB/UF, TOTP/otpauth/QR, sem vazamento de segredos).
 //!
 //! Documentação de integração e formatos: `crates/atrium-security/docs/API.md`.
 //!
@@ -39,6 +40,7 @@ pub mod crypto;
 pub mod encoding;
 pub mod error;
 pub mod instance_lock;
+pub mod judicial_credentials;
 pub mod password;
 pub mod rbac;
 pub mod recovery;
@@ -63,6 +65,21 @@ pub use error::{Result, SecurityError, REVISION_CONFLICT_CODE};
 pub use instance_lock::{
     instance_lock_hash, instance_lock_path, instance_takeover_path, lexical_absolute_path,
     process_is_alive, InstanceLock, InstanceLockOptions,
+};
+pub use judicial_credentials::{
+    build_otpauth_uri, generate_credential_id, load_credential_envelope_file,
+    open_credential_record, open_credential_record_bytes, open_credential_record_for,
+    parse_otpauth_uri, parse_totp_qr_payload, reencrypt_credential_envelope, render_qr_svg,
+    render_totp_qr_svg, render_totp_secret_qr_svg, save_credential_envelope_file,
+    seal_credential_record, seal_credential_record_bytes, CertificateCredential,
+    CertificateMetadata, CredentialMetadata, JudicialCredential, JudicialCredentialEnvelope,
+    JudicialCredentialVault, NewJudicialCredential, SecretBytes, SecretString, TotpCredential,
+    TotpUri, BRAZILIAN_UFS, CREDENTIAL_ENVELOPE_VERSION, CREDENTIAL_RECORD_KIND, CREDENTIAL_SCHEMA,
+    CREDENTIAL_VAULT_KIND, MAX_CERTIFICATE_PASSWORD_BYTES, MAX_CREDENTIALS_PER_VAULT,
+    MAX_CREDENTIAL_ID_CHARS, MAX_ENVELOPE_BYTES, MAX_HOLDER_NAME_CHARS, MAX_LABEL_CHARS,
+    MAX_METADATA_FIELD_CHARS, MAX_OAB_DIGITS, MAX_OTPAUTH_URI_BYTES, MAX_PFX_BYTES,
+    MAX_QR_PAYLOAD_BYTES, MAX_TIMESTAMP_CHARS, MAX_WORKSPACE_ID_CHARS, MIN_OAB_DIGITS,
+    SUPPORTED_PORTALS,
 };
 pub use password::{
     derive_key_scrypt, derive_workspace_key, generate_salt_base64, hash_password,

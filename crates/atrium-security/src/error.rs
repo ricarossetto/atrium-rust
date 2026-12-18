@@ -78,6 +78,15 @@ pub enum SecurityError {
     #[error("{0}")]
     InvalidBackup(String),
 
+    /// Credencial judicial inválida (campo, formato, limite ou segredo
+    /// inconsistente). A mensagem é sempre sanitizada e nunca ecoa segredos.
+    #[error("{0}")]
+    InvalidCredential(String),
+
+    /// Cofre/registro de credenciais judiciais pertence a outro workspace.
+    #[error("As credenciais judiciais pertencem a outro escritório e não podem ser abertas neste workspace.")]
+    CredentialWorkspaceMismatch,
+
     /// Titular do escritório protegido contra desativação, remoção ou rebaixamento.
     #[error("{0}")]
     PrincipalProtected(&'static str),
@@ -121,7 +130,7 @@ impl SecurityError {
     pub fn status_code(&self) -> u16 {
         match self {
             SecurityError::Unauthenticated => 401,
-            SecurityError::CsrfInvalid => 403,
+            SecurityError::CsrfInvalid | SecurityError::CredentialWorkspaceMismatch => 403,
             SecurityError::RevisionConflict
             | SecurityError::PrincipalProtected(_)
             | SecurityError::PrincipalTransferRequired
@@ -140,7 +149,8 @@ impl SecurityError {
             | SecurityError::UnsupportedAlgorithm
             | SecurityError::InvalidInput(_)
             | SecurityError::InvalidRevision
-            | SecurityError::InvalidBackup(_) => 400,
+            | SecurityError::InvalidBackup(_)
+            | SecurityError::InvalidCredential(_) => 400,
         }
     }
 
