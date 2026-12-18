@@ -1,0 +1,507 @@
+//! Backups `.atrium-backup` (formato `atrium-encrypted-backup-v1`), snapshot
+//! pré-restauração, restauração validada com migração e backups pré-migração.
+//!
+//! O formato do arquivo é o do Senda (`server.mjs`/`lib/security.mjs`):
+//!
+//! ```json
+//! {
+//!   "format": "atrium-encrypted-backup-v1",
+//!   "createdAt": "2026-01-01T00:00:00.000Z",
+//!   "createdBy": "system",
+//!   "appVersion": "3.5.1",
+//!   "workspaceId": "ws-default",
+//!   "purpose": "...",          // opcional
+//!   "sourceRevision": "...",   // opcional
+//!   "encryptedState": { "iv": "...", "tag": "...", "ciphertext": "..." },
+//!   "checksum": "<sha256 hex do JSON puro>"
+//! }
+//! ```
+//!
+//! A criação usa [`atrium_security::create_encrypted_backup`] (valida o
+//! contrato JSON Rust→Senda: objeto compacto, inteiros seguros, sem
+//! `1.0`/expoente). A restauração valida formato, vínculo de escritório,
+//! decifragem, JSON, checksum, schema/estado e migra schemas antigos **antes**
+//! de tocar no estado atual; qualquer recusa preserva bytes e revisão.
+//!
+//! Backups pré-migração (`migrations/pre-migration/pre-migration-*.atrium-backup`)
+//! guardam o envelope cifrado bruto anterior à migração (formato do Senda);
+//! [`StateStore::restore_pre_migration_backup`] aceita tanto esse envelope
+//! (migrando-o de volta ao schema corrente) quanto um `.atrium-backup` padrão.
+
+use crate::atomic::{atomic_write_json_pretty, list_files_with_suffix};
+use crate::error::{Result, StorageError};
+use crate::health::reasons;
+use crate::migrations::{run_state_migrations, CURRENT_DATA_VERSION, CURRENT_SCHEMA_VERSION};
+use crate::store::{parse_state_schema_version, StateStore};
+use crate::time::timestamp_slug;
+use crate::workspace::{
+    backup_file_path, pre_migration_file_path, resolve_child_file, WorkspacePaths,
+};
+use atrium_core::state::validate_state;
+use atrium_core::CoreError;
+use atrium_security::{
+    create_encrypted_backup, random_bytes, BackupMetadata, EncryptedBackup, ENCRYPTED_BACKUP_FORMAT,
+};
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Finalidade do snapshot de segurança criado antes de restaurar um backup.
+pub const PRE_RESTORE_SNAPSHOT_PURPOSE: &str = "pre-restore-safety-snapshot";
+/// Prefixo dos arquivos de backup manual em `backups/`.
+pub const BACKUP_FILE_PREFIX: &str = "atrium-backup-";
+/// Prefixo dos snapshots de segurança pré-restauração.
+pub const SAFETY_SNAPSHOT_PREFIX: &str = "safety-snapshot-pre-restore-";
+/// Prefixo dos backups automáticos pré-migração.
+pub const PRE_MIGRATION_PREFIX: &str = "pre-migration-";
+/// Sufixo de todos os arquivos de backup.
+pub const BACKUP_SUFFIX: &str = ".atrium-backup";
+
+/// Metadados de um arquivo de backup atualmente no disco.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupFileInfo {
+    /// Nome do arquivo no diretório de backups.
+    pub file_name: String,
+    /// Tamanho em bytes.
+    pub size_bytes: u64,
+}
+
+/// Resultado de criar/gravar um arquivo de backup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupFileRecord {
+    /// Nome do arquivo gravado.
+    pub file_name: String,
+    /// Caminho absoluto do arquivo gravado.
+    pub path: PathBuf,
+    /// Instante de criação (`createdAt`).
+    pub created_at: String,
+    /// Checksum SHA-256 hex do texto puro do estado.
+    pub checksum: Option<String>,
+    /// Payload cifrado completo.
+    pub payload: EncryptedBackup,
+}
+
+/// Resultado de uma restauração bem-sucedida.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreOutcome {
+    /// Nova revisão gravada no estado restaurado.
+    pub revision: String,
+    /// Instante da gravação do estado restaurado.
+    pub updated_at: String,
+    /// Versão de schema final (12).
+    pub schema_version: u32,
+    /// Versão de dados final (12).
+    pub data_version: u32,
+    /// Schema de origem quando o backup precisou ser migrado.
+    pub migrated_from: Option<u32>,
+    /// Nome do snapshot de segurança criado antes da restauração.
+    pub safety_snapshot: Option<String>,
+}
+
+fn hex_suffix(bytes: usize) -> String {
+    random_bytes(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn unique_backup_name(directory: &Path, base: &str) -> String {
+    if !directory.join(base).exists() {
+        return base.to_string();
+    }
+    let stem = base.strip_suffix(BACKUP_SUFFIX).unwrap_or(base);
+    format!("{stem}-{}{BACKUP_SUFFIX}", hex_suffix(4))
+}
+
+/// Grava o backup automático pré-migração contendo o envelope bruto do estado
+/// anterior (`pre-migration-<timestamp>.atrium-backup`, 0600, atômico).
+pub(crate) fn write_pre_migration_envelope(
+    paths: &WorkspacePaths,
+    envelope_value: &Value,
+    now_iso: &str,
+) -> Result<PathBuf> {
+    let directory = paths.ensure_pre_migration_dir()?;
+    let base = format!(
+        "{PRE_MIGRATION_PREFIX}{}{BACKUP_SUFFIX}",
+        timestamp_slug(now_iso)
+    );
+    let file_name = unique_backup_name(&directory, &base);
+    let target = directory.join(&file_name);
+    atomic_write_json_pretty(&target, envelope_value)?;
+    Ok(target)
+}
+
+/// Converte um nome de arquivo de backup em caminho dentro de `backups/`.
+fn backup_path_in(paths: &WorkspacePaths, file_name: &str) -> Result<PathBuf> {
+    backup_file_path(paths, file_name)
+}
+
+fn read_backup_file_text(store: &StateStore, path: &Path, label: &str) -> Result<String> {
+    match store.read_limited_text(path, store.limits().max_backup_bytes)? {
+        Some(text) => Ok(text),
+        None => Err(StorageError::BackupNotFound(label.to_string())),
+    }
+}
+
+impl StateStore {
+    fn build_backup_payload_at(
+        &self,
+        state: &Value,
+        created_at: &str,
+        created_by: &str,
+        purpose: Option<&str>,
+        source_revision: Option<&str>,
+    ) -> Result<EncryptedBackup> {
+        let plaintext = serde_json::to_vec(state).map_err(|error| {
+            StorageError::InvalidState(format!("Falha ao serializar o estado do backup: {error}"))
+        })?;
+        create_encrypted_backup(
+            &self.key,
+            &plaintext,
+            BackupMetadata {
+                created_at: created_at.to_string(),
+                created_by: created_by.to_string(),
+                app_version: self.app_version.clone(),
+                workspace_id: self.paths().workspace_id().to_string(),
+                purpose: purpose.map(str::to_string),
+                source_revision: source_revision.map(str::to_string),
+            },
+        )
+        .map_err(StorageError::from_backup_security)
+    }
+
+    /// Monta o payload `.atrium-backup` para um estado sem gravar em disco
+    /// (usado por rotas HTTP que devolvem `backupData`).
+    pub fn build_backup_payload(
+        &self,
+        state: &Value,
+        created_by: &str,
+        purpose: Option<&str>,
+        source_revision: Option<&str>,
+    ) -> Result<EncryptedBackup> {
+        let created_at = self.now_iso();
+        self.build_backup_payload_at(state, &created_at, created_by, purpose, source_revision)
+    }
+
+    fn write_backup_record(
+        &self,
+        directory: &Path,
+        file_name: &str,
+        payload: &EncryptedBackup,
+    ) -> Result<BackupFileRecord> {
+        let target = directory.join(file_name);
+        let value = serde_json::to_value(payload).map_err(|error| {
+            StorageError::InvalidState(format!("Falha ao serializar backup: {error}"))
+        })?;
+        atomic_write_json_pretty(&target, &value)?;
+        Ok(BackupFileRecord {
+            file_name: file_name.to_string(),
+            path: target,
+            created_at: payload.created_at.clone(),
+            checksum: payload.checksum.clone(),
+            payload: payload.clone(),
+        })
+    }
+
+    /// Cria um backup manual do estado atual em `backups/`.
+    ///
+    /// Em instalação nova (`NEW_INSTALL`) usa o estado vazio oficial
+    /// (estado vazio de backup oficial do Senda). Em modo de recuperação/schema futuro a
+    /// criação é recusada com 423.
+    pub fn create_backup(&self, created_by: &str) -> Result<BackupFileRecord> {
+        let _guard = self.lock_mutation()?;
+        let health = self.health()?;
+        if health.is_write_blocked() {
+            return Err(StorageError::RecoveryRequired(Box::new(
+                health.recovery_details.unwrap_or_default(),
+            )));
+        }
+        let state = match self.read_current_envelope_locked()? {
+            Some(current) => current.state,
+            None => self.empty_backup_state()?,
+        };
+        let now_iso = self.now_iso();
+        let payload = self.build_backup_payload_at(&state, &now_iso, created_by, None, None)?;
+        let directory = self.paths().ensure_backups_dir()?;
+        let base = format!(
+            "{BACKUP_FILE_PREFIX}{}{BACKUP_SUFFIX}",
+            timestamp_slug(&now_iso)
+        );
+        let file_name = unique_backup_name(&directory, &base);
+        self.write_backup_record(&directory, &file_name, &payload)
+    }
+
+    fn create_safety_snapshot_locked(
+        &self,
+        state: &Value,
+        created_by: &str,
+        source_revision: &str,
+        now_iso: &str,
+    ) -> Result<BackupFileRecord> {
+        let payload = self.build_backup_payload_at(
+            state,
+            now_iso,
+            created_by,
+            Some(PRE_RESTORE_SNAPSHOT_PURPOSE),
+            Some(source_revision),
+        )?;
+        let directory = self.paths().ensure_backups_dir()?;
+        let base = format!(
+            "{SAFETY_SNAPSHOT_PREFIX}{}-{}{BACKUP_SUFFIX}",
+            timestamp_slug(now_iso),
+            hex_suffix(4)
+        );
+        let file_name = unique_backup_name(&directory, &base);
+        self.write_backup_record(&directory, &file_name, &payload)
+    }
+
+    /// Lista backups (`.atrium-backup`, incluindo snapshots de segurança)
+    /// presentes em `backups/`, ordenados por nome.
+    pub fn list_backups(&self) -> Result<Vec<BackupFileInfo>> {
+        let files = list_files_with_suffix(&self.paths().backups_dir(), BACKUP_SUFFIX)?;
+        Ok(files
+            .into_iter()
+            .map(|(file_name, size_bytes)| BackupFileInfo {
+                file_name,
+                size_bytes,
+            })
+            .collect())
+    }
+
+    /// Lista backups automáticos pré-migração em `migrations/pre-migration/`.
+    pub fn list_pre_migration_backups(&self) -> Result<Vec<BackupFileInfo>> {
+        let files = list_files_with_suffix(&self.paths().pre_migration_dir(), BACKUP_SUFFIX)?;
+        Ok(files
+            .into_iter()
+            .map(|(file_name, size_bytes)| BackupFileInfo {
+                file_name,
+                size_bytes,
+            })
+            .collect())
+    }
+
+    /// Lê e valida a forma de um arquivo `.atrium-backup` em `backups/`.
+    pub fn read_backup_file(&self, file_name: &str) -> Result<BackupFileRecord> {
+        let path = backup_path_in(self.paths(), file_name)?;
+        let text = read_backup_file_text(self, &path, file_name)?;
+        let payload =
+            EncryptedBackup::parse_json(&text).map_err(StorageError::from_backup_security)?;
+        Ok(BackupFileRecord {
+            file_name: file_name.to_string(),
+            path,
+            created_at: payload.created_at.clone(),
+            checksum: payload.checksum.clone(),
+            payload,
+        })
+    }
+
+    /// Restaura um backup a partir do texto JSON do arquivo.
+    pub fn restore_backup_text(&self, backup_json: &str, actor: &str) -> Result<RestoreOutcome> {
+        if backup_json.len() > self.limits().max_backup_bytes {
+            return Err(StorageError::PayloadTooLarge {
+                limit_bytes: self.limits().max_backup_bytes,
+            });
+        }
+        let payload =
+            EncryptedBackup::parse_json(backup_json).map_err(StorageError::from_backup_security)?;
+        self.restore_backup_payload(&payload, actor)
+    }
+
+    /// Restaura um backup já parseado (`backupData` de rota HTTP).
+    ///
+    /// Valida estrutura, formatação, vínculo de escritório, decifragem,
+    /// checksum, schema (futuro ⇒ 422) e migração **antes** de qualquer
+    /// escrita; depois serializa snapshot pré-restauração (se há estado
+    /// atual) e grava atomicamente com revisão otimista.
+    pub fn restore_backup_payload(
+        &self,
+        backup: &EncryptedBackup,
+        actor: &str,
+    ) -> Result<RestoreOutcome> {
+        let plaintext = backup
+            .decrypt(&self.key, Some(self.paths().workspace_id()))
+            .map_err(StorageError::from_backup_security)?;
+        let value: Value = serde_json::from_slice(&plaintext).map_err(|_| {
+            StorageError::backup(
+                "Falha ao descriptografar o backup. Verifique se a chave do escritório é a mesma.",
+            )
+        })?;
+        let now_iso = self.now_iso();
+        let (restored_state, migrated_from) = self.validate_backup_state(&value, &now_iso, None)?;
+        self.restore_validated_state(restored_state, migrated_from, actor)
+    }
+
+    /// Restaura um arquivo `.atrium-backup` de `backups/`.
+    pub fn restore_backup_file(&self, file_name: &str, actor: &str) -> Result<RestoreOutcome> {
+        let path = backup_path_in(self.paths(), file_name)?;
+        let text = read_backup_file_text(self, &path, file_name)?;
+        self.restore_backup_text(&text, actor)
+    }
+
+    /// Restaura um backup pré-migração de `migrations/pre-migration/`.
+    ///
+    /// Aceita o envelope cifrado bruto gravado no boot (schema antigo,
+    /// migrado de volta ao schema corrente) ou um `.atrium-backup` padrão
+    /// (validando workspace/checksum). Cria snapshot de segurança do estado
+    /// atual antes de gravar.
+    pub fn restore_pre_migration_backup(
+        &self,
+        file_name: &str,
+        actor: &str,
+    ) -> Result<RestoreOutcome> {
+        let path = pre_migration_file_path(self.paths(), file_name)?;
+        let Some(text) = self.read_limited_text(&path, self.limits().max_backup_bytes)? else {
+            return Err(StorageError::BackupNotFound(file_name.to_string()));
+        };
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|_| StorageError::backup("Formato de arquivo de backup inválido."))?;
+        if let Some(format) = value.get("format").and_then(Value::as_str) {
+            if format == ENCRYPTED_BACKUP_FORMAT {
+                let payload = EncryptedBackup::parse_json(&text)
+                    .map_err(StorageError::from_backup_security)?;
+                return self.restore_backup_payload(&payload, actor);
+            }
+        }
+        let (envelope, state_value) = self.parse_pre_migration_value(&value)?;
+        let now_iso = self.now_iso();
+        let (restored_state, migrated_from) = self.validate_backup_state(
+            &state_value,
+            &now_iso,
+            Some(envelope.declared_schema_version()),
+        )?;
+        self.restore_validated_state(restored_state, migrated_from, actor)
+    }
+
+    /// Valida schema/migração do estado contido em um backup.
+    fn validate_backup_state(
+        &self,
+        value: &Value,
+        now_iso: &str,
+        declared_schema_version: Option<u32>,
+    ) -> Result<(Value, Option<u32>)> {
+        if let Some(declared) = declared_schema_version {
+            if declared > CURRENT_SCHEMA_VERSION {
+                return Err(StorageError::FutureSchema {
+                    found: declared,
+                    current: CURRENT_SCHEMA_VERSION,
+                });
+            }
+        }
+        let payload_version = match parse_state_schema_version(value) {
+            Ok(version) => version,
+            Err(message) => {
+                return Err(StorageError::backup(format!(
+                    "O estado contido no backup é inválido: {message}"
+                )));
+            }
+        };
+        if payload_version > CURRENT_SCHEMA_VERSION {
+            return Err(StorageError::FutureSchema {
+                found: payload_version,
+                current: CURRENT_SCHEMA_VERSION,
+            });
+        }
+        let mut state = value.clone();
+        let mut migrated_from = None;
+        if payload_version < CURRENT_SCHEMA_VERSION {
+            match run_state_migrations(&state, &self.app_version, now_iso) {
+                Ok(outcome) => {
+                    migrated_from = Some(outcome.from_version);
+                    state = outcome.state;
+                }
+                Err(error) => {
+                    return Err(StorageError::backup(format!(
+                        "O estado contido no backup não pôde ser migrado: {error}"
+                    )));
+                }
+            }
+        }
+        if let Err(error) = validate_state(&state, Some(CURRENT_SCHEMA_VERSION)) {
+            return match error {
+                CoreError::FutureSchema { found, current } => {
+                    Err(StorageError::FutureSchema { found, current })
+                }
+                other => Err(StorageError::backup(format!(
+                    "O estado contido no backup é inválido: {other}"
+                ))),
+            };
+        }
+        Ok((state, migrated_from))
+    }
+
+    /// Seção crítica de restauração: lê estado atual, cria snapshot de
+    /// segurança e grava atomicamente com a revisão capturada dentro da fila.
+    fn restore_validated_state(
+        &self,
+        restored_state: Value,
+        migrated_from: Option<u32>,
+        actor: &str,
+    ) -> Result<RestoreOutcome> {
+        let _guard = self.lock_mutation()?;
+        let health = self.health()?;
+        let current = if health.is_write_blocked() {
+            None
+        } else {
+            match self.read_current_envelope_locked() {
+                Ok(value) => value,
+                Err(StorageError::StateUnreadable) => {
+                    let now_iso = self.now_iso();
+                    let raw = fs::read_to_string(self.paths().app_state_file()).unwrap_or_default();
+                    let details = self.quarantine_state_locked(
+                        &raw,
+                        reasons::DECRYPTION_ERROR,
+                        Some("O estado criptografado não pôde ser aberto.".to_string()),
+                        &now_iso,
+                    )?;
+                    self.set_health_recovery(details)?;
+                    None
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        let now_iso = self.now_iso();
+        let safety_snapshot = if let Some(current_ref) = current.as_ref() {
+            let record = self.create_safety_snapshot_locked(
+                &current_ref.state,
+                actor,
+                &current_ref.revision,
+                &now_iso,
+            )?;
+            Some(record.file_name)
+        } else {
+            None
+        };
+        let expected_revision = current
+            .as_ref()
+            .map(|current_ref| current_ref.revision.clone());
+        let persisted = self.save_locked(&restored_state, expected_revision.as_deref(), true)?;
+        Ok(RestoreOutcome {
+            revision: persisted.outcome.revision,
+            updated_at: persisted.outcome.updated_at,
+            schema_version: CURRENT_SCHEMA_VERSION,
+            data_version: CURRENT_DATA_VERSION,
+            migrated_from,
+            safety_snapshot,
+        })
+    }
+}
+
+/// Resolve um arquivo de backup pré-migração por nome (utilitário público).
+pub fn pre_migration_path(paths: &WorkspacePaths, file_name: &str) -> Result<PathBuf> {
+    pre_migration_file_path(paths, file_name)
+}
+
+/// Resolve um arquivo de backup por nome (utilitário público).
+pub fn backup_path(paths: &WorkspacePaths, file_name: &str) -> Result<PathBuf> {
+    backup_file_path(paths, file_name)
+}
+
+/// Resolve um arquivo de recuperação por nome (utilitário público).
+pub fn recovery_path(paths: &WorkspacePaths, file_name: &str) -> Result<PathBuf> {
+    crate::workspace::recovery_file_path(paths, file_name)
+}
+
+/// Resolve qualquer arquivo filho direto de um diretório (utilitário).
+pub fn child_file(directory: &Path, file_name: &str) -> Result<PathBuf> {
+    resolve_child_file(directory, file_name)
+}
