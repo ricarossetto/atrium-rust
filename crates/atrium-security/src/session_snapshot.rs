@@ -9,10 +9,13 @@
 //! - teto rígido de sessões ([`MAX_SNAPSHOT_SESSIONS`]) e dispositivos
 //!   ([`MAX_SNAPSHOT_TRUSTED_DEVICES`]) conferido no cabeçalho E durante a
 //!   desserialização (via visitor limitado);
-//! - vínculo de `workspaceId` conferido no cabeçalho, no payload decifrado e
-//!   em cada sessão/dispositivo restaurado;
-//! - sessões expiradas/ociosas e dispositivos vencidos descartados na
-//!   hidratação, com retenção global de [`TRUSTED_DEVICES_MAX`] dispositivos;
+//! - vínculo de `workspaceId` conferido com precedência estrita antes de erros
+//!   de formato (no cabeçalho pré-decifragem, no payload pós-decifragem e em
+//!   todas as entradas);
+//! - sessões expiradas/ociosas/corrompidas/duplicadas e dispositivos
+//!   vencidos/corrompidos/duplicados descartados seletivamente na hidratação
+//!   (mantendo `WorkspaceMismatch`, AEAD e cabeçalho fail-closed), com
+//!   retenção global de [`TRUSTED_DEVICES_MAX`] dispositivos;
 //! - texto puro JSON e campos intermediários sensíveis zerados em memória.
 
 use crate::crypto::{
@@ -24,7 +27,7 @@ use crate::domain_token::{
 use crate::error::{Result, SecurityError};
 use crate::session::{
     retain_trusted_devices, Session, SessionStore, TrustedDevice, SESSION_MAX_AGE_MS,
-    TRUSTED_DEVICES_MAX,
+    TRUSTED_DEVICES_MAX, TRUSTED_DEVICE_MAX_AGE_MS,
 };
 use crate::tokens::constant_time_eq_str;
 use serde::de::{self, DeserializeSeed, SeqAccess, Visitor};
@@ -38,8 +41,19 @@ use zeroize::{Zeroize, Zeroizing};
 pub const SESSIONS_SNAPSHOT_VERSION: u32 = 1;
 /// Schema do envelope e do payload decifrado de snapshot de sessões.
 pub const SESSIONS_SNAPSHOT_SCHEMA: &str = "atrium-sessions-snapshot-v1";
-/// Limite máximo do JSON do envelope e do plaintext (4 MiB).
+/// Limite máximo do JSON do envelope (4 MiB).
 pub const MAX_SNAPSHOT_BYTES: usize = 4 * 1024 * 1024;
+/// Reserva máxima para o cabeçalho JSON externo, `iv` e `tag`.
+const MAX_SNAPSHOT_HEADER_OVERHEAD_BYTES: usize = 1024;
+/// Limite máximo do `ciphertext` em base64 (alinhado para múltiplo de 4),
+/// garantindo que o envelope JSON serializado nunca ultrapasse
+/// [`MAX_SNAPSHOT_BYTES`].
+pub const MAX_SNAPSHOT_CIPHERTEXT_BASE64_BYTES: usize =
+    (MAX_SNAPSHOT_BYTES - MAX_SNAPSHOT_HEADER_OVERHEAD_BYTES) & !3;
+/// Limite máximo do plaintext JSON antes da cifra e expansão base64 (~3 MiB),
+/// garantindo que toda saída `Ok` de [`seal_sessions_snapshot`] caiba em
+/// [`MAX_SNAPSHOT_BYTES`] após serialização JSON.
+pub const MAX_SNAPSHOT_PLAINTEXT_BYTES: usize = (MAX_SNAPSHOT_CIPHERTEXT_BASE64_BYTES / 4) * 3;
 /// Limite máximo de sessões permitidas em um snapshot.
 pub const MAX_SNAPSHOT_SESSIONS: usize = 1024;
 /// Limite máximo de dispositivos confiáveis lidos antes da retenção global.
@@ -104,8 +118,7 @@ impl SessionsSnapshotEnvelope {
         {
             return Err(SecurityError::InvalidEnvelope);
         }
-        let max_ciphertext_b64_len = MAX_SNAPSHOT_BYTES.div_ceil(3).saturating_mul(4);
-        if self.encrypted.ciphertext.len() > max_ciphertext_b64_len
+        if self.encrypted.ciphertext.len() > MAX_SNAPSHOT_CIPHERTEXT_BASE64_BYTES
             || self.encrypted.iv.len() > 32
             || self.encrypted.tag.len() > 32
         {
@@ -149,9 +162,9 @@ pub struct OpenedSessionsSnapshot {
     pub sessions: SessionStore,
     /// Dispositivos confiáveis válidos (limitados a [`TRUSTED_DEVICES_MAX`]).
     pub trusted_devices: Vec<TrustedDevice>,
-    /// Sessões descartadas (expiradas ou ociosas).
+    /// Sessões descartadas (expiradas, ociosas, corrompidas ou duplicadas).
     pub discarded_sessions: usize,
-    /// Dispositivos descartados (expirados ou além da cota global).
+    /// Dispositivos descartados (expirados, corrompidos, duplicados ou além da cota global).
     pub discarded_trusted_devices: usize,
 }
 
@@ -404,6 +417,11 @@ fn validate_session_entry(
     {
         return Err(SecurityError::InvalidEnvelope);
     }
+    if let Some(step_up_at) = session.step_up_at_ms {
+        if step_up_at < session.created_at_ms || step_up_at > now_ms || step_up_at > MAX_SAFE_MS {
+            return Err(SecurityError::InvalidEnvelope);
+        }
+    }
     Ok(())
 }
 
@@ -426,32 +444,44 @@ fn validate_trusted_device(
         || device.created_at_ms > now_ms
         || device.expires_at_ms <= device.created_at_ms
         || device.expires_at_ms > MAX_SAFE_MS
+        || device.expires_at_ms.saturating_sub(device.created_at_ms) > TRUSTED_DEVICE_MAX_AGE_MS
     {
         return Err(SecurityError::InvalidEnvelope);
     }
     Ok(())
 }
 
-/// Sela sessões ativas e dispositivos confiáveis em envelope AES-256-GCM
-/// vinculado a `workspace_id`.
-///
-/// Sessões expiradas/ociosas e dispositivos vencidos são descartados antes de
-/// selar; qualquer entrada pertencente a outro workspace ou acima dos tetos
-/// falha fechado.
-pub fn seal_sessions_snapshot(
+fn seal_sessions_snapshot_inner(
     key: &EncryptionKey,
     workspace_id: &str,
     sessions: &SessionStore,
     trusted_devices: &[TrustedDevice],
     now_ms: u64,
-) -> Result<SessionsSnapshotEnvelope> {
+) -> Result<(SessionsSnapshotEnvelope, Vec<u8>)> {
     let workspace_id = validate_workspace_id(workspace_id)?;
     validate_now_ms(now_ms)?;
 
-    let raw_sessions = sessions.snapshot();
-    if raw_sessions.len() > MAX_SNAPSHOT_SESSIONS.saturating_mul(4) {
+    // Checagem O(1) antes de clonar toda a loja de sessões.
+    if sessions.len() > MAX_SNAPSHOT_SESSIONS.saturating_mul(4) {
         return Err(SecurityError::InvalidEnvelope);
     }
+    if trusted_devices.len() > MAX_SNAPSHOT_TRUSTED_DEVICES {
+        return Err(SecurityError::InvalidEnvelope);
+    }
+
+    let raw_sessions = sessions.snapshot();
+    // Precedência estrita de WorkspaceMismatch antes de erros de formato.
+    for (_, session) in &raw_sessions {
+        if !constant_time_eq_str(&session.workspace_id, &workspace_id) {
+            return Err(SecurityError::WorkspaceMismatch);
+        }
+    }
+    for device in trusted_devices {
+        if !constant_time_eq_str(&device.workspace_id, &workspace_id) {
+            return Err(SecurityError::WorkspaceMismatch);
+        }
+    }
+
     let mut wire_sessions = Vec::new();
     let mut seen_keys = HashSet::new();
     for (key_hash, session) in raw_sessions {
@@ -470,9 +500,6 @@ pub fn seal_sessions_snapshot(
         }
     }
 
-    if trusted_devices.len() > MAX_SNAPSHOT_TRUSTED_DEVICES {
-        return Err(SecurityError::InvalidEnvelope);
-    }
     let mut active_devices = Vec::new();
     let mut seen_device_hashes = HashSet::new();
     for device in trusted_devices {
@@ -501,7 +528,7 @@ pub fn seal_sessions_snapshot(
     };
     let plaintext =
         Zeroizing::new(serde_json::to_vec(&payload).map_err(|_| SecurityError::InvalidEnvelope)?);
-    if plaintext.len() > MAX_SNAPSHOT_BYTES {
+    if plaintext.len() > MAX_SNAPSHOT_PLAINTEXT_BYTES {
         return Err(SecurityError::InvalidEnvelope);
     }
 
@@ -516,7 +543,26 @@ pub fn seal_sessions_snapshot(
         trusted_device_count,
         encrypted,
     };
-    envelope.validate_header()?;
+    let encoded = envelope.to_json_bytes()?;
+    Ok((envelope, encoded))
+}
+
+/// Sela sessões ativas e dispositivos confiáveis em envelope AES-256-GCM
+/// vinculado a `workspace_id`.
+///
+/// Sessões expiradas/ociosas e dispositivos vencidos são descartados antes de
+/// selar; qualquer entrada pertencente a outro workspace, estruturalmente
+/// inválida ou acima dos tetos (incluindo [`MAX_SNAPSHOT_BYTES`] após
+/// serialização JSON) falha fechado.
+pub fn seal_sessions_snapshot(
+    key: &EncryptionKey,
+    workspace_id: &str,
+    sessions: &SessionStore,
+    trusted_devices: &[TrustedDevice],
+    now_ms: u64,
+) -> Result<SessionsSnapshotEnvelope> {
+    let (envelope, _encoded) =
+        seal_sessions_snapshot_inner(key, workspace_id, sessions, trusted_devices, now_ms)?;
     Ok(envelope)
 }
 
@@ -529,11 +575,18 @@ pub fn seal_sessions_snapshot_bytes(
     trusted_devices: &[TrustedDevice],
     now_ms: u64,
 ) -> Result<Vec<u8>> {
-    seal_sessions_snapshot(key, workspace_id, sessions, trusted_devices, now_ms)?.to_json_bytes()
+    let (_envelope, encoded) =
+        seal_sessions_snapshot_inner(key, workspace_id, sessions, trusted_devices, now_ms)?;
+    Ok(encoded)
 }
 
-/// Abre um envelope de snapshot validando cabeçalho, workspace (no cabeçalho,
-/// no payload e em cada item), tetos, integridade AES-256-GCM e expiração.
+/// Abre um envelope de snapshot validando `workspaceId` com precedência
+/// estrita (cabeçalho, payload e todas as entradas), cabeçalho, tetos e
+/// integridade AES-256-GCM.
+///
+/// Sessões expiradas/ociosas/corrompidas/duplicadas e dispositivos
+/// vencidos/corrompidos/duplicados são descartados seletivamente sem derrubar
+/// as entradas válidas do mesmo workspace.
 pub fn open_sessions_snapshot(
     envelope: &SessionsSnapshotEnvelope,
     key: &EncryptionKey,
@@ -542,27 +595,41 @@ pub fn open_sessions_snapshot(
 ) -> Result<OpenedSessionsSnapshot> {
     let expected_workspace = validate_workspace_id(expected_workspace_id)?;
     validate_now_ms(now_ms)?;
-    envelope.validate_header()?;
 
+    // Precedência estrita de WorkspaceMismatch antes de erros de formato do cabeçalho.
     if !constant_time_eq_str(&envelope.workspace_id, &expected_workspace) {
         return Err(SecurityError::WorkspaceMismatch);
     }
+    envelope.validate_header()?;
     if envelope.created_at_ms > now_ms {
         return Err(SecurityError::InvalidEnvelope);
     }
 
     let plaintext = Zeroizing::new(decrypt_bytes(key, &envelope.encrypted)?);
-    if plaintext.len() > MAX_SNAPSHOT_BYTES {
+    if plaintext.len() > MAX_SNAPSHOT_PLAINTEXT_BYTES {
         return Err(SecurityError::InvalidEnvelope);
     }
 
     let payload: WireSnapshotPayload =
         serde_json::from_slice(&plaintext).map_err(|_| SecurityError::InvalidEnvelope)?;
-    if payload.schema != SESSIONS_SNAPSHOT_SCHEMA {
-        return Err(SecurityError::InvalidEnvelope);
-    }
+    // Precedência estrita de WorkspaceMismatch no payload e em todas as entradas
+    // antes de schema, contagens ou erros estruturais individuais.
     if !constant_time_eq_str(&payload.workspace_id, &expected_workspace) {
         return Err(SecurityError::WorkspaceMismatch);
+    }
+    for entry in &payload.sessions {
+        if !constant_time_eq_str(&entry.session.workspace_id, &expected_workspace) {
+            return Err(SecurityError::WorkspaceMismatch);
+        }
+    }
+    for wire_device in &payload.trusted_devices {
+        if !constant_time_eq_str(&wire_device.workspace_id, &expected_workspace) {
+            return Err(SecurityError::WorkspaceMismatch);
+        }
+    }
+
+    if payload.schema != SESSIONS_SNAPSHOT_SCHEMA {
+        return Err(SecurityError::InvalidEnvelope);
     }
     if payload.created_at_ms != envelope.created_at_ms
         || payload.sessions.len() != envelope.session_count
@@ -577,15 +644,14 @@ pub fn open_sessions_snapshot(
     for mut entry in payload.sessions {
         let key_hash = std::mem::take(&mut entry.key_hash);
         let session = entry.session.take_into_session();
-        validate_session_entry(&key_hash, &session, &expected_workspace, now_ms)?;
-        if !seen_session_keys.insert(key_hash.clone()) {
-            return Err(SecurityError::InvalidEnvelope);
-        }
-        if session.is_valid_at(now_ms) {
-            valid_sessions.push((key_hash, session));
-        } else {
+        if validate_session_entry(&key_hash, &session, &expected_workspace, now_ms).is_err()
+            || !seen_session_keys.insert(key_hash.clone())
+            || !session.is_valid_at(now_ms)
+        {
             discarded_sessions = discarded_sessions.saturating_add(1);
+            continue;
         }
+        valid_sessions.push((key_hash, session));
     }
     let mut store = SessionStore::new();
     let _restored = store.restore_snapshot(valid_sessions, now_ms);
@@ -595,9 +661,10 @@ pub fn open_sessions_snapshot(
     let mut devices = Vec::new();
     for mut wire_device in payload.trusted_devices {
         let device = wire_device.take_into_device();
-        validate_trusted_device(&device, &expected_workspace, now_ms)?;
-        if !seen_device_hashes.insert(device.token_hash.clone()) {
-            return Err(SecurityError::InvalidEnvelope);
+        if validate_trusted_device(&device, &expected_workspace, now_ms).is_err()
+            || !seen_device_hashes.insert(device.token_hash.clone())
+        {
+            continue;
         }
         devices.push(device);
     }
@@ -616,13 +683,20 @@ pub fn open_sessions_snapshot(
 }
 
 /// Abre o snapshot diretamente dos bytes JSON, aplicando [`MAX_SNAPSHOT_BYTES`]
-/// antes de decifrar ou desserializar.
+/// antes do parse JSON e preservando a precedência de
+/// [`SecurityError::WorkspaceMismatch`] antes de erros de formato do cabeçalho.
 pub fn open_sessions_snapshot_bytes(
     bytes: &[u8],
     key: &EncryptionKey,
     expected_workspace_id: &str,
     now_ms: u64,
 ) -> Result<OpenedSessionsSnapshot> {
-    let envelope = SessionsSnapshotEnvelope::from_json_bytes(bytes)?;
-    open_sessions_snapshot(&envelope, key, expected_workspace_id, now_ms)
+    let expected_workspace = validate_workspace_id(expected_workspace_id)?;
+    validate_now_ms(now_ms)?;
+    if bytes.is_empty() || bytes.len() > MAX_SNAPSHOT_BYTES {
+        return Err(SecurityError::InvalidEnvelope);
+    }
+    let envelope: SessionsSnapshotEnvelope =
+        serde_json::from_slice(bytes).map_err(|_| SecurityError::InvalidEnvelope)?;
+    open_sessions_snapshot(&envelope, key, &expected_workspace, now_ms)
 }

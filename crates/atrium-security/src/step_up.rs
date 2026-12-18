@@ -11,7 +11,7 @@
 use crate::domain_token::{
     compute_expires_at, ensure_hmac_secret, is_exact_base64url_len, is_valid_timestamp_pair,
     sign_domain_token, validate_identifier, validate_now_ms, validate_session_id,
-    validate_workspace_id, verify_domain_token, REDACTED,
+    validate_workspace_id, verify_domain_token, MAX_SAFE_MS, REDACTED,
 };
 use crate::error::{Result, SecurityError};
 use crate::judicial_credentials::SecretString;
@@ -270,23 +270,33 @@ impl StepUpReplayCache {
     /// descartando vencidas e falhando fechado acima do teto.
     pub fn hydrate(entries: Vec<(String, u64)>, now_ms: u64) -> Result<Self> {
         validate_now_ms(now_ms)?;
-        let mut consumed = HashMap::new();
+        let mut consumed: HashMap<String, u64> = HashMap::new();
         for (nonce_hash, expires_at_ms) in entries {
             if !is_exact_base64url_len(&nonce_hash, 32) {
                 return Err(SecurityError::InvalidInput(
                     "Hash de nonce de step-up inválido.".into(),
                 ));
             }
-            if expires_at_ms > now_ms {
-                if consumed.len() >= MAX_STEP_UP_CONSUMED_ENTRIES
-                    && !consumed.contains_key(&nonce_hash)
-                {
-                    return Err(SecurityError::InvalidInput(
-                        "Cache anti-replay de step-up excede o limite permitido.".into(),
-                    ));
-                }
-                consumed.insert(nonce_hash, expires_at_ms);
+            if expires_at_ms <= now_ms {
+                continue;
             }
+            if expires_at_ms > MAX_SAFE_MS
+                || expires_at_ms.saturating_sub(now_ms) > STEP_UP_MAX_TTL_MS
+            {
+                return Err(SecurityError::InvalidInput(
+                    "Expiração de nonce de step-up fora do intervalo permitido.".into(),
+                ));
+            }
+            if consumed.len() >= MAX_STEP_UP_CONSUMED_ENTRIES && !consumed.contains_key(&nonce_hash)
+            {
+                return Err(SecurityError::InvalidInput(
+                    "Cache anti-replay de step-up excede o limite permitido.".into(),
+                ));
+            }
+            consumed
+                .entry(nonce_hash)
+                .and_modify(|existing| *existing = (*existing).max(expires_at_ms))
+                .or_insert(expires_at_ms);
         }
         Ok(Self { consumed })
     }

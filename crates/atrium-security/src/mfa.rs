@@ -13,8 +13,8 @@
 use crate::crypto::{decrypt_text, encrypt_text, AesGcmPayload, EncryptionKey};
 use crate::domain_token::{
     clear_and_zeroize_strings, compute_expires_at, ensure_hmac_secret, is_exact_base64url_len,
-    sign_domain_token, validate_identifier, validate_now_ms, validate_workspace_id,
-    verify_domain_token, REDACTED,
+    is_valid_timestamp_pair, sign_domain_token, validate_identifier, validate_now_ms,
+    validate_workspace_id, verify_domain_token, REDACTED,
 };
 use crate::error::{Result, SecurityError};
 use crate::judicial_credentials::{build_otpauth_uri, render_totp_qr_svg, SecretString};
@@ -93,6 +93,7 @@ struct MfaEnrollTokenPayload {
     user_id: String,
     workspace_id: String,
     nonce: String,
+    issued_at_ms: u64,
     expires_at_ms: u64,
 }
 
@@ -116,21 +117,25 @@ pub struct PendingMfaEnroll {
     workspace_id: String,
     encrypted_totp: AesGcmPayload,
     nonce_hash: String,
+    issued_at_ms: u64,
     expires_at_ms: u64,
     verification_attempts: u32,
 }
 
 impl PendingMfaEnroll {
     /// Reconstrói um desafio a partir de campos persistidos.
+    #[allow(clippy::too_many_arguments)]
     pub fn from_persisted(
         purpose: MfaEnrollPurpose,
         user_id: String,
         workspace_id: String,
         encrypted_totp: AesGcmPayload,
         nonce_hash: String,
+        issued_at_ms: u64,
         expires_at_ms: u64,
         verification_attempts: u32,
     ) -> Result<Self> {
+        let mut nonce_hash = Zeroizing::new(nonce_hash);
         let user_id = validate_identifier(&user_id, "Identificador de usuário")?;
         let workspace_id = validate_workspace_id(&workspace_id)?;
         if !is_exact_base64url_len(&nonce_hash, 32) {
@@ -138,13 +143,22 @@ impl PendingMfaEnroll {
                 "Hash de nonce de MFA inválido.".into(),
             ));
         }
+        validate_now_ms(issued_at_ms)?;
         validate_now_ms(expires_at_ms)?;
+        if expires_at_ms <= issued_at_ms
+            || expires_at_ms.saturating_sub(issued_at_ms) > MFA_ENROLL_TTL_MS
+        {
+            return Err(SecurityError::InvalidInput(
+                "Intervalo de validade do desafio de MFA inválido.".into(),
+            ));
+        }
         Ok(Self {
             purpose,
             user_id,
             workspace_id,
             encrypted_totp,
-            nonce_hash,
+            nonce_hash: std::mem::take(&mut *nonce_hash),
+            issued_at_ms,
             expires_at_ms,
             verification_attempts,
         })
@@ -173,6 +187,11 @@ impl PendingMfaEnroll {
     /// Hash SHA-256 base64url do nonce do desafio.
     pub fn nonce_hash(&self) -> &str {
         &self.nonce_hash
+    }
+
+    /// Emissão do desafio (ms Unix).
+    pub fn issued_at_ms(&self) -> u64 {
+        self.issued_at_ms
     }
 
     /// Expiração do desafio (ms Unix).
@@ -520,7 +539,7 @@ impl fmt::Display for MfaActivationResult {
 
 impl Serialize for MfaActivationResult {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        let mut state = serializer.serialize_struct("MfaActivationResult", 3)?;
+        let mut state = serializer.serialize_struct("MfaActivationResult", 4)?;
         state.serialize_field("recoveryCodes", REDACTED)?;
         state.serialize_field("recoveryCodesCount", &self.recovery_codes.len())?;
         state.serialize_field("lastUsedStep", &self.last_used_step)?;
@@ -562,6 +581,7 @@ fn create_pending_challenge(
         user_id: user_id.clone(),
         workspace_id: workspace_id.clone(),
         nonce: std::mem::take(&mut *nonce),
+        issued_at_ms: now_ms,
         expires_at_ms,
     };
     let enroll_token = sign_domain_token(session_secret, MFA_TOKEN_DOMAIN, &payload)?;
@@ -572,6 +592,7 @@ fn create_pending_challenge(
         workspace_id,
         encrypted_totp,
         nonce_hash,
+        issued_at_ms: now_ms,
         expires_at_ms,
         verification_attempts: 0,
     });
@@ -637,6 +658,8 @@ pub fn rotate_mfa_totp(
 ) -> Result<MfaEnrollChallenge> {
     ensure_hmac_secret(session_secret)?;
     validate_now_ms(now_ms)?;
+    let user_id = validate_identifier(user_id, "Identificador de usuário")?;
+    let workspace_id = validate_workspace_id(workspace_id)?;
     if !config.is_enabled() {
         return Err(SecurityError::AccountConflict(
             "MFA não está ativado nesta conta.".into(),
@@ -648,8 +671,8 @@ pub fn rotate_mfa_totp(
         &mut working,
         key,
         session_secret,
-        user_id,
-        workspace_id,
+        &user_id,
+        &workspace_id,
         account_label,
         issuer,
         MfaEnrollPurpose::Rotate,
@@ -708,9 +731,15 @@ pub fn confirm_mfa_enroll(
     let matches = payload.purpose == pending.purpose
         && constant_time_eq_str(&payload.user_id, &pending.user_id)
         && constant_time_eq_str(&payload.workspace_id, &pending.workspace_id)
+        && payload.issued_at_ms == pending.issued_at_ms
         && payload.expires_at_ms == pending.expires_at_ms
         && constant_time_eq_str(nonce_hash.as_str(), &pending.nonce_hash)
-        && now_ms < payload.expires_at_ms;
+        && is_valid_timestamp_pair(
+            payload.issued_at_ms,
+            payload.expires_at_ms,
+            MFA_ENROLL_TTL_MS,
+            now_ms,
+        );
     if !matches {
         return Err(SecurityError::Unauthenticated);
     }

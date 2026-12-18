@@ -491,14 +491,26 @@ fn mfa_expiracao_limite_de_tentativas_e_from_persisted() {
     }
     assert!(mfa.pending_enroll().is_none());
 
-    // PendingMfaEnroll::from_persisted valida hash e MfaConfig inconsistente.
+    // PendingMfaEnroll::from_persisted valida hash, janela de validade e MfaConfig inconsistente.
     assert!(PendingMfaEnroll::from_persisted(
         MfaEnrollPurpose::Activate,
         "usr-1".into(),
         WS_A.into(),
         atrium_security::encrypt_text(&key, &secret).unwrap(),
         "hash-curto".into(),
+        NOW_MS,
         NOW_MS + 60_000,
+        0,
+    )
+    .is_err());
+    assert!(PendingMfaEnroll::from_persisted(
+        MfaEnrollPurpose::Activate,
+        "usr-1".into(),
+        WS_A.into(),
+        atrium_security::encrypt_text(&key, &secret).unwrap(),
+        sha256_base64url(b"nonce-sintetico-mfa"),
+        NOW_MS,
+        NOW_MS + MFA_ENROLL_TTL_MS + 1,
         0,
     )
     .is_err());
@@ -1667,5 +1679,1250 @@ fn snapshot_cifrado_sessoes_e_dispositivos_limites_e_isolamento() {
     assert!(matches!(
         open_sessions_snapshot(&crafted_env, &key, WS_A, NOW_MS),
         Err(SecurityError::InvalidEnvelope)
+    ));
+}
+
+#[test]
+fn b1_revogacao_de_sessoes_isolada_por_workspace() {
+    let (catalog, mut ws_a) = setup_workspace();
+    let mut sessions = SessionStore::new();
+    let mut devices: Vec<TrustedDevice> = Vec::new();
+    let mut step_up_cache = StepUpReplayCache::new();
+
+    // Sessões homônimas em WS_B no mesmo SessionStore compartilhado.
+    let b_principal = sessions
+        .create(
+            new_session_for("usr-b-p", "titular.sintetico", WS_B),
+            NOW_MS,
+        )
+        .unwrap();
+    let b_manager = sessions
+        .create(new_session_for("usr-b-m", "gestor.sintetico", WS_B), NOW_MS)
+        .unwrap();
+    let b_assoc = sessions
+        .create(
+            new_session_for("usr-b-a", "associado.sintetico", WS_B),
+            NOW_MS,
+        )
+        .unwrap();
+    add_trusted_device(&mut devices, "associado.sintetico", WS_B, "UA/B", NOW_MS).unwrap();
+
+    // 1. revoke_all_for_user_in_workspace direto (inclusive except_token de WS_B).
+    let a_assoc_1 = sessions
+        .create(
+            new_session_for("usr-assoc", "associado.sintetico", WS_A),
+            NOW_MS,
+        )
+        .unwrap();
+    let a_assoc_2 = sessions
+        .create(
+            new_session_for("usr-assoc", "associado.sintetico", WS_A),
+            NOW_MS,
+        )
+        .unwrap();
+    let removed = sessions.revoke_all_for_user_in_workspace(
+        WS_A,
+        "associado.sintetico",
+        Some(&b_assoc.token),
+    );
+    assert_eq!(removed, 2);
+    assert!(sessions.authenticate(&a_assoc_1.token, NOW_MS).is_none());
+    assert!(sessions.authenticate(&a_assoc_2.token, NOW_MS).is_none());
+    assert!(sessions.authenticate(&b_assoc.token, NOW_MS).is_some());
+
+    // 2. change_password em WS_A não derruba WS_B.
+    let a_assoc_keep = sessions
+        .create(
+            new_session_for("usr-assoc", "associado.sintetico", WS_A),
+            NOW_MS,
+        )
+        .unwrap();
+    let a_assoc_drop = sessions
+        .create(
+            new_session_for("usr-assoc", "associado.sintetico", WS_A),
+            NOW_MS,
+        )
+        .unwrap();
+    let changed = ws_a
+        .change_password(
+            &mut sessions,
+            &mut devices,
+            PasswordChangeInput {
+                user_id: "usr-assoc",
+                current_password: ASSOC_PW,
+                new_password: NEW_PW,
+                keep_session_token: Some(&a_assoc_keep.token),
+            },
+            NOW_MS + 1000,
+        )
+        .unwrap();
+    assert_eq!(changed.revoked_sessions, 1);
+    assert_eq!(changed.revoked_trusted_devices, 0);
+    assert!(sessions
+        .authenticate(&a_assoc_keep.token, NOW_MS + 1000)
+        .is_some());
+    assert!(sessions
+        .authenticate(&a_assoc_drop.token, NOW_MS + 1000)
+        .is_none());
+    assert!(sessions
+        .authenticate(&b_assoc.token, NOW_MS + 1000)
+        .is_some());
+
+    // 3. confirm_password_reset em WS_A não derruba WS_B.
+    let mut forgot = ws_a
+        .request_password_reset(
+            &SESSION_SECRET,
+            "associado@exemplo.test",
+            PASSWORD_RESET_DEFAULT_TTL_MS,
+            NOW_MS + 2000,
+        )
+        .unwrap();
+    let reset_token = forgot.take_issued_for_delivery().unwrap();
+    let reset = ws_a
+        .confirm_password_reset(
+            &mut sessions,
+            &mut devices,
+            &SESSION_SECRET,
+            reset_token.expose_token(),
+            "Resetada-Forte-2029!",
+            NOW_MS + 3000,
+        )
+        .unwrap();
+    assert_eq!(reset.revoked_sessions, 1);
+    assert!(sessions
+        .authenticate(&a_assoc_keep.token, NOW_MS + 3000)
+        .is_none());
+    assert!(sessions
+        .authenticate(&b_assoc.token, NOW_MS + 3000)
+        .is_some());
+
+    // 4. change_account_role em WS_A não derruba WS_B.
+    let a_assoc_role = sessions
+        .create(
+            new_session_for("usr-assoc", "associado.sintetico", WS_A),
+            NOW_MS + 3000,
+        )
+        .unwrap();
+    let role_res = ws_a
+        .change_account_role(
+            &catalog,
+            &mut sessions,
+            RoleChangeInput {
+                actor_user_id: "usr-manager",
+                target_user_id: "usr-assoc",
+                next_role: "collaborator",
+                next_office_role_id: "partner",
+                next_permission_overrides: &[],
+                next_member_kind: Some("lawyer"),
+            },
+            NOW_MS + 4000,
+        )
+        .unwrap();
+    assert_eq!(role_res.revoked_sessions, 1);
+    assert!(sessions
+        .authenticate(&a_assoc_role.token, NOW_MS + 4000)
+        .is_none());
+    assert!(sessions
+        .authenticate(&b_assoc.token, NOW_MS + 4000)
+        .is_some());
+
+    // 5. suspend_account em WS_A não derruba WS_B.
+    let a_assoc_susp = sessions
+        .create(
+            new_session_for("usr-assoc", "associado.sintetico", WS_A),
+            NOW_MS + 4000,
+        )
+        .unwrap();
+    let susp_res = ws_a
+        .suspend_account(
+            &catalog,
+            &mut sessions,
+            &mut devices,
+            "usr-manager",
+            "usr-assoc",
+            NOW_MS + 5000,
+        )
+        .unwrap();
+    assert_eq!(susp_res.revoked_sessions, 1);
+    assert!(sessions
+        .authenticate(&a_assoc_susp.token, NOW_MS + 5000)
+        .is_none());
+    assert!(sessions
+        .authenticate(&b_assoc.token, NOW_MS + 5000)
+        .is_some());
+    assert_eq!(devices.len(), 1);
+
+    // 6. transfer_ownership em WS_A não derruba titular nem gestor homônimos de WS_B.
+    let a_principal = sessions
+        .create(
+            new_session_for("usr-principal", "titular.sintetico", WS_A),
+            NOW_MS + 5000,
+        )
+        .unwrap();
+    let a_manager = sessions
+        .create(
+            new_session_for("usr-manager", "gestor.sintetico", WS_A),
+            NOW_MS + 5000,
+        )
+        .unwrap();
+    let principal_sid = SessionStore::key_for_token(&a_principal.token);
+    let step_up = issue_step_up_proof(
+        &SESSION_SECRET,
+        StepUpContext {
+            session_id: &principal_sid,
+            user_id: "usr-principal",
+            workspace_id: WS_A,
+            scope: StepUpScope::OfficeOwnership,
+        },
+        STEP_UP_RECOMMENDED_TTL_MS,
+        NOW_MS + 5000,
+    )
+    .unwrap();
+    let xfer = ws_a
+        .transfer_ownership(
+            &mut sessions,
+            &mut step_up_cache,
+            &SESSION_SECRET,
+            OwnershipTransferInput {
+                actor_user_id: "usr-principal",
+                actor_session_id: &principal_sid,
+                target_user_id: "usr-manager",
+                step_up_token: step_up.expose_token(),
+            },
+            NOW_MS + 6000,
+        )
+        .unwrap();
+    assert_eq!(xfer.revoked_sessions, 2);
+    assert!(sessions
+        .authenticate(&a_principal.token, NOW_MS + 6000)
+        .is_none());
+    assert!(sessions
+        .authenticate(&a_manager.token, NOW_MS + 6000)
+        .is_none());
+    assert!(sessions
+        .authenticate(&b_principal.token, NOW_MS + 6000)
+        .is_some());
+    assert!(sessions
+        .authenticate(&b_manager.token, NOW_MS + 6000)
+        .is_some());
+}
+
+#[test]
+fn b2_b3_b4_i3_snapshot_step_up_ttl_precedencia_limites_e_descarte_seletivo() {
+    use atrium_security::{encrypt_bytes, MAX_SAFE_JS_INTEGER, MAX_SNAPSHOT_PLAINTEXT_BYTES};
+
+    let key = key_a();
+
+    // B-2a: Session::step_up_valid_at falha fechado para step_up_at_ms futuro ou zero.
+    let mut store = SessionStore::new();
+    let created = store
+        .create(new_session_for("usr-1", "ana.sintetica", WS_A), NOW_MS)
+        .unwrap();
+    let mut future_step_up = created.session.clone();
+    future_step_up.step_up_at_ms = Some(u64::MAX);
+    assert!(!future_step_up.step_up_valid_at(NOW_MS));
+    future_step_up.step_up_at_ms = Some(NOW_MS + 1);
+    assert!(!future_step_up.step_up_valid_at(NOW_MS));
+    future_step_up.step_up_at_ms = Some(0);
+    assert!(!future_step_up.step_up_valid_at(NOW_MS));
+    future_step_up.step_up_at_ms = Some(NOW_MS);
+    assert!(future_step_up.step_up_valid_at(NOW_MS));
+
+    // B-2b: seal_sessions_snapshot recusa step_up_at_ms futuro (u64::MAX) e < created_at_ms.
+    for bad_step_up in [u64::MAX, NOW_MS + 1, NOW_MS - 1] {
+        let mut s = created.session.clone();
+        s.step_up_at_ms = Some(bad_step_up);
+        let mut bad_store = SessionStore::new();
+        bad_store.restore_snapshot(
+            vec![(SessionStore::key_for_token(&created.token), s)],
+            NOW_MS,
+        );
+        assert!(matches!(
+            seal_sessions_snapshot(&key, WS_A, &bad_store, &[], NOW_MS),
+            Err(SecurityError::InvalidEnvelope)
+        ));
+    }
+
+    // B-2c: seal_sessions_snapshot recusa TrustedDevice com TTL > 30 dias.
+    let (_, mut long_dev) =
+        atrium_security::create_trusted_device("ana.sintetica", WS_A, "UA/1", NOW_MS).unwrap();
+    long_dev.expires_at_ms = MAX_SAFE_JS_INTEGER as u64;
+    assert!(matches!(
+        seal_sessions_snapshot(&key, WS_A, &store, &[long_dev.clone()], NOW_MS),
+        Err(SecurityError::InvalidEnvelope)
+    ));
+    long_dev.expires_at_ms = NOW_MS + TRUSTED_DEVICE_MAX_AGE_MS + 1;
+    assert!(matches!(
+        seal_sessions_snapshot(&key, WS_A, &store, &[long_dev.clone()], NOW_MS),
+        Err(SecurityError::InvalidEnvelope)
+    ));
+
+    // B-3a: WorkspaceMismatch tem precedência antes de erros de versão/schema/algoritmo/header.
+    let valid_b_bytes =
+        seal_sessions_snapshot_bytes(&key, WS_B, &SessionStore::new(), &[], NOW_MS).unwrap();
+    for mutator in [
+        (|e: &mut SessionsSnapshotEnvelope| e.version = 99) as fn(&mut SessionsSnapshotEnvelope),
+        |e| e.schema = "schema-desconhecido".into(),
+        |e| e.algorithm = "chacha20".into(),
+        |e| e.created_at_ms = 0,
+        |e| e.session_count = MAX_SNAPSHOT_SESSIONS + 1,
+        |e| e.encrypted.ciphertext.clear(),
+    ] {
+        let mut bad_env: SessionsSnapshotEnvelope = serde_json::from_slice(&valid_b_bytes).unwrap();
+        mutator(&mut bad_env);
+        assert!(matches!(
+            open_sessions_snapshot(&bad_env, &key, WS_A, NOW_MS),
+            Err(SecurityError::WorkspaceMismatch)
+        ));
+        let bad_bytes = serde_json::to_vec(&bad_env).unwrap();
+        assert!(matches!(
+            open_sessions_snapshot_bytes(&bad_bytes, &key, WS_A, NOW_MS),
+            Err(SecurityError::WorkspaceMismatch)
+        ));
+    }
+
+    // B-3b: Pós-decifragem, payload de WS_B com schema inválido/contagem divergente -> WorkspaceMismatch.
+    let bad_payload_ws = serde_json::to_vec(&serde_json::json!({
+        "schema": "schema-errado",
+        "workspaceId": WS_B,
+        "createdAtMs": NOW_MS,
+        "sessions": [],
+        "trustedDevices": []
+    }))
+    .unwrap();
+    let forged_hdr = SessionsSnapshotEnvelope {
+        version: SESSIONS_SNAPSHOT_VERSION,
+        schema: SESSIONS_SNAPSHOT_SCHEMA.into(),
+        algorithm: "aes-256-gcm".into(),
+        workspace_id: WS_A.into(),
+        created_at_ms: NOW_MS,
+        session_count: 5,
+        trusted_device_count: 3,
+        encrypted: encrypt_bytes(&key, &bad_payload_ws).unwrap(),
+    };
+    assert!(matches!(
+        open_sessions_snapshot(&forged_hdr, &key, WS_A, NOW_MS),
+        Err(SecurityError::WorkspaceMismatch)
+    ));
+
+    // B-3c: Sessão 0 corrompida + sessão 1 de WS_B -> WorkspaceMismatch (e idem em seal).
+    let mixed_plain = serde_json::to_vec(&serde_json::json!({
+        "schema": SESSIONS_SNAPSHOT_SCHEMA,
+        "workspaceId": WS_A,
+        "createdAtMs": NOW_MS,
+        "sessions": [
+            {
+                "keyHash": "invalido",
+                "session": {
+                    "id": "u",
+                    "username": "u",
+                    "role": "collaborator",
+                    "officeRoleId": "associate",
+                    "workspaceId": WS_A,
+                    "csrfToken": "",
+                    "createdAt": NOW_MS,
+                    "lastSeenAt": NOW_MS,
+                    "expiresAt": NOW_MS + 60_000
+                }
+            },
+            {
+                "keyHash": SessionStore::key_for_token("tok-b"),
+                "session": {
+                    "id": "ub",
+                    "username": "ub",
+                    "role": "collaborator",
+                    "officeRoleId": "associate",
+                    "workspaceId": WS_B,
+                    "csrfToken": "csrf-b-valido",
+                    "createdAt": NOW_MS,
+                    "lastSeenAt": NOW_MS,
+                    "expiresAt": NOW_MS + 60_000
+                }
+            }
+        ],
+        "trustedDevices": []
+    }))
+    .unwrap();
+    let mixed_env = SessionsSnapshotEnvelope {
+        version: SESSIONS_SNAPSHOT_VERSION,
+        schema: SESSIONS_SNAPSHOT_SCHEMA.into(),
+        algorithm: "aes-256-gcm".into(),
+        workspace_id: WS_A.into(),
+        created_at_ms: NOW_MS,
+        session_count: 2,
+        trusted_device_count: 0,
+        encrypted: encrypt_bytes(&key, &mixed_plain).unwrap(),
+    };
+    assert!(matches!(
+        open_sessions_snapshot(&mixed_env, &key, WS_A, NOW_MS),
+        Err(SecurityError::WorkspaceMismatch)
+    ));
+    let mut bad_corrupt_ws = SessionStore::new();
+    let mut s_corrupt = created.session.clone();
+    s_corrupt.csrf_token.clear();
+    let mut s_other_ws = created.session.clone();
+    s_other_ws.workspace_id = WS_B.into();
+    bad_corrupt_ws.restore_snapshot(
+        vec![
+            (SessionStore::key_for_token("tok-1"), s_corrupt),
+            (SessionStore::key_for_token("tok-2"), s_other_ws),
+        ],
+        NOW_MS,
+    );
+    assert!(matches!(
+        seal_sessions_snapshot(&key, WS_A, &bad_corrupt_ws, &[], NOW_MS),
+        Err(SecurityError::WorkspaceMismatch)
+    ));
+
+    // B-4a: seal_sessions_snapshot falha fechado acima de 4 * MAX_SNAPSHOT_SESSIONS.
+    let mut huge_store = SessionStore::new();
+    for i in 0..=(MAX_SNAPSHOT_SESSIONS * 4) {
+        let mut inp = new_session_for("usr-1", "ana.sintetica", WS_A);
+        inp.user_id = format!("u-{i}");
+        huge_store.create(inp, NOW_MS).unwrap();
+    }
+    assert!(matches!(
+        seal_sessions_snapshot(&key, WS_A, &huge_store, &[], NOW_MS),
+        Err(SecurityError::InvalidEnvelope)
+    ));
+
+    // B-4b: Plaintext entre MAX_SNAPSHOT_PLAINTEXT_BYTES (~3 MiB) e 4 MiB falha em seal
+    //       (nunca emite Ok(envelope) ilegível em to_json_bytes/open_sessions_snapshot_bytes).
+    let mut oversize_store = SessionStore::new();
+    let big_perm = "p".repeat(330_000);
+    for i in 0..10 {
+        let mut inp = new_session_for("usr-big", "ana.sintetica", WS_A);
+        inp.user_id = format!("big-{i}");
+        inp.permissions = vec![big_perm.clone()];
+        oversize_store.create(inp, NOW_MS).unwrap();
+    }
+    assert!(matches!(
+        seal_sessions_snapshot(&key, WS_A, &oversize_store, &[], NOW_MS),
+        Err(SecurityError::InvalidEnvelope)
+    ));
+
+    // Logo abaixo do teto de plaintext, seal -> to_json_bytes -> open passa integralmente.
+    let mut fit_store = SessionStore::new();
+    let fit_perm = "p".repeat(MAX_SNAPSHOT_PLAINTEXT_BYTES - 10_000);
+    let mut fit_inp = new_session_for("usr-fit", "ana.sintetica", WS_A);
+    fit_inp.permissions = vec![fit_perm];
+    fit_store.create(fit_inp, NOW_MS).unwrap();
+    let fit_env = seal_sessions_snapshot(&key, WS_A, &fit_store, &[], NOW_MS).unwrap();
+    let fit_bytes = fit_env.to_json_bytes().unwrap();
+    assert!(fit_bytes.len() <= MAX_SNAPSHOT_BYTES);
+    let fit_opened = open_sessions_snapshot_bytes(&fit_bytes, &key, WS_A, NOW_MS).unwrap();
+    assert_eq!(fit_opened.sessions.len(), 1);
+
+    // I-3: Descarte seletivo de entradas individuais expiradas/corrompidas/duplicadas
+    //      preservando as sessões e dispositivos válidos do mesmo workspace.
+    let valid_key_hash = SessionStore::key_for_token(&created.token);
+    let expired_key_hash = SessionStore::key_for_token("tok-expirado");
+    let bad_step_key_hash = SessionStore::key_for_token("tok-step-futuro");
+    let (valid_dev_token, valid_dev) =
+        atrium_security::create_trusted_device("ana.sintetica", WS_A, "Browser/OK", NOW_MS)
+            .unwrap();
+    let (_, long_ok_dev) =
+        atrium_security::create_trusted_device("ana.sintetica", WS_A, "Browser/Long", NOW_MS)
+            .unwrap();
+    let mixed_valid_plain = serde_json::to_vec(&serde_json::json!({
+        "schema": SESSIONS_SNAPSHOT_SCHEMA,
+        "workspaceId": WS_A,
+        "createdAtMs": NOW_MS,
+        "sessions": [
+            {
+                "keyHash": valid_key_hash,
+                "session": {
+                    "id": "usr-1",
+                    "username": "ana.sintetica",
+                    "role": "collaborator",
+                    "officeRoleId": "associate",
+                    "workspaceId": WS_A,
+                    "csrfToken": created.session.csrf_token,
+                    "createdAt": NOW_MS,
+                    "lastSeenAt": NOW_MS,
+                    "expiresAt": NOW_MS + SESSION_MAX_AGE_MS
+                }
+            },
+            {
+                "keyHash": valid_key_hash,
+                "session": {
+                    "id": "usr-1",
+                    "username": "ana.sintetica",
+                    "role": "collaborator",
+                    "officeRoleId": "associate",
+                    "workspaceId": WS_A,
+                    "csrfToken": created.session.csrf_token,
+                    "createdAt": NOW_MS,
+                    "lastSeenAt": NOW_MS,
+                    "expiresAt": NOW_MS + SESSION_MAX_AGE_MS
+                }
+            },
+            {
+                "keyHash": expired_key_hash,
+                "session": {
+                    "id": "usr-exp",
+                    "username": "exp",
+                    "role": "collaborator",
+                    "officeRoleId": "associate",
+                    "workspaceId": WS_A,
+                    "csrfToken": "csrf-exp",
+                    "createdAt": NOW_MS - SESSION_IDLE_MS - 5000,
+                    "lastSeenAt": NOW_MS - SESSION_IDLE_MS - 1000,
+                    "expiresAt": NOW_MS + 60_000
+                }
+            },
+            {
+                "keyHash": "nao-eh-hash-32b",
+                "session": {
+                    "id": "usr-bad",
+                    "username": "bad",
+                    "role": "collaborator",
+                    "officeRoleId": "associate",
+                    "workspaceId": WS_A,
+                    "csrfToken": "",
+                    "createdAt": NOW_MS,
+                    "lastSeenAt": NOW_MS,
+                    "expiresAt": NOW_MS + 60_000
+                }
+            },
+            {
+                "keyHash": bad_step_key_hash,
+                "session": {
+                    "id": "usr-step",
+                    "username": "step",
+                    "role": "collaborator",
+                    "officeRoleId": "associate",
+                    "workspaceId": WS_A,
+                    "csrfToken": "csrf-step",
+                    "createdAt": NOW_MS,
+                    "lastSeenAt": NOW_MS,
+                    "expiresAt": NOW_MS + 60_000,
+                    "stepUpAt": u64::MAX
+                }
+            }
+        ],
+        "trustedDevices": [
+            {
+                "id": valid_dev.id,
+                "tokenHash": valid_dev.token_hash,
+                "userAgentHash": valid_dev.user_agent_hash,
+                "username": valid_dev.username,
+                "workspaceId": WS_A,
+                "createdAt": NOW_MS,
+                "expiresAt": valid_dev.expires_at_ms
+            },
+            {
+                "id": valid_dev.id,
+                "tokenHash": valid_dev.token_hash,
+                "userAgentHash": valid_dev.user_agent_hash,
+                "username": valid_dev.username,
+                "workspaceId": WS_A,
+                "createdAt": NOW_MS,
+                "expiresAt": valid_dev.expires_at_ms
+            },
+            {
+                "id": "dev-corrupt",
+                "tokenHash": "curto",
+                "userAgentHash": valid_dev.user_agent_hash,
+                "username": "ana.sintetica",
+                "workspaceId": WS_A,
+                "createdAt": NOW_MS,
+                "expiresAt": NOW_MS + 60_000
+            },
+            {
+                "id": long_ok_dev.id,
+                "tokenHash": long_ok_dev.token_hash,
+                "userAgentHash": long_ok_dev.user_agent_hash,
+                "username": "ana.sintetica",
+                "workspaceId": WS_A,
+                "createdAt": NOW_MS,
+                "expiresAt": NOW_MS + TRUSTED_DEVICE_MAX_AGE_MS + 1
+            }
+        ]
+    }))
+    .unwrap();
+    let selective_env = SessionsSnapshotEnvelope {
+        version: SESSIONS_SNAPSHOT_VERSION,
+        schema: SESSIONS_SNAPSHOT_SCHEMA.into(),
+        algorithm: "aes-256-gcm".into(),
+        workspace_id: WS_A.into(),
+        created_at_ms: NOW_MS,
+        session_count: 5,
+        trusted_device_count: 4,
+        encrypted: encrypt_bytes(&key, &mixed_valid_plain).unwrap(),
+    };
+    let mut selective = open_sessions_snapshot(&selective_env, &key, WS_A, NOW_MS).unwrap();
+    assert_eq!(selective.sessions.len(), 1);
+    assert_eq!(selective.discarded_sessions, 4);
+    assert!(selective
+        .sessions
+        .authenticate(&created.token, NOW_MS)
+        .is_some());
+    assert_eq!(selective.trusted_devices.len(), 1);
+    assert_eq!(selective.discarded_trusted_devices, 3);
+    assert!(atrium_security::find_trusted_device(
+        &selective.trusted_devices,
+        &valid_dev_token,
+        "Browser/OK",
+        NOW_MS
+    )
+    .is_some());
+}
+
+#[test]
+fn i1_i2_i4_i5_s1_s2_rbac_hydrate_persistencia_invariantes_e_matriz_dominios() {
+    use atrium_security::{
+        sign_setup_token, CustomOfficeRole, InviteRecord, PersistedAccountInput,
+        PersistedInviteInput, SetupTokenPayload, MAX_SAFE_JS_INTEGER, MAX_TOTAL_INVITES,
+    };
+
+    let (mut catalog, mut ws) = setup_workspace();
+    let mut sessions = SessionStore::new();
+    let mut devices: Vec<TrustedDevice> = Vec::new();
+    let mut step_up_cache = StepUpReplayCache::new();
+
+    // Papel próprio restrito com apenas members.invite.
+    catalog.register_workspace_roles(
+        WS_A,
+        &[CustomOfficeRole::new(
+            "recruiter",
+            WS_A,
+            "Recrutamento",
+            vec!["members.invite".into()],
+        )],
+    );
+    ws.insert_account(make_account(
+        &catalog,
+        "usr-recruiter",
+        "recrutador.sintetico",
+        "recrutador@exemplo.test",
+        "collaborator",
+        "recruiter",
+        false,
+        AccountStatus::Active,
+        ASSOC_PW,
+    ))
+    .unwrap();
+
+    // I-1a: revoke_invite exige hierarquia sobre papel legado admin e papel de escritório.
+    let admin_partner_invite = ws
+        .create_invite(
+            &catalog,
+            &SESSION_SECRET,
+            CreateInviteInput {
+                actor_user_id: "usr-principal",
+                email: "admin.partner@exemplo.test",
+                role: "admin",
+                office_role_id: "partner",
+                member_kind: Some("lawyer"),
+                permission_overrides: &[],
+                requires_approval: true,
+                ttl_ms: INVITE_DEFAULT_TTL_MS,
+            },
+            NOW_MS,
+        )
+        .unwrap();
+    assert!(matches!(
+        ws.revoke_invite(
+            &catalog,
+            "usr-manager",
+            &admin_partner_invite.invite.id,
+            NOW_MS + 100
+        ),
+        Err(SecurityError::RoleEscalation)
+    ));
+    assert!(matches!(
+        ws.revoke_invite(
+            &catalog,
+            "usr-recruiter",
+            &admin_partner_invite.invite.id,
+            NOW_MS + 100
+        ),
+        Err(SecurityError::RoleEscalation)
+    ));
+
+    // I-1b: approve/suspend/reactivate/change_role recusam office_manager sobre admin legado.
+    let pending_admin = ws
+        .accept_invite(
+            &catalog,
+            &SESSION_SECRET,
+            admin_partner_invite.expose_token(),
+            AcceptInviteInput {
+                user_id: Some("usr-admin-partner"),
+                username: "admin.partner",
+                display_name: "Admin Partner Sintético",
+                email: "admin.partner@exemplo.test",
+                password: NEW_PW,
+            },
+            NOW_MS + 200,
+        )
+        .unwrap();
+    assert_eq!(pending_admin.status, AccountStatus::PendingApproval);
+    assert!(matches!(
+        ws.approve_account(&catalog, "usr-manager", "usr-admin-partner", NOW_MS + 300),
+        Err(SecurityError::RoleEscalation)
+    ));
+    ws.approve_account(&catalog, "usr-principal", "usr-admin-partner", NOW_MS + 300)
+        .unwrap();
+    assert!(matches!(
+        ws.suspend_account(
+            &catalog,
+            &mut sessions,
+            &mut devices,
+            "usr-manager",
+            "usr-admin-partner",
+            NOW_MS + 400
+        ),
+        Err(SecurityError::RoleEscalation)
+    ));
+    assert!(matches!(
+        ws.change_account_role(
+            &catalog,
+            &mut sessions,
+            RoleChangeInput {
+                actor_user_id: "usr-manager",
+                target_user_id: "usr-admin-partner",
+                next_role: "collaborator",
+                next_office_role_id: "associate",
+                next_permission_overrides: &[],
+                next_member_kind: None,
+            },
+            NOW_MS + 400
+        ),
+        Err(SecurityError::RoleEscalation)
+    ));
+    ws.suspend_account(
+        &catalog,
+        &mut sessions,
+        &mut devices,
+        "usr-principal",
+        "usr-admin-partner",
+        NOW_MS + 400,
+    )
+    .unwrap();
+    assert!(matches!(
+        ws.reactivate_account(&catalog, "usr-manager", "usr-admin-partner", NOW_MS + 500),
+        Err(SecurityError::RoleEscalation)
+    ));
+    ws.reactivate_account(&catalog, "usr-principal", "usr-admin-partner", NOW_MS + 500)
+        .unwrap();
+
+    // I-2: StepUpReplayCache::hydrate recusa expiração acima do TTL máximo e faz merge pelo máximo.
+    let h = sha256_base64url(b"nonce-hidratacao");
+    assert!(StepUpReplayCache::hydrate(vec![(h.clone(), u64::MAX)], NOW_MS).is_err());
+    assert!(
+        StepUpReplayCache::hydrate(vec![(h.clone(), MAX_SAFE_JS_INTEGER as u64)], NOW_MS).is_err()
+    );
+    assert!(
+        StepUpReplayCache::hydrate(vec![(h.clone(), NOW_MS + STEP_UP_MAX_TTL_MS + 1)], NOW_MS)
+            .is_err()
+    );
+    let merged = StepUpReplayCache::hydrate(
+        vec![(h.clone(), NOW_MS + 300_000), (h.clone(), NOW_MS + 1000)],
+        NOW_MS,
+    )
+    .unwrap();
+    assert_eq!(merged.active_entries(NOW_MS + 200_000).len(), 1);
+
+    // I-4: getters de persistência e roundtrip + teto total MAX_TOTAL_INVITES com poda.
+    let mut forgot = ws
+        .request_password_reset(
+            &SESSION_SECRET,
+            "associado@exemplo.test",
+            PASSWORD_RESET_DEFAULT_TTL_MS,
+            NOW_MS,
+        )
+        .unwrap();
+    let _reset_issued = forgot.take_issued_for_delivery().unwrap();
+    assert_eq!(ws.password_resets_for_persistence().count(), 1);
+    let saved_reset = ws.password_resets_for_persistence().next().unwrap();
+    assert!(PendingPasswordReset::from_persisted(
+        saved_reset.user_id().into(),
+        saved_reset.workspace_id().into(),
+        saved_reset.nonce_hash().into(),
+        saved_reset.token_hash().into(),
+        saved_reset.issued_at_ms(),
+        saved_reset.expires_at_ms(),
+    )
+    .is_ok());
+    let saved_invite = ws
+        .invites_for_persistence()
+        .find(|i| i.id() == admin_partner_invite.invite.id)
+        .unwrap();
+    assert_eq!(
+        saved_invite.accepted_by_user_id(),
+        Some("usr-admin-partner")
+    );
+    assert_eq!(saved_invite.accepted_at_ms(), Some(NOW_MS + 200));
+    assert!(InviteRecord::from_persisted(PersistedInviteInput {
+        id: saved_invite.id().into(),
+        workspace_id: saved_invite.workspace_id().into(),
+        email: saved_invite.email().into(),
+        role: saved_invite.role().into(),
+        office_role_id: saved_invite.office_role_id().into(),
+        member_kind: saved_invite.member_kind().into(),
+        permission_overrides: saved_invite.permission_overrides().to_vec(),
+        requires_approval: saved_invite.requires_approval(),
+        status: saved_invite.status(),
+        invited_by_user_id: saved_invite.invited_by_user_id().into(),
+        accepted_by_user_id: saved_invite.accepted_by_user_id().map(str::to_owned),
+        accepted_at_ms: saved_invite.accepted_at_ms(),
+        revoked_by_user_id: saved_invite.revoked_by_user_id().map(str::to_owned),
+        revoked_at_ms: saved_invite.revoked_at_ms(),
+        nonce_hash: saved_invite.nonce_hash().into(),
+        token_hash: saved_invite.token_hash().into(),
+        created_at_ms: saved_invite.created_at_ms(),
+        expires_at_ms: saved_invite.expires_at_ms(),
+    })
+    .is_ok());
+    let saved_account = ws.accounts_for_persistence().next().unwrap();
+    assert!(AccountRecord::from_persisted(PersistedAccountInput {
+        id: saved_account.id().into(),
+        username: saved_account.username().into(),
+        display_name: saved_account.display_name().into(),
+        email: saved_account.email().into(),
+        workspace_id: saved_account.workspace_id().into(),
+        role: saved_account.role().into(),
+        office_role_id: saved_account.office_role_id().into(),
+        member_kind: saved_account.member_kind().into(),
+        is_principal: saved_account.is_principal(),
+        permission_overrides: saved_account.permission_overrides().to_vec(),
+        team_ids: saved_account.team_ids().to_vec(),
+        status: saved_account.status(),
+        salt_base64: saved_account.salt_base64().into(),
+        password_hash_base64: saved_account.password_hash_base64().into(),
+        mfa: saved_account.mfa().clone(),
+        created_at_ms: saved_account.created_at_ms(),
+        updated_at_ms: saved_account.updated_at_ms(),
+    })
+    .is_ok());
+
+    // Poda de convites históricos acima de MAX_TOTAL_INVITES preserva pendente ativo.
+    let mut ws_hist = WorkspaceAccounts::new(WS_A).unwrap();
+    ws_hist
+        .insert_account(make_account(
+            &catalog,
+            "usr-principal",
+            "titular.hist",
+            "titular.hist@exemplo.test",
+            "master_admin",
+            "office_principal",
+            true,
+            AccountStatus::Active,
+            PRINCIPAL_PW,
+        ))
+        .unwrap();
+    let active_inv = ws_hist
+        .create_invite(
+            &catalog,
+            &SESSION_SECRET,
+            CreateInviteInput {
+                actor_user_id: "usr-principal",
+                email: "ativo@exemplo.test",
+                role: "collaborator",
+                office_role_id: "associate",
+                member_kind: None,
+                permission_overrides: &[],
+                requires_approval: false,
+                ttl_ms: INVITE_DEFAULT_TTL_MS,
+            },
+            NOW_MS,
+        )
+        .unwrap();
+    for i in 0..(MAX_TOTAL_INVITES + 10) {
+        let inv = InviteRecord::from_persisted(PersistedInviteInput {
+            id: format!("inv-hist-{i}"),
+            workspace_id: WS_A.into(),
+            email: format!("hist{i}@exemplo.test"),
+            role: "collaborator".into(),
+            office_role_id: "associate".into(),
+            member_kind: "lawyer".into(),
+            permission_overrides: vec![],
+            requires_approval: false,
+            status: InviteStatus::Revoked,
+            invited_by_user_id: "usr-principal".into(),
+            accepted_by_user_id: None,
+            accepted_at_ms: None,
+            revoked_by_user_id: Some("usr-principal".into()),
+            revoked_at_ms: Some(NOW_MS + i as u64),
+            nonce_hash: sha256_base64url(format!("n-{i}").as_bytes()),
+            token_hash: sha256_base64url(format!("t-{i}").as_bytes()),
+            created_at_ms: NOW_MS,
+            expires_at_ms: NOW_MS + INVITE_DEFAULT_TTL_MS,
+        })
+        .unwrap();
+        ws_hist.insert_invite(inv, NOW_MS + 1000).unwrap();
+    }
+    assert_eq!(ws_hist.invites_for_persistence().count(), MAX_TOTAL_INVITES);
+    assert!(ws_hist
+        .invites_for_persistence()
+        .any(|inv| inv.id() == active_inv.invite.id));
+
+    // I-5: member_kind inválido, segundo titular em insert_account e from_persisted endurecido.
+    assert!(AccountRecord::new_with_password(
+        &catalog,
+        NewAccountInput {
+            id: "usr-bad-kind",
+            username: "bad.kind",
+            display_name: "Bad Kind Sintético",
+            email: "bad.kind@exemplo.test",
+            workspace_id: WS_A,
+            role: "collaborator",
+            office_role_id: "associate",
+            member_kind: Some("valor_invalido"),
+            is_principal: false,
+            permission_overrides: &[],
+            team_ids: &[],
+            status: AccountStatus::Active,
+            password: NEW_PW,
+        },
+        NOW_MS,
+    )
+    .is_err());
+    assert!(ws
+        .create_invite(
+            &catalog,
+            &SESSION_SECRET,
+            CreateInviteInput {
+                actor_user_id: "usr-principal",
+                email: "bad.inv.kind@exemplo.test",
+                role: "collaborator",
+                office_role_id: "associate",
+                member_kind: Some("valor_invalido"),
+                permission_overrides: &[],
+                requires_approval: false,
+                ttl_ms: INVITE_DEFAULT_TTL_MS,
+            },
+            NOW_MS,
+        )
+        .is_err());
+    assert!(ws
+        .change_account_role(
+            &catalog,
+            &mut sessions,
+            RoleChangeInput {
+                actor_user_id: "usr-principal",
+                target_user_id: "usr-assoc",
+                next_role: "collaborator",
+                next_office_role_id: "associate",
+                next_permission_overrides: &[],
+                next_member_kind: Some("valor_invalido"),
+            },
+            NOW_MS + 1000,
+        )
+        .is_err());
+    assert!(matches!(
+        ws.insert_account(make_account(
+            &catalog,
+            "usr-principal-2",
+            "titular2.sintetico",
+            "titular2@exemplo.test",
+            "master_admin",
+            "office_principal",
+            true,
+            AccountStatus::Active,
+            PRINCIPAL_PW,
+        )),
+        Err(SecurityError::PrincipalTransferRequired)
+    ));
+    let good_salt = generate_salt_base64();
+    let good_hash = hash_password(NEW_PW, &good_salt).unwrap();
+    let base_persisted = || PersistedAccountInput {
+        id: "usr-p".into(),
+        username: "usuario.p".into(),
+        display_name: "Usuario Persistido".into(),
+        email: "usuario.p@exemplo.test".into(),
+        workspace_id: WS_A.into(),
+        role: "collaborator".into(),
+        office_role_id: "associate".into(),
+        member_kind: "lawyer".into(),
+        is_principal: false,
+        permission_overrides: vec![],
+        team_ids: vec![],
+        status: AccountStatus::Active,
+        salt_base64: good_salt.clone(),
+        password_hash_base64: good_hash.clone(),
+        mfa: MfaConfig::disabled(),
+        created_at_ms: NOW_MS,
+        updated_at_ms: NOW_MS,
+    };
+    let mut bad_p = base_persisted();
+    bad_p.is_principal = true;
+    assert!(AccountRecord::from_persisted(bad_p).is_err());
+    let mut bad_p = base_persisted();
+    bad_p.office_role_id = String::new();
+    assert!(AccountRecord::from_persisted(bad_p).is_err());
+    let mut bad_p = base_persisted();
+    bad_p.permission_overrides = vec!["office.principal".into()];
+    assert!(AccountRecord::from_persisted(bad_p).is_err());
+    let mut bad_p = base_persisted();
+    bad_p.salt_base64 = "AA==".into();
+    assert!(AccountRecord::from_persisted(bad_p).is_err());
+    let mut bad_p = base_persisted();
+    bad_p.password_hash_base64 = "AA==".into();
+    assert!(AccountRecord::from_persisted(bad_p).is_err());
+    let mut bad_p = base_persisted();
+    bad_p.updated_at_ms = NOW_MS - 1;
+    assert!(AccountRecord::from_persisted(bad_p).is_err());
+
+    // S-1 & S-2: MfaActivationResult serializa 4 campos exatos; skew futuro em enroll e
+    // rotate_mfa_totp valida user_id/workspace_id antes de consumir segundo fator.
+    let key = key_a();
+    let mut mfa = MfaConfig::disabled();
+    let ch = begin_mfa_enroll(
+        &mut mfa,
+        &key,
+        &SESSION_SECRET,
+        "usr-1",
+        WS_A,
+        "usr1@exemplo.test",
+        "ATRIUM",
+        NOW_MS,
+    )
+    .unwrap();
+    let s1 = ch.expose_manual_secret().to_owned();
+    let t1 = ch.expose_enroll_token().to_owned();
+    let code_now = generate_totp(&s1, totp_counter_at(NOW_MS)).unwrap();
+    // Skew futuro (now_ms < issued_at_ms) falha fechado.
+    assert!(confirm_mfa_enroll(
+        &mut mfa,
+        &key,
+        &SESSION_SECRET,
+        "usr-1",
+        WS_A,
+        &t1,
+        &code_now,
+        NOW_MS - 1
+    )
+    .is_err());
+    let act = confirm_mfa_enroll(
+        &mut mfa,
+        &key,
+        &SESSION_SECRET,
+        "usr-1",
+        WS_A,
+        &t1,
+        &code_now,
+        NOW_MS,
+    )
+    .unwrap();
+    let act_json: serde_json::Value = serde_json::to_value(&act).unwrap();
+    assert_eq!(act_json.as_object().unwrap().len(), 4);
+    let rec_code = act.recovery_codes()[0].expose_secret().to_owned();
+    let before_remaining = mfa.recovery_codes_remaining();
+    assert!(matches!(
+        rotate_mfa_totp(
+            &mut mfa,
+            &key,
+            &SESSION_SECRET,
+            "..",
+            WS_A,
+            "usr1@exemplo.test",
+            "ATRIUM",
+            MfaSecondFactor::RecoveryCode(&rec_code),
+            NOW_MS + 30_000,
+        ),
+        Err(SecurityError::InvalidInput(_))
+    ));
+    assert_eq!(mfa.recovery_codes_remaining(), before_remaining);
+
+    // S-3: Matriz completa de confusão de domínio entre os 5 tipos de token.
+    let step_up_tok = issue_step_up_proof(
+        &SESSION_SECRET,
+        StepUpContext {
+            session_id: "sid-1",
+            user_id: "usr-assoc",
+            workspace_id: WS_A,
+            scope: StepUpScope::OfficeOwnership,
+        },
+        STEP_UP_RECOMMENDED_TTL_MS,
+        NOW_MS,
+    )
+    .unwrap()
+    .expose_token()
+    .to_owned();
+    let mut forgot_m = ws
+        .request_password_reset(
+            &SESSION_SECRET,
+            "associado@exemplo.test",
+            PASSWORD_RESET_DEFAULT_TTL_MS,
+            NOW_MS,
+        )
+        .unwrap();
+    let reset_tok = forgot_m
+        .take_issued_for_delivery()
+        .unwrap()
+        .expose_token()
+        .to_owned();
+    let invite_tok = ws
+        .create_invite(
+            &catalog,
+            &SESSION_SECRET,
+            CreateInviteInput {
+                actor_user_id: "usr-principal",
+                email: "matriz@exemplo.test",
+                role: "collaborator",
+                office_role_id: "associate",
+                member_kind: None,
+                permission_overrides: &[],
+                requires_approval: false,
+                ttl_ms: INVITE_DEFAULT_TTL_MS,
+            },
+            NOW_MS,
+        )
+        .unwrap()
+        .expose_token()
+        .to_owned();
+    let mut mfa_m = MfaConfig::disabled();
+    let mfa_tok = begin_mfa_enroll(
+        &mut mfa_m,
+        &key,
+        &SESSION_SECRET,
+        "usr-assoc",
+        WS_A,
+        "associado@exemplo.test",
+        "ATRIUM",
+        NOW_MS,
+    )
+    .unwrap()
+    .expose_enroll_token()
+    .to_owned();
+    let legacy_tok = sign_setup_token(
+        &SESSION_SECRET,
+        &SetupTokenPayload {
+            nonce: "nonce-legado".into(),
+            expires_at_ms: NOW_MS + 600_000,
+            purpose: Some("setup".into()),
+        },
+    )
+    .unwrap();
+    let all_tokens = [
+        ("step_up", step_up_tok.as_str()),
+        ("reset", reset_tok.as_str()),
+        ("invite", invite_tok.as_str()),
+        ("mfa", mfa_tok.as_str()),
+        ("legacy", legacy_tok.as_str()),
+    ];
+    for (name, tok) in all_tokens {
+        if name != "step_up" {
+            assert!(verify_step_up_proof(
+                &SESSION_SECRET,
+                tok,
+                StepUpContext {
+                    session_id: "sid-1",
+                    user_id: "usr-assoc",
+                    workspace_id: WS_A,
+                    scope: StepUpScope::OfficeOwnership,
+                },
+                NOW_MS,
+            )
+            .is_err());
+        }
+        if name != "reset" {
+            assert!(ws
+                .confirm_password_reset(
+                    &mut sessions,
+                    &mut devices,
+                    &SESSION_SECRET,
+                    tok,
+                    NEW_PW,
+                    NOW_MS
+                )
+                .is_err());
+        }
+        if name != "invite" {
+            assert!(ws
+                .accept_invite(
+                    &catalog,
+                    &SESSION_SECRET,
+                    tok,
+                    AcceptInviteInput {
+                        user_id: None,
+                        username: "matriz.sintetico",
+                        display_name: "Matriz Sintética",
+                        email: "matriz@exemplo.test",
+                        password: NEW_PW,
+                    },
+                    NOW_MS
+                )
+                .is_err());
+        }
+        if name != "mfa" {
+            assert!(confirm_mfa_enroll(
+                &mut mfa_m,
+                &key,
+                &SESSION_SECRET,
+                "usr-assoc",
+                WS_A,
+                tok,
+                "123456",
+                NOW_MS
+            )
+            .is_err());
+        }
+        if name != "legacy" {
+            assert!(!atrium_security::verify_setup_token(
+                &SESSION_SECRET,
+                tok,
+                "nonce-legado",
+                NOW_MS + 600_000,
+                Some("setup"),
+                NOW_MS
+            ));
+        }
+    }
+
+    // S-3: Limites negativos adicionais em password_reset e transfer_ownership.
+    assert!(matches!(
+        ws.confirm_password_reset(
+            &mut sessions,
+            &mut devices,
+            &SESSION_SECRET,
+            &reset_tok,
+            NEW_PW,
+            NOW_MS - 1
+        ),
+        Err(SecurityError::Unauthenticated)
+    ));
+    assert!(matches!(
+        ws.confirm_password_reset(
+            &mut sessions,
+            &mut devices,
+            &SESSION_SECRET,
+            &reset_tok,
+            NEW_PW,
+            NOW_MS + PASSWORD_RESET_DEFAULT_TTL_MS
+        ),
+        Err(SecurityError::Unauthenticated)
+    ));
+    assert!(matches!(
+        ws.transfer_ownership(
+            &mut sessions,
+            &mut step_up_cache,
+            &SESSION_SECRET,
+            OwnershipTransferInput {
+                actor_user_id: "usr-manager",
+                actor_session_id: "sid-1",
+                target_user_id: "usr-assoc",
+                step_up_token: &step_up_tok,
+            },
+            NOW_MS
+        ),
+        Err(SecurityError::PrincipalTransferRequired)
+    ));
+    assert!(matches!(
+        ws.transfer_ownership(
+            &mut sessions,
+            &mut step_up_cache,
+            &SESSION_SECRET,
+            OwnershipTransferInput {
+                actor_user_id: "usr-principal",
+                actor_session_id: "sid-1",
+                target_user_id: "usr-principal",
+                step_up_token: &step_up_tok,
+            },
+            NOW_MS
+        ),
+        Err(SecurityError::AccountConflict(_))
     ));
 }

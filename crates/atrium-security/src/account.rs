@@ -12,11 +12,12 @@ use crate::domain_token::{
     normalize_display_name, normalize_email, normalize_username_strict, sign_domain_token,
     validate_identifier, validate_now_ms, validate_workspace_id, verify_domain_token, REDACTED,
 };
+use crate::encoding::base64_decode;
 use crate::error::{Result, SecurityError};
 use crate::judicial_credentials::SecretString;
 use crate::mfa::MfaConfig;
 use crate::password::{
-    generate_salt_base64, hash_password, validate_password_strength, verify_password,
+    generate_salt_base64, hash_password, validate_password_strength, verify_password, ScryptParams,
 };
 use crate::rbac::{
     assert_no_exclusive_principal_permission, assert_principal_mutation_allowed,
@@ -25,7 +26,7 @@ use crate::rbac::{
 use crate::session::{SessionStore, TrustedDevice};
 use crate::step_up::{consume_step_up_proof, StepUpContext, StepUpReplayCache, StepUpScope};
 use crate::tokens::{
-    constant_time_eq_str, random_token_base64url, sha256_base64url, CSRF_TOKEN_BYTES,
+    constant_time_eq_str, random_token_base64url, sha256_base64url, CSRF_TOKEN_BYTES, SALT_BYTES,
     SESSION_TOKEN_BYTES, TRUSTED_DEVICE_ID_BYTES,
 };
 use serde::ser::SerializeStruct;
@@ -56,6 +57,8 @@ pub const INVITE_TOKEN_DOMAIN: &str = "atrium-invite-v1";
 pub const MAX_ACCOUNTS_PER_WORKSPACE: usize = 512;
 /// Teto de convites pendentes ativos simultâneos por workspace.
 pub const MAX_ACTIVE_INVITES: usize = 100;
+/// Teto total de convites retidos por workspace (ativos + histórico recente).
+pub const MAX_TOTAL_INVITES: usize = 512;
 /// Teto de solicitações de redefinição de senha pendentes por workspace.
 pub const MAX_PENDING_PASSWORD_RESETS: usize = 256;
 
@@ -340,6 +343,9 @@ impl AccountRecord {
         let role = validate_account_legacy_role(input.role)?;
         validate_password_strength(input.password)?;
 
+        if let Some(kind) = input.member_kind {
+            validate_member_kind(kind)?;
+        }
         let member_kind = role_catalog
             .default_member_kind(input.member_kind, input.office_role_id, "", &workspace_id)
             .to_owned();
@@ -387,20 +393,48 @@ impl AccountRecord {
 
     /// Reconstrói uma conta a partir de campos já persistidos em disco.
     pub fn from_persisted(input: PersistedAccountInput) -> Result<Self> {
+        let mut salt = Zeroizing::new(input.salt_base64);
+        let mut password_hash = Zeroizing::new(input.password_hash_base64);
         let id = validate_identifier(&input.id, "Identificador de usuário")?;
         let username = normalize_username_strict(&input.username)?;
         let display_name = normalize_display_name(&input.display_name)?;
         let email = normalize_email(&input.email)?;
         let workspace_id = validate_workspace_id(&input.workspace_id)?;
         let role = validate_account_legacy_role(&input.role)?;
+        let office_role_id = validate_identifier(&input.office_role_id, "Papel do escritório")?;
         let member_kind = validate_member_kind(&input.member_kind)?;
-        if input.salt_base64.is_empty() || input.password_hash_base64.is_empty() {
+        let permission_overrides = dedup_valid_overrides(&input.permission_overrides)?;
+        let is_principal_role = office_role_id == "office_principal";
+        if !is_principal_role {
+            assert_no_exclusive_principal_permission(&permission_overrides)?;
+        }
+        let is_master = role == "master_admin";
+        if input.is_principal != is_master || input.is_principal != is_principal_role {
             return Err(SecurityError::InvalidInput(
-                "Credenciais persistidas da conta estão incompletas.".into(),
+                "Estado de titularidade da conta inconsistente.".into(),
+            ));
+        }
+        let salt_bytes = Zeroizing::new(
+            base64_decode(&salt)
+                .map_err(|_| SecurityError::InvalidInput("Salt persistido inválido.".into()))?,
+        );
+        let hash_bytes = Zeroizing::new(base64_decode(&password_hash).map_err(|_| {
+            SecurityError::InvalidInput("Hash de senha persistido inválido.".into())
+        })?);
+        if salt_bytes.len() != SALT_BYTES
+            || hash_bytes.len() != ScryptParams::SENDA_PASSWORD.key_len
+        {
+            return Err(SecurityError::InvalidInput(
+                "Credenciais persistidas da conta têm tamanho inválido.".into(),
             ));
         }
         validate_now_ms(input.created_at_ms)?;
         validate_now_ms(input.updated_at_ms)?;
+        if input.updated_at_ms < input.created_at_ms {
+            return Err(SecurityError::InvalidInput(
+                "Timestamps da conta persistida são inconsistentes.".into(),
+            ));
+        }
         Ok(Self {
             id,
             username,
@@ -408,14 +442,14 @@ impl AccountRecord {
             email,
             workspace_id,
             role,
-            office_role_id: input.office_role_id,
+            office_role_id,
             member_kind,
             is_principal: input.is_principal,
-            permission_overrides: input.permission_overrides,
+            permission_overrides,
             team_ids: input.team_ids,
             status: input.status,
-            salt: Zeroizing::new(input.salt_base64),
-            password_hash: Zeroizing::new(input.password_hash_base64),
+            salt: Zeroizing::new(std::mem::take(&mut *salt)),
+            password_hash: Zeroizing::new(std::mem::take(&mut *password_hash)),
             mfa: input.mfa,
             created_at_ms: input.created_at_ms,
             updated_at_ms: input.updated_at_ms,
@@ -450,6 +484,41 @@ impl AccountRecord {
     /// Papel de escritório atual.
     pub fn office_role_id(&self) -> &str {
         &self.office_role_id
+    }
+
+    /// Nome de exibição.
+    pub fn display_name(&self) -> &str {
+        &self.display_name
+    }
+
+    /// Tipo de membro (`lawyer` ou `staff`).
+    pub fn member_kind(&self) -> &str {
+        &self.member_kind
+    }
+
+    /// Flag explícita de titularidade persistida.
+    pub fn is_principal(&self) -> bool {
+        self.is_principal
+    }
+
+    /// Concessões individuais de permissão.
+    pub fn permission_overrides(&self) -> &[String] {
+        &self.permission_overrides
+    }
+
+    /// Equipes da conta.
+    pub fn team_ids(&self) -> &[String] {
+        &self.team_ids
+    }
+
+    /// Instante de criação (ms Unix).
+    pub fn created_at_ms(&self) -> u64 {
+        self.created_at_ms
+    }
+
+    /// Instante da última atualização (ms Unix).
+    pub fn updated_at_ms(&self) -> u64 {
+        self.updated_at_ms
     }
 
     /// Estado atual da conta.
@@ -631,6 +700,8 @@ impl PendingPasswordReset {
         issued_at_ms: u64,
         expires_at_ms: u64,
     ) -> Result<Self> {
+        let mut nonce_hash = Zeroizing::new(nonce_hash);
+        let mut token_hash = Zeroizing::new(token_hash);
         let user_id = validate_identifier(&user_id, "Identificador de usuário")?;
         let workspace_id = validate_workspace_id(&workspace_id)?;
         if !is_exact_base64url_len(&nonce_hash, 32) || !is_exact_base64url_len(&token_hash, 32) {
@@ -650,8 +721,8 @@ impl PendingPasswordReset {
         Ok(Self {
             user_id,
             workspace_id,
-            nonce_hash,
-            token_hash,
+            nonce_hash: std::mem::take(&mut *nonce_hash),
+            token_hash: std::mem::take(&mut *token_hash),
             issued_at_ms,
             expires_at_ms,
         })
@@ -979,6 +1050,8 @@ pub struct PersistedInviteInput {
 impl InviteRecord {
     /// Reconstrói um convite validando limites e invariantes.
     pub fn from_persisted(input: PersistedInviteInput) -> Result<Self> {
+        let mut nonce_hash = Zeroizing::new(input.nonce_hash);
+        let mut token_hash = Zeroizing::new(input.token_hash);
         let id = validate_identifier(&input.id, "Identificador de convite")?;
         let workspace_id = validate_workspace_id(&input.workspace_id)?;
         let email = normalize_email(&input.email)?;
@@ -986,11 +1059,10 @@ impl InviteRecord {
         if input.office_role_id == "office_principal" {
             return Err(SecurityError::PrincipalTransferRequired);
         }
-        assert_no_exclusive_principal_permission(&input.permission_overrides)?;
+        let permission_overrides = dedup_valid_overrides(&input.permission_overrides)?;
+        assert_no_exclusive_principal_permission(&permission_overrides)?;
         let member_kind = validate_member_kind(&input.member_kind)?;
-        if !is_exact_base64url_len(&input.nonce_hash, 32)
-            || !is_exact_base64url_len(&input.token_hash, 32)
-        {
+        if !is_exact_base64url_len(&nonce_hash, 32) || !is_exact_base64url_len(&token_hash, 32) {
             return Err(SecurityError::InvalidInput(
                 "Hashes de convite inválidos.".into(),
             ));
@@ -1011,7 +1083,7 @@ impl InviteRecord {
             role,
             office_role_id: input.office_role_id,
             member_kind,
-            permission_overrides: input.permission_overrides,
+            permission_overrides,
             requires_approval: input.requires_approval,
             status: input.status,
             invited_by_user_id: input.invited_by_user_id,
@@ -1019,11 +1091,86 @@ impl InviteRecord {
             accepted_at_ms: input.accepted_at_ms,
             revoked_by_user_id: input.revoked_by_user_id,
             revoked_at_ms: input.revoked_at_ms,
-            nonce_hash: input.nonce_hash,
-            token_hash: input.token_hash,
+            nonce_hash: std::mem::take(&mut *nonce_hash),
+            token_hash: std::mem::take(&mut *token_hash),
             created_at_ms: input.created_at_ms,
             expires_at_ms: input.expires_at_ms,
         })
+    }
+
+    /// Identificador do convite.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Workspace do convite.
+    pub fn workspace_id(&self) -> &str {
+        &self.workspace_id
+    }
+
+    /// E-mail convidado (normalizado).
+    pub fn email(&self) -> &str {
+        &self.email
+    }
+
+    /// Papel legado do convite.
+    pub fn role(&self) -> &str {
+        &self.role
+    }
+
+    /// Papel de escritório do convite.
+    pub fn office_role_id(&self) -> &str {
+        &self.office_role_id
+    }
+
+    /// Tipo de membro do convite.
+    pub fn member_kind(&self) -> &str {
+        &self.member_kind
+    }
+
+    /// Concessões individuais do convite.
+    pub fn permission_overrides(&self) -> &[String] {
+        &self.permission_overrides
+    }
+
+    /// Se exige aprovação após aceite.
+    pub fn requires_approval(&self) -> bool {
+        self.requires_approval
+    }
+
+    /// Usuário que emitiu o convite.
+    pub fn invited_by_user_id(&self) -> &str {
+        &self.invited_by_user_id
+    }
+
+    /// Usuário criado ao aceitar o convite, se já aceito.
+    pub fn accepted_by_user_id(&self) -> Option<&str> {
+        self.accepted_by_user_id.as_deref()
+    }
+
+    /// Instante do aceite (ms Unix), se já aceito.
+    pub fn accepted_at_ms(&self) -> Option<u64> {
+        self.accepted_at_ms
+    }
+
+    /// Usuário que revogou o convite, se revogado.
+    pub fn revoked_by_user_id(&self) -> Option<&str> {
+        self.revoked_by_user_id.as_deref()
+    }
+
+    /// Instante da revogação (ms Unix), se revogado.
+    pub fn revoked_at_ms(&self) -> Option<u64> {
+        self.revoked_at_ms
+    }
+
+    /// Criação (ms Unix).
+    pub fn created_at_ms(&self) -> u64 {
+        self.created_at_ms
+    }
+
+    /// Expiração (ms Unix).
+    pub fn expires_at_ms(&self) -> u64 {
+        self.expires_at_ms
     }
 
     /// Hash SHA-256 base64url do nonce.
@@ -1329,11 +1476,63 @@ impl WorkspaceAccounts {
             .collect()
     }
 
-    /// Insere uma conta respeitando isolamento de workspace, teto e unicidade
-    /// de `id`, `username` e `email`.
+    /// Iterador explícito de contas para persistência externa (ex.: `security.json`).
+    pub fn accounts_for_persistence(&self) -> impl Iterator<Item = &AccountRecord> {
+        self.accounts.values()
+    }
+
+    /// Iterador explícito de convites para persistência externa (inclui hashes via getters).
+    pub fn invites_for_persistence(&self) -> impl Iterator<Item = &InviteRecord> {
+        self.invites.values()
+    }
+
+    /// Iterador explícito de pedidos pendentes de redefinição para persistência externa.
+    pub fn password_resets_for_persistence(&self) -> impl Iterator<Item = &PendingPasswordReset> {
+        self.password_resets.values()
+    }
+
+    /// Remove convites pendentes já vencidos e aplica o teto total
+    /// [`MAX_TOTAL_INVITES`], descartando primeiro registros históricos mais
+    /// antigos (`Accepted`/`Revoked`) sem jamais evictar convites pendentes ativos.
+    fn prune_invites(&mut self, now_ms: u64, reserve_slot: bool) {
+        self.invites.retain(|_, invite| {
+            !(invite.status == InviteStatus::Pending && invite.expires_at_ms <= now_ms)
+        });
+        let target_max = if reserve_slot {
+            MAX_TOTAL_INVITES.saturating_sub(1)
+        } else {
+            MAX_TOTAL_INVITES
+        };
+        while self.invites.len() > target_max {
+            let oldest_historical = self
+                .invites
+                .iter()
+                .filter(|(_, invite)| invite.status != InviteStatus::Pending)
+                .min_by_key(|(id, invite)| {
+                    (
+                        invite
+                            .accepted_at_ms
+                            .or(invite.revoked_at_ms)
+                            .unwrap_or(invite.created_at_ms),
+                        (*id).clone(),
+                    )
+                })
+                .map(|(id, _)| id.clone());
+            let Some(evict_id) = oldest_historical else {
+                break;
+            };
+            self.invites.remove(&evict_id);
+        }
+    }
+
+    /// Insere uma conta respeitando isolamento de workspace, titularidade
+    /// única, teto e unicidade de `id`, `username` e `email`.
     pub fn insert_account(&mut self, account: AccountRecord) -> Result<()> {
         if account.workspace_id != self.workspace_id {
             return Err(SecurityError::WorkspaceMismatch);
+        }
+        if account.is_principal_member() && self.count_principals() > 0 {
+            return Err(SecurityError::PrincipalTransferRequired);
         }
         if self.accounts.len() >= MAX_ACCOUNTS_PER_WORKSPACE {
             return Err(SecurityError::AccountConflict(
@@ -1367,11 +1566,16 @@ impl WorkspaceAccounts {
         Ok(())
     }
 
-    /// Insere um convite persistido respeitando workspace e teto.
+    /// Insere um convite persistido respeitando workspace, poda e tetos.
     pub fn insert_invite(&mut self, invite: InviteRecord, now_ms: u64) -> Result<()> {
         validate_now_ms(now_ms)?;
         if invite.workspace_id != self.workspace_id {
             return Err(SecurityError::WorkspaceMismatch);
+        }
+        if self.invites.contains_key(&invite.id) {
+            return Err(SecurityError::AccountConflict(
+                "Já existe um convite com este identificador.".into(),
+            ));
         }
         if invite.status == InviteStatus::Pending
             && invite.expires_at_ms > now_ms
@@ -1381,9 +1585,10 @@ impl WorkspaceAccounts {
                 "Limite de convites ativos atingido.".into(),
             ));
         }
-        if self.invites.contains_key(&invite.id) {
+        self.prune_invites(now_ms, true);
+        if self.invites.len() >= MAX_TOTAL_INVITES {
             return Err(SecurityError::AccountConflict(
-                "Já existe um convite com este identificador.".into(),
+                "Limite total de convites do workspace atingido.".into(),
             ));
         }
         self.invites.insert(invite.id.clone(), invite);
@@ -1470,9 +1675,19 @@ impl WorkspaceAccounts {
         &self,
         role_catalog: &RoleCatalog,
         actor: &AccountRecord,
+        target_legacy_role: &str,
         target_role_id: &str,
         target_overrides: &[String],
     ) -> Result<()> {
+        let actor_has_principal = role_catalog.has_permission(
+            &actor.office_role_id,
+            &actor.permission_overrides,
+            "office.principal",
+            &self.workspace_id,
+        );
+        if target_legacy_role == "admin" && !actor_has_principal {
+            return Err(SecurityError::RoleEscalation);
+        }
         role_catalog.assert_can_grant_role(
             &actor.office_role_id,
             &actor.permission_overrides,
@@ -1538,7 +1753,11 @@ impl WorkspaceAccounts {
         // Cancela qualquer reset pendente anterior após troca autenticada.
         self.password_resets.remove(&user_id);
 
-        let revoked_sessions = sessions.revoke_all_for_user(&username, input.keep_session_token);
+        let revoked_sessions = sessions.revoke_all_for_user_in_workspace(
+            &self.workspace_id,
+            &username,
+            input.keep_session_token,
+        );
         let revoked_trusted_devices =
             self.revoke_trusted_devices_for_user(trusted_devices, &username);
         Ok(PasswordChangeResult {
@@ -1702,7 +1921,8 @@ impl WorkspaceAccounts {
         account.updated_at_ms = now_ms;
         self.password_resets.remove(&user_id);
 
-        let revoked_sessions = sessions.revoke_all_for_user(&username, None);
+        let revoked_sessions =
+            sessions.revoke_all_for_user_in_workspace(&self.workspace_id, &username, None);
         let revoked_trusted_devices =
             self.revoke_trusted_devices_for_user(trusted_devices, &username);
         Ok(PasswordResetResult {
@@ -1774,6 +1994,9 @@ impl WorkspaceAccounts {
             &permission_overrides,
             &self.workspace_id,
         )?;
+        if let Some(kind) = input.member_kind {
+            validate_member_kind(kind)?;
+        }
         let member_kind = role_catalog
             .default_member_kind(
                 input.member_kind,
@@ -1787,6 +2010,13 @@ impl WorkspaceAccounts {
             &member_kind,
             &self.workspace_id,
         )?;
+
+        self.prune_invites(now_ms, true);
+        if self.invites.len() >= MAX_TOTAL_INVITES {
+            return Err(SecurityError::AccountConflict(
+                "Limite total de convites do workspace atingido.".into(),
+            ));
+        }
 
         let invite_id = format!("inv-{}", random_token_base64url(TRUSTED_DEVICE_ID_BYTES)?);
         let mut nonce = Zeroizing::new(random_token_base64url(CSRF_TOKEN_BYTES)?);
@@ -1941,7 +2171,8 @@ impl WorkspaceAccounts {
         Ok(public_account)
     }
 
-    /// Revoga um convite ainda pendente.
+    /// Revoga um convite ainda pendente (respeitando a hierarquia RBAC sobre
+    /// o papel legado e de escritório do convite).
     pub fn revoke_invite(
         &mut self,
         role_catalog: &RoleCatalog,
@@ -1950,26 +2181,47 @@ impl WorkspaceAccounts {
         now_ms: u64,
     ) -> Result<PublicInvite> {
         validate_now_ms(now_ms)?;
-        let actor = self.require_active_actor_with_permission(
-            role_catalog,
-            actor_user_id,
-            &["members.invite", "members.manage"],
-        )?;
-        let actor_id = actor.id.clone();
-        let record = self
-            .invites
-            .get_mut(invite_id)
-            .ok_or_else(|| SecurityError::AccountConflict("Convite não encontrado.".into()))?;
-        if record.workspace_id != self.workspace_id {
+        let actor = self
+            .require_active_actor_with_permission(
+                role_catalog,
+                actor_user_id,
+                &["members.invite", "members.manage"],
+            )?
+            .clone();
+        let (invite_workspace, invite_status, invite_role, invite_office_role, invite_overrides) = {
+            let record = self
+                .invites
+                .get(invite_id)
+                .ok_or_else(|| SecurityError::AccountConflict("Convite não encontrado.".into()))?;
+            (
+                record.workspace_id.clone(),
+                record.status,
+                record.role.clone(),
+                record.office_role_id.clone(),
+                record.permission_overrides.clone(),
+            )
+        };
+        if invite_workspace != self.workspace_id {
             return Err(SecurityError::WorkspaceMismatch);
         }
-        if record.status != InviteStatus::Pending {
+        if invite_status != InviteStatus::Pending {
             return Err(SecurityError::AccountConflict(
                 "Apenas convites pendentes podem ser revogados.".into(),
             ));
         }
+        self.assert_actor_can_manage_target_role(
+            role_catalog,
+            &actor,
+            &invite_role,
+            &invite_office_role,
+            &invite_overrides,
+        )?;
+        let record = self
+            .invites
+            .get_mut(invite_id)
+            .ok_or_else(|| SecurityError::AccountConflict("Convite não encontrado.".into()))?;
         record.status = InviteStatus::Revoked;
-        record.revoked_by_user_id = Some(actor_id);
+        record.revoked_by_user_id = Some(actor.id);
         record.revoked_at_ms = Some(now_ms);
         Ok(record.public_view())
     }
@@ -2004,6 +2256,7 @@ impl WorkspaceAccounts {
         self.assert_actor_can_manage_target_role(
             role_catalog,
             &actor,
+            &target_snapshot.role,
             &target_snapshot.office_role_id,
             &target_snapshot.permission_overrides,
         )?;
@@ -2066,6 +2319,7 @@ impl WorkspaceAccounts {
         self.assert_actor_can_manage_target_role(
             role_catalog,
             &actor,
+            &target_snapshot.role,
             &target_snapshot.office_role_id,
             &target_snapshot.permission_overrides,
         )?;
@@ -2081,7 +2335,8 @@ impl WorkspaceAccounts {
         let public_account = target.public_view();
 
         self.password_resets.remove(&user_id);
-        let revoked_sessions = sessions.revoke_all_for_user(&username, None);
+        let revoked_sessions =
+            sessions.revoke_all_for_user_in_workspace(&self.workspace_id, &username, None);
         let revoked_trusted_devices =
             self.revoke_trusted_devices_for_user(trusted_devices, &username);
         Ok(AccountStatusChangeResult {
@@ -2121,6 +2376,7 @@ impl WorkspaceAccounts {
         self.assert_actor_can_manage_target_role(
             role_catalog,
             &actor,
+            &target_snapshot.role,
             &target_snapshot.office_role_id,
             &target_snapshot.permission_overrides,
         )?;
@@ -2203,6 +2459,7 @@ impl WorkspaceAccounts {
         self.assert_actor_can_manage_target_role(
             role_catalog,
             &actor,
+            &target_snapshot.role,
             &target_snapshot.office_role_id,
             &target_snapshot.permission_overrides,
         )?;
@@ -2216,6 +2473,9 @@ impl WorkspaceAccounts {
             &next_overrides,
             &self.workspace_id,
         )?;
+        if let Some(kind) = input.next_member_kind {
+            validate_member_kind(kind)?;
+        }
         let next_member_kind = role_catalog
             .default_member_kind(
                 input
@@ -2244,7 +2504,8 @@ impl WorkspaceAccounts {
         let username = target.username.clone();
         let public_account = target.public_view();
 
-        let revoked_sessions = sessions.revoke_all_for_user(&username, None);
+        let revoked_sessions =
+            sessions.revoke_all_for_user_in_workspace(&self.workspace_id, &username, None);
         Ok(RoleChangeResult {
             account: public_account,
             revoked_sessions,
@@ -2341,8 +2602,10 @@ impl WorkspaceAccounts {
             (next.username.clone(), next.public_view())
         };
 
-        let revoked_prev = sessions.revoke_all_for_user(&prev_username, None);
-        let revoked_next = sessions.revoke_all_for_user(&next_username, None);
+        let revoked_prev =
+            sessions.revoke_all_for_user_in_workspace(&self.workspace_id, &prev_username, None);
+        let revoked_next =
+            sessions.revoke_all_for_user_in_workspace(&self.workspace_id, &next_username, None);
         Ok(OwnershipTransferResult {
             previous_owner,
             new_owner,

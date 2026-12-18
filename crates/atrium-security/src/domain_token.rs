@@ -99,7 +99,8 @@ pub(crate) fn verify_domain_token<T: DeserializeOwned>(
         return None;
     }
     let decoded = Zeroizing::new(base64url_decode(encoded).ok()?);
-    if base64url_encode(&decoded) != encoded {
+    let reencoded = Zeroizing::new(base64url_encode(&decoded));
+    if reencoded.as_str() != encoded {
         return None;
     }
     serde_json::from_slice(&decoded).ok()
