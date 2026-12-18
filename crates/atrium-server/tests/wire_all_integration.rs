@@ -1325,3 +1325,135 @@ async fn projecao_multi_principal_get_e_post_state_com_etag_e_sem_oraculo() {
     .await;
     assert_eq!(alien_write.status, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn new_install_admin_rejeita_segredos_e_campos_proibidos_sem_persistir() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("data_dir");
+    let config = test_config(&data_dir, &temp.path().join("ui"));
+    let clock = Arc::new(ManualClock::new(current_epoch_aligned_ms()));
+    let router = build_real_router(config, clock, Arc::new(CollectorRuntime::default()));
+    let admin = setup_admin(&router).await;
+
+    let cases = [
+        (
+            "geminiApiKey",
+            json!({
+                "schemaVersion": SCHEMA_VERSION,
+                "settings": { "geminiApiKey": "AIza-SEGREDINHO-SINTETICO" }
+            }),
+            "AIza-SEGREDINHO-SINTETICO",
+        ),
+        (
+            "headers.Authorization",
+            json!({
+                "schemaVersion": SCHEMA_VERSION,
+                "sources": [{
+                    "id": "src-1",
+                    "name": "Fonte Teste",
+                    "headers": { "Authorization": "Bearer TOKEN-SINTETICO-999" }
+                }]
+            }),
+            "TOKEN-SINTETICO-999",
+        ),
+        (
+            "contactMergeHistory",
+            json!({
+                "schemaVersion": SCHEMA_VERSION,
+                "contactMergeHistory": [{ "from": "c-1", "to": "c-2" }]
+            }),
+            "contactMergeHistory",
+        ),
+        (
+            "workspaceId divergente",
+            json!({
+                "schemaVersion": SCHEMA_VERSION,
+                "processes": [{
+                    "id": "proc-ws-estranho",
+                    "title": "Outro WS",
+                    "scope": "office",
+                    "workspaceId": "ws-outro"
+                }]
+            }),
+            "ws-outro",
+        ),
+        (
+            "privateOwnerUserId alheio",
+            json!({
+                "schemaVersion": SCHEMA_VERSION,
+                "processes": [{
+                    "id": "proc-priv-alheio",
+                    "title": "Privado Alheio",
+                    "scope": "private",
+                    "privateOwnerUserId": "usr-terceiro"
+                }]
+            }),
+            "usr-terceiro",
+        ),
+        (
+            "captureSuppressed",
+            json!({
+                "schemaVersion": SCHEMA_VERSION,
+                "processes": [{
+                    "id": "proc-sup-1",
+                    "title": "Suprimido",
+                    "scope": "office",
+                    "captureSuppressed": true
+                }]
+            }),
+            "captureSuppressed",
+        ),
+    ];
+
+    for (label, payload, forbidden_fragment) in cases {
+        let resp = send_json_with_session(
+            &router,
+            "POST",
+            "/api/state",
+            &admin,
+            &[],
+            Some(json!({ "state": payload })),
+        )
+        .await;
+        assert_eq!(
+            resp.status,
+            StatusCode::FORBIDDEN,
+            "caso {label}: {}",
+            resp.text()
+        );
+        assert_eq!(resp.json()["code"], "FORBIDDEN", "caso {label}");
+        assert!(
+            !resp.text().contains(forbidden_fragment),
+            "caso {label} vazou fragmento: {}",
+            resp.text()
+        );
+
+        let check = get(&router, "/api/state", Some(&admin.cookie)).await;
+        assert_eq!(check.status, StatusCode::OK, "caso {label}");
+        assert_eq!(
+            check.json()["stateStatus"],
+            "NEW_INSTALL",
+            "caso {label} não deve persistir estado"
+        );
+    }
+
+    // Payload limpo continua sendo aceito atomicamente na primeira gravação.
+    let ok_save = send_json_with_session(
+        &router,
+        "POST",
+        "/api/state",
+        &admin,
+        &[],
+        Some(json!({
+            "state": {
+                "schemaVersion": SCHEMA_VERSION,
+                "dataVersion": SCHEMA_VERSION,
+                "settings": { "officeName": "Escritório Limpo" },
+                "processes": [{ "id": "proc-ok-1", "title": "Válido", "scope": "office" }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(ok_save.status, StatusCode::OK, "{}", ok_save.text());
+}

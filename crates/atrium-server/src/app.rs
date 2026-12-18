@@ -1457,7 +1457,29 @@ async fn post_state(State(state): State<AppState>, request: Request) -> Result<R
                 .with_code("FORBIDDEN"));
             }
             if principal.can_manage_settings() && principal.can_write_finance() {
-                atrium_core::sanitize_state(&next_state)
+                if next_state
+                    .as_object()
+                    .is_some_and(|map| map.contains_key("contactMergeHistory"))
+                {
+                    return Err(ApiError::forbidden(
+                        "Você não tem permissão para realizar esta alteração no estado do escritório.",
+                    )
+                    .with_code("FORBIDDEN"));
+                }
+                let bootstrap_principal = principal.clone();
+                let projected = tokio::task::spawn_blocking(move || {
+                    project_state_for_principal(&next_state, &bootstrap_principal)
+                })
+                .await
+                .map_err(|_| ApiError::internal())?
+                .map_err(map_projection_error)?;
+                if projected.stats.total_hidden_or_redacted() > 0 {
+                    return Err(ApiError::forbidden(
+                        "Você não tem permissão para realizar esta alteração no estado do escritório.",
+                    )
+                    .with_code("FORBIDDEN"));
+                }
+                projected.state
             } else {
                 let merge_principal = principal.clone();
                 let write_policy = WriteMergePolicy {

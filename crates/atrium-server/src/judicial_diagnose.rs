@@ -463,7 +463,9 @@ fn collect_known_secrets(
     }
     if let Some(cred) = credential {
         if let Some(cert) = &cred.certificate {
-            push(cert.password());
+            if cert.password().chars().count() >= 4 {
+                push(cert.password());
+            }
         }
         if let Some(totp) = &cred.totp {
             push(totp.secret_base32());
@@ -2105,5 +2107,90 @@ mod tests {
         assert!(!tjrs.ok);
         assert!(tjrs.read_only);
         assert_eq!(tjrs.status, DiagnoseStatus::ConfigMissing);
+    }
+
+    #[test]
+    fn collect_known_secrets_ignora_senha_curta_e_redige_senha_longa() {
+        let req = DiagnoseRequest {
+            portal: "tjrs".to_string(),
+            portal_id: None,
+            credential_id: None,
+            oab_number: None,
+            oab_uf: None,
+            cnj: None,
+            access_key: None,
+            totp_code: None,
+            dry_run: true,
+        };
+        let runtime = CollectorRuntime::default();
+        let make_cred = |password: &str| {
+            let cert =
+                atrium_security::CertificateCredential::from_pfx_base64("QUJDRA==", password)
+                    .expect("cert");
+            JudicialCredential::create(atrium_security::NewJudicialCredential {
+                id: "cred-1".to_string(),
+                label: "TJRS".to_string(),
+                portal: "tjrs".to_string(),
+                oab_number: "123456".to_string(),
+                oab_uf: "RS".to_string(),
+                holder_name: None,
+                certificate: Some(cert),
+                totp: None,
+                metadata: CertificateMetadata::default(),
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                updated_at: "2026-01-01T00:00:00Z".to_string(),
+            })
+            .expect("cred")
+        };
+
+        let short_cred = make_cred("de");
+        let short_secrets = collect_known_secrets(&req, Some(&short_cred), &runtime);
+        assert!(
+            !short_secrets.iter().any(|s| s == "de"),
+            "senha curta não deve entrar na lista de redação"
+        );
+        let short_resp = finalize_response(
+            make_response(
+                "tjrs",
+                "2026-01-01T00:00:00Z",
+                DiagnoseStatus::Ok,
+                "Diagnóstico de teste concluído.",
+                0,
+                None,
+                vec![DiagnosticStep::new(
+                    "check",
+                    StepStatus::Ok,
+                    "Validação de credencial concluída.",
+                )],
+            ),
+            &short_secrets,
+        );
+        assert_eq!(short_resp.summary, "Diagnóstico de teste concluído.");
+        assert_eq!(
+            short_resp.diagnostics[0].detail,
+            "Validação de credencial concluída."
+        );
+
+        let long_cred = make_cred("senha-a1-real");
+        let long_secrets = collect_known_secrets(&req, Some(&long_cred), &runtime);
+        assert!(long_secrets.iter().any(|s| s == "senha-a1-real"));
+        let long_resp = finalize_response(
+            make_response(
+                "tjrs",
+                "2026-01-01T00:00:00Z",
+                DiagnoseStatus::Unavailable,
+                "Falha contendo senha-a1-real.",
+                0,
+                None,
+                vec![DiagnosticStep::new(
+                    "check",
+                    StepStatus::Error,
+                    "Detalhe com senha-a1-real.",
+                )],
+            ),
+            &long_secrets,
+        );
+        assert!(!long_resp.summary.contains("senha-a1-real"));
+        assert!(!long_resp.diagnostics[0].detail.contains("senha-a1-real"));
     }
 }
