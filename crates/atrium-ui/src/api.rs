@@ -1,11 +1,49 @@
 //! Cliente HTTP/JSON da camada wasm (contratos equivalentes aos do Senda).
 //!
 //! O backend é a autoridade para sessão, papel, CSRF, revisão e conteúdo.
-//! Este módulo contém apenas DTOs e a decisão pura de mapeamento de status;
-//! o transporte `fetch` vive em `wasm.rs` sob `cfg(target_arch = "wasm32")`.
-//! Falha de rede, 401, 403, 409 e 5xx nunca viram sucesso.
+//! Este módulo contém apenas DTOs, parsing tolerante e a decisão pura de
+//! mapeamento de status; o transporte `fetch` vive em `wasm.rs` sob
+//! `cfg(target_arch = "wasm32")`.
+//!
+//! Contratos cobertos:
+//! - `GET /api/health` (saúde operacional);
+//! - `GET /api/auth/status`, `POST /api/auth/setup|login|logout` e
+//!   `POST /api/auth/password/forgot|reset` (contrato documentado no README;
+//!   rota ausente no servidor é exibida como 404 honesto);
+//! - `GET /api/state` (envelope `{revision, state}` ou estado direto, schema 12);
+//! - cofre judicial: `GET|POST /api/judicial/credentials` e
+//!   `DELETE /api/judicial/credentials/{id}` (metadados sem segredos; contrato
+//!   completo no README do crate).
+//!
+//! Falha de rede, 401, 403, 404, 409, 429 e 5xx nunca viram sucesso. Nenhum
+//! segredo de formulário é impresso em `Debug` ou em mensagem de erro.
 
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+
+use crate::model::{
+    date_only, first_non_empty, time_from_iso, truncate_chars, AgendaEvent, Contact, ContactRole,
+    DemoData, IntegrationSource, Priority, Process, Publication, SavedCalculation, Task,
+    TaskStatus, Treatment, SUMMARY_MAX_CHARS,
+};
+
+/// Caminho do estado da aplicação.
+pub const STATE_PATH: &str = "/api/state";
+/// Caminho do estado público de autenticação.
+pub const AUTH_STATUS_PATH: &str = "/api/auth/status";
+/// Cadastro do primeiro responsável.
+pub const AUTH_SETUP_PATH: &str = "/api/auth/setup";
+/// Login de usuário e senha (com código TOTP quando exigido).
+pub const AUTH_LOGIN_PATH: &str = "/api/auth/login";
+/// Encerramento da sessão.
+pub const AUTH_LOGOUT_PATH: &str = "/api/auth/logout";
+/// Solicitação de redefinição de senha (quando o servidor oferecer).
+pub const AUTH_FORGOT_PATH: &str = "/api/auth/password/forgot";
+/// Conclusão da redefinição de senha (quando o servidor oferecer).
+pub const AUTH_RESET_PATH: &str = "/api/auth/password/reset";
+/// Cofre de credenciais judiciais.
+pub const JUDICIAL_CREDENTIALS_PATH: &str = "/api/judicial/credentials";
 
 /// Resposta mínima de `/api/health` (campos extras do Senda são ignorados).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -80,18 +118,223 @@ impl HealthResponse {
     }
 }
 
+/// Perfil público do usuário autenticado (sem hash, sal ou segredo).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthUser {
+    #[serde(default, deserialize_with = "de_string")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub username: String,
+    #[serde(default, alias = "name", deserialize_with = "de_string")]
+    pub display_name: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub email: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub role: String,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub oab: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub oab_uf: Option<String>,
+    #[serde(default, deserialize_with = "de_bool")]
+    pub judicial_monitoring_enabled: bool,
+}
+
+impl AuthUser {
+    /// Nome de exibição, caindo para o usuário.
+    pub fn label(&self) -> String {
+        first_non_empty([
+            self.display_name.as_str(),
+            self.username.as_str(),
+            "Sessão autenticada",
+        ])
+    }
+
+    /// OAB formatada (`OAB/RS 123456`), quando declarada.
+    pub fn oab_label(&self) -> Option<String> {
+        let number = self.oab.as_deref()?.trim();
+        if number.is_empty() {
+            return None;
+        }
+        match self.oab_uf.as_deref().map(str::trim) {
+            Some(uf) if !uf.is_empty() => Some(format!("OAB/{uf} {number}")),
+            _ => Some(format!("OAB {number}")),
+        }
+    }
+
+    /// Papéis administrativos reconhecidos pelo backend (RBAC é do servidor;
+    /// isto apenas decide o que a interface mostra).
+    pub fn is_admin(&self) -> bool {
+        matches!(
+            self.role.trim().to_ascii_lowercase().as_str(),
+            "master_admin" | "admin" | "office_principal" | "office_manager"
+        )
+    }
+
+    /// Rótulo em português do papel declarado (o valor bruto continua no
+    /// estado; isto é apenas apresentação).
+    pub fn role_label(&self) -> String {
+        let label = match self.role.trim().to_ascii_lowercase().as_str() {
+            "master_admin" => "Administrador principal",
+            "admin" => "Administrador",
+            "office_principal" => "Titular do escritório",
+            "office_manager" => "Gestor do escritório",
+            "partner" => "Sócio(a)",
+            "associate" => "Advogado(a)",
+            "contractor" => "Contratado(a)",
+            "paralegal" => "Paralegal",
+            "intern" => "Estagiário(a)",
+            "finance" => "Financeiro",
+            "operations" => "Operações",
+            "secretary" => "Secretaria",
+            _ => "",
+        };
+        if label.is_empty() {
+            if self.role.trim().is_empty() {
+                "sessão autenticada".to_string()
+            } else {
+                self.role.trim().to_string()
+            }
+        } else {
+            label.to_string()
+        }
+    }
+}
+
 /// Resposta mínima de `/api/auth/status` (somente leitura de sessão).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AuthStatus {
     pub authenticated: bool,
     #[serde(default)]
     pub configured: Option<bool>,
+    #[serde(default)]
+    pub user: Option<AuthUser>,
+    #[serde(default)]
+    pub csrf_token: Option<String>,
+    #[serde(default)]
+    pub mfa_required: Option<bool>,
+    #[serde(default)]
+    pub trusted_device: Option<bool>,
 }
 
-/// Resumo somente leitura de `/api/state` (projeção já autorizada pelo backend).
-///
-/// A UI não tenta reproduzir o escopo de acesso nem persistir o estado: apenas
-/// exibe contagens e metadados públicos do envelope recebido.
+/// Resposta de login/setup/logout (campos extras são ignorados).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthSessionResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub authenticated: bool,
+    #[serde(default)]
+    pub csrf_token: Option<String>,
+    #[serde(default)]
+    pub user: Option<AuthUser>,
+    #[serde(default)]
+    pub mfa_required: Option<bool>,
+    #[serde(default)]
+    pub trusted_device: Option<bool>,
+    #[serde(default)]
+    pub recovery_codes: Vec<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// Corpo do login (nunca impresso em log; `Debug` redige a senha).
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginRequest {
+    pub username: String,
+    pub password: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust_browser: Option<bool>,
+}
+
+impl LoginRequest {
+    pub fn new(username: &str, password: &str, code: Option<&str>) -> Self {
+        Self {
+            username: username.trim().to_string(),
+            password: password.to_string(),
+            code: code
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+            trust_browser: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for LoginRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginRequest")
+            .field("username", &self.username)
+            .field("password", &"[redigida]")
+            .field("code", &self.code.as_ref().map(|_| "[redigido]"))
+            .field("trust_browser", &self.trust_browser)
+            .finish()
+    }
+}
+
+/// Corpo do setup do primeiro responsável (senha redigida em `Debug`).
+#[derive(Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupRequest {
+    pub username: String,
+    pub display_name: String,
+    pub email: String,
+    pub password: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirm_password: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oab: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oab_uf: Option<String>,
+    pub enable_monitoring: bool,
+}
+
+impl std::fmt::Debug for SetupRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetupRequest")
+            .field("username", &self.username)
+            .field("display_name", &self.display_name)
+            .field("email", &self.email)
+            .field("password", &"[redigida]")
+            .field(
+                "confirm_password",
+                &self.confirm_password.as_ref().map(|_| "[redigida]"),
+            )
+            .field("oab", &self.oab)
+            .field("oab_uf", &self.oab_uf)
+            .field("enable_monitoring", &self.enable_monitoring)
+            .finish()
+    }
+}
+
+/// Pedido de recuperação de senha.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ForgotPasswordRequest {
+    pub identifier: String,
+}
+
+/// Conclusão da recuperação de senha (senha redigida em `Debug`).
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct ResetPasswordRequest {
+    pub token: String,
+    pub password: String,
+}
+
+impl std::fmt::Debug for ResetPasswordRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResetPasswordRequest")
+            .field("token", &"[redigido]")
+            .field("password", &"[redigida]")
+            .finish()
+    }
+}
+
+/// Resumo do envelope de estado (`/api/state`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StateSummary {
     /// `stateStatus` do envelope do Senda (`READY`, `NEW_INSTALL`,
@@ -106,14 +349,23 @@ pub struct StateSummary {
     pub tasks: usize,
     pub agenda: usize,
     pub contacts: usize,
+    pub calculations: usize,
+    pub sources: usize,
 }
 
 impl StateSummary {
     /// Texto curto com as contagens recebidas do backend.
     pub fn counts_label(&self) -> String {
         format!(
-            "{} processo(s), {} publicação(ões), {} tarefa(s), {} compromisso(s), {} contato(s)",
-            self.processes, self.publications, self.tasks, self.agenda, self.contacts
+            "{} processo(s), {} publicação(ões), {} tarefa(s), {} compromisso(s), {} contato(s), \
+             {} cálculo(s) salvo(s), {} fonte(s)",
+            self.processes,
+            self.publications,
+            self.tasks,
+            self.agenda,
+            self.contacts,
+            self.calculations,
+            self.sources
         )
     }
 
@@ -133,6 +385,26 @@ impl StateSummary {
             Some("RECOVERY_REQUIRED") | Some("RECOVERY") | Some("FUTURE_SCHEMA_ERROR")
         )
     }
+
+    /// Total de registros operacionais resumidos.
+    pub fn total_items(&self) -> usize {
+        self.processes
+            + self.publications
+            + self.tasks
+            + self.agenda
+            + self.contacts
+            + self.calculations
+            + self.sources
+    }
+}
+
+/// Coleções reais do estado já normalizadas em view models, com o resumo do
+/// envelope. `state_present=false` em instalação nova sem estado persistido.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoadedState {
+    pub summary: StateSummary,
+    pub data: DemoData,
+    pub state_present: bool,
 }
 
 /// Últimas informações conhecidas da sondagem do backend (somente leitura).
@@ -167,8 +439,17 @@ pub enum ApiError {
     Unauthorized,
     /// Sem permissão (403).
     Forbidden,
+    /// Rota ou registro ausente (404).
+    NotFound(String),
     /// Conflito de revisão (409): outra revisão venceu no servidor.
     Conflict(String),
+    /// Limite de tentativas (429), com `Retry-After` quando informado.
+    Throttled {
+        retry_after: Option<String>,
+        detail: String,
+    },
+    /// Entrada recusada pelo backend (400/422), com mensagem segura.
+    Validation(String),
     /// Falha do servidor (5xx) ou inesperada.
     Server(u16, String),
 }
@@ -186,25 +467,109 @@ impl ApiError {
             ApiError::Forbidden => {
                 "Permissão negada (403). Esta ação exige um papel que você não possui.".to_string()
             }
+            ApiError::NotFound(detail) => format!(
+                "Recurso não encontrado (404). {} Nada foi presumido como disponível.",
+                detail.trim()
+            ),
             ApiError::Conflict(detail) => format!(
                 "Conflito de revisão (409). {detail} Nada foi sobrescrito; recarregue os \
                  dados antes de continuar."
+            ),
+            ApiError::Throttled {
+                retry_after,
+                detail,
+            } => {
+                let wait = retry_after
+                    .as_deref()
+                    .map(|value| format!(" Tente novamente em {value} segundo(s)."))
+                    .unwrap_or_default();
+                format!(
+                    "Muitas tentativas (429).{wait} {} Nada foi confirmado.",
+                    detail.trim()
+                )
+            }
+            ApiError::Validation(detail) => format!(
+                "O backend recusou os dados enviados. {} Nada foi confirmado.",
+                detail.trim()
             ),
             ApiError::Server(status, detail) => {
                 format!("O backend respondeu {status}. {detail} A operação não foi confirmada.")
             }
         }
     }
+
+    /// Código HTTP associado, quando houver.
+    pub fn status_code(&self) -> Option<u16> {
+        match self {
+            ApiError::Unauthorized => Some(401),
+            ApiError::Forbidden => Some(403),
+            ApiError::NotFound(_) => Some(404),
+            ApiError::Conflict(_) => Some(409),
+            ApiError::Throttled { .. } => Some(429),
+            ApiError::Validation(_) => Some(422),
+            ApiError::Server(status, _) => Some(*status),
+            ApiError::Unavailable(_) => None,
+        }
+    }
+
+    /// Verdadeiro quando a falha é de sessão (o formulário de acesso deve
+    /// continuar disponível).
+    pub fn is_auth_failure(&self) -> bool {
+        matches!(self, ApiError::Unauthorized | ApiError::Forbidden)
+    }
+}
+
+/// Mensagem segura de um corpo de erro do backend: usa `message`/`error`
+/// quando existirem e descarta JSON/HTML estranho sem vazar segredos.
+pub fn describe_error_body(body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        for key in ["message", "error", "detail"] {
+            if let Some(text) = value.get(key).and_then(Value::as_str) {
+                let text = text.trim();
+                if !text.is_empty() {
+                    return truncate_chars(text, 300);
+                }
+            }
+        }
+        return String::new();
+    }
+    if trimmed.starts_with('<') {
+        return String::new();
+    }
+    truncate_chars(trimmed, 300)
 }
 
 /// Mapeia um status HTTP para erro tipado. `None` significa sucesso (2xx).
 pub fn map_status(status: u16, body: &str) -> Option<ApiError> {
+    map_status_with_retry_after(status, body, None)
+}
+
+/// Como [`map_status`], registrando o cabeçalho `Retry-After` do 429.
+pub fn map_status_with_retry_after(
+    status: u16,
+    body: &str,
+    retry_after: Option<&str>,
+) -> Option<ApiError> {
+    let detail = describe_error_body(body);
     match status {
         200..=299 => None,
         401 => Some(ApiError::Unauthorized),
         403 => Some(ApiError::Forbidden),
-        409 => Some(ApiError::Conflict(body.trim().to_string())),
-        other => Some(ApiError::Server(other, body.trim().to_string())),
+        404 => Some(ApiError::NotFound(detail)),
+        409 => Some(ApiError::Conflict(detail)),
+        429 => Some(ApiError::Throttled {
+            retry_after: retry_after
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string),
+            detail,
+        }),
+        400 | 422 => Some(ApiError::Validation(detail)),
+        other => Some(ApiError::Server(other, detail)),
     }
 }
 
@@ -228,33 +593,760 @@ pub fn parse_auth_status(body: &str) -> Result<AuthStatus, ApiError> {
     })
 }
 
-fn revision_label(value: Option<&serde_json::Value>) -> Option<String> {
+/// Interpreta a resposta de login/setup/logout.
+pub fn parse_auth_session(body: &str) -> Result<AuthSessionResponse, ApiError> {
+    serde_json::from_str(body)
+        .map_err(|err| ApiError::Unavailable(format!("Resposta de autenticação ilegível: {err}")))
+}
+
+// ---------------------------------------------------------------------------
+// Deserializadores tolerantes (legado, campos ausentes e tipos mistos)
+// ---------------------------------------------------------------------------
+
+fn value_text(value: &Value) -> String {
     match value {
-        Some(serde_json::Value::String(text)) if !text.trim().is_empty() => {
-            Some(text.trim().to_string())
+        Value::String(text) => text.clone(),
+        Value::Number(number) => number.to_string(),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    }
+}
+
+fn de_string<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value.as_ref().map(value_text).unwrap_or_default())
+}
+
+fn de_opt_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| {
+        let text = value_text(&value).trim().to_string();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
         }
-        Some(serde_json::Value::Number(number)) => Some(number.to_string()),
+    }))
+}
+
+fn de_bool<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value.is_some_and(|value| match value {
+        Value::Bool(flag) => flag,
+        Value::Number(number) => number.as_f64().is_some_and(|number| number != 0.0),
+        Value::String(text) => matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "sim" | "yes" | "ok" | "ativo" | "active"
+        ),
+        _ => false,
+    }))
+}
+
+fn de_opt_bool<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value.map(|value| match value {
+        Value::Bool(flag) => flag,
+        Value::Number(number) => number.as_f64().is_some_and(|number| number != 0.0),
+        Value::String(text) => matches!(
+            text.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "sim" | "yes"
+        ),
+        _ => false,
+    }))
+}
+
+/// Vetor tolerante: itens inválidos são omitidos em vez de derrubar a coleção
+/// inteira; valor que não é array vira vetor vazio.
+fn de_lenient_vec<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeOwned,
+{
+    let value = Value::deserialize(deserializer)?;
+    Ok(match value {
+        Value::Array(items) => items
+            .into_iter()
+            .filter_map(|item| serde_json::from_value(item).ok())
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// DTOs do estado (schema 12, tolerantes a campos ausentes/legados)
+// ---------------------------------------------------------------------------
+
+/// Processo de `/api/state` (`processes[]`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProcessDto {
+    #[serde(default, deserialize_with = "de_string")]
+    pub id: String,
+    #[serde(
+        default,
+        alias = "processNumber",
+        alias = "numero",
+        deserialize_with = "de_string"
+    )]
+    pub number: String,
+    #[serde(
+        default,
+        alias = "clientName",
+        alias = "author",
+        deserialize_with = "de_string"
+    )]
+    pub client: String,
+    #[serde(
+        default,
+        alias = "courtName",
+        alias = "tribunal",
+        alias = "orgao",
+        deserialize_with = "de_string"
+    )]
+    pub court: String,
+    #[serde(
+        default,
+        alias = "opposingParty",
+        alias = "parteContraria",
+        deserialize_with = "de_string"
+    )]
+    pub opposing: String,
+    #[serde(default, deserialize_with = "de_bool")]
+    pub secrecy: bool,
+    #[serde(default, deserialize_with = "de_bool")]
+    pub restricted: bool,
+    #[serde(
+        default,
+        alias = "areaJuridica",
+        alias = "legalArea",
+        deserialize_with = "de_string"
+    )]
+    pub area: String,
+    #[serde(
+        default,
+        alias = "lastMovement",
+        alias = "ultimoMovimento",
+        deserialize_with = "de_string"
+    )]
+    pub last_movement: String,
+    #[serde(default, alias = "movimentacoes", deserialize_with = "de_lenient_vec")]
+    pub movements: Vec<Value>,
+    #[serde(default, deserialize_with = "de_string")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub scope: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub private_owner_user_id: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub owner_user_id: Option<String>,
+    #[serde(default, deserialize_with = "de_bool")]
+    pub capture_suppressed: bool,
+}
+
+fn movement_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.trim().to_string(),
+        Value::Object(map) => {
+            let date = ["date", "data", "publishedAt", "createdAt", "movementDate"]
+                .iter()
+                .find_map(|key| map.get(*key).map(value_text))
+                .unwrap_or_default();
+            let text = [
+                "description",
+                "text",
+                "summary",
+                "title",
+                "name",
+                "movement",
+            ]
+            .iter()
+            .find_map(|key| map.get(*key).map(value_text))
+            .unwrap_or_default();
+            let text = text.trim();
+            let date = date.trim();
+            match (date.is_empty(), text.is_empty()) {
+                (true, true) => String::new(),
+                (true, false) => text.to_string(),
+                (false, true) => date.to_string(),
+                (false, false) => format!("{} — {}", crate::model::format_date_br(date), text),
+            }
+        }
+        other => value_text(other).trim().to_string(),
+    }
+}
+
+impl ProcessDto {
+    /// Converte para o view model, com defaults seguros e identificador
+    /// estável mesmo quando o registro legado não traz `id`.
+    pub fn to_view(&self, index: usize) -> Process {
+        let id = if self.id.trim().is_empty() {
+            format!("process-{index}")
+        } else {
+            self.id.trim().to_string()
+        };
+        let movements: Vec<String> = self
+            .movements
+            .iter()
+            .map(movement_text)
+            .filter(|text| !text.is_empty())
+            .collect();
+        let last_movement = first_non_empty([
+            self.last_movement.as_str(),
+            movements.first().map(String::as_str).unwrap_or(""),
+        ]);
+        Process {
+            id,
+            number: self.number.trim().to_string(),
+            court: self.court.trim().to_string(),
+            client: self.client.trim().to_string(),
+            opposing: self.opposing.trim().to_string(),
+            secrecy: self.secrecy || self.restricted,
+            area: self.area.trim().to_string(),
+            last_movement,
+            movements,
+        }
+    }
+}
+
+/// Publicação/intimação de `/api/state` (`intimations[]`, legado
+/// `publications[]`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicationDto {
+    #[serde(default, alias = "key", deserialize_with = "de_string")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub external_id: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub title: String,
+    #[serde(default, alias = "summary", deserialize_with = "de_string")]
+    pub description: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub text: String,
+    #[serde(
+        default,
+        alias = "processNumber",
+        alias = "numeroProcesso",
+        deserialize_with = "de_string"
+    )]
+    pub process: String,
+    #[serde(default, alias = "clientName", deserialize_with = "de_string")]
+    pub client: String,
+    #[serde(
+        default,
+        alias = "court",
+        alias = "tribunal",
+        alias = "origin",
+        deserialize_with = "de_string"
+    )]
+    pub court_name: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub source: String,
+    #[serde(default, rename = "type", deserialize_with = "de_string")]
+    pub pub_type: String,
+    #[serde(
+        default,
+        alias = "publicationDate",
+        alias = "data",
+        alias = "date",
+        deserialize_with = "de_string"
+    )]
+    pub published_at: String,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub disponibilizado_em: Option<String>,
+    #[serde(
+        default,
+        alias = "treatment",
+        alias = "status",
+        deserialize_with = "de_string"
+    )]
+    pub treatment_status: String,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    pub unread: Option<bool>,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    pub read: Option<bool>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub scope: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub private_owner_user_id: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub owner_user_id: Option<String>,
+    #[serde(default, deserialize_with = "de_bool")]
+    pub restricted: bool,
+    #[serde(default, deserialize_with = "de_bool")]
+    pub secrecy: bool,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub deadline: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub fatal_deadline: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub created_at: Option<String>,
+}
+
+impl PublicationDto {
+    pub fn to_view(&self, index: usize) -> Publication {
+        let id = first_non_empty([self.id.as_str(), self.external_id.as_str()]);
+        let id = if id.is_empty() {
+            format!("publication-{index}")
+        } else {
+            id
+        };
+        let summary = first_non_empty([
+            self.description.as_str(),
+            self.title.as_str(),
+            self.text.as_str(),
+        ]);
+        let summary = truncate_chars(&summary, SUMMARY_MAX_CHARS);
+        let published_on = date_only(
+            self.disponibilizado_em
+                .as_deref()
+                .or(Some(self.published_at.as_str()))
+                .or(self.created_at.as_deref())
+                .unwrap_or(""),
+        );
+        let court = first_non_empty([
+            self.court_name.as_str(),
+            self.pub_type.as_str(),
+            self.source.as_str(),
+        ]);
+        let read = match (self.read, self.unread) {
+            (Some(read), _) => read,
+            (None, Some(unread)) => !unread,
+            // O Senda trata `unread` ausente como falso (lida).
+            (None, None) => true,
+        };
+        Publication {
+            id,
+            court,
+            process_number: self.process.trim().to_string(),
+            client: self.client.trim().to_string(),
+            summary,
+            published_on,
+            read,
+            treatment: Treatment::from_senda_str(&self.treatment_status),
+            particular: self.scope.as_deref().is_some_and(|scope| {
+                scope.trim().eq_ignore_ascii_case("private")
+                    || scope.trim().eq_ignore_ascii_case("particular")
+            }),
+            owner: first_non_empty([
+                self.private_owner_user_id.as_deref().unwrap_or(""),
+                self.owner_user_id.as_deref().unwrap_or(""),
+            ]),
+            secrecy: self.secrecy || self.restricted,
+            deadline: self.deadline.clone(),
+            fatal_deadline: self.fatal_deadline.clone(),
+        }
+    }
+}
+
+/// Tarefa de `/api/state` (`tasks[]`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskDto {
+    #[serde(default, deserialize_with = "de_string")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub title: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub description: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub priority: String,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub deadline: Option<String>,
+    #[serde(
+        default,
+        alias = "dueOn",
+        alias = "dueDate",
+        alias = "due",
+        deserialize_with = "de_opt_string"
+    )]
+    pub due_date: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub fatal_deadline: Option<String>,
+    #[serde(default, deserialize_with = "de_string")]
+    pub client: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub process: String,
+    #[serde(default, deserialize_with = "de_bool")]
+    pub fatal: bool,
+    #[serde(default, deserialize_with = "de_bool")]
+    pub active: bool,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub scope: Option<String>,
+}
+
+impl TaskDto {
+    pub fn to_view(&self, index: usize) -> Task {
+        let id = if self.id.trim().is_empty() {
+            format!("task-{index}")
+        } else {
+            self.id.trim().to_string()
+        };
+        let title = first_non_empty([
+            self.title.as_str(),
+            truncate_chars(&self.description, SUMMARY_MAX_CHARS).as_str(),
+        ]);
+        let title = if title.is_empty() {
+            "Tarefa sem título".to_string()
+        } else {
+            title
+        };
+        let due_on = date_only(
+            self.deadline
+                .as_deref()
+                .or(self.due_date.as_deref())
+                .unwrap_or(""),
+        );
+        let fatal = self.fatal
+            || self
+                .fatal_deadline
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty());
+        Task {
+            id,
+            title,
+            client: first_non_empty([self.client.as_str(), self.process.as_str()]),
+            due_on,
+            priority: Priority::from_senda(&self.priority),
+            status: TaskStatus::from_senda(&self.status),
+            fatal,
+        }
+    }
+}
+
+/// Compromisso de `/api/state` (`agenda[]`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgendaDto {
+    #[serde(default, deserialize_with = "de_string")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub title: String,
+    #[serde(
+        default,
+        alias = "start",
+        alias = "dateTime",
+        deserialize_with = "de_string"
+    )]
+    pub date: String,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub time: Option<String>,
+    #[serde(default, deserialize_with = "de_string")]
+    pub status: String,
+    #[serde(default, alias = "description", deserialize_with = "de_string")]
+    pub notes: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub client: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub process: String,
+}
+
+impl AgendaDto {
+    pub fn to_view(&self, index: usize) -> AgendaEvent {
+        let id = if self.id.trim().is_empty() {
+            format!("agenda-{index}")
+        } else {
+            self.id.trim().to_string()
+        };
+        let date = date_only(&self.date);
+        let date = if date.is_empty() {
+            self.date.trim().to_string()
+        } else {
+            date
+        };
+        let time = first_non_empty([
+            self.time.as_deref().unwrap_or(""),
+            time_from_iso(&self.date).as_str(),
+        ]);
+        let kind = first_non_empty([self.status.as_str(), "Compromisso"]);
+        let detail = first_non_empty([
+            self.notes.as_str(),
+            self.client.as_str(),
+            self.process.as_str(),
+        ]);
+        AgendaEvent {
+            id,
+            title: if self.title.trim().is_empty() {
+                "Compromisso sem título".to_string()
+            } else {
+                self.title.trim().to_string()
+            },
+            date,
+            time,
+            kind,
+            detail,
+        }
+    }
+}
+
+/// Contato de `/api/state` (`contacts[]`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContactDto {
+    #[serde(default, deserialize_with = "de_string")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub name: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub email: String,
+    #[serde(default, alias = "telephone", deserialize_with = "de_string")]
+    pub phone: String,
+    #[serde(
+        default,
+        rename = "type",
+        alias = "role",
+        alias = "contactType",
+        deserialize_with = "de_string"
+    )]
+    pub contact_type: String,
+    #[serde(default, deserialize_with = "de_lenient_vec")]
+    pub related_process_numbers: Vec<String>,
+    #[serde(default, alias = "notes", deserialize_with = "de_string")]
+    pub note: String,
+}
+
+impl ContactDto {
+    pub fn to_view(&self, index: usize) -> Contact {
+        let id = if self.id.trim().is_empty() {
+            format!("contact-{index}")
+        } else {
+            self.id.trim().to_string()
+        };
+        let related = self.related_process_numbers.join(", ");
+        Contact {
+            id,
+            name: if self.name.trim().is_empty() {
+                "Contato sem nome".to_string()
+            } else {
+                self.name.trim().to_string()
+            },
+            role: ContactRole::from_senda(&self.contact_type),
+            email: self.email.trim().to_string(),
+            phone: self.phone.trim().to_string(),
+            note: first_non_empty([self.note.as_str(), related.as_str()]),
+        }
+    }
+}
+
+/// Fonte/integração de `/api/state` (`sources[]`).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceDto {
+    #[serde(default, deserialize_with = "de_string")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub name: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub short: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub method: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub status: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub detail: String,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub last_check: Option<String>,
+}
+
+impl SourceDto {
+    pub fn to_view(&self, index: usize) -> IntegrationSource {
+        let id = if self.id.trim().is_empty() {
+            format!("source-{index}")
+        } else {
+            self.id.trim().to_string()
+        };
+        let normalized = self.status.trim().to_ascii_lowercase();
+        let healthy = matches!(
+            normalized.as_str(),
+            "ok" | "ativo" | "active" | "connected" | "online" | "ready"
+        );
+        let detail = first_non_empty([
+            self.detail.as_str(),
+            self.last_check.as_deref().unwrap_or(""),
+        ]);
+        IntegrationSource {
+            id,
+            name: if self.name.trim().is_empty() {
+                "Fonte sem nome".to_string()
+            } else {
+                self.name.trim().to_string()
+            },
+            kind: first_non_empty([self.method.as_str(), self.short.as_str()]),
+            status_label: if self.status.trim().is_empty() {
+                "Somente leitura".to_string()
+            } else {
+                self.status.trim().to_string()
+            },
+            healthy,
+            detail,
+        }
+    }
+}
+
+/// Cálculo salvo de `/api/state` (`calculations[]`), somente leitura.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalculationDto {
+    #[serde(default, deserialize_with = "de_string")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub tipo: String,
+    #[serde(default, alias = "title", deserialize_with = "de_string")]
+    pub titulo: String,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub status: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub resultado: Value,
+}
+
+impl CalculationDto {
+    pub fn to_view(&self, index: usize) -> SavedCalculation {
+        let id = if self.id.trim().is_empty() {
+            format!("calculation-{index}")
+        } else {
+            self.id.trim().to_string()
+        };
+        let summary = self
+            .resultado
+            .get("resumo")
+            .and_then(Value::as_str)
+            .map(|text| truncate_chars(text, SUMMARY_MAX_CHARS))
+            .unwrap_or_default();
+        SavedCalculation {
+            id,
+            kind: self.tipo.trim().to_string(),
+            title: self.titulo.trim().to_string(),
+            status: self.status.clone().unwrap_or_default(),
+            created_at: self.created_at.clone().unwrap_or_default(),
+            summary,
+        }
+    }
+}
+
+/// Objeto de estado do Senda (`state` do envelope), tolerante a coleções
+/// ausentes e a registros legados.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StateDto {
+    #[serde(default, alias = "version")]
+    pub schema_version: Option<u64>,
+    #[serde(default)]
+    pub data_version: Option<u64>,
+    #[serde(default)]
+    pub app_version: Option<String>,
+    #[serde(default, deserialize_with = "de_lenient_vec")]
+    pub processes: Vec<ProcessDto>,
+    #[serde(default, deserialize_with = "de_lenient_vec")]
+    pub intimations: Vec<PublicationDto>,
+    /// Nome legado aceito quando `intimations` não existe.
+    #[serde(default, deserialize_with = "de_lenient_vec")]
+    pub publications: Vec<PublicationDto>,
+    #[serde(default, deserialize_with = "de_lenient_vec")]
+    pub tasks: Vec<TaskDto>,
+    #[serde(default, deserialize_with = "de_lenient_vec")]
+    pub agenda: Vec<AgendaDto>,
+    #[serde(default, deserialize_with = "de_lenient_vec")]
+    pub contacts: Vec<ContactDto>,
+    #[serde(default, deserialize_with = "de_lenient_vec")]
+    pub calculations: Vec<CalculationDto>,
+    #[serde(default, deserialize_with = "de_lenient_vec")]
+    pub sources: Vec<SourceDto>,
+}
+
+impl StateDto {
+    /// Normaliza as coleções em view models das telas.
+    pub fn to_view_data(&self) -> DemoData {
+        let publications = if self.intimations.is_empty() {
+            &self.publications
+        } else {
+            &self.intimations
+        };
+        DemoData {
+            processes: self
+                .processes
+                .iter()
+                .enumerate()
+                .map(|(index, item)| item.to_view(index))
+                .collect(),
+            publications: publications
+                .iter()
+                .enumerate()
+                .map(|(index, item)| item.to_view(index))
+                .collect(),
+            tasks: self
+                .tasks
+                .iter()
+                .enumerate()
+                .map(|(index, item)| item.to_view(index))
+                .collect(),
+            agenda: self
+                .agenda
+                .iter()
+                .enumerate()
+                .map(|(index, item)| item.to_view(index))
+                .collect(),
+            contacts: self
+                .contacts
+                .iter()
+                .enumerate()
+                .map(|(index, item)| item.to_view(index))
+                .collect(),
+            sources: self
+                .sources
+                .iter()
+                .enumerate()
+                .map(|(index, item)| item.to_view(index))
+                .collect(),
+            calculations: self
+                .calculations
+                .iter()
+                .enumerate()
+                .map(|(index, item)| item.to_view(index))
+                .collect(),
+        }
+    }
+}
+
+fn revision_label(value: Option<&Value>) -> Option<String> {
+    match value {
+        Some(Value::String(text)) if !text.trim().is_empty() => Some(text.trim().to_string()),
+        Some(Value::Number(number)) => Some(number.to_string()),
         _ => None,
     }
 }
 
-fn json_count(collection: &str, value: &serde_json::Value) -> Option<usize> {
+fn json_count(collection: &str, value: &Value) -> Option<usize> {
     let candidate = value
         .get("state")
         .and_then(|state| state.get(collection))
         .or_else(|| value.get(collection));
-    candidate
-        .and_then(serde_json::Value::as_array)
-        .map(Vec::len)
+    candidate.and_then(Value::as_array).map(Vec::len)
 }
 
-/// Extrai um resumo honesto do envelope de `/api/state`.
+/// Interpreta `/api/state` completo: envelope `{ revision, state }` ou estado
+/// direto. Devolve o resumo do envelope e as coleções normalizadas.
 ///
-/// Aceita tanto `{ revision, state: { ... } }` (formato do Senda) quanto o
-/// objeto de estado direto. Rejeita JSON que não tenha nenhuma coleção
-/// reconhecível, para nunca apresentar um corpo estranho como estado válido.
-pub fn parse_state_summary(body: &str) -> Result<StateSummary, ApiError> {
-    let value: serde_json::Value = serde_json::from_str(body).map_err(|err| {
+/// Rejeita JSON que não tenha nenhuma coleção reconhecível, para nunca
+/// apresentar um corpo estranho como estado válido.
+pub fn parse_state(body: &str) -> Result<LoadedState, ApiError> {
+    let value: Value = serde_json::from_str(body).map_err(|err| {
         ApiError::Unavailable(format!("Resposta de estado (/api/state) ilegível: {err}"))
     })?;
     if !value.is_object() {
@@ -264,44 +1356,59 @@ pub fn parse_state_summary(body: &str) -> Result<StateSummary, ApiError> {
     }
     let state_status = value
         .get("stateStatus")
-        .and_then(serde_json::Value::as_str)
+        .and_then(Value::as_str)
         .map(|status| status.trim().to_ascii_uppercase());
+    // Envelope de instalação nova do servidor: `{state:null, revision:null,
+    // schemaVersion:12, updatedAt:null}` sem `stateStatus`. Não há estado
+    // persistido; tratar como erro esconderia um backend saudável.
+    let empty_envelope = value.get("state").is_some_and(Value::is_null)
+        && value.get("revision").is_none_or(Value::is_null)
+        && value.get("schemaVersion").is_some();
+    let state_status = if state_status.is_none() && empty_envelope {
+        Some("NEW_INSTALL".to_string())
+    } else {
+        state_status
+    };
     let message = value
         .get("message")
-        .and_then(serde_json::Value::as_str)
+        .and_then(Value::as_str)
         .map(str::to_string)
         .or_else(|| {
             value
                 .get("recoveryDetails")
                 .and_then(|details| details.get("message"))
-                .and_then(serde_json::Value::as_str)
+                .and_then(Value::as_str)
                 .map(str::to_string)
         });
-    let state = value.get("state").unwrap_or(&value);
-    let schema_version = state
-        .get("schemaVersion")
+    let schema_version = value
+        .get("state")
+        .and_then(|state| state.get("schemaVersion"))
         .or_else(|| value.get("schemaVersion"))
-        .and_then(serde_json::Value::as_u64);
+        .and_then(Value::as_u64);
     let revision = revision_label(
         value
             .get("revision")
             .or_else(|| value.get("dataVersion"))
-            .or_else(|| state.get("dataVersion")),
+            .or_else(|| {
+                value
+                    .get("state")
+                    .and_then(|state| state.get("dataVersion"))
+            }),
     );
     match state_status.as_deref() {
         Some("NEW_INSTALL") => {
-            return Ok(StateSummary {
-                state_status: Some("NEW_INSTALL".to_string()),
-                message: Some(message.unwrap_or_else(|| {
-                    "Instalação nova: ainda não há estado persistido no workspace.".to_string()
-                })),
-                revision: None,
-                schema_version,
-                processes: 0,
-                publications: 0,
-                tasks: 0,
-                agenda: 0,
-                contacts: 0,
+            return Ok(LoadedState {
+                summary: StateSummary {
+                    state_status: Some("NEW_INSTALL".to_string()),
+                    message: Some(message.unwrap_or_else(|| {
+                        "Instalação nova: ainda não há estado persistido no workspace.".to_string()
+                    })),
+                    revision: None,
+                    schema_version,
+                    ..StateSummary::default()
+                },
+                data: DemoData::default(),
+                state_present: false,
             });
         }
         Some("RECOVERY_REQUIRED") | Some("RECOVERY") | Some("FUTURE_SCHEMA_ERROR") => {
@@ -311,16 +1418,16 @@ pub fn parse_state_summary(body: &str) -> Result<StateSummary, ApiError> {
             } else {
                 "O ATRIUM encontrou um problema ao abrir os dados existentes. Nenhum dado foi sobrescrito."
             };
-            return Ok(StateSummary {
-                state_status,
-                message: Some(message.unwrap_or_else(|| default_message.to_string())),
-                revision: None,
-                schema_version,
-                processes: 0,
-                publications: 0,
-                tasks: 0,
-                agenda: 0,
-                contacts: 0,
+            return Ok(LoadedState {
+                summary: StateSummary {
+                    state_status,
+                    message: Some(message.unwrap_or_else(|| default_message.to_string())),
+                    revision: None,
+                    schema_version,
+                    ..StateSummary::default()
+                },
+                data: DemoData::default(),
+                state_present: false,
             });
         }
         Some("READY") | None => {}
@@ -332,38 +1439,491 @@ pub fn parse_state_summary(body: &str) -> Result<StateSummary, ApiError> {
     }
     let mut recognized = false;
     let processes = json_count("processes", &value);
-    let publications = json_count("publications", &value).or_else(|| {
-        let intimation_count = json_count("intimations", &value);
-        if intimation_count.is_some() {
+    let publications = json_count("intimations", &value).or_else(|| {
+        let count = json_count("publications", &value);
+        if count.is_some() {
             recognized = true;
         }
-        intimation_count
+        count
     });
     let tasks = json_count("tasks", &value);
     let agenda = json_count("agenda", &value);
     let contacts = json_count("contacts", &value);
+    let calculations = json_count("calculations", &value);
+    let sources = json_count("sources", &value);
     recognized = recognized
         || processes.is_some()
         || tasks.is_some()
         || agenda.is_some()
-        || contacts.is_some();
+        || contacts.is_some()
+        || calculations.is_some()
+        || sources.is_some();
     if !recognized {
         return Err(ApiError::Unavailable(match state_status.as_deref() {
             Some("READY") => "Envelope READY sem coleções reconhecíveis do ATRIUM.".to_string(),
             _ => "Resposta de estado sem coleções reconhecíveis do ATRIUM.".to_string(),
         }));
     }
-    Ok(StateSummary {
+    let state_object = value.get("state").filter(|state| state.is_object());
+    let dto: StateDto = match state_object {
+        Some(state) => serde_json::from_value(state.clone()).map_err(|err| {
+            ApiError::Unavailable(format!("Estado do ATRIUM em formato inválido: {err}"))
+        })?,
+        None => serde_json::from_value(value.clone()).map_err(|err| {
+            ApiError::Unavailable(format!("Estado do ATRIUM em formato inválido: {err}"))
+        })?,
+    };
+    let summary = StateSummary {
         state_status,
         message,
         revision,
-        schema_version,
+        schema_version: schema_version.or(dto.schema_version),
         processes: processes.unwrap_or(0),
         publications: publications.unwrap_or(0),
         tasks: tasks.unwrap_or(0),
         agenda: agenda.unwrap_or(0),
         contacts: contacts.unwrap_or(0),
+        calculations: calculations.unwrap_or(0),
+        sources: sources.unwrap_or(0),
+    };
+    Ok(LoadedState {
+        summary,
+        data: dto.to_view_data(),
+        state_present: true,
     })
+}
+
+/// Resumo do envelope (compatibilidade com chamadas anteriores).
+pub fn parse_state_summary(body: &str) -> Result<StateSummary, ApiError> {
+    parse_state(body).map(|loaded| loaded.summary)
+}
+
+// ---------------------------------------------------------------------------
+// Cofre judicial: contrato de cliente (metadados sem segredos)
+// ---------------------------------------------------------------------------
+
+/// Metadados públicos de uma credencial judicial (nunca inclui PFX, senha,
+/// segredo TOTP ou URI otpauth).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialMetadata {
+    #[serde(default, deserialize_with = "de_string")]
+    pub id: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub label: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub portal: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub oab: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub oab_uf: String,
+    #[serde(default, deserialize_with = "de_bool")]
+    pub has_pfx: bool,
+    #[serde(default, deserialize_with = "de_bool")]
+    pub has_totp: bool,
+    #[serde(default, deserialize_with = "de_string")]
+    pub created_at: String,
+    #[serde(default, deserialize_with = "de_string")]
+    pub updated_at: String,
+}
+
+impl CredentialMetadata {
+    /// Rótulo curto: nome declarado e portal.
+    pub fn label_with_portal(&self) -> String {
+        let label = first_non_empty([self.label.as_str(), self.id.as_str()]);
+        let portal = self.portal.trim().to_ascii_uppercase();
+        match (label.is_empty(), portal.is_empty()) {
+            (true, true) => "Credencial judicial".to_string(),
+            (true, false) => format!("Credencial {portal}"),
+            (false, true) => label,
+            (false, false) => format!("{label} · {portal}"),
+        }
+    }
+
+    /// Fatores presentes, em texto.
+    pub fn factors_label(&self) -> String {
+        let mut factors: Vec<&str> = Vec::new();
+        if self.has_pfx {
+            factors.push("A1");
+        }
+        if self.has_totp {
+            factors.push("TOTP");
+        }
+        if factors.is_empty() {
+            "sem fatores declarados".to_string()
+        } else {
+            factors.join(" + ")
+        }
+    }
+}
+
+/// Campos não sensíveis do formulário de credencial.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CredentialDraft {
+    pub label: String,
+    pub portal: String,
+    pub oab: String,
+    pub oab_uf: String,
+    pub pfx_file_name: String,
+}
+
+impl CredentialDraft {
+    /// Rascunho com o portal mínimo atendido (TJRS) já selecionado.
+    pub fn with_defaults() -> Self {
+        Self {
+            portal: "tjrs".to_string(),
+            ..Self::default()
+        }
+    }
+
+    /// Limpa os campos não sensíveis depois de um envio concluído.
+    pub fn reset(&mut self) {
+        *self = Self::with_defaults();
+    }
+}
+
+/// Campos sensíveis do formulário: existem apenas em memória durante o envio
+/// e são limpos em seguida. `Debug` redige todos os valores.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct CredentialSecrets {
+    /// Conteúdo do certificado A1/PFX em base64 (sem cabeçalho data URL).
+    pub pfx_base64: String,
+    /// Senha do certificado.
+    pub password: String,
+    /// Segredo TOTP em base32.
+    pub totp_secret: String,
+    /// URI `otpauth://...` lida do QR.
+    pub otpauth_uri: String,
+}
+
+impl std::fmt::Debug for CredentialSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialSecrets")
+            .field(
+                "pfx_base64",
+                &if self.pfx_base64.is_empty() {
+                    "[vazio]"
+                } else {
+                    "[redigido]"
+                },
+            )
+            .field("password", &"[redigida]")
+            .field("totp_secret", &"[redigido]")
+            .field("otpauth_uri", &"[redigido]")
+            .finish()
+    }
+}
+
+/// Corpo de `POST /api/judicial/credentials`. `Debug` redige segredos e a
+/// serialização omite campos vazios.
+#[derive(Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialPayload {
+    pub label: String,
+    pub portal: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub oab: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub oab_uf: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pfx_base64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pfx_file_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub totp_secret: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub otpauth_uri: Option<String>,
+}
+
+impl std::fmt::Debug for CredentialPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialPayload")
+            .field("label", &self.label)
+            .field("portal", &self.portal)
+            .field("oab", &self.oab)
+            .field("oab_uf", &self.oab_uf)
+            .field(
+                "pfx_base64",
+                &self.pfx_base64.as_ref().map(|_| "[redigido]"),
+            )
+            .field("pfx_file_name", &self.pfx_file_name)
+            .field("password", &self.password.as_ref().map(|_| "[redigida]"))
+            .field(
+                "totp_secret",
+                &self.totp_secret.as_ref().map(|_| "[redigido]"),
+            )
+            .field(
+                "otpauth_uri",
+                &self.otpauth_uri.as_ref().map(|_| "[redigido]"),
+            )
+            .finish()
+    }
+}
+
+/// Remove o cabeçalho `data:*;base64,` e espaços de um valor base64.
+pub fn normalize_base64(value: &str) -> String {
+    let trimmed = value.trim();
+    let body = match trimmed.split_once(',') {
+        Some((prefix, rest)) if prefix.trim_start().starts_with("data:") => rest,
+        _ => trimmed,
+    };
+    body.chars().filter(|ch| !ch.is_whitespace()).collect()
+}
+
+fn is_base64_text(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/' | '=' | '-' | '_'))
+}
+
+/// Monta o payload do cofre a partir do rascunho e dos campos sensíveis.
+///
+/// O segredo nunca é ecoado: a mensagem de erro fala apenas do campo.
+pub fn build_credential_payload(
+    draft: &CredentialDraft,
+    secrets: &CredentialSecrets,
+) -> Result<CredentialPayload, &'static str> {
+    let label = draft.label.trim();
+    if label.is_empty() {
+        return Err("Informe um rótulo para a credencial.");
+    }
+    let portal = draft.portal.trim().to_ascii_lowercase();
+    if portal.is_empty() {
+        return Err("Selecione o portal judicial da credencial.");
+    }
+    let pfx = normalize_base64(&secrets.pfx_base64);
+    if !pfx.is_empty() && !is_base64_text(&pfx) {
+        return Err("O certificado A1 deve estar em base64 (PFX/P12).");
+    }
+    if !pfx.is_empty() && secrets.password.is_empty() {
+        return Err("Informe a senha do certificado A1.");
+    }
+    let totp_secret = secrets.totp_secret.trim().to_string();
+    let otpauth_uri = secrets.otpauth_uri.trim().to_string();
+    if pfx.is_empty() && totp_secret.is_empty() && otpauth_uri.is_empty() {
+        return Err("Anexe o certificado A1 ou informe o segredo TOTP/URI otpauth.");
+    }
+    let has_totp_secret = !totp_secret.is_empty();
+    let oab_uf = draft.oab_uf.trim().to_ascii_uppercase();
+    if !oab_uf.is_empty()
+        && (oab_uf.chars().count() != 2 || !oab_uf.chars().all(|c| c.is_ascii_alphabetic()))
+    {
+        return Err("Informe a UF da OAB com duas letras (ex.: RS).");
+    }
+    let pfx_file_name = draft.pfx_file_name.trim();
+    Ok(CredentialPayload {
+        label: label.to_string(),
+        portal,
+        oab: draft.oab.trim().to_string(),
+        oab_uf,
+        pfx_base64: if pfx.is_empty() { None } else { Some(pfx) },
+        pfx_file_name: if pfx_file_name.is_empty() {
+            None
+        } else {
+            Some(pfx_file_name.to_string())
+        },
+        password: if secrets.password.is_empty() {
+            None
+        } else {
+            Some(secrets.password.clone())
+        },
+        totp_secret: if totp_secret.is_empty() {
+            None
+        } else {
+            Some(totp_secret)
+        },
+        otpauth_uri: if has_totp_secret || otpauth_uri.is_empty() {
+            None
+        } else {
+            Some(otpauth_uri)
+        },
+    })
+}
+
+/// Codifica bytes em base64 padrão com padding (sem dependência externa).
+pub fn encode_base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let first = chunk[0];
+        let second = chunk.get(1).copied().unwrap_or(0);
+        let third = chunk.get(2).copied().unwrap_or(0);
+        out.push(char::from(ALPHABET[(first >> 2) as usize]));
+        out.push(char::from(
+            ALPHABET[(((first & 0b11) << 4) | (second >> 4)) as usize],
+        ));
+        if chunk.len() > 1 {
+            out.push(char::from(
+                ALPHABET[(((second & 0b1111) << 2) | (third >> 6)) as usize],
+            ));
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(char::from(ALPHABET[(third & 0b11_1111) as usize]));
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Credencial devolvida por `POST /api/judicial/credentials`: metadados e,
+/// quando a API gerar, o QR/URI TOTP para exibição única.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SavedCredential {
+    pub metadata: Option<CredentialMetadata>,
+    pub qr_data_url: Option<String>,
+    pub otpauth_uri: Option<String>,
+}
+
+/// Interpreta a resposta de cadastro de credencial. O QR só é aceito como
+/// data URL de imagem raster; a URI só é aceita com esquema `otpauth://`.
+pub fn parse_credential_saved(body: &str) -> Result<SavedCredential, ApiError> {
+    let value: Value = serde_json::from_str(body).map_err(|err| {
+        ApiError::Unavailable(format!(
+            "Resposta de cadastro de credencial ilegível: {err}"
+        ))
+    })?;
+    let Some(object) = value.as_object() else {
+        return Err(ApiError::Unavailable(
+            "Resposta de cadastro de credencial não é um objeto JSON.".to_string(),
+        ));
+    };
+    if object.get("ok").and_then(Value::as_bool) == Some(false) {
+        let message = object
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("O backend não confirmou o cadastro da credencial.");
+        return Err(ApiError::Server(200, message.to_string()));
+    }
+    let metadata = object
+        .get("credential")
+        .cloned()
+        .and_then(|item| serde_json::from_value(item).ok())
+        .or_else(|| serde_json::from_value(value.clone()).ok());
+    let qr_data_url = object
+        .get("qrDataUrl")
+        .or_else(|| object.get("qrCode"))
+        .and_then(Value::as_str)
+        .and_then(sanitize_qr_data_url);
+    let otpauth_uri = object
+        .get("otpauthUri")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| value.to_ascii_lowercase().starts_with("otpauth://"))
+        .map(str::to_string);
+    Ok(SavedCredential {
+        metadata,
+        qr_data_url,
+        otpauth_uri,
+    })
+}
+
+/// Percent-encoda um segmento de caminho (id do registro).
+pub fn encode_path_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(char::from(byte));
+            }
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}
+
+/// Caminho de remoção de uma credencial.
+pub fn credential_delete_path(id: &str) -> String {
+    format!(
+        "{JUDICIAL_CREDENTIALS_PATH}/{}",
+        encode_path_segment(id.trim())
+    )
+}
+
+/// Interpreta a lista de credenciais (array direto ou `{credentials: [...]}`).
+/// Itens malformados são omitidos; nenhum segredo é esperado na resposta.
+pub fn parse_credentials(body: &str) -> Result<Vec<CredentialMetadata>, ApiError> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|err| ApiError::Unavailable(format!("Resposta de credenciais ilegível: {err}")))?;
+    if let Some(object) = value.as_object() {
+        if object.get("ok").and_then(Value::as_bool) == Some(false) {
+            let message = object
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("O backend não confirmou a operação de credenciais.");
+            return Err(ApiError::Server(200, message.to_string()));
+        }
+    }
+    let items = match &value {
+        Value::Array(items) => items.clone(),
+        Value::Object(object) => match object.get("credentials") {
+            Some(Value::Array(items)) => items.clone(),
+            Some(_) => {
+                return Err(ApiError::Unavailable(
+                    "Resposta de credenciais com lista inválida.".to_string(),
+                ))
+            }
+            None => Vec::new(),
+        },
+        _ => {
+            return Err(ApiError::Unavailable(
+                "Resposta de credenciais não é uma lista.".to_string(),
+            ))
+        }
+    };
+    Ok(items
+        .into_iter()
+        .filter_map(|item| serde_json::from_value(item).ok())
+        .collect())
+}
+
+/// Nome de arquivo de PFX aceito (extensão .pfx/.p12), sem caminho.
+pub fn normalize_pfx_file_name(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).trim();
+    let lower = base.to_ascii_lowercase();
+    if !(lower.ends_with(".pfx") || lower.ends_with(".p12")) {
+        return None;
+    }
+    Some(base.to_string())
+}
+
+/// Valida uma data URL de imagem de QR recebida da API (nunca HTML/SVG bruto).
+/// Aceita apenas `data:image/png|jpeg|gif|webp;base64,...`.
+pub fn sanitize_qr_data_url(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    let lowercase = trimmed.to_ascii_lowercase();
+    if !lowercase.starts_with("data:image/") {
+        return None;
+    }
+    let (prefix, payload) = trimmed.split_once(',')?;
+    let prefix_lower = prefix.to_ascii_lowercase();
+    if !prefix_lower.ends_with(";base64") {
+        return None;
+    }
+    if ![
+        "data:image/png",
+        "data:image/jpeg",
+        "data:image/gif",
+        "data:image/webp",
+    ]
+    .iter()
+    .any(|allowed| prefix_lower.starts_with(allowed))
+    {
+        return None;
+    }
+    if payload.is_empty() || !is_base64_text(payload) {
+        return None;
+    }
+    Some(trimmed.to_string())
 }
 
 #[cfg(test)]
@@ -384,12 +1944,40 @@ mod tests {
             map_status(500, "falha"),
             Some(ApiError::Server(500, _))
         ));
+        assert!(matches!(
+            map_status(404, r#"{"message":"Rota não encontrada."}"#),
+            Some(ApiError::NotFound(_))
+        ));
+        assert!(matches!(
+            map_status(422, r#"{"message":"schema futuro"}"#),
+            Some(ApiError::Validation(_))
+        ));
+        let throttled =
+            map_status_with_retry_after(429, r#"{"message":"muitas tentativas"}"#, Some("30"))
+                .expect("429");
+        assert!(matches!(
+            throttled,
+            ApiError::Throttled {
+                retry_after: Some(_),
+                ..
+            }
+        ));
+        assert!(throttled.message().contains("429"));
+        assert!(throttled.message().contains("30"));
+        assert_eq!(throttled.status_code(), Some(429));
         assert!(ApiError::Conflict("x".into()).message().contains("409"));
         assert!(ApiError::Server(503, "fora".into())
             .message()
             .contains("503"));
         assert!(ApiError::Unauthorized.message().contains("401"));
         assert!(ApiError::Forbidden.message().contains("403"));
+        assert!(ApiError::NotFound("rota".into()).message().contains("404"));
+        // Corpos estranhos não são ecoados em HTML/JSON de erro.
+        assert_eq!(describe_error_body("<html>erro</html>"), "");
+        assert_eq!(
+            describe_error_body(r#"{"message":"Falha segura."}"#),
+            "Falha segura."
+        );
     }
 
     #[test]
@@ -495,7 +2083,68 @@ mod tests {
         .expect("JSON válido");
         assert!(parsed.authenticated);
         assert_eq!(parsed.configured, Some(true));
+        assert_eq!(parsed.user.expect("usuário").username, "advogada.teste");
         assert!(parse_auth_status("null").is_err());
+    }
+
+    #[test]
+    fn auth_status_completo_traz_usuario_csrf_e_mfa() {
+        let parsed = parse_auth_status(
+            r#"{"configured":true,"authenticated":true,
+                "user":{"id":"u1","username":"ana","displayName":"Ana Teste","email":"ana@example.test",
+                        "role":"admin","oab":"123456","oabUf":"RS","judicialMonitoringEnabled":true},
+                "csrfToken":"csrf-sintetico","mfaRequired":true,"trustedDevice":false}"#,
+        )
+        .expect("JSON válido");
+        let user = parsed.user.expect("usuário");
+        assert_eq!(user.label(), "Ana Teste");
+        assert_eq!(user.oab_label().as_deref(), Some("OAB/RS 123456"));
+        assert!(user.is_admin());
+        assert_eq!(user.role_label(), "Administrador");
+        assert_eq!(parsed.csrf_token.as_deref(), Some("csrf-sintetico"));
+        assert_eq!(parsed.mfa_required, Some(true));
+        assert_eq!(parsed.trusted_device, Some(false));
+
+        let minimal =
+            parse_auth_status(r#"{"authenticated":false,"configured":false}"#).expect("mínimo");
+        assert!(!minimal.authenticated);
+        assert!(minimal.user.is_none());
+    }
+
+    #[test]
+    fn resposta_de_login_e_setup_parseia_sem_expor_segredo() {
+        let login = parse_auth_session(
+            r#"{"authenticated":true,"csrfToken":"csrf-1","mfaRequired":false,
+                "user":{"username":"ana","displayName":"Ana","role":"master_admin"},
+                "recoveryCodes":["11111-22222"]}"#,
+        )
+        .expect("login");
+        assert!(login.authenticated);
+        assert_eq!(login.csrf_token.as_deref(), Some("csrf-1"));
+        assert_eq!(login.recovery_codes.len(), 1);
+        let request = LoginRequest::new("ana", "senha-sintetica-super-secreta", Some("123456"));
+        let debug = format!("{request:?}");
+        assert!(!debug.contains("senha-sintetica-super-secreta"));
+        assert!(debug.contains("redigida"));
+        let json = serde_json::to_string(&request).expect("json");
+        assert!(json.contains("\"code\":\"123456\""));
+        assert!(!json.contains("trustBrowser"));
+        let setup = SetupRequest {
+            username: "ana".into(),
+            display_name: "Ana".into(),
+            email: "ana@example.test".into(),
+            password: "senha-sintetica-super-secreta".into(),
+            confirm_password: Some("senha-sintetica-super-secreta".into()),
+            oab: Some("123456".into()),
+            oab_uf: Some("RS".into()),
+            enable_monitoring: true,
+        };
+        assert!(!format!("{setup:?}").contains("senha-sintetica-super-secreta"));
+        let reset = ResetPasswordRequest {
+            token: "token-sintetico".into(),
+            password: "senha-sintetica".into(),
+        };
+        assert!(!format!("{reset:?}").contains("senha-sintetica"));
     }
 
     #[test]
@@ -593,5 +2242,370 @@ mod tests {
 
         assert!(parse_state_summary(r#"{"stateStatus":"READY","state":null}"#).is_err());
         assert!(parse_state_summary(r#"{"stateStatus":"QUALQUER"}"#).is_err());
+    }
+
+    const RICH_STATE: &str = r#"{
+        "revision": "rev-sintetica-1",
+        "schemaVersion": 12,
+        "state": {
+            "schemaVersion": 12,
+            "dataVersion": 12,
+            "appVersion": "3.5.1-teste",
+            "settings": {"officeName": "Escritório Sintético"},
+            "terms": [{"id":"t1","name":"Advogada Sintética","registration":"OAB/RS 000000"}],
+            "processes": [
+                {
+                    "id": "p-1",
+                    "number": "0001234-56.2026.8.21.0001",
+                    "client": "Cliente Sintético",
+                    "court": "TJRS",
+                    "area": "Cível",
+                    "opposingParty": "Parte Sintética",
+                    "secrecy": true,
+                    "lastMovement": "Despacho sintético",
+                    "movements": [
+                        {"date": "2026-06-12", "description": "Juntada sintética"},
+                        "28/05/2026 — Despacho sintético"
+                    ]
+                },
+                {
+                    "processNumber": "10098765420268210502",
+                    "clientName": "Outro Cliente Sintético",
+                    "tribunal": "TRT4",
+                    "restricted": true,
+                    "movements": "não é array"
+                }
+            ],
+            "intimations": [
+                {
+                    "id": "i-1",
+                    "title": "Intimação sintética",
+                    "text": "Teor sintético longo",
+                    "process": "00012345620268210001",
+                    "client": "Cliente Sintético",
+                    "type": "djen",
+                    "disponibilizadoEm": "2026-06-16T08:00:00.000Z",
+                    "treatmentStatus": "in_review",
+                    "unread": true,
+                    "scope": "private",
+                    "privateOwnerUserId": "advogada.teste",
+                    "restricted": true,
+                    "deadline": "2026-07-01",
+                    "fatalDeadline": null
+                },
+                {
+                    "externalId": "djen:2",
+                    "summary": "Resumo legado",
+                    "publishedAt": "2026-06-15",
+                    "read": false,
+                    "status": "treated"
+                }
+            ],
+            "tasks": [
+                {
+                    "id": "t-1",
+                    "title": "Tarefa sintética",
+                    "status": "em_andamento",
+                    "priority": "alta",
+                    "deadline": "2026-06-20",
+                    "fatalDeadline": "2026-06-21",
+                    "client": "Cliente Sintético",
+                    "active": true
+                },
+                {"title": "Tarefa legada sem id", "status": "concluida"}
+            ],
+            "agenda": [
+                {"id":"a-1","title":"Audiência sintética","date":"2026-06-18T14:00:00.000Z","status":"agendado","notes":"Sala 1"},
+                {"title":"Compromisso legado","date":"2026-06-19","time":"10:30"}
+            ],
+            "contacts": [
+                {"id":"c-1","name":"Cliente Sintético","email":"cliente@example.test","phone":"(51) 90000-0001","type":"cliente","relatedProcessNumbers":["00012345620268210001"]},
+                {"name":"Contato legado","role":"perito","telephone":"(51) 90000-0002"}
+            ],
+            "calculations": [
+                {"id":"calc-1","tipo":"civel","titulo":"Cálculo sintético","status":"rascunho","createdAt":"2026-06-10T10:00:00.000Z","resultado":{"resumo":"Total sintético"}}
+            ],
+            "sources": [
+                {"id":"s-1","name":"DJEN Sintético","method":"API pública","status":"ok","detail":"Somente leitura"},
+                {"name":"Fonte legada","short":"LEG","status":"off"}
+            ]
+        }
+    }"#;
+
+    #[test]
+    fn estado_rico_real_mapeia_as_colecoes_com_defaults_seguros() {
+        let loaded = parse_state(RICH_STATE).expect("estado rico");
+        assert_eq!(loaded.summary.revision.as_deref(), Some("rev-sintetica-1"));
+        assert_eq!(loaded.summary.schema_version, Some(12));
+        assert!(loaded.state_present);
+        assert_eq!(loaded.summary.processes, 2);
+        assert_eq!(loaded.summary.publications, 2);
+        assert_eq!(loaded.summary.tasks, 2);
+        assert_eq!(loaded.summary.agenda, 2);
+        assert_eq!(loaded.summary.contacts, 2);
+        assert_eq!(loaded.summary.calculations, 1);
+        assert_eq!(loaded.summary.sources, 2);
+
+        let data = &loaded.data;
+        assert_eq!(data.processes[0].display_client(), "Segredo de justiça");
+        assert_eq!(
+            data.processes[0].display_number(),
+            "0001234-56.2026.8.21.0001"
+        );
+        assert_eq!(data.processes[0].movements.len(), 2);
+        assert!(data.processes[0].movements[0].contains("Juntada sintética"));
+        assert_eq!(data.processes[1].id, "process-1");
+        assert!(data.processes[1].secrecy, "restricted mascara como segredo");
+        assert!(data.processes[1].movements.is_empty());
+
+        let pub_item = &data.publications[0];
+        assert_eq!(pub_item.published_on, "2026-06-16");
+        assert_eq!(pub_item.treatment, Treatment::InReview);
+        assert!(!pub_item.read);
+        assert!(pub_item.particular);
+        assert!(pub_item.secrecy);
+        assert_eq!(pub_item.deadline.as_deref(), Some("2026-07-01"));
+        assert_eq!(pub_item.declared_deadline(), Some("2026-07-01"));
+        let legacy_pub = &data.publications[1];
+        assert_eq!(legacy_pub.id, "djen:2");
+        assert_eq!(legacy_pub.summary, "Resumo legado");
+        assert!(!legacy_pub.read);
+        assert_eq!(legacy_pub.treatment, Treatment::Treated);
+
+        assert_eq!(data.tasks[0].status, TaskStatus::InProgress);
+        assert_eq!(data.tasks[0].priority, Priority::High);
+        assert!(data.tasks[0].fatal);
+        assert_eq!(data.tasks[0].due_on, "2026-06-20");
+        assert_eq!(data.tasks[1].status, TaskStatus::Done);
+        assert_eq!(data.tasks[1].id, "task-1");
+
+        assert_eq!(data.agenda[0].date, "2026-06-18");
+        assert_eq!(data.agenda[0].time, "14:00");
+        assert_eq!(data.agenda[0].kind, "agendado");
+        assert_eq!(data.agenda[0].detail, "Sala 1");
+        assert_eq!(data.agenda[1].time, "10:30");
+
+        assert_eq!(data.contacts[0].role, ContactRole::Cliente);
+        assert!(data.contacts[0].note.contains("0001234"));
+        assert_eq!(data.contacts[1].role, ContactRole::Perito);
+        assert_eq!(data.contacts[1].phone, "(51) 90000-0002");
+
+        assert_eq!(
+            data.calculations[0].label(),
+            "Cálculo sintético · 2026-06-10"
+        );
+        assert_eq!(data.calculations[0].summary, "Total sintético");
+        assert!(data.sources[0].healthy);
+        assert_eq!(data.sources[0].kind, "API pública");
+        assert!(!data.sources[1].healthy);
+        assert_eq!(data.sources[1].kind, "LEG");
+    }
+
+    #[test]
+    fn estado_de_instalacao_nova_nao_tem_dados() {
+        let loaded = parse_state(
+            r#"{"stateStatus":"NEW_INSTALL","state":null,"schemaVersion":12,"revision":null}"#,
+        )
+        .expect("NEW_INSTALL");
+        assert!(loaded.summary.is_new_install());
+        assert!(!loaded.state_present);
+        assert!(loaded.data.processes.is_empty());
+        assert_eq!(loaded.summary.total_items(), 0);
+
+        // Envelope real do servidor em instalação nova, sem stateStatus.
+        let inferred =
+            parse_state(r#"{"state":null,"revision":null,"schemaVersion":12,"updatedAt":null}"#)
+                .expect("envelope vazio");
+        assert!(inferred.summary.is_new_install());
+        assert!(!inferred.state_present);
+        // Corpo estranho continua sendo erro.
+        assert!(parse_state(r#"{"state":null}"#).is_err());
+        assert!(parse_state(r#"{"state":null,"revision":"r","schemaVersion":12}"#).is_err());
+    }
+
+    #[test]
+    fn estado_tolera_campos_ausentes_e_legados_sem_panico() {
+        let minimal = parse_state(r#"{"processes":[]}"#).expect("estado mínimo");
+        assert_eq!(minimal.summary.processes, 0);
+        assert!(minimal.data.publications.is_empty());
+        let legacy = parse_state(
+            r#"{"version":12,"publications":[{"id":"legacy-1","description":"Descrição"}],
+                "contacts":[{"id":"c1","name":"Sem papel"}],
+                "tasks":[{"id":"t1","title":"Sem status"}],
+                "agenda":[{"id":"a1","title":"Sem data"}],
+                "calculations":[{"id":"calc"}],
+                "sources":[{"id":"src"}]}"#,
+        )
+        .expect("estado legado");
+        assert_eq!(legacy.summary.schema_version, Some(12));
+        assert_eq!(legacy.data.publications[0].id, "legacy-1");
+        assert_eq!(legacy.data.contacts[0].role, ContactRole::Outro);
+        assert_eq!(legacy.data.tasks[0].status, TaskStatus::Pending);
+        assert_eq!(legacy.data.agenda[0].date, "");
+        assert_eq!(legacy.data.agenda[0].kind, "Compromisso");
+        assert_eq!(legacy.data.calculations[0].id, "calc");
+        assert_eq!(legacy.data.sources[0].status_label, "Somente leitura");
+    }
+
+    #[test]
+    fn registros_malformados_sao_omitidos_sem_derrubar_a_colecao() {
+        let loaded = parse_state(
+            r#"{"state":{"processes":[{"id":"ok"}, 42, "texto"],"tasks":[{"id":"t"},"x"]}}"#,
+        )
+        .expect("estado com ruído");
+        assert_eq!(loaded.data.processes.len(), 1);
+        assert_eq!(loaded.data.processes[0].id, "ok");
+        assert_eq!(loaded.data.tasks.len(), 1);
+        assert_eq!(loaded.summary.processes, 3, "contagem crua do envelope");
+    }
+
+    #[test]
+    fn credenciais_parseiam_lista_e_envelope() {
+        let list = parse_credentials(
+            r#"[{"id":"cred-1","label":"TJRS","portal":"tjrs","hasPfx":true,"hasTotp":true},
+                {"id":"cred-2","label":"Outro","portal":"trf4"}]"#,
+        )
+        .expect("lista");
+        assert_eq!(list.len(), 2);
+        assert!(list[0].has_pfx);
+        assert_eq!(list[0].label_with_portal(), "TJRS · TJRS");
+        assert_eq!(list[0].factors_label(), "A1 + TOTP");
+        assert_eq!(list[1].factors_label(), "sem fatores declarados");
+
+        let envelope = parse_credentials(r#"{"ok":true,"credentials":[{"id":"c","label":"x"}]}"#)
+            .expect("envelope");
+        assert_eq!(envelope.len(), 1);
+        assert!(parse_credentials(r#"{"ok":true}"#)
+            .expect("sem lista")
+            .is_empty());
+        assert!(parse_credentials(r#"{"ok":false,"message":"não integrado"}"#).is_err());
+        assert!(parse_credentials("não é JSON").is_err());
+    }
+
+    #[test]
+    fn payload_de_credencial_e_correto_e_redige_segredos() {
+        let draft = CredentialDraft {
+            label: "TJRS principal".to_string(),
+            portal: "tjrs".to_string(),
+            oab: "123456".to_string(),
+            oab_uf: "rs".to_string(),
+            pfx_file_name: "certificado.pfx".to_string(),
+        };
+        let secrets = CredentialSecrets {
+            pfx_base64: "data:application/x-pkcs12;base64,QUJDRA==".to_string(),
+            password: "senha-sintetica-secreta".to_string(),
+            totp_secret: "JBSWY3DPEHPK3PXP".to_string(),
+            otpauth_uri: String::new(),
+        };
+        let payload = build_credential_payload(&draft, &secrets).expect("payload");
+        assert_eq!(payload.portal, "tjrs");
+        assert_eq!(payload.oab_uf, "RS");
+        assert_eq!(payload.pfx_base64.as_deref(), Some("QUJDRA=="));
+        assert_eq!(payload.pfx_file_name.as_deref(), Some("certificado.pfx"));
+        assert_eq!(payload.totp_secret.as_deref(), Some("JBSWY3DPEHPK3PXP"));
+        assert!(payload.otpauth_uri.is_none());
+        let json = serde_json::to_string(&payload).expect("json");
+        assert!(json.contains("\"pfxBase64\":\"QUJDRA==\""));
+        assert!(json.contains("\"totpSecret\""));
+        assert!(!json.contains("data:application"));
+        let debug = format!("{payload:?}");
+        assert!(!debug.contains("senha-sintetica-secreta"));
+        assert!(!debug.contains("JBSWY3DPEHPK3PXP"));
+        assert!(!debug.contains("QUJDRA=="));
+        assert!(debug.contains("redigid"));
+        let secrets_debug = format!("{secrets:?}");
+        assert!(!secrets_debug.contains("senha-sintetica-secreta"));
+        assert!(!secrets_debug.contains("JBSWY3DPEHPK3PXP"));
+
+        let only_totp = CredentialSecrets {
+            otpauth_uri: "otpauth://totp/TJRS?secret=ABC".to_string(),
+            ..CredentialSecrets::default()
+        };
+        let payload = build_credential_payload(&draft, &only_totp).expect("somente TOTP");
+        assert!(payload.pfx_base64.is_none());
+        assert!(payload.password.is_none());
+        assert_eq!(
+            payload.otpauth_uri.as_deref(),
+            Some("otpauth://totp/TJRS?secret=ABC")
+        );
+
+        assert!(build_credential_payload(&CredentialDraft::default(), &secrets).is_err());
+        assert!(build_credential_payload(&draft, &CredentialSecrets::default()).is_err());
+        let pfx_without_password = CredentialSecrets {
+            pfx_base64: "QUJD".to_string(),
+            ..CredentialSecrets::default()
+        };
+        assert!(build_credential_payload(&draft, &pfx_without_password).is_err());
+        let bad_uf = CredentialDraft {
+            oab_uf: "RSS".to_string(),
+            ..draft
+        };
+        assert!(build_credential_payload(&bad_uf, &secrets).is_err());
+    }
+
+    #[test]
+    fn caminhos_e_qr_sao_normalizados_com_seguranca() {
+        assert_eq!(encode_path_segment("cred-1"), "cred-1");
+        assert_eq!(encode_path_segment("a/b c"), "a%2Fb%20c");
+        assert_eq!(
+            credential_delete_path("cred-1"),
+            "/api/judicial/credentials/cred-1"
+        );
+        assert_eq!(
+            normalize_pfx_file_name("C:\\tmp\\cert.pfx").as_deref(),
+            Some("cert.pfx")
+        );
+        assert_eq!(
+            normalize_pfx_file_name("cert.p12").as_deref(),
+            Some("cert.p12")
+        );
+        assert_eq!(normalize_pfx_file_name("cert.txt"), None);
+        assert_eq!(
+            sanitize_qr_data_url("data:image/png;base64,QUJD").as_deref(),
+            Some("data:image/png;base64,QUJD")
+        );
+        assert_eq!(sanitize_qr_data_url("data:text/html,<b>x</b>"), None);
+        assert_eq!(
+            sanitize_qr_data_url("data:image/svg+xml;base64,PHN2Zz4="),
+            None
+        );
+        assert_eq!(normalize_base64(" data:image/png;base64, QUJD \n"), "QUJD");
+    }
+
+    #[test]
+    fn base64_de_bytes_e_contrato_de_credencial_salva() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"A"), "QQ==");
+        assert_eq!(encode_base64(b"AB"), "QUI=");
+        assert_eq!(encode_base64(b"ABC"), "QUJD");
+        assert_eq!(encode_base64(b"ABCD"), "QUJDRA==");
+        assert_eq!(encode_base64(&[0, 255, 16]), "AP8Q");
+
+        let saved = parse_credential_saved(
+            r#"{"ok":true,"credential":{"id":"c1","label":"TJRS","portal":"tjrs","hasPfx":true},
+                "qrDataUrl":"data:image/png;base64,QUJD",
+                "otpauthUri":"otpauth://totp/TJRS?secret=ABC"}"#,
+        )
+        .expect("salva");
+        assert_eq!(saved.metadata.expect("metadados").id, "c1");
+        assert_eq!(
+            saved.qr_data_url.as_deref(),
+            Some("data:image/png;base64,QUJD")
+        );
+        assert_eq!(
+            saved.otpauth_uri.as_deref(),
+            Some("otpauth://totp/TJRS?secret=ABC")
+        );
+
+        let no_qr = parse_credential_saved(
+            r#"{"ok":true,"qrCode":"data:text/html,<b>x</b>","otpauthUri":"javascript:alert(1)"}"#,
+        )
+        .expect("sem qr válido");
+        assert!(no_qr.qr_data_url.is_none());
+        assert!(no_qr.otpauth_uri.is_none());
+
+        assert!(parse_credential_saved(r#"{"ok":false,"message":"não integrado"}"#).is_err());
+        assert!(parse_credential_saved("[1,2]").is_err());
+        assert!(parse_credential_saved("não é JSON").is_err());
     }
 }
