@@ -17,8 +17,8 @@ if ! rustup target list --installed 2>/dev/null | grep -q '^wasm32-unknown-unkno
   exit 1
 fi
 
-echo "== cargo build --release -p atrium-ui --target wasm32-unknown-unknown =="
-cargo build --release -p atrium-ui --target wasm32-unknown-unknown
+echo "== cargo build --release --locked -p atrium-ui --target wasm32-unknown-unknown =="
+cargo build --release --locked -p atrium-ui --target wasm32-unknown-unknown
 
 DIST_DIR="${ROOT_DIR}/crates/atrium-ui/dist"
 if [[ ! -d "${DIST_DIR}" ]]; then

@@ -6,12 +6,23 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DESKTOP_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 ROOT_DIR="$(cd "${DESKTOP_DIR}/.." && pwd)"
-TARGET_DIR="${CARGO_TARGET_DIR:-${ROOT_DIR}/target}"
+
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  case "${CARGO_TARGET_DIR}" in
+    /*) TARGET_DIR="${CARGO_TARGET_DIR}" ;;
+    *) TARGET_DIR="${ROOT_DIR}/${CARGO_TARGET_DIR}" ;;
+  esac
+else
+  TARGET_DIR="${ROOT_DIR}/target"
+fi
+# Normaliza para absoluto antes de mudar de diretório, para o cargo e o script
+# concordarem sobre o diretório de saída.
+export CARGO_TARGET_DIR="${TARGET_DIR}"
 
 cd "${ROOT_DIR}"
 
-echo "== cargo build --release -p atrium-server =="
-cargo build --release -p atrium-server
+echo "== cargo build --release --locked -p atrium-server =="
+cargo build --release --locked -p atrium-server
 
 BIN_NAME="atrium-server"
 case "$(uname -s 2>/dev/null || echo unknown)" in

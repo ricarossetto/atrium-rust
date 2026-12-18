@@ -8,9 +8,10 @@ ATRIUM, licença FSL-1.1-ALv2 — ver `LICENSE` na raiz do `atrium-rust`).
   comparação byte a byte). Uso interno do mesmo produto ATRIUM, sem branding de
   terceiros.
 - `www/index.html`, `www/emblem.png` e `www/startup.js`: tela local de
-  abertura/erro adaptada da tela local do desktop do Senda, sem Node e sem
-  dados reais; os comandos IPC usados (`startup_status`, `retry_startup`) são
-  implementados em `src-tauri/src/lib.rs`.
+  abertura/erro copiada/adaptada sem alterações funcionais da tela local do
+  desktop do Senda, sem Node e sem dados reais; os comandos IPC usados
+  (`startup_status`, `retry_startup`) são implementados em
+  `src-tauri/src/lib.rs`.
 - `src-tauri/src/process_guard.rs` e `src-tauri/src/startup.rs`: lógica de
   ciclo de vida do processo/servidor adaptada da casca do Senda para o binário
   Rust `atrium-server` (sem dependência de Node/`server.mjs`).
