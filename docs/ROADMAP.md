@@ -30,7 +30,7 @@ Base: `main` 8b8ae3a + relatórios/revisões em `<workspace>/entregas/atrium-rus
 
 ### Fase D — UI real (auth, estado, credenciais, fluxos)
 **Status na main `8b8ae3a`: parcialmente entregue.** A UI tem telas de Acesso e Credenciais, sessão real (login/TOTP/logout/CSRF em memória), coleções reais de `/api/state` e fallback sintético identificado. Evidências: `UI-REAL-RELATORIO.md`, `REV-UI-REAL-R2.md`, `ui-real-browser.json`.
-**Escopo restante:** acompanhar o setup em duas etapas do servidor (`setupToken`/`manualSecret`/`otpauthUrl` + `POST /api/auth/setup/verify` com TOTP/`skipMfa`, códigos de recuperação e trusted device); carregar/consumir rotas reais de mutação com revisão/If-Match e tratamento de 401/403/409/423/429; tela de credenciais operacional quando as rotas existirem; `history.pushState`/deep-link; cobertura HTTP/navegador sob CSP no CI; manter regras de privacidade/prazo/tratamento no backend.
+**Escopo restante:** acompanhar o setup em duas etapas do servidor (`setupToken`/`manualSecret`/`otpauthUrl` + `POST /api/auth/setup/verify` com TOTP/`skipMfa`) e o trusted device (o painel de exibição dos códigos de recuperação já existe na UI); carregar/consumir rotas reais de mutação com revisão/If-Match e tratamento de 401/403/409/423/429; tela de credenciais operacional quando as rotas existirem; `history.pushState`/deep-link; cobertura HTTP/navegador sob CSP no CI; manter regras de privacidade/prazo/tratamento no backend.
 **Critérios de aceite:** testes host + smoke wasm; estados de erro/conflito visíveis; nenhuma regra de permissão/prazo/persistência duplicada no cliente; acessibilidade básica preservada.
 
 ### Fase E — QA ampliado e CI/Colab final
