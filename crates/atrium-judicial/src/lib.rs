@@ -9,6 +9,7 @@
 
 pub mod cnj;
 pub mod dates;
+pub mod djen;
 pub mod error;
 pub mod hash;
 pub mod http;
