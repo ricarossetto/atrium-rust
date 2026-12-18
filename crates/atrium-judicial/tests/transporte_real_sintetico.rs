@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use atrium_judicial::datajud::{self, DataJudFlowErrorKind, DataJudSearchOptions};
 use atrium_judicial::dates::DateOnly;
@@ -21,6 +21,8 @@ use atrium_judicial::http::{
     HttpResponse, TransportErrorCode,
 };
 use atrium_judicial::pje;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use serde_json::{json, Value};
 
 const CNJ_TJRS: &str = "0001234-18.2024.8.21.0001";
@@ -43,12 +45,21 @@ const DOMICILIO_CENTRAL_HTML: &str = include_str!("fixtures/domicilio_central.ht
 struct RespostaSintetica {
     status: u16,
     headers: Vec<(String, String)>,
-    body: String,
+    body: Vec<u8>,
     delay: Duration,
 }
 
 impl RespostaSintetica {
     fn new(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            headers: Vec::new(),
+            body: body.into().into_bytes(),
+            delay: Duration::ZERO,
+        }
+    }
+
+    fn new_bytes(status: u16, body: impl Into<Vec<u8>>) -> Self {
         Self {
             status,
             headers: Vec::new(),
@@ -111,8 +122,8 @@ impl ServidorSintetico {
                 if !resposta.delay.is_zero() {
                     thread::sleep(resposta.delay);
                 }
-                let texto = montar_resposta(&resposta);
-                let _ = stream.write_all(texto.as_bytes());
+                let resposta_bytes = montar_resposta(&resposta);
+                let _ = stream.write_all(&resposta_bytes);
                 let _ = stream.flush();
             }
         });
@@ -203,15 +214,21 @@ fn ler_requisicao(stream: &mut TcpStream) -> Result<RequisicaoRecebida, String> 
     })
 }
 
-fn montar_resposta(resposta: &RespostaSintetica) -> String {
+fn montar_resposta(resposta: &RespostaSintetica) -> Vec<u8> {
     let motivo = match resposta.status {
         200 => "OK",
         204 => "No Content",
+        301 => "Moved Permanently",
         302 => "Found",
+        303 => "See Other",
+        307 => "Temporary Redirect",
+        308 => "Permanent Redirect",
         401 => "Unauthorized",
         403 => "Forbidden",
+        404 => "Not Found",
         429 => "Too Many Requests",
         500 => "Internal Server Error",
+        502 => "Bad Gateway",
         503 => "Service Unavailable",
         _ => "Status",
     };
@@ -221,10 +238,11 @@ fn montar_resposta(resposta: &RespostaSintetica) -> String {
     }
     texto.push_str(&format!("Content-Length: {}\r\n", resposta.body.len()));
     texto.push_str("Connection: close\r\n\r\n");
+    let mut bytes = texto.into_bytes();
     if resposta.status != 204 {
-        texto.push_str(&resposta.body);
+        bytes.extend_from_slice(&resposta.body);
     }
-    texto
+    bytes
 }
 
 fn cliente_local(max_retries: u32) -> ConcreteHttpClient {
@@ -240,6 +258,17 @@ fn cliente_local(max_retries: u32) -> ConcreteHttpClient {
 
 fn origens_locais(servidor: &ServidorSintetico) -> Vec<String> {
     vec![servidor.origem()]
+}
+
+fn target_eproc_local(servidor: &ServidorSintetico) -> EprocSearchTarget {
+    EprocSearchTarget {
+        id: "portal-eproc-sintetico".to_string(),
+        court: "TJRS".to_string(),
+        level: 1,
+        base_url: format!("{}/eproc/", servidor.origem()),
+        public_search_path: "externo_controlador.php?acao=processo_consulta_publica".to_string(),
+        allow_insecure_loopback_http: true,
+    }
 }
 
 #[test]
@@ -272,6 +301,28 @@ fn http_concreto_tls_padrao_allowlist_e_redacao() {
         .with_secret("SEGREDO-SINTETICO");
     let debug = format!("{req:?}");
     assert!(!debug.contains("SEGREDO-SINTETICO"));
+
+    let req_query =
+        HttpRequest::get("https://eproc1g.tjrs.jus.br/x?token=QUERY-SEM-REGISTRO&acao=consultar");
+    let debug_query = format!("{req_query:?}");
+    assert!(!debug_query.contains("QUERY-SEM-REGISTRO"));
+    assert!(debug_query.contains("token=***"));
+    assert!(debug_query.contains("acao=consultar"));
+
+    let form_jsession = atrium_judicial::eproc::EprocPublicKeyForm {
+        action:
+            "https://eproc1g.tjrs.jus.br/eproc/controlador.php?acao=x&jsessionid=ACAO-SENSIVEL-123"
+                .to_string(),
+        method: "POST".to_string(),
+        fields: vec![(
+            "txtNumProcesso".to_string(),
+            "0001234-18.2024.8.21.0001".to_string(),
+        )],
+        process_field: "txtNumProcesso".to_string(),
+        key_field: "txtNumChaveDocumento".to_string(),
+    };
+    let debug_form = format!("{form_jsession:?}");
+    assert!(!debug_form.contains("ACAO-SENSIVEL-123"));
 
     let servidor = ServidorSintetico::iniciar(vec![RespostaSintetica::new(200, "ok")]);
     let local = cliente_local(0);
@@ -370,6 +421,284 @@ fn http_concreto_redirect_limite_corpo_retry_e_timeout() {
         .execute(&HttpRequest::get(servidor.url("/lento")))
         .expect_err("timeout de leitura");
     assert_eq!(erro.codigo, TransportErrorCode::Timeout);
+    servidor.finalizar();
+}
+
+#[test]
+fn http_cross_origin_remove_cabecalhos_sensiveis_e_corpo() {
+    let cliente = cliente_local(0);
+
+    // GET cross-origin: remove Authorization, Cookie, tenantId e cabeçalhos
+    // customizados; também não carrega a query original da origem.
+    let servidor_b = ServidorSintetico::iniciar(vec![RespostaSintetica::new(200, "ok-b")]);
+    let destino_b = servidor_b.url("/destino");
+    let servidor_a = ServidorSintetico::iniciar(vec![
+        RespostaSintetica::new(302, "").com_header("Location", &destino_b)
+    ]);
+    let req = HttpRequest::get(servidor_a.url("/inicio?token=SEGREDO-QUERY-A"))
+        .with_header("Authorization", "Bearer TOKEN-HEADER-A")
+        .with_header("tenantId", "TENANT-HEADER-A")
+        .with_header("X-Custom-Segredo", "CUSTOM-HEADER-A")
+        .with_header("Cookie", "SESSAO=COOKIE-HEADER-A")
+        .with_header("Accept", "application/json")
+        .with_secret("SEGREDO-QUERY-A")
+        .with_secret("TOKEN-HEADER-A")
+        .with_secret("TENANT-HEADER-A")
+        .with_secret("CUSTOM-HEADER-A")
+        .with_secret("COOKIE-HEADER-A");
+    let resposta = cliente.execute(&req).expect("redirect local 302");
+    assert_eq!(resposta.status, 200);
+    let req_a = servidor_a.requisicoes();
+    assert_eq!(req_a.len(), 1);
+    assert!(req_a[0].path.contains("token=SEGREDO-QUERY-A"));
+    assert_eq!(req_a[0].header("tenantid"), Some("TENANT-HEADER-A"));
+    let req_b = servidor_b.requisicoes();
+    assert_eq!(req_b.len(), 1);
+    assert_eq!(req_b[0].path, "/destino");
+    for (nome, valor) in &req_b[0].headers {
+        let minusculo = nome.to_ascii_lowercase();
+        assert!(
+            !matches!(
+                minusculo.as_str(),
+                "authorization" | "cookie" | "tenantid" | "x-custom-segredo"
+            ),
+            "cabeçalho {nome} vazou cross-origin"
+        );
+        for segredo in [
+            "SEGREDO-QUERY-A",
+            "TOKEN-HEADER-A",
+            "TENANT-HEADER-A",
+            "CUSTOM-HEADER-A",
+            "COOKIE-HEADER-A",
+        ] {
+            assert!(!valor.contains(segredo), "valor de {nome} vazou segredo");
+        }
+    }
+    assert_eq!(req_b[0].header("accept"), Some("application/json"));
+    servidor_a.finalizar();
+    servidor_b.finalizar();
+
+    // 301/302/303 cross-origin após POST degradam para GET sem corpo/segredo.
+    for status in [301u16, 302, 303] {
+        let servidor_b = ServidorSintetico::iniciar(vec![RespostaSintetica::new(200, "ok-b")]);
+        let destino = servidor_b.url("/destino");
+        let servidor_a = ServidorSintetico::iniciar(vec![
+            RespostaSintetica::new(status, "").com_header("Location", &destino)
+        ]);
+        let req = HttpRequest::post_form(
+            servidor_a.url("/consulta"),
+            vec![
+                (
+                    "txtNumChaveDocumento".to_string(),
+                    "CHAVE-CORPO-A".to_string(),
+                ),
+                ("acao".to_string(), "consultar".to_string()),
+            ],
+        )
+        .with_header("Authorization", "Bearer TOKEN-POST-A")
+        .with_header("tenantId", "TENANT-POST-A")
+        .with_header("X-Sessao", "CUSTOM-POST-A")
+        .with_secret("CHAVE-CORPO-A")
+        .with_secret("TOKEN-POST-A")
+        .with_secret("TENANT-POST-A")
+        .with_secret("CUSTOM-POST-A");
+        let resposta = cliente
+            .execute(&req)
+            .expect("redirect cross-origin POST degrada");
+        assert_eq!(resposta.status, 200);
+        let req_b = servidor_b.requisicoes();
+        assert_eq!(req_b.len(), 1);
+        assert_eq!(req_b[0].method, "GET");
+        assert_eq!(req_b[0].path, "/destino");
+        assert!(req_b[0].body.is_empty());
+        assert!(req_b[0].header("authorization").is_none());
+        assert!(req_b[0].header("tenantid").is_none());
+        assert!(req_b[0].header("x-sessao").is_none());
+        assert!(!req_b[0].body.contains("CHAVE-CORPO-A"));
+        let req_a = servidor_a.requisicoes();
+        assert_eq!(req_a.len(), 1);
+        assert_eq!(req_a[0].method, "POST");
+        assert!(req_a[0].body.contains("CHAVE-CORPO-A"));
+        servidor_a.finalizar();
+        servidor_b.finalizar();
+    }
+
+    // 307/308 cross-origin com POST são abortados sem contatar o destino.
+    for status in [307u16, 308] {
+        let listener_b = TcpListener::bind(("127.0.0.1", 0)).expect("porta b");
+        let porta_b = listener_b.local_addr().expect("addr b").port();
+        let destino = format!("http://127.0.0.1:{porta_b}/destino");
+        let servidor_a = ServidorSintetico::iniciar(vec![
+            RespostaSintetica::new(status, "").com_header("Location", &destino)
+        ]);
+        let req = HttpRequest::post_form(
+            servidor_a.url("/consulta"),
+            vec![(
+                "txtNumChaveDocumento".to_string(),
+                "CHAVE-307-A".to_string(),
+            )],
+        )
+        .with_secret("CHAVE-307-A");
+        let erro = cliente
+            .execute(&req)
+            .expect_err("307/308 cross-origin POST bloqueado");
+        assert_eq!(erro.codigo, TransportErrorCode::RedirectBlocked);
+        listener_b.set_nonblocking(true).expect("nonblocking");
+        match listener_b.accept() {
+            Err(erro) if erro.kind() == std::io::ErrorKind::WouldBlock => {}
+            Ok(_) => panic!("destino cross-origin recebeu conexão após 307/308 bloqueado"),
+            Err(erro) => panic!("erro inesperado no listener: {erro}"),
+        }
+        assert_eq!(servidor_a.requisicoes().len(), 1);
+        servidor_a.finalizar();
+        drop(listener_b);
+    }
+
+    // 307 same-origin preserva método POST e corpo.
+    let servidor = ServidorSintetico::iniciar(vec![
+        RespostaSintetica::new(307, "").com_header("Location", "/destino-mesmo-origem"),
+        RespostaSintetica::new(200, "ok"),
+    ]);
+    let req = HttpRequest::post_form(
+        servidor.url("/consulta"),
+        vec![(
+            "txtNumChaveDocumento".to_string(),
+            "CHAVE-MESMA-ORIGEM".to_string(),
+        )],
+    )
+    .with_secret("CHAVE-MESMA-ORIGEM");
+    let resposta = cliente.execute(&req).expect("307 same-origin permitido");
+    assert_eq!(resposta.status, 200);
+    let reqs = servidor.requisicoes();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[1].method, "POST");
+    assert!(reqs[1].body.contains("CHAVE-MESMA-ORIGEM"));
+    servidor.finalizar();
+}
+
+#[test]
+fn http_total_timeout_cobre_redirects_retries_e_backoff() {
+    // Deadline total cobre a cadeia inteira de redirects (não reseta por salto).
+    let servidor = ServidorSintetico::iniciar(vec![
+        RespostaSintetica::new(302, "")
+            .com_header("Location", "/destino")
+            .com_atraso(Duration::from_millis(80)),
+        RespostaSintetica::new(200, "ok").com_atraso(Duration::from_millis(80)),
+    ]);
+    let mut cfg = ConcreteHttpConfig::default()
+        .with_allowlist(["127.0.0.1"])
+        .allow_loopback_http_for_tests();
+    cfg.total_timeout = Duration::from_millis(120);
+    cfg.read_timeout = Duration::from_secs(5);
+    cfg.connect_timeout = Duration::from_secs(1);
+    cfg.write_timeout = Duration::from_secs(1);
+    cfg.max_retries = 0;
+    cfg.max_redirects = 5;
+    let cliente = ConcreteHttpClient::new(cfg);
+    let inicio = Instant::now();
+    let erro = cliente
+        .execute(&HttpRequest::get(servidor.url("/inicio")))
+        .expect_err("deadline total entre redirects");
+    let decorrido = inicio.elapsed();
+    assert_eq!(erro.codigo, TransportErrorCode::Timeout);
+    assert!(
+        decorrido < Duration::from_millis(600),
+        "chamada passou do teto total: {decorrido:?}"
+    );
+    servidor.finalizar();
+
+    // Deadline total também cobre retries/backoff (não espera o Retry-After inteiro).
+    let servidor = ServidorSintetico::iniciar(vec![
+        RespostaSintetica::new(503, "").com_header("Retry-After", "1")
+    ]);
+    let mut cfg = ConcreteHttpConfig::default()
+        .with_allowlist(["127.0.0.1"])
+        .allow_loopback_http_for_tests();
+    cfg.total_timeout = Duration::from_millis(100);
+    cfg.read_timeout = Duration::from_secs(5);
+    cfg.connect_timeout = Duration::from_secs(1);
+    cfg.write_timeout = Duration::from_secs(1);
+    cfg.max_retries = 2;
+    cfg.retry_base_delay = Duration::from_secs(1);
+    cfg.retry_max_delay = Duration::from_secs(2);
+    cfg.retry_min_delay = Duration::ZERO;
+    cfg.max_redirects = 0;
+    let cliente = ConcreteHttpClient::new(cfg);
+    let inicio = Instant::now();
+    let erro = cliente
+        .execute(&HttpRequest::get(servidor.url("/lento")))
+        .expect_err("deadline total em retry/backoff");
+    let decorrido = inicio.elapsed();
+    assert_eq!(erro.codigo, TransportErrorCode::Timeout);
+    assert!(
+        decorrido < Duration::from_millis(500),
+        "retry/backoff passou do teto total: {decorrido:?}"
+    );
+    assert_eq!(servidor.requisicoes().len(), 1);
+    servidor.finalizar();
+}
+
+#[test]
+fn http_retry_post_desligado_e_gzip_limitado() {
+    // POST não é retentado por padrão (retry_post = false).
+    let servidor = ServidorSintetico::iniciar(vec![RespostaSintetica::new(503, "")]);
+    let mut cfg = ConcreteHttpConfig::default()
+        .with_allowlist(["127.0.0.1"])
+        .allow_loopback_http_for_tests();
+    cfg.max_retries = 2;
+    cfg.retry_base_delay = Duration::from_millis(1);
+    cfg.retry_max_delay = Duration::from_millis(5);
+    cfg.retry_min_delay = Duration::ZERO;
+    let cliente = ConcreteHttpClient::new(cfg);
+    let resposta = cliente
+        .execute(&HttpRequest::post_form(
+            servidor.url("/consulta"),
+            vec![("acao".to_string(), "consultar".to_string())],
+        ))
+        .expect("POST retorna 503 sem retry automático");
+    assert_eq!(resposta.status, 503);
+    assert_eq!(servidor.requisicoes().len(), 1);
+    servidor.finalizar();
+
+    // Limite de bytes é aplicado após a descompressão gzip.
+    let original = vec![b'A'; 4096];
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&original).expect("gzip");
+    let comprimido = encoder.finish().expect("gzip fim");
+    assert!(comprimido.len() < original.len());
+    let servidor = ServidorSintetico::iniciar(vec![
+        RespostaSintetica::new_bytes(200, comprimido).com_header("Content-Encoding", "gzip")
+    ]);
+    let mut cfg = ConcreteHttpConfig::default()
+        .with_allowlist(["127.0.0.1"])
+        .allow_loopback_http_for_tests();
+    cfg.max_retries = 0;
+    cfg.max_body_bytes = 128;
+    let cliente = ConcreteHttpClient::new(cfg);
+    let erro = cliente
+        .execute(&HttpRequest::get(servidor.url("/gzip")))
+        .expect_err("gzip acima do limite");
+    assert_eq!(erro.codigo, TransportErrorCode::ResponseTooLarge);
+    servidor.finalizar();
+
+    // Cabeçalho de resposta acima do teto de 64 KiB é recusado.
+    let header_grande = "x".repeat(70 * 1024);
+    let servidor = ServidorSintetico::iniciar(vec![
+        RespostaSintetica::new(200, "ok").com_header("X-Grande", &header_grande)
+    ]);
+    let erro_cabecalho = cliente
+        .execute(&HttpRequest::get(servidor.url("/cabecalho-grande")))
+        .expect_err("cabeçalho de resposta acima do limite");
+    assert!(
+        matches!(
+            erro_cabecalho.codigo,
+            TransportErrorCode::NetworkError
+                | TransportErrorCode::TransportError
+                | TransportErrorCode::InvalidUrl
+        ),
+        "código inesperado: {:?}",
+        erro_cabecalho.codigo
+    );
     servidor.finalizar();
 }
 
@@ -484,6 +813,162 @@ fn eproc_local_dois_passos_cookies_captcha_e_chave_invalida() {
     let erros = format!("{falha:?}");
     assert!(!erros.contains(CHAVE_EPROC));
     assert_eq!(servidor.requisicoes().len(), 2);
+    servidor.finalizar();
+}
+
+#[test]
+fn eproc_status_do_get_e_retry_after() {
+    let cliente = cliente_local(0);
+    let cenarios = [
+        (
+            429u16,
+            Some("2"),
+            EprocSearchFailureReason::RateLimited,
+            Some(2u64),
+            "HTTP_429",
+        ),
+        (
+            401,
+            None,
+            EprocSearchFailureReason::AuthRequired,
+            None,
+            "HTTP_401",
+        ),
+        (
+            403,
+            None,
+            EprocSearchFailureReason::AuthRequired,
+            None,
+            "HTTP_403",
+        ),
+        (
+            503,
+            None,
+            EprocSearchFailureReason::PortalUnavailable,
+            None,
+            "HTTP_503",
+        ),
+    ];
+    for (status, retry_after, reason, retry_segundos, codigo) in cenarios {
+        let body = if status == 429 {
+            "<html>muitas consultas</html>"
+        } else {
+            ""
+        };
+        let mut resposta = RespostaSintetica::new(status, body);
+        if let Some(valor) = retry_after {
+            resposta = resposta.com_header("Retry-After", valor);
+        }
+        let servidor = ServidorSintetico::iniciar(vec![resposta]);
+        let target = target_eproc_local(&servidor);
+        let falha = eproc::search_eproc_public_key_for_target(
+            &cliente,
+            &target,
+            CNJ_EPROC,
+            CHAVE_EPROC,
+            "2026-09-18T12:00:00.000Z",
+        )
+        .expect_err("status do GET deve falhar");
+        assert_eq!(falha.reason, reason, "status {status}");
+        assert_eq!(falha.retry_after_seconds, retry_segundos, "status {status}");
+        assert_eq!(falha.error_code.as_deref(), Some(codigo), "status {status}");
+        assert!(!falha.error.contains(CHAVE_EPROC));
+        assert_eq!(
+            servidor.requisicoes().len(),
+            1,
+            "status {status} não pode gerar POST"
+        );
+        servidor.finalizar();
+    }
+
+    // GET 200 com página de login sem formulário também é AUTH_REQUIRED.
+    let servidor = ServidorSintetico::iniciar(vec![RespostaSintetica::new(
+        200,
+        "<html><body>Efetue o login para continuar.</body></html>",
+    )]);
+    let target = target_eproc_local(&servidor);
+    let falha = eproc::search_eproc_public_key_for_target(
+        &cliente,
+        &target,
+        CNJ_EPROC,
+        CHAVE_EPROC,
+        "2026-09-18T12:00:00.000Z",
+    )
+    .expect_err("página de login");
+    assert_eq!(falha.reason, EprocSearchFailureReason::AuthRequired);
+    assert_eq!(servidor.requisicoes().len(), 1);
+    servidor.finalizar();
+
+    // POST 429 após formulário válido preserva Retry-After no erro tipado.
+    let servidor = ServidorSintetico::iniciar(vec![
+        RespostaSintetica::new(200, EPROC_FORM),
+        RespostaSintetica::new(429, "").com_header("Retry-After", "1"),
+    ]);
+    let target = target_eproc_local(&servidor);
+    let falha = eproc::search_eproc_public_key_for_target(
+        &cliente,
+        &target,
+        CNJ_EPROC,
+        CHAVE_EPROC,
+        "2026-09-18T12:00:00.000Z",
+    )
+    .expect_err("POST 429");
+    assert_eq!(falha.reason, EprocSearchFailureReason::RateLimited);
+    assert_eq!(falha.retry_after_seconds, Some(1));
+    assert_eq!(servidor.requisicoes().len(), 2);
+    servidor.finalizar();
+}
+
+#[test]
+fn eproc_redige_chave_ecoada_no_resultado_e_json() {
+    let html_eco = EPROC_SUCCESS
+        .replace(
+            "PROCEDIMENTO COMUM CÍVEL",
+            &format!("PROCEDIMENTO COMUM CÍVEL {CHAVE_EPROC}"),
+        )
+        .replace("CLIENTE TESTE", &format!("CLIENTE TESTE {CHAVE_EPROC}"))
+        .replace(
+            "Juntada de petição",
+            &format!("Juntada de petição {CHAVE_EPROC}"),
+        )
+        .replace("PET2", &format!("PET2-{CHAVE_EPROC}"));
+    assert!(html_eco.contains(CHAVE_EPROC));
+    let servidor = ServidorSintetico::iniciar(vec![
+        RespostaSintetica::new(200, EPROC_FORM),
+        RespostaSintetica::new(200, html_eco),
+    ]);
+    let cliente = cliente_local(0);
+    let target = target_eproc_local(&servidor);
+    let resultado = eproc::search_eproc_public_key_for_target(
+        &cliente,
+        &target,
+        CNJ_EPROC,
+        CHAVE_EPROC,
+        "2026-09-18T12:00:00.000Z",
+    )
+    .expect("consulta com eco da chave");
+    let serializado = serde_json::to_string(&resultado).expect("serializa resultado");
+    assert!(
+        !serializado.contains(CHAVE_EPROC),
+        "chave de acesso vazou no JSON do resultado"
+    );
+    assert!(
+        !format!("{resultado:?}").contains(CHAVE_EPROC),
+        "chave de acesso vazou no Debug do resultado"
+    );
+    assert!(
+        serializado.contains("***"),
+        "resultado deve registrar a redação por valor exato"
+    );
+    assert!(resultado.metadata.action_class.contains("***"));
+    assert!(resultado
+        .parties
+        .iter()
+        .any(|parte| parte.name.contains("***")));
+    assert!(resultado
+        .movements
+        .iter()
+        .any(|movimento| movimento.description.contains("***")));
     servidor.finalizar();
 }
 
@@ -619,6 +1104,50 @@ fn datajud_local_busca_sigilo_retry_429_e_erros() {
     .expect_err("lote acima do limite");
     assert_eq!(erro_lote.kind, DataJudFlowErrorKind::InvalidRequest);
 
+    // 500/502/503 são erros de servidor tipados (sem retry quando max_attempts=1).
+    let opcoes_uma_tentativa = DataJudSearchOptions {
+        max_attempts: 1,
+        retry_base_delay_ms: 0,
+        retry_max_delay_ms: 0,
+        min_retry_after_ms: 0,
+        size: None,
+        from: None,
+    };
+    for status in [500u16, 502, 503] {
+        let servidor = ServidorSintetico::iniciar(vec![RespostaSintetica::new(status, "")]);
+        let erro = datajud::search_datajud_processes_at(
+            &cliente,
+            &servidor.origem(),
+            "tjrs",
+            &[CNJ_TJRS.to_string()],
+            CHAVE_DATAJUD,
+            &opcoes_uma_tentativa,
+        )
+        .expect_err("erro transitório persistente");
+        assert_eq!(erro.kind, DataJudFlowErrorKind::Server, "status {status}");
+        assert_eq!(erro.status_code, Some(status));
+        assert_eq!(erro.attempts, Some(1));
+        assert_eq!(servidor.requisicoes().len(), 1);
+        servidor.finalizar();
+    }
+
+    // `from` acima do limite público é rejeitado localmente sem rede.
+    let opcoes_from = DataJudSearchOptions {
+        from: Some(10_001),
+        ..DataJudSearchOptions::default()
+    };
+    let erro_from = datajud::search_datajud_processes_at(
+        &cliente,
+        "http://127.0.0.1:9",
+        "tjrs",
+        &[CNJ_TJRS.to_string()],
+        CHAVE_DATAJUD,
+        &opcoes_from,
+    )
+    .expect_err("from acima do limite");
+    assert_eq!(erro_from.kind, DataJudFlowErrorKind::InvalidRequest);
+    assert!(erro_from.message.contains("10000"));
+
     // Chave resolvida em runtime (argumento > ambiente > vazio; sem embutida).
     assert_eq!(
         datajud::resolve_datajud_api_key(
@@ -724,6 +1253,43 @@ fn djen_local_pagina_janela_parse_retry_e_limites() {
     assert_eq!(erro.status_code, Some(429));
     assert_eq!(erro.retry_after_seconds, Some(1));
     assert_eq!(erro.attempts, Some(2));
+    servidor.finalizar();
+
+    // 403 não é retentado e 500 persistente vira erro de servidor tipado.
+    let servidor = ServidorSintetico::iniciar(vec![RespostaSintetica::new(403, "")]);
+    let erro = djen::fetch_djen_page(
+        &cliente,
+        Some(&servidor.url("/api/v1/comunicacao")),
+        &query,
+        1,
+        100,
+        &opcoes_retry,
+    )
+    .expect_err("403 DJEN");
+    assert_eq!(erro.kind, DjenFetchErrorKind::UnexpectedStatus);
+    assert_eq!(erro.status_code, Some(403));
+    assert_eq!(erro.attempts, Some(1));
+    assert_eq!(servidor.requisicoes().len(), 1);
+    servidor.finalizar();
+
+    let servidor = ServidorSintetico::iniciar(vec![
+        RespostaSintetica::new(500, "").com_header("Retry-After", "1"),
+        RespostaSintetica::new(500, "").com_header("Retry-After", "1"),
+    ]);
+    let erro = djen::fetch_djen_page(
+        &cliente,
+        Some(&servidor.url("/api/v1/comunicacao")),
+        &query,
+        1,
+        100,
+        &opcoes_retry,
+    )
+    .expect_err("500 persistente DJEN");
+    assert_eq!(erro.kind, DjenFetchErrorKind::Server);
+    assert_eq!(erro.status_code, Some(500));
+    assert_eq!(erro.retry_after_seconds, Some(1));
+    assert_eq!(erro.attempts, Some(2));
+    assert_eq!(servidor.requisicoes().len(), 2);
     servidor.finalizar();
 
     // Endpoint fora do oficial sem loopback explícito é bloqueado sem rede.
@@ -959,6 +1525,65 @@ fn domicilio_local_lista_ticket_central_html_e_normalizacao() {
         .header("accept")
         .is_some_and(|valor| valor.contains("text/html")));
     servidor.finalizar();
+
+    // Falha em página posterior preserva itens já lidos e marca leitura parcial.
+    let item_parcial = fixture_central["dadosResposta"]["items"][0].clone();
+    let pagina_parcial = json!({
+        "dadosResposta": { "items": [item_parcial], "count": 2, "hasNext": true }
+    });
+    let servidor = ServidorSintetico::iniciar(vec![
+        RespostaSintetica::new(200, pagina_parcial.to_string()),
+        RespostaSintetica::new(500, ""),
+    ]);
+    let origens = origens_locais(&servidor);
+    let coleta = domicilio::collect_domicilio_central_communications_with_policy(
+        &cliente,
+        &servidor.url("/api/v1/comunicacao"),
+        &sessao,
+        "RS",
+        "000000",
+        "2026-09-18",
+        "2026-09-19",
+        5,
+        "2026-09-18T12:00:00.000Z",
+        &origens,
+        true,
+    )
+    .expect("leitura parcial da Central");
+    assert_eq!(coleta.items.len(), 1);
+    assert_eq!(coleta.pages.len(), 1);
+    assert_eq!(coleta.normalized.intimations.len(), 1);
+    assert_eq!(coleta.total, Some(2));
+    assert!(coleta.truncated);
+    let erro_parcial = coleta.partial_error.expect("erro parcial preservado");
+    assert_eq!(erro_parcial.code, "DOMICILIO_UNAVAILABLE");
+    assert_eq!(erro_parcial.status_code, 500);
+    assert_eq!(servidor.requisicoes().len(), 2);
+    servidor.finalizar();
+
+    // Retry-After em data HTTP RFC 7231 no Domicílio.
+    let data_retry = httpdate::fmt_http_date(SystemTime::now() + Duration::from_secs(30));
+    let servidor = ServidorSintetico::iniciar(vec![
+        RespostaSintetica::new(429, "").com_header("Retry-After", &data_retry)
+    ]);
+    let origens = origens_locais(&servidor);
+    let erro_data = domicilio::fetch_domicilio_ticket_with_policy(
+        &cliente,
+        &servidor.url("/domicilio-eletronico"),
+        &sessao,
+        CNJ_TJRS,
+        "DOM-9001",
+        &origens,
+        true,
+    )
+    .expect_err("429 com Retry-After em data");
+    assert_eq!(erro_data.code, "DOMICILIO_RATE_LIMITED");
+    assert_eq!(erro_data.status_code, 429);
+    let segundos = erro_data
+        .retry_after_seconds
+        .expect("Retry-After em data deve virar segundos");
+    assert!((1..=60).contains(&segundos), "segundos={segundos}");
+    servidor.finalizar();
 }
 
 struct ClienteFixo {
@@ -1031,4 +1656,112 @@ fn pje_get_confirmado_guarda_e_auth_pendente() {
     assert_eq!(erro_auth.code, "PJE-AUTH-NOT-IMPLEMENTED");
     assert_eq!(cliente.chamadas.borrow().len(), 1);
     assert!(!format!("{erro_auth:?}").contains("senha-sintetica"));
+
+    // GET em origem confiável mas fora das rotas confirmadas é bloqueado.
+    let nao_confirmada = HttpRequest::get("https://pje.tjmt.jus.br/pje/rota-nao-confirmada");
+    let erro_nao_confirmada = pje::execute_pje_read_only_request(&cliente, portal, &nao_confirmada)
+        .expect_err("rota não confirmada bloqueada");
+    assert_eq!(erro_nao_confirmada.code, "PJE-READ-ONLY-BLOCKED");
+    assert_eq!(
+        erro_nao_confirmada.blocked_reason.as_deref(),
+        Some("blocked_unconfirmed_route")
+    );
+    assert_eq!(cliente.chamadas.borrow().len(), 1);
+}
+
+type CenarioStatusPje = (
+    u16,
+    Option<&'static str>,
+    &'static str,
+    Option<u16>,
+    Option<u64>,
+);
+
+#[test]
+fn pje_local_servidor_status_retry_after_e_override() {
+    let portal = pje::get_pje_portal_by_id("pje-tjmt-1g").expect("portal PJe confirmado");
+    let cliente = cliente_local(0);
+    let rota_painel = portal.confirmed_routes[0].1;
+    let caminho_esperado = "/pje/Painel/painel_usuario/advogado.seam";
+    assert!(rota_painel.starts_with("https://"));
+    assert!(rota_painel.ends_with(caminho_esperado));
+
+    // 200 no servidor local via override explícito de teste.
+    let servidor = ServidorSintetico::iniciar(vec![RespostaSintetica::new(
+        200,
+        "<html>painel sintético</html>",
+    )]);
+    let resposta = pje::fetch_pje_confirmed_route_with_target(
+        &cliente,
+        portal,
+        "panel",
+        Some(&servidor.origem()),
+        true,
+    )
+    .expect("GET PJe local");
+    assert_eq!(resposta.status, 200);
+    assert_eq!(resposta.body, "<html>painel sintético</html>");
+    let chamadas = servidor.requisicoes();
+    assert_eq!(chamadas.len(), 1);
+    assert_eq!(chamadas[0].method, "GET");
+    assert_eq!(chamadas[0].path, caminho_esperado);
+    assert!(chamadas[0].header("authorization").is_none());
+    servidor.finalizar();
+
+    // Mapeamento de status/Retry-After em erro tipado PJe.
+    let cenarios: [CenarioStatusPje; 5] = [
+        (401, None, "PJE-AUTH-REQUIRED", Some(401), None),
+        (403, None, "PJE-AUTH-REQUIRED", Some(403), None),
+        (429, Some("1"), "PJE-RATE-LIMITED", Some(429), Some(1)),
+        (503, Some("2"), "PJE-UNAVAILABLE", Some(503), Some(2)),
+        (404, None, "PJE-HTTP-ERROR", Some(404), None),
+    ];
+    for (status, retry, code_esperado, status_esperado, retry_esperado) in cenarios {
+        let mut resposta = RespostaSintetica::new(status, "");
+        if let Some(valor) = retry {
+            resposta = resposta.com_header("Retry-After", valor);
+        }
+        let servidor = ServidorSintetico::iniciar(vec![resposta]);
+        let erro = pje::fetch_pje_confirmed_route_with_target(
+            &cliente,
+            portal,
+            "panel",
+            Some(&servidor.origem()),
+            true,
+        )
+        .expect_err("status não-2xx PJe");
+        assert_eq!(erro.code, code_esperado, "status {status}");
+        assert_eq!(erro.status_code, status_esperado);
+        assert_eq!(erro.retry_after_seconds, retry_esperado);
+        assert_eq!(servidor.requisicoes().len(), 1);
+        servidor.finalizar();
+    }
+
+    // Override local exige flag explícita e só aceita 127.0.0.1.
+    let erro_flag = pje::fetch_pje_confirmed_route_with_target(
+        &cliente,
+        portal,
+        "panel",
+        Some("http://127.0.0.1:9"),
+        false,
+    )
+    .expect_err("override sem flag");
+    assert_eq!(erro_flag.code, "PJE-READ-ONLY-BLOCKED");
+    assert_eq!(
+        erro_flag.blocked_reason.as_deref(),
+        Some("test_loopback_flag_required")
+    );
+    let erro_origem = pje::fetch_pje_confirmed_route_with_target(
+        &cliente,
+        portal,
+        "panel",
+        Some("https://exemplo.test"),
+        true,
+    )
+    .expect_err("override fora do loopback");
+    assert_eq!(erro_origem.code, "PJE-READ-ONLY-BLOCKED");
+    assert_eq!(
+        erro_origem.blocked_reason.as_deref(),
+        Some("loopback_override_invalid")
+    );
 }

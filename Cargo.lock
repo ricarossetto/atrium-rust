@@ -183,6 +183,7 @@ dependencies = [
 name = "atrium-judicial"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "httpdate",
  "regex",
  "rustls",

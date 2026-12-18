@@ -17,5 +17,8 @@ rustls = { version = "0.23", default-features = false, features = ["std", "tls12
 rustls-rustcrypto = { version = "0.1.0-pre.0", default-features = false, features = ["std", "tls12"] }
 httpdate = "1"
 
+[dev-dependencies]
+flate2 = "1"
+
 [lints]
 workspace = true
