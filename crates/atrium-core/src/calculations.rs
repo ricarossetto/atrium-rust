@@ -275,26 +275,40 @@ pub fn sanitize_calculation_record(record: &Value) -> Option<Value> {
     out.insert("titulo".into(), Value::String(titulo));
     out.insert("entrada".into(), entrada);
     out.insert("resultado".into(), resultado.unwrap_or(Value::Null));
-    out.insert(
-        "createdAt".into(),
-        obj.get("createdAt")
-            .filter(|v| v.is_string())
-            .cloned()
-            .unwrap_or(Value::Null),
-    );
-    out.insert(
-        "createdBy".into(),
-        match obj.get("createdBy").and_then(Value::as_str) {
-            Some(s) => Value::String(s.chars().take(MAX_ACTOR_CHARS).collect()),
-            None => Value::Null,
-        },
-    );
+    if let Some(created_at) = obj.get("createdAt").filter(|v| v.is_string()) {
+        out.insert("createdAt".into(), created_at.clone());
+    }
+    if let Some(created_by) = obj.get("createdBy").and_then(Value::as_str) {
+        out.insert(
+            "createdBy".into(),
+            Value::String(created_by.chars().take(MAX_ACTOR_CHARS).collect()),
+        );
+    }
     out.insert("schemaVersion".into(), Value::Number(1.into()));
     for key in [
+        "externalId",
         "scope",
         "privateOwnerUserId",
         "ownerUserId",
         "createdByUserId",
+        "promotedFromPrivateAt",
+        "workspaceId",
+        "captureSuppressed",
+        "mergedInto",
+        "processId",
+        "process",
+        "processNumber",
+        "ownerType",
+        "ownerId",
+        "monitoredTermIds",
+        "contactId",
+        "clientContactId",
+        "linkId",
+        "publicationId",
+        "intimationId",
+        "sourceIntimationId",
+        "linkedIntimationId",
+        "intimationKey",
     ] {
         if let Some(v) = obj.get(key) {
             out.insert(key.into(), v.clone());
