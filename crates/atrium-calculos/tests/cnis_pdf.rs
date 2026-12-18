@@ -309,3 +309,178 @@ fn pdf_compresso_valido_extrai_texto_com_flate_e_filtro_composto() {
         assert!(extraido.texto.contains("01/2024"));
     }
 }
+
+fn montar_pdf_xref_cru(stream_dict: &str, conteudo: &[u8]) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.5\n".to_vec();
+    let offset = pdf.len();
+    pdf.extend_from_slice(
+        format!(
+            "1 0 obj\n<< {stream_dict} /Length {} >>\nstream\n",
+            conteudo.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(conteudo);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    pdf.extend_from_slice(format!("startxref\n{offset}\n%%EOF\n").as_bytes());
+    pdf
+}
+
+fn montar_pdf_xref_stream_valido(comprimir: bool) -> Vec<u8> {
+    let conteudo = b"BT /F1 12 Tf 72 720 Td (Extrato CNIS 01/2024 1.234,56) Tj ET";
+    let comprimido = zlib_compress(conteudo);
+    let stream_conteudo = if comprimir {
+        comprimido.as_slice()
+    } else {
+        conteudo.as_slice()
+    };
+    let mut objetos: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+    ];
+    let filtro = if comprimir {
+        " /Filter /FlateDecode"
+    } else {
+        ""
+    };
+    let mut stream =
+        format!("<< /Length {}{filtro} >>\nstream\n", stream_conteudo.len()).into_bytes();
+    stream.extend_from_slice(stream_conteudo);
+    stream.extend_from_slice(b"\nendstream");
+    objetos.push(stream);
+    objetos.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec());
+    let mut pdf = b"%PDF-1.5\n".to_vec();
+    let mut offsets = vec![0usize; objetos.len() + 2];
+    for (indice, corpo) in objetos.iter().enumerate() {
+        offsets[indice + 1] = pdf.len();
+        pdf.extend_from_slice(format!("{} 0 obj\n", indice + 1).as_bytes());
+        pdf.extend_from_slice(corpo);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref_id = objetos.len() + 1;
+    offsets[xref_id] = pdf.len();
+    let total = xref_id + 1;
+    let mut xref_data = Vec::new();
+    for (id, offset) in offsets.iter().enumerate().take(total) {
+        if id == 0 {
+            xref_data.push(0u8);
+            xref_data.extend_from_slice(&0u32.to_be_bytes());
+            xref_data.extend_from_slice(&65535u16.to_be_bytes());
+        } else {
+            xref_data.push(1u8);
+            xref_data.extend_from_slice(&(*offset as u32).to_be_bytes());
+            xref_data.extend_from_slice(&0u16.to_be_bytes());
+        }
+    }
+    let stream_data = if comprimir {
+        zlib_compress(&xref_data)
+    } else {
+        xref_data
+    };
+    let filtro = if comprimir {
+        " /Filter /FlateDecode"
+    } else {
+        ""
+    };
+    pdf.extend_from_slice(
+        format!(
+            "{xref_id} 0 obj\n<< /Type /XRef /Size {total} /Root 1 0 R /W [1 4 2]{filtro} /Length {} >>\nstream\n",
+            stream_data.len()
+        )
+        .as_bytes(),
+    );
+    pdf.extend_from_slice(&stream_data);
+    pdf.extend_from_slice(b"\nendstream\nendobj\n");
+    pdf.extend_from_slice(format!("startxref\n{}\n%%EOF\n", offsets[xref_id]).as_bytes());
+    pdf
+}
+
+#[test]
+fn pdf_xref_stream_maliciosa_e_rejeitada_sem_alocar() {
+    let sem_type = STANDARD.encode(montar_pdf_xref_cru("/Size 1 /W [4294967295 0 0]", b""));
+    let erro = extrair_texto_pdf_base64(&sem_type).unwrap_err();
+    assert!(erro.0.contains("/Type /XRef"));
+
+    let type_huge = STANDARD.encode(montar_pdf_xref_cru(
+        "/Type /XRef /Size 1 /W [4294967295 0 0]",
+        b"",
+    ));
+    let erro = extrair_texto_pdf_base64(&type_huge).unwrap_err();
+    assert!(erro.0.contains("largura"));
+
+    let size_huge = STANDARD.encode(montar_pdf_xref_cru("/Size 4294967295 /W [1 0 0]", b""));
+    assert!(extrair_texto_pdf_base64(&size_huge).is_err());
+
+    for dict in [
+        "/Type /XRef /Size 50000000 /W [0 0 0] /Index [0 50000000]",
+        "/Type /XRef /Size 4294967295 /W [0 0 0] /Index [0 4294967295]",
+        "/Type /XRef /Size 1 /W [0 0 0] /Index [0 50000000]",
+    ] {
+        let pdf = STANDARD.encode(montar_pdf_xref_cru(dict, b""));
+        let erro = extrair_texto_pdf_base64(&pdf).unwrap_err();
+        assert!(erro.0.contains("xref") || erro.0.contains("limite"));
+    }
+}
+
+#[test]
+fn pdf_xref_stream_valida_extrai_texto() {
+    for comprimir in [false, true] {
+        let pdf = STANDARD.encode(montar_pdf_xref_stream_valido(comprimir));
+        let extraido = extrair_texto_pdf_base64(&pdf).unwrap();
+        assert_eq!(extraido.total_paginas, 1);
+        assert!(extraido.texto.contains("01/2024"));
+    }
+}
+
+#[test]
+fn pdf_length_indireto_valido_e_aceito() {
+    let conteudo = b"BT /F1 12 Tf 72 720 Td (Extrato CNIS 01/2024 1.234,56) Tj ET";
+    let comprimido = zlib_compress(conteudo);
+    let mut stream = b"<< /Length 5 0 R /Filter /FlateDecode >>\nstream\n".to_vec();
+    stream.extend_from_slice(&comprimido);
+    stream.extend_from_slice(b"\nendstream");
+    let objetos = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 6 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        stream,
+        comprimido.len().to_string().into_bytes(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+    ];
+    let pdf = STANDARD.encode(montar_pdf_objetos(&objetos, 1));
+    let extraido = extrair_texto_pdf_base64(&pdf).unwrap();
+    assert!(extraido.texto.contains("01/2024"));
+}
+
+#[test]
+fn pdf_com_muitos_tokens_obj_tem_custo_linear() {
+    use std::time::{Duration, Instant};
+
+    let mut spam = b"%PDF-1.4\n".to_vec();
+    for _ in 0..50_000 {
+        spam.extend_from_slice(b"obj ");
+    }
+    assert_eq!(spam.len(), 200_009);
+    let inicio = Instant::now();
+    let erro = extrair_texto_pdf_base64(&STANDARD.encode(&spam)).unwrap_err();
+    let decorrido = inicio.elapsed();
+    assert!(!erro.0.is_empty());
+    assert!(
+        decorrido < Duration::from_secs(2),
+        "pré-scan lento demais: {decorrido:?}"
+    );
+
+    let mut excessivo = b"%PDF-1.4\n".to_vec();
+    for _ in 0..150_000 {
+        excessivo.extend_from_slice(b"obj ");
+    }
+    let inicio = Instant::now();
+    let erro = extrair_texto_pdf_base64(&STANDARD.encode(&excessivo)).unwrap_err();
+    let decorrido = inicio.elapsed();
+    assert!(erro.0.contains("tokens obj"));
+    assert!(
+        decorrido < Duration::from_secs(2),
+        "pré-scan lento demais no teto: {decorrido:?}"
+    );
+}
