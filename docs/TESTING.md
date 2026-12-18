@@ -187,11 +187,41 @@ crate em implementação ficam registrados como lacuna, não como concluídos.
      caminho de produção sem justificativa, mensagens e docs em português do
      Brasil, commits pequenos e revisão independente antes da `main`.
 
+## QA (atrium-qa)
+
+O crate `crates/atrium-qa` complementa as suítes dos crates (não substitui):
+
+```bash
+# Propriedades/invariantes (security + server)
+cargo test -p atrium-qa --locked
+
+# Fuzz determinístico (reprodutível por seed)
+cargo run --locked -p atrium-qa --bin qa-fuzz -- --iterations 1000 --seed 1
+
+# Microbenchmarks (use --release para números mais representativos)
+cargo run --locked -p atrium-qa --bin qa-bench -- --small
+```
+
+Cobertura atual: AES-GCM/envelopes/tokens/revisão/ETag/TOTP/recovery/throttle/scrypt/política de senha/lock (`atrium-security`) e estáticos/path adversarial/schema/contrato HTTP básico (`atrium-server`).  
+Lacuna conhecida: `atrium-core`, `atrium-calculos`, `atrium-judicial` e UI WASM ainda não têm propriedades/fuzz dedicados no `atrium-qa` (rodada futura).
+
+## Matriz de CI atual (resumo)
+
+| Camada | Comando/local | Observação |
+|---|---|---|
+| Higiene | `bash scripts/check-hygiene.sh` | versionados; segredos/arquivos proibidos/termo vetado. |
+| Formatação | `cargo fmt --all -- --check` | workspace inteiro. |
+| Lint | `cargo clippy --workspace --all-targets -- -D warnings` | warnings viram erro. |
+| Testes | `cargo test --workspace` | inclui crates e testes de integração existentes. |
+| WASM | `cargo check -p atrium-ui --target wasm32-unknown-unknown` | pula com `--fast/--no-wasm`. |
+| QA dedicado | `cargo test -p atrium-qa --locked` + bins `qa-fuzz`/`qa-bench` | executado conforme necessidade; fuzz/bench rápidos localmente. |
+| Scripts de CI | `bash scripts/test-ci-scripts.sh` | valida scripts de CI/Colab/higiene. |
+| GitHub Actions | `.github/workflows/ci.yml` | valida scripts e roda `bash scripts/ci.sh`. |
+| Colab | `scripts/run-colab-rust-ci.sh` | usa sessão própria existente; não cria/encerra sessões. |
+
 ## Lacunas conhecidas desta frente de CI/QA
 
-- Fuzz, benchmarks e property-based testing (proptest) ainda não foram
-  adicionados: dependem dos crates de domínio/parser/criptografia estarem
-  implementados para ter alvos reais.
+- Fuzz/proptest/bench ainda não cobrem `atrium-core`, `atrium-calculos`, `atrium-judicial` e UI WASM.
 - O instalador do `rustup` é baixado de `https://sh.rustup.rs` sem checksum ou
   assinatura fixada no script (comportamento padrão do rustup); é um risco de
   cadeia de suprimentos a considerar em endurecimento futuro.
@@ -203,3 +233,13 @@ crate em implementação ficam registrados como lacuna, não como concluídos.
   esta frente entrega a infraestrutura de verificação executável.
 - O build Tauri permanece fora do workspace Cargo e só é validado no Colab
   quando as bibliotecas de sistema estiverem disponíveis.
+
+## Testes com credenciais reais (futuro, controlado)
+
+Quando houver integração real com portais/serviços autenticados:
+
+- usar **somente ambiente isolado** (máquina/conta dedicada), com cofre cifrado e menor privilégio;
+- carregar OAB/A1/certificado/senha/QR-TOTP por segredo local/variável de ambiente injetada no momento; nunca em arquivo versionado, fixture, log, screenshot ou relatório;
+- preferir primeiro ambiente de homologação/sandbox; em produção/read-only real, validar apenas consultas permitidas;
+- limpar artefatos temporários e revisar logs antes de compartilhar;
+- registrar evidência sem dados pessoais/segredos (hash/IDs sintéticos, horários, código HTTP).
