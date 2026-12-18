@@ -28,6 +28,7 @@ assert conf["identifier"] and conf["identifier"] != "br.adv.atriumsenda", "ident
 
 frontend = (src_tauri / conf["build"]["frontendDist"]).resolve()
 assert frontend.is_dir(), f"frontendDist inexistente: {frontend}"
+assert (frontend / "index.html").is_file(), f"frontendDist sem index.html: {frontend}"
 
 icons = conf["bundle"]["icon"]
 assert icons, "bundle.icon vazio"
@@ -37,6 +38,7 @@ for icon in icons:
 
 resources = conf["bundle"].get("resources", {})
 assert resources, "bundle.resources ausente"
+assert "../resources/bin" in resources, "bundle.resources deve mapear ../resources/bin"
 for source in resources:
     path = (src_tauri / source).resolve()
     assert path.exists(), f"recurso ausente: {source}"
@@ -44,6 +46,18 @@ for source in resources:
 assert cap["identifier"] == "default", "capability default ausente"
 assert "main" in cap["windows"], "capability não cobre a janela main"
 assert "shell:allow-open" not in cap["permissions"], "shell plugin removido; permissão não deve existir"
+
+desktop_dir = src_tauri.parent
+repo_root = desktop_dir.parent
+ui_candidates = [
+    desktop_dir / "ui-dist",
+    repo_root / "crates" / "atrium-ui" / "dist",
+]
+found_ui = next((p for p in ui_candidates if (p / "index.html").is_file()), None)
+if found_ui is not None:
+    print(f"UI WASM pronta para ATRIUM_STATIC_DIR: {found_ui}")
+else:
+    print("Info: nenhum bundle UI WASM encontrado ainda (desktop/ui-dist ou crates/atrium-ui/dist); rode desktop/scripts/build-ui.sh quando precisar servir a UI.")
 
 print(f"Configuração desktop válida: {conf['productName']} {conf['version']} ({conf['identifier']})")
 PY

@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Compila o servidor local Rust (atrium-server) e copia o binário para
-# desktop/resources/bin/, de onde o shell Tauri o empacota e executa.
+# desktop/resources/bin/, de onde o shell Tauri o empacota e executa com
+# ATRIUM_DATA_DIR isolado (atrium-rust), chaves locais em runtime.env (0600),
+# ATRIUM_BOOT_TOKEN efêmero e ATRIUM_STATIC_DIR resolvido para a UI WASM.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
