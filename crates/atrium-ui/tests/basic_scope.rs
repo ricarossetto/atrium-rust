@@ -38,6 +38,9 @@ const ICONES_USADOS: &[&str] = &[
     "status-discarded",
     "source-mailbox",
     "source-database",
+    "login",
+    "logout",
+    "shield",
 ];
 
 #[test]
@@ -104,7 +107,10 @@ fn filtros_busca_e_mudanca_de_modo_funcionam() {
     app.navigate(Screen::Processos);
     app.process_query = "trabalhista".to_string();
     assert_eq!(app.filtered_processes().len(), 1);
-    assert_eq!(app.selected_process_item().map(|p| p.id), Some("proc-1"));
+    assert_eq!(
+        app.selected_process_item().map(|p| p.id.as_str()),
+        Some("proc-1")
+    );
     app.selected_process = None;
     assert!(render_app(&app).contains("1009876-54.2026.8.21.0502"));
 
@@ -167,7 +173,7 @@ fn privacidade_publica_coerente_com_demonstracao() {
 
     let mut app = App::default();
     app.navigate(Screen::Publicacoes);
-    app.selected_publication = Some("pub-5");
+    app.selected_publication = Some("pub-5".to_string());
     app.publication_filter = PublicationFilter::All;
     let html = render_app(&app);
     assert!(html.contains("Segredo de justiça"));
@@ -186,7 +192,10 @@ fn dashboard_ignora_filtro_de_busca_da_agenda() {
     let html = render_app(&app);
     assert!(html.contains("Próximo compromisso"));
     assert!(html.contains("18/06/2026"));
-    assert_eq!(app.next_agenda_item().map(|item| item.id), Some("ag-1"));
+    assert_eq!(
+        app.next_agenda_item().map(|item| item.id.as_str()),
+        Some("ag-1")
+    );
 }
 
 #[test]
@@ -603,6 +612,8 @@ impl ScreenKeyTest for Screen {
             Screen::Contatos => "contatos",
             Screen::Calculos => "calculos",
             Screen::Integracoes => "integracoes",
+            Screen::Acesso => "acesso",
+            Screen::Credenciais => "credenciais",
         }
     }
 }
