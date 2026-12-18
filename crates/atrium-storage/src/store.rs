@@ -313,6 +313,19 @@ pub(crate) struct PersistedState {
     pub(crate) state: Value,
 }
 
+/// Converte detalhes de recuperação em erro de leitura: estado corrompido/
+/// ilegível ⇒ `StateUnreadable` (500); bloqueios operacionais (backup/save
+/// pré-migração) ⇒ `RecoveryRequired` (423).
+fn recovery_load_error(details: RecoveryDetails) -> StorageError {
+    match details.reason.as_str() {
+        reasons::JSON_PARSE_ERROR
+        | reasons::DECRYPTION_ERROR
+        | reasons::VALIDATION_FAILED
+        | reasons::MIGRATION_FAILED => StorageError::StateUnreadable,
+        _ => StorageError::RecoveryRequired(Box::new(details)),
+    }
+}
+
 /// Store de estado de um workspace: leitura, migração de boot, gravação
 /// atômica com revisão otimista, quarentena e backups.
 pub struct StateStore {
@@ -455,12 +468,13 @@ impl StateStore {
     /// JSON/envelope/decifragem inválidos. `Ok(None)` se o arquivo não existe.
     pub(crate) fn read_current_envelope_locked(&self) -> Result<Option<CurrentEnvelopeData>> {
         let path = self.paths.app_state_file();
-        let raw = match fs::read_to_string(&path) {
-            Ok(raw) => raw,
+        let raw_bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(StorageError::io("ler estado", error)),
         };
-        let value: Value = serde_json::from_str(&raw).map_err(|_| StorageError::StateUnreadable)?;
+        let raw = std::str::from_utf8(&raw_bytes).map_err(|_| StorageError::StateUnreadable)?;
+        let value: Value = serde_json::from_str(raw).map_err(|_| StorageError::StateUnreadable)?;
         let envelope = parse_envelope_value(&value).map_err(|_| StorageError::StateUnreadable)?;
         let state = envelope
             .decrypt_value(&self.key)
@@ -504,9 +518,10 @@ impl StateStore {
             health.status = StoreStatus::Initializing;
             health.recovery_details = None;
         })?;
+        let now_iso = now_iso8601(self.clock.as_ref());
         let path = self.paths.app_state_file();
-        let raw_text = match fs::read_to_string(&path) {
-            Ok(raw) => raw,
+        let raw_bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 self.update_health(|health| {
                     health.status = StoreStatus::NewInstall;
@@ -521,91 +536,71 @@ impl StateStore {
                     migration: None,
                 });
             }
-            Err(error) => return Err(StorageError::io("ler estado", error)),
+            Err(error) => {
+                let details = RecoveryDetails::new(reasons::JSON_PARSE_ERROR, &now_iso)
+                    .with_error(error.to_string());
+                self.set_health_recovery(details)?;
+                return Err(StorageError::io("ler estado", error));
+            }
         };
-
-        let now_iso = now_iso8601(self.clock.as_ref());
-        let parsed_value: Value = match serde_json::from_str(&raw_text) {
+        let raw_text = match std::str::from_utf8(&raw_bytes) {
+            Ok(text) => text,
+            Err(error) => {
+                return self.quarantine_outcome_locked(
+                    &raw_bytes,
+                    reasons::JSON_PARSE_ERROR,
+                    Some(format!(
+                        "Arquivo de estado não contém UTF-8 válido: {error}."
+                    )),
+                    &now_iso,
+                );
+            }
+        };
+        let parsed_value: Value = match serde_json::from_str(raw_text) {
             Ok(value) => value,
             Err(error) => {
-                let details = self.quarantine_state_locked(
-                    &raw_text,
+                return self.quarantine_outcome_locked(
+                    &raw_bytes,
                     reasons::JSON_PARSE_ERROR,
                     Some(error.to_string()),
                     &now_iso,
-                )?;
-                self.set_health_recovery(details.clone())?;
-                return Ok(InitOutcome {
-                    status: StoreStatus::RecoveryRequired,
-                    state: None,
-                    revision: None,
-                    updated_at: None,
-                    recovery_details: Some(details),
-                    migration: None,
-                });
+                );
             }
         };
 
         let envelope = match parse_envelope_value(&parsed_value) {
             Ok(envelope) => envelope,
             Err(()) => {
-                let details = self.quarantine_state_locked(
-                    &raw_text,
+                return self.quarantine_outcome_locked(
+                    &raw_bytes,
                     reasons::DECRYPTION_ERROR,
                     Some("Envelope criptografado inválido ou sem payload.".to_string()),
                     &now_iso,
-                )?;
-                self.set_health_recovery(details.clone())?;
-                return Ok(InitOutcome {
-                    status: StoreStatus::RecoveryRequired,
-                    state: None,
-                    revision: None,
-                    updated_at: None,
-                    recovery_details: Some(details),
-                    migration: None,
-                });
+                );
             }
         };
 
         let decrypted = match envelope.decrypt_value(&self.key) {
             Ok(state) => state,
             Err(_) => {
-                let details = self.quarantine_state_locked(
-                    &raw_text,
+                return self.quarantine_outcome_locked(
+                    &raw_bytes,
                     reasons::DECRYPTION_ERROR,
                     Some("O estado criptografado não pôde ser aberto.".to_string()),
                     &now_iso,
-                )?;
-                self.set_health_recovery(details.clone())?;
-                return Ok(InitOutcome {
-                    status: StoreStatus::RecoveryRequired,
-                    state: None,
-                    revision: None,
-                    updated_at: None,
-                    recovery_details: Some(details),
-                    migration: None,
-                });
+                );
             }
         };
 
         let payload_version = match parse_state_schema_version(&decrypted) {
             Ok(version) => version,
             Err(message) => {
-                let details = self.quarantine_state_locked(
-                    &raw_text,
+                return self.quarantine_outcome_locked(
+                    &raw_bytes,
                     reasons::VALIDATION_FAILED,
                     Some(message),
                     &now_iso,
-                )?;
-                self.set_health_recovery(details.clone())?;
-                return Ok(InitOutcome {
-                    status: StoreStatus::RecoveryRequired,
-                    state: None,
-                    revision: None,
-                    updated_at: None,
-                    recovery_details: Some(details),
-                    migration: None,
-                });
+                );
             }
         };
         let declared_version = envelope.declared_schema_version();
@@ -642,21 +637,12 @@ impl StateStore {
             let migration = match run_state_migrations(&decrypted, &self.app_version, &now_iso) {
                 Ok(outcome) => outcome,
                 Err(error) => {
-                    let details = self.quarantine_state_locked(
-                        &raw_text,
+                    return self.quarantine_outcome_locked(
+                        &raw_bytes,
                         reasons::MIGRATION_FAILED,
                         Some(error.to_string()),
                         &now_iso,
-                    )?;
-                    self.set_health_recovery(details.clone())?;
-                    return Ok(InitOutcome {
-                        status: StoreStatus::RecoveryRequired,
-                        state: None,
-                        revision: None,
-                        updated_at: None,
-                        recovery_details: Some(details),
-                        migration: None,
-                    });
+                    );
                 }
             };
             let expected_revision = envelope.revision_or_updated_at().to_string();
@@ -714,21 +700,12 @@ impl StateStore {
                         migration: None,
                     });
                 }
-                let details = self.quarantine_state_locked(
-                    &raw_text,
+                return self.quarantine_outcome_locked(
+                    &raw_bytes,
                     reasons::VALIDATION_FAILED,
                     Some(error.to_string()),
                     &now_iso,
-                )?;
-                self.set_health_recovery(details.clone())?;
-                return Ok(InitOutcome {
-                    status: StoreStatus::RecoveryRequired,
-                    state: None,
-                    revision: None,
-                    updated_at: None,
-                    recovery_details: Some(details),
-                    migration: None,
-                });
+                );
             }
             self.set_health_ready()?;
             let revision = envelope.revision_or_updated_at().to_string();
@@ -756,9 +733,9 @@ impl StateStore {
         let health = self.health()?;
         match health.status {
             StoreStatus::RecoveryRequired => {
-                return Err(StorageError::RecoveryRequired(Box::new(
+                return Err(recovery_load_error(
                     health.recovery_details.unwrap_or_default(),
-                )));
+                ));
             }
             StoreStatus::FutureSchemaError => {
                 let details = health.recovery_details.unwrap_or_default();
@@ -815,9 +792,9 @@ impl StateStore {
                 }))
             }
             StoreStatus::NewInstall => Ok(None),
-            StoreStatus::RecoveryRequired => Err(StorageError::RecoveryRequired(Box::new(
+            StoreStatus::RecoveryRequired => Err(recovery_load_error(
                 outcome.recovery_details.unwrap_or_default(),
-            ))),
+            )),
             StoreStatus::FutureSchemaError => {
                 let details = outcome.recovery_details.unwrap_or_default();
                 Err(StorageError::FutureSchema {
@@ -842,6 +819,16 @@ impl StateStore {
     ///   futuro no disco.
     pub fn save(&self, state: &Value, expected_revision: Option<&str>) -> Result<SaveOutcome> {
         let _guard = self.lock_mutation()?;
+        let health = self.health()?;
+        if health.status == StoreStatus::Initializing
+            || (health.status == StoreStatus::NewInstall && self.paths.app_state_file().exists())
+        {
+            // Contrato de integração: mesmo sem `init()` explícito, o primeiro
+            // `save` executa o boot (migração + backup pré-migração +
+            // quarentena/schema futuro); a revisão migrada avança e um
+            // `expected_revision` antigo conflita 409 em vez de sobrescrever.
+            self.init_locked()?;
+        }
         let persisted = self.save_locked(state, expected_revision, false)?;
         Ok(persisted.outcome)
     }
@@ -1022,11 +1009,39 @@ impl StateStore {
         })
     }
 
-    /// Preserva o conteúdo bruto do estado corrompido em `recovery/` (0600) e
-    /// devolve os detalhes para `recoveryDetails`.
+    /// Quarentena + saúde `RECOVERY_REQUIRED`, pré-marcando a saúde antes de
+    /// escrever a cópia para que falha de E/S na quarentena não deixe o store
+    /// em `INITIALIZING`/`ok`.
+    fn quarantine_outcome_locked(
+        &self,
+        raw_bytes: &[u8],
+        reason: &str,
+        error: Option<String>,
+        now_iso: &str,
+    ) -> Result<InitOutcome> {
+        let mut fallback = RecoveryDetails::new(reason, now_iso);
+        if let Some(message) = error.as_ref() {
+            fallback = fallback.with_error(message.clone());
+        }
+        self.set_health_recovery(fallback)?;
+        let details = self.quarantine_state_locked(raw_bytes, reason, error, now_iso)?;
+        self.set_health_recovery(details.clone())?;
+        Ok(InitOutcome {
+            status: StoreStatus::RecoveryRequired,
+            state: None,
+            revision: None,
+            updated_at: None,
+            recovery_details: Some(details),
+            migration: None,
+        })
+    }
+
+    /// Preserva os bytes brutos do estado corrompido em `recovery/` (0600) e
+    /// devolve os detalhes para `recoveryDetails`. Bytes inválidos em UTF-8 são
+    /// copiados sem perda.
     pub(crate) fn quarantine_state_locked(
         &self,
-        raw_content: &str,
+        raw_content: &[u8],
         reason: &str,
         error: Option<String>,
         now_iso: &str,
@@ -1041,7 +1056,7 @@ impl StateStore {
             file_name = format!("app-state-corrupt-{slug}-{suffix_text}.json");
             target = self.paths.recovery_dir().join(&file_name);
         }
-        atomic_write_bytes(&target, raw_content.as_bytes())?;
+        atomic_write_bytes(&target, raw_content)?;
         let mut details =
             RecoveryDetails::new(reason, now_iso).with_file(format!("recovery/{file_name}"));
         if let Some(error) = error {

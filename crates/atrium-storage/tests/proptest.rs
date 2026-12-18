@@ -1,7 +1,7 @@
 //! Propriedades determinísticas das migrações, defaults e relógio.
 
 use atrium_storage::{
-    apply_safe_defaults, format_iso8601_ms, parse_iso8601_ms, run_state_migrations,
+    apply_safe_defaults, format_iso8601_ms, migrate_4_to_5, parse_iso8601_ms, run_state_migrations,
     MigrationContext, StorageError,
 };
 use proptest::prelude::*;
@@ -82,5 +82,23 @@ proptest! {
     fn iso8601_ida_e_volta(ms in 0i64..4_102_444_800_000i64) {
         let iso = format_iso8601_ms(ms);
         prop_assert_eq!(parse_iso8601_ms(&iso), Some(ms));
+    }
+
+    #[test]
+    fn now_iso_com_unicode_arbitrario_nunca_entra_em_panico_na_migracao(
+        chars in prop::collection::vec(any::<char>(), 0..32)
+    ) {
+        let now_iso: String = chars.into_iter().collect();
+        let context = MigrationContext::new("3.5.1", now_iso.clone());
+        let input = json!({"schemaVersion": 4, "tasks": [{}], "agenda": [{}]});
+        let result = migrate_4_to_5(&input, &context);
+        prop_assert!(result.is_ok(), "migrate_4_to_5 falhou para now_iso={now_iso:?}: {result:?}");
+        let state = result.expect("passo 4→5");
+        let date = state["agenda"][0]["date"].as_str().unwrap_or("");
+        prop_assert!(atrium_core::calendar::is_valid_date_only(date));
+        let outcome = run_state_migrations(&input, "3.5.1", &now_iso);
+        prop_assert!(outcome.is_ok());
+        let outcome = outcome.expect("executor");
+        prop_assert_eq!(outcome.to_version, 12);
     }
 }

@@ -20,11 +20,14 @@
 //!   cifrado `ai-secrets.json` pertence ao servidor/segurança; o passo 5→6
 //!   remove a chave do estado exatamente como o Senda (`migrate5To6`).
 //! - O passo 10→11 reutiliza o motor de identidade/fusão de
-//!   [`atrium_core::merge`]. Registros de publicação efetivamente fundidos são
-//!   convertidos pelo tipo [`atrium_core::entities::Publicacao`] (campos
-//!   desconhecidos preservados em `extra`, omissões de campos vazios/false
-//!   normalizadas); registros não afetados permanecem byte a byte como no
-//!   JSON de entrada.
+//!   [`atrium_core::merge`], com wrapper local para a regra de conflito de
+//!   tratamento do Senda (apenas timestamps cruzados preenchidos). Registros
+//!   de publicação efetivamente fundidos são convertidos pelo tipo
+//!   [`atrium_core::entities::Publicacao`] (campos desconhecidos preservados em
+//!   `extra`, omissões de campos vazios/false normalizadas) e registros com
+//!   tipos divergentes são normalizados antes do parse; registros não afetados
+//!   permanecem byte a byte como no JSON de entrada. Registros que continuam
+//!   não deserializáveis após a normalização ficam fora do backfill.
 //! - O passo 10→11 gera IDs determinísticos de auditoria (em vez de
 //!   `Date.now()`/`randomBytes` do JS); conflitos usam o mesmo hash
 //!   determinístico do Senda.
@@ -32,8 +35,8 @@
 use crate::error::{Result, StorageError};
 use crate::time::parse_iso8601_ms;
 use atrium_core::calendar::derive_publication_date;
-use atrium_core::entities::Publicacao;
-use atrium_core::merge::{choose_keeper, group_auto_merge, merge_pair};
+use atrium_core::entities::{Publicacao, TreatmentStatus};
+use atrium_core::merge::{choose_keeper, group_auto_merge, merge_pair, MergePlan};
 use atrium_core::state::validate_state;
 use atrium_core::CoreError;
 use atrium_security::sha256_hex;
@@ -65,11 +68,17 @@ impl MigrationContext {
     }
 
     fn now_date(&self) -> String {
-        let iso = self.now_iso.as_str();
-        if iso.len() >= 10 && atrium_core::calendar::is_valid_date_only(&iso[..10]) {
-            iso[..10].to_string()
-        } else {
-            "1970-01-01".to_string()
+        // Extração segura: `get(..10)` devolve `None` quando o índice 10 cai no
+        // meio de um caractere multibyte, e o filtro ASCII garante que os
+        // cortes internos de `is_valid_date_only` (`0..4`, `5..7`, `8..10`)
+        // também estejam sempre em fronteiras válidas.
+        let candidate = self
+            .now_iso
+            .get(..10)
+            .filter(|slice| slice.bytes().all(|byte| byte.is_ascii()));
+        match candidate {
+            Some(date) if atrium_core::calendar::is_valid_date_only(date) => date.to_string(),
+            _ => "1970-01-01".to_string(),
         }
     }
 }
@@ -772,6 +781,218 @@ fn reference_keys(record: &Publicacao) -> Vec<String> {
     keys
 }
 
+fn js_string_or_empty(value: &Value) -> String {
+    if truthy(value) {
+        js_string(Some(value))
+    } else {
+        String::new()
+    }
+}
+
+/// Converte campos com tipos divergentes para o shape aceito por
+/// [`Publicacao`] (semântica `String(...)`/`Boolean(...)` do backfill do
+/// Senda), preservando campos desconhecidos em `extra`.
+fn normalize_publicacao_input(raw: &Value) -> Value {
+    let Some(map) = raw.as_object() else {
+        return raw.clone();
+    };
+    let mut normalized = map.clone();
+    const REQUIRED_STRINGS: [&str; 11] = [
+        "id",
+        "externalId",
+        "type",
+        "source",
+        "title",
+        "event",
+        "text",
+        "description",
+        "process",
+        "client",
+        "publishedAt",
+    ];
+    for key in REQUIRED_STRINGS {
+        if let Some(value) = normalized.get(key) {
+            if !value.is_string() {
+                let text = js_string_or_empty(value);
+                normalized.insert(key.to_string(), Value::String(text));
+            }
+        }
+    }
+    const OPTIONAL_STRINGS: [&str; 29] = [
+        "processId",
+        "contactId",
+        "disponibilizadoEm",
+        "sourceReportedAt",
+        "sourceCollectedAt",
+        "createdAt",
+        "updatedAt",
+        "treatmentStartedAt",
+        "treatmentStartedBy",
+        "treatedAt",
+        "treatedBy",
+        "discardedAt",
+        "discardedBy",
+        "treatmentNote",
+        "treatmentSource",
+        "treatmentTaskId",
+        "scope",
+        "privateOwnerUserId",
+        "ownerUserId",
+        "mergedInto",
+        "mergedAt",
+        "mergeReason",
+        "deadline",
+        "fatalDeadline",
+        "deadlineSource",
+        "sourceReportedDeadlineAt",
+        "sourceReportedDeadlineSource",
+        "dataFinalCiencia",
+        "noticeDeadlineAt",
+    ];
+    for key in OPTIONAL_STRINGS {
+        if let Some(value) = normalized.get(key) {
+            if !value.is_string() && !value.is_null() {
+                let text = js_string(Some(value));
+                normalized.insert(key.to_string(), Value::String(text));
+            }
+        }
+    }
+    if let Some(value) = normalized.get("treatmentStatus").cloned() {
+        let text = if truthy(&value) {
+            js_string(Some(&value))
+        } else {
+            "untreated".to_string()
+        };
+        let mapped = if TreatmentStatus::from_senda_str(&text).is_some() {
+            text
+        } else {
+            // Status desconhecido no Senda é tratado como não pendente; aqui
+            // vira `in_review` (não `untreated`) para preservar esse predicado
+            // no motor de fusão tipado.
+            "in_review".to_string()
+        };
+        normalized.insert("treatmentStatus".to_string(), Value::String(mapped));
+    }
+    for key in ["unread", "captureSuppressed", "restricted", "secrecy"] {
+        if let Some(value) = normalized.get(key) {
+            if !value.is_boolean() {
+                let flag = truthy(value);
+                normalized.insert(key.to_string(), Value::Bool(flag));
+            }
+        }
+    }
+    for key in ["linkedTaskIds", "sourceAliases"] {
+        if let Some(value) = normalized.get(key).cloned() {
+            let mapped = match value {
+                Value::Array(items) => items
+                    .iter()
+                    .filter(|item| truthy(item))
+                    .map(|item| Value::String(js_string(Some(item))))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            normalized.insert(key.to_string(), Value::Array(mapped));
+        }
+    }
+    for key in ["linkedWorkActions", "workNotes"] {
+        if let Some(value) = normalized.get(key) {
+            if !value.is_array() {
+                normalized.insert(key.to_string(), Value::Array(Vec::new()));
+            }
+        }
+    }
+    Value::Object(normalized)
+}
+
+/// `hasValue` do motor do Senda para campos de tratamento (não vazio).
+fn has_treatment_value(value: Option<&str>) -> bool {
+    matches!(value, Some(text) if !text.is_empty())
+}
+
+/// Conflito de tratamento do Senda: apenas timestamps cruzados preenchidos
+/// (`treatedAt` do keeper × `discardedAt` do perdedor, ou vice-versa).
+fn senda_treatment_conflict(keeper: &Publicacao, loser: &Publicacao) -> bool {
+    (has_treatment_value(keeper.treated_at.as_deref())
+        && has_treatment_value(loser.discarded_at.as_deref()))
+        || (has_treatment_value(keeper.discarded_at.as_deref())
+            && has_treatment_value(loser.treated_at.as_deref()))
+}
+
+fn latest_treatment_timestamp_ms(record: &Publicacao) -> i64 {
+    [
+        record.treated_at.as_deref(),
+        record.discarded_at.as_deref(),
+        record.treatment_started_at.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(parse_iso8601_ms)
+    .max()
+    .unwrap_or(0)
+}
+
+/// Reaplica a escolha de tratamento do Senda (`applyTreatment`) quando o core
+/// recusa `treated` × `discarded` apenas por status, sem timestamps cruzados.
+fn apply_senda_treatment_override(
+    merged: &mut Publicacao,
+    keeper: &Publicacao,
+    loser: &Publicacao,
+) {
+    let keeper_event = latest_treatment_timestamp_ms(keeper);
+    let loser_event = latest_treatment_timestamp_ms(loser);
+    let loser_wins = if loser_event > 0 && (keeper_event == 0 || loser_event > keeper_event) {
+        true
+    } else if keeper_event == 0 && loser_event == 0 {
+        keeper.treatment_status == TreatmentStatus::Untreated
+            && loser.treatment_status != TreatmentStatus::Untreated
+    } else {
+        false
+    };
+    let winner = if loser_wins { loser } else { keeper };
+    merged.treatment_status = winner.treatment_status;
+    merged.treated_at = winner.treated_at.clone();
+    merged.treated_by = winner.treated_by.clone();
+    merged.discarded_at = winner.discarded_at.clone();
+    merged.discarded_by = winner.discarded_by.clone();
+    merged.treatment_started_at = winner.treatment_started_at.clone();
+    merged.treatment_started_by = winner.treatment_started_by.clone();
+    merged.treatment_source = winner.treatment_source.clone();
+    merged.treatment_task_id = winner.treatment_task_id.clone();
+}
+
+/// Fusão alinhada ao Senda: conflito só com timestamps cruzados; o core
+/// (`atrium-core`) ainda considera `treated` × `discarded` por status, então
+/// nesse caso retentamos com status neutralizados e restauramos o tratamento
+/// conforme `applyTreatment` do Senda. Nenhum outro crate é alterado.
+fn merge_pair_senda_compat(
+    keeper: &Publicacao,
+    loser: &Publicacao,
+    now_iso: &str,
+) -> std::result::Result<MergePlan, CoreError> {
+    if senda_treatment_conflict(keeper, loser) {
+        return Err(CoreError::MergeConflict(
+            "Tratamento divergente (tratada × descartada) impede a fusão automática.".to_string(),
+        ));
+    }
+    match merge_pair(keeper, loser, now_iso) {
+        Ok(plan) => Ok(plan),
+        Err(CoreError::MergeConflict(message)) if message.contains("Tratamento divergente") => {
+            let mut keeper_core = keeper.clone();
+            keeper_core.treatment_status = TreatmentStatus::Untreated;
+            let mut loser_core = loser.clone();
+            loser_core.treatment_status = TreatmentStatus::Untreated;
+            match merge_pair(&keeper_core, &loser_core, now_iso) {
+                Ok(mut plan) => {
+                    apply_senda_treatment_override(&mut plan.merged, keeper, loser);
+                    Ok(plan)
+                }
+                Err(other) => Err(other),
+            }
+        }
+        Err(other) => Err(other),
+    }
+}
+
 fn audit_known_ids(audit: &[Value]) -> Vec<String> {
     audit
         .iter()
@@ -823,7 +1044,8 @@ pub fn backfill_duplicate_intimations(
     let mut records: Vec<Publicacao> = Vec::with_capacity(raw_intimations.len());
     let mut parseable: Vec<bool> = Vec::with_capacity(raw_intimations.len());
     for raw in &raw_intimations {
-        match serde_json::from_value::<Publicacao>(raw.clone()) {
+        let normalized = normalize_publicacao_input(raw);
+        match serde_json::from_value::<Publicacao>(normalized) {
             Ok(record) => {
                 records.push(record);
                 parseable.push(true);
@@ -897,7 +1119,7 @@ pub fn backfill_duplicate_intimations(
             if publicacao_is_alias(loser) {
                 continue;
             }
-            match merge_pair(&keeper, loser, now_iso) {
+            match merge_pair_senda_compat(&keeper, loser, now_iso) {
                 Ok(plan) => {
                     merged_in_group = true;
                     let Some(raw_loser) = raw_intimations.get(index) else {

@@ -365,7 +365,7 @@ fn chave_errada_e_adulteracao_entram_em_recuperacao_sem_sobrescrever() {
     );
     assert!(matches!(
         wrong.load().expect_err("load"),
-        StorageError::RecoveryRequired(_)
+        StorageError::StateUnreadable
     ));
     let blocked = wrong
         .save(&synthetic_state("Nova"), None)
@@ -1408,4 +1408,341 @@ fn restauracao_avanca_revisao_e_save_obsoleto_conflita() {
     let loaded = store.load().expect("load").expect("estado");
     assert_eq!(loaded.revision, outcome.revision);
     assert_eq!(loaded.state["settings"]["officeName"], "B");
+}
+
+#[test]
+fn bytes_invalidos_utf8_entram_em_quarentena_e_saude_degradada() {
+    let directory = TempDir::new().expect("tempdir");
+    let app_state = directory.path().join("app-state.json");
+    let bad_bytes: Vec<u8> = vec![0x7b, 0xff, 0x7d];
+    fs::write(&app_state, &bad_bytes).expect("gravar bytes inválidos");
+
+    let store = make_store(directory.path());
+    let outcome = store.init().expect("init deve tratar como corrupção");
+    assert_eq!(outcome.status, StoreStatus::RecoveryRequired);
+    let details = outcome.recovery_details.expect("detalhes");
+    assert_eq!(details.reason, reasons::JSON_PARSE_ERROR);
+    assert_eq!(details.reason, "ARQUIVO_JSON_CORROMPIDO");
+    assert!(details.error.is_some());
+    let file = details.file.expect("arquivo de quarentena");
+    assert!(file.starts_with("recovery/app-state-corrupt-"));
+    let recovery_path = directory.path().join(&file);
+    assert_eq!(
+        fs::read(&recovery_path).expect("quarentena"),
+        bad_bytes,
+        "bytes originais inválidos em UTF-8 preservados sem perda"
+    );
+    assert_eq!(rights_mode(&recovery_path), 0o600);
+    assert_eq!(fs::read(&app_state).expect("original"), bad_bytes);
+    assert_eq!(store.list_recovery_files().expect("lista").len(), 1);
+
+    let health = store.health().expect("health");
+    assert_eq!(health.store_status(), "RECOVERY_REQUIRED");
+    assert_eq!(health.store_integrity(), "degraded");
+    assert!(health.is_write_blocked());
+    let blocked = store
+        .save(&synthetic_state("Novo"), None)
+        .expect_err("escrita bloqueada");
+    assert_eq!(blocked.status_code(), 423);
+    let load_error = store.load().expect_err("load em recuperação");
+    assert!(matches!(load_error, StorageError::StateUnreadable));
+    assert_eq!(
+        load_error.to_string(),
+        "O estado criptografado não pôde ser aberto."
+    );
+
+    // Corrupção detectada em runtime após o boot: `load` devolve StateUnreadable
+    // (não `Io`); a saúde só muda em novo `init`/restauração (como no Senda).
+    let runtime_directory = TempDir::new().expect("tempdir runtime");
+    let runtime_store = make_store(runtime_directory.path());
+    runtime_store
+        .save(&synthetic_state("Base"), None)
+        .expect("save base");
+    let runtime_app_state = runtime_directory.path().join("app-state.json");
+    fs::write(&runtime_app_state, &bad_bytes).expect("corromper em runtime");
+    let runtime_error = runtime_store.load().expect_err("runtime corrompido");
+    assert!(matches!(runtime_error, StorageError::StateUnreadable));
+    assert_eq!(
+        runtime_error.to_string(),
+        "O estado criptografado não pôde ser aberto."
+    );
+    assert_eq!(runtime_error.status_code(), 500);
+    assert_eq!(
+        runtime_store.health().expect("health").store_status(),
+        "READY"
+    );
+    assert!(runtime_store
+        .list_recovery_files()
+        .expect("lista")
+        .is_empty());
+}
+
+#[test]
+fn erro_real_de_io_no_init_nao_deixa_saude_ok_ou_inicializando() {
+    let directory = TempDir::new().expect("tempdir");
+    // Um diretório no lugar de app-state.json gera erro de E/S real (não é
+    // NotFound nem bytes inválidos em UTF-8).
+    fs::create_dir(directory.path().join("app-state.json")).expect("diretório intruso");
+    let store = make_store(directory.path());
+    let error = store.init().expect_err("erro de E/S deve propagar");
+    assert_eq!(error.status_code(), 500);
+    let health = store.health().expect("health");
+    assert_eq!(health.store_status(), "RECOVERY_REQUIRED");
+    assert_eq!(health.store_integrity(), "degraded");
+    assert!(health.is_write_blocked());
+    assert!(health.recovery_details.is_some());
+    assert!(store.list_recovery_files().expect("lista").is_empty());
+}
+
+#[test]
+fn save_sem_init_executa_boot_migra_e_cria_backup_pre_migracao() {
+    let directory = TempDir::new().expect("tempdir");
+    let app_state = directory.path().join("app-state.json");
+    let legacy = json!({
+        "version": 1,
+        "terms": [],
+        "sources": [],
+        "intimations": [],
+        "tasks": [],
+        "processes": [],
+        "contacts": [],
+        "agenda": [],
+        "audit": [],
+        "settings": {"officeName": "Escritório Legado"}
+    });
+    let old_envelope = write_encrypted_state_file(
+        &app_state,
+        &key(),
+        &legacy,
+        1,
+        "2.0.0",
+        "2025-01-01T00:00:00.000Z",
+    );
+
+    let store = make_store(directory.path());
+    // Sem init/load prévios: save executa o boot (migração + backup
+    // pré-migração) antes de comparar revisão; a revisão antiga conflita 409.
+    let error = store
+        .save(
+            &synthetic_state("Novo"),
+            Some(old_envelope.revision.as_str()),
+        )
+        .expect_err("migração no boot avança a revisão");
+    let conflict = match error {
+        StorageError::RevisionConflict {
+            current_revision: Some(current),
+        } => current,
+        other => panic!("esperado conflito 409 com current_revision, veio {other:?}"),
+    };
+    assert_ne!(conflict, old_envelope.revision);
+    assert_eq!(store.list_pre_migration_backups().expect("lista").len(), 1);
+    assert_eq!(store.health().expect("health").store_status(), "READY");
+
+    let migrated = store.load().expect("load").expect("estado migrado");
+    assert_eq!(migrated.state["schemaVersion"], 12);
+    assert_eq!(
+        migrated.state["settings"]["officeName"],
+        "Escritório Legado"
+    );
+    assert_eq!(migrated.revision, conflict);
+    let saved = store
+        .save(&synthetic_state("Novo"), Some(&migrated.revision))
+        .expect("save com revisão migrada");
+    assert_ne!(saved.revision, migrated.revision);
+    let loaded = store.load().expect("load").expect("estado");
+    assert_eq!(loaded.state["settings"]["officeName"], "Novo");
+
+    // Instalação nova sem init: save inicializa (NEW_INSTALL) e grava.
+    let fresh_directory = TempDir::new().expect("tempdir fresh");
+    let fresh = make_store(fresh_directory.path());
+    let saved_fresh = fresh
+        .save(&synthetic_state("Fresh"), None)
+        .expect("save sem init em instalação nova");
+    assert_eq!(saved_fresh.revision.len(), 24);
+    assert_eq!(fresh.health().expect("health").store_status(), "READY");
+    assert_eq!(
+        fresh.load().expect("load").expect("estado").state["settings"]["officeName"],
+        "Fresh"
+    );
+}
+
+#[test]
+fn backup_sem_workspace_valida_schema_antes_de_recusar_origem() {
+    let directory = TempDir::new().expect("tempdir");
+    let store = make_store(directory.path());
+    store
+        .save(&synthetic_state("Base"), None)
+        .expect("save base");
+    let app_state = directory.path().join("app-state.json");
+    let baseline_bytes = fs::read(&app_state).expect("bytes");
+    let baseline_revision = store.load().expect("load").expect("estado").revision;
+    let baseline_backups = store.list_backups().expect("lista").len();
+
+    let mut future_state = synthetic_state("Futuro sem origem");
+    future_state["schemaVersion"] = json!(13);
+    future_state["dataVersion"] = json!(13);
+    let mut future_backup = store
+        .build_backup_payload(&future_state, "ator", None, None)
+        .expect("payload futuro");
+    future_backup.workspace_id.clear();
+    let error = store
+        .restore_backup_payload(&future_backup, "ator")
+        .expect_err("futuro sem workspace");
+    assert!(matches!(
+        error,
+        StorageError::FutureSchema {
+            found: 13,
+            current: 12
+        }
+    ));
+    assert_eq!(error.status_code(), 422);
+
+    let mut invalid_state = synthetic_state("Inválido sem origem");
+    invalid_state["contacts"] = json!({"inválido": true});
+    let mut invalid_backup = store
+        .build_backup_payload(&invalid_state, "ator", None, None)
+        .expect("payload inválido");
+    invalid_backup.workspace_id.clear();
+    let error = store
+        .restore_backup_payload(&invalid_backup, "ator")
+        .expect_err("inválido sem workspace");
+    assert!(error
+        .to_string()
+        .contains("O estado contido no backup é inválido"));
+    assert!(!error.to_string().contains("não declara"));
+    assert_eq!(error.status_code(), 400);
+
+    let mut valid_backup = store
+        .build_backup_payload(&synthetic_state("Sem origem"), "ator", None, None)
+        .expect("payload válido");
+    valid_backup.workspace_id.clear();
+    let error = store
+        .restore_backup_payload(&valid_backup, "ator")
+        .expect_err("válido sem workspace");
+    assert!(error.to_string().contains("não declara o escritório"));
+    assert_eq!(error.status_code(), 400);
+
+    assert_eq!(fs::read(&app_state).expect("bytes"), baseline_bytes);
+    assert_eq!(
+        store.load().expect("load").expect("estado").revision,
+        baseline_revision
+    );
+    assert_eq!(store.list_backups().expect("lista").len(), baseline_backups);
+}
+
+#[test]
+fn save_preserva_audit_por_id_e_at_ordena_e_trunca_em_1000() {
+    let directory = TempDir::new().expect("tempdir");
+    let store = make_store(directory.path());
+    let mut base = synthetic_state("Audit");
+    base["audit"] = json!([
+        {"id": "keep-1", "at": "2026-01-01T00:00:00.000Z", "action": "Manter"},
+        {"id": "server-old", "at": "2026-01-03T00:00:00.000Z", "action": "Só no atual"},
+        {"id": "same-at", "at": "2026-01-02T00:00:00.000Z", "action": "Atual"}
+    ]);
+    let saved = store.save(&base, None).expect("save base");
+
+    let mut next = synthetic_state("Audit");
+    next["audit"] = json!([
+        {"id": "keep-1", "at": "2026-01-01T00:00:00.000Z", "action": "Manter"},
+        {"id": "client-new", "at": "2026-01-02T00:00:00.000Z", "action": "Mesmo at"},
+        {"id": "newest", "at": "2026-01-04T00:00:00.000Z", "action": "Mais novo"}
+    ]);
+    store
+        .save(&next, Some(&saved.revision))
+        .expect("save com merge de audit");
+    let loaded = store.load().expect("load").expect("estado");
+    let audit = loaded.state["audit"].as_array().expect("audit");
+    let ids: Vec<&str> = audit
+        .iter()
+        .filter_map(|entry| entry["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec!["newest", "server-old", "client-new", "keep-1"]);
+
+    // Teto de 1000 entradas após merge/ordenação.
+    let big_directory = TempDir::new().expect("tempdir big");
+    let big_store = make_store(big_directory.path());
+    let base_ms: i64 = 1_767_225_600_000; // 2026-01-01T00:00:00.000Z
+    let history: Vec<Value> = (0..1005)
+        .map(|index| {
+            json!({
+                "id": format!("hist-{index}"),
+                "at": atrium_storage::format_iso8601_ms(base_ms + index * 1000),
+                "action": "Histórico"
+            })
+        })
+        .collect();
+    let mut huge = synthetic_state("AuditMil");
+    huge["audit"] = Value::Array(history);
+    let saved_huge = big_store.save(&huge, None).expect("save 1005");
+    let mut new_audit = synthetic_state("AuditMil");
+    new_audit["audit"] = json!([{
+        "id": "novo-topo",
+        "at": atrium_storage::format_iso8601_ms(base_ms + 10_000_000),
+        "action": "Novo"
+    }]);
+    big_store
+        .save(&new_audit, Some(&saved_huge.revision))
+        .expect("save merge truncado");
+    let loaded_big = big_store.load().expect("load").expect("estado");
+    let audit_big = loaded_big.state["audit"].as_array().expect("audit");
+    assert_eq!(audit_big.len(), 1000);
+    assert_eq!(audit_big[0]["id"], "novo-topo");
+    assert_eq!(audit_big[999]["id"], "hist-6");
+    assert!(audit_big.iter().all(|entry| entry["id"] != "hist-0"));
+}
+
+#[test]
+fn restore_pre_migration_aceita_backup_padrao_e_respeita_limite() {
+    let directory = TempDir::new().expect("tempdir");
+    let store = make_store(directory.path());
+    store.save(&synthetic_state("A"), None).expect("save A");
+    let payload = store
+        .build_backup_payload(&synthetic_state("B"), "ator", None, None)
+        .expect("payload B");
+    let payload_value = serde_json::to_value(&payload).expect("json");
+    let pre_dir = store.paths().ensure_pre_migration_dir().expect("pre dir");
+    let file_name = "pre-migration-padrao.atrium-backup";
+    fs::write(
+        pre_dir.join(file_name),
+        serde_json::to_vec_pretty(&payload_value).expect("pretty"),
+    )
+    .expect("gravar backup padrão pré-migração");
+
+    let outcome = store
+        .restore_pre_migration_backup(file_name, "ator")
+        .expect("restaurar backup padrão via pre-migration");
+    assert_eq!(outcome.migrated_from, None);
+    assert_eq!(outcome.schema_version, 12);
+    let safety = outcome.safety_snapshot.expect("snapshot");
+    assert!(safety.starts_with("safety-snapshot-pre-restore-"));
+    let loaded = store.load().expect("load").expect("estado");
+    assert_eq!(loaded.state["settings"]["officeName"], "B");
+
+    // O limite de restauração (10 MB por padrão) também vale para o caminho
+    // de backup pré-migração (limite configurável para o teste).
+    let limited = StateStore::new(
+        WorkspacePaths::default_workspace(directory.path()).expect("paths"),
+        key(),
+        APP_VERSION,
+    )
+    .expect("store limitado")
+    .with_limits(StorageLimits {
+        max_state_bytes: MAX_STATE_PAYLOAD_BYTES,
+        max_backup_bytes: 64,
+    })
+    .with_clock(clock(NOW_ISO));
+    let error = limited
+        .restore_pre_migration_backup(file_name, "ator")
+        .expect_err("limite de backup");
+    assert!(matches!(
+        error,
+        StorageError::PayloadTooLarge { limit_bytes: 64 }
+    ));
+    assert_eq!(error.status_code(), 413);
+    assert_eq!(
+        store.load().expect("load").expect("estado").state["settings"]["officeName"],
+        "B",
+        "recusa por limite não altera o estado"
+    );
 }

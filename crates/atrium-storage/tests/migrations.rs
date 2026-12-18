@@ -808,3 +808,216 @@ fn defaults_seguros_nao_sobrescrevem_dados_existentes() {
     );
     assert_eq!(CURRENT_DATA_VERSION, 12);
 }
+
+#[test]
+fn now_iso_unicode_nao_entra_em_panico_e_usa_fallback_seguro() {
+    for (now_iso, expected_date) in [
+        ("2026-01-0é", "1970-01-01"),
+        ("éééééééééé", "1970-01-01"),
+        ("2026-01-0🎉", "1970-01-01"),
+        ("2026-13-40", "1970-01-01"),
+        ("", "1970-01-01"),
+        ("data-invalida", "1970-01-01"),
+        ("2026-01-01extra-multibyte-é", "2026-01-01"),
+    ] {
+        let context = MigrationContext::new(APP_VERSION, now_iso);
+        let input = json!({"schemaVersion": 4, "tasks": [{}], "agenda": [{}]});
+        let result = migrate_4_to_5(&input, &context).expect("passo 4→5 sem pânico");
+        assert_eq!(
+            result["agenda"][0]["date"], expected_date,
+            "data inválida deve cair no fallback para now_iso={now_iso:?}"
+        );
+        assert_eq!(result["tasks"][0]["createdAt"], now_iso);
+        assert_eq!(result["agenda"][0]["title"], "Compromisso");
+
+        let legacy = json!({
+            "version": 1,
+            "terms": [],
+            "sources": [],
+            "intimations": [],
+            "tasks": [{}],
+            "processes": [],
+            "contacts": [],
+            "agenda": [{}],
+            "audit": [],
+            "settings": {}
+        });
+        let outcome = run_state_migrations(&legacy, APP_VERSION, now_iso)
+            .expect("executor sem pânico com data Unicode");
+        assert_eq!(outcome.to_version, 12);
+        assert_eq!(outcome.state["agenda"][0]["date"], expected_date);
+        assert_eq!(outcome.state["migratedAt"], now_iso);
+    }
+
+    // Uma data ASCII válida nos 10 primeiros caracteres continua sendo usada.
+    let context = MigrationContext::new(APP_VERSION, "2026-03-15T12:00:00.000Z");
+    let result = migrate_4_to_5(&json!({"schemaVersion": 4, "agenda": [{}]}), &context)
+        .expect("data válida");
+    assert_eq!(result["agenda"][0]["date"], "2026-03-15");
+
+    // Prova direta do probe da revisão: `&iso[..10]` cairia dentro de 'é'.
+    let context = MigrationContext::new(APP_VERSION, "2026-01-0é");
+    let result = migrate_4_to_5(&json!({"schemaVersion": 4, "agenda": [{}]}), &context)
+        .expect("entrada Unicode");
+    assert_eq!(result["agenda"][0]["date"], "1970-01-01");
+}
+
+#[test]
+fn passo_10_para_11_funde_treatment_status_divergente_sem_timestamps_como_senda() {
+    let input = json!({
+        "schemaVersion": 10,
+        "intimations": [
+            {
+                "id": "int-a",
+                "externalId": "djen:status-a",
+                "process": "0000000-00.0000.0.00.0000",
+                "publishedAt": "2026-08-28",
+                "title": "Intimação sintética",
+                "text": "Texto sintético.",
+                "treatmentStatus": "treated",
+                "treatedAt": null,
+                "treatedBy": "Sistema (Migração)",
+                "treatmentStartedAt": null,
+                "treatmentStartedBy": null,
+                "discardedAt": null,
+                "discardedBy": null,
+                "treatmentNote": null
+            },
+            {
+                "id": "int-b",
+                "externalId": "djen:status-b",
+                "process": "0000000-00.0000.0.00.0000",
+                "publishedAt": "2026-08-28",
+                "title": "Intimação sintética",
+                "text": "Texto sintético.",
+                "treatmentStatus": "discarded",
+                "treatedAt": null,
+                "treatedBy": null,
+                "treatmentStartedAt": null,
+                "treatmentStartedBy": null,
+                "discardedAt": null,
+                "discardedBy": "Sistema (Migração)",
+                "treatmentNote": null
+            }
+        ],
+        "audit": []
+    });
+    let mut state = input.clone();
+    let outcome = backfill_duplicate_intimations(&mut state, NOW_ISO, "Sistema (Migração)")
+        .expect("backfill");
+    assert!(
+        outcome.changed,
+        "Senda funde status divergente sem timestamps"
+    );
+    assert_eq!(outcome.merges.len(), 1, "Senda: merges=1");
+    assert!(outcome.conflicts.is_empty(), "Senda: conflicts=0");
+    assert_eq!(outcome.merges[0].keeper_id, "int-a");
+    assert_eq!(outcome.merges[0].loser_id, "int-b");
+    let intimations = state["intimations"].as_array().expect("intimations");
+    assert_eq!(intimations[0]["id"], "int-a");
+    assert_eq!(intimations[0]["treatmentStatus"], "treated");
+    assert_eq!(intimations[1]["id"], "int-b");
+    assert_eq!(intimations[1]["mergedInto"], "int-a");
+    let audit = state["audit"].as_array().expect("audit");
+    assert_eq!(audit.len(), 1);
+    assert_eq!(audit[0]["action"], "Publicações duplicadas fundidas");
+    assert!(audit
+        .iter()
+        .all(|entry| entry["action"] != "Publicações duplicadas com conflito de tratamento"));
+
+    // Timestamp cruzado em apenas um lado também não é conflito no Senda.
+    let one_timestamp = json!({
+        "schemaVersion": 10,
+        "intimations": [
+            {
+                "id": "int-c",
+                "externalId": "djen:ts-a",
+                "process": "0000000-00.0000.0.00.0000",
+                "publishedAt": "2026-08-28",
+                "title": "Intimação sintética",
+                "text": "Texto sintético.",
+                "treatmentStatus": "treated",
+                "treatedAt": "2026-08-29T10:00:00.000Z",
+                "discardedAt": null
+            },
+            {
+                "id": "int-d",
+                "externalId": "djen:ts-b",
+                "process": "0000000-00.0000.0.00.0000",
+                "publishedAt": "2026-08-28",
+                "title": "Intimação sintética",
+                "text": "Texto sintético.",
+                "treatmentStatus": "discarded",
+                "treatedAt": null,
+                "discardedAt": null
+            }
+        ],
+        "audit": []
+    });
+    let mut state_two = one_timestamp;
+    let outcome_two = backfill_duplicate_intimations(&mut state_two, NOW_ISO, "Sistema (Migração)")
+        .expect("backfill timestamp unilateral");
+    assert_eq!(outcome_two.merges.len(), 1);
+    assert!(outcome_two.conflicts.is_empty());
+    assert_eq!(state_two["intimations"][1]["mergedInto"], "int-c");
+    assert_eq!(state_two["intimations"][0]["treatmentStatus"], "treated");
+}
+
+#[test]
+fn passo_10_para_11_normaliza_registros_com_tipos_divergentes() {
+    let input = json!({
+        "schemaVersion": 10,
+        "intimations": [
+            {
+                "id": 1001,
+                "externalId": "djen:norm-a",
+                "process": "0000000-00.0000.0.00.0000",
+                "publishedAt": "2026-08-28",
+                "title": "Intimação sintética",
+                "text": "Texto sintético.",
+                "treatmentStatus": "desconhecido",
+                "linkedTaskIds": ["task-1", 42, null, ""]
+            },
+            {
+                "id": "int-b",
+                "externalId": "djen:norm-b",
+                "process": "0000000-00.0000.0.00.0000",
+                "publishedAt": "2026-08-28",
+                "title": "Intimação sintética",
+                "text": "Texto sintético.",
+                "treatmentStatus": "untreated"
+            }
+        ],
+        "tasks": [{
+            "id": "task-1",
+            "intimationId": "int-b",
+            "sourceIntimationId": "djen:norm-b",
+            "publicationId": "int-b"
+        }],
+        "audit": []
+    });
+    let mut state = input;
+    let outcome = backfill_duplicate_intimations(&mut state, NOW_ISO, "Sistema (Migração)")
+        .expect("backfill com tipos divergentes");
+    assert_eq!(
+        outcome.merges.len(),
+        1,
+        "registro legado não pode ser silenciosamente descartado"
+    );
+    assert!(outcome.conflicts.is_empty());
+    assert_eq!(outcome.merges[0].keeper_id, "1001");
+    assert_eq!(outcome.merges[0].loser_id, "int-b");
+    let intimations = state["intimations"].as_array().expect("intimations");
+    assert_eq!(intimations.len(), 2);
+    assert_eq!(intimations[0]["id"], "1001");
+    assert_eq!(intimations[0]["treatmentStatus"], "in_review");
+    assert_eq!(intimations[1]["id"], "int-b");
+    assert_eq!(intimations[1]["mergedInto"], "1001");
+    let linked = intimations[0]["linkedTaskIds"].as_array().expect("linked");
+    assert!(linked.iter().any(|id| id == "task-1"));
+    assert!(linked.iter().any(|id| id == "42"));
+    let tasks = state["tasks"].as_array().expect("tasks");
+    assert_eq!(tasks[0]["intimationId"], "1001");
+    assert_eq!(tasks[0]["publicationId"], "1001");
+    atrium_core::state::validate_state(&state, None).expect("estado normalizado válido");
+}

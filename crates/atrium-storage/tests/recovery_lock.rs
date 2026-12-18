@@ -6,6 +6,7 @@ use atrium_security::{
 use atrium_storage::{FixedClock, StateStore, WorkspaceLock, WorkspacePaths};
 use std::fs;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -180,4 +181,82 @@ fn lock_paths_sao_por_raiz_de_dados() {
         atrium_storage::lock_path(paths_b.data_directory())
     );
     assert_eq!(atrium_storage::LOCK_FILE_PREFIX, "atrium-instance-");
+}
+
+/// Alvo do teste de lock entre processos reais: só executa quando o teste pai
+/// define as variáveis de ambiente `ATRIUM_LOCK_CHILD_*`.
+#[test]
+fn filho_segura_lock_para_teste_de_processo() {
+    let Ok(directory) = std::env::var("ATRIUM_LOCK_CHILD_DIR") else {
+        return;
+    };
+    let ready = std::env::var("ATRIUM_LOCK_CHILD_READY").expect("ready path");
+    let release = std::env::var("ATRIUM_LOCK_CHILD_RELEASE").expect("release path");
+    let mut lock = WorkspaceLock::acquire(Path::new(&directory)).expect("lock do filho");
+    assert!(lock.is_held());
+    fs::write(&ready, b"ready").expect("sinalizar ready");
+    for _ in 0..500 {
+        if Path::new(&release).exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(lock.release().expect("liberar no filho"));
+}
+
+#[test]
+fn segundo_processo_no_mesmo_diretorio_falha_fechado() {
+    let directory = TempDir::new().expect("tempdir");
+    cleanup(directory.path());
+    let ready = directory.path().join("lock-ready");
+    let release = directory.path().join("lock-release");
+    let executable = std::env::current_exe().expect("test binary");
+    let mut child = Command::new(executable)
+        .arg("--exact")
+        .arg("filho_segura_lock_para_teste_de_processo")
+        .arg("--nocapture")
+        .env("ATRIUM_LOCK_CHILD_DIR", directory.path())
+        .env("ATRIUM_LOCK_CHILD_READY", &ready)
+        .env("ATRIUM_LOCK_CHILD_RELEASE", &release)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn filho");
+
+    let mut ready_seen = false;
+    for _ in 0..500 {
+        if ready.exists() {
+            ready_seen = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !ready_seen {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("filho não sinalizou aquisição do lock");
+    }
+    let holder_pid = i64::from(child.id());
+    let error = WorkspaceLock::acquire(directory.path()).expect_err("segundo processo");
+    assert!(
+        matches!(
+            error,
+            SecurityError::InstanceLocked { holder_pid: pid } if pid == holder_pid
+        ),
+        "erro inesperado: {error:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(instance_lock_path(directory.path()))
+            .expect("ler lock")
+            .trim(),
+        holder_pid.to_string()
+    );
+    fs::write(&release, b"release").expect("liberar filho");
+    let status = child.wait().expect("aguardar filho");
+    assert!(status.success(), "filho terminou com {status:?}");
+    assert!(
+        !instance_lock_path(directory.path()).exists(),
+        "filho deve liberar o lock no Drop"
+    );
+    cleanup(directory.path());
 }

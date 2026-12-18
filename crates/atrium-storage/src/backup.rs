@@ -318,9 +318,22 @@ impl StateStore {
         backup: &EncryptedBackup,
         actor: &str,
     ) -> Result<RestoreOutcome> {
-        let plaintext = backup
-            .decrypt(&self.key, Some(self.paths().workspace_id()))
-            .map_err(StorageError::from_backup_security)?;
+        let expected_workspace = self.paths().workspace_id();
+        let missing_workspace = backup.workspace_id.is_empty();
+        // Ordem do Senda (`decryptAndValidateBackup`): formato e vínculo
+        // divergente falham cedo; backup sem `workspaceId` descriptografa,
+        // valida schema/migração/estado e só então recusa a ausência de
+        // origem — preservando o 422 de schema futuro e o 400 de estado
+        // inválido mesmo sem vínculo declarado.
+        let plaintext = if missing_workspace {
+            backup
+                .decrypt(&self.key, None)
+                .map_err(StorageError::from_backup_security)?
+        } else {
+            backup
+                .decrypt(&self.key, Some(expected_workspace))
+                .map_err(StorageError::from_backup_security)?
+        };
         let value: Value = serde_json::from_slice(&plaintext).map_err(|_| {
             StorageError::backup(
                 "Falha ao descriptografar o backup. Verifique se a chave do escritório é a mesma.",
@@ -328,6 +341,11 @@ impl StateStore {
         })?;
         let now_iso = self.now_iso();
         let (restored_state, migrated_from) = self.validate_backup_state(&value, &now_iso, None)?;
+        if missing_workspace {
+            return Err(StorageError::backup(
+                "O arquivo de backup não declara o escritório de origem e não pode ser restaurado.",
+            ));
+        }
         self.restore_validated_state(restored_state, migrated_from, actor)
     }
 
@@ -446,7 +464,7 @@ impl StateStore {
                 Ok(value) => value,
                 Err(StorageError::StateUnreadable) => {
                     let now_iso = self.now_iso();
-                    let raw = fs::read_to_string(self.paths().app_state_file()).unwrap_or_default();
+                    let raw = fs::read(self.paths().app_state_file()).unwrap_or_default();
                     let details = self.quarantine_state_locked(
                         &raw,
                         reasons::DECRYPTION_ERROR,

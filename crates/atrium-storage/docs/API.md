@@ -80,8 +80,8 @@ let store = StateStore::new(paths, encryption_key, "3.5.1")?
 |---|---|
 | `for_workspace(data_dir, workspace_id, key, app_version)` | Resolve o workspace e cria o store. |
 | `init()` | Boot: `NEW_INSTALL`, leitura/decifragem, validação, backup pré-migração + migração 1→12 e quarentena. Retorna `InitOutcome { status, state, revision, updated_at, recovery_details, migration }`. |
-| `load()` | Lê o estado vigente (`Option<LoadedState>`); executa `init` sob demanda se ainda não inicializado; `RecoveryRequired` ⇒ 423; schema futuro ⇒ 422; arquivo corrompido após boot ⇒ `StateUnreadable` (500). |
-| `save(&state, expected_revision: Option<&str>)` | Valida, aplica defaults, compara revisão e grava atomicamente; retorna `SaveOutcome { revision, updated_at, schema_version, data_version }`. |
+| `load()` | Lê o estado vigente (`Option<LoadedState>`); executa `init` sob demanda se ainda não inicializado; estado corrompido/ilegível (inclusive em recuperação por JSON/UTF-8/decifragem/validação/migração) ⇒ `StateUnreadable` (500); bloqueio operacional de recuperação (falha de backup/save pré-migração) ⇒ `RecoveryRequired` (423); schema futuro ⇒ 422. |
+| `save(&state, expected_revision: Option<&str>)` | Se o store ainda está `INITIALIZING` (ou `NEW_INSTALL` com arquivo em disco), executa o boot (`init_locked`: backup pré-migração, migração, quarentena) antes de comparar revisão; valida, aplica defaults, compara revisão e grava atomicamente; retorna `SaveOutcome { revision, updated_at, schema_version, data_version }`. |
 | `health()` | Snapshot `StoreHealth` com `store_status()` (`INITIALIZING`/`NEW_INSTALL`/`READY`/`RECOVERY_REQUIRED`/`FUTURE_SCHEMA_ERROR`) e `store_integrity()` (`ok`/`degraded`), além de `recovery_details` e `last_migration_at`. |
 | `paths()`, `data_directory()`, `workspace_id()`, `app_version()`, `limits()` | Metadados do store. |
 | `acquire_instance_lock()` | Adquire o lock de instância do diretório raiz via `atrium-security`; retorna `WorkspaceLock`. |
@@ -99,10 +99,17 @@ verificação de conflito, snapshot pré-restauração e escrita atômica.
 
 1. `app-state.json` ausente ⇒ `StoreStatus::NewInstall`, integridade
    `degraded`.
-2. JSON inválido ⇒ quarentena em `recovery/app-state-corrupt-<timestamp>.json`
-   (`motivo = ARQUIVO_JSON_CORROMPIDO`), status `RECOVERY_REQUIRED`.
+2. JSON inválido ou **bytes não UTF-8** ⇒ quarentena em
+   `recovery/app-state-corrupt-<timestamp>.json` (`motivo =
+   ARQUIVO_JSON_CORROMPIDO`), preservando os bytes originais exatamente (sem
+   perda), status `RECOVERY_REQUIRED`, saúde `degraded`/escrita bloqueada; o
+   arquivo original não é apagado.
 3. Envelope desconhecido/shape inválido ou falha de decifragem/chave errada ⇒
    quarentena (`FALHA_DESCRIPTOGRAFIA`), status `RECOVERY_REQUIRED`.
+   Erros reais de E/S na leitura (permissão/diretório no lugar do arquivo)
+   continuam propagando (`Io`, 500), mas a saúde é pré-marcada
+   `RECOVERY_REQUIRED`/`degraded` (nunca fica `INITIALIZING`/`ok`); falha de
+   E/S ao escrever a quarentena também mantém a saúde `RECOVERY_REQUIRED`.
 4. Schema declarado no envelope ou no payload `> 12` ⇒ status
    `FUTURE_SCHEMA_ERROR`, `recoveryDetails { reason: FUTURE_SCHEMA,
    foundVersion, expectedVersion, message }` (sem quarentena; arquivo
@@ -128,6 +135,13 @@ verificação de conflito, snapshot pré-restauração e escrita atômica.
 
 ### `StateStore::save`
 
+0. **Inicialização implícita:** se a saúde ainda está `INITIALIZING` (ou
+   `NEW_INSTALL` com `app-state.json` presente), o `save` executa `init_locked`
+   sob o mesmo mutex antes de qualquer comparação: estado antigo é migrado com
+   backup pré-migração/quarentena e a revisão avança; um `expected_revision`
+   antigo conflita 409 com `current_revision` (não há sobrescrita sem
+   migração). O servidor deve continuar chamando `init()` no boot antes de
+   abrir rotas; este comportamento é uma rede de segurança do contrato.
 1. Bloqueia com 423 (`RecoveryRequired`) se o store está em
    `RECOVERY_REQUIRED`/`FUTURE_SCHEMA_ERROR` no disco.
 2. Exige objeto JSON (`Estado da aplicação inválido.`, 400); schema de entrada
@@ -182,7 +196,7 @@ até o schema 12, valida com `atrium_core::validate_state(Some(12))` e aplica
 | 7→8 | `migrate_7_to_8` | Deriva `treatmentStatus` de `status` (`arquivada → discarded`, `prazo`/`tarefa → treated`, demais `untreated`), com `discardedBy`/`treatedBy = "Sistema (Migração)"` e timestamps `null` (não fabrica datas); completa campos de triagem; `linkedTaskIds` a partir de `linkedTaskId`/`taskId`; `dataVersion = 8`. |
 | 8→9 | `migrate_8_to_9` | Limpa `treatedAt`/`discardedAt` fabricados (`Sistema (Migração)` e valor igual a `publishedAt`); preserva timestamps humanos; `dataVersion = 9`. |
 | 9→10 | `migrate_9_to_10` | Garante `documents = []`, `settings` objeto e `documentNamingTemplate` string (vazio se inválido); `dataVersion = 10`. |
-| 10→11 | `migrate_10_to_11` | Backfill de publicações duplicadas via `atrium_core::merge` (`group_auto_merge`, `choose_keeper`, `merge_pair`): perdedor vira alias reversível (`mergedInto`, `mergedAt`, `mergeReason`, `sourceAliases`), nada é removido fisicamente; tarefas (`intimationId`/`sourceIntimationId`/`publicationId`) são reapontadas e vinculadas ao keeper; conflitos `treated × discarded`/escopo não fundem e geram auditoria determinística (`aud-merge-conflict-<sha256[:24]>`); fusões geram `aud-merge-*` com ator `Sistema (Migração)`; `dataVersion = 11`. |
+| 10→11 | `migrate_10_to_11` | Backfill de publicações duplicadas via `atrium_core::merge` (`group_auto_merge`, `choose_keeper`, `merge_pair`): perdedor vira alias reversível (`mergedInto`, `mergedAt`, `mergeReason`, `sourceAliases`), nada é removido fisicamente; tarefas (`intimationId`/`sourceIntimationId`/`publicationId`) são reapontadas e vinculadas ao keeper; conflito de tratamento só com timestamps cruzados presentes (`treatedAt` × `discardedAt`), como no Senda — status `treated` × `discarded` com timestamps nulos é fundido; conflitos/escopo geram auditoria determinística (`aud-merge-conflict-<sha256[:24]>`); fusões geram `aud-merge-*` com ator `Sistema (Migração)`; campos de tipos divergentes são normalizados antes de `Publicacao`; `dataVersion = 11`. |
 | 11→12 | `migrate_11_to_12` | Para intimações DJEN (`type == "djen"` ou `externalId` com prefixo `djen:`/`intimation:djen:`), preserva `disponibilizadoEm` e deriva `publishedAt` como primeiro dia útil seguinte com `atrium_core::calendar::derive_publication_date`; demais fontes não são tocadas; `dataVersion = 12`. |
 
 Detalhes do executor:
@@ -197,8 +211,23 @@ Detalhes do executor:
   `migratedAt` e, se houve passos, acrescenta
   `migrationHistory.{from, to, at, applied}`. Reexecutar sobre o schema 12 é
   no-op (`migrated = false`, mesmos dados).
-- **Determinismo:** instantes vêm de `now_iso`/`MigrationContext`; sufixos
-  aleatórios do JS viram hashes determinísticos do contexto/índice.
+- **Determinismo e `now_iso`:** instantes vêm de `now_iso`/`MigrationContext`;
+  sufixos aleatórios do JS viram hashes determinísticos do contexto/índice.
+  `MigrationContext::now_date` extrai a data `AAAA-MM-DD` com `get(..10)` e
+  checagem ASCII (sem pânico de fronteira UTF-8 para `now_iso` multibyte ou
+  inválido), caindo em `"1970-01-01"` quando a data não é válida.
+- **Backfill 10→11 — alinhamento de tratamento e registros legados:** o
+  wrapper de storage aplica a regra do Senda (`treatmentConflict` só com
+  timestamps cruzados preenchidos) antes de chamar `atrium_core::merge`; como o
+  `atrium_core::merge::merge_pair` ainda trata `treated × discarded` por status
+  como conflito (outro crate não é editado), no caso sem timestamps o wrapper
+  retenta a fusão com status neutralizados e reaplica a escolha de tratamento
+  do Senda (`applyTreatment`). Registros com campos de tipo divergente
+  (`id` numérico, `linkedTaskIds` com não strings, `treatmentStatus`
+  desconhecido etc.) são normalizados para o shape de `Publicacao` antes do
+  parse (status desconhecido vira `in_review` para preservar o predicado
+  “não pendente”); registros que continuam não sendo objeto/deserializáveis
+  após essa normalização permanecem fora do backfill (limitação residual).
 - `apply_safe_defaults` (público) garante `settings` com defaults de
   escritório/identidade, `documentLetterhead = null`, arrays
   `documents`/`documentTemplates`/`calculations`, normaliza
@@ -246,14 +275,17 @@ Formato `atrium-encrypted-backup-v1` do Senda, criado por
   1. recusam texto acima de `StorageLimits::max_backup_bytes` (padrão
      **10.000.000**, limite de transporte do restore no Senda) com 413 antes
      de parsear;
-  2. validam formato, payload, checksum malformado, vínculo de
-     `workspaceId` obrigatório (`outro escritório`/`não declara`), decifragem
-     (chave errada/adulteração ⇒ `Falha ao descriptografar o backup...`) e
-     checksum SHA-256 (`Falha de integridade...`) usando `atrium-security`;
+  2. validam formato, payload, checksum malformado, vínculo divergente de
+     `workspaceId` (`outro escritório`), decifragem (chave errada/adulteração ⇒
+     `Falha ao descriptografar o backup...`) e checksum SHA-256 (`Falha de
+     integridade...`) usando `atrium-security`;
   3. validam/migra o estado contido: schema futuro ⇒ `FutureSchema` (422);
      schema antigo ⇒ `run_state_migrations`; estado inválido ⇒
      `O estado contido no backup é inválido: ...` (400); falha de migração ⇒
-     `O estado contido no backup não pôde ser migrado: ...` (400);
+     `O estado contido no backup não pôde ser migrado: ...` (400). **Backup
+     sem `workspaceId`**: a validação de schema/estado ocorre antes da recusa
+     `O arquivo de backup não declara o escritório de origem...`, preservando o
+     422 de schema futuro e o 400 de estado inválido (ordem do Senda);
   4. só então adquirem a seção crítica do workspace, leem o estado atual,
      criam o snapshot `safety-snapshot-pre-restore-<timestamp>-<8hex>.atrium-backup`
      com `purpose = pre-restore-safety-snapshot` e `sourceRevision` da revisão
@@ -267,7 +299,10 @@ Formato `atrium-encrypted-backup-v1` do Senda, criado por
   em `migrations/pre-migration/` (decifra, migra de volta ao schema 12 e grava
   com snapshot de segurança) ou um `.atrium-backup` padrão (valida workspace e
   integridade). Nomes com travessia/separadores ⇒ `InvalidFileName` (400);
-  arquivo ausente ⇒ `BackupNotFound` (400).
+  arquivo ausente ⇒ `BackupNotFound` (400). O limite `max_backup_bytes`
+  (padrão 10.000.000) também se aplica a esse caminho, inclusive para o
+  envelope bruto pré-migração; acima do limite ⇒ `PayloadTooLarge` (413) sem
+  alterar o estado.
 
 ## 5. Recuperação e observabilidade
 
@@ -288,6 +323,15 @@ Formato `atrium-encrypted-backup-v1` do Senda, criado por
   sobrescrever quarentena anterior no mesmo instante via sufixo), o arquivo
   original corrompido **não** é apagado e a escrita fica bloqueada (423) até
   restauração explícita de backup. `list_recovery_files()` lista os arquivos.
+  Bytes inválidos em UTF-8 são copiados sem perda.
+- **Corrupção descoberta em runtime:** se o arquivo for corrompido depois do
+  boot, `load()`/`save()` devolvem `StateUnreadable` (500; em UTF-8 inválido
+  não vira `Io`) sem alterar saúde nem criar quarentena, como o
+  `readAppStateEnvelope` do Senda; um novo `init()` (restart) ou a restauração
+  de backup reclassificam/quarentenam e retornam a saúde a `READY`. Em
+  recuperação por estado corrompido, `load()` devolve `StateUnreadable`; em
+  recuperação operacional (`PRE_MIGRATION_BACKUP_FAILED`/
+  `STARTUP_MIGRATION_SAVE_FAILED`) devolve `RecoveryRequired` (423).
 
 ## 6. Limites de payload/estado
 
@@ -329,7 +373,7 @@ Formato `atrium-encrypted-backup-v1` do Senda, criado por
 | `InvalidWorkspaceId` / `InvalidWorkspacePath` | 400 | Workspace fora do padrão ou fora de `workspaces/`. |
 | `InvalidState` / `CorruptedState` | 400 / 500 | Estado de entrada inválido / estado de disco corrompido ou violação de domínio. |
 | `FutureSchema { found, current }` | 422 | Schema > 12 (entrada, migração, disco ou backup). |
-| `StateUnreadable` | 500 | Envelope/JSON/decifragem inválidos após o boot (`O estado criptografado não pôde ser aberto.`). |
+| `StateUnreadable` | 500 | Estado corrompido/ilegível no boot/recuperação ou após o boot (`O estado criptografado não pôde ser aberto.`). |
 | `RecoveryRequired(Box<RecoveryDetails>)` | 423 | Escrita/operação bloqueada em modo de recuperação ou schema futuro. |
 | `RevisionConflict { current_revision }` | 409 | Revisão esperada ausente/divergente; devolve a revisão vigente. |
 | `PayloadTooLarge { limit_bytes }` | 413 | Estado/backup acima do limite de transporte. |
@@ -375,8 +419,16 @@ Senda); rotas de processo podem usar `atrium_security::REVISION_CONFLICT_CODE`.
   o `typeof [] === 'object'` do JS; registros de publicação efetivamente
   fundidos no passo 10→11 passam pelo tipo `Publicacao` do core (campos
   desconhecidos preservados em `extra`, omissões de campos vazios/false
-  normalizadas), enquanto registros não afetados permanecem idênticos ao JSON
-  de entrada.
+  normalizadas e campos de tipos divergentes normalizados conforme descrito
+  acima), enquanto registros não afetados permanecem idênticos ao JSON de
+  entrada. A regra de conflito de tratamento do Senda é aplicada por wrapper no
+  storage; `atrium_core::merge::merge_pair` continua estrito para chamadas
+  diretas (follow-up sugerido no core, sem edição de outro crate nesta entrega).
+- **Symlinks (decisão documentada):** os caminhos de dados não recusam symlinks
+  (`symlink_metadata`/`O_NOFOLLOW` não são usados), como no Senda; travessia por
+  `..`, separadores, NUL e workspace fora do padrão é recusada, e o diretório
+  de dados é 0700. Um symlink plantado pelo mesmo usuário no diretório de dados
+  pode ser seguido; endurecimento com recusa de symlink fica como follow-up.
 - **IDs de auditoria da migração 10→11:** o JS usa `Date.now()`/`randomBytes`
   para entradas de fusão; aqui os IDs são determinísticos a partir do
   contexto/índice, mantendo o mesmo formato e a deduplicação de conflitos por
@@ -388,7 +440,8 @@ Senda); rotas de processo podem usar `atrium_security::REVISION_CONFLICT_CODE`.
 - **Limite de restauração:** um backup criado de um estado grande pode
   exceder 10 MB no arquivo externo e ser recusado na restauração por limite de
   transporte, como na rota HTTP do Senda (limite configurável em
-  `StorageLimits`).
+  `StorageLimits`); isso vale também para `restore_pre_migration_backup`
+  (`pre-migration-*.atrium-backup`).
 - **Ordem de `audit`:** a ordenação usa timestamps ISO 8601 parseáveis; `at`
   numérico/ inválido cai em 0 (o Senda usa `new Date(valor || 0)`).
 - **Clock:** `format_iso8601_ms` cobre o intervalo de datas do calendário
@@ -397,4 +450,5 @@ Senda); rotas de processo podem usar `atrium_security::REVISION_CONFLICT_CODE`.
 - **Lock:** o `StateStore` não adquire o lock automaticamente; o servidor deve
   chamar `acquire_instance_lock()` no boot e manter o guard durante a vida do
   processo. O arquivo de lock fica fora do diretório de dados (em temp), como
-  no Senda.
+  no Senda. Testes cobrem mesmo processo, lock órfão, takeover e **processo
+  real** (`Command` do binário de teste segurando o lock).
