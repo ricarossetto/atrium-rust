@@ -956,6 +956,8 @@ fn synthetic_state() -> AppState {
         "description": "Modelo sintético",
         "prompt": "Organize o relatório sem inventar fatos."
     })];
+    let synthetic_secret_detail =
+        format!("apiKey=AIza{}", "SyntheticSecretMustNeverBeIndexed123456");
     state.audit = vec![
         json!({
             "id": "audit-1",
@@ -969,7 +971,7 @@ fn synthetic_state() -> AppState {
             "at": "2026-09-01T12:01:00.000Z",
             "actor": "Sistema",
             "action": "Configuração protegida",
-            "detail": "apiKey=AIzaSyntheticSecretMustNeverBeIndexed123456"
+            "detail": synthetic_secret_detail
         }),
     ];
     state.office_expenses = vec![LancamentoFinanceiro {
