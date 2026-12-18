@@ -550,13 +550,18 @@ real é embutido no crate: testes usam apenas PFX/senhas/segredos sintéticos.
 - `id`: 1–128 caracteres ASCII alfanuméricos ou `-_.:`, sem espaços nas bordas
   e sem `.`/`..`; `generate_credential_id()` cria `cred-<12 bytes base64url>`.
 - `label`: 1–120 caracteres sem controle; `holder_name`: até 120 caracteres,
-  vazio vira `None`; `created_at`/`updated_at`: ISO 8601 lexical (até 64
-  caracteres), relógio fornecido pelo chamador.
+  vazio vira `None`; `created_at`/`updated_at`: subconjunto estrutural ISO 8601
+  — `YYYY-MM-DD` ou `YYYY-MM-DDTHH:MM:SS[.fração até 9 dígitos][Z|±HH:MM]` —
+  com faixas de mês (1–12), dia (1–31), hora (0–23), minuto/segundo (0–59),
+  ano diferente de zero e até 64 caracteres; não valida calendário real nem
+  fuso/ordenação temporal, e o relógio é fornecido pelo chamador.
 - Limites: PFX não vazio e `<= MAX_PFX_BYTES` (1 MiB); senha até 1024 bytes
   UTF-8 **sem** byte nulo. Senha vazia é permitida para PFX sem senha; a
   validação criptográfica do PFX e da senha (sandbox A1) fica no
   servidor/portal, fora deste crate. Base64 inválido no upload
-  (`CertificateCredential::from_pfx_base64`) é recusado.
+  (`CertificateCredential::from_pfx_base64`) é recusado; o tamanho máximo do
+  texto base64 (~4/3 de `MAX_PFX_BYTES` + padding) é pré-checado antes de
+  decodificar.
 - OAB/UF e metadados são publicamente visíveis; `metadata` é
   `CertificateMetadata` (algoritmo, `not_before`, `not_after`, titular
   mascarado, emissor, fingerprint SHA-256 mascarado, `has_private_key`),
@@ -604,18 +609,28 @@ real é embutido no crate: testes usam apenas PFX/senhas/segredos sintéticos.
   (`vault`/`credential`), `updatedAt` e `credentials`; no envelope de registro
   há exatamente uma credencial cujo `id` confere com `recordId`. PFX em base64,
   senha e segredo/URI TOTP existem apenas dentro do texto cifrado; o buffer
-  descriptografado é `Zeroizing` e os campos sensíveis intermediários são
-  zerados no drop.
+  descriptografado é `Zeroizing`, os campos sensíveis intermediários são
+  zerados no drop e os temporários internos de normalização/URI TOTP (em
+  `TotpCredential::validate`, `build_otpauth_uri_parts` e helpers de QR) usam
+  `Zeroizing<String>`; as APIs públicas que devolvem `String` de URI/QR ficam
+  sob controle do chamador.
 - `validate_header()` confere versão `1`, schema, algoritmo `aes-256-gcm`,
   `workspaceId` válido/presente, timestamp, `recordId` e presença dos campos
   cifrados. Abrir confere o `workspaceId` do cabeçalho contra o workspace
-  esperado **antes** de decifrar e confere de novo o `workspaceId`, `schema`,
+  esperado **antes** de decifrar (e antes de recusar tipo de envelope
+  cofre/registro, portanto workspace errado sempre vence com
+  `CredentialWorkspaceMismatch`) e confere de novo o `workspaceId`, `schema`,
   `updatedAt` e `kind` do texto puro. Cofre/registro de outro workspace retorna
-  `SecurityError::CredentialWorkspaceMismatch` (403); chave errada, tag/IV/
-  ciphertext adulterados, base64 inválido ou texto puro inválido retornam
-  `SecurityError::DecryptionFailed` sem distinguir a etapa; versão/algoritmo
-  errados usam `UnsupportedEnvelopeVersion`/`UnsupportedAlgorithm`; schema ou
-  campos inválidos usam `InvalidCredential` (400) ou `InvalidEnvelope` (400).
+  `SecurityError::CredentialWorkspaceMismatch` (403). Chave errada, tag/IV/
+  ciphertext adulterados ou base64 inválido nos campos cifrados retornam
+  `SecurityError::DecryptionFailed` sem distinguir a etapa. JSON inválido do
+  envelope (`from_json_bytes`/`from_json_str`) e plaintext autenticado porém
+  estruturalmente inválido (JSON inválido, schema/`updatedAt`/`kind`/campos
+  inconsistentes ou `recordId` divergente) retornam
+  `SecurityError::InvalidCredential` (400) com mensagem genérica sem ecoar o
+  conteúdo; versão/algoritmo errados usam
+  `UnsupportedEnvelopeVersion`/`UnsupportedAlgorithm`; payload cifrado vazio
+  usa `InvalidEnvelope` (400).
 - `to_json_bytes()`/`from_json_bytes()` (limite de 64 MiB na leitura),
   `to_json_str`/`from_json_str` e os atalhos de cofre/registro em bytes
   permitem ao storage gravar o envelope sem
@@ -655,8 +670,12 @@ real é embutido no crate: testes usam apenas PFX/senhas/segredos sintéticos.
 
 - `build_otpauth_uri(issuer, account, secret)` gera
   `otpauth://totp/<emissor%3Aconta>?secret=<base32>&issuer=<emissor>&algorithm=SHA1&digits=6&period=30`
-  (mesma ordem do Senda; `encodeURIComponent` em rótulo/emissor, UTF-8 em
-  percentual). `parse_otpauth_uri` aceita apenas `otpauth://totp/...`, segredo
+  (ordem de parâmetros do Senda e `encodeURIComponent` em rótulo/emissor,
+  UTF-8 em percentual). O rótulo inclui `emissor:conta`; o gerador de
+  enrollment do Senda usa apenas a conta no caminho e `issuer` como parâmetro
+  — ambas as formas são URIs padrão aceitas pelo parser do Senda e pelo
+  `parse_otpauth_uri` (não há promessa de igualdade byte a byte com o gerador
+  de enrollment). `parse_otpauth_uri` aceita apenas `otpauth://totp/...`, segredo
   base32 (normalizado para maiúsculas, sem espaços/hífens/padding), emissor no
   parâmetro e/ou prefixo do rótulo (se ambos, precisam coincidir), e
   `algorithm=SHA1`, `digits=6`, `period=30` (padrões aplicados quando
@@ -671,13 +690,16 @@ real é embutido no crate: testes usam apenas PFX/senhas/segredos sintéticos.
 - `parse_totp_qr_payload`/`TotpCredential::from_qr_payload` aceitam payload
   colado de QR: URI `otpauth://totp/...` ou segredo base32 direto (sem URI
   associada). `otpauth-migration://` (formato protobuf do Google
-  Authenticator) retorna erro tipado e fica fora do escopo; a UI pode orientar
+  Authenticator, detectado sem diferenciar maiúsculas/minúsculas) retorna erro
+  tipado e fica fora do escopo; a UI pode orientar
   exportação como URI otpauth padrão.
 - QR SVG é puro Rust (`qrcode` com `std`+`svg`, sem C, nível de correção M,
-  SVG inline de 240 px com zona silenciosa). A **decodificação** de imagem QR
-  (PNG/câmera/colagem) exige dependência pesada e fica na UI/servidor; o crate
-  só valida o payload textual colado. O SVG contém o segredo codificado: deve
-  ser devolvido apenas uma vez à UI autenticada no cadastro, sem cache/log.
+  SVG inline com dimensão mínima de 240 px e zona silenciosa — o múltiplo de
+  módulo pode resultar em ~240–265 px conforme o payload). A **decodificação**
+  de imagem QR (PNG/câmera/colagem) exige dependência pesada e fica na
+  UI/servidor; o crate só valida o payload textual colado. O SVG contém o
+  segredo codificado: deve ser devolvido apenas uma vez à UI autenticada no
+  cadastro, sem cache/log.
 
 **Fluxo de integração (storage/servidor/UI)**
 

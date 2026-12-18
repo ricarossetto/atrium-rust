@@ -14,9 +14,11 @@
 //! comparação em tempo constante). O cofre é persistido como um envelope
 //! versionado (`schema`, `workspaceId`, `updatedAt` e payload AES-256-GCM);
 //! o `workspaceId` é conferido tanto no cabeçalho quanto no texto
-//! descriptografado. Chave errada, adulteração ou payload inválido retornam
-//! erro genérico ([`SecurityError::DecryptionFailed`]); cofre de outro
-//! workspace retorna [`SecurityError::CredentialWorkspaceMismatch`].
+//! descriptografado. Chave errada, adulteração ou payload cifrado inválido
+//! retornam erro genérico ([`SecurityError::DecryptionFailed`]); JSON do
+//! envelope ou texto puro autenticado porém estruturalmente inválido retorna
+//! [`SecurityError::InvalidCredential`]; cofre de outro workspace retorna
+//! [`SecurityError::CredentialWorkspaceMismatch`].
 //!
 //! O módulo não faz validação criptográfica do PFX (isso exige o sandbox A1
 //! do servidor/portal); valida presença, limite de tamanho, formato dos campos
@@ -309,17 +311,103 @@ fn normalize_oab_pair(number: &str, uf: &str) -> Result<(String, String)> {
     Ok((digits, normalized_uf))
 }
 
+fn parse_timestamp_digits(bytes: &[u8], start: usize, len: usize) -> Option<u32> {
+    let end = start.checked_add(len)?;
+    let slice = bytes.get(start..end)?;
+    if !slice.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    slice.iter().try_fold(0u32, |acc, byte| {
+        acc.checked_mul(10)
+            .and_then(|value| value.checked_add(u32::from(*byte - b'0')))
+    })
+}
+
+/// Valida o subconjunto ISO 8601 aceito: `YYYY-MM-DD` ou
+/// `YYYY-MM-DDTHH:MM:SS[.fração até 9 dígitos][Z|±HH:MM]`. A conferência é
+/// estrutural (faixas de mês/dia/hora/minuto/segundo), sem calendário real nem
+/// fuso horário; o chamador continua responsável pelo relógio e ordenação.
 fn validate_timestamp(value: &str) -> Result<String> {
     let trimmed = value.trim();
-    if trimmed.is_empty()
-        || trimmed.len() < 10
-        || trimmed.chars().count() > MAX_TIMESTAMP_CHARS
-        || !trimmed.bytes().all(|byte| {
-            byte.is_ascii_digit()
-                || matches!(byte, b'T' | b't' | b'Z' | b'z' | b':' | b'-' | b'+' | b'.')
-        })
+    let bytes = trimmed.as_bytes();
+    let invalid_timestamp = || invalid("Data/hora ISO 8601 inválida.");
+    if bytes.len() < 10 || trimmed.chars().count() > MAX_TIMESTAMP_CHARS {
+        return Err(invalid_timestamp());
+    }
+    if bytes.get(4) != Some(&b'-') || bytes.get(7) != Some(&b'-') {
+        return Err(invalid_timestamp());
+    }
+    let Some(year) = parse_timestamp_digits(bytes, 0, 4) else {
+        return Err(invalid_timestamp());
+    };
+    let Some(month) = parse_timestamp_digits(bytes, 5, 2) else {
+        return Err(invalid_timestamp());
+    };
+    let Some(day) = parse_timestamp_digits(bytes, 8, 2) else {
+        return Err(invalid_timestamp());
+    };
+    if year == 0 || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return Err(invalid_timestamp());
+    }
+    if bytes.len() == 10 {
+        return Ok(trimmed.to_owned());
+    }
+    if !matches!(bytes.get(10), Some(b'T' | b't'))
+        || bytes.get(13) != Some(&b':')
+        || bytes.get(16) != Some(&b':')
     {
-        return Err(invalid("Data/hora ISO 8601 inválida."));
+        return Err(invalid_timestamp());
+    }
+    let Some(hour) = parse_timestamp_digits(bytes, 11, 2) else {
+        return Err(invalid_timestamp());
+    };
+    let Some(minute) = parse_timestamp_digits(bytes, 14, 2) else {
+        return Err(invalid_timestamp());
+    };
+    let Some(second) = parse_timestamp_digits(bytes, 17, 2) else {
+        return Err(invalid_timestamp());
+    };
+    if hour > 23 || minute > 59 || second > 59 {
+        return Err(invalid_timestamp());
+    }
+    let mut index = 19usize;
+    if bytes.get(index) == Some(&b'.') {
+        index += 1;
+        let fraction_start = index;
+        while bytes.get(index).is_some_and(u8::is_ascii_digit) {
+            index += 1;
+        }
+        let fraction_len = index.saturating_sub(fraction_start);
+        if !(1..=9).contains(&fraction_len) {
+            return Err(invalid_timestamp());
+        }
+    }
+    if index < bytes.len() {
+        match bytes.get(index) {
+            Some(b'Z' | b'z') => index += 1,
+            Some(b'+' | b'-') => {
+                index += 1;
+                let Some(offset_hour) = parse_timestamp_digits(bytes, index, 2) else {
+                    return Err(invalid_timestamp());
+                };
+                index += 2;
+                if bytes.get(index) != Some(&b':') {
+                    return Err(invalid_timestamp());
+                }
+                index += 1;
+                let Some(offset_minute) = parse_timestamp_digits(bytes, index, 2) else {
+                    return Err(invalid_timestamp());
+                };
+                index += 2;
+                if offset_hour > 23 || offset_minute > 59 {
+                    return Err(invalid_timestamp());
+                }
+            }
+            _ => return Err(invalid_timestamp()),
+        }
+    }
+    if index != bytes.len() {
+        return Err(invalid_timestamp());
     }
     Ok(trimmed.to_owned())
 }
@@ -524,8 +612,17 @@ impl CertificateCredential {
     }
 
     /// Importa o PFX em base64 padrão (upload da UI/servidor) e a senha.
+    ///
+    /// O tamanho máximo do texto base64 é conferido antes de decodificar
+    /// (≈ 4/3 de [`MAX_PFX_BYTES`] + padding), evitando alocar um `Vec` a
+    /// partir de uma entrada excessiva.
     pub fn from_pfx_base64(pfx_base64: &str, password: impl Into<String>) -> Result<Self> {
-        let decoded = base64_decode(pfx_base64.trim())
+        let trimmed = pfx_base64.trim();
+        let max_encoded_len = MAX_PFX_BYTES.div_ceil(3).saturating_mul(4);
+        if trimmed.len() > max_encoded_len {
+            return Err(invalid("Certificado A1/PFX excede o limite de 1 MiB."));
+        }
+        let decoded = base64_decode(trimmed)
             .map_err(|_| invalid("Certificado A1/PFX em base64 inválido."))?;
         Self::new(decoded, password)
     }
@@ -644,7 +741,8 @@ impl TotpUri {
 
     /// Gera o QR Code SVG inline a partir do segredo.
     pub fn qr_svg(&self) -> Result<String> {
-        render_qr_svg(&self.to_uri()?)
+        let uri = Zeroizing::new(self.to_uri()?);
+        render_qr_svg(&uri)
     }
 
     /// Verifica e consome um código com a guarda anti-replay informada.
@@ -727,7 +825,7 @@ impl TotpCredential {
         if text.chars().any(char::is_control) {
             return Err(invalid("Payload de QR Code contém caracteres de controle."));
         }
-        if text.contains("otpauth-migration:") {
+        if contains_ignore_ascii_case(text, "otpauth-migration:") {
             return Err(invalid(
                 "Payload de migração otpauth-migration não é suportado; use uma URI otpauth://totp/.",
             ));
@@ -796,8 +894,8 @@ impl TotpCredential {
 
     /// Revalida a consistência entre segredo e URI (se presente).
     pub fn validate(&self) -> Result<()> {
-        let normalized = normalize_totp_secret(self.secret_base32())?;
-        if !constant_time_eq_str(&normalized, self.secret_base32()) {
+        let normalized = Zeroizing::new(normalize_totp_secret(self.secret_base32())?);
+        if !constant_time_eq_str(normalized.as_str(), self.secret_base32()) {
             return Err(invalid("Segredo TOTP inválido."));
         }
         if let Some(uri) = &self.otpauth_uri {
@@ -848,6 +946,15 @@ fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
+fn contains_ignore_ascii_case(text: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    text.as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
 fn build_otpauth_uri_parts(
     issuer: Option<&str>,
     account: &str,
@@ -858,21 +965,22 @@ fn build_otpauth_uri_parts(
         Some(value) => Some(normalize_issuer(value)?),
         None => None,
     };
-    let normalized_secret = normalize_totp_secret(secret_base32)?;
+    let normalized_secret = Zeroizing::new(normalize_totp_secret(secret_base32)?);
     let label = match &issuer {
         Some(value) => format!("{value}:{account}"),
         None => account,
     };
-    let mut uri = format!(
-        "otpauth://totp/{}?secret={normalized_secret}",
-        percent_encode(&label)
-    );
+    let mut uri = Zeroizing::new(format!(
+        "otpauth://totp/{}?secret={}",
+        percent_encode(&label),
+        normalized_secret.as_str()
+    ));
     if let Some(issuer) = issuer {
         uri.push_str("&issuer=");
         uri.push_str(&percent_encode(&issuer));
     }
     uri.push_str("&algorithm=SHA1&digits=6&period=30");
-    Ok(uri)
+    Ok(uri.to_string())
 }
 
 /// Constrói `otpauth://totp/...` com os padrões do ATRIUM (SHA1, 6 dígitos,
@@ -1057,7 +1165,8 @@ pub fn render_qr_svg(payload: &str) -> Result<String> {
 /// Gera o SVG de uma URI `otpauth://totp/...` validada e normalizada.
 pub fn render_totp_qr_svg(uri: &str) -> Result<String> {
     let parsed = parse_otpauth_uri(uri)?;
-    render_qr_svg(&parsed.to_uri()?)
+    let normalized_uri = Zeroizing::new(parsed.to_uri()?);
+    render_qr_svg(&normalized_uri)
 }
 
 /// Gera o SVG a partir de emissor, conta e segredo base32.
@@ -1066,7 +1175,7 @@ pub fn render_totp_secret_qr_svg(
     account: &str,
     secret_base32: &str,
 ) -> Result<String> {
-    let uri = build_otpauth_uri(issuer, account, secret_base32)?;
+    let uri = Zeroizing::new(build_otpauth_uri(issuer, account, secret_base32)?);
     render_qr_svg(&uri)
 }
 
@@ -1367,12 +1476,15 @@ impl JudicialCredentialVault {
         let existing = self.credentials.get(&id);
         if let Some(existing) = existing {
             credential.created_at = existing.created_at.clone();
-        } else if credential.created_at.trim().is_empty() {
-            credential.created_at = now.clone();
-        } else if self.credentials.len() >= MAX_CREDENTIALS_PER_VAULT {
-            return Err(invalid(
-                "Cofre de credenciais atingiu o limite de registros.",
-            ));
+        } else {
+            if self.credentials.len() >= MAX_CREDENTIALS_PER_VAULT {
+                return Err(invalid(
+                    "Cofre de credenciais atingiu o limite de registros.",
+                ));
+            }
+            if credential.created_at.trim().is_empty() {
+                credential.created_at = now.clone();
+            }
         }
         credential.updated_at = now;
         credential.normalize_in_place()?;
@@ -1454,7 +1566,7 @@ impl JudicialCredentialVault {
         key: &EncryptionKey,
         expected_workspace_id: &str,
     ) -> Result<Self> {
-        let expected = normalize_workspace_id(expected_workspace_id)?;
+        let expected = ensure_envelope_workspace(envelope, expected_workspace_id)?;
         if envelope.record_id.is_some() {
             return Err(invalid("Envelope contém registro único, não um cofre."));
         }
@@ -1720,8 +1832,9 @@ fn wire_credential_into(mut wire: WireCredential) -> Result<JudicialCredential> 
             match uri {
                 Some(uri) => {
                     let credential = TotpCredential::from_otpauth_uri(&uri)?;
-                    let normalized_secret = normalize_totp_secret(&secret)?;
-                    if !constant_time_eq_str(credential.secret_base32(), &normalized_secret) {
+                    let normalized_secret = Zeroizing::new(normalize_totp_secret(&secret)?);
+                    if !constant_time_eq_str(credential.secret_base32(), normalized_secret.as_str())
+                    {
                         return Err(invalid("Segredo TOTP diverge da URI otpauth."));
                     }
                     Some(credential)
@@ -1772,16 +1885,24 @@ fn seal_wire(
     Ok(envelope)
 }
 
-fn open_wire(
+fn ensure_envelope_workspace(
     envelope: &JudicialCredentialEnvelope,
-    key: &EncryptionKey,
     expected_workspace_id: &str,
-) -> Result<WireVault> {
+) -> Result<String> {
     envelope.validate_header()?;
     let expected = normalize_workspace_id(expected_workspace_id)?;
     if envelope.workspace_id != expected {
         return Err(SecurityError::CredentialWorkspaceMismatch);
     }
+    Ok(expected)
+}
+
+fn open_wire(
+    envelope: &JudicialCredentialEnvelope,
+    key: &EncryptionKey,
+    expected_workspace_id: &str,
+) -> Result<WireVault> {
+    let expected = ensure_envelope_workspace(envelope, expected_workspace_id)?;
     let plaintext = Zeroizing::new(decrypt_bytes(key, &envelope.encrypted)?);
     let wire: WireVault = serde_json::from_slice(&plaintext).map_err(|_| {
         invalid("Conteúdo descriptografado do cofre de credenciais judiciais é inválido.")
@@ -1858,7 +1979,7 @@ fn open_record_wire(
     key: &EncryptionKey,
     expected_workspace_id: &str,
 ) -> Result<JudicialCredential> {
-    let expected = normalize_workspace_id(expected_workspace_id)?;
+    let expected = ensure_envelope_workspace(envelope, expected_workspace_id)?;
     let record_id = envelope
         .record_id
         .clone()
