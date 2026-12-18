@@ -134,10 +134,10 @@ impl Session {
             && now_ms.saturating_sub(self.last_seen_at_ms) <= SESSION_IDLE_MS
     }
 
-    /// Step-up ainda dentro da janela de 10 minutos.
+    /// Step-up ainda dentro da janela de 10 minutos (falha fechado em skew futuro).
     pub fn step_up_valid_at(&self, now_ms: u64) -> bool {
         self.step_up_at_ms
-            .is_some_and(|at| now_ms.saturating_sub(at) <= STEP_UP_TTL_MS)
+            .is_some_and(|at| at > 0 && now_ms >= at && now_ms - at <= STEP_UP_TTL_MS)
     }
 }
 
@@ -331,6 +331,24 @@ impl SessionStore {
         let before = self.sessions.len();
         self.sessions
             .retain(|key, session| session.username != username || Some(key) == keep.as_ref());
+        before - self.sessions.len()
+    }
+
+    /// Revoga todas as sessões do usuário dentro de um único `workspace_id`,
+    /// preservando sessões de outros workspaces (mesmo com o mesmo `username`).
+    pub fn revoke_all_for_user_in_workspace(
+        &mut self,
+        workspace_id: &str,
+        username: &str,
+        except_token: Option<&str>,
+    ) -> usize {
+        let keep = except_token.map(Self::key_for_token);
+        let before = self.sessions.len();
+        self.sessions.retain(|key, session| {
+            session.workspace_id != workspace_id
+                || session.username != username
+                || Some(key) == keep.as_ref()
+        });
         before - self.sessions.len()
     }
 
