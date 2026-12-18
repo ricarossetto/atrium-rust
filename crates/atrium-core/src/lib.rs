@@ -90,6 +90,7 @@ pub mod monitoring_scope;
 pub mod office_insights;
 pub mod privacy;
 pub mod process_rows;
+pub mod projection;
 pub mod publication_action_map;
 pub mod publication_funnel_weekly;
 pub mod recurrence;
@@ -185,6 +186,13 @@ pub use privacy::{
     scope_partition, SECRET_MASK_KEYS, SEGREDO_PLACEHOLDER,
 };
 pub use process_rows::collapse_duplicate_process_rows;
+pub use projection::{
+    classify_visibility, merge_projected_write, project_state_for_principal, AccessMode,
+    PrincipalContext, PrincipalRole, ProjectionError, ProjectionResult, ProjectionStats,
+    VisibilityScope, WriteMergePolicy, WriteMergeResult, FINANCE_COLLECTIONS,
+    NON_ADMIN_READABLE_SETTINGS_KEYS, NON_ADMIN_WRITABLE_SETTINGS_KEYS,
+    SECRETARY_REDACTED_PROCESS_FIELDS, SECRETARY_RESTRICTED_COLLECTIONS,
+};
 pub use publication_action_map::{
     build_providencia_task, catalog_definitions, map_publication_action_to_task_definition,
     publication_action_label, CatalogDefinition, MappedTaskDefinition, ProvidenciaTask,
