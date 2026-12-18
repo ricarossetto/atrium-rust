@@ -1,6 +1,9 @@
 //! Modelos de domínio da interface (escopo Basic) e dados sintéticos de
-//! demonstração. Nenhum dado real: todos os nomes, números e contatos são
+//! demonstração. Nenhum dado real é embutido no crate: os fixtures são
 //! fictícios e identificáveis como teste.
+//!
+//! Os modelos usam texto próprio (`String`) para receber tanto a demonstração
+//! quanto as coleções reais de `GET /api/state` (ver `api.rs`).
 //!
 //! Invariantes preservadas do Senda:
 //! - leitura (`read`) de publicação é distinta do tratamento
@@ -16,6 +19,9 @@ pub const DEMO_USER: &str = "advogada.teste";
 pub const DEMO_USER_NAME: &str = "Advogada Teste";
 /// OAB sintética (não corresponde a nenhum registro real).
 pub const DEMO_OAB: &str = "OAB/RS 000000";
+
+/// Máximo de caracteres exibidos em resumos de texto curto.
+pub const SUMMARY_MAX_CHARS: usize = 160;
 
 /// Formata 20 dígitos CNJ como `0000000-00.0000.0.00.0000`.
 /// Entrada sem máscara ou com máscara; saída vazia se não houver 20 dígitos.
@@ -38,47 +44,101 @@ pub fn format_cnj(raw: &str) -> String {
 /// Máscara exibida quando o processo corre em segredo de justiça.
 pub const SECRET_LABEL: &str = "Segredo de justiça";
 
-/// Processo (autos) da demonstração.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Corta texto em fronteira de caracteres, sem quebrar UTF-8.
+pub fn truncate_chars(value: &str, max: usize) -> String {
+    let mut out = String::new();
+    for (count, ch) in value.chars().enumerate() {
+        if count >= max {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out.trim().to_string()
+}
+
+/// Primeiro texto não vazio entre os candidatos.
+pub fn first_non_empty<'a>(values: impl IntoIterator<Item = &'a str>) -> String {
+    values
+        .into_iter()
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn part_date(value: &str) -> String {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    trimmed
+        .split(['T', ' '])
+        .next()
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+fn part_time(value: &str) -> String {
+    let trimmed = value.trim();
+    let Some((_, rest)) = trimmed.split_once('T') else {
+        return String::new();
+    };
+    rest.chars().take(5).collect()
+}
+
+/// Processo (autos) exibido na interface.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Process {
-    pub id: &'static str,
-    /// Número CNJ somente com dígitos (20).
-    pub number: &'static str,
-    pub court: &'static str,
-    pub client: &'static str,
-    pub opposing: &'static str,
+    pub id: String,
+    /// Número CNJ somente com dígitos (20) ou número legado livre.
+    pub number: String,
+    pub court: String,
+    pub client: String,
+    pub opposing: String,
     pub secrecy: bool,
-    pub area: &'static str,
+    pub area: String,
     /// Resumo do último movimento oficial declarado.
-    pub last_movement: &'static str,
-    pub movements: &'static [&'static str],
+    pub last_movement: String,
+    pub movements: Vec<String>,
 }
 
 impl Process {
     /// Nome do cliente respeitando o segredo de justiça.
-    pub fn display_client(&self) -> &str {
+    pub fn display_client(&self) -> String {
         if self.secrecy {
-            SECRET_LABEL
+            SECRET_LABEL.to_string()
+        } else if self.client.trim().is_empty() {
+            "Cliente não informado".to_string()
         } else {
-            self.client
+            self.client.clone()
         }
     }
 
     /// Número formatado; em segredo, o número continua visível (o sigilo
     /// recai sobre nomes), mas o cliente é mascarado.
     pub fn display_number(&self) -> String {
-        let formatted = format_cnj(self.number);
-        if formatted.is_empty() {
+        let formatted = format_cnj(&self.number);
+        if !formatted.is_empty() {
+            return formatted;
+        }
+        if self.number.trim().is_empty() {
             "número não informado".to_string()
         } else {
-            formatted
+            self.number.trim().to_string()
         }
+    }
+
+    /// Verdadeiro quando há número CNJ reconhecível.
+    pub fn has_cnj_number(&self) -> bool {
+        !format_cnj(&self.number).is_empty()
     }
 }
 
 /// Estado de tratamento de uma publicação (nunca confundir com leitura).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Treatment {
+    #[default]
     Untreated,
     InReview,
     Treated,
@@ -94,52 +154,91 @@ impl Treatment {
             Treatment::Discarded => "Descartada",
         }
     }
+
+    /// Nome JSON do Senda (`untreated`, `in_review`, `treated`, `discarded`).
+    pub fn as_senda_str(self) -> &'static str {
+        match self {
+            Treatment::Untreated => "untreated",
+            Treatment::InReview => "in_review",
+            Treatment::Treated => "treated",
+            Treatment::Discarded => "discarded",
+        }
+    }
+
+    /// Converte o nome JSON; valor desconhecido ou ausente vira `Untreated`
+    /// (mesmo comportamento tolerante do Senda).
+    pub fn from_senda_str(value: &str) -> Treatment {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "in_review" | "in-review" | "em_revisao" | "review" => Treatment::InReview,
+            "treated" | "tratada" => Treatment::Treated,
+            "discarded" | "descartada" => Treatment::Discarded,
+            _ => Treatment::Untreated,
+        }
+    }
 }
 
-/// Publicação da demonstração (DJEN sintética).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Publicação / intimação exibida na interface.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Publication {
-    pub id: &'static str,
-    pub court: &'static str,
-    pub process_number: &'static str,
-    pub client: &'static str,
-    pub summary: &'static str,
+    pub id: String,
+    pub court: String,
+    pub process_number: String,
+    pub client: String,
+    pub summary: String,
     /// Data de disponibilização declarada pela fonte (AAAA-MM-DD).
-    pub published_on: &'static str,
+    pub published_on: String,
     /// Leitura no ATRIUM. Distinta do tratamento e da ciência judicial.
     pub read: bool,
     pub treatment: Treatment,
     /// Particular: visível somente ao dono (`owner`).
     pub particular: bool,
-    pub owner: &'static str,
+    pub owner: String,
     pub secrecy: bool,
+    /// Prazo declarado pela fonte oficial ou confirmado por pessoa (nunca
+    /// inferido do texto). Exibido apenas como data declarada.
+    pub deadline: Option<String>,
+    /// Prazo fatal explícito (somente humano/fonte oficial).
+    pub fatal_deadline: Option<String>,
 }
 
 impl Publication {
     /// Segredo de justiça mascara nomes; publicação particular é privada ao
     /// dono, mas o teor permanece legível para ele (a discrição é indicada por
     /// selo próprio na interface).
-    pub fn display_client(&self) -> &str {
+    pub fn display_client(&self) -> String {
         if self.secrecy {
-            SECRET_LABEL
+            SECRET_LABEL.to_string()
+        } else if self.client.trim().is_empty() {
+            "Cliente não informado".to_string()
         } else {
-            self.client
+            self.client.clone()
         }
     }
 
     pub fn format_process(&self) -> String {
-        let formatted = format_cnj(self.process_number);
-        if formatted.is_empty() {
+        let formatted = format_cnj(&self.process_number);
+        if !formatted.is_empty() {
+            formatted
+        } else if self.process_number.trim().is_empty() {
             "processo não informado".to_string()
         } else {
-            formatted
+            self.process_number.trim().to_string()
         }
+    }
+
+    /// Prazo vigente declarado, se houver (nunca calculado a partir do texto).
+    pub fn declared_deadline(&self) -> Option<&str> {
+        self.fatal_deadline
+            .as_deref()
+            .or(self.deadline.as_deref())
+            .filter(|value| !value.trim().is_empty())
     }
 }
 
 /// Coluna do Kanban de tarefas.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum TaskStatus {
+    #[default]
     Pending,
     InProgress,
     Review,
@@ -167,12 +266,37 @@ impl TaskStatus {
             TaskStatus::Archived,
         ]
     }
+
+    /// Mapeia o texto livre de `status` do Senda para a coluna de exibição.
+    /// É apenas apresentação; nenhuma regra de prazo é derivada daqui.
+    pub fn from_senda(status: &str) -> TaskStatus {
+        let normalized = status.trim().to_ascii_lowercase();
+        if normalized.contains("arquiv") || normalized.contains("cancel") {
+            TaskStatus::Archived
+        } else if normalized.contains("revis") || normalized.contains("review") {
+            TaskStatus::Review
+        } else if normalized.contains("andamento")
+            || normalized.contains("progress")
+            || normalized.contains("execu")
+        {
+            TaskStatus::InProgress
+        } else if normalized.contains("conclu")
+            || normalized.contains("finaliz")
+            || normalized.contains("done")
+            || normalized.contains("feita")
+        {
+            TaskStatus::Done
+        } else {
+            TaskStatus::Pending
+        }
+    }
 }
 
 /// Prioridade declarada pela pessoa usuária (nunca inferida de prazo).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Priority {
     Low,
+    #[default]
     Normal,
     High,
 }
@@ -185,34 +309,49 @@ impl Priority {
             Priority::High => "Alta",
         }
     }
+
+    pub fn from_senda(value: &str) -> Priority {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "alta" | "high" | "urgente" | "critical" | "critica" => Priority::High,
+            "baixa" | "low" => Priority::Low,
+            _ => Priority::Normal,
+        }
+    }
 }
 
-/// Tarefa da demonstração.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Tarefa exibida na interface.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Task {
-    pub id: &'static str,
-    pub title: &'static str,
-    pub client: &'static str,
-    pub due_on: &'static str,
+    pub id: String,
+    pub title: String,
+    pub client: String,
+    pub due_on: String,
     pub priority: Priority,
     pub status: TaskStatus,
     pub fatal: bool,
 }
 
-/// Compromisso de agenda da demonstração.
-#[derive(Debug, Clone, PartialEq, Eq)]
+impl Task {
+    /// Verdadeiro quando a tarefa ainda exige atenção (não terminal).
+    pub fn is_open(&self) -> bool {
+        !matches!(self.status, TaskStatus::Done | TaskStatus::Archived)
+    }
+}
+
+/// Compromisso de agenda exibido na interface.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AgendaEvent {
-    pub id: &'static str,
-    pub title: &'static str,
+    pub id: String,
+    pub title: String,
     /// AAAA-MM-DD (data declarada; nunca inferida de texto).
-    pub date: &'static str,
-    pub time: &'static str,
-    pub kind: &'static str,
-    pub detail: &'static str,
+    pub date: String,
+    pub time: String,
+    pub kind: String,
+    pub detail: String,
 }
 
 /// Papel do contato (mesmas categorias do Senda).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ContactRole {
     Cliente,
     Testemunha,
@@ -220,6 +359,7 @@ pub enum ContactRole {
     Adverso,
     Correspondente,
     Preposto,
+    #[default]
     Outro,
 }
 
@@ -235,29 +375,78 @@ impl ContactRole {
             ContactRole::Outro => "Outro",
         }
     }
+
+    /// Mapeia o tipo livre do Senda (`cliente`, `parte_contraria`, …).
+    pub fn from_senda(value: &str) -> ContactRole {
+        let normalized = value.trim().to_ascii_lowercase();
+        if normalized.contains("client") {
+            ContactRole::Cliente
+        } else if normalized.contains("testemunha") || normalized.contains("witness") {
+            ContactRole::Testemunha
+        } else if normalized.contains("perito") || normalized.contains("expert") {
+            ContactRole::Perito
+        } else if normalized.contains("advers")
+            || normalized.contains("contrari")
+            || normalized.contains("parte")
+        {
+            ContactRole::Adverso
+        } else if normalized.contains("correspond") {
+            ContactRole::Correspondente
+        } else if normalized.contains("preposto") {
+            ContactRole::Preposto
+        } else {
+            ContactRole::Outro
+        }
+    }
 }
 
-/// Contato da demonstração (e-mail `.test`, telefones fictícios).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Contato exibido na interface.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Contact {
-    pub id: &'static str,
-    pub name: &'static str,
+    pub id: String,
+    pub name: String,
     pub role: ContactRole,
-    pub email: &'static str,
-    pub phone: &'static str,
-    pub note: &'static str,
+    pub email: String,
+    pub phone: String,
+    pub note: String,
 }
 
 /// Fonte/integração em modo somente leitura.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct IntegrationSource {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub kind: &'static str,
-    pub status_label: &'static str,
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub status_label: String,
     /// Verdadeiro somente quando a fonte respondeu na sessão atual.
     pub healthy: bool,
-    pub detail: &'static str,
+    pub detail: String,
+}
+
+/// Cálculo salvo no estado do backend (somente leitura nesta entrega).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SavedCalculation {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub status: String,
+    pub created_at: String,
+    /// Resumo textual declarado pelo registro (nunca recalculado no cliente).
+    pub summary: String,
+}
+
+impl SavedCalculation {
+    /// Rótulo curto e honesto: título ou tipo, com a data quando houver.
+    pub fn label(&self) -> String {
+        let title = first_non_empty([self.title.as_str(), self.kind.as_str()]);
+        let date = part_date(&self.created_at);
+        match (title.is_empty(), date.is_empty()) {
+            (true, true) => "Cálculo salvo".to_string(),
+            (true, false) => format!("Cálculo salvo · {date}"),
+            (false, true) => title,
+            (false, false) => format!("{title} · {date}"),
+        }
+    }
 }
 
 /// Entrada de cálculo demonstrativo (valores em centavos, sem ponto flutuante).
@@ -388,12 +577,35 @@ pub fn format_brl(cents: i64) -> String {
 
 /// Converte AAAA-MM-DD em DD/MM/AAAA para exibição; devolve o texto se falhar.
 pub fn format_date_br(iso: &str) -> String {
-    let parts: Vec<&str> = iso.split('-').collect();
+    let date = part_date(iso);
+    let parts: Vec<&str> = date.split('-').collect();
     if parts.len() == 3 && parts.iter().all(|p| !p.is_empty()) {
         format!("{}/{}/{}", parts[2], parts[1], parts[0])
     } else {
         iso.to_string()
     }
+}
+
+/// Converte AAAA-MM-DD (ou ISO com hora) em AAAA-MM-DD; devolve vazio se não
+/// houver data reconhecível.
+pub fn date_only(value: &str) -> String {
+    let date = part_date(value);
+    let parts: Vec<&str> = date.split('-').collect();
+    if parts.len() == 3
+        && parts[0].len() == 4
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+    {
+        date
+    } else {
+        String::new()
+    }
+}
+
+/// Extrai HH:MM de um ISO 8601 completo, quando presente.
+pub fn time_from_iso(value: &str) -> String {
+    part_time(value)
 }
 
 /// Nome do mês em português do Brasil (1 = janeiro).
@@ -565,7 +777,8 @@ pub fn format_percent_hundredths(hundredths: i64) -> String {
     format!("{sign}{},{:02}", abs / 100, abs % 100)
 }
 
-/// Coleção sintética completa exibida no modo demonstração.
+/// Coleção exibida pelas telas: demonstração sintética ou dados reais já
+/// autorizados pelo backend (mesma forma de view model).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DemoData {
     pub processes: Vec<Process>,
@@ -574,6 +787,7 @@ pub struct DemoData {
     pub agenda: Vec<AgendaEvent>,
     pub contacts: Vec<Contact>,
     pub sources: Vec<IntegrationSource>,
+    pub calculations: Vec<SavedCalculation>,
 }
 
 /// Dados sintéticos de demonstração (nenhum registro real).
@@ -581,142 +795,157 @@ pub fn demo_data() -> DemoData {
     DemoData {
         processes: vec![
             Process {
-                id: "proc-1",
-                number: "00012345620268210001",
-                court: "Tribunal de Justiça do RS (demonstração)",
-                client: "Cliente Teste",
-                opposing: "Parte Contrária Teste",
+                id: "proc-1".to_string(),
+                number: "00012345620268210001".to_string(),
+                court: "Tribunal de Justiça do RS (demonstração)".to_string(),
+                client: "Cliente Teste".to_string(),
+                opposing: "Parte Contrária Teste".to_string(),
                 secrecy: false,
-                area: "Cível",
-                last_movement: "Juntada de petição de demonstração",
-                movements: &[
-                    "12/06/2026 — Juntada de petição (demonstração)",
-                    "28/05/2026 — Despacho de demonstração",
+                area: "Cível".to_string(),
+                last_movement: "Juntada de petição de demonstração".to_string(),
+                movements: vec![
+                    "12/06/2026 — Juntada de petição (demonstração)".to_string(),
+                    "28/05/2026 — Despacho de demonstração".to_string(),
                 ],
             },
             Process {
-                id: "proc-2",
-                number: "10098765420268210502",
-                court: "Tribunal Regional do Trabalho da 4ª Região (demonstração)",
-                client: "Cliente Teste",
-                opposing: "Empregador Teste",
+                id: "proc-2".to_string(),
+                number: "10098765420268210502".to_string(),
+                court: "Tribunal Regional do Trabalho da 4ª Região (demonstração)".to_string(),
+                client: "Cliente Teste".to_string(),
+                opposing: "Empregador Teste".to_string(),
                 secrecy: false,
-                area: "Trabalhista",
-                last_movement: "Audiência de demonstração designada",
-                movements: &["03/06/2026 — Audiência designada (demonstração)"],
+                area: "Trabalhista".to_string(),
+                last_movement: "Audiência de demonstração designada".to_string(),
+                movements: vec!["03/06/2026 — Audiência designada (demonstração)".to_string()],
             },
             Process {
-                id: "proc-3",
-                number: "20055555520268218000",
-                court: "Tribunal de Justiça do RS (demonstração)",
-                client: "Nome Protegido",
-                opposing: "Nome Protegido",
+                id: "proc-3".to_string(),
+                number: "20055555520268218000".to_string(),
+                court: "Tribunal de Justiça do RS (demonstração)".to_string(),
+                client: "Nome Protegido".to_string(),
+                opposing: "Nome Protegido".to_string(),
                 secrecy: true,
-                area: "Família",
-                last_movement: "Movimentação sob sigilo (demonstração)",
-                movements: &["01/06/2026 — Movimentação sob sigilo (demonstração)"],
+                area: "Família".to_string(),
+                last_movement: "Movimentação sob sigilo (demonstração)".to_string(),
+                movements: vec![
+                    "01/06/2026 — Movimentação sob sigilo (demonstração)".to_string()
+                ],
             },
         ],
         publications: vec![
             Publication {
-                id: "pub-1",
-                court: "TJRS — Comarca de Demonstração",
-                process_number: "00012345620268210001",
-                client: "Cliente Teste",
-                summary: "Intimação de demonstração para apresentação de contrarrazões.",
-                published_on: "2026-06-16",
+                id: "pub-1".to_string(),
+                court: "TJRS — Comarca de Demonstração".to_string(),
+                process_number: "00012345620268210001".to_string(),
+                client: "Cliente Teste".to_string(),
+                summary: "Intimação de demonstração para apresentação de contrarrazões.".to_string(),
+                published_on: "2026-06-16".to_string(),
                 read: false,
                 treatment: Treatment::Untreated,
                 particular: false,
-                owner: DEMO_USER,
+                owner: DEMO_USER.to_string(),
                 secrecy: false,
+                deadline: None,
+                fatal_deadline: None,
             },
             Publication {
-                id: "pub-2",
-                court: "TRT4 — Vara de Demonstração",
-                process_number: "10098765420268210502",
-                client: "Cliente Teste",
-                summary: "Notificação de demonstração sobre audiência designada.",
-                published_on: "2026-06-15",
+                id: "pub-2".to_string(),
+                court: "TRT4 — Vara de Demonstração".to_string(),
+                process_number: "10098765420268210502".to_string(),
+                client: "Cliente Teste".to_string(),
+                summary: "Notificação de demonstração sobre audiência designada.".to_string(),
+                published_on: "2026-06-15".to_string(),
                 read: true,
                 treatment: Treatment::InReview,
                 particular: false,
-                owner: DEMO_USER,
+                owner: DEMO_USER.to_string(),
                 secrecy: false,
+                deadline: None,
+                fatal_deadline: None,
             },
             Publication {
-                id: "pub-3",
-                court: "Origem interna (demonstração)",
-                process_number: "",
-                client: "Cliente Teste",
-                summary: "Publicação particular de demonstração, visível só à pessoa dona.",
-                published_on: "2026-06-14",
+                id: "pub-3".to_string(),
+                court: "Origem interna (demonstração)".to_string(),
+                process_number: String::new(),
+                client: "Cliente Teste".to_string(),
+                summary: "Publicação particular de demonstração, visível só à pessoa dona."
+                    .to_string(),
+                published_on: "2026-06-14".to_string(),
                 read: false,
                 treatment: Treatment::Untreated,
                 particular: true,
-                owner: DEMO_USER,
+                owner: DEMO_USER.to_string(),
                 secrecy: false,
+                deadline: None,
+                fatal_deadline: None,
             },
             Publication {
-                id: "pub-4",
-                court: "Origem interna (demonstração)",
-                process_number: "",
-                client: "Outra Pessoa Teste",
-                summary: "Publicação particular de outra pessoa: nunca aparece para você.",
-                published_on: "2026-06-14",
+                id: "pub-4".to_string(),
+                court: "Origem interna (demonstração)".to_string(),
+                process_number: String::new(),
+                client: "Outra Pessoa Teste".to_string(),
+                summary: "Publicação particular de outra pessoa: nunca aparece para você."
+                    .to_string(),
+                published_on: "2026-06-14".to_string(),
                 read: false,
                 treatment: Treatment::Untreated,
                 particular: true,
-                owner: "outra.pessoa.teste",
+                owner: "outra.pessoa.teste".to_string(),
                 secrecy: false,
+                deadline: None,
+                fatal_deadline: None,
             },
             Publication {
-                id: "pub-5",
-                court: "TJRS — Vara de Família (demonstração)",
-                process_number: "20055555520268218000",
-                client: "Nome Protegido",
-                summary: "Decisão de demonstração sob segredo de justiça, com nomes mascarados.",
-                published_on: "2026-06-13",
+                id: "pub-5".to_string(),
+                court: "TJRS — Vara de Família (demonstração)".to_string(),
+                process_number: "20055555520268218000".to_string(),
+                client: "Nome Protegido".to_string(),
+                summary: "Decisão de demonstração sob segredo de justiça, com nomes mascarados."
+                    .to_string(),
+                published_on: "2026-06-13".to_string(),
                 read: true,
                 treatment: Treatment::Treated,
                 particular: false,
-                owner: DEMO_USER,
+                owner: DEMO_USER.to_string(),
                 secrecy: true,
+                deadline: None,
+                fatal_deadline: None,
             },
         ],
         tasks: vec![
             Task {
-                id: "task-1",
-                title: "Elaborar contrarrazões (demonstração)",
-                client: "Cliente Teste",
-                due_on: "2026-06-20",
+                id: "task-1".to_string(),
+                title: "Elaborar contrarrazões (demonstração)".to_string(),
+                client: "Cliente Teste".to_string(),
+                due_on: "2026-06-20".to_string(),
                 priority: Priority::High,
                 status: TaskStatus::Pending,
                 fatal: false,
             },
             Task {
-                id: "task-2",
-                title: "Preparar audiência (demonstração)",
-                client: "Cliente Teste",
-                due_on: "2026-06-18",
+                id: "task-2".to_string(),
+                title: "Preparar audiência (demonstração)".to_string(),
+                client: "Cliente Teste".to_string(),
+                due_on: "2026-06-18".to_string(),
                 priority: Priority::Normal,
                 status: TaskStatus::InProgress,
                 fatal: true,
             },
             Task {
-                id: "task-3",
-                title: "Conferir documentos (demonstração)",
-                client: "Cliente Teste",
-                due_on: "2026-06-10",
+                id: "task-3".to_string(),
+                title: "Conferir documentos (demonstração)".to_string(),
+                client: "Cliente Teste".to_string(),
+                due_on: "2026-06-10".to_string(),
                 priority: Priority::Normal,
                 status: TaskStatus::Review,
                 fatal: false,
             },
             Task {
-                id: "task-4",
-                title: "Arquivar correspondência (demonstração)",
-                client: "Cliente Teste",
-                due_on: "2026-06-01",
+                id: "task-4".to_string(),
+                title: "Arquivar correspondência (demonstração)".to_string(),
+                client: "Cliente Teste".to_string(),
+                due_on: "2026-06-01".to_string(),
                 priority: Priority::Low,
                 status: TaskStatus::Done,
                 fatal: false,
@@ -724,92 +953,96 @@ pub fn demo_data() -> DemoData {
         ],
         agenda: vec![
             AgendaEvent {
-                id: "ag-1",
-                title: "Audiência de demonstração",
-                date: "2026-06-18",
-                time: "14:00",
-                kind: "Audiência",
-                detail: "Comarca de Demonstração.",
+                id: "ag-1".to_string(),
+                title: "Audiência de demonstração".to_string(),
+                date: "2026-06-18".to_string(),
+                time: "14:00".to_string(),
+                kind: "Audiência".to_string(),
+                detail: "Comarca de Demonstração.".to_string(),
             },
             AgendaEvent {
-                id: "ag-2",
-                title: "Reunião com Cliente Teste (demonstração)",
-                date: "2026-06-19",
-                time: "10:30",
-                kind: "Compromisso",
-                detail: "Escritório de demonstração.",
+                id: "ag-2".to_string(),
+                title: "Reunião com Cliente Teste (demonstração)".to_string(),
+                date: "2026-06-19".to_string(),
+                time: "10:30".to_string(),
+                kind: "Compromisso".to_string(),
+                detail: "Escritório de demonstração.".to_string(),
             },
         ],
         contacts: vec![
             Contact {
-                id: "ct-1",
-                name: "Cliente Teste",
+                id: "ct-1".to_string(),
+                name: "Cliente Teste".to_string(),
                 role: ContactRole::Cliente,
-                email: "cliente.teste@example.test",
-                phone: "(51) 90000-0001",
-                note: "Cliente de demonstração.",
+                email: "cliente.teste@example.test".to_string(),
+                phone: "(51) 90000-0001".to_string(),
+                note: "Cliente de demonstração.".to_string(),
             },
             Contact {
-                id: "ct-2",
-                name: "Testemunha Teste",
+                id: "ct-2".to_string(),
+                name: "Testemunha Teste".to_string(),
                 role: ContactRole::Testemunha,
-                email: "testemunha.teste@example.test",
-                phone: "(51) 90000-0002",
-                note: "Testemunha de demonstração.",
+                email: "testemunha.teste@example.test".to_string(),
+                phone: "(51) 90000-0002".to_string(),
+                note: "Testemunha de demonstração.".to_string(),
             },
             Contact {
-                id: "ct-3",
-                name: "Perito Teste",
+                id: "ct-3".to_string(),
+                name: "Perito Teste".to_string(),
                 role: ContactRole::Perito,
-                email: "perito.teste@example.test",
-                phone: "(51) 90000-0003",
-                note: "Perito de demonstração.",
+                email: "perito.teste@example.test".to_string(),
+                phone: "(51) 90000-0003".to_string(),
+                note: "Perito de demonstração.".to_string(),
             },
             Contact {
-                id: "ct-4",
-                name: "Parte Adversa Teste",
+                id: "ct-4".to_string(),
+                name: "Parte Adversa Teste".to_string(),
                 role: ContactRole::Adverso,
-                email: "adverso.teste@example.test",
-                phone: "(51) 90000-0004",
-                note: "Parte adversa de demonstração.",
+                email: "adverso.teste@example.test".to_string(),
+                phone: "(51) 90000-0004".to_string(),
+                note: "Parte adversa de demonstração.".to_string(),
             },
             Contact {
-                id: "ct-5",
-                name: "Correspondente Teste",
+                id: "ct-5".to_string(),
+                name: "Correspondente Teste".to_string(),
                 role: ContactRole::Correspondente,
-                email: "correspondente.teste@example.test",
-                phone: "(51) 90000-0005",
-                note: "Correspondente de demonstração em outra comarca.",
+                email: "correspondente.teste@example.test".to_string(),
+                phone: "(51) 90000-0005".to_string(),
+                note: "Correspondente de demonstração em outra comarca.".to_string(),
             },
         ],
         sources: vec![
             IntegrationSource {
-                id: "src-djen",
-                name: "DJEN — Comunicações",
-                kind: "Publicações oficiais",
-                status_label: "Somente leitura",
+                id: "src-djen".to_string(),
+                name: "DJEN — Comunicações".to_string(),
+                kind: "Publicações oficiais".to_string(),
+                status_label: "Somente leitura".to_string(),
                 healthy: false,
                 detail:
-                    "No modo demonstração, nenhuma consulta externa é feita. O backend é a autoridade.",
+                    "No modo demonstração, nenhuma consulta externa é feita. O backend é a autoridade."
+                        .to_string(),
             },
             IntegrationSource {
-                id: "src-datajud",
-                name: "DataJud — Metadados",
-                kind: "Consulta processual",
-                status_label: "Somente leitura",
+                id: "src-datajud".to_string(),
+                name: "DataJud — Metadados".to_string(),
+                kind: "Consulta processual".to_string(),
+                status_label: "Somente leitura".to_string(),
                 healthy: false,
                 detail:
-                    "No modo demonstração, nenhuma consulta externa é feita. O backend é a autoridade.",
+                    "No modo demonstração, nenhuma consulta externa é feita. O backend é a autoridade."
+                        .to_string(),
             },
             IntegrationSource {
-                id: "src-api",
-                name: "API do ATRIUM",
-                kind: "Backend local",
-                status_label: "Verificando",
+                id: "src-api".to_string(),
+                name: "API do ATRIUM".to_string(),
+                kind: "Backend local".to_string(),
+                status_label: "Verificando".to_string(),
                 healthy: false,
-                detail: "A saúde da API é verificada em /api/health quando servida pelo backend.",
+                detail: "A saúde da API é verificada em /api/health quando servida pelo backend."
+                    .to_string(),
             },
         ],
+        calculations: Vec::new(),
     }
 }
 
@@ -926,5 +1159,38 @@ mod tests {
             ..CalcInput::default()
         };
         assert!(calculate(huge_fine).is_err());
+    }
+
+    #[test]
+    fn status_e_tipos_legados_sao_mapeados_sem_perder_leitura_e_tratamento() {
+        assert_eq!(Treatment::from_senda_str("in_review"), Treatment::InReview);
+        assert_eq!(
+            Treatment::from_senda_str("desconhecido"),
+            Treatment::Untreated
+        );
+        assert_eq!(Treatment::Treated.as_senda_str(), "treated");
+        assert_eq!(TaskStatus::from_senda("concluida"), TaskStatus::Done);
+        assert_eq!(
+            TaskStatus::from_senda("em_andamento"),
+            TaskStatus::InProgress
+        );
+        assert_eq!(TaskStatus::from_senda("arquivada"), TaskStatus::Archived);
+        assert_eq!(TaskStatus::from_senda("triagem"), TaskStatus::Pending);
+        assert_eq!(Priority::from_senda("alta"), Priority::High);
+        assert_eq!(
+            ContactRole::from_senda("parte_contraria"),
+            ContactRole::Adverso
+        );
+        assert_eq!(ContactRole::from_senda("cliente"), ContactRole::Cliente);
+    }
+
+    #[test]
+    fn textos_sao_truncados_em_fronteira_de_caractere() {
+        assert_eq!(truncate_chars("abcdef", 3), "abc…");
+        assert_eq!(truncate_chars("ação", 4), "ação");
+        assert_eq!(date_only("2026-06-18T14:30:00.000Z"), "2026-06-18");
+        assert_eq!(date_only("18/06/2026"), "");
+        assert_eq!(time_from_iso("2026-06-18T14:30:00.000Z"), "14:30");
+        assert_eq!(first_non_empty(["", "  ", "x", "y"]), "x");
     }
 }

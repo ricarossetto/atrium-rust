@@ -4,21 +4,25 @@
 //! - Nenhuma regra de permissão, prazo ou persistência é duplicada aqui:
 //!   visibilidade de publicação particular e autoridade de sessão/revisão
 //!   pertencem ao backend. A filtragem de privacidade abaixo apenas reflete,
-//!   na demonstração, o escopo que o servidor já aplicou.
-//! - Falha de rede, erro e conflito 409 nunca são mascarados como sucesso.
-//! - Dados operacionais desta entrega são sintéticos de demonstração; a
-//!   sondagem do backend (`/api/health`, `/api/auth/status`, `/api/state`)
-//!   registra o que o servidor respondeu sem fingir que dados locais são do
-//!   servidor.
+//!   na demonstração, o escopo que o servidor já aplicou; com dados reais do
+//!   backend, nenhum item devolvido é escondido pelo cliente.
+//! - Falha de rede, erro, 401/403/404/409/429 nunca são mascarados como sucesso.
+//! - Sem backend disponível, as telas usam a demonstração sintética
+//!   identificada; com `/api/state` disponível, usam os dados recebidos.
+//! - Senhas, tokens CSRF e segredos existem apenas em memória: nunca em
+//!   `localStorage`, log ou HTML re-renderizado.
 
-use crate::api::{ApiError, ApiInfo, StateSummary};
+use crate::api::{
+    ApiError, ApiInfo, AuthStatus, AuthUser, CredentialDraft, CredentialMetadata, LoadedState,
+    StateSummary,
+};
 use crate::model::{
     calculate, demo_data, format_brl, format_percent_hundredths, parse_calc_form, AgendaEvent,
     CalcError, CalcInput, CalcResult, Contact, ContactRole, DemoData, Process, Publication, Task,
-    TaskStatus, Treatment, DEMO_USER,
+    TaskStatus, Treatment, DEMO_OAB, DEMO_USER, DEMO_USER_NAME,
 };
 
-/// As 8 telas do escopo Basic.
+/// As 8 telas do escopo Basic (navegação principal).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Dashboard,
@@ -29,6 +33,10 @@ pub enum Screen {
     Contatos,
     Calculos,
     Integracoes,
+    /// Entrada, cadastro do primeiro acesso e recuperação (fora do escopo Basic).
+    Acesso,
+    /// Cofre de credenciais judiciais (administrativo).
+    Credenciais,
 }
 
 impl Screen {
@@ -42,6 +50,8 @@ impl Screen {
             Screen::Contatos => "Contatos",
             Screen::Calculos => "Cálculos",
             Screen::Integracoes => "Integrações e fontes",
+            Screen::Acesso => "Acesso",
+            Screen::Credenciais => "Credenciais judiciais",
         }
     }
 
@@ -56,6 +66,8 @@ impl Screen {
             Screen::Contatos => "/relacionamento/contatos",
             Screen::Calculos => "/gestao/calculos",
             Screen::Integracoes => "/sistema/integracoes",
+            Screen::Acesso => "/acesso",
+            Screen::Credenciais => "/sistema/credenciais-judiciais",
         }
     }
 
@@ -70,9 +82,12 @@ impl Screen {
             Screen::Contatos => "contacts",
             Screen::Calculos => "calculations",
             Screen::Integracoes => "integrations",
+            Screen::Acesso => "login",
+            Screen::Credenciais => "shield",
         }
     }
 
+    /// As 8 telas do escopo Basic.
     pub fn all() -> [Screen; 8] {
         [
             Screen::Dashboard,
@@ -84,6 +99,11 @@ impl Screen {
             Screen::Calculos,
             Screen::Integracoes,
         ]
+    }
+
+    /// Telas administrativas/de sessão, fora do escopo Basic.
+    pub fn extras() -> [Screen; 2] {
+        [Screen::Acesso, Screen::Credenciais]
     }
 }
 
@@ -140,7 +160,7 @@ pub enum LoadState {
     CheckingApi,
     /// Dados de demonstração em uso (API indisponível).
     DemoReady,
-    /// Backend respondeu à sondagem; dados operacionais seguem sintéticos.
+    /// Backend respondeu e as telas usam o estado autorizado por ele.
     ApiReady,
     /// Falha de rede/servidor ao carregar do backend.
     Error(String),
@@ -148,6 +168,21 @@ pub enum LoadState {
     Conflict(String),
     /// Backend ativo, porém sem sessão autenticada para `/api/state`.
     Unauthorized(String),
+    /// Limite de tentativas (429), com a mensagem segura do backend.
+    Throttled(String),
+}
+
+impl LoadState {
+    /// Verdadeiro quando há uma falha durável exibida (nunca sucesso).
+    pub fn is_failure(&self) -> bool {
+        matches!(
+            self,
+            LoadState::Error(_)
+                | LoadState::Conflict(_)
+                | LoadState::Unauthorized(_)
+                | LoadState::Throttled(_)
+        )
+    }
 }
 
 /// Filtro de tratamento/leitura das publicações.
@@ -220,8 +255,144 @@ impl Default for CalcForm {
     }
 }
 
+/// Etapa do formulário de acesso.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthMode {
+    /// Usuário e senha (com TOTP quando exigido).
+    Login,
+    /// Cadastro do primeiro responsável (instalação nova).
+    Setup,
+    /// Segunda etapa: código TOTP.
+    Totp,
+    /// Solicitação de redefinição de senha.
+    Forgot,
+    /// Definição da nova senha a partir do token recebido.
+    Reset,
+}
+
+impl AuthMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            AuthMode::Login => "Entrar",
+            AuthMode::Setup => "Criar o primeiro acesso",
+            AuthMode::Totp => "Confirmar código TOTP",
+            AuthMode::Forgot => "Recuperar senha",
+            AuthMode::Reset => "Definir nova senha",
+        }
+    }
+
+    /// Valor usado em `data-value` dos controles.
+    pub fn key(self) -> &'static str {
+        match self {
+            AuthMode::Login => "login",
+            AuthMode::Setup => "setup",
+            AuthMode::Totp => "totp",
+            AuthMode::Forgot => "forgot",
+            AuthMode::Reset => "reset",
+        }
+    }
+}
+
+/// Campos do formulário de acesso.
+///
+/// `password`, `confirm_password`, `totp_code`, `new_password` e `reset_token`
+/// são sensíveis: nunca são re-renderizados no HTML, são limpos após o envio e
+/// o `Debug` os redige.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct AuthForm {
+    pub username: String,
+    pub display_name: String,
+    pub email: String,
+    pub password: String,
+    pub confirm_password: String,
+    pub totp_code: String,
+    pub oab: String,
+    pub oab_uf: String,
+    pub enable_monitoring: bool,
+    pub identifier: String,
+    pub reset_token: String,
+    pub new_password: String,
+}
+
+impl std::fmt::Debug for AuthForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AuthForm")
+            .field("username", &self.username)
+            .field("display_name", &self.display_name)
+            .field("email", &self.email)
+            .field("password", &"[redigida]")
+            .field("confirm_password", &"[redigida]")
+            .field(
+                "totp_code",
+                &if self.totp_code.is_empty() {
+                    "[vazio]"
+                } else {
+                    "[redigido]"
+                },
+            )
+            .field("oab", &self.oab)
+            .field("oab_uf", &self.oab_uf)
+            .field("enable_monitoring", &self.enable_monitoring)
+            .field("identifier", &self.identifier)
+            .field("reset_token", &"[redigido]")
+            .field("new_password", &"[redigida]")
+            .finish()
+    }
+}
+
+impl AuthForm {
+    /// Limpa os campos sensíveis (o HTML nunca os reexibe).
+    pub fn clear_secrets(&mut self) {
+        self.password.clear();
+        self.confirm_password.clear();
+        self.totp_code.clear();
+        self.new_password.clear();
+        self.reset_token.clear();
+    }
+}
+
+/// Estado do carregamento do cofre judicial na interface.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum CredentialsState {
+    /// Ainda não consultado nesta visita.
+    #[default]
+    NotLoaded,
+    Loading,
+    Loaded(Vec<CredentialMetadata>),
+    /// O servidor ainda não expõe o cofre (HTTP 404).
+    Unavailable(String),
+    /// Sem papel administrativo (403) ou sessão (401).
+    Forbidden(String),
+    Conflict(String),
+    Throttled(String),
+    Error(String),
+}
+
+impl CredentialsState {
+    pub fn items(&self) -> &[CredentialMetadata] {
+        match self {
+            CredentialsState::Loaded(items) => items,
+            _ => &[],
+        }
+    }
+}
+
+/// Quem pode operar a tela administrativa de credenciais.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminGate {
+    /// Sessão autenticada com papel administrativo.
+    Allowed,
+    /// Sem sessão: a tela é uma pré-visualização identificada da demonstração.
+    DemoPreview,
+    /// Sessão autenticada sem papel administrativo.
+    Denied,
+}
+
 /// Estado completo da aplicação (único store da UI).
-#[derive(Debug, Clone)]
+///
+/// `Debug` é redigido para os segredos de sessão (CSRF, códigos de recuperação
+/// e campos sensíveis de [`AuthForm`]); o restante do estado é diagnóstico.
+#[derive(Clone)]
 pub struct App {
     pub screen: Screen,
     pub theme: Theme,
@@ -235,10 +406,10 @@ pub struct App {
     pub notice: Option<String>,
     pub sidebar_open: bool,
     pub process_query: String,
-    pub selected_process: Option<&'static str>,
+    pub selected_process: Option<String>,
     pub publication_query: String,
     pub publication_filter: PublicationFilter,
-    pub selected_publication: Option<&'static str>,
+    pub selected_publication: Option<String>,
     pub task_query: String,
     pub task_mode: TaskViewMode,
     pub agenda_query: String,
@@ -248,6 +419,43 @@ pub struct App {
     pub calc_form: CalcForm,
     pub calc_result: Option<Result<CalcResult, CalcError>>,
     pub calculate_once: bool,
+
+    // ----- Sessão e acesso (somente memória) -----
+    /// `true` depois que `/api/auth/status` respondeu.
+    pub auth_checked: bool,
+    /// `true` quando já existe responsável configurado no servidor.
+    pub auth_configured: Option<bool>,
+    /// Perfil público da sessão atual (nunca inclui segredo).
+    pub auth_user: Option<AuthUser>,
+    /// O backend pediu segundo fator no login.
+    pub auth_mfa_required: bool,
+    /// Erro durável do formulário de acesso.
+    pub auth_error: Option<String>,
+    /// Aviso do formulário de acesso (ex.: códigos de recuperação gerados).
+    pub auth_notice: Option<String>,
+    /// Envio em curso.
+    pub auth_busy: bool,
+    /// Etapa exibida no formulário.
+    pub auth_mode: AuthMode,
+    /// Campos do formulário (sensíveis nunca são re-renderizados).
+    pub auth_form: AuthForm,
+    /// Token CSRF da sessão: memória apenas, nunca em localStorage.
+    pub csrf_token: Option<String>,
+    /// Códigos de recuperação exibidos uma única vez após o setup.
+    pub recovery_codes: Vec<String>,
+
+    // ----- Cofre judicial -----
+    pub credentials: CredentialsState,
+    pub credential_draft: CredentialDraft,
+    pub credential_busy: bool,
+    pub credential_error: Option<String>,
+    pub credential_notice: Option<String>,
+    /// Remoção em duas etapas (id aguardando confirmação).
+    pub credential_pending_delete: Option<String>,
+    /// QR de imagem devolvido pela API (data URL já validada).
+    pub credential_qr: Option<String>,
+    /// URI otpauth devolvida pela API (texto exibido uma vez).
+    pub credential_otpauth: Option<String>,
 }
 
 impl Default for App {
@@ -263,10 +471,10 @@ impl Default for App {
             notice: None,
             sidebar_open: false,
             process_query: String::new(),
-            selected_process: Some("proc-1"),
+            selected_process: Some("proc-1".to_string()),
             publication_query: String::new(),
             publication_filter: PublicationFilter::All,
-            selected_publication: Some("pub-1"),
+            selected_publication: Some("pub-1".to_string()),
             task_query: String::new(),
             task_mode: TaskViewMode::List,
             agenda_query: String::new(),
@@ -276,7 +484,55 @@ impl Default for App {
             calc_form: CalcForm::default(),
             calc_result: None,
             calculate_once: false,
+            auth_checked: false,
+            auth_configured: None,
+            auth_user: None,
+            auth_mfa_required: false,
+            auth_error: None,
+            auth_notice: None,
+            auth_busy: false,
+            auth_mode: AuthMode::Login,
+            auth_form: AuthForm::default(),
+            csrf_token: None,
+            recovery_codes: Vec::new(),
+            credentials: CredentialsState::default(),
+            credential_draft: CredentialDraft::with_defaults(),
+            credential_busy: false,
+            credential_error: None,
+            credential_notice: None,
+            credential_pending_delete: None,
+            credential_qr: None,
+            credential_otpauth: None,
         }
+    }
+}
+
+impl std::fmt::Debug for App {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("App")
+            .field("screen", &self.screen)
+            .field("theme", &self.theme)
+            .field("source", &self.source)
+            .field("load", &self.load)
+            .field("api", &self.api)
+            .field("auth_checked", &self.auth_checked)
+            .field("auth_configured", &self.auth_configured)
+            .field("auth_user", &self.auth_user)
+            .field("auth_mfa_required", &self.auth_mfa_required)
+            .field("auth_error", &self.auth_error)
+            .field("auth_busy", &self.auth_busy)
+            .field("auth_mode", &self.auth_mode)
+            .field("auth_form", &self.auth_form)
+            .field(
+                "csrf_token",
+                &self.csrf_token.as_ref().map(|_| "[redigido]"),
+            )
+            .field(
+                "recovery_codes",
+                &format!("[{} código(s) redigido(s)]", self.recovery_codes.len()),
+            )
+            .field("credentials", &self.credentials)
+            .finish_non_exhaustive()
     }
 }
 
@@ -319,6 +575,184 @@ impl App {
         self.notice = None;
     }
 
+    // ----- Sessão e acesso -----
+
+    pub fn is_authenticated(&self) -> bool {
+        self.auth_user.is_some()
+    }
+
+    pub fn is_admin(&self) -> bool {
+        self.auth_user.as_ref().is_some_and(AuthUser::is_admin)
+    }
+
+    /// Nome exibido no shell: sessão real ou identidade sintética da demo.
+    pub fn displayed_user_name(&self) -> String {
+        match &self.auth_user {
+            Some(user) => user.label(),
+            None => DEMO_USER_NAME.to_string(),
+        }
+    }
+
+    /// OAB exibida no shell.
+    pub fn displayed_oab(&self) -> String {
+        self.auth_user
+            .as_ref()
+            .and_then(AuthUser::oab_label)
+            .unwrap_or_else(|| DEMO_OAB.to_string())
+    }
+
+    /// E-mail exibido no shell (nunca um segredo).
+    pub fn displayed_email(&self) -> String {
+        match &self.auth_user {
+            Some(user) if !user.email.trim().is_empty() => user.email.clone(),
+            Some(_) => "e-mail não informado".to_string(),
+            None => "teste@example.test".to_string(),
+        }
+    }
+
+    /// Gate da tela administrativa de credenciais.
+    pub fn admin_gate(&self) -> AdminGate {
+        match &self.auth_user {
+            Some(user) if user.is_admin() => AdminGate::Allowed,
+            Some(_) => AdminGate::Denied,
+            None => AdminGate::DemoPreview,
+        }
+    }
+
+    pub fn auth_mode_label(&self) -> &'static str {
+        self.auth_mode.label()
+    }
+
+    pub fn begin_auth_check(&mut self) {
+        self.auth_checked = false;
+        self.auth_error = None;
+    }
+
+    /// Aplica `GET /api/auth/status` sem presumir sessão.
+    pub fn apply_auth_status(&mut self, status: AuthStatus) {
+        self.auth_checked = true;
+        self.auth_configured = status.configured;
+        self.auth_mfa_required = status.mfa_required.unwrap_or(false);
+        if status.authenticated {
+            if let Some(user) = status.user {
+                self.auth_user = Some(user);
+                self.auth_error = None;
+                if self.auth_mode != AuthMode::Forgot && self.auth_mode != AuthMode::Reset {
+                    self.auth_mode = AuthMode::Login;
+                }
+            } else {
+                self.auth_user = None;
+                self.auth_error = Some(
+                    "O backend informou sessão autenticada sem devolver o perfil público. \
+                     Recarregue o status antes de continuar."
+                        .to_string(),
+                );
+            }
+            if let Some(csrf) = status.csrf_token {
+                self.csrf_token = Some(csrf);
+            }
+        } else {
+            self.auth_user = None;
+            self.csrf_token = None;
+            if !matches!(
+                self.auth_mode,
+                AuthMode::Totp | AuthMode::Forgot | AuthMode::Reset
+            ) {
+                self.auth_mode = if status.configured == Some(false) {
+                    AuthMode::Setup
+                } else {
+                    AuthMode::Login
+                };
+            }
+        }
+        self.auth_busy = false;
+    }
+
+    /// Falha ao consultar o status de sessão (backend indisponível).
+    pub fn auth_status_failed(&mut self, detail: impl Into<String>) {
+        self.auth_checked = true;
+        self.auth_busy = false;
+        let detail = detail.into();
+        self.auth_error = Some(detail.clone());
+        self.api.detail = Some(detail);
+    }
+
+    pub fn begin_auth_submit(&mut self) {
+        self.auth_busy = true;
+        self.auth_error = None;
+        self.auth_notice = None;
+    }
+
+    /// Login/setup aceito: guarda perfil e CSRF apenas em memória e limpa
+    /// todos os segredos do formulário.
+    pub fn auth_signed_in(&mut self, user: AuthUser, csrf_token: Option<String>) {
+        self.auth_user = Some(user);
+        if csrf_token.is_some() {
+            self.csrf_token = csrf_token;
+        }
+        self.auth_busy = false;
+        self.auth_error = None;
+        self.auth_mfa_required = false;
+        self.auth_form.clear_secrets();
+        self.auth_mode = AuthMode::Login;
+    }
+
+    /// Sessão encerrada (logout ou 401): limpa identidade e CSRF em memória.
+    pub fn auth_signed_out(&mut self, detail: Option<String>) {
+        self.auth_user = None;
+        self.csrf_token = None;
+        self.recovery_codes.clear();
+        self.auth_busy = false;
+        self.auth_mode = AuthMode::Login;
+        self.auth_form.clear_secrets();
+        if let Some(detail) = detail {
+            self.auth_notice = Some(detail);
+        }
+    }
+
+    /// O backend exigiu TOTP: mantém apenas o necessário em memória para o
+    /// reenvio e exibe a etapa do código.
+    pub fn auth_requires_totp(&mut self, username: &str) {
+        self.auth_busy = false;
+        self.auth_mfa_required = true;
+        self.auth_mode = AuthMode::Totp;
+        self.auth_form.username = username.to_string();
+        self.auth_form.totp_code.clear();
+        self.auth_error = None;
+    }
+
+    /// Falha do envio de acesso: limpa os segredos e mantém erro durável.
+    pub fn auth_failed(&mut self, message: impl Into<String>) {
+        self.auth_busy = false;
+        self.auth_error = Some(message.into());
+        self.auth_form.clear_secrets();
+    }
+
+    /// Troca a etapa do formulário limpando segredos da etapa anterior.
+    pub fn set_auth_mode(&mut self, mode: AuthMode) {
+        if self.auth_mode != mode {
+            self.auth_form.clear_secrets();
+        }
+        self.auth_mode = mode;
+        self.auth_error = None;
+        self.auth_notice = None;
+    }
+
+    /// Códigos de recuperação devolvidos uma única vez pelo setup.
+    pub fn set_recovery_codes(&mut self, codes: Vec<String>) {
+        self.recovery_codes = codes;
+        if !self.recovery_codes.is_empty() {
+            self.auth_notice = Some(
+                "Guarde os códigos de recuperação agora: eles não são exibidos novamente."
+                    .to_string(),
+            );
+        }
+    }
+
+    pub fn dismiss_recovery_codes(&mut self) {
+        self.recovery_codes.clear();
+    }
+
     // ----- Sondagem do backend (somente leitura, sem gravação) -----
 
     pub fn begin_api_check(&mut self) {
@@ -328,11 +762,13 @@ impl App {
     /// Backend não respondeu: mantém demonstração, identificando o motivo.
     pub fn api_fallback_demo(&mut self, reason: impl Into<String>) {
         self.source = DataSource::Demo;
+        self.data = demo_data();
         self.load = LoadState::DemoReady;
         self.api = ApiInfo {
             detail: Some(reason.into()),
             ..ApiInfo::default()
         };
+        self.normalize_selection();
     }
 
     pub fn api_health_recorded(&mut self, ok: bool) {
@@ -357,14 +793,14 @@ impl App {
         self.api.authenticated = Some(true);
     }
 
-    /// `/api/state` respondeu com envelope reconhecível. As telas operacionais
-    /// desta entrega continuam exibindo dados sintéticos identificados.
+    /// `/api/state` respondeu com envelope reconhecível. As telas só trocam
+    /// para dados reais via [`App::api_loaded_state`]; este método registra o
+    /// resumo e os estados de recuperação/instalação nova.
     pub fn api_state_loaded(&mut self, summary: StateSummary) {
         let status = summary.normalized_status();
         let message = summary.message.clone();
         self.api.authenticated = Some(true);
         self.api.state = Some(summary);
-        self.source = DataSource::Demo;
         match status.as_deref() {
             Some("RECOVERY_REQUIRED") | Some("RECOVERY") | Some("FUTURE_SCHEMA_ERROR") => {
                 let label = status.as_deref().unwrap_or("estado indisponível");
@@ -377,12 +813,29 @@ impl App {
                      Nada foi sobrescrito; o backend é a autoridade."
                 );
                 self.api.detail = Some(detail.clone());
+                self.source = DataSource::Demo;
+                self.data = demo_data();
                 self.load = LoadState::Error(detail);
+                self.normalize_selection();
             }
             _ => {
                 self.api.detail = None;
                 self.load = LoadState::ApiReady;
             }
+        }
+    }
+
+    /// Aplica o estado completo recebido do backend. Em instalação nova as
+    /// coleções ficam vazias (sem inventar dados); em recuperação/conflito o
+    /// chamador usa [`App::state_load_failed`] ou [`App::api_state_loaded`].
+    pub fn api_loaded_state(&mut self, loaded: LoadedState) {
+        let is_ready = !loaded.summary.is_unavailable_status();
+        self.api_state_loaded(loaded.summary.clone());
+        if is_ready {
+            self.data = loaded.data;
+            self.source = DataSource::Api;
+            self.load = LoadState::ApiReady;
+            self.normalize_selection();
         }
     }
 
@@ -392,28 +845,85 @@ impl App {
         self.api.state = None;
         let detail = detail.into();
         self.api.detail = Some(detail.clone());
+        self.source = DataSource::Demo;
+        self.data = demo_data();
         self.load = LoadState::Unauthorized(detail);
+        self.normalize_selection();
+    }
+
+    /// Falha ao carregar `/api/state`: mantém a mensagem durável e volta à
+    /// demonstração identificada (nunca finge dados do servidor).
+    pub fn state_load_failed(&mut self, error: &ApiError) {
+        self.apply_api_error(error);
+        self.source = DataSource::Demo;
+        self.data = demo_data();
+        self.normalize_selection();
     }
 
     /// Registra erro HTTP/transporte do backend sem presumir sucesso.
     pub fn apply_api_error(&mut self, error: &ApiError) {
         match error {
             ApiError::Conflict(detail) => self.report_conflict(detail),
-            ApiError::Unauthorized => self.api_unauthenticated(error.message()),
-            ApiError::Unavailable(_) | ApiError::Forbidden | ApiError::Server(_, _) => {
+            ApiError::Unauthorized { .. } => self.api_unauthenticated(error.message()),
+            ApiError::Throttled { .. } => self.report_throttled(&error.message()),
+            ApiError::Unavailable(_)
+            | ApiError::Forbidden { .. }
+            | ApiError::NotFound(_)
+            | ApiError::Validation(_)
+            | ApiError::Server(_, _) => {
                 self.report_error(&error.message());
             }
         }
     }
 
-    /// Publicações visíveis para a pessoa usuária atual: particulares de
-    /// terceiros nunca aparecem (o servidor é a autoridade; aqui apenas o
-    /// reflexo da demonstração).
+    /// Sessão expirada/recusada: limpa identidade e CSRF em memória sem
+    /// apagar os dados já exibidos (o próximo carregamento revalida).
+    pub fn session_expired(&mut self, detail: impl Into<String>) {
+        let detail = detail.into();
+        self.auth_signed_out(Some(detail.clone()));
+        self.api.authenticated = Some(false);
+        self.api.detail = Some(detail);
+    }
+
+    /// Garante que a seleção aponte para um item existente.
+    pub fn normalize_selection(&mut self) {
+        if self
+            .selected_process
+            .as_deref()
+            .is_none_or(|id| !self.data.processes.iter().any(|item| item.id == id))
+        {
+            self.selected_process = self.data.processes.first().map(|item| item.id.clone());
+        }
+        let visible_ids: Vec<String> = self
+            .visible_publications()
+            .iter()
+            .map(|item| item.id.clone())
+            .collect();
+        if self
+            .selected_publication
+            .as_deref()
+            .is_none_or(|id| !visible_ids.iter().any(|visible| visible == id))
+        {
+            self.selected_publication = visible_ids.first().cloned();
+        }
+    }
+
+    /// Publicações visíveis para a pessoa usuária atual. Na demonstração,
+    /// particulares de terceiros nunca aparecem (reflexo do escopo). Com dados
+    /// reais, a UI não replica ACL/escopo: exibe o que o backend devolveu. O
+    /// `atrium-server` de referência deste repositório ainda devolve o estado
+    /// bruto, sem projeção por principal; essa lacuna é do servidor e está
+    /// documentada no README e no relatório da entrega.
     pub fn visible_publications(&self) -> Vec<&Publication> {
         self.data
             .publications
             .iter()
-            .filter(|item| !item.particular || item.owner == DEMO_USER)
+            .filter(|item| {
+                self.source == DataSource::Api
+                    || !item.particular
+                    || item.owner == DEMO_USER
+                    || item.owner.is_empty()
+            })
             .collect()
     }
 
@@ -427,10 +937,11 @@ impl App {
                 // Em segredo de justiça, somente o rótulo exibido é pesquisável:
                 // o nome real não pode vazar por busca (nem por correspondência parcial).
                 let displayed_client = item.display_client();
-                matches_query(displayed_client, &query)
-                    || matches_query(item.court, &query)
-                    || matches_query(item.number, &query)
-                    || matches_query(item.area, &query)
+                matches_query(&displayed_client, &query)
+                    || matches_query(&item.court, &query)
+                    || matches_query(&item.number, &query)
+                    || matches_query(&item.area, &query)
+                    || matches_query(&item.last_movement, &query)
                     || (query_digits.len() >= 3 && item.number.contains(&query_digits))
             })
             .collect()
@@ -443,10 +954,10 @@ impl App {
         visible.retain(|item| self.publication_filter.matches(item));
         visible.retain(|item| {
             let displayed_client = item.display_client();
-            matches_query(item.summary, &query)
-                || matches_query(item.court, &query)
-                || matches_query(displayed_client, &query)
-                || matches_query(item.process_number, &query)
+            matches_query(&item.summary, &query)
+                || matches_query(&item.court, &query)
+                || matches_query(&displayed_client, &query)
+                || matches_query(&item.process_number, &query)
                 || (query_digits.len() >= 3 && item.process_number.contains(&query_digits))
         });
         visible
@@ -457,7 +968,9 @@ impl App {
         self.data
             .tasks
             .iter()
-            .filter(|item| matches_query(item.title, &query) || matches_query(item.client, &query))
+            .filter(|item| {
+                matches_query(&item.title, &query) || matches_query(&item.client, &query)
+            })
             .collect()
     }
 
@@ -474,9 +987,9 @@ impl App {
             .agenda
             .iter()
             .filter(|item| {
-                matches_query(item.title, &query)
-                    || matches_query(item.detail, &query)
-                    || matches_query(item.kind, &query)
+                matches_query(&item.title, &query)
+                    || matches_query(&item.detail, &query)
+                    || matches_query(&item.kind, &query)
             })
             .collect()
     }
@@ -487,7 +1000,8 @@ impl App {
         self.data
             .agenda
             .iter()
-            .min_by(|a, b| a.date.cmp(b.date).then_with(|| a.time.cmp(b.time)))
+            .filter(|item| !item.date.trim().is_empty())
+            .min_by(|a, b| a.date.cmp(&b.date).then_with(|| a.time.cmp(&b.time)))
     }
 
     pub fn filtered_contacts(&self) -> Vec<&Contact> {
@@ -497,31 +1011,30 @@ impl App {
             .iter()
             .filter(|item| self.contact_role.is_none_or(|role| item.role == role))
             .filter(|item| {
-                matches_query(item.name, &query)
-                    || matches_query(item.email, &query)
-                    || matches_query(item.phone, &query)
+                matches_query(&item.name, &query)
+                    || matches_query(&item.email, &query)
+                    || matches_query(&item.phone, &query)
             })
             .collect()
     }
 
     pub fn selected_process_item(&self) -> Option<&Process> {
-        self.data
-            .processes
-            .iter()
-            .find(|item| Some(item.id) == self.selected_process)
+        let selected = self.selected_process.as_deref()?;
+        self.data.processes.iter().find(|item| item.id == selected)
     }
 
     pub fn selected_publication_item(&self) -> Option<&Publication> {
+        let selected = self.selected_publication.as_deref()?;
         self.visible_publications()
             .into_iter()
-            .find(|item| Some(item.id) == self.selected_publication)
+            .find(|item| item.id == selected)
     }
 
-    /// Seleciona um processo pelo id estável da demonstração.
+    /// Seleciona um processo pelo id estável.
     pub fn select_process(&mut self, id: &str) -> bool {
         match self.data.processes.iter().find(|item| item.id == id) {
             Some(found) => {
-                self.selected_process = Some(found.id);
+                self.selected_process = Some(found.id.clone());
                 true
             }
             None => false,
@@ -536,7 +1049,7 @@ impl App {
             .find(|item| item.id == id)
         {
             Some(found) => {
-                self.selected_publication = Some(found.id);
+                self.selected_publication = Some(found.id.clone());
                 true
             }
             None => false,
@@ -544,25 +1057,30 @@ impl App {
     }
 
     /// Marca/desmarca leitura no ATRIUM. Leitura não altera o tratamento nem
-    /// equivale a ciência judicial. Particulares de terceiros são ignoradas.
+    /// equivale a ciência judicial. Particulares de terceiros são ignoradas na
+    /// demonstração.
     pub fn set_read(&mut self, id: &str, read: bool) {
-        let found = self
-            .data
-            .publications
-            .iter_mut()
-            .find(|item| item.id == id && (!item.particular || item.owner == DEMO_USER));
+        let can_edit = self.source == DataSource::Api;
+        let found = self.data.publications.iter_mut().find(|item| {
+            item.id == id && (can_edit || !item.particular || item.owner == DEMO_USER)
+        });
         if let Some(item) = found {
             item.read = read;
-            self.notice = Some(
-                if read {
-                    "Marcação local de leitura aplicada na demonstração. Tratar não é ciência \
+            self.notice = Some(if self.source == DataSource::Api {
+                format!(
+                    "Leitura alterada apenas nesta visualização ({}). Nenhuma gravação no \
+                         servidor foi feita; o backend é a autoridade.",
+                    if read { "lida" } else { "não lida" }
+                )
+            } else if read {
+                "Marcação local de leitura aplicada na demonstração. Tratar não é ciência \
                      judicial; no servidor, a autoridade é o backend."
-                } else {
-                    "Publicação marcada como não lida na demonstração. A leitura é apenas um \
+                    .to_string()
+            } else {
+                "Publicação marcada como não lida na demonstração. A leitura é apenas um \
                      estado local; nenhuma gravação no servidor foi feita."
-                }
-                .to_string(),
-            );
+                    .to_string()
+            });
         }
     }
 
@@ -575,14 +1093,13 @@ impl App {
         self.set_read(id, false);
     }
 
-    /// Altera o tratamento. Nunca confirma sucesso de persistência: em modo
-    /// demonstração registra o aviso durável correspondente.
+    /// Altera o tratamento. Nunca confirma sucesso de persistência: registra o
+    /// aviso durável correspondente à origem dos dados.
     pub fn set_treatment(&mut self, id: &str, treatment: Treatment) {
-        let found = self
-            .data
-            .publications
-            .iter_mut()
-            .find(|item| item.id == id && (!item.particular || item.owner == DEMO_USER));
+        let can_edit = self.source == DataSource::Api;
+        let found = self.data.publications.iter_mut().find(|item| {
+            item.id == id && (can_edit || !item.particular || item.owner == DEMO_USER)
+        });
         if let Some(item) = found {
             item.treatment = treatment;
             self.notice = Some(match self.source {
@@ -590,7 +1107,7 @@ impl App {
                      servidor foi feita; o backend é a autoridade."
                     .to_string(),
                 DataSource::Api => format!(
-                    "Tratamento atualizado localmente para {}: {}. A confirmação \
+                    "Tratamento atualizado apenas nesta visualização para {}: {}. A confirmação \
                      definitiva depende da resposta do servidor.",
                     item.id,
                     treatment.label()
@@ -610,7 +1127,7 @@ impl App {
         if let Some(item) = self.data.tasks.iter_mut().find(|item| item.id == id) {
             item.status = status;
             self.notice = Some(format!(
-                "Tarefa movida para {} na demonstração. Sem gravação no servidor.",
+                "Tarefa movida para {} apenas nesta visualização. Sem gravação no servidor.",
                 status.label()
             ));
         }
@@ -677,7 +1194,109 @@ impl App {
         self.load = LoadState::Error(detail.to_string());
     }
 
-    /// Contadores do Dashboard derivados somente dos dados visíveis.
+    /// Registra limite de tentativas (429) de forma durável.
+    pub fn report_throttled(&mut self, detail: &str) {
+        self.load = LoadState::Throttled(detail.to_string());
+    }
+
+    // ----- Cofre judicial (tela administrativa) -----
+
+    pub fn credentials_loading(&mut self) {
+        self.credentials = CredentialsState::Loading;
+        self.credential_error = None;
+    }
+
+    pub fn credentials_loaded(&mut self, items: Vec<CredentialMetadata>) {
+        self.credentials = CredentialsState::Loaded(items);
+        self.credential_busy = false;
+        self.credential_error = None;
+    }
+
+    /// Mapeia falha do cofre para estado durável. O 404 vira indisponibilidade
+    /// explícita ("disponível quando o servidor integrar o cofre").
+    pub fn credentials_failed(&mut self, error: &ApiError) {
+        self.credential_busy = false;
+        let message = error.message();
+        self.credential_error = Some(message.clone());
+        self.credentials = match error {
+            ApiError::NotFound(_) => CredentialsState::Unavailable(format!(
+                "O servidor ainda não expõe o cofre judicial ({message}). Disponível quando o \
+                 servidor integrar o cofre."
+            )),
+            ApiError::Forbidden { .. } => CredentialsState::Forbidden(message),
+            ApiError::Unauthorized { .. } => CredentialsState::Forbidden(format!(
+                "{message} Entre novamente como administrador."
+            )),
+            ApiError::Conflict(_) => CredentialsState::Conflict(message),
+            ApiError::Throttled { .. } => CredentialsState::Throttled(message),
+            _ => CredentialsState::Error(message),
+        };
+    }
+
+    pub fn begin_credential_submit(&mut self) {
+        self.credential_busy = true;
+        self.credential_error = None;
+        self.credential_notice = None;
+    }
+
+    /// Cadastro concluído: limpa o rascunho e segredos, sem ecoar valores.
+    pub fn credential_submitted(
+        &mut self,
+        metadata: Option<CredentialMetadata>,
+        qr_data_url: Option<String>,
+        otpauth_uri: Option<String>,
+    ) {
+        self.credential_busy = false;
+        self.credential_draft.reset();
+        self.credential_qr = qr_data_url;
+        self.credential_otpauth = otpauth_uri;
+        let label = metadata
+            .as_ref()
+            .map(CredentialMetadata::label_with_portal)
+            .unwrap_or_else(|| "Credencial judicial".to_string());
+        self.credential_notice = Some(format!(
+            "{label} cadastrada. Os campos sensíveis foram limpos; a senha e o PFX nunca são \
+             reexibidos."
+        ));
+        if let Some(metadata) = metadata {
+            if let CredentialsState::Loaded(items) = &mut self.credentials {
+                items.retain(|item| item.id != metadata.id);
+                items.push(metadata);
+            }
+        }
+    }
+
+    pub fn credential_failed(&mut self, message: impl Into<String>) {
+        self.credential_busy = false;
+        self.credential_error = Some(message.into());
+    }
+
+    pub fn request_credential_delete(&mut self, id: &str) {
+        self.credential_pending_delete = Some(id.to_string());
+    }
+
+    pub fn cancel_credential_delete(&mut self) {
+        self.credential_pending_delete = None;
+    }
+
+    pub fn credential_deleted(&mut self, id: &str) {
+        self.credential_pending_delete = None;
+        self.credential_busy = false;
+        if let CredentialsState::Loaded(items) = &mut self.credentials {
+            items.retain(|item| item.id != id);
+        }
+        self.credential_notice = Some("Credencial removida no servidor.".to_string());
+    }
+
+    pub fn dismiss_credential_feedback(&mut self) {
+        self.credential_error = None;
+        self.credential_notice = None;
+        self.credential_qr = None;
+        self.credential_otpauth = None;
+    }
+
+    // ----- Contadores do Dashboard -----
+
     pub fn untreated_count(&self) -> usize {
         self.visible_publications()
             .iter()
@@ -693,20 +1312,14 @@ impl App {
     }
 
     pub fn open_task_count(&self) -> usize {
-        self.data
-            .tasks
-            .iter()
-            .filter(|item| item.status != TaskStatus::Done && item.status != TaskStatus::Archived)
-            .count()
+        self.data.tasks.iter().filter(|item| item.is_open()).count()
     }
 
     pub fn fatal_open_task_count(&self) -> usize {
         self.data
             .tasks
             .iter()
-            .filter(|item| {
-                item.fatal && item.status != TaskStatus::Done && item.status != TaskStatus::Archived
-            })
+            .filter(|item| item.fatal && item.is_open())
             .count()
     }
 }
@@ -714,6 +1327,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::{AuthSessionResponse, LoadedState, StateSummary};
     use crate::model::Treatment;
 
     #[test]
@@ -955,10 +1569,15 @@ mod tests {
 
         app.apply_api_error(&ApiError::Conflict("revisão 3 x 4".to_string()));
         assert!(matches!(app.load, LoadState::Conflict(_)));
-        app.apply_api_error(&ApiError::Unauthorized);
+        app.apply_api_error(&ApiError::Unauthorized { detail: None });
         assert!(matches!(app.load, LoadState::Unauthorized(_)));
         app.apply_api_error(&ApiError::Server(500, "falha".to_string()));
         assert!(matches!(app.load, LoadState::Error(_)));
+        app.apply_api_error(&ApiError::Throttled {
+            retry_after: Some("20".to_string()),
+            detail: "muitas tentativas".to_string(),
+        });
+        assert!(matches!(app.load, LoadState::Throttled(_)));
     }
 
     #[test]
@@ -968,5 +1587,238 @@ mod tests {
         assert!(app.notice.is_some());
         app.dismiss_notice();
         assert!(app.notice.is_none());
+    }
+
+    #[test]
+    fn dados_reais_substituem_demonstracao_e_nao_sao_filtrados_pelo_cliente() {
+        let mut app = App::default();
+        let loaded = crate::api::parse_state(
+            r#"{"revision":"r1","state":{"processes":[{"id":"real-1","number":"123","client":"Cliente Real"}],
+                "intimations":[{"id":"real-pub","summary":"Intimação real","scope":"private","privateOwnerUserId":"outra.pessoa"}],
+                "tasks":[],"agenda":[],"contacts":[],"calculations":[],"sources":[]}}"#,
+        )
+        .expect("estado");
+        app.api_loaded_state(loaded);
+        assert_eq!(app.source, DataSource::Api);
+        assert_eq!(app.load, LoadState::ApiReady);
+        assert_eq!(app.data.processes.len(), 1);
+        assert_eq!(app.selected_process.as_deref(), Some("real-1"));
+        // O backend é a autoridade: particular de terceiro devolvida pelo
+        // servidor não é escondida no cliente.
+        assert_eq!(app.visible_publications().len(), 1);
+        assert_eq!(app.visible_publications()[0].id, "real-pub");
+        assert_eq!(app.selected_publication.as_deref(), Some("real-pub"));
+    }
+
+    #[test]
+    fn falha_de_estado_volta_a_demonstracao_com_mensagem_duravel() {
+        let mut app = App::default();
+        app.state_load_failed(&ApiError::Forbidden { detail: None });
+        assert_eq!(app.source, DataSource::Demo);
+        assert!(matches!(app.load, LoadState::Error(_)));
+        assert!(app.data.processes.iter().any(|item| item.id == "proc-1"));
+        app.state_load_failed(&ApiError::Conflict("revisão 1 x 2".to_string()));
+        assert!(matches!(app.load, LoadState::Conflict(_)));
+    }
+
+    #[test]
+    fn sessao_real_guarda_csrf_apenas_em_memoria_e_limpa_segredos() {
+        let mut app = App::default();
+        app.apply_auth_status(AuthStatus {
+            authenticated: false,
+            configured: Some(false),
+            user: None,
+            csrf_token: None,
+            mfa_required: None,
+            trusted_device: None,
+        });
+        assert_eq!(app.auth_mode, AuthMode::Setup);
+        app.auth_form.password = "senha-sintetica".to_string();
+        app.begin_auth_submit();
+        let user = AuthUser {
+            username: "ana".to_string(),
+            display_name: "Ana Teste".to_string(),
+            role: "master_admin".to_string(),
+            ..AuthUser::default()
+        };
+        app.auth_signed_in(user.clone(), Some("csrf-sintetico".to_string()));
+        assert!(app.is_authenticated());
+        assert!(app.is_admin());
+        assert_eq!(app.csrf_token.as_deref(), Some("csrf-sintetico"));
+        assert!(app.auth_form.password.is_empty());
+        assert_eq!(app.admin_gate(), AdminGate::Allowed);
+        assert_eq!(app.displayed_user_name(), "Ana Teste");
+        app.auth_signed_out(Some("Sessão encerrada.".to_string()));
+        assert!(!app.is_authenticated());
+        assert!(app.csrf_token.is_none());
+        assert_eq!(app.admin_gate(), AdminGate::DemoPreview);
+    }
+
+    #[test]
+    fn login_que_exige_totp_mantem_apenas_o_necessario() {
+        let mut app = App::default();
+        app.auth_form.password = "senha-sintetica".to_string();
+        app.begin_auth_submit();
+        app.auth_requires_totp("ana");
+        assert_eq!(app.auth_mode, AuthMode::Totp);
+        assert!(app.auth_mfa_required);
+        assert_eq!(app.auth_form.username, "ana");
+        assert!(app.auth_form.totp_code.is_empty());
+        app.auth_failed("Código inválido.");
+        assert!(app.auth_form.password.is_empty());
+        assert!(app
+            .auth_error
+            .as_deref()
+            .expect("erro")
+            .contains("inválido"));
+    }
+
+    #[test]
+    fn gate_de_credenciais_respeita_papel_da_sessao() {
+        let mut app = App::default();
+        assert_eq!(app.admin_gate(), AdminGate::DemoPreview);
+        app.auth_signed_in(
+            AuthUser {
+                username: "comum".to_string(),
+                role: "associate".to_string(),
+                ..AuthUser::default()
+            },
+            None,
+        );
+        assert_eq!(app.admin_gate(), AdminGate::Denied);
+        app.auth_signed_in(
+            AuthUser {
+                username: "admin".to_string(),
+                role: "admin".to_string(),
+                ..AuthUser::default()
+            },
+            None,
+        );
+        assert_eq!(app.admin_gate(), AdminGate::Allowed);
+    }
+
+    #[test]
+    fn cofre_mapeia_404_403_429_e_sucesso_sem_ecoar_segredo() {
+        let mut app = App::default();
+        app.credentials_loading();
+        app.credentials_failed(&ApiError::NotFound("Rota não encontrada.".to_string()));
+        assert!(matches!(app.credentials, CredentialsState::Unavailable(_)));
+        let html = app.credentials.clone();
+        let debug = format!("{html:?}");
+        assert!(
+            debug.contains("Disponível quando o servidor integrar o cofre")
+                || debug.contains("404")
+        );
+
+        app.credentials_failed(&ApiError::Forbidden { detail: None });
+        assert!(matches!(app.credentials, CredentialsState::Forbidden(_)));
+        app.credentials_failed(&ApiError::Throttled {
+            retry_after: None,
+            detail: "limite".to_string(),
+        });
+        assert!(matches!(app.credentials, CredentialsState::Throttled(_)));
+
+        app.credentials_loaded(vec![CredentialMetadata {
+            id: "cred-1".to_string(),
+            label: "TJRS".to_string(),
+            portal: "tjrs".to_string(),
+            has_pfx: true,
+            has_totp: true,
+            ..CredentialMetadata::default()
+        }]);
+        app.credential_draft.label = "Nova".to_string();
+        app.begin_credential_submit();
+        app.credential_submitted(
+            Some(CredentialMetadata {
+                id: "cred-2".to_string(),
+                label: "Nova".to_string(),
+                portal: "tjrs".to_string(),
+                ..CredentialMetadata::default()
+            }),
+            Some("data:image/png;base64,QUJD".to_string()),
+            None,
+        );
+        assert!(app.credential_draft.label.is_empty());
+        assert_eq!(app.credential_draft.portal, "tjrs");
+        assert_eq!(app.credentials.items().len(), 2);
+        assert!(app
+            .credential_notice
+            .as_deref()
+            .expect("aviso")
+            .contains("campos sensíveis foram limpos"));
+        app.request_credential_delete("cred-2");
+        assert_eq!(app.credential_pending_delete.as_deref(), Some("cred-2"));
+        app.credential_deleted("cred-2");
+        assert_eq!(app.credentials.items().len(), 1);
+    }
+
+    #[test]
+    fn debug_do_app_e_do_formulario_redige_segredos_de_sessao() {
+        let mut app = App::default();
+        app.auth_form.password = "PASSWORD-SECRET".to_string();
+        app.auth_form.totp_code = "TOTP-SECRET".to_string();
+        app.auth_form.reset_token = "RESET-SECRET".to_string();
+        app.csrf_token = Some("CSRF-SECRET".to_string());
+        app.recovery_codes = vec!["RECOVERY-SECRET".to_string()];
+        let debug = format!("{app:?}");
+        for secret in [
+            "PASSWORD-SECRET",
+            "TOTP-SECRET",
+            "RESET-SECRET",
+            "CSRF-SECRET",
+            "RECOVERY-SECRET",
+        ] {
+            assert!(!debug.contains(secret), "segredo vazou no Debug: {secret}");
+        }
+        assert!(debug.contains("redigid"));
+        let form_debug = format!("{:?}", app.auth_form);
+        assert!(!form_debug.contains("PASSWORD-SECRET"));
+        assert!(!form_debug.contains("TOTP-SECRET"));
+    }
+
+    #[test]
+    fn sessao_expirada_limpa_identidade_e_csrf() {
+        let mut app = App::default();
+        app.auth_signed_in(
+            AuthUser {
+                username: "admin".to_string(),
+                role: "admin".to_string(),
+                ..AuthUser::default()
+            },
+            Some("csrf-em-memoria".to_string()),
+        );
+        assert!(app.is_authenticated());
+        app.session_expired("Sessão expirada no cofre.");
+        assert!(!app.is_authenticated());
+        assert!(app.csrf_token.is_none());
+        assert_eq!(app.admin_gate(), AdminGate::DemoPreview);
+        assert_eq!(app.api.authenticated, Some(false));
+    }
+
+    #[test]
+    fn auth_session_response_e_apenas_dado_publico() {
+        let response = AuthSessionResponse {
+            authenticated: true,
+            ..AuthSessionResponse::default()
+        };
+        assert!(response.authenticated);
+    }
+
+    #[test]
+    fn estado_carregado_de_instalacao_nova_fica_vazio_e_identificado() {
+        let mut app = App::default();
+        app.api_loaded_state(LoadedState {
+            summary: StateSummary {
+                state_status: Some("NEW_INSTALL".to_string()),
+                schema_version: Some(12),
+                ..StateSummary::default()
+            },
+            data: DemoData::default(),
+            state_present: false,
+        });
+        assert_eq!(app.source, DataSource::Api);
+        assert!(app.data.processes.is_empty());
+        assert!(app.selected_process.is_none());
+        assert_eq!(app.load, LoadState::ApiReady);
     }
 }
