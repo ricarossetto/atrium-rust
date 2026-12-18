@@ -104,7 +104,8 @@ proptest! {
 
         // CNJ.
         let _ = clean_cnj(&text);
-        let _ = format_cnj(&text);
+        let formatted = format_cnj(&text);
+        prop_assert_eq!(clean_cnj(&formatted), clean_cnj(&text));
         let _ = compute_check_digits(&text);
         let _ = is_valid_cnj(&text);
         let _ = suggest_cnj_correction(&text);
@@ -336,6 +337,21 @@ fn domicilio_nunca_converte_ciencia_em_prazo() {
     let serialized = serde_json::to_value(&only_notice).expect("serializa");
     assert!(serialized.get("deadline").is_none());
     assert!(serialized.get("fatalDeadline").is_none());
+
+    // Só `prazo` (sem `dataFinalCiencia`): vira referência da fonte e não
+    // inventa `noticeDeadlineAt`.
+    let only_deadline = normalize_domicilio_comunicacao(
+        &json!({ "numeroComunicacao": 12, "prazo": "2026-02-20" }),
+        "",
+    )
+    .expect("comunicação com prazo");
+    assert_eq!(
+        only_deadline.source_reported_deadline_at.as_deref(),
+        Some("2026-02-20")
+    );
+    assert_eq!(only_deadline.notice_deadline_at, None);
+    let serialized = serde_json::to_value(&only_deadline).expect("serializa");
+    assert!(serialized.get("deadline").is_none());
 
     // Lote com JSON arbitrário nunca panica e conta honestamente.
     let batch = normalize_domicilio_batch(

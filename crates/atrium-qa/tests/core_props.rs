@@ -20,7 +20,7 @@ use atrium_core::search::{
 };
 use atrium_core::state::{
     find_dangerous_key, sanitize_state, sanitize_value, validate_state, DANGEROUS_KEYS,
-    MAX_SANITIZE_ARRAY_ITEMS,
+    MAX_SANITIZE_ARRAY_ITEMS, MAX_SANITIZE_DEPTH,
 };
 use atrium_core::text::digits_only;
 use atrium_core::AppState;
@@ -64,18 +64,17 @@ fn arb_json() -> impl Strategy<Value = Value> {
     })
 }
 
-fn max_array_len(value: &Value) -> usize {
-    match value {
-        Value::Array(items) => items
-            .len()
-            .max(items.iter().map(max_array_len).max().unwrap_or(0)),
-        Value::Object(map) => map.values().map(max_array_len).max().unwrap_or(0),
-        _ => 0,
-    }
-}
-
 fn has_dangerous_key(value: &Value) -> bool {
     find_dangerous_key(value, "").is_some()
+}
+
+/// Caminha `levels` níveis de arrays e devolve o valor interno.
+fn descend_arrays(value: &Value, levels: usize) -> Option<&Value> {
+    let mut current = value;
+    for _ in 0..levels {
+        current = current.as_array()?.first()?;
+    }
+    Some(current)
 }
 
 // ----- Sanitização do estado -----
@@ -87,13 +86,12 @@ proptest! {
     fn sanitize_value_nunca_panica_e_remove_chaves_perigosas(value in arb_json()) {
         let clean = sanitize_value(&value);
         prop_assert!(!has_dangerous_key(&clean), "sanitizado ainda tem chave perigosa: {clean}");
-        prop_assert!(max_array_len(&clean) <= MAX_SANITIZE_ARRAY_ITEMS);
         // A sanitização é idempotente.
         prop_assert_eq!(sanitize_value(&clean.clone()), clean);
 
         let state_clean = sanitize_state(&value);
         prop_assert!(!has_dangerous_key(&state_clean), "estado sanitizado ainda tem chave perigosa");
-        prop_assert!(max_array_len(&state_clean) <= MAX_SANITIZE_ARRAY_ITEMS);
+        prop_assert_eq!(sanitize_state(&state_clean.clone()), state_clean);
     }
 
     #[test]
@@ -157,6 +155,59 @@ fn sanitize_state_remove_chaves_perigosas_aninhadas() {
     }
 }
 
+#[test]
+fn sanitizacao_limita_arrays_profundidade_e_e_idempotente() {
+    // Array acima do teto de sanitização é cortado.
+    let big = Value::Array(vec![json!(1); MAX_SANITIZE_ARRAY_ITEMS + 1]);
+    let clean = sanitize_value(&big);
+    assert_eq!(
+        clean.as_array().map(Vec::len),
+        Some(MAX_SANITIZE_ARRAY_ITEMS)
+    );
+
+    // Profundidade no limite é preservada; acima do limite vira null.
+    let mut at_limit = json!("fim");
+    for _ in 0..MAX_SANITIZE_DEPTH {
+        at_limit = Value::Array(vec![at_limit]);
+    }
+    let clean = sanitize_value(&at_limit);
+    assert_eq!(
+        descend_arrays(&clean, MAX_SANITIZE_DEPTH),
+        Some(&json!("fim"))
+    );
+
+    let mut beyond = json!("fim");
+    for _ in 0..=MAX_SANITIZE_DEPTH {
+        beyond = Value::Array(vec![beyond]);
+    }
+    let clean = sanitize_value(&beyond);
+    assert_eq!(
+        descend_arrays(&clean, MAX_SANITIZE_DEPTH + 1),
+        Some(&Value::Null)
+    );
+    assert_ne!(clean, beyond);
+
+    // sanitize_state também é idempotente e corta arrays das coleções.
+    let messy = json!({
+        "schemaVersion": 12,
+        "__proto__": { "x": 1 },
+        "processes": [{ "id": "p1", "constructor": [1, 2] }],
+        "calculations": [],
+    });
+    let once = sanitize_state(&messy);
+    assert_eq!(sanitize_state(&once), once);
+    assert!(!has_dangerous_key(&once));
+
+    let state_big = json!({
+        "terms": vec![json!({ "id": "t" }); MAX_SANITIZE_ARRAY_ITEMS + 5],
+    });
+    let clean = sanitize_state(&state_big);
+    assert_eq!(
+        clean["terms"].as_array().map(Vec::len),
+        Some(MAX_SANITIZE_ARRAY_ITEMS)
+    );
+}
+
 // ----- CNJ -----
 
 proptest! {
@@ -206,6 +257,26 @@ proptest! {
         // O número formatado mantém os mesmos dígitos.
         prop_assert_eq!(digits_only(&format_cnj(&full)), full);
     }
+}
+
+#[test]
+fn cnj_vetores_fixos_independentes_do_calculo() {
+    // Vetores fixos já documentados nos testes do workspace (TJRS fictício).
+    for valid in ["0001234-18.2024.8.21.0001", "00012341820248210001"] {
+        assert!(is_valid_cnj(valid), "{valid} deveria ser válido");
+        assert_eq!(format_cnj(valid), "0001234-18.2024.8.21.0001");
+        assert_eq!(clean_cnj(valid), "00012341820248210001");
+        assert!(describe(valid).expect("20 dígitos").valid);
+        assert_eq!(suggest_correction(valid), None);
+    }
+    // DV trocado é recusado e a correção aponta o número certo.
+    assert!(!is_valid_cnj("00012341920248210001"));
+    assert_eq!(
+        suggest_correction("00012341920248210001").as_deref(),
+        Some("0001234-18.2024.8.21.0001")
+    );
+    assert!(!is_valid_cnj("00000000000000000000"));
+    assert!(!is_valid_cnj("123"));
 }
 
 // ----- Privacidade -----
@@ -442,8 +513,16 @@ fn busca_e_deterministica_e_nao_vaza_segredo_nem_particular() {
         "ana deveria encontrar o próprio particular: {ana_results:?}"
     );
 
-    // Segredo de justiça: o nome bruto não aparece em nenhum campo.
+    // Segredo de justiça: o nome bruto não aparece em nenhum campo, nem em
+    // consultas parciais.
     let no_user = search_options(None, &teams);
+    for partial in ["nome", "protegido", "nome protegido", "NOME"] {
+        let results = search_state(&state, partial, &no_user);
+        assert!(
+            results.is_empty(),
+            "busca parcial {partial:?} não pode achar nome sob segredo: {results:?}"
+        );
+    }
     let secret_results = search_state(&state, "nome protegido", &no_user);
     for result in &secret_results {
         for field in [
@@ -500,5 +579,38 @@ fn busca_descarta_material_de_credencial() {
             !contains_secret_material(harmless),
             "{harmless:?} é texto comum"
         );
+    }
+
+    // O fluxo real de busca também precisa descartar o material.
+    let mut extra = Map::new();
+    extra.insert("lastMovement".to_string(), json!("token=xyz987"));
+    let state = AppState {
+        processes: vec![Processo {
+            id: "proc-cred".to_string(),
+            number: "0000001-00.2024.8.21.0001".to_string(),
+            client: "Cliente Normal".to_string(),
+            extra,
+            ..Processo::default()
+        }],
+        intimations: vec![Publicacao {
+            id: "pub-cred".to_string(),
+            client: "Cliente Normal".to_string(),
+            text: "api_key: abc123".to_string(),
+            ..Publicacao::default()
+        }],
+        ..AppState::default()
+    };
+    let options = SearchOptions::default();
+    for query in ["abc123", "api_key", "xyz987", "token"] {
+        assert!(
+            search_state(&state, query, &options).is_empty(),
+            "credencial {query:?} não pode ser indexada"
+        );
+    }
+    let results = search_state(&state, "cliente normal", &options);
+    assert!(!results.is_empty(), "o registro em si continua buscável");
+    for result in results {
+        let debug = format!("{result:?}");
+        assert!(!debug.contains("abc123") && !debug.contains("xyz987"));
     }
 }

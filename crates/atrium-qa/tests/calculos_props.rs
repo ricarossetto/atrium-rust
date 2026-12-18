@@ -45,6 +45,18 @@ fn arb_decimal_text() -> impl Strategy<Value = String> {
         })
 }
 
+fn arb_sexo() -> impl Strategy<Value = String> {
+    prop_oneof![
+        Just("masculino".to_string()),
+        Just("feminino".to_string()),
+        arb_text(),
+    ]
+}
+
+fn arb_expectativa() -> impl Strategy<Value = String> {
+    prop_oneof![Just("24".to_string()), Just("25.5".to_string()), arb_text(),]
+}
+
 fn arb_periods() -> impl Strategy<Value = Vec<(String, String)>> {
     proptest::collection::vec((arb_text(), arb_text()), 0..=4)
 }
@@ -162,12 +174,25 @@ proptest! {
 
     #[test]
     fn fator_previdenciario_nunca_panica(
-        sexo in arb_text(),
+        sexo in arb_sexo(),
         idade in any::<f64>(),
         meses in any::<i64>(),
-        expectativa in arb_text(),
+        expectativa in arb_expectativa(),
     ) {
-        let _ = fator_previdenciario(&sexo, idade, meses, Some(&expectativa));
+        if let Ok(factor) = fator_previdenciario(&sexo, idade, meses, Some(&expectativa)) {
+            prop_assert!(factor.alfa == "0.26" || factor.alfa == "0.31");
+            prop_assert_eq!(factor.acrescimo_mulher_anos, 0.0);
+            prop_assert_eq!(
+                &factor.tempo_contribuicao_anos,
+                &factor.tempo_contribuicao_efetivo_anos
+            );
+            if sexo == "feminino" {
+                prop_assert_eq!(factor.alfa.as_str(), "0.26");
+            }
+            if sexo == "masculino" {
+                prop_assert_eq!(factor.alfa.as_str(), "0.31");
+            }
+        }
         let _ = fator_previdenciario(&sexo, idade, meses, None);
     }
 }

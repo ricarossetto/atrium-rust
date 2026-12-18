@@ -29,8 +29,10 @@
 //! - `ui-render`: renderização de todas as telas com texto arbitrário escapado,
 //!   NEW_INSTALL como sucesso e nenhum `<script>` injetado.
 //!
-//! Em falha o harness imprime seed, iteração, seção, entrada e motivo, e sai
-//! com código diferente de zero.
+//! Em falha ou pânico o harness imprime seed, iteração, seção, entrada e
+//! motivo, e sai com código diferente de zero. O resumo final inclui
+//! contadores de cobertura que provam que as invariantes condicionais foram
+//! alcançadas.
 
 use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -40,7 +42,7 @@ use atrium_calculos::calendar as calc_calendar;
 use atrium_calculos::decimal as calc_decimal;
 use atrium_calculos::retorno::fator_previdenciario;
 use atrium_core::cnj as core_cnj;
-use atrium_core::privacy::mask_secret_value;
+use atrium_core::privacy::{mask_secret_value, SEGREDO_PLACEHOLDER};
 use atrium_core::search::{search_state, SearchOptions};
 use atrium_core::state::{find_dangerous_key, sanitize_state, sanitize_value, validate_state};
 use atrium_core::{AppState, CoreError};
@@ -57,11 +59,11 @@ use atrium_security::{
 };
 use atrium_server::ports::{SchemaVersionValidator, StateValidationError, StateValidator};
 use atrium_storage::migrations::run_state_migrations;
-use atrium_storage::workspace::{validate_file_name, WorkspacePaths};
+use atrium_storage::workspace::{validate_file_name, validate_workspace_id, WorkspacePaths};
 use atrium_ui::api::StateSummary;
 use atrium_ui::render::{escape_html, render_app};
 use atrium_ui::state::{App, LoadState, Screen, Theme};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 const SECTION_NAMES: [&str; 8] = [
     "aes-gcm/json",
@@ -106,11 +108,14 @@ enum FuzzCase {
         text: String,
         other: String,
         days: i64,
+        sexo: String,
+        expectativa: String,
     },
     JudicialParsers {
         text: String,
         html: String,
         json: Value,
+        pje_method_index: usize,
     },
     UiRender {
         text: String,
@@ -135,6 +140,37 @@ impl FuzzCase {
 
     fn section_name(&self) -> &'static str {
         SECTION_NAMES[self.section_index()]
+    }
+}
+
+/// Contadores de invariantes efetivamente alcançadas, impressos no resumo.
+/// Provam que os blocos condicionais do fuzz não são código morto.
+#[derive(Debug, Default)]
+struct Coverage {
+    fator_previdenciario_ok: u64,
+    mask_secret_checked: u64,
+    workspace_path_rejected: u64,
+    file_name_rejected: u64,
+    backup_tamper_rejected: u64,
+    pje_get_allowed: u64,
+    pje_blocked_mutation: u64,
+    ui_rendered: u64,
+}
+
+impl Coverage {
+    fn print(&self) {
+        for (name, value) in [
+            ("fator_previdenciario_ok", self.fator_previdenciario_ok),
+            ("mask_secret_checked", self.mask_secret_checked),
+            ("workspace_path_rejected", self.workspace_path_rejected),
+            ("file_name_rejected", self.file_name_rejected),
+            ("backup_tamper_rejected", self.backup_tamper_rejected),
+            ("pje_get_allowed", self.pje_get_allowed),
+            ("pje_blocked_mutation", self.pje_blocked_mutation),
+            ("ui_rendered", self.ui_rendered),
+        ] {
+            println!("  cobertura {name}: {value}");
+        }
     }
 }
 
@@ -200,10 +236,13 @@ fn run() -> Result<(), String> {
         .map_err(|error| format!("não foi possível criar a fixture de estáticos: {error}"))?;
     let mut rng = DeterministicRng::new(args.seed);
     let mut counts = [0u64; 8];
+    let mut coverage = Coverage::default();
     for iteration in 0..args.iterations {
         let case = next_case(&mut rng);
         let section = case.section_index();
-        let outcome = catch_unwind(AssertUnwindSafe(|| check_case(&case, &fixture)));
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            check_case(&case, &fixture, &mut coverage)
+        }));
         match outcome {
             Ok(Ok(())) => counts[section] += 1,
             Ok(Err(reason)) => {
@@ -213,11 +252,12 @@ fn run() -> Result<(), String> {
                     case.section_name()
                 ));
             }
-            Err(_) => {
+            Err(payload) => {
                 return Err(format!(
-                    "pânico: seed={} iteracao={iteration} secao={} entrada={case:?}",
+                    "pânico: seed={} iteracao={iteration} secao={} entrada={case:?} motivo={}",
                     args.seed,
-                    case.section_name()
+                    case.section_name(),
+                    panic_message(payload)
                 ));
             }
         }
@@ -227,7 +267,18 @@ fn run() -> Result<(), String> {
     for (index, name) in SECTION_NAMES.iter().enumerate() {
         println!("  {name}: {}", counts[index]);
     }
+    coverage.print();
     Ok(())
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "pânico sem mensagem textual".to_string()
+    }
 }
 
 fn next_case(rng: &mut DeterministicRng) -> FuzzCase {
@@ -307,6 +358,8 @@ fn next_case(rng: &mut DeterministicRng) -> FuzzCase {
             text: corpus::random_text(rng, 24),
             other: corpus::random_text(rng, 16),
             days: rng.below(2001) as i64 - 1000,
+            sexo: ["masculino", "feminino"][rng.index(2)].to_string(),
+            expectativa: format!("{}.5", 20 + rng.below(10)),
         },
         80..=91 => FuzzCase::JudicialParsers {
             text: corpus::random_text(rng, 48),
@@ -316,6 +369,7 @@ fn next_case(rng: &mut DeterministicRng) -> FuzzCase {
                 "<html><body><p>texto</p><script>x</script></body></html>".to_string()
             },
             json: corpus::random_json_value(rng, 3),
+            pje_method_index: rng.index(5),
         },
         _ => FuzzCase::UiRender {
             text: corpus::random_text(rng, 32),
@@ -325,7 +379,11 @@ fn next_case(rng: &mut DeterministicRng) -> FuzzCase {
     }
 }
 
-fn check_case(case: &FuzzCase, fixture: &StaticFixture) -> Result<(), String> {
+fn check_case(
+    case: &FuzzCase,
+    fixture: &StaticFixture,
+    coverage: &mut Coverage,
+) -> Result<(), String> {
     match case {
         FuzzCase::AesGcm {
             key,
@@ -339,21 +397,39 @@ fn check_case(case: &FuzzCase, fixture: &StaticFixture) -> Result<(), String> {
             principal,
             schema,
         } => check_tokens_schema(text, principal, schema),
-        FuzzCase::CoreJson { json_text, query } => check_core_json(json_text, query),
+        FuzzCase::CoreJson { json_text, query } => check_core_json(json_text, query, coverage),
         FuzzCase::StorageBackup {
             key,
             state_text,
             tamper_index,
             workspace_id,
             file_name,
-        } => check_storage_backup(key, state_text, *tamper_index, workspace_id, file_name),
-        FuzzCase::CalculosParse { text, other, days } => check_calculos(text, other, *days),
-        FuzzCase::JudicialParsers { text, html, json } => check_judicial(text, html, json),
+        } => check_storage_backup(
+            key,
+            state_text,
+            *tamper_index,
+            workspace_id,
+            file_name,
+            coverage,
+        ),
+        FuzzCase::CalculosParse {
+            text,
+            other,
+            days,
+            sexo,
+            expectativa,
+        } => check_calculos(text, other, *days, sexo, expectativa, coverage),
+        FuzzCase::JudicialParsers {
+            text,
+            html,
+            json,
+            pje_method_index,
+        } => check_judicial(text, html, json, *pje_method_index, coverage),
         FuzzCase::UiRender {
             text,
             screen_index,
             dark,
-        } => check_ui_render(text, *screen_index, *dark),
+        } => check_ui_render(text, *screen_index, *dark, coverage),
     }
 }
 
@@ -572,7 +648,7 @@ fn check_tokens_schema(text: &str, principal: &str, schema: &Value) -> Result<()
     Ok(())
 }
 
-fn check_core_json(json_text: &str, query: &str) -> Result<(), String> {
+fn check_core_json(json_text: &str, query: &str, coverage: &mut Coverage) -> Result<(), String> {
     // CNJ com texto arbitrário: formatação preserva os dígitos e nada panica.
     let formatted = core_cnj::format_cnj(query);
     if core_cnj::clean_cnj(&formatted) != core_cnj::clean_cnj(query) {
@@ -617,6 +693,27 @@ fn check_core_json(json_text: &str, query: &str) -> Result<(), String> {
         Err(_) => {}
     }
     let _ = mask_secret_value(&value);
+    // Máscara de segredo: conteúdo sensível vira placeholder e metadados
+    // seguros (número do processo) permanecem visíveis.
+    let secret_record = json!({
+        "client": "Fulano Sintético",
+        "process": "0000001-00.2024.8.21.0001",
+        "text": "conversa sigilosa",
+    });
+    let masked = mask_secret_value(&secret_record);
+    if masked["client"] != Value::String(SEGREDO_PLACEHOLDER.to_string())
+        || masked["text"] != Value::String(SEGREDO_PLACEHOLDER.to_string())
+    {
+        return Err("mask_secret_value não mascarou conteúdo sensível".into());
+    }
+    if masked["process"] != json!("0000001-00.2024.8.21.0001") {
+        return Err("mask_secret_value alterou metadado seguro (processo)".into());
+    }
+    let masked_text = masked.to_string();
+    if masked_text.contains("Fulano Sintético") || masked_text.contains("conversa sigilosa") {
+        return Err("mask_secret_value preservou o conteúdo sensível".into());
+    }
+    coverage.mask_secret_checked += 1;
 
     // Busca determinística com estado padrão e consulta arbitrária.
     let state = AppState::default();
@@ -635,12 +732,41 @@ fn check_storage_backup(
     tamper_index: usize,
     workspace_id: &str,
     file_name: &str,
+    coverage: &mut Coverage,
 ) -> Result<(), String> {
     let key = EncryptionKey::from_bytes(*key_bytes);
 
-    // Nomes arbitrários nunca panicam (validação devolve erro tipado).
-    let _ = validate_file_name(file_name);
-    let _ = WorkspacePaths::resolve(std::env::temp_dir().join("atrium-qa-fuzz"), workspace_id);
+    // Nomes arbitrários: o contrato é rejeitar vazio, `.`/`..`, separadores e
+    // NUL, e aceitar o resto. A validação nunca panica.
+    let expected_file_invalid = file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.contains('/')
+        || file_name.contains('\\')
+        || file_name.contains('\0');
+    let file_result = validate_file_name(file_name);
+    if file_result.is_ok() == expected_file_invalid {
+        return Err(format!(
+            "validate_file_name divergiu do contrato para {file_name:?}"
+        ));
+    }
+    if file_result.is_err() {
+        coverage.file_name_rejected += 1;
+    }
+
+    // Workspace: resolução e validação pública precisam concordar (travessia
+    // é recusada pelo validador).
+    let base = std::env::temp_dir().join("atrium-qa-fuzz");
+    let resolved = WorkspacePaths::resolve(&base, workspace_id);
+    let validated = validate_workspace_id(workspace_id);
+    if resolved.is_ok() != validated.is_ok() {
+        return Err(format!(
+            "WorkspacePaths::resolve divergiu de validate_workspace_id para {workspace_id:?}"
+        ));
+    }
+    if resolved.is_err() {
+        coverage.workspace_path_rejected += 1;
+    }
 
     // JSON arbitrário como backup/envelope: parsing e decrypt nunca panicam.
     if let Ok(backup) = EncryptedBackup::parse_json(state_text) {
@@ -694,6 +820,7 @@ fn check_storage_backup(
         if decrypt_encrypted_backup(&key, &tampered, Some("ws-default")).is_ok() {
             return Err("abriu backup com ciphertext adulterado".into());
         }
+        coverage.backup_tamper_rejected += 1;
     }
     if decrypt_encrypted_backup(&key, &backup, Some("ws-outro")).is_ok() {
         return Err("abriu backup com workspace divergente".into());
@@ -701,7 +828,14 @@ fn check_storage_backup(
     Ok(())
 }
 
-fn check_calculos(text: &str, other: &str, days: i64) -> Result<(), String> {
+fn check_calculos(
+    text: &str,
+    other: &str,
+    days: i64,
+    sexo: &str,
+    expectativa: &str,
+    coverage: &mut Coverage,
+) -> Result<(), String> {
     if let Ok(value) = calc_decimal::parse_dec(text) {
         let full = value
             .to_fixed_string(18, calc_decimal::RoundingMode::HalfUp)
@@ -738,32 +872,40 @@ fn check_calculos(text: &str, other: &str, days: i64) -> Result<(), String> {
     let _ = calc_calendar::salary_days_30_360(&pairs, text);
     let _ = calc_calendar::covered_competences(&pairs);
 
-    if let Ok(factor) = fator_previdenciario(
-        text,
+    // Entrada sempre válida: garante que o bloco de invariantes é alcançado.
+    let factor = fator_previdenciario(
+        sexo,
         (days.abs() % 110) as f64,
         days.abs() % 1200,
-        Some(other),
-    ) {
-        if factor.alfa != "0.26" && factor.alfa != "0.31" {
-            return Err(format!("alfa inesperado: {}", factor.alfa));
-        }
-        if factor.acrescimo_mulher_anos != 0.0 {
-            return Err("acréscimo artificial de 5 anos reapareceu".into());
-        }
-        if factor.alfa == "0.26" && factor.sexo != "feminino" {
-            return Err("alfa 0.26 aplicado a sexo não feminino".into());
-        }
-        if factor.alfa == "0.31" && factor.sexo != "masculino" {
-            return Err("alfa 0.31 aplicado a sexo não masculino".into());
-        }
-        if factor.tempo_contribuicao_anos != factor.tempo_contribuicao_efetivo_anos {
-            return Err("tempo efetivo difere do tempo de contribuição".into());
-        }
+        Some(expectativa),
+    )
+    .map_err(|error| format!("fator previdenciário falhou com entrada válida: {error}"))?;
+    if factor.alfa != "0.26" && factor.alfa != "0.31" {
+        return Err(format!("alfa inesperado: {}", factor.alfa));
     }
+    if factor.acrescimo_mulher_anos != 0.0 {
+        return Err("acréscimo artificial de 5 anos reapareceu".into());
+    }
+    if factor.alfa == "0.26" && factor.sexo != "feminino" {
+        return Err("alfa 0.26 aplicado a sexo não feminino".into());
+    }
+    if factor.alfa == "0.31" && factor.sexo != "masculino" {
+        return Err("alfa 0.31 aplicado a sexo não masculino".into());
+    }
+    if factor.tempo_contribuicao_anos != factor.tempo_contribuicao_efetivo_anos {
+        return Err("tempo efetivo difere do tempo de contribuição".into());
+    }
+    coverage.fator_previdenciario_ok += 1;
     Ok(())
 }
 
-fn check_judicial(text: &str, html: &str, value: &Value) -> Result<(), String> {
+fn check_judicial(
+    text: &str,
+    html: &str,
+    value: &Value,
+    pje_method_index: usize,
+    coverage: &mut Coverage,
+) -> Result<(), String> {
     // Texto/HTML.
     let _ = jud_text::html_to_text(html);
     let _ = jud_text::decode_html_entities(html);
@@ -820,7 +962,8 @@ fn check_judicial(text: &str, html: &str, value: &Value) -> Result<(), String> {
     let Some(portal) = pje::PJE_CONFIRMED_PORTALS.first() else {
         return Err("nenhum portal PJe confirmado".into());
     };
-    let verdict = pje::classify_pje_request(&pje::PjeRequestInput {
+    // Entrada arbitrária ainda passa pelo classificador (sem pânico).
+    let _ = pje::classify_pje_request(&pje::PjeRequestInput {
         method: text,
         url: text,
         body: html,
@@ -828,38 +971,63 @@ fn check_judicial(text: &str, html: &str, value: &Value) -> Result<(), String> {
         resource_type: html,
         allow_local_helper: false,
     });
-    const ALLOWED_REASONS: [&str; 6] = [
-        "read_only",
-        "authentication",
-        "jsf_read_only",
-        "read_only_action",
-        "local_helper",
-        "passive_subresource",
-    ];
-    if verdict.allowed {
-        if !ALLOWED_REASONS.contains(&verdict.reason) {
-            return Err(format!(
-                "PJe permitiu com motivo inesperado: {}",
-                verdict.reason
-            ));
-        }
-    } else if !verdict.reason.starts_with("blocked") {
-        return Err(format!(
-            "PJe recusou sem motivo blocked_*: {}",
-            verdict.reason
-        ));
-    }
-    let mutation_post = pje::classify_pje_request(&pje::PjeRequestInput {
-        method: "POST",
-        url: "https://exemplo.invalido.jus.br/painel",
-        body: "excluir=1",
+
+    let Some(origin) = pje::get_allowed_pje_origins(portal).into_iter().next() else {
+        return Err("portal PJe sem origem permitida".into());
+    };
+    let methods = ["GET", "HEAD", "POST", "PUT", "DELETE"];
+    let method = methods[pje_method_index % methods.len()];
+    let url = format!("{origin}/consulta/publica");
+    let verdict = pje::classify_pje_request(&pje::PjeRequestInput {
+        method,
+        url: &url,
+        body: "",
         portal: Some(portal),
         resource_type: "document",
         allow_local_helper: false,
     });
-    if mutation_post.allowed {
-        return Err("POST mutante foi permitido pelo guard PJe".into());
+    match method {
+        "GET" | "HEAD" => {
+            if !verdict.allowed || verdict.reason != "read_only" {
+                return Err(format!(
+                    "{method} em origem confiável deveria ser read_only: {verdict:?}"
+                ));
+            }
+            coverage.pje_get_allowed += 1;
+        }
+        "POST" => {
+            // POST sem marcador de leitura é default-deny.
+            if verdict.allowed || verdict.reason != "blocked_unknown_mutation_risk" {
+                return Err(format!(
+                    "POST desconhecido deveria ser default-deny: {verdict:?}"
+                ));
+            }
+        }
+        _ => {
+            if verdict.allowed || verdict.reason != "blocked_method" {
+                return Err(format!("{method} deveria ser blocked_method: {verdict:?}"));
+            }
+        }
     }
+
+    // POST mutante em origem confiável: bloqueado pela detecção de token.
+    let mutation_post = pje::classify_pje_request(&pje::PjeRequestInput {
+        method: "POST",
+        url: &format!("{origin}/painel/consulta"),
+        body: "acao=excluir",
+        portal: Some(portal),
+        resource_type: "document",
+        allow_local_helper: false,
+    });
+    if mutation_post.allowed
+        || mutation_post.reason != "blocked_mutation"
+        || mutation_post.matched.is_empty()
+    {
+        return Err(format!(
+            "POST mutante deveria ser blocked_mutation: {mutation_post:?}"
+        ));
+    }
+    coverage.pje_blocked_mutation += 1;
 
     // Mascaramento local de sigilo.
     let _ = secrecy::looks_like_secrecy_signal(text);
@@ -868,7 +1036,12 @@ fn check_judicial(text: &str, html: &str, value: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn check_ui_render(text: &str, screen_index: usize, dark: bool) -> Result<(), String> {
+fn check_ui_render(
+    text: &str,
+    screen_index: usize,
+    dark: bool,
+    coverage: &mut Coverage,
+) -> Result<(), String> {
     let screens = Screen::all();
     let app = App {
         screen: screens[screen_index % screens.len()],
@@ -899,6 +1072,7 @@ fn check_ui_render(text: &str, screen_index: usize, dark: bool) -> Result<(), St
     if render_app(&app) != html {
         return Err("render não determinístico".into());
     }
+    coverage.ui_rendered += 1;
 
     // NEW_INSTALL é sucesso de instalação nova, não estado degradado.
     let mut new_install = App::default();

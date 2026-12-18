@@ -111,7 +111,42 @@ fn render_todas_as_telas_e_estados_sem_panico() {
                 }
                 let html = render_app(&app);
                 assert!(html.contains("id=\"appMain\""), "tela {screen:?} sem main");
-                assert!(html.contains(&format!("data-screen=\"{}\"", screen_data_key(screen))));
+                // A tela ativa precisa estar marcada na navegação e o conteúdo
+                // principal precisa ser o da tela (não apenas o shell).
+                let key = screen_data_key(screen);
+                let nav_start = html
+                    .find(&format!("id=\"nav-{key}\""))
+                    .unwrap_or_else(|| panic!("botão de navegação ausente para {screen:?}"));
+                let nav_end = nav_start
+                    + html[nav_start..]
+                        .find('>')
+                        .unwrap_or_else(|| panic!("botão sem fechamento para {screen:?}"));
+                let nav_button = &html[nav_start..=nav_end];
+                assert!(
+                    nav_button.contains("aria-current=\"page\""),
+                    "tela {screen:?} não está ativa: {nav_button}"
+                );
+                let title = match screen {
+                    Screen::Dashboard => "Dashboard",
+                    Screen::Processos => "Processos",
+                    Screen::Publicacoes => "Publicações",
+                    Screen::Tarefas => "Tarefas",
+                    Screen::Agenda => "Agenda",
+                    Screen::Contatos => "Contatos",
+                    Screen::Calculos => "Cálculos",
+                    Screen::Integracoes => "Integrações e fontes",
+                };
+                assert!(
+                    html.contains(&format!(
+                        "<h1 id=\"page-title\" tabindex=\"-1\">{title}</h1>"
+                    )),
+                    "conteúdo principal de {screen:?} ausente ({title})"
+                );
+                assert_eq!(
+                    html.matches("class=\"nav-item is-active\"").count(),
+                    1,
+                    "deve haver exatamente uma tela ativa na navegação"
+                );
                 assert!(html.contains(&format!("theme-{}", theme.as_str())));
             }
         }

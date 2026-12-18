@@ -22,7 +22,9 @@ use atrium_core::entities::{Processo, Publicacao};
 use atrium_core::privacy::{can_access_publication, pending_publications_for};
 use atrium_core::roles::UserAccess;
 use atrium_core::search::{search_state, SearchOptions};
-use atrium_core::state::{sanitize_state, sanitize_value, validate_state, AppState};
+use atrium_core::state::{
+    find_dangerous_key, sanitize_state, sanitize_value, validate_state, AppState,
+};
 use atrium_judicial::datajud::parse_datajud_record;
 use atrium_judicial::djen::parse_djen_item;
 use atrium_qa::StaticFixture;
@@ -270,7 +272,7 @@ fn run() -> Result<(), String> {
         }],
     });
     let datajud_record = json!({
-        "numeroProcesso": "000000120248210001",
+        "numeroProcesso": cnj_text,
         "tribunal": "TJRS",
         "grau": "G1",
         "dataAjuizamento": "2024-01-10T10:00:00.000Z",
@@ -378,19 +380,62 @@ fn run() -> Result<(), String> {
 
     // --- Frente QA 2: core, storage, cálculos, judicial e UI ---
 
+    // Fixtures novas validadas antes de medir: um benchmark nunca deve
+    // cronometrar um caminho de erro silencioso.
+    assert!(
+        find_dangerous_key(&sanitize_value(&messy_state), "").is_none(),
+        "sanitize_value precisa remover as chaves perigosas da fixture"
+    );
+    assert!(
+        find_dangerous_key(&sanitize_state(&messy_state), "").is_none(),
+        "sanitize_state precisa remover as chaves perigosas da fixture"
+    );
+    assert_eq!(
+        sanitize_state(&sanitize_state(&messy_state)),
+        sanitize_state(&messy_state),
+        "sanitize_state precisa ser idempotente na fixture"
+    );
+    assert_eq!(
+        pending_publications_for(&privacy_state, &ana, &[], 0),
+        1,
+        "ana só enxerga a própria publicação particular"
+    );
+    assert!(can_access_publication(
+        &ana,
+        &privacy_publication,
+        &[],
+        &[],
+        0
+    ));
+    assert!(!search_state(&searchable_state, "cliente", &search_options).is_empty());
+    assert!(core_cnj::describe(cnj_text).is_some());
+    assert_eq!(core_cnj::format_cnj(cnj_text), cnj_text);
+    assert!(calc_calendar::add_days("2026-01-30", 45).is_ok());
+    assert!(calc_calendar::derive_publication_date("2026-01-02")
+        .published_at
+        .is_some());
+    assert!(fator_previdenciario("feminino", 60.0, 360, Some("24")).is_ok());
+    assert!(WorkspacePaths::resolve(&workspace_dir, "ws-default").is_ok());
+    assert!(run_state_migrations(&valid_state, "3.5.1", "2026-01-01T00:00:00.000Z").is_ok());
+    assert!(decrypt_encrypted_backup(&key, &backup, Some("ws-default")).is_ok());
+    assert!(EncryptedBackup::parse_json(&backup_json).is_ok());
+    assert!(parse_djen_item(&djen_item).is_ok());
+    assert!(parse_datajud_record(&datajud_record, None).is_ok());
+    assert!(render_app(&ui_app).contains("Dashboard"));
+
     results.push(measure(iterations, warmup, "core_sanitize_value", || {
         sanitize_value(&messy_state)
     }));
     results.push(measure(iterations, warmup, "core_sanitize_state", || {
         sanitize_state(&messy_state)
     }));
-    results.push(measure(
+    results.push(measure_ok(
         iterations,
         warmup,
         "core_validate_state_ok",
-        || validate_state(&valid_state, Some(12)).is_ok(),
+        || validate_state(&valid_state, Some(12)),
     ));
-    results.push(measure(
+    results.push(measure_true(
         iterations,
         warmup,
         "core_validate_state_future",
@@ -405,24 +450,35 @@ fn run() -> Result<(), String> {
         iterations,
         warmup,
         "core_privacy_pending_count",
-        || pending_publications_for(&privacy_state, &ana, &[], 0),
+        || {
+            let count = pending_publications_for(&privacy_state, &ana, &[], 0);
+            assert_eq!(count, 1, "contagem de pendências particulares");
+            count
+        },
     ));
-    results.push(measure(
+    results.push(measure_true(
         iterations,
         warmup,
         "core_privacy_can_access_private",
         || can_access_publication(&ana, &privacy_publication, &[], &[], 0),
     ));
     results.push(measure(iterations, warmup, "core_search_state", || {
-        search_state(&searchable_state, "cliente", &search_options)
+        let found = search_state(&searchable_state, "cliente", &search_options);
+        assert!(
+            !found.is_empty(),
+            "busca precisa encontrar o cliente sintético"
+        );
+        found
     }));
     results.push(measure(iterations, warmup, "core_cnj_describe", || {
-        core_cnj::describe(cnj_text)
+        let described = core_cnj::describe(cnj_text);
+        assert!(described.is_some(), "CNJ da fixture precisa descrever");
+        described
     }));
     results.push(measure(iterations, warmup, "core_cnj_format", || {
         core_cnj::format_cnj(cnj_text)
     }));
-    results.push(measure(
+    results.push(measure_ok(
         iterations,
         warmup,
         "calc_calendar_add_days",
@@ -432,49 +488,53 @@ fn run() -> Result<(), String> {
         iterations,
         warmup,
         "calc_publication_derive",
-        || calc_calendar::derive_publication_date("2026-01-02"),
+        || {
+            let derivation = calc_calendar::derive_publication_date("2026-01-02");
+            assert!(derivation.published_at.is_some());
+            derivation
+        },
     ));
-    results.push(measure(
+    results.push(measure_ok(
         iterations,
         warmup,
         "calc_fator_previdenciario",
-        || fator_previdenciario("feminino", 60.0, 360, Some("24")).is_ok(),
+        || fator_previdenciario("feminino", 60.0, 360, Some("24")),
     ));
-    results.push(measure(
+    results.push(measure_ok(
         iterations,
         warmup,
         "storage_workspace_resolve",
-        || WorkspacePaths::resolve(&workspace_dir, "ws-default").is_ok(),
+        || WorkspacePaths::resolve(&workspace_dir, "ws-default"),
     ));
-    results.push(measure(
+    results.push(measure_ok(
         iterations,
         warmup,
         "storage_migration_noop",
-        || run_state_migrations(&valid_state, "3.5.1", "2026-01-01T00:00:00.000Z").is_ok(),
+        || run_state_migrations(&valid_state, "3.5.1", "2026-01-01T00:00:00.000Z"),
     ));
-    results.push(measure(
+    results.push(measure_ok(
         iterations,
         warmup,
         "storage_backup_decrypt_1kib",
-        || decrypt_encrypted_backup(&key, &backup, Some("ws-default")).is_ok(),
+        || decrypt_encrypted_backup(&key, &backup, Some("ws-default")),
     ));
-    results.push(measure(
+    results.push(measure_ok(
         iterations,
         warmup,
         "storage_backup_parse_json",
-        || EncryptedBackup::parse_json(&backup_json).is_ok(),
+        || EncryptedBackup::parse_json(&backup_json),
     ));
-    results.push(measure(
+    results.push(measure_ok(
         iterations,
         warmup,
         "judicial_djen_parse_item",
-        || parse_djen_item(&djen_item).is_ok(),
+        || parse_djen_item(&djen_item),
     ));
-    results.push(measure(
+    results.push(measure_ok(
         iterations,
         warmup,
         "judicial_datajud_parse_record",
-        || parse_datajud_record(&datajud_record, None).is_ok(),
+        || parse_datajud_record(&datajud_record, None),
     ));
     results.push(measure(iterations, warmup, "ui_render_dashboard", || {
         render_app(&ui_app)
@@ -498,6 +558,62 @@ where
     let started = Instant::now();
     for _ in 0..iterations {
         black_box(operation());
+    }
+    BenchResult {
+        name,
+        iterations,
+        total: started.elapsed(),
+    }
+}
+
+/// Como [`measure`], mas falha com diagnóstico se a operação devolver `Err`
+/// (nenhum benchmark pode cronometrar um caminho de erro mascarado).
+fn measure_ok<T, E, F>(
+    iterations: u64,
+    warmup: u64,
+    name: &'static str,
+    mut operation: F,
+) -> BenchResult
+where
+    F: FnMut() -> Result<T, E>,
+    E: std::fmt::Debug,
+{
+    fn check<T, E: std::fmt::Debug>(name: &str, result: Result<T, E>) -> T {
+        match result {
+            Ok(value) => value,
+            Err(error) => panic!("qa-bench: {name} devolveu erro: {error:?}"),
+        }
+    }
+    for _ in 0..warmup {
+        black_box(check(name, operation()));
+    }
+    let started = Instant::now();
+    for _ in 0..iterations {
+        black_box(check(name, operation()));
+    }
+    BenchResult {
+        name,
+        iterations,
+        total: started.elapsed(),
+    }
+}
+
+/// Como [`measure`], mas falha se a operação devolver `false`.
+fn measure_true<F>(
+    iterations: u64,
+    warmup: u64,
+    name: &'static str,
+    mut operation: F,
+) -> BenchResult
+where
+    F: FnMut() -> bool,
+{
+    for _ in 0..warmup {
+        assert!(operation(), "qa-bench: {name} devolveu false");
+    }
+    let started = Instant::now();
+    for _ in 0..iterations {
+        assert!(operation(), "qa-bench: {name} devolveu false");
     }
     BenchResult {
         name,

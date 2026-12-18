@@ -65,6 +65,9 @@ fn init_new_install_save_e_ready_sem_lost_update() {
     assert_eq!(first.schema_version, 12);
     assert_eq!(first.data_version, 12);
     assert_eq!(first.revision.len(), 24);
+    let health = store.health().expect("saúde após gravação");
+    assert_eq!(health.store_status(), "READY");
+    assert_eq!(health.store_integrity(), "ok");
 
     let loaded = store.load().expect("leitura").expect("estado gravado");
     assert_eq!(loaded.revision, first.revision);
@@ -167,7 +170,12 @@ fn backup_cria_restaura_e_recusa_adulterado_sem_corromper_estado() {
         "snapshot pré-restauração"
     );
     assert_ne!(restored.revision, second.revision);
-    let loaded = store.load().expect("leitura").expect("restaurado");
+    // Um novo StateStore no mesmo diretório relê o estado restaurado do disco.
+    let reopened = open_store(directory.path());
+    let loaded = reopened
+        .load()
+        .expect("leitura reaberta")
+        .expect("restaurado");
     assert_eq!(loaded.state["settings"]["officeName"], "estado-a");
 
     // Backup adulterado (ciphertext) é recusado e o estado vigente permanece.
