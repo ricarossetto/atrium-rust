@@ -153,8 +153,13 @@ dependencies = [
 name = "atrium-qa"
 version = "0.1.0"
 dependencies = [
+ "atrium-calculos",
+ "atrium-core",
+ "atrium-judicial",
  "atrium-security",
  "atrium-server",
+ "atrium-storage",
+ "atrium-ui",
  "axum",
  "proptest",
  "serde_json",

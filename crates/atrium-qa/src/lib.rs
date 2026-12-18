@@ -4,7 +4,9 @@
 //! Este crate complementa (não substitui) os testes de cada crate: aqui ficam
 //! testes de propriedades com `proptest`, um harness de fuzz determinístico
 //! (sem `libfuzzer`) e microbenchmarks com `std::time::Instant`. Só APIs
-//! públicas de `atrium-security` e `atrium-server` são usadas.
+//! públicas de `atrium-security`, `atrium-server`, `atrium-core`,
+//! `atrium-storage`, `atrium-calculos`, `atrium-judicial` e `atrium-ui` são
+//! usadas, sempre com dados sintéticos.
 //!
 //! Documentação de uso, cobertura e lacunas: `crates/atrium-qa/README.md`.
 

@@ -6,7 +6,7 @@
 //! ```
 //!
 //! Cada iteração gera uma entrada sintética a partir de um RNG determinístico
-//! e verifica invariantes de três seções:
+//! e verifica invariantes de oito seções:
 //!
 //! - `aes-gcm/json`: roundtrip AES-256-GCM, determinismo de nonce explícito,
 //!   unicidade de nonce de produção, rejeição de payload adulterado/truncado e
@@ -15,24 +15,66 @@
 //!   adversariais (`..`, `%2e`, `%2f`, backslash, NUL, segmentos ocultos,
 //!   extensões sensíveis, caminhos longos) nunca sai da raiz/allowlist;
 //! - `tokens-schema`: revisões/ETags/base64url e validação de schema
-//!   (`schemaVersion` > 12 deve virar `FutureSchema`).
+//!   (`schemaVersion` > 12 deve virar `FutureSchema`);
+//! - `core-json`: CNJ com texto arbitrário, sanitização/validação de estado JSON
+//!   arbitrário (schema futuro recusado, nenhuma chave perigosa sobrevive),
+//!   mascaramento de segredo e busca determinística;
+//! - `storage-backup`: nomes de workspace/arquivo e JSON arbitrários,
+//!   cria/decifra/adultera backup, migração sempre produzindo schema 12 válido;
+//! - `calculos-parse`: decimal parse/format roundtrip, calendário e fator
+//!   previdenciário (alfa por sexo, sem acréscimo de 5 anos);
+//! - `judicial-parsers`: parsers/normalizadores judiciais (texto/HTML/JSON,
+//!   CNJ, datas, DJEN, DataJud, eproc, Domicílio, PJe) sem pânico; Domicílio
+//!   nunca converte ciência em prazo; guard PJe nega POST mutante;
+//! - `ui-render`: renderização de todas as telas com texto arbitrário escapado,
+//!   NEW_INSTALL como sucesso e nenhum `<script>` injetado.
 //!
-//! Em falha o harness imprime seed, iteração, seção, entrada e motivo, e sai
-//! com código diferente de zero.
+//! Em falha ou pânico o harness imprime seed, iteração, seção, entrada e
+//! motivo, e sai com código diferente de zero. O resumo final inclui
+//! contadores de cobertura que provam que as invariantes condicionais foram
+//! alcançadas.
 
 use std::collections::HashSet;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::process::ExitCode;
 
+use atrium_calculos::calendar as calc_calendar;
+use atrium_calculos::decimal as calc_decimal;
+use atrium_calculos::retorno::fator_previdenciario;
+use atrium_core::cnj as core_cnj;
+use atrium_core::privacy::{mask_secret_value, SEGREDO_PLACEHOLDER};
+use atrium_core::search::{search_state, SearchOptions};
+use atrium_core::state::{find_dangerous_key, sanitize_state, sanitize_value, validate_state};
+use atrium_core::{AppState, CoreError};
+use atrium_judicial::{
+    cnj as jud_cnj, datajud, dates as jud_dates, djen, domicilio, eproc, pje, secrecy,
+    text as jud_text,
+};
 use atrium_qa::{corpus, DeterministicRng, StaticFixture};
 use atrium_security::{
-    base64_decode, base64_encode, base64url_decode, base64url_encode, decrypt_bytes, encrypt_bytes,
-    encrypt_with_nonce, etag_matches, principal_tag, state_etag, AesGcmPayload, EncryptedBackup,
-    EncryptionKey, LegacyTenantStateEnvelope, Revision, SecurityError, StateEnvelope,
-    VersionedEnvelope,
+    base64_decode, base64_encode, base64url_decode, base64url_encode, create_encrypted_backup,
+    decrypt_bytes, decrypt_encrypted_backup, encrypt_bytes, encrypt_with_nonce, etag_matches,
+    principal_tag, state_etag, AesGcmPayload, BackupMetadata, EncryptedBackup, EncryptionKey,
+    LegacyTenantStateEnvelope, Revision, SecurityError, StateEnvelope, VersionedEnvelope,
 };
 use atrium_server::ports::{SchemaVersionValidator, StateValidationError, StateValidator};
-use serde_json::Value;
+use atrium_storage::migrations::run_state_migrations;
+use atrium_storage::workspace::{validate_file_name, validate_workspace_id, WorkspacePaths};
+use atrium_ui::api::StateSummary;
+use atrium_ui::render::{escape_html, render_app};
+use atrium_ui::state::{App, LoadState, Screen, Theme};
+use serde_json::{json, Value};
+
+const SECTION_NAMES: [&str; 8] = [
+    "aes-gcm/json",
+    "static-path",
+    "tokens-schema",
+    "core-json",
+    "storage-backup",
+    "calculos-parse",
+    "judicial-parsers",
+    "ui-render",
+];
 
 /// Entrada sintética de uma iteração, com `Debug` para o relatório de falha.
 #[derive(Debug, Clone)]
@@ -51,6 +93,35 @@ enum FuzzCase {
         principal: String,
         schema: Value,
     },
+    CoreJson {
+        json_text: String,
+        query: String,
+    },
+    StorageBackup {
+        key: [u8; 32],
+        state_text: String,
+        tamper_index: usize,
+        workspace_id: String,
+        file_name: String,
+    },
+    CalculosParse {
+        text: String,
+        other: String,
+        days: i64,
+        sexo: String,
+        expectativa: String,
+    },
+    JudicialParsers {
+        text: String,
+        html: String,
+        json: Value,
+        pje_method_index: usize,
+    },
+    UiRender {
+        text: String,
+        screen_index: usize,
+        dark: bool,
+    },
 }
 
 impl FuzzCase {
@@ -59,14 +130,46 @@ impl FuzzCase {
             Self::AesGcm { .. } => 0,
             Self::StaticPath { .. } => 1,
             Self::TokensSchema { .. } => 2,
+            Self::CoreJson { .. } => 3,
+            Self::StorageBackup { .. } => 4,
+            Self::CalculosParse { .. } => 5,
+            Self::JudicialParsers { .. } => 6,
+            Self::UiRender { .. } => 7,
         }
     }
 
     fn section_name(&self) -> &'static str {
-        match self {
-            Self::AesGcm { .. } => "aes-gcm/json",
-            Self::StaticPath { .. } => "static-path",
-            Self::TokensSchema { .. } => "tokens-schema",
+        SECTION_NAMES[self.section_index()]
+    }
+}
+
+/// Contadores de invariantes efetivamente alcançadas, impressos no resumo.
+/// Provam que os blocos condicionais do fuzz não são código morto.
+#[derive(Debug, Default)]
+struct Coverage {
+    fator_previdenciario_ok: u64,
+    mask_secret_checked: u64,
+    workspace_path_rejected: u64,
+    file_name_rejected: u64,
+    backup_tamper_rejected: u64,
+    pje_get_allowed: u64,
+    pje_blocked_mutation: u64,
+    ui_rendered: u64,
+}
+
+impl Coverage {
+    fn print(&self) {
+        for (name, value) in [
+            ("fator_previdenciario_ok", self.fator_previdenciario_ok),
+            ("mask_secret_checked", self.mask_secret_checked),
+            ("workspace_path_rejected", self.workspace_path_rejected),
+            ("file_name_rejected", self.file_name_rejected),
+            ("backup_tamper_rejected", self.backup_tamper_rejected),
+            ("pje_get_allowed", self.pje_get_allowed),
+            ("pje_blocked_mutation", self.pje_blocked_mutation),
+            ("ui_rendered", self.ui_rendered),
+        ] {
+            println!("  cobertura {name}: {value}");
         }
     }
 }
@@ -132,11 +235,14 @@ fn run() -> Result<(), String> {
     let fixture = StaticFixture::new()
         .map_err(|error| format!("não foi possível criar a fixture de estáticos: {error}"))?;
     let mut rng = DeterministicRng::new(args.seed);
-    let mut counts = [0u64; 3];
+    let mut counts = [0u64; 8];
+    let mut coverage = Coverage::default();
     for iteration in 0..args.iterations {
         let case = next_case(&mut rng);
         let section = case.section_index();
-        let outcome = catch_unwind(AssertUnwindSafe(|| check_case(&case, &fixture)));
+        let outcome = catch_unwind(AssertUnwindSafe(|| {
+            check_case(&case, &fixture, &mut coverage)
+        }));
         match outcome {
             Ok(Ok(())) => counts[section] += 1,
             Ok(Err(reason)) => {
@@ -146,26 +252,38 @@ fn run() -> Result<(), String> {
                     case.section_name()
                 ));
             }
-            Err(_) => {
+            Err(payload) => {
                 return Err(format!(
-                    "pânico: seed={} iteracao={iteration} secao={} entrada={case:?}",
+                    "pânico: seed={} iteracao={iteration} secao={} entrada={case:?} motivo={}",
                     args.seed,
-                    case.section_name()
+                    case.section_name(),
+                    panic_message(payload)
                 ));
             }
         }
     }
     println!("qa-fuzz: concluído sem falhas");
     println!("  seed={} iterações={}", args.seed, args.iterations);
-    println!("  aes-gcm/json: {}", counts[0]);
-    println!("  static-path: {}", counts[1]);
-    println!("  tokens-schema: {}", counts[2]);
+    for (index, name) in SECTION_NAMES.iter().enumerate() {
+        println!("  {name}: {}", counts[index]);
+    }
+    coverage.print();
     Ok(())
+}
+
+fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "pânico sem mensagem textual".to_string()
+    }
 }
 
 fn next_case(rng: &mut DeterministicRng) -> FuzzCase {
     match rng.below(100) {
-        0..=43 => {
+        0..=19 => {
             let mut key = [0u8; 32];
             key.copy_from_slice(&rng.bytes(32));
             let mut nonce = [0u8; 12];
@@ -183,14 +301,14 @@ fn next_case(rng: &mut DeterministicRng) -> FuzzCase {
                 json_text: corpus::json_like_text(rng),
             }
         }
-        44..=78 => FuzzCase::StaticPath {
+        20..=34 => FuzzCase::StaticPath {
             raw: if rng.coin() {
                 corpus::adversarial_path(rng)
             } else {
                 corpus::random_path_chars(rng, 120)
             },
         },
-        _ => {
+        35..=44 => {
             let text = match rng.index(4) {
                 0 => {
                     let len = rng.index(32);
@@ -213,10 +331,59 @@ fn next_case(rng: &mut DeterministicRng) -> FuzzCase {
                 schema: corpus::random_schema_value(rng),
             }
         }
+        45..=59 => FuzzCase::CoreJson {
+            json_text: if rng.coin() {
+                corpus::json_like_text(rng)
+            } else {
+                corpus::random_json_value(rng, 3).to_string()
+            },
+            query: corpus::random_text(rng, 40),
+        },
+        60..=69 => {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&rng.bytes(32));
+            FuzzCase::StorageBackup {
+                key,
+                state_text: if rng.coin() {
+                    corpus::json_like_text(rng)
+                } else {
+                    corpus::random_json_value(rng, 2).to_string()
+                },
+                tamper_index: rng.index(64),
+                workspace_id: corpus::random_workspace_id(rng),
+                file_name: corpus::random_file_name(rng),
+            }
+        }
+        70..=79 => FuzzCase::CalculosParse {
+            text: corpus::random_text(rng, 24),
+            other: corpus::random_text(rng, 16),
+            days: rng.below(2001) as i64 - 1000,
+            sexo: ["masculino", "feminino"][rng.index(2)].to_string(),
+            expectativa: format!("{}.5", 20 + rng.below(10)),
+        },
+        80..=91 => FuzzCase::JudicialParsers {
+            text: corpus::random_text(rng, 48),
+            html: if rng.coin() {
+                corpus::random_text(rng, 96)
+            } else {
+                "<html><body><p>texto</p><script>x</script></body></html>".to_string()
+            },
+            json: corpus::random_json_value(rng, 3),
+            pje_method_index: rng.index(5),
+        },
+        _ => FuzzCase::UiRender {
+            text: corpus::random_text(rng, 32),
+            screen_index: rng.index(8),
+            dark: rng.coin(),
+        },
     }
 }
 
-fn check_case(case: &FuzzCase, fixture: &StaticFixture) -> Result<(), String> {
+fn check_case(
+    case: &FuzzCase,
+    fixture: &StaticFixture,
+    coverage: &mut Coverage,
+) -> Result<(), String> {
     match case {
         FuzzCase::AesGcm {
             key,
@@ -230,6 +397,39 @@ fn check_case(case: &FuzzCase, fixture: &StaticFixture) -> Result<(), String> {
             principal,
             schema,
         } => check_tokens_schema(text, principal, schema),
+        FuzzCase::CoreJson { json_text, query } => check_core_json(json_text, query, coverage),
+        FuzzCase::StorageBackup {
+            key,
+            state_text,
+            tamper_index,
+            workspace_id,
+            file_name,
+        } => check_storage_backup(
+            key,
+            state_text,
+            *tamper_index,
+            workspace_id,
+            file_name,
+            coverage,
+        ),
+        FuzzCase::CalculosParse {
+            text,
+            other,
+            days,
+            sexo,
+            expectativa,
+        } => check_calculos(text, other, *days, sexo, expectativa, coverage),
+        FuzzCase::JudicialParsers {
+            text,
+            html,
+            json,
+            pje_method_index,
+        } => check_judicial(text, html, json, *pje_method_index, coverage),
+        FuzzCase::UiRender {
+            text,
+            screen_index,
+            dark,
+        } => check_ui_render(text, *screen_index, *dark, coverage),
     }
 }
 
@@ -444,6 +644,450 @@ fn check_tokens_schema(text: &str, principal: &str, schema: &Value) -> Result<()
         Err(StateValidationError::Invalid(message)) => {
             return Err(format!("validador de referência recusou: {message}"));
         }
+    }
+    Ok(())
+}
+
+fn check_core_json(json_text: &str, query: &str, coverage: &mut Coverage) -> Result<(), String> {
+    // CNJ com texto arbitrário: formatação preserva os dígitos e nada panica.
+    let formatted = core_cnj::format_cnj(query);
+    if core_cnj::clean_cnj(&formatted) != core_cnj::clean_cnj(query) {
+        return Err("CNJ: formatação alterou os dígitos".into());
+    }
+    let _ = core_cnj::describe(query);
+    let _ = core_cnj::suggest_correction(query);
+    let _ = core_cnj::compute_check_digits(query);
+    let _ = core_cnj::normalize_origin_numbers(&[query.to_string()]);
+
+    let Ok(value) = serde_json::from_str::<Value>(json_text) else {
+        return Ok(());
+    };
+    let sanitized = sanitize_value(&value);
+    if find_dangerous_key(&sanitized, "").is_some() {
+        return Err("sanitize_value deixou chave perigosa".into());
+    }
+    if sanitize_value(&sanitized) != sanitized {
+        return Err("sanitize_value não é idempotente".into());
+    }
+    let state_clean = sanitize_state(&value);
+    if find_dangerous_key(&state_clean, "").is_some() {
+        return Err("sanitize_state deixou chave perigosa".into());
+    }
+    match validate_state(&value, None) {
+        Ok(validated) => {
+            if validated.schema_version > 12 {
+                return Err(format!(
+                    "validate_state aceitou schema futuro {}",
+                    validated.schema_version
+                ));
+            }
+            let _ = AppState::from_value(&value);
+        }
+        Err(CoreError::FutureSchema { found, current }) => {
+            if found <= 12 || current != 12 {
+                return Err(format!(
+                    "FutureSchema inconsistente: found={found} current={current}"
+                ));
+            }
+        }
+        Err(_) => {}
+    }
+    let _ = mask_secret_value(&value);
+    // Máscara de segredo: conteúdo sensível vira placeholder e metadados
+    // seguros (número do processo) permanecem visíveis.
+    let secret_record = json!({
+        "client": "Fulano Sintético",
+        "process": "0000001-00.2024.8.21.0001",
+        "text": "conversa sigilosa",
+    });
+    let masked = mask_secret_value(&secret_record);
+    if masked["client"] != Value::String(SEGREDO_PLACEHOLDER.to_string())
+        || masked["text"] != Value::String(SEGREDO_PLACEHOLDER.to_string())
+    {
+        return Err("mask_secret_value não mascarou conteúdo sensível".into());
+    }
+    if masked["process"] != json!("0000001-00.2024.8.21.0001") {
+        return Err("mask_secret_value alterou metadado seguro (processo)".into());
+    }
+    let masked_text = masked.to_string();
+    if masked_text.contains("Fulano Sintético") || masked_text.contains("conversa sigilosa") {
+        return Err("mask_secret_value preservou o conteúdo sensível".into());
+    }
+    coverage.mask_secret_checked += 1;
+
+    // Busca determinística com estado padrão e consulta arbitrária.
+    let state = AppState::default();
+    let options = SearchOptions::default();
+    let first = search_state(&state, query, &options);
+    let second = search_state(&state, query, &options);
+    if first != second {
+        return Err("busca não determinística".into());
+    }
+    Ok(())
+}
+
+fn check_storage_backup(
+    key_bytes: &[u8; 32],
+    state_text: &str,
+    tamper_index: usize,
+    workspace_id: &str,
+    file_name: &str,
+    coverage: &mut Coverage,
+) -> Result<(), String> {
+    let key = EncryptionKey::from_bytes(*key_bytes);
+
+    // Nomes arbitrários: o contrato é rejeitar vazio, `.`/`..`, separadores e
+    // NUL, e aceitar o resto. A validação nunca panica.
+    let expected_file_invalid = file_name.is_empty()
+        || file_name == "."
+        || file_name == ".."
+        || file_name.contains('/')
+        || file_name.contains('\\')
+        || file_name.contains('\0');
+    let file_result = validate_file_name(file_name);
+    if file_result.is_ok() == expected_file_invalid {
+        return Err(format!(
+            "validate_file_name divergiu do contrato para {file_name:?}"
+        ));
+    }
+    if file_result.is_err() {
+        coverage.file_name_rejected += 1;
+    }
+
+    // Workspace: resolução e validação pública precisam concordar (travessia
+    // é recusada pelo validador).
+    let base = std::env::temp_dir().join("atrium-qa-fuzz");
+    let resolved = WorkspacePaths::resolve(&base, workspace_id);
+    let validated = validate_workspace_id(workspace_id);
+    if resolved.is_ok() != validated.is_ok() {
+        return Err(format!(
+            "WorkspacePaths::resolve divergiu de validate_workspace_id para {workspace_id:?}"
+        ));
+    }
+    if resolved.is_err() {
+        coverage.workspace_path_rejected += 1;
+    }
+
+    // JSON arbitrário como backup/envelope: parsing e decrypt nunca panicam.
+    if let Ok(backup) = EncryptedBackup::parse_json(state_text) {
+        let _ = decrypt_encrypted_backup(&key, &backup, Some("ws-default"));
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(state_text) {
+        if let Ok(outcome) = run_state_migrations(&value, "3.5.1", "2026-01-01T00:00:00.000Z") {
+            if outcome.to_version != 12 {
+                return Err(format!(
+                    "migração terminou no schema {} em vez de 12",
+                    outcome.to_version
+                ));
+            }
+            atrium_core::state::validate_state_current(&outcome.state)
+                .map_err(|error| format!("migração produziu estado inválido: {error}"))?;
+        }
+    }
+
+    // Backup sintético: roundtrip, checksum e adulteração.
+    let plaintext = br#"{"schemaVersion":12,"processes":[],"settings":{}}"#;
+    let backup = create_encrypted_backup(
+        &key,
+        plaintext,
+        BackupMetadata {
+            created_at: "2026-01-01T00:00:00.000Z".to_string(),
+            created_by: "qa-fuzz".to_string(),
+            app_version: "3.5.1".to_string(),
+            workspace_id: "ws-default".to_string(),
+            purpose: None,
+            source_revision: None,
+        },
+    )
+    .map_err(|error| format!("criação de backup falhou: {error}"))?;
+    let opened = decrypt_encrypted_backup(&key, &backup, Some("ws-default"))
+        .map_err(|error| format!("backup não decifrou: {error}"))?;
+    if opened != plaintext {
+        return Err("roundtrip do backup divergiu".into());
+    }
+    let mut bad_checksum = backup.clone();
+    bad_checksum.checksum = Some("0".repeat(64));
+    if decrypt_encrypted_backup(&key, &bad_checksum, Some("ws-default")).is_ok() {
+        return Err("abriu backup com checksum adulterado".into());
+    }
+    let mut tampered = backup.clone();
+    let mut ciphertext = base64_decode(&tampered.encrypted_state.ciphertext)
+        .map_err(|error| format!("ciphertext do backup inválido: {error}"))?;
+    if !ciphertext.is_empty() {
+        let index = tamper_index % ciphertext.len();
+        ciphertext[index] ^= 0x01;
+        tampered.encrypted_state.ciphertext = base64_encode(&ciphertext);
+        if decrypt_encrypted_backup(&key, &tampered, Some("ws-default")).is_ok() {
+            return Err("abriu backup com ciphertext adulterado".into());
+        }
+        coverage.backup_tamper_rejected += 1;
+    }
+    if decrypt_encrypted_backup(&key, &backup, Some("ws-outro")).is_ok() {
+        return Err("abriu backup com workspace divergente".into());
+    }
+    Ok(())
+}
+
+fn check_calculos(
+    text: &str,
+    other: &str,
+    days: i64,
+    sexo: &str,
+    expectativa: &str,
+    coverage: &mut Coverage,
+) -> Result<(), String> {
+    if let Ok(value) = calc_decimal::parse_dec(text) {
+        let full = value
+            .to_fixed_string(18, calc_decimal::RoundingMode::HalfUp)
+            .map_err(|error| format!("formatação decimal falhou: {error}"))?;
+        let reparsed = calc_decimal::parse_dec(&full)
+            .map_err(|error| format!("reparse decimal falhou: {error}"))?;
+        if !value.eq_dec(&reparsed) {
+            return Err("decimal não reparseia para o mesmo valor".into());
+        }
+        let _ = value.format_br(2, calc_decimal::RoundingMode::HalfUp);
+    }
+
+    let _ = calc_calendar::parts_from_iso(text, "data");
+    let _ = calc_calendar::month_of(text);
+    let _ = calc_calendar::add_days(text, days);
+    let _ = calc_calendar::add_years(text, days);
+    let _ = calc_calendar::days_between(text, other);
+    let _ = calc_calendar::days_in_month(text);
+    let _ = calc_calendar::month_fractions(text, other);
+    let _ = calc_calendar::periods_in_range(text, other);
+    let _ = calc_calendar::previous_periods_between(text, other);
+    let _ = calc_calendar::is_weekend(text);
+    let _ = calc_calendar::is_national_holiday(text);
+    let _ = calc_calendar::is_business_day(text);
+    let _ = calc_calendar::next_business_day(text);
+    let _ = calc_calendar::derive_publication_date(text);
+    let _ = calc_calendar::parse_iso_date_lc142(text);
+    let _ = calc_calendar::next_competence_lc142(text);
+    let _ = calc_calendar::add_days_iso_lc142(text, days);
+    let _ = calc_calendar::period_days_30_360(text, other);
+    let pairs = vec![(text.to_string(), other.to_string())];
+    let _ = calc_calendar::merge_periods(&pairs);
+    let _ = calc_calendar::duration_until(&pairs, text);
+    let _ = calc_calendar::salary_days_30_360(&pairs, text);
+    let _ = calc_calendar::covered_competences(&pairs);
+
+    // Entrada sempre válida: garante que o bloco de invariantes é alcançado.
+    let factor = fator_previdenciario(
+        sexo,
+        (days.abs() % 110) as f64,
+        days.abs() % 1200,
+        Some(expectativa),
+    )
+    .map_err(|error| format!("fator previdenciário falhou com entrada válida: {error}"))?;
+    if factor.alfa != "0.26" && factor.alfa != "0.31" {
+        return Err(format!("alfa inesperado: {}", factor.alfa));
+    }
+    if factor.acrescimo_mulher_anos != 0.0 {
+        return Err("acréscimo artificial de 5 anos reapareceu".into());
+    }
+    if factor.alfa == "0.26" && factor.sexo != "feminino" {
+        return Err("alfa 0.26 aplicado a sexo não feminino".into());
+    }
+    if factor.alfa == "0.31" && factor.sexo != "masculino" {
+        return Err("alfa 0.31 aplicado a sexo não masculino".into());
+    }
+    if factor.tempo_contribuicao_anos != factor.tempo_contribuicao_efetivo_anos {
+        return Err("tempo efetivo difere do tempo de contribuição".into());
+    }
+    coverage.fator_previdenciario_ok += 1;
+    Ok(())
+}
+
+fn check_judicial(
+    text: &str,
+    html: &str,
+    value: &Value,
+    pje_method_index: usize,
+    coverage: &mut Coverage,
+) -> Result<(), String> {
+    // Texto/HTML.
+    let _ = jud_text::html_to_text(html);
+    let _ = jud_text::decode_html_entities(html);
+    let _ = jud_text::clean_html_fragment(html);
+    let _ = jud_text::remove_tagged_blocks(html, &["script", "style"]);
+    let _ = jud_text::folded_chars(text);
+
+    // CNJ: formatação preserva dígitos e descreve quando válido.
+    let formatted = jud_cnj::format_cnj(text);
+    if jud_cnj::clean_cnj(&formatted) != jud_cnj::clean_cnj(text) {
+        return Err("CNJ judicial: formatação alterou dígitos".into());
+    }
+    if jud_cnj::is_valid_cnj(text) && jud_cnj::describe_cnj(text).is_none() {
+        return Err("CNJ válido sem descritor".into());
+    }
+
+    // Datas.
+    let _ = jud_dates::find_br_dates(text);
+    let _ = jud_dates::br_datetime_to_iso(text);
+    let _ = jud_dates::normalize_datetime_to_iso(text);
+    let _ = jud_dates::derive_publication_date(text);
+
+    // DJEN.
+    let _ = djen::parse_djen_item(value);
+    let _ = djen::parse_djen_response(value);
+    let _ = djen::normalize_djen_capture_errors_queue(Some(value));
+    let _ = djen::summarize_djen_capture_errors(Some(value));
+
+    // DataJud.
+    let _ = datajud::parse_datajud_record(value, Some(text));
+    let _ = datajud::parse_datajud_search_response(value, Some(text));
+    let _ = datajud::extract_public_key_from_wiki_html(html);
+    let _ = datajud::normalize_datajud_datetime(text);
+
+    // eproc.
+    let _ = eproc::detect_eproc_captcha(html);
+    let _ = eproc::parse_eproc_public_key_form(html, text);
+    let _ = eproc::extract_process_secrecy(html);
+    let _ = eproc::extract_eproc_access_key(html);
+    let _ = eproc::parse_eproc_case_details(html);
+    let _ = eproc::parse_eproc_parties(html);
+
+    // Domicílio: referência de ciência nunca vira prazo.
+    if let Some(item) = domicilio::normalize_domicilio_comunicacao(value, text) {
+        let serialized = serde_json::to_value(&item)
+            .map_err(|error| format!("serialização do Domicílio falhou: {error}"))?;
+        if serialized.get("deadline").is_some() || serialized.get("fatalDeadline").is_some() {
+            return Err("Domicílio converteu ciência em prazo".into());
+        }
+    }
+    let _ = domicilio::parse_domicilio_central_html(html);
+
+    // Guarda PJe: motivos sempre coerentes e POST mutante nunca permitido.
+    let Some(portal) = pje::PJE_CONFIRMED_PORTALS.first() else {
+        return Err("nenhum portal PJe confirmado".into());
+    };
+    // Entrada arbitrária ainda passa pelo classificador (sem pânico).
+    let _ = pje::classify_pje_request(&pje::PjeRequestInput {
+        method: text,
+        url: text,
+        body: html,
+        portal: Some(portal),
+        resource_type: html,
+        allow_local_helper: false,
+    });
+
+    let Some(origin) = pje::get_allowed_pje_origins(portal).into_iter().next() else {
+        return Err("portal PJe sem origem permitida".into());
+    };
+    let methods = ["GET", "HEAD", "POST", "PUT", "DELETE"];
+    let method = methods[pje_method_index % methods.len()];
+    let url = format!("{origin}/consulta/publica");
+    let verdict = pje::classify_pje_request(&pje::PjeRequestInput {
+        method,
+        url: &url,
+        body: "",
+        portal: Some(portal),
+        resource_type: "document",
+        allow_local_helper: false,
+    });
+    match method {
+        "GET" | "HEAD" => {
+            if !verdict.allowed || verdict.reason != "read_only" {
+                return Err(format!(
+                    "{method} em origem confiável deveria ser read_only: {verdict:?}"
+                ));
+            }
+            coverage.pje_get_allowed += 1;
+        }
+        "POST" => {
+            // POST sem marcador de leitura é default-deny.
+            if verdict.allowed || verdict.reason != "blocked_unknown_mutation_risk" {
+                return Err(format!(
+                    "POST desconhecido deveria ser default-deny: {verdict:?}"
+                ));
+            }
+        }
+        _ => {
+            if verdict.allowed || verdict.reason != "blocked_method" {
+                return Err(format!("{method} deveria ser blocked_method: {verdict:?}"));
+            }
+        }
+    }
+
+    // POST mutante em origem confiável: bloqueado pela detecção de token.
+    let mutation_post = pje::classify_pje_request(&pje::PjeRequestInput {
+        method: "POST",
+        url: &format!("{origin}/painel/consulta"),
+        body: "acao=excluir",
+        portal: Some(portal),
+        resource_type: "document",
+        allow_local_helper: false,
+    });
+    if mutation_post.allowed
+        || mutation_post.reason != "blocked_mutation"
+        || mutation_post.matched.is_empty()
+    {
+        return Err(format!(
+            "POST mutante deveria ser blocked_mutation: {mutation_post:?}"
+        ));
+    }
+    coverage.pje_blocked_mutation += 1;
+
+    // Mascaramento local de sigilo.
+    let _ = secrecy::looks_like_secrecy_signal(text);
+    let _ = secrecy::mask_name_for_secrecy(text);
+    let _ = secrecy::mask_document_for_secrecy(text);
+    Ok(())
+}
+
+fn check_ui_render(
+    text: &str,
+    screen_index: usize,
+    dark: bool,
+    coverage: &mut Coverage,
+) -> Result<(), String> {
+    let screens = Screen::all();
+    let app = App {
+        screen: screens[screen_index % screens.len()],
+        theme: if dark { Theme::Dark } else { Theme::Light },
+        process_query: text.to_string(),
+        publication_query: text.to_string(),
+        task_query: text.to_string(),
+        agenda_query: text.to_string(),
+        contact_query: text.to_string(),
+        notice: Some(text.to_string()),
+        load: LoadState::Error(text.to_string()),
+        api: atrium_ui::api::ApiInfo {
+            detail: Some(text.to_string()),
+            ..atrium_ui::api::ApiInfo::default()
+        },
+        ..App::default()
+    };
+    let html = render_app(&app);
+    if !html.contains("id=\"appMain\"") {
+        return Err("render sem #appMain".into());
+    }
+    if html.contains("<script") {
+        return Err("texto injetado virou tag script".into());
+    }
+    if !text.is_empty() && !html.contains(&escape_html(text)) {
+        return Err("texto injetado não aparece escapado".into());
+    }
+    if render_app(&app) != html {
+        return Err("render não determinístico".into());
+    }
+    coverage.ui_rendered += 1;
+
+    // NEW_INSTALL é sucesso de instalação nova, não estado degradado.
+    let mut new_install = App::default();
+    new_install.api_health_recorded(true);
+    new_install.api_health_details(Some("NEW_INSTALL".into()), Some("ok".into()));
+    new_install.api_state_loaded(StateSummary {
+        state_status: Some("NEW_INSTALL".into()),
+        schema_version: Some(12),
+        ..StateSummary::default()
+    });
+    if !matches!(new_install.load, LoadState::ApiReady) {
+        return Err("NEW_INSTALL não tratado como sucesso".into());
+    }
+    if render_app(&new_install).contains("resposta degradada") {
+        return Err("NEW_INSTALL marcado como degradado".into());
     }
     Ok(())
 }

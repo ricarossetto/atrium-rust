@@ -1,0 +1,292 @@
+//! Testes de propriedades e invariantes de `atrium-ui` no host.
+//!
+//! Cobrem `escape_html`, renderização de todas as telas/estados sem pânico,
+//! escaping de valores sintéticos, NEW_INSTALL como sucesso de instalação nova,
+//! identificação do fallback de demonstração e busca de processos sob segredo
+//! de justiça. Sem DOM e sem rede.
+
+use atrium_ui::api::{parse_health, StateSummary};
+use atrium_ui::model::{DemoData, Process, Publication, Treatment};
+use atrium_ui::render::{escape_html, render_app, screen_data_key};
+use atrium_ui::state::{App, DataSource, LoadState, Screen, Theme};
+use proptest::prelude::*;
+
+fn arb_text() -> impl Strategy<Value = String> {
+    proptest::collection::vec(any::<char>(), 0..=64).prop_map(|chars| chars.into_iter().collect())
+}
+
+/// As 8 telas do escopo Basic mais as administrativas (Acesso/Credenciais).
+fn all_screens() -> Vec<Screen> {
+    Screen::all().into_iter().chain(Screen::extras()).collect()
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    #[test]
+    fn escape_html_neutraliza_metacaracteres(text in arb_text()) {
+        let escaped = escape_html(&text);
+        prop_assert!(!escaped.contains('<'));
+        prop_assert!(!escaped.contains('>'));
+        prop_assert!(!escaped.contains('"'));
+        prop_assert!(!escaped.contains('\''));
+        // Todo '&' restante inicia uma entidade conhecida.
+        for (index, _) in escaped.match_indices('&') {
+            let tail = &escaped[index..];
+            prop_assert!(
+                tail.starts_with("&amp;")
+                    || tail.starts_with("&lt;")
+                    || tail.starts_with("&gt;")
+                    || tail.starts_with("&quot;")
+                    || tail.starts_with("&#39;"),
+                "entidade desconhecida em {tail:?}"
+            );
+        }
+        // Determinismo.
+        prop_assert_eq!(escape_html(&text), escaped);
+    }
+
+    #[test]
+    fn render_app_nunca_panica_e_escapa_texto_arbitrario(
+        text in arb_text(),
+        screen_index in 0usize..10,
+        dark in any::<bool>(),
+    ) {
+        let app = App {
+            screen: all_screens()[screen_index],
+            theme: if dark { Theme::Dark } else { Theme::Light },
+            process_query: text.clone(),
+            publication_query: text.clone(),
+            task_query: text.clone(),
+            agenda_query: text.clone(),
+            contact_query: text.clone(),
+            notice: Some(text.clone()),
+            api: atrium_ui::api::ApiInfo {
+                detail: Some(text.clone()),
+                ..atrium_ui::api::ApiInfo::default()
+            },
+            load: LoadState::Error(text.clone()),
+            ..App::default()
+        };
+
+        let html = render_app(&app);
+        prop_assert!(html.contains("id=\"appMain\""));
+        prop_assert!(!html.contains("<script"), "texto injetado não pode virar tag script");
+        if !text.is_empty() {
+            prop_assert!(
+                html.contains(&escape_html(&text)),
+                "texto injetado precisa aparecer escapado"
+            );
+        }
+        prop_assert_eq!(render_app(&app), html);
+    }
+}
+
+#[test]
+fn render_todas_as_telas_e_estados_sem_panico() {
+    let loads = [
+        LoadState::CheckingApi,
+        LoadState::DemoReady,
+        LoadState::ApiReady,
+        LoadState::Error("falha sintética <x>".to_string()),
+        LoadState::Conflict("revisão 409".to_string()),
+        LoadState::Unauthorized("sessão 401".to_string()),
+    ];
+    for screen in all_screens() {
+        for theme in [Theme::Light, Theme::Dark] {
+            for load in &loads {
+                let mut app = App {
+                    screen,
+                    theme,
+                    load: load.clone(),
+                    ..App::default()
+                };
+                if matches!(load, LoadState::ApiReady) {
+                    app.api.state = Some(StateSummary {
+                        state_status: Some("READY".to_string()),
+                        revision: Some("AAAA".to_string()),
+                        schema_version: Some(12),
+                        processes: 2,
+                        publications: 3,
+                        tasks: 4,
+                        agenda: 1,
+                        contacts: 5,
+                        message: None,
+                        ..StateSummary::default()
+                    });
+                }
+                let html = render_app(&app);
+                assert!(html.contains("id=\"appMain\""), "tela {screen:?} sem main");
+                // A tela ativa precisa estar marcada na navegação e o conteúdo
+                // principal precisa ser o da tela (não apenas o shell).
+                let key = screen_data_key(screen);
+                let nav_start = html
+                    .find(&format!("id=\"nav-{key}\""))
+                    .unwrap_or_else(|| panic!("botão de navegação ausente para {screen:?}"));
+                let nav_end = nav_start
+                    + html[nav_start..]
+                        .find('>')
+                        .unwrap_or_else(|| panic!("botão sem fechamento para {screen:?}"));
+                let nav_button = &html[nav_start..=nav_end];
+                assert!(
+                    nav_button.contains("aria-current=\"page\""),
+                    "tela {screen:?} não está ativa: {nav_button}"
+                );
+                let title = match screen {
+                    Screen::Dashboard => "Dashboard",
+                    Screen::Processos => "Processos",
+                    Screen::Publicacoes => "Publicações",
+                    Screen::Tarefas => "Tarefas",
+                    Screen::Agenda => "Agenda",
+                    Screen::Contatos => "Contatos",
+                    Screen::Calculos => "Cálculos",
+                    Screen::Integracoes => "Integrações e fontes",
+                    Screen::Acesso => "Acesso",
+                    Screen::Credenciais => "Credenciais judiciais",
+                };
+                assert!(
+                    html.contains(&format!(
+                        "<h1 id=\"page-title\" tabindex=\"-1\">{title}</h1>"
+                    )),
+                    "conteúdo principal de {screen:?} ausente ({title})"
+                );
+                assert_eq!(
+                    html.matches("class=\"nav-item is-active\"").count(),
+                    1,
+                    "deve haver exatamente uma tela ativa na navegação"
+                );
+                assert!(html.contains(&format!("theme-{}", theme.as_str())));
+            }
+        }
+    }
+}
+
+#[test]
+fn render_com_colecoes_vazias_nao_panica() {
+    for screen in all_screens() {
+        let app = App {
+            screen,
+            data: DemoData::default(),
+            ..App::default()
+        };
+        let html = render_app(&app);
+        assert!(html.contains("id=\"appMain\""));
+    }
+}
+
+const PAYLOAD: &str = "\"><script>alert('x')</script>&";
+
+#[test]
+fn render_escapa_html_de_valores_sinteticos() {
+    let mut app = App {
+        notice: Some(PAYLOAD.to_string()),
+        load: LoadState::Error(PAYLOAD.to_string()),
+        process_query: PAYLOAD.to_string(),
+        publication_query: PAYLOAD.to_string(),
+        data: DemoData {
+            processes: vec![Process {
+                id: "proc-x".to_string(),
+                number: "123".to_string(),
+                court: PAYLOAD.to_string(),
+                client: PAYLOAD.to_string(),
+                opposing: PAYLOAD.to_string(),
+                secrecy: false,
+                area: PAYLOAD.to_string(),
+                last_movement: PAYLOAD.to_string(),
+                movements: Vec::new(),
+            }],
+            publications: vec![Publication {
+                id: "pub-x".to_string(),
+                court: PAYLOAD.to_string(),
+                process_number: String::new(),
+                client: PAYLOAD.to_string(),
+                summary: PAYLOAD.to_string(),
+                published_on: "2026-01-01".to_string(),
+                read: false,
+                treatment: Treatment::Untreated,
+                particular: false,
+                owner: "advogada.teste".to_string(),
+                secrecy: false,
+                deadline: None,
+                fatal_deadline: None,
+            }],
+            ..DemoData::default()
+        },
+        ..App::default()
+    };
+    app.api.detail = Some(PAYLOAD.to_string());
+    let html = render_app(&app);
+    assert!(!html.contains("<script>alert"), "payload não pode sair cru");
+    assert!(html.contains("&lt;script&gt;alert"));
+    assert!(html.contains("&quot;&gt;"));
+    assert!(html.contains("&amp;"));
+}
+
+#[test]
+fn new_install_e_sucesso_de_instalacao_nova_sem_banner_degradado() {
+    let mut app = App::default();
+    app.api_health_recorded(true);
+    app.api_health_details(Some("NEW_INSTALL".to_string()), Some("ok".to_string()));
+    app.api_state_loaded(StateSummary {
+        state_status: Some("NEW_INSTALL".to_string()),
+        message: Some("Instalação nova: ainda não há estado persistido.".to_string()),
+        schema_version: Some(12),
+        ..StateSummary::default()
+    });
+    assert!(matches!(app.load, LoadState::ApiReady));
+
+    let html = render_app(&app);
+    assert!(html.contains("instalação nova"));
+    assert!(html.contains("stateStatus=NEW_INSTALL (instalação nova"));
+    assert!(!html.contains("Não foi possível carregar os dados do backend"));
+    assert!(!html.contains("saúde degradada"));
+    assert!(!html.contains("resposta degradada"));
+
+    // O contrato de saúde também trata NEW_INSTALL/ok como operacional.
+    let health = parse_health(
+        r#"{"ok":true,"storeStatus":"NEW_INSTALL","storeIntegrity":"ok","schemaVersion":12}"#,
+    )
+    .expect("health NEW_INSTALL");
+    assert!(health.is_operational());
+    assert!(health.is_new_install());
+    assert!(health.degradation_detail().is_none());
+    assert!(!atrium_ui::api::should_use_demo(Some(&health)));
+}
+
+#[test]
+fn fallback_demo_e_identificado_e_nao_presume_sucesso() {
+    let mut app = App::default();
+    app.api_fallback_demo("fetch recusado na sondagem sintética");
+    assert_eq!(app.source, DataSource::Demo);
+    assert_eq!(app.load, LoadState::DemoReady);
+    assert!(!app.api.connected());
+    let html = render_app(&app);
+    assert!(html.contains("Modo demonstração"));
+    assert!(html.contains("fetch recusado na sondagem sintética"));
+    assert!(html.contains("Demonstração (dados sintéticos)"));
+}
+
+#[test]
+#[allow(clippy::field_reassign_with_default)]
+fn busca_de_processos_sob_segredo_nao_casa_nome_bruto() {
+    let mut app = App::default();
+    for query in ["Nome Protegido", "nome", "protegido", "NOME PROTEGIDO"] {
+        app.process_query = query.to_string();
+        assert!(
+            app.filtered_processes().is_empty(),
+            "query {query:?} não pode casar o nome mascarado"
+        );
+    }
+    app.process_query = "Segredo de justiça".to_string();
+    let found = app.filtered_processes();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, "proc-3");
+    assert_eq!(found[0].display_client(), "Segredo de justiça");
+    // Número/área continuam pesquisáveis sem expor o nome.
+    app.process_query = "2005555".to_string();
+    assert_eq!(app.filtered_processes().len(), 1);
+    app.process_query = "Família".to_string();
+    let found = app.filtered_processes();
+    assert_eq!(found.len(), 1);
+    assert_ne!(found[0].display_client(), "Nome Protegido");
+}
