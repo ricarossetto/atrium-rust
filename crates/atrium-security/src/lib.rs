@@ -42,6 +42,7 @@ pub mod password;
 pub mod rbac;
 pub mod recovery;
 pub mod session;
+pub mod throttle;
 pub mod tokens;
 pub mod totp;
 
@@ -80,6 +81,14 @@ pub use session::{
     CreatedSession, NewSession, Session, SessionStore, SetupTokenPayload, TrustedDevice,
     LEGACY_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME, SESSION_IDLE_MS, SESSION_MAX_AGE_MS,
     STEP_UP_TTL_MS, TRUSTED_DEVICES_MAX, TRUSTED_DEVICE_COOKIE_NAME, TRUSTED_DEVICE_MAX_AGE_MS,
+};
+pub use throttle::{
+    factory_reset_key, load_login_attempts_from_security_file, login_bucket_spec, login_keys,
+    mfa_key, normalized_username, password_change_key, reauth_key, remote_address_key,
+    save_login_attempts_to_security_file, setup_key, BucketSpec, LimitRecord, LoginAttempts,
+    LoginKeys, LOGIN_ACCOUNT_MAX_FAILURES, LOGIN_ADDRESS_MAX_FAILURES, LOGIN_ATTEMPT_MAX_ENTRIES,
+    LOGIN_BLOCK_MS, LOGIN_MAX_BLOCK_MS, LOGIN_MAX_FAILURES, LOGIN_WINDOW_MS,
+    SETUP_MAX_ATTEMPTS_PER_ADDRESS,
 };
 pub use tokens::{
     check_expected_revision, check_expected_revision_str, constant_time_eq, constant_time_eq_str,
