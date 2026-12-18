@@ -3,6 +3,8 @@ resources/bin/atrium-server
 resources/bin/atrium-server.exe
 resources/app/
 ui-dist/
+runtime.env
+secrets.env
 
 # Saída do Tauri gerada no build
 src-tauri/gen/

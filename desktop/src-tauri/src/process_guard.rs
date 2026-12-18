@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 
 #[cfg(windows)]
-pub use windows_impl::JobObject;
+pub use windows_impl::{fill_os_random, JobObject};
 
 #[cfg(windows)]
 mod windows_impl {
@@ -63,6 +63,43 @@ mod windows_impl {
     pub(super) const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const PROCESS_TERMINATE: u32 = 0x0001;
     pub(super) const STILL_ACTIVE: u32 = 259;
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: Handle,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    /// Preenche `buffer` com bytes aleatórios criptográficos via
+    /// `BCryptGenRandom` (mantido isolado aqui por ser o único módulo com
+    /// permissão de `unsafe`).
+    pub fn fill_os_random(buffer: &mut [u8]) -> Result<(), String> {
+        if buffer.is_empty() {
+            return Ok(());
+        }
+        let len = u32::try_from(buffer.len())
+            .map_err(|_| "Tamanho solicitado ao CSPRNG excede o limite suportado.".to_string())?;
+        // SAFETY: `h_algorithm` nulo é exigido com `BCRYPT_USE_SYSTEM_PREFERRED_RNG`,
+        // `buffer` é uma fatia mutável válida por `len` bytes e o retorno é NTSTATUS
+        // (0 indica sucesso).
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                buffer.as_mut_ptr(),
+                len,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status != 0 {
+            return Err(format!("BCryptGenRandom falhou (NTSTATUS 0x{status:08x})."));
+        }
+        Ok(())
+    }
 
     #[link(name = "kernel32")]
     extern "system" {
