@@ -8,11 +8,13 @@
 //! Campos sensíveis (senha, PFX, segredo TOTP) nunca são re-renderizados no
 //! HTML: o formulário os lê do DOM no envio e os limpa em seguida.
 
-use crate::api::StateSummary;
-use crate::model::{format_brl, format_date_br, month_name_pt, ContactRole, TaskStatus, Treatment};
+use crate::api::{StateSummary, CREDENTIAL_PORTALS, DIAGNOSE_PORTALS};
+use crate::model::{
+    format_brl, format_date_br, month_name_pt, ContactRole, Priority, TaskStatus, Treatment,
+};
 use crate::state::{
-    AdminGate, App, AuthMode, CredentialsState, DataSource, LoadState, PublicationFilter, Screen,
-    TaskViewMode, Theme,
+    AdminGate, App, AuthMode, CredentialsState, DataSource, DiagnoseState, LoadState,
+    PublicationFilter, Screen, TaskViewMode, Theme,
 };
 
 pub use crate::model::{parse_calc_form, parse_percent_hundredths, parse_reais_to_cents};
@@ -234,8 +236,9 @@ fn banners(app: &App) -> String {
                 None => "estado ainda não resumido".to_string(),
             };
             let tail = if app.source == DataSource::Api {
-                "As telas exibem os dados recebidos de <code>/api/state</code>; nenhuma \
-                 gravação é feita pela interface."
+                "As telas exibem os dados recebidos de <code>/api/state</code>; alterações de \
+                 publicações e tarefas são enviadas com <code>If-Match</code>/ETag e \
+                 <code>X-CSRF-Token</code>."
             } else {
                 "As telas operacionais desta entrega continuam exibindo dados sintéticos de \
                  demonstração; nenhuma gravação é feita pela interface."
@@ -248,10 +251,17 @@ fn banners(app: &App) -> String {
             ));
         }
         LoadState::Error(detail) => {
+            let reload = if app.source == DataSource::Api {
+                "<div class=\"banner-actions\"><button type=\"button\" id=\"reload-state\" \
+                 class=\"button button-secondary button-small\" data-action=\"reload-state\">\
+                 Recarregar estado atual</button></div>"
+            } else {
+                ""
+            };
             html.push_str(&format!(
                 "<section class=\"banner is-error\" role=\"alert\"><span><strong>Não foi possível \
                  carregar os dados do backend.</strong> {detail} Os dados atuais, se houver, \
-                 não foram alterados.</span></section>",
+                 não foram alterados.</span>{reload}</section>",
                 detail = escape_html(detail),
             ));
         }
@@ -259,7 +269,10 @@ fn banners(app: &App) -> String {
             html.push_str(&format!(
                 "<section class=\"banner is-error\" role=\"alert\"><span><strong>Conflito de revisão \
                  (409).</strong> {detail} Nada foi sobrescrito. Recarregue os dados do \
-                 backend antes de continuar; nenhuma confirmação foi presumida.</span></section>",
+                 backend antes de continuar; nenhuma confirmação foi presumida.</span>\
+                 <div class=\"banner-actions\"><button type=\"button\" id=\"reload-state\" \
+                 class=\"button button-secondary button-small\" data-action=\"reload-state\">\
+                 Recarregar estado atual</button></div></section>",
                 detail = escape_html(detail),
             ));
         }
@@ -807,23 +820,24 @@ fn publications(app: &App) -> String {
     }
     html.push_str("</ul></div>");
     if let Some(selected) = app.selected_publication_item() {
+        let disabled = if app.state_save_busy { " disabled" } else { "" };
         let read_action = if selected.read {
             format!(
                 "<button type=\"button\" id=\"pub-read-toggle\" class=\"button button-secondary\" data-action=\"pub-unread\" \
-                 data-id=\"{id}\">Marcar como não lida</button>",
+                 data-id=\"{id}\"{disabled}>Marcar como não lida</button>",
                 id = escape_html(&selected.id)
             )
         } else {
             format!(
                 "<button type=\"button\" id=\"pub-read-toggle\" class=\"button button-secondary\" data-action=\"pub-read\" \
-                 data-id=\"{id}\">Marcar como lida</button>",
+                 data-id=\"{id}\"{disabled}>Marcar como lida</button>",
                 id = escape_html(&selected.id)
             )
         };
         let treatment_button = |value: &str, label: &str, current: Treatment, tone: &str| {
             format!(
                 "<button type=\"button\" id=\"pub-treatment-{value}\" class=\"button {tone}\" data-action=\"pub-treatment\" \
-                 data-id=\"{id}\" data-value=\"{value}\" aria-pressed=\"{pressed}\">{label}</button>",
+                 data-id=\"{id}\" data-value=\"{value}\" aria-pressed=\"{pressed}\"{disabled}>{label}</button>",
                 tone = tone,
                 id = escape_html(&selected.id),
                 value = value,
@@ -917,11 +931,35 @@ fn task_status_value(status: TaskStatus) -> &'static str {
     }
 }
 
-fn task_card(task: &crate::model::Task, mode: TaskViewMode) -> String {
+fn priority_value(priority: Priority) -> &'static str {
+    match priority {
+        Priority::Low => "low",
+        Priority::Normal => "normal",
+        Priority::High => "high",
+    }
+}
+
+fn task_card(task: &crate::model::Task, mode: TaskViewMode, busy: bool) -> String {
+    let disabled = if busy { " disabled" } else { "" };
     let fatal_badge = if task.fatal {
         "<p class=\"task-badges\"><span class=\"badge is-danger\">Prazo fatal declarado</span></p>"
     } else {
         ""
+    };
+    let toggle_button = if task.status == TaskStatus::Done {
+        format!(
+            "<button type=\"button\" id=\"task-toggle-{id}\" \
+             class=\"button button-secondary button-small\" data-action=\"task-toggle\" \
+             data-id=\"{id}\" data-value=\"pending\"{disabled}>Reabrir</button>",
+            id = escape_html(&task.id),
+        )
+    } else {
+        format!(
+            "<button type=\"button\" id=\"task-toggle-{id}\" \
+             class=\"button button-secondary button-small\" data-action=\"task-toggle\" \
+             data-id=\"{id}\" data-value=\"done\"{disabled}>Concluir</button>",
+            id = escape_html(&task.id),
+        )
     };
     let move_buttons = if mode == TaskViewMode::Kanban {
         let mut buttons = String::new();
@@ -930,14 +968,14 @@ fn task_card(task: &crate::model::Task, mode: TaskViewMode) -> String {
                 buttons.push_str(&format!(
                     "<button type=\"button\" id=\"task-move-{id}-{value}\" \
                      class=\"button button-ghost button-small\" data-action=\"task-move\" \
-                     data-id=\"{id}\" data-value=\"{value}\">Mover para {label}</button>",
+                     data-id=\"{id}\" data-value=\"{value}\"{disabled}>Mover para {label}</button>",
                     id = escape_html(&task.id),
                     value = task_status_value(status),
                     label = escape_html(status.label()),
                 ));
             }
         }
-        format!("<div class=\"button-row kanban-moves\">{buttons}</div>")
+        format!("<div class=\"button-row kanban-moves\">{toggle_button}{buttons}</div>")
     } else {
         let options: String = TaskStatus::all()
             .iter()
@@ -955,9 +993,9 @@ fn task_card(task: &crate::model::Task, mode: TaskViewMode) -> String {
             })
             .collect();
         format!(
-            "<label class=\"field-inline\">Situação \
+            "<div class=\"button-row\">{toggle_button}<label class=\"field-inline\">Situação \
              <select id=\"task-status-{id}\" data-change=\"task-status\" data-id=\"{id}\" \
-             aria-label=\"Situação de {title}\">{options}</select></label>",
+             aria-label=\"Situação de {title}\"{disabled}>{options}</select></label></div>",
             id = escape_html(&task.id),
             title = escape_html(&task.title),
         )
@@ -980,6 +1018,72 @@ fn task_card(task: &crate::model::Task, mode: TaskViewMode) -> String {
     )
 }
 
+fn task_add_form(app: &App) -> String {
+    let draft = &app.task_draft;
+    let error = match &app.task_form_error {
+        Some(message) => format!(
+            "<p class=\"banner is-error\" role=\"alert\">{}</p>",
+            escape_html(message)
+        ),
+        None => String::new(),
+    };
+    let mode_hint = match app.source {
+        DataSource::Demo => "Modo demonstração: salva apenas em memória local.",
+        DataSource::Api => "Enviada via POST /api/state com If-Match/ETag e X-CSRF-Token.",
+    };
+    let priority_options: String = [Priority::Low, Priority::Normal, Priority::High]
+        .iter()
+        .map(|priority| {
+            let selected = if draft.priority == *priority {
+                " selected"
+            } else {
+                ""
+            };
+            format!(
+                "<option value=\"{value}\"{selected}>{label}</option>",
+                value = priority_value(*priority),
+                label = escape_html(priority.label()),
+            )
+        })
+        .collect();
+    let disabled = if app.state_save_busy { " disabled" } else { "" };
+    let busy = if app.state_save_busy {
+        "<span class=\"muted\" role=\"status\" aria-busy=\"true\">Salvando no servidor…</span>"
+    } else {
+        ""
+    };
+    format!(
+        "<form class=\"card task-add-form\" data-form=\"task-add\" novalidate>\
+         <h2>Nova tarefa rápida</h2>\
+         <p class=\"muted\">{mode_hint}</p>{error}\
+         <div class=\"form-grid\">\
+           <div class=\"field\"><label for=\"task-new-title\">Título</label>\
+             <input id=\"task-new-title\" name=\"title\" type=\"text\" data-input=\"task-new-title\" \
+             value=\"{title}\" placeholder=\"Ex.: Revisar petição inicial\" autocomplete=\"off\"></div>\
+           <div class=\"field\"><label for=\"task-new-client\">Cliente ou processo (opcional)</label>\
+             <input id=\"task-new-client\" name=\"client\" type=\"text\" data-input=\"task-new-client\" \
+             value=\"{client}\" placeholder=\"Ex.: Cliente Teste\" autocomplete=\"off\"></div>\
+           <div class=\"field\"><label for=\"task-new-due\">Vencimento (opcional, AAAA-MM-DD)</label>\
+             <input id=\"task-new-due\" name=\"due\" type=\"text\" data-input=\"task-new-due\" \
+             value=\"{due}\" placeholder=\"2026-07-15\" autocomplete=\"off\"></div>\
+           <div class=\"field\"><label for=\"task-new-priority\">Prioridade</label>\
+             <select id=\"task-new-priority\" name=\"priority\" data-change=\"task-new-priority\">\
+             {priority_options}</select></div>\
+           <label class=\"field-check\"><input type=\"checkbox\" id=\"task-new-fatal\" \
+             name=\"fatal\" data-input=\"task-new-fatal\"{fatal_checked}> Marcar como prazo fatal \
+             declarado</label>\
+         </div>\
+         <div class=\"button-row\">\
+           <button type=\"submit\" id=\"task-add-submit\" class=\"button button-primary\" \
+           data-action=\"task-add-submit\"{disabled}>Adicionar tarefa</button>{busy}\
+         </div></form>",
+        title = escape_html(&draft.title),
+        client = escape_html(&draft.client),
+        due = escape_html(&draft.due_on),
+        fatal_checked = if draft.fatal { " checked" } else { "" },
+    )
+}
+
 fn tasks(app: &App) -> String {
     let mut html = page_head(
         app,
@@ -987,6 +1091,7 @@ fn tasks(app: &App) -> String {
         "Tarefas",
         "Lista e Kanban sobre os mesmos dados. Mover por botões ou seleção é alternativa acessível ao arraste.",
     );
+    html.push_str(&task_add_form(app));
     let list_active = app.task_mode == TaskViewMode::List;
     html.push_str(&format!(
         "<div class=\"toolbar\">{search}\
@@ -1021,7 +1126,7 @@ fn tasks(app: &App) -> String {
         TaskViewMode::List => {
             html.push_str("<div class=\"task-list\">");
             for task in &filtered {
-                html.push_str(&task_card(task, TaskViewMode::List));
+                html.push_str(&task_card(task, TaskViewMode::List, app.state_save_busy));
             }
             html.push_str("</div>");
         }
@@ -1042,7 +1147,7 @@ fn tasks(app: &App) -> String {
                     html.push_str("<p class=\"muted\">Sem tarefas nesta coluna.</p>");
                 } else {
                     for task in &column_tasks {
-                        html.push_str(&task_card(task, TaskViewMode::Kanban));
+                        html.push_str(&task_card(task, TaskViewMode::Kanban, app.state_save_busy));
                     }
                 }
                 html.push_str("</section>");
@@ -1404,8 +1509,8 @@ fn integrations(app: &App) -> String {
          <dt>Estado (/api/state)</dt><dd>{state_label}</dd>\
          <dt>Origem das telas</dt><dd>{data_label}</dd></dl>\
          <p class=\"muted\">O backend é a autoridade para sessão, papel, CSRF e revisão. \
-         Falhas são exibidas, nunca convertidas em sucesso; esta interface não grava dados \
-         operacionais.</p>\
+         Falhas são exibidas, nunca convertidas em sucesso; mutações de publicações e tarefas \
+         usam <code>If-Match</code>/ETag e <code>X-CSRF-Token</code>.</p>\
          <div class=\"button-row\">\
          <button type=\"button\" id=\"refresh-api\" class=\"button button-secondary\" data-action=\"refresh-api\">\
          {icon} Verificar API novamente</button>\
@@ -1593,6 +1698,16 @@ fn auth_form(app: &App) -> String {
                     Some("Informe o código atual do aplicativo autenticador."),
                 ));
             }
+            fields.push_str(&format!(
+                "<label class=\"field-check\"><input type=\"checkbox\" id=\"auth-trust-browser\" \
+                 name=\"trust-browser\" data-input=\"auth-trust-browser\"{checked}> Confiar neste \
+                 navegador (cookie <code>HttpOnly</code> emitido pelo servidor)</label>",
+                checked = if app.auth_form.trust_browser {
+                    " checked"
+                } else {
+                    ""
+                },
+            ));
         }
         AuthMode::Setup => {
             fields.push_str(&field_text(
@@ -1848,6 +1963,30 @@ fn session_card(app: &App) -> String {
         .oab_label()
         .map(|label| format!("<dt>OAB</dt><dd>{}</dd>", escape_html(&label)))
         .unwrap_or_default();
+    let trusted_row = if app.auth_trusted_device {
+        "<dt>Dispositivo confiável</dt><dd><span class=\"badge is-info\">Navegador confiável \
+         ativo</span></dd>"
+    } else {
+        ""
+    };
+    let revoke_button = if app.auth_trusted_device {
+        let disabled = if app.auth_revoke_busy {
+            " disabled"
+        } else {
+            ""
+        };
+        let label = if app.auth_revoke_busy {
+            "Revogando…"
+        } else {
+            "Revogar dispositivo confiável"
+        };
+        format!(
+            "<button type=\"button\" id=\"revoke-trusted-device\" class=\"button button-secondary\" \
+             data-action=\"revoke-trusted-device\"{disabled}>{label}</button>"
+        )
+    } else {
+        String::new()
+    };
     let admin_link = if user.is_admin() {
         "<button type=\"button\" class=\"button button-secondary\" data-action=\"navigate\" \
          data-screen=\"credenciais\">Abrir credenciais judiciais</button>"
@@ -1858,12 +1997,12 @@ fn session_card(app: &App) -> String {
         "<section class=\"card session-card\" aria-labelledby=\"session-title\">\
          <h2 id=\"session-title\">Sessão ativa</h2>\
          <dl><dt>Nome</dt><dd>{name}</dd><dt>Usuário</dt><dd>{username}</dd>\
-         <dt>Papel</dt><dd>{role}</dd><dt>E-mail</dt><dd>{email}</dd>{oab}</dl>\
+         <dt>Papel</dt><dd>{role}</dd><dt>E-mail</dt><dd>{email}</dd>{oab}{trusted_row}</dl>\
          <p class=\"muted\">O token CSRF e a sessão ficam apenas em memória; o cookie de sessão é \
          <code>HttpOnly</code> e pertence ao servidor.</p>\
          <div class=\"button-row\">\
          <button type=\"button\" id=\"logout-session\" class=\"button button-secondary\" \
-         data-action=\"logout\">{logout_icon} Sair</button>{admin_link}</div></section>",
+         data-action=\"logout\">{logout_icon} Sair</button>{revoke_button}{admin_link}</div></section>",
         name = escape_html(&user.label()),
         username = escape_html(&user.username),
         role = escape_html(&user.role_label()),
@@ -1873,7 +2012,9 @@ fn session_card(app: &App) -> String {
             user.email.as_str()
         }),
         oab = oab,
+        trusted_row = trusted_row,
         logout_icon = icon("logout"),
+        revoke_button = revoke_button,
         admin_link = admin_link,
     )
 }
@@ -1887,6 +2028,12 @@ fn access(app: &App) -> String {
          nunca são gravados no navegador.",
     );
     if app.auth_user.is_some() {
+        if let Some(error) = &app.auth_error {
+            html.push_str(&format!(
+                "<p class=\"banner is-error\" role=\"alert\">{}</p>",
+                escape_html(error)
+            ));
+        }
         html.push_str(&session_card(app));
         html.push_str(&recovery_codes_panel(app));
         return html;
@@ -1972,6 +2119,18 @@ fn credential_field(
     )
 }
 
+fn portal_label(portal: &str) -> &'static str {
+    match portal {
+        "tjrs" => "TJRS — Tribunal de Justiça do RS",
+        "eproc" => "eproc — Processo eletrônico",
+        "pje" => "PJe — Portal unificado",
+        "domicilio" => "Domicílio Judicial Eletrônico",
+        "djen" => "DJEN — Diário de Justiça Eletrônico Nacional",
+        "datajud" => "DataJud — Base pública CNJ",
+        _ => "Portal judicial",
+    }
+}
+
 fn credential_form(app: &App) -> String {
     let gate = app.admin_gate();
     let is_preview = gate == AdminGate::DemoPreview;
@@ -1986,8 +2145,8 @@ fn credential_form(app: &App) -> String {
     let portal_field = format!(
         "<div class=\"field\"><label for=\"credential-portal\">Portal/fonte</label>\
          <select id=\"credential-portal\" data-change=\"credential-portal\">{options}</select>\
-         <p class=\"field-hint\">Mínimo: TJRS. A lista é apenas de apresentação.</p></div>",
-        options = ["tjrs", "trf4", "tjmg", "tjsp", "pje"]
+         <p class=\"field-hint\">Portais aceitos: tjrs, eproc, pje e domicilio.</p></div>",
+        options = CREDENTIAL_PORTALS
             .iter()
             .map(|value| format!(
                 "<option value=\"{value}\"{selected}>{label}</option>",
@@ -1996,13 +2155,7 @@ fn credential_form(app: &App) -> String {
                 } else {
                     ""
                 },
-                label = match *value {
-                    "tjrs" => "TJRS — Tribunal de Justiça do RS",
-                    "trf4" => "TRF4 — Tribunal Regional Federal da 4ª Região",
-                    "tjmg" => "TJMG — Tribunal de Justiça de MG",
-                    "tjsp" => "TJSP — Tribunal de Justiça de SP",
-                    _ => "PJe — Portal unificado",
-                },
+                label = portal_label(value),
             ))
             .collect::<String>(),
     );
@@ -2013,7 +2166,7 @@ fn credential_form(app: &App) -> String {
          segredo TOTP de teste; nunca informe certificado, senha ou QR reais.</p>\
          {preview}\
          <div class=\"form-grid\">\
-         {label}{portal}{oab}{uf}\
+         {label}{portal}{holder}{oab}{uf}\
          <div class=\"field\"><label for=\"credential-pfx-file\">Certificado A1/PFX (arquivo)</label>\
          <input id=\"credential-pfx-file\" name=\"pfx-file\" type=\"file\" accept=\".pfx,.p12\" \
          data-file=\"credential-pfx\"><p id=\"credential-pfx-status\" class=\"field-hint\" role=\"status\">{pfx_status}</p></div>\
@@ -2054,6 +2207,14 @@ fn credential_form(app: &App) -> String {
             Some("Ex.: TJRS 1º grau."),
         ),
         portal = portal_field,
+        holder = credential_field(
+            "credential-holder-name",
+            "Titular (opcional)",
+            "text",
+            &app.credential_draft.holder_name,
+            "off",
+            Some("Nome da pessoa titular do certificado."),
+        ),
         oab = credential_field(
             "credential-oab",
             "OAB (número)",
@@ -2094,7 +2255,23 @@ fn credential_feedback(app: &App) -> String {
             escape_html(notice)
         ));
     }
-    if let Some(qr) = &app.credential_qr {
+    if let Some(error) = &app.credential_totp_error {
+        html.push_str(&format!(
+            "<p class=\"banner is-error\" role=\"alert\">{}</p>",
+            escape_html(error)
+        ));
+    }
+    if let Some(notice) = &app.credential_totp_notice {
+        html.push_str(&format!(
+            "<p class=\"banner is-notice\" role=\"status\">{}</p>",
+            escape_html(notice)
+        ));
+    }
+    if let Some(qr) = app
+        .credential_qr
+        .as_deref()
+        .and_then(crate::api::sanitize_qr_data_url)
+    {
         html.push_str(&format!(
             "<section class=\"card credential-qr\" aria-labelledby=\"credential-qr-title\">\
              <h2 id=\"credential-qr-title\">QR TOTP gerado pela API</h2>\
@@ -2103,7 +2280,7 @@ fn credential_feedback(app: &App) -> String {
              no navegador.</p>\
              <button type=\"button\" class=\"button button-secondary\" \
              data-action=\"dismiss-credential-feedback\">Fechar</button></section>",
-            qr = escape_html(qr),
+            qr = escape_html(&qr),
         ));
     }
     if let Some(uri) = &app.credential_otpauth {
@@ -2140,6 +2317,13 @@ fn credential_list(app: &App) -> String {
             let rows: String = items
                 .iter()
                 .map(|item| {
+                    let holder = item
+                        .holder_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty())
+                        .map(|name| format!("<span class=\"record-meta\">Titular: {}</span>", escape_html(name)))
+                        .unwrap_or_default();
                     let oab = if item.oab.trim().is_empty() {
                         String::new()
                     } else {
@@ -2147,6 +2331,37 @@ fn credential_list(app: &App) -> String {
                             "<span class=\"record-meta\">OAB {}/{}</span>",
                             escape_html(&item.oab),
                             escape_html(&item.oab_uf)
+                        )
+                    };
+                    let totp_pending =
+                        app.credential_pending_totp_verify.as_deref() == Some(item.id.as_str());
+                    let totp_action = if !item.has_totp {
+                        String::new()
+                    } else if totp_pending {
+                        let busy_disabled = if app.credential_totp_busy {
+                            " disabled"
+                        } else {
+                            ""
+                        };
+                        format!(
+                            "<form class=\"totp-verify-form\" data-form=\"credential-totp-verify\" \
+                             data-id=\"{id}\" novalidate>\
+                             <label class=\"field-inline\">Código TOTP \
+                             <input id=\"totp-verify-code-{id}\" name=\"code\" type=\"text\" \
+                             inputmode=\"numeric\" value=\"\" autocomplete=\"one-time-code\" \
+                             placeholder=\"000000\"></label>\
+                             <button type=\"submit\" class=\"button button-secondary button-small\"{busy_disabled}>\
+                             Verificar</button>\
+                             <button type=\"button\" class=\"button button-ghost button-small\" \
+                             data-action=\"credential-cancel-totp-verify\">Cancelar</button></form>",
+                            id = escape_html(&item.id)
+                        )
+                    } else {
+                        format!(
+                            "<button type=\"button\" class=\"button button-ghost button-small\" \
+                             data-action=\"credential-request-totp-verify\" data-id=\"{id}\">\
+                             Testar TOTP</button>",
+                            id = escape_html(&item.id)
                         )
                     };
                     let pending = app.credential_pending_delete.as_deref() == Some(item.id.as_str());
@@ -2168,7 +2383,7 @@ fn credential_list(app: &App) -> String {
                     };
                     format!(
                         "<li class=\"credential-item\"><div><strong>{label}</strong>\
-                         <span class=\"record-meta\">{factors}</span> {oab}{remove}</div></li>",
+                         <span class=\"record-meta\">{factors}</span> {holder}{oab}{totp_action}{remove}</div></li>",
                         label = escape_html(&item.label_with_portal()),
                         factors = escape_html(&item.factors_label()),
                     )
@@ -2213,6 +2428,182 @@ fn credential_list(app: &App) -> String {
     )
 }
 
+fn diagnose_result_panel(app: &App) -> String {
+    match &app.diagnose_state {
+        DiagnoseState::NotRun => String::new(),
+        DiagnoseState::Running => {
+            "<p class=\"muted\" role=\"status\" aria-busy=\"true\">Executando diagnóstico somente \
+             leitura…</p>"
+                .to_string()
+        }
+        DiagnoseState::Unavailable(message) => format!(
+            "<p class=\"banner is-warning\" role=\"status\"><strong>Diagnóstico indisponível \
+             neste servidor.</strong> {}</p>",
+            escape_html(message)
+        ),
+        DiagnoseState::Error(message) => format!(
+            "<p class=\"banner is-error\" role=\"alert\"><strong>Falha no diagnóstico.</strong> \
+             {}</p>",
+            escape_html(message)
+        ),
+        DiagnoseState::Ready(result) => {
+            let ok_badge = if result.ok {
+                "<span class=\"badge is-success\">ok=true</span>"
+            } else {
+                "<span class=\"badge is-danger\">ok=false</span>"
+            };
+            let ro_badge = match result.read_only {
+                Some(true) => {
+                    "<span class=\"badge is-info\">Somente leitura (readOnly=true)</span>"
+                }
+                Some(false) => "<span class=\"badge is-warning\">Atenção: readOnly=false</span>",
+                None => "<span class=\"badge is-neutral\">readOnly não informado</span>",
+            };
+            let checked = result
+                .checked_at
+                .as_deref()
+                .map(|value| format!("<dt>Verificado em</dt><dd>{}</dd>", escape_html(value)))
+                .unwrap_or_default();
+            let items = result
+                .items_found
+                .map(|count| {
+                    format!("<dt>Itens encontrados</dt><dd class=\"tabular\">{count}</dd>")
+                })
+                .unwrap_or_default();
+            let cred_summary = result
+                .credential_summary
+                .as_deref()
+                .map(|value| format!("<dt>Credencial usada</dt><dd>{}</dd>", escape_html(value)))
+                .unwrap_or_default();
+            let summary = if result.summary.trim().is_empty() {
+                "Sem resumo informado pelo servidor.".to_string()
+            } else {
+                escape_html(&result.summary)
+            };
+            let diagnostics_html = if result.diagnostics.is_empty() {
+                "<p class=\"muted\">Nenhum detalhe adicional em <code>diagnostics[]</code>.</p>"
+                    .to_string()
+            } else {
+                let rows: String = result
+                    .diagnostics
+                    .iter()
+                    .map(|entry| {
+                        let step = if entry.step.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!("<strong>{}</strong> ", escape_html(&entry.step))
+                        };
+                        let status = if entry.status.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "<span class=\"badge is-neutral\">{}</span> ",
+                                escape_html(&entry.status)
+                            )
+                        };
+                        format!("<li>{step}{status}{}</li>", escape_html(&entry.message))
+                    })
+                    .collect();
+                format!("<ul class=\"diagnose-list\">{rows}</ul>")
+            };
+            format!(
+                "<section class=\"diagnose-result\" role=\"status\" \
+                 aria-labelledby=\"diagnose-result-title\">\
+                 <h3 id=\"diagnose-result-title\">Resultado do diagnóstico</h3>\
+                 <div class=\"record-badges\">{ok_badge}{ro_badge}\
+                 <span class=\"badge is-neutral\">status: {status}</span></div>\
+                 <dl><dt>Resumo</dt><dd>{summary}</dd>{checked}{items}{cred_summary}</dl>\
+                 {diagnostics_html}</section>",
+                status = escape_html(&result.status),
+            )
+        }
+    }
+}
+
+fn collector_diagnose_panel(app: &App) -> String {
+    let draft = &app.diagnose_draft;
+    let is_preview = app.admin_gate() == AdminGate::DemoPreview;
+    let portal_options: String = DIAGNOSE_PORTALS
+        .iter()
+        .map(|value| {
+            format!(
+                "<option value=\"{value}\"{selected}>{label}</option>",
+                selected = if draft.portal == *value {
+                    " selected"
+                } else {
+                    ""
+                },
+                label = portal_label(value),
+            )
+        })
+        .collect();
+    let mut credential_options =
+        String::from("<option value=\"\">Nenhuma (apenas parâmetros)</option>");
+    for item in app.credentials.items() {
+        let selected = if draft.credential_id == item.id {
+            " selected"
+        } else {
+            ""
+        };
+        credential_options.push_str(&format!(
+            "<option value=\"{id}\"{selected}>{label}</option>",
+            id = escape_html(&item.id),
+            label = escape_html(&item.label_with_portal()),
+        ));
+    }
+    let running = matches!(app.diagnose_state, DiagnoseState::Running);
+    let disabled = if running { " disabled" } else { "" };
+    format!(
+        "<section class=\"card diagnose-panel\" aria-labelledby=\"diagnose-title\">\
+         <h2 id=\"diagnose-title\">Diagnóstico somente leitura dos coletores</h2>\
+         <p class=\"muted\">Testa conectividade e leitura via \
+         <code>POST /api/judicial/collectors/diagnose</code> com <code>X-CSRF-Token</code>. \
+         <code>accessKey</code> e <code>totpCode</code> ficam somente em memória e nunca são \
+         gravados no navegador.</p>{preview}\
+         <form class=\"diagnose-form\" data-form=\"collector-diagnose\" novalidate>\
+         <div class=\"form-grid\">\
+           <div class=\"field\"><label for=\"diagnose-portal\">Portal/fonte</label>\
+             <select id=\"diagnose-portal\" name=\"portal\" data-change=\"diagnose-portal\">\
+             {portal_options}</select></div>\
+           <div class=\"field\"><label for=\"diagnose-credential-id\">Credencial do cofre (opcional)</label>\
+             <select id=\"diagnose-credential-id\" name=\"credential-id\" \
+             data-change=\"diagnose-credential-id\">{credential_options}</select></div>\
+           <div class=\"field\"><label for=\"diagnose-oab-number\">OAB (número, opcional)</label>\
+             <input id=\"diagnose-oab-number\" name=\"oab-number\" type=\"text\" \
+             data-input=\"diagnose-oab-number\" value=\"{oab}\" autocomplete=\"off\"></div>\
+           <div class=\"field\"><label for=\"diagnose-oab-uf\">UF da OAB (opcional)</label>\
+             <input id=\"diagnose-oab-uf\" name=\"oab-uf\" type=\"text\" \
+             data-input=\"diagnose-oab-uf\" value=\"{uf}\" autocomplete=\"off\"></div>\
+           <div class=\"field\"><label for=\"diagnose-cnj\">Número CNJ (opcional)</label>\
+             <input id=\"diagnose-cnj\" name=\"cnj\" type=\"text\" \
+             data-input=\"diagnose-cnj\" value=\"{cnj}\" autocomplete=\"off\"></div>\
+           <div class=\"field\"><label for=\"diagnose-access-key\">Chave de acesso (opcional)</label>\
+             <input id=\"diagnose-access-key\" name=\"access-key\" type=\"password\" \
+             value=\"\" autocomplete=\"off\"></div>\
+           <div class=\"field\"><label for=\"diagnose-totp-code\">Código TOTP (opcional, 6 dígitos)</label>\
+             <input id=\"diagnose-totp-code\" name=\"totp-code\" type=\"text\" \
+             inputmode=\"numeric\" value=\"\" autocomplete=\"one-time-code\"></div>\
+           <label class=\"field-check\"><input type=\"checkbox\" id=\"diagnose-dry-run\" \
+             name=\"dry-run\" data-input=\"diagnose-dry-run\"{dry_checked}> Executar em modo \
+             simulação (<code>dryRun: true</code>)</label>\
+         </div>\
+         <div class=\"button-row\"><button type=\"submit\" id=\"diagnose-submit\" \
+         class=\"button button-secondary\" data-action=\"diagnose-submit\"{disabled}>\
+         Executar diagnóstico</button></div></form>{result}</section>",
+        preview = if is_preview {
+            "<p class=\"banner is-warning\" role=\"status\">Pré-visualização sem sessão: entre como \
+             administrador para executar o diagnóstico no servidor.</p>"
+        } else {
+            ""
+        },
+        oab = escape_html(&draft.oab_number),
+        uf = escape_html(&draft.oab_uf),
+        cnj = escape_html(&draft.cnj),
+        dry_checked = if draft.dry_run { " checked" } else { "" },
+        result = diagnose_result_panel(app),
+    )
+}
+
 fn credentials(app: &App) -> String {
     let gate = app.admin_gate();
     let mut html = page_head(
@@ -2244,17 +2635,21 @@ fn credentials(app: &App) -> String {
     html.push_str(&credential_feedback(app));
     html.push_str(&credential_form(app));
     html.push_str(&credential_list(app));
+    html.push_str(&collector_diagnose_panel(app));
     html.push_str(
         "<section class=\"card\"><h2>Contrato de API usado</h2>\
          <ul class=\"plain-list\">\
          <li><code>GET /api/judicial/credentials</code> → metadados sem segredos \
-         (<code>{id,label,portal,oab,oabUf,hasPfx,hasTotp,createdAt,updatedAt}</code>).</li>\
+         (<code>{id,label,portal,oab|oabNumber,oabUf,holderName?,hasPfx|hasCertificate,hasTotp,createdAt,updatedAt}</code>).</li>\
          <li><code>POST /api/judicial/credentials</code> → JSON com \
-         <code>label, portal, oab, oabUf, pfxBase64, pfxFileName, password, totpSecret|otpauthUri</code>.</li>\
+         <code>label, portal, oab, oabUf, holderName?, pfxBase64, pfxFileName, password, totpSecret|otpauthUri</code>.</li>\
+         <li><code>POST /api/judicial/credentials/{id}/totp/verify</code> → testa código TOTP de 6 dígitos.</li>\
          <li><code>DELETE /api/judicial/credentials/{id}</code> → remove a credencial.</li>\
-         <li>Toda mutação exige <code>X-CSRF-Token</code> da sessão; 401/403/404/409/429 são \
+         <li><code>POST /api/judicial/collectors/diagnose</code> → diagnóstico somente leitura \
+         (<code>portal, credentialId?, oabNumber?, oabUf?, cnj?, accessKey?, totpCode?, dryRun</code>).</li>\
+         <li>Toda mutação/diagnóstico exige <code>X-CSRF-Token</code> da sessão; 401/403/404/409/422/423/429 são \
          exibidos como falha, nunca como sucesso. Se o servidor ainda não tiver as rotas (404), \
-         a tela informa que o cofre estará disponível quando o servidor integrar o módulo.</li>\
+         a tela informa que o módulo ainda não está habilitado neste servidor.</li>\
          </ul></section>",
     );
     html
@@ -2337,6 +2732,16 @@ pub fn parse_task_status(value: &str) -> Option<TaskStatus> {
         "review" => Some(TaskStatus::Review),
         "done" => Some(TaskStatus::Done),
         "archived" => Some(TaskStatus::Archived),
+        _ => None,
+    }
+}
+
+/// Valor de prioridade no formulário de nova tarefa.
+pub fn parse_priority(value: &str) -> Option<Priority> {
+    match value {
+        "low" => Some(Priority::Low),
+        "normal" => Some(Priority::Normal),
+        "high" => Some(Priority::High),
         _ => None,
     }
 }

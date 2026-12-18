@@ -7,7 +7,8 @@
 //!
 //! Contratos cobertos:
 //! - `GET /api/health` (saúde operacional);
-//! - `GET /api/auth/status`, `POST /api/auth/setup|setup/verify|login|logout` e
+//! - `GET /api/auth/status`, `POST /api/auth/setup|setup/verify|login|logout`,
+//!   `POST /api/auth/trusted-device/revoke` e
 //!   `POST /api/auth/password/forgot|reset` (contrato documentado no README;
 //!   rota ausente no servidor é exibida como 404 honesto). O setup real do
 //!   `atrium-server` é em duas etapas: `/api/auth/setup` devolve o desafio
@@ -15,9 +16,13 @@
 //!   `/api/auth/setup/verify` conclui com `{setupToken, code}` ou
 //!   `{setupToken, skipMfa:true}`; respostas legadas já autenticadas também
 //!   são aceitas;
-//! - `GET /api/state` (envelope `{revision, state}` ou estado direto, schema 12);
-//! - cofre judicial: `GET|POST /api/judicial/credentials` e
-//!   `DELETE /api/judicial/credentials/{id}` (metadados sem segredos; contrato
+//! - `GET|POST /api/state` (envelope `{revision, state}` ou estado direto,
+//!   schema 12, concorrência otimista por `If-Match`/ETag + `expectedRevision`
+//!   + `X-CSRF-Token`);
+//! - cofre judicial e diagnóstico somente leitura dos coletores:
+//!   `GET|POST /api/judicial/credentials`, `DELETE /api/judicial/credentials/{id}`,
+//!   `POST /api/judicial/credentials/{id}/totp/verify` e
+//!   `POST /api/judicial/collectors/diagnose` (metadados sem segredos; contrato
 //!   completo no README do crate).
 //!
 //! Falha de rede, 401, 403, 404, 409, 429 e 5xx nunca viram sucesso. Nenhum
@@ -46,12 +51,24 @@ pub const AUTH_SETUP_VERIFY_PATH: &str = "/api/auth/setup/verify";
 pub const AUTH_LOGIN_PATH: &str = "/api/auth/login";
 /// Encerramento da sessão.
 pub const AUTH_LOGOUT_PATH: &str = "/api/auth/logout";
+/// Revogação do navegador confiável atual (exige sessão e `X-CSRF-Token`).
+pub const AUTH_TRUSTED_DEVICE_REVOKE_PATH: &str = "/api/auth/trusted-device/revoke";
 /// Solicitação de redefinição de senha (quando o servidor oferecer).
 pub const AUTH_FORGOT_PATH: &str = "/api/auth/password/forgot";
 /// Conclusão da redefinição de senha (quando o servidor oferecer).
 pub const AUTH_RESET_PATH: &str = "/api/auth/password/reset";
 /// Cofre de credenciais judiciais.
 pub const JUDICIAL_CREDENTIALS_PATH: &str = "/api/judicial/credentials";
+/// Diagnóstico somente leitura dos coletores judiciais.
+pub const JUDICIAL_COLLECTORS_DIAGNOSE_PATH: &str = "/api/judicial/collectors/diagnose";
+/// Limite de tamanho do certificado A1/PFX em bytes (1 MiB, alinhado a `atrium-security`).
+pub const MAX_PFX_BYTES: usize = 1024 * 1024;
+/// Portais aceitos pelo cofre judicial (`atrium-security`).
+pub const CREDENTIAL_PORTALS: &[&str] = &["tjrs", "eproc", "pje", "domicilio"];
+/// Portais/fontes aceitos no diagnóstico somente leitura dos coletores.
+pub const DIAGNOSE_PORTALS: &[&str] = &["tjrs", "eproc", "pje", "djen", "datajud", "domicilio"];
+/// Versão atual do schema do estado.
+pub const STATE_SCHEMA_VERSION: u64 = 12;
 
 /// Resposta mínima de `/api/health` (campos extras do Senda são ignorados).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -331,6 +348,48 @@ impl LoginRequest {
             trust_browser: None,
         }
     }
+
+    /// Define se o navegador atual deve ser marcado como confiável no login.
+    /// Quando `false`, o campo é omitido do JSON enviado ao servidor.
+    pub fn with_trust_browser(mut self, trust_browser: bool) -> Self {
+        self.trust_browser = if trust_browser { Some(true) } else { None };
+        self
+    }
+}
+
+/// Resposta de `POST /api/auth/trusted-device/revoke`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct RevokeTrustedDeviceResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub revoked: Option<bool>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// Interpreta a resposta de revogação do dispositivo confiável.
+pub fn parse_revoke_trusted_device(body: &str) -> Result<RevokeTrustedDeviceResponse, ApiError> {
+    if body.trim().is_empty() {
+        return Ok(RevokeTrustedDeviceResponse {
+            ok: true,
+            revoked: None,
+            message: None,
+        });
+    }
+    let parsed: RevokeTrustedDeviceResponse = serde_json::from_str(body).map_err(|err| {
+        ApiError::Unavailable(format!(
+            "Resposta de revogação de dispositivo confiável ilegível: {err}"
+        ))
+    })?;
+    if !parsed.ok {
+        let message = parsed
+            .message
+            .clone()
+            .unwrap_or_else(|| "O servidor não confirmou a revogação do dispositivo.".to_string());
+        return Err(ApiError::Server(200, message));
+    }
+    Ok(parsed)
 }
 
 impl std::fmt::Debug for LoginRequest {
@@ -662,12 +721,294 @@ impl StateSummary {
 }
 
 /// Coleções reais do estado já normalizadas em view models, com o resumo do
-/// envelope. `state_present=false` em instalação nova sem estado persistido.
+/// envelope, objeto JSON bruto (para preservar campos não renderizados em
+/// `POST /api/state`) e o `ETag` HTTP recebido. `state_present=false` em
+/// instalação nova sem estado persistido.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LoadedState {
     pub summary: StateSummary,
     pub data: DemoData,
     pub state_present: bool,
+    pub raw_state: Option<Value>,
+    pub etag: Option<String>,
+}
+
+impl LoadedState {
+    /// Anexa o cabeçalho `ETag` devolvido pelo servidor em `GET /api/state`.
+    pub fn with_etag(mut self, etag: Option<String>) -> Self {
+        self.etag = etag
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        self
+    }
+}
+
+/// Corpo de `POST /api/state` para concorrência otimista.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StateSaveRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
+    pub state: Value,
+}
+
+/// Resposta de sucesso de `POST /api/state`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StateSaveResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub revision: Option<String>,
+    #[serde(default)]
+    pub schema_version: Option<u64>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub updated_at: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_string")]
+    pub message: Option<String>,
+}
+
+/// Interpreta a resposta de `POST /api/state`.
+pub fn parse_state_save_response(body: &str) -> Result<StateSaveResponse, ApiError> {
+    let parsed: StateSaveResponse = serde_json::from_str(body).map_err(|err| {
+        ApiError::Unavailable(format!(
+            "Resposta de gravação de estado (/api/state) ilegível: {err}"
+        ))
+    })?;
+    if !parsed.ok {
+        let message = parsed
+            .message
+            .clone()
+            .unwrap_or_else(|| "O backend não confirmou a gravação do estado.".to_string());
+        return Err(ApiError::Server(200, message));
+    }
+    Ok(parsed)
+}
+
+/// Calcula o valor do cabeçalho `If-Match` para `POST /api/state`.
+/// Prefere o `ETag` devolvido por `GET /api/state`; se ausente, usa a revisão
+/// entre aspas. Em instalação nova (`None`, `None`) omite o cabeçalho.
+pub fn if_match_header_value(etag: Option<&str>, revision: Option<&str>) -> Option<String> {
+    if let Some(etag) = etag.map(str::trim).filter(|value| !value.is_empty()) {
+        return Some(etag.to_string());
+    }
+    let revision = revision.map(str::trim).filter(|value| !value.is_empty())?;
+    let clean = revision.trim_matches('"');
+    if clean.is_empty() {
+        return None;
+    }
+    Some(format!("\"{clean}\""))
+}
+
+/// Extrai `currentRevision` de um corpo `409 REVISION_CONFLICT`, quando presente.
+pub fn error_current_revision(body: &str) -> Option<String> {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|value| revision_label(value.get("currentRevision")))
+}
+
+/// Mapeia falhas de `POST /api/state` preservando mensagens claras em pt-BR
+/// para `409 REVISION_CONFLICT`, `422 FUTURE_SCHEMA` e `423 RECOVERY_REQUIRED`.
+pub fn map_state_mutation_error(status: u16, body: &str, retry_after: Option<&str>) -> ApiError {
+    let base = map_status_with_retry_after(status, body, retry_after)
+        .unwrap_or_else(|| ApiError::Server(status, String::new()));
+    let code = error_code(body);
+    let detail = describe_error_body(body);
+    match status {
+        409 => {
+            let current = error_current_revision(body)
+                .map(|rev| format!(" (revisão atual no servidor: {rev})"))
+                .unwrap_or_default();
+            let text = if detail.is_empty() {
+                format!("Conflito de revisão detectado{current}.")
+            } else {
+                format!("{detail}{current}")
+            };
+            ApiError::Conflict(text)
+        }
+        422 if code.as_deref() == Some("FUTURE_SCHEMA") => {
+            ApiError::Validation(if detail.is_empty() {
+                "Schema futuro incompatível (FUTURE_SCHEMA). Atualize o ATRIUM antes de salvar."
+                    .to_string()
+            } else {
+                format!("FUTURE_SCHEMA: {detail}")
+            })
+        }
+        423 => ApiError::Locked(if detail.is_empty() {
+            "RECOVERY_REQUIRED: o sistema está em modo de recuperação e bloqueou gravações para \
+             evitar perda de dados."
+                .to_string()
+        } else {
+            format!("RECOVERY_REQUIRED: {detail}")
+        }),
+        _ => base,
+    }
+}
+
+/// Garante um objeto JSON base para mutações de `/api/state`. Em instalação nova
+/// cria `{"schemaVersion": 12}`.
+pub fn ensure_state_object(raw_state: Option<&Value>, schema_version: Option<u64>) -> Value {
+    match raw_state {
+        Some(Value::Object(_)) => raw_state.cloned().unwrap_or_else(|| {
+            serde_json::json!({ "schemaVersion": schema_version.unwrap_or(STATE_SCHEMA_VERSION) })
+        }),
+        _ => serde_json::json!({
+            "schemaVersion": schema_version.unwrap_or(STATE_SCHEMA_VERSION)
+        }),
+    }
+}
+
+/// Nome de status de tarefa reconhecido pelo estado persistido.
+pub fn task_status_to_senda(status: TaskStatus) -> &'static str {
+    match status {
+        TaskStatus::Pending => "pendente",
+        TaskStatus::InProgress => "em_andamento",
+        TaskStatus::Review => "em_revisao",
+        TaskStatus::Done => "concluida",
+        TaskStatus::Archived => "arquivada",
+    }
+}
+
+/// Nome de prioridade reconhecido pelo estado persistido.
+pub fn priority_to_senda(priority: Priority) -> &'static str {
+    match priority {
+        Priority::Low => "baixa",
+        Priority::Normal => "normal",
+        Priority::High => "alta",
+    }
+}
+
+fn find_publication_mut<'a>(state: &'a mut Value, target_id: &str) -> Option<&'a mut Value> {
+    let map = state.as_object_mut()?;
+    let key = match map.get("intimations").and_then(Value::as_array) {
+        Some(items) if !items.is_empty() => "intimations",
+        _ => match map.get("publications").and_then(Value::as_array) {
+            Some(_) => "publications",
+            None => return None,
+        },
+    };
+    let items = map.get_mut(key)?.as_array_mut()?;
+    items.iter_mut().enumerate().find_map(|(index, item)| {
+        let obj = item.as_object()?;
+        let id = obj
+            .get("id")
+            .or_else(|| obj.get("key"))
+            .or_else(|| obj.get("externalId"))
+            .map(value_text)
+            .unwrap_or_default();
+        let effective = if id.trim().is_empty() {
+            format!("publication-{index}")
+        } else {
+            id.trim().to_string()
+        };
+        if effective == target_id {
+            Some(item)
+        } else {
+            None
+        }
+    })
+}
+
+/// Atualiza leitura (`unread` e `read` quando presente) no JSON bruto do estado.
+pub fn apply_publication_read_to_json(state: &mut Value, id: &str, read: bool) -> bool {
+    let Some(item) = find_publication_mut(state, id).and_then(Value::as_object_mut) else {
+        return false;
+    };
+    item.insert("unread".to_string(), Value::Bool(!read));
+    if item.contains_key("read") {
+        item.insert("read".to_string(), Value::Bool(read));
+    }
+    true
+}
+
+/// Atualiza o tratamento (`treatmentStatus`) no JSON bruto do estado.
+pub fn apply_publication_treatment_to_json(
+    state: &mut Value,
+    id: &str,
+    treatment: Treatment,
+) -> bool {
+    let Some(item) = find_publication_mut(state, id).and_then(Value::as_object_mut) else {
+        return false;
+    };
+    let value = Value::String(treatment.as_senda_str().to_string());
+    item.insert("treatmentStatus".to_string(), value.clone());
+    if item.contains_key("treatment") {
+        item.insert("treatment".to_string(), value);
+    }
+    true
+}
+
+/// Atualiza a situação de uma tarefa no JSON bruto do estado.
+pub fn apply_task_status_to_json(state: &mut Value, id: &str, status: TaskStatus) -> bool {
+    let Some(items) = state
+        .as_object_mut()
+        .and_then(|map| map.get_mut("tasks"))
+        .and_then(Value::as_array_mut)
+    else {
+        return false;
+    };
+    let Some(item) = items.iter_mut().enumerate().find_map(|(index, item)| {
+        let obj = item.as_object()?;
+        let raw_id = obj.get("id").map(value_text).unwrap_or_default();
+        let effective = if raw_id.trim().is_empty() {
+            format!("task-{index}")
+        } else {
+            raw_id.trim().to_string()
+        };
+        if effective == id {
+            Some(item)
+        } else {
+            None
+        }
+    }) else {
+        return false;
+    };
+    let Some(obj) = item.as_object_mut() else {
+        return false;
+    };
+    obj.insert(
+        "status".to_string(),
+        Value::String(task_status_to_senda(status).to_string()),
+    );
+    true
+}
+
+/// Acrescenta uma nova tarefa operacional ao JSON bruto do estado.
+pub fn append_task_to_json(state: &mut Value, task: &Task) -> bool {
+    let Some(map) = state.as_object_mut() else {
+        return false;
+    };
+    let mut entry = serde_json::Map::new();
+    entry.insert("id".to_string(), Value::String(task.id.clone()));
+    entry.insert("title".to_string(), Value::String(task.title.clone()));
+    if !task.client.trim().is_empty() {
+        entry.insert("client".to_string(), Value::String(task.client.clone()));
+    }
+    if !task.due_on.trim().is_empty() {
+        entry.insert("deadline".to_string(), Value::String(task.due_on.clone()));
+    }
+    entry.insert(
+        "priority".to_string(),
+        Value::String(priority_to_senda(task.priority).to_string()),
+    );
+    entry.insert(
+        "status".to_string(),
+        Value::String(task_status_to_senda(task.status).to_string()),
+    );
+    entry.insert("fatal".to_string(), Value::Bool(task.fatal));
+    entry.insert("active".to_string(), Value::Bool(true));
+    let item = Value::Object(entry);
+    match map.get_mut("tasks") {
+        Some(Value::Array(items)) => {
+            items.push(item);
+            true
+        }
+        Some(_) => false,
+        None => {
+            map.insert("tasks".to_string(), Value::Array(vec![item]));
+            true
+        }
+    }
 }
 
 /// Últimas informações conhecidas da sondagem do backend (somente leitura).
@@ -713,6 +1054,8 @@ pub enum ApiError {
     },
     /// Entrada recusada pelo backend (400/422), com mensagem segura.
     Validation(String),
+    /// Workspace bloqueado em modo de recuperação (423).
+    Locked(String),
     /// Falha do servidor (5xx) ou inesperada.
     Server(u16, String),
 }
@@ -768,6 +1111,10 @@ impl ApiError {
                 "O backend recusou os dados enviados. {} Nada foi confirmado.",
                 detail.trim()
             ),
+            ApiError::Locked(detail) => format!(
+                "Gravação bloqueada (423). {} Nenhum dado foi sobrescrito.",
+                detail.trim()
+            ),
             ApiError::Server(status, detail) => {
                 format!("O backend respondeu {status}. {detail} A operação não foi confirmada.")
             }
@@ -783,6 +1130,7 @@ impl ApiError {
             ApiError::Conflict(_) => Some(409),
             ApiError::Throttled { .. } => Some(429),
             ApiError::Validation(_) => Some(422),
+            ApiError::Locked(_) => Some(423),
             ApiError::Server(status, _) => Some(*status),
             ApiError::Unavailable(_) => None,
         }
@@ -853,6 +1201,7 @@ pub fn map_status_with_retry_after(
             detail,
         }),
         400 | 422 => Some(ApiError::Validation(detail)),
+        423 => Some(ApiError::Locked(detail)),
         other => Some(ApiError::Server(other, detail)),
     }
 }
@@ -1795,6 +2144,8 @@ pub fn parse_state(body: &str) -> Result<LoadedState, ApiError> {
                 },
                 data: DemoData::default(),
                 state_present: false,
+                raw_state: None,
+                etag: None,
             });
         }
         Some("RECOVERY_REQUIRED") | Some("RECOVERY") | Some("FUTURE_SCHEMA_ERROR") => {
@@ -1814,6 +2165,8 @@ pub fn parse_state(body: &str) -> Result<LoadedState, ApiError> {
                 },
                 data: DemoData::default(),
                 state_present: false,
+                raw_state: None,
+                etag: None,
             });
         }
         Some("READY") | None => {}
@@ -1854,6 +2207,7 @@ pub fn parse_state(body: &str) -> Result<LoadedState, ApiError> {
         }));
     }
     let state_object = value.get("state").filter(|state| state.is_object());
+    let raw_state = state_object.cloned().or_else(|| Some(value.clone()));
     let dto: StateDto = match state_object {
         Some(state) => serde_json::from_value(state.clone()).map_err(|err| {
             ApiError::Unavailable(format!("Estado do ATRIUM em formato inválido: {err}"))
@@ -1879,6 +2233,8 @@ pub fn parse_state(body: &str) -> Result<LoadedState, ApiError> {
         summary,
         data: dto.to_view_data(),
         state_present: true,
+        raw_state,
+        etag: None,
     })
 }
 
@@ -1902,11 +2258,13 @@ pub struct CredentialMetadata {
     pub label: String,
     #[serde(default, deserialize_with = "de_string")]
     pub portal: String,
-    #[serde(default, deserialize_with = "de_string")]
+    #[serde(default, alias = "oabNumber", deserialize_with = "de_string")]
     pub oab: String,
     #[serde(default, deserialize_with = "de_string")]
     pub oab_uf: String,
-    #[serde(default, deserialize_with = "de_bool")]
+    #[serde(default, alias = "holderName", deserialize_with = "de_opt_string")]
+    pub holder_name: Option<String>,
+    #[serde(default, alias = "hasCertificate", deserialize_with = "de_bool")]
     pub has_pfx: bool,
     #[serde(default, deserialize_with = "de_bool")]
     pub has_totp: bool,
@@ -1953,6 +2311,7 @@ pub struct CredentialDraft {
     pub portal: String,
     pub oab: String,
     pub oab_uf: String,
+    pub holder_name: String,
     pub pfx_file_name: String,
 }
 
@@ -2015,6 +2374,8 @@ pub struct CredentialPayload {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub oab_uf: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub holder_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pfx_base64: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pfx_file_name: Option<String>,
@@ -2033,6 +2394,7 @@ impl std::fmt::Debug for CredentialPayload {
             .field("portal", &self.portal)
             .field("oab", &self.oab)
             .field("oab_uf", &self.oab_uf)
+            .field("holder_name", &self.holder_name)
             .field(
                 "pfx_base64",
                 &self.pfx_base64.as_ref().map(|_| "[redigido]"),
@@ -2102,12 +2464,21 @@ pub fn build_credential_payload(
     {
         return Err("Informe a UF da OAB com duas letras (ex.: RS).");
     }
+    let holder_name = draft.holder_name.trim();
+    if holder_name.chars().any(char::is_control) {
+        return Err("Nome do titular contém caracteres de controle.");
+    }
     let pfx_file_name = draft.pfx_file_name.trim();
     Ok(CredentialPayload {
         label: label.to_string(),
         portal,
         oab: draft.oab.trim().to_string(),
         oab_uf,
+        holder_name: if holder_name.is_empty() {
+            None
+        } else {
+            Some(holder_name.to_string())
+        },
         pfx_base64: if pfx.is_empty() { None } else { Some(pfx) },
         pfx_file_name: if pfx_file_name.is_empty() {
             None
@@ -2232,6 +2603,356 @@ pub fn credential_delete_path(id: &str) -> String {
         "{JUDICIAL_CREDENTIALS_PATH}/{}",
         encode_path_segment(id.trim())
     )
+}
+
+/// Caminho de verificação de código TOTP de uma credencial.
+pub fn credential_totp_verify_path(id: &str) -> String {
+    format!(
+        "{JUDICIAL_CREDENTIALS_PATH}/{}/totp/verify",
+        encode_path_segment(id.trim())
+    )
+}
+
+/// Corpo de `POST /api/judicial/credentials/{id}/totp/verify` (`Debug` redige o código).
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct TotpVerifyRequest {
+    pub code: String,
+}
+
+impl TotpVerifyRequest {
+    pub fn new(code: &str) -> Result<Self, &'static str> {
+        let trimmed = code.trim();
+        let digits: String = trimmed.chars().filter(|ch| !ch.is_whitespace()).collect();
+        if digits.len() != 6 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err("Informe um código TOTP com 6 dígitos.");
+        }
+        Ok(Self { code: digits })
+    }
+}
+
+impl std::fmt::Debug for TotpVerifyRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TotpVerifyRequest")
+            .field("code", &"[redigido]")
+            .finish()
+    }
+}
+
+/// Resposta de verificação TOTP de uma credencial judicial.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TotpVerifyResponse {
+    pub ok: bool,
+    pub valid: bool,
+    pub message: Option<String>,
+    pub verified_at: Option<String>,
+}
+
+/// Interpreta a resposta de `POST /api/judicial/credentials/{id}/totp/verify`.
+pub fn parse_totp_verify_response(body: &str) -> Result<TotpVerifyResponse, ApiError> {
+    let value: Value = serde_json::from_str(body).map_err(|err| {
+        ApiError::Unavailable(format!("Resposta de verificação TOTP ilegível: {err}"))
+    })?;
+    let Some(object) = value.as_object() else {
+        return Err(ApiError::Unavailable(
+            "Resposta de verificação TOTP não é um objeto JSON.".to_string(),
+        ));
+    };
+    let ok = object.get("ok").and_then(Value::as_bool).unwrap_or(true);
+    let valid_flag = object
+        .get("valid")
+        .or_else(|| object.get("matched"))
+        .and_then(Value::as_bool);
+    let valid = ok && valid_flag.unwrap_or(ok);
+    let message = first_json_string(object, &["message", "detail", "error"]);
+    let verified_at = first_json_string(object, &["verifiedAt", "checkedAt"]);
+    Ok(TotpVerifyResponse {
+        ok,
+        valid,
+        message,
+        verified_at,
+    })
+}
+
+/// Campos não sensíveis do formulário de diagnóstico somente leitura.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiagnoseDraft {
+    pub portal: String,
+    pub credential_id: String,
+    pub oab_number: String,
+    pub oab_uf: String,
+    pub cnj: String,
+    pub dry_run: bool,
+}
+
+impl Default for DiagnoseDraft {
+    fn default() -> Self {
+        Self::with_defaults()
+    }
+}
+
+impl DiagnoseDraft {
+    pub fn with_defaults() -> Self {
+        Self {
+            portal: "tjrs".to_string(),
+            credential_id: String::new(),
+            oab_number: String::new(),
+            oab_uf: String::new(),
+            cnj: String::new(),
+            dry_run: true,
+        }
+    }
+}
+
+/// Segredos transitórios do diagnóstico (memória apenas; `Debug` redige tudo).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct DiagnoseSecrets {
+    pub access_key: String,
+    pub totp_code: String,
+}
+
+impl std::fmt::Debug for DiagnoseSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiagnoseSecrets")
+            .field(
+                "access_key",
+                &if self.access_key.trim().is_empty() {
+                    "[vazio]"
+                } else {
+                    "[redigido]"
+                },
+            )
+            .field(
+                "totp_code",
+                &if self.totp_code.trim().is_empty() {
+                    "[vazio]"
+                } else {
+                    "[redigido]"
+                },
+            )
+            .finish()
+    }
+}
+
+/// Corpo de `POST /api/judicial/collectors/diagnose`.
+/// `Debug` redige `access_key` e `totp_code`.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnoseRequest {
+    pub portal: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oab_number: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oab_uf: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cnj: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub totp_code: Option<String>,
+    pub dry_run: bool,
+}
+
+impl std::fmt::Debug for DiagnoseRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiagnoseRequest")
+            .field("portal", &self.portal)
+            .field("credential_id", &self.credential_id)
+            .field("oab_number", &self.oab_number)
+            .field("oab_uf", &self.oab_uf)
+            .field("cnj", &self.cnj)
+            .field(
+                "access_key",
+                &self.access_key.as_ref().map(|_| "[redigido]"),
+            )
+            .field("totp_code", &self.totp_code.as_ref().map(|_| "[redigido]"))
+            .field("dry_run", &self.dry_run)
+            .finish()
+    }
+}
+
+fn opt_trimmed(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// Valida e monta o corpo de `POST /api/judicial/collectors/diagnose` sem ecoar segredos.
+pub fn build_diagnose_request(
+    draft: &DiagnoseDraft,
+    secrets: &DiagnoseSecrets,
+) -> Result<DiagnoseRequest, &'static str> {
+    let portal = draft.portal.trim().to_ascii_lowercase();
+    if !DIAGNOSE_PORTALS.contains(&portal.as_str()) {
+        return Err("Selecione um portal válido para o diagnóstico.");
+    }
+    let oab_uf = opt_trimmed(&draft.oab_uf).map(|uf| uf.to_ascii_uppercase());
+    if let Some(uf) = &oab_uf {
+        if uf.chars().count() != 2 || !uf.chars().all(|ch| ch.is_ascii_alphabetic()) {
+            return Err("Informe a UF da OAB com duas letras (ex.: RS).");
+        }
+    }
+    let oab_number = opt_trimmed(&draft.oab_number);
+    if oab_number.is_some() != oab_uf.is_some() {
+        return Err("Informe número e UF da OAB em conjunto para o diagnóstico.");
+    }
+    let totp_code = opt_trimmed(&secrets.totp_code);
+    if let Some(code) = &totp_code {
+        if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err("Código TOTP do diagnóstico deve ter 6 dígitos.");
+        }
+    }
+    Ok(DiagnoseRequest {
+        portal,
+        credential_id: opt_trimmed(&draft.credential_id),
+        oab_number,
+        oab_uf,
+        cnj: opt_trimmed(&draft.cnj),
+        access_key: opt_trimmed(&secrets.access_key),
+        totp_code,
+        dry_run: draft.dry_run,
+    })
+}
+
+/// Item individual retornado em `diagnostics[]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiagnoseEntry {
+    pub step: String,
+    pub status: String,
+    pub message: String,
+}
+
+/// Resposta sanitizada de `POST /api/judicial/collectors/diagnose`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CollectorDiagnoseResponse {
+    pub ok: bool,
+    pub read_only: Option<bool>,
+    pub status: String,
+    pub summary: String,
+    pub checked_at: Option<String>,
+    pub items_found: Option<u64>,
+    pub credential_summary: Option<String>,
+    pub diagnostics: Vec<DiagnoseEntry>,
+}
+
+fn summarize_credential_value(value: Option<&Value>) -> Option<String> {
+    let value = value?;
+    match value {
+        Value::String(text) => opt_trimmed(text),
+        Value::Object(map) => {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(label) = first_json_string(map, &["label", "id"]) {
+                parts.push(label);
+            }
+            if let Some(portal) = first_json_string(map, &["portal"]) {
+                parts.push(portal.to_ascii_uppercase());
+            }
+            let oab = first_json_string(map, &["oabNumber", "oab"]);
+            let uf = first_json_string(map, &["oabUf"]);
+            match (oab, uf) {
+                (Some(number), Some(uf)) => parts.push(format!("OAB/{uf} {number}")),
+                (Some(number), None) => parts.push(format!("OAB {number}")),
+                _ => {}
+            }
+            let has_pfx = map
+                .get("hasCertificate")
+                .or_else(|| map.get("hasPfx"))
+                .and_then(Value::as_bool);
+            let has_totp = map.get("hasTotp").and_then(Value::as_bool);
+            if has_pfx == Some(true) {
+                parts.push("A1".to_string());
+            }
+            if has_totp == Some(true) {
+                parts.push("TOTP".to_string());
+            }
+            if parts.is_empty() {
+                None
+            } else {
+                Some(parts.join(" · "))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn parse_diagnose_entries(value: Option<&Value>) -> Vec<DiagnoseEntry> {
+    let Some(Value::Array(items)) = value else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| match item {
+            Value::String(text) => {
+                let text = text.trim();
+                (!text.is_empty()).then(|| DiagnoseEntry {
+                    step: String::new(),
+                    status: String::new(),
+                    message: text.to_string(),
+                })
+            }
+            Value::Object(map) => {
+                let step =
+                    first_json_string(map, &["step", "name", "check", "code"]).unwrap_or_default();
+                let status = first_json_string(map, &["status", "level"]).unwrap_or_else(|| {
+                    match map.get("ok").and_then(Value::as_bool) {
+                        Some(true) => "ok".to_string(),
+                        Some(false) => "falha".to_string(),
+                        None => String::new(),
+                    }
+                });
+                let message =
+                    first_json_string(map, &["message", "detail", "summary"]).unwrap_or_default();
+                if step.is_empty() && status.is_empty() && message.is_empty() {
+                    None
+                } else {
+                    Some(DiagnoseEntry {
+                        step,
+                        status,
+                        message,
+                    })
+                }
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Interpreta a resposta de `POST /api/judicial/collectors/diagnose` sem
+/// aceitar HTML bruto nem derrubar a tela por campos ausentes/extras.
+pub fn parse_collector_diagnose_response(
+    body: &str,
+) -> Result<CollectorDiagnoseResponse, ApiError> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|err| ApiError::Unavailable(format!("Resposta de diagnóstico ilegível: {err}")))?;
+    let Some(object) = value.as_object() else {
+        return Err(ApiError::Unavailable(
+            "Resposta de diagnóstico não é um objeto JSON.".to_string(),
+        ));
+    };
+    let ok = object.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let read_only = object.get("readOnly").and_then(Value::as_bool);
+    let status = first_json_string(object, &["status"]).unwrap_or_else(|| {
+        if ok {
+            "ok".to_string()
+        } else {
+            "falha".to_string()
+        }
+    });
+    let summary = first_json_string(object, &["summary", "message", "detail"]).unwrap_or_default();
+    let checked_at = first_json_string(object, &["checkedAt", "timestamp"]);
+    let items_found = object.get("itemsFound").and_then(Value::as_u64);
+    let credential_summary = summarize_credential_value(object.get("credentialSummary"));
+    let diagnostics = parse_diagnose_entries(object.get("diagnostics"));
+    Ok(CollectorDiagnoseResponse {
+        ok,
+        read_only,
+        status,
+        summary,
+        checked_at,
+        items_found,
+        credential_summary,
+        diagnostics,
+    })
 }
 
 /// Interpreta a lista de credenciais (array direto ou `{credentials: [...]}`).
@@ -3110,6 +3831,7 @@ mod tests {
             portal: "tjrs".to_string(),
             oab: "123456".to_string(),
             oab_uf: "rs".to_string(),
+            holder_name: String::new(),
             pfx_file_name: "certificado.pfx".to_string(),
         };
         let secrets = CredentialSecrets {
@@ -3228,5 +3950,192 @@ mod tests {
         assert!(parse_credential_saved(r#"{"ok":false,"message":"não integrado"}"#).is_err());
         assert!(parse_credential_saved("[1,2]").is_err());
         assert!(parse_credential_saved("não é JSON").is_err());
+    }
+
+    #[test]
+    fn trusted_device_e_revogacao_respeitam_contrato() {
+        let req = LoginRequest::new("ana", "senha", Some("123456")).with_trust_browser(true);
+        let json = serde_json::to_string(&req).expect("json");
+        assert!(json.contains(r#""trustBrowser":true"#));
+        let req_off = LoginRequest::new("ana", "senha", None).with_trust_browser(false);
+        let json_off = serde_json::to_string(&req_off).expect("json");
+        assert!(!json_off.contains("trustBrowser"));
+
+        let ok = parse_revoke_trusted_device(r#"{"ok":true,"revoked":true}"#).expect("ok");
+        assert!(ok.ok);
+        assert_eq!(ok.revoked, Some(true));
+        let none = parse_revoke_trusted_device(r#"{"ok":true,"revoked":false}"#).expect("none");
+        assert_eq!(none.revoked, Some(false));
+        assert!(parse_revoke_trusted_device("").expect("vazio").ok);
+        assert!(parse_revoke_trusted_device(r#"{"ok":false,"message":"falha"}"#).is_err());
+        assert!(parse_revoke_trusted_device("invalido").is_err());
+    }
+
+    #[test]
+    fn mutacoes_de_estado_preservam_campos_brutos_e_tratam_etag_409_422_423() {
+        assert_eq!(
+            if_match_header_value(Some("\"etag-1\""), Some("rev-1")).as_deref(),
+            Some("\"etag-1\"")
+        );
+        assert_eq!(
+            if_match_header_value(None, Some("rev-2")).as_deref(),
+            Some("\"rev-2\"")
+        );
+        assert_eq!(if_match_header_value(None, None), None);
+
+        let saved = parse_state_save_response(
+            r#"{"ok":true,"revision":"rev-2","schemaVersion":12,"updatedAt":"2026-12-18T12:00:00Z"}"#,
+        )
+        .expect("salvo");
+        assert_eq!(saved.revision.as_deref(), Some("rev-2"));
+        assert!(parse_state_save_response(r#"{"ok":false,"message":"recusado"}"#).is_err());
+
+        let conflict = map_state_mutation_error(
+            409,
+            r#"{"code":"REVISION_CONFLICT","message":"Dados atualizados.","currentRevision":"rev-9"}"#,
+            None,
+        );
+        assert!(matches!(conflict, ApiError::Conflict(_)));
+        assert!(conflict.message().contains("rev-9"));
+
+        let future = map_state_mutation_error(
+            422,
+            r#"{"code":"FUTURE_SCHEMA","message":"schema 13 > 12"}"#,
+            None,
+        );
+        assert!(matches!(future, ApiError::Validation(_)));
+        assert!(future.message().contains("FUTURE_SCHEMA"));
+
+        let locked =
+            map_state_mutation_error(423, r#"{"message":"Modo de recuperação ativo."}"#, None);
+        assert!(matches!(locked, ApiError::Locked(_)));
+        assert_eq!(locked.status_code(), Some(423));
+        assert!(locked.message().contains("RECOVERY_REQUIRED"));
+
+        let mut loaded = parse_state(RICH_STATE)
+            .expect("rico")
+            .with_etag(Some("\"etag-rich\"".to_string()));
+        assert_eq!(loaded.etag.as_deref(), Some("\"etag-rich\""));
+        let mut raw = ensure_state_object(loaded.raw_state.as_ref(), loaded.summary.schema_version);
+        assert!(apply_publication_read_to_json(&mut raw, "i-1", true));
+        assert_eq!(raw["intimations"][0]["unread"], Value::Bool(false));
+        assert!(apply_publication_treatment_to_json(
+            &mut raw,
+            "i-1",
+            Treatment::Treated
+        ));
+        assert_eq!(raw["intimations"][0]["treatmentStatus"], "treated");
+        assert!(apply_task_status_to_json(&mut raw, "t-1", TaskStatus::Done));
+        assert_eq!(raw["tasks"][0]["status"], "concluida");
+        assert!(append_task_to_json(
+            &mut raw,
+            &Task {
+                id: "t-nova".to_string(),
+                title: "Nova tarefa sintética".to_string(),
+                client: "Cliente Sintético".to_string(),
+                due_on: "2026-12-30".to_string(),
+                priority: Priority::High,
+                status: TaskStatus::Pending,
+                fatal: true,
+            }
+        ));
+        assert_eq!(raw["settings"]["officeName"], "Escritório Sintético");
+        assert_eq!(raw["terms"][0]["id"], "t1");
+        assert_eq!(
+            raw["intimations"][0]["privateOwnerUserId"],
+            "advogada.teste"
+        );
+        assert_eq!(raw["tasks"].as_array().expect("tasks").len(), 3);
+        loaded.raw_state = Some(raw);
+        assert!(loaded.raw_state.is_some());
+    }
+
+    #[test]
+    fn credenciais_novos_campos_totp_verify_e_diagnostico_sao_validados_e_redigidos() {
+        let items = parse_credentials(
+            r#"{"ok":true,"credentials":[{"id":"c1","label":"TJRS A1","portal":"tjrs",
+                "oabNumber":"123456","oabUf":"RS","holderName":"Titular Sintético",
+                "hasCertificate":true,"hasTotp":true}]}"#,
+        )
+        .expect("lista compatível");
+        assert_eq!(items[0].oab, "123456");
+        assert_eq!(items[0].holder_name.as_deref(), Some("Titular Sintético"));
+        assert!(items[0].has_pfx);
+        assert!(items[0].has_totp);
+
+        let draft = CredentialDraft {
+            label: "Eproc RS".to_string(),
+            portal: "eproc".to_string(),
+            oab: "123456".to_string(),
+            oab_uf: "RS".to_string(),
+            holder_name: "Titular Teste".to_string(),
+            pfx_file_name: String::new(),
+        };
+        let secrets = CredentialSecrets {
+            totp_secret: "JBSWY3DPEHPK3PXP".to_string(),
+            ..CredentialSecrets::default()
+        };
+        let payload = build_credential_payload(&draft, &secrets).expect("payload");
+        assert_eq!(payload.holder_name.as_deref(), Some("Titular Teste"));
+        let json = serde_json::to_string(&payload).expect("json");
+        assert!(json.contains(r#""holderName":"Titular Teste""#));
+
+        assert_eq!(
+            credential_totp_verify_path("cred-1"),
+            "/api/judicial/credentials/cred-1/totp/verify"
+        );
+        let verify_req = TotpVerifyRequest::new("123 456").expect("código válido");
+        assert_eq!(verify_req.code, "123456");
+        assert!(!format!("{verify_req:?}").contains("123456"));
+        assert!(TotpVerifyRequest::new("12a456").is_err());
+        let ok_totp = parse_totp_verify_response(r#"{"ok":true,"valid":true,"message":"OK"}"#)
+            .expect("totp ok");
+        assert!(ok_totp.valid);
+        let bad_totp = parse_totp_verify_response(r#"{"ok":true,"matched":false}"#).expect("bad");
+        assert!(!bad_totp.valid);
+
+        let diag_draft = DiagnoseDraft {
+            portal: "tjrs".to_string(),
+            credential_id: "cred-1".to_string(),
+            oab_number: "123456".to_string(),
+            oab_uf: "rs".to_string(),
+            cnj: "0001234-56.2026.8.21.0001".to_string(),
+            dry_run: true,
+        };
+        let diag_secrets = DiagnoseSecrets {
+            access_key: "CHAVE-SECRETA-DIAG".to_string(),
+            totp_code: "654321".to_string(),
+        };
+        let diag_req = build_diagnose_request(&diag_draft, &diag_secrets).expect("diag");
+        let diag_json = serde_json::to_string(&diag_req).expect("diag json");
+        assert!(diag_json.contains(r#""portal":"tjrs""#));
+        assert!(diag_json.contains(r#""dryRun":true"#));
+        assert!(diag_json.contains(r#""oabUf":"RS""#));
+        let debug = format!("{diag_req:?} {diag_secrets:?}");
+        assert!(!debug.contains("CHAVE-SECRETA-DIAG"));
+        assert!(!debug.contains("654321"));
+
+        let parsed = parse_collector_diagnose_response(
+            r#"{"ok":true,"readOnly":true,"status":"ready","summary":"Leitura validada",
+                "checkedAt":"2026-12-18T12:00:00Z","itemsFound":3,
+                "credentialSummary":{"label":"TJRS","portal":"tjrs","oabNumber":"123456","oabUf":"RS","hasCertificate":true},
+                "diagnostics":[{"step":"auth","status":"ok","message":"Sessão sintética"}, "extra"]}"#,
+        )
+        .expect("diagnóstico válido");
+        assert!(parsed.ok);
+        assert_eq!(parsed.read_only, Some(true));
+        assert_eq!(parsed.items_found, Some(3));
+        assert!(parsed
+            .credential_summary
+            .as_deref()
+            .expect("resumo")
+            .contains("OAB/RS 123456"));
+        assert_eq!(parsed.diagnostics.len(), 2);
+
+        let bad_oab = DiagnoseDraft {
+            oab_uf: String::new(),
+            ..diag_draft
+        };
+        assert!(build_diagnose_request(&bad_oab, &DiagnoseSecrets::default()).is_err());
     }
 }

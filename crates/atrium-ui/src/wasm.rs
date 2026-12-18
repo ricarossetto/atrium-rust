@@ -5,8 +5,12 @@
 //!   `GET /api/state`.
 //! - Setup em duas etapas: `POST /api/auth/setup` devolve o desafio TOTP e
 //!   `POST /api/auth/setup/verify` conclui com `code` ou `skipMfa: true`.
-//! - Mutações autenticadas: `POST /api/auth/logout`, `POST /api/judicial/credentials`
-//!   e `DELETE /api/judicial/credentials/{id}` levam o cabeçalho
+//! - Mutações autenticadas: `POST /api/auth/logout`,
+//!   `POST /api/auth/trusted-device/revoke`, `POST /api/state` (com `If-Match`/ETag),
+//!   `POST /api/judicial/credentials`,
+//!   `POST /api/judicial/credentials/{id}/totp/verify`,
+//!   `DELETE /api/judicial/credentials/{id}` e
+//!   `POST /api/judicial/collectors/diagnose` levam o cabeçalho
 //!   `X-CSRF-Token`; login/setup/setup-verify/recuperação são as rotas públicas
 //!   de sessão.
 //! - Cookies com `credentials: same-origin`; nenhuma senha, PFX, segredo TOTP
@@ -26,20 +30,28 @@ use web_sys::{
 };
 
 use crate::api::{
-    build_credential_payload, credential_delete_path, encode_base64, error_code,
-    login_requires_mfa, map_status_with_retry_after, normalize_pfx_file_name, parse_auth_session,
-    parse_auth_status, parse_credential_saved, parse_credentials, parse_health,
-    parse_setup_response, parse_state, ApiError, AuthSessionResponse, CredentialPayload,
-    CredentialSecrets, ForgotPasswordRequest, LoginRequest, ResetPasswordRequest, SetupRequest,
-    SetupResponse, SetupVerifyRequest, AUTH_FORGOT_PATH, AUTH_LOGIN_PATH, AUTH_LOGOUT_PATH,
-    AUTH_RESET_PATH, AUTH_SETUP_PATH, AUTH_SETUP_VERIFY_PATH, AUTH_STATUS_PATH,
-    JUDICIAL_CREDENTIALS_PATH, STATE_PATH,
+    build_credential_payload, build_diagnose_request, credential_delete_path,
+    credential_totp_verify_path, encode_base64, error_code, login_requires_mfa,
+    map_state_mutation_error, map_status_with_retry_after, normalize_pfx_file_name,
+    parse_auth_session, parse_auth_status, parse_collector_diagnose_response,
+    parse_credential_saved, parse_credentials, parse_health, parse_revoke_trusted_device,
+    parse_setup_response, parse_state, parse_state_save_response, parse_totp_verify_response,
+    ApiError, AuthSessionResponse, CredentialPayload, CredentialSecrets, DiagnoseRequest,
+    DiagnoseSecrets, ForgotPasswordRequest, LoginRequest, ResetPasswordRequest, SetupRequest,
+    SetupResponse, SetupVerifyRequest, TotpVerifyRequest, AUTH_FORGOT_PATH, AUTH_LOGIN_PATH,
+    AUTH_LOGOUT_PATH, AUTH_RESET_PATH, AUTH_SETUP_PATH, AUTH_SETUP_VERIFY_PATH, AUTH_STATUS_PATH,
+    AUTH_TRUSTED_DEVICE_REVOKE_PATH, JUDICIAL_COLLECTORS_DIAGNOSE_PATH, JUDICIAL_CREDENTIALS_PATH,
+    MAX_PFX_BYTES, STATE_PATH,
 };
+use crate::model::{Priority, Treatment};
 use crate::render::{
-    parse_auth_mode, parse_contact_role, parse_publication_filter, parse_screen_key,
-    parse_task_mode, parse_task_status, parse_treatment, render_app,
+    parse_auth_mode, parse_contact_role, parse_priority, parse_publication_filter,
+    parse_screen_key, parse_task_mode, parse_task_status, parse_treatment, render_app,
 };
-use crate::state::{AdminGate, App, AuthMode, CredentialsState, Screen, TaskViewMode, Theme};
+use crate::state::{
+    AdminGate, App, AuthMode, CredentialsState, DataSource, Screen, StateSaveRequestPlan,
+    TaskViewMode, Theme,
+};
 
 type EventListener = Closure<dyn FnMut(Event)>;
 
@@ -253,20 +265,22 @@ fn listen(
 // Transporte HTTP (fetch)
 // ---------------------------------------------------------------------------
 
-/// Resposta HTTP crua: status, corpo e `Retry-After` (429).
+/// Resposta HTTP crua: status, corpo, `Retry-After` (429) e `ETag`.
 struct HttpOutcome {
     status: u16,
     body: String,
     retry_after: Option<String>,
+    etag: Option<String>,
 }
 
-/// Executa uma requisição `fetch` com cookies `same-origin`, `cache: no-store`
-/// e, quando informado, o cabeçalho `X-CSRF-Token`.
-async fn http_request(
+/// Executa uma requisição `fetch` com cookies `same-origin`, `cache: no-store`,
+/// e opcionalmente `X-CSRF-Token` e `If-Match`.
+async fn http_request_with_headers(
     method: &str,
     url: &str,
     body: Option<String>,
     csrf: Option<&str>,
+    if_match: Option<&str>,
 ) -> Result<HttpOutcome, String> {
     let win = window().ok_or_else(|| "window indisponível".to_string())?;
     let init = RequestInit::new();
@@ -289,6 +303,11 @@ async fn http_request(
             headers.set("X-CSRF-Token", csrf).map_err(js_error_text)?;
         }
     }
+    if let Some(if_match) = if_match {
+        if !if_match.trim().is_empty() {
+            headers.set("If-Match", if_match).map_err(js_error_text)?;
+        }
+    }
     init.set_headers(&headers);
     let request = Request::new_with_str_and_init(url, &init).map_err(js_error_text)?;
     let promise = win.fetch_with_request(&request);
@@ -300,6 +319,7 @@ async fn http_request(
         .map_err(|_| "resposta HTTP inválida".to_string())?;
     let status = response.status();
     let retry_after = response.headers().get("Retry-After").ok().flatten();
+    let etag = response.headers().get("ETag").ok().flatten();
     let text_promise = response.text().map_err(js_error_text)?;
     let text_value = JsFuture::from(text_promise).await.map_err(js_error_text)?;
     let body = text_value.as_string().unwrap_or_default();
@@ -307,7 +327,27 @@ async fn http_request(
         status,
         body,
         retry_after,
+        etag,
     })
+}
+
+/// Executa uma requisição `fetch` com cookies `same-origin`, `cache: no-store`
+/// e, quando informado, o cabeçalho `X-CSRF-Token`.
+async fn http_request(
+    method: &str,
+    url: &str,
+    body: Option<String>,
+    csrf: Option<&str>,
+) -> Result<HttpOutcome, String> {
+    http_request_with_headers(method, url, body, csrf, None).await
+}
+
+fn clear_pending_pfx() {
+    PENDING_PFX.with(|cell| {
+        if let Some((_, mut encoded)) = cell.borrow_mut().take() {
+            encoded.clear();
+        }
+    });
 }
 
 fn http_error(outcome: &HttpOutcome) -> ApiError {
@@ -356,6 +396,28 @@ fn input_checked(form: &Element, selector: &str) -> bool {
         .is_some_and(|input| input.checked())
 }
 
+fn clear_input_value(form: &Element, selector: &str) {
+    if let Some(input) = form
+        .query_selector(selector)
+        .ok()
+        .flatten()
+        .and_then(|el| el.dyn_into::<HtmlInputElement>().ok())
+    {
+        input.set_value("");
+    }
+}
+
+fn clear_textarea_value(form: &Element, selector: &str) {
+    if let Some(area) = form
+        .query_selector(selector)
+        .ok()
+        .flatten()
+        .and_then(|el| el.dyn_into::<HtmlTextAreaElement>().ok())
+    {
+        area.set_value("");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Fluxos assíncronos
 // ---------------------------------------------------------------------------
@@ -386,8 +448,10 @@ fn apply_session_success(session: AuthSessionResponse) -> bool {
         return false;
     };
     let recovery = session.recovery_codes.clone();
+    let trusted = session.trusted_device.unwrap_or(false);
     with_app(|app| {
         app.auth_signed_in(user, session.csrf_token.clone());
+        app.set_trusted_device(trusted);
         if !recovery.is_empty() {
             app.set_recovery_codes(recovery);
         }
@@ -403,12 +467,16 @@ fn finish_async() {
 async fn load_state() {
     match http_request("GET", STATE_PATH, None, None).await {
         Ok(outcome) if (200..300).contains(&outcome.status) => match parse_state(&outcome.body) {
-            Ok(loaded) => with_app(|app| app.api_loaded_state(loaded)),
+            Ok(loaded) => {
+                let loaded = loaded.with_etag(outcome.etag);
+                with_app(|app| app.api_loaded_state(loaded));
+            }
             Err(error) => with_app(|app| app.state_load_failed(&error)),
         },
         Ok(outcome) => {
             let error = http_error(&outcome);
             if outcome.status == 401 {
+                clear_pending_pfx();
                 with_app(|app| {
                     app.auth_signed_out(Some(
                         "A sessão expirou. Entre novamente para acessar os dados.".to_string(),
@@ -423,8 +491,86 @@ async fn load_state() {
     }
 }
 
-async fn run_login(username: String, password: String, code: Option<String>) {
-    let payload = LoginRequest::new(&username, &password, code.as_deref());
+async fn run_reload_state() {
+    let connected = with_app(|app| app.api.connected());
+    if connected {
+        load_state().await;
+        finish_async();
+    } else {
+        probe_api().await;
+        finish_async();
+    }
+}
+
+fn spawn_reload_state() {
+    wasm_bindgen_futures::spawn_local(async move {
+        run_reload_state().await;
+    });
+}
+
+async fn run_save_state(plan: StateSaveRequestPlan) {
+    let csrf = with_app(|app| app.csrf_token.clone());
+    let Some(body) = json_body(&plan.request) else {
+        with_app(|app| {
+            app.state_mutation_failed(
+                &ApiError::Unavailable("Não foi possível serializar o estado para envio.".into()),
+                false,
+            )
+        });
+        finish_async();
+        return;
+    };
+    match http_request_with_headers(
+        "POST",
+        STATE_PATH,
+        Some(body),
+        csrf.as_deref(),
+        plan.if_match.as_deref(),
+    )
+    .await
+    {
+        Ok(outcome) if (200..300).contains(&outcome.status) => {
+            match parse_state_save_response(&outcome.body) {
+                Ok(saved) => {
+                    with_app(|app| {
+                        app.state_mutation_saved(plan.next_raw_state, &saved, outcome.etag)
+                    });
+                    announce("Alteração salva no servidor.");
+                }
+                Err(error) => {
+                    with_app(|app| app.state_mutation_failed(&error, false));
+                }
+            }
+        }
+        Ok(outcome) => {
+            let error = map_state_mutation_error(
+                outcome.status,
+                &outcome.body,
+                outcome.retry_after.as_deref(),
+            );
+            let expired = outcome.status == 401;
+            if expired {
+                clear_pending_pfx();
+            }
+            with_app(|app| app.state_mutation_failed(&error, expired));
+        }
+        Err(detail) => {
+            with_app(|app| app.state_mutation_failed(&ApiError::Unavailable(detail), false));
+        }
+    }
+    finish_async();
+}
+
+fn spawn_state_mutation(plan: StateSaveRequestPlan) {
+    render_preserving_focus();
+    wasm_bindgen_futures::spawn_local(async move {
+        run_save_state(plan).await;
+    });
+}
+
+async fn run_login(username: String, password: String, code: Option<String>, trust_browser: bool) {
+    let payload =
+        LoginRequest::new(&username, &password, code.as_deref()).with_trust_browser(trust_browser);
     let Some(body) = json_body(&payload) else {
         with_app(|app| app.auth_failed("Não foi possível preparar a requisição de login."));
         finish_async();
@@ -642,14 +788,20 @@ async fn run_logout() {
     )
     .await
     {
-        Ok(outcome) if (200..300).contains(&outcome.status) => with_app(|app| {
-            app.auth_signed_out(Some("Sessão encerrada.".to_string()));
-            app.api_unauthenticated("Sessão encerrada pelo usuário.");
-        }),
-        Ok(outcome) if outcome.status == 401 => with_app(|app| {
-            app.auth_signed_out(Some("A sessão já estava expirada.".to_string()));
-            app.api_unauthenticated("Sessão expirada.".to_string());
-        }),
+        Ok(outcome) if (200..300).contains(&outcome.status) => {
+            clear_pending_pfx();
+            with_app(|app| {
+                app.auth_signed_out(Some("Sessão encerrada.".to_string()));
+                app.api_unauthenticated("Sessão encerrada pelo usuário.");
+            });
+        }
+        Ok(outcome) if outcome.status == 401 => {
+            clear_pending_pfx();
+            with_app(|app| {
+                app.auth_signed_out(Some("A sessão já estava expirada.".to_string()));
+                app.api_unauthenticated("Sessão expirada.".to_string());
+            });
+        }
         Ok(outcome) => {
             let error = http_error(&outcome);
             with_app(|app| app.auth_failed(error.message()));
@@ -663,9 +815,60 @@ async fn run_logout() {
     finish_async();
 }
 
-fn spawn_login(username: String, password: String, code: Option<String>) {
+async fn run_revoke_trusted_device() {
+    let csrf = with_app(|app| app.csrf_token.clone());
+    match http_request(
+        "POST",
+        AUTH_TRUSTED_DEVICE_REVOKE_PATH,
+        Some("{}".to_string()),
+        csrf.as_deref(),
+    )
+    .await
+    {
+        Ok(outcome) if (200..300).contains(&outcome.status) => {
+            match parse_revoke_trusted_device(&outcome.body) {
+                Ok(parsed) => {
+                    with_app(|app| app.trusted_device_revoked(parsed.revoked));
+                    announce("Dispositivo confiável revogado.");
+                }
+                Err(error) => {
+                    with_app(|app| app.revoke_trusted_device_failed(error.message()));
+                }
+            }
+        }
+        Ok(outcome) if outcome.status == 401 => {
+            let error = http_error(&outcome);
+            clear_pending_pfx();
+            with_app(|app| {
+                app.auth_signed_out(None);
+                app.api_unauthenticated(error.message());
+                app.auth_failed(error.message());
+            });
+        }
+        Ok(outcome) => {
+            let error = http_error(&outcome);
+            with_app(|app| app.revoke_trusted_device_failed(error.message()));
+        }
+        Err(detail) => {
+            with_app(|app| {
+                app.revoke_trusted_device_failed(format!(
+                    "Não foi possível revogar o dispositivo confiável: {detail}."
+                ))
+            });
+        }
+    }
+    finish_async();
+}
+
+fn spawn_login(username: String, password: String, code: Option<String>, trust_browser: bool) {
     wasm_bindgen_futures::spawn_local(async move {
-        run_login(username, password, code).await;
+        run_login(username, password, code, trust_browser).await;
+    });
+}
+
+fn spawn_revoke_trusted_device() {
+    wasm_bindgen_futures::spawn_local(async move {
+        run_revoke_trusted_device().await;
     });
 }
 
@@ -706,6 +909,9 @@ fn spawn_logout() {
 /// duráveis no estado do cofre.
 fn credential_http_failure(outcome: &HttpOutcome) {
     let error = http_error(outcome);
+    if matches!(&error, ApiError::Unauthorized { .. }) {
+        clear_pending_pfx();
+    }
     with_app(|app| {
         if matches!(&error, ApiError::Unauthorized { .. }) {
             app.session_expired(
@@ -823,9 +1029,112 @@ fn spawn_delete_credential(id: String) {
     });
 }
 
+async fn run_totp_verify(id: String, payload: TotpVerifyRequest, csrf: Option<String>) {
+    let Some(body) = json_body(&payload) else {
+        with_app(|app| {
+            app.credential_totp_verify_failed(&ApiError::Unavailable(
+                "Não foi possível preparar a verificação TOTP.".to_string(),
+            ))
+        });
+        finish_async();
+        return;
+    };
+    drop(payload);
+    let path = credential_totp_verify_path(&id);
+    match http_request("POST", &path, Some(body), csrf.as_deref()).await {
+        Ok(outcome) if (200..300).contains(&outcome.status) => {
+            match parse_totp_verify_response(&outcome.body) {
+                Ok(result) => {
+                    let message = result.message.unwrap_or_else(|| {
+                        if result.valid {
+                            "Código TOTP validado pelo servidor.".to_string()
+                        } else {
+                            "Código TOTP recusado pelo servidor.".to_string()
+                        }
+                    });
+                    with_app(|app| app.credential_totp_verified(result.valid, message));
+                }
+                Err(error) => with_app(|app| app.credential_totp_verify_failed(&error)),
+            }
+        }
+        Ok(outcome) => {
+            let error = http_error(&outcome);
+            if outcome.status == 401 {
+                clear_pending_pfx();
+                with_app(|app| {
+                    app.session_expired(
+                        "A sessão expirou ao verificar TOTP. Entre novamente como administrador.",
+                    )
+                });
+            }
+            with_app(|app| app.credential_totp_verify_failed(&error));
+        }
+        Err(detail) => {
+            with_app(|app| app.credential_totp_verify_failed(&ApiError::Unavailable(detail)));
+        }
+    }
+    finish_async();
+}
+
+fn spawn_totp_verify(id: String, payload: TotpVerifyRequest, csrf: Option<String>) {
+    wasm_bindgen_futures::spawn_local(async move {
+        run_totp_verify(id, payload, csrf).await;
+    });
+}
+
+async fn run_collector_diagnose(payload: DiagnoseRequest, csrf: Option<String>) {
+    let Some(body) = json_body(&payload) else {
+        with_app(|app| {
+            app.collector_diagnose_failed(&ApiError::Unavailable(
+                "Não foi possível preparar a requisição de diagnóstico.".to_string(),
+            ))
+        });
+        finish_async();
+        return;
+    };
+    drop(payload);
+    match http_request(
+        "POST",
+        JUDICIAL_COLLECTORS_DIAGNOSE_PATH,
+        Some(body),
+        csrf.as_deref(),
+    )
+    .await
+    {
+        Ok(outcome) if (200..300).contains(&outcome.status) => {
+            match parse_collector_diagnose_response(&outcome.body) {
+                Ok(result) => with_app(|app| app.collector_diagnose_completed(result)),
+                Err(error) => with_app(|app| app.collector_diagnose_failed(&error)),
+            }
+        }
+        Ok(outcome) => {
+            let error = http_error(&outcome);
+            if outcome.status == 401 {
+                clear_pending_pfx();
+                with_app(|app| {
+                    app.session_expired(
+                        "A sessão expirou ao executar o diagnóstico. Entre novamente.",
+                    )
+                });
+            }
+            with_app(|app| app.collector_diagnose_failed(&error));
+        }
+        Err(detail) => {
+            with_app(|app| app.collector_diagnose_failed(&ApiError::Unavailable(detail)));
+        }
+    }
+    finish_async();
+}
+
+fn spawn_collector_diagnose(payload: DiagnoseRequest, csrf: Option<String>) {
+    wasm_bindgen_futures::spawn_local(async move {
+        run_collector_diagnose(payload, csrf).await;
+    });
+}
+
 /// Lê o PFX escolhido no seletor de arquivo como bytes e guarda apenas o
-/// base64 em memória; o conteúdo nunca é exibido. A extensão é validada antes
-/// (o backend continua sendo a autoridade do formato).
+/// base64 em memória; o conteúdo nunca é exibido. A extensão e o limite de
+/// 1 MiB são validados antes (o backend continua sendo a autoridade).
 fn handle_pfx_file(input: &HtmlInputElement) {
     let Some(files) = input.files() else { return };
     let Some(file) = files.get(0) else { return };
@@ -839,6 +1148,14 @@ fn handle_pfx_file(input: &HtmlInputElement) {
         match JsFuture::from(promise).await {
             Ok(buffer) => {
                 let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
+                if bytes.len() > MAX_PFX_BYTES {
+                    clear_pending_pfx();
+                    with_app(|app| {
+                        app.credential_failed("Certificado A1/PFX excede o limite de 1 MiB.")
+                    });
+                    render_preserving_focus();
+                    return;
+                }
                 let encoded = encode_base64(&bytes);
                 PENDING_PFX.with(|cell| *cell.borrow_mut() = Some((name.clone(), encoded)));
                 with_app(|app| app.credential_draft.pfx_file_name = name);
@@ -869,6 +1186,9 @@ fn submit_auth(form: &Element) {
     let totp = input_value(form, "input[name=\"totp\"]");
     match mode.as_str() {
         "login" => {
+            let trust_browser = input_checked(form, "#auth-trust-browser");
+            clear_input_value(form, "input[name=\"password\"]");
+            clear_input_value(form, "input[name=\"totp\"]");
             let code = if totp.trim().is_empty() {
                 None
             } else {
@@ -877,12 +1197,17 @@ fn submit_auth(form: &Element) {
             with_app(|app| {
                 app.auth_form.username = username.clone();
                 app.auth_form.password = password.clone();
+                app.auth_form.trust_browser = trust_browser;
                 app.begin_auth_submit();
             });
             render_now();
-            spawn_login(username, password, code);
+            spawn_login(username, password, code, trust_browser);
         }
         "totp" => {
+            let trust_browser = input_checked(form, "#auth-trust-browser")
+                || with_app(|app| app.auth_form.trust_browser);
+            clear_input_value(form, "input[name=\"password\"]");
+            clear_input_value(form, "input[name=\"totp\"]");
             let stored = with_app(|app| app.auth_form.password.clone());
             let effective = if password.is_empty() {
                 stored
@@ -892,10 +1217,11 @@ fn submit_auth(form: &Element) {
             with_app(|app| {
                 app.auth_form.password = effective.clone();
                 app.auth_form.totp_code = totp.clone();
+                app.auth_form.trust_browser = trust_browser;
                 app.begin_auth_submit();
             });
             render_now();
-            spawn_login(username, effective, Some(totp));
+            spawn_login(username, effective, Some(totp), trust_browser);
         }
         "setup" => {
             let display_name = input_value(form, "input[name=\"display-name\"]");
@@ -1034,6 +1360,9 @@ fn submit_credential(form: &Element) {
     let pfx_field = textarea_value(form, "textarea[name=\"pfx\"]");
     let password = input_value(form, "input[name=\"password\"]");
     let totp_raw = textarea_value(form, "textarea[name=\"totp\"]");
+    clear_textarea_value(form, "textarea[name=\"pfx\"]");
+    clear_input_value(form, "input[name=\"password\"]");
+    clear_textarea_value(form, "textarea[name=\"totp\"]");
     let pending = PENDING_PFX.with(|cell| cell.borrow().clone());
     let pfx_base64 = if pfx_field.trim().is_empty() {
         pending.map(|(_, encoded)| encoded).unwrap_or_default()
@@ -1056,7 +1385,7 @@ fn submit_credential(form: &Element) {
     let (draft, csrf) = with_app(|app| (app.credential_draft.clone(), app.csrf_token.clone()));
     match build_credential_payload(&draft, &secrets) {
         Ok(payload) => {
-            PENDING_PFX.with(|cell| *cell.borrow_mut() = None);
+            clear_pending_pfx();
             with_app(|app| app.begin_credential_submit());
             render_preserving_focus();
             spawn_save_credential(payload, csrf);
@@ -1065,6 +1394,188 @@ fn submit_credential(form: &Element) {
             with_app(|app| app.credential_failed(message));
             render_preserving_focus();
         }
+    }
+}
+
+fn submit_totp_verify(form: &Element) {
+    let gate = with_app(|app| app.admin_gate());
+    if gate != AdminGate::Allowed {
+        with_app(|app| {
+            app.credential_totp_verify_failed(&ApiError::Forbidden {
+                detail: Some("Entre como administrador para validar TOTP.".to_string()),
+            })
+        });
+        render_preserving_focus();
+        return;
+    }
+    let id = form.get_attribute("data-id").unwrap_or_default();
+    let code = input_value(form, "input[name=\"code\"]");
+    clear_input_value(form, "input[name=\"code\"]");
+    let payload = match TotpVerifyRequest::new(&code) {
+        Ok(payload) => payload,
+        Err(message) => {
+            with_app(|app| app.credential_totp_verified(false, message));
+            render_preserving_focus();
+            return;
+        }
+    };
+    let csrf = with_app(|app| app.csrf_token.clone());
+    with_app(|app| app.begin_credential_totp_verify());
+    render_preserving_focus();
+    spawn_totp_verify(id, payload, csrf);
+}
+
+fn submit_collector_diagnose(form: &Element) {
+    let gate = with_app(|app| app.admin_gate());
+    if gate != AdminGate::Allowed {
+        with_app(|app| {
+            app.collector_diagnose_failed(&ApiError::Forbidden {
+                detail: Some(
+                    "Sem sessão administrativa: entre como administrador para executar o \
+                     diagnóstico."
+                        .to_string(),
+                ),
+            })
+        });
+        render_preserving_focus();
+        return;
+    }
+    let access_key = input_value(form, "input[name=\"access-key\"]");
+    let totp_code = input_value(form, "input[name=\"totp-code\"]");
+    clear_input_value(form, "input[name=\"access-key\"]");
+    clear_input_value(form, "input[name=\"totp-code\"]");
+    let oab_number = input_value(form, "input[name=\"oab-number\"]");
+    let oab_uf = input_value(form, "input[name=\"oab-uf\"]");
+    let cnj = input_value(form, "input[name=\"cnj\"]");
+    let dry_run = input_checked(form, "#diagnose-dry-run");
+    let (draft, csrf) = with_app(|app| {
+        app.diagnose_draft.oab_number = oab_number;
+        app.diagnose_draft.oab_uf = oab_uf;
+        app.diagnose_draft.cnj = cnj;
+        app.diagnose_draft.dry_run = dry_run;
+        (app.diagnose_draft.clone(), app.csrf_token.clone())
+    });
+    let secrets = DiagnoseSecrets {
+        access_key,
+        totp_code,
+    };
+    match build_diagnose_request(&draft, &secrets) {
+        Ok(payload) => {
+            with_app(|app| app.begin_collector_diagnose());
+            render_preserving_focus();
+            spawn_collector_diagnose(payload, csrf);
+        }
+        Err(message) => {
+            with_app(|app| app.collector_diagnose_failed(&ApiError::Validation(message.into())));
+            render_preserving_focus();
+        }
+    }
+}
+
+fn submit_task_add(form: &Element) {
+    let title = input_value(form, "input[name=\"title\"]");
+    let client = input_value(form, "input[name=\"client\"]");
+    let due_on = input_value(form, "input[name=\"due\"]");
+    let fatal = input_checked(form, "#task-new-fatal");
+    let priority = form
+        .query_selector("select[name=\"priority\"]")
+        .ok()
+        .flatten()
+        .and_then(|el| el.dyn_into::<HtmlSelectElement>().ok())
+        .and_then(|select| parse_priority(&select.value()))
+        .unwrap_or(Priority::Normal);
+    let (draft, source, seq) = with_app(|app| {
+        app.task_draft.title = title;
+        app.task_draft.client = client;
+        app.task_draft.due_on = due_on;
+        app.task_draft.priority = priority;
+        app.task_draft.fatal = fatal;
+        (app.task_draft.clone(), app.source, app.task_seq)
+    });
+    let id = format!("task-{}-{}", now_ms(), seq);
+    if source == DataSource::Api {
+        let plan = with_app(|app| app.prepare_add_task_save(id, &draft));
+        match plan {
+            Ok(plan) => spawn_state_mutation(plan),
+            Err(message) => {
+                with_app(|app| app.task_form_error = Some(message));
+                render_preserving_focus();
+            }
+        }
+    } else {
+        match with_app(|app| app.add_task(id, &draft)) {
+            Ok(_) => {
+                render_preserving_focus();
+                announce("Tarefa adicionada em memória local.");
+            }
+            Err(message) => {
+                with_app(|app| app.task_form_error = Some(message.to_string()));
+                render_preserving_focus();
+            }
+        }
+    }
+}
+
+fn apply_publication_read(id: &str, read: bool) {
+    let source = with_app(|app| app.source);
+    if source == DataSource::Api {
+        match with_app(|app| app.prepare_publication_read_save(id, read)) {
+            Ok(plan) => spawn_state_mutation(plan),
+            Err(message) => {
+                with_app(|app| app.notice = Some(message));
+                render_preserving_focus();
+            }
+        }
+    } else {
+        with_app(|app| app.set_read(id, read));
+        render_preserving_focus();
+        announce(if read {
+            "Publicação marcada como lida nesta visualização."
+        } else {
+            "Publicação marcada como não lida nesta visualização."
+        });
+    }
+}
+
+fn apply_publication_treatment(id: &str, treatment: Treatment) {
+    let source = with_app(|app| app.source);
+    if source == DataSource::Api {
+        match with_app(|app| app.prepare_publication_treatment_save(id, treatment)) {
+            Ok(plan) => spawn_state_mutation(plan),
+            Err(message) => {
+                with_app(|app| app.notice = Some(message));
+                render_preserving_focus();
+            }
+        }
+    } else {
+        with_app(|app| app.set_treatment(id, treatment));
+        render_preserving_focus();
+        announce(&format!(
+            "Tratamento definido como {} nesta visualização.",
+            treatment.label()
+        ));
+    }
+}
+
+fn apply_task_status_change(id: &str, status: crate::model::TaskStatus, focus_title: bool) {
+    let source = with_app(|app| app.source);
+    if source == DataSource::Api {
+        match with_app(|app| app.prepare_task_status_save(id, status)) {
+            Ok(plan) => spawn_state_mutation(plan),
+            Err(message) => {
+                with_app(|app| app.notice = Some(message));
+                render_preserving_focus();
+            }
+        }
+    } else {
+        with_app(|app| app.move_task(id, status));
+        if focus_title {
+            render_now();
+            focus_page_title();
+        } else {
+            render_preserving_focus();
+        }
+        announce(&format!("Tarefa movida para {}.", status.label()));
     }
 }
 
@@ -1143,23 +1654,14 @@ fn handle_action(element: &Element, action: &str) {
             }
         }
         "pub-read" => {
-            with_app(|app| app.set_read(&id, true));
-            render_preserving_focus();
-            announce("Publicação marcada como lida nesta visualização.");
+            apply_publication_read(&id, true);
         }
         "pub-unread" => {
-            with_app(|app| app.set_read(&id, false));
-            render_preserving_focus();
-            announce("Publicação marcada como não lida nesta visualização.");
+            apply_publication_read(&id, false);
         }
         "pub-treatment" => {
             if let Some(treatment) = parse_treatment(&value) {
-                with_app(|app| app.set_treatment(&id, treatment));
-                render_preserving_focus();
-                announce(&format!(
-                    "Tratamento definido como {} nesta visualização.",
-                    treatment.label()
-                ));
+                apply_publication_treatment(&id, treatment);
             }
         }
         "task-mode" => {
@@ -1174,11 +1676,16 @@ fn handle_action(element: &Element, action: &str) {
         }
         "task-move" => {
             if let Some(status) = parse_task_status(&value) {
-                with_app(|app| app.move_task(&id, status));
-                render_now();
-                focus_page_title();
-                announce(&format!("Tarefa movida para {}.", status.label()));
+                apply_task_status_change(&id, status, true);
             }
+        }
+        "task-toggle" => {
+            if let Some(status) = parse_task_status(&value) {
+                apply_task_status_change(&id, status, false);
+            }
+        }
+        "reload-state" => {
+            spawn_reload_state();
         }
         "contact-role" => {
             if let Some(role) = parse_contact_role(&value) {
@@ -1212,6 +1719,11 @@ fn handle_action(element: &Element, action: &str) {
         }
         "logout" => {
             spawn_logout();
+        }
+        "revoke-trusted-device" => {
+            with_app(|app| app.begin_revoke_trusted_device());
+            render_preserving_focus();
+            spawn_revoke_trusted_device();
         }
         "setup-preview" => {
             with_app(|app| app.preview_setup_challenge());
@@ -1288,12 +1800,21 @@ fn handle_action(element: &Element, action: &str) {
         "credential-delete" => {
             spawn_delete_credential(id);
         }
+        "credential-request-totp-verify" => {
+            with_app(|app| app.request_credential_totp_verify(&id));
+            render_preserving_focus();
+        }
+        "credential-cancel-totp-verify" => {
+            with_app(|app| app.cancel_credential_totp_verify());
+            render_preserving_focus();
+        }
         "dismiss-credential-feedback" => {
             with_app(|app| app.dismiss_credential_feedback());
             render_preserving_focus();
         }
         // O clique no botão de submit é tratado pelo evento `submit` do formulário.
-        "calculate" | "auth-submit" | "credential-submit" => {}
+        "calculate" | "auth-submit" | "credential-submit" | "task-add-submit"
+        | "diagnose-submit" => {}
         _ => {}
     }
 }
@@ -1424,8 +1945,32 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
                 app.auth_form.skip_mfa = checked;
                 false
             }
+            "auth-trust-browser" => {
+                app.auth_form.trust_browser = checked;
+                false
+            }
+            "task-new-title" => {
+                app.task_draft.title = value;
+                false
+            }
+            "task-new-client" => {
+                app.task_draft.client = value;
+                false
+            }
+            "task-new-due" => {
+                app.task_draft.due_on = value;
+                false
+            }
+            "task-new-fatal" => {
+                app.task_draft.fatal = checked;
+                false
+            }
             "credential-label" => {
                 app.credential_draft.label = value;
+                false
+            }
+            "credential-holder-name" => {
+                app.credential_draft.holder_name = value;
                 false
             }
             "credential-oab" => {
@@ -1434,6 +1979,22 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
             }
             "credential-oab-uf" => {
                 app.credential_draft.oab_uf = value;
+                false
+            }
+            "diagnose-oab-number" => {
+                app.diagnose_draft.oab_number = value;
+                false
+            }
+            "diagnose-oab-uf" => {
+                app.diagnose_draft.oab_uf = value;
+                false
+            }
+            "diagnose-cnj" => {
+                app.diagnose_draft.cnj = value;
+                false
+            }
+            "diagnose-dry-run" => {
+                app.diagnose_draft.dry_run = checked;
                 false
             }
             _ => false,
@@ -1464,6 +2025,26 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
             }
             return;
         }
+        if let Ok(Some(select)) = target.closest("[data-change=\"diagnose-portal\"]") {
+            if let Ok(select) = select.dyn_into::<HtmlSelectElement>() {
+                with_app(|app| app.diagnose_draft.portal = select.value());
+            }
+            return;
+        }
+        if let Ok(Some(select)) = target.closest("[data-change=\"diagnose-credential-id\"]") {
+            if let Ok(select) = select.dyn_into::<HtmlSelectElement>() {
+                with_app(|app| app.diagnose_draft.credential_id = select.value());
+            }
+            return;
+        }
+        if let Ok(Some(select)) = target.closest("[data-change=\"task-new-priority\"]") {
+            if let Ok(select) = select.dyn_into::<HtmlSelectElement>() {
+                if let Some(priority) = parse_priority(&select.value()) {
+                    with_app(|app| app.task_draft.priority = priority);
+                }
+            }
+            return;
+        }
         let Ok(Some(select)) = target.closest("[data-change=\"task-status\"]") else {
             return;
         };
@@ -1474,9 +2055,7 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
             return;
         };
         if let Some(status) = parse_task_status(&select.value()) {
-            with_app(|app| app.move_task(&id, status));
-            render_preserving_focus();
-            announce(&format!("Tarefa movida para {}.", status.label()));
+            apply_task_status_change(&id, status, false);
         }
     });
     listen(&doc, "change", change)?;
@@ -1522,6 +2101,18 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
             Some("credential") => {
                 event.prevent_default();
                 submit_credential(&form);
+            }
+            Some("task-add") => {
+                event.prevent_default();
+                submit_task_add(&form);
+            }
+            Some("credential-totp-verify") => {
+                event.prevent_default();
+                submit_totp_verify(&form);
+            }
+            Some("collector-diagnose") => {
+                event.prevent_default();
+                submit_collector_diagnose(&form);
             }
             _ => {}
         }

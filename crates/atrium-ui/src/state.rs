@@ -13,14 +13,18 @@
 //!   `localStorage`, log ou HTML re-renderizado.
 
 use crate::api::{
-    ApiError, ApiInfo, AuthStatus, AuthUser, CredentialDraft, CredentialMetadata, LoadedState,
-    SetupChallenge, StateSummary,
+    append_task_to_json, apply_publication_read_to_json, apply_publication_treatment_to_json,
+    apply_task_status_to_json, ensure_state_object, if_match_header_value, ApiError, ApiInfo,
+    AuthStatus, AuthUser, CollectorDiagnoseResponse, CredentialDraft, CredentialMetadata,
+    DiagnoseDraft, LoadedState, SetupChallenge, StateSaveRequest, StateSaveResponse, StateSummary,
+    STATE_SCHEMA_VERSION,
 };
 use crate::model::{
     calculate, demo_data, format_brl, format_percent_hundredths, parse_calc_form, AgendaEvent,
-    CalcError, CalcInput, CalcResult, Contact, ContactRole, DemoData, Process, Publication, Task,
-    TaskStatus, Treatment, DEMO_OAB, DEMO_USER, DEMO_USER_NAME,
+    CalcError, CalcInput, CalcResult, Contact, ContactRole, DemoData, Priority, Process,
+    Publication, Task, TaskStatus, Treatment, DEMO_OAB, DEMO_USER, DEMO_USER_NAME,
 };
+use serde_json::Value;
 
 /// As 8 telas do escopo Basic (navegação principal).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -322,6 +326,8 @@ pub struct AuthForm {
     pub setup_code: String,
     /// Concluir setup sem ativar TOTP (`skipMfa: true`).
     pub skip_mfa: bool,
+    /// Confiar neste navegador no login (`trustBrowser: true`).
+    pub trust_browser: bool,
 }
 
 impl std::fmt::Debug for AuthForm {
@@ -363,6 +369,7 @@ impl std::fmt::Debug for AuthForm {
                 },
             )
             .field("skip_mfa", &self.skip_mfa)
+            .field("trust_browser", &self.trust_browser)
             .finish()
     }
 }
@@ -404,6 +411,64 @@ impl CredentialsState {
             _ => &[],
         }
     }
+}
+
+/// Rascunho do formulário de nova tarefa rápida (operacional ou demonstração).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskDraft {
+    pub title: String,
+    pub client: String,
+    pub due_on: String,
+    pub priority: Priority,
+    pub fatal: bool,
+}
+
+impl Default for TaskDraft {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            client: String::new(),
+            due_on: String::new(),
+            priority: Priority::Normal,
+            fatal: false,
+        }
+    }
+}
+
+impl TaskDraft {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// Snapshot local usado para reverter mutações otimistas se `POST /api/state` falhar.
+#[derive(Debug, Clone)]
+pub struct StateSnapshot {
+    data: DemoData,
+    raw_state: Option<Value>,
+    state_summary: Option<StateSummary>,
+    state_etag: Option<String>,
+    selected_publication: Option<String>,
+}
+
+/// Plano pronto para envio em `POST /api/state` com `If-Match`/ETag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StateSaveRequestPlan {
+    pub request: StateSaveRequest,
+    pub if_match: Option<String>,
+    pub next_raw_state: Value,
+}
+
+/// Estado do diagnóstico somente leitura dos coletores judiciais.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum DiagnoseState {
+    #[default]
+    NotRun,
+    Running,
+    Ready(CollectorDiagnoseResponse),
+    /// Rota ainda não habilitada no servidor (HTTP 404).
+    Unavailable(String),
+    Error(String),
 }
 
 /// Quem pode operar a tela administrativa de credenciais.
@@ -474,6 +539,19 @@ pub struct App {
     pub recovery_codes: Vec<String>,
     /// Desafio da segunda etapa do setup (setupToken/segredo TOTP), somente memória.
     pub setup_challenge: Option<SetupChallenge>,
+    /// `true` quando o servidor marcou este navegador como dispositivo confiável.
+    pub auth_trusted_device: bool,
+    /// Revogação do dispositivo confiável em curso.
+    pub auth_revoke_busy: bool,
+
+    // ----- Persistência otimista de /api/state (memória apenas) -----
+    pub raw_state: Option<Value>,
+    pub state_etag: Option<String>,
+    pub state_save_busy: bool,
+    pub pending_state_snapshot: Option<StateSnapshot>,
+    pub task_draft: TaskDraft,
+    pub task_form_error: Option<String>,
+    pub task_seq: u64,
 
     // ----- Cofre judicial -----
     pub credentials: CredentialsState,
@@ -483,10 +561,19 @@ pub struct App {
     pub credential_notice: Option<String>,
     /// Remoção em duas etapas (id aguardando confirmação).
     pub credential_pending_delete: Option<String>,
+    /// Teste de código TOTP aberto para a credencial indicada.
+    pub credential_pending_totp_verify: Option<String>,
+    pub credential_totp_busy: bool,
+    pub credential_totp_notice: Option<String>,
+    pub credential_totp_error: Option<String>,
     /// QR de imagem devolvido pela API (data URL já validada).
     pub credential_qr: Option<String>,
     /// URI otpauth devolvida pela API (texto exibido uma vez).
     pub credential_otpauth: Option<String>,
+
+    // ----- Diagnóstico somente leitura dos coletores -----
+    pub diagnose_draft: DiagnoseDraft,
+    pub diagnose_state: DiagnoseState,
 }
 
 impl Default for App {
@@ -527,14 +614,29 @@ impl Default for App {
             csrf_token: None,
             recovery_codes: Vec::new(),
             setup_challenge: None,
+            auth_trusted_device: false,
+            auth_revoke_busy: false,
+            raw_state: None,
+            state_etag: None,
+            state_save_busy: false,
+            pending_state_snapshot: None,
+            task_draft: TaskDraft::default(),
+            task_form_error: None,
+            task_seq: 1,
             credentials: CredentialsState::default(),
             credential_draft: CredentialDraft::with_defaults(),
             credential_busy: false,
             credential_error: None,
             credential_notice: None,
             credential_pending_delete: None,
+            credential_pending_totp_verify: None,
+            credential_totp_busy: false,
+            credential_totp_notice: None,
+            credential_totp_error: None,
             credential_qr: None,
             credential_otpauth: None,
+            diagnose_draft: DiagnoseDraft::with_defaults(),
+            diagnose_state: DiagnoseState::default(),
         }
     }
 }
@@ -564,7 +666,11 @@ impl std::fmt::Debug for App {
                 &format!("[{} código(s) redigido(s)]", self.recovery_codes.len()),
             )
             .field("setup_challenge", &self.setup_challenge)
+            .field("auth_trusted_device", &self.auth_trusted_device)
+            .field("auth_revoke_busy", &self.auth_revoke_busy)
+            .field("state_save_busy", &self.state_save_busy)
             .field("credentials", &self.credentials)
+            .field("diagnose_state", &self.diagnose_state)
             .finish_non_exhaustive()
     }
 }
@@ -669,6 +775,7 @@ impl App {
         if status.authenticated {
             if let Some(user) = status.user {
                 self.auth_user = Some(user);
+                self.auth_trusted_device = status.trusted_device.unwrap_or(false);
                 self.auth_error = None;
                 self.setup_challenge = None;
                 if self.auth_mode != AuthMode::Forgot && self.auth_mode != AuthMode::Reset {
@@ -676,6 +783,7 @@ impl App {
                 }
             } else {
                 self.auth_user = None;
+                self.auth_trusted_device = false;
                 self.auth_error = Some(
                     "O backend informou sessão autenticada sem devolver o perfil público. \
                      Recarregue o status antes de continuar."
@@ -688,6 +796,8 @@ impl App {
         } else {
             self.auth_user = None;
             self.csrf_token = None;
+            self.auth_trusted_device = false;
+            self.auth_revoke_busy = false;
             if !matches!(
                 self.auth_mode,
                 AuthMode::Totp | AuthMode::SetupVerify | AuthMode::Forgot | AuthMode::Reset
@@ -728,20 +838,70 @@ impl App {
         self.auth_busy = false;
         self.auth_error = None;
         self.auth_mfa_required = false;
+        self.auth_trusted_device = false;
+        self.auth_revoke_busy = false;
         self.setup_challenge = None;
         self.auth_form.clear_secrets();
+        self.auth_form.trust_browser = false;
         self.auth_mode = AuthMode::Login;
     }
 
-    /// Sessão encerrada (logout ou 401): limpa identidade e CSRF em memória.
+    /// Atualiza o indicador de dispositivo confiável retornado pela sessão.
+    pub fn set_trusted_device(&mut self, trusted: bool) {
+        self.auth_trusted_device = self.is_authenticated() && trusted;
+    }
+
+    pub fn begin_revoke_trusted_device(&mut self) {
+        self.auth_revoke_busy = true;
+        self.auth_error = None;
+        self.auth_notice = None;
+    }
+
+    /// Revogação confirmada pelo servidor (`POST /api/auth/trusted-device/revoke`).
+    pub fn trusted_device_revoked(&mut self, revoked: Option<bool>) {
+        self.auth_revoke_busy = false;
+        self.auth_trusted_device = false;
+        self.auth_notice = Some(if revoked == Some(false) {
+            "Nenhum vínculo de dispositivo confiável ativo estava registrado neste servidor; o \
+             indicador local foi limpo."
+                .to_string()
+        } else {
+            "Dispositivo confiável revogado. O próximo acesso exigirá segundo fator quando ativo."
+                .to_string()
+        });
+    }
+
+    /// Falha ao revogar o dispositivo confiável: preserva o indicador e exibe alerta.
+    pub fn revoke_trusted_device_failed(&mut self, message: impl Into<String>) {
+        self.auth_revoke_busy = false;
+        self.auth_error = Some(message.into());
+    }
+
+    /// Sessão encerrada (logout ou 401): limpa identidade, CSRF e estados
+    /// sensíveis em memória.
     pub fn auth_signed_out(&mut self, detail: Option<String>) {
         self.auth_user = None;
         self.csrf_token = None;
         self.recovery_codes.clear();
         self.setup_challenge = None;
+        self.auth_trusted_device = false;
+        self.auth_revoke_busy = false;
         self.auth_busy = false;
         self.auth_mode = AuthMode::Login;
         self.auth_form.clear_secrets();
+        self.auth_form.trust_browser = false;
+        self.credential_pending_delete = None;
+        self.credential_pending_totp_verify = None;
+        self.credential_totp_busy = false;
+        self.credential_totp_notice = None;
+        self.credential_totp_error = None;
+        self.credential_qr = None;
+        self.credential_otpauth = None;
+        self.diagnose_state = DiagnoseState::NotRun;
+        self.raw_state = None;
+        self.state_etag = None;
+        self.state_save_busy = false;
+        self.pending_state_snapshot = None;
         if let Some(detail) = detail {
             self.auth_notice = Some(detail);
         }
@@ -843,6 +1003,9 @@ impl App {
         if mode != AuthMode::SetupVerify {
             self.setup_challenge = None;
         }
+        if !matches!(mode, AuthMode::Login | AuthMode::Totp) {
+            self.auth_form.trust_browser = false;
+        }
         self.auth_mode = mode;
         self.auth_error = None;
         self.auth_notice = None;
@@ -877,6 +1040,10 @@ impl App {
         self.source = DataSource::Demo;
         self.data = demo_data();
         self.load = LoadState::DemoReady;
+        self.raw_state = None;
+        self.state_etag = None;
+        self.state_save_busy = false;
+        self.pending_state_snapshot = None;
         self.api = ApiInfo {
             detail: Some(reason.into()),
             ..ApiInfo::default()
@@ -946,9 +1113,18 @@ impl App {
         self.api_state_loaded(loaded.summary.clone());
         if is_ready {
             self.data = loaded.data;
+            self.raw_state = loaded.raw_state;
+            self.state_etag = loaded.etag;
+            self.state_save_busy = false;
+            self.pending_state_snapshot = None;
             self.source = DataSource::Api;
             self.load = LoadState::ApiReady;
             self.normalize_selection();
+        } else {
+            self.raw_state = None;
+            self.state_etag = None;
+            self.state_save_busy = false;
+            self.pending_state_snapshot = None;
         }
     }
 
@@ -956,6 +1132,10 @@ impl App {
     pub fn api_unauthenticated(&mut self, detail: impl Into<String>) {
         self.api.authenticated = Some(false);
         self.api.state = None;
+        self.raw_state = None;
+        self.state_etag = None;
+        self.state_save_busy = false;
+        self.pending_state_snapshot = None;
         let detail = detail.into();
         self.api.detail = Some(detail.clone());
         self.source = DataSource::Demo;
@@ -968,6 +1148,10 @@ impl App {
     /// demonstração identificada (nunca finge dados do servidor).
     pub fn state_load_failed(&mut self, error: &ApiError) {
         self.apply_api_error(error);
+        self.raw_state = None;
+        self.state_etag = None;
+        self.state_save_busy = false;
+        self.pending_state_snapshot = None;
         self.source = DataSource::Demo;
         self.data = demo_data();
         self.normalize_selection();
@@ -983,6 +1167,7 @@ impl App {
             | ApiError::Forbidden { .. }
             | ApiError::NotFound(_)
             | ApiError::Validation(_)
+            | ApiError::Locked(_)
             | ApiError::Server(_, _) => {
                 self.report_error(&error.message());
             }
@@ -1246,6 +1431,272 @@ impl App {
         }
     }
 
+    /// Alterna tarefa entre concluída e pendente (em demonstração atua só em memória).
+    pub fn toggle_task_done(&mut self, id: &str) -> Option<TaskStatus> {
+        let current = self.data.tasks.iter().find(|item| item.id == id)?.status;
+        let next = if current == TaskStatus::Done {
+            TaskStatus::Pending
+        } else {
+            TaskStatus::Done
+        };
+        self.move_task(id, next);
+        Some(next)
+    }
+
+    /// Adiciona tarefa rápida somente em memória local (modo demonstração).
+    pub fn add_task(&mut self, id: String, draft: &TaskDraft) -> Result<Task, &'static str> {
+        let task = build_task_from_draft(id, draft)?;
+        self.data.tasks.insert(0, task.clone());
+        self.task_draft.reset();
+        self.task_form_error = None;
+        self.task_seq = self.task_seq.saturating_add(1);
+        self.notice = Some(match self.source {
+            DataSource::Demo => {
+                "Tarefa adicionada apenas em memória local (demonstração). Nenhuma requisição foi \
+                 enviada ao servidor."
+                    .to_string()
+            }
+            DataSource::Api => {
+                "Tarefa adicionada localmente. A confirmação definitiva depende de POST /api/state."
+                    .to_string()
+            }
+        });
+        Ok(task)
+    }
+
+    fn snapshot_for_state_save(&mut self) {
+        self.pending_state_snapshot = Some(StateSnapshot {
+            data: self.data.clone(),
+            raw_state: self.raw_state.clone(),
+            state_summary: self.api.state.clone(),
+            state_etag: self.state_etag.clone(),
+            selected_publication: self.selected_publication.clone(),
+        });
+    }
+
+    fn ensure_can_persist_state(&self) -> Result<(), String> {
+        if self.source != DataSource::Api {
+            return Err(
+                "A interface está em modo demonstração; nada foi enviado ao servidor.".into(),
+            );
+        }
+        if self.state_save_busy {
+            return Err(
+                "Aguarde a conclusão da gravação anterior antes de enviar nova alteração.".into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn build_state_save_plan(&self, next_raw_state: Value) -> StateSaveRequestPlan {
+        let expected_revision = self
+            .api
+            .state
+            .as_ref()
+            .and_then(|summary| summary.revision.clone());
+        let if_match =
+            if_match_header_value(self.state_etag.as_deref(), expected_revision.as_deref());
+        StateSaveRequestPlan {
+            request: StateSaveRequest {
+                expected_revision,
+                state: next_raw_state.clone(),
+            },
+            if_match,
+            next_raw_state,
+        }
+    }
+
+    /// Prepara mutação otimista de leitura de publicação para `POST /api/state`.
+    pub fn prepare_publication_read_save(
+        &mut self,
+        id: &str,
+        read: bool,
+    ) -> Result<StateSaveRequestPlan, String> {
+        self.ensure_can_persist_state()?;
+        if !self.data.publications.iter().any(|item| item.id == id) {
+            return Err("Publicação não encontrada no estado atual.".to_string());
+        }
+        let schema = self
+            .api
+            .state
+            .as_ref()
+            .and_then(|summary| summary.schema_version);
+        let mut next_raw = ensure_state_object(self.raw_state.as_ref(), schema);
+        if !apply_publication_read_to_json(&mut next_raw, id, read) {
+            return Err(
+                "Publicação não localizada no envelope bruto de /api/state; recarregue o estado."
+                    .to_string(),
+            );
+        }
+        self.snapshot_for_state_save();
+        if let Some(item) = self.data.publications.iter_mut().find(|item| item.id == id) {
+            item.read = read;
+        }
+        self.state_save_busy = true;
+        self.notice = Some("Salvando alteração de leitura no servidor…".to_string());
+        Ok(self.build_state_save_plan(next_raw))
+    }
+
+    /// Prepara mutação otimista de tratamento de publicação para `POST /api/state`.
+    pub fn prepare_publication_treatment_save(
+        &mut self,
+        id: &str,
+        treatment: Treatment,
+    ) -> Result<StateSaveRequestPlan, String> {
+        self.ensure_can_persist_state()?;
+        if !self.data.publications.iter().any(|item| item.id == id) {
+            return Err("Publicação não encontrada no estado atual.".to_string());
+        }
+        let schema = self
+            .api
+            .state
+            .as_ref()
+            .and_then(|summary| summary.schema_version);
+        let mut next_raw = ensure_state_object(self.raw_state.as_ref(), schema);
+        if !apply_publication_treatment_to_json(&mut next_raw, id, treatment) {
+            return Err(
+                "Publicação não localizada no envelope bruto de /api/state; recarregue o estado."
+                    .to_string(),
+            );
+        }
+        self.snapshot_for_state_save();
+        if let Some(item) = self.data.publications.iter_mut().find(|item| item.id == id) {
+            item.treatment = treatment;
+        }
+        self.state_save_busy = true;
+        self.notice = Some("Salvando alteração de tratamento no servidor…".to_string());
+        Ok(self.build_state_save_plan(next_raw))
+    }
+
+    /// Prepara mutação otimista de status de tarefa para `POST /api/state`.
+    pub fn prepare_task_status_save(
+        &mut self,
+        id: &str,
+        status: TaskStatus,
+    ) -> Result<StateSaveRequestPlan, String> {
+        self.ensure_can_persist_state()?;
+        if !self.data.tasks.iter().any(|item| item.id == id) {
+            return Err("Tarefa não encontrada no estado atual.".to_string());
+        }
+        let schema = self
+            .api
+            .state
+            .as_ref()
+            .and_then(|summary| summary.schema_version);
+        let mut next_raw = ensure_state_object(self.raw_state.as_ref(), schema);
+        if !apply_task_status_to_json(&mut next_raw, id, status) {
+            return Err(
+                "Tarefa não localizada no envelope bruto de /api/state; recarregue o estado."
+                    .to_string(),
+            );
+        }
+        self.snapshot_for_state_save();
+        if let Some(item) = self.data.tasks.iter_mut().find(|item| item.id == id) {
+            item.status = status;
+        }
+        self.state_save_busy = true;
+        self.notice = Some("Salvando alteração da tarefa no servidor…".to_string());
+        Ok(self.build_state_save_plan(next_raw))
+    }
+
+    /// Prepara inclusão otimista de nova tarefa rápida para `POST /api/state`.
+    pub fn prepare_add_task_save(
+        &mut self,
+        id: String,
+        draft: &TaskDraft,
+    ) -> Result<StateSaveRequestPlan, String> {
+        self.ensure_can_persist_state()?;
+        let task = build_task_from_draft(id, draft).map_err(str::to_string)?;
+        let schema = self
+            .api
+            .state
+            .as_ref()
+            .and_then(|summary| summary.schema_version);
+        let mut next_raw = ensure_state_object(self.raw_state.as_ref(), schema);
+        if !append_task_to_json(&mut next_raw, &task) {
+            return Err(
+                "A coleção tasks no estado atual não é uma lista válida; recarregue o estado."
+                    .to_string(),
+            );
+        }
+        self.snapshot_for_state_save();
+        self.data.tasks.push(task);
+        self.task_draft.reset();
+        self.task_form_error = None;
+        self.task_seq = self.task_seq.saturating_add(1);
+        self.state_save_busy = true;
+        self.notice = Some("Salvando nova tarefa no servidor…".to_string());
+        Ok(self.build_state_save_plan(next_raw))
+    }
+
+    /// Confirmação `200` de `POST /api/state`: atualiza revisão, `ETag` e aviso.
+    pub fn state_mutation_saved(
+        &mut self,
+        next_raw_state: Value,
+        response: &StateSaveResponse,
+        etag: Option<String>,
+    ) {
+        self.pending_state_snapshot = None;
+        self.state_save_busy = false;
+        self.raw_state = Some(next_raw_state);
+        self.state_etag = etag
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let prev_schema = self
+            .api
+            .state
+            .as_ref()
+            .and_then(|summary| summary.schema_version);
+        let revision = response.revision.clone();
+        let revision_label = revision.as_deref().unwrap_or("atualizada");
+        self.api.state = Some(StateSummary {
+            state_status: Some("READY".to_string()),
+            message: None,
+            revision: revision.clone(),
+            schema_version: response
+                .schema_version
+                .or(prev_schema)
+                .or(Some(STATE_SCHEMA_VERSION)),
+            processes: self.data.processes.len(),
+            publications: self.data.publications.len(),
+            tasks: self.data.tasks.len(),
+            agenda: self.data.agenda.len(),
+            contacts: self.data.contacts.len(),
+            calculations: self.data.calculations.len(),
+            sources: self.data.sources.len(),
+        });
+        self.load = LoadState::ApiReady;
+        self.notice = Some(format!(
+            "Alteração salva no servidor (revisão {revision_label})."
+        ));
+    }
+
+    /// Falha em `POST /api/state`: reverte o estado otimista e exibe o erro
+    /// honesto sem sobrescrever silenciosamente. Em 401 encerra a sessão local.
+    pub fn state_mutation_failed(&mut self, error: &ApiError, expire_session: bool) {
+        if let Some(snapshot) = self.pending_state_snapshot.take() {
+            self.data = snapshot.data;
+            self.raw_state = snapshot.raw_state;
+            self.api.state = snapshot.state_summary;
+            self.state_etag = snapshot.state_etag;
+            self.selected_publication = snapshot.selected_publication;
+        }
+        self.state_save_busy = false;
+        self.notice = None;
+        if expire_session {
+            self.auth_signed_out(Some(
+                "A sessão expirou ao salvar o estado. Entre novamente para continuar.".to_string(),
+            ));
+            self.api_unauthenticated(error.message());
+            return;
+        }
+        match error {
+            ApiError::Conflict(detail) => self.report_conflict(detail),
+            ApiError::Throttled { .. } => self.report_throttled(&error.message()),
+            _ => self.report_error(&error.message()),
+        }
+    }
+
     /// Preenche o formulário de cálculo a partir dos campos digitados, valida
     /// e calcula. Em erro de validação preserva o texto digitado e exibe a
     /// mensagem no resultado (nunca sucesso fictício).
@@ -1404,8 +1855,73 @@ impl App {
     pub fn dismiss_credential_feedback(&mut self) {
         self.credential_error = None;
         self.credential_notice = None;
+        self.credential_totp_error = None;
+        self.credential_totp_notice = None;
         self.credential_qr = None;
         self.credential_otpauth = None;
+    }
+
+    pub fn request_credential_totp_verify(&mut self, id: &str) {
+        self.credential_pending_totp_verify = Some(id.to_string());
+        self.credential_totp_error = None;
+        self.credential_totp_notice = None;
+    }
+
+    pub fn cancel_credential_totp_verify(&mut self) {
+        self.credential_pending_totp_verify = None;
+        self.credential_totp_busy = false;
+        self.credential_totp_error = None;
+    }
+
+    pub fn begin_credential_totp_verify(&mut self) {
+        self.credential_totp_busy = true;
+        self.credential_totp_error = None;
+        self.credential_totp_notice = None;
+    }
+
+    pub fn credential_totp_verified(&mut self, valid: bool, message: impl Into<String>) {
+        self.credential_totp_busy = false;
+        let message = message.into();
+        if valid {
+            self.credential_pending_totp_verify = None;
+            self.credential_totp_error = None;
+            self.credential_totp_notice = Some(message);
+        } else {
+            self.credential_totp_notice = None;
+            self.credential_totp_error = Some(message);
+        }
+    }
+
+    pub fn credential_totp_verify_failed(&mut self, error: &ApiError) {
+        self.credential_totp_busy = false;
+        self.credential_totp_notice = None;
+        self.credential_totp_error = Some(match error {
+            ApiError::NotFound(_) => {
+                "Rota de verificação TOTP ainda não habilitada neste servidor (404).".to_string()
+            }
+            _ => error.message(),
+        });
+    }
+
+    // ----- Diagnóstico somente leitura dos coletores -----
+
+    pub fn begin_collector_diagnose(&mut self) {
+        self.diagnose_state = DiagnoseState::Running;
+    }
+
+    pub fn collector_diagnose_completed(&mut self, result: CollectorDiagnoseResponse) {
+        self.diagnose_state = DiagnoseState::Ready(result);
+    }
+
+    pub fn collector_diagnose_failed(&mut self, error: &ApiError) {
+        self.diagnose_state = match error {
+            ApiError::NotFound(_) => DiagnoseState::Unavailable(
+                "Rota ainda não habilitada neste servidor (POST /api/judicial/collectors/diagnose \
+                 respondeu 404). Nenhum diagnóstico foi executado."
+                    .to_string(),
+            ),
+            _ => DiagnoseState::Error(error.message()),
+        };
     }
 
     // ----- Contadores do Dashboard -----
@@ -1435,6 +1951,55 @@ impl App {
             .filter(|item| item.fatal && item.is_open())
             .count()
     }
+}
+
+fn is_valid_iso_date(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return false;
+    }
+    let digits_ok = bytes
+        .iter()
+        .enumerate()
+        .all(|(idx, byte)| idx == 4 || idx == 7 || byte.is_ascii_digit());
+    if !digits_ok {
+        return false;
+    }
+    let month: u32 = value[5..7].parse().unwrap_or(0);
+    let day: u32 = value[8..10].parse().unwrap_or(0);
+    (1..=12).contains(&month) && (1..=31).contains(&day)
+}
+
+fn build_task_from_draft(id: String, draft: &TaskDraft) -> Result<Task, &'static str> {
+    let title = draft.title.trim();
+    if title.is_empty() {
+        return Err("Informe um título para a nova tarefa.");
+    }
+    if title.chars().count() > 160 || title.chars().any(char::is_control) {
+        return Err("Título da tarefa inválido.");
+    }
+    let client = draft.client.trim();
+    if client.chars().any(char::is_control) {
+        return Err("Cliente/processo da tarefa contém caracteres inválidos.");
+    }
+    let due_on = draft.due_on.trim();
+    if !due_on.is_empty() && !is_valid_iso_date(due_on) {
+        return Err("Data de vencimento deve estar no formato AAAA-MM-DD.");
+    }
+    let task_id = if id.trim().is_empty() {
+        "task-local".to_string()
+    } else {
+        id.trim().to_string()
+    };
+    Ok(Task {
+        id: task_id,
+        title: title.to_string(),
+        client: client.to_string(),
+        due_on: due_on.to_string(),
+        priority: draft.priority,
+        status: TaskStatus::Pending,
+        fatal: draft.fatal,
+    })
 }
 
 #[cfg(test)]
@@ -2091,10 +2656,190 @@ mod tests {
             },
             data: DemoData::default(),
             state_present: false,
+            raw_state: None,
+            etag: None,
         });
         assert_eq!(app.source, DataSource::Api);
         assert!(app.data.processes.is_empty());
         assert!(app.selected_process.is_none());
         assert_eq!(app.load, LoadState::ApiReady);
+    }
+
+    #[test]
+    fn trusted_device_fluxo_completo_e_limpeza_no_logout() {
+        let mut app = App::default();
+        app.auth_form.trust_browser = true;
+        app.auth_requires_totp("ana");
+        assert!(
+            app.auth_form.trust_browser,
+            "trust_browser deve sobreviver ao challenge TOTP"
+        );
+        app.auth_signed_in(
+            AuthUser {
+                username: "ana".to_string(),
+                role: "admin".to_string(),
+                ..AuthUser::default()
+            },
+            Some("csrf-1".to_string()),
+        );
+        assert!(!app.auth_form.trust_browser);
+        app.set_trusted_device(true);
+        assert!(app.auth_trusted_device);
+
+        app.begin_revoke_trusted_device();
+        assert!(app.auth_revoke_busy);
+        app.revoke_trusted_device_failed("Permissão negada (403).");
+        assert!(!app.auth_revoke_busy);
+        assert!(
+            app.auth_trusted_device,
+            "falha 403/500 não deve limpar o indicador"
+        );
+        assert!(app.auth_error.as_deref().expect("erro").contains("403"));
+
+        app.begin_revoke_trusted_device();
+        app.trusted_device_revoked(Some(true));
+        assert!(!app.auth_revoke_busy);
+        assert!(!app.auth_trusted_device);
+        assert!(app
+            .auth_notice
+            .as_deref()
+            .expect("aviso")
+            .contains("revogado"));
+
+        app.set_trusted_device(true);
+        app.auth_signed_out(Some("Saiu.".to_string()));
+        assert!(!app.auth_trusted_device);
+    }
+
+    #[test]
+    fn mutacao_otimista_de_estado_confirma_200_e_reverte_em_409_422_423_401() {
+        let loaded = crate::api::parse_state(
+            r#"{
+                "stateStatus": "READY",
+                "revision": "rev-1",
+                "schemaVersion": 12,
+                "state": {
+                    "schemaVersion": 12,
+                    "settings": {"officeName": "Escritório Teste"},
+                    "intimations": [{"id": "i-1", "title": "Pub", "unread": true, "treatmentStatus": "untreated"}],
+                    "tasks": [{"id": "t-1", "title": "Tarefa 1", "status": "pendente"}]
+                }
+            }"#,
+        )
+        .expect("estado")
+        .with_etag(Some("\"etag-1\"".to_string()));
+        let mut app = App::default();
+        app.api_loaded_state(loaded);
+
+        let plan = app
+            .prepare_publication_read_save("i-1", true)
+            .expect("plano leitura");
+        assert_eq!(plan.if_match.as_deref(), Some("\"etag-1\""));
+        assert_eq!(plan.request.expected_revision.as_deref(), Some("rev-1"));
+        assert!(app.data.publications[0].read);
+        assert!(app.state_save_busy);
+
+        // Sucesso 200 atualiza revisão e ETag.
+        app.state_mutation_saved(
+            plan.next_raw_state,
+            &crate::api::StateSaveResponse {
+                ok: true,
+                revision: Some("rev-2".to_string()),
+                schema_version: Some(12),
+                updated_at: None,
+                message: None,
+            },
+            Some("\"etag-2\"".to_string()),
+        );
+        assert!(!app.state_save_busy);
+        assert_eq!(app.state_etag.as_deref(), Some("\"etag-2\""));
+        assert_eq!(
+            app.api.state.as_ref().and_then(|s| s.revision.as_deref()),
+            Some("rev-2")
+        );
+
+        // 409 reverte edição otimista.
+        let plan_conflict = app
+            .prepare_publication_treatment_save("i-1", Treatment::Treated)
+            .expect("plano tratamento");
+        assert_eq!(plan_conflict.if_match.as_deref(), Some("\"etag-2\""));
+        assert_eq!(app.data.publications[0].treatment, Treatment::Treated);
+        app.state_mutation_failed(&ApiError::Conflict("rev-3 venceu".to_string()), false);
+        assert!(!app.state_save_busy);
+        assert_eq!(app.data.publications[0].treatment, Treatment::Untreated);
+        assert!(matches!(app.load, LoadState::Conflict(_)));
+        assert_eq!(app.source, DataSource::Api);
+
+        // 422 e 423 também revertem e mantêm erro durável.
+        let _ = app
+            .prepare_task_status_save("t-1", TaskStatus::Done)
+            .expect("plano tarefa");
+        assert_eq!(app.data.tasks[0].status, TaskStatus::Done);
+        app.state_mutation_failed(&ApiError::Validation("FUTURE_SCHEMA".to_string()), false);
+        assert_eq!(app.data.tasks[0].status, TaskStatus::Pending);
+        assert!(matches!(app.load, LoadState::Error(_)));
+
+        let draft = TaskDraft {
+            title: "Tarefa Nova".to_string(),
+            client: "Cliente Teste".to_string(),
+            due_on: "2026-12-30".to_string(),
+            priority: crate::model::Priority::High,
+            fatal: true,
+        };
+        let _ = app
+            .prepare_add_task_save("t-2".to_string(), &draft)
+            .expect("plano add task");
+        assert_eq!(app.data.tasks.len(), 2);
+        app.state_mutation_failed(&ApiError::Locked("RECOVERY_REQUIRED".to_string()), false);
+        assert_eq!(app.data.tasks.len(), 1);
+        assert!(matches!(app.load, LoadState::Error(_)));
+
+        // 401 reverte e expira a sessão.
+        app.auth_signed_in(
+            AuthUser {
+                username: "ana".to_string(),
+                role: "admin".to_string(),
+                ..AuthUser::default()
+            },
+            Some("csrf".to_string()),
+        );
+        let _ = app
+            .prepare_task_status_save("t-1", TaskStatus::Done)
+            .expect("plano 401");
+        app.state_mutation_failed(&ApiError::Unauthorized { detail: None }, true);
+        assert!(!app.is_authenticated());
+        assert!(app.raw_state.is_none());
+        assert!(app.state_etag.is_none());
+    }
+
+    #[test]
+    fn diagnostico_e_totp_verify_tratam_404_honestamente_e_limpam_no_logout() {
+        let mut app = App::default();
+        app.auth_signed_in(
+            AuthUser {
+                username: "admin".to_string(),
+                role: "admin".to_string(),
+                ..AuthUser::default()
+            },
+            Some("csrf".to_string()),
+        );
+        app.request_credential_totp_verify("cred-1");
+        app.credential_totp_verify_failed(&ApiError::NotFound("ausente".to_string()));
+        assert!(app
+            .credential_totp_error
+            .as_deref()
+            .expect("erro 404")
+            .contains("404"));
+        app.credential_totp_verified(true, "Código válido.");
+        assert!(app.credential_pending_totp_verify.is_none());
+        assert!(app.credential_totp_notice.is_some());
+
+        app.begin_collector_diagnose();
+        assert!(matches!(app.diagnose_state, DiagnoseState::Running));
+        app.collector_diagnose_failed(&ApiError::NotFound("ausente".to_string()));
+        assert!(matches!(app.diagnose_state, DiagnoseState::Unavailable(_)));
+        app.auth_signed_out(None);
+        assert!(matches!(app.diagnose_state, DiagnoseState::NotRun));
+        assert!(app.credential_totp_notice.is_none());
     }
 }

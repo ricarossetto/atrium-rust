@@ -503,6 +503,8 @@ fn instalacao_nova_nao_inventa_registros() {
         .expect("NEW_INSTALL"),
         data: Default::default(),
         state_present: false,
+        raw_state: None,
+        etag: None,
     });
     assert_eq!(app.source, DataSource::Api);
     assert!(app.data.processes.is_empty());
@@ -556,4 +558,86 @@ fn css_e_sprite_cobrem_os_novos_componentes_e_alvos_mobile() {
             "sprite sem {name}"
         );
     }
+}
+
+#[test]
+fn trusted_device_conflito_recarregar_tarefas_e_diagnostico_renderizam_com_seguranca() {
+    let mut app = App::default();
+    app.navigate(Screen::Acesso);
+    let login_html = render_app(&app);
+    assert!(login_html.contains("id=\"auth-trust-browser\""));
+    assert!(login_html.contains("Confiar neste navegador"));
+
+    app.auth_signed_in(
+        AuthUser {
+            username: "admin.teste".to_string(),
+            role: "admin".to_string(),
+            ..AuthUser::default()
+        },
+        Some("csrf-segredo".to_string()),
+    );
+    app.set_trusted_device(true);
+    let session_html = render_app(&app);
+    assert!(session_html.contains("Navegador confiável ativo"));
+    assert!(session_html.contains("id=\"revoke-trusted-device\""));
+    app.revoke_trusted_device_failed("Falha 403 ao revogar.");
+    let error_html = render_app(&app);
+    assert!(error_html.contains("Falha 403 ao revogar."));
+    assert!(error_html.contains("role=\"alert\""));
+
+    app.report_conflict("revisão 5 x 6");
+    let conflict_html = render_app(&app);
+    assert!(conflict_html.contains("id=\"reload-state\""));
+    assert!(conflict_html.contains("Recarregar estado atual"));
+
+    app.navigate(Screen::Tarefas);
+    let tasks_html = render_app(&app);
+    assert!(tasks_html.contains("data-form=\"task-add\""));
+    assert!(tasks_html.contains("data-action=\"task-toggle\""));
+
+    app.navigate(Screen::Credenciais);
+    app.credentials_loaded(vec![CredentialMetadata {
+        id: "cred-tjrs".to_string(),
+        label: "TJRS Principal".to_string(),
+        portal: "tjrs".to_string(),
+        oab: "123456".to_string(),
+        oab_uf: "RS".to_string(),
+        holder_name: Some("Titular Sintético".to_string()),
+        has_pfx: true,
+        has_totp: true,
+        ..CredentialMetadata::default()
+    }]);
+    app.request_credential_totp_verify("cred-tjrs");
+    app.collector_diagnose_completed(atrium_ui::api::CollectorDiagnoseResponse {
+        ok: true,
+        read_only: Some(true),
+        status: "ok".to_string(),
+        summary: "<script>alert(1)</script>".to_string(),
+        checked_at: Some("2026-12-18T12:00:00Z".to_string()),
+        items_found: Some(2),
+        credential_summary: Some("TJRS · OAB/RS 123456".to_string()),
+        diagnostics: vec![atrium_ui::api::DiagnoseEntry {
+            step: "consulta".to_string(),
+            status: "ok".to_string(),
+            message: "<b>sanitizado</b>".to_string(),
+        }],
+    });
+    let cred_html = render_app(&app);
+    for portal in ["tjrs", "eproc", "pje", "domicilio"] {
+        assert!(cred_html.contains(&format!("value=\"{portal}\"")));
+    }
+    assert!(cred_html.contains("id=\"credential-holder-name\""));
+    assert!(cred_html.contains("data-form=\"credential-totp-verify\""));
+    assert!(cred_html.contains("data-form=\"collector-diagnose\""));
+    assert!(cred_html.contains("id=\"diagnose-access-key\""));
+    assert!(cred_html.contains("readOnly=true"));
+    assert!(!cred_html.contains("<script>alert(1)</script>"));
+    assert!(cred_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(!cred_html.contains("<b>sanitizado</b>"));
+    assert!(cred_html.contains("&lt;b&gt;sanitizado&lt;/b&gt;"));
+    assert!(!cred_html.contains("csrf-segredo"));
+
+    app.collector_diagnose_failed(&ApiError::NotFound("Rota não encontrada".to_string()));
+    let unavailable_html = render_app(&app);
+    assert!(unavailable_html.contains("Rota ainda não habilitada neste servidor"));
 }
