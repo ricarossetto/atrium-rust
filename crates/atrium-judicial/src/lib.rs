@@ -16,6 +16,7 @@ pub mod error;
 pub mod hash;
 pub mod http;
 pub mod identities;
+pub mod pje;
 pub mod secrecy;
 pub mod text;
 
