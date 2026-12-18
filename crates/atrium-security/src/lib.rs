@@ -50,14 +50,16 @@ pub mod totp;
 pub use crypto::{
     create_encrypted_backup, decrypt_bytes, decrypt_document_bytes, decrypt_encrypted_backup,
     decrypt_json, decrypt_text, encrypt_bytes, encrypt_document_bytes, encrypt_json, encrypt_text,
-    encrypt_with_nonce, AesGcmPayload, BackupMetadata, EncryptedBackup, EncryptionKey,
-    StateEnvelope, VersionedEnvelope, ENCRYPTED_BACKUP_FORMAT, ENVELOPE_ALGORITHM,
+    encrypt_with_nonce, is_legacy_tenant_revision, validate_senda_compatible_json, AesGcmPayload,
+    BackupMetadata, EncryptedBackup, EncryptionKey, LegacyTenantStateEnvelope, StateEnvelope,
+    VersionedEnvelope, ENCRYPTED_BACKUP_FORMAT, ENVELOPE_ALGORITHM, LEGACY_TENANT_REVISION_BYTES,
+    MAX_SAFE_JS_INTEGER,
 };
 pub use encoding::{
     base32_decode, base32_encode, base64_decode, base64_encode, base64url_decode, base64url_encode,
     hex_lower,
 };
-pub use error::{Result, SecurityError};
+pub use error::{Result, SecurityError, REVISION_CONFLICT_CODE};
 pub use instance_lock::{
     instance_lock_hash, instance_lock_path, instance_takeover_path, lexical_absolute_path,
     process_is_alive, InstanceLock, InstanceLockOptions,
@@ -72,14 +74,17 @@ pub use rbac::{
     is_office_principal_member, is_secretary_allowed_search_type,
     is_secretary_workspace_restricted, legacy_role_to_office_role, permission_catalog,
     public_role_catalog, CustomOfficeRole, OfficeRole, PermissionInfo, PublicOfficeRole,
-    RoleCatalog, OFFICE_PERMISSIONS, PRINCIPAL_PROTECTION_MESSAGE,
+    RoleCatalog, MEMBER_KINDS, OFFICE_PERMISSIONS, PRINCIPAL_PROTECTION_MESSAGE,
+    SECRETARY_ALLOWED_SEARCH_TYPES, SECRETARY_REDACTED_PROCESS_FIELDS,
+    SECRETARY_RESTRICTED_COLLECTIONS,
 };
 pub use recovery::{
     consume_recovery_code, generate_recovery_codes, hash_recovery_code, is_recovery_code_format,
-    validate_recovery_code_format, GeneratedRecoveryCodes, RECOVERY_CODE_COUNT,
+    normalize_recovery_code, validate_recovery_code_format, GeneratedRecoveryCodes,
+    RECOVERY_CODE_COUNT,
 };
 pub use session::{
-    assert_csrf, clear_cookie_header, clear_session_cookie_headers,
+    add_trusted_device, assert_csrf, clear_cookie_header, clear_session_cookie_headers,
     clear_trusted_device_cookie_header, create_trusted_device, find_trusted_device,
     normalize_user_agent, retain_trusted_devices, session_cookie_header, sign_setup_token,
     sign_setup_token_with_env_secret, trusted_device_cookie_header, verify_setup_token,
@@ -99,7 +104,7 @@ pub use tokens::{
     check_expected_revision, check_expected_revision_str, constant_time_eq, constant_time_eq_str,
     etag_matches, principal_tag, random_bytes, random_token_base64url, sha256_base64url,
     sha256_hex, state_etag, Revision, CSRF_TOKEN_BYTES, REVISION_BYTES, SALT_BYTES,
-    SESSION_TOKEN_BYTES, SETUP_NONCE_BYTES, TRUSTED_DEVICE_TOKEN_BYTES,
+    SESSION_TOKEN_BYTES, SETUP_NONCE_BYTES, TRUSTED_DEVICE_ID_BYTES, TRUSTED_DEVICE_TOKEN_BYTES,
 };
 pub use totp::{
     generate_totp, generate_totp_secret, hotp, match_totp_step, now_unix_ms, totp_counter_at,

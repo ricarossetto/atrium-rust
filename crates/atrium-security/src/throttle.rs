@@ -155,9 +155,13 @@ impl LoginAttempts {
         &self.records
     }
 
-    /// Hidrata a partir do objeto `loginAttempts` embutido no estado de
-    /// `security.json` (ou de um `Value` que seja o próprio mapa, quando
-    /// `state` já é o `loginAttempts`).
+    /// Hidrata a partir do objeto **completo** de estado de `security.json`,
+    /// lendo o campo `loginAttempts`.
+    ///
+    /// Não aceita o mapa direto: se o `Value` recebido for apenas
+    /// `{ "attempt:...": { ... } }` sem o campo `loginAttempts`, devolve mapa
+    /// vazio e `changed = false`. Para um `Value` que já seja o mapa direto
+    /// use [`LoginAttempts::hydrate_map`].
     ///
     /// Segue `hydrateLoginAttempts`: chave ausente/inválida ou entrada
     /// corrompida/vencida é descartada; entradas com `now >= resetAt &&
@@ -185,8 +189,9 @@ impl LoginAttempts {
         (attempts, changed)
     }
 
-    /// Hidrata diretamente do texto JSON do mapa `loginAttempts` (sem envelope
-    /// `security.json`), com a mesma tolerância de entradas.
+    /// Hidrata diretamente do mapa `loginAttempts` (um objeto
+    /// `{ "<chave>": { count, resetAt, blockedUntil, strikes } }`, sem o
+    /// envelope `security.json`), com a mesma tolerância de entradas.
     pub fn hydrate_map(map: &Value, now_ms: u64) -> (Self, bool) {
         let Some(object) = map.as_object() else {
             return (Self::new(), true);
@@ -469,7 +474,15 @@ pub fn load_login_attempts_from_security_file(
 }
 
 /// Atualiza apenas `loginAttempts` em `security.json` de forma atômica
-/// (temporário 0600 no mesmo diretório + rename, preservando os demais campos).
+/// (temporário 0600 no mesmo diretório + rename, preservando semanticamente
+/// os demais campos).
+///
+/// Limitações explícitas: o objeto inteiro é re-serializado em JSON indentado
+/// (`serde_json::to_vec_pretty`), então ordem de chaves/formatação pode mudar
+/// em relação ao arquivo original; o `fsync` do arquivo é feito e, no Unix, o
+/// `fsync` do diretório é best-effort; escritas concorrentes de outros campos
+/// processos não são serializadas aqui — o servidor/`atrium-storage` deve
+/// manter uma fila/lock de arquivo em volta da leitura-modificação-gravação.
 pub fn save_login_attempts_to_security_file(path: &Path, attempts: &LoginAttempts) -> Result<()> {
     let mut state = match fs::read(path) {
         Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
@@ -518,6 +531,16 @@ fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Err(error) = result {
         let _ = fs::remove_file(&temporary);
         return Err(SecurityError::SecurityIo(error.to_string()));
+    }
+    // Durabilidade do rename (best-effort; alguns sistemas de arquivos não
+    // permitem fsync no diretório).
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(directory) = OpenOptions::new().read(true).open(parent) {
+                let _ = directory.sync_all();
+            }
+        }
     }
     Ok(())
 }

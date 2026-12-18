@@ -32,6 +32,147 @@ use zeroize::Zeroizing;
 pub const ENVELOPE_ALGORITHM: &str = "aes-256-gcm";
 /// Formato do arquivo de backup cifrado do Senda.
 pub const ENCRYPTED_BACKUP_FORMAT: &str = "atrium-encrypted-backup-v1";
+/// Maior inteiro exato em IEEE-754 / JavaScript (`Number.MAX_SAFE_INTEGER`,
+/// 2^53 − 1). Inteiros fora desse intervalo perdem precisão em `JSON.parse`.
+pub const MAX_SAFE_JS_INTEGER: i64 = 9_007_199_254_740_991;
+/// Revisão hexadecimal legada do `TenantContext`: 12 bytes (24 caracteres).
+pub const LEGACY_TENANT_REVISION_BYTES: usize = 12;
+
+fn invalid_backup_json(detail: &str) -> SecurityError {
+    SecurityError::InvalidInput(format!(
+        "JSON do backup incompatível com JSON.parse/stringify do Senda: {detail}."
+    ))
+}
+
+/// Valida o contrato de escrita Rust→Senda para o JSON puro de um backup.
+///
+/// O Senda recalcula o checksum de backup sobre
+/// `JSON.stringify(JSON.parse(plaintext))`. Para que um backup criado no Rust
+/// continue íntegro quando restaurado pelo Senda, o texto deve:
+///
+/// - ser um objeto JSON compacto (sem espaços fora de strings, como a saída de
+///   `JSON.stringify`; `serde_json::to_string` de um objeto também é compacto);
+/// - conter inteiros entre `-9007199254740991` e `9007199254740991`
+///   (`MAX_SAFE_JS_INTEGER`; inteiros fora desse intervalo perdem precisão em
+///   `JSON.parse`), sem `1.0`/`-0.0`/expoente (`1e2`, `1e-7`, `1e21`) e com
+///   frações decimais simples na forma mais curta que o JS também emite
+///   (`1.5`, `0.1`); `1.50` ou frações com muitos dígitos que o `parse` arredonda
+///   são recusadas;
+/// - manter chaves de objeto em ordem que o JS preserve: chaves que pareçam
+///   índices de array (`"0"`, `"1"`, ...) são reordenadas pelo `JSON.parse`
+///   antes dos demais nomes e podem divergir do texto original — evite-as em
+///   mapas persistidos no estado.
+///
+/// O contrato não relaxa a leitura de backups do Senda: o checksum de um
+/// arquivo existente continua conferido sobre os bytes exatos.
+pub fn validate_senda_compatible_json(plaintext_json: &[u8]) -> Result<()> {
+    let text = std::str::from_utf8(plaintext_json)
+        .map_err(|_| invalid_backup_json("texto não é UTF-8 válido"))?;
+    // JSON.stringify não emite espaços insignificantes fora de strings; o
+    // mesmo laço extrai cada token numérico para validar a representação JS.
+    let bytes = plaintext_json;
+    let mut index = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            index += 1;
+            continue;
+        }
+        if matches!(byte, b' ' | b'\n' | b'\r' | b'\t') {
+            return Err(invalid_backup_json(
+                "o JSON deve estar compacto, sem espaços fora de strings",
+            ));
+        }
+        if byte.is_ascii_digit() || byte == b'-' {
+            let start = index;
+            index += 1;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_digit()
+                    || matches!(bytes[index], b'.' | b'e' | b'E' | b'+' | b'-'))
+            {
+                index += 1;
+            }
+            let token = std::str::from_utf8(&bytes[start..index])
+                .map_err(|_| invalid_backup_json("token numérico inválido"))?;
+            validate_json_number_token(token)?;
+            continue;
+        }
+        index += 1;
+    }
+    if in_string {
+        return Err(invalid_backup_json("string JSON não fechada"));
+    }
+    let value: serde_json::Value = serde_json::from_str(text)
+        .map_err(|_| invalid_backup_json("o texto não é um JSON válido"))?;
+    if !value.is_object() {
+        return Err(invalid_backup_json(
+            "a raiz do backup deve ser um objeto JSON",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_json_number_token(token: &str) -> Result<()> {
+    if token.contains(['e', 'E']) {
+        return Err(invalid_backup_json(
+            "notação exponencial (ex.: 1e2/1e-7) não é compatível; use inteiro seguro ou string decimal",
+        ));
+    }
+    if !token.contains('.') {
+        if let Ok(integer) = token.parse::<i64>() {
+            if (-MAX_SAFE_JS_INTEGER..=MAX_SAFE_JS_INTEGER).contains(&integer) {
+                return Ok(());
+            }
+        } else if let Ok(unsigned) = token.parse::<u64>() {
+            if unsigned <= MAX_SAFE_JS_INTEGER as u64 {
+                return Ok(());
+            }
+        }
+        return Err(invalid_backup_json(
+            "inteiro fora do intervalo seguro do JS (-9007199254740991 a 9007199254740991)",
+        ));
+    }
+    let Ok(value) = token.parse::<f64>() else {
+        return Err(invalid_backup_json("número inválido"));
+    };
+    if !value.is_finite() {
+        return Err(invalid_backup_json("número não finito"));
+    }
+    if value.fract() == 0.0 {
+        return Err(invalid_backup_json(
+            "números integrais com ponto decimal (como 1.0/-0.0) mudam para inteiro em JSON.stringify",
+        ));
+    }
+    let absolute = value.abs();
+    if !(1e-6..1e21).contains(&absolute) {
+        return Err(invalid_backup_json(
+            "fração fora da faixa decimal do JS (1e-6 <= |x| < 1e21); use string decimal",
+        ));
+    }
+    let Some(number) = serde_json::Number::from_f64(value) else {
+        return Err(invalid_backup_json("número inválido"));
+    };
+    if number.to_string() != token {
+        return Err(invalid_backup_json(
+            "número decimal não está na forma mais curta/compatível com JSON.stringify",
+        ));
+    }
+    Ok(())
+}
 
 /// Chave AES-256 de 32 bytes. O material é zerado ao sair de escopo e nunca
 /// aparece em `Debug`.
@@ -58,15 +199,18 @@ impl EncryptionKey {
     /// O Senda exige exatamente 32 bytes após decodificar em base64:
     /// "AUTH_ENCRYPTION_KEY deve conter exatamente 32 bytes em base64."
     pub fn from_base64(text: &str) -> Result<Self> {
-        let decoded = base64_decode(text).map_err(|_| SecurityError::InvalidEncryptionKey)?;
+        let decoded =
+            Zeroizing::new(base64_decode(text).map_err(|_| SecurityError::InvalidEncryptionKey)?);
         Self::from_slice(&decoded)
     }
 
     /// Valida o segredo de sessão (`AUTH_SESSION_SECRET`, base64url, ≥ 32 bytes)
-    /// e devolve os bytes crus para HMAC de tokens de setup.
-    pub fn parse_session_secret(text: &str) -> Result<Vec<u8>> {
-        let decoded = crate::encoding::base64url_decode(text)
-            .map_err(|_| SecurityError::InvalidSessionSecret)?;
+    /// e devolve os bytes crus em `Zeroizing` para HMAC de tokens de setup.
+    pub fn parse_session_secret(text: &str) -> Result<Zeroizing<Vec<u8>>> {
+        let decoded = Zeroizing::new(
+            crate::encoding::base64url_decode(text)
+                .map_err(|_| SecurityError::InvalidSessionSecret)?,
+        );
         if decoded.len() < 32 {
             return Err(SecurityError::InvalidSessionSecret);
         }
@@ -267,6 +411,11 @@ pub struct StateEnvelope {
     /// Sempre `"aes-256-gcm"`.
     pub algorithm: String,
     /// Revisão opaca base64url de 18 bytes (ver [`Revision`]).
+    ///
+    /// `#[serde(default)]`: envelopes antigos sem este campo são lidos e
+    /// caem em `updatedAt` via [`StateEnvelope::revision_or_updated_at`],
+    /// como `envelope.revision || envelope.updatedAt || null` no Senda.
+    #[serde(default)]
     pub revision: String,
     /// Payload interno com o JSON do estado.
     pub encrypted: AesGcmPayload,
@@ -319,6 +468,75 @@ impl StateEnvelope {
         if self.algorithm != ENVELOPE_ALGORITHM {
             return Err(SecurityError::UnsupportedAlgorithm);
         }
+        decrypt_bytes(key, &self.encrypted)
+    }
+}
+
+/// Envelope legado do `TenantContext` (`lib/tenant/tenant-manager.mjs`):
+/// `{ "version": <schema corrente>, "encrypted": ..., "updatedAt": ...,
+/// "revision": "<24 hex>" }`, sem `schemaVersion`, `appVersion` nem `algorithm`.
+///
+/// O `StateEnvelope` do servidor **não** aceita esse shape (campos obrigatórios
+/// ausentes); leia arquivos legados de tenant com este tipo, valide a forma e
+/// reescreva no formato atual depois da migração. `version` é a versão do
+/// schema do estado e fica exposta em [`schema_version`](Self::schema_version)
+/// para `atrium-storage` comparar com a versão corrente (migração/422);
+/// `revision` é 12 bytes em hexadecimal (24 caracteres), opaca para o Senda.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacyTenantStateEnvelope {
+    /// Versão do schema do estado (`CURRENT_SCHEMA_VERSION`, 12 na v3.5.1).
+    pub version: u32,
+    /// Payload interno com o JSON do estado.
+    pub encrypted: AesGcmPayload,
+    /// Instante de gravação em ISO 8601.
+    #[serde(rename = "updatedAt")]
+    pub updated_at: String,
+    /// Revisão legada em hexadecimal (12 bytes → 24 caracteres); ausente cai
+    /// em `updatedAt` por [`revision_or_updated_at`](Self::revision_or_updated_at).
+    #[serde(default)]
+    pub revision: String,
+}
+
+/// `true` se o texto tem exatamente 12 bytes em hexadecimal (24 caracteres).
+pub fn is_legacy_tenant_revision(text: &str) -> bool {
+    text.len() == LEGACY_TENANT_REVISION_BYTES * 2
+        && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+impl LegacyTenantStateEnvelope {
+    /// Versão de schema gravada no envelope.
+    pub fn schema_version(&self) -> u32 {
+        self.version
+    }
+
+    /// Valida a forma: `version` positiva e, se presente, revisão hex de 12
+    /// bytes. A comparação com a versão corrente do schema (migração/422) e a
+    /// validação do corpo ficam em `atrium-storage`/`atrium-core`.
+    pub fn validate(&self) -> Result<()> {
+        if self.version == 0 {
+            return Err(SecurityError::InvalidInput(
+                "Envelope legado de tenant sem versão de schema válida.".into(),
+            ));
+        }
+        if !self.revision.is_empty() && !is_legacy_tenant_revision(&self.revision) {
+            return Err(SecurityError::InvalidRevision);
+        }
+        Ok(())
+    }
+
+    /// Revisão opaca ou `updatedAt` quando o campo está ausente, como no
+    /// `readAppStateEnvelope` do Senda.
+    pub fn revision_or_updated_at(&self) -> &str {
+        if self.revision.is_empty() {
+            &self.updated_at
+        } else {
+            &self.revision
+        }
+    }
+
+    /// Valida a forma e descriptografa o estado.
+    pub fn decrypt(&self, key: &EncryptionKey) -> Result<Vec<u8>> {
+        self.validate()?;
         decrypt_bytes(key, &self.encrypted)
     }
 }
@@ -378,22 +596,33 @@ pub struct BackupMetadata {
 
 /// Cria o backup cifrando `plaintext_json` e calculando o checksum SHA-256
 /// hex sobre o texto puro, como `createEncryptedBackupPayload` no Senda.
+///
+/// Valida o contrato Rust→Senda com [`validate_senda_compatible_json`] antes
+/// de cifrar/calcular o checksum (objeto compacto, inteiros seguros, sem
+/// `1.0`/expoente/fração). Normaliza metadados como o Senda: `createdBy` vazio
+/// vira `"system"` e `purpose`/`sourceRevision` vazios são omitidos.
 pub fn create_encrypted_backup(
     key: &EncryptionKey,
     plaintext_json: &[u8],
     metadata: BackupMetadata,
 ) -> Result<EncryptedBackup> {
+    validate_senda_compatible_json(plaintext_json)?;
     let mut hasher = Sha256::new();
     hasher.update(plaintext_json);
     let checksum = hex_lower(&hasher.finalize());
+    let created_by = if metadata.created_by.is_empty() {
+        "system".to_owned()
+    } else {
+        metadata.created_by
+    };
     Ok(EncryptedBackup {
         format: ENCRYPTED_BACKUP_FORMAT.to_owned(),
         created_at: metadata.created_at,
-        created_by: metadata.created_by,
+        created_by,
         app_version: metadata.app_version,
         workspace_id: metadata.workspace_id,
-        purpose: metadata.purpose,
-        source_revision: metadata.source_revision,
+        purpose: metadata.purpose.filter(|value| !value.is_empty()),
+        source_revision: metadata.source_revision.filter(|value| !value.is_empty()),
         encrypted_state: encrypt_bytes(key, plaintext_json)?,
         checksum: Some(checksum),
     })
@@ -485,14 +714,18 @@ impl EncryptedBackup {
 
     /// Descriptografa e valida o backup, com as mesmas recusas do Senda
     /// (`decryptAndValidateBackup`): formato, vínculo de escritório quando um
-    /// destino é informado, checksum presente e íntegro.
+    /// destino é informado, JSON válido, checksum presente e íntegro.
     ///
-    /// Diferença documentada: o Senda recalcula o checksum sobre
-    /// `JSON.stringify(JSON.parse(texto))`; aqui ele é conferido sobre os bytes
-    /// exatos descriptografados. Para JSON produzido por `JSON.stringify` (o
-    /// caso real), os dois coincidem; bytes fora desse padrão são recusados
-    /// aqui, o que é mais estrito. A validação de schema do estado fica na
-    /// camada de armazenamento (inclusive o 422 de schema futuro).
+    /// Checksum: o Senda recalcula sobre `JSON.stringify(JSON.parse(texto))`,
+    /// isto é, sobre a re-serialização compacta do JS; aqui a conferência é
+    /// sobre os bytes exatos descriptografados. Backups criados pelo Senda
+    /// (`JSON.stringify(state)`) coincidem com os bytes exatos; para o caminho
+    /// inverso Rust→Senda, [`create_encrypted_backup`] só aceita JSON que
+    /// satisfaça [`validate_senda_compatible_json`] (objeto compacto, inteiros
+    /// seguros, sem `1.0`/expoente/fração; ver restrições de chaves num objeto).
+    /// O texto descriptografado precisa ser JSON válido; caso contrário retorna
+    /// a mesma falha de descriptografia do Senda. A validação de schema do
+    /// estado fica na camada de armazenamento (inclusive o 422 de schema futuro).
     pub fn decrypt(
         &self,
         key: &EncryptionKey,
@@ -530,6 +763,12 @@ impl EncryptedBackup {
                 "Falha ao descriptografar o backup. Verifique se a chave do escritório é a mesma.",
             )
         })?;
+        // No Senda o JSON.parse fica dentro do mesmo try da decifragem.
+        if serde_json::from_slice::<serde_json::Value>(&plaintext).is_err() {
+            return Err(invalid_backup(
+                "Falha ao descriptografar o backup. Verifique se a chave do escritório é a mesma.",
+            ));
+        }
         if let Some(checksum) = &self.checksum {
             let mut hasher = Sha256::new();
             hasher.update(&plaintext);
@@ -815,6 +1054,180 @@ mod tests {
                 .to_string()
                 .contains("Checksum do backup possui formato inválido")
         );
+    }
+
+    #[test]
+    fn envelope_de_estado_sem_revision_usa_updated_at() {
+        let key = test_key();
+        let plaintext = br#"{"schemaVersion":12,"ok":true}"#;
+        let payload = encrypt_bytes(&key, plaintext).unwrap();
+        let envelope_json = serde_json::json!({
+            "version": 1,
+            "schemaVersion": 12,
+            "appVersion": "3.5.1",
+            "algorithm": "aes-256-gcm",
+            "encrypted": payload,
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+        });
+        let envelope: StateEnvelope =
+            serde_json::from_str(&serde_json::to_string(&envelope_json).unwrap()).unwrap();
+        assert!(envelope.revision.is_empty());
+        assert_eq!(
+            envelope.revision_or_updated_at(),
+            "2026-01-01T00:00:00.000Z"
+        );
+        assert_eq!(envelope.decrypt(&key).unwrap(), plaintext);
+        // Sem revisão não há Revision válida para conflito otimista.
+        assert!(matches!(
+            envelope.revision_value(),
+            Err(SecurityError::InvalidRevision)
+        ));
+    }
+
+    #[test]
+    fn envelope_legado_de_tenant_explicitamente_suportado() {
+        let key = test_key();
+        let plaintext = br#"{"schemaVersion":12,"tenant":{"id":"t1"}}"#;
+        let payload = encrypt_bytes(&key, plaintext).unwrap();
+        let revision_hex = "0123456789abcdef01234567";
+        let legacy_json = serde_json::json!({
+            "version": 12,
+            "encrypted": payload,
+            "updatedAt": "2026-01-01T00:00:00.000Z",
+            "revision": revision_hex
+        });
+        let legacy: LegacyTenantStateEnvelope =
+            serde_json::from_value(legacy_json.clone()).unwrap();
+        assert_eq!(legacy.schema_version(), 12);
+        assert!(legacy.validate().is_ok());
+        assert_eq!(legacy.revision_or_updated_at(), revision_hex);
+        assert_eq!(legacy.decrypt(&key).unwrap(), plaintext);
+        assert!(is_legacy_tenant_revision(revision_hex));
+        // O shape legado não tem schemaVersion/appVersion/algorithm e por isso
+        // é recusado pelo StateEnvelope comum (tipo explícito é obrigatório).
+        assert!(serde_json::from_value::<StateEnvelope>(legacy_json.clone()).is_err());
+
+        // Ausência de revision cai no updatedAt.
+        let mut without_revision = legacy_json.clone();
+        without_revision.as_object_mut().unwrap().remove("revision");
+        let fallback: LegacyTenantStateEnvelope = serde_json::from_value(without_revision).unwrap();
+        assert_eq!(
+            fallback.revision_or_updated_at(),
+            "2026-01-01T00:00:00.000Z"
+        );
+        assert!(fallback.validate().is_ok());
+
+        // Validação explícita: revisão precisa ter 12 bytes em hex (24 chars)
+        // e version precisa ser positiva.
+        for invalid in [
+            "",
+            "abc",
+            "0123456789abcdef0123456",
+            "zzzzzzzzzzzzzzzzzzzzzzzz",
+            "0123456789abcdef012345678",
+        ] {
+            if invalid.is_empty() {
+                continue;
+            }
+            let mut broken = legacy_json.clone();
+            broken["revision"] = serde_json::json!(invalid);
+            let parsed: LegacyTenantStateEnvelope = serde_json::from_value(broken).unwrap();
+            assert!(
+                matches!(parsed.validate(), Err(SecurityError::InvalidRevision)),
+                "revisão {invalid:?}"
+            );
+        }
+        let mut zero_version = legacy_json.clone();
+        zero_version["version"] = serde_json::json!(0);
+        let parsed: LegacyTenantStateEnvelope = serde_json::from_value(zero_version).unwrap();
+        assert!(matches!(
+            parsed.validate(),
+            Err(SecurityError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn contrato_json_de_backup_para_o_senda() {
+        let key = test_key();
+        let metadata = || BackupMetadata {
+            created_at: "2026-01-01T00:00:00.000Z".into(),
+            created_by: String::new(),
+            app_version: "3.5.1".into(),
+            workspace_id: "ws-sintetico".into(),
+            purpose: Some(String::new()),
+            source_revision: Some(String::new()),
+        };
+        // Objeto compacto com inteiros seguros: aceito e normalizado (createdBy
+        // vazio → "system"; purpose/sourceRevision vazios omitidos no JSON).
+        let safe = br#"{"a":-9007199254740991,"b":9007199254740991,"c":true,"d":null,"e":"texto","f":1.5,"g":0.1}"#;
+        validate_senda_compatible_json(safe).unwrap();
+        let backup = create_encrypted_backup(&key, safe, metadata()).unwrap();
+        assert_eq!(backup.created_by, "system");
+        assert!(backup.purpose.is_none());
+        assert!(backup.source_revision.is_none());
+        let json = serde_json::to_value(&backup).unwrap();
+        assert!(json.get("purpose").is_none());
+        assert!(json.get("sourceRevision").is_none());
+        assert_eq!(json["createdBy"], "system");
+        // O checksum é o SHA-256 do texto compacto e o Senda re-serializa igual.
+        assert_eq!(
+            backup.checksum.as_deref(),
+            Some(hex_lower(&Sha256::digest(safe)).as_str())
+        );
+
+        // `1.0`, expoente/fração e inteiros > 2^53-1 são recusados: em JS
+        // JSON.stringify(JSON.parse(...)) muda o texto e quebra o checksum.
+        for invalid in [
+            br#"{"a":1.0}"#.as_slice(),
+            br#"{"a":-0.0}"#.as_slice(),
+            br#"{"a":1e2}"#.as_slice(),
+            br#"{"a":1e-7}"#.as_slice(),
+            br#"{"a":1.50}"#.as_slice(),
+            br#"{"a":12345678901234567890.5}"#.as_slice(),
+            br#"{"a":9007199254740993}"#.as_slice(),
+            br#"{"a":-9007199254740992}"#.as_slice(),
+            br#"{"a":1} "#.as_slice(),
+            b"{\n  \"a\": 1\n}",
+            b"[]",
+            b"nao-json",
+        ] {
+            let err = validate_senda_compatible_json(invalid).unwrap_err();
+            assert!(
+                err.to_string().contains("Senda"),
+                "entrada {:?}",
+                String::from_utf8_lossy(invalid)
+            );
+            assert!(matches!(
+                create_encrypted_backup(&key, invalid, metadata()),
+                Err(SecurityError::InvalidInput(_))
+            ));
+        }
+        // Espaço dentro de string é conteúdo, não formatação: permitido.
+        validate_senda_compatible_json(br#"{"texto":"com espaco"}"#).unwrap();
+    }
+
+    #[test]
+    fn backup_com_json_invalido_apos_decrypt_falha_como_senda() {
+        let key = test_key();
+        let plaintext = b"nao-e-json";
+        let mut hasher = Sha256::new();
+        hasher.update(plaintext);
+        let backup = EncryptedBackup {
+            format: ENCRYPTED_BACKUP_FORMAT.to_owned(),
+            created_at: "2026-01-01T00:00:00.000Z".into(),
+            created_by: "teste".into(),
+            app_version: "3.5.1".into(),
+            workspace_id: "ws-sintetico".into(),
+            purpose: None,
+            source_revision: None,
+            encrypted_state: encrypt_bytes(&key, plaintext).unwrap(),
+            checksum: Some(hex_lower(&hasher.finalize())),
+        };
+        let err = decrypt_encrypted_backup(&key, &backup, None).unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("Falha ao descriptografar o backup"));
+        assert!(!err.to_string().contains("integridade"));
     }
 
     #[test]
