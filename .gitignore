@@ -1,0 +1,29 @@
+# Rust
+/target/
+**/target/
+Cargo.lock.bak
+
+# Segredos e dados locais (nunca versionar)
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+data/
+/data/
+workspaces/
+!desktop/src-tauri/icons/
+
+# Editor e SO
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+
+# Ferramentas
+node_modules/
+dist/
+trunk-dist/
+*.log

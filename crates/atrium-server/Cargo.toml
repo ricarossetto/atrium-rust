@@ -1,0 +1,15 @@
+[package]
+name = "atrium-server"
+description = "Servidor HTTP axum/tokio do ATRIUM em Rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "atrium-server"
+path = "src/main.rs"

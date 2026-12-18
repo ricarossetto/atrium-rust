@@ -1,0 +1,11 @@
+[package]
+name = "atrium-security"
+description = "AES-256-GCM, envelopes, revisão base64url, sessão/TOTP/RBAC e lock de instância"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
