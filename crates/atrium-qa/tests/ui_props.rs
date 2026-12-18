@@ -15,6 +15,11 @@ fn arb_text() -> impl Strategy<Value = String> {
     proptest::collection::vec(any::<char>(), 0..=64).prop_map(|chars| chars.into_iter().collect())
 }
 
+/// As 8 telas do escopo Basic mais as administrativas (Acesso/Credenciais).
+fn all_screens() -> Vec<Screen> {
+    Screen::all().into_iter().chain(Screen::extras()).collect()
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(32))]
 
@@ -44,11 +49,11 @@ proptest! {
     #[test]
     fn render_app_nunca_panica_e_escapa_texto_arbitrario(
         text in arb_text(),
-        screen_index in 0usize..8,
+        screen_index in 0usize..10,
         dark in any::<bool>(),
     ) {
         let app = App {
-            screen: Screen::all()[screen_index],
+            screen: all_screens()[screen_index],
             theme: if dark { Theme::Dark } else { Theme::Light },
             process_query: text.clone(),
             publication_query: text.clone(),
@@ -87,7 +92,7 @@ fn render_todas_as_telas_e_estados_sem_panico() {
         LoadState::Conflict("revisão 409".to_string()),
         LoadState::Unauthorized("sessão 401".to_string()),
     ];
-    for screen in Screen::all() {
+    for screen in all_screens() {
         for theme in [Theme::Light, Theme::Dark] {
             for load in &loads {
                 let mut app = App {
@@ -107,6 +112,7 @@ fn render_todas_as_telas_e_estados_sem_panico() {
                         agenda: 1,
                         contacts: 5,
                         message: None,
+                        ..StateSummary::default()
                     });
                 }
                 let html = render_app(&app);
@@ -135,6 +141,8 @@ fn render_todas_as_telas_e_estados_sem_panico() {
                     Screen::Contatos => "Contatos",
                     Screen::Calculos => "Cálculos",
                     Screen::Integracoes => "Integrações e fontes",
+                    Screen::Acesso => "Acesso",
+                    Screen::Credenciais => "Credenciais judiciais",
                 };
                 assert!(
                     html.contains(&format!(
@@ -155,7 +163,7 @@ fn render_todas_as_telas_e_estados_sem_panico() {
 
 #[test]
 fn render_com_colecoes_vazias_nao_panica() {
-    for screen in Screen::all() {
+    for screen in all_screens() {
         let app = App {
             screen,
             data: DemoData::default(),
@@ -177,28 +185,30 @@ fn render_escapa_html_de_valores_sinteticos() {
         publication_query: PAYLOAD.to_string(),
         data: DemoData {
             processes: vec![Process {
-                id: "proc-x",
-                number: "123",
-                court: PAYLOAD,
-                client: PAYLOAD,
-                opposing: PAYLOAD,
+                id: "proc-x".to_string(),
+                number: "123".to_string(),
+                court: PAYLOAD.to_string(),
+                client: PAYLOAD.to_string(),
+                opposing: PAYLOAD.to_string(),
                 secrecy: false,
-                area: PAYLOAD,
-                last_movement: PAYLOAD,
-                movements: &[],
+                area: PAYLOAD.to_string(),
+                last_movement: PAYLOAD.to_string(),
+                movements: Vec::new(),
             }],
             publications: vec![Publication {
-                id: "pub-x",
-                court: PAYLOAD,
-                process_number: "",
-                client: PAYLOAD,
-                summary: PAYLOAD,
-                published_on: "2026-01-01",
+                id: "pub-x".to_string(),
+                court: PAYLOAD.to_string(),
+                process_number: String::new(),
+                client: PAYLOAD.to_string(),
+                summary: PAYLOAD.to_string(),
+                published_on: "2026-01-01".to_string(),
                 read: false,
                 treatment: Treatment::Untreated,
                 particular: false,
-                owner: "advogada.teste",
+                owner: "advogada.teste".to_string(),
                 secrecy: false,
+                deadline: None,
+                fatal_deadline: None,
             }],
             ..DemoData::default()
         },

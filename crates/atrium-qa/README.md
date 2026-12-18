@@ -119,7 +119,7 @@ bash scripts/ci.sh --fast
 | Área | Propriedade verificada |
 |---|---|
 | Escaping | `escape_html` neutraliza `<`, `>`, `"`, `'` e só deixa entidades conhecidas; payloads sintéticos não viram `<script>` no HTML |
-| Renderização | todas as 8 telas × temas × estados de carga (inclusive erro/409/401) renderizam sem pânico e de forma determinística; a tela ativa é conferida por `aria-current="page"` e pelo `<h1 id="page-title">` do conteúdo principal; coleções vazias também |
+| Renderização | todas as 10 telas (8 do escopo Basic + Acesso/Credenciais) × temas × estados de carga (inclusive erro/409/401) renderizam sem pânico e de forma determinística; a tela ativa é conferida por `aria-current="page"` e pelo `<h1 id="page-title">` do conteúdo principal; coleções vazias também |
 | Instalação nova | `NEW_INSTALL` com integridade ok é sucesso (`ApiReady`, "instalação nova"), sem banner de degradação |
 | Fallback demo | API indisponível mantém a demonstração identificada e registra o motivo, sem presumir sucesso |
 | Segredo | busca de Processos não casa nome bruto nem parcial sob segredo; número/área continuam pesquisáveis |
