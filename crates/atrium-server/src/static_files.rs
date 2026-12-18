@@ -7,7 +7,10 @@
 //! quando o alvo real (após resolver link simbólico) sai da raiz permitida.
 //! O fallback de SPA (`index.html`) vale apenas para as rotas do painel.
 
-use std::path::{Path, PathBuf};
+use std::collections::VecDeque;
+use std::ffi::{OsStr, OsString};
+use std::io;
+use std::path::{Component, Path, PathBuf};
 
 /// Rotas do painel (mesmas do Senda, `VIEW_PATHS`) que recebem o `index.html`.
 pub const PANEL_ROUTES: &[&str] = &[
@@ -182,6 +185,79 @@ pub fn normalize_route(raw_path: &str) -> String {
         .to_string()
 }
 
+fn path_root(path: &Path) -> PathBuf {
+    let mut root = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => root.push(prefix.as_os_str()),
+            Component::RootDir => root.push(Component::RootDir.as_os_str()),
+            _ => break,
+        }
+    }
+    root
+}
+
+fn path_parts(path: &Path) -> VecDeque<OsString> {
+    path.components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_os_string()),
+            Component::ParentDir => Some(OsString::from("..")),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Resolve o caminho real seguindo links simbólicos (até 8 saltos), sem expor
+/// componentes `..`/`.` no resultado. Usado para conferir se o alvo permanece
+/// dentro da raiz permitida.
+fn resolve_real_path(path: &Path) -> io::Result<PathBuf> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let mut resolved = path_root(&absolute);
+    let mut pending = path_parts(&absolute);
+    let mut hops = 0u32;
+    while let Some(part) = pending.pop_front() {
+        if part == OsStr::new("..") {
+            resolved.pop();
+            continue;
+        }
+        if part == OsStr::new(".") || part.is_empty() {
+            continue;
+        }
+        resolved.push(&part);
+        let metadata = std::fs::symlink_metadata(&resolved)?;
+        if metadata.file_type().is_symlink() {
+            hops += 1;
+            if hops > 8 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "links simbólicos em excesso",
+                ));
+            }
+            let target = std::fs::read_link(&resolved)?;
+            resolved.pop();
+            let target_path = if target.is_absolute() {
+                target
+            } else {
+                resolved.join(target)
+            };
+            let absolute_target = if target_path.is_absolute() {
+                target_path
+            } else {
+                std::env::current_dir()?.join(target_path)
+            };
+            resolved = path_root(&absolute_target);
+            for target_part in path_parts(&absolute_target).into_iter().rev() {
+                pending.push_front(target_part);
+            }
+        }
+    }
+    Ok(resolved)
+}
+
 /// Resolve `raw_path` dentro de `static_dir` aplicando allowlist, bloqueio de
 /// travessia e conferência do alvo real (links simbólicos).
 pub fn resolve_static_file(static_dir: &Path, raw_path: &str) -> StaticResolution {
@@ -214,10 +290,10 @@ pub fn resolve_static_file(static_dir: &Path, raw_path: &str) -> StaticResolutio
         return StaticResolution::NotFound;
     }
     let candidate = static_dir.join(&relative);
-    let Ok(real_root) = std::fs::canonicalize(static_dir) else {
+    let Ok(real_root) = resolve_real_path(static_dir) else {
         return StaticResolution::NotFound;
     };
-    let Ok(target) = std::fs::canonicalize(&candidate) else {
+    let Ok(target) = resolve_real_path(&candidate) else {
         return StaticResolution::NotFound;
     };
     if !target.starts_with(&real_root) {
@@ -285,5 +361,18 @@ mod tests {
             "/../x"
         );
         assert!(decode_static_path("/%2525252525252e").is_err());
+    }
+
+    #[test]
+    fn resolve_real_path_pop_componentes() {
+        let temp = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+        let ui = temp.path().join("ui");
+        std::fs::create_dir_all(ui.join("assets")).unwrap_or_else(|error| panic!("{error}"));
+        std::fs::write(ui.join("index.html"), "ok").unwrap_or_else(|error| panic!("{error}"));
+        let resolved = resolve_real_path(&ui.join("assets/../index.html"))
+            .unwrap_or_else(|error| panic!("{error}"));
+        let expected =
+            resolve_real_path(&ui.join("index.html")).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(resolved, expected);
     }
 }
