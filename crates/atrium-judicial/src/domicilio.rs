@@ -14,7 +14,12 @@
 //! - `deadline`/`fatalDeadline` nunca são inferidos;
 //! - ciência no portal é estado da fonte (`domicilioMeta.ciente`), jamais
 //!   tratamento no ATRIUM (`treatmentStatus` permanece `untreated`);
-//! - qualquer escrita/ciência no portal é proibida; só existem requisições `GET`.
+//! - qualquer escrita/ciência no portal é proibida; só existem requisições `GET`;
+//! - fluxos concretos [`list_domicilio_communications`],
+//!   [`fetch_domicilio_ticket`], [`fetch_domicilio_central_page`],
+//!   [`fetch_domicilio_central_html`] e
+//!   [`collect_domicilio_central_communications`] executam os GETs já
+//!   construídos sobre [`HttpClient`], com Bearer/tenant em memória.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -625,11 +630,36 @@ impl fmt::Debug for DomicilioSession {
 /// Devolve a URL validada quando HTTPS, sem credenciais embutidas e na origem
 /// permitida da Central/API; caso contrário, `None`.
 pub fn allowed_domicilio_api_url(value: &str) -> Option<String> {
+    let origens: Vec<String> = DOMICILIO_ALLOWED_API_ORIGINS
+        .iter()
+        .map(|origem| origem.to_string())
+        .collect();
+    allowed_domicilio_api_url_with_policy(value, &origens, false)
+}
+
+/// Valida URL da API/Central contra uma lista explícita de origens. Em
+/// produção use [`allowed_domicilio_api_url`]; o parâmetro
+/// `allow_loopback_http` existe somente para testes sintéticos com
+/// `http://127.0.0.1` (configuração local explícita).
+pub fn allowed_domicilio_api_url_with_policy(
+    value: &str,
+    allowed_origins: &[String],
+    allow_loopback_http: bool,
+) -> Option<String> {
     let url = parse_url(value)?;
-    if !url.is_https() || url.username.is_some() || url.password.is_some() {
+    if url.username.is_some() || url.password.is_some() {
         return None;
     }
-    if !DOMICILIO_ALLOWED_API_ORIGINS.contains(&url.origin().as_str()) {
+    let loopback_http = url.scheme.eq_ignore_ascii_case("http")
+        && url.host.eq_ignore_ascii_case("127.0.0.1")
+        && allow_loopback_http;
+    if !url.is_https() && !loopback_http {
+        return None;
+    }
+    let origem = url.origin();
+    let origem_inicial =
+        url.scheme.eq_ignore_ascii_case("http") || url.scheme.eq_ignore_ascii_case("https");
+    if !origem_inicial || !allowed_origins.iter().any(|permitida| permitida == &origem) {
         return None;
     }
     Some(url.to_url_string())
@@ -677,14 +707,19 @@ fn validar_sessao(session: &DomicilioSession) -> Result<(String, String), Domici
     Ok((token.to_string(), tenant.to_string()))
 }
 
-fn url_base_domicilio(base_url: &str) -> Result<String, DomicilioError> {
+fn url_base_domicilio_with_policy(
+    base_url: &str,
+    allowed_origins: &[String],
+    allow_loopback_http: bool,
+) -> Result<String, DomicilioError> {
     let bruto = base_url.trim();
     let base = if bruto.is_empty() {
         DOMICILIO_BASE_URL.to_string()
     } else {
         bruto.trim_end_matches('/').to_string()
     };
-    if allowed_domicilio_api_url(&base).is_none() {
+    if allowed_domicilio_api_url_with_policy(&base, allowed_origins, allow_loopback_http).is_none()
+    {
         return Err(sanitize_domicilio_error(
             "DOMICILIO_CENTRAL_ORIGIN_BLOCKED",
             None,
@@ -700,13 +735,28 @@ pub fn build_domicilio_listing_request(
     session: &DomicilioSession,
     params: &DomicilioListingParams,
 ) -> Result<HttpRequest, DomicilioError> {
+    let origens: Vec<String> = DOMICILIO_ALLOWED_API_ORIGINS
+        .iter()
+        .map(|origem| origem.to_string())
+        .collect();
+    build_domicilio_listing_request_with_policy(base_url, session, params, &origens, false)
+}
+
+/// Variante com policy explícita de origens/loopback para testes sintéticos.
+pub fn build_domicilio_listing_request_with_policy(
+    base_url: &str,
+    session: &DomicilioSession,
+    params: &DomicilioListingParams,
+    allowed_origins: &[String],
+    allow_loopback_http: bool,
+) -> Result<HttpRequest, DomicilioError> {
     let (token, tenant) = validar_sessao(session)?;
     let (inicio, fim, _dias) = assert_domicilio_window(
         &params.data_inicio,
         &params.data_fim,
         DOMICILIO_MAX_WINDOW_DAYS,
     )?;
-    let base = url_base_domicilio(base_url)?;
+    let base = url_base_domicilio_with_policy(base_url, allowed_origins, allow_loopback_http)?;
     let tamanho = if params.itens_por_pagina == 0 {
         DOMICILIO_DEFAULT_PAGE_SIZE
     } else {
@@ -748,7 +798,8 @@ pub fn build_domicilio_listing_request(
     pares.push(("itensPorPagina", tamanho_str.as_str()));
     let query = encode_query_pairs(&pares);
     let url = format!("{base}/api/v1/comunicacoes-representantes?{query}");
-    if allowed_domicilio_api_url(&url).is_none() {
+
+    if allowed_domicilio_api_url_with_policy(&url, allowed_origins, allow_loopback_http).is_none() {
         return Err(sanitize_domicilio_error(
             "DOMICILIO_CENTRAL_ORIGIN_BLOCKED",
             None,
@@ -770,6 +821,29 @@ pub fn build_domicilio_ticket_request(
     numero_processo: &str,
     numero_comunicacao: &str,
 ) -> Result<HttpRequest, DomicilioError> {
+    let origens: Vec<String> = DOMICILIO_ALLOWED_API_ORIGINS
+        .iter()
+        .map(|origem| origem.to_string())
+        .collect();
+    build_domicilio_ticket_request_with_policy(
+        base_url,
+        session,
+        numero_processo,
+        numero_comunicacao,
+        &origens,
+        false,
+    )
+}
+
+/// Variante com policy explícita de origens/loopback para testes sintéticos.
+pub fn build_domicilio_ticket_request_with_policy(
+    base_url: &str,
+    session: &DomicilioSession,
+    numero_processo: &str,
+    numero_comunicacao: &str,
+    allowed_origins: &[String],
+    allow_loopback_http: bool,
+) -> Result<HttpRequest, DomicilioError> {
     let (token, tenant) = validar_sessao(session)?;
     let processo = digits_only(numero_processo);
     let comunicacao = numero_comunicacao.trim();
@@ -785,10 +859,10 @@ pub fn build_domicilio_ticket_request(
         ));
     }
     let comunicacao_segmento = percent_encode_component(comunicacao);
-    let base = url_base_domicilio(base_url)?;
+    let base = url_base_domicilio_with_policy(base_url, allowed_origins, allow_loopback_http)?;
     let url =
         format!("{base}/api/v1/processo/{processo}/comunicacao/{comunicacao_segmento}/ticket");
-    if allowed_domicilio_api_url(&url).is_none() {
+    if allowed_domicilio_api_url_with_policy(&url, allowed_origins, allow_loopback_http).is_none() {
         return Err(sanitize_domicilio_error(
             "DOMICILIO_CENTRAL_ORIGIN_BLOCKED",
             None,
@@ -796,6 +870,43 @@ pub fn build_domicilio_ticket_request(
     }
     Ok(HttpRequest::get(url)
         .with_header("Accept", "application/json")
+        .with_header("Authorization", format!("Bearer {token}"))
+        .with_header("tenantId", tenant.clone())
+        .with_secret(token)
+        .with_secret(tenant))
+}
+
+/// `GET` HTML da Central de Comunicações (Spring/JSP) usando Bearer + tenant
+/// em memória, com a mesma policy de origem da API.
+pub fn build_domicilio_central_html_request(
+    base_url: &str,
+    session: &DomicilioSession,
+) -> Result<HttpRequest, DomicilioError> {
+    let origens: Vec<String> = DOMICILIO_ALLOWED_API_ORIGINS
+        .iter()
+        .map(|origem| origem.to_string())
+        .collect();
+    build_domicilio_central_html_request_with_policy(base_url, session, &origens, false)
+}
+
+/// Variante com policy explícita de origens/loopback para testes sintéticos.
+pub fn build_domicilio_central_html_request_with_policy(
+    base_url: &str,
+    session: &DomicilioSession,
+    allowed_origins: &[String],
+    allow_loopback_http: bool,
+) -> Result<HttpRequest, DomicilioError> {
+    let (token, tenant) = validar_sessao(session)?;
+    let base = url_base_domicilio_with_policy(base_url, allowed_origins, allow_loopback_http)?;
+    let url = format!("{base}{DOMICILIO_CENTRAL_PATH}");
+    if allowed_domicilio_api_url_with_policy(&url, allowed_origins, allow_loopback_http).is_none() {
+        return Err(sanitize_domicilio_error(
+            "DOMICILIO_CENTRAL_ORIGIN_BLOCKED",
+            None,
+        ));
+    }
+    Ok(HttpRequest::get(url)
+        .with_header("Accept", "text/html,application/xhtml+xml")
         .with_header("Authorization", format!("Bearer {token}"))
         .with_header("tenantId", tenant.clone())
         .with_secret(token)
@@ -814,6 +925,36 @@ pub fn build_domicilio_central_api_request(
     data_fim: &str,
     pagina_index: u32,
 ) -> Result<HttpRequest, DomicilioError> {
+    let origens: Vec<String> = DOMICILIO_ALLOWED_API_ORIGINS
+        .iter()
+        .map(|origem| origem.to_string())
+        .collect();
+    build_domicilio_central_api_request_with_policy(
+        base_api_url,
+        session,
+        uf_oab,
+        numero_oab,
+        data_inicio,
+        data_fim,
+        pagina_index,
+        &origens,
+        false,
+    )
+}
+
+/// Variante com policy explícita de origens/loopback para testes sintéticos.
+#[allow(clippy::too_many_arguments)]
+pub fn build_domicilio_central_api_request_with_policy(
+    base_api_url: &str,
+    session: &DomicilioSession,
+    uf_oab: &str,
+    numero_oab: &str,
+    data_inicio: &str,
+    data_fim: &str,
+    pagina_index: u32,
+    allowed_origins: &[String],
+    allow_loopback_http: bool,
+) -> Result<HttpRequest, DomicilioError> {
     let (token, tenant) = validar_sessao(session)?;
     let uf = uf_oab.trim().to_ascii_uppercase();
     let numero = digits_only(numero_oab);
@@ -822,8 +963,9 @@ pub fn build_domicilio_central_api_request(
     }
     let (inicio, fim, _) =
         assert_domicilio_window(data_inicio, data_fim, DOMICILIO_MAX_WINDOW_DAYS)?;
-    let base = allowed_domicilio_api_url(base_api_url)
-        .ok_or_else(|| sanitize_domicilio_error("DOMICILIO_CENTRAL_ORIGIN_BLOCKED", None))?;
+    let base =
+        allowed_domicilio_api_url_with_policy(base_api_url, allowed_origins, allow_loopback_http)
+            .ok_or_else(|| sanitize_domicilio_error("DOMICILIO_CENTRAL_ORIGIN_BLOCKED", None))?;
     let base_parte = parse_url(&base)
         .ok_or_else(|| sanitize_domicilio_error("DOMICILIO_CENTRAL_ORIGIN_BLOCKED", None))?;
     let caminho_oficial =
@@ -861,7 +1003,7 @@ pub fn build_domicilio_central_api_request(
         ])
     };
     let url = format!("{base_sem_query}?{query}");
-    if allowed_domicilio_api_url(&url).is_none() {
+    if allowed_domicilio_api_url_with_policy(&url, allowed_origins, allow_loopback_http).is_none() {
         return Err(sanitize_domicilio_error(
             "DOMICILIO_CENTRAL_ORIGIN_BLOCKED",
             None,
@@ -1044,6 +1186,26 @@ pub fn list_domicilio_communications(
     params: &DomicilioListingParams,
     max_pages: u32,
 ) -> Result<DomicilioListingResult, DomicilioError> {
+    let origens: Vec<String> = DOMICILIO_ALLOWED_API_ORIGINS
+        .iter()
+        .map(|origem| origem.to_string())
+        .collect();
+    list_domicilio_communications_with_policy(
+        client, base_url, session, params, max_pages, &origens, false,
+    )
+}
+
+/// Variante de [`list_domicilio_communications`] com policy explícita de
+/// origens/loopback para testes sintéticos.
+pub fn list_domicilio_communications_with_policy(
+    client: &dyn HttpClient,
+    base_url: &str,
+    session: &DomicilioSession,
+    params: &DomicilioListingParams,
+    max_pages: u32,
+    allowed_origins: &[String],
+    allow_loopback_http: bool,
+) -> Result<DomicilioListingResult, DomicilioError> {
     let (data_inicio, data_fim, days) = assert_domicilio_window(
         &params.data_inicio,
         &params.data_fim,
@@ -1060,7 +1222,13 @@ pub fn list_domicilio_communications(
     while !last && lidas < limite {
         let mut params_pagina = params.clone();
         params_pagina.pagina = pagina_atual.max(0) as u32;
-        let requisicao = build_domicilio_listing_request(base_url, session, &params_pagina)?;
+        let requisicao = build_domicilio_listing_request_with_policy(
+            base_url,
+            session,
+            &params_pagina,
+            allowed_origins,
+            allow_loopback_http,
+        )?;
         let resposta = client.execute(&requisicao).map_err(|_| {
             DomicilioError::new(
                 "DOMICILIO_NETWORK",
@@ -1456,6 +1624,344 @@ pub fn parse_domicilio_central_html(html: &str) -> DomicilioCentralHtml {
         suggests_captcha,
         api_paths,
     }
+}
+
+fn erro_rede_domicilio(operacao: &str) -> DomicilioError {
+    DomicilioError::new(
+        "DOMICILIO_NETWORK",
+        502,
+        format!("Falha de rede ao consultar o Domicílio Eletrônico ({operacao})."),
+    )
+}
+
+fn erro_central_invalida() -> DomicilioError {
+    DomicilioError::new(
+        "DOMICILIO_CENTRAL_RESPONSE_INVALID",
+        502,
+        public_domicilio_error_message("DOMICILIO_CENTRAL_RESPONSE_INVALID"),
+    )
+}
+
+/// `GET` real do ticket oficial sobre o [`HttpClient`] (somente leitura; nunca
+/// informa ciência). Devolve o JSON da fonte sem persistir token/tenant.
+pub fn fetch_domicilio_ticket(
+    client: &dyn HttpClient,
+    base_url: &str,
+    session: &DomicilioSession,
+    numero_processo: &str,
+    numero_comunicacao: &str,
+) -> Result<Value, DomicilioError> {
+    let origens: Vec<String> = DOMICILIO_ALLOWED_API_ORIGINS
+        .iter()
+        .map(|origem| origem.to_string())
+        .collect();
+    fetch_domicilio_ticket_with_policy(
+        client,
+        base_url,
+        session,
+        numero_processo,
+        numero_comunicacao,
+        &origens,
+        false,
+    )
+}
+
+/// Variante com policy explícita de origens/loopback para testes sintéticos.
+pub fn fetch_domicilio_ticket_with_policy(
+    client: &dyn HttpClient,
+    base_url: &str,
+    session: &DomicilioSession,
+    numero_processo: &str,
+    numero_comunicacao: &str,
+    allowed_origins: &[String],
+    allow_loopback_http: bool,
+) -> Result<Value, DomicilioError> {
+    let requisicao = build_domicilio_ticket_request_with_policy(
+        base_url,
+        session,
+        numero_processo,
+        numero_comunicacao,
+        allowed_origins,
+        allow_loopback_http,
+    )?;
+    let resposta = client
+        .execute(&requisicao)
+        .map_err(|_| erro_rede_domicilio("ticket"))?;
+    if !resposta.is_success() {
+        return Err(erro_de_resposta_domicilio(&resposta));
+    }
+    if resposta.status == 204 || resposta.body.trim().is_empty() {
+        return Err(DomicilioError::new(
+            "DOMICILIO_EMPTY_RESPONSE",
+            resposta.status,
+            public_domicilio_error_message("DOMICILIO_EMPTY_RESPONSE"),
+        ));
+    }
+    let payload: Value = serde_json::from_str(&resposta.body).map_err(|_| {
+        DomicilioError::new(
+            "DOMICILIO_RESPONSE_INVALID",
+            502,
+            "O Domicílio Eletrônico retornou um ticket em formato inesperado.",
+        )
+    })?;
+    if payload.is_null() {
+        return Err(DomicilioError::new(
+            "DOMICILIO_EMPTY_RESPONSE",
+            resposta.status,
+            public_domicilio_error_message("DOMICILIO_EMPTY_RESPONSE"),
+        ));
+    }
+    Ok(payload)
+}
+
+/// `GET` de uma página JSON da API da Central de Comunicações.
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_domicilio_central_page(
+    client: &dyn HttpClient,
+    base_api_url: &str,
+    session: &DomicilioSession,
+    uf_oab: &str,
+    numero_oab: &str,
+    data_inicio: &str,
+    data_fim: &str,
+    pagina_index: u32,
+) -> Result<DomicilioCentralPage, DomicilioError> {
+    let origens: Vec<String> = DOMICILIO_ALLOWED_API_ORIGINS
+        .iter()
+        .map(|origem| origem.to_string())
+        .collect();
+    fetch_domicilio_central_page_with_policy(
+        client,
+        base_api_url,
+        session,
+        uf_oab,
+        numero_oab,
+        data_inicio,
+        data_fim,
+        pagina_index,
+        &origens,
+        false,
+    )
+}
+
+/// Variante com policy explícita de origens/loopback para testes sintéticos.
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_domicilio_central_page_with_policy(
+    client: &dyn HttpClient,
+    base_api_url: &str,
+    session: &DomicilioSession,
+    uf_oab: &str,
+    numero_oab: &str,
+    data_inicio: &str,
+    data_fim: &str,
+    pagina_index: u32,
+    allowed_origins: &[String],
+    allow_loopback_http: bool,
+) -> Result<DomicilioCentralPage, DomicilioError> {
+    let requisicao = build_domicilio_central_api_request_with_policy(
+        base_api_url,
+        session,
+        uf_oab,
+        numero_oab,
+        data_inicio,
+        data_fim,
+        pagina_index,
+        allowed_origins,
+        allow_loopback_http,
+    )?;
+    let resposta = client
+        .execute(&requisicao)
+        .map_err(|_| erro_rede_domicilio("Central"))?;
+    if !resposta.is_success() {
+        return Err(erro_de_resposta_domicilio(&resposta));
+    }
+    if resposta.status == 204 {
+        return Ok(DomicilioCentralPage {
+            items: Vec::new(),
+            total: None,
+            has_next: false,
+        });
+    }
+    if resposta.body.trim().is_empty() {
+        return Err(erro_central_invalida());
+    }
+    let payload: Value =
+        serde_json::from_str(&resposta.body).map_err(|_| erro_central_invalida())?;
+    parse_domicilio_central_response(&payload, u64::from(pagina_index))
+}
+
+/// `GET` real da página HTML Spring da Central de Comunicações, parseada pelo
+/// [`parse_domicilio_central_html`] determinístico (sem executar scripts).
+pub fn fetch_domicilio_central_html(
+    client: &dyn HttpClient,
+    base_url: &str,
+    session: &DomicilioSession,
+) -> Result<DomicilioCentralHtml, DomicilioError> {
+    let origens: Vec<String> = DOMICILIO_ALLOWED_API_ORIGINS
+        .iter()
+        .map(|origem| origem.to_string())
+        .collect();
+    fetch_domicilio_central_html_with_policy(client, base_url, session, &origens, false)
+}
+
+/// Variante com policy explícita de origens/loopback para testes sintéticos.
+pub fn fetch_domicilio_central_html_with_policy(
+    client: &dyn HttpClient,
+    base_url: &str,
+    session: &DomicilioSession,
+    allowed_origins: &[String],
+    allow_loopback_http: bool,
+) -> Result<DomicilioCentralHtml, DomicilioError> {
+    let requisicao = build_domicilio_central_html_request_with_policy(
+        base_url,
+        session,
+        allowed_origins,
+        allow_loopback_http,
+    )?;
+    let resposta = client
+        .execute(&requisicao)
+        .map_err(|_| erro_rede_domicilio("Central (HTML)"))?;
+    if !resposta.is_success() {
+        return Err(erro_de_resposta_domicilio(&resposta));
+    }
+    Ok(parse_domicilio_central_html(&resposta.body))
+}
+
+/// Resultado da leitura paginada da Central com itens normalizados.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DomicilioCentralCollection {
+    pub items: Vec<Value>,
+    pub normalized: DomicilioBatchResult,
+    pub pages: Vec<DomicilioPageSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial_error: Option<DomicilioError>,
+}
+
+/// Percorre as páginas da API JSON da Central (GET somente leitura) até
+/// `hasNext=false`, congelando itens e paginação já lidos em caso de falha
+/// posterior (leitura parcial explícita). Aplica `map_domicilio_portal_item` e
+/// `normalize_domicilio_batch` existentes; nenhuma ciência/escrita.
+#[allow(clippy::too_many_arguments)]
+pub fn collect_domicilio_central_communications(
+    client: &dyn HttpClient,
+    base_api_url: &str,
+    session: &DomicilioSession,
+    uf_oab: &str,
+    numero_oab: &str,
+    data_inicio: &str,
+    data_fim: &str,
+    max_pages: u32,
+    collected_at: &str,
+) -> Result<DomicilioCentralCollection, DomicilioError> {
+    let origens: Vec<String> = DOMICILIO_ALLOWED_API_ORIGINS
+        .iter()
+        .map(|origem| origem.to_string())
+        .collect();
+    collect_domicilio_central_communications_with_policy(
+        client,
+        base_api_url,
+        session,
+        uf_oab,
+        numero_oab,
+        data_inicio,
+        data_fim,
+        max_pages,
+        collected_at,
+        &origens,
+        false,
+    )
+}
+
+/// Variante com policy explícita de origens/loopback para testes sintéticos.
+#[allow(clippy::too_many_arguments)]
+pub fn collect_domicilio_central_communications_with_policy(
+    client: &dyn HttpClient,
+    base_api_url: &str,
+    session: &DomicilioSession,
+    uf_oab: &str,
+    numero_oab: &str,
+    data_inicio: &str,
+    data_fim: &str,
+    max_pages: u32,
+    collected_at: &str,
+    allowed_origins: &[String],
+    allow_loopback_http: bool,
+) -> Result<DomicilioCentralCollection, DomicilioError> {
+    let limite = max_pages.max(1);
+    let mut items: Vec<Value> = Vec::new();
+    let mut vistos: BTreeSet<String> = BTreeSet::new();
+    let mut pages: Vec<DomicilioPageSummary> = Vec::new();
+    let mut total: Option<u64> = None;
+    let mut partial_error: Option<DomicilioError> = None;
+    let mut last = false;
+    let mut pagina: u32 = 0;
+    while pagina < limite {
+        let resultado = fetch_domicilio_central_page_with_policy(
+            client,
+            base_api_url,
+            session,
+            uf_oab,
+            numero_oab,
+            data_inicio,
+            data_fim,
+            pagina,
+            allowed_origins,
+            allow_loopback_http,
+        );
+        let pagina_lida = match resultado {
+            Ok(pagina_lida) => pagina_lida,
+            Err(erro) if pagina == 0 => return Err(erro),
+            Err(erro) => {
+                partial_error = Some(erro);
+                break;
+            }
+        };
+        if pagina_lida.total.is_some() {
+            total = pagina_lida.total;
+        }
+        let quantidade = pagina_lida.items.len();
+        pages.push(DomicilioPageSummary {
+            page: i64::from(pagina),
+            items: quantidade,
+        });
+        for item in pagina_lida.items {
+            let chave = external_id_domicilio(&item);
+            if vistos.insert(chave) {
+                items.push(item);
+            }
+        }
+        if quantidade == 0 {
+            if pagina_lida.has_next {
+                partial_error = Some(DomicilioError::new(
+                    "DOMICILIO_CENTRAL_PARTIAL",
+                    502,
+                    public_domicilio_error_message("DOMICILIO_CENTRAL_PARTIAL"),
+                ));
+            }
+            last = !pagina_lida.has_next;
+            break;
+        }
+        if !pagina_lida.has_next {
+            last = true;
+            break;
+        }
+        pagina = pagina.saturating_add(1);
+    }
+    let truncated = !last || partial_error.is_some();
+    let mapeados: Vec<Value> = items.iter().map(map_domicilio_portal_item).collect();
+    let normalized = normalize_domicilio_batch(&mapeados, collected_at);
+    Ok(DomicilioCentralCollection {
+        items,
+        normalized,
+        pages,
+        total,
+        truncated,
+        partial_error,
+    })
 }
 
 fn nome_de_botao_busca(corpo: &str) -> bool {

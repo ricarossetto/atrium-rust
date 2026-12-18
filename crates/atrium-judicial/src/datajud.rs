@@ -7,7 +7,10 @@
 //!   CNJ;
 //! - interpretação de `hits.hits[]._source`, metadados, polos/partes,
 //!   advogados e movimentos;
-//! - classificação de falhas por categoria (sem expor payload ou segredo).
+//! - classificação de falhas por categoria (sem expor payload ou segredo);
+//! - fluxo concreto [`search_datajud_processes`] sobre [`HttpClient`] com
+//!   chave fornecida em runtime, limites/paginação (`size`/`from`), retry
+//!   limitado com `Retry-After` e leitura opcional da chave na wiki oficial.
 //!
 //! Somente leitura: o módulo só monta consultas `_search` (GET da página da
 //! chave e leitura de resposta). Processos com `nivelSigilo > 0` são contados
@@ -15,6 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -22,8 +26,8 @@ use serde_json::{json, Value};
 
 use crate::cnj::{clean_cnj, format_cnj};
 use crate::dates::DateOnly;
-use crate::error::{json_text, JudicialError};
-use crate::http::{parse_url, HttpRequest};
+use crate::error::{json_text, sanitize_error_message, JudicialError};
+use crate::http::{parse_retry_after_ms, parse_url, HttpClient, HttpRequest, TransportErrorCode};
 use crate::identities::normalize_document_identity;
 use crate::text::collapse_whitespace;
 
@@ -37,8 +41,18 @@ pub const DATAJUD_API_HOST: &str = "api-publica.datajud.cnj.jus.br";
 pub const DATAJUD_KEY_PAGE_HOST: &str = "datajud-wiki.cnj.jus.br";
 
 const USER_AGENT: &str = "ATRIUM/1.0 (+monitoramento-judicial-readonly)";
+/// Variável de ambiente sugerida para a chave pública fornecida em runtime
+/// (o valor nunca é embutido no crate).
+pub const DATAJUD_API_KEY_ENV: &str = "DATAJUD_API_KEY";
 pub const DATAJUD_SEARCH_TIMEOUT_MS: u64 = 45_000;
-const DATAJUD_MAX_BATCH_SIZE: usize = 20;
+/// Teto de processos por execução (mesmo limite do adaptador do Senda).
+pub const DATAJUD_MAX_PROCESSES_PER_RUN: usize = 250;
+/// Tamanho máximo de um lote `_search` por alias.
+pub const DATAJUD_MAX_BATCH_SIZE: usize = 20;
+/// Teto de `size` por requisição `_search`.
+pub const DATAJUD_MAX_PAGE_SIZE: usize = 200;
+/// Teto de `from` (janela padrão do Elasticsearch).
+pub const DATAJUD_MAX_FROM: usize = 10_000;
 const DATAJUD_MIN_BATCH_SIZE: usize = 2;
 
 const STATE_ALIASES: [(&str, &str); 27] = [
@@ -331,10 +345,22 @@ fn processo_digitos(valor: &str) -> Option<String> {
     (digitos.len() == 20).then_some(digitos)
 }
 
-fn corpo_busca_datajud(aliases_e_numeros: &[(String, String)]) -> Value {
-    if aliases_e_numeros.len() == 1 {
+fn corpo_busca_datajud(
+    aliases_e_numeros: &[(String, String)],
+    size: Option<usize>,
+    from: Option<usize>,
+) -> Value {
+    let tamanho_padrao = if aliases_e_numeros.len() == 1 {
+        10usize
+    } else {
+        (aliases_e_numeros.len() * 5).clamp(10, DATAJUD_MAX_PAGE_SIZE)
+    };
+    let tamanho = size
+        .unwrap_or(tamanho_padrao)
+        .clamp(1, DATAJUD_MAX_PAGE_SIZE);
+    let mut corpo = if aliases_e_numeros.len() == 1 {
         json!({
-            "size": 10,
+            "size": tamanho,
             "query": { "match": { "numeroProcesso": aliases_e_numeros[0].1 } }
         })
     } else {
@@ -343,7 +369,7 @@ fn corpo_busca_datajud(aliases_e_numeros: &[(String, String)]) -> Value {
             .map(|(_, digits)| json!({ "match": { "numeroProcesso": digits } }))
             .collect();
         json!({
-            "size": (aliases_e_numeros.len() * 5).clamp(10, 200),
+            "size": tamanho,
             "query": {
                 "bool": {
                     "should": should,
@@ -351,7 +377,32 @@ fn corpo_busca_datajud(aliases_e_numeros: &[(String, String)]) -> Value {
                 }
             }
         })
+    };
+    if let (Some(inicio), Some(objeto)) = (from, corpo.as_object_mut()) {
+        objeto.insert("from".to_string(), json!(inicio));
     }
+    corpo
+}
+
+fn validar_api_base_datajud(api_base: &str) -> Result<String, JudicialError> {
+    let bruto = api_base.trim().trim_end_matches('/');
+    if bruto.is_empty() {
+        return Err(JudicialError::EndpointNotAllowed);
+    }
+    let partes = parse_url(bruto).ok_or(JudicialError::EndpointNotAllowed)?;
+    if partes.username.is_some()
+        || partes.password.is_some()
+        || partes.query.is_some()
+        || partes.fragment.is_some()
+    {
+        return Err(JudicialError::EndpointNotAllowed);
+    }
+    let loopback =
+        partes.scheme.eq_ignore_ascii_case("http") && partes.host.eq_ignore_ascii_case("127.0.0.1");
+    if !partes.is_https() && !loopback {
+        return Err(JudicialError::EndpointNotAllowed);
+    }
+    Ok(bruto.to_string())
 }
 
 /// Monta a consulta `POST /api_publica_<alias>/_search` para um ou mais
@@ -362,6 +413,34 @@ pub fn build_datajud_search_request(
     numbers: &[String],
     api_key: &str,
 ) -> Result<HttpRequest, JudicialError> {
+    build_datajud_search_request_paged_at(DATAJUD_API_BASE, alias, numbers, api_key, None, None)
+}
+
+/// Igual a [`build_datajud_search_request`], aceitando `size`/`from` dentro dos
+/// limites públicos (`1..=200` e `0..=10000`). `from`/`size` nulos preservam o
+/// corpo padrão do Senda.
+pub fn build_datajud_search_request_paged(
+    alias: &str,
+    numbers: &[String],
+    api_key: &str,
+    size: Option<usize>,
+    from: Option<usize>,
+) -> Result<HttpRequest, JudicialError> {
+    build_datajud_search_request_paged_at(DATAJUD_API_BASE, alias, numbers, api_key, size, from)
+}
+
+/// Variante com base explícita (produção usa `DATAJUD_API_BASE`; testes
+/// sintéticos usam `http://127.0.0.1[:porta]`, exigindo allowlist e
+/// `allow_insecure_loopback` no [`crate::http::ConcreteHttpClient`]).
+pub fn build_datajud_search_request_paged_at(
+    api_base: &str,
+    alias: &str,
+    numbers: &[String],
+    api_key: &str,
+    size: Option<usize>,
+    from: Option<usize>,
+) -> Result<HttpRequest, JudicialError> {
+    let base = validar_api_base_datajud(api_base)?;
     let alias_normalizado = normalize_datajud_alias(alias);
     if alias_normalizado.is_empty() {
         return Err(JudicialError::UnknownSource);
@@ -370,6 +449,13 @@ pub fn build_datajud_search_request(
         return Err(JudicialError::InvalidTerm(
             "Informe ao menos um número de processo (CNJ) para a consulta DataJud.".to_string(),
         ));
+    }
+    if let Some(inicio) = from {
+        if inicio > DATAJUD_MAX_FROM {
+            return Err(JudicialError::InvalidWindow(format!(
+                "O deslocamento (from) da consulta DataJud excede o limite de {DATAJUD_MAX_FROM}."
+            )));
+        }
     }
     let mut numeros = Vec::with_capacity(numbers.len());
     for numero in numbers {
@@ -382,8 +468,9 @@ pub fn build_datajud_search_request(
     if chave.is_empty() {
         return Err(JudicialError::NotAuthenticated);
     }
-    let url = format!("{DATAJUD_API_BASE}/api_publica_{alias_normalizado}/_search");
-    let corpo = serde_json::to_string(&corpo_busca_datajud(&numeros))
+    let url = format!("{base}/api_publica_{alias_normalizado}/_search");
+    let tamanho = size.map(|valor| valor.clamp(1, DATAJUD_MAX_PAGE_SIZE));
+    let corpo = serde_json::to_string(&corpo_busca_datajud(&numeros, tamanho, from))
         .map_err(|_| JudicialError::parse("DataJud", "Falha ao serializar consulta."))?;
     Ok(HttpRequest::post_json(url, corpo)
         .with_header("Accept", "application/json")
@@ -1309,6 +1396,470 @@ pub fn classify_datajud_failure(mensagem: &str) -> DataJudFailureKind {
     } else {
         DataJudFailureKind::Other
     }
+}
+
+// ---------------------------------------------------------------------
+// Fluxo concreto de consulta `_search` (transporte injetado + parse)
+// ---------------------------------------------------------------------
+
+/// Resolve a chave pública fornecida em runtime (argumento/config explícito ou
+/// valor de ambiente lido pelo chamador). Nunca existe chave embutida no crate.
+pub fn resolve_datajud_api_key(argumento: Option<&str>, ambiente: Option<&str>) -> String {
+    [argumento, ambiente]
+        .into_iter()
+        .flatten()
+        .map(normalize_api_key)
+        .find(|valor| !valor.is_empty())
+        .unwrap_or_default()
+}
+
+/// Lê a variável de ambiente `DATAJUD_API_KEY` (valor nunca embutido no crate).
+pub fn datajud_api_key_from_env() -> Option<String> {
+    std::env::var(DATAJUD_API_KEY_ENV)
+        .ok()
+        .map(|valor| normalize_api_key(&valor))
+        .filter(|valor| !valor.is_empty())
+}
+
+/// Resolve a chave pública na ordem argumento explícito → ambiente
+/// (`DATAJUD_API_KEY`); devolve vazio quando ausente.
+pub fn resolve_datajud_api_key_from_runtime(argumento: Option<&str>) -> String {
+    let ambiente = datajud_api_key_from_env();
+    resolve_datajud_api_key(argumento, ambiente.as_deref())
+}
+
+/// Categoria pública de falha do fluxo concreto DataJud (sem payload/chave).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DataJudFlowErrorKind {
+    InvalidRequest,
+    NotAuthenticated,
+    Forbidden,
+    RateLimited,
+    Server,
+    UnexpectedStatus,
+    Network,
+    Timeout,
+    Policy,
+    Parse,
+    Transport,
+}
+
+impl DataJudFlowErrorKind {
+    /// Código estável em minúsculas.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalid_request",
+            Self::NotAuthenticated => "not_authenticated",
+            Self::Forbidden => "forbidden",
+            Self::RateLimited => "rate_limited",
+            Self::Server => "server",
+            Self::UnexpectedStatus => "unexpected_status",
+            Self::Network => "network",
+            Self::Timeout => "timeout",
+            Self::Policy => "policy",
+            Self::Parse => "parse",
+            Self::Transport => "transport",
+        }
+    }
+}
+
+/// Erro tipado e sanitizado do fluxo DataJud (nunca contém a chave pública nem
+/// o corpo remoto).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(rename_all = "camelCase")]
+#[error("{message}")]
+pub struct DataJudFlowError {
+    pub kind: DataJudFlowErrorKind,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempts: Option<u32>,
+}
+
+impl DataJudFlowError {
+    fn novo(kind: DataJudFlowErrorKind, mensagem: impl Into<String>, segredos: &[&str]) -> Self {
+        Self {
+            kind,
+            message: sanitize_error_message(&mensagem.into(), segredos),
+            status_code: None,
+            retry_after_seconds: None,
+            attempts: None,
+        }
+    }
+
+    fn com_status(mut self, status: u16) -> Self {
+        self.status_code = Some(status);
+        self
+    }
+
+    fn com_retry_after(mut self, segundos: Option<u64>) -> Self {
+        self.retry_after_seconds = segundos;
+        self
+    }
+
+    fn com_tentativas(mut self, tentativas: u32) -> Self {
+        self.attempts = Some(tentativas);
+        self
+    }
+}
+
+/// Opções do fluxo concreto DataJud (limites e retry/backoff).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataJudSearchOptions {
+    /// Tentativas totais (1..=4), como no adaptador do Senda.
+    pub max_attempts: u32,
+    pub retry_base_delay_ms: u64,
+    pub retry_max_delay_ms: u64,
+    pub min_retry_after_ms: u64,
+    /// `size` explícito (1..=200); `None` usa o padrão do Senda.
+    pub size: Option<usize>,
+    /// `from` explícito (0..=10000) para paginação dentro do limite.
+    pub from: Option<usize>,
+}
+
+impl Default for DataJudSearchOptions {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            retry_base_delay_ms: 2_500,
+            retry_max_delay_ms: 15_000,
+            min_retry_after_ms: 1_000,
+            size: None,
+            from: None,
+        }
+    }
+}
+
+/// Resultado confirmado de uma consulta `_search` DataJud.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DataJudSearchOutcome {
+    pub alias: String,
+    pub result: DataJudSearchResult,
+    pub status_code: u16,
+    pub attempts: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub final_url: Option<String>,
+    pub hops: u32,
+    pub timed_out: bool,
+    pub partial: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial_reason: Option<String>,
+}
+
+fn agora_ms_datajud() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn erro_datajud_de_judicial(erro: JudicialError) -> DataJudFlowError {
+    match erro {
+        JudicialError::UnknownSource => DataJudFlowError::novo(
+            DataJudFlowErrorKind::InvalidRequest,
+            "Alias de tribunal desconhecido para a consulta DataJud.",
+            &[],
+        ),
+        JudicialError::InvalidCnj => DataJudFlowError::novo(
+            DataJudFlowErrorKind::InvalidRequest,
+            "Número de processo (CNJ) inválido para a consulta DataJud.",
+            &[],
+        ),
+        JudicialError::InvalidTerm(mensagem) => {
+            DataJudFlowError::novo(DataJudFlowErrorKind::InvalidRequest, mensagem, &[])
+        }
+        JudicialError::InvalidWindow(mensagem) => {
+            DataJudFlowError::novo(DataJudFlowErrorKind::InvalidRequest, mensagem, &[])
+        }
+        JudicialError::NotAuthenticated => DataJudFlowError::novo(
+            DataJudFlowErrorKind::NotAuthenticated,
+            "Chave pública do DataJud não informada em runtime.",
+            &[],
+        ),
+        JudicialError::EndpointNotAllowed => DataJudFlowError::novo(
+            DataJudFlowErrorKind::Policy,
+            "Endpoint DataJud bloqueado por política de transporte.",
+            &[],
+        ),
+        JudicialError::Parse { detalhe, .. } => {
+            DataJudFlowError::novo(DataJudFlowErrorKind::Parse, detalhe, &[])
+        }
+        JudicialError::Transport(mensagem) => {
+            DataJudFlowError::novo(DataJudFlowErrorKind::Network, mensagem, &[])
+        }
+        JudicialError::WriteForbidden => DataJudFlowError::novo(
+            DataJudFlowErrorKind::Policy,
+            "Operação de escrita não é permitida na integração DataJud.",
+            &[],
+        ),
+    }
+}
+
+fn classe_erro_transporte(code: TransportErrorCode) -> DataJudFlowErrorKind {
+    match code {
+        TransportErrorCode::Timeout => DataJudFlowErrorKind::Timeout,
+        TransportErrorCode::NetworkError | TransportErrorCode::TransportError => {
+            DataJudFlowErrorKind::Network
+        }
+        TransportErrorCode::TlsError | TransportErrorCode::ResponseTooLarge => {
+            DataJudFlowErrorKind::Transport
+        }
+        TransportErrorCode::InvalidUrl
+        | TransportErrorCode::InsecureTransport
+        | TransportErrorCode::HostNotAllowed
+        | TransportErrorCode::RedirectBlocked
+        | TransportErrorCode::RedirectInvalid
+        | TransportErrorCode::TooManyRedirects => DataJudFlowErrorKind::Policy,
+    }
+}
+
+fn atraso_datajud(
+    options: &DataJudSearchOptions,
+    tentativa: u32,
+    retry_after_ms: Option<u64>,
+) -> u64 {
+    let max_ms = options.retry_max_delay_ms;
+    if max_ms == 0 {
+        return 0;
+    }
+    if let Some(ms) = retry_after_ms {
+        return ms.max(options.min_retry_after_ms).min(max_ms);
+    }
+    let expoente = tentativa.saturating_sub(1).min(30);
+    let fator = 1u64.checked_shl(expoente).unwrap_or(u64::MAX);
+    options
+        .retry_base_delay_ms
+        .saturating_mul(fator)
+        .min(max_ms)
+}
+
+/// Executa `POST /api_publica_<alias>/_search` no endpoint oficial do DataJud
+/// com a chave fornecida em runtime, paginação/limites e retry/backoff
+/// limitado. Hits com `nivelSigilo > 0` são contados como restritos e não
+/// entram em `result.hits`.
+pub fn search_datajud_processes(
+    client: &dyn HttpClient,
+    alias: &str,
+    numbers: &[String],
+    api_key: &str,
+    options: &DataJudSearchOptions,
+) -> Result<DataJudSearchOutcome, DataJudFlowError> {
+    search_datajud_processes_at(client, DATAJUD_API_BASE, alias, numbers, api_key, options)
+}
+
+/// Variante com base explícita (`DATAJUD_API_BASE` em produção; servidor
+/// sintético `http://127.0.0.1` em testes com allowlist/loopback explícitos).
+pub fn search_datajud_processes_at(
+    client: &dyn HttpClient,
+    api_base: &str,
+    alias: &str,
+    numbers: &[String],
+    api_key: &str,
+    options: &DataJudSearchOptions,
+) -> Result<DataJudSearchOutcome, DataJudFlowError> {
+    let chave = normalize_api_key(api_key);
+    let segredos: Vec<&str> = if chave.is_empty() {
+        Vec::new()
+    } else {
+        vec![chave.as_str()]
+    };
+    if numbers.len() > DATAJUD_MAX_BATCH_SIZE {
+        return Err(DataJudFlowError::novo(
+            DataJudFlowErrorKind::InvalidRequest,
+            format!(
+                "Lote DataJud excede o limite de {DATAJUD_MAX_BATCH_SIZE} processos por consulta."
+            ),
+            &segredos,
+        ));
+    }
+    let request = build_datajud_search_request_paged_at(
+        api_base,
+        alias,
+        numbers,
+        &chave,
+        options.size,
+        options.from,
+    )
+    .map_err(erro_datajud_de_judicial)?;
+    let alias_normalizado = normalize_datajud_alias(alias);
+    let fallback = if numbers.len() == 1 {
+        processo_digitos(&numbers[0])
+    } else {
+        None
+    };
+    let max_attempts = options.max_attempts.clamp(1, 4);
+    let mut tentativa = 1u32;
+    loop {
+        let resposta = client.execute(&request);
+        match resposta {
+            Ok(resposta) => {
+                let status = resposta.status;
+                if status == 401 || status == 403 {
+                    return Err(DataJudFlowError::novo(
+                        DataJudFlowErrorKind::Forbidden,
+                        format!("DataJud rejeitou a chave pública (HTTP {status})."),
+                        &segredos,
+                    )
+                    .com_status(status)
+                    .com_tentativas(tentativa));
+                }
+                if status == 429 || crate::http::is_transient_http_status(status) {
+                    let retry_after_ms = resposta.header("retry-after").and_then(|valor| {
+                        parse_retry_after_ms(valor, agora_ms_datajud(), 3_600_000)
+                    });
+                    if tentativa < max_attempts {
+                        let atraso = atraso_datajud(options, tentativa, retry_after_ms);
+                        if atraso > 0 {
+                            std::thread::sleep(std::time::Duration::from_millis(atraso));
+                        }
+                        tentativa += 1;
+                        continue;
+                    }
+                    let kind = if status == 429 {
+                        DataJudFlowErrorKind::RateLimited
+                    } else {
+                        DataJudFlowErrorKind::Server
+                    };
+                    let mensagem = if status == 429 {
+                        "O DataJud limitou requisições (HTTP 429). Tente novamente mais tarde."
+                            .to_string()
+                    } else {
+                        format!("DataJud respondeu com erro transitório (HTTP {status}).")
+                    };
+                    return Err(DataJudFlowError::novo(kind, mensagem, &segredos)
+                        .com_status(status)
+                        .com_retry_after(retry_after_ms.map(|ms| ms.div_ceil(1_000)))
+                        .com_tentativas(tentativa));
+                }
+                if !(200..300).contains(&status) {
+                    return Err(DataJudFlowError::novo(
+                        DataJudFlowErrorKind::UnexpectedStatus,
+                        format!("DataJud respondeu HTTP {status}."),
+                        &segredos,
+                    )
+                    .com_status(status)
+                    .com_tentativas(tentativa));
+                }
+                if resposta.body.trim().is_empty() {
+                    return Err(DataJudFlowError::novo(
+                        DataJudFlowErrorKind::Parse,
+                        "Resposta vazia do DataJud.",
+                        &segredos,
+                    )
+                    .com_status(status)
+                    .com_tentativas(tentativa));
+                }
+                let payload: Value = serde_json::from_str(&resposta.body).map_err(|_| {
+                    DataJudFlowError::novo(
+                        DataJudFlowErrorKind::Parse,
+                        "Resposta do DataJud não é um JSON válido.",
+                        &segredos,
+                    )
+                    .com_status(status)
+                    .com_tentativas(tentativa)
+                })?;
+                let resultado = parse_datajud_search_response(&payload, fallback.as_deref())
+                    .map_err(|erro| {
+                        let mut falha = erro_datajud_de_judicial(erro);
+                        falha.status_code = Some(status);
+                        falha.attempts = Some(tentativa);
+                        falha
+                    })?;
+                let timed_out = payload
+                    .get("timed_out")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let shards_total = payload
+                    .get("_shards")
+                    .and_then(|s| s.get("total"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let shards_successful = payload
+                    .get("_shards")
+                    .and_then(|s| s.get("successful"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let partial_reason = if timed_out {
+                    Some("timed_out")
+                } else if resultado.shards_failed > 0 {
+                    Some("shards_failed")
+                } else if shards_total > 0 && shards_successful == 0 {
+                    Some("no_successful_shards")
+                } else {
+                    None
+                };
+                return Ok(DataJudSearchOutcome {
+                    alias: alias_normalizado,
+                    result: resultado,
+                    status_code: status,
+                    attempts: tentativa,
+                    final_url: resposta.final_url,
+                    hops: resposta.hops,
+                    timed_out,
+                    partial: partial_reason.is_some(),
+                    partial_reason: partial_reason.map(str::to_string),
+                });
+            }
+            Err(erro) => {
+                let kind = classe_erro_transporte(erro.codigo);
+                let retentavel = matches!(
+                    kind,
+                    DataJudFlowErrorKind::Timeout | DataJudFlowErrorKind::Network
+                ) && matches!(
+                    erro.codigo,
+                    TransportErrorCode::Timeout
+                        | TransportErrorCode::NetworkError
+                        | TransportErrorCode::TransportError
+                );
+                if retentavel && tentativa < max_attempts {
+                    let atraso = atraso_datajud(options, tentativa, None);
+                    if atraso > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(atraso));
+                    }
+                    tentativa += 1;
+                    continue;
+                }
+                return Err(DataJudFlowError::novo(kind, erro.mensagem, &segredos)
+                    .com_tentativas(tentativa));
+            }
+        }
+    }
+}
+
+/// `GET` da página oficial da wiki do CNJ para ler a chave pública atual (sem
+/// chave embutida). Requer que o cliente permita `datajud-wiki.cnj.jus.br` na
+/// allowlist.
+pub fn fetch_datajud_public_key(client: &dyn HttpClient) -> Result<String, DataJudFlowError> {
+    let request = build_datajud_key_page_request(None).map_err(erro_datajud_de_judicial)?;
+    let resposta = client.execute(&request).map_err(|erro| {
+        DataJudFlowError::novo(classe_erro_transporte(erro.codigo), erro.mensagem, &[])
+    })?;
+    if !resposta.is_success() {
+        return Err(DataJudFlowError::novo(
+            DataJudFlowErrorKind::UnexpectedStatus,
+            format!(
+                "A página oficial da chave DataJud respondeu HTTP {}.",
+                resposta.status
+            ),
+            &[],
+        )
+        .com_status(resposta.status));
+    }
+    let chave = extract_public_key_from_wiki_html(&resposta.body);
+    if chave.is_empty() {
+        return Err(DataJudFlowError::novo(
+            DataJudFlowErrorKind::Parse,
+            "A chave pública não foi localizada na página oficial do DataJud.",
+            &[],
+        )
+        .com_status(resposta.status));
+    }
+    Ok(chave)
 }
 
 #[cfg(test)]

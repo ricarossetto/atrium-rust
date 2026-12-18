@@ -1,8 +1,10 @@
 //! Integrações judiciais somente leitura do ATRIUM em Rust.
 //!
 //! Porta parsers e normalizadores de DJEN, DataJud, eproc (chave pública), PJe
-//! e Domicílio Eletrônico (PDPJ). Nenhuma operação de escrita, ciência ou
-//! prática de ato em portal é permitida.
+//! e Domicílio Eletrônico (PDPJ), com transporte HTTP(S) concreto somente
+//! leitura em [`http::ConcreteHttpClient`] (TLS verificado, allowlist, limite
+//! de corpo, timeouts, redirects validados e retry/backoff limitado). Nenhuma
+//! operação de escrita, ciência ou prática de ato em portal é permitida.
 //!
 //! Os helpers de mascaramento local de sigilo ficam em [`secrecy`] e devem ser
 //! substituídos pela autoridade de privacidade do `atrium-core` na integração.
