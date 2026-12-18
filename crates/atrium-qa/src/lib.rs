@@ -10,9 +10,12 @@
 //!
 //! Documentação de uso, cobertura e lacunas: `crates/atrium-qa/README.md`.
 
+#![forbid(unsafe_code)]
+
 pub mod corpus;
 pub mod rng;
 pub mod static_fixture;
+pub mod wave2_fixtures;
 
 pub use rng::DeterministicRng;
 pub use static_fixture::StaticFixture;
