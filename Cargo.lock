@@ -111,6 +111,12 @@ dependencies = [
 [[package]]
 name = "atrium-core"
 version = "0.1.0"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "sha2",
+]
 
 [[package]]
 name = "atrium-judicial"
