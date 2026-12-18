@@ -14,7 +14,8 @@
 //!   equivalentes em `extra`) e mascara nomes/partes na exibição.
 
 use crate::error::{CoreError, Result};
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 /// Extensões JSON preservadas de cada registro.
@@ -33,6 +34,55 @@ fn present_str(s: &Option<String>) -> bool {
     matches!(s, Some(v) if !v.trim().is_empty())
 }
 
+fn serialize_amount<S>(value: &f64, serializer: S) -> std::result::Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    if value.is_finite()
+        && value.fract() == 0.0
+        && *value >= i64::MIN as f64
+        && *value <= i64::MAX as f64
+    {
+        serializer.serialize_i64(*value as i64)
+    } else {
+        serializer.serialize_f64(*value)
+    }
+}
+
+fn deserialize_optional_string_or_number<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(Value::Number(n)) => Ok(Some(n.to_string())),
+        Some(other) => Err(D::Error::custom(format!(
+            "Valor de expiração inválido: {other}"
+        ))),
+    }
+}
+
+fn deserialize_treatment_status<'de, D>(
+    deserializer: D,
+) -> std::result::Result<TreatmentStatus, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    match raw {
+        None => Ok(TreatmentStatus::Untreated),
+        Some(status) => TreatmentStatus::from_senda_str(&status).ok_or_else(|| {
+            D::Error::custom(format!(
+                "Estado de tratamento de publicação inválido: \"{status}\"."
+            ))
+        }),
+    }
+}
+
 /// Concessão de acesso temporário a um processo (`accessGrants` do Senda).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,8 +90,13 @@ pub struct AccessGrant {
     /// Usuário beneficiado.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_id: Option<String>,
-    /// Expiração em ISO 8601 (ou data `AAAA-MM-DD`), quando declarada.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Expiração em ISO 8601, data `AAAA-MM-DD` ou época Unix em
+    /// milissegundos (número ou texto), quando declarada.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_string_or_number"
+    )]
     pub expires_at: Option<String>,
     /// Expiração em milissegundos desde a época Unix, quando declarada.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -275,7 +330,8 @@ pub struct Publicacao {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
     /// Estado de triagem interna (separado de leitura e de ciência).
-    #[serde(default)]
+    /// Ausente ou `null` equivale a `untreated` (comportamento do Senda).
+    #[serde(default, deserialize_with = "deserialize_treatment_status")]
     pub treatment_status: TreatmentStatus,
     /// Quando a triagem foi iniciada.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -417,6 +473,16 @@ impl Publicacao {
         note: Option<&str>,
     ) -> Result<()> {
         let from = self.treatment_status;
+        let normalized_note = note.map(str::trim).filter(|s| !s.is_empty());
+        // Rota oficial do Senda: `mark_treated` em publicação já tratada, sem
+        // nota, é idempotente e apenas garante que ela esteja lida.
+        if from == TreatmentStatus::Treated
+            && action == TreatmentAction::MarkTreated
+            && normalized_note.is_none()
+        {
+            self.unread = false;
+            return Ok(());
+        }
         let valid = matches!(
             (from, action),
             (TreatmentStatus::Untreated, TreatmentAction::StartReview)
@@ -434,7 +500,6 @@ impl Publicacao {
                 from.as_str()
             )));
         }
-        let normalized_note = note.map(str::trim).filter(|s| !s.is_empty());
         match action {
             TreatmentAction::StartReview => {
                 self.treatment_status = TreatmentStatus::InReview;
@@ -491,8 +556,8 @@ impl Publicacao {
                 self.treatment_note = None;
                 self.treatment_source = None;
                 self.treatment_task_id = None;
-                self.treatment_started_at = None;
-                self.treatment_started_by = None;
+                // O Senda preserva o histórico de quem iniciou a análise ao
+                // restaurar uma publicação descartada.
             }
         }
         self.updated_at = Some(at.to_string());
@@ -520,6 +585,7 @@ impl Publicacao {
             | (TreatmentStatus::InReview, TreatmentStatus::Treated) => TreatmentAction::MarkTreated,
             (TreatmentStatus::Untreated, TreatmentStatus::Discarded)
             | (TreatmentStatus::InReview, TreatmentStatus::Discarded) => TreatmentAction::Discard,
+            (TreatmentStatus::Treated, TreatmentStatus::Treated) => TreatmentAction::MarkTreated,
             (TreatmentStatus::Treated, TreatmentStatus::InReview) => TreatmentAction::Reopen,
             (TreatmentStatus::Discarded, TreatmentStatus::Untreated) => TreatmentAction::Restore,
             (from, target) => {
@@ -774,7 +840,8 @@ pub struct LancamentoFinanceiro {
     #[serde(default, skip_serializing_if = "is_empty_str")]
     pub description: String,
     /// Valor (número JSON; aritmética monetária exata é de `atrium-calculos`).
-    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    /// Sempre serializado, inclusive `0`, para preservar o round-trip válido.
+    #[serde(default, serialize_with = "serialize_amount")]
     pub amount: f64,
     /// Situação: `pendente`, `pago` ou `reembolsado`.
     #[serde(default, skip_serializing_if = "is_empty_str")]
@@ -806,10 +873,6 @@ pub struct LancamentoFinanceiro {
     /// Campos adicionais preservados do Senda.
     #[serde(flatten)]
     pub extra: ExtraFields,
-}
-
-fn is_zero_f64(v: &f64) -> bool {
-    *v == 0.0
 }
 
 /// Cálculo salvo (tipos `civel`, `trabalhista`, `previdenciario`).

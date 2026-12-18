@@ -370,19 +370,28 @@ pub fn summarize_calculation(record: &Value) -> Result<CalculationSummary> {
     let resumo = resultado
         .and_then(|r| r.get("resumo"))
         .and_then(Value::as_object);
-    let valor = resumo
-        .and_then(|m| {
-            m.get("total")
-                .or_else(|| m.get("liquido"))
-                .or_else(|| m.get("rmi"))
+    let meaningful = |value: &Value| -> bool {
+        match value {
+            Value::Null => false,
+            Value::String(text) => !text.trim().is_empty(),
+            _ => true,
+        }
+    };
+    let valor = ["total", "liquido", "rmi"]
+        .iter()
+        .find_map(|key| {
+            resumo
+                .and_then(|map| map.get(*key))
+                .filter(|value| meaningful(value))
                 .cloned()
         })
         .unwrap_or(Value::Null);
-    let referencia = resultado
-        .and_then(|r| {
-            r.get("atualizacaoAte")
-                .or_else(|| r.get("ultimaCompetencia"))
-                .or_else(|| r.get("desligamento"))
+    let referencia = ["atualizacaoAte", "ultimaCompetencia", "desligamento"]
+        .iter()
+        .find_map(|key| {
+            resultado
+                .and_then(|record| record.get(*key))
+                .filter(|value| meaningful(value))
                 .cloned()
         })
         .unwrap_or(Value::Null);

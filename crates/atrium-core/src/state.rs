@@ -293,8 +293,73 @@ impl AppState {
             ] {
                 obj.entry(key.to_string()).or_insert(Value::Bool(value));
             }
+            obj.entry("documentLetterhead".to_string())
+                .or_insert(Value::Null);
             obj.entry("suspensions".to_string())
                 .or_insert_with(|| Value::Array(Vec::new()));
+        }
+        self.extra
+            .entry("documentTemplates".to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Some(configuration) = self.configuration.as_object_mut() {
+            if let Some(Value::Array(assignments)) =
+                configuration.get_mut("notificationAssignments")
+            {
+                for assignment in assignments {
+                    let Some(map) = assignment.as_object_mut() else {
+                        continue;
+                    };
+                    let responsibles: Vec<Value> = match map.get("responsibles") {
+                        Some(Value::Array(items)) => items
+                            .iter()
+                            .map(|item| item.as_str().unwrap_or("").trim())
+                            .filter(|item| !item.is_empty())
+                            .map(|item| Value::String(item.to_string()))
+                            .collect(),
+                        Some(Value::String(text)) => text
+                            .split([',', ';'])
+                            .map(str::trim)
+                            .filter(|item| !item.is_empty())
+                            .map(|item| Value::String(item.to_string()))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    map.insert("responsibles".into(), Value::Array(responsibles));
+                }
+            }
+            if let Some(Value::Array(integrations)) = configuration.get_mut("integrations") {
+                if !integrations.is_empty() {
+                    let has_inpi = integrations.iter().any(|item| {
+                        item.get("name")
+                            .and_then(Value::as_str)
+                            .map(|name| {
+                                let lower = name.to_lowercase();
+                                lower.contains("inpi")
+                                    || lower.contains("rpi")
+                                    || lower.contains("marcas")
+                            })
+                            .unwrap_or(false)
+                    });
+                    if !has_inpi {
+                        let mut inpi = Map::new();
+                        inpi.insert("name".into(), Value::String("INPI / RPI Marcas".into()));
+                        inpi.insert("status".into(), Value::String("Ativo".into()));
+                        inpi.insert(
+                            "method".into(),
+                            Value::String("Varredura Semanal RPI (Terças)".into()),
+                        );
+                        inpi.insert("syncFrequency".into(), Value::String("weekly".into()));
+                        inpi.insert(
+                            "notes".into(),
+                            Value::String(
+                                "Monitoramento semanal de marcas na Revista da Propriedade Industrial"
+                                    .into(),
+                            ),
+                        );
+                        integrations.push(Value::Object(inpi));
+                    }
+                }
+            }
         }
         if self.sources.is_empty() {
             self.sources = standard_sources();
@@ -474,33 +539,38 @@ pub fn find_dangerous_key(value: &Value, path: &str) -> Option<String> {
 }
 
 fn version_of(state: &Map<String, Value>) -> Result<u32> {
-    let raw = state.get("schemaVersion").or_else(|| state.get("version"));
+    // Equivalente a `state.schemaVersion ?? state.version ?? 1`: valor nulo
+    // (JSON null) cai para a próxima alternativa.
+    let raw = state
+        .get("schemaVersion")
+        .filter(|value| !value.is_null())
+        .or_else(|| state.get("version").filter(|value| !value.is_null()));
     let Some(raw) = raw else {
         return Ok(1);
     };
-    let found = match raw {
-        Value::Number(n) => match n.as_u64() {
-            Some(v) if v <= u32::MAX as u64 => v as u32,
-            _ => {
-                return Err(CoreError::corrupted(format!(
-                    "Versão de schema inválida: \"{raw}\"."
-                )))
+    let parsed = match raw {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => {
+            if s.trim().is_empty() {
+                Some(0.0)
+            } else {
+                s.trim().parse::<f64>().ok()
             }
-        },
-        Value::String(s) => match s.trim().parse::<u32>() {
-            Ok(v) => v,
-            Err(_) => {
-                return Err(CoreError::corrupted(format!(
-                    "Versão de schema inválida: \"{s}\"."
-                )))
-            }
-        },
-        _ => {
-            return Err(CoreError::corrupted(format!(
-                "Versão de schema inválida: \"{raw}\"."
-            )))
         }
+        _ => None,
     };
+    let Some(parsed) = parsed else {
+        return Err(CoreError::corrupted(format!(
+            "Versão de schema inválida: \"{raw}\"."
+        )));
+    };
+    if !parsed.is_finite() || parsed < 0.0 || parsed.fract() != 0.0 || parsed > f64::from(u32::MAX)
+    {
+        return Err(CoreError::corrupted(format!(
+            "Versão de schema inválida: \"{raw}\"."
+        )));
+    }
+    let found = parsed as u32;
     Ok(if found == 0 { 1 } else { found })
 }
 
@@ -513,7 +583,7 @@ fn valid_finance_organization(tags: Option<&Value>, notes: Option<&Value>) -> bo
             return false;
         }
         if arr.iter().any(|t| match t.as_str() {
-            Some(s) => s.trim().is_empty() || s.chars().count() > 32,
+            Some(s) => s.trim().is_empty() || s.encode_utf16().count() > 32,
             None => true,
         }) {
             return false;
@@ -521,7 +591,7 @@ fn valid_finance_organization(tags: Option<&Value>, notes: Option<&Value>) -> bo
     }
     if let Some(notes) = notes {
         match notes.as_str() {
-            Some(s) if s.chars().count() <= 2000 => {}
+            Some(s) if s.encode_utf16().count() <= 2000 => {}
             _ => return false,
         }
     }
@@ -579,16 +649,18 @@ fn valid_recurring_expense(rule: &Value) -> bool {
 
 fn is_recurrence_month(s: &str) -> bool {
     let bytes = s.as_bytes();
-    if bytes.len() != 7 || bytes[4] != b'-' {
+    if bytes.len() != 7
+        || bytes[4] != b'-'
+        || !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+    {
         return false;
     }
     let month: u32 = match s.get(5..7).and_then(|m| m.parse().ok()) {
         Some(m) => m,
         None => return false,
     };
-    s.get(0..4)
-        .is_some_and(|y| y.chars().all(|c| c.is_ascii_digit()))
-        && (1..=12).contains(&month)
+    (1..=12).contains(&month)
 }
 
 fn valid_import_rule(rule: &Value) -> bool {
@@ -611,10 +683,10 @@ fn valid_import_rule(rule: &Value) -> bool {
             || link_id == "office"
             || link_id
                 .strip_prefix("process:")
-                .is_some_and(|s| !s.chars().any(char::is_whitespace))
+                .is_some_and(|s| !s.is_empty() && !s.chars().any(char::is_whitespace))
             || link_id
                 .strip_prefix("contact:")
-                .is_some_and(|s| !s.chars().any(char::is_whitespace)));
+                .is_some_and(|s| !s.is_empty() && !s.chars().any(char::is_whitespace)));
     let in_office_bad = direction == "in" && link_id == "office";
     if !(id_ok && pattern_ok && direction_ok && link_ok && !in_office_bad) {
         return false;

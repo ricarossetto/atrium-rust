@@ -265,33 +265,45 @@ pub fn apply_task_completion_treatment(
     }
 }
 
-/// Momento da declaração da fonte para fins de frescor (mais recente vence).
+/// Momento da declaração da fonte para fins de frescor: cadeia priorizada
+/// do Senda (`sourceDeadlineChangedAt` → `sourceReportedAt` →
+/// `sourceCollectedAt` → `lastSeenAt` → `sourceDeadlineChangedAt` da tarefa
+/// → `updatedAt` → `createdAt`); o primeiro instante válido vence.
 pub fn task_source_freshness_ms(task: &Tarefa, intimation: Option<&Publicacao>) -> i64 {
-    let intimation_fields = intimation.map(|item| {
-        [
-            extra_str_from_publication(item, "sourceDeadlineChangedAt"),
-            item.source_reported_at.as_deref(),
-            item.source_collected_at.as_deref(),
-            extra_str_from_publication(item, "lastSeenAt"),
-        ]
-    });
-    let task_fields = [
-        extra_str(task, "sourceDeadlineChangedAt"),
-        extra_str(task, "updatedAt"),
-        extra_str(task, "createdAt"),
-    ];
-    let mut latest = 0i64;
-    for value in intimation_fields
-        .into_iter()
-        .flatten()
-        .flatten()
-        .chain(task_fields.into_iter().flatten())
-    {
-        if let Some(ms) = parse_iso_timestamp_ms(value) {
-            latest = latest.max(ms);
+    let mut candidates: Vec<&str> = Vec::new();
+    if let Some(item) = intimation {
+        if let Some(value) = extra_str_from_publication(item, "sourceDeadlineChangedAt") {
+            candidates.push(value);
+        }
+        if let Some(value) = item
+            .source_reported_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            candidates.push(value);
+        }
+        if let Some(value) = item
+            .source_collected_at
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            candidates.push(value);
+        }
+        if let Some(value) = extra_str_from_publication(item, "lastSeenAt") {
+            candidates.push(value);
         }
     }
-    latest
+    for key in ["sourceDeadlineChangedAt", "updatedAt", "createdAt"] {
+        if let Some(value) = extra_str(task, key) {
+            candidates.push(value);
+        }
+    }
+    candidates
+        .into_iter()
+        .find_map(parse_iso_timestamp_ms)
+        .unwrap_or(0)
 }
 
 fn extra_str_from_publication<'a>(publication: &'a Publicacao, key: &str) -> Option<&'a str> {
@@ -397,13 +409,7 @@ pub fn is_untouched_source_task(task: &Tarefa) -> bool {
             .extra
             .get("timeLogs")
             .and_then(Value::as_array)
-            .is_some_and(|logs| {
-                logs.iter().any(|log| {
-                    log.get("minutes")
-                        .and_then(Value::as_f64)
-                        .is_some_and(|m| m > 0.0)
-                })
-            })
+            .is_some_and(|logs| !logs.is_empty())
         || task
             .extra
             .get("timeSpentMinutes")
@@ -477,11 +483,16 @@ pub fn source_act_label(intimation: Option<&Publicacao>, task: Option<&Tarefa>) 
     // Remove prefixos de modo ("conferir prazo informado pelo eproc — Ato X" /
     // "prazo eproc — Ato X") sem qualquer inferência de prazo: só o rótulo.
     let lower = strip_accents_lowercase(title);
+    let is_mode_prefix = |left: &str| -> bool {
+        left.starts_with("conferir prazo informado pelo ")
+            || left.starts_with("conferir prazo informado pela ")
+            || (left.starts_with("prazo ") && left.split_whitespace().count() == 2)
+    };
     let stripped = lower
         .split_once('—')
         .or_else(|| lower.split_once('–'))
         .or_else(|| lower.split_once(" - "))
-        .filter(|(left, _)| left.contains("prazo"))
+        .filter(|(left, _)| is_mode_prefix(left.trim()))
         .map(|(_, right)| right.trim().to_string());
     match stripped {
         Some(right) if !right.is_empty() => normalize_identity_text(&right),

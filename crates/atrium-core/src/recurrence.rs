@@ -634,10 +634,13 @@ pub fn apply_recurrence_edit(
         split_recurrence.insert("seriesId".into(), Value::String(series_id.clone()));
         split_recurrence.insert("startDate".into(), Value::String(date.clone()));
         split_map.insert("recurrence".into(), Value::Object(split_recurrence));
-        if split_map.contains_key("date") {
+        // Só sobrescreve `date`/`deadline` vindos do patch quando o mestre
+        // original possui esses campos (comportamento do Senda). Um mestre
+        // sem `deadline` nunca ganha prazo pela recorrência.
+        if master.get("date").is_some() {
             split_map.insert("date".into(), Value::String(date.clone()));
         }
-        if split_map.contains_key("deadline") {
+        if master.get("deadline").is_some() {
             split_map.insert("deadline".into(), Value::String(date.clone()));
         }
         split_master = Value::Object(split_map);
