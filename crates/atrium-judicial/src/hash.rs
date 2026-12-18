@@ -47,10 +47,10 @@ pub fn sha256(dados: &[u8]) -> [u8; 32] {
     }
     mensagem.extend_from_slice(&bit_len.to_be_bytes());
 
-    for bloco in mensagem.chunks_exact(64) {
+    for bloco in mensagem.as_chunks::<64>().0 {
         let mut w = [0u32; 64];
-        for (i, palavra) in bloco.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([palavra[0], palavra[1], palavra[2], palavra[3]]);
+        for (i, palavra) in bloco.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*palavra);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -113,10 +113,10 @@ pub fn sha1(dados: &[u8]) -> [u8; 20] {
     }
     mensagem.extend_from_slice(&bit_len.to_be_bytes());
 
-    for bloco in mensagem.chunks_exact(64) {
+    for bloco in mensagem.as_chunks::<64>().0 {
         let mut w = [0u32; 80];
-        for (i, palavra) in bloco.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([palavra[0], palavra[1], palavra[2], palavra[3]]);
+        for (i, palavra) in bloco.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes(*palavra);
         }
         for i in 16..80 {
             w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);

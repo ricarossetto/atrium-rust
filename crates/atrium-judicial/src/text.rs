@@ -285,8 +285,8 @@ pub fn remove_tagged_blocks(valor: &str, nomes: &[&str]) -> String {
         // expressão regular não gananciosa, que também não remove bloco aberto).
         match fim_bloco {
             Some(fim) => {
-                for pos in i..fim.min(original.len()) {
-                    manter[pos] = false;
+                for manter_pos in manter.iter_mut().take(fim.min(original.len())).skip(i) {
+                    *manter_pos = false;
                 }
                 i = fim;
             }
