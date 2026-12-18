@@ -42,8 +42,10 @@ pub const API_CONTRACT_VERSION: &str = "2026-09-01";
 /// Estabilidade declarada do contrato interno.
 pub const API_STABILITY: &str = "internal";
 
-/// CSP servida em toda resposta, idêntica à do Senda (`applySecurityHeaders`).
-const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; \
+/// CSP servida em toda resposta. Mantém a política do Senda
+/// (`applySecurityHeaders`) com `'wasm-unsafe-eval'` em `script-src` para
+/// permitir a instanciação do bundle WASM da `atrium-ui` sob `script-src 'self'`.
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; \
     style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; \
     connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; \
     frame-ancestors 'none'";

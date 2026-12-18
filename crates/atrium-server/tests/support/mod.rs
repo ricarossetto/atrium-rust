@@ -311,8 +311,16 @@ pub fn assert_security_headers(response: &TestResponse) {
     let csp = response
         .header("content-security-policy")
         .expect("CSP obrigatória");
+    assert_eq!(
+        csp,
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; \
+         style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; \
+         connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; \
+         frame-ancestors 'none'"
+    );
+    assert!(csp.contains("script-src 'self' 'wasm-unsafe-eval'"));
+    assert!(!csp.contains("'unsafe-eval'"));
     assert!(csp.contains("default-src 'self'"));
-    assert!(csp.contains("script-src 'self'"));
     assert!(csp.contains("object-src 'none'"));
     assert!(csp.contains("frame-ancestors 'none'"));
     assert!(csp.contains("base-uri 'self'"));
