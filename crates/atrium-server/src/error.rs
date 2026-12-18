@@ -1,0 +1,142 @@
+//! Erro HTTP consistente: JSON `{ "message": ..., "code": ...? }` em português.
+//!
+//! Mensagens internas e detalhes de filesystem nunca são devolvidos ao cliente;
+//! falhas inesperadas viram `500` genérico (o detalhe fica no `stderr` do servidor).
+
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::json;
+
+/// Erro tipado das rotas HTTP.
+#[derive(Debug)]
+pub struct ApiError {
+    status: StatusCode,
+    message: String,
+    code: Option<String>,
+    extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl ApiError {
+    /// Cria um erro com status e mensagem em português.
+    pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+            code: None,
+            extra: serde_json::Map::new(),
+        }
+    }
+
+    /// `400` — requisição inválida.
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, message)
+    }
+
+    /// `401` — sessão ausente ou inválida.
+    pub fn unauthorized(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, message)
+    }
+
+    /// `403` — sessão sem CSRF válido ou sem permissão.
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, message)
+    }
+
+    /// `404` — rota ou arquivo não encontrado.
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, message)
+    }
+
+    /// `409` — conflito de revisão (lost update evitado).
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, message)
+    }
+
+    /// `422` — conteúdo compreendido, mas semanticamente recusado (ex.: schema futuro).
+    pub fn unprocessable(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNPROCESSABLE_ENTITY, message)
+    }
+
+    /// `500` genérico, sem vazar detalhe interno.
+    pub fn internal() -> Self {
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Erro interno do servidor. Tente novamente em instantes.",
+        )
+    }
+
+    /// Anexa um código público estável ao corpo (campo opcional, como no Senda).
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+        self.code = Some(code.into());
+        self
+    }
+
+    /// Anexa um campo extra seguro ao corpo (ex.: `currentRevision` em `409`).
+    pub fn with_field(mut self, key: &str, value: serde_json::Value) -> Self {
+        self.extra.insert(key.to_string(), value);
+        self
+    }
+
+    /// Status HTTP do erro.
+    pub fn status(&self) -> StatusCode {
+        self.status
+    }
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.status.as_u16(), self.message)
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+impl From<crate::ports::AuthError> for ApiError {
+    fn from(error: crate::ports::AuthError) -> Self {
+        match error {
+            crate::ports::AuthError::AlreadyConfigured => ApiError::conflict(
+                "A instalação já foi configurada. Faça login com a conta do responsável.",
+            )
+            .with_code("ALREADY_CONFIGURED"),
+            crate::ports::AuthError::InvalidCredentials => {
+                ApiError::unauthorized("Usuário ou senha inválidos.")
+                    .with_code("INVALID_CREDENTIALS")
+            }
+            crate::ports::AuthError::Validation(message) => ApiError::bad_request(message),
+            crate::ports::AuthError::Internal => ApiError::internal(),
+        }
+    }
+}
+
+impl From<crate::ports::StateRepositoryError> for ApiError {
+    fn from(error: crate::ports::StateRepositoryError) -> Self {
+        match error {
+            crate::ports::StateRepositoryError::Conflict { current_revision } => {
+                let message = "Os dados foram atualizados em outra aba ou por outro processo. \
+                               Recarregue a Central antes de salvar.";
+                let mut api_error = ApiError::conflict(message).with_code("REVISION_CONFLICT");
+                if let Some(revision) = current_revision {
+                    api_error = api_error.with_field("currentRevision", json!(revision));
+                }
+                api_error
+            }
+            crate::ports::StateRepositoryError::Corrupt => ApiError::internal(),
+            crate::ports::StateRepositoryError::Io => ApiError::internal(),
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let mut body = serde_json::Map::new();
+        body.insert("message".to_string(), json!(self.message));
+        if let Some(code) = self.code {
+            body.insert("code".to_string(), json!(code));
+        }
+        for (key, value) in self.extra {
+            body.insert(key, value);
+        }
+        (self.status, Json(serde_json::Value::Object(body))).into_response()
+    }
+}

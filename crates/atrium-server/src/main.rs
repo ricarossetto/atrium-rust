@@ -1,5 +1,27 @@
-//! Binário inicial do servidor ATRIUM em Rust.
+//! Binário `atrium-server`: sobe o servidor HTTP com a configuração do ambiente.
 
-fn main() {
-    println!("atrium-server (em construção)");
+use std::process::ExitCode;
+
+use atrium_server::{serve, ServerConfig};
+
+#[tokio::main(flavor = "multi_thread")]
+async fn main() -> ExitCode {
+    let config = match ServerConfig::from_env() {
+        Ok(config) => config,
+        Err(error) => {
+            eprintln!("Configuração inválida: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    match serve(config).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) if error.is_addr_in_use() => {
+            eprintln!("[ATRIUM_PORT_IN_USE] {error}");
+            ExitCode::from(98)
+        }
+        Err(error) => {
+            eprintln!("Não foi possível executar o servidor: {error}");
+            ExitCode::FAILURE
+        }
+    }
 }
