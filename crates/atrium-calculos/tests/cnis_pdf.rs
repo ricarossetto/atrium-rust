@@ -397,7 +397,7 @@ fn montar_pdf_xref_stream_valido(comprimir: bool) -> Vec<u8> {
 }
 
 #[test]
-fn pdf_xref_stream_maliciosa_e_rejeitada_sem_alocar() {
+fn pdf_xref_stream_maliciosa_e_rejeitada() {
     let sem_type = STANDARD.encode(montar_pdf_xref_cru("/Size 1 /W [4294967295 0 0]", b""));
     let erro = extrair_texto_pdf_base64(&sem_type).unwrap_err();
     assert!(erro.0.contains("/Type /XRef"));
@@ -409,17 +409,34 @@ fn pdf_xref_stream_maliciosa_e_rejeitada_sem_alocar() {
     let erro = extrair_texto_pdf_base64(&type_huge).unwrap_err();
     assert!(erro.0.contains("largura"));
 
-    let size_huge = STANDARD.encode(montar_pdf_xref_cru("/Size 4294967295 /W [1 0 0]", b""));
-    assert!(extrair_texto_pdf_base64(&size_huge).is_err());
+    let size_huge = STANDARD.encode(montar_pdf_xref_cru(
+        "/Type /XRef /Size 4294967295 /W [1 0 0]",
+        b"",
+    ));
+    let erro = extrair_texto_pdf_base64(&size_huge).unwrap_err();
+    assert!(erro.0.contains("limite de entradas de xref"));
 
     for dict in [
+        "/Type /XRef /Size 50000 /W [0 0 0]",
+        "/Type /XRef /Size 200000 /W [0 0 0] /Index [100000 100000]",
         "/Type /XRef /Size 50000000 /W [0 0 0] /Index [0 50000000]",
         "/Type /XRef /Size 4294967295 /W [0 0 0] /Index [0 4294967295]",
         "/Type /XRef /Size 1 /W [0 0 0] /Index [0 50000000]",
     ] {
         let pdf = STANDARD.encode(montar_pdf_xref_cru(dict, b""));
         let erro = extrair_texto_pdf_base64(&pdf).unwrap_err();
-        assert!(erro.0.contains("xref") || erro.0.contains("limite"));
+        assert!(
+            erro.0.contains("xref") || erro.0.contains("limite"),
+            "erro inesperado para {dict}: {}",
+            erro.0
+        );
+        if dict.contains("/W [0 0 0]") && !dict.contains("/Index [0 50000000]") {
+            assert!(
+                erro.0.contains("largura"),
+                "esperava rejeição de largura zero em {dict}, veio: {}",
+                erro.0
+            );
+        }
     }
 }
 
@@ -457,30 +474,845 @@ fn pdf_length_indireto_valido_e_aceito() {
 fn pdf_com_muitos_tokens_obj_tem_custo_linear() {
     use std::time::{Duration, Instant};
 
-    let mut spam = b"%PDF-1.4\n".to_vec();
-    for _ in 0..50_000 {
-        spam.extend_from_slice(b"obj ");
+    fn medir_spam(tokens: usize) -> (String, Duration) {
+        let mut spam = b"%PDF-1.4\n".to_vec();
+        for _ in 0..tokens {
+            spam.extend_from_slice(b"obj ");
+        }
+        let inicio = Instant::now();
+        let erro = extrair_texto_pdf_base64(&STANDARD.encode(&spam)).unwrap_err();
+        (erro.0, inicio.elapsed())
     }
-    assert_eq!(spam.len(), 200_009);
-    let inicio = Instant::now();
-    let erro = extrair_texto_pdf_base64(&STANDARD.encode(&spam)).unwrap_err();
-    let decorrido = inicio.elapsed();
-    assert!(!erro.0.is_empty());
+
+    let (erro_50k, decorrido_50k) = medir_spam(50_000);
     assert!(
-        decorrido < Duration::from_secs(2),
-        "pré-scan lento demais: {decorrido:?}"
+        !erro_50k.contains("tokens obj"),
+        "50 mil tokens ainda estão abaixo do teto: {erro_50k}"
+    );
+    assert!(
+        decorrido_50k < Duration::from_secs(2),
+        "pré-scan lento demais em 50k tokens: {decorrido_50k:?}"
     );
 
-    let mut excessivo = b"%PDF-1.4\n".to_vec();
-    for _ in 0..150_000 {
-        excessivo.extend_from_slice(b"obj ");
-    }
-    let inicio = Instant::now();
-    let erro = extrair_texto_pdf_base64(&STANDARD.encode(&excessivo)).unwrap_err();
-    let decorrido = inicio.elapsed();
-    assert!(erro.0.contains("tokens obj"));
+    let (erro_150k, decorrido_150k) = medir_spam(150_000);
     assert!(
-        decorrido < Duration::from_secs(2),
-        "pré-scan lento demais no teto: {decorrido:?}"
+        erro_150k.contains("tokens obj"),
+        "erro inesperado: {erro_150k}"
+    );
+    assert!(
+        decorrido_150k < Duration::from_secs(2),
+        "pré-scan lento demais no teto: {decorrido_150k:?}"
+    );
+    assert!(
+        decorrido_150k < decorrido_50k.saturating_mul(12) + Duration::from_millis(200),
+        "custo não parece linear: 50k={decorrido_50k:?}, 150k={decorrido_150k:?}"
+    );
+}
+
+use std::collections::HashMap;
+#[cfg(unix)]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(unix)]
+static ULIMIT_ARQUIVO_SEQ: AtomicU64 = AtomicU64::new(0);
+#[cfg(unix)]
+const ULIMIT_ENV_ARQUIVO: &str = "CALCULOS_PDF_ULIMIT_ARQUIVO";
+#[cfg(unix)]
+const ULIMIT_ENV_ESPERADO: &str = "CALCULOS_PDF_ULIMIT_ESPERADO";
+
+#[test]
+fn auxiliar_ulimit_extrai_pdf_e_espera_erro() {
+    #[cfg(unix)]
+    {
+        let Ok(arquivo) = std::env::var(ULIMIT_ENV_ARQUIVO) else {
+            return;
+        };
+        let esperado = std::env::var(ULIMIT_ENV_ESPERADO).unwrap_or_default();
+        let bytes = std::fs::read(&arquivo).unwrap();
+        let erro = extrair_texto_pdf_base64(&STANDARD.encode(&bytes)).unwrap_err();
+        assert!(
+            erro.0.contains(&esperado),
+            "erro inesperado sob ulimit: {} (esperado conter {:?})",
+            erro.0,
+            esperado
+        );
+    }
+}
+
+#[cfg(unix)]
+fn shell_quote(valor: &str) -> String {
+    format!("'{}'", valor.replace('\'', "'\\''"))
+}
+
+#[cfg(unix)]
+fn executar_sob_ulimit(bytes: &[u8], esperado: &str) {
+    use std::process::Command;
+
+    let seq = ULIMIT_ARQUIVO_SEQ.fetch_add(1, Ordering::SeqCst);
+    let caminho = std::env::temp_dir().join(format!(
+        "atrium-calculos-ulimit-{}-{}.pdf",
+        std::process::id(),
+        seq
+    ));
+    std::fs::write(&caminho, bytes).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let comando = format!(
+        "ulimit -v 400000; exec {} --exact auxiliar_ulimit_extrai_pdf_e_espera_erro --test-threads=1",
+        shell_quote(&exe.to_string_lossy())
+    );
+    let saida = Command::new("bash")
+        .arg("-c")
+        .arg(comando)
+        .env(ULIMIT_ENV_ARQUIVO, &caminho)
+        .env(ULIMIT_ENV_ESPERADO, esperado)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&caminho);
+    assert!(
+        saida.status.success(),
+        "processo filho abortou/falhou sob ulimit -v 400000 (esperado {:?}): {:?}\nstdout={}\nstderr={}",
+        esperado,
+        saida.status,
+        String::from_utf8_lossy(&saida.stdout),
+        String::from_utf8_lossy(&saida.stderr)
+    );
+}
+
+fn anexar_objeto(pdf: &mut Vec<u8>, id: u32, corpo: &[u8]) -> usize {
+    let offset = pdf.len();
+    pdf.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+    pdf.extend_from_slice(corpo);
+    pdf.extend_from_slice(b"\nendobj\n");
+    offset
+}
+
+fn corpo_stream_pdf(dict_extra: &str, dados: &[u8]) -> Vec<u8> {
+    let mut corpo = format!("<< {dict_extra} /Length {} >>\nstream\n", dados.len()).into_bytes();
+    corpo.extend_from_slice(dados);
+    corpo.extend_from_slice(b"\nendstream");
+    corpo
+}
+
+fn montar_xref_classica(
+    pdf: &mut Vec<u8>,
+    size: u32,
+    entradas: &[(u32, usize, u32)],
+    prev: Option<usize>,
+    xrefstm: Option<usize>,
+    root: Option<u32>,
+) -> usize {
+    let xref = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {size}\n").as_bytes());
+    let mapa: HashMap<u32, (usize, u32)> = entradas
+        .iter()
+        .map(|&(id, offset, geracao)| (id, (offset, geracao)))
+        .collect();
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for id in 1..size {
+        if let Some(&(offset, geracao)) = mapa.get(&id) {
+            pdf.extend_from_slice(format!("{offset:010} {geracao:05} n \n").as_bytes());
+        } else {
+            pdf.extend_from_slice(b"0000000000 65535 f \n");
+        }
+    }
+    let mut trailer = format!("trailer\n<< /Size {size}");
+    if let Some(root) = root {
+        trailer.push_str(&format!(" /Root {root} 0 R"));
+    }
+    if let Some(prev) = prev {
+        trailer.push_str(&format!(" /Prev {prev}"));
+    }
+    if let Some(xrefstm) = xrefstm {
+        trailer.push_str(&format!(" /XRefStm {xrefstm}"));
+    }
+    trailer.push_str(&format!(" >>\nstartxref\n{xref}\n%%EOF\n"));
+    pdf.extend_from_slice(trailer.as_bytes());
+    xref
+}
+
+fn objetos_pdf_minimos() -> (Vec<u8>, Vec<(u32, usize)>) {
+    let conteudo = b"BT /F1 12 Tf 72 720 Td (Extrato CNIS 01/2024 1.234,56) Tj ET";
+    let comprimido = zlib_compress(conteudo);
+    let mut pdf = b"%PDF-1.5\n".to_vec();
+    let mut offsets = Vec::new();
+    offsets.push((
+        1,
+        anexar_objeto(&mut pdf, 1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+    ));
+    offsets.push((
+        2,
+        anexar_objeto(&mut pdf, 2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+    ));
+    offsets.push((
+        3,
+        anexar_objeto(
+            &mut pdf,
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+        ),
+    ));
+    let stream = corpo_stream_pdf("/Filter /FlateDecode", &comprimido);
+    offsets.push((4, anexar_objeto(&mut pdf, 4, &stream)));
+    offsets.push((
+        5,
+        anexar_objeto(
+            &mut pdf,
+            5,
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        ),
+    ));
+    (pdf, offsets)
+}
+
+fn montar_pdf_xref_oculta_em_payload(com_type: bool) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.5\n".to_vec();
+    let type_dict = if com_type { "/Type /XRef " } else { "" };
+    let payload = format!(
+        "2 0 obj\n<< {type_dict}/Size 1 /W [4294967295 0 0] /Length 0 >>\nstream\n\nendstream\nendobj\n"
+    )
+    .into_bytes();
+    let mut outer = format!("<< /Length {} >>\nstream\n", payload.len()).into_bytes();
+    let inicio_payload = pdf.len() + b"1 0 obj\n".len() + outer.len();
+    outer.extend_from_slice(&payload);
+    outer.extend_from_slice(b"\nendstream");
+    anexar_objeto(&mut pdf, 1, &outer);
+    pdf.extend_from_slice(format!("startxref\n{inicio_payload}\n%%EOF\n").as_bytes());
+    pdf
+}
+
+fn montar_pdf_prev_dentro_de_payload() -> Vec<u8> {
+    let mut pdf = b"%PDF-1.5\n".to_vec();
+    let offset1 = anexar_objeto(&mut pdf, 1, b"<< /Type /Catalog >>");
+    let payload = b"01234567890123456789012345678901";
+    let mut outer = format!("<< /Length {} >>\nstream\n", payload.len()).into_bytes();
+    let inicio_payload = pdf.len() + b"2 0 obj\n".len() + outer.len();
+    outer.extend_from_slice(payload);
+    outer.extend_from_slice(b"\nendstream");
+    let offset2 = anexar_objeto(&mut pdf, 2, &outer);
+    let xref = montar_xref_classica(
+        &mut pdf,
+        3,
+        &[(1, offset1, 0), (2, offset2, 0)],
+        Some(inicio_payload),
+        None,
+        Some(1),
+    );
+    assert!(xref > inicio_payload);
+    pdf
+}
+
+fn montar_pdf_xrefstm_dentro_de_payload() -> Vec<u8> {
+    let mut pdf = b"%PDF-1.5\n".to_vec();
+    let offset1 = anexar_objeto(&mut pdf, 1, b"<< /Type /Catalog /Pages 2 0 R >>");
+    let offset2 = anexar_objeto(&mut pdf, 2, b"<< /Type /Pages /Kids [] /Count 0 >>");
+    let payload =
+        b"4 0 obj\n<< /Size 1 /W [4294967295 0 0] /Length 0 >>\nstream\n\nendstream\nendobj\n";
+    let mut outer = format!("<< /Length {} >>\nstream\n", payload.len()).into_bytes();
+    let inicio_payload = pdf.len() + b"3 0 obj\n".len() + outer.len();
+    outer.extend_from_slice(payload);
+    outer.extend_from_slice(b"\nendstream");
+    let offset3 = anexar_objeto(&mut pdf, 3, &outer);
+    // Tabela xref clássica com /Prev apontando para ela mesma e /XRefStm
+    // apontando para dentro do payload do objeto 3.
+    let xref_pos = pdf.len();
+    pdf.extend_from_slice(b"xref\n0 4\n0000000000 65535 f \n");
+    pdf.extend_from_slice(format!("{offset1:010} 00000 n \n").as_bytes());
+    pdf.extend_from_slice(format!("{offset2:010} 00000 n \n").as_bytes());
+    pdf.extend_from_slice(format!("{offset3:010} 00000 n \n").as_bytes());
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size 4 /Root 1 0 R /Prev {xref_pos} /XRefStm {inicio_payload} >>\nstartxref\n{xref_pos}\n%%EOF\n"
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+fn montar_pdf_objstm_bomb_oculto(bomb_mb: usize) -> Vec<u8> {
+    let bomb = zlib_bomb(bomb_mb);
+    let (mut pdf, offsets) = objetos_pdf_minimos();
+    let mut mapa: HashMap<u32, usize> = offsets.into_iter().collect();
+    let payload = {
+        let mut p = format!(
+            "8 0 obj\n<< /Type /ObjStm /N 0 /First 0 /Length {} /Filter /FlateDecode >>\nstream\n",
+            bomb.len()
+        )
+        .into_bytes();
+        p.extend_from_slice(&bomb);
+        p.extend_from_slice(b"\nendstream\nendobj\n");
+        p
+    };
+    let mut outer = format!("<< /Length {} >>\nstream\n", payload.len()).into_bytes();
+    let inicio_payload = pdf.len() + b"7 0 obj\n".len() + outer.len();
+    outer.extend_from_slice(&payload);
+    outer.extend_from_slice(b"\nendstream");
+    mapa.insert(7, anexar_objeto(&mut pdf, 7, &outer));
+    mapa.insert(8, inicio_payload);
+    let entradas: Vec<(u32, usize, u32)> =
+        mapa.iter().map(|(&id, &offset)| (id, offset, 0)).collect();
+    let max_id = mapa.keys().copied().max().unwrap_or(1);
+    montar_xref_classica(&mut pdf, max_id + 1, &entradas, None, None, Some(1));
+    pdf
+}
+
+fn montar_pdf_length_spoof_oculto(bomb_mb: usize) -> Vec<u8> {
+    let bomb = zlib_bomb(bomb_mb);
+    let (mut pdf, offsets) = objetos_pdf_minimos();
+    let mut mapa: HashMap<u32, usize> = offsets.into_iter().collect();
+    // Objeto visível 5 0 obj 0, não referenciado pela xref.
+    anexar_objeto(&mut pdf, 5, b"0");
+    let hidden_len = format!("5 0 obj\n{}\nendobj\n", bomb.len()).into_bytes();
+    let mut outer = format!("<< /Length {} >>\nstream\n", hidden_len.len()).into_bytes();
+    let inicio_payload = pdf.len() + b"7 0 obj\n".len() + outer.len();
+    outer.extend_from_slice(&hidden_len);
+    outer.extend_from_slice(b"\nendstream");
+    mapa.remove(&5);
+    mapa.insert(5, inicio_payload);
+    mapa.insert(7, anexar_objeto(&mut pdf, 7, &outer));
+    let corpo8 = {
+        let mut corpo =
+            b"<< /Type /ObjStm /N 0 /First 0 /Length 5 0 R /Filter /FlateDecode >>\nstream\n"
+                .to_vec();
+        corpo.extend_from_slice(&bomb);
+        corpo.extend_from_slice(b"\nendstream");
+        corpo
+    };
+    mapa.insert(8, anexar_objeto(&mut pdf, 8, &corpo8));
+    let entradas: Vec<(u32, usize, u32)> =
+        mapa.iter().map(|(&id, &offset)| (id, offset, 0)).collect();
+    let max_id = mapa.keys().copied().max().unwrap_or(1);
+    montar_xref_classica(&mut pdf, max_id + 1, &entradas, None, None, Some(1));
+    pdf
+}
+
+fn montar_pdf_length_comprimido_em_objstm() -> Vec<u8> {
+    let conteudo = b"BT /F1 12 Tf 72 720 Td (Extrato CNIS 01/2024 1.234,56) Tj ET";
+    let comprimido = zlib_compress(conteudo);
+    let mut pdf = b"%PDF-1.5\n".to_vec();
+    let mut offsets = [0usize; 9];
+    offsets[1] = anexar_objeto(&mut pdf, 1, b"<< /Type /Catalog /Pages 2 0 R >>");
+    offsets[2] = anexar_objeto(&mut pdf, 2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    offsets[3] = anexar_objeto(
+        &mut pdf,
+        3,
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+    );
+    let mut stream4_dict = b"<< /Length 7 0 R /Filter /FlateDecode >>\nstream\n".to_vec();
+    stream4_dict.extend_from_slice(&comprimido);
+    stream4_dict.extend_from_slice(b"\nendstream");
+    offsets[4] = anexar_objeto(&mut pdf, 4, &stream4_dict);
+    offsets[5] = anexar_objeto(
+        &mut pdf,
+        5,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    );
+    let objstm_content = format!("7 0 {}", comprimido.len()).into_bytes();
+    let first = b"7 0 ".len();
+    let mut objstm_dict = format!(
+        "<< /Type /ObjStm /N 1 /First {first} /Length {} >>\nstream\n",
+        objstm_content.len()
+    )
+    .into_bytes();
+    objstm_dict.extend_from_slice(&objstm_content);
+    objstm_dict.extend_from_slice(b"\nendstream");
+    offsets[6] = anexar_objeto(&mut pdf, 6, &objstm_dict);
+    offsets[8] = pdf.len();
+    let total = 9usize;
+    let mut xref_data = Vec::new();
+    for (id, &offset) in offsets.iter().enumerate().take(total) {
+        if id == 0 {
+            xref_data.push(0u8);
+            xref_data.extend_from_slice(&0u32.to_be_bytes());
+            xref_data.extend_from_slice(&65535u16.to_be_bytes());
+        } else if id == 7 {
+            xref_data.push(2u8);
+            xref_data.extend_from_slice(&6u32.to_be_bytes());
+            xref_data.extend_from_slice(&0u16.to_be_bytes());
+        } else {
+            xref_data.push(1u8);
+            xref_data.extend_from_slice(&(offset as u32).to_be_bytes());
+            xref_data.extend_from_slice(&0u16.to_be_bytes());
+        }
+    }
+    let xref_dict = format!(
+        "<< /Type /XRef /Size {total} /Root 1 0 R /W [1 4 2] /Length {} >>\nstream\n",
+        xref_data.len()
+    );
+    let mut xref_body = xref_dict.into_bytes();
+    xref_body.extend_from_slice(&xref_data);
+    xref_body.extend_from_slice(b"\nendstream");
+    let xref_offset = offsets[8];
+    anexar_objeto(&mut pdf, 8, &xref_body);
+    pdf.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
+    pdf
+}
+
+fn montar_pdf_xref_stream_indireto(comprimir: bool) -> Vec<u8> {
+    let conteudo = b"BT /F1 12 Tf 72 720 Td (Extrato CNIS 01/2024 1.234,56) Tj ET";
+    let comprimido = zlib_compress(conteudo);
+    let mut pdf = b"%PDF-1.5\n".to_vec();
+    let mut offsets = [0usize; 7];
+    offsets[1] = anexar_objeto(&mut pdf, 1, b"<< /Type /Catalog /Pages 2 0 R >>");
+    offsets[2] = anexar_objeto(&mut pdf, 2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>");
+    offsets[3] = anexar_objeto(
+        &mut pdf,
+        3,
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+    );
+    offsets[4] = anexar_objeto(
+        &mut pdf,
+        4,
+        &corpo_stream_pdf("/Filter /FlateDecode", &comprimido),
+    );
+    offsets[5] = anexar_objeto(
+        &mut pdf,
+        5,
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    );
+    offsets[6] = pdf.len();
+    let total = 7usize;
+    let mut xref_data = Vec::new();
+    for (id, &offset) in offsets.iter().enumerate().take(total) {
+        if id == 0 {
+            xref_data.push(0u8);
+            xref_data.extend_from_slice(&0u32.to_be_bytes());
+            xref_data.extend_from_slice(&65535u16.to_be_bytes());
+        } else {
+            xref_data.push(1u8);
+            xref_data.extend_from_slice(&(offset as u32).to_be_bytes());
+            xref_data.extend_from_slice(&0u16.to_be_bytes());
+        }
+    }
+    let (dados_xref, filtro) = if comprimir {
+        (zlib_compress(&xref_data), " /Filter /FlateDecode")
+    } else {
+        (xref_data, "")
+    };
+    let xref_offset = offsets[6];
+    let mut xref_body = format!(
+        "<< /Type /XRef /Size {total} /Root 1 0 R /W [1 4 2]{filtro} /Length 7 0 R >>\nstream\n"
+    )
+    .into_bytes();
+    xref_body.extend_from_slice(&dados_xref);
+    xref_body.extend_from_slice(b"\nendstream");
+    anexar_objeto(&mut pdf, 6, &xref_body);
+    anexar_objeto(&mut pdf, 7, dados_xref.len().to_string().as_bytes());
+    pdf.extend_from_slice(format!("startxref\n{xref_offset}\n%%EOF\n").as_bytes());
+    pdf
+}
+
+fn montar_pdf_objstm_com_indice(
+    streams: usize,
+    pares_por_stream: usize,
+    separador: &str,
+) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.5\n".to_vec();
+    let mut entradas = Vec::new();
+    let conteudo = b"BT /F1 12 Tf 72 720 Td (Extrato CNIS 01/2024 1.234,56) Tj ET";
+    let comprimido = zlib_compress(conteudo);
+    entradas.push((
+        1,
+        anexar_objeto(&mut pdf, 1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+        0,
+    ));
+    entradas.push((
+        2,
+        anexar_objeto(&mut pdf, 2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        0,
+    ));
+    entradas.push((
+        3,
+        anexar_objeto(
+            &mut pdf,
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+        ),
+        0,
+    ));
+    entradas.push((
+        4,
+        anexar_objeto(
+            &mut pdf,
+            4,
+            &corpo_stream_pdf("/Filter /FlateDecode", &comprimido),
+        ),
+        0,
+    ));
+    entradas.push((
+        5,
+        anexar_objeto(
+            &mut pdf,
+            5,
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        ),
+        0,
+    ));
+    let mut prefixo = String::new();
+    for indice in 0..pares_por_stream {
+        prefixo.push_str(&format!("{}{}0{}", indice + 1, separador, separador));
+    }
+    let mut content = prefixo.as_bytes().to_vec();
+    content.extend_from_slice(b"(x)");
+    let first = prefixo.len();
+    let comp = zlib_compress(&content);
+    let mut max_id = 5u32;
+    for i in 0..streams {
+        let id = 10 + i as u32;
+        max_id = max_id.max(id);
+        let dict =
+            format!("/Type /ObjStm /N {pares_por_stream} /First {first} /Filter /FlateDecode");
+        let corpo = corpo_stream_pdf(&dict, &comp);
+        let offset = anexar_objeto(&mut pdf, id, &corpo);
+        entradas.push((id, offset, 0));
+    }
+    montar_xref_classica(&mut pdf, max_id + 1, &entradas, None, None, Some(1));
+    pdf
+}
+
+fn montar_pdf_xref_stream_livre(total: usize, index: Option<&[i64]>) -> Vec<u8> {
+    let mut dados = Vec::with_capacity(total * 7);
+    for _ in 0..total {
+        dados.push(0u8);
+        dados.extend_from_slice(&0u32.to_be_bytes());
+        dados.extend_from_slice(&65535u16.to_be_bytes());
+    }
+    let mut dict = format!("/Type /XRef /Size {total} /W [1 4 2]");
+    if let Some(index) = index {
+        dict.push_str(" /Index [");
+        for (i, valor) in index.iter().enumerate() {
+            if i > 0 {
+                dict.push(' ');
+            }
+            dict.push_str(&valor.to_string());
+        }
+        dict.push(']');
+    }
+    montar_pdf_xref_cru(&dict, &dados)
+}
+
+fn montar_pdf_xref_classica_grande(total: usize, normal: bool) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let xref = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {total}\n").as_bytes());
+    let linha: &[u8] = if normal {
+        b"0000000000 00000 n \n"
+    } else {
+        b"0000000000 65535 f \n"
+    };
+    for _ in 0..total {
+        pdf.extend_from_slice(linha);
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size {total} >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+    );
+    pdf
+}
+
+fn montar_pdf_xref_classica_com_objetos(total: usize) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::with_capacity(total.saturating_sub(1));
+    for id in 1..total {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{id} 0 obj\n0\nendobj\n").as_bytes());
+    }
+    let xref = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {total}\n").as_bytes());
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size {total} >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+    );
+    pdf
+}
+
+#[test]
+fn pdf_xref_e_objstm_ocultos_em_payload_sao_rejeitados() {
+    for com_type in [false, true] {
+        let pdf = STANDARD.encode(montar_pdf_xref_oculta_em_payload(com_type));
+        let erro = extrair_texto_pdf_base64(&pdf).unwrap_err();
+        assert!(
+            erro.0.contains("payload de stream"),
+            "com_type={com_type}: {}",
+            erro.0
+        );
+    }
+    let prev = STANDARD.encode(montar_pdf_prev_dentro_de_payload());
+    let erro = extrair_texto_pdf_base64(&prev).unwrap_err();
+    assert!(erro.0.contains("payload de stream"), "{}", erro.0);
+
+    let xrefstm = STANDARD.encode(montar_pdf_xrefstm_dentro_de_payload());
+    let erro = extrair_texto_pdf_base64(&xrefstm).unwrap_err();
+    assert!(erro.0.contains("payload de stream"), "{}", erro.0);
+
+    let objstm = STANDARD.encode(montar_pdf_objstm_bomb_oculto(2));
+    let erro = extrair_texto_pdf_base64(&objstm).unwrap_err();
+    assert!(erro.0.contains("payload de stream"), "{}", erro.0);
+
+    let spoof = STANDARD.encode(montar_pdf_length_spoof_oculto(2));
+    let erro = extrair_texto_pdf_base64(&spoof).unwrap_err();
+    assert!(erro.0.contains("payload de stream"), "{}", erro.0);
+}
+
+#[test]
+fn pdf_length_comprimido_em_objstm_e_aceito() {
+    let pdf = STANDARD.encode(montar_pdf_length_comprimido_em_objstm());
+    let extraido = extrair_texto_pdf_base64(&pdf).unwrap();
+    assert_eq!(extraido.total_paginas, 1);
+    assert!(extraido.texto.contains("01/2024"));
+}
+
+#[test]
+fn pdf_xref_stream_com_length_indireto_e_rejeitado_com_mensagem_coerente() {
+    for comprimir in [false, true] {
+        let pdf = STANDARD.encode(montar_pdf_xref_stream_indireto(comprimir));
+        let erro = extrair_texto_pdf_base64(&pdf).unwrap_err();
+        assert!(
+            erro.0.contains("xref stream com /Length indireto"),
+            "comprimir={comprimir}: {}",
+            erro.0
+        );
+    }
+}
+
+#[test]
+fn pdf_length_indireto_conflitante_ou_ausente_e_rejeitado() {
+    // Conflito visível: dois objetos 5 0 com valores distintos.
+    let conteudo = b"BT /F1 12 Tf 72 720 Td (Extrato CNIS 01/2024 1.234,56) Tj ET";
+    let comp = zlib_compress(conteudo);
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offs = HashMap::new();
+    for (id, corpo) in [
+        (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+        (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+        (
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 6 0 R >> >> /Contents 4 0 R >>".to_vec(),
+        ),
+        (5, comp.len().to_string().into_bytes()),
+        (6, b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec()),
+    ] {
+        offs.insert(id, anexar_objeto(&mut pdf, id, &corpo));
+    }
+    let mut stream = b"<< /Filter /FlateDecode /Length 5 0 R >>\nstream\n".to_vec();
+    stream.extend_from_slice(&comp);
+    stream.extend_from_slice(b"\nendstream");
+    offs.insert(4, anexar_objeto(&mut pdf, 4, &stream));
+    anexar_objeto(&mut pdf, 5, format!("{}", comp.len() + 7).as_bytes());
+    let entradas: Vec<(u32, usize, u32)> =
+        offs.iter().map(|(&id, &offset)| (id, offset, 0)).collect();
+    montar_xref_classica(&mut pdf, 7, &entradas, None, None, Some(1));
+    let erro = extrair_texto_pdf_base64(&STANDARD.encode(&pdf)).unwrap_err();
+    assert!(erro.0.contains("ambíguo ou conflitante"), "{}", erro.0);
+}
+
+#[test]
+fn pdf_objstm_separadores_nbsp_e_unicode_sao_rejeitados() {
+    let nbsp = STANDARD.encode(montar_pdf_objstm_com_indice(1, 22_500, "\u{00A0}"));
+    let erro = extrair_texto_pdf_base64(&nbsp).unwrap_err();
+    assert!(erro.0.contains("ObjStm"), "{}", erro.0);
+
+    let em_space = STANDARD.encode(montar_pdf_objstm_com_indice(1, 22_500, "\u{2003}"));
+    let erro = extrair_texto_pdf_base64(&em_space).unwrap_err();
+    assert!(erro.0.contains("ObjStm"), "{}", erro.0);
+
+    let ideografico = STANDARD.encode(montar_pdf_objstm_com_indice(1, 22_500, "\u{3000}"));
+    let erro = extrair_texto_pdf_base64(&ideografico).unwrap_err();
+    assert!(erro.0.contains("ObjStm"), "{}", erro.0);
+}
+
+#[test]
+fn pdf_objstm_respeita_teto_por_stream_e_total() {
+    let por_stream = STANDARD.encode(montar_pdf_objstm_com_indice(1, 2_500, " "));
+    let erro = extrair_texto_pdf_base64(&por_stream).unwrap_err();
+    assert!(erro.0.contains("limite de objetos em ObjStm"), "{}", erro.0);
+
+    let total = STANDARD.encode(montar_pdf_objstm_com_indice(3, 2_000, " "));
+    let erro = extrair_texto_pdf_base64(&total).unwrap_err();
+    assert!(erro.0.contains("limite de objetos em ObjStm"), "{}", erro.0);
+}
+
+#[test]
+fn pdf_decode_parms_em_array_ou_referencia_ignorado_sem_bypass_de_memoria() {
+    use std::time::{Duration, Instant};
+
+    let conteudo = b"BT /F1 12 Tf 72 720 Td (Extrato CNIS 01/2024 1.234,56) Tj ET";
+    let comprimido = zlib_compress(conteudo);
+    let montar_com_decode_parms = |decode_parms: &str, objetos_extra: Vec<Vec<u8>>| {
+        let mut stream = format!(
+            "<< /Length {} /Filter /FlateDecode{} >>\nstream\n",
+            comprimido.len(),
+            decode_parms
+        )
+        .into_bytes();
+        stream.extend_from_slice(&comprimido);
+        stream.extend_from_slice(b"\nendstream");
+        let mut objetos = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+            stream,
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+        ];
+        objetos.extend(objetos_extra);
+        STANDARD.encode(montar_pdf_objetos(&objetos, 1))
+    };
+    let inicio = Instant::now();
+    let array = montar_com_decode_parms(
+        " /DecodeParms [<< /Predictor 12 /Columns 1000000000 >>]",
+        Vec::new(),
+    );
+    let extraido = extrair_texto_pdf_base64(&array).unwrap();
+    assert!(extraido.texto.contains("01/2024"));
+    assert!(inicio.elapsed() < Duration::from_secs(2));
+
+    let referencia = montar_com_decode_parms(
+        " /DecodeParms 6 0 R",
+        vec![b"<< /Predictor 12 /Columns 1000000000 >>".to_vec()],
+    );
+    let extraido = extrair_texto_pdf_base64(&referencia).unwrap();
+    assert!(extraido.texto.contains("01/2024"));
+}
+
+#[test]
+fn pdf_trailer_repetido_malformado_tem_custo_linear() {
+    use std::time::{Duration, Instant};
+
+    fn medir(bytes_alvo: usize) -> (String, Duration) {
+        let bloco = b"trailer<< /A (";
+        let repeticoes = bytes_alvo / bloco.len();
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        for _ in 0..repeticoes {
+            pdf.extend_from_slice(bloco);
+        }
+        let inicio = Instant::now();
+        let erro = extrair_texto_pdf_base64(&STANDARD.encode(&pdf)).unwrap_err();
+        (erro.0, inicio.elapsed())
+    }
+
+    let (erro_200k, tempo_200k) = medir(200_000);
+    assert!(erro_200k.contains("trailer"), "{}", erro_200k);
+    assert!(
+        tempo_200k < Duration::from_secs(2),
+        "trailer malformado lento em ~200 KB: {tempo_200k:?}"
+    );
+    let (erro_12mb, tempo_12mb) = medir(11_900_000);
+    assert!(erro_12mb.contains("trailer"), "{}", erro_12mb);
+    assert!(
+        tempo_12mb < Duration::from_secs(5),
+        "trailer malformado lento em ~12 MB: {tempo_12mb:?}"
+    );
+}
+
+#[test]
+fn pdf_prescan_de_trailers_bem_formados_e_linear_ate_12mb() {
+    use std::time::{Duration, Instant};
+
+    fn medir(bytes_alvo: usize) -> Duration {
+        let bloco = b"trailer << /Size 1 >>\n";
+        let repeticoes = bytes_alvo / bloco.len();
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        for _ in 0..repeticoes {
+            pdf.extend_from_slice(bloco);
+        }
+        let inicio = Instant::now();
+        let erro = extrair_texto_pdf_base64(&STANDARD.encode(&pdf)).unwrap_err();
+        assert!(
+            erro.0.contains("startxref") || erro.0.contains("%%EOF"),
+            "erro inesperado: {}",
+            erro.0
+        );
+        inicio.elapsed()
+    }
+
+    let tempo_200k = medir(200_000);
+    assert!(
+        tempo_200k < Duration::from_secs(2),
+        "pré-scan lento em 200 KB: {tempo_200k:?}"
+    );
+    let tempo_12mb = medir(12_000_000);
+    assert!(
+        tempo_12mb < Duration::from_secs(5),
+        "pré-scan lento em 12 MB: {tempo_12mb:?}"
+    );
+}
+
+#[test]
+fn pdf_xref_stream_e_classica_perto_do_teto_sao_rejeitadas_ou_limitadas() {
+    let acima_stream = STANDARD.encode(montar_pdf_xref_stream_livre(MAX_XREF_ENTRIES + 1, None));
+    let erro = extrair_texto_pdf_base64(&acima_stream).unwrap_err();
+    assert!(erro.0.contains("limite de entradas de xref"), "{}", erro.0);
+
+    let acima_index = STANDARD.encode(montar_pdf_xref_cru(
+        "/Type /XRef /Size 200000 /W [1 4 2] /Index [0 200001]",
+        b"",
+    ));
+    let erro = extrair_texto_pdf_base64(&acima_index).unwrap_err();
+    assert!(
+        erro.0.contains("limite") || erro.0.contains("truncado"),
+        "{}",
+        erro.0
+    );
+
+    let perto_stream = STANDARD.encode(montar_pdf_xref_stream_livre(MAX_XREF_ENTRIES, None));
+    let erro = extrair_texto_pdf_base64(&perto_stream).unwrap_err();
+    assert!(erro.0.contains("sem páginas legíveis"), "{}", erro.0);
+
+    let perto_classica = STANDARD.encode(montar_pdf_xref_classica_grande(MAX_XREF_ENTRIES, false));
+    let erro = extrair_texto_pdf_base64(&perto_classica).unwrap_err();
+    assert!(erro.0.contains("sem páginas legíveis"), "{}", erro.0);
+
+    let grande = STANDARD.encode(montar_pdf_xref_classica_grande(400_000, true));
+    let erro = extrair_texto_pdf_base64(&grande).unwrap_err();
+    assert!(erro.0.contains("limite de entradas de xref"), "{}", erro.0);
+}
+
+#[cfg(unix)]
+#[test]
+fn pdf_casos_maliciosos_e_limites_sob_ulimit_real() {
+    executar_sob_ulimit(
+        &montar_pdf_xref_oculta_em_payload(true),
+        "payload de stream",
+    );
+    executar_sob_ulimit(&montar_pdf_prev_dentro_de_payload(), "payload de stream");
+    executar_sob_ulimit(&montar_pdf_xrefstm_dentro_de_payload(), "payload de stream");
+    executar_sob_ulimit(&montar_pdf_objstm_bomb_oculto(32), "payload de stream");
+    executar_sob_ulimit(&montar_pdf_length_spoof_oculto(32), "payload de stream");
+    executar_sob_ulimit(
+        &montar_pdf_xref_cru("/Type /XRef /Size 50000 /W [0 0 0]", b""),
+        "largura",
+    );
+    executar_sob_ulimit(
+        &montar_pdf_xref_cru("/Type /XRef /Size 200000 /W [0 0 0]", b""),
+        "largura",
+    );
+    executar_sob_ulimit(
+        &montar_pdf_xref_stream_livre(MAX_XREF_ENTRIES, None),
+        "sem páginas legíveis",
+    );
+    executar_sob_ulimit(
+        &montar_pdf_xref_stream_livre(MAX_XREF_ENTRIES + 1, None),
+        "limite de entradas de xref",
+    );
+    executar_sob_ulimit(
+        &montar_pdf_xref_classica_grande(400_000, true),
+        "limite de entradas de xref",
+    );
+    executar_sob_ulimit(
+        &montar_pdf_xref_classica_grande(MAX_XREF_ENTRIES, false),
+        "sem páginas legíveis",
+    );
+    executar_sob_ulimit(
+        &montar_pdf_xref_classica_com_objetos(MAX_XREF_ENTRIES),
+        "sem páginas legíveis",
+    );
+    executar_sob_ulimit(
+        &montar_pdf_objstm_com_indice(1, 22_500, "\u{00A0}"),
+        "ObjStm",
+    );
+    executar_sob_ulimit(
+        &montar_pdf_objstm_com_indice(2, 22_500, "\u{00A0}"),
+        "ObjStm",
     );
 }

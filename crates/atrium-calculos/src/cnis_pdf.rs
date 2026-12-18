@@ -11,7 +11,7 @@ use lopdf::{Dictionary, Document, Object};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::OnceLock;
@@ -37,10 +37,11 @@ pub const MAX_PAGINAS_PDF: usize = 400;
 pub const MAX_BYTES_PDF_DESCOMPRIMIDOS: usize = 32 * 1024 * 1024;
 pub const MAX_BYTES_PDF_STREAM: usize = 16 * 1024 * 1024;
 /// Teto específico de conteúdo efetivo de um `ObjStm` e de tokens no seu
-/// índice (limita a quantidade de objetos que o `lopdf` materializa).
+/// índice (limita a quantidade de objetos que o `lopdf` materializa; a
+/// contagem usa os mesmos `split_whitespace` UTF-8 do consumidor).
 pub const MAX_BYTES_PDF_OBJSTM: usize = 1024 * 1024;
-pub const MAX_TOKENS_OBJSTM_STREAM: usize = 40_000;
-pub const MAX_TOKENS_OBJSTM_TOTAL: usize = 80_000;
+pub const MAX_TOKENS_OBJSTM_STREAM: usize = 4_000;
+pub const MAX_TOKENS_OBJSTM_TOTAL: usize = 8_000;
 /// Teto da linha Materializada por predictors PNG (`DecodeParms`).
 pub const MAX_PREDICTOR_ROW_PDF: usize = 4 * 1024 * 1024;
 /// Teto de bytes brutos de streams no conjunto do PDF (evita sobreposição
@@ -50,11 +51,16 @@ pub const MAX_STREAMS_PDF: usize = 8_192;
 /// Teto do conteúdo efetivo de um stream de xref (`/Type /XRef`).
 pub const MAX_BYTES_PDF_XREF: usize = 1024 * 1024;
 /// Tetos do pré-scan linear: tokens `obj`, objetos reconhecidos e entradas
-/// de xref streams.
+/// de xref (stream e tabela clássica), seções e encadeamento `/Prev`.
 pub const MAX_TOKENS_OBJ_PDF: usize = 100_000;
 pub const MAX_OBJETOS_PDF: usize = 50_000;
-pub const MAX_XREF_ENTRIES: usize = 200_000;
-pub const MAX_XREF_SECTIONS: usize = 1_024;
+pub const MAX_XREF_ENTRIES: usize = 16_000;
+pub const MAX_XREF_SECTIONS: usize = 256;
+const MAX_BYTES_DICIONARIO_PDF: usize = 64 * 1024;
+const MAX_XREF_CADEIA_PDF: usize = 16;
+const MAX_LENGTH_INDIRETO_DEPTH: usize = 8;
+const MAX_PASS1_TRABALHO_FATOR: usize = 4;
+const MAX_LINHA_XREF_PDF: usize = 512;
 
 /// Opções de extração (equivalem a `options.maxBytes`/`options.maxPaginas`
 /// do Senda).
@@ -298,12 +304,6 @@ enum TamanhoPdf {
     Outro,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum InteiroObjeto {
-    Unico(i64),
-    Conflito,
-}
-
 #[derive(Default, Clone, Copy)]
 struct PredictorPdf {
     predictor: Option<i64>,
@@ -312,7 +312,7 @@ struct PredictorPdf {
     bits: Option<i64>,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct InfoDictStream {
     filtros: Option<FiltrosPdf>,
     length: Option<TamanhoPdf>,
@@ -327,6 +327,10 @@ struct InfoDictStream {
     size: Option<i64>,
     size_presente: bool,
     tem_encrypt: bool,
+    prev: Option<i64>,
+    prev_presente: bool,
+    xrefstm: Option<i64>,
+    xrefstm_presente: bool,
 }
 
 impl InfoDictStream {
@@ -487,14 +491,13 @@ fn validar_predictor(params: &PredictorPdf) -> Result<(), CnisPdfError> {
     }
     let columns = params.columns.unwrap_or(1).max(1) as u128;
     let colors = params.colors.unwrap_or(1).max(1) as u128;
-    let bits = params.bits.unwrap_or(8).max(8) as u128;
-    let bytes_per_pixel = colors
+    let bits = params.bits.unwrap_or(8).max(1) as u128;
+    let bits_por_linha = colors
         .checked_mul(bits)
         .ok_or_else(|| CnisPdfError::new("PDF com DecodeParms/predictor inválido."))?
-        / 8;
-    let bytes_per_row = bytes_per_pixel
         .checked_mul(columns)
         .ok_or_else(|| CnisPdfError::new("PDF com DecodeParms/predictor inválido."))?;
+    let bytes_per_row = bits_por_linha.div_ceil(8);
     if bytes_per_row == 0 || bytes_per_row > MAX_PREDICTOR_ROW_PDF as u128 {
         return Err(CnisPdfError::new(
             "PDF excede o limite de DecodeParms/predictor.",
@@ -503,21 +506,35 @@ fn validar_predictor(params: &PredictorPdf) -> Result<(), CnisPdfError> {
     Ok(())
 }
 
-fn contar_tokens_objstm(bytes: &[u8], max: usize) -> usize {
+fn contar_tokens_objstm(index_block: &[u8]) -> Result<usize, CnisPdfError> {
+    let texto = std::str::from_utf8(index_block)
+        .map_err(|_| CnisPdfError::new("PDF com índice de ObjStm inválido."))?;
+    if !texto.is_ascii() {
+        return Err(CnisPdfError::new(
+            "PDF com índice de ObjStm com separador não-PDF.",
+        ));
+    }
+    if index_block.contains(&0x0B) {
+        return Err(CnisPdfError::new(
+            "PDF com índice de ObjStm com separador não-PDF.",
+        ));
+    }
     let mut total = 0usize;
-    let mut em_token = false;
-    for &byte in bytes {
-        if is_pdf_whitespace(byte) {
-            em_token = false;
-        } else if !em_token {
-            em_token = true;
-            total = total.saturating_add(1);
-            if total > max {
-                return total;
-            }
+    for token in texto.split_whitespace() {
+        total = total.saturating_add(1);
+        if total > MAX_TOKENS_OBJSTM_STREAM {
+            return Err(CnisPdfError::new(
+                "PDF excede o limite de objetos em ObjStm.",
+            ));
+        }
+        if token.parse::<u32>().is_err() {
+            return Err(CnisPdfError::new("PDF com índice de ObjStm inválido."));
         }
     }
-    total
+    if !total.is_multiple_of(2) {
+        return Err(CnisPdfError::new("PDF com índice de ObjStm inválido."));
+    }
+    Ok(total)
 }
 
 fn validar_objstm_efetivo(
@@ -528,20 +545,19 @@ fn validar_objstm_efetivo(
     if content.len() > MAX_BYTES_PDF_OBJSTM {
         return Err(CnisPdfError::new("PDF excede o limite de ObjStm."));
     }
-    if let Some(first) = first {
-        if first >= 0 {
-            let first = first as usize;
-            if first <= content.len() {
-                let tokens = contar_tokens_objstm(&content[..first], MAX_TOKENS_OBJSTM_STREAM);
-                if tokens > MAX_TOKENS_OBJSTM_STREAM {
-                    return Err(CnisPdfError::new(
-                        "PDF excede o limite de objetos em ObjStm.",
-                    ));
-                }
-                orcamento.cobrar_tokens_objstm(tokens)?;
-            }
-        }
+    let Some(first) = first else {
+        return Err(CnisPdfError::new("PDF com ObjStm sem /First válido."));
+    };
+    if first < 0 {
+        return Err(CnisPdfError::new("PDF com ObjStm com /First inválido."));
     }
+    let first = usize::try_from(first)
+        .map_err(|_| CnisPdfError::new("PDF com ObjStm com /First inválido."))?;
+    if first > content.len() {
+        return Err(CnisPdfError::new("PDF com ObjStm com /First inválido."));
+    }
+    let tokens = contar_tokens_objstm(&content[..first])?;
+    orcamento.cobrar_tokens_objstm(tokens)?;
     Ok(())
 }
 
@@ -564,19 +580,45 @@ fn is_pdf_regular(byte: u8) -> bool {
 struct CursorPdf<'a> {
     bytes: &'a [u8],
     pos: usize,
+    limite: usize,
 }
 
 impl<'a> CursorPdf<'a> {
     fn new(bytes: &'a [u8], pos: usize) -> Self {
-        Self { bytes, pos }
+        Self {
+            bytes,
+            pos,
+            limite: bytes.len(),
+        }
+    }
+
+    fn limitado(bytes: &'a [u8], pos: usize, limite: usize) -> Self {
+        Self {
+            bytes,
+            pos,
+            limite: limite.min(bytes.len()),
+        }
     }
 
     fn rest(&self) -> &'a [u8] {
-        &self.bytes[self.pos..]
+        if self.pos >= self.limite {
+            &[]
+        } else {
+            &self.bytes[self.pos..self.limite]
+        }
     }
 
     fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
+        if self.pos < self.limite {
+            self.bytes.get(self.pos).copied()
+        } else {
+            None
+        }
+    }
+
+    fn byte_seguinte_delimitado(&self) -> bool {
+        self.pos.saturating_add(1) >= self.limite
+            || !is_pdf_regular(self.bytes[self.pos.saturating_add(1)])
     }
 
     fn skip_ws_comments(&mut self) {
@@ -625,7 +667,7 @@ impl<'a> CursorPdf<'a> {
         let mut nome = Vec::new();
         while let Some(byte) = self.peek() {
             if byte == b'#' {
-                if self.pos + 2 >= self.bytes.len() {
+                if self.pos.saturating_add(2) >= self.limite {
                     break;
                 }
                 let h1 = hex_decimal(self.bytes[self.pos + 1]);
@@ -671,7 +713,7 @@ impl<'a> CursorPdf<'a> {
             self.pos += 1;
             match byte {
                 b'\\' => {
-                    if self.pos < self.bytes.len() {
+                    if self.pos < self.limite {
                         self.pos += 1;
                     }
                 }
@@ -704,13 +746,7 @@ impl<'a> CursorPdf<'a> {
                     .is_ok()
                 {
                     self.skip_ws_comments();
-                    if self.peek() == Some(b'R')
-                        && self
-                            .bytes
-                            .get(self.pos + 1)
-                            .map(|byte| !is_pdf_regular(*byte))
-                            .unwrap_or(true)
-                    {
+                    if self.peek() == Some(b'R') && self.byte_seguinte_delimitado() {
                         self.pos += 1;
                         eh_referencia = true;
                     }
@@ -798,13 +834,7 @@ impl<'a> CursorPdf<'a> {
                         .parse::<u64>()
                     {
                         self.skip_ws_comments();
-                        if self.peek() == Some(b'R')
-                            && self
-                                .bytes
-                                .get(self.pos + 1)
-                                .map(|byte| !is_pdf_regular(*byte))
-                                .unwrap_or(true)
-                        {
+                        if self.peek() == Some(b'R') && self.byte_seguinte_delimitado() {
                             self.pos += 1;
                             referencia = Some((primeiro as u64, segundo));
                         }
@@ -922,6 +952,9 @@ impl<'a> CursorPdf<'a> {
         }
     }
 
+    // `DecodeParms` como array ou referência indireta é ignorado tanto aqui
+    // quanto pelo `lopdf`/`pdf-extract` (sem bypass de memória): não há
+    // validação de predictor nesses formatos e o texto pode divergir.
     fn parse_decode_parms(&mut self) -> Result<Option<PredictorPdf>, ()> {
         self.skip_ws_comments();
         if !self.rest().starts_with(b"<<") {
@@ -994,6 +1027,14 @@ impl<'a> CursorPdf<'a> {
                     info.tem_encrypt = true;
                     self.pular_valor(64)?;
                 }
+                b"Prev" => {
+                    info.prev_presente = true;
+                    info.prev = self.ler_inteiro_simples()?;
+                }
+                b"XRefStm" => {
+                    info.xrefstm_presente = true;
+                    info.xrefstm = self.ler_inteiro_simples()?;
+                }
                 _ => self.pular_valor(64)?,
             }
         }
@@ -1046,11 +1087,13 @@ fn pular_string_literal_bytes(bytes: &[u8], inicio: usize) -> usize {
 /// `num gen obj` (inclusive `num genobj`) sem retroceder sobre comentários.
 fn varrer_tokens_objetos_pdf<F>(bytes: &[u8], mut ao_objeto: F) -> Result<(), CnisPdfError>
 where
-    F: FnMut(u64, u64, usize) -> Result<Option<usize>, CnisPdfError>,
+    F: FnMut(u64, u64, usize, usize) -> Result<Option<usize>, CnisPdfError>,
 {
     let mut indice = 0usize;
     let mut ultimo_numero: Option<u64> = None;
     let mut penultimo_numero: Option<u64> = None;
+    let mut ultimo_pos: Option<usize> = None;
+    let mut penultimo_pos: Option<usize> = None;
     let mut tokens_obj = 0usize;
     let mut total_objetos = 0usize;
     while indice < bytes.len() {
@@ -1070,6 +1113,8 @@ where
             indice = pular_string_literal_bytes(bytes, indice);
             ultimo_numero = None;
             penultimo_numero = None;
+            ultimo_pos = None;
+            penultimo_pos = None;
             continue;
         }
         if byte == b'<' {
@@ -1086,6 +1131,8 @@ where
             }
             ultimo_numero = None;
             penultimo_numero = None;
+            ultimo_pos = None;
+            penultimo_pos = None;
             continue;
         }
         if byte == b'/' {
@@ -1095,12 +1142,16 @@ where
             }
             ultimo_numero = None;
             penultimo_numero = None;
+            ultimo_pos = None;
+            penultimo_pos = None;
             continue;
         }
         if is_pdf_delimiter(byte) {
             indice += 1;
             ultimo_numero = None;
             penultimo_numero = None;
+            ultimo_pos = None;
+            penultimo_pos = None;
             continue;
         }
         let inicio = indice;
@@ -1127,8 +1178,10 @@ where
                 return Err(CnisPdfError::new("PDF excede o limite de tokens obj."));
             }
             let cabecalho = if token == b"obj" {
-                match (penultimo_numero, ultimo_numero) {
-                    (Some(numero), Some(geracao)) => Some((numero, geracao)),
+                match (penultimo_numero, ultimo_numero, penultimo_pos) {
+                    (Some(numero), Some(geracao), Some(inicio_cabecalho)) => {
+                        Some((numero, geracao, inicio_cabecalho))
+                    }
                     _ => None,
                 }
             } else {
@@ -1136,19 +1189,26 @@ where
                     .and_then(|prefixo| std::str::from_utf8(prefixo).ok())
                     .and_then(|texto| texto.parse::<u64>().ok())
                 {
-                    Some(geracao) => ultimo_numero.map(|numero| (numero, geracao)),
+                    Some(geracao) => match (ultimo_numero, ultimo_pos) {
+                        (Some(numero), Some(inicio_cabecalho)) => {
+                            Some((numero, geracao, inicio_cabecalho))
+                        }
+                        _ => None,
+                    },
                     None => None,
                 }
             };
             ultimo_numero = None;
             penultimo_numero = None;
-            if let Some((numero, geracao)) = cabecalho {
+            ultimo_pos = None;
+            penultimo_pos = None;
+            if let Some((numero, geracao, inicio_cabecalho)) = cabecalho {
                 if numero <= u64::from(u32::MAX) && geracao <= u64::from(u16::MAX) {
                     total_objetos = total_objetos.saturating_add(1);
                     if total_objetos > MAX_OBJETOS_PDF {
                         return Err(CnisPdfError::new("PDF excede o limite de objetos."));
                     }
-                    if let Some(destino) = ao_objeto(numero, geracao, indice)? {
+                    if let Some(destino) = ao_objeto(numero, geracao, inicio_cabecalho, indice)? {
                         if destino > indice {
                             indice = destino;
                         }
@@ -1164,58 +1224,202 @@ where
             {
                 Some(valor) => {
                     penultimo_numero = ultimo_numero;
+                    penultimo_pos = ultimo_pos;
                     ultimo_numero = Some(valor);
+                    ultimo_pos = Some(inicio);
                 }
                 None => {
                     penultimo_numero = None;
                     ultimo_numero = None;
+                    penultimo_pos = None;
+                    ultimo_pos = None;
                 }
             }
         } else {
             penultimo_numero = None;
             ultimo_numero = None;
+            penultimo_pos = None;
+            ultimo_pos = None;
         }
     }
     Ok(())
 }
 
-fn tentar_inteiro_simples_em(bytes: &[u8], after_obj: usize) -> Option<i64> {
-    let mut cursor = CursorPdf::new(bytes, after_obj);
+fn ler_inteiro_objeto_em(bytes: &[u8], after_obj: usize) -> Option<i64> {
+    let limite = after_obj.saturating_add(4096).min(bytes.len());
+    let mut cursor = CursorPdf::limitado(bytes, after_obj, limite);
     cursor.skip_ws_comments();
+    let byte = cursor.peek()?;
+    if !(byte.is_ascii_digit() || byte == b'+' || byte == b'-') {
+        return None;
+    }
     let valor = match cursor.ler_valor_numerico().ok()? {
         ValorNumerico::Inteiro(valor) => valor,
         ValorNumerico::Referencia(_, _) | ValorNumerico::Outro => return None,
     };
     cursor.skip_ws_comments();
-    if cursor.pos >= bytes.len() || token_especial(cursor.rest(), b"endobj") {
+    let em_eof = cursor.pos >= bytes.len();
+    if em_eof || token_especial(cursor.rest(), b"endobj") {
         Some(valor)
     } else {
         None
     }
 }
 
-fn contem_encrypt_em_trailer(bytes: &[u8]) -> bool {
-    let palavra = b"trailer";
-    let mut indice = 0usize;
-    while indice + palavra.len() <= bytes.len() {
-        if &bytes[indice..indice + palavra.len()] == palavra
-            && (indice == 0 || !bytes[indice - 1].is_ascii_alphabetic())
-            && (indice + palavra.len() == bytes.len()
-                || !bytes[indice + palavra.len()].is_ascii_alphabetic())
-        {
-            let mut cursor = CursorPdf::new(bytes, indice + palavra.len());
-            cursor.skip_ws_comments();
-            if cursor.rest().starts_with(b"<<") {
-                if let Ok(info) = cursor.parse_stream_dict() {
-                    if info.tem_encrypt {
-                        return true;
-                    }
+fn ler_inteiro_direto_em(conteudo: &[u8], inicio: usize) -> Option<i64> {
+    if inicio >= conteudo.len() {
+        return None;
+    }
+    let mut cursor = CursorPdf::new(conteudo, inicio);
+    while let Some(byte) = cursor.peek() {
+        if is_pdf_whitespace(byte) {
+            cursor.pos += 1;
+        } else {
+            break;
+        }
+    }
+    let byte = cursor.peek()?;
+    if !(byte.is_ascii_digit() || byte == b'+' || byte == b'-') {
+        return None;
+    }
+    match cursor.ler_valor_numerico().ok()? {
+        ValorNumerico::Inteiro(valor) => Some(valor),
+        ValorNumerico::Referencia(_, _) | ValorNumerico::Outro => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CabecalhoObjeto {
+    numero: u64,
+    geracao: u64,
+    after_obj: usize,
+}
+
+struct IntervalosPdf {
+    ranges: Vec<(usize, usize)>,
+}
+
+impl IntervalosPdf {
+    fn new(mut ranges: Vec<(usize, usize)>) -> Self {
+        ranges.retain(|(inicio, fim)| fim > inicio);
+        ranges.sort_unstable_by_key(|&(inicio, _)| inicio);
+        let mut mesclados: Vec<(usize, usize)> = Vec::new();
+        for (inicio, fim) in ranges {
+            if let Some(ultimo) = mesclados.last_mut() {
+                if inicio <= ultimo.1 {
+                    ultimo.1 = ultimo.1.max(fim);
+                    continue;
                 }
             }
+            mesclados.push((inicio, fim));
         }
-        indice += 1;
+        Self { ranges: mesclados }
     }
-    false
+
+    fn contem(&self, offset: usize) -> bool {
+        let idx = self.ranges.partition_point(|&(inicio, _)| inicio <= offset);
+        if idx == 0 {
+            return false;
+        }
+        let (_, fim) = self.ranges[idx - 1];
+        offset < fim
+    }
+
+    fn fim_do_intervalo(&self, offset: usize) -> Option<usize> {
+        let idx = self.ranges.partition_point(|&(inicio, _)| inicio <= offset);
+        if idx == 0 {
+            return None;
+        }
+        let (_, fim) = self.ranges[idx - 1];
+        if offset < fim {
+            Some(fim)
+        } else {
+            None
+        }
+    }
+}
+
+struct Pass1Pdf {
+    cabecalhos: HashMap<usize, CabecalhoObjeto>,
+    por_id: HashMap<(u64, u64), Vec<usize>>,
+    intervalos: IntervalosPdf,
+}
+
+fn validar_trailers_linear(bytes: &[u8], intervalos: &IntervalosPdf) -> Result<(), CnisPdfError> {
+    let mut indice = 0usize;
+    while indice < bytes.len() {
+        if let Some(fim) = intervalos.fim_do_intervalo(indice) {
+            indice = fim;
+            continue;
+        }
+        let byte = bytes[indice];
+        if is_pdf_whitespace(byte) {
+            indice += 1;
+            continue;
+        }
+        if byte == b'%' {
+            indice += 1;
+            while indice < bytes.len() && bytes[indice] != b'\r' && bytes[indice] != b'\n' {
+                indice += 1;
+            }
+            continue;
+        }
+        if byte == b'(' {
+            indice = pular_string_literal_bytes(bytes, indice);
+            continue;
+        }
+        if byte == b'<' {
+            if bytes.get(indice + 1) == Some(&b'<') {
+                indice += 2;
+            } else {
+                indice += 1;
+                while indice < bytes.len() && bytes[indice] != b'>' {
+                    indice += 1;
+                }
+                if indice < bytes.len() {
+                    indice += 1;
+                }
+            }
+            continue;
+        }
+        if byte == b'/' {
+            indice += 1;
+            while indice < bytes.len() && is_pdf_regular(bytes[indice]) {
+                indice += 1;
+            }
+            continue;
+        }
+        if is_pdf_delimiter(byte) {
+            indice += 1;
+            continue;
+        }
+        let inicio = indice;
+        while indice < bytes.len() && is_pdf_regular(bytes[indice]) {
+            indice += 1;
+        }
+        let token = &bytes[inicio..indice];
+        if token != b"trailer" {
+            continue;
+        }
+        let limite = indice
+            .saturating_add(MAX_BYTES_DICIONARIO_PDF)
+            .min(bytes.len());
+        let mut cursor = CursorPdf::limitado(bytes, indice, limite);
+        cursor.skip_ws_comments();
+        if !cursor.rest().starts_with(b"<<") {
+            continue;
+        }
+        let info = cursor
+            .parse_stream_dict()
+            .map_err(|_| CnisPdfError::new("PDF malformado: dicionário de trailer inválido."))?;
+        if info.tem_encrypt {
+            return Err(CnisPdfError::new("PDF cifrado não é suportado."));
+        }
+        if cursor.pos > indice {
+            indice = cursor.pos;
+        }
+    }
+    Ok(())
 }
 
 struct StreamBruto {
@@ -1227,7 +1431,10 @@ fn extrair_stream_bruto(
     bytes: &[u8],
     after_obj: usize,
 ) -> Result<Option<StreamBruto>, CnisPdfError> {
-    let mut cursor = CursorPdf::new(bytes, after_obj);
+    let limite = after_obj
+        .saturating_add(MAX_BYTES_DICIONARIO_PDF)
+        .min(bytes.len());
+    let mut cursor = CursorPdf::limitado(bytes, after_obj, limite);
     cursor.skip_ws_comments();
     if !cursor.rest().starts_with(b"<<") {
         return Ok(None);
@@ -1265,13 +1472,17 @@ fn extrair_stream_bruto(
     }))
 }
 
-fn fim_estimado_stream_pass1(bytes: &[u8], stream: &StreamBruto) -> usize {
+fn fim_estimado_stream_pass1(
+    bytes: &[u8],
+    stream: &StreamBruto,
+    trabalho: &mut usize,
+) -> Result<usize, CnisPdfError> {
     if let Some(TamanhoPdf::Inteiro(valor)) = stream.info.length {
         if valor >= 0 {
             if let Ok(tamanho) = usize::try_from(valor) {
                 if let Some(fim) = stream.data_start.checked_add(tamanho) {
                     if fim <= bytes.len() {
-                        return fim;
+                        return Ok(fim);
                     }
                 }
             }
@@ -1279,20 +1490,271 @@ fn fim_estimado_stream_pass1(bytes: &[u8], stream: &StreamBruto) -> usize {
     }
     let mut indice = stream.data_start;
     while indice + 9 <= bytes.len() {
+        if *trabalho == 0 {
+            return Err(CnisPdfError::new(
+                "PDF excede o limite de trabalho do pré-scan.",
+            ));
+        }
+        *trabalho -= 1;
         if &bytes[indice..indice + 9] == b"endstream"
             && (indice == 0
                 || is_pdf_whitespace(bytes[indice - 1])
                 || is_pdf_delimiter(bytes[indice - 1]))
             && (indice + 9 == bytes.len() || !is_pdf_regular(bytes[indice + 9]))
         {
-            return indice + 9;
+            return Ok(indice + 9);
         }
         indice += 1;
     }
-    bytes.len()
+    Ok(bytes.len())
 }
 
-fn validar_xref_estrito(info: &InfoDictStream, conteudo: &[u8]) -> Result<(), CnisPdfError> {
+fn escanear_pass1(bytes: &[u8]) -> Result<Pass1Pdf, CnisPdfError> {
+    let mut cabecalhos: HashMap<usize, CabecalhoObjeto> = HashMap::new();
+    let mut por_id: HashMap<(u64, u64), Vec<usize>> = HashMap::new();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut total_streams = 0usize;
+    let mut trabalho = bytes
+        .len()
+        .saturating_mul(MAX_PASS1_TRABALHO_FATOR)
+        .saturating_add(64 * 1024);
+    varrer_tokens_objetos_pdf(bytes, |numero, geracao, inicio_cabecalho, after_obj| {
+        let cabecalho = CabecalhoObjeto {
+            numero,
+            geracao,
+            after_obj,
+        };
+        cabecalhos.entry(inicio_cabecalho).or_insert(cabecalho);
+        por_id
+            .entry((numero, geracao))
+            .or_default()
+            .push(inicio_cabecalho);
+        let Some(stream) = extrair_stream_bruto(bytes, after_obj)? else {
+            return Ok(None);
+        };
+        total_streams = total_streams.saturating_add(1);
+        if total_streams > MAX_STREAMS_PDF {
+            return Err(CnisPdfError::new("PDF excede o limite de streams."));
+        }
+        let fim = fim_estimado_stream_pass1(bytes, &stream, &mut trabalho)?;
+        ranges.push((stream.data_start, fim.min(bytes.len())));
+        Ok(Some(fim))
+    })?;
+    Ok(Pass1Pdf {
+        cabecalhos,
+        por_id,
+        intervalos: IntervalosPdf::new(ranges),
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EntradaXref {
+    Normal { offset: usize, geracao: u16 },
+    Comprimido { container: u32, indice: u16 },
+}
+
+enum EntradaXrefBruta {
+    Livre,
+    Normal { offset: u64, geracao: u64 },
+    Comprimido { container: u64, indice: u64 },
+}
+
+struct XrefValidada {
+    entradas: HashMap<u32, EntradaXref>,
+    alvos: Vec<usize>,
+}
+
+fn buscar_ultimo(bytes: &[u8], padrao: &[u8], inicio: usize) -> Option<usize> {
+    let fatia = bytes.get(inicio..)?;
+    if fatia.len() < padrao.len() {
+        return None;
+    }
+    fatia
+        .windows(padrao.len())
+        .rposition(|janela| janela == padrao)
+        .map(|posicao| inicio + posicao)
+}
+
+fn eol_em(bytes: &[u8], pos: usize) -> Option<usize> {
+    if bytes
+        .get(pos..)
+        .map(|resto| resto.starts_with(b"\r\n"))
+        .unwrap_or(false)
+    {
+        Some(2)
+    } else if matches!(bytes.get(pos), Some(b'\n') | Some(b'\r')) {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+fn extrair_startxref(bytes: &[u8]) -> Result<usize, CnisPdfError> {
+    let inicio_busca = bytes.len().saturating_sub(512);
+    let eof_pos = buscar_ultimo(bytes, b"%%EOF", inicio_busca)
+        .ok_or_else(|| CnisPdfError::new("PDF malformado: %%EOF ausente."))?;
+    if eof_pos <= 25 {
+        return Err(CnisPdfError::new("PDF malformado: startxref ausente."));
+    }
+    let xref_pos = buscar_ultimo(&bytes[..eof_pos], b"startxref", eof_pos - 25)
+        .ok_or_else(|| CnisPdfError::new("PDF malformado: startxref ausente."))?;
+    let mut pos = xref_pos;
+    if !bytes
+        .get(pos..)
+        .map(|resto| resto.starts_with(b"startxref"))
+        .unwrap_or(false)
+    {
+        return Err(CnisPdfError::new("PDF malformado: startxref inválido."));
+    }
+    pos += 9;
+    if bytes.get(pos) == Some(&b' ') {
+        pos += 1;
+    }
+    let Some(tamanho_eol) = eol_em(bytes, pos) else {
+        return Err(CnisPdfError::new("PDF malformado: startxref inválido."));
+    };
+    pos += tamanho_eol;
+    while bytes.get(pos) == Some(&b' ') {
+        pos += 1;
+    }
+    let inicio_numero = pos;
+    if matches!(bytes.get(pos), Some(b'+') | Some(b'-')) {
+        pos += 1;
+    }
+    let inicio_digitos = pos;
+    while matches!(bytes.get(pos), Some(byte) if byte.is_ascii_digit()) {
+        pos += 1;
+    }
+    if pos == inicio_digitos {
+        return Err(CnisPdfError::new("PDF malformado: startxref inválido."));
+    }
+    let texto = std::str::from_utf8(&bytes[inicio_numero..pos])
+        .map_err(|_| CnisPdfError::new("PDF malformado: startxref inválido."))?;
+    let valor = texto
+        .parse::<i64>()
+        .map_err(|_| CnisPdfError::new("PDF malformado: startxref inválido."))?;
+    if valor < 0 {
+        return Err(CnisPdfError::new("PDF malformado: startxref inválido."));
+    }
+    let alvo = usize::try_from(valor)
+        .map_err(|_| CnisPdfError::new("PDF malformado: startxref inválido."))?;
+    while bytes.get(pos) == Some(&b' ') {
+        pos += 1;
+    }
+    let Some(tamanho_eol) = eol_em(bytes, pos) else {
+        return Err(CnisPdfError::new("PDF malformado: startxref inválido."));
+    };
+    pos += tamanho_eol;
+    if !bytes
+        .get(pos..)
+        .map(|resto| resto.starts_with(b"%%EOF"))
+        .unwrap_or(false)
+    {
+        return Err(CnisPdfError::new("PDF malformado: startxref inválido."));
+    }
+    Ok(alvo)
+}
+
+fn ler_inteiro_decimal(bytes: &[u8], pos: &mut usize) -> Result<u64, CnisPdfError> {
+    let inicio = *pos;
+    while matches!(bytes.get(*pos), Some(byte) if byte.is_ascii_digit()) {
+        *pos += 1;
+    }
+    if *pos == inicio {
+        return Err(CnisPdfError::new("PDF malformado: xref clássica inválida."));
+    }
+    std::str::from_utf8(&bytes[inicio..*pos])
+        .map_err(|_| CnisPdfError::new("PDF malformado: xref clássica inválida."))?
+        .parse::<u64>()
+        .map_err(|_| CnisPdfError::new("PDF malformado: xref clássica inválida."))
+}
+
+fn validar_normal_xref(
+    numero: u32,
+    offset_u64: u64,
+    geracao_u64: u64,
+    pass1: &Pass1Pdf,
+) -> Result<EntradaXref, CnisPdfError> {
+    if geracao_u64 > u64::from(u16::MAX) {
+        return Err(CnisPdfError::new("PDF com xref com geração inválida."));
+    }
+    if offset_u64 == 0 || offset_u64 > u64::from(u32::MAX) {
+        return Err(CnisPdfError::new("PDF com xref com offset inválido."));
+    }
+    let offset = usize::try_from(offset_u64)
+        .map_err(|_| CnisPdfError::new("PDF com xref com offset inválido."))?;
+    if pass1.intervalos.contem(offset) {
+        return Err(CnisPdfError::new(
+            "PDF com xref apontando para dentro de payload de stream.",
+        ));
+    }
+    let Some(cabecalho) = pass1.cabecalhos.get(&offset) else {
+        return Err(CnisPdfError::new(
+            "PDF com xref com offset que não aponta para objeto visível.",
+        ));
+    };
+    if cabecalho.numero != u64::from(numero) || cabecalho.geracao != geracao_u64 {
+        return Err(CnisPdfError::new(
+            "PDF com xref com número/geração divergente no offset.",
+        ));
+    }
+    Ok(EntradaXref::Normal {
+        offset,
+        geracao: geracao_u64 as u16,
+    })
+}
+
+fn validar_entrada_xref_bruta(
+    id: u32,
+    bruta: EntradaXrefBruta,
+    pass1: &Pass1Pdf,
+) -> Result<Option<EntradaXref>, CnisPdfError> {
+    match bruta {
+        EntradaXrefBruta::Livre => Ok(None),
+        EntradaXrefBruta::Normal { offset, geracao } => {
+            Ok(Some(validar_normal_xref(id, offset, geracao, pass1)?))
+        }
+        EntradaXrefBruta::Comprimido { container, indice } => {
+            if container == 0 || container > u64::from(u32::MAX) {
+                return Err(CnisPdfError::new(
+                    "PDF com xref stream com container inválido.",
+                ));
+            }
+            if indice > u64::from(u16::MAX) {
+                return Err(CnisPdfError::new(
+                    "PDF com xref stream com índice inválido.",
+                ));
+            }
+            Ok(Some(EntradaXref::Comprimido {
+                container: container as u32,
+                indice: indice as u16,
+            }))
+        }
+    }
+}
+
+fn ler_campo_xref(conteudo: &[u8], pos: &mut usize, largura: usize) -> Result<u64, CnisPdfError> {
+    if largura == 0 {
+        return Ok(0);
+    }
+    let fim = pos
+        .checked_add(largura)
+        .ok_or_else(|| CnisPdfError::new("PDF com xref stream truncado."))?;
+    if fim > conteudo.len() {
+        return Err(CnisPdfError::new("PDF com xref stream truncado."));
+    }
+    let mut valor = 0u64;
+    for &byte in &conteudo[*pos..fim] {
+        valor = (valor << 8) | u64::from(byte);
+    }
+    *pos = fim;
+    Ok(valor)
+}
+
+fn decodificar_xref_stream_validado(
+    info: &InfoDictStream,
+    conteudo: &[u8],
+) -> Result<Vec<(u32, EntradaXrefBruta)>, CnisPdfError> {
     if !info.eh_xref {
         return Err(CnisPdfError::new("PDF com xref stream sem /Type /XRef."));
     }
@@ -1308,6 +1770,12 @@ fn validar_xref_estrito(info: &InfoDictStream, conteudo: &[u8]) -> Result<(), Cn
             "PDF com xref stream de largura inválida.",
         ));
     };
+    let largura_total: u128 = larguras.iter().map(|v| *v as u128).sum();
+    if largura_total == 0 {
+        return Err(CnisPdfError::new(
+            "PDF com xref stream de largura inválida.",
+        ));
+    }
     if !info.size_presente {
         return Err(CnisPdfError::new("PDF com xref stream sem /Size."));
     }
@@ -1342,64 +1810,830 @@ fn validar_xref_estrito(info: &InfoDictStream, conteudo: &[u8]) -> Result<(), Cn
         vec![(0, tamanho)]
     };
     let mut total: u128 = 0;
-    for (inicio, quantidade) in pares {
-        let inicio = inicio as u128;
-        let quantidade = quantidade as u128;
-        if inicio > MAX_XREF_ENTRIES as u128 {
-            return Err(CnisPdfError::new(
-                "PDF com xref stream de /Index fora do limite.",
-            ));
-        }
+    for (inicio, quantidade) in &pares {
+        let inicio_u = *inicio as u128;
+        let quantidade_u = *quantidade as u128;
         total = total
-            .checked_add(quantidade)
+            .checked_add(quantidade_u)
             .ok_or_else(|| CnisPdfError::new("PDF excede o limite de entradas de xref."))?;
         if total > MAX_XREF_ENTRIES as u128
-            || inicio.saturating_add(quantidade) > MAX_XREF_ENTRIES as u128
+            || inicio_u > MAX_XREF_ENTRIES as u128
+            || inicio_u.saturating_add(quantidade_u) > MAX_XREF_ENTRIES as u128
+            || inicio_u.saturating_add(quantidade_u) > tamanho as u128
         {
             return Err(CnisPdfError::new(
                 "PDF excede o limite de entradas de xref.",
             ));
         }
     }
-    let largura: u128 = larguras.iter().map(|valor| *valor as u128).sum();
     let necessario = total
-        .checked_mul(largura)
+        .checked_mul(largura_total)
         .ok_or_else(|| CnisPdfError::new("PDF com xref stream inválido."))?;
     if (conteudo.len() as u128) < necessario {
         return Err(CnisPdfError::new("PDF com xref stream truncado."));
     }
+    let w0 = larguras[0] as usize;
+    let w1 = larguras[1] as usize;
+    let w2 = larguras[2] as usize;
+    let mut cursor_conteudo = 0usize;
+    let mut ids_vistos: HashSet<u32> = HashSet::new();
+    let mut entradas = Vec::new();
+    for (inicio, quantidade) in pares {
+        let mut id_u64 = inicio as u64;
+        for _ in 0..quantidade {
+            if id_u64 > u64::from(u32::MAX) {
+                return Err(CnisPdfError::new("PDF com xref stream de /Index inválido."));
+            }
+            let id = id_u64 as u32;
+            if !ids_vistos.insert(id) {
+                return Err(CnisPdfError::new(
+                    "PDF com xref stream com entradas duplicadas.",
+                ));
+            }
+            let tipo = if w0 == 0 {
+                1u64
+            } else {
+                ler_campo_xref(conteudo, &mut cursor_conteudo, w0)?
+            };
+            let campo2 = ler_campo_xref(conteudo, &mut cursor_conteudo, w1)?;
+            let campo3 = ler_campo_xref(conteudo, &mut cursor_conteudo, w2)?;
+            let bruta = match tipo {
+                0 => EntradaXrefBruta::Livre,
+                1 => EntradaXrefBruta::Normal {
+                    offset: campo2,
+                    geracao: campo3,
+                },
+                2 => EntradaXrefBruta::Comprimido {
+                    container: campo2,
+                    indice: campo3,
+                },
+                _ => {
+                    return Err(CnisPdfError::new(
+                        "PDF com xref stream com tipo de entrada inválido.",
+                    ))
+                }
+            };
+            entradas.push((id, bruta));
+            id_u64 = id_u64
+                .checked_add(1)
+                .ok_or_else(|| CnisPdfError::new("PDF com xref stream de /Index inválido."))?;
+        }
+    }
+    Ok(entradas)
+}
+
+fn parse_xref_classica(
+    bytes: &[u8],
+    offset: usize,
+    pass1: &Pass1Pdf,
+) -> Result<(Vec<(u32, EntradaXref)>, InfoDictStream), CnisPdfError> {
+    let mut pos = offset;
+    if !bytes
+        .get(pos..)
+        .map(|resto| resto.starts_with(b"xref"))
+        .unwrap_or(false)
+    {
+        return Err(CnisPdfError::new("PDF malformado: xref clássica inválida."));
+    }
+    pos += 4;
+    while bytes.get(pos) == Some(&b' ') {
+        pos += 1;
+    }
+    let Some(tamanho_eol) = eol_em(bytes, pos) else {
+        return Err(CnisPdfError::new("PDF malformado: xref clássica inválida."));
+    };
+    pos += tamanho_eol;
+    let mut total_entradas = 0usize;
+    let mut vimos_secao = false;
+    let mut vistos_ids: HashSet<u32> = HashSet::new();
+    let mut maior_id: Option<u32> = None;
+    let mut entradas = Vec::new();
+    loop {
+        while matches!(bytes.get(pos), Some(byte) if is_pdf_whitespace(*byte)) {
+            pos += 1;
+        }
+        let Some(resto) = bytes.get(pos..) else {
+            return Err(CnisPdfError::new("PDF malformado: xref clássica inválida."));
+        };
+        if token_especial(resto, b"trailer") {
+            pos += 7;
+            let limite = pos
+                .saturating_add(MAX_BYTES_DICIONARIO_PDF)
+                .min(bytes.len());
+            let mut cursor = CursorPdf::limitado(bytes, pos, limite);
+            cursor.skip_ws_comments();
+            let info = cursor.parse_stream_dict().map_err(|_| {
+                CnisPdfError::new("PDF malformado: dicionário de trailer inválido.")
+            })?;
+            if info.tem_encrypt {
+                return Err(CnisPdfError::new("PDF cifrado não é suportado."));
+            }
+            if info.prev_presente && info.prev.is_none() {
+                return Err(CnisPdfError::new("PDF com trailer /Prev inválido."));
+            }
+            if info.xrefstm_presente && info.xrefstm.is_none() {
+                return Err(CnisPdfError::new("PDF com trailer /XRefStm inválido."));
+            }
+            if !info.size_presente {
+                return Err(CnisPdfError::new("PDF com trailer sem /Size."));
+            }
+            let Some(tamanho) = info.size else {
+                return Err(CnisPdfError::new("PDF com trailer com /Size inválido."));
+            };
+            if tamanho <= 0 || (tamanho as u128) > MAX_XREF_ENTRIES as u128 {
+                return Err(CnisPdfError::new(
+                    "PDF excede o limite de entradas de xref.",
+                ));
+            }
+            if let Some(maximo) = maior_id {
+                if u64::from(maximo) >= tamanho as u64 {
+                    return Err(CnisPdfError::new(
+                        "PDF com xref clássica com objeto fora de /Size.",
+                    ));
+                }
+            }
+            if !vimos_secao {
+                return Err(CnisPdfError::new(
+                    "PDF malformado: xref clássica sem seções.",
+                ));
+            }
+            return Ok((entradas, info));
+        }
+        let inicio_secao = pos;
+        while matches!(bytes.get(pos), Some(byte) if byte.is_ascii_digit()) {
+            pos += 1;
+        }
+        if pos == inicio_secao {
+            return Err(CnisPdfError::new("PDF malformado: xref clássica inválida."));
+        }
+        let inicio_num = std::str::from_utf8(&bytes[inicio_secao..pos])
+            .map_err(|_| CnisPdfError::new("PDF malformado: xref clássica inválida."))?;
+        let inicio = inicio_num
+            .parse::<u64>()
+            .map_err(|_| CnisPdfError::new("PDF malformado: xref clássica inválida."))?;
+        if !matches!(bytes.get(pos), Some(b' ') | Some(b'\t')) {
+            return Err(CnisPdfError::new("PDF malformado: xref clássica inválida."));
+        }
+        while matches!(bytes.get(pos), Some(b' ') | Some(b'\t')) {
+            pos += 1;
+        }
+        let quantidade = ler_inteiro_decimal(bytes, &mut pos)?;
+        while matches!(bytes.get(pos), Some(b' ') | Some(b'\t')) {
+            pos += 1;
+        }
+        let Some(tamanho_eol) = eol_em(bytes, pos) else {
+            return Err(CnisPdfError::new("PDF malformado: xref clássica inválida."));
+        };
+        pos += tamanho_eol;
+        if inicio > u64::from(u32::MAX) || quantidade > MAX_XREF_ENTRIES as u64 {
+            return Err(CnisPdfError::new(
+                "PDF excede o limite de entradas de xref.",
+            ));
+        }
+        if inicio
+            .checked_add(quantidade)
+            .map(|fim| fim > MAX_XREF_ENTRIES as u64)
+            .unwrap_or(true)
+        {
+            return Err(CnisPdfError::new(
+                "PDF excede o limite de entradas de xref.",
+            ));
+        }
+        total_entradas = total_entradas.saturating_add(quantidade as usize);
+        if total_entradas > MAX_XREF_ENTRIES {
+            return Err(CnisPdfError::new(
+                "PDF excede o limite de entradas de xref.",
+            ));
+        }
+        vimos_secao = true;
+        for indice in 0..quantidade {
+            let inicio_linha = pos;
+            while pos < bytes.len() && bytes[pos] != b'\r' && bytes[pos] != b'\n' {
+                pos += 1;
+                if pos.saturating_sub(inicio_linha) > MAX_LINHA_XREF_PDF {
+                    return Err(CnisPdfError::new(
+                        "PDF malformado: linha de xref clássica inválida.",
+                    ));
+                }
+            }
+            if pos >= bytes.len() {
+                return Err(CnisPdfError::new("PDF malformado: xref clássica truncada."));
+            }
+            let Some(tamanho_eol) = eol_em(bytes, pos) else {
+                return Err(CnisPdfError::new("PDF malformado: xref clássica truncada."));
+            };
+            let linha = &bytes[inicio_linha..pos];
+            pos += tamanho_eol;
+            let mut campos = linha
+                .split(|byte| *byte == b' ' || *byte == b'\t')
+                .filter(|campo| !campo.is_empty());
+            let Some(campo_offset) = campos.next() else {
+                return Err(CnisPdfError::new(
+                    "PDF malformado: entrada de xref clássica inválida.",
+                ));
+            };
+            let Some(campo_geracao) = campos.next() else {
+                return Err(CnisPdfError::new(
+                    "PDF malformado: entrada de xref clássica inválida.",
+                ));
+            };
+            let Some(campo_flag) = campos.next() else {
+                return Err(CnisPdfError::new(
+                    "PDF malformado: entrada de xref clássica inválida.",
+                ));
+            };
+            if campos.next().is_some()
+                || !campo_offset.iter().all(u8::is_ascii_digit)
+                || !campo_geracao.iter().all(u8::is_ascii_digit)
+            {
+                return Err(CnisPdfError::new(
+                    "PDF malformado: entrada de xref clássica inválida.",
+                ));
+            }
+            let offset_entrada = std::str::from_utf8(campo_offset)
+                .map_err(|_| {
+                    CnisPdfError::new("PDF malformado: entrada de xref clássica inválida.")
+                })?
+                .parse::<u64>()
+                .map_err(|_| {
+                    CnisPdfError::new("PDF malformado: entrada de xref clássica inválida.")
+                })?;
+            let geracao = std::str::from_utf8(campo_geracao)
+                .map_err(|_| {
+                    CnisPdfError::new("PDF malformado: entrada de xref clássica inválida.")
+                })?
+                .parse::<u64>()
+                .map_err(|_| {
+                    CnisPdfError::new("PDF malformado: entrada de xref clássica inválida.")
+                })?;
+            if offset_entrada > u64::from(u32::MAX) || geracao > u64::from(u16::MAX) {
+                return Err(CnisPdfError::new(
+                    "PDF malformado: entrada de xref clássica inválida.",
+                ));
+            }
+            let id_u64 = inicio
+                .checked_add(indice)
+                .ok_or_else(|| CnisPdfError::new("PDF malformado: xref clássica inválida."))?;
+            if id_u64 > u64::from(u32::MAX) {
+                return Err(CnisPdfError::new(
+                    "PDF malformado: entrada de xref clássica inválida.",
+                ));
+            }
+            let id = id_u64 as u32;
+            if !vistos_ids.insert(id) {
+                return Err(CnisPdfError::new(
+                    "PDF com xref clássica com entradas duplicadas.",
+                ));
+            }
+            maior_id = Some(maior_id.map_or(id, |atual| atual.max(id)));
+            match campo_flag {
+                b"n" => {
+                    let entrada = validar_normal_xref(id, offset_entrada, geracao, pass1)?;
+                    entradas.push((id, entrada));
+                }
+                b"f" => {}
+                _ => {
+                    return Err(CnisPdfError::new(
+                        "PDF malformado: entrada de xref clássica inválida.",
+                    ))
+                }
+            }
+        }
+    }
+}
+
+fn parse_xref_stream_obj(
+    bytes: &[u8],
+    offset: usize,
+    pass1: &Pass1Pdf,
+    orcamento_xref: &mut OrcamentoPdf,
+) -> Result<(Vec<(u32, EntradaXref)>, InfoDictStream), CnisPdfError> {
+    let cabecalho =
+        pass1.cabecalhos.get(&offset).copied().ok_or_else(|| {
+            CnisPdfError::new("PDF com xref stream em offset não visível ou oculto.")
+        })?;
+    if pass1.intervalos.contem(offset) {
+        return Err(CnisPdfError::new(
+            "PDF com xref stream apontando para dentro de payload de stream.",
+        ));
+    }
+    let Some(stream) = extrair_stream_bruto(bytes, cabecalho.after_obj)? else {
+        return Err(CnisPdfError::new("PDF com xref stream inválido."));
+    };
+    if !stream.info.eh_xref {
+        return Err(CnisPdfError::new("PDF com xref stream sem /Type /XRef."));
+    }
+    if stream.info.tem_encrypt {
+        return Err(CnisPdfError::new("PDF cifrado não é suportado."));
+    }
+    let comprimento = match stream.info.length {
+        Some(TamanhoPdf::Inteiro(valor)) if valor >= 0 => usize::try_from(valor)
+            .map_err(|_| CnisPdfError::new("PDF malformado: comprimento de stream inválido."))?,
+        Some(TamanhoPdf::Referencia(_, _)) => {
+            return Err(CnisPdfError::new(
+                "PDF com xref stream com /Length indireto não suportado.",
+            ))
+        }
+        _ => {
+            return Err(CnisPdfError::new(
+                "PDF com xref stream sem comprimento válido.",
+            ))
+        }
+    };
+    let fim = stream
+        .data_start
+        .checked_add(comprimento)
+        .ok_or_else(|| CnisPdfError::new("PDF malformado: comprimento de stream inválido."))?;
+    if fim > bytes.len() {
+        return Err(CnisPdfError::new(
+            "PDF malformado: stream fora dos limites do arquivo.",
+        ));
+    }
+    let content = &bytes[stream.data_start..fim];
+    if content.len() > MAX_BYTES_PDF_XREF {
+        return Err(CnisPdfError::new("PDF excede o limite de xref stream."));
+    }
+    orcamento_xref.cobrar_raw(content.len())?;
+    let conteudo_efetivo: Vec<u8> = match stream.info.filtros.as_ref() {
+        None => content.to_vec(),
+        Some(FiltrosPdf::Complexo) => {
+            return Err(CnisPdfError::new("PDF com xref stream de filtro inválido."))
+        }
+        Some(FiltrosPdf::Nomes(nomes)) if nomes.is_empty() => content.to_vec(),
+        Some(FiltrosPdf::Nomes(nomes)) => {
+            if let Some(params) = &stream.info.predictor {
+                validar_predictor(params)?;
+            }
+            let filtros = filtros_de_nomes(nomes);
+            match executar_pipeline(&filtros, content, orcamento_xref, MAX_BYTES_PDF_XREF)? {
+                Some(cow) => cow.into_owned(),
+                None => return Err(CnisPdfError::new("PDF com xref stream de filtro inválido.")),
+            }
+        }
+    };
+    let brutas = decodificar_xref_stream_validado(&stream.info, &conteudo_efetivo)?;
+    let mut entradas = Vec::with_capacity(brutas.len());
+    for (id, bruta) in brutas {
+        if let Some(entrada) = validar_entrada_xref_bruta(id, bruta, pass1)? {
+            entradas.push((id, entrada));
+        }
+    }
+    let info = stream.info;
+    if info.prev_presente && info.prev.is_none() {
+        return Err(CnisPdfError::new("PDF com xref stream com /Prev inválido."));
+    }
+    if info.xrefstm_presente && info.xrefstm.is_none() {
+        return Err(CnisPdfError::new(
+            "PDF com xref stream com /XRefStm inválido.",
+        ));
+    }
+    Ok((entradas, info))
+}
+
+fn parse_xref_em(
+    bytes: &[u8],
+    offset: usize,
+    pass1: &Pass1Pdf,
+    orcamento_xref: &mut OrcamentoPdf,
+) -> Result<(Vec<(u32, EntradaXref)>, InfoDictStream), CnisPdfError> {
+    if offset >= bytes.len() {
+        return Err(CnisPdfError::new(
+            "PDF com xref/startxref fora dos limites do arquivo.",
+        ));
+    }
+    if pass1.intervalos.contem(offset) {
+        return Err(CnisPdfError::new(
+            "PDF com xref/startxref apontando para dentro de payload de stream.",
+        ));
+    }
+    let classico = bytes
+        .get(offset..)
+        .map(|resto| {
+            resto.starts_with(b"xref")
+                && resto
+                    .get(4)
+                    .map(|byte| is_pdf_whitespace(*byte))
+                    .unwrap_or(false)
+        })
+        .unwrap_or(false);
+    if classico {
+        parse_xref_classica(bytes, offset, pass1)
+    } else {
+        parse_xref_stream_obj(bytes, offset, pass1, orcamento_xref)
+    }
+}
+
+fn mesclar_xref(
+    destino: &mut HashMap<u32, EntradaXref>,
+    entradas: Vec<(u32, EntradaXref)>,
+) -> Result<(), CnisPdfError> {
+    for (id, entrada) in entradas {
+        destino.entry(id).or_insert(entrada);
+        if destino.len() > MAX_XREF_ENTRIES {
+            return Err(CnisPdfError::new(
+                "PDF excede o limite de entradas de xref.",
+            ));
+        }
+    }
     Ok(())
 }
 
-fn validar_stream_info(
+fn validar_xref_completa(
+    bytes: &[u8],
+    startxref: usize,
+    pass1: &Pass1Pdf,
+) -> Result<XrefValidada, CnisPdfError> {
+    let mut orcamento_xref = OrcamentoPdf::default();
+    let mut entradas: HashMap<u32, EntradaXref> = HashMap::new();
+    let mut alvos = vec![startxref];
+    let mut xrefstm_pendentes: Vec<i64> = Vec::new();
+    let mut xrefstm_vistos: HashSet<i64> = HashSet::new();
+    let (sec_ini, info_ini) = parse_xref_em(bytes, startxref, pass1, &mut orcamento_xref)?;
+    mesclar_xref(&mut entradas, sec_ini)?;
+    if info_ini.prev_presente && info_ini.prev.is_none() {
+        return Err(CnisPdfError::new("PDF com trailer /Prev inválido."));
+    }
+    if info_ini.xrefstm_presente {
+        let Some(valor) = info_ini.xrefstm else {
+            return Err(CnisPdfError::new("PDF com trailer /XRefStm inválido."));
+        };
+        xrefstm_pendentes.push(valor);
+    }
+    let mut prev = info_ini.prev;
+    let mut visitados_prev: HashSet<i64> = HashSet::new();
+    let mut profundidade = 0usize;
+    while let Some(atual) = prev {
+        if atual < 0 || (atual as usize) >= bytes.len() {
+            return Err(CnisPdfError::new(
+                "PDF com /Prev fora dos limites do arquivo.",
+            ));
+        }
+        if !visitados_prev.insert(atual) {
+            break;
+        }
+        profundidade += 1;
+        if profundidade > MAX_XREF_CADEIA_PDF {
+            return Err(CnisPdfError::new("PDF excede o limite de cadeia de xref."));
+        }
+        let alvo = atual as usize;
+        alvos.push(alvo);
+        let (sec_prev, info_prev) = parse_xref_em(bytes, alvo, pass1, &mut orcamento_xref)?;
+        mesclar_xref(&mut entradas, sec_prev)?;
+        if info_prev.prev_presente && info_prev.prev.is_none() {
+            return Err(CnisPdfError::new("PDF com trailer /Prev inválido."));
+        }
+        if info_prev.xrefstm_presente {
+            let Some(valor) = info_prev.xrefstm else {
+                return Err(CnisPdfError::new("PDF com trailer /XRefStm inválido."));
+            };
+            xrefstm_pendentes.push(valor);
+        }
+        prev = info_prev.prev;
+    }
+    for alvo_i64 in xrefstm_pendentes {
+        if alvo_i64 < 0 || (alvo_i64 as usize) >= bytes.len() {
+            return Err(CnisPdfError::new(
+                "PDF com /XRefStm fora dos limites do arquivo.",
+            ));
+        }
+        if !xrefstm_vistos.insert(alvo_i64) {
+            continue;
+        }
+        if alvos.len() > MAX_XREF_CADEIA_PDF * 2 + 2 {
+            return Err(CnisPdfError::new("PDF excede o limite de cadeia de xref."));
+        }
+        let alvo = alvo_i64 as usize;
+        alvos.push(alvo);
+        let (sec_xs, info_xs) = parse_xref_em(bytes, alvo, pass1, &mut orcamento_xref)?;
+        if !info_xs.eh_xref {
+            return Err(CnisPdfError::new(
+                "PDF com /XRefStm que não aponta para xref stream.",
+            ));
+        }
+        mesclar_xref(&mut entradas, sec_xs)?;
+    }
+    Ok(XrefValidada { entradas, alvos })
+}
+
+struct ObjStmValidado {
+    offset_cabecalho: usize,
+    data_start: usize,
+    comprimento: usize,
+    conteudo: Vec<u8>,
+    primeira: usize,
+    pares: Vec<(u32, usize)>,
+}
+
+struct EstadoValidacao<'a> {
+    bytes: &'a [u8],
+    pass1: &'a Pass1Pdf,
+    xref: &'a HashMap<u32, EntradaXref>,
+    orcamento: OrcamentoPdf,
+    objstms: HashMap<u32, ObjStmValidado>,
+}
+
+impl<'a> EstadoValidacao<'a> {
+    fn new(bytes: &'a [u8], pass1: &'a Pass1Pdf, xref: &'a HashMap<u32, EntradaXref>) -> Self {
+        Self {
+            bytes,
+            pass1,
+            xref,
+            orcamento: OrcamentoPdf::default(),
+            objstms: HashMap::new(),
+        }
+    }
+
+    fn verificar_conflito_length(&self, numero: u64, geracao: u64) -> Result<(), CnisPdfError> {
+        let Some(offsets) = self.pass1.por_id.get(&(numero, geracao)) else {
+            return Ok(());
+        };
+        if offsets.len() <= 1 {
+            return Ok(());
+        }
+        let mut valor_unico: Option<Option<i64>> = None;
+        for offset in offsets {
+            let Some(cabecalho) = self.pass1.cabecalhos.get(offset) else {
+                return Err(CnisPdfError::new(
+                    "PDF com /Length indireto ambíguo ou conflitante.",
+                ));
+            };
+            let valor = ler_inteiro_objeto_em(self.bytes, cabecalho.after_obj);
+            match valor_unico {
+                None => valor_unico = Some(valor),
+                Some(anterior) => {
+                    if anterior != valor {
+                        return Err(CnisPdfError::new(
+                            "PDF com /Length indireto ambíguo ou conflitante.",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn resolver_tamanho(
+        &mut self,
+        info: &InfoDictStream,
+        profundidade: usize,
+        pilha: &mut Vec<u32>,
+    ) -> Result<usize, CnisPdfError> {
+        match info.length {
+            Some(TamanhoPdf::Inteiro(valor)) if valor >= 0 => usize::try_from(valor)
+                .map_err(|_| CnisPdfError::new("PDF malformado: comprimento de stream inválido.")),
+            Some(TamanhoPdf::Referencia(numero, geracao)) => {
+                if profundidade >= MAX_LENGTH_INDIRETO_DEPTH {
+                    return Err(CnisPdfError::new(
+                        "PDF com /Length indireto não resolvido com segurança.",
+                    ));
+                }
+                let Ok(id) = u32::try_from(numero) else {
+                    return Err(CnisPdfError::new(
+                        "PDF com /Length indireto não resolvido com segurança.",
+                    ));
+                };
+                self.verificar_conflito_length(numero, geracao)?;
+                match self.xref.get(&id).copied() {
+                    Some(EntradaXref::Normal {
+                        offset,
+                        geracao: geracao_xref,
+                    }) if u64::from(geracao_xref) == geracao => {
+                        let Some(cabecalho) = self.pass1.cabecalhos.get(&offset).copied() else {
+                            return Err(CnisPdfError::new(
+                                "PDF com /Length indireto não resolvido com segurança.",
+                            ));
+                        };
+                        if cabecalho.numero != numero || cabecalho.geracao != geracao {
+                            return Err(CnisPdfError::new(
+                                "PDF com /Length indireto não resolvido com segurança.",
+                            ));
+                        }
+                        let Some(valor) = ler_inteiro_objeto_em(self.bytes, cabecalho.after_obj)
+                        else {
+                            return Err(CnisPdfError::new(
+                                "PDF com /Length indireto não resolvido com segurança.",
+                            ));
+                        };
+                        if valor < 0 {
+                            return Err(CnisPdfError::new(
+                                "PDF malformado: comprimento de stream inválido.",
+                            ));
+                        }
+                        usize::try_from(valor).map_err(|_| {
+                            CnisPdfError::new("PDF malformado: comprimento de stream inválido.")
+                        })
+                    }
+                    Some(EntradaXref::Comprimido { container, indice }) => {
+                        if geracao != 0 {
+                            return Err(CnisPdfError::new(
+                                "PDF com /Length indireto não resolvido com segurança.",
+                            ));
+                        }
+                        if self
+                            .pass1
+                            .por_id
+                            .get(&(numero, geracao))
+                            .map(|offsets| !offsets.is_empty())
+                            .unwrap_or(false)
+                        {
+                            return Err(CnisPdfError::new(
+                                "PDF com /Length indireto ambíguo ou conflitante.",
+                            ));
+                        }
+                        self.carregar_objstm(container, profundidade + 1, pilha)?;
+                        let Some(objstm) = self.objstms.get(&container) else {
+                            return Err(CnisPdfError::new(
+                                "PDF com /Length indireto não resolvido com segurança.",
+                            ));
+                        };
+                        let Some((par_id, desloc)) = objstm.pares.get(indice as usize).copied()
+                        else {
+                            return Err(CnisPdfError::new(
+                                "PDF com /Length indireto não resolvido com segurança.",
+                            ));
+                        };
+                        if par_id != id {
+                            return Err(CnisPdfError::new(
+                                "PDF com /Length indireto ambíguo ou conflitante.",
+                            ));
+                        }
+                        let Some(inicio) = objstm.primeira.checked_add(desloc) else {
+                            return Err(CnisPdfError::new(
+                                "PDF com /Length indireto não resolvido com segurança.",
+                            ));
+                        };
+                        let Some(valor) = ler_inteiro_direto_em(&objstm.conteudo, inicio) else {
+                            return Err(CnisPdfError::new(
+                                "PDF com /Length indireto não resolvido com segurança.",
+                            ));
+                        };
+                        if valor < 0 {
+                            return Err(CnisPdfError::new(
+                                "PDF malformado: comprimento de stream inválido.",
+                            ));
+                        }
+                        usize::try_from(valor).map_err(|_| {
+                            CnisPdfError::new("PDF malformado: comprimento de stream inválido.")
+                        })
+                    }
+                    _ => Err(CnisPdfError::new(
+                        "PDF com /Length indireto não resolvido com segurança.",
+                    )),
+                }
+            }
+            _ => Err(CnisPdfError::new("PDF com stream sem comprimento válido.")),
+        }
+    }
+
+    fn carregar_objstm(
+        &mut self,
+        container: u32,
+        profundidade: usize,
+        pilha: &mut Vec<u32>,
+    ) -> Result<(), CnisPdfError> {
+        if self.objstms.contains_key(&container) {
+            return Ok(());
+        }
+        if profundidade >= MAX_LENGTH_INDIRETO_DEPTH {
+            return Err(CnisPdfError::new(
+                "PDF com ObjStm referenciado em profundidade excessiva.",
+            ));
+        }
+        if pilha.contains(&container) {
+            return Err(CnisPdfError::new("PDF com ObjStm referenciado em ciclo."));
+        }
+        let Some(EntradaXref::Normal { offset, geracao }) = self.xref.get(&container).copied()
+        else {
+            return Err(CnisPdfError::new(
+                "PDF com objeto ObjStm não resolvido com segurança.",
+            ));
+        };
+        if geracao != 0 {
+            return Err(CnisPdfError::new(
+                "PDF com objeto ObjStm não resolvido com segurança.",
+            ));
+        }
+        let Some(cabecalho) = self.pass1.cabecalhos.get(&offset).copied() else {
+            return Err(CnisPdfError::new(
+                "PDF com objeto ObjStm não resolvido com segurança.",
+            ));
+        };
+        if cabecalho.numero != u64::from(container) || cabecalho.geracao != 0 {
+            return Err(CnisPdfError::new(
+                "PDF com objeto ObjStm não resolvido com segurança.",
+            ));
+        }
+        if self.pass1.intervalos.contem(offset) {
+            return Err(CnisPdfError::new(
+                "PDF com ObjStm apontando para dentro de payload de stream.",
+            ));
+        }
+        let bytes = self.bytes;
+        let Some(stream) = extrair_stream_bruto(bytes, cabecalho.after_obj)? else {
+            return Err(CnisPdfError::new("PDF com objeto ObjStm inválido."));
+        };
+        if !stream.info.eh_objstm {
+            return Err(CnisPdfError::new(
+                "PDF com container xref que não é ObjStm.",
+            ));
+        }
+        pilha.push(container);
+        let resultado = self.resolver_tamanho(&stream.info, profundidade + 1, pilha);
+        pilha.pop();
+        let comprimento = resultado?;
+        let fim = stream
+            .data_start
+            .checked_add(comprimento)
+            .ok_or_else(|| CnisPdfError::new("PDF malformado: comprimento de stream inválido."))?;
+        if fim > bytes.len() {
+            return Err(CnisPdfError::new(
+                "PDF malformado: stream fora dos limites do arquivo.",
+            ));
+        }
+        let content = &bytes[stream.data_start..fim];
+        if content.len() > MAX_BYTES_PDF_OBJSTM {
+            return Err(CnisPdfError::new("PDF excede o limite de ObjStm."));
+        }
+        self.orcamento.cobrar_raw(content.len())?;
+        let efetivo: Vec<u8> = match stream.info.filtros.as_ref() {
+            None => content.to_vec(),
+            Some(FiltrosPdf::Complexo) => {
+                return Err(CnisPdfError::new("PDF com ObjStm de filtro inválido."))
+            }
+            Some(FiltrosPdf::Nomes(nomes)) if nomes.is_empty() => content.to_vec(),
+            Some(FiltrosPdf::Nomes(nomes)) => {
+                if let Some(params) = &stream.info.predictor {
+                    validar_predictor(params)?;
+                }
+                let filtros = filtros_de_nomes(nomes);
+                match executar_pipeline(
+                    &filtros,
+                    content,
+                    &mut self.orcamento,
+                    MAX_BYTES_PDF_OBJSTM,
+                )? {
+                    Some(cow) => cow.into_owned(),
+                    None => return Err(CnisPdfError::new("PDF com ObjStm de filtro inválido.")),
+                }
+            }
+        };
+        if efetivo.len() > MAX_BYTES_PDF_OBJSTM {
+            return Err(CnisPdfError::new("PDF excede o limite de ObjStm."));
+        }
+        let Some(first_i64) = stream.info.first else {
+            return Err(CnisPdfError::new("PDF com ObjStm sem /First válido."));
+        };
+        if first_i64 < 0 {
+            return Err(CnisPdfError::new("PDF com ObjStm com /First inválido."));
+        }
+        let primeira = usize::try_from(first_i64)
+            .map_err(|_| CnisPdfError::new("PDF com ObjStm com /First inválido."))?;
+        if primeira > efetivo.len() {
+            return Err(CnisPdfError::new("PDF com ObjStm com /First inválido."));
+        }
+        let tokens = contar_tokens_objstm(&efetivo[..primeira])?;
+        self.orcamento.cobrar_tokens_objstm(tokens)?;
+        let texto = std::str::from_utf8(&efetivo[..primeira])
+            .map_err(|_| CnisPdfError::new("PDF com índice de ObjStm inválido."))?;
+        let tokens_vetor: Vec<&str> = texto.split_whitespace().collect();
+        let mut pares = Vec::with_capacity(tokens / 2);
+        for par in tokens_vetor.as_chunks::<2>().0 {
+            let id = par[0]
+                .parse::<u32>()
+                .map_err(|_| CnisPdfError::new("PDF com índice de ObjStm inválido."))?;
+            let desloc = par[1]
+                .parse::<usize>()
+                .map_err(|_| CnisPdfError::new("PDF com índice de ObjStm inválido."))?;
+            let inicio = primeira
+                .checked_add(desloc)
+                .ok_or_else(|| CnisPdfError::new("PDF com índice de ObjStm inválido."))?;
+            if inicio > efetivo.len() {
+                return Err(CnisPdfError::new("PDF com índice de ObjStm inválido."));
+            }
+            pares.push((id, desloc));
+        }
+        self.objstms.insert(
+            container,
+            ObjStmValidado {
+                offset_cabecalho: offset,
+                data_start: stream.data_start,
+                comprimento,
+                conteudo: efetivo,
+                primeira,
+                pares,
+            },
+        );
+        Ok(())
+    }
+}
+
+fn validar_stream_com_tamanho(
     bytes: &[u8],
     data_start: usize,
     info: &InfoDictStream,
     orcamento: &mut OrcamentoPdf,
-    inteiros: &HashMap<(u64, u64), InteiroObjeto>,
+    length: usize,
 ) -> Result<usize, CnisPdfError> {
-    let length = match info.length {
-        Some(TamanhoPdf::Inteiro(valor)) if valor >= 0 => usize::try_from(valor)
-            .map_err(|_| CnisPdfError::new("PDF malformado: comprimento de stream inválido."))?,
-        Some(TamanhoPdf::Referencia(numero, geracao)) => match inteiros.get(&(numero, geracao)) {
-            Some(InteiroObjeto::Unico(valor)) if *valor >= 0 => {
-                usize::try_from(*valor).map_err(|_| {
-                    CnisPdfError::new("PDF malformado: comprimento de stream inválido.")
-                })?
-            }
-            Some(InteiroObjeto::Conflito) => {
-                return Err(CnisPdfError::new(
-                    "PDF com /Length indireto ambíguo ou conflitante.",
-                ))
-            }
-            _ => {
-                return Err(CnisPdfError::new(
-                    "PDF com /Length indireto não resolvido com segurança.",
-                ))
-            }
-        },
-        _ => return Err(CnisPdfError::new("PDF com stream sem comprimento válido.")),
-    };
     let fim = data_start
         .checked_add(length)
         .ok_or_else(|| CnisPdfError::new("PDF malformado: comprimento de stream inválido."))?;
@@ -1450,41 +2684,29 @@ fn validar_stream_info(
     }
     if info.suspeito_xref() {
         let efetivo_xref: &[u8] = match info.filtros.as_ref() {
+            Some(FiltrosPdf::Complexo) => {
+                return Err(CnisPdfError::new("PDF com xref stream de filtro inválido."))
+            }
             Some(FiltrosPdf::Nomes(_)) => match &saida_nomes {
                 Some(Some(valor)) => valor.as_slice(),
                 _ => return Err(CnisPdfError::new("PDF com xref stream de filtro inválido.")),
             },
             _ => content,
         };
-        validar_xref_estrito(info, efetivo_xref)?;
+        let _ = decodificar_xref_stream_validado(info, efetivo_xref)?;
     }
     Ok(fim)
 }
 
 fn validar_streams_bruto(bytes: &[u8]) -> Result<(), CnisPdfError> {
-    if contem_encrypt_em_trailer(bytes) {
-        return Err(CnisPdfError::new("PDF cifrado não é suportado."));
-    }
-    let mut inteiros: HashMap<(u64, u64), InteiroObjeto> = HashMap::new();
-    varrer_tokens_objetos_pdf(bytes, |numero, geracao, after_obj| {
-        let Some(stream) = extrair_stream_bruto(bytes, after_obj)? else {
-            if let Some(valor) = tentar_inteiro_simples_em(bytes, after_obj) {
-                let entrada = inteiros
-                    .entry((numero, geracao))
-                    .or_insert(InteiroObjeto::Unico(valor));
-                if let InteiroObjeto::Unico(atual) = entrada {
-                    if *atual != valor {
-                        *entrada = InteiroObjeto::Conflito;
-                    }
-                }
-            }
-            return Ok(None);
-        };
-        Ok(Some(fim_estimado_stream_pass1(bytes, &stream)))
-    })?;
-    let mut orcamento = OrcamentoPdf::default();
+    let pass1 = escanear_pass1(bytes)?;
+    validar_trailers_linear(bytes, &pass1.intervalos)?;
+    let startxref = extrair_startxref(bytes)?;
+    let xref_validada = validar_xref_completa(bytes, startxref, &pass1)?;
+    let mut estado = EstadoValidacao::new(bytes, &pass1, &xref_validada.entradas);
     let mut total_streams = 0usize;
-    varrer_tokens_objetos_pdf(bytes, |_numero, _geracao, after_obj| {
+    let mut intervalos_finais: Vec<(usize, usize)> = Vec::new();
+    varrer_tokens_objetos_pdf(bytes, |numero, geracao, inicio_cabecalho, after_obj| {
         let Some(stream) = extrair_stream_bruto(bytes, after_obj)? else {
             return Ok(None);
         };
@@ -1492,15 +2714,108 @@ fn validar_streams_bruto(bytes: &[u8]) -> Result<(), CnisPdfError> {
         if total_streams > MAX_STREAMS_PDF {
             return Err(CnisPdfError::new("PDF excede o limite de streams."));
         }
-        let fim = validar_stream_info(
+        if stream.info.tem_encrypt {
+            return Err(CnisPdfError::new("PDF cifrado não é suportado."));
+        }
+        if stream.info.eh_objstm {
+            if let Ok(id) = u32::try_from(numero) {
+                let pode_cache = matches!(
+                    estado.xref.get(&id).copied(),
+                    Some(EntradaXref::Normal { offset, geracao: 0 })
+                        if offset == inicio_cabecalho && geracao == 0
+                );
+                if pode_cache {
+                    estado.carregar_objstm(id, 0, &mut Vec::new())?;
+                    let (offset_cache, data_start_cache, comprimento) = {
+                        let Some(objstm) = estado.objstms.get(&id) else {
+                            return Err(CnisPdfError::new("PDF com ObjStm não resolvido."));
+                        };
+                        (
+                            objstm.offset_cabecalho,
+                            objstm.data_start,
+                            objstm.comprimento,
+                        )
+                    };
+                    if offset_cache != inicio_cabecalho || data_start_cache != stream.data_start {
+                        return Err(CnisPdfError::new("PDF com ObjStm inconsistente."));
+                    }
+                    let fim = stream.data_start.checked_add(comprimento).ok_or_else(|| {
+                        CnisPdfError::new("PDF malformado: comprimento de stream inválido.")
+                    })?;
+                    if fim > bytes.len() {
+                        return Err(CnisPdfError::new(
+                            "PDF malformado: stream fora dos limites do arquivo.",
+                        ));
+                    }
+                    intervalos_finais.push((stream.data_start, fim));
+                    return Ok(Some(fim));
+                }
+            }
+        }
+        let comprimento = estado.resolver_tamanho(&stream.info, 0, &mut Vec::new())?;
+        let fim = validar_stream_com_tamanho(
             bytes,
             stream.data_start,
             &stream.info,
-            &mut orcamento,
-            &inteiros,
+            &mut estado.orcamento,
+            comprimento,
         )?;
+        intervalos_finais.push((stream.data_start, fim));
         Ok(Some(fim))
     })?;
+    let intervalos_finais = IntervalosPdf::new(intervalos_finais);
+    for alvo in &xref_validada.alvos {
+        if intervalos_finais.contem(*alvo) {
+            return Err(CnisPdfError::new(
+                "PDF com xref/startxref apontando para dentro de payload de stream.",
+            ));
+        }
+    }
+    for entrada in xref_validada.entradas.values() {
+        if let EntradaXref::Normal { offset, .. } = entrada {
+            if intervalos_finais.contem(*offset) {
+                return Err(CnisPdfError::new(
+                    "PDF com xref apontando para dentro de payload de stream.",
+                ));
+            }
+        }
+    }
+    let mut comprimidas: Vec<(u32, u32, u16)> = Vec::new();
+    for (id, entrada) in &xref_validada.entradas {
+        if let EntradaXref::Comprimido { container, indice } = entrada {
+            comprimidas.push((*id, *container, *indice));
+        }
+    }
+    for (id, container, indice) in comprimidas {
+        let Some(EntradaXref::Normal { geracao, .. }) =
+            xref_validada.entradas.get(&container).copied()
+        else {
+            return Err(CnisPdfError::new(
+                "PDF com xref comprimida para container inválido.",
+            ));
+        };
+        if geracao != 0 {
+            return Err(CnisPdfError::new(
+                "PDF com xref comprimida para container inválido.",
+            ));
+        }
+        if !estado.objstms.contains_key(&container) {
+            estado.carregar_objstm(container, 0, &mut Vec::new())?;
+        }
+        let Some(objstm) = estado.objstms.get(&container) else {
+            return Err(CnisPdfError::new(
+                "PDF com xref comprimida para container inválido.",
+            ));
+        };
+        let Some((par_id, _)) = objstm.pares.get(indice as usize).copied() else {
+            return Err(CnisPdfError::new(
+                "PDF com xref comprimida com índice fora do ObjStm.",
+            ));
+        };
+        if par_id != id {
+            return Err(CnisPdfError::new("PDF com xref comprimida inconsistente."));
+        }
+    }
     Ok(())
 }
 
@@ -1780,5 +3095,39 @@ mod tests {
             decode_flate_limitado(&comprimido, MAX_BYTES_PDF_STREAM),
             Err(ErroDescompressao::Excedeu)
         ));
+    }
+
+    #[test]
+    fn contar_tokens_objstm_conta_como_split_whitespace_e_rejeita_nbsp() {
+        assert_eq!(contar_tokens_objstm(b"1 0 2 0 ").unwrap_or(0), 4);
+        let erro = contar_tokens_objstm("1\u{00A0}0\u{00A0}".as_bytes()).unwrap_err();
+        assert!(erro.0.contains("ObjStm"));
+        let erro = contar_tokens_objstm("1\u{2003}0\u{2003}".as_bytes()).unwrap_err();
+        assert!(erro.0.contains("ObjStm"));
+        let mut acima = Vec::new();
+        for indice in 0..(MAX_TOKENS_OBJSTM_STREAM / 2 + 1) {
+            acima.extend_from_slice(format!("{indice} 0 ").as_bytes());
+        }
+        let erro = contar_tokens_objstm(&acima).unwrap_err();
+        assert!(erro.0.contains("limite de objetos em ObjStm"));
+    }
+
+    #[test]
+    fn validar_predictor_considera_bits_menores_que_8() {
+        let ok = PredictorPdf {
+            predictor: Some(12),
+            columns: Some(8_000_000),
+            colors: Some(1),
+            bits: Some(1),
+        };
+        assert!(validar_predictor(&ok).is_ok());
+        let grande = PredictorPdf {
+            predictor: Some(12),
+            columns: Some(40_000_000),
+            colors: Some(1),
+            bits: Some(1),
+        };
+        let erro = validar_predictor(&grande).unwrap_err();
+        assert!(erro.0.contains("predictor"));
     }
 }
