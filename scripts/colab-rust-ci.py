@@ -9,10 +9,15 @@ O script:
   1. garante rustup (perfil minimal) com rustfmt, clippy e alvo
      wasm32-unknown-unknown em ~/.cargo; se o rustup já existir, não reinstala;
   2. localiza /tmp/atrium-rust; se houver /tmp/atrium-rust.bundle, extrai com
-     git clone (substituindo apenas um clone anterior limpo);
+     git clone em diretório temporário privado (substituindo apenas um clone
+     anterior limpo) e, se ATRIUM_CI_EXPECTED_REF estiver definido, aplica e
+     valida a branch/tag/commit esperado;
   3. roda `bash scripts/ci.sh` capturando cada etapa (higiene, fmt, clippy,
      test, wasm), com log completo em /tmp/atrium-rust-ci.log;
-  4. grava /tmp/atrium-rust-ci-result.json com pass/fail, duração e tails de
+  4. exige que todas as etapas obrigatórias tenham sido observadas e passado
+     (com exceções explícitas de --no-hygiene e --fast/--no-wasm) antes de
+     declarar sucesso;
+  5. grava /tmp/atrium-rust-ci-result.json com pass/fail, duração e tails de
      log limitados, e imprime um resumo em pt-BR.
 
 Não usa segredos e não acessa rede além do rustup e do registro de crates.
@@ -23,20 +28,23 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 
-REPO_DIR = Path("/tmp/atrium-rust")
-BUNDLE_PATH = Path("/tmp/atrium-rust.bundle")
-RESULT_PATH = Path("/tmp/atrium-rust-ci-result.json")
-FULL_LOG_PATH = Path("/tmp/atrium-rust-ci.log")
-DEFAULT_TARGET_DIR = "/tmp/atrium-rust-target"
+TMP_ROOT = Path(os.environ.get("ATRIUM_CI_TMP_ROOT", "/tmp"))
+REPO_DIR = TMP_ROOT / "atrium-rust"
+BUNDLE_PATH = TMP_ROOT / "atrium-rust.bundle"
+RESULT_PATH = TMP_ROOT / "atrium-rust-ci-result.json"
+FULL_LOG_PATH = TMP_ROOT / "atrium-rust-ci.log"
+DEFAULT_TARGET_DIR = str(TMP_ROOT / "atrium-rust-target")
 
 MAX_TAIL_CHARS = 4000
 MAX_OVERALL_TAIL_CHARS = 8000
@@ -95,12 +103,54 @@ def build_env() -> dict[str, str]:
     return env
 
 
+def open_safe_output(path: Path, *, binary: bool = False):
+    """Abre um arquivo para escrita recusando symlinks no caminho final."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags, 0o600)
+    except OSError as exc:
+        raise RuntimeError(
+            f"não foi possível abrir {path} com segurança: {exc}"
+        ) from exc
+    if binary:
+        return os.fdopen(fd, "wb")
+    return os.fdopen(fd, "w", encoding="utf-8", errors="replace")
+
+
+def write_text_atomic(path: Path, content: str) -> None:
+    """Grava texto via arquivo temporário + os.replace (não segue symlink no destino)."""
+    fd = -1
+    tmp_name: str | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{path.name}.", dir=str(path.parent)
+        )
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+        tmp_name = None
+    finally:
+        if fd != -1:
+            os.close(fd)
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+
+
 def download_file(url: str, destination: Path, timeout: float = 120.0) -> None:
     request = urllib.request.Request(
         url, headers={"User-Agent": "atrium-rust-ci/1.0"}
     )
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
     with urllib.request.urlopen(request, timeout=timeout) as response:
-        with destination.open("wb") as handle:
+        fd = os.open(destination, flags, 0o600)
+        with os.fdopen(fd, "wb") as handle:
             shutil.copyfileobj(response, handle)
 
 
@@ -129,7 +179,7 @@ def run_setup(
     return result
 
 
-def ensure_rust(env: dict[str, str]) -> None:
+def ensure_rust(env: dict[str, str], workdir: Path) -> None:
     home = Path.home()
     cargo_bin_dir = home / ".cargo" / "bin"
     rustup_path = shutil.which("rustup", path=env["PATH"])
@@ -145,7 +195,7 @@ def ensure_rust(env: dict[str, str]) -> None:
             "(minimal + rustfmt + clippy + wasm32-unknown-unknown)...",
             flush=True,
         )
-        init_script = Path("/tmp/atrium-rustup-init.sh")
+        init_script = workdir / "rustup-init.sh"
         download_file("https://sh.rustup.rs", init_script)
         try:
             run_setup(
@@ -237,9 +287,7 @@ def ensure_rust(env: dict[str, str]) -> None:
         capture_output=True,
         check=False,
     )
-    installed_targets = (
-        targets.stdout.split() if targets.returncode == 0 else []
-    )
+    installed_targets = targets.stdout.split() if targets.returncode == 0 else []
     if "wasm32-unknown-unknown" not in installed_targets:
         run_setup(
             [rustup_path, "target", "add", "wasm32-unknown-unknown"],
@@ -249,13 +297,88 @@ def ensure_rust(env: dict[str, str]) -> None:
         )
 
 
-def ensure_repo(env: dict[str, str]) -> Path:
+def apply_expected_ref(
+    repo: Path,
+    expected_ref: str,
+    env: dict[str, str],
+    *,
+    allow_checkout: bool,
+) -> None:
+    if not expected_ref:
+        return
+    if any(ch.isspace() for ch in expected_ref) or expected_ref.startswith("-"):
+        raise RuntimeError(f"ref esperada inválida: {expected_ref!r}")
+
+    if allow_checkout:
+        checkout = subprocess.run(
+            ["git", "-C", str(repo), "checkout", "--quiet", expected_ref],
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if checkout.returncode != 0:
+            raise RuntimeError(
+                f"não foi possível aplicar a ref esperada '{expected_ref}' no clone "
+                f"do bundle: {checkout.stderr.strip()}"
+            )
+
+    resolved = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "rev-parse",
+            "--verify",
+            f"{expected_ref}^{{commit}}",
+        ],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    head = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if resolved.returncode != 0 or head.returncode != 0:
+        raise RuntimeError(
+            f"não foi possível validar a ref esperada '{expected_ref}' no repositório."
+        )
+    expected_commit = resolved.stdout.strip()
+    actual_commit = head.stdout.strip()
+    if expected_commit != actual_commit:
+        raise RuntimeError(
+            f"HEAD {actual_commit} difere da ref esperada '{expected_ref}' "
+            f"({expected_commit})."
+        )
+
+
+def ensure_repo(
+    env: dict[str, str],
+    workdir: Path,
+    expected_ref: str,
+) -> Path:
     if shutil.which("git", path=env["PATH"]) is None:
         raise RuntimeError("git não encontrado na VM do Colab.")
 
     repo = REPO_DIR
+    if BUNDLE_PATH.is_symlink():
+        raise RuntimeError(
+            f"o bundle em {BUNDLE_PATH} é um symlink; recusei usá-lo por segurança."
+        )
+    if repo.is_symlink():
+        raise RuntimeError(
+            f"{repo} é um symlink; recusei usar ou remover esse caminho."
+        )
+
     if BUNDLE_PATH.is_file():
         if repo.exists():
+            if not repo.is_dir():
+                raise RuntimeError(f"{repo} existe e não é um diretório.")
             if (repo / ".git").exists():
                 status = subprocess.run(
                     ["git", "-C", str(repo), "status", "--porcelain"],
@@ -273,30 +396,54 @@ def ensure_repo(env: dict[str, str]) -> Path:
                         f"{repo} tem alterações locais não commitadas; "
                         "recusei sobrescrever o clone existente."
                     )
-                print(
-                    f"[colab-ci] Removendo clone anterior limpo em {repo} para "
-                    f"extrair o bundle atualizado de {BUNDLE_PATH}.",
-                    flush=True,
-                )
-                shutil.rmtree(repo)
             elif any(repo.iterdir()):
                 raise RuntimeError(
                     f"{repo} existe e não é um repositório git; "
                     "remova-o manualmente para permitir o clone do bundle."
                 )
-            else:
-                repo.rmdir()
 
-        print(
-            f"[colab-ci] Extraindo {BUNDLE_PATH} com git clone em {repo}...",
-            flush=True,
+        staging_parent = Path(
+            tempfile.mkdtemp(prefix="staged-", dir=str(workdir))
         )
-        run_setup(
-            ["git", "clone", "--quiet", str(BUNDLE_PATH), str(repo)],
-            env,
-            timeout=300.0,
-            label="git clone do bundle",
-        )
+        staged_repo = staging_parent / "repo"
+        try:
+            print(
+                f"[colab-ci] Extraindo {BUNDLE_PATH} com git clone em diretório "
+                f"temporário privado...",
+                flush=True,
+            )
+            run_setup(
+                ["git", "clone", "--quiet", str(BUNDLE_PATH), str(staged_repo)],
+                env,
+                timeout=300.0,
+                label="git clone do bundle",
+            )
+            if not (staged_repo / ".git").exists():
+                raise RuntimeError("falha ao clonar o bundle em diretório temporário.")
+
+            if expected_ref:
+                print(
+                    f"[colab-ci] Aplicando ref esperada '{expected_ref}'...",
+                    flush=True,
+                )
+                apply_expected_ref(
+                    staged_repo, expected_ref, env, allow_checkout=True
+                )
+
+            if repo.exists():
+                if (repo / ".git").exists():
+                    print(
+                        f"[colab-ci] Removendo clone anterior limpo em {repo} para "
+                        "instalar o clone atualizado.",
+                        flush=True,
+                    )
+                    shutil.rmtree(repo)
+                else:
+                    repo.rmdir()
+            staged_repo.rename(repo)
+        finally:
+            shutil.rmtree(staging_parent, ignore_errors=True)
+
         if not (repo / ".git").exists():
             raise RuntimeError(f"falha ao clonar o bundle em {repo}.")
         return repo
@@ -307,6 +454,7 @@ def ensure_repo(env: dict[str, str]) -> Path:
             "(bundle ausente; sem re-clone).",
             flush=True,
         )
+        apply_expected_ref(repo, expected_ref, env, allow_checkout=False)
         return repo
 
     raise RuntimeError(
@@ -339,9 +487,10 @@ def run_ci(
     env: dict[str, str],
     result: dict,
     ci_args: list[str],
+    log_path: Path,
 ) -> int:
     command = ["bash", "scripts/ci.sh", *ci_args]
-    result["command"] = " ".join(command)
+    result["command"] = shlex.join(command)
 
     stage_state: dict[str, dict] = {}
     stage_order = list(STAGE_ORDER)
@@ -405,7 +554,7 @@ def run_ci(
 
     print(f"[colab-ci] Rodando: {' '.join(command)}", flush=True)
 
-    with FULL_LOG_PATH.open("w", encoding="utf-8", errors="replace") as full_log:
+    with open_safe_output(log_path) as full_log:
         process = subprocess.Popen(
             command,
             cwd=repo,
@@ -442,38 +591,93 @@ def run_ci(
             end_time,
         )
     elif not saw_marker:
+        failure_code = return_code if return_code != 0 else 1
         stage_state["ci"] = {
             "name": "ci",
-            "label": " ".join(command),
-            "status": "pass" if return_code == 0 else "fail",
-            "exit_code": 0 if return_code == 0 else return_code,
+            "label": shlex.join(command),
+            "status": "fail",
+            "exit_code": failure_code,
             "duration_seconds": round(max(0.0, end_time - total_started), 3),
             "log_tail": overall.get(),
+            "reason": "nenhuma etapa com marcador foi observada",
         }
         stage_order.append("ci")
 
     for name in STAGE_ORDER:
         entry = stage_state[name]
         if entry["status"] == "skipped":
-            if name == "wasm" and (
+            if name == "higiene" and "--no-hygiene" in ci_args:
+                entry["reason"] = "pulada por --no-hygiene"
+            elif name == "wasm" and (
                 "--fast" in ci_args or "--no-wasm" in ci_args
             ):
                 entry["reason"] = "pulada por --fast/--no-wasm"
+            elif not saw_marker:
+                entry["reason"] = "não executada (marcadores ausentes)"
             elif return_code != 0:
                 entry["reason"] = "não alcançada (etapa anterior falhou)"
 
     result["stages"] = [stage_state[name] for name in stage_order]
     result["log_tail"] = overall.get()
-    result["exit_code"] = return_code
-    result["ok"] = return_code == 0
-    return return_code
+
+    if not saw_marker:
+        failure_code = return_code if return_code != 0 else 1
+        result["ok"] = False
+        result["exit_code"] = failure_code
+        if return_code != 0:
+            result["error"] = (
+                f"ci.sh terminou com código {return_code} sem imprimir "
+                "marcadores de etapa."
+            )
+        else:
+            result["error"] = "nenhuma etapa da CI foi observada (marcadores ausentes)."
+        return failure_code
+
+    expected_stages: list[str] = []
+    if "--no-hygiene" not in ci_args:
+        expected_stages.append("higiene")
+    expected_stages.extend(["fmt", "clippy", "test"])
+    if "--fast" not in ci_args and "--no-wasm" not in ci_args:
+        expected_stages.append("wasm")
+
+    if return_code != 0:
+        result["ok"] = False
+        result["exit_code"] = return_code
+        return return_code
+
+    unknown_stages = [name for name in stage_order if name not in STAGE_ORDER]
+    missing_stages = [
+        name
+        for name in expected_stages
+        if stage_state[name]["status"] != "pass"
+    ]
+
+    if unknown_stages or missing_stages:
+        failure_code = 1
+        result["ok"] = False
+        result["exit_code"] = failure_code
+        parts = []
+        if unknown_stages:
+            parts.append(
+                "marcadores de etapa desconhecidos: " + ", ".join(unknown_stages)
+            )
+        if missing_stages:
+            parts.append(
+                "etapas obrigatórias não concluídas: " + ", ".join(missing_stages)
+            )
+        result["error"] = "; ".join(parts) + "."
+        return failure_code
+
+    result["ok"] = True
+    result["exit_code"] = 0
+    return 0
 
 
 def write_result(result: dict) -> None:
     try:
-        RESULT_PATH.write_text(
+        write_text_atomic(
+            RESULT_PATH,
             json.dumps(result, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
         )
     except OSError as exc:
         print(f"[colab-ci] ERRO ao gravar {RESULT_PATH}: {exc}", file=sys.stderr)
@@ -484,6 +688,8 @@ def print_summary(result: dict) -> None:
     print("")
     print("=== Resumo da CI atrium-rust (Colab) ===")
     print(f"Commit: {result.get('commit') or '?'} (branch {result.get('branch') or '?'})")
+    if result.get("expected_ref"):
+        print(f"Ref esperada: {result.get('expected_ref')}")
     print(f"Comando: {result.get('command') or '?'}")
     print(f"Resultado geral: {status_label}")
     print(f"Duração total: {float(result.get('duration_seconds') or 0.0):.2f}s")
@@ -520,6 +726,8 @@ def main() -> int:
         "repo": str(REPO_DIR),
         "commit": None,
         "branch": None,
+        "expected_ref": None,
+        "ref_validated": False,
         "command": None,
         "workspace_target_dir": None,
         "stages": [
@@ -540,27 +748,35 @@ def main() -> int:
     }
     exit_code = 1
     passed_ci_args = os.environ.get("ATRIUM_CI_ARGS", "").strip()
-    ci_args = passed_ci_args.split() if passed_ci_args else []
+    ci_args = shlex.split(passed_ci_args) if passed_ci_args else []
+    expected_ref = os.environ.get("ATRIUM_CI_EXPECTED_REF", "").strip()
+    result["expected_ref"] = expected_ref or None
+    workdir: Path | None = None
 
     try:
+        TMP_ROOT.mkdir(parents=True, exist_ok=True)
+        workdir = Path(tempfile.mkdtemp(prefix="atrium-rust-ci-", dir=str(TMP_ROOT)))
+        os.chmod(workdir, 0o700)
         env = build_env()
         result["workspace_target_dir"] = env.get("CARGO_TARGET_DIR")
         print(
             f"[colab-ci] Início: {started_at} | destino cargo: "
-            f"{env.get('CARGO_TARGET_DIR')}",
+            f"{env.get('CARGO_TARGET_DIR')} | diretório privado: {workdir}",
             flush=True,
         )
-        ensure_rust(env)
-        repo = ensure_repo(env)
+        ensure_rust(env, workdir)
+        repo = ensure_repo(env, workdir, expected_ref)
         commit, branch = git_info(repo, env)
         result["commit"] = commit
         result["branch"] = branch
+        if expected_ref:
+            result["ref_validated"] = True
         print(
             f"[colab-ci] Repositório: {repo} | commit {commit or '?'} "
             f"(branch {branch or '?'})",
             flush=True,
         )
-        exit_code = run_ci(repo, env, result, ci_args)
+        exit_code = run_ci(repo, env, result, ci_args, workdir / "ci.log")
     except Exception as exc:  # noqa: BLE001 - precisamos registrar qualquer falha no JSON
         exit_code = 1
         result["ok"] = False
@@ -570,7 +786,24 @@ def main() -> int:
             if stage.get("status") == "skipped":
                 stage["reason"] = "não executada (erro antes da CI)"
         print(f"[colab-ci] ERRO: {exc}", flush=True)
+        if workdir is not None:
+            try:
+                with (workdir / "ci.log").open("a", encoding="utf-8") as handle:
+                    handle.write(f"\n[colab-ci] ERRO antes da CI: {exc}\n")
+            except OSError:
+                pass
     finally:
+        if workdir is not None:
+            log_file = workdir / "ci.log"
+            if log_file.is_file():
+                try:
+                    os.replace(log_file, FULL_LOG_PATH)
+                except OSError as exc:
+                    print(
+                        f"[colab-ci] ERRO ao publicar log em {FULL_LOG_PATH}: {exc}",
+                        file=sys.stderr,
+                    )
+            shutil.rmtree(workdir, ignore_errors=True)
         result["finished_at"] = now_iso()
         result["duration_seconds"] = round(
             max(0.0, time.monotonic() - started_monotonic), 3
