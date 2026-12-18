@@ -12,3 +12,34 @@ workspace = true
 
 [lib]
 crate-type = ["cdylib", "rlib"]
+
+# Dependências do cliente HTTP/JSON (puras, sem compilador C).
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Stack escolhida: wasm-bindgen + web-sys puro, sem framework de UI.
+# Leptos/Yew/Dioxus trariam macros e dependências extras sem ganho para este
+# escopo; a renderização é uma função pura estado -> HTML testável no host,
+# e o wasm apenas aplica o HTML e delega eventos. Sem Node/JS no produto.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "Document",
+    "Window",
+    "Element",
+    "HtmlElement",
+    "Event",
+    "EventTarget",
+    "KeyboardEvent",
+    "HtmlInputElement",
+    "HtmlSelectElement",
+    "Storage",
+    "Response",
+    "Request",
+    "RequestInit",
+    "RequestMode",
+    "RequestCredentials",
+] }
