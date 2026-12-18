@@ -6,9 +6,13 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   rust:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -16,5 +20,10 @@ jobs:
           components: rustfmt, clippy
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
+      - name: Validar scripts de CI/QA
+        run: |
+          bash -n scripts/ci.sh scripts/check-hygiene.sh scripts/run-colab-rust-ci.sh scripts/test-ci-scripts.sh
+          PYTHONPYCACHEPREFIX="$(mktemp -d)" python3 -m py_compile scripts/colab-rust-ci.py
+          bash scripts/test-ci-scripts.sh
       - name: Verificação completa
         run: bash scripts/ci.sh
