@@ -156,6 +156,129 @@ fn build_scrypt_pfx(cost_n: u64, block_r: u64, parallelism_p: u64) -> Vec<u8> {
     der_seq(&[der_int(3), auth_safe])
 }
 
+fn build_scrypt_enc_alg(cost_n: u64, block_r: u64, parallelism_p: u64) -> Vec<u8> {
+    let oid_pbes2 = der_oid(&[1, 2, 840, 113549, 1, 5, 13]);
+    let oid_scrypt = der_oid(&[1, 3, 6, 1, 4, 1, 11591, 4, 11]);
+    let oid_aes256_cbc = der_oid(&[2, 16, 840, 1, 101, 3, 4, 1, 42]);
+    let scrypt_params = der_seq(&[
+        der_octet(&[1, 2, 3, 4, 5, 6, 7, 8]),
+        der_int(cost_n),
+        der_int(block_r),
+        der_int(parallelism_p),
+    ]);
+    let kdf_alg = der_seq(&[oid_scrypt, scrypt_params]);
+    let enc_alg = der_seq(&[oid_aes256_cbc, der_octet(&[0u8; 16])]);
+    let pbes2_params = der_seq(&[kdf_alg, enc_alg]);
+    der_seq(&[oid_pbes2, pbes2_params])
+}
+
+fn build_pbkdf2_enc_alg(iterations: u64) -> Vec<u8> {
+    let oid_pbes2 = der_oid(&[1, 2, 840, 113549, 1, 5, 13]);
+    let oid_pbkdf2 = der_oid(&[1, 2, 840, 113549, 1, 5, 12]);
+    let oid_hmac_sha256 = der_oid(&[1, 2, 840, 113549, 2, 9]);
+    let oid_aes256_cbc = der_oid(&[2, 16, 840, 1, 101, 3, 4, 1, 42]);
+    let prf = der_seq(&[oid_hmac_sha256, der_tlv(0x05, &[])]);
+    let pbkdf2_params = der_seq(&[
+        der_octet(&[1, 2, 3, 4, 5, 6, 7, 8]),
+        der_int(iterations),
+        prf,
+    ]);
+    let kdf_alg = der_seq(&[oid_pbkdf2, pbkdf2_params]);
+    let enc_alg = der_seq(&[oid_aes256_cbc, der_octet(&[0u8; 16])]);
+    let pbes2_params = der_seq(&[kdf_alg, enc_alg]);
+    der_seq(&[oid_pbes2, pbes2_params])
+}
+
+fn wrap_in_encrypted_data_pfx(safe_contents_der: &[u8], password: &str) -> Vec<u8> {
+    let oid_data = der_oid(&[1, 2, 840, 113549, 1, 7, 1]);
+    let oid_enc_data = der_oid(&[1, 2, 840, 113549, 1, 7, 6]);
+    let oid_pbes2 = der_oid(&[1, 2, 840, 113549, 1, 5, 13]);
+    let params = pkcs5::pbes2::Parameters::generate_pbkdf2_sha256_aes256cbc(
+        1,
+        &[1, 2, 3, 4, 5, 6, 7, 8],
+        [0u8; 16],
+    )
+    .expect("pbes2 params");
+    let ciphertext = params
+        .encrypt(password.as_bytes(), safe_contents_der)
+        .expect("encrypt safe contents");
+    let content_enc_alg = der_seq(&[oid_pbes2, params.to_der().expect("params der")]);
+    let eci = der_seq(&[
+        oid_data.clone(),
+        content_enc_alg,
+        der_tlv(0x80, &ciphertext),
+    ]);
+    let enc_data = der_seq(&[der_int(0), eci]);
+    let safe = der_seq(&[oid_enc_data, der_ctx0(&enc_data)]);
+    let auth_safe_content = der_octet(&der_seq(&[safe]));
+    let auth_safe = der_seq(&[oid_data, der_ctx0(&auth_safe_content)]);
+    der_seq(&[der_int(3), auth_safe])
+}
+
+fn build_nested_scrypt_shrouded_key_pfx(
+    cost_n: u64,
+    block_r: u64,
+    parallelism_p: u64,
+    password: &str,
+) -> Vec<u8> {
+    let oid_shrouded = der_oid(&[1, 2, 840, 113549, 1, 12, 10, 1, 2]);
+    let epki = der_seq(&[
+        build_scrypt_enc_alg(cost_n, block_r, parallelism_p),
+        der_octet(&[0u8; 16]),
+    ]);
+    let bag = der_seq(&[oid_shrouded, der_ctx0(&epki)]);
+    let safe_contents = der_seq(&[bag]);
+    wrap_in_encrypted_data_pfx(&safe_contents, password)
+}
+
+fn build_nested_safe_contents_scrypt_pfx(
+    cost_n: u64,
+    block_r: u64,
+    parallelism_p: u64,
+    password: &str,
+) -> Vec<u8> {
+    let oid_shrouded = der_oid(&[1, 2, 840, 113549, 1, 12, 10, 1, 2]);
+    let oid_safe_contents_bag = der_oid(&[1, 2, 840, 113549, 1, 12, 10, 1, 6]);
+    let epki = der_seq(&[
+        build_scrypt_enc_alg(cost_n, block_r, parallelism_p),
+        der_octet(&[0u8; 16]),
+    ]);
+    let inner_bag = der_seq(&[oid_shrouded, der_ctx0(&epki)]);
+    let inner_sc = der_seq(&[inner_bag]);
+    let outer_bag = der_seq(&[oid_safe_contents_bag, der_ctx0(&inner_sc)]);
+    let outer_sc = der_seq(&[outer_bag]);
+    wrap_in_encrypted_data_pfx(&outer_sc, password)
+}
+
+fn build_nested_secret_bags_pbkdf2_pfx(
+    bag_count: usize,
+    iterations: u64,
+    password: &str,
+) -> Vec<u8> {
+    let oid_secret_bag = der_oid(&[1, 2, 840, 113549, 1, 12, 10, 1, 5]);
+    let oid_shrouded = der_oid(&[1, 2, 840, 113549, 1, 12, 10, 1, 2]);
+    let epki = der_seq(&[build_pbkdf2_enc_alg(iterations), der_octet(&[0u8; 16])]);
+    let secret_bag_val = der_seq(&[oid_shrouded, der_ctx0(&der_octet(&epki))]);
+    let bag = der_seq(&[oid_secret_bag, der_ctx0(&secret_bag_val)]);
+    let safe_contents = der_seq(&vec![bag; bag_count]);
+    wrap_in_encrypted_data_pfx(&safe_contents, password)
+}
+
+fn build_empty_password_zero_len_pfx_excess_iters(iterations: u64) -> Vec<u8> {
+    let oid_data = der_oid(&[1, 2, 840, 113549, 1, 7, 1]);
+    let oid_enc_data = der_oid(&[1, 2, 840, 113549, 1, 7, 6]);
+    let eci = der_seq(&[
+        oid_data.clone(),
+        build_pbkdf2_enc_alg(iterations),
+        der_tlv(0x80, &[0u8; 16]),
+    ]);
+    let enc_data = der_seq(&[der_int(0), eci]);
+    let safe = der_seq(&[oid_enc_data, der_ctx0(&enc_data)]);
+    let auth_safe_content = der_octet(&der_seq(&[safe]));
+    let auth_safe = der_seq(&[oid_data, der_ctx0(&auth_safe_content)]);
+    der_seq(&[der_int(3), auth_safe])
+}
+
 fn build_multibag_pbkdf2_pfx(bag_count: usize, iterations_per_bag: u64) -> Vec<u8> {
     let oid_data = der_oid(&[1, 2, 840, 113549, 1, 7, 1]);
     let oid_enc_data = der_oid(&[1, 2, 840, 113549, 1, 7, 6]);
@@ -649,6 +772,12 @@ fn b2_bloqueia_percent_encoding_tokens_novos_hidden_e_post_totp_fora_allowlist()
         "https://eproc1g.tjrs.jus.br/eproc/controlador.php?acao=citacao_abrir",
         "https://eproc1g.tjrs.jus.br/eproc/controlador.php?acao=documento_incluir",
         "https://eproc1g.tjrs.jus.br/eproc/controlador.php?acao=manifestacao_enviar",
+        "https://eproc1g.tjrs.jus.br/eproc/controlador.php?x=%FF&acao=ci%C3%AAncia",
+        "https://eproc1g.tjrs.jus.br/eproc/controlador.php?acao=intima%C3%A7%C3%A3o&x=%FF",
+        "https://eproc1g.tjrs.jus.br/eproc/controlador.php?nome=Jos%E9&acao=ci%C3%AAncia",
+        "https://eproc1g.tjrs.jus.br/eproc/controlador.php?acao=cie%CC%82ncia",
+        "https://eproc1g.tjrs.jus.br/eproc/controlador.php?acao=lancar+movimento",
+        "https://eproc1g.tjrs.jus.br/eproc/controlador.php?acao=lancar%20movimento",
     ] {
         assert!(
             ensure_eproc_read_only_url(url).is_err(),
@@ -774,8 +903,112 @@ fn b3_helper_ulimit() {
     let now = now_unix_secs();
     let pfx_512 = build_scrypt_pfx(1 << 19, 8, 1);
     let pfx_1g = build_scrypt_pfx(1 << 20, 8, 1);
-    assert!(inspect_a1_pfx(&pfx_512, "pw", now).is_err());
-    assert!(load_a1_identity(&pfx_1g, "pw", now).is_err());
+    let pfx_r_huge = build_scrypt_pfx(8, 65535, 4);
+    let nested_512 = build_nested_scrypt_shrouded_key_pfx(1 << 19, 8, 1, "pw");
+    let nested_1g = build_nested_scrypt_shrouded_key_pfx(1 << 20, 8, 1, "pw");
+    let nested_sc_1g = build_nested_safe_contents_scrypt_pfx(1 << 20, 8, 1, "pw");
+    let nested_secret_pbkdf2 = build_nested_secret_bags_pbkdf2_pfx(5, 1_000_000, "pw");
+    assert_eq!(
+        inspect_a1_pfx(&pfx_512, "pw", now).unwrap_err().kind,
+        A1ErrorKind::UnsupportedAlgorithm
+    );
+    assert_eq!(
+        load_a1_identity(&pfx_1g, "pw", now).unwrap_err().kind,
+        A1ErrorKind::UnsupportedAlgorithm
+    );
+    assert_eq!(
+        inspect_a1_pfx(&pfx_r_huge, "pw", now).unwrap_err().kind,
+        A1ErrorKind::UnsupportedAlgorithm
+    );
+    assert_eq!(
+        inspect_a1_pfx(&nested_512, "pw", now).unwrap_err().kind,
+        A1ErrorKind::UnsupportedAlgorithm
+    );
+    assert_eq!(
+        load_a1_identity(&nested_1g, "pw", now).unwrap_err().kind,
+        A1ErrorKind::UnsupportedAlgorithm
+    );
+    assert_eq!(
+        inspect_a1_pfx(&nested_sc_1g, "pw", now).unwrap_err().kind,
+        A1ErrorKind::UnsupportedAlgorithm
+    );
+    // SecretBags são ignorados sem rodar KDF, logo retorna MissingPrivateKey imediatamente.
+    let t_sb = Instant::now();
+    assert_eq!(
+        inspect_a1_pfx(&nested_secret_pbkdf2, "pw", now)
+            .unwrap_err()
+            .kind,
+        A1ErrorKind::MissingPrivateKey
+    );
+    assert!(t_sb.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn b_r2_1_subprocesso_ulimit_1000m_e_senha_vazia_2x_e_sr2_1_redirect() {
+    let exe = std::env::current_exe().expect("executável de teste");
+    let status = Command::new("sh")
+        .arg("-c")
+        .arg("ulimit -v 1000000 && exec \"$1\" b3_helper_ulimit --ignored --exact")
+        .arg("sh")
+        .arg(exe)
+        .status()
+        .expect("executar subprocesso com ulimit 1000m");
+    assert!(
+        status.success(),
+        "subprocesso com ulimit -v 1000000 falhou (exit={:?})",
+        status.code()
+    );
+
+    // S-R2-2: senha vazia cobra orçamento 2x antes do fallback ZeroLength
+    let empty_pw_pfx = build_empty_password_zero_len_pfx_excess_iters(700_000);
+    assert_eq!(
+        inspect_a1_pfx(&empty_pw_pfx, "", now_unix_secs())
+            .unwrap_err()
+            .kind,
+        A1ErrorKind::UnsupportedAlgorithm
+    );
+
+    // S-R2-1: Location relativo sem `?` não herda query anterior (RFC 3986 §5.2.2)
+    let pki = generate_pki();
+    let id = Arc::new(load_a1_identity(&pki.client_pfx, &pki.password, now_unix_secs()).unwrap());
+    let mut cfg = ConcreteHttpConfig::default()
+        .with_allowlist(["127.0.0.1"])
+        .with_a1_identity(id)
+        .with_custom_root_certs_for_tests(vec![pki.ca_der.clone()]);
+    cfg.max_retries = 0;
+    cfg.total_timeout = Duration::from_secs(5);
+    let client = ConcreteHttpClient::try_new(cfg).unwrap();
+    let server = LocalMtlsServer::start(
+        &pki,
+        vec![
+            LocalResp::new(302, "").header("Location", "controlador.php"),
+            LocalResp::new(
+                200,
+                "<html><body>Painel do Advogado - Sair do sistema</body></html>",
+            ),
+        ],
+    );
+    let mut jar = CookieJar::new();
+    let opts = EprocTjrsDiagnosticOptions {
+        start_url: Some(format!(
+            "{}externo_controlador.php?acao=SSO/login",
+            server.base_url()
+        )),
+        allow_loopback_http_test: true,
+        ..Default::default()
+    };
+    let out = diagnose_eproc_tjrs_read_only(&client, &mut jar, &opts).unwrap();
+    assert_eq!(out.status, EprocDiagnosticStatus::SessionValid);
+    assert_eq!(
+        server.targets(),
+        vec![
+            (
+                "GET".to_string(),
+                "/eproc/externo_controlador.php?acao=SSO/login".to_string()
+            ),
+            ("GET".to_string(), "/eproc/controlador.php".to_string()),
+        ]
+    );
 }
 
 // ---------------------------------------------------------------------

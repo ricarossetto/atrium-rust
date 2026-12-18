@@ -2,23 +2,34 @@
 //!
 //! Valida senha, integridade do envelope PKCS#12, presença e compatibilidade
 //! criptográfica entre chave privada e certificado folha, e vigência contra
-//! relógio UTC injetado. Usa apenas crates pure-Rust (`p12-keystore`,
-//! `x509-cert`, `sha2`, `zeroize`, `rustls-rustcrypto`), sem OpenSSL, C, `ring`
-//! nem `aws-lc`.
+//! relógio UTC injetado. Usa apenas crates pure-Rust (`x509-cert`, `der`,
+//! `pkcs12`, `pkcs5`, `cbc`, `des`, `rc2`, `hmac`, `sha1`, `sha2`, `zeroize`,
+//! `rustls-rustcrypto`), sem OpenSSL, C, `ring`, `aws-lc` nem `rayon`.
+//!
+//! O envelope PKCS#12 é decodificado diretamente sob um único orçamento
+//! cumulativo (`PfxBudget`) aplicado recursivamente a `macData`, seções
+//! `EncryptedData`, `ShroudedKeyBag` e `SafeContentsBag`, evitando qualquer
+//! alocação `scrypt` abusiva ou amplificação de CPU via bags aninhados.
 //!
 //! Nenhum segredo (senha, chave privada ou bytes brutos do PFX) é exposto em
 //! `Debug`, `Display`, `Serialize` ou mensagens de erro.
 
 use std::fmt;
 
-use p12_keystore::{error::Error as P12Error, Pkcs12Archive};
+use cbc::cipher::{block_padding::Pkcs7, BlockCipherDecrypt, BlockModeDecrypt, KeyInit, KeyIvInit};
+use der::oid::ObjectIdentifier;
+use der::{Decode, Encode};
+use des::TdesEde3;
+use hmac::Mac;
+use pkcs12::kdf::{self, Pkcs12KeyType};
+use pkcs5::pbes2;
+use rc2::Rc2;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::sign::SigningKey;
 use rustls::SignatureScheme;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-use x509_cert::der::oid::ObjectIdentifier;
-use x509_cert::der::{Decode, Encode};
+use sha1::Sha1;
+use sha2::{Digest, Sha224, Sha256, Sha384, Sha512, Sha512_224, Sha512_256};
 use x509_cert::ext::pkix::BasicConstraints;
 use x509_cert::name::Name;
 use x509_cert::time::Time;
@@ -33,8 +44,8 @@ use crate::text::collapse_whitespace;
 /// Limite máximo aceito para um arquivo PFX/PKCS#12 A1 em memória (1 MiB).
 pub const A1_MAX_PFX_BYTES: usize = 1024 * 1024;
 
-/// Limites estruturais e de custo KDF/MAC aplicados na pré-validação DER antes
-/// de delegar qualquer arquivo PFX/PKCS#12 ao `p12-keystore`.
+/// Limites estruturais e de custo KDF/MAC aplicados recursivamente durante a
+/// decodificação direta de envelopes PFX/PKCS#12.
 const A1_MAX_PFX_SAFES: usize = 16;
 const A1_MAX_PFX_BAGS: usize = 32;
 const A1_MAX_PFX_KEYS: usize = 8;
@@ -43,6 +54,7 @@ const A1_MAX_PFX_SECRETS: usize = 8;
 const A1_MAX_KDF_ITERATIONS_PER_ENTRY: u64 = 1_000_000;
 const A1_MAX_TOTAL_KDF_ITERATIONS: u64 = 1_200_000;
 const A1_MAX_SCRYPT_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
+const A1_MAX_SCRYPT_BLOCK_SIZE: u64 = 64;
 const A1_MAX_SCRYPT_PARALLELISM: u64 = 4;
 const A1_MAX_SCRYPT_ENTRIES: usize = 4;
 const A1_MAX_KEY_MATCH_ATTEMPTS: usize = 32;
@@ -51,7 +63,7 @@ const A1_MAX_DER_DEPTH: usize = 8;
 /// Profundidade máxima da cadeia de certificados montada a partir do PFX.
 const A1_MAX_CHAIN_LEN: usize = 16;
 
-// OIDs PKCS#12 / PKCS#7 / PKCS#5 / digest usados na pré-validação DER.
+// OIDs PKCS#12 / PKCS#7 / PKCS#5 / PKCS#9 / digest usados no decodificador orçado.
 const OID_DATA: &str = "1.2.840.113549.1.7.1";
 const OID_ENCRYPTED_DATA: &str = "1.2.840.113549.1.7.6";
 const OID_PBKDF2: &str = "1.2.840.113549.1.5.12";
@@ -63,6 +75,9 @@ const OID_KEY_BAG: &str = "1.2.840.113549.1.12.10.1.1";
 const OID_SHROUDED_KEY_BAG: &str = "1.2.840.113549.1.12.10.1.2";
 const OID_CERT_BAG: &str = "1.2.840.113549.1.12.10.1.3";
 const OID_SECRET_BAG: &str = "1.2.840.113549.1.12.10.1.5";
+const OID_SAFE_CONTENTS_BAG: &str = "1.2.840.113549.1.12.10.1.6";
+const OID_LOCAL_KEY_ID: &str = "1.2.840.113549.1.9.21";
+const OID_CERT_TYPE_X509: &str = "1.2.840.113549.1.9.22.1";
 const OID_SHA1: &str = "1.3.14.3.2.26";
 const OID_SHA224: &str = "2.16.840.1.101.3.4.2.4";
 const OID_SHA256: &str = "2.16.840.1.101.3.4.2.1";
@@ -260,9 +275,9 @@ impl A1Identity {
     }
 
     pub(crate) fn rustls_private_key(&self) -> PrivateKeyDer<'static> {
-        // Limitação upstream: `rustls::pki_types::PrivatePkcs8KeyDer<'static>` e
-        // `p12_keystore::PrivateKey` não implementam `ZeroizeOnDrop`/`Drop`.
-        // A cópia persistente em `A1Identity` permanece em `Zeroizing<Vec<u8>>`.
+        // Limitação upstream: `rustls::pki_types::PrivatePkcs8KeyDer<'static>` não
+        // implementa `ZeroizeOnDrop`/`Drop`. A cópia persistente em `A1Identity`
+        // e todo o caminho de decodificação PKCS#12 usam `Zeroizing<Vec<u8>>`.
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
             self.private_key_pkcs8_der.to_vec(),
         ))
@@ -406,20 +421,12 @@ fn parse_and_match_a1_pfx(
         ));
     }
 
-    // Pré-validação DER estrita antes de qualquer alocação/derivação KDF no `p12-keystore`:
-    // bloqueia scrypt abusivo (OOM SIGABRT), PBKDF2/PBES1 excessivos e explosão de bags.
-    prevalidate_pkcs12_envelope(pfx_bytes, &secrets)?;
+    // Decodificação PKCS#12 direta em memória sob orçamento cumulativo único (`PfxBudget`):
+    // valida e cobra recursivamente `macData`, `EncryptedData`, `ShroudedKeyBag` e
+    // `SafeContentsBag` antes de qualquer derivação KDF (`scrypt`/`PBKDF2`/`PBES1`),
+    // mantendo chaves privadas sempre em `Zeroizing<Vec<u8>>`.
+    let archive = decode_pkcs12_budgeted(pfx_bytes, password_guard.as_str(), &secrets)?;
 
-    let archive = Pkcs12Archive::from_pkcs12(pfx_bytes, password_guard.as_str())
-        .map_err(|err| map_p12_error(err, &secrets))?;
-
-    if archive.keys.len() > A1_MAX_PFX_KEYS || archive.certs.len() > A1_MAX_PFX_CERTS {
-        return Err(A1Error::new(
-            A1ErrorKind::UnsupportedAlgorithm,
-            "Arquivo PFX/PKCS#12 excede o limite de chaves ou certificados permitidos.",
-            &secrets,
-        ));
-    }
     if archive.keys.is_empty() {
         return Err(A1Error::new(
             A1ErrorKind::MissingPrivateKey,
@@ -436,9 +443,8 @@ fn parse_and_match_a1_pfx(
     }
 
     let mut parsed_certs: Vec<ParsedCertBag> = Vec::with_capacity(archive.certs.len());
-    for bag in &archive.certs {
-        let der = bag.cert.as_der().to_vec();
-        let cert = X509Certificate::from_der(&der).map_err(|_| {
+    for cert_bag in archive.certs {
+        let cert = X509Certificate::from_der(&cert_bag.der).map_err(|_| {
             A1Error::new(
                 A1ErrorKind::CorruptedPfx,
                 "Certificado X.509 inválido dentro do arquivo PFX/PKCS#12.",
@@ -446,8 +452,8 @@ fn parse_and_match_a1_pfx(
             )
         })?;
         parsed_certs.push(ParsedCertBag {
-            der,
-            local_key_id: bag.local_key_id.clone(),
+            der: cert_bag.der,
+            local_key_id: cert_bag.local_key_id,
             cert,
         });
     }
@@ -457,11 +463,11 @@ fn parse_and_match_a1_pfx(
     let mut saw_supported_key = false;
     let mut key_match_attempts = 0usize;
 
-    for key_bag in &archive.keys {
+    for key_bag in archive.keys {
         if key_match_attempts >= A1_MAX_KEY_MATCH_ATTEMPTS {
             break;
         }
-        let key_der = Zeroizing::new(key_bag.key.as_der().to_vec());
+        let key_der = key_bag.key_der;
         // Limitação upstream: `PrivatePkcs8KeyDer<'static>` não implementa `ZeroizeOnDrop`.
         let pk_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der.to_vec()));
         let Ok(signing_key) = provider.key_provider.load_private_key(pk_der) else {
@@ -469,7 +475,7 @@ fn parse_and_match_a1_pfx(
         };
         saw_supported_key = true;
 
-        let local_id = key_bag.local_key_id.as_ref().map(AsRef::as_ref);
+        let local_id = key_bag.local_key_id.as_deref();
         let ordered_indices = candidate_cert_indices(&parsed_certs, local_id);
         for idx in ordered_indices {
             if key_match_attempts >= A1_MAX_KEY_MATCH_ATTEMPTS {
@@ -486,8 +492,6 @@ fn parse_and_match_a1_pfx(
             break;
         }
     }
-
-    drop(archive);
 
     let (leaf_idx, private_key_pkcs8_der, key_algorithm) = match matched {
         Some(pair) => pair,
@@ -646,9 +650,23 @@ impl PfxBudget {
                 secrets,
             ));
         }
+        if block_r > A1_MAX_SCRYPT_BLOCK_SIZE {
+            return Err(A1Error::new(
+                A1ErrorKind::UnsupportedAlgorithm,
+                format!("blockSize scrypt excede o limite máximo ({A1_MAX_SCRYPT_BLOCK_SIZE})."),
+                secrets,
+            ));
+        }
+        // Fórmula exata do `scrypt 0.12.0`: aloca b (128*r*p) + v (128*r*N) + t (128*r)
+        // = 128 * r * (N + p + 1) bytes simultaneamente.
         let mem = 128u64
-            .checked_mul(cost_n)
-            .and_then(|v| v.checked_mul(block_r))
+            .checked_mul(block_r)
+            .and_then(|v| {
+                cost_n
+                    .checked_add(parallelism_p)
+                    .and_then(|s| s.checked_add(1))
+                    .and_then(|blocks| v.checked_mul(blocks))
+            })
             .ok_or_else(|| {
                 A1Error::new(
                     A1ErrorKind::UnsupportedAlgorithm,
@@ -743,6 +761,13 @@ impl<'a> DerCursor<'a> {
         let value = self.bytes.get(self.pos..end)?;
         self.pos = end;
         Some(DerTlv { tag, value })
+    }
+
+    fn read_tlv_with_raw(&mut self) -> Option<(DerTlv<'a>, &'a [u8])> {
+        let start = self.pos;
+        let tlv = self.read_tlv()?;
+        let raw = self.bytes.get(start..self.pos)?;
+        Some((tlv, raw))
     }
 
     fn read_sequence(&mut self) -> Option<&'a [u8]> {
@@ -851,7 +876,95 @@ fn is_supported_mac_oid(oid: &str) -> bool {
     )
 }
 
-fn prevalidate_pkcs12_envelope(pfx_bytes: &[u8], secrets: &[&str]) -> Result<(), A1Error> {
+#[derive(Clone, Copy)]
+enum PfxPassword<'a> {
+    Text(&'a str),
+    ZeroLength,
+}
+
+impl PfxPassword<'_> {
+    fn as_utf8(&self) -> &[u8] {
+        match self {
+            Self::Text(s) => s.as_bytes(),
+            Self::ZeroLength => &[],
+        }
+    }
+
+    fn derive_pkcs12_key<D>(
+        &self,
+        salt: &[u8],
+        id: Pkcs12KeyType,
+        rounds: i32,
+        key_len: usize,
+    ) -> Result<Zeroizing<Vec<u8>>, ()>
+    where
+        D: hmac::digest::Digest
+            + hmac::digest::FixedOutputReset
+            + hmac::digest::block_api::BlockSizeUser,
+    {
+        let derived = match self {
+            Self::Text(pass) => kdf::derive_key_utf8::<D>(pass, salt, id, rounds, key_len),
+            Self::ZeroLength => kdf::derive_key::<D>(&[], salt, id, rounds, key_len),
+        }
+        .map_err(|_| ())?;
+        Ok(Zeroizing::new(derived))
+    }
+}
+
+struct DecodedKeyBag {
+    local_key_id: Option<Vec<u8>>,
+    key_der: Zeroizing<Vec<u8>>,
+}
+
+struct DecodedCertBag {
+    local_key_id: Option<Vec<u8>>,
+    der: Vec<u8>,
+}
+
+#[derive(Default)]
+struct DecodedPkcs12Archive {
+    keys: Vec<DecodedKeyBag>,
+    certs: Vec<DecodedCertBag>,
+}
+
+enum PfxEncSpec<'a> {
+    Pbes2 {
+        params_raw: &'a [u8],
+        kdf: PfxKdfCost,
+    },
+    Pbes1 {
+        oid: &'static str,
+        salt: &'a [u8],
+        iterations: u64,
+    },
+}
+
+enum PfxKdfCost {
+    Pbkdf2 { iterations: u64 },
+    Scrypt { n: u64, r: u64, p: u64 },
+}
+
+impl PfxEncSpec<'_> {
+    fn charge(&self, budget: &mut PfxBudget, secrets: &[&str]) -> Result<(), A1Error> {
+        match self {
+            Self::Pbes2 { kdf, .. } => match kdf {
+                PfxKdfCost::Pbkdf2 { iterations } => {
+                    budget.charge_iterations(*iterations, "PBKDF2", secrets)
+                }
+                PfxKdfCost::Scrypt { n, r, p } => budget.charge_scrypt(*n, *r, *p, secrets),
+            },
+            Self::Pbes1 { iterations, .. } => {
+                budget.charge_iterations(*iterations, "PBES1", secrets)
+            }
+        }
+    }
+}
+
+fn decode_pkcs12_budgeted(
+    pfx_bytes: &[u8],
+    password: &str,
+    secrets: &[&str],
+) -> Result<DecodedPkcs12Archive, A1Error> {
     let corrupt = |msg: &str| A1Error::new(A1ErrorKind::CorruptedPfx, msg, secrets);
     let mut root = DerCursor::new(pfx_bytes);
     let pfx_seq = root
@@ -874,18 +987,17 @@ fn prevalidate_pkcs12_envelope(pfx_bytes: &[u8], secrets: &[&str]) -> Result<(),
     let auth_safe_seq = pfx
         .read_sequence()
         .ok_or_else(|| corrupt("authSafe do PFX/PKCS#12 inválido."))?;
-    let mut budget = PfxBudget::default();
-
-    // macData opcional (presente na maioria dos PFX; ausente em PFX sem MAC).
-    if !pfx.is_empty() {
-        let mac_seq = pfx
+    let mac_seq = if !pfx.is_empty() {
+        let m = pfx
             .read_sequence()
             .ok_or_else(|| corrupt("macData do PFX/PKCS#12 inválido."))?;
         if !pfx.is_empty() {
             return Err(corrupt("Campos inesperados no PFX/PKCS#12."));
         }
-        inspect_mac_data(mac_seq, &mut budget, secrets)?;
-    }
+        Some(m)
+    } else {
+        None
+    };
 
     // authSafe deve ser ContentInfo(id-data, [0] EXPLICIT OCTET STRING).
     let mut auth_safe = DerCursor::new(auth_safe_seq);
@@ -913,6 +1025,20 @@ fn prevalidate_pkcs12_envelope(pfx_bytes: &[u8], secrets: &[&str]) -> Result<(),
         return Err(corrupt("OctetString de authSafe contém bytes excedentes."));
     }
 
+    let mut budget = PfxBudget::default();
+    let mut effective_password = PfxPassword::Text(password);
+
+    // Fase 1 (custo zero de KDF): valida e contabiliza macData e todas as seções
+    // e bags visíveis antes de executar qualquer derivação de chave.
+    let mac_spec = match mac_seq {
+        Some(mac_bytes) => {
+            let spec = parse_mac_data(mac_bytes, secrets)?;
+            budget.charge_iterations(spec.iterations, "MAC", secrets)?;
+            Some(spec)
+        }
+        None => None,
+    };
+
     let mut safes_root = DerCursor::new(safes_bytes);
     let safes_seq = safes_root
         .read_sequence()
@@ -922,31 +1048,84 @@ fn prevalidate_pkcs12_envelope(pfx_bytes: &[u8], secrets: &[&str]) -> Result<(),
             "AuthenticatedSafe do PFX/PKCS#12 contém bytes excedentes.",
         ));
     }
+    let parsed_safes = parse_auth_safe_items(safes_seq, &mut budget, secrets)?;
 
-    let mut safes = DerCursor::new(safes_seq);
-    while !safes.is_empty() {
-        budget.safe_count = budget.safe_count.saturating_add(1);
-        if budget.safe_count > A1_MAX_PFX_SAFES {
-            return Err(A1Error::new(
-                A1ErrorKind::UnsupportedAlgorithm,
-                format!("PFX/PKCS#12 excede o limite de {A1_MAX_PFX_SAFES} seções."),
-                secrets,
-            ));
+    // Fase 2: verifica MAC e descriptografa usando o mesmo `PfxBudget` cumulativo.
+    if let Some(mac_spec) = mac_spec {
+        if verify_mac_spec(&mac_spec, effective_password, safes_bytes).is_err() {
+            if password.is_empty() {
+                budget.charge_iterations(mac_spec.iterations, "MAC", secrets)?;
+                effective_password = PfxPassword::ZeroLength;
+                verify_mac_spec(&mac_spec, effective_password, safes_bytes).map_err(|_| {
+                    A1Error::new(
+                        A1ErrorKind::WrongPassword,
+                        "Senha incorreta ou falha de integridade ao abrir o certificado PFX/PKCS#12.",
+                        secrets,
+                    )
+                })?;
+            } else {
+                return Err(A1Error::new(
+                    A1ErrorKind::WrongPassword,
+                    "Senha incorreta ou falha de integridade ao abrir o certificado PFX/PKCS#12.",
+                    secrets,
+                ));
+            }
         }
-        let safe_seq = safes
-            .read_sequence()
-            .ok_or_else(|| corrupt("Seção ContentInfo inválida no PFX/PKCS#12."))?;
-        inspect_auth_safe_item(safe_seq, &mut budget, secrets, 1)?;
     }
 
-    Ok(())
+    let mut archive = DecodedPkcs12Archive::default();
+    for item in parsed_safes {
+        match item {
+            ParsedSafeItem::Data(bags) => {
+                exec_safe_contents_bags(
+                    bags,
+                    effective_password,
+                    &mut budget,
+                    &mut archive,
+                    secrets,
+                )?;
+            }
+            ParsedSafeItem::EncryptedData {
+                spec,
+                ciphertext,
+                depth,
+            } => {
+                if ciphertext.is_empty() {
+                    continue;
+                }
+                let plaintext = decrypt_precharged(
+                    &spec,
+                    ciphertext,
+                    effective_password,
+                    &mut budget,
+                    secrets,
+                )?;
+                // Inspeciona e pré-contabiliza recursivamente todo o SafeContents interno
+                // sob o mesmo `PfxBudget` antes de executar qualquer KDF de bag aninhado.
+                let inner_bags =
+                    parse_safe_contents_bags(&plaintext, &mut budget, secrets, depth + 1)?;
+                exec_safe_contents_bags(
+                    inner_bags,
+                    effective_password,
+                    &mut budget,
+                    &mut archive,
+                    secrets,
+                )?;
+            }
+        }
+    }
+
+    Ok(archive)
 }
 
-fn inspect_mac_data(
-    mac_seq: &[u8],
-    budget: &mut PfxBudget,
-    secrets: &[&str],
-) -> Result<(), A1Error> {
+struct MacSpec<'a> {
+    oid: String,
+    salt: &'a [u8],
+    digest: &'a [u8],
+    iterations: u64,
+}
+
+fn parse_mac_data<'a>(mac_seq: &'a [u8], secrets: &[&str]) -> Result<MacSpec<'a>, A1Error> {
     let corrupt = |msg: &str| A1Error::new(A1ErrorKind::CorruptedPfx, msg, secrets);
     let mut cur = DerCursor::new(mac_seq);
     let digest_info_seq = cur
@@ -967,7 +1146,10 @@ fn inspect_mac_data(
             secrets,
         ));
     }
-    let _salt = cur
+    let digest = di
+        .read_octet_string()
+        .ok_or_else(|| corrupt("Resumo de MAC inválido."))?;
+    let salt = cur
         .read_octet_string()
         .ok_or_else(|| corrupt("Salt de MAC inválido."))?;
     let iterations = if cur.is_empty() {
@@ -981,15 +1163,104 @@ fn inspect_mac_data(
         }
         it
     };
-    budget.charge_iterations(iterations, "MAC", secrets)
+    Ok(MacSpec {
+        oid: mac_oid,
+        salt,
+        digest,
+        iterations,
+    })
 }
 
-fn inspect_auth_safe_item(
-    safe_seq: &[u8],
+fn verify_mac_with_digest<D>(spec: &MacSpec<'_>, password: PfxPassword<'_>, data: &[u8]) -> bool
+where
+    D: hmac::EagerHash + hmac::digest::Digest + hmac::digest::FixedOutputReset,
+{
+    let Ok(rounds) = i32::try_from(spec.iterations) else {
+        return false;
+    };
+    let key_len = <D as hmac::digest::OutputSizeUser>::output_size();
+    let Ok(key) = password.derive_pkcs12_key::<D>(spec.salt, Pkcs12KeyType::Mac, rounds, key_len)
+    else {
+        return false;
+    };
+    let Ok(mut mac) = hmac::Hmac::<D>::new_from_slice(&key) else {
+        return false;
+    };
+    mac.update(data);
+    mac.verify_slice(spec.digest).is_ok()
+}
+
+fn verify_mac_spec(spec: &MacSpec<'_>, password: PfxPassword<'_>, data: &[u8]) -> Result<(), ()> {
+    let ok = match spec.oid.as_str() {
+        OID_SHA1 => verify_mac_with_digest::<Sha1>(spec, password, data),
+        OID_SHA224 => verify_mac_with_digest::<Sha224>(spec, password, data),
+        OID_SHA256 => verify_mac_with_digest::<Sha256>(spec, password, data),
+        OID_SHA384 => verify_mac_with_digest::<Sha384>(spec, password, data),
+        OID_SHA512 => verify_mac_with_digest::<Sha512>(spec, password, data),
+        OID_SHA512_224 => verify_mac_with_digest::<Sha512_224>(spec, password, data),
+        OID_SHA512_256 => verify_mac_with_digest::<Sha512_256>(spec, password, data),
+        _ => false,
+    };
+    ok.then_some(()).ok_or(())
+}
+
+enum ParsedSafeItem<'a> {
+    Data(Vec<ParsedSafeBag<'a>>),
+    EncryptedData {
+        spec: PfxEncSpec<'a>,
+        ciphertext: &'a [u8],
+        depth: usize,
+    },
+}
+
+enum ParsedSafeBag<'a> {
+    Key {
+        local_key_id: Option<Vec<u8>>,
+        key_der: &'a [u8],
+    },
+    Cert {
+        local_key_id: Option<Vec<u8>>,
+        cert_der: &'a [u8],
+    },
+    ShroudedKey {
+        local_key_id: Option<Vec<u8>>,
+        spec: PfxEncSpec<'a>,
+        ciphertext: &'a [u8],
+    },
+    NestedSafeContents(Vec<ParsedSafeBag<'a>>),
+}
+
+fn parse_auth_safe_items<'a>(
+    safes_seq: &'a [u8],
+    budget: &mut PfxBudget,
+    secrets: &[&str],
+) -> Result<Vec<ParsedSafeItem<'a>>, A1Error> {
+    let corrupt = |msg: &str| A1Error::new(A1ErrorKind::CorruptedPfx, msg, secrets);
+    let mut items = Vec::new();
+    let mut safes = DerCursor::new(safes_seq);
+    while !safes.is_empty() {
+        budget.safe_count = budget.safe_count.saturating_add(1);
+        if budget.safe_count > A1_MAX_PFX_SAFES {
+            return Err(A1Error::new(
+                A1ErrorKind::UnsupportedAlgorithm,
+                format!("PFX/PKCS#12 excede o limite de {A1_MAX_PFX_SAFES} seções."),
+                secrets,
+            ));
+        }
+        let safe_seq = safes
+            .read_sequence()
+            .ok_or_else(|| corrupt("Seção ContentInfo inválida no PFX/PKCS#12."))?;
+        items.push(parse_auth_safe_item(safe_seq, budget, secrets, 1)?);
+    }
+    Ok(items)
+}
+
+fn parse_auth_safe_item<'a>(
+    safe_seq: &'a [u8],
     budget: &mut PfxBudget,
     secrets: &[&str],
     depth: usize,
-) -> Result<(), A1Error> {
+) -> Result<ParsedSafeItem<'a>, A1Error> {
     if depth > A1_MAX_DER_DEPTH {
         return Err(A1Error::new(
             A1ErrorKind::CorruptedPfx,
@@ -1018,7 +1289,8 @@ fn inspect_auth_safe_item(
             if !os_cur.is_empty() {
                 return Err(corrupt("Seção de dados contém bytes excedentes."));
             }
-            inspect_safe_contents(data_bytes, budget, secrets, depth + 1)
+            let bags = parse_safe_contents_bags(data_bytes, budget, secrets, depth + 1)?;
+            Ok(ParsedSafeItem::Data(bags))
         }
         OID_ENCRYPTED_DATA => {
             let mut ed_root = DerCursor::new(content_ctx);
@@ -1045,7 +1317,26 @@ fn inspect_auth_safe_item(
             let alg_seq = eci
                 .read_sequence()
                 .ok_or_else(|| corrupt("Algoritmo de EncryptedData inválido."))?;
-            inspect_encryption_algorithm(alg_seq, budget, secrets)
+            let spec = parse_encryption_algorithm(alg_seq, secrets)?;
+            let ciphertext = if eci.is_empty() {
+                &[][..]
+            } else {
+                let tlv = eci
+                    .read_tlv()
+                    .ok_or_else(|| corrupt("encryptedContent de EncryptedData inválido."))?;
+                if tlv.tag != 0x80 || !eci.is_empty() {
+                    return Err(corrupt("encryptedContent de EncryptedData inválido."));
+                }
+                tlv.value
+            };
+            if !ciphertext.is_empty() {
+                spec.charge(budget, secrets)?;
+            }
+            Ok(ParsedSafeItem::EncryptedData {
+                spec,
+                ciphertext,
+                depth,
+            })
         }
         _ => Err(A1Error::new(
             A1ErrorKind::UnsupportedAlgorithm,
@@ -1055,12 +1346,30 @@ fn inspect_auth_safe_item(
     }
 }
 
-fn inspect_safe_contents(
-    data_bytes: &[u8],
+fn extract_local_key_id_attr(attrs_bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut cur = DerCursor::new(attrs_bytes);
+    while !cur.is_empty() {
+        let attr_seq = cur.read_sequence()?;
+        let mut attr = DerCursor::new(attr_seq);
+        let oid = attr.read_oid()?;
+        if oid == OID_LOCAL_KEY_ID {
+            let set_tlv = attr.read_tlv()?;
+            if set_tlv.tag == 0x31 {
+                return DerCursor::new(set_tlv.value)
+                    .read_octet_string()
+                    .map(<[u8]>::to_vec);
+            }
+        }
+    }
+    None
+}
+
+fn parse_safe_contents_bags<'a>(
+    data_bytes: &'a [u8],
     budget: &mut PfxBudget,
     secrets: &[&str],
     depth: usize,
-) -> Result<(), A1Error> {
+) -> Result<Vec<ParsedSafeBag<'a>>, A1Error> {
     if depth > A1_MAX_DER_DEPTH {
         return Err(A1Error::new(
             A1ErrorKind::CorruptedPfx,
@@ -1076,6 +1385,7 @@ fn inspect_safe_contents(
     if !root.is_empty() {
         return Err(corrupt("SafeContents contém bytes excedentes."));
     }
+    let mut bags = Vec::new();
     let mut cur = DerCursor::new(seq);
     while !cur.is_empty() {
         budget.bag_count = budget.bag_count.saturating_add(1);
@@ -1096,6 +1406,18 @@ fn inspect_safe_contents(
         let bag_val_ctx = bag
             .read_context_explicit(0)
             .ok_or_else(|| corrupt("Valor de SafeBag ausente ou inválido."))?;
+        let local_key_id = if !bag.is_empty() {
+            let attrs_tlv = bag
+                .read_tlv()
+                .ok_or_else(|| corrupt("Atributos de SafeBag inválidos."))?;
+            if attrs_tlv.tag == 0x31 {
+                extract_local_key_id_attr(attrs_tlv.value)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         match bag_oid.as_str() {
             OID_KEY_BAG => {
@@ -1107,6 +1429,10 @@ fn inspect_safe_contents(
                         secrets,
                     ));
                 }
+                bags.push(ParsedSafeBag::Key {
+                    local_key_id,
+                    key_der: bag_val_ctx,
+                });
             }
             OID_CERT_BAG => {
                 budget.cert_count = budget.cert_count.saturating_add(1);
@@ -1117,6 +1443,31 @@ fn inspect_safe_contents(
                         secrets,
                     ));
                 }
+                let mut cb_root = DerCursor::new(bag_val_ctx);
+                let cb_seq = cb_root
+                    .read_sequence()
+                    .ok_or_else(|| corrupt("CertBag inválido no PFX/PKCS#12."))?;
+                let mut cb = DerCursor::new(cb_seq);
+                let cert_type = cb
+                    .read_oid()
+                    .ok_or_else(|| corrupt("certId de CertBag inválido."))?;
+                if cert_type != OID_CERT_TYPE_X509 {
+                    return Err(A1Error::new(
+                        A1ErrorKind::UnsupportedAlgorithm,
+                        "Tipo de certificado dentro do PFX/PKCS#12 não é suportado.",
+                        secrets,
+                    ));
+                }
+                let cert_ctx = cb
+                    .read_context_explicit(0)
+                    .ok_or_else(|| corrupt("certValue de CertBag ausente ou inválido."))?;
+                let cert_der = DerCursor::new(cert_ctx)
+                    .read_octet_string()
+                    .ok_or_else(|| corrupt("OctetString de certificado inválido."))?;
+                bags.push(ParsedSafeBag::Cert {
+                    local_key_id,
+                    cert_der,
+                });
             }
             OID_SHROUDED_KEY_BAG => {
                 budget.key_count = budget.key_count.saturating_add(1);
@@ -1135,7 +1486,16 @@ fn inspect_safe_contents(
                 let alg_seq = epki
                     .read_sequence()
                     .ok_or_else(|| corrupt("Algoritmo de ShroudedKeyBag inválido."))?;
-                inspect_encryption_algorithm(alg_seq, budget, secrets)?;
+                let spec = parse_encryption_algorithm(alg_seq, secrets)?;
+                let encrypted_data = epki
+                    .read_octet_string()
+                    .ok_or_else(|| corrupt("Dados cifrados de ShroudedKeyBag inválidos."))?;
+                spec.charge(budget, secrets)?;
+                bags.push(ParsedSafeBag::ShroudedKey {
+                    local_key_id,
+                    spec,
+                    ciphertext: encrypted_data,
+                });
             }
             OID_SECRET_BAG => {
                 budget.secret_count = budget.secret_count.saturating_add(1);
@@ -1146,35 +1506,69 @@ fn inspect_safe_contents(
                         secrets,
                     ));
                 }
-                // `p12-keystore` tenta descriptografar SecretBag como EncryptedPrivateKeyInfo
-                // e ignora erros, então validamos preventivamente seus parâmetros KDF.
-                if let Some(sb_seq) = DerCursor::new(bag_val_ctx).read_sequence() {
-                    let mut sb = DerCursor::new(sb_seq);
-                    if sb.read_oid().is_some() {
-                        if let Some(secret_ctx) = sb.read_context_explicit(0) {
-                            if let Some(os_bytes) = DerCursor::new(secret_ctx).read_octet_string() {
-                                if let Some(epki_seq) = DerCursor::new(os_bytes).read_sequence() {
-                                    if let Some(alg_seq) = DerCursor::new(epki_seq).read_sequence()
-                                    {
-                                        inspect_encryption_algorithm(alg_seq, budget, secrets)?;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                // SecretBags não são necessários para certificados A1 X.509; ignoramos
+                // sem executar qualquer KDF (evita CPU DoS silencioso).
+            }
+            OID_SAFE_CONTENTS_BAG => {
+                let nested = parse_safe_contents_bags(bag_val_ctx, budget, secrets, depth + 1)?;
+                bags.push(ParsedSafeBag::NestedSafeContents(nested));
             }
             _ => {}
+        }
+    }
+    Ok(bags)
+}
+
+fn exec_safe_contents_bags(
+    bags: Vec<ParsedSafeBag<'_>>,
+    password: PfxPassword<'_>,
+    budget: &mut PfxBudget,
+    archive: &mut DecodedPkcs12Archive,
+    secrets: &[&str],
+) -> Result<(), A1Error> {
+    for bag in bags {
+        match bag {
+            ParsedSafeBag::Key {
+                local_key_id,
+                key_der,
+            } => {
+                archive.keys.push(DecodedKeyBag {
+                    local_key_id,
+                    key_der: Zeroizing::new(key_der.to_vec()),
+                });
+            }
+            ParsedSafeBag::Cert {
+                local_key_id,
+                cert_der,
+            } => {
+                archive.certs.push(DecodedCertBag {
+                    local_key_id,
+                    der: cert_der.to_vec(),
+                });
+            }
+            ParsedSafeBag::ShroudedKey {
+                local_key_id,
+                spec,
+                ciphertext,
+            } => {
+                let key_der = decrypt_precharged(&spec, ciphertext, password, budget, secrets)?;
+                archive.keys.push(DecodedKeyBag {
+                    local_key_id,
+                    key_der,
+                });
+            }
+            ParsedSafeBag::NestedSafeContents(nested) => {
+                exec_safe_contents_bags(nested, password, budget, archive, secrets)?;
+            }
         }
     }
     Ok(())
 }
 
-fn inspect_encryption_algorithm(
-    alg_seq: &[u8],
-    budget: &mut PfxBudget,
+fn parse_encryption_algorithm<'a>(
+    alg_seq: &'a [u8],
     secrets: &[&str],
-) -> Result<(), A1Error> {
+) -> Result<PfxEncSpec<'a>, A1Error> {
     let corrupt = |msg: &str| A1Error::new(A1ErrorKind::CorruptedPfx, msg, secrets);
     let mut cur = DerCursor::new(alg_seq);
     let oid = cur
@@ -1182,10 +1576,13 @@ fn inspect_encryption_algorithm(
         .ok_or_else(|| corrupt("OID de algoritmo de criptografia inválido."))?;
     match oid.as_str() {
         OID_PBES2 => {
-            let pbes2_seq = cur
-                .read_sequence()
+            let (pbes2_tlv, pbes2_raw) = cur
+                .read_tlv_with_raw()
                 .ok_or_else(|| corrupt("Parâmetros PBES2 ausentes ou inválidos."))?;
-            let mut pbes2 = DerCursor::new(pbes2_seq);
+            if pbes2_tlv.tag != 0x30 {
+                return Err(corrupt("Parâmetros PBES2 inválidos."));
+            }
+            let mut pbes2 = DerCursor::new(pbes2_tlv.value);
             let kdf_alg_seq = pbes2
                 .read_sequence()
                 .ok_or_else(|| corrupt("Algoritmo KDF PBES2 inválido."))?;
@@ -1193,7 +1590,7 @@ fn inspect_encryption_algorithm(
             let kdf_oid = kdf_alg
                 .read_oid()
                 .ok_or_else(|| corrupt("OID de KDF PBES2 inválido."))?;
-            match kdf_oid.as_str() {
+            let kdf = match kdf_oid.as_str() {
                 OID_PBKDF2 => {
                     let params_seq = kdf_alg
                         .read_sequence()
@@ -1221,7 +1618,7 @@ fn inspect_encryption_algorithm(
                             }
                         }
                     }
-                    budget.charge_iterations(iterations, "PBKDF2", secrets)
+                    PfxKdfCost::Pbkdf2 { iterations }
                 }
                 OID_SCRYPT => {
                     let params_seq = kdf_alg
@@ -1252,27 +1649,46 @@ fn inspect_encryption_algorithm(
                             ));
                         }
                     }
-                    budget.charge_scrypt(cost_n, block_r, parallelism_p, secrets)
+                    PfxKdfCost::Scrypt {
+                        n: cost_n,
+                        r: block_r,
+                        p: parallelism_p,
+                    }
                 }
-                _ => Err(A1Error::new(
-                    A1ErrorKind::UnsupportedAlgorithm,
-                    "Função KDF PBES2 do PFX/PKCS#12 não é suportada.",
-                    secrets,
-                )),
-            }
+                _ => {
+                    return Err(A1Error::new(
+                        A1ErrorKind::UnsupportedAlgorithm,
+                        "Função KDF PBES2 do PFX/PKCS#12 não é suportada.",
+                        secrets,
+                    ));
+                }
+            };
+            Ok(PfxEncSpec::Pbes2 {
+                params_raw: pbes2_raw,
+                kdf,
+            })
         }
         OID_PBE_SHA_3DES | OID_PBE_SHA_40RC2 => {
+            let static_oid = if oid == OID_PBE_SHA_3DES {
+                OID_PBE_SHA_3DES
+            } else {
+                OID_PBE_SHA_40RC2
+            };
             let params_seq = cur
                 .read_sequence()
                 .ok_or_else(|| corrupt("Parâmetros PBES1 inválidos."))?;
             let mut p = DerCursor::new(params_seq);
-            let _salt = p
+            let salt = p
                 .read_octet_string()
                 .ok_or_else(|| corrupt("Salt PBES1 inválido."))?;
             let iterations = p
                 .read_non_negative_u64()
                 .ok_or_else(|| corrupt("Iterações PBES1 inválidas ou negativas."))?;
-            budget.charge_iterations(iterations, "PBES1", secrets)
+            Ok(PfxEncSpec::Pbes1 {
+                oid: static_oid,
+                salt,
+                iterations,
+            })
         }
         _ => Err(A1Error::new(
             A1ErrorKind::UnsupportedAlgorithm,
@@ -1282,51 +1698,120 @@ fn inspect_encryption_algorithm(
     }
 }
 
-fn map_p12_error(err: P12Error, secrets: &[&str]) -> A1Error {
-    match err {
-        P12Error::MacError(_) | P12Error::UnpadError => A1Error::new(
-            A1ErrorKind::WrongPassword,
-            "Senha incorreta ou falha de integridade ao abrir o certificado PFX/PKCS#12.",
-            secrets,
-        ),
-        P12Error::Pkcs5Error(msg) => {
-            if msg.to_ascii_lowercase().contains("unsupported") {
+fn decrypt_pbes1_cbc<T>(
+    salt: &[u8],
+    iterations: i32,
+    key_size: usize,
+    ciphertext: &[u8],
+    password: PfxPassword<'_>,
+) -> Result<Zeroizing<Vec<u8>>, ()>
+where
+    T: KeyInit + BlockCipherDecrypt,
+{
+    let key = password.derive_pkcs12_key::<Sha1>(
+        salt,
+        Pkcs12KeyType::EncryptionKey,
+        iterations,
+        key_size,
+    )?;
+    let iv = password.derive_pkcs12_key::<Sha1>(salt, Pkcs12KeyType::Iv, iterations, 8)?;
+    let cipher = cbc::Decryptor::<T>::new_from_slices(&key, &iv).map_err(|_| ())?;
+    let mut buf = Zeroizing::new(ciphertext.to_vec());
+    let pt_len = cipher
+        .decrypt_padded::<Pkcs7>(&mut buf)
+        .map_err(|_| ())?
+        .len();
+    buf.truncate(pt_len);
+    Ok(buf)
+}
+
+fn decrypt_budgeted_once(
+    spec: &PfxEncSpec<'_>,
+    ciphertext: &[u8],
+    password: PfxPassword<'_>,
+    secrets: &[&str],
+) -> Result<Zeroizing<Vec<u8>>, A1Error> {
+    match spec {
+        PfxEncSpec::Pbes2 { params_raw, .. } => {
+            let params = pbes2::Parameters::from_der(params_raw).map_err(|_| {
                 A1Error::new(
                     A1ErrorKind::UnsupportedAlgorithm,
-                    "Esquema de criptografia PKCS#5 do PFX/PKCS#12 não é suportado.",
+                    "Parâmetros PBES2 do PFX/PKCS#12 não são suportados.",
                     secrets,
                 )
-            } else {
+            })?;
+            let mut buf = Zeroizing::new(ciphertext.to_vec());
+            let pt_len = params
+                .decrypt_in_place(password.as_utf8(), &mut buf)
+                .map_err(|_| {
+                    A1Error::new(
+                        A1ErrorKind::WrongPassword,
+                        "Senha incorreta ou falha ao descriptografar o certificado PFX/PKCS#12.",
+                        secrets,
+                    )
+                })?
+                .len();
+            buf.truncate(pt_len);
+            Ok(buf)
+        }
+        PfxEncSpec::Pbes1 {
+            oid,
+            salt,
+            iterations,
+        } => {
+            let rounds = i32::try_from(*iterations).map_err(|_| {
+                A1Error::new(
+                    A1ErrorKind::UnsupportedAlgorithm,
+                    "Contagem de iterações PBES1 inválida.",
+                    secrets,
+                )
+            })?;
+            let res = match *oid {
+                OID_PBE_SHA_3DES => {
+                    decrypt_pbes1_cbc::<TdesEde3>(salt, rounds, 24, ciphertext, password)
+                }
+                OID_PBE_SHA_40RC2 => {
+                    decrypt_pbes1_cbc::<Rc2>(salt, rounds, 5, ciphertext, password)
+                }
+                _ => {
+                    return Err(A1Error::new(
+                        A1ErrorKind::UnsupportedAlgorithm,
+                        "Esquema PBES1 do PFX/PKCS#12 não é suportado.",
+                        secrets,
+                    ));
+                }
+            };
+            res.map_err(|_| {
                 A1Error::new(
                     A1ErrorKind::WrongPassword,
                     "Senha incorreta ou falha ao descriptografar o certificado PFX/PKCS#12.",
                     secrets,
                 )
-            }
+            })
         }
-        P12Error::UnsupportedEncryptionScheme | P12Error::UnsupportedMacAlgorithm => A1Error::new(
-            A1ErrorKind::UnsupportedAlgorithm,
-            "Esquema de criptografia ou MAC do PFX/PKCS#12 não é suportado.",
-            secrets,
-        ),
-        P12Error::InvalidPrivateKey => A1Error::new(
-            A1ErrorKind::CorruptedPfx,
-            "Chave privada inválida ou corrompida no PFX/PKCS#12.",
-            secrets,
-        ),
-        P12Error::IoError(_)
-        | P12Error::DerError(_)
-        | P12Error::InvalidVersion
-        | P12Error::UnsupportedContentType
-        | P12Error::UnsupportedCertificateType
-        | P12Error::X509Error(_)
-        | P12Error::InvalidLength
-        | P12Error::InvalidParameters
-        | P12Error::InvalidData => A1Error::new(
-            A1ErrorKind::CorruptedPfx,
-            "Arquivo PFX/PKCS#12 inválido ou corrompido.",
-            secrets,
-        ),
+    }
+}
+
+/// Descriptografa uma entrada cujo custo KDF já foi contabilizado em `budget`.
+/// Se a senha for vazia e o primeiro intento falhar, cobra o custo novamente
+/// antes de tentar `PfxPassword::ZeroLength`.
+fn decrypt_precharged(
+    spec: &PfxEncSpec<'_>,
+    ciphertext: &[u8],
+    password: PfxPassword<'_>,
+    budget: &mut PfxBudget,
+    secrets: &[&str],
+) -> Result<Zeroizing<Vec<u8>>, A1Error> {
+    match decrypt_budgeted_once(spec, ciphertext, password, secrets) {
+        Ok(pt) => Ok(pt),
+        Err(err)
+            if matches!(password, PfxPassword::Text(""))
+                && err.kind == A1ErrorKind::WrongPassword =>
+        {
+            spec.charge(budget, secrets)?;
+            decrypt_budgeted_once(spec, ciphertext, PfxPassword::ZeroLength, secrets)
+        }
+        Err(err) => Err(err),
     }
 }
 

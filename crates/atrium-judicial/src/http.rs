@@ -1255,6 +1255,12 @@ fn texto_contem_segredo(valor: &str, segredos: &[String]) -> bool {
     redact_secrets(valor, &referencias) != valor
 }
 
+/// Resolve `Location` de redirecionamento conforme RFC 3986 §5.2.2
+/// (caminho relativo sem `?` não herda a query da URL anterior).
+pub(crate) fn resolve_redirect_url(base: &str, location: &str) -> Option<String> {
+    resolver_redirecionamento(base, location)
+}
+
 fn resolver_redirecionamento(base: &str, location: &str) -> Option<String> {
     let bruto = location.trim();
     if bruto.is_empty() {

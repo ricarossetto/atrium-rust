@@ -25,9 +25,10 @@ use crate::a1::A1CertificateMetadata;
 use crate::cnj::{clean_cnj, format_cnj, is_valid_cnj};
 use crate::error::{redact_secrets, sanitize_error_message, JudicialError};
 use crate::http::{
-    current_unix_ms, parse_retry_after_seconds, parse_url, redact_url_for_debug, resolve_url,
-    validate_https_url_against_allowlist, ConcreteHttpClient, ConcreteHttpConfig, CookieJar,
-    HttpClient, HttpMethod, HttpRequest, TransportErrorCode, UrlParts,
+    current_unix_ms, parse_retry_after_seconds, parse_url, redact_url_for_debug,
+    resolve_redirect_url, resolve_url, validate_https_url_against_allowlist, ConcreteHttpClient,
+    ConcreteHttpConfig, CookieJar, HttpClient, HttpMethod, HttpRequest, TransportErrorCode,
+    UrlParts,
 };
 use crate::text::{collapse_whitespace, decode_html_entities, html_to_text};
 
@@ -2757,11 +2758,16 @@ fn decode_percent_once_latin1(valor: &str) -> String {
             i += 1;
         }
     }
-    match std::str::from_utf8(&out) {
-        Ok(valid) => valid.to_string(),
-        // Fallback ISO-8859-1/Latin-1 (ex.: `%E7%E3o` -> `"ção"` no Apache/PHP).
-        Err(_) => out.into_iter().map(char::from).collect(),
+    let mut decoded = String::with_capacity(out.len());
+    for chunk in out.utf8_chunks() {
+        decoded.push_str(chunk.valid());
+        // Fallback ISO-8859-1/Latin-1 apenas para bytes inválidos isolados,
+        // preservando trechos UTF-8 válidos (ex.: `?x=%FF&acao=ci%C3%AAncia`).
+        for &byte in chunk.invalid() {
+            decoded.push(char::from(byte));
+        }
     }
+    decoded
 }
 
 fn decode_percent_repeated(valor: &str) -> String {
@@ -2776,22 +2782,43 @@ fn decode_percent_repeated(valor: &str) -> String {
     current
 }
 
-fn normalize_action_text(valor: &str) -> String {
-    decode_percent_repeated(valor)
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036f}'
+            | '\u{1ab0}'..='\u{1aff}'
+            | '\u{1dc0}'..='\u{1dff}'
+            | '\u{20d0}'..='\u{20ff}'
+            | '\u{fe20}'..='\u{fe2f}'
+    )
+}
+
+fn normalize_plain_text(valor: &str) -> String {
+    valor
         .chars()
+        .filter(|c| !is_combining_mark(*c))
         .map(crate::text::strip_accents_char)
         .collect::<String>()
         .to_ascii_lowercase()
 }
 
+fn normalize_action_text(valor: &str) -> String {
+    normalize_plain_text(&decode_percent_repeated(valor))
+}
+
 fn find_mutating_token(valor: &str) -> Option<&'static str> {
-    let raw_norm = valor
-        .chars()
-        .map(crate::text::strip_accents_char)
-        .collect::<String>()
-        .to_ascii_lowercase();
+    let raw_norm = normalize_plain_text(valor);
     let decoded_norm = normalize_action_text(valor);
-    let collapsed = decoded_norm.replace(['-', '/', '.', '+'], "_");
+    let collapsed: String = decoded_norm
+        .chars()
+        .map(|c| {
+            if c.is_whitespace() || matches!(c, '-' | '/' | '.' | '+') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
     for candidate in [raw_norm.as_str(), decoded_norm.as_str(), collapsed.as_str()] {
         if let Some(token) = EPROC_MUTATING_TOKENS
             .iter()
@@ -3517,7 +3544,7 @@ pub fn diagnose_eproc_tjrs_read_only(
                     &secrets,
                 ));
             }
-            let Some(next_url) = resolve_url(&effective_url, location) else {
+            let Some(next_url) = resolve_redirect_url(&effective_url, location) else {
                 return Ok(finalize_diagnostic_outcome(
                     EprocDiagnosticOutcome {
                         portal_id: portal.id.to_string(),
