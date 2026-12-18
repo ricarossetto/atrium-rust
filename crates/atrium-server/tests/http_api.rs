@@ -370,6 +370,33 @@ async fn setup_validacao_status_login_logout_e_arquivo_de_auth() {
 }
 
 #[tokio::test]
+async fn csp_permite_wasm_e_preserva_demais_diretivas() {
+    let env = env_without_static();
+    let health = get(&env.router, "/api/health", None).await;
+    assert_security_headers(&health);
+    let csp = health
+        .header("content-security-policy")
+        .expect("CSP obrigatória");
+    assert!(csp.contains("script-src 'self' 'wasm-unsafe-eval'"));
+    assert!(csp.contains("default-src 'self'"));
+    assert!(csp.contains("style-src 'self' 'unsafe-inline'"));
+    assert!(csp.contains("font-src 'self'"));
+    assert!(csp.contains("img-src 'self' data:"));
+    assert!(csp.contains("connect-src 'self'"));
+    assert!(csp.contains("object-src 'none'"));
+    assert!(csp.contains("base-uri 'self'"));
+    assert!(csp.contains("form-action 'self'"));
+    assert!(csp.contains("frame-ancestors 'none'"));
+    assert!(!csp.contains("https:"));
+    assert!(!csp.contains("'unsafe-eval'"));
+
+    let ui = support::env_with_static();
+    let index = get(&ui.router, "/", None).await;
+    assert_eq!(index.status, StatusCode::OK);
+    assert_security_headers(&index);
+}
+
+#[tokio::test]
 async fn cookie_seguro_configuravel() {
     let temp = tempfile::tempdir().expect("tempdir");
     let data_dir = temp.path().join("data");
