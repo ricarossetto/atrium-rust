@@ -1,16 +1,17 @@
-//! Transporte HTTP abstrato e helpers puros de URL/requisição/formulário.
+//! Transporte HTTP(S) real (somente leitura) e helpers puros de URL/requisição/formulário.
 //!
-//! O crate não abre sockets: expõe o trait [`HttpClient`] (síncrono) para que a
-//! integração concreta (TLS/egresso) fique no servidor e possa ser injetada nos
-//! testes. Os construtores de requisição são funções puras, com validação de
-//! HTTPS/allowlist, método restrito a `GET`/`POST` de consulta e redação de
-//! segredos no `Debug`.
-//!
-//! Não há cliente HTTP concreto com TLS neste crate, evitando dependências C
-//! (openssl/ring/cc) na VPS; a camada de transporte real entra em integração.
+//! O crate expõe o trait [`HttpClient`] (síncrono) e a implementação concreta
+//! [`ConcreteHttpClient`] sobre `ureq` + `rustls` (provider pure-Rust), com
+//! verificação de certificado, timeouts, limite de bytes, redirecionamentos
+//! validados hop-a-hop, retry/backoff limitado e cookies em memória via
+//! [`CookieJar`]. Requisições são restritas a `GET`/`POST` de consulta, HTTPS e
+//! allowlist de hosts; HTTP sem TLS só é aceito para `127.0.0.1` quando a
+//! configuração de teste explícita `allow_insecure_loopback` está ligada.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::error::redact_secrets;
 
@@ -316,6 +317,7 @@ pub enum TransportErrorCode {
     Timeout,
     NetworkError,
     ResponseTooLarge,
+    TlsError,
     TransportError,
 }
 
@@ -338,6 +340,7 @@ impl TransportErrorCode {
             Self::Timeout => "TIMEOUT",
             Self::NetworkError => "NETWORK_ERROR",
             Self::ResponseTooLarge => "RESPONSE_TOO_LARGE",
+            Self::TlsError => "TLS_ERROR",
             Self::TransportError => "TRANSPORT_ERROR",
         }
     }
@@ -367,15 +370,14 @@ impl TransportError {
     }
 }
 
-/// Cliente HTTP abstrato: a implementação concreta (TLS/egresso) fica fora do
-/// crate. Testes usam implementações sintéticas em memória, sem rede.
+/// Cliente HTTP síncrono usado pelas integrações somente leitura.
 ///
-/// Contrato para implementações concretas de integração: exigir HTTPS e
-/// allowlist oficial de hosts (inclusive após redirecionamentos), impor
-/// timeouts e limite de bytes, não persistir segredos, não registrar a chave de
-/// acesso em log/telemetria e preservar cookies de sessão em memória conforme o
-/// fluxo de consulta do portal. Este crate não fornece transporte de rede
-/// concreto (evita dependências C na VPS).
+/// O transporte concreto deste crate é [`ConcreteHttpClient`]; testes também
+/// podem injetar implementações sintéticas em memória. Contrato para qualquer
+/// implementação: exigir HTTPS e allowlist oficial de hosts (inclusive após
+/// redirecionamentos), impor timeouts e limite de bytes, não persistir
+/// segredos, não registrar a chave de acesso em log/telemetria e preservar
+/// cookies de sessão em memória conforme o fluxo de consulta do portal.
 pub trait HttpClient {
     fn execute(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError>;
 
@@ -839,6 +841,619 @@ impl CookieJar {
     }
 }
 
+/// Códigos HTTP transitórios que admitem retentativa controlada (mesma lista
+/// seletiva do Senda para APIs CNJ: nunca 400/401/403/404/422/501/505).
+pub fn is_transient_http_status(status: u16) -> bool {
+    matches!(status, 429 | 500 | 502 | 503 | 504 | 520..=524)
+}
+
+/// Converte `Retry-After` (segundos decimais ou data HTTP RFC 7231) em
+/// milissegundos, limitado a `max_ms`. Devolve `None` quando ausente/inválido.
+pub fn parse_retry_after_ms(valor: &str, now_unix_ms: u64, max_ms: u64) -> Option<u64> {
+    let bruto = valor.trim();
+    if bruto.is_empty() {
+        return None;
+    }
+    if let Ok(segundos) = bruto.parse::<f64>() {
+        if segundos.is_finite() && segundos >= 0.0 {
+            let limite = max_ms as f64 / 1000.0;
+            if segundos >= limite {
+                return Some(max_ms);
+            }
+            let ms = (segundos * 1000.0).round();
+            return Some((ms as u64).min(max_ms));
+        }
+        return None;
+    }
+    let instante = httpdate::parse_http_date(bruto).ok()?;
+    let ms_data = instante.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64;
+    Some(ms_data.saturating_sub(now_unix_ms).min(max_ms))
+}
+
+fn agora_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Timeout padrão de conexão do cliente concreto.
+pub const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Timeout padrão de leitura (cabeçalhos/corpo) do cliente concreto.
+pub const DEFAULT_HTTP_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Timeout padrão de escrita do cliente concreto.
+pub const DEFAULT_HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Teto total por chamada (inclui retentativas de rede/redirecionamentos).
+pub const DEFAULT_HTTP_TOTAL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Limite padrão de bytes do corpo textual (2 MiB, igual ao transporte eproc).
+pub const DEFAULT_HTTP_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+/// Limite padrão de redirecionamentos controlados hop-a-hop.
+pub const DEFAULT_HTTP_MAX_REDIRECTS: u32 = 5;
+/// Retentativas padrão para falhas transitórias (429/5xx/transporte).
+pub const DEFAULT_HTTP_MAX_RETRIES: u32 = 2;
+/// Backoff exponencial inicial (milissegundos).
+pub const DEFAULT_HTTP_RETRY_BASE_DELAY: Duration = Duration::from_millis(2_000);
+/// Teto do backoff e do `Retry-After` respeitado.
+pub const DEFAULT_HTTP_RETRY_MAX_DELAY: Duration = Duration::from_secs(15);
+/// Piso de espera quando o servidor envia `Retry-After` válido.
+pub const DEFAULT_HTTP_RETRY_MIN_DELAY: Duration = Duration::from_secs(1);
+/// User-Agent padrão das consultas públicas do crate.
+pub const DEFAULT_HTTP_USER_AGENT: &str = "ATRIUM/1.0 (+monitoramento-judicial-readonly)";
+
+/// Configuração do [`ConcreteHttpClient`].
+///
+/// `allowlist` é obrigatória e fail-closed (vazia bloqueia todo host). TLS é o
+/// padrão com verificação de certificado via raízes Mozilla (`webpki-roots`).
+/// `allow_insecure_loopback` só deve ser ligado em testes/configuração local
+/// explícita: libera `http://127.0.0.1[:porta]` (e somente esse host) para o
+/// servidor sintético; nenhum outro host HTTP é aceito.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConcreteHttpConfig {
+    pub allowlist: Vec<String>,
+    pub allow_insecure_loopback: bool,
+    pub connect_timeout: Duration,
+    pub read_timeout: Duration,
+    pub write_timeout: Duration,
+    pub total_timeout: Duration,
+    pub max_body_bytes: usize,
+    pub max_redirects: u32,
+    pub max_retries: u32,
+    pub retry_base_delay: Duration,
+    pub retry_max_delay: Duration,
+    pub retry_min_delay: Duration,
+    /// Permite retentar também `POST` (somente consultas read-only idempotentes).
+    pub retry_post: bool,
+    /// Envia/armazena cookies em memória por host via [`CookieJar`].
+    pub automatic_cookies: bool,
+    pub user_agent: String,
+}
+
+impl Default for ConcreteHttpConfig {
+    fn default() -> Self {
+        Self {
+            allowlist: Vec::new(),
+            allow_insecure_loopback: false,
+            connect_timeout: DEFAULT_HTTP_CONNECT_TIMEOUT,
+            read_timeout: DEFAULT_HTTP_READ_TIMEOUT,
+            write_timeout: DEFAULT_HTTP_WRITE_TIMEOUT,
+            total_timeout: DEFAULT_HTTP_TOTAL_TIMEOUT,
+            max_body_bytes: DEFAULT_HTTP_MAX_BODY_BYTES,
+            max_redirects: DEFAULT_HTTP_MAX_REDIRECTS,
+            max_retries: DEFAULT_HTTP_MAX_RETRIES,
+            retry_base_delay: DEFAULT_HTTP_RETRY_BASE_DELAY,
+            retry_max_delay: DEFAULT_HTTP_RETRY_MAX_DELAY,
+            retry_min_delay: DEFAULT_HTTP_RETRY_MIN_DELAY,
+            retry_post: false,
+            automatic_cookies: true,
+            user_agent: DEFAULT_HTTP_USER_AGENT.to_string(),
+        }
+    }
+}
+
+impl fmt::Debug for ConcreteHttpConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConcreteHttpConfig")
+            .field("allowlist", &self.allowlist)
+            .field("allow_insecure_loopback", &self.allow_insecure_loopback)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("read_timeout", &self.read_timeout)
+            .field("write_timeout", &self.write_timeout)
+            .field("total_timeout", &self.total_timeout)
+            .field("max_body_bytes", &self.max_body_bytes)
+            .field("max_redirects", &self.max_redirects)
+            .field("max_retries", &self.max_retries)
+            .field("retry_base_delay", &self.retry_base_delay)
+            .field("retry_max_delay", &self.retry_max_delay)
+            .field("retry_min_delay", &self.retry_min_delay)
+            .field("retry_post", &self.retry_post)
+            .field("automatic_cookies", &self.automatic_cookies)
+            .field("user_agent", &self.user_agent)
+            .finish()
+    }
+}
+
+impl ConcreteHttpConfig {
+    /// Cria configuração segura com allowlist de hosts e TLS obrigatório.
+    pub fn with_allowlist<I, S>(mut self, hosts: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.allowlist = hosts.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Liga HTTP loopback explícito (`127.0.0.1`) para testes sintéticos.
+    pub fn allow_loopback_http_for_tests(mut self) -> Self {
+        self.allow_insecure_loopback = true;
+        self
+    }
+}
+
+/// Cliente HTTP(S) concreto, síncrono e somente leitura.
+///
+/// Implementa TLS via `ureq` + `rustls` com provider criptográfico pure-Rust
+/// (`rustls-rustcrypto`) e raízes Mozilla; não usa OpenSSL, `native-tls` nem
+/// compilação C. Redirecionamentos são seguidos manualmente, validando cada
+/// salto contra HTTPS/allowlist, sem downgrade de esquema. O `Debug` nunca
+/// imprime valores de cookies ou segredos.
+pub struct ConcreteHttpClient {
+    agent: ureq::Agent,
+    config: ConcreteHttpConfig,
+    allowlist: BTreeSet<String>,
+    cookies: Mutex<CookieJar>,
+}
+
+impl fmt::Debug for ConcreteHttpClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConcreteHttpClient")
+            .field("config", &self.config)
+            .field("allowlist_size", &self.allowlist.len())
+            .field("automatic_cookies", &self.config.automatic_cookies)
+            .finish_non_exhaustive()
+    }
+}
+
+fn erro_estatico(codigo: TransportErrorCode, mensagem: &str) -> TransportError {
+    TransportError::new(codigo, mensagem)
+}
+
+fn redigir_erro_transporte(erro: TransportError, segredos: &[String]) -> TransportError {
+    let refs: Vec<&str> = segredos.iter().map(String::as_str).collect();
+    erro.redigir(&refs)
+}
+
+fn mapear_erro_ureq(erro: ureq::Error) -> TransportError {
+    match erro {
+        ureq::Error::StatusCode(status) => TransportError::new(
+            TransportErrorCode::TransportError,
+            format!("O servidor respondeu HTTP {status}."),
+        ),
+        ureq::Error::Timeout(_) => erro_estatico(
+            TransportErrorCode::Timeout,
+            "Tempo limite excedido na consulta HTTP.",
+        ),
+        ureq::Error::Io(_)
+        | ureq::Error::HostNotFound
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::Protocol(_) => erro_estatico(
+            TransportErrorCode::NetworkError,
+            "Falha de rede ao consultar o endpoint.",
+        ),
+        ureq::Error::Tls(_) | ureq::Error::Rustls(_) | ureq::Error::Pem(_) => erro_estatico(
+            TransportErrorCode::TlsError,
+            "Falha de TLS/certificado ao consultar o endpoint.",
+        ),
+        ureq::Error::BodyExceedsLimit(_) => erro_estatico(
+            TransportErrorCode::ResponseTooLarge,
+            "A resposta excede o limite de tamanho configurado.",
+        ),
+        ureq::Error::TooManyRedirects => erro_estatico(
+            TransportErrorCode::TooManyRedirects,
+            "Redirecionamentos excessivos na consulta.",
+        ),
+        ureq::Error::BadUri(_) | ureq::Error::Http(_) => erro_estatico(
+            TransportErrorCode::InvalidUrl,
+            "URL ou cabeçalhos inválidos para a consulta HTTP.",
+        ),
+        ureq::Error::RedirectFailed | ureq::Error::InvalidProxyUrl => erro_estatico(
+            TransportErrorCode::TransportError,
+            "Falha de transporte na consulta HTTP.",
+        ),
+        _ => erro_estatico(
+            TransportErrorCode::TransportError,
+            "Falha de transporte na consulta HTTP.",
+        ),
+    }
+}
+
+fn header_sensivel(nome: &str) -> bool {
+    let minusculo = nome.to_ascii_lowercase();
+    matches!(
+        minusculo.as_str(),
+        "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
+    )
+}
+
+fn cabecalhos_validos(headers: &[(String, String)]) -> Result<(), TransportError> {
+    for (nome, valor) in headers {
+        if nome.is_empty()
+            || nome
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || c == ':')
+            || valor.chars().any(|c| c == '\r' || c == '\n')
+        {
+            return Err(erro_estatico(
+                TransportErrorCode::InvalidUrl,
+                "Cabeçalho HTTP inválido foi bloqueado.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn aplicar_cabecalhos<B>(
+    mut req: ureq::RequestBuilder<B>,
+    headers: &[(String, String)],
+) -> Result<ureq::RequestBuilder<B>, TransportError> {
+    for (nome, valor) in headers {
+        let valor_estatico = ureq::http::HeaderValue::from_str(valor).map_err(|_| {
+            erro_estatico(
+                TransportErrorCode::InvalidUrl,
+                "Valor de cabeçalho HTTP inválido foi bloqueado.",
+            )
+        })?;
+        let nome_proprio = ureq::http::HeaderName::from_bytes(nome.as_bytes()).map_err(|_| {
+            erro_estatico(
+                TransportErrorCode::InvalidUrl,
+                "Nome de cabeçalho HTTP inválido foi bloqueado.",
+            )
+        })?;
+        req = req.header(nome_proprio, valor_estatico);
+    }
+    Ok(req)
+}
+
+impl ConcreteHttpClient {
+    /// Cria o cliente concreto com TLS verificado e allowlist fail-closed.
+    pub fn new(config: ConcreteHttpConfig) -> Self {
+        let allowlist = normalize_allowlist(&config.allowlist);
+        let tls = ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::Rustls)
+            .root_certs(ureq::tls::RootCerts::WebPki)
+            .unversioned_rustls_crypto_provider(Arc::new(rustls_rustcrypto::provider()))
+            .build();
+        let agente_cfg = ureq::config::Config::builder()
+            .tls_config(tls)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .user_agent(config.user_agent.clone())
+            .timeout_connect(Some(config.connect_timeout))
+            .timeout_resolve(Some(config.connect_timeout))
+            .timeout_recv_response(Some(config.read_timeout))
+            .timeout_recv_body(Some(config.read_timeout))
+            .timeout_send_request(Some(config.write_timeout))
+            .timeout_send_body(Some(config.write_timeout))
+            .timeout_per_call(Some(config.total_timeout))
+            .max_response_header_size(64 * 1024)
+            .build();
+        Self {
+            agent: ureq::Agent::new_with_config(agente_cfg),
+            config,
+            allowlist,
+            cookies: Mutex::new(CookieJar::new()),
+        }
+    }
+
+    /// Configuração efetiva do cliente (sem segredos).
+    pub fn config(&self) -> &ConcreteHttpConfig {
+        &self.config
+    }
+
+    fn validar_hop(&self, url: &str) -> Result<UrlParts, TransportError> {
+        let partes = parse_url(url).ok_or_else(|| {
+            erro_estatico(TransportErrorCode::InvalidUrl, "URL de consulta inválida.")
+        })?;
+        if partes.username.is_some() || partes.password.is_some() {
+            return Err(erro_estatico(
+                TransportErrorCode::InvalidUrl,
+                "URL de consulta com credenciais embutidas foi bloqueada.",
+            ));
+        }
+        let loopback_http = partes.scheme.eq_ignore_ascii_case("http")
+            && partes.host.eq_ignore_ascii_case("127.0.0.1")
+            && self.config.allow_insecure_loopback;
+        if !partes.is_https() && !loopback_http {
+            return Err(erro_estatico(
+                TransportErrorCode::InsecureTransport,
+                "A consulta exige HTTPS; transporte inseguro bloqueado.",
+            ));
+        }
+        if !host_is_allowed(&partes.host, &self.allowlist) {
+            return Err(TransportError::new(
+                TransportErrorCode::HostNotAllowed,
+                format!(
+                    "Host {} não pertence à allowlist do portal e foi bloqueado.",
+                    partes.host
+                ),
+            ));
+        }
+        Ok(partes)
+    }
+
+    fn atraso_retry(&self, tentativa_retry: u32, retry_after: Option<&str>) -> Duration {
+        let max_ms = self.config.retry_max_delay.as_millis() as u64;
+        if max_ms == 0 {
+            return Duration::ZERO;
+        }
+        let min_ms = self.config.retry_min_delay.as_millis() as u64;
+        if let Some(ms) = retry_after.and_then(|v| parse_retry_after_ms(v, agora_unix_ms(), max_ms))
+        {
+            return Duration::from_millis(ms.max(min_ms).min(max_ms));
+        }
+        let base_ms = self.config.retry_base_delay.as_millis() as u64;
+        let expoente = tentativa_retry.saturating_sub(1).min(30);
+        let fator = 1u64.checked_shl(expoente).unwrap_or(u64::MAX);
+        let ms = base_ms.saturating_mul(fator).min(max_ms);
+        Duration::from_millis(ms)
+    }
+
+    fn cookie_do_host(&self, host: &str) -> Option<String> {
+        self.cookies
+            .lock()
+            .ok()
+            .and_then(|jar| jar.cookie_header(host))
+    }
+
+    fn armazenar_cookies(&self, host: &str, headers: &[(String, String)]) {
+        let set_cookies: Vec<String> = headers
+            .iter()
+            .filter(|(nome, _)| nome.eq_ignore_ascii_case("set-cookie"))
+            .map(|(_, valor)| valor.clone())
+            .collect();
+        if set_cookies.is_empty() {
+            return;
+        }
+        if let Ok(mut jar) = self.cookies.lock() {
+            jar.store_from_set_cookie(host, &set_cookies);
+        }
+    }
+
+    fn executar_sem_retry(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        cabecalhos_validos(&request.headers)?;
+        let mut current_url = request.url.clone();
+        let mut method = request.method;
+        let mut form = request.form.clone();
+        let mut body = request.body.clone();
+        let mut headers = request.headers.clone();
+        let mut hops: u32 = 0;
+        let origem_inicial = parse_url(&request.url).map(|u| u.origin());
+
+        loop {
+            let partes = self.validar_hop(&current_url)?;
+            let origem_atual = partes.origin();
+            let cross_origin = hops > 0
+                && origem_inicial
+                    .as_deref()
+                    .map(|inicial| inicial != origem_atual)
+                    .unwrap_or(true);
+
+            let mut headers_hop = headers.clone();
+            if cross_origin {
+                headers_hop.retain(|(nome, _)| !header_sensivel(nome));
+            }
+            let tem_cookie = headers_hop
+                .iter()
+                .any(|(nome, _)| nome.eq_ignore_ascii_case("cookie"));
+            if !tem_cookie && self.config.automatic_cookies {
+                if let Some(cookie) = self.cookie_do_host(&partes.host) {
+                    headers_hop.push(("Cookie".to_string(), cookie));
+                }
+            }
+            let resultado = match method {
+                HttpMethod::Get => {
+                    if form.is_some() || body.is_some() {
+                        return Err(erro_estatico(
+                            TransportErrorCode::InvalidUrl,
+                            "Requisição GET não pode carregar corpo.",
+                        ));
+                    }
+                    let req = aplicar_cabecalhos(self.agent.get(&current_url), &headers_hop)?;
+                    req.call()
+                }
+                HttpMethod::Post => {
+                    let corpo_codificado = if let Some(campos) = form.as_ref() {
+                        if !headers_hop
+                            .iter()
+                            .any(|(nome, _)| nome.eq_ignore_ascii_case("content-type"))
+                        {
+                            headers_hop.push((
+                                "Content-Type".to_string(),
+                                "application/x-www-form-urlencoded".to_string(),
+                            ));
+                        }
+                        Some(encode_form_pairs(campos))
+                    } else {
+                        body.clone()
+                    };
+                    let req = aplicar_cabecalhos(self.agent.post(&current_url), &headers_hop)?;
+                    match corpo_codificado {
+                        Some(texto) => req.send(texto.as_str()),
+                        None => req.send_empty(),
+                    }
+                }
+            };
+
+            let response = match resultado {
+                Ok(resp) => resp,
+                Err(erro) => {
+                    return Err(mapear_erro_ureq(erro).redigir(
+                        &request
+                            .secrets
+                            .iter()
+                            .map(String::as_str)
+                            .collect::<Vec<_>>(),
+                    ));
+                }
+            };
+
+            let status = response.status().as_u16();
+            let response_headers: Vec<(String, String)> = response
+                .headers()
+                .iter()
+                .map(|(nome, valor)| {
+                    (
+                        nome.as_str().to_string(),
+                        valor.to_str().unwrap_or_default().to_string(),
+                    )
+                })
+                .collect();
+
+            if self.config.automatic_cookies {
+                self.armazenar_cookies(&partes.host, &response_headers);
+            }
+
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if let Some(location) = response_headers
+                    .iter()
+                    .find(|(nome, _)| nome.eq_ignore_ascii_case("location"))
+                    .map(|(_, valor)| valor.as_str())
+                {
+                    hops = hops.saturating_add(1);
+                    if hops > self.config.max_redirects {
+                        return Err(erro_estatico(
+                            TransportErrorCode::TooManyRedirects,
+                            "Redirecionamentos excessivos na consulta.",
+                        )
+                        .redigir(
+                            &request
+                                .secrets
+                                .iter()
+                                .map(String::as_str)
+                                .collect::<Vec<_>>(),
+                        ));
+                    }
+                    let proxima = resolve_url(&current_url, location).ok_or_else(|| {
+                        erro_estatico(
+                            TransportErrorCode::RedirectInvalid,
+                            "Redirecionamento inválido na consulta.",
+                        )
+                    })?;
+                    let proxima_partes = parse_url(&proxima).ok_or_else(|| {
+                        erro_estatico(
+                            TransportErrorCode::RedirectInvalid,
+                            "Redirecionamento inválido na consulta.",
+                        )
+                    })?;
+                    let loopback_permitido = proxima_partes.scheme.eq_ignore_ascii_case("http")
+                        && proxima_partes.host.eq_ignore_ascii_case("127.0.0.1")
+                        && self.config.allow_insecure_loopback;
+                    if (!proxima_partes.is_https() && !loopback_permitido)
+                        || proxima_partes.username.is_some()
+                        || proxima_partes.password.is_some()
+                        || !host_is_allowed(&proxima_partes.host, &self.allowlist)
+                    {
+                        return Err(erro_estatico(
+                            TransportErrorCode::RedirectBlocked,
+                            "Redirecionamento para destino fora da allowlist HTTPS do portal foi bloqueado.",
+                        ));
+                    }
+                    let degradar = status == 303
+                        || (matches!(status, 301 | 302) && method == HttpMethod::Post);
+                    if degradar {
+                        method = HttpMethod::Get;
+                        form = None;
+                        body = None;
+                        headers.retain(|(nome, _)| {
+                            !nome.eq_ignore_ascii_case("content-type")
+                                && !nome.eq_ignore_ascii_case("content-length")
+                        });
+                    }
+                    current_url = proxima_partes.to_url_string();
+                    continue;
+                }
+            }
+
+            let mut response = response;
+            let corpo = response
+                .body_mut()
+                .with_config()
+                .limit(self.config.max_body_bytes as u64)
+                .lossy_utf8(true)
+                .read_to_vec();
+            let body_text = match corpo {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Err(ureq::Error::BodyExceedsLimit(_)) => {
+                    return Err(erro_estatico(
+                        TransportErrorCode::ResponseTooLarge,
+                        "A resposta excede o limite de tamanho configurado.",
+                    ));
+                }
+                Err(erro) => return Err(mapear_erro_ureq(erro)),
+            };
+
+            return Ok(HttpResponse {
+                status,
+                headers: response_headers,
+                body: body_text,
+                final_url: Some(current_url),
+                hops,
+            });
+        }
+    }
+}
+
+impl HttpClient for ConcreteHttpClient {
+    fn execute(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        let pode_retentar_metodo =
+            matches!(request.method, HttpMethod::Get) || self.config.retry_post;
+        let max_retries = if pode_retentar_metodo {
+            self.config.max_retries
+        } else {
+            0
+        };
+        let mut retry = 0u32;
+        loop {
+            match self.executar_sem_retry(request) {
+                Ok(resposta) => {
+                    if is_transient_http_status(resposta.status) && retry < max_retries {
+                        let retry_after = resposta.header("retry-after").map(str::to_string);
+                        let atraso = self.atraso_retry(retry + 1, retry_after.as_deref());
+                        if !atraso.is_zero() {
+                            std::thread::sleep(atraso);
+                        }
+                        retry += 1;
+                        continue;
+                    }
+                    return Ok(resposta);
+                }
+                Err(erro) => {
+                    let erro = redigir_erro_transporte(erro, &request.secrets);
+                    let retentavel = matches!(
+                        erro.codigo,
+                        TransportErrorCode::Timeout
+                            | TransportErrorCode::NetworkError
+                            | TransportErrorCode::TransportError
+                    );
+                    if retentavel && retry < max_retries {
+                        let atraso = self.atraso_retry(retry + 1, None);
+                        if !atraso.is_zero() {
+                            std::thread::sleep(atraso);
+                        }
+                        retry += 1;
+                        continue;
+                    }
+                    return Err(erro);
+                }
+            }
+        }
+    }
+
+    fn transport_id(&self) -> &str {
+        "concrete-http-rustls"
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
@@ -974,6 +1589,37 @@ mod test {
             jar.cookie_header("eproc1g.tjrs.jus.br").as_deref(),
             Some("outro=1")
         );
+    }
+
+    #[test]
+    fn retry_after_segundos_e_data_http() {
+        assert_eq!(parse_retry_after_ms("12", 0, 45_000), Some(12_000));
+        assert_eq!(parse_retry_after_ms("0.5", 0, 45_000), Some(500));
+        assert_eq!(parse_retry_after_ms("120", 0, 45_000), Some(45_000));
+        assert_eq!(
+            parse_retry_after_ms(
+                "Sun, 06 Nov 1994 08:49:37 GMT",
+                784_111_777_000 - 10_000,
+                45_000
+            ),
+            Some(10_000)
+        );
+        assert_eq!(
+            parse_retry_after_ms(
+                "Sun, 06 Nov 1994 08:49:37 GMT",
+                784_111_777_000 + 8_000,
+                45_000
+            ),
+            Some(0)
+        );
+        assert_eq!(parse_retry_after_ms("", 0, 45_000), None);
+        assert_eq!(parse_retry_after_ms("inválido", 0, 45_000), None);
+        assert!(is_transient_http_status(429));
+        assert!(is_transient_http_status(503));
+        assert!(!is_transient_http_status(400));
+        assert!(!is_transient_http_status(401));
+        assert!(!is_transient_http_status(403));
+        assert!(!is_transient_http_status(404));
     }
 
     #[test]
