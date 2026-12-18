@@ -2,9 +2,11 @@
 # Compila o aplicativo desktop Tauri 2 do atrium-rust.
 # Uso: desktop/scripts/build-desktop.sh [--with-ui]
 #   1. Compila e copia atrium-server para desktop/resources/bin/.
-#   2. Opcionalmente compila a UI WASM (atrium-ui).
+#   2. Opcionalmente gera/sincroniza a UI WASM (crates/atrium-ui/dist -> desktop/ui-dist).
 #   3. Compila o crate desktop/src-tauri (cargo build --release --locked).
 #
+# desktop/www permanece em frontendDist como tela local de abertura/erro; o
+# servidor atrium-server recebe ATRIUM_STATIC_DIR apontando para ui-dist/dist.
 # Este script NÃO gera instaladores: para isso use o Tauri CLI
 # (`cargo tauri build` em desktop/src-tauri) no Colab/runner com as libs de sistema.
 set -euo pipefail

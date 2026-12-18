@@ -16,8 +16,8 @@ pub const STARTUP_TIMEOUT: Duration = Duration::from_secs(20);
 /// por este tempo adicional: se ele ficar pronto, a janela abre sozinha.
 pub const LATE_READY_WINDOW: Duration = Duration::from_secs(120);
 
-/// Código de saída combinado do `atrium-server` quando a porta já está em uso
-/// (mesma convenção do Senda; o servidor Rust deve implementá-lo — TODO).
+/// Código de saída do `atrium-server` quando a porta já está em uso
+/// (mesma convenção do Senda).
 pub const PORT_IN_USE_EXIT_CODE: i32 = 98;
 
 /// Novas portas sorteadas, no máximo, quando a porta é tomada na corrida.
@@ -242,22 +242,37 @@ fn strip_log_label(line: &str) -> &str {
         .unwrap_or(line)
 }
 
+/// Comparação de bytes sem saída antecipada em divergência de conteúdo.
+/// Usa `std::hint::black_box` por iteração para dificultar otimização de
+/// curto-circuito pelo compilador.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = a.len() ^ b.len();
+    for index in 0..max_len {
+        let left = a.get(index).copied().unwrap_or(0);
+        let right = b.get(index).copied().unwrap_or(0);
+        diff |= std::hint::black_box(usize::from(left ^ right));
+    }
+    std::hint::black_box(diff) == 0
+}
+
 /// Confere que o corpo JSON de `/api/health` pertence a esta abertura do
-/// servidor local, comparando o token sortado pelo shell (`ATRIUM_BOOT_TOKEN`).
-/// Contrato esperado do `atrium-server`: `{"ok":true,"bootToken":"<token>"}`.
+/// servidor local, exigindo `"ok": true` e comparando o `bootToken` em tempo
+/// constante com o token efêmero da tentativa atual (`ATRIUM_BOOT_TOKEN`).
 pub fn health_body_has_token(body: &str, expected_token: &str) -> bool {
     if expected_token.is_empty() {
         return false;
     }
-    serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("bootToken")
-                .and_then(serde_json::Value::as_str)
-                .map(|token| token == expected_token)
-        })
-        .unwrap_or(false)
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return false;
+    };
+    if value.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+        return false;
+    }
+    match value.get("bootToken").and_then(serde_json::Value::as_str) {
+        Some(token) => constant_time_eq(token.as_bytes(), expected_token.as_bytes()),
+        None => false,
+    }
 }
 
 /// Estado da abertura lido pela tela local (`www/startup.js`).
@@ -437,6 +452,28 @@ mod tests {
     }
 
     #[test]
+    fn constant_time_eq_handles_equal_mismatch_and_length_differences() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(
+            b"token-sintetico-123",
+            b"token-sintetico-123"
+        ));
+        assert!(!constant_time_eq(
+            b"token-sintetico-123",
+            b"Token-sintetico-123"
+        ));
+        assert!(!constant_time_eq(
+            b"token-sintetico-123",
+            b"token-sintetico-124"
+        ));
+        assert!(!constant_time_eq(
+            b"token-sintetico",
+            b"token-sintetico-extra"
+        ));
+        assert!(!constant_time_eq(b"abc", b""));
+    }
+
+    #[test]
     fn health_body_requires_matching_boot_token() {
         assert!(health_body_has_token(
             r#"{"ok":true,"bootToken":"abc123"}"#,
@@ -445,6 +482,22 @@ mod tests {
         assert!(!health_body_has_token(
             r#"{"ok":true,"bootToken":"outro"}"#,
             "abc123"
+        ));
+        assert!(!health_body_has_token(
+            r#"{"ok":true,"bootToken":"abc1234"}"#,
+            "abc123"
+        ));
+        assert!(!health_body_has_token(
+            r#"{"ok":false,"bootToken":"abc123"}"#,
+            "abc123"
+        ));
+        assert!(!health_body_has_token(
+            r#"{"bootToken":"abc123"}"#,
+            "abc123"
+        ));
+        assert!(!health_body_has_token(
+            r#"{"ok":true,"bootToken":123}"#,
+            "123"
         ));
         assert!(!health_body_has_token(r#"{"ok":true}"#, "abc123"));
         assert!(!health_body_has_token("não é json", "abc123"));

@@ -2,20 +2,33 @@
 
 Casca desktop do ATRIUM (reescrita em Rust), adaptada de
 `Atrium-Senda/desktop/src-tauri` (somente leitura). Usa **Tauri 2** com
-single-instance, sobe o servidor local **Rust** (`atrium-server`), espera
-`/api/health` (com token de abertura) e abre a janela na origem
-`http://127.0.0.1:<porta>/`. Fica **fora do workspace Cargo raiz**
-(`exclude = ["desktop"]` em `Cargo.toml`) e tem workspace Cargo próprio em
-`desktop/src-tauri/Cargo.toml`; por isso não entra no CI básico do workspace.
+single-instance, prepara um diretório de dados **isolado do Senda**
+(`atrium-rust`), faz bootstrap seguro e atômico das chaves locais
+(`runtime.env`, `0700`/`0600`), sobe o servidor local **Rust**
+(`atrium-server`) com `ATRIUM_BOOT_TOKEN` efêmero e `ATRIUM_STATIC_DIR`
+resolvido para a UI WASM, valida `/api/health` em tempo constante e abre a
+janela na origem `http://127.0.0.1:<porta>/`. Fica **fora do workspace Cargo
+raiz** (`exclude = ["desktop"]` em `Cargo.toml`) e tem workspace Cargo próprio
+em `desktop/src-tauri/Cargo.toml`; por isso não entra no CI básico do workspace.
 
-Estado atual: a casca está completa em código/configuração, mas **o crate
-desktop ainda não foi compilado nem executado na VPS** porque faltam
-`pkg-config`, compilador C e `webkit2gtk-4.1-dev` (ver Validação). `atrium-server`
-e `atrium-ui` ainda são esqueletos. A lógica de `process_guard.rs` e `startup.rs`
-foi checada com `rustc --emit=metadata` e revisão de API; o teste de build/testes
-do crate desktop precisa rodar no Colab/runner com as bibliotecas de sistema.
-O fluxo de abertura já trata o caso de o servidor não existir/responder mostrando
-a tela local de erro com o caminho do `server.log` e o botão "Tentar de novo".
+## Estado atual
+
+- `atrium-server` e `atrium-ui` já estão implementados na `main` (o servidor
+  integra `atrium-storage`, `atrium-security` e `atrium-core`, exige
+  `ATRIUM_ENCRYPTION_KEY` de 32 bytes e falha fechado sem ela; expõe
+  `bootToken` somente em `GET /api/health`, omitindo-o em `GET /api/version`;
+  emite `[ATRIUM_PORT_IN_USE]` com código `98` e `[ATRIUM_INSTANCE_LOCKED]
+  pid=<pid>`; serve o bundle WASM com allowlist e CSP).
+- A casca `desktop/` já implementa o bootstrap automático de chaves locais,
+  o isolamento de diretórios em relação ao Atrium-Senda, a validação em tempo
+  constante de `bootToken`, a redação defensiva de segredos em logs e a
+  resolução automática de `ATRIUM_STATIC_DIR`.
+- **O crate Tauri completo ainda não foi compilado nem executado na VPS**
+  porque faltam `pkg-config`, compilador C do sistema e `libwebkit2gtk-4.1-dev`
+  (ver [Validação](#validação)). Os módulos puros sem Tauri
+  (`runtime_env.rs`, `startup.rs` e `process_guard.rs`) são validados com
+  testes executáveis; o build/testes do crate desktop completo e os
+  instaladores precisam rodar no Colab/runner com as bibliotecas de sistema.
 
 ## Estrutura
 
@@ -23,13 +36,13 @@ a tela local de erro com o caminho do `server.log` e o botão "Tentar de novo".
 desktop/
 ├── README.md                 este arquivo
 ├── NOTICE.md                 proveniência de ícones/tela local adaptados do Senda
-├── .gitignore                ignora binários/resources/ui-dist/gen locais
+├── .gitignore                ignora binários/resources/ui-dist/runtime.env/gen
 ├── resources/bin/            destino do binário atrium-server empacotado
 ├── scripts/
 │   ├── build-server.sh       compila e copia atrium-server para resources/bin
-│   ├── build-ui.sh           compila atrium-ui (wasm32) e sincroniza dist (quando existir)
+│   ├── build-ui.sh           gera/sincroniza crates/atrium-ui/dist para ui-dist
 │   ├── build-desktop.sh      orquestra servidor + UI opcional + crate Tauri
-│   └── validate-config.sh    valida JSON, valores e caminhos do config
+│   └── validate-config.sh    valida JSON, valores, ícones e caminhos do config
 ├── www/                      tela local de abertura/erro (startup/fallback)
 └── src-tauri/
     ├── Cargo.toml            projeto Cargo independente (workspace vazio próprio)
@@ -41,18 +54,112 @@ desktop/
     └── src/
         ├── main.rs           ponto de entrada do binário
         ├── lib.rs            janela, single-instance, ciclo do servidor, comandos
-        ├── startup.rs        decisões de abertura (testável sem janela/Tauri)
-        └── process_guard.rs  Job Object (Windows), sinais/órfãos e imagem do processo
+        ├── runtime_env.rs    diretórios isolados, chaves 0600, bootToken, static dir e redação
+        ├── startup.rs        decisões de abertura e validação constant-time de bootToken
+        └── process_guard.rs  Job Object/BCryptGenRandom (Windows), sinais/órfãos e imagem
 ```
+
+## Isolamento de diretórios (coexistência com Senda/Pro)
+
+O `atrium-rust` usa pasta própria **`atrium-rust`** (diferente de
+`ATRIUM`/`atrium` usada pelo Atrium-Senda, inclusive em sistemas de arquivos
+insensíveis a caixa), evitando colisão de `WorkspaceLock`, `app-state.json` e
+`security.json`:
+
+| Sistema | Diretório raiz (`config_root`) | Dados padrão (`data_dir`) | Logs e PID |
+|---|---|---|---|
+| Windows | `%APPDATA%\atrium-rust` | `%APPDATA%\atrium-rust\data` | `logs\server.log`, `server.pid` |
+| macOS | `~/Library/Application Support/atrium-rust` | `.../atrium-rust/data` | `logs/server.log`, `server.pid` |
+| Linux/Unix | `$XDG_DATA_HOME/atrium-rust` (se absoluto) ou `~/.local/share/atrium-rust` | `.../atrium-rust/data` | `logs/server.log`, `server.pid` |
+
+Override explícito: definir `ATRIUM_DATA_DIR` redireciona `data_dir` (caminhos
+relativos são convertidos para absolutos antes de subir o servidor). O arquivo
+de chaves locais `runtime.env` acompanha o `data_dir` isolado
+(`<data_dir>/runtime.env`). No Unix os diretórios são criados/ajustados para
+`0700` e os arquivos privados para `0600`.
+
+## Bootstrap seguro de chaves (`runtime.env`) e segredos
+
+Antes de subir o `atrium-server`, `runtime_env::bootstrap_runtime_env` resolve:
+
+- **`ATRIUM_ENCRYPTION_KEY`**: exatamente **32 bytes** (gerada via CSPRNG do SO
+  em base64url sem padding, 43 caracteres). Aceita override explícito do
+  ambiente do processo pai (`ATRIUM_ENCRYPTION_KEY` ou alias compatível
+  `AUTH_ENCRYPTION_KEY`) em base64url, base64 padrão ou hexadecimal (64
+  caracteres).
+- **`ATRIUM_SESSION_SECRET`**: ao menos **32 bytes** em base64url (gerado com
+  **48 bytes** via CSPRNG, 64 caracteres, alinhado ao servidor). Aceita
+  override explícito (`ATRIUM_SESSION_SECRET` ou alias `AUTH_SESSION_SECRET`).
+
+Comportamento de segurança (fail-closed):
+
+- Quando ausentes no ambiente e sem `runtime.env` existente, o shell grava
+  `<data_dir>/runtime.env` de forma atômica (temporário exclusivo `0600` no
+  mesmo diretório → `write_all` → `sync_all` → `rename` → `fsync` do diretório
+  pai; remove o temporário em qualquer erro).
+- Se já existirem `app-state.json` ou `security.json` em `<data_dir>` sem
+  `runtime.env` e sem `ATRIUM_ENCRYPTION_KEY` no ambiente, o shell **recusa**
+  gerar uma nova chave para não perder acesso nem colocar o estado em
+  quarentena.
+- Releituras seguintes reutilizam `runtime.env` de forma idempotente,
+  recusando links simbólicos, arquivos não regulares, tamanho acima de 64 KiB,
+  linhas malformadas, chaves duplicadas, entradas desconhecidas, valores
+  curtos/corrompidos ou `ATRIUM_BOOT_TOKEN` salvo em arquivo. Permissões
+  frouxas em Unix são restringidas para `0600`.
+- Overrides explícitos válidos no ambiente do processo pai têm precedência e
+  não são gravados em disco; overrides inválidos falham fechado sem ecoar o
+  valor.
+- As variáveis são injetadas **somente** no `Command` filho `atrium-server`
+  (aliases legados como `HOST`, `PORT`, `JURISFLOW_DATA_DIR`,
+  `KELLER_DATA_DIR`, `AUTH_ENCRYPTION_KEY`, `AUTH_SESSION_SECRET` e
+  `ATRIUM_UI_DIR` são removidos do ambiente do filho).
+- `SecretString`, `RuntimeEnv` e `SecretRedactor` redigem valores em `Debug` e
+  nunca os retornam via IPC. O dreno de stdout/stderr (`server.log`, últimas
+  linhas da tela de erro e `startup-error.log`) também substitui qualquer
+  ocorrência acidental de chave, segredo de sessão ou `bootToken` por
+  `[redigido]`.
+- Fonte CSPRNG: `/dev/urandom` em Unix (sem código inseguro) e
+  `BCryptGenRandom` (`BCRYPT_USE_SYSTEM_PREFERRED_RNG`) isolado em
+  `process_guard.rs` no Windows — sem novas dependências no `Cargo.toml`.
+
+## `ATRIUM_BOOT_TOKEN` vs `SETUP_BOOTSTRAP_TOKEN` (contratos distintos)
+
+Não confunda os dois tokens:
+
+| Token (env → campo JSON) | Dono / ciclo de vida | Endpoint | Finalidade |
+|---|---|---|---|
+| `ATRIUM_BOOT_TOKEN` → `bootToken` | Gerado pelo shell desktop via CSPRNG a cada abertura; **efêmero** (nunca gravado em disco) | Somente `GET /api/health` (omitido em `GET /api/version`) | Provar que o processo respondendo na porta `127.0.0.1:<porta>` é o filho `atrium-server` desta tentativa; validado em tempo constante (`startup::constant_time_eq`) junto com `"ok": true` |
+| `SETUP_BOOTSTRAP_TOKEN` (alias `ATRIUM_SETUP_BOOTSTRAP_TOKEN`) → `bootstrapToken` | Definido opcionalmente pelo operador do servidor | `POST /api/auth/setup` | Autorizar o setup inicial quando configurado; se ausente, o setup inicial só é aceito em endereço loopback e qualquer `bootstrapToken` enviado é recusado |
+
+## Resolução de `ATRIUM_STATIC_DIR` (UI WASM)
+
+O `desktop/www` permanece como `frontendDist` (tela local de abertura/erro,
+sem lógica de negócio). Após `/api/health` confirmar o servidor, a janela
+navega para `http://127.0.0.1:<porta>/`, onde o `atrium-server` serve a UI
+WASM com allowlist e CSP (`script-src 'self' 'wasm-unsafe-eval'`).
+
+A casca localiza o diretório de estáticos (exigindo `index.html`) nesta ordem:
+
+1. `ATRIUM_STATIC_DIR` explícito no ambiente (falha fechado se inexistente ou
+   sem `index.html`);
+2. `<resource_dir>/ui-dist` (quando empacotado junto ao instalador);
+3. `desktop/ui-dist` (em builds dev via `CARGO_MANIFEST_DIR/../ui-dist`, ou
+   irmão `ui-dist` do executável);
+4. `../../crates/atrium-ui/dist` (somente em builds debug/dev).
+
+Se nenhum diretório existir, o shell registra aviso em `server.log` e sobe o
+servidor sem `ATRIUM_STATIC_DIR` (até que `desktop/scripts/build-ui.sh` seja
+executado ou `ATRIUM_STATIC_DIR` seja informado).
 
 ## Pré-requisitos de build
 
 - **Rust 1.92 ou mais novo** (`rust-version = "1.92"` em `desktop/src-tauri/Cargo.toml`):
   o `Cargo.lock` trava `tauri` 2.13.1 e `tauri-build` 2.8.1, que declaram
-  `rust-version = "1.92"` (plugins single-instance 2.5.5 pedem 1.90).
+  `rust-version = "1.92"` (`tauri-plugin-single-instance` 2.5.5 pede 1.90).
   `rustfmt`/`clippy` recomendados.
-- Tauri CLI 2 apenas para gerar instaladores (`cargo install tauri-cli --version "^2"` ou
-  `cargo tauri`); para `cargo check`/`cargo build` do crate não é necessário.
+- **Alvo WASM** (`wasm32-unknown-unknown`) + `trunk` ou `wasm-bindgen-cli`
+  na versão travada no `Cargo.lock` raiz para gerar `crates/atrium-ui/dist`.
+- **Tauri CLI 2** apenas para gerar instaladores (`cargo install tauri-cli --version "^2"`).
 - **Linux (Debian/Ubuntu)**:
 
   ```bash
@@ -64,218 +171,189 @@ desktop/
   ```
 
   Equivalentes em Fedora: `webkit2gtk4.1-devel gtk3-devel libappindicator-gtk3-devel librsvg2-devel`.
-- **Windows 10/11**: MSVC Build Tools (Visual Studio Build Tools com "Desktop development
-  with C++"), WebView2 (já presente no Windows 11) e NSIS/WiX baixados pelo Tauri na primeira
-  compilação.
+- **Windows 10/11**: MSVC Build Tools ("Desktop development with C++"),
+  WebView2 e NSIS/WiX baixados pelo Tauri na primeira compilação.
 - **macOS 11+**: Xcode Command Line Tools.
 
 ## Como buildar
 
-Todos os comandos partem da raiz do repositório (`atrium-rust/`), salvo indicação.
+Todos os comandos partem da raiz do repositório (`atrium-rust/`), salvo
+indicação.
 
 ### 1. UI Rust/WASM (`crates/atrium-ui`)
 
+A pasta `crates/atrium-ui/dist/` é ignorada pelo Git (`dist/` no `.gitignore`
+raiz) e gerada localmente por `crates/atrium-ui/build-wasm.sh` (via `trunk` ou
+`wasm-bindgen-cli` compatível com o `Cargo.lock` raiz). Para gerar e
+sincronizar para `desktop/ui-dist/`:
+
 ```bash
 rustup target add wasm32-unknown-unknown
-cargo check -p atrium-ui --target wasm32-unknown-unknown
-cargo build --release -p atrium-ui --target wasm32-unknown-unknown
-```
-
-O crate `atrium-ui` está em construção e ainda não gera `crates/atrium-ui/dist`.
-Quando a UI passar a publicar assets estáticos em `crates/atrium-ui/dist`, rode:
-
-```bash
 desktop/scripts/build-ui.sh
 ```
 
-O script compila o WASM (`--locked`), sincroniza `crates/atrium-ui/dist` para
-`desktop/ui-dist/` e imprime a opção de override do Tauri:
-`--config '{"build":{"frontendDist":"../ui-dist"}}'`.
+Em desenvolvimento, o shell desktop detecta `desktop/ui-dist` (ou
+`crates/atrium-ui/dist`) automaticamente e repassa `ATRIUM_STATIC_DIR` ao
+`atrium-server`. Para empacotar `desktop/ui-dist` em `resource_dir/ui-dist`
+mantendo `desktop/www` em `frontendDist`:
 
-**frontendDist atual**: `../www` (pasta documentada da tela local de abertura/erro).
-Ela não contém lógica de negócio nem Node; apenas HTML/CSS e um conector mínimo
-(`startup.js`) para os comandos `startup_status` / `retry_startup`. A UI principal
-Rust/WASM é servida pelo servidor local em `http://127.0.0.1:<porta>/` após
-`/api/health` responder. Quando a UI WASM tiver `dist/`, aponte `frontendDist`
-para `../../crates/atrium-ui/dist` (ou use `desktop/ui-dist` via `--config`).
+```bash
+cargo tauri build --config '{"bundle":{"resources":{"../resources/bin":"bin","../ui-dist":"ui-dist"}}}'
+```
 
 ### 2. Servidor local (`crates/atrium-server`)
 
 ```bash
-cargo build --release -p atrium-server
-desktop/scripts/build-server.sh   # copia para desktop/resources/bin/atrium-server[.exe]
+desktop/scripts/build-server.sh   # compila release --locked e copia para desktop/resources/bin/atrium-server[.exe]
 ```
 
-Contrato inicial esperado do `atrium-server` (TODO de integração — o crate ainda é
-esqueleto e apenas imprime uma linha):
+Contrato real atendido pelo `atrium-server`:
 
-- aceitar `HOST`/`ATRIUM_HOST` (`127.0.0.1`), `PORT`/`ATRIUM_PORT` (porta sorteada),
-  `ATRIUM_DATA_DIR` (diretório de dados do usuário) e `ATRIUM_BOOT_TOKEN` (token
-  aleatório sorteado a cada tentativa do shell);
-- responder `200` em `GET /api/health` com JSON contendo o token recebido, no formato
-  `{"ok":true,"bootToken":"<ATRIUM_BOOT_TOKEN>"}` — o shell só considera o servidor
-  pronto se status e token conferirem, evitando abrir janela em servidor local de
-  terceiro que tenha pegado a porta antes;
-- sair com código `98` ou imprimir `[ATRIUM_PORT_IN_USE]` quando a porta estiver ocupada;
-- imprimir `[ATRIUM_INSTANCE_LOCKED] pid=<pid>` (ou a mensagem legada compatível) quando
-  outro processo detiver a trava do diretório de dados;
-- não gravar segredos/tokens/dados sensíveis em stdout/stderr (o shell copia a saída
-  para `server.log`).
+- lê `ATRIUM_HOST` (`127.0.0.1`), `ATRIUM_PORT` (porta sorteada; `PORT` é
+  apenas fallback legado), `ATRIUM_DATA_DIR`, `ATRIUM_STATIC_DIR`,
+  `ATRIUM_ENCRYPTION_KEY`, `ATRIUM_SESSION_SECRET` e `ATRIUM_BOOT_TOKEN`;
+- responde `200` em `GET /api/health` com `{"ok":true,...,"bootToken":"<ATRIUM_BOOT_TOKEN>"}`
+  e omite `bootToken` em `GET /api/version`;
+- sai com código `98` e imprime `[ATRIUM_PORT_IN_USE]` quando a porta está
+  ocupada;
+- imprime `[ATRIUM_INSTANCE_LOCKED] pid=<pid>` quando outro processo mantém a
+  trava do diretório de dados;
+- não grava chaves nem `bootToken` em stdout/stderr nem em `Debug`.
 
 ### 3. Aplicativo Tauri (`desktop/src-tauri`)
 
 ```bash
-# opção A: script que compila servidor + crate desktop (sem instaladores)
-desktop/scripts/build-desktop.sh          # ou --with-ui quando a UI tiver dist
-desktop/scripts/validate-config.sh        # valida JSON/valores/caminhos/ícones
+# opção A: scripts do desktop (sem instaladores)
+desktop/scripts/build-desktop.sh --with-ui
+desktop/scripts/validate-config.sh
 
 # opção B: direto no projeto independente do desktop
 cargo check --manifest-path desktop/src-tauri/Cargo.toml
 cargo build --release --locked --manifest-path desktop/src-tauri/Cargo.toml
 
-# desenvolvimento (override do binário do servidor apenas em build debug)
+# desenvolvimento (override do binário do servidor apenas em builds debug)
 ATRIUM_SERVER_BIN="$PWD/target/release/atrium-server" \
   cargo run --manifest-path desktop/src-tauri/Cargo.toml
 
 # instaladores (Windows NSIS/MSI, Linux deb/AppImage, macOS dmg) no Colab/runner
 cd desktop/src-tauri
-cargo tauri build
+cargo tauri build --config '{"bundle":{"resources":{"../resources/bin":"bin","../ui-dist":"ui-dist"}}}'
 ```
 
 Localização do binário do servidor pelo shell, em ordem: variável
-`ATRIUM_SERVER_BIN` (**somente builds debug**, para desenvolvimento), 
-`resource_dir/bin/atrium-server(.exe)` (empacotado via `bundle.resources`),
-depois irmão do executável atual. O caminho é convertido para absoluto e comparado com symlinks resolvidos
-(em Unix por identidade `dev`+`ino`).
+`ATRIUM_SERVER_BIN` (**somente builds debug**), `resource_dir/bin/atrium-server(.exe)`
+(empacotado via `bundle.resources`), depois irmão do executável atual. O
+caminho é convertido para absoluto e comparado com symlinks resolvidos (em Unix
+por identidade `dev`+`ino`).
 
-## Configuração Tauri
+## Configuração Tauri e segurança
 
-- `productName`: `ATRIUM`; versão `0.1.0` (acompanha o workspace Rust, não o 3.5.1 do Senda).
-- `identifier`: `br.adv.atrium.rust` (o Senda usa `br.adv.atriumsenda`; o identificador
-  e o `upgradeCode` novos evitam colisão de updater/instalador, mas **não garantem
-  coexistência completa** porque `productName` também é `ATRIUM` e o diretório de dados
-  ainda é o mesmo do Senda — ver TODO).
-- `capabilities/default.json`: janela `main` apenas com `core:default`. O plugin shell
-  foi removido (ficaria inerte: a UI principal em `http://127.0.0.1:<porta>/` está fora
-  da origem local do Tauri e não herda capabilities). Essa origem remota **não** recebe
-  IPC do shell por padrão; se a UI precisar de recurso nativo, reavaliar com capability
-  remota restrita ou comando próprio.
-- `bundle.resources`: `../resources/bin` → `bin` (o placeholder versionado é só o README;
-  o binário é copiado pelo script e ignorado no Git).
-- CSP: `default-src 'self' tauri://localhost; connect-src 'self' ipc: http://ipc.localhost;
-  img-src 'self' data:; style-src 'self' 'unsafe-inline'`. A CSP da aplicação principal
-  vem do `atrium-server`.
+- `productName`: `ATRIUM`; versão `0.1.0` (acompanha o workspace Rust).
+- `identifier`: `br.adv.atrium.rust` (distinto do `br.adv.atriumsenda` do
+  Senda) e `upgradeCode` WiX próprio (`9458D92A-0691-4D51-9B13-4FC2F64D3B02`).
+  Somados à pasta `atrium-rust`, evitam colisão de instalador, lock e dados
+  com o Senda.
+- `capabilities/default.json`: janela `main` apenas com `core:default`. A UI
+  principal em `http://127.0.0.1:<porta>/` não recebe IPC do shell por padrão.
+- `bundle.resources`: `../resources/bin` → `bin` (placeholder versionado em
+  clone limpo; `ui-dist` opcional é anexado via `--config` após `build-ui.sh`).
+- CSP local: `default-src 'self' tauri://localhost; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'`.
+  A CSP da aplicação principal vem do `atrium-server`.
 - Alvos de bundle: `"all"` (NSIS/MSI no Windows, deb/AppImage no Linux, dmg no macOS).
-- `upgradeCode` WiX novo (`9458D92A-0691-4D51-9B13-4FC2F64D3B02`), diferente do Senda.
-- Lint: `unsafe_code = "deny"` em `Cargo.toml`, com exceção explícita apenas para
-  `mod process_guard` em `lib.rs`; blocos `unsafe` têm comentários `SAFETY:`.
+- Lint: `unsafe_code = "deny"` em `Cargo.toml`, com exceção explícita apenas
+  para `mod process_guard` em `lib.rs` (Job Object/`kill`/`proc_pidpath`/
+  `BCryptGenRandom` no Windows); blocos `unsafe` têm comentários `SAFETY:`.
 
 ## Comandos Tauri expostos
 
-- `startup_status` — fase (`starting`/`ready`/`failed`), motivo, caminho do `server.log`, tentativa.
+- `startup_status` — fase (`starting`/`ready`/`failed`), motivo, caminho do
+  `server.log`, tentativa.
 - `retry_startup` — reinicia a abertura somente após falha.
 - `app_version` — versão do shell desktop.
-- `server_health` — sonda `/api/health` com o token da sessão na porta local atual
-  (`ok`, `port`, `logPath`).
-
-Nenhum comando executa regra de negócio, autenticação ou persistência: isso é
-responsabilidade de `atrium-server`/`atrium-security`.
+- `server_health` — sonda `/api/health` com o token efêmero da sessão na porta
+  local atual (`ok`, `port`, `logPath`, sem expor token nem chaves).
 
 ## Ciclo do processo, órfãos e logs
 
-- **Zumbis**: em Unix, `process_alive` deixa de considerar zumbi vivo — no Linux lê o
-  estado em `/proc/<pid>/stat` (campo após o último `)`) e trata `Z`/`X`/`x` como morto;
-  no macOS consulta `/bin/ps -o stat= -p <pid>` (`Z`/`X`). No Windows usa
-  `GetExitCodeProcess` (`STILL_ACTIVE`).
-- **Imagem do processo**: Linux via `/proc/<pid>/exe`; macOS via `proc_pidpath`
-  (`libproc`); Windows via `QueryFullProcessImageNameW`. `same_executable` resolve symlinks/caminhos relativos
-  (em Unix comparando `dev`+`ino`) e tolera `\\?\` e caixa no
-  Windows.
+- **Zumbis**: em Unix, `process_alive` não trata zumbi como vivo (Linux via
+  `/proc/<pid>/stat`, macOS via `/bin/ps`); Windows usa `GetExitCodeProcess`.
+- **Imagem do processo**: Linux via `/proc/<pid>/exe`; macOS via `proc_pidpath`;
+  Windows via `QueryFullProcessImageNameW`. `same_executable` compara `dev`+`ino`
+  em Unix e normaliza symlinks/`\\?\`/caixa no Windows.
 - **Encerramento**: Windows usa `%SystemRoot%\System32\taskkill.exe /PID <pid> /T /F`
-  (caminho absoluto) com fallback `TerminateProcess`; Unix sinaliza o grupo de processos
-  (`-pid`, SIGTERM e depois SIGKILL se o grupo ou o processo ainda existir) com fallback
-  ao PID isolado. `terminate_tree` ignora `pid == 0` e o próprio PID.
-- **Espera sem travar**: `terminate_child` faz `try_wait` com timeout (2 s + fallback
-  `child.kill()` + 2 s), sem `wait()` bloqueante indefinido.
-- **Windows**: Job Object com `KILL_ON_JOB_CLOSE` continua derrubando o servidor se o
-  shell morrer à força.
-- **Dados/logs**: no Unix `config_root`, `logs/` e `data/` são criados/ajustados para
-  `0700` e arquivos (`server.log`, `server.pid`, `startup-error.log`) para `0600`.
-  `server.log` rotaciona para `server.log.1` ao passar de 2 MiB; cada linha copiada é
-  limitada a 4096 bytes (excedente vira `…[linha truncada]`). A resposta de `/api/health`
-  é limitada a 4096 bytes.
+  com fallback `TerminateProcess` e Job Object `KILL_ON_JOB_CLOSE`; Unix
+  sinaliza o grupo de processos (`-pid`, SIGTERM → SIGKILL). `terminate_child`
+  faz `try_wait` com timeout (2 s + fallback `child.kill()` + 2 s).
+- **Dados/logs**: `config_root`, `logs/` e `data/` em `0700` no Unix;
+  `runtime.env`, `server.log`, `server.pid` e `startup-error.log` em `0600`
+  (gravação atômica para `runtime.env`, `server.pid` e `startup-error.log`).
+  `server.log` rotaciona para `server.log.1` ao passar de 2 MiB; linhas
+  truncadas em 4096 bytes e redigidas pelo `SecretRedactor`. Resposta de
+  `/api/health` limitada a 4096 bytes.
 
 ## Diferenças em relação ao desktop do Atrium-Senda
 
-- **Sem Node/`server.mjs`/`resources/app`/`resources/node`**: o servidor é o binário Rust
-  `atrium-server` em `resources/bin`.
-- **Sem geração de `.env`/segredos no shell**: o Senda gerava `AUTH_SESSION_SECRET` e
-  `AUTH_ENCRYPTION_KEY` no shell; aqui isso não é duplicado — deve ficar em
-  `atrium-server`/`atrium-security` (TODO de integração).
-- **Sem updater**: removidos `tauri-plugin-updater`, permissão `updater:default`,
-  `createUpdaterArtifacts` e a chave/endpoint públicos do Senda (apontavam para releases
-  do Atrium-Senda).
-- **Sem `tauri-plugin-shell`/`shell:allow-open`**: plugin não era usado e não alcançaria
-  a UI servida em `127.0.0.1`; removido do manifesto, do lock e da capability.
-- **Sem script de staging Node**: removido `scripts/build-desktop-resources.mjs` e o
-  `package.json`/pnpm (não há dependências JS no desktop).
-- **Comandos extras**: `app_version` e `server_health` além dos comandos de abertura.
-- **Health autenticado por token de abertura** (`ATRIUM_BOOT_TOKEN`/`bootToken`), prazo
-  por tentativa e detecção de zumbi/symlink/macOS no `process_guard`.
-- **Logs privados e limitados** (0700/0600, rotação de 2 MiB, linha máx. 4096 bytes).
-- **Plataformas**: bundle habilitado para Windows, Linux e macOS no manifesto (o Senda
-  documentava Windows-only na prática).
-- **Monitoramento do servidor**: mantidos Job Object no Windows, grupo de processos no
-  Unix, `server.pid`, detecção de porta ocupada, encerramento de órfão verificado por
-  caminho do executável e tela de erro com "Tentar de novo".
+- **Sem Node/`server.mjs`/`resources/app`/`resources/node`**: servidor local é
+  o binário Rust `atrium-server` em `resources/bin`.
+- **Diretório isolado `atrium-rust`**: não compartilha `ATRIUM`/`atrium` nem
+  `WorkspaceLock` com o Senda.
+- **Bootstrap seguro sem `.env` solto**: grava `runtime.env` (`0600`) de forma
+  atômica com `ATRIUM_ENCRYPTION_KEY` (32 bytes) e `ATRIUM_SESSION_SECRET`
+  (48 bytes), sem reutilizar nomes/segredos do Senda e sem persistir
+  `ATRIUM_BOOT_TOKEN`.
+- **Sem updater herdado e sem `tauri-plugin-shell`**: removidos por segurança
+  (updater do Senda não assina releases do `atrium-rust`; plugin shell seria
+  inerte fora da origem local).
+- **Validação de saúde em tempo constante**: `ATRIUM_BOOT_TOKEN` efêmero via
+  CSPRNG, conferido em `GET /api/health` com `"ok": true` e `constant_time_eq`.
+- **Multiplataforma**: bundle habilitado para Windows, Linux e macOS.
 
 ## Validação
 
 ```bash
-desktop/scripts/validate-config.sh
-# equivale a:
-python3 -m json.tool desktop/src-tauri/tauri.conf.json >/dev/null
-python3 -m json.tool desktop/src-tauri/capabilities/default.json >/dev/null
+export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH" CARGO_BUILD_JOBS=1
 
-# workspace raiz continua íntegro (desktop está em exclude):
-cargo metadata --no-deps --format-version 1 >/dev/null
-cargo test --workspace
+rustfmt --edition 2021 --check desktop/src-tauri/src/*.rs desktop/src-tauri/build.rs
+bash desktop/scripts/validate-config.sh
+bash -n desktop/scripts/*.sh
+cargo metadata --manifest-path desktop/src-tauri/Cargo.toml --no-deps --offline
+bash scripts/check-hygiene.sh
+
+# Módulo puro sem dependências externas (executa testes reais):
+rustc --edition 2021 --test desktop/src-tauri/src/runtime_env.rs -o /tmp/test_runtime_env && /tmp/test_runtime_env
+rustc --edition 2021 --test desktop/src-tauri/src/process_guard.rs -o /tmp/test_process_guard && /tmp/test_process_guard
 ```
 
-Na VPS sem `pkg-config`/`gcc`/`webkit2gtk-4.1-dev`, `cargo check --manifest-path
-desktop/src-tauri/Cargo.toml` falha antes de compilar o crate (o relatório de entrega
-do worker registra o comando/erro; ele fica fora do repositório). O build/check Tauri
-completo e os testes do crate (`cargo test --manifest-path
-desktop/src-tauri/Cargo.toml`) devem rodar no Colab/runner com os pacotes de sistema
-acima.
+Para rodar também os testes de `startup.rs` (que usa `serde`/`serde_json`) sem
+GTK, compile-o em um harness temporário fora do repositório ou rode a suíte
+completa no Colab/runner com as bibliotecas de sistema:
 
-## TODOs de integração
+```bash
+cargo check --manifest-path desktop/src-tauri/Cargo.toml
+cargo test --manifest-path desktop/src-tauri/Cargo.toml
+```
 
-- [ ] Implementar `atrium-server` (rotas, `/api/health` retornando `bootToken`,
-  flags/ambiente `HOST`/`PORT`/`ATRIUM_DATA_DIR`, marcadores de porta/trava e código 98)
-  e remover o contrato provisório duplicado no shell se o CLI adotar outro.
-- [ ] Empacotar o binário do servidor de forma reproduzível por plataforma no CI/release
-  (hoje `build-server.sh` copia o binário do host; builds cruzados exigem runner nativo).
-- [ ] Integrar a UI WASM (`crates/atrium-ui/dist`) como `frontendDist` ou servi-la pelo
-  servidor; substituir `desktop/www/startup.js` por tela nativa/WASM quando aplicável.
-- [ ] Decidir se a UI principal (`http://127.0.0.1:<porta>/`) precisa de alguma capability
-  remota restrita; hoje não recebe IPC do shell (plugin shell removido).
-- [ ] Updater próprio: gerar novo par Ed25519, publicar `latest.json` no repositório
-  `atrium-rust`, reativar `tauri-plugin-updater` + permissão `updater:default` + assinatura
-  (`TAURI_SIGNING_PRIVATE_KEY` só em secrets, nunca no repositório).
-- [ ] Assinatura de instaladores (Authenticode no Windows, notarização no macOS) e testes
-  em máquina limpa.
-- [ ] Definir diretório de dados e nome de produto próprios do atrium-rust (hoje
-  `%APPDATA%\ATRIUM` / `~/.local/share/atrium` e `productName` `ATRIUM` iguais aos do
-  Senda) para coexistência segura durante o port.
-- [ ] Rodar no Colab/runner com as libs de sistema: `cargo check`, `cargo test` e
-  `cargo build --release --locked --manifest-path desktop/src-tauri/Cargo.toml`
-  (Linux/Windows/macOS) e gerar os instaladores.
+## Pendências restantes
+
+- [ ] Rodar `cargo check`, `cargo test`, `cargo build --release --locked` e
+  `cargo tauri build` no Colab/runner com as libs GTK/WebKit2GTK (Linux),
+  MSVC/WebView2 (Windows) e Xcode (macOS) para validar compilação ponta a ponta
+  do crate Tauri completo e geração dos instaladores.
+- [ ] Validar em Windows e macOS reais `BCryptGenRandom`, `taskkill`/Job Object
+  e `proc_pidpath`.
+- [ ] Avaliar empacotamento automático de `ui-dist` no CI de release e updater
+  próprio (novo par Ed25519 e endpoint do `atrium-rust`) + assinatura de
+  instaladores (Authenticode/notarização).
+- [ ] Decidir se `productName` deve ganhar sufixo próprio (ex.: `ATRIUM Rust`)
+  para diferenciar atalhos de menu durante a coexistência com o Senda (os
+  diretórios de dados, `identifier` e `upgradeCode` já estão separados).
+- [ ] Avaliar se a UI principal (`http://127.0.0.1:<porta>/`) precisará de
+  alguma capability remota restrita no futuro.
 
 ## Segurança e dados
 
-- Somente dados sintéticos em desenvolvimento/testes; nunca versionar `.env`, chaves,
-  certificados, PFX ou dados reais.
-- Ícones e tela local foram herdados do `Atrium-Senda` (mesmo projeto ATRIUM, FSL-1.1-ALv2);
-  ver `desktop/NOTICE.md`.
-- Sem push automático; commits locais na branch `feat/desktop`.
+- Somente dados sintéticos em desenvolvimento/testes; nunca versionar `.env`,
+  `runtime.env`, `secrets.env`, chaves, certificados, PFX ou dados reais.
+- Ícones e tela local foram herdados do `Atrium-Senda` (mesmo projeto ATRIUM,
+  FSL-1.1-ALv2); ver `desktop/NOTICE.md`.
+- Sem push automático; commits locais na branch `feat/desktop-keys`.
