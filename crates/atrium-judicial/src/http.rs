@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::redact_secrets;
 
@@ -148,6 +148,13 @@ fn campo_sensivel(nome: &str) -> bool {
         "access_key",
         "chave",
         "tenant",
+        "key",
+        "api",
+        "session",
+        "sid",
+        "bearer",
+        "jwt",
+        "auth",
     ]
     .iter()
     .any(|marca| minusculo.contains(marca))
@@ -156,6 +163,19 @@ fn campo_sensivel(nome: &str) -> bool {
 fn valor_redigido(valor: &str, segredos: &[String]) -> String {
     let referencias: Vec<&str> = segredos.iter().map(String::as_str).collect();
     redact_secrets(valor, &referencias)
+}
+
+fn query_debug_segura(query: &str) -> String {
+    query
+        .split('&')
+        .map(|par| match par.split_once('=') {
+            Some((nome, _)) if campo_sensivel(nome) => format!("{nome}=***"),
+            Some(_) => par.to_string(),
+            None if campo_sensivel(par) => "***".to_string(),
+            None => par.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 fn url_debug_segura(url: &str, segredos: &[String]) -> String {
@@ -167,11 +187,49 @@ fn url_debug_segura(url: &str, segredos: &[String]) -> String {
             if partes.password.is_some() {
                 partes.password = Some("***".to_string());
             }
+            if let Some(query) = partes.query.take() {
+                partes.query = Some(query_debug_segura(&query));
+            }
+            if partes.fragment.is_some() {
+                partes.fragment = Some("***".to_string());
+            }
             partes.to_url_string()
         }
         None => url.to_string(),
     };
     valor_redigido(&sanitizada, segredos)
+}
+
+/// Redige credenciais/query sensível de uma URL para uso em `Debug`/telemetria.
+pub(crate) fn redact_url_for_debug(url: &str) -> String {
+    url_debug_segura(url, &[])
+}
+
+fn cabecalho_resposta_seguro_para_debug(nome: &str) -> bool {
+    matches!(
+        nome.to_ascii_lowercase().as_str(),
+        "content-type"
+            | "content-length"
+            | "content-encoding"
+            | "cache-control"
+            | "date"
+            | "server"
+            | "retry-after"
+    )
+}
+
+fn cabecalho_requisicao_seguro_para_debug(nome: &str) -> bool {
+    matches!(
+        nome.to_ascii_lowercase().as_str(),
+        "accept"
+            | "accept-language"
+            | "accept-encoding"
+            | "content-type"
+            | "content-length"
+            | "user-agent"
+            | "cache-control"
+            | "pragma"
+    )
 }
 
 impl fmt::Debug for HttpRequest {
@@ -180,7 +238,7 @@ impl fmt::Debug for HttpRequest {
             .headers
             .iter()
             .map(|(nome, valor)| {
-                if campo_sensivel(nome) {
+                if campo_sensivel(nome) || !cabecalho_requisicao_seguro_para_debug(nome) {
                     (nome.clone(), "***".to_string())
                 } else {
                     (nome.clone(), valor_redigido(valor, &self.secrets))
@@ -233,7 +291,7 @@ impl fmt::Debug for HttpResponse {
             .headers
             .iter()
             .map(|(nome, valor)| {
-                if campo_sensivel(nome) {
+                if campo_sensivel(nome) || !cabecalho_resposta_seguro_para_debug(nome) {
                     (nome.clone(), "***".to_string())
                 } else {
                     (nome.clone(), valor.clone())
@@ -877,6 +935,18 @@ fn agora_unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Instante atual em milissegundos Unix (para interpretar `Retry-After` em data).
+pub fn current_unix_ms() -> u64 {
+    agora_unix_ms()
+}
+
+/// Converte `Retry-After` em segundos inteiros (arredondando para cima),
+/// limitado por `max_ms`; `None` para ausente/inválido ou zero.
+pub fn parse_retry_after_seconds(valor: &str, now_unix_ms: u64, max_ms: u64) -> Option<u64> {
+    let ms = parse_retry_after_ms(valor, now_unix_ms, max_ms)?;
+    (ms > 0).then(|| ms.div_ceil(1_000))
+}
+
 /// Timeout padrão de conexão do cliente concreto.
 pub const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Timeout padrão de leitura (cabeçalhos/corpo) do cliente concreto.
@@ -1067,12 +1137,92 @@ fn mapear_erro_ureq(erro: ureq::Error) -> TransportError {
     }
 }
 
-fn header_sensivel(nome: &str) -> bool {
-    let minusculo = nome.to_ascii_lowercase();
+fn cabecalho_seguro_cross_origin(nome: &str) -> bool {
     matches!(
-        minusculo.as_str(),
-        "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
+        nome.to_ascii_lowercase().as_str(),
+        "accept"
+            | "accept-language"
+            | "accept-encoding"
+            | "user-agent"
+            | "cache-control"
+            | "pragma"
     )
+}
+
+fn texto_contem_segredo(valor: &str, segredos: &[String]) -> bool {
+    if segredos.is_empty() {
+        return false;
+    }
+    let referencias: Vec<&str> = segredos.iter().map(String::as_str).collect();
+    redact_secrets(valor, &referencias) != valor
+}
+
+fn resolver_redirecionamento(base: &str, location: &str) -> Option<String> {
+    let bruto = location.trim();
+    if bruto.is_empty() {
+        return None;
+    }
+    if bruto.contains("://") {
+        let mut partes = parse_url(bruto)?;
+        partes.fragment = None;
+        return Some(partes.to_url_string());
+    }
+    let base = parse_url(base)?;
+    if let Some(sem_esquema) = bruto.strip_prefix("//") {
+        let composta = format!("{}://{}", base.scheme, sem_esquema);
+        let mut partes = parse_url(&composta)?;
+        partes.fragment = None;
+        return Some(partes.to_url_string());
+    }
+    let sem_fragmento = bruto.split_once('#').map(|(a, _)| a).unwrap_or(bruto);
+    let (path_rel, query_rel) = match sem_fragmento.split_once('?') {
+        Some((p, q)) => (p, Some(q.to_string())),
+        None => (sem_fragmento, None),
+    };
+    let path = if path_rel.is_empty() {
+        base.path.clone()
+    } else if path_rel.starts_with('/') {
+        normalizar_caminho(path_rel)
+    } else {
+        let diretorio = match base.path.rfind('/') {
+            Some(indice) => &base.path[..=indice],
+            None => "/",
+        };
+        normalizar_caminho(&format!("{diretorio}{path_rel}"))
+    };
+    let mut composta = format!("{}{}", base.origin(), path);
+    if let Some(query) = query_rel {
+        composta.push('?');
+        composta.push_str(&query);
+    }
+    parse_url(&composta).map(|partes| partes.to_url_string())
+}
+
+fn restante_ate(deadline: Instant) -> Option<Duration> {
+    let agora = Instant::now();
+    if agora >= deadline {
+        None
+    } else {
+        Some(deadline.saturating_duration_since(agora))
+    }
+}
+
+fn erro_timeout_total() -> TransportError {
+    erro_estatico(
+        TransportErrorCode::Timeout,
+        "Tempo limite total da consulta HTTP excedido.",
+    )
+}
+
+fn dormir_ate(atraso: Duration, deadline: Instant) -> bool {
+    let Some(restante) = restante_ate(deadline) else {
+        return false;
+    };
+    let pausa = atraso.min(restante);
+    if !pausa.is_zero() {
+        std::thread::sleep(pausa);
+    }
+    restante_ate(deadline).is_some()
 }
 
 fn cabecalhos_validos(headers: &[(String, String)]) -> Result<(), TransportError> {
@@ -1134,6 +1284,7 @@ impl ConcreteHttpClient {
             .timeout_recv_body(Some(config.read_timeout))
             .timeout_send_request(Some(config.write_timeout))
             .timeout_send_body(Some(config.write_timeout))
+            .timeout_global(Some(config.total_timeout))
             .timeout_per_call(Some(config.total_timeout))
             .max_response_header_size(64 * 1024)
             .build();
@@ -1198,14 +1349,14 @@ impl ConcreteHttpClient {
         Duration::from_millis(ms)
     }
 
-    fn cookie_do_host(&self, host: &str) -> Option<String> {
+    fn cookie_do_host(&self, origem: &str) -> Option<String> {
         self.cookies
             .lock()
             .ok()
-            .and_then(|jar| jar.cookie_header(host))
+            .and_then(|jar| jar.cookie_header(origem))
     }
 
-    fn armazenar_cookies(&self, host: &str, headers: &[(String, String)]) {
+    fn armazenar_cookies(&self, origem: &str, headers: &[(String, String)]) {
         let set_cookies: Vec<String> = headers
             .iter()
             .filter(|(nome, _)| nome.eq_ignore_ascii_case("set-cookie"))
@@ -1215,11 +1366,15 @@ impl ConcreteHttpClient {
             return;
         }
         if let Ok(mut jar) = self.cookies.lock() {
-            jar.store_from_set_cookie(host, &set_cookies);
+            jar.store_from_set_cookie(origem, &set_cookies);
         }
     }
 
-    fn executar_sem_retry(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+    fn executar_sem_retry(
+        &self,
+        request: &HttpRequest,
+        deadline: Instant,
+    ) -> Result<HttpResponse, TransportError> {
         cabecalhos_validos(&request.headers)?;
         let mut current_url = request.url.clone();
         let mut method = request.method;
@@ -1230,6 +1385,9 @@ impl ConcreteHttpClient {
         let origem_inicial = parse_url(&request.url).map(|u| u.origin());
 
         loop {
+            if restante_ate(deadline).is_none() {
+                return Err(erro_timeout_total());
+            }
             let partes = self.validar_hop(&current_url)?;
             let origem_atual = partes.origin();
             let cross_origin = hops > 0
@@ -1240,16 +1398,20 @@ impl ConcreteHttpClient {
 
             let mut headers_hop = headers.clone();
             if cross_origin {
-                headers_hop.retain(|(nome, _)| !header_sensivel(nome));
+                headers_hop.retain(|(nome, valor)| {
+                    cabecalho_seguro_cross_origin(nome)
+                        && !texto_contem_segredo(valor, &request.secrets)
+                });
             }
             let tem_cookie = headers_hop
                 .iter()
                 .any(|(nome, _)| nome.eq_ignore_ascii_case("cookie"));
             if !tem_cookie && self.config.automatic_cookies {
-                if let Some(cookie) = self.cookie_do_host(&partes.host) {
+                if let Some(cookie) = self.cookie_do_host(&origem_atual) {
                     headers_hop.push(("Cookie".to_string(), cookie));
                 }
             }
+            let restante = restante_ate(deadline).ok_or_else(erro_timeout_total)?;
             let resultado = match method {
                 HttpMethod::Get => {
                     if form.is_some() || body.is_some() {
@@ -1259,6 +1421,11 @@ impl ConcreteHttpClient {
                         ));
                     }
                     let req = aplicar_cabecalhos(self.agent.get(&current_url), &headers_hop)?;
+                    let req = req
+                        .config()
+                        .timeout_global(Some(restante))
+                        .timeout_per_call(Some(restante))
+                        .build();
                     req.call()
                 }
                 HttpMethod::Post => {
@@ -1277,6 +1444,11 @@ impl ConcreteHttpClient {
                         body.clone()
                     };
                     let req = aplicar_cabecalhos(self.agent.post(&current_url), &headers_hop)?;
+                    let req = req
+                        .config()
+                        .timeout_global(Some(restante))
+                        .timeout_per_call(Some(restante))
+                        .build();
                     match corpo_codificado {
                         Some(texto) => req.send(texto.as_str()),
                         None => req.send_empty(),
@@ -1287,12 +1459,9 @@ impl ConcreteHttpClient {
             let response = match resultado {
                 Ok(resp) => resp,
                 Err(erro) => {
-                    return Err(mapear_erro_ureq(erro).redigir(
-                        &request
-                            .secrets
-                            .iter()
-                            .map(String::as_str)
-                            .collect::<Vec<_>>(),
+                    return Err(redigir_erro_transporte(
+                        mapear_erro_ureq(erro),
+                        &request.secrets,
                     ));
                 }
             };
@@ -1310,7 +1479,7 @@ impl ConcreteHttpClient {
                 .collect();
 
             if self.config.automatic_cookies {
-                self.armazenar_cookies(&partes.host, &response_headers);
+                self.armazenar_cookies(&origem_atual, &response_headers);
             }
 
             if matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -1321,24 +1490,30 @@ impl ConcreteHttpClient {
                 {
                     hops = hops.saturating_add(1);
                     if hops > self.config.max_redirects {
-                        return Err(erro_estatico(
-                            TransportErrorCode::TooManyRedirects,
-                            "Redirecionamentos excessivos na consulta.",
-                        )
-                        .redigir(
-                            &request
-                                .secrets
-                                .iter()
-                                .map(String::as_str)
-                                .collect::<Vec<_>>(),
+                        return Err(redigir_erro_transporte(
+                            erro_estatico(
+                                TransportErrorCode::TooManyRedirects,
+                                "Redirecionamentos excessivos na consulta.",
+                            ),
+                            &request.secrets,
                         ));
                     }
-                    let proxima = resolve_url(&current_url, location).ok_or_else(|| {
-                        erro_estatico(
-                            TransportErrorCode::RedirectInvalid,
-                            "Redirecionamento inválido na consulta.",
-                        )
-                    })?;
+                    let proxima =
+                        resolver_redirecionamento(&current_url, location).ok_or_else(|| {
+                            erro_estatico(
+                                TransportErrorCode::RedirectInvalid,
+                                "Redirecionamento inválido na consulta.",
+                            )
+                        })?;
+                    if texto_contem_segredo(&proxima, &request.secrets) {
+                        return Err(redigir_erro_transporte(
+                            erro_estatico(
+                                TransportErrorCode::RedirectBlocked,
+                                "Redirecionamento com segredo no destino foi bloqueado.",
+                            ),
+                            &request.secrets,
+                        ));
+                    }
                     let proxima_partes = parse_url(&proxima).ok_or_else(|| {
                         erro_estatico(
                             TransportErrorCode::RedirectInvalid,
@@ -1353,10 +1528,29 @@ impl ConcreteHttpClient {
                         || proxima_partes.password.is_some()
                         || !host_is_allowed(&proxima_partes.host, &self.allowlist)
                     {
-                        return Err(erro_estatico(
-                            TransportErrorCode::RedirectBlocked,
-                            "Redirecionamento para destino fora da allowlist HTTPS do portal foi bloqueado.",
+                        return Err(redigir_erro_transporte(
+                            erro_estatico(
+                                TransportErrorCode::RedirectBlocked,
+                                "Redirecionamento para destino fora da allowlist HTTPS do portal foi bloqueado.",
+                            ),
+                            &request.secrets,
                         ));
+                    }
+                    let destino_cross_origin = origem_atual != proxima_partes.origin();
+                    if destino_cross_origin {
+                        if matches!(status, 307 | 308) && method == HttpMethod::Post {
+                            return Err(redigir_erro_transporte(
+                                erro_estatico(
+                                    TransportErrorCode::RedirectBlocked,
+                                    "Redirecionamento cross-origin de POST (307/308) foi bloqueado para não encaminhar corpo ou segredo.",
+                                ),
+                                &request.secrets,
+                            ));
+                        }
+                        headers.retain(|(nome, valor)| {
+                            cabecalho_seguro_cross_origin(nome)
+                                && !texto_contem_segredo(valor, &request.secrets)
+                        });
                     }
                     let degradar = status == 303
                         || (matches!(status, 301 | 302) && method == HttpMethod::Post);
@@ -1374,6 +1568,9 @@ impl ConcreteHttpClient {
                 }
             }
 
+            if restante_ate(deadline).is_none() {
+                return Err(erro_timeout_total());
+            }
             let mut response = response;
             let corpo = response
                 .body_mut()
@@ -1389,7 +1586,12 @@ impl ConcreteHttpClient {
                         "A resposta excede o limite de tamanho configurado.",
                     ));
                 }
-                Err(erro) => return Err(mapear_erro_ureq(erro)),
+                Err(erro) => {
+                    return Err(redigir_erro_transporte(
+                        mapear_erro_ureq(erro),
+                        &request.secrets,
+                    ));
+                }
             };
 
             return Ok(HttpResponse {
@@ -1412,15 +1614,21 @@ impl HttpClient for ConcreteHttpClient {
         } else {
             0
         };
+        let deadline = Instant::now()
+            .checked_add(self.config.total_timeout)
+            .ok_or_else(erro_timeout_total)?;
         let mut retry = 0u32;
         loop {
-            match self.executar_sem_retry(request) {
+            if restante_ate(deadline).is_none() {
+                return Err(erro_timeout_total());
+            }
+            match self.executar_sem_retry(request, deadline) {
                 Ok(resposta) => {
                     if is_transient_http_status(resposta.status) && retry < max_retries {
                         let retry_after = resposta.header("retry-after").map(str::to_string);
                         let atraso = self.atraso_retry(retry + 1, retry_after.as_deref());
-                        if !atraso.is_zero() {
-                            std::thread::sleep(atraso);
+                        if !dormir_ate(atraso, deadline) {
+                            return Err(erro_timeout_total());
                         }
                         retry += 1;
                         continue;
@@ -1437,8 +1645,8 @@ impl HttpClient for ConcreteHttpClient {
                     );
                     if retentavel && retry < max_retries {
                         let atraso = self.atraso_retry(retry + 1, None);
-                        if !atraso.is_zero() {
-                            std::thread::sleep(atraso);
+                        if !dormir_ate(atraso, deadline) {
+                            return Err(erro_timeout_total());
                         }
                         retry += 1;
                         continue;
@@ -1614,6 +1822,9 @@ mod test {
         );
         assert_eq!(parse_retry_after_ms("", 0, 45_000), None);
         assert_eq!(parse_retry_after_ms("inválido", 0, 45_000), None);
+        assert_eq!(parse_retry_after_seconds("12", 0, 45_000), Some(12));
+        assert_eq!(parse_retry_after_seconds("0.5", 0, 45_000), Some(1));
+        assert_eq!(parse_retry_after_seconds("0", 0, 45_000), None);
         assert!(is_transient_http_status(429));
         assert!(is_transient_http_status(503));
         assert!(!is_transient_http_status(400));
@@ -1636,20 +1847,44 @@ mod test {
         resposta
             .headers
             .push(("Content-Type".to_string(), "application/json".to_string()));
+        resposta.headers.push((
+            "Location".to_string(),
+            "https://eproc1g.tjrs.jus.br/x?token=LOCATION-SECRETO-000".to_string(),
+        ));
+        resposta.headers.push((
+            "X-Debug".to_string(),
+            "TOKEN-X-DEBUG-SECRETO-111".to_string(),
+        ));
         resposta.final_url =
             Some("https://eproc1g.tjrs.jus.br/eproc/x?token=QUERY-SECRETO-789".to_string());
         let debug = format!("{resposta:?}");
         assert!(!debug.contains("COOKIE-SECRETO-123"));
         assert!(!debug.contains("HEADER-SECRETO-456"));
+        assert!(!debug.contains("LOCATION-SECRETO-000"));
+        assert!(!debug.contains("X-DEBUG-SECRETO-111"));
         assert!(!debug.contains("QUERY-SECRETO-789"));
         assert!(!debug.contains("conteúdo judicial sintético"));
         assert!(debug.contains("body_len"));
         assert!(debug.contains("application/json"));
+
+        let req_custom = HttpRequest::get("https://exemplo.test/x")
+            .with_header("X-Custom-Segredo", "CUSTOM-NAO-REGISTRADO")
+            .with_header("Accept", "application/json");
+        let debug_custom = format!("{req_custom:?}");
+        assert!(!debug_custom.contains("CUSTOM-NAO-REGISTRADO"));
+        assert!(debug_custom.contains("application/json"));
 
         let req = HttpRequest::get("https://usuario:senha@exemplo.test/path?k=segredo");
         let debug_req = format!("{req:?}");
         assert!(!debug_req.contains("usuario"));
         assert!(!debug_req.contains("senha"));
         assert!(debug_req.contains("***"));
+
+        let req_query =
+            HttpRequest::get("https://exemplo.test/path?token=QUERY-NAO-REGISTRADO&acao=x");
+        let debug_query = format!("{req_query:?}");
+        assert!(!debug_query.contains("QUERY-NAO-REGISTRADO"));
+        assert!(debug_query.contains("token=***"));
+        assert!(debug_query.contains("acao=x"));
     }
 }

@@ -34,7 +34,8 @@ use crate::dates::DateOnly;
 use crate::error::{json_field, json_text};
 use crate::hash::sha256_hex_texto;
 use crate::http::{
-    encode_query_pairs, parse_url, percent_encode_component, HttpClient, HttpRequest,
+    current_unix_ms, encode_query_pairs, parse_retry_after_seconds, parse_url,
+    percent_encode_component, HttpClient, HttpRequest,
 };
 use crate::text::{collapse_whitespace, digits_only, html_to_text, truncate_chars};
 
@@ -1162,8 +1163,7 @@ pub struct DomicilioListingResult {
 fn erro_de_resposta_domicilio(resposta: &crate::http::HttpResponse) -> DomicilioError {
     let retry = resposta
         .header("retry-after")
-        .and_then(|valor| valor.trim().parse::<u64>().ok())
-        .filter(|valor| *valor > 0);
+        .and_then(|valor| parse_retry_after_seconds(valor, current_unix_ms(), 3_600_000));
     domicilio_error_from_status(resposta.status, retry)
 }
 

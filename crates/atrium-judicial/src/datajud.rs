@@ -45,7 +45,9 @@ const USER_AGENT: &str = "ATRIUM/1.0 (+monitoramento-judicial-readonly)";
 /// (o valor nunca é embutido no crate).
 pub const DATAJUD_API_KEY_ENV: &str = "DATAJUD_API_KEY";
 pub const DATAJUD_SEARCH_TIMEOUT_MS: u64 = 45_000;
-/// Teto de processos por execução (mesmo limite do adaptador do Senda).
+/// Teto operacional planejado para a orquestração multi-lote do chamador
+/// (mesmo limite do adaptador do Senda); o fluxo unitário limita o lote a
+/// [`DATAJUD_MAX_BATCH_SIZE`] e a orquestração fica no servidor.
 pub const DATAJUD_MAX_PROCESSES_PER_RUN: usize = 250;
 /// Tamanho máximo de um lote `_search` por alias.
 pub const DATAJUD_MAX_BATCH_SIZE: usize = 20;
