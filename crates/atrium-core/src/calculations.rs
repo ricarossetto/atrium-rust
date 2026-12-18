@@ -300,6 +300,15 @@ pub fn sanitize_calculation_record(record: &Value) -> Option<Value> {
         "processNumber",
         "ownerType",
         "ownerId",
+        "monitoredTermIds",
+        "contactId",
+        "clientContactId",
+        "linkId",
+        "publicationId",
+        "intimationId",
+        "sourceIntimationId",
+        "linkedIntimationId",
+        "intimationKey",
     ] {
         if let Some(v) = obj.get(key) {
             out.insert(key.into(), v.clone());

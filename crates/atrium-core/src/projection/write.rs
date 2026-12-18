@@ -65,7 +65,7 @@ fn check_process_number_collision(
         for field in ["number", "processNumber"] {
             if let Some(raw) = prev.get(field).and_then(Value::as_str).map(str::trim) {
                 if !raw.is_empty() {
-                    prev_numbers.insert(raw.to_string());
+                    prev_numbers.insert(normalize_collision_key(raw));
                     let digits = clean_cnj(raw);
                     if !digits.is_empty() {
                         prev_numbers.insert(digits);
@@ -78,13 +78,14 @@ fn check_process_number_collision(
         let Some(raw) = trimmed_field(record, field) else {
             continue;
         };
+        let norm = normalize_collision_key(raw);
         let digits = clean_cnj(raw);
         let unchanged =
-            prev_numbers.contains(raw) || (!digits.is_empty() && prev_numbers.contains(&digits));
+            prev_numbers.contains(&norm) || (!digits.is_empty() && prev_numbers.contains(&digits));
         if unchanged {
             continue;
         }
-        let collides = ctx.protected_process_numbers.contains(raw)
+        let collides = ctx.protected_process_numbers.contains(&norm)
             || (!digits.is_empty() && ctx.protected_process_numbers.contains(&digits));
         if collides {
             return Err(ProjectionError::HiddenRecordCollision {
@@ -1975,26 +1976,92 @@ pub fn merge_projected_write(
 
     let merged = sanitize_state(&Value::Object(out));
 
-    // Invariante pós-sanitização (B-1): nenhum cálculo oculto ou entrada de auditoria
-    // oculta pode ter sido descartado por sanitize_state.
+    // Invariante pós-sanitização (B-1 e B-R2-2): nenhum cálculo oculto pode ser
+    // descartado nem perder metadados de privacidade/vínculo em sanitize_state.
     if !protected_calc_ids.is_empty() {
-        let surviving: BTreeSet<String> = merged
+        const CALC_GUARD_KEYS: [&str; 23] = [
+            "externalId",
+            "scope",
+            "privateOwnerUserId",
+            "ownerUserId",
+            "createdByUserId",
+            "promotedFromPrivateAt",
+            "workspaceId",
+            "captureSuppressed",
+            "mergedInto",
+            "processId",
+            "process",
+            "processNumber",
+            "ownerType",
+            "ownerId",
+            "monitoredTermIds",
+            "contactId",
+            "clientContactId",
+            "linkId",
+            "publicationId",
+            "intimationId",
+            "sourceIntimationId",
+            "linkedIntimationId",
+            "intimationKey",
+        ];
+        let before_by_key: BTreeMap<String, &Value> = persisted_obj
             .get("calculations")
             .and_then(Value::as_array)
             .map(|arr| {
-                arr.iter()
-                    .flat_map(|item| record_lookup_keys(item, false))
-                    .map(|k| normalize_collision_key(&k))
-                    .collect()
+                let mut map = BTreeMap::new();
+                for item in arr {
+                    for key in record_lookup_keys(item, false) {
+                        let norm = normalize_collision_key(&key);
+                        if protected_calc_ids.contains(&norm) {
+                            map.insert(norm, item);
+                        }
+                    }
+                }
+                map
             })
             .unwrap_or_default();
-        if let Some(lost) = protected_calc_ids
-            .iter()
-            .find(|id| !surviving.contains(*id))
-        {
-            return Err(ProjectionError::InvalidState(format!(
-                "Falha de integridade: cálculo oculto '{lost}' seria descartado na sanitização."
-            )));
+        let after_by_key: BTreeMap<String, &Value> = merged
+            .get("calculations")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                let mut map = BTreeMap::new();
+                for item in arr {
+                    for key in record_lookup_keys(item, false) {
+                        map.insert(normalize_collision_key(&key), item);
+                    }
+                }
+                map
+            })
+            .unwrap_or_default();
+        for id in &protected_calc_ids {
+            let Some(after_item) = after_by_key.get(id).copied() else {
+                return Err(ProjectionError::InvalidState(format!(
+                    "Falha de integridade: cálculo oculto '{id}' seria descartado na sanitização."
+                )));
+            };
+            if let Some(before_item) = before_by_key.get(id).copied() {
+                for guard_key in CALC_GUARD_KEYS {
+                    if before_item.get(guard_key) != after_item.get(guard_key) {
+                        return Err(ProjectionError::InvalidState(format!(
+                            "Falha de integridade: metadado '{guard_key}' do cálculo oculto '{id}' seria alterado na sanitização."
+                        )));
+                    }
+                }
+            }
+        }
+        if let Some(merged_obj) = merged.as_object() {
+            let post_ctx = AccessContext::build(merged_obj, principal);
+            for id in &protected_calc_ids {
+                if let Some(after_item) = after_by_key.get(id).copied() {
+                    if post_ctx.eval_collection_item("calculations", after_item)
+                        == HideReason::Visible
+                    {
+                        return Err(ProjectionError::InvalidState(format!(
+                            "Falha de integridade: cálculo oculto '{id}' ficaria visível após a sanitização."
+                        )));
+                    }
+                }
+            }
         }
     }
     if !protected_audit_ids.is_empty() {

@@ -422,7 +422,7 @@ impl<'a> ProcessIndex<'a> {
                     continue;
                 };
                 let digits = clean_cnj(raw);
-                for key in [raw.to_string(), digits] {
+                for key in [normalize_collision_key(raw), digits] {
                     if key.is_empty() {
                         continue;
                     }
@@ -464,7 +464,8 @@ impl<'a> ProcessIndex<'a> {
         if trimmed.is_empty() {
             return None;
         }
-        if let Some(found) = self.by_number.get(trimmed) {
+        let norm = normalize_collision_key(trimmed);
+        if let Some(found) = self.by_number.get(&norm) {
             return Some(*found);
         }
         let digits = clean_cnj(trimmed);
@@ -474,7 +475,7 @@ impl<'a> ProcessIndex<'a> {
             }
         }
         // Fallback para processo suprimido quando não existe processo ativo no mesmo CNJ (B-6a).
-        if let Some(found) = self.suppressed_by_number.get(trimmed) {
+        if let Some(found) = self.suppressed_by_number.get(&norm) {
             return Some(*found);
         }
         if !digits.is_empty() {
@@ -602,20 +603,11 @@ impl<'a> AccessContext<'a> {
                 for key in record_lookup_keys(process, true) {
                     strict_hidden_process_ids.insert(normalize_collision_key(&key));
                 }
-                for field in ["number", "processNumber"] {
-                    if let Some(raw) = trimmed_field(process, field) {
-                        protected_process_numbers.insert(raw.to_string());
-                        let digits = clean_cnj(raw);
-                        if !digits.is_empty() {
-                            protected_process_numbers.insert(digits);
-                        }
-                    }
-                }
             }
             if reason == HideReason::Visible {
                 for field in ["number", "processNumber"] {
                     if let Some(raw) = trimmed_field(process, field) {
-                        visible_process_numbers.insert(raw.to_string());
+                        visible_process_numbers.insert(normalize_collision_key(raw));
                         let digits = clean_cnj(raw);
                         if !digits.is_empty() {
                             visible_process_numbers.insert(digits);
@@ -628,10 +620,15 @@ impl<'a> AccessContext<'a> {
                 }
                 for field in ["number", "processNumber"] {
                     if let Some(raw) = trimmed_field(process, field) {
-                        hidden_process_numbers.insert(raw.to_string());
+                        let norm = normalize_collision_key(raw);
                         let digits = clean_cnj(raw);
+                        hidden_process_numbers.insert(norm.clone());
+                        // B-R2-1 + S-R2-1: protege CNJs/números legados de TODO processo oculto
+                        // (privado, suprimido, cross-workspace e de outra equipe em RBAC).
+                        protected_process_numbers.insert(norm);
                         if !digits.is_empty() {
-                            hidden_process_numbers.insert(digits);
+                            hidden_process_numbers.insert(digits.clone());
+                            protected_process_numbers.insert(digits);
                         }
                     }
                 }
@@ -676,6 +673,19 @@ impl<'a> AccessContext<'a> {
             if reason != HideReason::Visible && reason != HideReason::Alias {
                 for key in record_lookup_keys(pub_item, false) {
                     ctx.hidden_publication_ids
+                        .insert(normalize_collision_key(&key));
+                }
+            }
+        }
+
+        // Passo 3 (I-R2-2): contatos referenciando publicação oculta também são estritamente ocultos.
+        for contact in contacts {
+            if !contact.is_object() {
+                continue;
+            }
+            if ctx.references_hidden_publication(contact) {
+                for key in record_lookup_keys(contact, false) {
+                    ctx.strict_hidden_contact_ids
                         .insert(normalize_collision_key(&key));
                 }
             }
@@ -736,7 +746,10 @@ impl<'a> AccessContext<'a> {
         current
     }
 
-    pub(crate) fn references_hidden_publication(&self, record: &Value) -> bool {
+    fn obj_references_hidden_publication(&self, obj: &Value) -> bool {
+        if !obj.is_object() {
+            return false;
+        }
         for field in [
             "publicationId",
             "intimationId",
@@ -744,7 +757,7 @@ impl<'a> AccessContext<'a> {
             "linkedIntimationId",
             "intimationKey",
         ] {
-            let Some(raw) = trimmed_field(record, field) else {
+            let Some(raw) = trimmed_field(obj, field) else {
                 continue;
             };
             let norm = normalize_collision_key(raw);
@@ -756,6 +769,13 @@ impl<'a> AccessContext<'a> {
             }
         }
         false
+    }
+
+    pub(crate) fn references_hidden_publication(&self, record: &Value) -> bool {
+        self.obj_references_hidden_publication(record)
+            || record
+                .get("entrada")
+                .is_some_and(|e| self.obj_references_hidden_publication(e))
     }
 
     pub(crate) fn is_hidden_process_ref(&self, raw: &str) -> bool {
@@ -774,7 +794,7 @@ impl<'a> AccessContext<'a> {
             return true;
         }
         let digits = clean_cnj(trimmed);
-        self.hidden_process_numbers.contains(trimmed)
+        self.hidden_process_numbers.contains(&norm)
             || (!digits.is_empty() && self.hidden_process_numbers.contains(&digits))
     }
 
@@ -1098,6 +1118,9 @@ impl<'a> AccessContext<'a> {
         if let Some(reason) = self.eval_monitored_terms(contact) {
             return reason;
         }
+        if self.references_hidden_publication(contact) {
+            return HideReason::Cascade;
+        }
         let broad = self.has_broad_client_read();
         let (link_block, has_proc_link) = self.check_all_entity_links(contact, broad, false);
         if let Some(reason) = link_block {
@@ -1241,6 +1264,9 @@ impl<'a> AccessContext<'a> {
         }
         if let Some(reason) = self.eval_monitored_terms(calc) {
             return reason;
+        }
+        if self.references_hidden_publication(calc) {
+            return HideReason::Cascade;
         }
         let (link_block, has_proc_link) = self.check_all_entity_links(calc, false, false);
         if let Some(reason) = link_block {
@@ -1531,6 +1557,13 @@ impl<'a> AccessContext<'a> {
                         return Err(ProjectionError::unauthorized(
                             collection,
                             "não é permitido vincular registro a contato privado alheio, suprimido ou de outro workspace.",
+                        ));
+                    }
+                    // I-R2-1: paridade com processos — impede plantio/oráculo em contato oculto de outra equipe.
+                    if !is_finance && self.eval_contact_access(c) != HideReason::Visible {
+                        return Err(ProjectionError::unauthorized(
+                            collection,
+                            "não é permitido vincular registro a contato inexistente ou oculto.",
                         ));
                     }
                 }

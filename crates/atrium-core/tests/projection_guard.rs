@@ -2473,3 +2473,305 @@ fn regressao_i1_i2_i3_i4_oraculo_politica_admin_borda_leitura_e_segredos_eproc()
         .get("chaveAcesso")
         .is_none());
 }
+
+// ---------------------------------------------------------------------------
+// Regressões dos achados de REV-CORE-PROJECTION-R2 (B-R2-1, B-R2-2, I-R2-1, I-R2-2, S-R2-1)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn regressao_r2_b_r2_1_bloqueia_colisao_cnj_outra_equipe_e_legado_case_insensitive() {
+    let mut persisted = rich_synthetic_state();
+    let cnj_other_team = persisted["processes"][1]["number"]
+        .as_str()
+        .expect("cnj equipe carol")
+        .to_string();
+    let cnj_other_team_digits: String = cnj_other_team
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect();
+    persisted["tasks"]
+        .as_array_mut()
+        .expect("tasks")
+        .push(json!({
+            "id": "tarefa-carol-cnj",
+            "title": "SEGREDO-EQUIPE-CAROL",
+            "process": cnj_other_team,
+            "scope": "office",
+            "workspaceId": "ws-alpha"
+        }));
+    persisted["processes"]
+        .as_array_mut()
+        .expect("procs")
+        .push(json!({
+            "id": "proc-legado-carol",
+            "number": "LEGADO-EQUIPE-CAROL",
+            "scope": "office",
+            "workspaceId": "ws-alpha",
+            "responsibleUserIds": ["u-carol"],
+            "assignedTeamIds": ["team-trabalhista"]
+        }));
+
+    let bob = bob_associate();
+    let bob_proj = project_state_for_principal(&persisted, &bob).expect("proj bob");
+    assert!(by_id(&bob_proj.state, "tasks", "tarefa-carol-cnj").is_none());
+
+    let policy = WriteMergePolicy::default();
+    // Tentativa de criar processo office com CNJ (formatado, só dígitos) ou legado (outra caixa) de outra equipe.
+    for candidate in [
+        cnj_other_team.as_str(),
+        cnj_other_team_digits.as_str(),
+        "legado-equipe-carol",
+    ] {
+        let mut hijack = bob_proj.state.clone();
+        hijack["processes"]
+            .as_array_mut()
+            .expect("procs")
+            .push(json!({
+                "id": "proc-bob-hijack-office-cnj",
+                "number": candidate,
+                "scope": "office",
+                "workspaceId": "ws-alpha"
+            }));
+        assert!(
+            matches!(
+                merge_projected_write(&persisted, &hijack, &bob, &policy),
+                Err(ProjectionError::HiddenRecordCollision { collection, .. }) if collection == "processes"
+            ),
+            "deve bloquear colisão de processo de outra equipe para '{candidate}'"
+        );
+    }
+
+    // Tentativa de renomear processo visível existente para CNJ de outra equipe também falha.
+    let mut rename_hijack = bob_proj.state.clone();
+    rename_hijack["processes"][0]["number"] = json!(cnj_other_team);
+    assert!(matches!(
+        merge_projected_write(&persisted, &rename_hijack, &bob, &policy),
+        Err(ProjectionError::HiddenRecordCollision { collection, .. }) if collection == "processes"
+    ));
+
+    // Roundtrip benigno de Carol (dona da equipe trabalhista) continua passando.
+    let carol = team_lawyer();
+    let carol_proj = project_state_for_principal(&persisted, &carol).expect("proj carol");
+    assert!(by_id(&carol_proj.state, "tasks", "tarefa-carol-cnj").is_some());
+    assert!(merge_projected_write(&persisted, &carol_proj.state, &carol, &policy).is_ok());
+}
+
+#[test]
+fn regressao_r2_b_r2_2_calculos_ocultos_preservam_metadados_apos_roundtrip() {
+    let mut persisted = rich_synthetic_state();
+    persisted["calculations"]
+        .as_array_mut()
+        .expect("calcs")
+        .extend([
+            json!({
+                "id": "calc-term-priv",
+                "schemaVersion": 1,
+                "tipo": "civel",
+                "titulo": "Cálculo termo privado Alice",
+                "entrada": {},
+                "resultado": { "resumo": { "total": 100 } },
+                "monitoredTermIds": ["term-priv-alice"],
+                "scope": "office",
+                "workspaceId": "ws-alpha"
+            }),
+            json!({
+                "id": "calc-contact-priv",
+                "schemaVersion": 1,
+                "tipo": "civel",
+                "titulo": "Cálculo contato privado Alice",
+                "entrada": {},
+                "resultado": { "resumo": { "total": 200 } },
+                "contactId": "ct-priv-alice",
+                "scope": "office",
+                "workspaceId": "ws-alpha"
+            }),
+            json!({
+                "id": "calc-client-contact-priv",
+                "schemaVersion": 1,
+                "tipo": "civel",
+                "titulo": "Cálculo clientContactId privado Alice",
+                "entrada": {},
+                "resultado": { "resumo": { "total": 300 } },
+                "clientContactId": "ct-priv-alice",
+                "scope": "office",
+                "workspaceId": "ws-alpha"
+            }),
+            json!({
+                "id": "calc-linkid-priv",
+                "schemaVersion": 1,
+                "tipo": "civel",
+                "titulo": "Cálculo linkId privado Alice",
+                "entrada": {},
+                "resultado": { "resumo": { "total": 400 } },
+                "linkId": "process:proc-priv-alice",
+                "scope": "office",
+                "workspaceId": "ws-alpha"
+            }),
+            json!({
+                "id": "calc-pub-priv",
+                "schemaVersion": 1,
+                "tipo": "civel",
+                "titulo": "Cálculo publicação privada Alice",
+                "entrada": {},
+                "resultado": { "resumo": { "total": 500 } },
+                "publicationId": "pub-priv-alice",
+                "scope": "office",
+                "workspaceId": "ws-alpha"
+            }),
+        ]);
+
+    let hidden_calc_ids = [
+        "calc-term-priv",
+        "calc-contact-priv",
+        "calc-client-contact-priv",
+        "calc-linkid-priv",
+        "calc-pub-priv",
+    ];
+
+    // Antes do roundtrip de Bob, nem master_admin nem finance veem esses cálculos.
+    let admin_before =
+        project_state_for_principal(&persisted, &master_admin()).expect("admin before");
+    let fin_before = project_state_for_principal(&persisted, &finance_user()).expect("fin before");
+    for cid in hidden_calc_ids {
+        assert!(by_id(&admin_before.state, "calculations", cid).is_none());
+        assert!(by_id(&fin_before.state, "calculations", cid).is_none());
+    }
+
+    // Roundtrip benigno de Bob.
+    let bob = bob_associate();
+    let bob_proj = project_state_for_principal(&persisted, &bob).expect("proj bob");
+    let mut edited = bob_proj.state.clone();
+    edited["tasks"][0]["title"] = json!("Edição benigna de Bob");
+    let merged = merge_projected_write(&persisted, &edited, &bob, &WriteMergePolicy::default())
+        .expect("roundtrip benigno de Bob deve passar");
+    assert!(validate_state(&merged.state, Some(CURRENT_SCHEMA_VERSION)).is_ok());
+
+    // Todos os campos determinantes de ocultação sobrevivem intactos no estado mesclado.
+    assert_eq!(
+        by_id(&merged.state, "calculations", "calc-term-priv").expect("term")["monitoredTermIds"],
+        json!(["term-priv-alice"])
+    );
+    assert_eq!(
+        by_id(&merged.state, "calculations", "calc-contact-priv").expect("ct")["contactId"],
+        json!("ct-priv-alice")
+    );
+    assert_eq!(
+        by_id(&merged.state, "calculations", "calc-client-contact-priv").expect("cct")
+            ["clientContactId"],
+        json!("ct-priv-alice")
+    );
+    assert_eq!(
+        by_id(&merged.state, "calculations", "calc-linkid-priv").expect("link")["linkId"],
+        json!("process:proc-priv-alice")
+    );
+    assert_eq!(
+        by_id(&merged.state, "calculations", "calc-pub-priv").expect("pub")["publicationId"],
+        json!("pub-priv-alice")
+    );
+
+    // Após o roundtrip de Bob, master_admin e finance continuam sem ver nenhum deles.
+    let admin_after =
+        project_state_for_principal(&merged.state, &master_admin()).expect("admin after");
+    let fin_after = project_state_for_principal(&merged.state, &finance_user()).expect("fin after");
+    for cid in hidden_calc_ids {
+        assert!(by_id(&admin_after.state, "calculations", cid).is_none());
+        assert!(by_id(&fin_after.state, "calculations", cid).is_none());
+    }
+}
+
+#[test]
+fn regressao_r2_i_r2_1_e_i_r2_2_contato_outra_equipe_e_publicacao_oculta() {
+    let mut state = rich_synthetic_state();
+    let team_proc_number = state["processes"][1]["number"].clone();
+    state["contacts"].as_array_mut().expect("contacts").extend([
+        json!({
+            "id": "ct-fin-other-team",
+            "name": "Cliente Outra Equipe",
+            "processId": "proc-office-team",
+            "process": team_proc_number,
+            "scope": "office",
+            "workspaceId": "ws-alpha"
+        }),
+        json!({
+            "id": "ct-linked-priv-pub",
+            "name": "Contato ligado a publicação privada",
+            "publicationId": "pub-priv-alice",
+            "scope": "office",
+            "workspaceId": "ws-alpha"
+        }),
+    ]);
+    state["documents"]
+        .as_array_mut()
+        .expect("docs")
+        .push(json!({
+            "id": "doc-via-ct-priv-pub",
+            "title": "Documento via contato ligado a publicação privada",
+            "ownerType": "contact",
+            "ownerId": "ct-linked-priv-pub",
+            "scope": "office",
+            "workspaceId": "ws-alpha"
+        }));
+    state["calculations"]
+        .as_array_mut()
+        .expect("calcs")
+        .push(json!({
+            "id": "calc-linked-priv-pub",
+            "schemaVersion": 1,
+            "tipo": "civel",
+            "titulo": "Cálculo ligado a publicação privada",
+            "entrada": { "intimationId": "pub-priv-alice" },
+            "resultado": { "resumo": { "total": 99 } },
+            "scope": "office",
+            "workspaceId": "ws-alpha"
+        }));
+
+    // I-R2-1: contato de outra equipe é oculto para Bob e não pode ser referenciado (nem oráculo).
+    let bob = bob_associate();
+    let bob_proj = project_state_for_principal(&state, &bob).expect("proj bob");
+    assert!(by_id(&bob_proj.state, "contacts", "ct-fin-other-team").is_none());
+    let policy = WriteMergePolicy::default();
+
+    let mut link_hidden_ct = bob_proj.state.clone();
+    link_hidden_ct["documents"]
+        .as_array_mut()
+        .expect("docs")
+        .push(json!({
+            "id": "doc-planted-carol-ct",
+            "title": "Tentativa",
+            "ownerType": "contact",
+            "ownerId": "ct-fin-other-team",
+            "scope": "office",
+            "workspaceId": "ws-alpha"
+        }));
+    let mut link_missing_ct = bob_proj.state.clone();
+    link_missing_ct["documents"]
+        .as_array_mut()
+        .expect("docs")
+        .push(json!({
+            "id": "doc-planted-missing-ct",
+            "title": "Tentativa",
+            "ownerType": "contact",
+            "ownerId": "ct-does-not-exist",
+            "scope": "office",
+            "workspaceId": "ws-alpha"
+        }));
+    let err_hidden = merge_projected_write(&state, &link_hidden_ct, &bob, &policy)
+        .expect_err("contato oculto de outra equipe deve falhar");
+    let err_missing = merge_projected_write(&state, &link_missing_ct, &bob, &policy)
+        .expect_err("contato inexistente deve falhar");
+    assert!(matches!(
+        err_hidden,
+        ProjectionError::UnauthorizedMutation { ref target, .. } if target == "documents"
+    ));
+    assert!(matches!(
+        err_missing,
+        ProjectionError::UnauthorizedMutation { ref target, .. } if target == "documents"
+    ));
+
+    // I-R2-2: contatos e cálculos ligados a publicação oculta (inclusive via entrada)
+    // e documentos ligados a esses contatos ficam ocultos até para master_admin.
+    let admin_proj = project_state_for_principal(&state, &master_admin()).expect("proj admin");
+    assert!(by_id(&admin_proj.state, "contacts", "ct-linked-priv-pub").is_none());
+    assert!(by_id(&admin_proj.state, "documents", "doc-via-ct-priv-pub").is_none());
+    assert!(by_id(&admin_proj.state, "calculations", "calc-linked-priv-pub").is_none());
+}
