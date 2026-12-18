@@ -1,0 +1,2032 @@
+//! Guarda de escrita e mesclagem segura (`merge_projected_write`).
+
+use super::access::{
+    finance_collections_for_map, find_credential_secret_key, has_malformed_scope_fields, is_alias,
+    is_contact_financial_key, is_credential_secret_key, is_insight_financial_key,
+    is_process_financial_key, is_suppressed, managed_collections_for_map, normalize_collision_key,
+    record_lookup_keys, record_primary_id, record_private_info, stable_json_string, str_field,
+    strip_credential_secrets, trimmed_field, AccessContext, HideReason,
+};
+use super::principal::PrincipalContext;
+use super::{
+    ProjectionError, ProjectionStats, WriteMergePolicy, WriteMergeResult, INSIGHT_BLOCK_KEYS,
+    NESTED_PROCESS_COLLECTIONS, NON_ADMIN_READABLE_SETTINGS_KEYS, NON_ADMIN_WRITABLE_SETTINGS_KEYS,
+    PUBLIC_SOURCE_KEYS, SECRETARY_RESTRICTED_COLLECTIONS, TOP_LEVEL_FINANCIAL_BLOCKS,
+    VERSION_METADATA_KEYS,
+};
+use crate::calculations::MAX_CALCULATIONS;
+use crate::cnj::clean_cnj;
+use crate::state::{
+    find_dangerous_key, sanitize_state, validate_state, CURRENT_SCHEMA_VERSION,
+    MAX_SANITIZE_ARRAY_ITEMS,
+};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+fn reject_if_secret(value: &Value, path: &str, in_headers: bool) -> Result<(), ProjectionError> {
+    if let Some(secret_path) = find_credential_secret_key(value, path, in_headers) {
+        return Err(ProjectionError::unauthorized(
+            secret_path,
+            "não é permitido gravar credenciais ou segredos residuais no estado.",
+        ));
+    }
+    Ok(())
+}
+
+fn reject_suppressed_or_alias(collection: &str, record: &Value) -> Result<(), ProjectionError> {
+    if let Some(val) = record.get("captureSuppressed") {
+        if js_is_non_false_flag(val) {
+            return Err(ProjectionError::unauthorized(
+                collection,
+                "não é permitido criar ou ativar registro com captureSuppressed.",
+            ));
+        }
+    }
+    if is_alias(record) {
+        return Err(ProjectionError::unauthorized(
+            collection,
+            "não é permitido criar alias de fusão (mergedInto) diretamente.",
+        ));
+    }
+    Ok(())
+}
+
+fn js_is_non_false_flag(value: &Value) -> bool {
+    !matches!(value, Value::Null | Value::Bool(false))
+}
+
+fn check_process_number_collision(
+    record: &Value,
+    previous: Option<&Map<String, Value>>,
+    ctx: &AccessContext<'_>,
+) -> Result<(), ProjectionError> {
+    let mut prev_numbers = BTreeSet::new();
+    if let Some(prev) = previous {
+        for field in ["number", "processNumber"] {
+            if let Some(raw) = prev.get(field).and_then(Value::as_str).map(str::trim) {
+                if !raw.is_empty() {
+                    prev_numbers.insert(raw.to_string());
+                    let digits = clean_cnj(raw);
+                    if !digits.is_empty() {
+                        prev_numbers.insert(digits);
+                    }
+                }
+            }
+        }
+    }
+    for field in ["number", "processNumber"] {
+        let Some(raw) = trimmed_field(record, field) else {
+            continue;
+        };
+        let digits = clean_cnj(raw);
+        let unchanged =
+            prev_numbers.contains(raw) || (!digits.is_empty() && prev_numbers.contains(&digits));
+        if unchanged {
+            continue;
+        }
+        let collides = ctx.protected_process_numbers.contains(raw)
+            || (!digits.is_empty() && ctx.protected_process_numbers.contains(&digits));
+        if collides {
+            return Err(ProjectionError::HiddenRecordCollision {
+                collection: "processes".to_string(),
+                record_id: raw.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Validação única de escopo privado e vínculos para novos registros (B-2, B-3, B-4, B-6).
+fn validate_new_record_scope_and_links(
+    collection: &str,
+    record: &Value,
+    ctx: &AccessContext<'_>,
+    policy: &WriteMergePolicy,
+    is_finance: bool,
+) -> Result<Value, ProjectionError> {
+    reject_suppressed_or_alias(collection, record)?;
+    reject_if_secret(record, collection, false)?;
+    if !ctx.principal.workspace_allows(record) {
+        return Err(ProjectionError::unauthorized(
+            collection,
+            "não é permitido criar registro em outro workspace.",
+        ));
+    }
+    if has_malformed_scope_fields(record) {
+        return Err(ProjectionError::unauthorized(
+            collection,
+            "campos de escopo ou dono possuem tipo inválido.",
+        ));
+    }
+
+    let mut copy = record.as_object().cloned().unwrap_or_default();
+    let explicit_scope = str_field(record, "scope").map(|s| s.trim().to_ascii_lowercase());
+    let (is_private, declared_owner) = record_private_info(record);
+
+    if is_private {
+        // Impede conflito scope: "office" com ownerUserId/privateOwnerUserId (B-2).
+        if explicit_scope.as_deref() == Some("office") {
+            return Err(ProjectionError::unauthorized(
+                collection,
+                "conflito de escopo: registro 'office' não pode declarar dono privado.",
+            ));
+        }
+        if let Some(owner) = declared_owner.as_deref() {
+            if !ctx.principal.matches_identity(owner) {
+                return Err(ProjectionError::unauthorized(
+                    collection,
+                    "não é permitido criar registro privado em nome de outro usuário.",
+                ));
+            }
+        }
+        let can_create_private = if is_finance {
+            false
+        } else if collection == "terms" {
+            policy.allow_private_term_creation && ctx.principal.can_create_private_terms()
+        } else {
+            policy.allow_private_creation
+                && ctx.principal.can_create_private()
+                && policy.allowed_private_collections.contains(collection)
+        };
+        if !can_create_private {
+            return Err(ProjectionError::unauthorized(
+                collection,
+                "criação de registro privado não permitida para este principal ou coleção.",
+            ));
+        }
+        let actor_id = ctx.principal.identity().to_string();
+        copy.insert("scope".into(), Value::String("private".into()));
+        copy.insert("privateOwnerUserId".into(), Value::String(actor_id.clone()));
+        if collection == "terms" {
+            copy.insert("ownerUserId".into(), Value::String(actor_id));
+        } else {
+            copy.remove("ownerUserId");
+        }
+        copy.remove("promotedFromPrivateAt");
+    } else {
+        copy.insert("scope".into(), Value::String("office".into()));
+        copy.remove("privateOwnerUserId");
+        copy.remove("ownerUserId");
+        copy.remove("promotedFromPrivateAt");
+    }
+
+    ctx.validate_record_links(collection, record, is_finance, collection == "processes")?;
+    Ok(Value::Object(copy))
+}
+
+fn optional_trimmed_eq(a: Option<&Value>, b: Option<&Value>) -> bool {
+    match (a, b) {
+        (None, None) | (None, Some(Value::Null)) | (Some(Value::Null), None) => true,
+        (Some(Value::Null), Some(Value::Null)) => true,
+        (Some(Value::String(x)), Some(Value::String(y))) => x.trim() == y.trim(),
+        (None | Some(Value::Null), Some(Value::String(y))) => y.trim().is_empty(),
+        (Some(Value::String(x)), None | Some(Value::Null)) => x.trim().is_empty(),
+        (Some(x), Some(y)) => stable_json_string(x) == stable_json_string(y),
+        _ => false,
+    }
+}
+
+fn check_immutable_access_fields(
+    collection: &str,
+    incoming: &mut Map<String, Value>,
+    previous: &Map<String, Value>,
+    principal: &PrincipalContext,
+) -> Result<(), ProjectionError> {
+    let inc_val = Value::Object(incoming.clone());
+    if has_malformed_scope_fields(&inc_val) {
+        return Err(ProjectionError::unauthorized(
+            collection,
+            "campos de escopo ou dono possuem tipo inválido.",
+        ));
+    }
+    let prev_scope = previous
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("office");
+    if let Some(inc_scope) = incoming
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !inc_scope.eq_ignore_ascii_case(prev_scope) {
+            return Err(ProjectionError::unauthorized(
+                collection,
+                "não é permitido alterar o escopo (office/private) de um registro existente.",
+            ));
+        }
+    }
+    for key in [
+        "privateOwnerUserId",
+        "ownerUserId",
+        "promotedFromPrivateAt",
+        "mergedInto",
+    ] {
+        if let Some(v) = incoming.get(key) {
+            if !optional_trimmed_eq(previous.get(key), Some(v)) {
+                return Err(ProjectionError::unauthorized(
+                    collection,
+                    format!("não é permitido alterar o campo protegido '{key}'."),
+                ));
+            }
+        }
+    }
+    // workspaceId é imutável em TODAS as coleções e para TODOS os papéis (B-3).
+    if let Some(inc_ws) = incoming.get("workspaceId") {
+        if !optional_trimmed_eq(previous.get("workspaceId"), Some(inc_ws)) {
+            return Err(ProjectionError::unauthorized(
+                collection,
+                "não é permitido alterar o workspaceId de um registro existente.",
+            ));
+        }
+    }
+    if let Some(inc_sup) = incoming.get("captureSuppressed") {
+        let prev_sup = is_suppressed(&Value::Object(previous.clone()));
+        let inc_sup_truthy = is_suppressed(&inc_val);
+        if inc_sup_truthy != prev_sup || (!prev_sup && js_is_non_false_flag(inc_sup)) {
+            return Err(ProjectionError::unauthorized(
+                collection,
+                "não é permitido alterar 'captureSuppressed'.",
+            ));
+        }
+    }
+
+    // Restaura valores oficiais de escopo/dono/workspace/supressão caso omitidos no envio.
+    if let Some(v) = previous.get("scope") {
+        incoming.insert("scope".into(), v.clone());
+    }
+    for key in [
+        "privateOwnerUserId",
+        "ownerUserId",
+        "promotedFromPrivateAt",
+        "workspaceId",
+        "captureSuppressed",
+        "mergedInto",
+    ] {
+        match previous.get(key) {
+            Some(v) => {
+                incoming.insert(key.into(), v.clone());
+            }
+            None => {
+                incoming.remove(key);
+            }
+        }
+    }
+
+    // Em processos, só quem tem processes.assign / office.manage altera atribuições.
+    if collection == "processes" && !principal.can_assign_processes() {
+        for key in [
+            "responsibleUserIds",
+            "assignedTeamIds",
+            "accessGrants",
+            "assignmentStatus",
+            "assignedBy",
+            "assignedAt",
+        ] {
+            if let Some(inc_field) = incoming.get(key) {
+                let prev_field = previous.get(key);
+                let unchanged = match prev_field {
+                    Some(p) => stable_json_string(p) == stable_json_string(inc_field),
+                    None => inc_field.is_null() || inc_field.as_array().is_some_and(Vec::is_empty),
+                };
+                if !unchanged {
+                    return Err(ProjectionError::unauthorized(
+                        "processes",
+                        format!(
+                            "não é permitido alterar o campo de atribuição '{key}' sem permissão."
+                        ),
+                    ));
+                }
+            }
+            match previous.get(key) {
+                Some(v) => {
+                    incoming.insert(key.into(), v.clone());
+                }
+                None => {
+                    incoming.remove(key);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn preserve_and_guard_nested_subitems(
+    incoming: &mut Map<String, Value>,
+    previous: Option<&Map<String, Value>>,
+    ctx: &AccessContext<'_>,
+    policy: &WriteMergePolicy,
+    restored: &mut ProjectionStats,
+) -> Result<(), ProjectionError> {
+    // Sempre valida TODAS as sub-coleções aninhadas, mesmo em processo novo ou
+    // quando não havia sub-itens ocultos prévios (B-3).
+    for sub_name in NESTED_PROCESS_COLLECTIONS {
+        let prev_items = previous
+            .and_then(|p| p.get(sub_name))
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        let mut hidden_sub: Vec<Value> = Vec::new();
+        let mut hidden_ids: BTreeSet<String> = BTreeSet::new();
+        let mut visible_by_id: BTreeMap<String, &Value> = BTreeMap::new();
+        let mut visible_prev: Vec<Value> = Vec::new();
+        for item in prev_items {
+            if ctx.eval_nested_subitem(sub_name, item) == HideReason::Visible {
+                visible_prev.push(item.clone());
+                for key in record_lookup_keys(item, false) {
+                    visible_by_id.insert(normalize_collision_key(&key), item);
+                }
+            } else {
+                for key in record_lookup_keys(item, false) {
+                    hidden_ids.insert(normalize_collision_key(&key));
+                }
+                hidden_sub.push(item.clone());
+            }
+        }
+
+        let Some(inc_val) = incoming.get(sub_name) else {
+            if !hidden_sub.is_empty() {
+                restored.hidden_nested_items += hidden_sub.len();
+                incoming.insert(sub_name.into(), Value::Array(prev_items.to_vec()));
+            }
+            continue;
+        };
+        let Some(inc_items) = inc_val.as_array() else {
+            return Err(ProjectionError::InvalidState(format!(
+                "Sub-coleção 'processes.{sub_name}' deve ser um array JSON."
+            )));
+        };
+
+        let restricted_sub = ctx.principal.is_secretary_restricted()
+            && (SECRETARY_RESTRICTED_COLLECTIONS.contains(&sub_name) || sub_name == "publications");
+        if restricted_sub {
+            for item in inc_items {
+                for key in record_lookup_keys(item, false) {
+                    if hidden_ids.contains(&normalize_collision_key(&key)) {
+                        return Err(ProjectionError::HiddenRecordCollision {
+                            collection: format!("processes.{sub_name}"),
+                            record_id: key,
+                        });
+                    }
+                }
+            }
+            if !inc_items.is_empty() {
+                return Err(ProjectionError::unauthorized(
+                    format!("processes.{sub_name}"),
+                    "este papel não pode gravar sub-itens nesta sub-coleção.",
+                ));
+            }
+            if !hidden_sub.is_empty() {
+                restored.hidden_nested_items += hidden_sub.len();
+                incoming.insert(sub_name.into(), Value::Array(prev_items.to_vec()));
+            }
+            continue;
+        }
+
+        let mut merged_sub = hidden_sub.clone();
+        for item in inc_items {
+            for key in record_lookup_keys(item, false) {
+                if hidden_ids.contains(&normalize_collision_key(&key)) {
+                    return Err(ProjectionError::HiddenRecordCollision {
+                        collection: format!("processes.{sub_name}"),
+                        record_id: key,
+                    });
+                }
+            }
+            if !item.is_object() {
+                merged_sub.push(item.clone());
+                continue;
+            }
+            let sub_col = format!("processes.{sub_name}");
+            let keys = record_lookup_keys(item, false);
+            let prev_item = keys
+                .iter()
+                .find_map(|k| visible_by_id.get(&normalize_collision_key(k)).copied());
+            match prev_item {
+                None => {
+                    let clean =
+                        validate_new_record_scope_and_links(&sub_col, item, ctx, policy, false)?;
+                    merged_sub.push(clean);
+                }
+                Some(p) => {
+                    let mut updated = item.as_object().cloned().unwrap_or_default();
+                    reject_if_secret(item, &sub_col, false)?;
+                    if let Some(pm) = p.as_object() {
+                        check_immutable_access_fields(&sub_col, &mut updated, pm, ctx.principal)?;
+                    }
+                    ctx.validate_record_links(
+                        &sub_col,
+                        &Value::Object(updated.clone()),
+                        false,
+                        false,
+                    )?;
+                    merged_sub.push(Value::Object(updated));
+                }
+            }
+        }
+        if merged_sub.len() > MAX_SANITIZE_ARRAY_ITEMS {
+            return Err(ProjectionError::InvalidState(format!(
+                "Sub-coleção 'processes.{sub_name}' excede o limite de {MAX_SANITIZE_ARRAY_ITEMS} itens."
+            )));
+        }
+        if !hidden_sub.is_empty() {
+            restored.hidden_nested_items += hidden_sub.len();
+        }
+        incoming.insert(sub_name.into(), Value::Array(merged_sub));
+    }
+    Ok(())
+}
+
+fn preserve_and_guard_process_fields(
+    incoming: &mut Map<String, Value>,
+    previous: Option<&Map<String, Value>>,
+    ctx: &AccessContext<'_>,
+    policy: &WriteMergePolicy,
+    restored: &mut ProjectionStats,
+) -> Result<(), ProjectionError> {
+    let can_read_finance = ctx.principal.can_read_finance();
+    let can_write_finance = ctx.principal.can_write_finance();
+    if !can_write_finance {
+        let mut keys_to_check = BTreeSet::new();
+        for key in incoming.keys() {
+            if is_process_financial_key(key) {
+                keys_to_check.insert(key.clone());
+            }
+        }
+        if let Some(prev) = previous {
+            for key in prev.keys() {
+                if is_process_financial_key(key) {
+                    keys_to_check.insert(key.clone());
+                }
+            }
+        }
+        for key in keys_to_check {
+            if let Some(inc_val) = incoming.get(&key) {
+                // Fecha oráculo (I-1): sem can_read_finance, nunca compara com o valor oculto.
+                if !can_read_finance {
+                    return Err(ProjectionError::unauthorized(
+                        format!("processes.{key}"),
+                        "escrita financeira no processo exige a permissão finance.write.",
+                    ));
+                }
+                let prev_val = previous.and_then(|p| p.get(&key));
+                let unchanged =
+                    prev_val.is_some_and(|p| stable_json_string(p) == stable_json_string(inc_val));
+                if !unchanged {
+                    return Err(ProjectionError::unauthorized(
+                        format!("processes.{key}"),
+                        "escrita financeira no processo exige a permissão finance.write.",
+                    ));
+                }
+            } else if let Some(prev_val) = previous.and_then(|p| p.get(&key)) {
+                incoming.insert(key, prev_val.clone());
+                restored.redacted_financial_fields += 1;
+            }
+        }
+    }
+
+    preserve_and_guard_nested_subitems(incoming, previous, ctx, policy, restored)?;
+    Ok(())
+}
+
+fn preserve_and_guard_contact_fields(
+    collection: &str,
+    incoming: &mut Map<String, Value>,
+    previous: Option<&Map<String, Value>>,
+    ctx: &AccessContext<'_>,
+    restored: &mut ProjectionStats,
+) -> Result<(), ProjectionError> {
+    let can_read_finance = ctx.principal.can_read_finance();
+    if !ctx.principal.can_write_finance() {
+        let mut keys_to_check = BTreeSet::new();
+        for key in incoming.keys() {
+            if is_contact_financial_key(key) {
+                keys_to_check.insert(key.clone());
+            }
+        }
+        if let Some(prev) = previous {
+            for key in prev.keys() {
+                if is_contact_financial_key(key) {
+                    keys_to_check.insert(key.clone());
+                }
+            }
+        }
+        for key in keys_to_check {
+            if let Some(inc_val) = incoming.get(&key) {
+                // Fecha oráculo (I-1): sem can_read_finance, nunca compara com o valor oculto.
+                if !can_read_finance {
+                    return Err(ProjectionError::unauthorized(
+                        format!("{collection}.{key}"),
+                        "escrita financeira no contato exige a permissão finance.write.",
+                    ));
+                }
+                let prev_val = previous.and_then(|p| p.get(&key));
+                let unchanged =
+                    prev_val.is_some_and(|p| stable_json_string(p) == stable_json_string(inc_val));
+                if !unchanged {
+                    return Err(ProjectionError::unauthorized(
+                        format!("{collection}.{key}"),
+                        "escrita financeira no contato exige a permissão finance.write.",
+                    ));
+                }
+            } else if let Some(prev_val) = previous.and_then(|p| p.get(&key)) {
+                incoming.insert(key, prev_val.clone());
+                restored.redacted_financial_fields += 1;
+            }
+        }
+    }
+
+    // Restaura campos diretos de processo omitidos na projeção (ex.: finance, I-3).
+    if let Some(prev) = previous {
+        for field in ["processId", "process", "processNumber"] {
+            let prev_hidden = prev
+                .get(field)
+                .and_then(Value::as_str)
+                .is_some_and(|raw| ctx.is_hidden_process_ref(raw));
+            if prev_hidden {
+                match incoming.get(field) {
+                    None => {
+                        if let Some(v) = prev.get(field) {
+                            incoming.insert(field.into(), v.clone());
+                            restored.redacted_references += 1;
+                        }
+                    }
+                    Some(_) => {
+                        return Err(ProjectionError::unauthorized(
+                            format!("{collection}.{field}"),
+                            "não é permitido alterar vínculo com processo oculto.",
+                        ));
+                    }
+                }
+            }
+        }
+        let owner_hidden = prev
+            .get("ownerType")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.trim().eq_ignore_ascii_case("process"))
+            && prev
+                .get("ownerId")
+                .and_then(Value::as_str)
+                .is_some_and(|id| ctx.is_hidden_process_ref(id));
+        if owner_hidden {
+            if incoming.contains_key("ownerId") || incoming.contains_key("ownerType") {
+                return Err(ProjectionError::unauthorized(
+                    collection,
+                    "não é permitido alterar vínculo ownerType/ownerId oculto.",
+                ));
+            }
+            if let Some(v) = prev.get("ownerType") {
+                incoming.insert("ownerType".into(), v.clone());
+            }
+            if let Some(v) = prev.get("ownerId") {
+                incoming.insert("ownerId".into(), v.clone());
+                restored.redacted_references += 1;
+            }
+        }
+    }
+
+    // Fecha oráculo e impede adicionar referência a processo oculto em listas; restaura ocultas.
+    for field in ["relatedProcessNumbers", "linkedProcessIds"] {
+        let prev_hidden: Vec<Value> = previous
+            .and_then(|p| p.get(field))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter(|item| {
+                        item.as_str()
+                            .is_some_and(|raw| ctx.is_hidden_process_ref(raw))
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if let Some(inc_arr) = incoming.get(field).and_then(Value::as_array) {
+            for item in inc_arr {
+                if let Some(raw) = item.as_str().map(str::trim) {
+                    if ctx.is_hidden_process_ref(raw) {
+                        return Err(ProjectionError::unauthorized(
+                            format!("{collection}.{field}"),
+                            "não é permitido vincular referência a processo oculto.",
+                        ));
+                    }
+                }
+            }
+            if !prev_hidden.is_empty() {
+                let mut merged = inc_arr.clone();
+                for hidden_val in &prev_hidden {
+                    if !merged.iter().any(|existing| existing == hidden_val) {
+                        merged.push(hidden_val.clone());
+                        restored.redacted_references += 1;
+                    }
+                }
+                incoming.insert(field.into(), Value::Array(merged));
+            }
+        } else if !prev_hidden.is_empty() {
+            if let Some(prev_arr) = previous
+                .and_then(|p| p.get(field))
+                .and_then(Value::as_array)
+            {
+                incoming.insert(field.into(), Value::Array(prev_arr.clone()));
+                restored.redacted_references += prev_hidden.len();
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn stable_item_map(items: &[Value]) -> (BTreeMap<String, String>, BTreeMap<String, usize>) {
+    let mut by_id = BTreeMap::new();
+    let mut unkeyed = BTreeMap::new();
+    for item in items {
+        let encoded = stable_json_string(item);
+        match record_primary_id(item) {
+            Some(id) => {
+                by_id.insert(id, encoded);
+            }
+            None => {
+                *unkeyed.entry(encoded).or_insert(0) += 1;
+            }
+        }
+    }
+    (by_id, unkeyed)
+}
+
+fn check_collection_collision(
+    collection: &str,
+    item: &Value,
+    hidden_ids: &BTreeSet<String>,
+    include_process_id: bool,
+) -> Result<(), ProjectionError> {
+    for key in record_lookup_keys(item, include_process_id) {
+        if hidden_ids.contains(&normalize_collision_key(&key)) {
+            return Err(ProjectionError::HiddenRecordCollision {
+                collection: collection.to_string(),
+                record_id: key,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn strip_items_secrets(items: &[Value], stripped: &mut usize) -> Vec<Value> {
+    items
+        .iter()
+        .map(|item| {
+            let (clean, count) = strip_credential_secrets(item, false);
+            *stripped += count;
+            clean
+        })
+        .collect()
+}
+
+fn is_office_term(record: &Value) -> bool {
+    let (is_private, _) = record_private_info(record);
+    !is_private && !is_suppressed(record)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_domain_collection(
+    collection: &str,
+    persisted_items: &[Value],
+    incoming_val: Option<&Value>,
+    ctx: &AccessContext<'_>,
+    policy: &WriteMergePolicy,
+    restored: &mut ProjectionStats,
+    stripped_secrets: &mut usize,
+    modified: &mut Vec<String>,
+    protected_calc_ids: &mut BTreeSet<String>,
+) -> Result<Value, ProjectionError> {
+    let is_process_col = collection == "processes";
+    let mut hidden: Vec<Value> = Vec::new();
+    let mut visible_by_id: BTreeMap<String, Value> = BTreeMap::new();
+    let mut hidden_ids: BTreeSet<String> = BTreeSet::new();
+    let mut visible_persisted: Vec<Value> = Vec::new();
+    let mut visible_persisted_clean: Vec<Value> = Vec::new();
+
+    for item in persisted_items {
+        let reason = ctx.eval_collection_item(collection, item);
+        if reason == HideReason::Visible {
+            let (clean, count) = strip_credential_secrets(item, false);
+            *stripped_secrets += count;
+            visible_persisted.push(item.clone());
+            visible_persisted_clean.push(clean.clone());
+            for key in record_lookup_keys(item, is_process_col) {
+                visible_by_id.insert(normalize_collision_key(&key), item.clone());
+            }
+        } else {
+            for key in record_lookup_keys(item, is_process_col) {
+                let norm = normalize_collision_key(&key);
+                if collection == "calculations" {
+                    protected_calc_ids.insert(norm.clone());
+                }
+                hidden_ids.insert(norm);
+            }
+            reason.record_in(restored, is_process_col);
+            hidden.push(item.clone());
+        }
+    }
+
+    let Some(inc_val) = incoming_val else {
+        let mut out = hidden;
+        out.extend(visible_persisted_clean);
+        return Ok(Value::Array(out));
+    };
+    let Some(inc_items) = inc_val.as_array() else {
+        return Err(ProjectionError::InvalidState(format!(
+            "Coleção '{collection}' deve ser um array JSON."
+        )));
+    };
+
+    for item in inc_items {
+        check_collection_collision(collection, item, &hidden_ids, is_process_col)?;
+    }
+
+    // Política de servidor autoritativo para documents/communications.
+    let server_authoritative = (collection == "documents" && policy.server_authoritative_documents)
+        || (collection == "communications" && policy.server_authoritative_communications);
+    if server_authoritative {
+        if stable_item_map(inc_items) != stable_item_map(&visible_persisted_clean) {
+            return Err(ProjectionError::unauthorized(
+                collection,
+                "esta coleção é gerenciada exclusivamente pelas rotas do servidor.",
+            ));
+        }
+        let mut out = hidden;
+        out.extend(visible_persisted_clean);
+        return Ok(Value::Array(out));
+    }
+
+    // Coleções restritas para secretaria e papel desconhecido.
+    let restricted_for_role = ctx.principal.is_unknown()
+        || (ctx.principal.is_secretary_restricted()
+            && SECRETARY_RESTRICTED_COLLECTIONS.contains(&collection));
+    if restricted_for_role {
+        if !inc_items.is_empty() {
+            return Err(ProjectionError::unauthorized(
+                collection,
+                "este papel não pode gravar registros nesta coleção.",
+            ));
+        }
+        let mut out = hidden;
+        out.extend(visible_persisted_clean);
+        return Ok(Value::Array(out));
+    }
+
+    // Protege termos oficiais contra exclusão sem office.manage (B-3).
+    if collection == "terms" && !ctx.principal.can_manage_office_terms() {
+        let inc_keys: BTreeSet<String> = inc_items.iter().filter_map(record_primary_id).collect();
+        for prev_term in &visible_persisted {
+            if is_office_term(prev_term) {
+                if let Some(pid) = record_primary_id(prev_term) {
+                    if !inc_keys.contains(&pid) {
+                        return Err(ProjectionError::unauthorized(
+                            "terms",
+                            "remover termo de monitoramento do escritório exige office.manage.",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut incoming_visible: Vec<Value> = Vec::with_capacity(inc_items.len());
+    let mut seen_incoming_ids: BTreeMap<String, usize> = BTreeMap::new();
+
+    for raw_item in inc_items {
+        if !raw_item.is_object() {
+            return Err(ProjectionError::InvalidState(format!(
+                "Registro inválido na coleção '{collection}': esperado objeto JSON."
+            )));
+        }
+        reject_if_secret(raw_item, collection, false)?;
+        let keys = record_lookup_keys(raw_item, is_process_col);
+        let previous = keys
+            .iter()
+            .find_map(|k| visible_by_id.get(&normalize_collision_key(k)));
+
+        let final_item = match previous {
+            None => {
+                // B-4: criar novo processo exige processes.create ou office.manage.
+                if is_process_col && !ctx.principal.can_create_processes() {
+                    return Err(ProjectionError::unauthorized(
+                        "processes",
+                        "criar novos processos exige processes.create ou office.manage.",
+                    ));
+                }
+                if is_process_col {
+                    check_process_number_collision(raw_item, None, ctx)?;
+                }
+                if collection == "terms"
+                    && !record_private_info(raw_item).0
+                    && !ctx.principal.can_manage_office_terms()
+                {
+                    return Err(ProjectionError::unauthorized(
+                        "terms",
+                        "criar termo de monitoramento do escritório exige office.manage.",
+                    ));
+                }
+                let mut created =
+                    validate_new_record_scope_and_links(collection, raw_item, ctx, policy, false)?;
+                if let Some(map) = created.as_object_mut() {
+                    if is_process_col {
+                        preserve_and_guard_process_fields(map, None, ctx, policy, restored)?;
+                        if !ctx.principal.can_assign_processes() {
+                            let actor = ctx.principal.identity();
+                            map.insert(
+                                "responsibleUserIds".into(),
+                                if actor.is_empty() {
+                                    Value::Array(Vec::new())
+                                } else {
+                                    Value::Array(vec![Value::String(actor.to_string())])
+                                },
+                            );
+                            map.insert("assignedTeamIds".into(), Value::Array(Vec::new()));
+                            map.insert("accessGrants".into(), Value::Array(Vec::new()));
+                        }
+                    } else if matches!(collection, "contacts" | "leads") {
+                        preserve_and_guard_contact_fields(collection, map, None, ctx, restored)?;
+                    }
+                }
+                created
+            }
+            Some(prev_val) => {
+                let prev_map = prev_val.as_object();
+                let (clean_prev, _) = strip_credential_secrets(prev_val, false);
+                let mut updated = raw_item.as_object().cloned().unwrap_or_default();
+
+                if collection == "terms"
+                    && is_office_term(prev_val)
+                    && !ctx.principal.can_manage_office_terms()
+                    && stable_json_string(raw_item) != stable_json_string(&clean_prev)
+                {
+                    return Err(ProjectionError::unauthorized(
+                        "terms",
+                        "alterar termo de monitoramento do escritório exige office.manage.",
+                    ));
+                }
+                if let Some(pm) = prev_map {
+                    check_immutable_access_fields(collection, &mut updated, pm, ctx.principal)?;
+                }
+                if is_process_col {
+                    check_process_number_collision(&Value::Object(updated.clone()), prev_map, ctx)?;
+                    preserve_and_guard_process_fields(
+                        &mut updated,
+                        prev_map,
+                        ctx,
+                        policy,
+                        restored,
+                    )?;
+                } else if matches!(collection, "contacts" | "leads") {
+                    preserve_and_guard_contact_fields(
+                        collection,
+                        &mut updated,
+                        prev_map,
+                        ctx,
+                        restored,
+                    )?;
+                }
+                // Valida vínculos em updates (B-3). Em contatos amplos, preserva links de
+                // processo de escritório já existentes que não mudaram.
+                let updated_val = Value::Object(updated.clone());
+                if matches!(collection, "contacts" | "leads") && ctx.has_broad_client_read() {
+                    let prev_links_unchanged = [
+                        "processId",
+                        "process",
+                        "processNumber",
+                        "ownerType",
+                        "ownerId",
+                        "contactId",
+                        "clientContactId",
+                        "linkId",
+                        "entrada",
+                        "monitoredTermIds",
+                        "publicationId",
+                        "intimationId",
+                        "sourceIntimationId",
+                        "linkedIntimationId",
+                        "intimationKey",
+                    ]
+                    .iter()
+                    .all(|f| {
+                        optional_trimmed_eq(prev_map.and_then(|p| p.get(*f)), updated.get(*f))
+                    });
+                    if !prev_links_unchanged {
+                        ctx.validate_record_links(collection, &updated_val, false, false)?;
+                    }
+                } else {
+                    ctx.validate_record_links(collection, &updated_val, false, is_process_col)?;
+                }
+                updated_val
+            }
+        };
+
+        if let Some(id) = record_primary_id(&final_item) {
+            if let Some(&pos) = seen_incoming_ids.get(&id) {
+                incoming_visible[pos] = final_item;
+            } else {
+                seen_incoming_ids.insert(id, incoming_visible.len());
+                incoming_visible.push(final_item);
+            }
+        } else {
+            incoming_visible.push(final_item);
+        }
+    }
+
+    // B-1: impede truncamento silencioso de registros ocultos em calculations ou arrays grandes.
+    let total = hidden.len() + incoming_visible.len();
+    if collection == "calculations" && total > MAX_CALCULATIONS {
+        return Err(ProjectionError::InvalidState(format!(
+            "Limite de {MAX_CALCULATIONS} cálculos salvos excedido ({total}): registros ocultos não podem ser descartados."
+        )));
+    }
+    if total > MAX_SANITIZE_ARRAY_ITEMS {
+        return Err(ProjectionError::InvalidState(format!(
+            "Coleção '{collection}' excede o limite de sanitização ({MAX_SANITIZE_ARRAY_ITEMS}): nenhum registro pode ser descartado silenciosamente."
+        )));
+    }
+
+    if stable_item_map(&incoming_visible) != stable_item_map(&visible_persisted_clean) {
+        modified.push(collection.to_string());
+    }
+
+    let mut merged = hidden;
+    merged.extend(incoming_visible);
+    Ok(Value::Array(merged))
+}
+
+fn merge_finance_collection(
+    collection: &str,
+    persisted_items: &[Value],
+    incoming_val: Option<&Value>,
+    ctx: &AccessContext<'_>,
+    restored: &mut ProjectionStats,
+    stripped_secrets: &mut usize,
+    modified: &mut Vec<String>,
+) -> Result<Value, ProjectionError> {
+    let mut hidden: Vec<Value> = Vec::new();
+    let mut visible_persisted_clean: Vec<Value> = Vec::new();
+    let mut hidden_ids: BTreeSet<String> = BTreeSet::new();
+    let mut visible_by_id: BTreeMap<String, Value> = BTreeMap::new();
+
+    for item in persisted_items {
+        let reason = ctx.eval_financial_entry_access(item);
+        if reason == HideReason::Visible {
+            let (clean, count) = strip_credential_secrets(item, false);
+            *stripped_secrets += count;
+            visible_persisted_clean.push(clean);
+            for key in record_lookup_keys(item, false) {
+                visible_by_id.insert(normalize_collision_key(&key), item.clone());
+            }
+        } else {
+            for key in record_lookup_keys(item, false) {
+                hidden_ids.insert(normalize_collision_key(&key));
+            }
+            restored.hidden_financial_records += 1;
+            reason.record_in(restored, false);
+            hidden.push(item.clone());
+        }
+    }
+
+    let Some(inc_val) = incoming_val else {
+        let mut out = hidden;
+        out.extend(visible_persisted_clean);
+        return Ok(Value::Array(out));
+    };
+    let Some(inc_items) = inc_val.as_array() else {
+        return Err(ProjectionError::unauthorized(
+            collection,
+            "coleção financeira inválida enviada pelo cliente.",
+        ));
+    };
+
+    for item in inc_items {
+        check_collection_collision(collection, item, &hidden_ids, false)?;
+    }
+
+    if !ctx.principal.can_write_finance() {
+        if !ctx.principal.can_read_finance() {
+            if !inc_items.is_empty() {
+                return Err(ProjectionError::unauthorized(
+                    collection,
+                    "não é permitido gravar ou fabricar registros financeiros sem finance.write.",
+                ));
+            }
+            let mut out = hidden;
+            out.extend(visible_persisted_clean);
+            return Ok(Value::Array(out));
+        }
+        if stable_item_map(inc_items) != stable_item_map(&visible_persisted_clean) {
+            return Err(ProjectionError::unauthorized(
+                collection,
+                "alteração financeira exige a permissão finance.write.",
+            ));
+        }
+        let mut out = hidden;
+        out.extend(visible_persisted_clean);
+        return Ok(Value::Array(out));
+    }
+
+    let policy = WriteMergePolicy::default();
+    let mut incoming_visible = Vec::with_capacity(inc_items.len());
+    let mut seen_ids: BTreeMap<String, usize> = BTreeMap::new();
+    for raw_item in inc_items {
+        if !raw_item.is_object() {
+            return Err(ProjectionError::InvalidState(format!(
+                "Lançamento inválido em '{collection}': esperado objeto JSON."
+            )));
+        }
+        reject_if_secret(raw_item, collection, false)?;
+        let keys = record_lookup_keys(raw_item, false);
+        let previous = keys
+            .iter()
+            .find_map(|k| visible_by_id.get(&normalize_collision_key(k)));
+
+        let entry = match previous {
+            None => {
+                let mut created =
+                    validate_new_record_scope_and_links(collection, raw_item, ctx, &policy, true)?;
+                if let Some(map) = created.as_object_mut() {
+                    let actor = ctx.principal.identity();
+                    if !actor.is_empty() {
+                        map.insert("createdByUserId".into(), Value::String(actor.to_string()));
+                    }
+                }
+                created
+            }
+            Some(prev_val) => {
+                let mut map = raw_item.as_object().cloned().unwrap_or_default();
+                if let Some(pm) = prev_val.as_object() {
+                    check_immutable_access_fields(collection, &mut map, pm, ctx.principal)?;
+                    match pm.get("createdByUserId") {
+                        Some(author) => {
+                            map.insert("createdByUserId".into(), author.clone());
+                        }
+                        None => {
+                            map.remove("createdByUserId");
+                        }
+                    }
+                }
+                let updated_val = Value::Object(map);
+                if !ctx.principal.workspace_allows(&updated_val) {
+                    return Err(ProjectionError::unauthorized(
+                        collection,
+                        "não é permitido mover lançamento financeiro para outro workspace.",
+                    ));
+                }
+                ctx.validate_record_links(collection, &updated_val, true, false)?;
+                updated_val
+            }
+        };
+
+        if let Some(id) = record_primary_id(&entry) {
+            if let Some(&pos) = seen_ids.get(&id) {
+                incoming_visible[pos] = entry;
+            } else {
+                seen_ids.insert(id, incoming_visible.len());
+                incoming_visible.push(entry);
+            }
+        } else {
+            incoming_visible.push(entry);
+        }
+    }
+
+    let total = hidden.len() + incoming_visible.len();
+    if total > MAX_SANITIZE_ARRAY_ITEMS {
+        return Err(ProjectionError::InvalidState(format!(
+            "Coleção '{collection}' excede o limite de sanitização ({MAX_SANITIZE_ARRAY_ITEMS})."
+        )));
+    }
+    if stable_item_map(&incoming_visible) != stable_item_map(&visible_persisted_clean) {
+        modified.push(collection.to_string());
+    }
+
+    let mut merged = hidden;
+    merged.extend(incoming_visible);
+    Ok(Value::Array(merged))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn merge_audit(
+    persisted_items: &[Value],
+    incoming_val: Option<&Value>,
+    ctx: &AccessContext<'_>,
+    policy: &WriteMergePolicy,
+    restored: &mut ProjectionStats,
+    stripped_secrets: &mut usize,
+    modified: &mut Vec<String>,
+    protected_audit_ids: &mut BTreeSet<String>,
+) -> Result<Value, ProjectionError> {
+    let mut hidden: Vec<Value> = Vec::new();
+    let mut visible_clean: Vec<Value> = Vec::new();
+    let mut hidden_ids: BTreeSet<String> = BTreeSet::new();
+
+    for item in persisted_items {
+        let reason = ctx.eval_audit_entry_access(item);
+        if reason == HideReason::Visible {
+            let (clean, count) = strip_credential_secrets(item, false);
+            *stripped_secrets += count;
+            visible_clean.push(clean);
+        } else {
+            for key in record_lookup_keys(item, false) {
+                let norm = normalize_collision_key(&key);
+                protected_audit_ids.insert(norm.clone());
+                hidden_ids.insert(norm);
+            }
+            restored.hidden_audit_entries += 1;
+            reason.record_in(restored, false);
+            hidden.push(item.clone());
+        }
+    }
+
+    let Some(inc_val) = incoming_val else {
+        let mut out = hidden;
+        out.extend(visible_clean);
+        return Ok(Value::Array(out));
+    };
+    let Some(inc_items) = inc_val.as_array() else {
+        return Err(ProjectionError::unauthorized(
+            "audit",
+            "trilha de auditoria deve ser um array JSON.",
+        ));
+    };
+
+    for item in inc_items {
+        check_collection_collision("audit", item, &hidden_ids, false)?;
+    }
+
+    let (visible_by_id, visible_unkeyed) = stable_item_map(&visible_clean);
+    let (inc_by_id, inc_unkeyed) = stable_item_map(inc_items);
+
+    // Trilha de auditoria é append-only: nenhuma entrada visível pode sumir ou mudar.
+    for (id, expected_encoded) in &visible_by_id {
+        match inc_by_id.get(id) {
+            None => {
+                return Err(ProjectionError::unauthorized(
+                    "audit",
+                    format!("não é permitido remover a entrada de auditoria '{id}'."),
+                ));
+            }
+            Some(actual_encoded) if actual_encoded != expected_encoded => {
+                return Err(ProjectionError::unauthorized(
+                    "audit",
+                    format!("não é permitido alterar a entrada de auditoria '{id}'."),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    for (encoded, count) in &visible_unkeyed {
+        if inc_unkeyed.get(encoded).copied().unwrap_or(0) < *count {
+            return Err(ProjectionError::unauthorized(
+                "audit",
+                "não é permitido remover ou alterar entradas da trilha de auditoria.",
+            ));
+        }
+    }
+
+    let mut remaining_unkeyed = visible_unkeyed;
+    let mut new_entries: Vec<Value> = Vec::new();
+    for item in inc_items {
+        if !item.is_object() {
+            return Err(ProjectionError::unauthorized(
+                "audit",
+                "entrada de auditoria inválida.",
+            ));
+        }
+        if let Some(id) = record_primary_id(item) {
+            if visible_by_id.contains_key(&id) {
+                continue;
+            }
+        } else {
+            let encoded = stable_json_string(item);
+            if let Some(left) = remaining_unkeyed.get_mut(&encoded) {
+                if *left > 0 {
+                    *left -= 1;
+                    continue;
+                }
+            }
+        }
+        // B-7: secretaria e papel desconhecido nunca anexam entradas em audit.
+        if ctx.principal.is_unknown()
+            || ctx.principal.is_secretary_restricted()
+            || !policy.allow_client_audit_append
+        {
+            return Err(ProjectionError::unauthorized(
+                "audit",
+                "não é permitido anexar entradas de auditoria para este principal.",
+            ));
+        }
+        reject_if_secret(item, "audit", false)?;
+        reject_suppressed_or_alias("audit", item)?;
+        if !ctx.principal.workspace_allows(item) {
+            return Err(ProjectionError::unauthorized(
+                "audit",
+                "não é permitido anexar entrada de auditoria em outro workspace.",
+            ));
+        }
+        if has_malformed_scope_fields(item) || record_private_info(item).0 {
+            return Err(ProjectionError::unauthorized(
+                "audit",
+                "não é permitido anexar entrada de auditoria privada.",
+            ));
+        }
+        ctx.validate_record_links("audit", item, false, false)?;
+
+        let mut entry = item.as_object().cloned().unwrap_or_default();
+        entry.insert("actor".into(), Value::String(ctx.principal.actor_label()));
+        new_entries.push(Value::Object(entry));
+    }
+
+    let total = hidden.len() + visible_clean.len() + new_entries.len();
+    if total > MAX_SANITIZE_ARRAY_ITEMS {
+        return Err(ProjectionError::InvalidState(format!(
+            "Trilha 'audit' excede o limite de sanitização ({MAX_SANITIZE_ARRAY_ITEMS}): nenhuma entrada pode ser descartada."
+        )));
+    }
+    if !new_entries.is_empty() {
+        modified.push("audit".to_string());
+    }
+
+    let mut merged = hidden;
+    merged.extend(visible_clean);
+    merged.extend(new_entries);
+    Ok(Value::Array(merged))
+}
+
+fn merge_settings(
+    persisted_val: Option<&Value>,
+    incoming_val: Option<&Value>,
+    principal: &PrincipalContext,
+    policy: &WriteMergePolicy,
+    restored: &mut ProjectionStats,
+    stripped_secrets: &mut usize,
+    modified: &mut Vec<String>,
+) -> Result<Value, ProjectionError> {
+    let persisted_map = persisted_val
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let mut base = Map::new();
+    for (k, v) in &persisted_map {
+        if is_credential_secret_key(k) {
+            *stripped_secrets += 1;
+            continue;
+        }
+        let (clean, count) = strip_credential_secrets(v, false);
+        *stripped_secrets += count;
+        base.insert(k.clone(), clean);
+    }
+
+    let Some(inc_val) = incoming_val else {
+        return Ok(Value::Object(base));
+    };
+    let Some(inc_map) = inc_val.as_object() else {
+        return Err(ProjectionError::InvalidState(
+            "Configuração 'settings' deve ser um objeto JSON.".into(),
+        ));
+    };
+    reject_if_secret(inc_val, "settings", false)?;
+
+    let can_manage = principal.can_manage_settings();
+    if can_manage && policy.allow_admin_settings_write {
+        let mut next = Map::new();
+        let mut changed = false;
+        for (k, v) in inc_map {
+            if base
+                .get(k)
+                .is_none_or(|p| stable_json_string(p) != stable_json_string(v))
+            {
+                changed = true;
+            }
+            next.insert(k.clone(), v.clone());
+        }
+        if base.keys().any(|k| !next.contains_key(k)) {
+            changed = true;
+        }
+        if changed {
+            modified.push("settings".to_string());
+        }
+        return Ok(Value::Object(next));
+    }
+
+    // I-2: admin com allow_admin_settings_write: false pode reenviar o estado idêntico sem erro.
+    if can_manage && !policy.allow_admin_settings_write {
+        let mut changed = false;
+        for (k, inc_item) in inc_map {
+            if NON_ADMIN_WRITABLE_SETTINGS_KEYS.contains(&k.as_str()) {
+                if base
+                    .get(k)
+                    .is_none_or(|p| stable_json_string(p) != stable_json_string(inc_item))
+                {
+                    changed = true;
+                }
+                base.insert(k.clone(), inc_item.clone());
+            } else {
+                let unchanged = base
+                    .get(k)
+                    .is_some_and(|p| stable_json_string(p) == stable_json_string(inc_item));
+                if !unchanged {
+                    return Err(ProjectionError::unauthorized(
+                        format!("settings.{k}"),
+                        "alteração de configurações administrativas está bloqueada pela política.",
+                    ));
+                }
+            }
+        }
+        if changed {
+            modified.push("settings".to_string());
+        }
+        return Ok(Value::Object(base));
+    }
+
+    if principal.is_unknown() {
+        if !inc_map.is_empty() {
+            return Err(ProjectionError::unauthorized(
+                "settings",
+                "papel desconhecido não pode alterar configurações.",
+            ));
+        }
+        restored.redacted_settings_keys += base.len();
+        return Ok(Value::Object(base));
+    }
+
+    let mut changed = false;
+    for (k, inc_item) in inc_map {
+        if NON_ADMIN_WRITABLE_SETTINGS_KEYS.contains(&k.as_str()) {
+            if base
+                .get(k)
+                .is_none_or(|p| stable_json_string(p) != stable_json_string(inc_item))
+            {
+                changed = true;
+            }
+            base.insert(k.clone(), inc_item.clone());
+        } else if NON_ADMIN_READABLE_SETTINGS_KEYS.contains(&k.as_str()) {
+            let unchanged = base
+                .get(k)
+                .is_some_and(|p| stable_json_string(p) == stable_json_string(inc_item));
+            if !unchanged {
+                return Err(ProjectionError::unauthorized(
+                    format!("settings.{k}"),
+                    "esta configuração exige permissão administrativa.",
+                ));
+            }
+        } else {
+            return Err(ProjectionError::unauthorized(
+                format!("settings.{k}"),
+                "configurações administrativas não podem ser alteradas por este principal.",
+            ));
+        }
+    }
+
+    for k in persisted_map.keys() {
+        if !is_credential_secret_key(k)
+            && !NON_ADMIN_WRITABLE_SETTINGS_KEYS.contains(&k.as_str())
+            && !NON_ADMIN_READABLE_SETTINGS_KEYS.contains(&k.as_str())
+        {
+            restored.redacted_settings_keys += 1;
+        }
+    }
+
+    if changed {
+        modified.push("settings".to_string());
+    }
+    Ok(Value::Object(base))
+}
+
+fn merge_sources(
+    persisted_val: Option<&Value>,
+    incoming_val: Option<&Value>,
+    principal: &PrincipalContext,
+    restored: &mut ProjectionStats,
+    stripped_secrets: &mut usize,
+    modified: &mut Vec<String>,
+) -> Result<Value, ProjectionError> {
+    let persisted_items = persisted_val
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let clean_persisted = strip_items_secrets(persisted_items, stripped_secrets);
+
+    let Some(inc_val) = incoming_val else {
+        return Ok(Value::Array(clean_persisted));
+    };
+    let Some(inc_items) = inc_val.as_array() else {
+        return Err(ProjectionError::InvalidState(
+            "Coleção 'sources' deve ser um array JSON.".into(),
+        ));
+    };
+    reject_if_secret(inc_val, "sources", false)?;
+
+    if principal.can_manage_integrations() {
+        if stable_json_string(&Value::Array(inc_items.clone()))
+            != stable_json_string(&Value::Array(clean_persisted))
+        {
+            modified.push("sources".to_string());
+        }
+        return Ok(Value::Array(inc_items.clone()));
+    }
+    if principal.is_unknown() {
+        if !inc_items.is_empty() {
+            return Err(ProjectionError::unauthorized(
+                "sources",
+                "papel desconhecido não pode alterar fontes.",
+            ));
+        }
+        return Ok(Value::Array(clean_persisted));
+    }
+
+    let expected_public: Vec<Value> = clean_persisted
+        .iter()
+        .filter_map(Value::as_object)
+        .map(|map| {
+            let mut pub_map = Map::new();
+            for key in PUBLIC_SOURCE_KEYS {
+                if let Some(v) = map.get(key) {
+                    pub_map.insert(key.to_string(), v.clone());
+                }
+            }
+            Value::Object(pub_map)
+        })
+        .collect();
+    if stable_item_map(inc_items) != stable_item_map(&expected_public) {
+        return Err(ProjectionError::unauthorized(
+            "sources",
+            "alterar fontes ou integrações exige integrations.manage ou settings.manage.",
+        ));
+    }
+    restored.redacted_source_fields += clean_persisted.len();
+    Ok(Value::Array(clean_persisted))
+}
+
+fn check_version_metadata(
+    persisted_obj: &Map<String, Value>,
+    incoming_obj: &Map<String, Value>,
+    principal: &PrincipalContext,
+    expected_schema: u32,
+    out: &mut Map<String, Value>,
+) -> Result<(), ProjectionError> {
+    if let Some(inc_schema) = incoming_obj.get("schemaVersion").and_then(Value::as_u64) {
+        if (inc_schema as u32) < expected_schema {
+            return Err(ProjectionError::unauthorized(
+                "schemaVersion",
+                "não é permitido rebaixar a versão do schema do estado.",
+            ));
+        }
+        if principal.is_unknown() && (inc_schema as u32) != expected_schema {
+            return Err(ProjectionError::unauthorized(
+                "schemaVersion",
+                "papel desconhecido não pode alterar metadados de versão.",
+            ));
+        }
+        out.insert("schemaVersion".into(), Value::from(inc_schema));
+    } else if let Some(v) = persisted_obj.get("schemaVersion") {
+        out.insert("schemaVersion".into(), v.clone());
+    }
+
+    for meta_key in ["dataVersion", "appVersion", "migratedAt"] {
+        match (persisted_obj.get(meta_key), incoming_obj.get(meta_key)) {
+            (p, Some(iv)) => {
+                let unchanged =
+                    p.is_some_and(|pv| stable_json_string(pv) == stable_json_string(iv));
+                // B-6f: papel desconhecido (e não-admin) nunca muta metadados de versão.
+                if !unchanged && (principal.is_unknown() || !principal.can_manage_settings()) {
+                    return Err(ProjectionError::unauthorized(
+                        meta_key,
+                        "alterar metadados de versão exige permissão administrativa.",
+                    ));
+                }
+                out.insert(meta_key.into(), iv.clone());
+            }
+            (Some(pv), None) => {
+                out.insert(meta_key.into(), pv.clone());
+            }
+            (None, None) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Mescla de forma segura um estado enviado por um principal com visão projetada
+/// sobre o estado persistido no servidor (simulando `POST /api/state`).
+pub fn merge_projected_write(
+    persisted: &Value,
+    incoming: &Value,
+    principal: &PrincipalContext,
+    policy: &WriteMergePolicy,
+) -> Result<WriteMergeResult, ProjectionError> {
+    if let Some(path) = find_dangerous_key(incoming, "") {
+        return Err(ProjectionError::InvalidState(format!(
+            "Chave perigosa rejeitada no estado enviado: \"{path}\"."
+        )));
+    }
+    validate_state(persisted, None)
+        .map_err(|e| ProjectionError::InvalidState(format!("Estado persistido inválido: {e}")))?;
+    let incoming_info = validate_state(incoming, None)
+        .map_err(|e| ProjectionError::InvalidState(format!("Estado enviado inválido: {e}")))?;
+    if incoming_info.schema_version > CURRENT_SCHEMA_VERSION {
+        return Err(ProjectionError::InvalidState(
+            "Schema futuro não é aceito.".into(),
+        ));
+    }
+    let expected_schema = persisted
+        .get("schemaVersion")
+        .and_then(Value::as_u64)
+        .map(|v| v as u32)
+        .unwrap_or(1);
+
+    let Some(persisted_obj) = persisted.as_object() else {
+        return Err(ProjectionError::InvalidState(
+            "O estado persistido deve ser um objeto JSON.".into(),
+        ));
+    };
+    let Some(incoming_obj) = incoming.as_object() else {
+        return Err(ProjectionError::InvalidState(
+            "O estado enviado deve ser um objeto JSON.".into(),
+        ));
+    };
+
+    let ctx = AccessContext::build(persisted_obj, principal);
+    let mut restored = ProjectionStats::default();
+    let mut modified = Vec::new();
+    let mut stripped_secrets = 0usize;
+    let mut protected_calc_ids = BTreeSet::new();
+    let mut protected_audit_ids = BTreeSet::new();
+    let mut out = Map::new();
+
+    check_version_metadata(
+        persisted_obj,
+        incoming_obj,
+        principal,
+        expected_schema,
+        &mut out,
+    )?;
+
+    let mut domain_names: BTreeSet<String> = managed_collections_for_map(persisted_obj)
+        .into_iter()
+        .collect();
+    for name in managed_collections_for_map(incoming_obj) {
+        domain_names.insert(name);
+    }
+    for name in &domain_names {
+        let p_items = persisted_obj
+            .get(name)
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let merged = merge_domain_collection(
+            name,
+            p_items,
+            incoming_obj.get(name),
+            &ctx,
+            policy,
+            &mut restored,
+            &mut stripped_secrets,
+            &mut modified,
+            &mut protected_calc_ids,
+        )?;
+        out.insert(name.clone(), merged);
+    }
+
+    let mut finance_names: BTreeSet<String> = finance_collections_for_map(persisted_obj)
+        .into_iter()
+        .collect();
+    for name in finance_collections_for_map(incoming_obj) {
+        finance_names.insert(name);
+    }
+    for name in &finance_names {
+        let p_items = persisted_obj
+            .get(name)
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let merged = merge_finance_collection(
+            name,
+            p_items,
+            incoming_obj.get(name),
+            &ctx,
+            &mut restored,
+            &mut stripped_secrets,
+            &mut modified,
+        )?;
+        out.insert(name.clone(), merged);
+    }
+
+    if persisted_obj.contains_key("audit") || incoming_obj.contains_key("audit") {
+        let p_audit = persisted_obj
+            .get("audit")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let merged_audit = merge_audit(
+            p_audit,
+            incoming_obj.get("audit"),
+            &ctx,
+            policy,
+            &mut restored,
+            &mut stripped_secrets,
+            &mut modified,
+            &mut protected_audit_ids,
+        )?;
+        out.insert("audit".into(), merged_audit);
+    }
+
+    if persisted_obj.contains_key("settings") || incoming_obj.contains_key("settings") {
+        let merged_settings = merge_settings(
+            persisted_obj.get("settings"),
+            incoming_obj.get("settings"),
+            principal,
+            policy,
+            &mut restored,
+            &mut stripped_secrets,
+            &mut modified,
+        )?;
+        out.insert("settings".into(), merged_settings);
+    }
+
+    if persisted_obj.contains_key("configuration") || incoming_obj.contains_key("configuration") {
+        let clean_p_cfg = persisted_obj
+            .get("configuration")
+            .map(|v| {
+                let (c, count) = strip_credential_secrets(v, false);
+                stripped_secrets += count;
+                c
+            })
+            .unwrap_or_else(|| Value::Object(Map::new()));
+        if let Some(inc_cfg) = incoming_obj.get("configuration") {
+            reject_if_secret(inc_cfg, "configuration", false)?;
+            if principal.can_manage_settings() && policy.allow_admin_settings_write {
+                if stable_json_string(inc_cfg) != stable_json_string(&clean_p_cfg) {
+                    modified.push("configuration".to_string());
+                }
+                out.insert("configuration".into(), inc_cfg.clone());
+            } else if principal.can_manage_settings() {
+                // I-2: aceita reenvio inalterado sob allow_admin_settings_write: false.
+                if stable_json_string(inc_cfg) != stable_json_string(&clean_p_cfg) {
+                    return Err(ProjectionError::unauthorized(
+                        "configuration",
+                        "alteração de 'configuration' está bloqueada pela política.",
+                    ));
+                }
+                out.insert("configuration".into(), clean_p_cfg);
+            } else {
+                if !inc_cfg.as_object().is_some_and(Map::is_empty) {
+                    return Err(ProjectionError::unauthorized(
+                        "configuration",
+                        "alterar 'configuration' exige office.manage ou settings.manage.",
+                    ));
+                }
+                if let Some(pm) = clean_p_cfg.as_object() {
+                    restored.hidden_configuration_keys += pm.len();
+                }
+                out.insert("configuration".into(), clean_p_cfg);
+            }
+        } else {
+            if let Some(pm) = clean_p_cfg.as_object() {
+                restored.hidden_configuration_keys += pm.len();
+            }
+            out.insert("configuration".into(), clean_p_cfg);
+        }
+    }
+
+    if persisted_obj.contains_key("sources") || incoming_obj.contains_key("sources") {
+        let merged_sources = merge_sources(
+            persisted_obj.get("sources"),
+            incoming_obj.get("sources"),
+            principal,
+            &mut restored,
+            &mut stripped_secrets,
+            &mut modified,
+        )?;
+        out.insert("sources".into(), merged_sources);
+    }
+
+    if persisted_obj.contains_key("migrationHistory")
+        || incoming_obj.contains_key("migrationHistory")
+    {
+        let (clean_p_hist, count) = persisted_obj
+            .get("migrationHistory")
+            .map(|v| strip_credential_secrets(v, false))
+            .unwrap_or_else(|| (Value::Array(Vec::new()), 0));
+        stripped_secrets += count;
+        if let Some(inc_hist) = incoming_obj.get("migrationHistory") {
+            reject_if_secret(inc_hist, "migrationHistory", false)?;
+            if principal.can_manage_settings() && policy.allow_admin_settings_write {
+                if stable_json_string(inc_hist) != stable_json_string(&clean_p_hist) {
+                    modified.push("migrationHistory".to_string());
+                }
+                out.insert("migrationHistory".into(), inc_hist.clone());
+            } else if principal.can_manage_settings() {
+                if stable_json_string(inc_hist) != stable_json_string(&clean_p_hist) {
+                    return Err(ProjectionError::unauthorized(
+                        "migrationHistory",
+                        "alteração de 'migrationHistory' está bloqueada pela política.",
+                    ));
+                }
+                out.insert("migrationHistory".into(), clean_p_hist);
+            } else {
+                // Fecha oráculo (I-1): não-admin só pode omitir ou enviar [].
+                if !inc_hist.as_array().is_some_and(Vec::is_empty) {
+                    return Err(ProjectionError::unauthorized(
+                        "migrationHistory",
+                        "alterar 'migrationHistory' exige permissão administrativa.",
+                    ));
+                }
+                out.insert("migrationHistory".into(), clean_p_hist);
+            }
+        } else {
+            out.insert("migrationHistory".into(), clean_p_hist);
+        }
+    }
+
+    // Fecha oráculo (I-1): contactMergeHistory nunca sai na leitura; qualquer envio é recusado.
+    if incoming_obj.contains_key("contactMergeHistory") {
+        return Err(ProjectionError::unauthorized(
+            "contactMergeHistory",
+            "histórico interno de fusão de contatos é exclusivo do servidor.",
+        ));
+    }
+    if let Some(cmh) = persisted_obj.get("contactMergeHistory") {
+        out.insert("contactMergeHistory".into(), cmh.clone());
+    }
+
+    for key in TOP_LEVEL_FINANCIAL_BLOCKS {
+        let p_clean = persisted_obj.get(key).map(|v| {
+            let (c, count) = strip_credential_secrets(v, false);
+            stripped_secrets += count;
+            c
+        });
+        let inc_val = incoming_obj.get(key);
+        if p_clean.is_none() && inc_val.is_none() {
+            continue;
+        }
+        match inc_val {
+            None => {
+                if let Some(v) = p_clean {
+                    out.insert(key.into(), v);
+                    restored.redacted_financial_fields += 1;
+                }
+            }
+            Some(iv) => {
+                reject_if_secret(iv, key, false)?;
+                if principal.can_write_finance() {
+                    if p_clean
+                        .as_ref()
+                        .is_none_or(|p| stable_json_string(p) != stable_json_string(iv))
+                    {
+                        modified.push(key.to_string());
+                    }
+                    out.insert(key.into(), iv.clone());
+                } else if !principal.can_read_finance() {
+                    if !iv.is_null() {
+                        return Err(ProjectionError::unauthorized(
+                            key,
+                            "alteração de bloco financeiro exige a permissão finance.write.",
+                        ));
+                    }
+                    if let Some(v) = p_clean {
+                        out.insert(key.into(), v);
+                        restored.redacted_financial_fields += 1;
+                    }
+                } else {
+                    let unchanged = p_clean
+                        .as_ref()
+                        .is_some_and(|p| stable_json_string(p) == stable_json_string(iv));
+                    if !unchanged {
+                        return Err(ProjectionError::unauthorized(
+                            key,
+                            "alteração de bloco financeiro exige a permissão finance.write.",
+                        ));
+                    }
+                    if let Some(v) = p_clean {
+                        out.insert(key.into(), v);
+                    }
+                }
+            }
+        }
+    }
+
+    for key in INSIGHT_BLOCK_KEYS {
+        let p_clean = persisted_obj.get(key).map(|v| {
+            let (c, count) = strip_credential_secrets(v, false);
+            stripped_secrets += count;
+            c
+        });
+        let inc_val = incoming_obj.get(key);
+        if p_clean.is_none() && inc_val.is_none() {
+            continue;
+        }
+        match (p_clean, inc_val) {
+            (Some(pv), None) => {
+                if !principal.can_read_finance() {
+                    if let Some(pm) = pv.as_object() {
+                        for pk in pm.keys() {
+                            if is_insight_financial_key(pk) {
+                                restored.redacted_financial_fields += 1;
+                            }
+                        }
+                    }
+                }
+                out.insert(key.into(), pv);
+            }
+            (pv, Some(iv)) => {
+                reject_if_secret(iv, key, false)?;
+                let Some(inc_map) = iv.as_object() else {
+                    return Err(ProjectionError::unauthorized(
+                        key,
+                        "formato inválido para bloco de resumo/insights.",
+                    ));
+                };
+                if principal.is_unknown() {
+                    if !inc_map.is_empty() {
+                        return Err(ProjectionError::unauthorized(
+                            key,
+                            "papel desconhecido não pode alterar resumos.",
+                        ));
+                    }
+                    if let Some(v) = pv {
+                        out.insert(key.into(), v);
+                    }
+                    continue;
+                }
+                if principal.can_write_finance() {
+                    if pv
+                        .as_ref()
+                        .is_none_or(|p| stable_json_string(p) != stable_json_string(iv))
+                    {
+                        modified.push(key.to_string());
+                    }
+                    out.insert(key.into(), iv.clone());
+                } else {
+                    let mut merged_obj = pv
+                        .as_ref()
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    for (ik, iv_child) in inc_map {
+                        if is_insight_financial_key(ik) {
+                            // Fecha oráculo (I-1): sem can_read_finance, nunca compara com o valor oculto.
+                            if !principal.can_read_finance() {
+                                return Err(ProjectionError::unauthorized(
+                                    format!("{key}.{ik}"),
+                                    "alteração de métrica financeira exige finance.write.",
+                                ));
+                            }
+                            let unchanged = merged_obj.get(ik).is_some_and(|p| {
+                                stable_json_string(p) == stable_json_string(iv_child)
+                            });
+                            if !unchanged {
+                                return Err(ProjectionError::unauthorized(
+                                    format!("{key}.{ik}"),
+                                    "alteração de métrica financeira exige finance.write.",
+                                ));
+                            }
+                        } else {
+                            merged_obj.insert(ik.clone(), iv_child.clone());
+                        }
+                    }
+                    if !principal.can_read_finance() {
+                        for pk in merged_obj.keys() {
+                            if is_insight_financial_key(pk) {
+                                restored.redacted_financial_fields += 1;
+                            }
+                        }
+                    }
+                    out.insert(key.into(), Value::Object(merged_obj));
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    // Demais campos de topo (extensões compatíveis com o Senda).
+    let handled_keys: BTreeSet<String> = out.keys().cloned().collect();
+    for (k, v) in persisted_obj {
+        if handled_keys.contains(k)
+            || domain_names.contains(k)
+            || finance_names.contains(k)
+            || TOP_LEVEL_FINANCIAL_BLOCKS.contains(&k.as_str())
+            || INSIGHT_BLOCK_KEYS.contains(&k.as_str())
+            || VERSION_METADATA_KEYS.contains(&k.as_str())
+            || matches!(
+                k.as_str(),
+                "audit"
+                    | "settings"
+                    | "configuration"
+                    | "sources"
+                    | "migrationHistory"
+                    | "contactMergeHistory"
+                    | "version"
+            )
+        {
+            continue;
+        }
+        if let Some(iv) = incoming_obj.get(k) {
+            if is_credential_secret_key(k) {
+                return Err(ProjectionError::unauthorized(
+                    k,
+                    "não é permitido gravar segredo residual no estado.",
+                ));
+            }
+            reject_if_secret(iv, k, false)?;
+            if principal.is_unknown() {
+                return Err(ProjectionError::unauthorized(
+                    k,
+                    "papel desconhecido não pode alterar o estado.",
+                ));
+            }
+            if stable_json_string(iv) != stable_json_string(v) {
+                modified.push(k.clone());
+            }
+            out.insert(k.clone(), iv.clone());
+        } else if is_credential_secret_key(k) {
+            stripped_secrets += 1;
+        } else {
+            let (clean, count) = strip_credential_secrets(v, false);
+            stripped_secrets += count;
+            out.insert(k.clone(), clean);
+        }
+    }
+    for (k, iv) in incoming_obj {
+        if out.contains_key(k) || k == "version" || k == "contactMergeHistory" {
+            continue;
+        }
+        if is_credential_secret_key(k) {
+            return Err(ProjectionError::unauthorized(
+                k,
+                "não é permitido gravar segredo residual no estado.",
+            ));
+        }
+        reject_if_secret(iv, k, false)?;
+        if principal.is_unknown() {
+            return Err(ProjectionError::unauthorized(
+                k,
+                "papel desconhecido não pode criar campos no estado.",
+            ));
+        }
+        modified.push(k.clone());
+        out.insert(k.clone(), iv.clone());
+    }
+
+    let merged = sanitize_state(&Value::Object(out));
+
+    // Invariante pós-sanitização (B-1): nenhum cálculo oculto ou entrada de auditoria
+    // oculta pode ter sido descartado por sanitize_state.
+    if !protected_calc_ids.is_empty() {
+        let surviving: BTreeSet<String> = merged
+            .get("calculations")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .flat_map(|item| record_lookup_keys(item, false))
+                    .map(|k| normalize_collision_key(&k))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(lost) = protected_calc_ids
+            .iter()
+            .find(|id| !surviving.contains(*id))
+        {
+            return Err(ProjectionError::InvalidState(format!(
+                "Falha de integridade: cálculo oculto '{lost}' seria descartado na sanitização."
+            )));
+        }
+    }
+    if !protected_audit_ids.is_empty() {
+        let surviving: BTreeSet<String> = merged
+            .get("audit")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .flat_map(|item| record_lookup_keys(item, false))
+                    .map(|k| normalize_collision_key(&k))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Some(lost) = protected_audit_ids
+            .iter()
+            .find(|id| !surviving.contains(*id))
+        {
+            return Err(ProjectionError::InvalidState(format!(
+                "Falha de integridade: entrada oculta de auditoria '{lost}' seria descartada na sanitização."
+            )));
+        }
+    }
+
+    validate_state(&merged, None)
+        .map_err(|e| ProjectionError::InvalidState(format!("Estado mesclado inválido: {e}")))?;
+    modified.sort();
+    modified.dedup();
+
+    Ok(WriteMergeResult {
+        state: merged,
+        restored,
+        modified_collections: modified,
+        stripped_secret_keys: stripped_secrets,
+    })
+}

@@ -1729,3 +1729,747 @@ proptest! {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Regressões dos achados de REV-CORE-PROJECTION (B-1..B-7, I-1..I-4, S-1)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn regressao_b1_calculos_ocultos_nao_sao_evictados_pelo_teto_200_e_s1_metadados() {
+    let mut persisted = rich_synthetic_state();
+    // Inclui externalId e promotedFromPrivateAt em cálculo oculto (S-1).
+    persisted["calculations"][1]["externalId"] = json!("calc-ext-alice");
+    persisted["calculations"][1]["promotedFromPrivateAt"] = json!("2025-12-01T00:00:00.000Z");
+
+    let bob = bob_associate();
+    let proj = project_state_for_principal(&persisted, &bob).expect("projeção bob");
+    let mut attack = proj.state.clone();
+    let mut many: Vec<Value> = Vec::with_capacity(200);
+    for i in 0..200 {
+        many.push(json!({
+            "id": format!("calc-flood-{i}"),
+            "schemaVersion": 1,
+            "tipo": "civel",
+            "titulo": format!("Flood {i}"),
+            "entrada": { "processId": "proc-office-bob" },
+            "resultado": { "resumo": { "total": i } },
+            "scope": "office",
+            "workspaceId": "ws-alpha"
+        }));
+    }
+    attack["calculations"] = Value::Array(many);
+
+    // 200 visíveis + ocultos (> MAX_CALCULATIONS) deve falhar fechado em vez de destruir ocultos.
+    let err = merge_projected_write(&persisted, &attack, &bob, &WriteMergePolicy::default())
+        .expect_err("excesso de cálculos deve ser recusado");
+    assert!(matches!(err, ProjectionError::InvalidState(_)));
+
+    // Roundtrip legítimo preserva externalId e promotedFromPrivateAt (S-1).
+    let ok = merge_projected_write(&persisted, &proj.state, &bob, &WriteMergePolicy::default())
+        .expect("roundtrip válido");
+    let priv_calc = by_id(&ok.state, "calculations", "calc-priv-alice").expect("calc alice");
+    assert_eq!(priv_calc["externalId"], json!("calc-ext-alice"));
+    assert_eq!(
+        priv_calc["promotedFromPrivateAt"],
+        json!("2025-12-01T00:00:00.000Z")
+    );
+}
+
+#[test]
+fn regressao_b2_bloqueia_plantio_privado_via_office_com_owner_user_id() {
+    let persisted = rich_synthetic_state();
+    let bob = bob_associate();
+    let proj = project_state_for_principal(&persisted, &bob).expect("proj bob");
+    let policy = WriteMergePolicy::default(); // allow_private_creation: false
+
+    for (id, owner_id) in [("trojan-alice", "u-alice"), ("trojan-bob-self", "u-bob")] {
+        let mut attack = proj.state.clone();
+        attack["tasks"].as_array_mut().expect("tasks").push(json!({
+            "id": id,
+            "title": "Trojan privado",
+            "scope": "office",
+            "ownerUserId": owner_id,
+            "workspaceId": "ws-alpha"
+        }));
+        assert!(
+            matches!(
+                merge_projected_write(&persisted, &attack, &bob, &policy),
+                Err(ProjectionError::UnauthorizedMutation { target, .. }) if target == "tasks"
+            ),
+            "deve bloquear {id}"
+        );
+    }
+
+    // Sem scope explícito mas com ownerUserId também deve ser barrado.
+    let mut attack = proj.state.clone();
+    attack["tasks"].as_array_mut().expect("tasks").push(json!({
+        "id": "trojan-no-scope",
+        "title": "Trojan sem scope",
+        "ownerUserId": "u-alice",
+        "workspaceId": "ws-alpha"
+    }));
+    assert!(matches!(
+        merge_projected_write(&persisted, &attack, &bob, &policy),
+        Err(ProjectionError::UnauthorizedMutation { target, .. }) if target == "tasks"
+    ));
+
+    // Mesmo com allow_private_creation: true, scope:"office" + ownerUserId conflita e é recusado.
+    let priv_policy = WriteMergePolicy {
+        allow_private_creation: true,
+        ..WriteMergePolicy::default()
+    };
+    let mut conflict = proj.state.clone();
+    conflict["tasks"]
+        .as_array_mut()
+        .expect("tasks")
+        .push(json!({
+            "id": "trojan-conflict",
+            "title": "Conflito de escopo",
+            "scope": "office",
+            "ownerUserId": "u-bob",
+            "workspaceId": "ws-alpha"
+        }));
+    assert!(matches!(
+        merge_projected_write(&persisted, &conflict, &bob, &priv_policy),
+        Err(ProjectionError::UnauthorizedMutation { target, .. }) if target == "tasks"
+    ));
+
+    // Tipo não string para scope/ownerUserId também falha fechado.
+    let mut malformed = proj.state.clone();
+    malformed["tasks"]
+        .as_array_mut()
+        .expect("tasks")
+        .push(json!({
+            "id": "trojan-malformed",
+            "title": "Tipo inválido",
+            "ownerUserId": 123,
+            "workspaceId": "ws-alpha"
+        }));
+    assert!(matches!(
+        merge_projected_write(&persisted, &malformed, &bob, &policy),
+        Err(ProjectionError::UnauthorizedMutation { target, .. }) if target == "tasks"
+    ));
+}
+
+#[test]
+fn regressao_b3_workspace_imutavel_relink_subitens_e_termos_oficiais() {
+    let persisted = rich_synthetic_state();
+    let policy = WriteMergePolicy::default();
+    let bob = bob_associate();
+    let proj = project_state_for_principal(&persisted, &bob).expect("proj bob");
+
+    // 1. Escape cross-workspace em update (usuário comum e gestor com processes.assign).
+    let mut ws_task = proj.state.clone();
+    ws_task["tasks"][0]["workspaceId"] = json!("ws-beta");
+    assert!(matches!(
+        merge_projected_write(&persisted, &ws_task, &bob, &policy),
+        Err(ProjectionError::UnauthorizedMutation { target, .. }) if target == "tasks"
+    ));
+
+    let admin = master_admin();
+    let admin_proj = project_state_for_principal(&persisted, &admin).expect("proj admin");
+    let mut ws_proc = admin_proj.state.clone();
+    ws_proc["processes"][0]["workspaceId"] = json!("ws-beta");
+    assert!(matches!(
+        merge_projected_write(&persisted, &ws_proc, &admin, &policy),
+        Err(ProjectionError::UnauthorizedMutation { target, .. }) if target == "processes"
+    ));
+
+    // 2. Re-vinculação de tarefa visível e contato visível a processo privado.
+    let mut relink_task = proj.state.clone();
+    relink_task["tasks"][0]["processId"] = json!("proc-priv-alice");
+    assert!(matches!(
+        merge_projected_write(&persisted, &relink_task, &bob, &policy),
+        Err(ProjectionError::UnauthorizedMutation { target, .. }) if target == "tasks"
+    ));
+
+    let mut relink_ct = proj.state.clone();
+    relink_ct["contacts"][0]["processId"] = json!("proc-priv-alice");
+    assert!(matches!(
+        merge_projected_write(&persisted, &relink_ct, &bob, &policy),
+        Err(ProjectionError::UnauthorizedMutation { target, .. }) if target == "contacts"
+    ));
+
+    // Contato visível para gestor amplo também não aceita novo linkId/entrada/contactId privado.
+    let mut relink_ct_broad = admin_proj.state.clone();
+    relink_ct_broad["contacts"][0]["linkId"] = json!("process:proc-priv-alice");
+    assert!(matches!(
+        merge_projected_write(&persisted, &relink_ct_broad, &admin, &policy),
+        Err(ProjectionError::UnauthorizedMutation { target, .. }) if target == "contacts"
+    ));
+
+    // 3. Novo cálculo com entrada.processId privado.
+    let mut calc_attack = proj.state.clone();
+    calc_attack["calculations"]
+        .as_array_mut()
+        .expect("calcs")
+        .push(json!({
+            "id": "calc-planted",
+            "schemaVersion": 1,
+            "tipo": "civel",
+            "titulo": "Plantado",
+            "entrada": { "processId": "proc-priv-alice" },
+            "resultado": { "resumo": { "total": 1 } },
+            "scope": "office",
+            "workspaceId": "ws-alpha"
+        }));
+    assert!(matches!(
+        merge_projected_write(&persisted, &calc_attack, &bob, &policy),
+        Err(ProjectionError::UnauthorizedMutation { target, .. }) if target == "calculations"
+    ));
+
+    // 4. Injeção de sub-item privado/suprimido em processo sem sub-itens ocultos prévios e em processo novo.
+    let mut sub_attack = proj.state.clone();
+    sub_attack["processes"][0]["notes"] = json!([{
+        "id": "note-sub-evil",
+        "text": "Privada injetada",
+        "scope": "private",
+        "privateOwnerUserId": "u-alice"
+    }]);
+    assert!(matches!(
+        merge_projected_write(&persisted, &sub_attack, &bob, &policy),
+        Err(ProjectionError::UnauthorizedMutation { target, .. }) if target == "processes.notes"
+    ));
+
+    let mut sub_sup_attack = proj.state.clone();
+    sub_sup_attack["processes"]
+        .as_array_mut()
+        .expect("procs")
+        .push(json!({
+            "id": "proc-new-sub-evil",
+            "number": cnj("0000911", "2024", "8", "21", "0001"),
+            "scope": "office",
+            "workspaceId": "ws-alpha",
+            "movements": [{ "id": "mv-sup", "captureSuppressed": 1 }]
+        }));
+    assert!(matches!(
+        merge_projected_write(&persisted, &sub_sup_attack, &bob, &policy),
+        Err(ProjectionError::UnauthorizedMutation { target, .. }) if target == "processes.movements"
+    ));
+
+    // 5. officeImportRules com linkId apontando para processo ou contato privado.
+    let fin = finance_user();
+    let fin_proj = project_state_for_principal(&persisted, &fin).expect("proj fin");
+    for bad_link in [
+        "process:proc-priv-alice",
+        "contact:ct-priv-alice",
+        "contact:ct-only-priv",
+    ] {
+        let mut rule_attack = fin_proj.state.clone();
+        rule_attack["officeImportRules"]
+            .as_array_mut()
+            .expect("rules")
+            .push(json!({
+                "id": "imp-bad",
+                "pattern": "PRIVADO",
+                "direction": "out",
+                "linkId": bad_link,
+                "scope": "office",
+                "workspaceId": "ws-alpha"
+            }));
+        assert!(
+            matches!(
+                merge_projected_write(&persisted, &rule_attack, &fin, &policy),
+                Err(ProjectionError::UnauthorizedMutation { target, .. }) if target == "officeImportRules"
+            ),
+            "deve recusar linkId {bad_link}"
+        );
+    }
+
+    // 6. Exclusão/edição de termo oficial sem office.manage em modo Shadow.
+    let bob_shadow = bob_associate().with_access_mode(AccessMode::Shadow);
+    let shadow_proj = project_state_for_principal(&persisted, &bob_shadow).expect("proj shadow");
+    assert!(by_id(&shadow_proj.state, "terms", "term-office").is_some());
+    assert!(
+        merge_projected_write(&persisted, &shadow_proj.state, &bob_shadow, &policy).is_ok(),
+        "reenvio inalterado em shadow deve passar"
+    );
+    let mut wipe_terms = shadow_proj.state.clone();
+    wipe_terms["terms"] = json!([]);
+    assert!(matches!(
+        merge_projected_write(&persisted, &wipe_terms, &bob_shadow, &policy),
+        Err(ProjectionError::UnauthorizedMutation { target, .. }) if target == "terms"
+    ));
+}
+
+#[test]
+fn regressao_b4_bloqueia_colisao_cnj_privado_e_criacao_por_estagiario() {
+    let persisted = rich_synthetic_state();
+    let policy = WriteMergePolicy::default();
+    let priv_cnj = persisted["processes"][3]["number"]
+        .as_str()
+        .expect("cnj priv");
+    let priv_digits: String = priv_cnj.chars().filter(char::is_ascii_digit).collect();
+
+    let bob = bob_associate();
+    let proj = project_state_for_principal(&persisted, &bob).expect("proj bob");
+
+    // Colisão formatada e somente dígitos com CNJ de processo privado oculto.
+    for candidate in [priv_cnj, priv_digits.as_str()] {
+        let mut hijack = proj.state.clone();
+        hijack["processes"]
+            .as_array_mut()
+            .expect("procs")
+            .push(json!({
+                "id": "proc-hijack",
+                "number": candidate,
+                "client": "Tentativa Hijack",
+                "scope": "office",
+                "workspaceId": "ws-alpha"
+            }));
+        assert!(
+            matches!(
+                merge_projected_write(&persisted, &hijack, &bob, &policy),
+                Err(ProjectionError::HiddenRecordCollision { collection, .. }) if collection == "processes"
+            ),
+            "deve bloquear colisão de CNJ {candidate}"
+        );
+    }
+
+    // Estagiário (sem processes.create) não pode criar novo processo.
+    let est = intern();
+    let est_proj = project_state_for_principal(&persisted, &est).expect("proj intern");
+    let mut est_create = est_proj.state.clone();
+    est_create["processes"]
+        .as_array_mut()
+        .expect("procs")
+        .push(json!({
+            "id": "proc-intern-new",
+            "number": cnj("0000999", "2024", "8", "21", "0001"),
+            "scope": "office",
+            "workspaceId": "ws-alpha"
+        }));
+    assert!(matches!(
+        merge_projected_write(&persisted, &est_create, &est, &policy),
+        Err(ProjectionError::UnauthorizedMutation { target, .. }) if target == "processes"
+    ));
+}
+
+#[test]
+fn regressao_b5_access_grant_numerico_expirado_e_invalido_falham_fechado() {
+    let mut state = rich_synthetic_state();
+    state["processes"]
+        .as_array_mut()
+        .expect("procs")
+        .push(json!({
+            "id": "proc-grant-num-expired",
+            "number": cnj("0000511", "2024", "8", "21", "0001"),
+            "scope": "office",
+            "workspaceId": "ws-alpha",
+            "accessGrants": [{ "userId": "u-bob", "expiresAt": 1000 }]
+        }));
+    state["processes"]
+        .as_array_mut()
+        .expect("procs")
+        .push(json!({
+            "id": "proc-grant-bad-ms",
+            "number": cnj("0000512", "2024", "8", "21", "0001"),
+            "scope": "office",
+            "workspaceId": "ws-alpha",
+            "accessGrants": [{ "userId": "u-bob", "expiresAtMs": "invalido" }]
+        }));
+    state["processes"]
+        .as_array_mut()
+        .expect("procs")
+        .push(json!({
+            "id": "proc-grant-num-valid",
+            "number": cnj("0000513", "2024", "8", "21", "0001"),
+            "scope": "office",
+            "workspaceId": "ws-alpha",
+            "accessGrants": [{ "userId": "u-bob", "expiresAt": NOW_MS + 60_000 }]
+        }));
+
+    let proj = project_state_for_principal(&state, &bob_associate()).expect("proj bob");
+    assert!(by_id(&proj.state, "processes", "proc-grant-num-expired").is_none());
+    assert!(by_id(&proj.state, "processes", "proc-grant-bad-ms").is_none());
+    assert!(by_id(&proj.state, "processes", "proc-grant-num-valid").is_some());
+}
+
+#[test]
+fn regressao_b6_leitura_suprimido_cnj_truthy_multiref_contato_cross_ws_e_unknown() {
+    let mut state = rich_synthetic_state();
+    let cnj_sup = state["processes"][4]["number"]
+        .as_str()
+        .expect("cnj sup")
+        .to_string();
+    let cnj_priv = state["processes"][3]["number"]
+        .as_str()
+        .expect("cnj priv")
+        .to_string();
+
+    // (a) Cascata captureSuppressed por CNJ (sem processId) e contato só-suprimido.
+    state["tasks"].as_array_mut().expect("tasks").push(json!({
+        "id": "tarefa-sup-cnj",
+        "title": "VAZA-SUP-CNJ",
+        "process": cnj_sup,
+        "scope": "office",
+        "workspaceId": "ws-alpha"
+    }));
+    state["contacts"]
+        .as_array_mut()
+        .expect("contacts")
+        .push(json!({
+            "id": "ct-only-sup",
+            "name": "CONTATO-SO-SUP",
+            "relatedProcessNumbers": [cnj_sup],
+            "scope": "office",
+            "workspaceId": "ws-alpha"
+        }));
+    state["officeExpenses"]
+        .as_array_mut()
+        .expect("exps")
+        .push(json!({
+            "id": "exp-sup-cnj",
+            "description": "DESPESA-SUP-CNJ",
+            "amount": 50,
+            "status": "pago",
+            "process": cnj_sup,
+            "scope": "office",
+            "workspaceId": "ws-alpha"
+        }));
+
+    // (b) captureSuppressed truthy não booleano.
+    state["processes"]
+        .as_array_mut()
+        .expect("procs")
+        .push(json!({
+            "id": "proc-sup-num1",
+            "number": cnj("0000701", "2024", "8", "21", "0001"),
+            "captureSuppressed": 1,
+            "scope": "office",
+            "workspaceId": "ws-alpha"
+        }));
+    state["processes"]
+        .as_array_mut()
+        .expect("procs")
+        .push(json!({
+            "id": "proc-sup-str",
+            "number": cnj("0000702", "2024", "8", "21", "0001"),
+            "captureSuppressed": "true",
+            "scope": "office",
+            "workspaceId": "ws-alpha"
+        }));
+
+    // (c) Multi-referência e entrada.processId inexistente.
+    state["tasks"].as_array_mut().expect("tasks").push(json!({
+        "id": "tarefa-multiref",
+        "title": "MULTIREF-PRIV",
+        "ownerType": "process",
+        "ownerId": "proc-office-bob",
+        "processId": "proc-priv-alice",
+        "process": cnj_priv,
+        "scope": "office",
+        "workspaceId": "ws-alpha"
+    }));
+    state["calculations"]
+        .as_array_mut()
+        .expect("calcs")
+        .push(json!({
+            "id": "calc-multiref",
+            "schemaVersion": 1,
+            "tipo": "civel",
+            "titulo": "CALC-MULTIREF",
+            "processId": "proc-office-bob",
+            "entrada": { "processId": "proc-priv-alice" },
+            "resultado": { "resumo": { "total": 10 } },
+            "scope": "office",
+            "workspaceId": "ws-alpha"
+        }));
+    state["calculations"]
+        .as_array_mut()
+        .expect("calcs")
+        .push(json!({
+            "id": "calc-entrada-missing",
+            "schemaVersion": 1,
+            "tipo": "civel",
+            "titulo": "CALC-ORFAO",
+            "entrada": { "processId": "proc-inexistente" },
+            "resultado": { "resumo": { "total": 10 } },
+            "scope": "office",
+            "workspaceId": "ws-alpha"
+        }));
+
+    // (d) Documento via contato só-privado, officeImportRules.linkId privado e contactId privado.
+    state["documents"]
+        .as_array_mut()
+        .expect("docs")
+        .push(json!({
+            "id": "doc-via-ct-only-priv",
+            "title": "DOC-VIA-CT-PRIV",
+            "ownerType": "contact",
+            "ownerId": "ct-only-priv",
+            "scope": "office",
+            "workspaceId": "ws-alpha"
+        }));
+    state["officeImportRules"]
+        .as_array_mut()
+        .expect("rules")
+        .push(json!({
+            "id": "rule-priv-proc",
+            "pattern": "REGRA-PRIV",
+            "direction": "out",
+            "linkId": "process:proc-priv-alice",
+            "scope": "office",
+            "workspaceId": "ws-alpha"
+        }));
+    state["tasks"].as_array_mut().expect("tasks").push(json!({
+        "id": "tarefa-contact-priv",
+        "title": "TASK-CT-PRIV",
+        "contactId": "ct-priv-alice",
+        "scope": "office",
+        "workspaceId": "ws-alpha"
+    }));
+
+    // (e) Cross-workspace em cascata (mesmo com workspaceId local ws-alpha).
+    state["documents"]
+        .as_array_mut()
+        .expect("docs")
+        .push(json!({
+            "id": "doc-cross-ws",
+            "title": "DOC-CROSS-WS",
+            "processId": "proc-other-ws",
+            "scope": "office",
+            "workspaceId": "ws-alpha"
+        }));
+    state["officeExpenses"]
+        .as_array_mut()
+        .expect("exps")
+        .push(json!({
+            "id": "exp-cross-ws",
+            "description": "EXP-CROSS-WS",
+            "amount": 10,
+            "status": "pago",
+            "processId": "proc-other-ws",
+            "scope": "office",
+            "workspaceId": "ws-alpha"
+        }));
+
+    // (f) Segredo dentro de insights e extensão extra de topo.
+    state["insights"]["geminiApiKey"] = json!("sintetico-insights-key");
+    state["documentTemplates"] = json!([{ "id": "tpl-1", "name": "Procuração Confidencial" }]);
+
+    // Valida contra master_admin.
+    let admin_proj = project_state_for_principal(&state, &master_admin()).expect("proj admin");
+    assert!(by_id(&admin_proj.state, "tasks", "tarefa-sup-cnj").is_none());
+    assert!(by_id(&admin_proj.state, "contacts", "ct-only-sup").is_none());
+    assert!(by_id(&admin_proj.state, "officeExpenses", "exp-sup-cnj").is_none());
+    assert!(by_id(&admin_proj.state, "processes", "proc-sup-num1").is_none());
+    assert!(by_id(&admin_proj.state, "processes", "proc-sup-str").is_none());
+    assert!(by_id(&admin_proj.state, "tasks", "tarefa-multiref").is_none());
+    assert!(by_id(&admin_proj.state, "calculations", "calc-multiref").is_none());
+    assert!(by_id(&admin_proj.state, "calculations", "calc-entrada-missing").is_none());
+    assert!(by_id(&admin_proj.state, "documents", "doc-via-ct-only-priv").is_none());
+    assert!(by_id(&admin_proj.state, "officeImportRules", "rule-priv-proc").is_none());
+    assert!(by_id(&admin_proj.state, "tasks", "tarefa-contact-priv").is_none());
+    assert!(by_id(&admin_proj.state, "documents", "doc-cross-ws").is_none());
+    assert!(by_id(&admin_proj.state, "officeExpenses", "exp-cross-ws").is_none());
+    assert!(admin_proj.state["insights"].get("geminiApiKey").is_none());
+
+    // Valida contra PrincipalRole::Unknown (leitura e mutação de metadados).
+    let unknown = PrincipalContext::from_role("u-unk", "unk", PrincipalRole::Unknown)
+        .with_workspace("ws-alpha");
+    let unk_proj = project_state_for_principal(&state, &unknown).expect("proj unk");
+    assert_eq!(unk_proj.state["insights"], json!({}));
+    assert!(unk_proj.state.get("documentTemplates").is_none());
+    let mut unk_meta = unk_proj.state.clone();
+    unk_meta["appVersion"] = json!("pwned-by-unknown");
+    assert!(matches!(
+        merge_projected_write(&state, &unk_meta, &unknown, &WriteMergePolicy::default()),
+        Err(ProjectionError::UnauthorizedMutation { target, .. }) if target == "appVersion"
+    ));
+
+    // Escrita com captureSuppressed truthy (1) também é recusada (B-6b).
+    let bob_proj = project_state_for_principal(&state, &bob_associate()).expect("proj bob");
+    let mut sup_num = bob_proj.state.clone();
+    sup_num["tasks"].as_array_mut().expect("tasks").push(json!({
+        "id": "tarefa-sup-num-write",
+        "title": "Sup",
+        "captureSuppressed": 1,
+        "workspaceId": "ws-alpha"
+    }));
+    assert!(matches!(
+        merge_projected_write(&state, &sup_num, &bob_associate(), &WriteMergePolicy::default()),
+        Err(ProjectionError::UnauthorizedMutation { target, .. }) if target == "tasks"
+    ));
+}
+
+#[test]
+fn regressao_b7_merge_audit_e_colisao_case_insensitive_e_process_id() {
+    let mut persisted = rich_synthetic_state();
+    persisted["processes"][3]["processId"] = json!("legacy-priv-alice-id");
+    let bob = bob_associate();
+    let proj = project_state_for_principal(&persisted, &bob).expect("proj bob");
+    let policy = WriteMergePolicy::default();
+
+    // Colisão case-insensitive com processo oculto.
+    let mut case_col = proj.state.clone();
+    case_col["processes"]
+        .as_array_mut()
+        .expect("procs")
+        .push(json!({
+            "id": "PROC-PRIV-ALICE",
+            "scope": "office",
+            "workspaceId": "ws-alpha"
+        }));
+    assert!(matches!(
+        merge_projected_write(&persisted, &case_col, &bob, &policy),
+        Err(ProjectionError::HiddenRecordCollision { collection, .. }) if collection == "processes"
+    ));
+
+    // Colisão com processId legado oculto.
+    let mut pid_col = proj.state.clone();
+    pid_col["processes"]
+        .as_array_mut()
+        .expect("procs")
+        .push(json!({
+            "id": "legacy-priv-alice-id",
+            "scope": "office",
+            "workspaceId": "ws-alpha"
+        }));
+    assert!(matches!(
+        merge_projected_write(&persisted, &pid_col, &bob, &policy),
+        Err(ProjectionError::HiddenRecordCollision { collection, .. }) if collection == "processes"
+    ));
+
+    // Secretaria não pode anexar em audit (nem sob default nem sob strict).
+    let sec = secretary();
+    let sec_proj = project_state_for_principal(&persisted, &sec).expect("proj sec");
+    for pol in [WriteMergePolicy::default(), WriteMergePolicy::strict()] {
+        let mut sec_audit = sec_proj.state.clone();
+        sec_audit["audit"] =
+            json!([{ "id": "aud-sec", "action": "Forjada", "workspaceId": "ws-alpha" }]);
+        assert!(matches!(
+            merge_projected_write(&persisted, &sec_audit, &sec, &pol),
+            Err(ProjectionError::UnauthorizedMutation { target, .. }) if target == "audit"
+        ));
+    }
+
+    // Bob não pode anexar em audit com ws alheio, processId privado ou geminiApiKey.
+    for bad_entry in [
+        json!({ "id": "aud-ws", "action": "ok", "workspaceId": "ws-beta" }),
+        json!({ "id": "aud-priv", "action": "ok", "processId": "proc-priv-alice", "workspaceId": "ws-alpha" }),
+        json!({ "id": "aud-sec-key", "action": "ok", "geminiApiKey": "sintetico", "workspaceId": "ws-alpha" }),
+    ] {
+        let mut bad_audit = proj.state.clone();
+        bad_audit["audit"] = Value::Array(vec![bad_entry]);
+        assert!(
+            matches!(
+                merge_projected_write(&persisted, &bad_audit, &bob, &policy),
+                Err(ProjectionError::UnauthorizedMutation { .. })
+            ),
+            "audit malicioso deve ser recusado"
+        );
+    }
+}
+
+#[test]
+fn regressao_i1_i2_i3_i4_oraculo_politica_admin_borda_leitura_e_segredos_eproc() {
+    let mut state = rich_synthetic_state();
+    // I-3: contato de outra equipe para finance, alias privado pendente, monitoredTermIds e chave eproc.
+    let team_proc_number = state["processes"][1]["number"].clone();
+    state["contacts"]
+        .as_array_mut()
+        .expect("contacts")
+        .push(json!({
+            "id": "ct-fin-other-team",
+            "name": "Cliente Outra Equipe",
+            "processId": "proc-office-team",
+            "process": team_proc_number,
+            "scope": "office",
+            "workspaceId": "ws-alpha"
+        }));
+    state["processes"][0]["intimations"] = json!([
+        { "id": "nested-int-1", "title": "Intimação aninhada", "workspaceId": "ws-alpha" }
+    ]);
+    state["intimations"]
+        .as_array_mut()
+        .expect("pubs")
+        .push(json!({
+            "id": "pub-priv-dangling-alias",
+            "mergedInto": "pub-inexistente",
+            "scope": "private",
+            "privateOwnerUserId": "u-alice",
+            "workspaceId": "ws-alpha"
+        }));
+    state["tasks"].as_array_mut().expect("tasks").push(json!({
+        "id": "tarefa-dangling-priv-alias",
+        "title": "Vinculada a alias privado pendente",
+        "publicationId": "pub-priv-dangling-alias",
+        "scope": "office",
+        "workspaceId": "ws-alpha",
+        "assigneeUserId": "u-bob"
+    }));
+    state["tasks"].as_array_mut().expect("tasks").push(json!({
+        "id": "tarefa-monitored-priv",
+        "title": "Somente termo privado Alice",
+        "monitoredTermIds": ["term-priv-alice"],
+        "scope": "office",
+        "workspaceId": "ws-alpha"
+    }));
+    state["processes"][0]["chaveAcesso"] = json!("sintetico-eproc-chave");
+
+    let bob = bob_associate();
+    let bob_proj = project_state_for_principal(&state, &bob).expect("proj bob");
+
+    // I-1: palpite exato de feeAmount oculto (12000) também é recusado (zero oráculo!).
+    let mut guess_proc = bob_proj.state.clone();
+    guess_proc["processes"][0]["feeAmount"] = json!(12000);
+    assert!(matches!(
+        merge_projected_write(&state, &guess_proc, &bob, &WriteMergePolicy::default()),
+        Err(ProjectionError::UnauthorizedMutation { target, .. }) if target == "processes.feeAmount"
+    ));
+    let mut guess_cmh = bob_proj.state.clone();
+    guess_cmh["contactMergeHistory"] = state["contactMergeHistory"].clone();
+    assert!(matches!(
+        merge_projected_write(&state, &guess_cmh, &bob, &WriteMergePolicy::default()),
+        Err(ProjectionError::UnauthorizedMutation { target, .. }) if target == "contactMergeHistory"
+    ));
+    let mut guess_mig = bob_proj.state.clone();
+    guess_mig["migrationHistory"] = state["migrationHistory"].clone();
+    assert!(matches!(
+        merge_projected_write(&state, &guess_mig, &bob, &WriteMergePolicy::default()),
+        Err(ProjectionError::UnauthorizedMutation { target, .. }) if target == "migrationHistory"
+    ));
+
+    // I-2: operations com allow_admin_settings_write: false faz roundtrip inalterado sem erro.
+    let ops = operations_user();
+    let ops_proj = project_state_for_principal(&state, &ops).expect("proj ops");
+    let no_admin_policy = WriteMergePolicy {
+        allow_admin_settings_write: false,
+        ..WriteMergePolicy::default()
+    };
+    assert!(merge_projected_write(&state, &ops_proj.state, &ops, &no_admin_policy).is_ok());
+    let mut ops_mut = ops_proj.state.clone();
+    ops_mut["settings"]["accessMode"] = json!("shadow");
+    assert!(matches!(
+        merge_projected_write(&state, &ops_mut, &ops, &no_admin_policy),
+        Err(ProjectionError::UnauthorizedMutation { target, .. }) if target == "settings.accessMode"
+    ));
+
+    // I-3: finance não vê processId/process inacessíveis em contato; secretary não vê intimations aninhadas;
+    // alias privado pendente e monitoredTermIds privado ficam ocultos.
+    let fin_proj = project_state_for_principal(&state, &finance_user()).expect("proj fin");
+    let fin_ct = by_id(&fin_proj.state, "contacts", "ct-fin-other-team").expect("ct fin");
+    assert!(fin_ct.get("processId").is_none());
+    assert!(fin_ct.get("process").is_none());
+    let sec_proj = project_state_for_principal(&state, &secretary()).expect("proj sec");
+    let sec_proc = by_id(&sec_proj.state, "processes", "proc-office-bob").expect("proc sec");
+    assert_eq!(sec_proc["intimations"], json!([]));
+    assert!(by_id(&bob_proj.state, "tasks", "tarefa-dangling-priv-alias").is_none());
+    let admin_proj = project_state_for_principal(&state, &master_admin()).expect("proj admin");
+    assert!(by_id(&admin_proj.state, "tasks", "tarefa-monitored-priv").is_none());
+
+    // I-4: from_legacy_strict case-insensitive e remoção de chaveAcesso do eproc.
+    assert_eq!(
+        PrincipalRole::from_legacy_strict("ADMIN"),
+        PrincipalRole::OfficeManager
+    );
+    assert_eq!(
+        PrincipalRole::from_legacy_strict("MASTER_ADMIN"),
+        PrincipalRole::OfficePrincipal
+    );
+    assert!(by_id(&admin_proj.state, "processes", "proc-office-bob")
+        .expect("proc")
+        .get("chaveAcesso")
+        .is_none());
+}
