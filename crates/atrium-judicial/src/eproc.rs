@@ -1,0 +1,2821 @@
+//! eproc — consulta pública por chave de acesso, parsers e classificação de erros.
+//!
+//! Porta `lib/judicial/eproc/portal-registry.mjs`,
+//! `lib/judicial/eproc/public-search/*` e `lib/judicial/eproc/parsers/*`
+//! (capa, partes, movimentos, documentos e sigilo do processo) do Senda.
+//!
+//! Somente leitura: o fluxo monta apenas `GET` da página do formulário de
+//! consulta pública e `POST` do próprio formulário de consulta por chave
+//! (navegação/consulta), jamais ações de ciência, peticionamento, assinatura ou
+//! alteração. A chave de acesso vive apenas em memória, é redigida no `Debug`
+//! das requisições e nunca aparece em resultado, erro ou metadado.
+
+use std::collections::BTreeSet;
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::cnj::{clean_cnj, format_cnj, is_valid_cnj};
+use crate::error::{redact_secrets, sanitize_error_message, JudicialError};
+use crate::http::{
+    normalize_allowlist, parse_url, resolve_url, validate_https_url_against_allowlist, HttpClient,
+    HttpMethod, HttpRequest, TransportErrorCode,
+};
+use crate::text::{collapse_whitespace, decode_html_entities, html_to_text};
+
+const EPROC_USER_AGENT: &str = "ATRIUM/2.5 (consulta-publica-eproc; +https://atrium.adv.br)";
+const EPROC_ACCEPT: &str = "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8";
+pub const EPROC_MAX_ERROR_CHARS: usize = 300;
+
+// ---------------------------------------------------------------------
+// Registro de portais eproc
+// ---------------------------------------------------------------------
+
+/// Portal eproc conhecido, com os dados públicos de consulta (sem credenciais).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EprocPortal {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub court: &'static str,
+    pub court_code: &'static str,
+    pub branch: &'static str,
+    pub state: &'static str,
+    pub level: u8,
+    pub status: &'static str,
+    pub base_url: &'static str,
+    pub controller_path: &'static str,
+    pub login_path: &'static str,
+    pub public_search_path: &'static str,
+    pub credential_scope: &'static str,
+    pub live_sync_verified: bool,
+    /// Observação pública de CAPTCHA na consulta por chave
+    /// (`turnstile`/`hcaptcha`/`image`/`unknown`).
+    pub public_captcha: &'static str,
+}
+
+impl EprocPortal {
+    /// `true` quando o portal está ativo no registry (permite consulta por chave).
+    pub fn public_key_supported(&self) -> bool {
+        self.status == "active"
+    }
+
+    /// Host único derivado de `base_url` para allowlist de transporte.
+    pub fn allowlist(&self) -> BTreeSet<String> {
+        let mut hosts = BTreeSet::new();
+        if let Some(url) = parse_url(self.base_url) {
+            hosts.insert(url.host);
+        }
+        hosts
+    }
+}
+
+/// Registro dos 21 portais eproc oficiais (copiado apenas o necessário para a
+/// consulta pública; sem autenticação, certificados ou segredos).
+pub const EPROC_PORTALS: &[EprocPortal] = &[
+    EprocPortal {
+        id: "trf4-eproc-2g",
+        name: "TRF 4ª Região — 2º Grau",
+        court: "TRF4",
+        court_code: "4.04",
+        branch: "federal",
+        state: "RS/SC/PR",
+        level: 2,
+        status: "active",
+        base_url: "https://eproc.trf4.jus.br/eproc2trf4/",
+        controller_path: "controlador.php",
+        login_path: "externo_controlador.php?acao=SSO/login",
+        public_search_path: "externo_controlador.php?acao=processo_consulta_publica",
+        credential_scope: "trf4-eproc",
+        live_sync_verified: false,
+        public_captcha: "turnstile",
+    },
+    EprocPortal {
+        id: "jfrs-eproc-1g",
+        name: "Justiça Federal do Rio Grande do Sul — 1º Grau",
+        court: "JFRS",
+        court_code: "4.04",
+        branch: "federal",
+        state: "RS",
+        level: 1,
+        status: "active",
+        base_url: "https://eproc.jfrs.jus.br/eprocV2/",
+        controller_path: "controlador.php",
+        login_path: "externo_controlador.php?acao=SSO/login",
+        public_search_path: "externo_controlador.php?acao=processo_consulta_publica",
+        credential_scope: "trf4-eproc",
+        live_sync_verified: false,
+        public_captcha: "turnstile",
+    },
+    EprocPortal {
+        id: "jfsc-eproc-1g",
+        name: "Justiça Federal de Santa Catarina — 1º Grau",
+        court: "JFSC",
+        court_code: "4.04",
+        branch: "federal",
+        state: "SC",
+        level: 1,
+        status: "active",
+        base_url: "https://eproc.jfsc.jus.br/eprocV2/",
+        controller_path: "controlador.php",
+        login_path: "externo_controlador.php?acao=SSO/login",
+        public_search_path: "externo_controlador.php?acao=processo_consulta_publica",
+        credential_scope: "trf4-eproc",
+        live_sync_verified: false,
+        public_captcha: "unknown",
+    },
+    EprocPortal {
+        id: "jfpr-eproc-1g",
+        name: "Justiça Federal do Paraná — 1º Grau",
+        court: "JFPR",
+        court_code: "4.04",
+        branch: "federal",
+        state: "PR",
+        level: 1,
+        status: "active",
+        base_url: "https://eproc.jfpr.jus.br/eprocV2/",
+        controller_path: "controlador.php",
+        login_path: "externo_controlador.php?acao=SSO/login",
+        public_search_path: "externo_controlador.php?acao=processo_consulta_publica",
+        credential_scope: "trf4-eproc",
+        live_sync_verified: false,
+        public_captcha: "unknown",
+    },
+    EprocPortal {
+        id: "trf2-eproc-2g",
+        name: "TRF 2ª Região — 2º Grau",
+        court: "TRF2",
+        court_code: "4.02",
+        branch: "federal",
+        state: "RJ/ES",
+        level: 2,
+        status: "active",
+        base_url: "https://eproc.trf2.jus.br/eproc/",
+        controller_path: "controlador.php",
+        login_path: "controlador.php?acao=login",
+        public_search_path: "externo_controlador.php?acao=processo_consulta_publica",
+        credential_scope: "trf2-eproc",
+        live_sync_verified: false,
+        public_captcha: "unknown",
+    },
+    EprocPortal {
+        id: "jfrj-eproc-1g",
+        name: "Justiça Federal do Rio de Janeiro — 1º Grau",
+        court: "JFRJ",
+        court_code: "4.02",
+        branch: "federal",
+        state: "RJ",
+        level: 1,
+        status: "active",
+        base_url: "https://eproc.jfrj.jus.br/eproc/",
+        controller_path: "controlador.php",
+        login_path: "controlador.php?acao=login",
+        public_search_path: "externo_controlador.php?acao=processo_consulta_publica",
+        credential_scope: "trf2-eproc",
+        live_sync_verified: false,
+        public_captcha: "unknown",
+    },
+    EprocPortal {
+        id: "jfes-eproc-1g",
+        name: "Justiça Federal do Espírito Santo — 1º Grau",
+        court: "JFES",
+        court_code: "4.02",
+        branch: "federal",
+        state: "ES",
+        level: 1,
+        status: "active",
+        base_url: "https://eproc.jfes.jus.br/eproc/",
+        controller_path: "controlador.php",
+        login_path: "controlador.php?acao=login",
+        public_search_path: "externo_controlador.php?acao=processo_consulta_publica",
+        credential_scope: "trf2-eproc",
+        live_sync_verified: false,
+        public_captcha: "unknown",
+    },
+    EprocPortal {
+        id: "trf6-eproc-2g",
+        name: "TRF 6ª Região — 2º Grau",
+        court: "TRF6",
+        court_code: "4.06",
+        branch: "federal",
+        state: "MG",
+        level: 2,
+        status: "active",
+        base_url: "https://eproc2g.trf6.jus.br/eproc/",
+        controller_path: "controlador.php",
+        login_path: "controlador.php?acao=login",
+        public_search_path: "externo_controlador.php?acao=processo_consulta_publica",
+        credential_scope: "trf6-eproc",
+        live_sync_verified: false,
+        public_captcha: "unknown",
+    },
+    EprocPortal {
+        id: "jfmg-eproc-1g",
+        name: "Justiça Federal de Minas Gerais — 1º Grau (TRF6)",
+        court: "JFMG",
+        court_code: "4.06",
+        branch: "federal",
+        state: "MG",
+        level: 1,
+        status: "active",
+        base_url: "https://eproc1g.trf6.jus.br/eproc/",
+        controller_path: "controlador.php",
+        login_path: "controlador.php?acao=login",
+        public_search_path: "externo_controlador.php?acao=processo_consulta_publica",
+        credential_scope: "trf6-eproc",
+        live_sync_verified: false,
+        public_captcha: "unknown",
+    },
+    EprocPortal {
+        id: "tjrs-eproc-1g",
+        name: "Tribunal de Justiça do Rio Grande do Sul — 1º Grau",
+        court: "TJRS",
+        court_code: "8.21",
+        branch: "state",
+        state: "RS",
+        level: 1,
+        status: "active",
+        base_url: "https://eproc1g.tjrs.jus.br/eproc/",
+        controller_path: "controlador.php",
+        login_path: "externo_controlador.php?acao=SSO/login",
+        public_search_path: "externo_controlador.php?acao=processo_consulta_publica",
+        credential_scope: "tjrs-eproc",
+        live_sync_verified: true,
+        public_captcha: "image",
+    },
+    EprocPortal {
+        id: "tjrs-eproc-2g",
+        name: "Tribunal de Justiça do Rio Grande do Sul — 2º Grau",
+        court: "TJRS",
+        court_code: "8.21",
+        branch: "state",
+        state: "RS",
+        level: 2,
+        status: "active",
+        base_url: "https://eproc2g.tjrs.jus.br/eproc/",
+        controller_path: "controlador.php",
+        login_path: "externo_controlador.php?acao=SSO/login",
+        public_search_path: "externo_controlador.php?acao=processo_consulta_publica",
+        credential_scope: "tjrs-eproc",
+        live_sync_verified: false,
+        public_captcha: "hcaptcha",
+    },
+    EprocPortal {
+        id: "tjsc-eproc-1g",
+        name: "Tribunal de Justiça de Santa Catarina — 1º Grau",
+        court: "TJSC",
+        court_code: "8.24",
+        branch: "state",
+        state: "SC",
+        level: 1,
+        status: "active",
+        base_url: "https://eproc1g.tjsc.jus.br/eproc/",
+        controller_path: "controlador.php",
+        login_path: "controlador.php?acao=login",
+        public_search_path: "externo_controlador.php?acao=processo_consulta_publica",
+        credential_scope: "tjsc-eproc",
+        live_sync_verified: false,
+        public_captcha: "unknown",
+    },
+    EprocPortal {
+        id: "tjsc-eproc-2g",
+        name: "Tribunal de Justiça de Santa Catarina — 2º Grau",
+        court: "TJSC",
+        court_code: "8.24",
+        branch: "state",
+        state: "SC",
+        level: 2,
+        status: "active",
+        base_url: "https://eproc2g.tjsc.jus.br/eproc/",
+        controller_path: "controlador.php",
+        login_path: "controlador.php?acao=login",
+        public_search_path: "externo_controlador.php?acao=processo_consulta_publica",
+        credential_scope: "tjsc-eproc",
+        live_sync_verified: false,
+        public_captcha: "unknown",
+    },
+    EprocPortal {
+        id: "tjto-eproc-1g",
+        name: "Tribunal de Justiça do Tocantins — 1º Grau",
+        court: "TJTO",
+        court_code: "8.27",
+        branch: "state",
+        state: "TO",
+        level: 1,
+        status: "active",
+        base_url: "https://eproc1.tjto.jus.br/eprocV2_prod_1grau/",
+        controller_path: "controlador.php",
+        login_path: "controlador.php?acao=login",
+        public_search_path: "externo_controlador.php?acao=processo_consulta_publica",
+        credential_scope: "tjto-eproc",
+        live_sync_verified: false,
+        public_captcha: "unknown",
+    },
+    EprocPortal {
+        id: "tjto-eproc-2g",
+        name: "Tribunal de Justiça do Tocantins — 2º Grau",
+        court: "TJTO",
+        court_code: "8.27",
+        branch: "state",
+        state: "TO",
+        level: 2,
+        status: "active",
+        base_url: "https://eproc2.tjto.jus.br/eprocV2_prod_2grau/",
+        controller_path: "controlador.php",
+        login_path: "controlador.php?acao=login",
+        public_search_path: "externo_controlador.php?acao=processo_consulta_publica",
+        credential_scope: "tjto-eproc",
+        live_sync_verified: false,
+        public_captcha: "unknown",
+    },
+    EprocPortal {
+        id: "tjsp-eproc-1g",
+        name: "Tribunal de Justiça de São Paulo — 1º Grau (eproc)",
+        court: "TJSP",
+        court_code: "8.26",
+        branch: "state",
+        state: "SP",
+        level: 1,
+        status: "partial",
+        base_url: "https://eproc1g.tjsp.jus.br/eproc/",
+        controller_path: "controlador.php",
+        login_path: "externo_controlador.php?acao=SSO/login",
+        public_search_path: "externo_controlador.php?acao=processo_consulta_publica",
+        credential_scope: "tjsp-eproc",
+        live_sync_verified: false,
+        public_captcha: "unknown",
+    },
+    EprocPortal {
+        id: "tjsp-eproc-2g",
+        name: "Tribunal de Justiça de São Paulo — 2º Grau (eproc)",
+        court: "TJSP",
+        court_code: "8.26",
+        branch: "state",
+        state: "SP",
+        level: 2,
+        status: "partial",
+        base_url: "https://eproc2g.tjsp.jus.br/eproc/",
+        controller_path: "controlador.php",
+        login_path: "externo_controlador.php?acao=SSO/login",
+        public_search_path: "externo_controlador.php?acao=processo_consulta_publica",
+        credential_scope: "tjsp-eproc",
+        live_sync_verified: false,
+        public_captcha: "unknown",
+    },
+    EprocPortal {
+        id: "tjrj-eproc-1g",
+        name: "Tribunal de Justiça do Rio de Janeiro — 1º Grau (eproc)",
+        court: "TJRJ",
+        court_code: "8.19",
+        branch: "state",
+        state: "RJ",
+        level: 1,
+        status: "pilot",
+        base_url: "https://eproc1g.tjrj.jus.br/eproc/",
+        controller_path: "controlador.php",
+        login_path: "externo_controlador.php?acao=SSO/login",
+        public_search_path: "externo_controlador.php?acao=processo_consulta_publica",
+        credential_scope: "tjrj-eproc",
+        live_sync_verified: false,
+        public_captcha: "unknown",
+    },
+    EprocPortal {
+        id: "tjmg-eproc-1g",
+        name: "Tribunal de Justiça de Minas Gerais — 1º Grau (eproc)",
+        court: "TJMG",
+        court_code: "8.13",
+        branch: "state",
+        state: "MG",
+        level: 1,
+        status: "pilot",
+        base_url: "https://eproc1g.tjmg.jus.br/eproc/",
+        controller_path: "controlador.php",
+        login_path: "controlador.php?acao=login",
+        public_search_path: "externo_controlador.php?acao=processo_consulta_publica",
+        credential_scope: "tjmg-eproc",
+        live_sync_verified: false,
+        public_captcha: "unknown",
+    },
+    EprocPortal {
+        id: "tjba-eproc-1g",
+        name: "Tribunal de Justiça da Bahia — 1º Grau (eproc)",
+        court: "TJBA",
+        court_code: "8.05",
+        branch: "state",
+        state: "BA",
+        level: 1,
+        status: "pilot",
+        base_url: "https://eproc1g.tjba.jus.br/eproc/",
+        controller_path: "controlador.php",
+        login_path: "controlador.php?acao=login",
+        public_search_path: "externo_controlador.php?acao=processo_consulta_publica",
+        credential_scope: "tjba-eproc",
+        live_sync_verified: false,
+        public_captcha: "unknown",
+    },
+    EprocPortal {
+        id: "tjmrs-eproc-1g",
+        name: "Tribunal de Justiça Militar do Rio Grande do Sul — 1º Grau",
+        court: "TJMRS",
+        court_code: "9.21",
+        branch: "military",
+        state: "RS",
+        level: 1,
+        status: "active",
+        base_url: "https://eproc1g.tjmrs.jus.br/eproc/",
+        controller_path: "controlador.php",
+        login_path: "controlador.php?acao=login",
+        public_search_path: "externo_controlador.php?acao=processo_consulta_publica",
+        credential_scope: "tjmrs-eproc",
+        live_sync_verified: false,
+        public_captcha: "unknown",
+    },
+];
+
+/// Aliases legados aceitos para portais eproc.
+pub const EPROC_LEGACY_PORTAL_ALIASES: [(&str, &str); 15] = [
+    ("eproc-tjrs-1g", "tjrs-eproc-1g"),
+    ("eproc-tjrs-2g", "tjrs-eproc-2g"),
+    ("eproc-jfrs-1g", "jfrs-eproc-1g"),
+    ("eproc-jfsc-1g", "jfsc-eproc-1g"),
+    ("eproc-jfpr-1g", "jfpr-eproc-1g"),
+    ("eproc-jfrs", "jfrs-eproc-1g"),
+    ("eproc-jfsc", "jfsc-eproc-1g"),
+    ("eproc-jfpr", "jfpr-eproc-1g"),
+    ("eproc-trf4-2g", "trf4-eproc-2g"),
+    ("trf4-eproc", "trf4-eproc-2g"),
+    ("jfrs-eproc", "jfrs-eproc-1g"),
+    ("jfsc-eproc", "jfsc-eproc-1g"),
+    ("jfpr-eproc", "jfpr-eproc-1g"),
+    ("tjrs-eproc", "tjrs-eproc-1g"),
+    ("tjsc-eproc", "tjsc-eproc-1g"),
+];
+
+/// Normaliza um id de portal eproc (oficial ou alias legado).
+pub fn normalize_eproc_portal_id(portal_id: &str) -> Option<String> {
+    let limpo = portal_id.trim().to_ascii_lowercase();
+    if EPROC_PORTALS.iter().any(|p| p.id == limpo) {
+        return Some(limpo);
+    }
+    EPROC_LEGACY_PORTAL_ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == limpo)
+        .map(|(_, destino)| (*destino).to_string())
+}
+
+/// Busca um portal pelo id (aceita aliases legados).
+pub fn get_eproc_portal(portal_id: &str) -> Option<&'static EprocPortal> {
+    let id_normalizado = normalize_eproc_portal_id(portal_id)?;
+    EPROC_PORTALS.iter().find(|p| p.id == id_normalizado)
+}
+
+/// Portais candidatos para um CNJ (casa `J.TR` com o `courtCode` do registry).
+pub fn portals_for_cnj(cnj: &str) -> Vec<&'static EprocPortal> {
+    let digitos = clean_cnj(cnj);
+    if digitos.len() != 20 {
+        return Vec::new();
+    }
+    let codigo = format!("{}.{}", &digitos[13..14], &digitos[14..16]);
+    EPROC_PORTALS
+        .iter()
+        .filter(|p| p.court_code == codigo)
+        .collect()
+}
+
+// ---------------------------------------------------------------------
+// Consulta pública por chave: formulário, captcha e requisições
+// ---------------------------------------------------------------------
+
+/// Nomes e ações do formulário de consulta pública por chave (centralizados).
+pub const EPROC_PUBLIC_KEY_SEARCH: EprocPublicKeySearchFields = EprocPublicKeySearchFields {
+    action_field: "acao",
+    action_value: "processo_consulta_publica",
+    key_search_action: "processo_consulta_publica_chave/consultar",
+    process_number_field: "txtNumProcesso",
+    access_key_field: "txtNumChaveDocumento",
+    legacy_access_key_field: "txtChaveAcesso",
+};
+
+/// Campos do contrato de busca pública do eproc.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EprocPublicKeySearchFields {
+    pub action_field: &'static str,
+    pub action_value: &'static str,
+    pub key_search_action: &'static str,
+    pub process_number_field: &'static str,
+    pub access_key_field: &'static str,
+    pub legacy_access_key_field: &'static str,
+}
+
+static CAPTCHA_TURNSTILE_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?i)cf-turnstile|challenges\.cloudflare\.com/turnstile").ok());
+static CAPTCHA_HCAPTCHA_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?i)h-captcha|hcaptcha\.com").ok());
+static CAPTCHA_IMAGE_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?i)divInfraCaptcha").ok());
+static CAPTCHA_IMAGE_FIELD_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?i)txtInfraCaptcha").ok());
+static CAPTCHA_IMAGE_SRC_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"(?i)<img[^>]*src=["']data:image"#).ok());
+
+/// Tipo de CAPTCHA detectado na página do formulário; o cliente nunca tenta
+/// resolver nem contornar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptchaType {
+    Turnstile,
+    Hcaptcha,
+    Image,
+}
+
+impl CaptchaType {
+    /// Nome estável do tipo (`turnstile`/`hcaptcha`/`image`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Turnstile => "turnstile",
+            Self::Hcaptcha => "hcaptcha",
+            Self::Image => "image",
+        }
+    }
+}
+
+/// Detecta o CAPTCHA da página do formulário, sem resolver.
+pub fn detect_eproc_captcha(html: &str) -> Option<CaptchaType> {
+    if html.is_empty() {
+        return None;
+    }
+    if CAPTCHA_TURNSTILE_RE
+        .as_ref()
+        .map(|re| re.is_match(html))
+        .unwrap_or(false)
+    {
+        return Some(CaptchaType::Turnstile);
+    }
+    if CAPTCHA_HCAPTCHA_RE
+        .as_ref()
+        .map(|re| re.is_match(html))
+        .unwrap_or(false)
+    {
+        return Some(CaptchaType::Hcaptcha);
+    }
+    let div = CAPTCHA_IMAGE_RE
+        .as_ref()
+        .map(|re| re.is_match(html))
+        .unwrap_or(false);
+    let campo = CAPTCHA_IMAGE_FIELD_RE
+        .as_ref()
+        .map(|re| re.is_match(html))
+        .unwrap_or(false);
+    let img = CAPTCHA_IMAGE_SRC_RE
+        .as_ref()
+        .map(|re| re.is_match(html))
+        .unwrap_or(false);
+    if div && (campo || img) {
+        return Some(CaptchaType::Image);
+    }
+    None
+}
+
+/// Monta o `GET` da página do formulário de consulta por chave
+/// (`...acao=processo_consulta_publica_chave/consultar`), derivado do portal.
+pub fn build_eproc_public_key_form_request(
+    portal: &EprocPortal,
+) -> Result<HttpRequest, JudicialError> {
+    if portal.base_url.trim().is_empty() {
+        return Err(JudicialError::EndpointNotAllowed);
+    }
+    let mut path = if portal.public_search_path.trim().is_empty() {
+        format!(
+            "externo_controlador.php?acao={}",
+            EPROC_PUBLIC_KEY_SEARCH.key_search_action
+        )
+    } else {
+        portal.public_search_path.to_string()
+    };
+    if path.contains("acao=processo_consulta_publica") && !path.contains("_chave") {
+        path = path.replace(
+            "acao=processo_consulta_publica",
+            &format!("acao={}", EPROC_PUBLIC_KEY_SEARCH.key_search_action),
+        );
+    }
+    let url = resolve_url(portal.base_url, &path).ok_or(JudicialError::EndpointNotAllowed)?;
+    validate_https_url_against_allowlist(&url, &portal.allowlist())
+        .map_err(|_| JudicialError::EndpointNotAllowed)?;
+    Ok(HttpRequest::get(url)
+        .with_header("Accept", EPROC_ACCEPT)
+        .with_header("User-Agent", EPROC_USER_AGENT))
+}
+
+/// Formulário de consulta por chave reconhecido na página HTML.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EprocPublicKeyForm {
+    pub action: String,
+    pub method: String,
+    pub fields: Vec<(String, String)>,
+    pub process_field: String,
+    pub key_field: String,
+}
+
+impl EprocPublicKeyForm {
+    /// Lê um campo do formulário pelo nome.
+    pub fn field(&self, nome: &str) -> Option<&str> {
+        self.fields
+            .iter()
+            .find(|(chave, _)| chave == nome)
+            .map(|(_, valor)| valor.as_str())
+    }
+}
+
+static FORM_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#"(?is)<form\b[^>]*action=["']([^"']*)["'][^>]*>(.*?)</form>"#).ok()
+});
+static INPUT_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?is)<input\b[^>]*>").ok());
+static ATTR_NAME_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"(?is)\bname=["']([^"']*)["']"#).ok());
+static ATTR_TYPE_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"(?is)\btype=["']([^"']*)["']"#).ok());
+static ATTR_VALUE_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"(?is)\bvalue=["']([^"']*)["']"#).ok());
+
+fn first_capture(re: &Option<Regex>, texto: &str) -> String {
+    re.as_ref()
+        .and_then(|regex| regex.captures(texto))
+        .and_then(|capturas| capturas.get(1))
+        .map(|m| m.as_str().to_string())
+        .unwrap_or_default()
+}
+
+/// Lê o formulário real de consulta por chave: `action`, método e campos
+/// (incluindo hiddens da infraestrutura). Fail-closed: sem `action` ou sem os
+/// campos de processo/chave retorna `None` e nenhum POST é montado.
+pub fn parse_eproc_public_key_form(html: &str, base_url: &str) -> Option<EprocPublicKeyForm> {
+    let re = FORM_RE.as_ref()?;
+    let capturas = re.captures(html)?;
+    let action_raw = decode_html_entities(capturas.get(1)?.as_str());
+    let body = capturas.get(2)?.as_str();
+    let action_url = if base_url.trim().is_empty() {
+        parse_url(&action_raw).map(|u| u.to_url_string())?
+    } else {
+        resolve_url(base_url, &action_raw)?
+    };
+    let mut fields: Vec<(String, String)> = Vec::new();
+    let input_re = INPUT_RE.as_ref()?;
+    for input in input_re.find_iter(body).map(|m| m.as_str()) {
+        let name = decode_html_entities(&first_capture(&ATTR_NAME_RE, input));
+        let tipo = first_capture(&ATTR_TYPE_RE, input)
+            .trim()
+            .to_ascii_lowercase();
+        if name.is_empty() || matches!(tipo.as_str(), "submit" | "button" | "file" | "image") {
+            continue;
+        }
+        let valor = decode_html_entities(&first_capture(&ATTR_VALUE_RE, input));
+        if let Some(item) = fields.iter_mut().find(|(chave, _)| *chave == name) {
+            item.1 = valor;
+        } else {
+            fields.push((name, valor));
+        }
+    }
+    let process_field = EPROC_PUBLIC_KEY_SEARCH.process_number_field;
+    let has_process = fields.iter().any(|(nome, _)| nome == process_field);
+    if !has_process {
+        return None;
+    }
+    let key_field = if fields
+        .iter()
+        .any(|(nome, _)| nome == EPROC_PUBLIC_KEY_SEARCH.access_key_field)
+    {
+        EPROC_PUBLIC_KEY_SEARCH.access_key_field
+    } else if fields
+        .iter()
+        .any(|(nome, _)| nome == EPROC_PUBLIC_KEY_SEARCH.legacy_access_key_field)
+    {
+        EPROC_PUBLIC_KEY_SEARCH.legacy_access_key_field
+    } else {
+        return None;
+    };
+    Some(EprocPublicKeyForm {
+        action: action_url,
+        method: "POST".to_string(),
+        fields,
+        process_field: process_field.to_string(),
+        key_field: key_field.to_string(),
+    })
+}
+
+/// Monta o `POST` da consulta por chave. Preferência pelo formulário real
+/// (com hiddens e `action` lidos da página); sem formulário, usa o caminho
+/// público declarado do portal. A chave fica apenas no corpo em memória e é
+/// registrada como segredo para redação no `Debug`.
+pub fn build_eproc_public_key_search_request(
+    portal: &EprocPortal,
+    cnj: &str,
+    access_key: &str,
+    form: Option<&EprocPublicKeyForm>,
+) -> Result<HttpRequest, JudicialError> {
+    let digitos = clean_cnj(cnj);
+    if digitos.len() != 20 {
+        return Err(JudicialError::InvalidCnj);
+    }
+    let cnj_formatado = format_cnj(&digitos);
+    let allowlist = portal.allowlist();
+    if let Some(form) = form {
+        let mut corpo = form.fields.clone();
+        if let Some(item) = corpo
+            .iter_mut()
+            .find(|(chave, _)| chave == &form.process_field)
+        {
+            item.1 = cnj_formatado;
+        } else {
+            corpo.push((form.process_field.clone(), cnj_formatado));
+        }
+        if let Some(item) = corpo.iter_mut().find(|(chave, _)| chave == &form.key_field) {
+            item.1 = access_key.to_string();
+        } else {
+            corpo.push((form.key_field.clone(), access_key.to_string()));
+        }
+        validate_https_url_against_allowlist(&form.action, &allowlist)
+            .map_err(|_| JudicialError::EndpointNotAllowed)?;
+        return Ok(HttpRequest::post_form(form.action.clone(), corpo)
+            .with_header("Accept", EPROC_ACCEPT)
+            .with_header("User-Agent", EPROC_USER_AGENT)
+            .with_secret(access_key));
+    }
+    let base = portal.base_url.trim();
+    let public_path = portal.public_search_path.trim();
+    if base.is_empty() || public_path.is_empty() {
+        return Err(JudicialError::UnknownSource);
+    }
+    let url = resolve_url(base, public_path).ok_or(JudicialError::EndpointNotAllowed)?;
+    validate_https_url_against_allowlist(&url, &allowlist)
+        .map_err(|_| JudicialError::EndpointNotAllowed)?;
+    let corpo = vec![
+        (
+            EPROC_PUBLIC_KEY_SEARCH.action_field.to_string(),
+            EPROC_PUBLIC_KEY_SEARCH.action_value.to_string(),
+        ),
+        (
+            EPROC_PUBLIC_KEY_SEARCH.process_number_field.to_string(),
+            cnj_formatado,
+        ),
+        (
+            EPROC_PUBLIC_KEY_SEARCH.access_key_field.to_string(),
+            access_key.to_string(),
+        ),
+    ];
+    Ok(HttpRequest::post_form(url, corpo)
+        .with_header("Accept", EPROC_ACCEPT)
+        .with_header("User-Agent", EPROC_USER_AGENT)
+        .with_secret(access_key))
+}
+
+// ---------------------------------------------------------------------
+// Classificação de falhas da consulta pública
+// ---------------------------------------------------------------------
+
+/// Motivos públicos de falha da consulta por chave (contrato do Senda).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EprocSearchFailureReason {
+    KeyInvalid,
+    KeyExpired,
+    NotFound,
+    PortalUnavailable,
+    RateLimited,
+    ParseError,
+    HumanRequired,
+    CaptchaRequired,
+    AuthRequired,
+    Unsupported,
+    DocumentRestricted,
+}
+
+impl EprocSearchFailureReason {
+    /// Código estável em maiúsculas.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::KeyInvalid => "KEY_INVALID",
+            Self::KeyExpired => "KEY_EXPIRED",
+            Self::NotFound => "NOT_FOUND",
+            Self::PortalUnavailable => "PORTAL_UNAVAILABLE",
+            Self::RateLimited => "RATE_LIMITED",
+            Self::ParseError => "PARSE_ERROR",
+            Self::HumanRequired => "HUMAN_REQUIRED",
+            Self::CaptchaRequired => "CAPTCHA_REQUIRED",
+            Self::AuthRequired => "AUTH_REQUIRED",
+            Self::Unsupported => "UNSUPPORTED",
+            Self::DocumentRestricted => "DOCUMENT_RESTRICTED",
+        }
+    }
+}
+
+/// Falha tipada e sanitizada da consulta pública (nunca contém a chave).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[error("{error}")]
+pub struct EprocSearchFailure {
+    pub reason: EprocSearchFailureReason,
+    pub error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub portal_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cnj: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub captcha_type: Option<CaptchaType>,
+}
+
+impl EprocSearchFailure {
+    fn new(reason: EprocSearchFailureReason, error: impl Into<String>) -> Self {
+        let mensagem = sanitize_error_message(&error.into(), &[]);
+        Self {
+            reason,
+            error: mensagem,
+            portal_id: None,
+            cnj: None,
+            error_code: None,
+            captcha_type: None,
+        }
+    }
+
+    fn with_context(mut self, portal_id: Option<&str>, cnj: Option<&str>) -> Self {
+        self.portal_id = portal_id.map(str::to_string);
+        self.cnj = cnj.map(str::to_string);
+        self
+    }
+
+    fn with_error_code(mut self, codigo: impl Into<String>) -> Self {
+        self.error_code = Some(codigo.into());
+        self
+    }
+
+    fn with_captcha(mut self, captcha: CaptchaType) -> Self {
+        self.captcha_type = Some(captcha);
+        self
+    }
+
+    fn with_redaction(mut self, segredos: &[&str]) -> Self {
+        self.error = sanitize_error_message(&self.error, segredos);
+        self
+    }
+
+    fn boxed(self) -> Box<Self> {
+        Box::new(self)
+    }
+}
+
+struct FailureMarker {
+    reason: EprocSearchFailureReason,
+    regex: Regex,
+    error: &'static str,
+}
+
+static FAILURE_MARKERS: LazyLock<Vec<FailureMarker>> = LazyLock::new(|| {
+    const ESPECIFICACOES: [(EprocSearchFailureReason, &str, &str); 7] = [
+        (
+            EprocSearchFailureReason::CaptchaRequired,
+            r"(?i)(?:captcha|recaptcha|hcaptcha|txtcodigoseguranca|c[óo]digo de seguran[çc]a|informe os caracteres|caracteres da imagem|prove que voc[êe] n[ãa]o [ée] um rob[ôo])",
+            "O portal exige verificação por CAPTCHA; a consulta por chave não prossegue sem intervenção humana.",
+        ),
+        (
+            EprocSearchFailureReason::HumanRequired,
+            r"(?i)(?:verifica[çc][ãa]o (?:de )?(?:seguran[çc]a|humana|manual)|confirme que voc[êe] [ée] humano|acesso sujeito a an[áa]lise|valida[çc][ãa]o manual|atendimento humano)",
+            "O portal exige verificação humana; nenhuma tentativa automática de contorno é permitida.",
+        ),
+        (
+            EprocSearchFailureReason::AuthRequired,
+            r"(?i)(?:efetue o login|realize o login|fa[çc]a login|entre com (?:seu )?(?:certificado|usu[áa]rio)|identifique-se|sess[ãa]o expirada|sua sess[ãa]o foi encerrada|inicie uma nova sess[ãa]o|acesso mediante (?:senha|autentica[çc][ãa]o)|informe (?:a )?senha)",
+            "O portal encerrou a sessão da consulta pública; uma nova sessão é necessária.",
+        ),
+        (
+            EprocSearchFailureReason::RateLimited,
+            r"(?i)(?:muitas (?:consultas|requisi[çc][õo]es)|limite de consultas|excesso de tentativas|aguarde (?:alguns|antes de)|tente novamente mais tarde)",
+            "O portal indicou limite de consultas; tente novamente mais tarde.",
+        ),
+        (
+            EprocSearchFailureReason::KeyExpired,
+            r"(?i)(?:chave (?:de acesso )?(?:expirada|expirado|vencida|vencido|revogada|revogado|fora da validade)|validade da chave (?:expirou|expirada))",
+            "A chave de acesso foi recusada como expirada ou revogada.",
+        ),
+        (
+            EprocSearchFailureReason::KeyInvalid,
+            r"(?i)(?:chave (?:de acesso )?(?:inv[áa]lida|inv[áa]lido|incorreta|incorreto|desconhecida|desconhecido|n[ãa]o confere|n[ãa]o corresponde))",
+            "A chave de acesso foi recusada pelo portal como inválida.",
+        ),
+        (
+            EprocSearchFailureReason::NotFound,
+            r"(?i)(?:processo n[ãa]o (?:foi )?(?:encontrado|localizado)|n[ãa]o foi poss[íi]vel localizar|nenhum processo (?:encontrado|localizado)|processo inexistente|n[ãa]o existe processo)",
+            "O processo não foi localizado na consulta pública.",
+        ),
+    ];
+    ESPECIFICACOES
+        .into_iter()
+        .filter_map(|(reason, padrao, erro)| {
+            Regex::new(padrao).ok().map(|regex| FailureMarker {
+                reason,
+                regex,
+                error: erro,
+            })
+        })
+        .collect()
+});
+
+static RESTRICTION_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?i)segredo de justi[çc]a|documentos? restritos?|acesso restrito|conte[úu]do restrito|restrito a partes").ok()
+});
+static STRUCTURE_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#"(?i)id=["']tblPartesERepresentantes["']|id=["']tblEventos["']|id=["']txtClasse["']|class=["'][^"']*infraTable"#).ok()
+});
+
+/// Classifica marcadores textuais de bloqueio/recusa na resposta HTML.
+pub fn classify_eproc_key_search_failure(
+    html: &str,
+) -> Option<(EprocSearchFailureReason, &'static str)> {
+    if html.trim().is_empty() {
+        return None;
+    }
+    FAILURE_MARKERS
+        .iter()
+        .find(|marcador| marcador.regex.is_match(html))
+        .map(|marcador| (marcador.reason, marcador.error))
+}
+
+// ---------------------------------------------------------------------
+// Parsers de capa, sigilo, partes, movimentos e documentos
+// ---------------------------------------------------------------------
+
+fn clean_text_eproc(valor: &str) -> String {
+    let texto = html_to_text(valor);
+    collapse_whitespace(&texto, usize::MAX / 2)
+}
+
+static CNJ_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\b(\d{7}-\d{2}\.\d{4}\.\d\.\d{2}\.\d{4})\b").ok());
+
+fn find_cnj(html: &str) -> String {
+    CNJ_RE
+        .as_ref()
+        .and_then(|re| re.captures(html))
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+        .unwrap_or_default()
+}
+
+fn get_by_id(html: &str, id: &str) -> String {
+    let padrao = format!(r#"(?is)id=["']{}["'][^>]*>([\s\S]*?)<"#, regex::escape(id));
+    let Some(re) = Regex::new(&padrao).ok() else {
+        return String::new();
+    };
+    re.captures(html)
+        .and_then(|c| c.get(1))
+        .map(|m| clean_text_eproc(m.as_str()))
+        .unwrap_or_default()
+}
+
+fn find_field(html: &str, label_pattern: &str) -> String {
+    let container =
+        format!(r"(?is)(?:{label_pattern})[:\s]+([a-zA-Z0-9À-ÿªº°][^<\r\n]+?)(?:<|\r|\n|$)");
+    if let Ok(re) = Regex::new(&container) {
+        if let Some(valor) = re
+            .captures(html)
+            .and_then(|c| c.get(1))
+            .map(|m| clean_text_eproc(m.as_str()))
+        {
+            if !valor.is_empty() {
+                return valor;
+            }
+        }
+    }
+    let next_tag =
+        format!(r"(?is)(?:{label_pattern})[:\s]*</[a-z0-9]+>\s*<[a-z0-9]+[^>]*>([\s\S]*?)</");
+    if let Ok(re) = Regex::new(&next_tag) {
+        if let Some(valor) = re
+            .captures(html)
+            .and_then(|c| c.get(1))
+            .map(|m| clean_text_eproc(m.as_str()))
+        {
+            return valor;
+        }
+    }
+    String::new()
+}
+
+/// Nível de sigilo declarado do processo (nunca rótulos de documentos/anexos).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProcessSecrecy {
+    pub level: u8,
+    pub explicit: bool,
+}
+
+static SECRECY_PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    [
+        r#"(?i)id=["'](?:txtNivelSigilo|nivelSigilo)["'][^>]*value=["']?(\d{1,2})"#,
+        r#"(?i)value=["']?(\d{1,2})["']?[^>]*id=["'](?:txtNivelSigilo|nivelSigilo)["']"#,
+        r"(?i)n[ií]vel de sigilo deste processo\s*\(?\s*(\d{1,2})",
+        r"(?i)n[ií]vel de sigilo\s*:?\s*(\d{1,2})\b",
+    ]
+    .into_iter()
+    .filter_map(|padrao| Regex::new(padrao).ok())
+    .collect()
+});
+
+/// Extrai o nível de sigilo do PROCESSO e se a página o declarou explicitamente.
+/// Ausência de evidência devolve `{level: 0, explicit: false}`.
+pub fn extract_process_secrecy(html: &str) -> ProcessSecrecy {
+    if html.trim().is_empty() {
+        return ProcessSecrecy {
+            level: 0,
+            explicit: false,
+        };
+    }
+    for re in SECRECY_PATTERNS.iter() {
+        if let Some(captura) = re.captures(html).and_then(|c| c.get(1)) {
+            let level = captura.as_str().parse::<u8>().unwrap_or(0);
+            if level <= 9 {
+                return ProcessSecrecy {
+                    level,
+                    explicit: true,
+                };
+            }
+        }
+    }
+    ProcessSecrecy {
+        level: 0,
+        explicit: false,
+    }
+}
+
+/// Apenas o nível de sigilo (0 quando público ou não informado).
+pub fn extract_process_secrecy_level(html: &str) -> u8 {
+    extract_process_secrecy(html).level
+}
+
+/// Descrição pública do nível de sigilo (vazia quando 0).
+pub fn describe_process_secrecy(level: u8) -> String {
+    if level > 0 {
+        format!("Segredo de Justiça (Nível {level})")
+    } else {
+        String::new()
+    }
+}
+
+/// Extrai a Chave do Processo (segredo operacional) de uma página autenticada.
+/// O valor retornado nunca deve ser persistido no estado oficial nem logado;
+/// `parse_eproc_case_details` não inclui este campo.
+pub fn extract_eproc_access_key(html: &str) -> Option<String> {
+    if html.is_empty() {
+        return None;
+    }
+    const PADROES: [&str; 6] = [
+        r#"(?is)<input[^>]+(?:id|name)=["'][^"']*(?:ChaveProcesso|ChaveDocumento|ChaveAcesso|Chave)[^"']*["'][^>]+value=["']([a-zA-Z0-9]{6,32})["']"#,
+        r#"(?is)<input[^>]+value=["']([a-zA-Z0-9]{6,32})["'][^>]+(?:id|name)=["'][^"']*(?:ChaveProcesso|ChaveDocumento|ChaveAcesso|Chave)[^"']*["']"#,
+        r#"(?is)<(?:span|div)[^>]+(?:id|name|class)=["'][^"']*(?:ChaveProcesso|ChaveDocumento|ChaveAcesso)[^"']*["'][^>]*>([a-zA-Z0-9]{6,32})</"#,
+        r#"(?is)data-(?:chave|key)=["']([a-zA-Z0-9]{6,32})["']"#,
+        r#"(?is)(?:buscar|consultar)?ChaveProcesso\s*\(\s*["']([a-zA-Z0-9]{6,32})["']\s*\)"#,
+        r#"(?i)(?:chave\s*(?:do\s+processo|de\s+acesso|de\s+consulta)?|chave)[\s:eé=]+([a-zA-Z0-9]{6,32})"#,
+    ];
+    for (indice, padrao) in PADROES.iter().enumerate() {
+        let Ok(re) = Regex::new(padrao) else {
+            continue;
+        };
+        if let Some(valor) = re
+            .captures(html)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().trim().to_string())
+        {
+            if !valor.is_empty() {
+                if indice == PADROES.len() - 1
+                    && ["processo", "acesso", "chave"]
+                        .iter()
+                        .any(|inv| valor.eq_ignore_ascii_case(inv))
+                {
+                    continue;
+                }
+                return Some(valor);
+            }
+        }
+    }
+    None
+}
+
+/// Capa/metadados do processo eproc (sem chave de acesso).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EprocCaseDetails {
+    pub number: String,
+    pub cnj: String,
+    pub action_class: String,
+    pub competence: String,
+    pub distribution_date: String,
+    pub judicial_unit: String,
+    pub judge: String,
+    pub status: String,
+    pub case_value: String,
+    pub secrecy_level: u8,
+    pub secrecy_explicit: bool,
+}
+
+/// Interpreta a capa do processo. Nunca inclui a Chave do Processo: para
+/// extração autenticada use `extract_eproc_access_key` e trate como segredo.
+pub fn parse_eproc_case_details(html: &str) -> EprocCaseDetails {
+    let number = find_cnj(html);
+    let cnj = number.replace(|c: char| !c.is_ascii_digit(), "");
+    let action_class = {
+        let por_id = get_by_id(html, "txtClasse");
+        if !por_id.is_empty() {
+            por_id
+        } else {
+            let por_aria =
+                Regex::new(r#"(?is)aria-description=["']Classe da ação:["'][^>]*>([\s\S]*?)</"#)
+                    .ok()
+                    .and_then(|re| {
+                        re.captures(html)
+                            .and_then(|c| c.get(1))
+                            .map(|m| clean_text_eproc(m.as_str()))
+                    })
+                    .unwrap_or_default();
+            if !por_aria.is_empty() {
+                por_aria
+            } else {
+                find_field(html, "Classe da ação|Classe")
+            }
+        }
+    };
+    let competence = {
+        let por_id = get_by_id(html, "txtCompetencia");
+        if !por_id.is_empty() {
+            por_id
+        } else {
+            find_field(html, "Competência")
+        }
+    };
+    let distribution_date = {
+        let por_id = get_by_id(html, "txtAutuacao");
+        if !por_id.is_empty() {
+            por_id
+        } else {
+            find_field(
+                html,
+                "Data de autuação|Data da autuação|Data autuação|Data de distribuição|Distribuição:",
+            )
+        }
+    };
+    let judicial_unit = {
+        let por_id = get_by_id(html, "txtOrgaoJulgador");
+        if !por_id.is_empty() {
+            por_id
+        } else {
+            find_field(html, "Órgão Julgador|Juízo|Unidade Judiciária|Vara:")
+        }
+    };
+    let judge = {
+        let por_id = get_by_id(html, "txtMagistrado");
+        if !por_id.is_empty() {
+            por_id
+        } else {
+            find_field(html, r"Juiz\(a\)|Magistrado")
+        }
+    };
+    let status = {
+        let por_id = get_by_id(html, "txtSituacao");
+        if !por_id.is_empty() {
+            por_id
+        } else {
+            let campo = find_field(html, "Situação|Fase");
+            if campo.is_empty() {
+                "ATIVO".to_string()
+            } else {
+                campo
+            }
+        }
+    };
+    let case_value = {
+        let re = Regex::new(
+            r"(?is)Valor\s*(?:da)?\s*Causa[:\s]*[\r\n\s]*(?:<[^>]*>)?(R\$\s*[\d.,]+|[\d.,]+)",
+        )
+        .ok();
+        let valor = re
+            .as_ref()
+            .and_then(|re| {
+                re.captures(html)
+                    .and_then(|c| c.get(1))
+                    .map(|m| clean_text_eproc(m.as_str()))
+            })
+            .unwrap_or_default();
+        if valor.is_empty() {
+            find_field(html, "Valor da Causa")
+        } else {
+            valor
+        }
+    };
+    let secrecy = extract_process_secrecy(html);
+    EprocCaseDetails {
+        number,
+        cnj,
+        action_class,
+        competence,
+        distribution_date,
+        judicial_unit,
+        judge,
+        status,
+        case_value,
+        secrecy_level: secrecy.level,
+        secrecy_explicit: secrecy.explicit,
+    }
+}
+
+/// Parte/representante extraído da tabela eproc.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EprocParty {
+    pub role: String,
+    pub name: String,
+    pub pole: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub document_number: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oab: Option<String>,
+}
+
+static DOC_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"\b(?:\d{3}\.\d{3}\.\d{3}-\d{2}|\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2})\b").ok()
+});
+static LAWYER_DOC_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?i)([A-ZÀ-ÿ\s]+)\s+([A-Z]{2}\d{1,8})\s+Tipo de Usu[aá]rio:\s*ADVOGADO").ok()
+});
+static OAB_GENERIC_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?i)OAB[/:\s]+([A-Z]{2})[\s./-]*(\d{1,8})").ok());
+static PRINCIPAL_SEP_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?i)\(\s*[\d.\-/]+\s*\)|Tipo de Usu[aá]rio").ok());
+static STYLE_BLOCK_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?is)<style[\s\S]*?</style>").ok());
+
+fn extrair_documento(texto: &str) -> Option<String> {
+    DOC_RE
+        .as_ref()
+        .and_then(|re| re.find(texto))
+        .map(|m| m.as_str().to_string())
+}
+
+/// Extrai partes e advogados da tabela `tblPartesERepresentantes`, com
+/// fallback genérico para tabelas `infraTable` equivalentes.
+pub fn parse_eproc_parties(html: &str) -> Vec<EprocParty> {
+    if html.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut parties: Vec<EprocParty> = Vec::new();
+
+    let tabela_re = Regex::new(
+        r#"(?is)<table[^>]+id=["']tblPartesERepresentantes["'][^>]*>([\s\S]*?)</table>"#,
+    )
+    .ok();
+    if let Some(tabela) = tabela_re
+        .as_ref()
+        .and_then(|re| re.captures(html))
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str())
+    {
+        let tr_re = Regex::new(r"(?is)<tr[^>]*>([\s\S]*?)</tr>").ok();
+        let td_re = Regex::new(r"(?is)<td[^>]*>([\s\S]*?)</td>").ok();
+        if let (Some(tr_re), Some(td_re)) = (tr_re, td_re) {
+            for tr in tr_re.captures_iter(tabela) {
+                let row_html = tr.get(1).map(|m| m.as_str()).unwrap_or("");
+                if row_html.contains("<th") {
+                    continue;
+                }
+                let cells: Vec<&str> = td_re
+                    .captures_iter(row_html)
+                    .filter_map(|c| c.get(1).map(|m| m.as_str()))
+                    .collect();
+                if cells.len() < 2 {
+                    continue;
+                }
+                for (indice, default_pole) in [(0usize, "ACTIVE"), (1usize, "PASSIVE")] {
+                    let sem_style = STYLE_BLOCK_RE
+                        .as_ref()
+                        .map(|re| re.replace_all(cells[indice], " ").into_owned())
+                        .unwrap_or_else(|| cells[indice].to_string());
+                    let lado = clean_text_eproc(&sem_style);
+                    if lado.is_empty() {
+                        continue;
+                    }
+                    let documento = extrair_documento(&lado);
+                    let lawyers: Vec<(String, String)> = LAWYER_DOC_RE
+                        .as_ref()
+                        .map(|re| {
+                            re.captures_iter(&lado)
+                                .filter_map(|c| {
+                                    let nome = c.get(1)?.as_str().trim().to_string();
+                                    let oab = c
+                                        .get(2)?
+                                        .as_str()
+                                        .chars()
+                                        .filter(|ch| !ch.is_whitespace())
+                                        .collect::<String>();
+                                    Some((nome, oab))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let principal = PRINCIPAL_SEP_RE
+                        .as_ref()
+                        .and_then(|re| re.find(&lado))
+                        .map(|m| &lado[..m.start()])
+                        .unwrap_or(&lado)
+                        .trim();
+                    let principal = principal.trim_start_matches(|c: char| {
+                        !(c.is_alphanumeric() || c == '_' || ('\u{00C0}'..='\u{00FF}').contains(&c))
+                    });
+                    parties.push(EprocParty {
+                        role: if default_pole == "ACTIVE" {
+                            "AUTOR".to_string()
+                        } else {
+                            "RÉU".to_string()
+                        },
+                        name: principal.trim().to_string(),
+                        pole: default_pole.to_string(),
+                        document_number: documento,
+                        oab: None,
+                    });
+                    for (nome, oab) in lawyers {
+                        parties.push(EprocParty {
+                            role: "ADVOGADO".to_string(),
+                            name: nome,
+                            pole: "ATTORNEY".to_string(),
+                            document_number: None,
+                            oab: Some(oab),
+                        });
+                    }
+                }
+            }
+        }
+        if !parties.is_empty() {
+            return parties;
+        }
+    }
+
+    // Fallback genérico para variações de tabela eproc.
+    let tabelas: Vec<String> = {
+        let infra: Vec<String> = Regex::new(
+            r#"(?is)<table[^>]*class=["'][^"']*infraTable[^"']*["'][^>]*>[\s\S]*?</table>"#,
+        )
+        .ok()
+        .map(|re| re.find_iter(html).map(|m| m.as_str().to_string()).collect())
+        .unwrap_or_default();
+        if !infra.is_empty() {
+            infra
+        } else {
+            Regex::new(r"(?is)<table[^>]*>[\s\S]*?</table>")
+                .ok()
+                .map(|re| re.find_iter(html).map(|m| m.as_str().to_string()).collect())
+                .unwrap_or_default()
+        }
+    };
+    let marcador_tabela = Regex::new(r"(?i)Partes|Polo|Autor|Réu|Exequente|Executado").ok();
+    let tr_re = Regex::new(r"(?is)<tr[^>]*>[\s\S]*?</tr>").ok();
+    let td_re = Regex::new(r"(?is)<td[^>]*>[\s\S]*?</td>").ok();
+    let (Some(marcador_tabela), Some(tr_re), Some(td_re)) = (marcador_tabela, tr_re, td_re) else {
+        return parties;
+    };
+    for tabela in tabelas {
+        if !marcador_tabela.is_match(&tabela) {
+            continue;
+        }
+        for tr in tr_re.find_iter(&tabela).map(|m| m.as_str()) {
+            if tr.contains("<th") && !tr.contains("<td") {
+                continue;
+            }
+            let cells: Vec<String> = td_re
+                .find_iter(tr)
+                .map(|m| clean_text_eproc(m.as_str()))
+                .collect();
+            if cells.len() < 2 {
+                continue;
+            }
+            let role_raw = cells[0].clone();
+            let name_raw = cells[1].clone();
+            if name_raw.is_empty()
+                || name_raw.to_lowercase().contains("nenhum")
+                || name_raw.to_lowercase().contains("não informado")
+                || name_raw.to_lowercase().contains("nao informado")
+            {
+                continue;
+            }
+            let pole = {
+                let minusculo = role_raw.to_lowercase();
+                if minusculo.contains("autor")
+                    || minusculo.contains("exequente")
+                    || minusculo.contains("requerente")
+                    || minusculo.contains("embargante")
+                    || minusculo.contains("impetrante")
+                    || minusculo.contains("apelante")
+                {
+                    "ACTIVE".to_string()
+                } else if minusculo.contains("réu")
+                    || minusculo.contains("reu")
+                    || minusculo.contains("executado")
+                    || minusculo.contains("requerido")
+                    || minusculo.contains("embargado")
+                    || minusculo.contains("impetrado")
+                    || minusculo.contains("apelado")
+                {
+                    "PASSIVE".to_string()
+                } else if minusculo.contains("advogado") || minusculo.contains("procurador") {
+                    "ATTORNEY".to_string()
+                } else {
+                    "OTHER".to_string()
+                }
+            };
+            let documento = extrair_documento(&name_raw);
+            let oab_matches = OAB_GENERIC_RE
+                .as_ref()
+                .and_then(|re| re.captures(&name_raw))
+                .or_else(|| {
+                    OAB_GENERIC_RE
+                        .as_ref()
+                        .and_then(|re| cells.get(2).and_then(|c| re.captures(c)))
+                });
+            let oab = oab_matches.and_then(|c| {
+                let uf = c.get(1)?.as_str().to_uppercase();
+                let numero = c.get(2)?.as_str();
+                Some(format!("{uf}{numero}"))
+            });
+            let nome_limpo = documento
+                .as_deref()
+                .map(|doc| name_raw.replace(doc, ""))
+                .unwrap_or(name_raw);
+            parties.push(EprocParty {
+                role: role_raw,
+                name: clean_text_eproc(&nome_limpo),
+                pole,
+                document_number: documento,
+                oab,
+            });
+        }
+    }
+    parties
+}
+
+/// Documento anexado a um movimento ou listado na página.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EprocMovementDocument {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub title: String,
+}
+
+/// Movimento processual eproc normalizado.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EprocMovement {
+    pub sequence: u32,
+    pub raw_date: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occurred_at: Option<String>,
+    pub description: String,
+    pub user: String,
+    pub documents: Vec<EprocMovementDocument>,
+}
+
+fn parse_br_date_to_iso_eproc(date_str: &str) -> Option<String> {
+    // A data pode vir com texto ao redor; procura o primeiro DD/MM/AAAA.
+    let re = Regex::new(r"(\d{2})/(\d{2})/(\d{4})(?:\s+(\d{2}):(\d{2})(?::(\d{2}))?)?").ok()?;
+    let c = re.captures(date_str)?;
+    let dia = c.get(1)?.as_str();
+    let mes = c.get(2)?.as_str();
+    let ano = c.get(3)?.as_str();
+    let hora = c.get(4).map(|m| m.as_str()).unwrap_or("12");
+    let minuto = c.get(5).map(|m| m.as_str()).unwrap_or("00");
+    let segundo = c.get(6).map(|m| m.as_str()).unwrap_or("00");
+    let data =
+        crate::dates::DateOnly::new(ano.parse().ok()?, mes.parse().ok()?, dia.parse().ok()?)?;
+    Some(format!(
+        "{}T{hora}:{minuto}:{segundo}.000Z",
+        data.to_iso_string()
+    ))
+}
+
+static TOOLTIP_SCRIPT_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?is)if\s*\(window\.carregarTooltip[\s\S]*?\}\s*\}\s*\}").ok());
+static TITLE_TAG_RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r">([^<]+)<").ok());
+static STYLE_OR_SCRIPT_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?is)<script[\s\S]*?</script>").ok());
+
+/// Extrai a linha do tempo de movimentos da tabela `tblEventos` (ou de todas
+/// as linhas da página quando a tabela não é identificada). Ordena por
+/// sequência decrescente.
+pub fn parse_eproc_movements(html: &str) -> Vec<EprocMovement> {
+    if html.trim().is_empty() {
+        return Vec::new();
+    }
+    let tabela_re =
+        Regex::new(r#"(?is)<table[^>]+id=["']tblEventos["'][^>]*>([\s\S]*?)</table>"#).ok();
+    let alvo = tabela_re
+        .as_ref()
+        .and_then(|re| re.captures(html))
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str())
+        .unwrap_or(html);
+    let tr_re = Regex::new(r"(?is)<tr[^>]*>[\s\S]*?</tr>").ok();
+    let td_raw_re = Regex::new(r"(?is)<td[^>]*>([\s\S]*?)</td>").ok();
+    let th_re = Regex::new(r"(?is)<th[^>]*>([\s\S]*?)</th>").ok();
+    let (Some(tr_re), Some(td_raw_re), Some(th_re)) = (tr_re, td_raw_re, th_re) else {
+        return Vec::new();
+    };
+
+    let mut col_docs: Option<usize> = None;
+    let mut col_user: Option<usize> = None;
+    let header_re = Regex::new(r"(?is)<tr[^>]*>[\s\S]*?<th[\s\S]*?</tr>").ok();
+    if let Some(header) = header_re
+        .as_ref()
+        .and_then(|re| re.find(alvo))
+        .map(|m| m.as_str())
+    {
+        let headers: Vec<String> = th_re
+            .captures_iter(header)
+            .filter_map(|c| c.get(1).map(|m| clean_text_eproc(m.as_str())))
+            .collect();
+        for (indice, header_texto) in headers.iter().enumerate() {
+            if header_texto.to_lowercase().contains("documento") {
+                col_docs = Some(indice);
+            } else if header_texto.to_lowercase().contains("usuário")
+                || header_texto.to_lowercase().contains("usuario")
+            {
+                col_user = Some(indice);
+            }
+        }
+    }
+
+    let link_re =
+        Regex::new(r#"(?is)<a[^>]+href=["']([^"']*(?:documento|anexo|download|processo_documento|acessar_documento)[^"']*)["'][^>]*>([\s\S]*?)</a>"#).ok();
+    let href_re = Regex::new(r#"(?is)href=["']([^"']+)["']"#).ok();
+    let seq_re = Regex::new(r"^\d+").ok();
+
+    let mut movements: Vec<EprocMovement> = Vec::new();
+    for tr in tr_re.find_iter(alvo).map(|m| m.as_str()) {
+        if tr.contains("<th") && !tr.contains("<td") {
+            continue;
+        }
+        let raw_cells: Vec<&str> = td_raw_re
+            .captures_iter(tr)
+            .filter_map(|c| c.get(1).map(|m| m.as_str()))
+            .collect();
+        if raw_cells.len() < 3 {
+            continue;
+        }
+        let cells: Vec<String> = raw_cells
+            .iter()
+            .map(|cell| clean_text_eproc(cell))
+            .collect();
+        let Some(seq_casamento) = seq_re.as_ref().and_then(|re| re.find(&cells[0])) else {
+            continue;
+        };
+        let Ok(sequence) = seq_casamento.as_str().parse::<u32>() else {
+            continue;
+        };
+        let raw_date = cells[1].clone();
+        let occurred_at = parse_br_date_to_iso_eproc(&raw_date);
+
+        let mut desc_raw = raw_cells[2].to_string();
+        if let Some(re) = STYLE_OR_SCRIPT_RE.as_ref() {
+            desc_raw = re.replace_all(&desc_raw, " ").into_owned();
+        }
+        if let Some(re) = TOOLTIP_SCRIPT_RE.as_ref() {
+            desc_raw = re.replace_all(&desc_raw, " ").into_owned();
+        }
+        let description = clean_text_eproc(&desc_raw);
+        let user = col_user
+            .and_then(|indice| cells.get(indice).cloned())
+            .unwrap_or_else(|| cells.get(3).cloned().unwrap_or_default());
+
+        let mut documents: Vec<EprocMovementDocument> = Vec::new();
+        if let (Some(link_re), Some(href_re)) = (link_re.as_ref(), href_re.as_ref()) {
+            for a in link_re.find_iter(tr).map(|m| m.as_str()) {
+                let Some(href) = href_re
+                    .captures(a)
+                    .and_then(|c| c.get(1))
+                    .map(|m| m.as_str().replace("&amp;", "&"))
+                else {
+                    continue;
+                };
+                let titulo = TITLE_TAG_RE
+                    .as_ref()
+                    .and_then(|re| re.captures(a))
+                    .and_then(|c| c.get(1))
+                    .map(|m| clean_text_eproc(m.as_str()))
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or_else(|| "Documento".to_string());
+                documents.push(EprocMovementDocument {
+                    url: Some(href),
+                    title: titulo,
+                });
+            }
+        }
+        if documents.is_empty() {
+            if let Some(indice) = col_docs {
+                if let Some(codigo) = cells.get(indice) {
+                    let codigo = codigo.trim();
+                    if !codigo.is_empty()
+                        && codigo.chars().count() <= 30
+                        && !codigo.to_lowercase().contains("nenhum")
+                    {
+                        documents.push(EprocMovementDocument {
+                            url: None,
+                            title: codigo.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        movements.push(EprocMovement {
+            sequence,
+            raw_date,
+            occurred_at,
+            description,
+            user,
+            documents,
+        });
+    }
+    movements.sort_by_key(|m| std::cmp::Reverse(m.sequence));
+    movements
+}
+
+/// Disponibilidade de um documento listado publicamente.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EprocDocumentAvailability {
+    Available,
+    Restricted,
+}
+
+impl EprocDocumentAvailability {
+    /// Código estável (`available`/`restricted`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Available => "available",
+            Self::Restricted => "restricted",
+        }
+    }
+}
+
+/// Documento/metadado da página eproc.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EprocDocument {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub access_url: Option<String>,
+    pub availability: EprocDocumentAvailability,
+}
+
+/// Extrai os metadados de documentos (links `acessar_documento` etc. ou
+/// códigos em células como `INIC1`).
+pub fn parse_eproc_documents(html: &str) -> Vec<EprocDocument> {
+    if html.trim().is_empty() {
+        return Vec::new();
+    }
+    let link_re =
+        Regex::new(r#"(?is)<a[^>]+href=["']([^"']*(?:acao=acessar_documento|acao=processo_documento|acao=arvore_documento|id_documento=|num_documento=|download)[^"']*)["'][^>]*>([\s\S]*?)</a>"#).ok();
+    let href_re = Regex::new(r#"(?is)href=["']([^"']+)["']"#).ok();
+    let id_re = Regex::new(r"(?i)[?&](?:id_documento|num_documento|doc|id)=([a-zA-Z0-9_-]+)").ok();
+    let pdf_re = Regex::new(r"(?i)\.pdf\b|tipo=pdf").ok();
+    let restricted_re = Regex::new(r"(?i)sigilo|restrito|bloqueado").ok();
+    let tree_re = Regex::new(r"(?i)arvore_documento_listar").ok();
+    let doc_param_re = Regex::new(r"(?i)[?&]doc=").ok();
+
+    let mut documents: Vec<EprocDocument> = Vec::new();
+    let mut vistos: BTreeSet<String> = BTreeSet::new();
+    if let (Some(link_re), Some(href_re)) = (link_re.as_ref(), href_re.as_ref()) {
+        for a_tag in link_re.find_iter(html).map(|m| m.as_str()) {
+            let Some(href) = href_re
+                .captures(a_tag)
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().replace("&amp;", "&"))
+            else {
+                continue;
+            };
+            if tree_re
+                .as_ref()
+                .map(|re| re.is_match(&href))
+                .unwrap_or(false)
+                && !doc_param_re
+                    .as_ref()
+                    .map(|re| re.is_match(&href))
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            let titulo = clean_text_eproc(a_tag);
+            let title = if titulo.is_empty() {
+                "Documento".to_string()
+            } else {
+                titulo
+            };
+            let doc_id = id_re
+                .as_ref()
+                .and_then(|re| re.captures(&href))
+                .and_then(|c| c.get(1))
+                .map(|m| m.as_str().to_string());
+            if let Some(id) = &doc_id {
+                if !vistos.insert(id.clone()) {
+                    continue;
+                }
+            }
+            let is_pdf = pdf_re
+                .as_ref()
+                .map(|re| re.is_match(&href))
+                .unwrap_or(false)
+                || pdf_re
+                    .as_ref()
+                    .map(|re| re.is_match(&title))
+                    .unwrap_or(false);
+            let restrito = restricted_re
+                .as_ref()
+                .map(|re| re.is_match(a_tag))
+                .unwrap_or(false);
+            documents.push(EprocDocument {
+                id: doc_id.unwrap_or_else(|| format!("doc_{}", documents.len() + 1)),
+                title,
+                kind: if is_pdf {
+                    "PDF".to_string()
+                } else {
+                    "ANEXO".to_string()
+                },
+                access_url: Some(href),
+                availability: if restrito {
+                    EprocDocumentAvailability::Restricted
+                } else {
+                    EprocDocumentAvailability::Available
+                },
+            });
+        }
+    }
+
+    if documents.is_empty() {
+        if let Ok(badges_re) = Regex::new(r"(?is)<td>\s*([A-Z]{3,8}\d{1,4})\s*</td>") {
+            let code_re = Regex::new(r">\s*([A-Z0-9_-]{3,20})\s*<").ok();
+            for badge in badges_re.find_iter(html).map(|m| m.as_str()) {
+                let Some(codigo) = code_re
+                    .as_ref()
+                    .and_then(|re| re.captures(badge))
+                    .and_then(|c| c.get(1))
+                    .map(|m| m.as_str().to_string())
+                else {
+                    continue;
+                };
+                if ["CPF", "CNPJ", "OAB", "SIM", "NAO", "NÃO"]
+                    .iter()
+                    .any(|inv| codigo.eq_ignore_ascii_case(inv))
+                {
+                    continue;
+                }
+                if vistos.insert(codigo.clone()) {
+                    documents.push(EprocDocument {
+                        id: codigo.clone(),
+                        title: codigo,
+                        kind: "ANEXO".to_string(),
+                        access_url: None,
+                        availability: EprocDocumentAvailability::Available,
+                    });
+                }
+            }
+        }
+    }
+    documents
+}
+
+// ---------------------------------------------------------------------
+// Interpretação da resposta e cliente abstrato
+// ---------------------------------------------------------------------
+
+/// Redação estrutural de segredos eproc em JSON (remove campos equivalentes a
+/// `accessKey`/`chaveAcesso` em qualquer profundidade, até 40 níveis).
+pub fn redact_eproc_secrets(value: &Value) -> Value {
+    fn limpar(valor: &Value, profundidade: usize) -> Value {
+        if profundidade > 40 {
+            return valor.clone();
+        }
+        match valor {
+            Value::Array(itens) => Value::Array(
+                itens
+                    .iter()
+                    .map(|item| limpar(item, profundidade + 1))
+                    .collect(),
+            ),
+            Value::Object(mapa) => {
+                let mut limpo = serde_json::Map::new();
+                for (chave, valor) in mapa {
+                    if chave.eq_ignore_ascii_case("accessKey")
+                        || chave.eq_ignore_ascii_case("chaveAcesso")
+                        || chave.eq_ignore_ascii_case("chaveAcessoProcesso")
+                        || chave.eq_ignore_ascii_case("processAccessKey")
+                    {
+                        continue;
+                    }
+                    limpo.insert(chave.clone(), limpar(valor, profundidade + 1));
+                }
+                Value::Object(limpo)
+            }
+            outro => outro.clone(),
+        }
+    }
+    limpar(value, 0)
+}
+
+/// Resposta de consulta pública confirmada (sem chave de acesso).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EprocKeySearchResponse {
+    pub cnj: String,
+    pub metadata: EprocCaseDetails,
+    pub parties: Vec<EprocParty>,
+    pub movements: Vec<EprocMovement>,
+    pub documents: Vec<EprocDocument>,
+    pub structure: EprocSearchStructure,
+}
+
+/// Contadores de reconhecimento semântico da resposta.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EprocSearchStructure {
+    pub cover_recognized: bool,
+    pub events_recognized: bool,
+    pub party_count: usize,
+    pub movement_count: usize,
+    pub document_count: usize,
+}
+
+/// Interpreta a resposta bruta do portal. HTTP 200 não é sucesso por si: só
+/// confirma quando a estrutura é reconhecida, o CNJ retornado é idêntico ao
+/// solicitado e não há marcador de bloqueio/restrição.
+pub fn interpret_eproc_key_search_response(
+    html: &str,
+    requested_cnj: &str,
+    status: u16,
+) -> Result<EprocKeySearchResponse, EprocSearchFailure> {
+    let solicitado = clean_cnj(requested_cnj);
+    if html.trim().is_empty() {
+        return Err(match status {
+            429 => EprocSearchFailure::new(
+                EprocSearchFailureReason::RateLimited,
+                "O portal indicou limite de consultas (HTTP 429).",
+            ),
+            401 | 407 => EprocSearchFailure::new(
+                EprocSearchFailureReason::AuthRequired,
+                format!("O portal exigiu autenticação (HTTP {status})."),
+            ),
+            500.. => EprocSearchFailure::new(
+                EprocSearchFailureReason::PortalUnavailable,
+                format!("O portal respondeu com erro HTTP {status}."),
+            ),
+            _ => EprocSearchFailure::new(
+                EprocSearchFailureReason::ParseError,
+                "Resposta vazia ou ilegível da consulta pública.",
+            ),
+        });
+    }
+    if let Some((reason, error)) = classify_eproc_key_search_failure(html) {
+        return Err(EprocSearchFailure::new(reason, error));
+    }
+    match status {
+        429 => {
+            return Err(EprocSearchFailure::new(
+                EprocSearchFailureReason::RateLimited,
+                "O portal indicou limite de consultas (HTTP 429).",
+            ))
+        }
+        401 | 407 => {
+            return Err(EprocSearchFailure::new(
+                EprocSearchFailureReason::AuthRequired,
+                format!("O portal exigiu autenticação (HTTP {status})."),
+            ))
+        }
+        404 => {
+            return Err(EprocSearchFailure::new(
+                EprocSearchFailureReason::PortalUnavailable,
+                "Endpoint de consulta pública indisponível (HTTP 404).",
+            ))
+        }
+        500.. => {
+            return Err(EprocSearchFailure::new(
+                EprocSearchFailureReason::PortalUnavailable,
+                format!("O portal respondeu com erro HTTP {status}."),
+            ))
+        }
+        _ => {}
+    }
+
+    let metadata = parse_eproc_case_details(html);
+    let parties = parse_eproc_parties(html);
+    let movements = parse_eproc_movements(html);
+    let documents = parse_eproc_documents(html);
+    let returned_cnj = clean_cnj(&metadata.cnj);
+    let structure_recognized = !parties.is_empty()
+        || !movements.is_empty()
+        || STRUCTURE_RE
+            .as_ref()
+            .map(|re| re.is_match(html))
+            .unwrap_or(false);
+
+    if RESTRICTION_RE
+        .as_ref()
+        .map(|re| re.is_match(html))
+        .unwrap_or(false)
+    {
+        let has_open_document = documents
+            .iter()
+            .any(|doc| doc.availability == EprocDocumentAvailability::Available);
+        if !has_open_document && movements.is_empty() {
+            return Err(EprocSearchFailure::new(
+                EprocSearchFailureReason::DocumentRestricted,
+                "Processo ou documentos restritos na consulta pública.",
+            ));
+        }
+    }
+
+    if returned_cnj.is_empty() && !structure_recognized {
+        return Err(EprocSearchFailure::new(
+            EprocSearchFailureReason::ParseError,
+            "Estrutura da consulta pública não reconhecida.",
+        ));
+    }
+    if returned_cnj.is_empty() {
+        return Err(EprocSearchFailure::new(
+            EprocSearchFailureReason::ParseError,
+            "A resposta não identifica o número do processo (CNJ).",
+        ));
+    }
+    if returned_cnj != solicitado {
+        return Err(EprocSearchFailure::new(
+            EprocSearchFailureReason::ParseError,
+            format!(
+                "CNJ divergente: a resposta pertence a {}, não ao processo solicitado.",
+                format_cnj(&returned_cnj)
+            ),
+        ));
+    }
+
+    let structure = EprocSearchStructure {
+        cover_recognized: structure_recognized || !returned_cnj.is_empty(),
+        events_recognized: !movements.is_empty(),
+        party_count: parties.len(),
+        movement_count: movements.len(),
+        document_count: documents.len(),
+    };
+    Ok(EprocKeySearchResponse {
+        cnj: returned_cnj,
+        metadata,
+        parties,
+        movements,
+        documents,
+        structure,
+    })
+}
+
+/// Validação semântica da resposta de sucesso (contadores/proveniência).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EprocSearchProvenance {
+    pub portal_id: String,
+    pub court: String,
+    pub level: u8,
+    pub base_url: String,
+    pub public_search_path: String,
+    pub transport: String,
+    pub assisted: bool,
+    pub final_url: String,
+    pub redirects: u32,
+    pub validation: EprocSearchValidation,
+}
+
+/// Validação registrada na proveniência (sem segredo).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EprocSearchValidation {
+    pub cnj_matched: bool,
+    pub cover_recognized: bool,
+    pub events_recognized: bool,
+    pub party_count: usize,
+    pub movement_count: usize,
+    pub document_count: usize,
+}
+
+/// Resultado de sucesso da consulta pública por chave.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EprocPublicSearchResult {
+    pub portal_id: String,
+    pub cnj: String,
+    pub source: String,
+    pub collected_at: String,
+    pub metadata: EprocCaseDetails,
+    pub parties: Vec<EprocParty>,
+    pub movements: Vec<EprocMovement>,
+    pub documents: Vec<EprocDocument>,
+    pub provenance: EprocSearchProvenance,
+}
+
+/// Fonte declarada no resultado de consulta pública.
+pub const EPROC_PUBLIC_SEARCH_SOURCE: &str = "EPROC_PUBLIC_KEY";
+
+fn transport_failure_reason(code: TransportErrorCode) -> EprocSearchFailureReason {
+    match code {
+        TransportErrorCode::Timeout
+        | TransportErrorCode::NetworkError
+        | TransportErrorCode::ResponseTooLarge
+        | TransportErrorCode::TransportError => EprocSearchFailureReason::PortalUnavailable,
+        TransportErrorCode::InvalidUrl
+        | TransportErrorCode::InsecureTransport
+        | TransportErrorCode::HostNotAllowed
+        | TransportErrorCode::RedirectBlocked
+        | TransportErrorCode::RedirectInvalid
+        | TransportErrorCode::TooManyRedirects => EprocSearchFailureReason::Unsupported,
+    }
+}
+
+fn fail_sanitized(
+    reason: EprocSearchFailureReason,
+    mensagem: impl Into<String>,
+    portal_id: Option<&str>,
+    cnj: Option<&str>,
+    segredos: &[&str],
+) -> EprocSearchFailure {
+    EprocSearchFailure::new(reason, mensagem)
+        .with_context(portal_id, cnj)
+        .with_redaction(segredos)
+}
+
+/// Executa a consulta pública por chave em dois passos sobre o [`HttpClient`]
+/// injetado: `GET` da página do formulário, detecção de CAPTCHA (encerra sem
+/// POST) e `POST` do formulário com `Referer`. Não há cliente TLS concreto
+/// neste crate e nenhum teste acessa a rede.
+///
+/// A chave de acesso entra apenas em memória; o resultado e qualquer falha
+/// passam por redação por valor exato.
+pub fn search_eproc_public_key(
+    client: &dyn HttpClient,
+    portal_id: &str,
+    cnj: &str,
+    access_key: &str,
+    collected_at: &str,
+) -> Result<EprocPublicSearchResult, Box<EprocSearchFailure>> {
+    let digitos = clean_cnj(cnj);
+    if digitos.len() != 20 || !is_valid_cnj(&digitos) {
+        return Err(EprocSearchFailure::new(
+            EprocSearchFailureReason::Unsupported,
+            "Número de processo (CNJ) inválido para consulta pública.",
+        )
+        .with_error_code("INVALID_CNJ")
+        .boxed());
+    }
+    let Some(portal) = get_eproc_portal(portal_id) else {
+        return Err(EprocSearchFailure::new(
+            EprocSearchFailureReason::Unsupported,
+            "Portal eproc desconhecido ou não registrado para consulta pública.",
+        )
+        .with_context(None, Some(&digitos))
+        .with_error_code("UNKNOWN_PORTAL")
+        .boxed());
+    };
+    if portal.public_search_path.trim().is_empty() {
+        return Err(EprocSearchFailure::new(
+            EprocSearchFailureReason::Unsupported,
+            "Portal eproc sem caminho de consulta pública declarado.",
+        )
+        .with_context(Some(portal.id), Some(&digitos))
+        .with_error_code("NO_PUBLIC_SEARCH_PATH")
+        .boxed());
+    }
+    let secret = access_key.trim();
+    if secret.is_empty() {
+        return Err(EprocSearchFailure::new(
+            EprocSearchFailureReason::AuthRequired,
+            "Chave de acesso não informada para a consulta pública.",
+        )
+        .with_context(Some(portal.id), Some(&digitos))
+        .with_error_code("MISSING_ACCESS_KEY")
+        .boxed());
+    }
+    let segredos = [secret];
+    let form_request = match build_eproc_public_key_form_request(portal) {
+        Ok(req) => req.with_secret(secret),
+        Err(_) => {
+            return Err(fail_sanitized(
+                EprocSearchFailureReason::Unsupported,
+                "Não foi possível montar a consulta pública por chave para este portal.",
+                Some(portal.id),
+                Some(&digitos),
+                &segredos,
+            )
+            .with_error_code("INVALID_FORM_REQUEST")
+            .boxed())
+        }
+    };
+
+    let form_response = match client.execute(&form_request) {
+        Ok(resp) => resp,
+        Err(erro) => {
+            let reason = transport_failure_reason(erro.codigo);
+            return Err(
+                EprocSearchFailure::new(reason, erro.mensagem.replace(secret, "***"))
+                    .with_context(Some(portal.id), Some(&digitos))
+                    .with_error_code(erro.codigo.as_str())
+                    .with_redaction(&segredos)
+                    .boxed(),
+            );
+        }
+    };
+
+    if let Some(captcha) = detect_eproc_captcha(&form_response.body) {
+        return Err(EprocSearchFailure::new(
+            EprocSearchFailureReason::CaptchaRequired,
+            "O portal exige verificação por CAPTCHA; a consulta automática não prossegue sem intervenção humana.",
+        )
+        .with_context(Some(portal.id), Some(&digitos))
+        .with_error_code("CAPTCHA_REQUIRED")
+        .with_captcha(captcha)
+        .boxed());
+    }
+
+    let form = parse_eproc_public_key_form(&form_response.body, portal.base_url);
+    let mut source_response = form_response;
+    if let Some(form) = form {
+        let search_request =
+            match build_eproc_public_key_search_request(portal, &digitos, secret, Some(&form)) {
+                Ok(req) => req.with_header("Referer", form_request.url.clone()),
+                Err(_) => return Err(fail_sanitized(
+                    EprocSearchFailureReason::Unsupported,
+                    "Não foi possível montar a requisição de consulta pública para este portal.",
+                    Some(portal.id),
+                    Some(&digitos),
+                    &segredos,
+                )
+                .with_error_code("INVALID_SEARCH_REQUEST")
+                .boxed()),
+            };
+        match client.execute(&search_request) {
+            Ok(resp) => source_response = resp,
+            Err(erro) => {
+                let reason = transport_failure_reason(erro.codigo);
+                return Err(
+                    EprocSearchFailure::new(reason, erro.mensagem.replace(secret, "***"))
+                        .with_context(Some(portal.id), Some(&digitos))
+                        .with_error_code(erro.codigo.as_str())
+                        .with_redaction(&segredos)
+                        .boxed(),
+                );
+            }
+        }
+    }
+
+    let interpretacao = match interpret_eproc_key_search_response(
+        &source_response.body,
+        &digitos,
+        source_response.status,
+    ) {
+        Ok(resp) => resp,
+        Err(mut falha) => {
+            falha.portal_id = Some(portal.id.to_string());
+            falha.cnj = Some(digitos.clone());
+            return Err(falha.with_redaction(&segredos).boxed());
+        }
+    };
+
+    let final_url = redact_secrets(
+        source_response
+            .final_url
+            .as_deref()
+            .unwrap_or(&form_request.url),
+        &segredos,
+    );
+    let provenance = EprocSearchProvenance {
+        portal_id: portal.id.to_string(),
+        court: portal.court.to_string(),
+        level: portal.level,
+        base_url: portal.base_url.to_string(),
+        public_search_path: portal.public_search_path.to_string(),
+        transport: client.transport_id().to_string(),
+        assisted: false,
+        final_url,
+        redirects: source_response.hops,
+        validation: EprocSearchValidation {
+            cnj_matched: true,
+            cover_recognized: interpretacao.structure.cover_recognized,
+            events_recognized: interpretacao.structure.events_recognized,
+            party_count: interpretacao.structure.party_count,
+            movement_count: interpretacao.structure.movement_count,
+            document_count: interpretacao.structure.document_count,
+        },
+    };
+    Ok(EprocPublicSearchResult {
+        portal_id: portal.id.to_string(),
+        cnj: interpretacao.cnj,
+        source: EPROC_PUBLIC_SEARCH_SOURCE.to_string(),
+        collected_at: collected_at.to_string(),
+        metadata: interpretacao.metadata,
+        parties: interpretacao.parties,
+        movements: interpretacao.movements,
+        documents: interpretacao.documents,
+        provenance,
+    })
+}
+
+/// Atalho: `HttpClient` concreto que só aceita requisições `GET`/`POST`
+/// (todos os builders deste crate). O método `execute` é responsabilidade da
+/// integração de transporte; não há implementação de rede aqui.
+pub fn is_read_only_eproc_request(request: &HttpRequest) -> bool {
+    matches!(request.method, HttpMethod::Get | HttpMethod::Post)
+        && validate_https_url_against_allowlist(
+            &request.url,
+            &normalize_allowlist(&[request_url_host(&request.url)]),
+        )
+        .is_ok()
+}
+
+fn request_url_host(url: &str) -> String {
+    parse_url(url).map(|u| u.host).unwrap_or_default()
+}
+
+// ---------------------------------------------------------------------
+// Testes (fixtures sintéticas inline; integração lê tests/fixtures)
+// ---------------------------------------------------------------------
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use crate::http::{HttpClient, HttpResponse, TransportError, TransportErrorCode};
+    use std::cell::RefCell;
+
+    const CNJ: &str = "5000001-79.2026.8.21.0016";
+    const CNJ_DIGITS: &str = "50000017920268210016";
+    const RAW_KEY: &str = "CHAVE-SINTETICA-TESTE-0001";
+    const PORTAL_ID: &str = "tjrs-eproc-1g";
+
+    const FORM_PLAIN: &str = r#"<!DOCTYPE html>
+<html><body>
+<form id="frmConsultaPublica" method="post" action="controlador.php?acao=processo_consulta_publica_chave%2Fconsultar&amp;acao_origem=processo_consulta_publica_chave%2Fconsultar&amp;acao_retorno=">
+<input type="hidden" id="hdnInfraCaptcha" name="hdnInfraCaptcha" value="0" />
+<input type="hidden" id="hdnInfraPrefixoCookie" name="hdnInfraPrefixoCookie" value="TRF4_Eproc_" />
+<input type="text" id="txtNumProcesso" name="txtNumProcesso" value="" />
+<input type="number" id="txtNumChaveDocumento" name="txtNumChaveDocumento" value="" />
+<button type="submit" id="btnConsultar" name="btnConsultar" value="Consultar">Consultar</button>
+</form></body></html>"#;
+
+    const FORM_CAPTCHA_IMAGE: &str = r#"<form method="post" action="controlador.php?acao=x">
+<div id="divInfraCaptcha"><img src="data:image/png;base64,AAAA" /><input type="text" id="txtInfraCaptcha" name="txtInfraCaptcha" /></div>
+<input type="text" name="txtNumProcesso" value="" />
+<input type="text" name="txtNumChaveDocumento" value="" />
+</form>"#;
+
+    const RESP_OK: &str = r#"<!doctype html>
+<html><head><meta charset="utf-8"><title>Consulta Pública de Processos — eproc</title></head>
+<body>
+<h1>Consulta Pública de Processos</h1>
+<table class="infraTable">
+<tr><th>Classe</th><td id="txtClasse">PROCEDIMENTO COMUM CÍVEL</td></tr>
+<tr><th>Competência</th><td id="txtCompetencia">CÍVEL</td></tr>
+<tr><th>Data de autuação</th><td id="txtAutuacao">10/02/2026</td></tr>
+<tr><th>Órgão Julgador</th><td id="txtOrgaoJulgador">1ª Vara Cível da Comarca Teste</td></tr>
+<tr><th>Juiz(a)</th><td id="txtMagistrado">Magistrado Teste</td></tr>
+<tr><th>Situação</th><td id="txtSituacao">ATIVO</td></tr>
+<tr><th>Valor da Causa</th><td>R$ 75.000,00</td></tr>
+</table>
+<p>Número do processo: 5000001-79.2026.8.21.0016</p>
+<table id="tblPartesERepresentantes">
+<tr><th>Polo Ativo</th><th>Polo Passivo</th></tr>
+<tr>
+<td>CLIENTE TESTE (000.000.000-00) ADVOGADA TESTE RS000000 Tipo de Usuário: ADVOGADO</td>
+<td>EMPRESA TESTE S/A (00.000.000/0001-00) ADVOGADO TESTE RS000001 Tipo de Usuário: ADVOGADO</td>
+</tr>
+</table>
+<table id="tblEventos">
+<tr><th>Seq.</th><th>Data</th><th>Evento</th><th>Usuário</th><th>Documento</th></tr>
+<tr><td>3</td><td>15/09/2026 14:30</td><td>Juntada de petição</td><td>Servidor Teste</td><td><a href="externo_controlador.php?acao=acessar_documento&amp;id_documento=1002">PET2</a></td></tr>
+<tr><td>2</td><td>01/03/2026 09:15</td><td>Despacho inicial</td><td>Magistrado Teste</td><td><a href="externo_controlador.php?acao=acessar_documento&amp;id_documento=1001">DEC1</a></td></tr>
+<tr><td>1</td><td>10/02/2026 16:00</td><td>Distribuição</td><td>Sistema</td><td><a href="externo_controlador.php?acao=acessar_documento&amp;id_documento=1000">INIC1</a></td></tr>
+</table>
+</body></html>"#;
+
+    struct FakeTransport {
+        responses: Vec<HttpResponse>,
+        calls: RefCell<Vec<HttpRequest>>,
+    }
+
+    impl FakeTransport {
+        fn new(responses: Vec<HttpResponse>) -> Self {
+            Self {
+                responses,
+                calls: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl HttpClient for FakeTransport {
+        fn execute(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+            self.calls.borrow_mut().push(request.clone());
+            let indice = self.calls.borrow().len() - 1;
+            Ok(self.responses.get(indice).cloned().unwrap_or_else(|| {
+                self.responses
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| HttpResponse::new(200, ""))
+            }))
+        }
+    }
+
+    fn resposta_ok() -> HttpResponse {
+        let mut resp = HttpResponse::new(200, RESP_OK);
+        resp.final_url = Some(
+            "https://eproc1g.tjrs.jus.br/eproc/externo_controlador.php?acao=processo_consulta_publica"
+                .to_string(),
+        );
+        resp
+    }
+
+    #[test]
+    fn registro_de_portais_e_aliases() {
+        assert_eq!(EPROC_PORTALS.len(), 21);
+        assert_eq!(
+            normalize_eproc_portal_id("eproc-tjrs-1g").as_deref(),
+            Some("tjrs-eproc-1g")
+        );
+        assert_eq!(normalize_eproc_portal_id(" inexistente "), None);
+        let tjrs = get_eproc_portal("tjrs-eproc-1g").unwrap();
+        assert_eq!(tjrs.court, "TJRS");
+        assert_eq!(tjrs.public_captcha, "image");
+        assert!(tjrs.live_sync_verified);
+        assert!(tjrs.public_key_supported());
+        assert_eq!(get_eproc_portal("tjsp-eproc-1g").unwrap().status, "partial");
+        assert!(!get_eproc_portal("tjsp-eproc-1g")
+            .unwrap()
+            .public_key_supported());
+        let candidatos = portals_for_cnj(CNJ);
+        assert_eq!(
+            candidatos.iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec!["tjrs-eproc-1g", "tjrs-eproc-2g"]
+        );
+        assert!(portals_for_cnj("123").is_empty());
+    }
+
+    #[test]
+    fn formulario_captcha_e_requisicoes() {
+        let portal = get_eproc_portal(PORTAL_ID).unwrap();
+        let form_req = build_eproc_public_key_form_request(portal).unwrap();
+        assert_eq!(form_req.method, HttpMethod::Get);
+        assert_eq!(
+            form_req.url,
+            "https://eproc1g.tjrs.jus.br/eproc/externo_controlador.php?acao=processo_consulta_publica_chave/consultar"
+        );
+        let form = parse_eproc_public_key_form(FORM_PLAIN, portal.base_url).unwrap();
+        assert_eq!(
+            form.action,
+            "https://eproc1g.tjrs.jus.br/eproc/controlador.php?acao=processo_consulta_publica_chave%2Fconsultar&acao_origem=processo_consulta_publica_chave%2Fconsultar&acao_retorno="
+        );
+        assert_eq!(form.field("hdnInfraCaptcha"), Some("0"));
+        assert_eq!(form.process_field, "txtNumProcesso");
+        assert_eq!(form.key_field, "txtNumChaveDocumento");
+
+        let search =
+            build_eproc_public_key_search_request(portal, CNJ, RAW_KEY, Some(&form)).unwrap();
+        assert_eq!(search.method, HttpMethod::Post);
+        assert_eq!(search.url, form.action);
+        assert_eq!(search.form_field("txtNumProcesso"), Some(CNJ));
+        assert_eq!(search.form_field("txtNumChaveDocumento"), Some(RAW_KEY));
+        assert_eq!(search.form_field("hdnInfraCaptcha"), Some("0"));
+        let debug = format!("{search:?}");
+        assert!(!debug.contains(RAW_KEY));
+        assert!(debug.contains("***"));
+
+        let fallback = build_eproc_public_key_search_request(portal, CNJ, RAW_KEY, None).unwrap();
+        assert_eq!(
+            fallback.url,
+            "https://eproc1g.tjrs.jus.br/eproc/externo_controlador.php?acao=processo_consulta_publica"
+        );
+        assert_eq!(
+            fallback.form_field("acao"),
+            Some("processo_consulta_publica")
+        );
+        assert_eq!(fallback.form_field("txtNumChaveDocumento"), Some(RAW_KEY));
+
+        let legacy_form =
+            "<form action='/x'><input name='txtNumProcesso'><input name='txtChaveAcesso'></form>";
+        let form_legado =
+            parse_eproc_public_key_form(legacy_form, "https://eproc1g.tjrs.jus.br/eproc/").unwrap();
+        assert_eq!(form_legado.key_field, "txtChaveAcesso");
+        assert!(parse_eproc_public_key_form(
+            "<form action='/x'><input name='outro'></form>",
+            "https://x.test/"
+        )
+        .is_none());
+        assert!(parse_eproc_public_key_form("sem form", "https://x.test/").is_none());
+
+        let turnstile = r#"<div class="cf-turnstile"></div>"#;
+        assert_eq!(
+            detect_eproc_captcha(turnstile),
+            Some(CaptchaType::Turnstile)
+        );
+        let hcaptcha = r#"<div class="h-captcha" data-sitekey="x"></div>"#;
+        assert_eq!(detect_eproc_captcha(hcaptcha), Some(CaptchaType::Hcaptcha));
+        assert_eq!(
+            detect_eproc_captcha(FORM_CAPTCHA_IMAGE),
+            Some(CaptchaType::Image)
+        );
+        assert_eq!(detect_eproc_captcha(FORM_PLAIN), None);
+        assert_eq!(detect_eproc_captcha(""), None);
+    }
+
+    #[test]
+    fn capa_sigilo_partes_movimentos_documentos() {
+        let detalhes = parse_eproc_case_details(RESP_OK);
+        assert_eq!(detalhes.number, CNJ);
+        assert_eq!(detalhes.cnj, CNJ_DIGITS);
+        assert_eq!(detalhes.action_class, "PROCEDIMENTO COMUM CÍVEL");
+        assert_eq!(detalhes.competence, "CÍVEL");
+        assert_eq!(detalhes.distribution_date, "10/02/2026");
+        assert_eq!(detalhes.judicial_unit, "1ª Vara Cível da Comarca Teste");
+        assert_eq!(detalhes.judge, "Magistrado Teste");
+        assert_eq!(detalhes.status, "ATIVO");
+        assert_eq!(detalhes.case_value, "R$ 75.000,00");
+        assert_eq!(detalhes.secrecy_level, 0);
+        assert!(!detalhes.secrecy_explicit);
+
+        let sigilo = r#"<input id="txtNivelSigilo" value="2"><p>Nível de Sigilo: 2</p>"#;
+        let s = extract_process_secrecy(sigilo);
+        assert_eq!(s.level, 2);
+        assert!(s.explicit);
+        assert_eq!(describe_process_secrecy(2), "Segredo de Justiça (Nível 2)");
+        assert_eq!(describe_process_secrecy(0), "");
+        let rotulo_doc = "<p>Sem Sigilo (Nível 0)</p>";
+        assert_eq!(
+            extract_process_secrecy(rotulo_doc),
+            ProcessSecrecy {
+                level: 0,
+                explicit: false
+            }
+        );
+        let gaia = "<p>O Gaia Assistente está indisponível devido ao nível de sigilo deste processo (3)</p>";
+        assert_eq!(extract_process_secrecy(gaia).level, 3);
+
+        assert_eq!(
+            extract_eproc_access_key(r#"<input id="txtChaveProcesso" value="ABC123XYZ" />"#)
+                .as_deref(),
+            Some("ABC123XYZ")
+        );
+        assert_eq!(
+            extract_eproc_access_key(r#"<span id="spnChaveProcesso">987654321012</span>"#)
+                .as_deref(),
+            Some("987654321012")
+        );
+        assert_eq!(
+            extract_eproc_access_key(r#"<div data-chave="chave123456"></div>"#).as_deref(),
+            Some("chave123456")
+        );
+        assert_eq!(
+            extract_eproc_access_key("buscarChaveProcesso('123456789')").as_deref(),
+            Some("123456789")
+        );
+        assert_eq!(
+            extract_eproc_access_key("<p>Chave do Processo: 123456789</p>").as_deref(),
+            Some("123456789")
+        );
+        assert!(extract_eproc_access_key("<p>Chave: processo</p>").is_none());
+
+        let partes = parse_eproc_parties(RESP_OK);
+        assert_eq!(partes.len(), 4);
+        assert_eq!(partes[0].role, "AUTOR");
+        assert_eq!(partes[0].name, "CLIENTE TESTE");
+        assert_eq!(partes[0].document_number.as_deref(), Some("000.000.000-00"));
+        assert_eq!(partes[1].role, "ADVOGADO");
+        assert_eq!(partes[1].name, "ADVOGADA TESTE");
+        assert_eq!(partes[1].oab.as_deref(), Some("RS000000"));
+        assert_eq!(partes[2].role, "RÉU");
+        assert_eq!(partes[2].name, "EMPRESA TESTE S/A");
+        assert_eq!(partes[3].oab.as_deref(), Some("RS000001"));
+
+        let fallback_html = r#"<table class="infraTable"><tr><th>Polo</th><th>Nome</th></tr>
+<tr><td>Autor</td><td>Cliente Teste (000.000.000-00) OAB/RS 000000</td><td>x</td></tr>
+<tr><td>Réu</td><td>Empresa Teste</td><td>y</td></tr></table>"#;
+        let fallback = parse_eproc_parties(fallback_html);
+        assert_eq!(fallback.len(), 2);
+        assert_eq!(fallback[0].pole, "ACTIVE");
+        assert_eq!(fallback[0].oab.as_deref(), Some("RS000000"));
+        assert_eq!(fallback[1].pole, "PASSIVE");
+        assert_eq!(fallback[1].name, "Empresa Teste");
+
+        let movimentos = parse_eproc_movements(RESP_OK);
+        assert_eq!(
+            movimentos.iter().map(|m| m.sequence).collect::<Vec<_>>(),
+            vec![3, 2, 1]
+        );
+        assert_eq!(
+            movimentos[0].occurred_at.as_deref(),
+            Some("2026-09-15T14:30:00.000Z")
+        );
+        assert_eq!(movimentos[0].description, "Juntada de petição");
+        assert_eq!(movimentos[0].user, "Servidor Teste");
+        assert_eq!(movimentos[0].documents.len(), 1);
+        assert_eq!(movimentos[0].documents[0].title, "PET2");
+        assert_eq!(
+            movimentos[0].documents[0].url.as_deref(),
+            Some("externo_controlador.php?acao=acessar_documento&id_documento=1002")
+        );
+
+        let documentos = parse_eproc_documents(RESP_OK);
+        assert_eq!(documentos.len(), 3);
+        assert_eq!(documentos[0].id, "1002");
+        assert_eq!(documentos[0].title, "PET2");
+        assert_eq!(documentos[0].kind, "ANEXO");
+        assert_eq!(
+            documentos[0].availability,
+            EprocDocumentAvailability::Available
+        );
+        let badges = parse_eproc_documents(
+            "<table><tr><td>INIC1</td><td>DEC2</td><td>CPF</td></tr></table>",
+        );
+        assert_eq!(badges.len(), 2);
+        assert_eq!(badges[0].id, "INIC1");
+        assert!(badges[0].access_url.is_none());
+        let pdf =
+            parse_eproc_documents(r#"<a href="download?arquivo=x.pdf&sigilo=1">Petição PDF</a>"#);
+        assert_eq!(pdf.len(), 1);
+        assert_eq!(pdf[0].kind, "PDF");
+        assert_eq!(pdf[0].availability, EprocDocumentAvailability::Restricted);
+    }
+
+    #[test]
+    fn interpretacao_classifica_falhas_e_confirma_sucesso() {
+        let ok = interpret_eproc_key_search_response(RESP_OK, CNJ, 200).unwrap();
+        assert_eq!(ok.cnj, CNJ_DIGITS);
+        assert_eq!(ok.metadata.action_class, "PROCEDIMENTO COMUM CÍVEL");
+        assert_eq!(ok.parties.len(), 4);
+        assert_eq!(ok.movements.len(), 3);
+        assert_eq!(ok.documents.len(), 3);
+        assert!(ok.structure.cover_recognized);
+        assert!(ok.structure.events_recognized);
+
+        let casos: [(&str, EprocSearchFailureReason); 10] = [
+            (
+                "<p>Chave de acesso inválida. Confira a chave informada e tente novamente.</p>",
+                EprocSearchFailureReason::KeyInvalid,
+            ),
+            (
+                "<p>Chave de acesso expirada ou revogada.</p>",
+                EprocSearchFailureReason::KeyExpired,
+            ),
+            (
+                "<p>Processo não encontrado para os dados informados.</p>",
+                EprocSearchFailureReason::NotFound,
+            ),
+            (
+                "<p>Informe os caracteres da imagem.</p>",
+                EprocSearchFailureReason::CaptchaRequired,
+            ),
+            (
+                "<p>Verificação humana necessária.</p>",
+                EprocSearchFailureReason::HumanRequired,
+            ),
+            (
+                "<p>Sua sessão foi encerrada. Por favor, inicie uma nova sessão.</p>",
+                EprocSearchFailureReason::AuthRequired,
+            ),
+            (
+                "<p>Muitas consultas; tente novamente mais tarde.</p>",
+                EprocSearchFailureReason::RateLimited,
+            ),
+            (
+                "<html><body><p>qualquer</p></body></html>",
+                EprocSearchFailureReason::ParseError,
+            ),
+            (
+                "<table class='infraTable'><tr><th>Classe</th><td id='txtClasse'>X</td></tr></table><p>Número do processo: 5000002-64.2026.8.21.0016</p>",
+                EprocSearchFailureReason::ParseError,
+            ),
+            (
+                "<table class='infraTable'><tr><th>Classe</th><td id='txtClasse'>X</td></tr></table><p>Número do processo: 5000001-79.2026.8.21.0016</p><p>Processo em segredo de justiça. Acesso restrito às partes.</p>",
+                EprocSearchFailureReason::DocumentRestricted,
+            ),
+        ];
+        for (html, esperado) in casos {
+            let falha = interpret_eproc_key_search_response(html, CNJ, 200).unwrap_err();
+            assert_eq!(falha.reason, esperado, "html: {html}");
+            assert!(!falha.error.is_empty());
+        }
+        let divergente = interpret_eproc_key_search_response(
+            "<table class='infraTable'><tr><td id='txtClasse'>X</td></tr></table><p>5000002-64.2026.8.21.0016</p>",
+            CNJ,
+            200,
+        )
+        .unwrap_err();
+        assert_eq!(divergente.reason, EprocSearchFailureReason::ParseError);
+        assert!(divergente.error.contains("divergente"));
+        assert!(!divergente.error.contains(RAW_KEY));
+
+        assert_eq!(
+            interpret_eproc_key_search_response("", CNJ, 429)
+                .unwrap_err()
+                .reason,
+            EprocSearchFailureReason::RateLimited
+        );
+        assert_eq!(
+            interpret_eproc_key_search_response("", CNJ, 401)
+                .unwrap_err()
+                .reason,
+            EprocSearchFailureReason::AuthRequired
+        );
+        assert_eq!(
+            interpret_eproc_key_search_response("", CNJ, 503)
+                .unwrap_err()
+                .reason,
+            EprocSearchFailureReason::PortalUnavailable
+        );
+        assert_eq!(
+            interpret_eproc_key_search_response(RESP_OK, CNJ, 429)
+                .unwrap_err()
+                .reason,
+            EprocSearchFailureReason::RateLimited
+        );
+        assert_eq!(
+            interpret_eproc_key_search_response(RESP_OK, CNJ, 404)
+                .unwrap_err()
+                .reason,
+            EprocSearchFailureReason::PortalUnavailable
+        );
+    }
+
+    #[test]
+    fn redacao_de_segredo_em_json() {
+        let original = serde_json::json!({
+            "cnj": CNJ_DIGITS,
+            "accessKey": RAW_KEY,
+            "nested": {"chaveAcesso": RAW_KEY, "lista": [{"processAccessKey": RAW_KEY, "ok": true}]}
+        });
+        let limpo = redact_eproc_secrets(&original);
+        let texto = limpo.to_string();
+        assert!(!texto.contains(RAW_KEY));
+        assert!(!texto.contains("accessKey"));
+        assert!(!texto.contains("chaveAcesso"));
+        assert!(texto.contains(CNJ_DIGITS));
+    }
+
+    #[test]
+    fn fluxo_completo_com_transporte_sintetico_e_sem_chave_no_resultado() {
+        let transport = FakeTransport::new(vec![HttpResponse::new(200, FORM_PLAIN), resposta_ok()]);
+        let resultado = search_eproc_public_key(
+            &transport,
+            PORTAL_ID,
+            CNJ,
+            RAW_KEY,
+            "2026-09-18T12:00:00.000Z",
+        )
+        .unwrap();
+        assert_eq!(resultado.portal_id, PORTAL_ID);
+        assert_eq!(resultado.cnj, CNJ_DIGITS);
+        assert_eq!(resultado.source, EPROC_PUBLIC_SEARCH_SOURCE);
+        assert_eq!(resultado.collected_at, "2026-09-18T12:00:00.000Z");
+        assert_eq!(resultado.metadata.action_class, "PROCEDIMENTO COMUM CÍVEL");
+        assert_eq!(resultado.parties.len(), 4);
+        assert_eq!(resultado.documents.len(), 3);
+        assert_eq!(resultado.provenance.transport, "injected");
+        assert!(resultado.provenance.validation.cnj_matched);
+        assert!(resultado.provenance.validation.events_recognized);
+        assert_eq!(resultado.provenance.redirects, 0);
+
+        let chamadas = transport.calls.borrow();
+        assert_eq!(chamadas.len(), 2);
+        assert_eq!(chamadas[0].method, HttpMethod::Get);
+        assert!(chamadas[0]
+            .url
+            .ends_with("acao=processo_consulta_publica_chave/consultar"));
+        assert_eq!(chamadas[1].method, HttpMethod::Post);
+        assert_eq!(
+            chamadas[1].url,
+            "https://eproc1g.tjrs.jus.br/eproc/controlador.php?acao=processo_consulta_publica_chave%2Fconsultar&acao_origem=processo_consulta_publica_chave%2Fconsultar&acao_retorno="
+        );
+        assert_eq!(chamadas[1].form_field("txtNumProcesso"), Some(CNJ));
+        assert_eq!(
+            chamadas[1].form_field("txtNumChaveDocumento"),
+            Some(RAW_KEY)
+        );
+        assert_eq!(
+            chamadas[1].header("Referer"),
+            Some(chamadas[0].url.as_str())
+        );
+        assert_eq!(resultado.metadata.secrecy_level, 0);
+        let json = serde_json::to_string(&resultado).unwrap();
+        assert!(!json.contains(RAW_KEY));
+    }
+
+    #[test]
+    fn captcha_encerra_sem_post_e_falha_redige_chave() {
+        let captcha_transport =
+            FakeTransport::new(vec![HttpResponse::new(200, FORM_CAPTCHA_IMAGE)]);
+        let falha = search_eproc_public_key(
+            &captcha_transport,
+            PORTAL_ID,
+            CNJ,
+            RAW_KEY,
+            "2026-09-18T12:00:00.000Z",
+        )
+        .unwrap_err();
+        assert_eq!(falha.reason, EprocSearchFailureReason::CaptchaRequired);
+        assert_eq!(falha.captcha_type, Some(CaptchaType::Image));
+        assert_eq!(falha.error_code.as_deref(), Some("CAPTCHA_REQUIRED"));
+        assert_eq!(captcha_transport.calls.borrow().len(), 1);
+
+        let erro_transporte = search_eproc_public_key(
+            &FalhaTransporte,
+            PORTAL_ID,
+            CNJ,
+            RAW_KEY,
+            "2026-09-18T12:00:00.000Z",
+        )
+        .unwrap_err();
+        assert_eq!(
+            erro_transporte.reason,
+            EprocSearchFailureReason::PortalUnavailable
+        );
+        assert_eq!(erro_transporte.error_code.as_deref(), Some("TIMEOUT"));
+        assert!(!erro_transporte.error.contains(RAW_KEY));
+
+        assert_eq!(
+            search_eproc_public_key(&FakeTransport::new(vec![]), PORTAL_ID, "123", RAW_KEY, "x")
+                .unwrap_err()
+                .error_code
+                .as_deref(),
+            Some("INVALID_CNJ")
+        );
+        assert_eq!(
+            search_eproc_public_key(
+                &FakeTransport::new(vec![]),
+                "portal-inexistente",
+                CNJ,
+                RAW_KEY,
+                "x"
+            )
+            .unwrap_err()
+            .error_code
+            .as_deref(),
+            Some("UNKNOWN_PORTAL")
+        );
+        assert_eq!(
+            search_eproc_public_key(&FakeTransport::new(vec![]), PORTAL_ID, CNJ, "", "x")
+                .unwrap_err()
+                .error_code
+                .as_deref(),
+            Some("MISSING_ACCESS_KEY")
+        );
+        // CNJ com DV errado é recusado antes de qualquer transporte.
+        assert_eq!(
+            search_eproc_public_key(
+                &FakeTransport::new(vec![]),
+                PORTAL_ID,
+                "50000010020268210016",
+                RAW_KEY,
+                "x"
+            )
+            .unwrap_err()
+            .error_code
+            .as_deref(),
+            Some("INVALID_CNJ")
+        );
+    }
+
+    struct FalhaTransporte;
+    impl HttpClient for FalhaTransporte {
+        fn execute(&self, _request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+            Err(TransportError::new(
+                TransportErrorCode::Timeout,
+                format!("tempo esgotado ao transmitir {RAW_KEY}"),
+            ))
+        }
+    }
+
+    #[test]
+    fn requisicao_somente_leitura_e_allowlist() {
+        let portal = get_eproc_portal(PORTAL_ID).unwrap();
+        let req = build_eproc_public_key_form_request(portal).unwrap();
+        assert!(is_read_only_eproc_request(&req));
+        let post = build_eproc_public_key_search_request(portal, CNJ, RAW_KEY, None).unwrap();
+        assert!(is_read_only_eproc_request(&post));
+
+        let hostil = EprocPortal {
+            base_url: "http://eproc1g.tjrs.jus.br/eproc/",
+            ..*portal
+        };
+        assert!(matches!(
+            build_eproc_public_key_form_request(&hostil),
+            Err(JudicialError::EndpointNotAllowed)
+        ));
+        let sem_path = EprocPortal {
+            public_search_path: "",
+            ..*portal
+        };
+        assert!(build_eproc_public_key_form_request(&sem_path).is_ok());
+    }
+}

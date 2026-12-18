@@ -298,6 +298,11 @@ impl TransportError {
 /// crate. Testes usam implementações sintéticas em memória, sem rede.
 pub trait HttpClient {
     fn execute(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError>;
+
+    /// Identificador curto do transporte para proveniência (padrão: `injected`).
+    fn transport_id(&self) -> &str {
+        "injected"
+    }
 }
 
 /// Componentes mínimos de uma URL absoluta (sem decodificação de path/query).
