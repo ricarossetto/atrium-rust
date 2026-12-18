@@ -23,7 +23,7 @@ base64 = "0.23"
 calamine = { version = "0.24", features = ["dates"] }
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 flate2 = "1"
-lopdf = "0.42"
+lopdf = { version = "0.42", default-features = false, features = ["chrono", "jiff", "time"] }
 pdf-extract = "0.12"
 quick-xml = "0.31"
 zip = { version = "0.6", default-features = false, features = ["deflate"] }

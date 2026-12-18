@@ -539,6 +539,19 @@ fn auxiliar_ulimit_extrai_pdf_e_espera_erro() {
     }
 }
 
+#[test]
+fn auxiliar_ulimit_extrai_pdf_valido() {
+    #[cfg(unix)]
+    {
+        let Ok(arquivo) = std::env::var(ULIMIT_ENV_ARQUIVO) else {
+            return;
+        };
+        let bytes = std::fs::read(&arquivo).unwrap();
+        let extraido = extrair_texto_pdf_base64(&STANDARD.encode(&bytes)).unwrap();
+        assert!(extraido.total_paginas >= 1);
+    }
+}
+
 #[cfg(unix)]
 fn shell_quote(valor: &str) -> String {
     format!("'{}'", valor.replace('\'', "'\\''"))
@@ -579,6 +592,40 @@ fn executar_sob_ulimit_com_limite(bytes: &[u8], esperado: &str, limite_kb: u32) 
         "processo filho abortou/falhou sob ulimit -v {} (esperado {:?}): {:?}\nstdout={}\nstderr={}",
         limite_kb,
         esperado,
+        saida.status,
+        String::from_utf8_lossy(&saida.stdout),
+        String::from_utf8_lossy(&saida.stderr)
+    );
+}
+
+#[cfg(unix)]
+fn executar_sob_ulimit_esperando_ok(bytes: &[u8], limite_kb: u32) {
+    use std::process::Command;
+
+    let seq = ULIMIT_ARQUIVO_SEQ.fetch_add(1, Ordering::SeqCst);
+    let caminho = std::env::temp_dir().join(format!(
+        "atrium-calculos-ulimit-ok-{}-{}.pdf",
+        std::process::id(),
+        seq
+    ));
+    std::fs::write(&caminho, bytes).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let comando = format!(
+        "ulimit -v {}; exec {} --exact auxiliar_ulimit_extrai_pdf_valido --test-threads=1",
+        limite_kb,
+        shell_quote(&exe.to_string_lossy())
+    );
+    let saida = Command::new("bash")
+        .arg("-c")
+        .arg(comando)
+        .env(ULIMIT_ENV_ARQUIVO, &caminho)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&caminho);
+    assert!(
+        saida.status.success(),
+        "processo filho válido abortou/falhou sob ulimit -v {}: {:?}\nstdout={}\nstderr={}",
+        limite_kb,
         saida.status,
         String::from_utf8_lossy(&saida.stdout),
         String::from_utf8_lossy(&saida.stderr)
@@ -975,27 +1022,28 @@ fn montar_pdf_objstm_com_indice(
         ),
         0,
     ));
-    let mut prefixo = String::new();
-    let mut corpo = String::new();
-    for indice in 0..pares_por_stream {
-        let desloc = corpo.len();
-        prefixo.push_str(&format!(
-            "{}{}{}{}",
-            indice + 1,
-            separador,
-            desloc,
-            separador
-        ));
-        corpo.push_str("0 ");
-    }
-    let first = prefixo.len();
-    let mut content = prefixo.into_bytes();
-    content.extend_from_slice(corpo.as_bytes());
-    let comp = zlib_compress(&content);
     let mut max_id = 5u32;
     for i in 0..streams {
         let id = 10 + i as u32;
         max_id = max_id.max(id);
+        let base_id = 1000usize + i * (pares_por_stream + 10);
+        let mut prefixo = String::new();
+        let mut corpo_indice = String::new();
+        for indice in 0..pares_por_stream {
+            let desloc = corpo_indice.len();
+            prefixo.push_str(&format!(
+                "{}{}{}{}",
+                base_id + indice,
+                separador,
+                desloc,
+                separador
+            ));
+            corpo_indice.push_str("0 ");
+        }
+        let first = prefixo.len();
+        let mut content = prefixo.into_bytes();
+        content.extend_from_slice(corpo_indice.as_bytes());
+        let comp = zlib_compress(&content);
         let dict =
             format!("/Type /ObjStm /N {pares_por_stream} /First {first} /Filter /FlateDecode");
         let corpo = corpo_stream_pdf(&dict, &comp);
@@ -1809,4 +1857,412 @@ fn pdf_novos_casos_sob_ulimit_real() {
     let contents = montar_pdf_contents_repetido(&bomb15, 40);
     executar_sob_ulimit_com_limite(&contents, "limite de descompressão", 400_000);
     executar_sob_ulimit_com_limite(&contents, "limite de descompressão", 1_000_000);
+}
+
+fn montar_pdf_objstm_race(bomb15: &[u8], referencias_grande: usize) -> Vec<u8> {
+    let page = b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents 10 0 R >>";
+    let refs = (0..referencias_grande)
+        .map(|_| "4 0 R")
+        .collect::<Vec<_>>()
+        .join(" ");
+    let content6 = b"10 0 [4 0 R]".to_vec();
+    let content7 = format!("10 0 [{refs}]").into_bytes();
+    let corpo6 = corpo_stream_pdf("/Type /ObjStm /N 1 /First 5", &content6);
+    let corpo7 = corpo_stream_pdf("/Type /ObjStm /N 1 /First 5", &content7);
+    let mut pdf = b"%PDF-1.5\n".to_vec();
+    let mut mapa: HashMap<u32, usize> = HashMap::new();
+    mapa.insert(
+        1,
+        anexar_objeto(&mut pdf, 1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+    );
+    mapa.insert(
+        2,
+        anexar_objeto(&mut pdf, 2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+    );
+    mapa.insert(3, anexar_objeto(&mut pdf, 3, page));
+    mapa.insert(
+        4,
+        anexar_objeto(
+            &mut pdf,
+            4,
+            &corpo_stream_pdf("/Filter /FlateDecode", bomb15),
+        ),
+    );
+    mapa.insert(6, anexar_objeto(&mut pdf, 6, &corpo6));
+    mapa.insert(7, anexar_objeto(&mut pdf, 7, &corpo7));
+    let entradas: Vec<(u32, usize, u32)> =
+        mapa.iter().map(|(&id, &offset)| (id, offset, 0)).collect();
+    montar_xref_classica(&mut pdf, 8, &entradas, None, None, Some(1));
+    pdf
+}
+
+fn montar_pdf_objstm_colisao_normal() -> Vec<u8> {
+    let (mut pdf, offsets) = objetos_pdf_minimos();
+    let mut mapa: HashMap<u32, usize> = offsets.into_iter().collect();
+    let content = b"2 0 0".to_vec();
+    let corpo = corpo_stream_pdf("/Type /ObjStm /N 1 /First 4", &content);
+    mapa.insert(6, anexar_objeto(&mut pdf, 6, &corpo));
+    let entradas: Vec<(u32, usize, u32)> =
+        mapa.iter().map(|(&id, &offset)| (id, offset, 0)).collect();
+    montar_xref_classica(&mut pdf, 7, &entradas, None, None, Some(1));
+    pdf
+}
+
+fn montar_pdf_xobject_autorreferente() -> Vec<u8> {
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut mapa = HashMap::new();
+    mapa.insert(
+        1,
+        anexar_objeto(&mut pdf, 1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+    );
+    mapa.insert(
+        2,
+        anexar_objeto(&mut pdf, 2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+    );
+    mapa.insert(
+        3,
+        anexar_objeto(
+            &mut pdf,
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /X1 6 0 R >> >> /Contents 4 0 R >>",
+        ),
+    );
+    let form_dict = b"<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /X1 6 0 R >> >>";
+    let mut form_corpo = form_dict.to_vec();
+    form_corpo.extend_from_slice(b" /Length 6 >>\nstream\n/X1 Do\nendstream");
+    mapa.insert(6, anexar_objeto(&mut pdf, 6, &form_corpo));
+    let content = b"/X1 Do".to_vec();
+    mapa.insert(
+        4,
+        anexar_objeto(&mut pdf, 4, &corpo_stream_pdf("", &content)),
+    );
+    let entradas: Vec<(u32, usize, u32)> =
+        mapa.iter().map(|(&id, &offset)| (id, offset, 0)).collect();
+    montar_xref_classica(&mut pdf, 7, &entradas, None, None, Some(1));
+    pdf
+}
+
+fn montar_pdf_xobject_repetido(repeticoes: usize, bomb15: &[u8]) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut mapa = HashMap::new();
+    mapa.insert(
+        1,
+        anexar_objeto(&mut pdf, 1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+    );
+    mapa.insert(
+        2,
+        anexar_objeto(&mut pdf, 2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+    );
+    mapa.insert(
+        3,
+        anexar_objeto(
+            &mut pdf,
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /X1 6 0 R >> >> /Contents 4 0 R >>",
+        ),
+    );
+    let content = "/X1 Do\n".repeat(repeticoes).into_bytes();
+    mapa.insert(
+        4,
+        anexar_objeto(&mut pdf, 4, &corpo_stream_pdf("", &content)),
+    );
+    let form = corpo_stream_pdf(
+        "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Filter /FlateDecode",
+        bomb15,
+    );
+    mapa.insert(6, anexar_objeto(&mut pdf, 6, &form));
+    let entradas: Vec<(u32, usize, u32)> =
+        mapa.iter().map(|(&id, &offset)| (id, offset, 0)).collect();
+    montar_xref_classica(&mut pdf, 7, &entradas, None, None, Some(1));
+    pdf
+}
+
+fn montar_pdf_fonte_repetida(bomb15: &[u8]) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut mapa = HashMap::new();
+    mapa.insert(
+        1,
+        anexar_objeto(&mut pdf, 1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+    );
+    mapa.insert(
+        2,
+        anexar_objeto(&mut pdf, 2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+    );
+    mapa.insert(
+        3,
+        anexar_objeto(
+            &mut pdf,
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 6 0 R /F2 6 0 R /F3 6 0 R /F4 6 0 R >> >> /Contents 4 0 R >>",
+        ),
+    );
+    let content = b"BT /F1 12 Tf /F2 12 Tf /F3 12 Tf /F4 12 Tf ET".to_vec();
+    mapa.insert(
+        4,
+        anexar_objeto(&mut pdf, 4, &corpo_stream_pdf("", &content)),
+    );
+    mapa.insert(
+        6,
+        anexar_objeto(
+            &mut pdf,
+            6,
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /FontDescriptor 7 0 R >>",
+        ),
+    );
+    mapa.insert(
+        7,
+        anexar_objeto(
+            &mut pdf,
+            7,
+            b"<< /Type /FontDescriptor /FontName /Helvetica /FontFile 8 0 R >>",
+        ),
+    );
+    let font_file = corpo_stream_pdf("/Filter /FlateDecode", bomb15);
+    mapa.insert(8, anexar_objeto(&mut pdf, 8, &font_file));
+    let entradas: Vec<(u32, usize, u32)> =
+        mapa.iter().map(|(&id, &offset)| (id, offset, 0)).collect();
+    montar_xref_classica(&mut pdf, 9, &entradas, None, None, Some(1));
+    pdf
+}
+
+fn montar_pdf_icc_repetido(bomb15: &[u8]) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut mapa = HashMap::new();
+    mapa.insert(
+        1,
+        anexar_objeto(&mut pdf, 1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+    );
+    mapa.insert(
+        2,
+        anexar_objeto(&mut pdf, 2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+    );
+    mapa.insert(
+        3,
+        anexar_objeto(
+            &mut pdf,
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /ColorSpace << /CS1 [ /ICCBased 6 0 R ] >> >> /Contents 4 0 R >>",
+        ),
+    );
+    let content =
+        b"q /CS1 cs 0 0 0 scn Q q /CS1 cs 0 0 0 scn Q q /CS1 cs 0 0 0 scn Q q /CS1 cs 0 0 0 scn Q"
+            .to_vec();
+    mapa.insert(
+        4,
+        anexar_objeto(&mut pdf, 4, &corpo_stream_pdf("", &content)),
+    );
+    let icc = corpo_stream_pdf("/Filter /FlateDecode /N 3", bomb15);
+    mapa.insert(6, anexar_objeto(&mut pdf, 6, &icc));
+    let entradas: Vec<(u32, usize, u32)> =
+        mapa.iter().map(|(&id, &offset)| (id, offset, 0)).collect();
+    montar_xref_classica(&mut pdf, 7, &entradas, None, None, Some(1));
+    pdf
+}
+
+fn montar_pdf_padding_fronteira_stream(exceder: bool) -> Vec<u8> {
+    let (mut pdf, offsets) = objetos_pdf_minimos();
+    let mut mapa: HashMap<u32, usize> = offsets.into_iter().collect();
+    let dados = b"dados sinteticos";
+    let dict = format!("<< /Length {} >>", dados.len());
+    let offset8 = pdf.len();
+    let header = b"8 0 obj\n";
+    let after_obj = offset8 + b"8 0 obj".len();
+    let limite = after_obj + 64 * 1024;
+    let dict_end = offset8 + header.len() + dict.len();
+    let pad_len = (limite - 6)
+        .checked_sub(dict_end)
+        .expect("espaço suficiente");
+    let mut corpo = dict.into_bytes();
+    let extra = usize::from(exceder);
+    corpo.extend_from_slice(&vec![b' '; pad_len + extra]);
+    corpo.extend_from_slice(b"stream\n");
+    corpo.extend_from_slice(dados);
+    corpo.extend_from_slice(b"\nendstream");
+    pdf.extend_from_slice(header);
+    pdf.extend_from_slice(&corpo);
+    pdf.extend_from_slice(b"\nendobj\n");
+    mapa.insert(8, offset8);
+    let entradas: Vec<(u32, usize, u32)> =
+        mapa.iter().map(|(&id, &offset)| (id, offset, 0)).collect();
+    montar_xref_classica(&mut pdf, 9, &entradas, None, None, Some(1));
+    pdf
+}
+
+fn montar_pdf_padding_fronteira_endobj(exceder: bool) -> Vec<u8> {
+    let (mut pdf, offsets) = objetos_pdf_minimos();
+    let mut mapa: HashMap<u32, usize> = offsets.into_iter().collect();
+    let dict = b"<< /A 1 >>";
+    let offset8 = pdf.len();
+    let header = b"8 0 obj\n";
+    let after_obj = offset8 + b"8 0 obj".len();
+    let limite = after_obj + 64 * 1024;
+    let dict_end = offset8 + header.len() + dict.len();
+    let pad_len = (limite - 6)
+        .checked_sub(dict_end)
+        .expect("espaço suficiente");
+    let extra = usize::from(exceder);
+    pdf.extend_from_slice(header);
+    pdf.extend_from_slice(dict);
+    pdf.extend_from_slice(&vec![b' '; pad_len + extra]);
+    pdf.extend_from_slice(b"endobj\n");
+    mapa.insert(8, offset8);
+    let entradas: Vec<(u32, usize, u32)> =
+        mapa.iter().map(|(&id, &offset)| (id, offset, 0)).collect();
+    montar_xref_classica(&mut pdf, 9, &entradas, None, None, Some(1));
+    pdf
+}
+
+fn montar_pdf_objstm_predictor_fallback(conteudo: &[u8], filtro: &str, first: i64) -> Vec<u8> {
+    let (mut pdf, offsets) = objetos_pdf_minimos();
+    let mut mapa: HashMap<u32, usize> = offsets.into_iter().collect();
+    let dict = format!(
+        "/Type /ObjStm /N 1 /First {first} /Filter {filtro} /DecodeParms << /Predictor 12 /Columns 7 /Colors 1 /BitsPerComponent 8 >>"
+    );
+    let corpo = corpo_stream_pdf(&dict, conteudo);
+    mapa.insert(6, anexar_objeto(&mut pdf, 6, &corpo));
+    let entradas: Vec<(u32, usize, u32)> =
+        mapa.iter().map(|(&id, &offset)| (id, offset, 0)).collect();
+    montar_xref_classica(&mut pdf, 7, &entradas, None, None, Some(1));
+    pdf
+}
+
+#[test]
+fn pdf_objstm_id_duplicado_entre_containers_e_rejeitado() {
+    let bomb15 = zlib_bomb(15);
+    let race = montar_pdf_objstm_race(&bomb15, 40);
+    let erro = extrair_texto_pdf_base64(&STANDARD.encode(&race)).unwrap_err();
+    assert!(
+        erro.0.contains("duplicado entre containers ObjStm"),
+        "{}",
+        erro.0
+    );
+
+    let colisao = montar_pdf_objstm_colisao_normal();
+    let erro = extrair_texto_pdf_base64(&STANDARD.encode(&colisao)).unwrap_err();
+    assert!(
+        erro.0.contains("duplicado entre ObjStm e objeto normal"),
+        "{}",
+        erro.0
+    );
+}
+
+#[test]
+fn pdf_xobject_recursivo_e_repetido_sao_rejeitados() {
+    use std::time::{Duration, Instant};
+
+    let recursivo = montar_pdf_xobject_autorreferente();
+    let erro = extrair_texto_pdf_base64(&STANDARD.encode(&recursivo)).unwrap_err();
+    assert!(erro.0.contains("ciclo de XObject"), "{}", erro.0);
+
+    let bomb15 = zlib_bomb(15);
+    for (repeticoes, limite) in [(30usize, 3u64), (300, 3), (1000, 3)] {
+        let pdf = montar_pdf_xobject_repetido(repeticoes, &bomb15);
+        let inicio = Instant::now();
+        let erro = extrair_texto_pdf_base64(&STANDARD.encode(&pdf)).unwrap_err();
+        assert!(
+            erro.0.contains("limite de descompressão"),
+            "Do={repeticoes}: {}",
+            erro.0
+        );
+        assert!(
+            inicio.elapsed() < Duration::from_secs(limite),
+            "Do={repeticoes} lento demais: {:?}",
+            inicio.elapsed()
+        );
+    }
+}
+
+#[test]
+fn pdf_fontes_e_icc_repetidos_sao_limitados_por_ocorrencia() {
+    let bomb15 = zlib_bomb(15);
+    let fonte = montar_pdf_fonte_repetida(&bomb15);
+    let erro = extrair_texto_pdf_base64(&STANDARD.encode(&fonte)).unwrap_err();
+    assert!(
+        erro.0.contains("limite de descompressão"),
+        "fonte: {}",
+        erro.0
+    );
+
+    let icc = montar_pdf_icc_repetido(&bomb15);
+    let erro = extrair_texto_pdf_base64(&STANDARD.encode(&icc)).unwrap_err();
+    assert!(
+        erro.0.contains("limite de descompressão"),
+        "ICC: {}",
+        erro.0
+    );
+}
+
+#[test]
+fn pdf_fronteira_exata_de_64k_aceita_stream_e_endobj_completos() {
+    let exact_stream = montar_pdf_padding_fronteira_stream(false);
+    let extraido = extrair_texto_pdf_base64(&STANDARD.encode(&exact_stream)).unwrap();
+    assert!(extraido.texto.contains("01/2024"));
+
+    let beyond_stream = montar_pdf_padding_fronteira_stream(true);
+    let erro = extrair_texto_pdf_base64(&STANDARD.encode(&beyond_stream)).unwrap_err();
+    assert!(erro.0.contains("limite de dicionário/stream"), "{}", erro.0);
+
+    let exact_endobj = montar_pdf_padding_fronteira_endobj(false);
+    let extraido = extrair_texto_pdf_base64(&STANDARD.encode(&exact_endobj)).unwrap();
+    assert!(extraido.texto.contains("01/2024"));
+
+    let beyond_endobj = montar_pdf_padding_fronteira_endobj(true);
+    let erro = extrair_texto_pdf_base64(&STANDARD.encode(&beyond_endobj)).unwrap_err();
+    assert!(erro.0.contains("limite de dicionário/stream"), "{}", erro.0);
+}
+
+#[test]
+fn pdf_objstm_fallback_predictor_nao_utf8_e_utf8() {
+    let png_invalido = zlib_compress(b"\x007 0 10");
+    let nao_utf8 = montar_pdf_objstm_predictor_fallback(&png_invalido, "/FlateDecode", 4);
+    let pdf_nao_utf8 = STANDARD.encode(&nao_utf8);
+    let extraido = extrair_texto_pdf_base64(&pdf_nao_utf8).unwrap();
+    assert!(extraido.texto.contains("01/2024"));
+
+    let ascii85 = ascii85_encode(&png_invalido);
+    let utf8 = montar_pdf_objstm_predictor_fallback(&ascii85, "[/ASCII85Decode /FlateDecode]", 4);
+    let erro = extrair_texto_pdf_base64(&STANDARD.encode(&utf8)).unwrap_err();
+    assert!(erro.0.contains("ObjStm"), "{}", erro.0);
+}
+
+#[test]
+fn pdf_predictor_bits1_espec_valido_e_rejeitado_pela_limitacao() {
+    let png_espec = vec![0u8, 0b1010_1010];
+    let comp = zlib_compress(&png_espec);
+    let pdf = pdf_stream_base64(
+        "/FlateDecode",
+        &comp,
+        "/DecodeParms << /Predictor 12 /Columns 8 /Colors 1 /BitsPerComponent 1 >>",
+    );
+    let erro = extrair_texto_pdf_base64(&pdf).unwrap_err();
+    assert!(
+        erro.0.contains("predictor") || erro.0.contains("DecodeParms"),
+        "{}",
+        erro.0
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pdf_objetos_duplicados_xobject_e_conteudo_valido_sob_ulimit() {
+    let bomb15 = zlib_bomb(15);
+    let race = montar_pdf_objstm_race(&bomb15, 40);
+    executar_sob_ulimit_com_limite(&race, "duplicado entre containers ObjStm", 1_000_000);
+    executar_sob_ulimit_com_limite(&race, "duplicado entre containers ObjStm", 400_000);
+
+    executar_sob_ulimit_com_limite(
+        &montar_pdf_xobject_autorreferente(),
+        "ciclo de XObject",
+        400_000,
+    );
+    let xobject30 = montar_pdf_xobject_repetido(30, &bomb15);
+    executar_sob_ulimit_com_limite(&xobject30, "limite de descompressão", 400_000);
+    let xobject1000 = montar_pdf_xobject_repetido(1000, &bomb15);
+    executar_sob_ulimit_com_limite(&xobject1000, "limite de descompressão", 400_000);
+
+    for referencias in [1usize, 2] {
+        let valido = montar_pdf_contents_repetido(&bomb15, referencias);
+        executar_sob_ulimit_esperando_ok(&valido, 400_000);
+        executar_sob_ulimit_esperando_ok(&valido, 1_000_000);
+    }
 }

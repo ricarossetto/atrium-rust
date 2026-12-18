@@ -14,7 +14,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::OnceLock;
+use std::sync::{Once, OnceLock};
 use unicode_normalization::UnicodeNormalization;
 
 /// Erro determinístico de CNIS PDF.
@@ -726,7 +726,7 @@ fn validar_indice_objstm(
     content: &[u8],
     first: Option<i64>,
     orcamento: &mut OrcamentoPdf,
-) -> Result<Vec<(u32, usize)>, CnisPdfError> {
+) -> Result<ParesObjStm, CnisPdfError> {
     if content.len() > MAX_BYTES_PDF_OBJSTM {
         return Err(CnisPdfError::new("PDF excede o limite de ObjStm."));
     }
@@ -783,7 +783,7 @@ fn validar_objstm_bruto_fallback(
     content: &[u8],
     first: Option<i64>,
     orcamento: &mut OrcamentoPdf,
-) -> Result<(usize, Vec<(u32, usize)>), CnisPdfError> {
+) -> Result<(usize, ParesObjStm), CnisPdfError> {
     let Some(first_i64) = first else {
         return Ok((0, Vec::new()));
     };
@@ -882,9 +882,15 @@ impl<'a> CursorPdf<'a> {
         }
         let resto = &self.bytes[self.pos..self.limite];
         if resto == b"<" {
-            return true;
+            return self.bytes.get(self.limite) == Some(&b'<');
         }
-        resto.iter().all(|byte| is_pdf_regular(*byte)) && !resto.is_empty()
+        if resto.is_empty() || !resto.iter().all(|byte| is_pdf_regular(*byte)) {
+            return false;
+        }
+        self.bytes
+            .get(self.limite)
+            .map(|byte| is_pdf_regular(*byte))
+            .unwrap_or(false)
     }
 
     fn skip_ws_comments(&mut self) {
@@ -1726,25 +1732,29 @@ fn extrair_stream_bruto(
         return Ok(None);
     }
     cursor.pos += 6;
+    // O token `stream` pode terminar exatamente no limite de 64 KiB; depois de
+    // confirmado o token completo, o EOL pode ser lido no arquivo sem o teto
+    // do cursor de dicionário.
+    let mut eol_cursor = CursorPdf::new(bytes, cursor.pos);
     while matches!(
-        cursor.peek(),
+        eol_cursor.peek(),
         Some(b' ') | Some(b'\t') | Some(b'\0') | Some(b'\x0C')
     ) {
-        cursor.pos += 1;
+        eol_cursor.pos += 1;
     }
-    match cursor.peek() {
+    match eol_cursor.peek() {
         Some(b'\r') => {
-            cursor.pos += 1;
-            if cursor.peek() == Some(b'\n') {
-                cursor.pos += 1;
+            eol_cursor.pos += 1;
+            if eol_cursor.peek() == Some(b'\n') {
+                eol_cursor.pos += 1;
             }
         }
-        Some(b'\n') => cursor.pos += 1,
+        Some(b'\n') => eol_cursor.pos += 1,
         _ => return Err(CnisPdfError::new("PDF malformado: stream sem EOL válido.")),
     }
     Ok(Some(StreamBruto {
         info,
-        data_start: cursor.pos,
+        data_start: eol_cursor.pos,
     }))
 }
 
@@ -2597,13 +2607,15 @@ fn validar_xref_completa(
     Ok(XrefValidada { entradas, alvos })
 }
 
+type ParesObjStm = Vec<(u32, usize)>;
+
 struct ObjStmValidado {
     offset_cabecalho: usize,
     data_start: usize,
     comprimento: usize,
     conteudo: Vec<u8>,
     primeira: usize,
-    pares: Vec<(u32, usize)>,
+    pares: ParesObjStm,
 }
 
 struct EstadoValidacao<'a> {
@@ -2612,17 +2624,43 @@ struct EstadoValidacao<'a> {
     xref: &'a HashMap<u32, EntradaXref>,
     orcamento: OrcamentoPdf,
     objstms: HashMap<u32, ObjStmValidado>,
+    ids_normais: HashSet<u32>,
+    ids_objstm: HashSet<u32>,
 }
 
 impl<'a> EstadoValidacao<'a> {
     fn new(bytes: &'a [u8], pass1: &'a Pass1Pdf, xref: &'a HashMap<u32, EntradaXref>) -> Self {
+        let ids_normais = xref
+            .iter()
+            .filter_map(|(&id, entrada)| {
+                matches!(entrada, EntradaXref::Normal { .. }).then_some(id)
+            })
+            .collect();
         Self {
             bytes,
             pass1,
             xref,
             orcamento: OrcamentoPdf::default(),
             objstms: HashMap::new(),
+            ids_normais,
+            ids_objstm: HashSet::new(),
         }
+    }
+
+    fn registrar_ids_objstm(&mut self, pares: &[(u32, usize)]) -> Result<(), CnisPdfError> {
+        for (id, _) in pares {
+            if self.ids_normais.contains(id) {
+                return Err(CnisPdfError::new(
+                    "PDF com id de objeto duplicado entre ObjStm e objeto normal.",
+                ));
+            }
+            if !self.ids_objstm.insert(*id) {
+                return Err(CnisPdfError::new(
+                    "PDF com id de objeto duplicado entre containers ObjStm.",
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn verificar_conflito_length(&self, numero: u64, geracao: u64) -> Result<(), CnisPdfError> {
@@ -2865,6 +2903,7 @@ impl<'a> EstadoValidacao<'a> {
                             stream.info.first,
                             &mut self.orcamento,
                         )?;
+                        self.registrar_ids_objstm(&pares)?;
                         self.objstms.insert(
                             container,
                             ObjStmValidado {
@@ -2886,6 +2925,7 @@ impl<'a> EstadoValidacao<'a> {
             return Err(CnisPdfError::new("PDF excede o limite de ObjStm."));
         }
         let pares = validar_indice_objstm(&efetivo, stream.info.first, &mut self.orcamento)?;
+        self.registrar_ids_objstm(&pares)?;
         let primeira = usize::try_from(stream.info.first.unwrap_or(0))
             .map_err(|_| CnisPdfError::new("PDF com ObjStm com /First inválido."))?;
         self.objstms.insert(
@@ -2909,7 +2949,7 @@ fn validar_stream_com_tamanho(
     info: &InfoDictStream,
     orcamento: &mut OrcamentoPdf,
     length: usize,
-) -> Result<usize, CnisPdfError> {
+) -> Result<(usize, Option<ParesObjStm>), CnisPdfError> {
     let fim = data_start
         .checked_add(length)
         .ok_or_else(|| CnisPdfError::new("PDF malformado: comprimento de stream inválido."))?;
@@ -2967,9 +3007,11 @@ fn validar_stream_com_tamanho(
     } else {
         None
     };
+    let mut pares_objstm: Option<Vec<(u32, usize)>> = None;
     if info.eh_objstm {
         if predictor_falhou {
-            let _ = validar_objstm_bruto_fallback(content, info.first, orcamento)?;
+            let (_, pares) = validar_objstm_bruto_fallback(content, info.first, orcamento)?;
+            pares_objstm = Some(pares);
         } else {
             let efetivo: &[u8] = match info.filtros.as_ref() {
                 Some(FiltrosPdf::Nomes(_)) => match &saida_nomes {
@@ -2978,7 +3020,8 @@ fn validar_stream_com_tamanho(
                 },
                 _ => content,
             };
-            validar_objstm_efetivo(efetivo, info.first, orcamento)?;
+            let pares = validar_indice_objstm(efetivo, info.first, orcamento)?;
+            pares_objstm = Some(pares);
         }
     }
     if info.suspeito_xref() {
@@ -2994,7 +3037,7 @@ fn validar_stream_com_tamanho(
         };
         let _ = decodificar_xref_stream_validado(info, efetivo_xref)?;
     }
-    Ok(fim)
+    Ok((fim, pares_objstm))
 }
 
 fn validar_streams_bruto(bytes: &[u8]) -> Result<(), CnisPdfError> {
@@ -3052,13 +3095,16 @@ fn validar_streams_bruto(bytes: &[u8]) -> Result<(), CnisPdfError> {
             }
         }
         let comprimento = estado.resolver_tamanho(&stream.info, 0, &mut Vec::new())?;
-        let fim = validar_stream_com_tamanho(
+        let (fim, pares_objstm) = validar_stream_com_tamanho(
             bytes,
             stream.data_start,
             &stream.info,
             &mut estado.orcamento,
             comprimento,
         )?;
+        if let Some(pares) = pares_objstm {
+            estado.registrar_ids_objstm(&pares)?;
+        }
         intervalos_finais.push((stream.data_start, fim));
         Ok(Some(fim))
     })?;
@@ -3118,9 +3164,19 @@ fn validar_streams_bruto(bytes: &[u8]) -> Result<(), CnisPdfError> {
     Ok(())
 }
 
-fn validar_streams_parseados(doc: &Document) -> Result<HashMap<ObjectId, usize>, CnisPdfError> {
+const MAX_PROFUNDIDADE_RECURSOS_PDF: usize = 32;
+const MAX_OPERACOES_CONTEUDO_PDF: usize = 100_000;
+const MAX_NOS_RECURSOS_PDF: usize = 200_000;
+
+struct StreamsParseadosDoc {
+    tamanhos: HashMap<ObjectId, usize>,
+    conteudos: HashMap<ObjectId, Vec<u8>>,
+}
+
+fn validar_streams_parseados(doc: &Document) -> Result<StreamsParseadosDoc, CnisPdfError> {
     let mut orcamento = OrcamentoPdf::default();
     let mut tamanhos: HashMap<ObjectId, usize> = HashMap::new();
+    let mut conteudos: HashMap<ObjectId, Vec<u8>> = HashMap::new();
     for (id_objeto, objeto) in &doc.objects {
         let Object::Stream(stream) = objeto else {
             continue;
@@ -3129,6 +3185,7 @@ fn validar_streams_parseados(doc: &Document) -> Result<HashMap<ObjectId, usize>,
             Ok(filtros) if !filtros.is_empty() => filtros,
             Ok(_) => {
                 tamanhos.insert(*id_objeto, 0);
+                conteudos.insert(*id_objeto, Vec::new());
                 continue;
             }
             Err(_) => {
@@ -3178,8 +3235,12 @@ fn validar_streams_parseados(doc: &Document) -> Result<HashMap<ObjectId, usize>,
             &mut orcamento,
             limite_max,
         )?;
-        let tamanho = match &saida {
-            Some(valor) => valor.len(),
+        let tamanho = match saida {
+            Some(valor) => {
+                let tamanho = valor.len();
+                conteudos.insert(*id_objeto, valor);
+                tamanho
+            }
             None => stream.content.len(),
         };
         if eh_objstm {
@@ -3188,12 +3249,18 @@ fn validar_streams_parseados(doc: &Document) -> Result<HashMap<ObjectId, usize>,
                 .get(b"First")
                 .ok()
                 .and_then(|valor| valor.as_i64().ok());
-            let efetivo = saida.as_deref().unwrap_or(&stream.content);
+            let efetivo: &[u8] = conteudos
+                .get(id_objeto)
+                .map(Vec::as_slice)
+                .unwrap_or(stream.content.as_slice());
             validar_objstm_efetivo(efetivo, first, &mut orcamento)?;
         }
         tamanhos.insert(*id_objeto, tamanho);
     }
-    Ok(tamanhos)
+    Ok(StreamsParseadosDoc {
+        tamanhos,
+        conteudos,
+    })
 }
 
 fn referencias_contents_limitadas(
@@ -3246,8 +3313,8 @@ fn referencias_contents_limitadas(
 fn validar_contents_paginas(
     doc: &Document,
     tamanhos: &HashMap<ObjectId, usize>,
+    orcamento_conteudos: &mut OrcamentoPdf,
 ) -> Result<(), CnisPdfError> {
-    let mut orcamento_conteudos = OrcamentoPdf::default();
     let mut total_referencias = 0usize;
     for page_id in doc.get_pages().values() {
         let page = doc
@@ -3279,6 +3346,554 @@ fn validar_contents_paginas(
                 .unwrap_or(stream.content.len());
             orcamento_conteudos.cobrar(tamanho)?;
         }
+    }
+    Ok(())
+}
+
+enum TokenConteudo {
+    Nome(Vec<u8>),
+    Outro,
+}
+
+enum EventoConteudo {
+    Do(Vec<u8>),
+    Fonte(Vec<u8>),
+    ColorSpace(Vec<u8>),
+}
+
+fn erro_conteudo_pdf() -> CnisPdfError {
+    CnisPdfError::new("PDF malformado: conteúdo de página inválido.")
+}
+
+fn historico_conteudo_push(historico: &mut Vec<TokenConteudo>, token: TokenConteudo) {
+    if historico.len() >= 8 {
+        historico.remove(0);
+    }
+    historico.push(token);
+}
+
+fn nome_operando_conteudo(historico: &[TokenConteudo]) -> Result<Vec<u8>, CnisPdfError> {
+    historico
+        .iter()
+        .rev()
+        .find_map(|token| match token {
+            TokenConteudo::Nome(nome) => Some(nome.clone()),
+            TokenConteudo::Outro => None,
+        })
+        .ok_or_else(|| CnisPdfError::new("PDF malformado: operando de conteúdo ausente."))
+}
+
+fn pular_imagem_inline_conteudo(bytes: &[u8], pos: &mut usize) -> Result<(), CnisPdfError> {
+    let mut cursor = CursorPdf::new(bytes, *pos);
+    loop {
+        cursor.skip_ws_comments();
+        let Some(byte) = cursor.peek() else {
+            return Err(erro_conteudo_pdf());
+        };
+        if byte == b'(' {
+            cursor.pular_literal().map_err(|_| erro_conteudo_pdf())?;
+            continue;
+        }
+        if byte == b'<' || byte == b'[' {
+            cursor.pular_valor(64).map_err(|_| erro_conteudo_pdf())?;
+            continue;
+        }
+        if byte == b'/' {
+            let _ = cursor.ler_nome().map_err(|_| erro_conteudo_pdf())?;
+            continue;
+        }
+        if is_pdf_regular(byte) {
+            let Some((inicio, fim)) = cursor.token_regular() else {
+                return Err(erro_conteudo_pdf());
+            };
+            if &bytes[inicio..fim] == b"ID" {
+                break;
+            }
+            continue;
+        }
+        cursor.pos += 1;
+    }
+    if matches!(
+        cursor.peek(),
+        Some(b' ') | Some(b'\t') | Some(b'\r') | Some(b'\n') | Some(b'\0') | Some(b'\x0C')
+    ) {
+        cursor.pos += 1;
+    }
+    let mut indice = cursor.pos.saturating_add(1);
+    while indice + 2 <= bytes.len() {
+        if bytes[indice] == b'E' && bytes[indice + 1] == b'I' {
+            let antes = indice > 0 && is_pdf_whitespace(bytes[indice - 1]);
+            let depois = indice + 2 == bytes.len() || is_pdf_whitespace(bytes[indice + 2]);
+            if antes && depois {
+                *pos = indice + 2;
+                return Ok(());
+            }
+        }
+        indice += 1;
+    }
+    Err(erro_conteudo_pdf())
+}
+
+fn escanear_eventos_conteudo(
+    bytes: &[u8],
+    operacoes: &mut usize,
+) -> Result<Vec<EventoConteudo>, CnisPdfError> {
+    let mut cursor = CursorPdf::new(bytes, 0);
+    let mut historico: Vec<TokenConteudo> = Vec::new();
+    let mut eventos: Vec<EventoConteudo> = Vec::new();
+    loop {
+        cursor.skip_ws_comments();
+        let Some(byte) = cursor.peek() else {
+            break;
+        };
+        if byte == b'(' {
+            cursor.pular_literal().map_err(|_| erro_conteudo_pdf())?;
+            historico_conteudo_push(&mut historico, TokenConteudo::Outro);
+            continue;
+        }
+        if byte == b'<' || byte == b'[' {
+            cursor.pular_valor(64).map_err(|_| erro_conteudo_pdf())?;
+            historico_conteudo_push(&mut historico, TokenConteudo::Outro);
+            continue;
+        }
+        if byte == b'/' {
+            let nome = cursor.ler_nome().map_err(|_| erro_conteudo_pdf())?;
+            historico_conteudo_push(&mut historico, TokenConteudo::Nome(nome));
+            continue;
+        }
+        if !is_pdf_regular(byte) {
+            cursor.pos += 1;
+            historico_conteudo_push(&mut historico, TokenConteudo::Outro);
+            continue;
+        }
+        let Some((inicio, fim)) = cursor.token_regular() else {
+            cursor.pos += 1;
+            continue;
+        };
+        let token = &bytes[inicio..fim];
+        if token == b"true" || token == b"false" || token == b"null" {
+            historico_conteudo_push(&mut historico, TokenConteudo::Outro);
+            continue;
+        }
+        let eh_operador = token
+            .iter()
+            .any(|byte| byte.is_ascii_alphabetic() || matches!(byte, b'\'' | b'"' | b'*'));
+        if !eh_operador {
+            historico_conteudo_push(&mut historico, TokenConteudo::Outro);
+            continue;
+        }
+        *operacoes = operacoes.saturating_add(1);
+        if *operacoes > MAX_OPERACOES_CONTEUDO_PDF {
+            return Err(CnisPdfError::new(
+                "PDF excede o limite de operações de conteúdo.",
+            ));
+        }
+        match token {
+            b"BI" => {
+                pular_imagem_inline_conteudo(bytes, &mut cursor.pos)?;
+            }
+            b"Do" => {
+                eventos.push(EventoConteudo::Do(nome_operando_conteudo(&historico)?));
+            }
+            b"Tf" => {
+                eventos.push(EventoConteudo::Fonte(nome_operando_conteudo(&historico)?));
+            }
+            b"cs" | b"CS" => {
+                eventos.push(EventoConteudo::ColorSpace(nome_operando_conteudo(
+                    &historico,
+                )?));
+            }
+            _ => {}
+        }
+        historico.clear();
+    }
+    Ok(eventos)
+}
+
+fn resolver_dicionario_recursos<'a>(
+    doc: &'a Document,
+    objeto: &'a Object,
+) -> Option<&'a Dictionary> {
+    let mut atual = objeto;
+    for _ in 0..MAX_PROFUNDIDADE_RECURSOS_PDF {
+        match atual {
+            Object::Reference(id) => atual = doc.get_object(*id).ok()?,
+            Object::Dictionary(dicionario) => return Some(dicionario),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn resolver_stream_recursos<'a>(
+    doc: &'a Document,
+    objeto: &'a Object,
+) -> Result<(Option<ObjectId>, &'a lopdf::Stream), CnisPdfError> {
+    let mut atual = objeto;
+    let mut id_stream: Option<ObjectId> = None;
+    for _ in 0..MAX_PROFUNDIDADE_RECURSOS_PDF {
+        match atual {
+            Object::Reference(id) => {
+                if id_stream == Some(*id) {
+                    return Err(CnisPdfError::new("PDF com ciclo em referência de recurso."));
+                }
+                id_stream = Some(*id);
+                atual = doc
+                    .get_object(*id)
+                    .map_err(|_| CnisPdfError::new("PDF com recurso referenciado ausente."))?;
+            }
+            Object::Stream(stream) => return Ok((id_stream, stream)),
+            _ => return Err(CnisPdfError::new("PDF com recurso que não é stream.")),
+        }
+    }
+    Err(CnisPdfError::new(
+        "PDF excede a profundidade de referências de recurso.",
+    ))
+}
+
+fn dicionario_recurso<'a>(
+    doc: &'a Document,
+    recursos: &'a Dictionary,
+    chave: &[u8],
+) -> Option<&'a Dictionary> {
+    let objeto = recursos.get(chave).ok()?;
+    resolver_dicionario_recursos(doc, objeto)
+}
+
+fn conteudo_efetivo_stream<'a>(
+    doc: &'a Document,
+    id_stream: Option<ObjectId>,
+    stream: &'a lopdf::Stream,
+    conteudos: &'a HashMap<ObjectId, Vec<u8>>,
+) -> &'a [u8] {
+    if let Some(id) = id_stream {
+        if let Some(conteudo) = conteudos.get(&id) {
+            return conteudo.as_slice();
+        }
+    }
+    let _ = doc;
+    stream.content.as_slice()
+}
+
+fn coletar_streams_recursos<'a>(
+    doc: &'a Document,
+    objeto: &'a Object,
+    id_objeto: Option<ObjectId>,
+    visitados: &mut HashSet<ObjectId>,
+    profundidade: usize,
+    nos: &mut usize,
+    saida: &mut Vec<(Option<ObjectId>, &'a lopdf::Stream)>,
+) -> Result<(), CnisPdfError> {
+    if profundidade > MAX_PROFUNDIDADE_RECURSOS_PDF {
+        return Err(CnisPdfError::new("PDF excede a profundidade de recursos."));
+    }
+    *nos = nos.saturating_add(1);
+    if *nos > MAX_NOS_RECURSOS_PDF {
+        return Err(CnisPdfError::new("PDF excede o limite de nós de recursos."));
+    }
+    match objeto {
+        Object::Reference(id) => {
+            if !visitados.insert(*id) {
+                return Ok(());
+            }
+            let Some(alvo) = doc.get_object(*id).ok() else {
+                return Err(CnisPdfError::new("PDF com referência de recurso ausente."));
+            };
+            coletar_streams_recursos(
+                doc,
+                alvo,
+                Some(*id),
+                visitados,
+                profundidade + 1,
+                nos,
+                saida,
+            )
+        }
+        Object::Stream(stream) => {
+            saida.push((id_objeto, stream));
+            Ok(())
+        }
+        Object::Dictionary(dicionario) => {
+            for (_chave, valor) in dicionario.iter() {
+                if matches!(
+                    valor,
+                    Object::Reference(_)
+                        | Object::Dictionary(_)
+                        | Object::Array(_)
+                        | Object::Stream(_)
+                ) {
+                    coletar_streams_recursos(
+                        doc,
+                        valor,
+                        None,
+                        visitados,
+                        profundidade + 1,
+                        nos,
+                        saida,
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        Object::Array(array) => {
+            for valor in array {
+                if matches!(
+                    valor,
+                    Object::Reference(_)
+                        | Object::Dictionary(_)
+                        | Object::Array(_)
+                        | Object::Stream(_)
+                ) {
+                    coletar_streams_recursos(
+                        doc,
+                        valor,
+                        None,
+                        visitados,
+                        profundidade + 1,
+                        nos,
+                        saida,
+                    )?;
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+struct EstadoRecursos<'a> {
+    orcamento: &'a mut OrcamentoPdf,
+    operacoes: usize,
+    nos: usize,
+}
+
+fn cobrar_streams_recursos<'a>(
+    doc: &'a Document,
+    tamanhos: &HashMap<ObjectId, usize>,
+    estado: &mut EstadoRecursos<'_>,
+    objeto: &'a Object,
+) -> Result<(), CnisPdfError> {
+    let mut visitados: HashSet<ObjectId> = HashSet::new();
+    let mut streams: Vec<(Option<ObjectId>, &'a lopdf::Stream)> = Vec::new();
+    coletar_streams_recursos(
+        doc,
+        objeto,
+        None,
+        &mut visitados,
+        0,
+        &mut estado.nos,
+        &mut streams,
+    )?;
+    for (id_stream, stream) in streams {
+        let tamanho = id_stream
+            .and_then(|id| tamanhos.get(&id).copied())
+            .unwrap_or(stream.content.len());
+        estado.orcamento.cobrar(tamanho)?;
+    }
+    Ok(())
+}
+
+fn cobrar_stream_xobject(
+    tamanhos: &HashMap<ObjectId, usize>,
+    estado: &mut EstadoRecursos<'_>,
+    id_stream: Option<ObjectId>,
+    stream: &lopdf::Stream,
+) -> Result<(), CnisPdfError> {
+    let tamanho = id_stream
+        .and_then(|id| tamanhos.get(&id).copied())
+        .unwrap_or(stream.content.len());
+    estado.orcamento.cobrar(tamanho)
+}
+
+fn recursos_do_form<'a>(
+    doc: &'a Document,
+    stream: &'a lopdf::Stream,
+    pai: Option<&'a Dictionary>,
+) -> Option<&'a Dictionary> {
+    if let Ok(valor) = stream.dict.get(b"Resources") {
+        if let Some(dicionario) = resolver_dicionario_recursos(doc, valor) {
+            return Some(dicionario);
+        }
+    }
+    pai
+}
+
+fn recursos_herdados_validados<'a>(
+    doc: &'a Document,
+    page: &'a Dictionary,
+) -> Result<Option<&'a Dictionary>, CnisPdfError> {
+    let mut atual = page;
+    let mut pais: HashSet<ObjectId> = HashSet::new();
+    for _ in 0..MAX_PROFUNDIDADE_RECURSOS_PDF {
+        if let Ok(valor) = atual.get(b"Resources") {
+            if let Some(dicionario) = resolver_dicionario_recursos(doc, valor) {
+                return Ok(Some(dicionario));
+            }
+        }
+        let Some(parent_id) = atual
+            .get(b"Parent")
+            .ok()
+            .and_then(|parent| parent.as_reference().ok())
+        else {
+            return Ok(None);
+        };
+        if !pais.insert(parent_id) {
+            return Err(CnisPdfError::new(
+                "PDF com ciclo em /Parent na herança de /Resources.",
+            ));
+        }
+        let Ok(parent) = doc.get_dictionary(parent_id) else {
+            return Ok(None);
+        };
+        atual = parent;
+    }
+    Err(CnisPdfError::new(
+        "PDF excede a profundidade de herança de /Resources.",
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn processar_stream_recursos<'a>(
+    doc: &'a Document,
+    tamanhos: &HashMap<ObjectId, usize>,
+    conteudos: &'a HashMap<ObjectId, Vec<u8>>,
+    estado: &mut EstadoRecursos<'_>,
+    bytes: &[u8],
+    recursos: Option<&'a Dictionary>,
+    xobject_stack: &mut Vec<ObjectId>,
+    fontes_carregadas: &mut HashSet<Vec<u8>>,
+    profundidade: usize,
+) -> Result<(), CnisPdfError> {
+    let eventos = escanear_eventos_conteudo(bytes, &mut estado.operacoes)?;
+    for evento in eventos {
+        match evento {
+            EventoConteudo::Do(nome) => {
+                let Some(recursos) = recursos else {
+                    return Err(CnisPdfError::new("PDF com /XObject ausente em /Do."));
+                };
+                let xobjects = dicionario_recurso(doc, recursos, b"XObject")
+                    .ok_or_else(|| CnisPdfError::new("PDF com /XObject ausente em /Do."))?;
+                let objeto = xobjects
+                    .get(&nome)
+                    .map_err(|_| CnisPdfError::new("PDF com /Do para XObject inexistente."))?;
+                let (id_stream, stream) = resolver_stream_recursos(doc, objeto)?;
+                if let Some(id) = id_stream {
+                    if xobject_stack.contains(&id) {
+                        return Err(CnisPdfError::new("PDF com ciclo de XObject."));
+                    }
+                }
+                if profundidade >= MAX_PROFUNDIDADE_RECURSOS_PDF {
+                    return Err(CnisPdfError::new("PDF excede a profundidade de XObject."));
+                }
+                cobrar_stream_xobject(tamanhos, estado, id_stream, stream)?;
+                let conteudo_xf = conteudo_efetivo_stream(doc, id_stream, stream, conteudos);
+                let prox_recursos = recursos_do_form(doc, stream, Some(recursos));
+                if let Some(id) = id_stream {
+                    xobject_stack.push(id);
+                }
+                let resultado = processar_stream_recursos(
+                    doc,
+                    tamanhos,
+                    conteudos,
+                    estado,
+                    conteudo_xf,
+                    prox_recursos,
+                    xobject_stack,
+                    fontes_carregadas,
+                    profundidade + 1,
+                );
+                if id_stream.is_some() {
+                    xobject_stack.pop();
+                }
+                resultado?;
+            }
+            EventoConteudo::Fonte(nome) => {
+                if !fontes_carregadas.contains(&nome) {
+                    let Some(recursos) = recursos else {
+                        return Err(CnisPdfError::new("PDF com /Font ausente em Tf."));
+                    };
+                    let fontes = dicionario_recurso(doc, recursos, b"Font")
+                        .ok_or_else(|| CnisPdfError::new("PDF com /Font ausente em Tf."))?;
+                    let objeto = fontes
+                        .get(&nome)
+                        .map_err(|_| CnisPdfError::new("PDF com Tf para fonte inexistente."))?;
+                    if resolver_dicionario_recursos(doc, objeto).is_none() {
+                        return Err(CnisPdfError::new("PDF com fonte inválida em Tf."));
+                    }
+                    fontes_carregadas.insert(nome);
+                    cobrar_streams_recursos(doc, tamanhos, estado, objeto)?;
+                }
+            }
+            EventoConteudo::ColorSpace(nome) => {
+                if matches!(
+                    nome.as_slice(),
+                    b"DeviceGray" | b"DeviceRGB" | b"DeviceCMYK" | b"Pattern"
+                ) {
+                    continue;
+                }
+                let Some(recursos) = recursos else {
+                    return Err(CnisPdfError::new("PDF com /ColorSpace ausente em cs/CS."));
+                };
+                let color_spaces = dicionario_recurso(doc, recursos, b"ColorSpace")
+                    .ok_or_else(|| CnisPdfError::new("PDF com /ColorSpace ausente em cs/CS."))?;
+                let objeto = color_spaces
+                    .get(&nome)
+                    .map_err(|_| CnisPdfError::new("PDF com cs/CS para ColorSpace inexistente."))?;
+                cobrar_streams_recursos(doc, tamanhos, estado, objeto)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validar_recursos_paginas(
+    doc: &Document,
+    tamanhos: &HashMap<ObjectId, usize>,
+    conteudos: &HashMap<ObjectId, Vec<u8>>,
+    orcamento: &mut OrcamentoPdf,
+) -> Result<(), CnisPdfError> {
+    let mut estado = EstadoRecursos {
+        orcamento,
+        operacoes: 0,
+        nos: 0,
+    };
+    for page_id in doc.get_pages().values() {
+        let page = doc
+            .get_dictionary(*page_id)
+            .map_err(|_| CnisPdfError::new("Não foi possível abrir o PDF: página inválida."))?;
+        let recursos = recursos_herdados_validados(doc, page)?;
+        let referencias = referencias_contents_limitadas(doc, page)?;
+        let mut conteudo_pagina = Vec::new();
+        for referencia in referencias {
+            let Some(stream) = doc
+                .get_object(referencia)
+                .ok()
+                .and_then(|objeto| objeto.as_stream().ok())
+            else {
+                continue;
+            };
+            let bytes = conteudo_efetivo_stream(doc, Some(referencia), stream, conteudos);
+            if conteudo_pagina.len().saturating_add(bytes.len())
+                > MAX_BYTES_PDF_DESCOMPRIMIDOS.saturating_add(MAX_REFS_CONTENTS_PDF)
+            {
+                return Err(CnisPdfError::new("PDF excede o limite de descompressão."));
+            }
+            conteudo_pagina.extend_from_slice(bytes);
+            conteudo_pagina.push(b'\n');
+        }
+        let mut xobject_stack = Vec::new();
+        let mut fontes_carregadas = HashSet::new();
+        processar_stream_recursos(
+            doc,
+            tamanhos,
+            conteudos,
+            &mut estado,
+            &conteudo_pagina,
+            recursos,
+            &mut xobject_stack,
+            &mut fontes_carregadas,
+            0,
+        )?;
     }
     Ok(())
 }
@@ -3357,8 +3972,15 @@ fn validar_pdf_estrutura(bytes: &[u8], max_paginas: usize) -> Result<(), CnisPdf
             ));
         }
     }
-    let tamanhos = validar_streams_parseados(&doc)?;
-    validar_contents_paginas(&doc, &tamanhos)
+    let parseados = validar_streams_parseados(&doc)?;
+    let mut orcamento_extracao = OrcamentoPdf::default();
+    validar_contents_paginas(&doc, &parseados.tamanhos, &mut orcamento_extracao)?;
+    validar_recursos_paginas(
+        &doc,
+        &parseados.tamanhos,
+        &parseados.conteudos,
+        &mut orcamento_extracao,
+    )
 }
 
 fn extrair_paginas_seguro(
@@ -3396,12 +4018,22 @@ pub fn extrair_texto_pdf_base64(base64: &str) -> Result<ExtratoPdfCnis, CnisPdfE
     extrair_texto_pdf_base64_com_opcoes(base64, &OpcoesExtracaoPdf::default())
 }
 
+fn limitar_pool_rayon_do_lopdf() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os("RAYON_NUM_THREADS").is_none() {
+            std::env::set_var("RAYON_NUM_THREADS", "1");
+        }
+    });
+}
+
 /// Decodifica o payload base64 e extrai o texto das páginas do PDF,
 /// aplicando os limites informados em `opcoes` antes de decodificar/extrair.
 pub fn extrair_texto_pdf_base64_com_opcoes(
     base64: &str,
     opcoes: &OpcoesExtracaoPdf,
 ) -> Result<ExtratoPdfCnis, CnisPdfError> {
+    limitar_pool_rayon_do_lopdf();
     let codificado = base64.trim();
     if codificado.is_empty() {
         return Err(CnisPdfError::new("Arquivo PDF vazio."));
