@@ -18,18 +18,18 @@ pronto e o que pertence a outras camadas.
 
 | Área | Módulo | Situação |
 |---|---|---|
-| AES-256-GCM e envelopes | `crypto` | Pronto: payload interno, estado, envelope versionado (cofre v2), documentos, backup `.atrium-backup` |
+| AES-256-GCM e envelopes | `crypto` | Pronto: payload interno, estado (inclusive legado sem `revision`), envelope legado de tenant explícito, envelope versionado (cofre v2), documentos, backup `.atrium-backup` com contrato JSON Rust→Senda |
 | Codificações | `encoding` | Pronto: base64 padrão, base64url sem padding, base32 RFC 4648, hex minúsculo |
 | Erros tipados | `error` | Pronto: `SecurityError` com `status_code()` e `error_code()` |
 | Tokens e revisão/ETag | `tokens` | Pronto: tamanhos do Senda, `Revision`, conflito 409, ETag escopado por principal |
 | Senha e scrypt | `password` | Pronto: scrypt N=32768/r=8/p=1/keylen=64, salt 16 B, política de força; ajuda de chave de workspace (extensão) |
-| Recuperação de MFA | `recovery` | Pronto: 8 códigos `DDDDD-DDDDD`, HMAC-SHA256 com salt, consumo único |
-| Sessão/CSRF/step-up | `session` | Pronto: token 32 B, CSRF 24 B, TTLs 8 h/30 min/10 min, dispositivo confiável 48 B, cookies e token de setup HMAC |
+| Recuperação de MFA | `recovery` | Pronto: 8 códigos `DDDDD-DDDDD`, HMAC-SHA256 com salt de 16 B obrigatório, consumo único, normalização de espaços |
+| Sessão/CSRF/step-up | `session` | Pronto: token 32 B, CSRF 24 B, TTLs 8 h/30 min/10 min, dispositivo confiável 48 B + `add_trusted_device` com cota, cookies, token de setup HMAC e `Debug` redigido |
 | TOTP RFC 6238 | `totp` | Pronto: HMAC-SHA1, 6 dígitos, 30 s, janela ±1, `TotpReplayGuard` monotônico |
 | RBAC | `rbac` | Pronto: 26 permissões, 9 papéis de fábrica, papéis próprios por workspace, titularidade, escalonamento, Secretaria legada |
 | Throttle persistente | `throttle` | Pronto: 3 barreiras, backoff progressivo, hidratação/serialização e leitura/escrita de `security.json` |
-| Lock de instância | `instance_lock` | Pronto: caminho por hash do data dir, exclusivo, takeover, PID órfão, liberação segura por PID/token |
-| Testes | `src/*` e `tests/*` | Pronto: vetores Node/RFC, tamper/chave errada/nonce, proptest, concorrência, persistência |
+| Lock de instância | `instance_lock` | Pronto: caminho por hash do data dir, exclusivo, takeover, PID órfão, liberação segura por PID/token; riscos operacionais documentados |
+| Testes | `src/*` e `tests/*` | Pronto: vetores Node/RFC, tamper/chave errada/nonce, proptest, concorrência, persistência, `Debug` redigido, legado sem `revision`, contrato JSON de backup |
 
 Nada foi feito para rotas HTTP, parsing de cookies/headers, ledger de auditoria,
 migração/validação de schema de estado, restauração de backup com migração
@@ -62,6 +62,14 @@ codificado em JSON com base64 padrão (com padding) e sem AAD:
   diferenciar a etapa.
 - `decrypt_json<T>` valida JSON depois de abrir; JSON inválido é
   `SecurityError::InvalidInput("Conteúdo descriptografado não é JSON válido.")`.
+- `EncryptionKey::from_base64` e `parse_session_secret` decodificam em cópia
+  `Zeroizing` (zerada ao sair de escopo) e `parse_session_secret` devolve
+  `Zeroizing<Vec<u8>>`.
+- Higiene de `Debug`: `EncryptionKey`, `GeneratedRecoveryCodes`
+  (`codes`/salt/hashes), `Session` (`csrf_token`), `CreatedSession` (`token` e
+  sessão), `SessionStore` (apenas quantidade), `TrustedDevice` (hashes de
+  token/UA) e `InstanceLock` (`token`) redigem os segredos; não há impressão de
+  códigos, tokens, CSRF ou hashes em `format!("{:?}", ...)`.
 
 Vetor de referência do Node está nos testes (`crypto::tests::vetor_node_aes_256_gcm`):
 chave `00..1f`, nonce `00..0b`, texto `"estado sintetico atrium"`.
@@ -86,12 +94,35 @@ Espelha `saveAppStateDirectUnlocked` de `server.mjs`:
   `appVersion`, `Revision` e `updatedAt` fornecido pelo chamador.
 - `decrypt` confere `version == 1` e `algorithm == "aes-256-gcm"` antes de
   abrir (erros `UnsupportedEnvelopeVersion`/`UnsupportedAlgorithm`, HTTP 400).
-- `revision_or_updated_at()` reproduz o fallback de leitura do Senda
-  (`envelope.revision || envelope.updatedAt || null`) para estados legados sem
-  revisão.
+- `revision` tem `#[serde(default)]`: envelopes sem esse campo desserializam
+  com `revision == ""`; `revision_or_updated_at()` reproduz o fallback de
+  leitura do Senda (`envelope.revision || envelope.updatedAt || null`) e
+  devolve `updatedAt`. `revision_value()` nesse caso retorna `InvalidRevision`
+  (não há revisão de 18 bytes para conflito otimista).
 - O Senda usa `revision: randomBytes(18).toString('base64url')` (24
   caracteres). Gravação, conflito e validação de schema do corpo ficam em
   `atrium-storage`/`atrium-core`.
+
+**Shape legado do `TenantContext`** (`lib/tenant/tenant-manager.mjs`): arquivos
+`app-state.json` criados pelo `TenantManager` gravam
+`{ "version": 12, "encrypted": ..., "updatedAt": "...", "revision": "<24 hex>" }`
+— `version` é `CURRENT_SCHEMA_VERSION` (não 1), `revision` são 12 bytes em
+hexadecimal, e **não há** `schemaVersion`, `appVersion` nem `algorithm`. Esse
+shape é suportado por tipo explícito, não pelo `StateEnvelope`:
+
+- `LegacyTenantStateEnvelope { version, encrypted, updated_at, revision }`
+  (Serde lê `updatedAt`; `revision` é opcional com fallback para `updatedAt`).
+- `validate()` recusa `version == 0` (`InvalidInput`) e `revision` presente que
+  não tenha 24 caracteres hexadecimais (12 bytes; `InvalidRevision`).
+- `schema_version()` expõe a versão do schema para `atrium-storage` comparar
+  com a versão corrente (migração/422); `decrypt(&key)` valida a forma e
+  descriptografa. `revision_or_updated_at()` devolve a revisão hex opaca (o
+  Senda não valida seu formato) ou `updatedAt`.
+- `StateEnvelope` **continua recusando** esse shape (faltam campos
+  obrigatórios); o storage deve escolher explicitamente entre
+  `StateEnvelope` (formato do servidor) e `LegacyTenantStateEnvelope` (tenant
+  legado) e, após migrar, regravar no formato atual. O fallback de `revision`
+  ausente vale para os dois tipos.
 
 ### 3. Envelope versionado (`VersionedEnvelope`)
 
@@ -142,9 +173,12 @@ Formato exato de `createEncryptedBackupPayload`/`decryptAndValidateBackup`:
 }
 ```
 
-- `purpose` e `sourceRevision` são opcionais e omitidos quando `None`;
-  `checksum` é opcional na leitura (`Option<String>`, ausente aceito como
-  backup legado sem verificação; string presente precisa ser 64 hex).
+- `purpose` e `sourceRevision` são opcionais e omitidos quando `None`; na
+  criação, `createdBy` vazio vira `"system"` e `purpose`/`sourceRevision`
+  vazios são normalizados para `None`/omitidos, como `createdBy || 'system'` e
+  o spread condicional do Senda. `checksum` é opcional na leitura
+  (`Option<String>`, ausente aceito como backup legado sem verificação; string
+  presente precisa ser 64 hex).
 - `EncryptedBackup::parse_json` valida a forma e reproduz as mensagens do
   Senda: `Formato de arquivo de backup inválido.`, `Formato ou versão do
   arquivo de backup não é suportado.`, `Payload criptografado do backup é
@@ -155,13 +189,35 @@ Formato exato de `createEncryptedBackupPayload`/`decryptAndValidateBackup`:
   arquivo de backup pertence a outro escritório e não pode ser restaurado
   neste ambiente.`, `O arquivo de backup não declara o escritório de origem e
   não pode ser restaurado.`.
-- `create_encrypted_backup` calcula o SHA-256 hex do texto puro e cifra com
-  nonce novo.
-- **Diferença documentada:** o Senda recalcula o checksum sobre
+- `create_encrypted_backup` valida o contrato JSON Rust→Senda com
+  `validate_senda_compatible_json`, calcula o SHA-256 hex do texto puro e cifra
+  com nonce novo. O texto precisa ser um **objeto JSON compacto** (sem espaços
+  fora de strings) e cada número precisa sobreviver a `JSON.parse`/`JSON.stringify`:
+  - inteiros entre `-9007199254740991` e `9007199254740991`
+    (`MAX_SAFE_JS_INTEGER`); acima de 2^53−1 perdem precisão no `JSON.parse`;
+  - `1.0`/`-0.0` (integrais com ponto) e notação exponencial (`1e2`, `1e-7`,
+    `1e21`) são recusados, porque o JS muda o texto (`1.0` → `1`, `1e2` →
+    `100`);
+  - frações decimais simples na forma mais curta (ex.: `1.5`, `0.1`) são
+    aceitas; `1.50` ou frações que o `parse` arredonda são recusadas. Frações
+    fora de `1e-6 <= |x| < 1e21` (onde o JS usa expoente) devem viajar como
+    strings decimais.
+  - chaves de objeto que pareçam índices de array (`"0"`, `"1"`, ...) são
+    reordenadas pelo JS antes dos demais nomes e devem ser evitadas no estado
+    persistido.
+- **Checksum/leitura:** o Senda recalcula o checksum sobre
   `JSON.stringify(JSON.parse(texto))`; aqui a conferência é sobre os bytes
-  exatos descriptografados. Para JSON gerado por `JSON.stringify`/`serde_json`
-  sem espaçamento extra os dois coincidem; bytes fora desse padrão são
-  recusados (mais estrito).
+  exatos descriptografados. Backups criados pelo Senda (`JSON.stringify(state)`)
+  coincidem com os bytes exatos. Para o caminho Rust→Senda, o contrato acima é
+  validado na criação; ainda assim, o storage deve preservar o mesmo objeto
+  serializado até a gravação. Bytes com formatação diferente (por exemplo JSON
+  indentado ou números fora do contrato) podem falhar no Senda e são recusados
+  na conferência por bytes.
+- **JSON inválido após decrypt:** `EncryptedBackup::decrypt` faz o parse JSON
+  logo após a decifragem (antes do checksum), como o `try { decrypt;
+  JSON.parse }` do Senda; texto que não é JSON válido retorna
+  `Falha ao descriptografar o backup. Verifique se a chave do escritório é a
+  mesma.`, sem vazar detalhe e sem cair em erro de integridade.
 - **Fora deste crate:** validação de schema/estado (`validateAppState`), 422 de
   schema futuro, migrações 1→12 e regravação do estado restaurado com
   `currentEnv.revision`.
@@ -184,7 +240,10 @@ Formato exato de `createEncryptedBackupPayload`/`decryptAndValidateBackup`:
   enviar `Vary: Cookie` e só responder 304 para o mesmo principal.
 - Revisão de conflito (409) usa a mensagem do Senda:
   `Os dados foram atualizados em outra aba ou pelo importador. Recarregue a
-  Central antes de salvar.`.
+  Central antes de salvar.`. `SecurityError::error_code()` devolve `None` para
+  `RevisionConflict` (o 409 de `/api/state` não tem código no Senda); rotas de
+  acesso a processo que precisem do `409 REVISION_CONFLICT` usam a constante
+  `REVISION_CONFLICT_CODE`.
 
 ### 7. Senhas e scrypt
 
@@ -205,7 +264,9 @@ Formato exato de `createEncryptedBackupPayload`/`decryptAndValidateBackup`:
   a chave do estado por scrypt; `AUTH_ENCRYPTION_KEY` já chega pronta (32 B em
   base64). Não use essa extensão para abrir arquivos existentes do Senda.
 - `EncryptionKey::parse_session_secret` valida `AUTH_SESSION_SECRET` em
-  base64url com pelo menos 32 bytes (mensagem do Senda).
+  base64url com pelo menos 32 bytes (mensagem do Senda) e devolve
+  `Zeroizing<Vec<u8>>`. `InvalidEncryptionKey` usa a mensagem do Senda:
+  `AUTH_ENCRYPTION_KEY deve conter exatamente 32 bytes em base64.`.
 
 ### 8. Tokens e tamanhos do Senda
 
@@ -213,11 +274,16 @@ Formato exato de `createEncryptedBackupPayload`/`decryptAndValidateBackup`:
 
 | Bytes | Caracteres | Uso no Senda |
 |---|---|---|
-| 16 | 22 | salt de senha/recuperação, id de dispositivo, token de setup desta crate (extensão) |
+| 12 | 16 | id aleatório de dispositivo confiável (`TRUSTED_DEVICE_ID_BYTES`) |
+| 16 | 22 | salt de senha/recuperação; token local do `InstanceLock` (extensão do crate, não emitido pelo Senda como arquivo) |
 | 18 | 24 | revisão do estado, nonce de setup |
 | 24 | 32 | token CSRF, nonce de convite |
 | 32 | 43 | token de sessão, token do coletor, token de redefinição de senha |
 | 48 | 64 | token de dispositivo confiável |
+
+O token de setup assinado não é um aleatório de tamanho fixo: é
+`base64url(JSON).base64url(HMAC-SHA256(segredo, corpo))` (seção 9), com nonce de
+18 bytes (cadastro) ou 24 bytes (convite).
 
 `sha256_base64url`, `sha256_hex` e comparações em tempo constante (`subtle`)
 estão expostos; `constant_time_eq` devolve `false` para comprimentos
@@ -248,13 +314,29 @@ diferentes.
   Session)>>` e `restore_snapshot`; o arquivo vale uma vez e é apagado depois
   (regra do Senda fica no servidor).
 - Dispositivo confiável: `create_trusted_device` cria token 48 B, id 12 B,
-  `sha256(token)` e `sha256(User-Agent normalizado)` (corta em 500 caracteres
-  e depois aplica `trim`, como o Senda), validade 30 dias. O hash é
-  comparado em tempo constante contra token+UA. `retain_trusted_devices`
-  descarta expirados e mantém no máximo 10 no total (`TRUSTED_DEVICES_MAX`,
-  os mais recentes no fim do vetor). Instantes aqui são ms Unix; o Senda grava
-  `createdAt` ISO e `expiresAt` número — o servidor converte na fronteira de
-  `security.json`.
+  `sha256(token)` e `sha256(User-Agent normalizado)` — corte em **500 unidades
+  UTF-16** (`encode_utf16().take(500)`) seguido de `trim`, como
+  `String(value).slice(0, 500).trim()` no Node, preservando o hash inclusive
+  com emoji no limite — validade 30 dias. O hash é comparado em tempo constante
+  contra token+UA.
+- Cota de dispositivos: `create_trusted_device` **não** altera a lista; o
+  chamador deve usar `add_trusted_device(&mut devices, ...)` (recomendado, faz
+  criação + push + `retain_trusted_devices` atomicamente, como
+  `createTrustedDevice` no Senda) ou chamar `retain_trusted_devices` após
+  inserir. A retenção descarta expirados e mantém no máximo 10 no total
+  (`TRUSTED_DEVICES_MAX`, os mais recentes no fim do vetor). Instantes aqui são
+  ms Unix; o Senda grava `createdAt` ISO e `expiresAt` número — o servidor
+  converte na fronteira de `security.json`.
+- **Snapshot — subconjunto do formato do Senda:** `Session` serializa os campos
+  listados acima e `TrustedDevice` serializa `id`, `tokenHash`,
+  `userAgentHash`, `username`, `workspaceId`, `createdAt` (ms) e `expiresAt`.
+  Campos extras do snapshot do Senda (`displayName`, `memberKind`,
+  `workspaceName`, `onboarding`, `email`, `phone`, `avatar`, `oab`, `oabUf`,
+  `judicialMonitoringEnabled` em sessão; `displayName`, `role`, `email`,
+  `phone`, `avatar` em dispositivo) são ignorados na leitura e não são
+  reproduzidos na escrita Rust→Senda; o servidor/`atrium-storage` deve
+  recompor esses campos ao persistir, ou aceitar o subconjunto como gap
+  documentado.
 - Cabeçalhos de cookie prontos: `session_cookie_header(token, secure)`,
   `clear_cookie_header`, `clear_session_cookie_headers`,
   `trusted_device_cookie_header`, `clear_trusted_device_cookie_header`.
@@ -284,15 +366,24 @@ diferentes.
   quando presente) recusa código com passo menor ou igual ao último consumido
   e só avança depois de aceitar. `verify_and_consume` devolve o passo aceito;
   `check` pré-checa sem consumir. Persista o guard junto ao usuário (em
-  `security.json`/estado de usuário) para sobreviver ao reinício.
+  `security.json`/estado de usuário) para sobreviver ao reinício. O erro de
+  código inválido/replay é `SecurityError::InvalidInput` (400) nesta primitiva;
+  a rota de login do Senda devolve 401 uniforme `Usuário ou senha inválido.` e
+  as rotas de MFA/step-up devolvem 401/403 conforme o fluxo — o servidor deve
+  remapear o status/mensagem conforme a rota.
 - Códigos de recuperação: `generate_recovery_codes` gera 8 códigos
   `DDDDD-DDDDD` com salt novo de 16 B em base64 e hashes
   `base64url(HMAC-SHA256(salt, código))`; os códigos em claro só existem no
-  retorno. `consume_recovery_code(code, salt, &mut hashes)` trims, exige
-  formato `\d{5}-\d{5}`, compara contra todos os hashes em tempo constante e
-  remove o hit — o segundo uso falha. Código errado, formato inválido e salt
-  inválido devolvem `false` sem distinguir. `hash_recovery_code` é público
-  para reimplementar a persistência.
+  retorno e `Debug` de `GeneratedRecoveryCodes` redige códigos/salt/hashes.
+  `hash_recovery_code` exige salt decodificado de exatamente 16 bytes (salt
+  vazio, inválido ou de outro tamanho retorna erro tipado).
+  `consume_recovery_code(code, salt, &mut hashes)` aplica
+  `normalize_recovery_code` (remove todos os espaços, como o `cleanCode` do
+  login do Senda), exige formato `\d{5}-\d{5}`, compara contra todos os hashes
+  em tempo constante e remove o hit — o segundo uso falha. Código errado,
+  formato inválido e salt ausente/errado devolvem `false` sem distinguir.
+  `is_recovery_code_format`/`validate_recovery_code_format` mantêm a checagem
+  estrita de bordas usada pelo `consumeRecoveryCode` de baixo nível.
 
 ### 11. RBAC (`rbac`)
 
@@ -365,13 +456,22 @@ quando `officeRoles` mudar.
   `CF-Connecting-IP` ou `X-Real-IP`.
 - Persistência: `LoginAttempts::write_to_security_state(&mut Value)` e
   `hydrate_from_security_state(&Value, now_ms) -> (LoginAttempts, changed)`
-  operam em um objeto de `security.json` preservando os demais campos.
-  `load_login_attempts_from_security_file` / `save_login_attempts_to_security_file`
-  leem/gravam o arquivo inteiro com temporário 0600 + rename (somente o campo
-  `loginAttempts` muda). A hidratação descarta registros inválidos e vencidos
-  (`now >= resetAt && blockedUntil <= now`), como o Senda, e deve rodar antes
-  do primeiro save. O servidor continua responsável por serializar escritas
-  concorrentes de `security.json` e por salvar após falha/limpeza.
+  operam no objeto **completo** de `security.json`, lendo/gravando o campo
+  `loginAttempts` e preservando os demais campos. Para um `Value` que já seja
+  o mapa direto (`{ "attempt:...": {...} }`) use `hydrate_map(&Value, now_ms)`;
+  passar o mapa direto a `hydrate_from_security_state` devolve mapa vazio e
+  `changed = false` (contrato explícito, sem adivinhação).
+  `load_login_attempts_from_security_file` /
+  `save_login_attempts_to_security_file` leem/gravam o arquivo inteiro com
+  temporário 0600 + rename; a gravação re-serializa o objeto inteiro em JSON
+  indentado (ordem de chaves/formatação podem mudar, semanticamente os demais
+  campos são preservados), faz `fsync` do arquivo e `fsync` do diretório
+  best-effort no Unix, e não serializa escritas concorrentes de outros
+  processos — o servidor/`atrium-storage` deve manter a fila/lock de arquivo em
+  volta da leitura-modificação-gravação. A hidratação descarta registros
+  inválidos e vencidos (`now >= resetAt && blockedUntil <= now`), como o Senda,
+  e deve rodar antes do primeiro save. O servidor continua responsável por
+  salvar após falha/limpeza.
 - Limitações do mapa: `LOGIN_ATTEMPT_MAX_ENTRIES = 2000`; a poda nunca evicta
   entrada ainda bloqueada ou dentro da janela (mesma regra do JS). O teto
   efetivo depende das entradas expirarem pela primeira poda.
@@ -398,24 +498,48 @@ quando `officeRoles` mudar.
 - Guard: `pid()`, `owner()`, `token()` (16 bytes base64url), `lock_path()`,
   `takeover_path()`, `is_held()`, `release()`, `release_with_token(token)`.
   O arquivo grava **apenas o PID** para compatibilidade com o Senda; o token é
-  uma capacidade local do guard que impede liberação por token errado. A
-  liberação só remove o arquivo se o conteúdo ainda for o PID do guard e é
-  idempotente; `Drop` libera automaticamente. O servidor deve chamar
-  `release()` em SIGINT/SIGTERM/exit antes de encerrar.
+  uma capacidade local do guard que impede liberação por token errado (e é
+  redigido em `Debug`). A liberação só remove o arquivo se o conteúdo ainda for
+  o PID do guard e é idempotente; `Drop` libera automaticamente. O servidor
+  deve chamar `release()` em SIGINT/SIGTERM/exit antes de encerrar.
+- Riscos operacionais herdados do Senda (fail-closed, documentados):
+  - **Zumbi no Linux:** `/proc/<pid>` existe para processo zumbi e é tratado
+    como vivo, como `process.kill(pid, 0)` no Senda; exige limpeza manual do
+    lock depois de colher o zumbi.
+  - **Takeover órfão:** queda entre criar `<lock>.takeover` e removê-lo deixa o
+    diretório para sempre e os próximos boots falham fechados
+    (`InstanceLockUnavailable`) após as 40 tentativas (mesmo comportamento do
+    Senda); a recuperação é manual (`rm -rf <lock>.takeover`) depois de
+    confirmar que não há instância recuperando.
+  - **Windows:** `process_is_alive` é fail-closed para PID positivo; lock órfão
+    não é recuperado no Windows (o Senda usa `process.kill`, que não é
+    portável sem `unsafe`/dependência extra).
+  - **Unix não-Linux:** o fallback usa o comando externo `kill -0` do `PATH`;
+    binário ausente ou mensagem localizada é tratado como vivo.
+  - **`/proc` com `hidepid=2`:** PID de outro usuário pode aparecer como
+    inexistente; o lock 0600 normalmente impede a leitura e o resultado é
+    `InstanceLockUnverifiable` (fail-closed).
 
 ## Integração por crate
 
 ### `atrium-storage`
 
 Fluxo de estado (`app-state.json`):
-1. Ler o arquivo JSON em `StateEnvelope`; usar `revision_or_updated_at()` e
-   `decrypt(&key)`. Chave errada/adulteração -> erro genérico; a camada de
-   armazenamento aplica a mensagem `O estado criptografado não pôde ser
-   aberto.` e o estado de recuperação.
-2. Validar/migrar o estado em `atrium-core` (schema 12; schema futuro 422) e
-   aplicar defaults/auditoria — fora deste crate.
+1. Ler o arquivo JSON. Se tiver `schemaVersion`/`algorithm`/`appVersion`, usar
+   `StateEnvelope` (que aceita `revision` ausente com fallback para
+   `updatedAt`); se tiver o shape do `TenantContext` (`version` = schema,
+   `revision` hex de 12 B, sem esses campos), usar `LegacyTenantStateEnvelope`
+   e `validate()`. `decrypt(&key)` devolve o JSON; chave errada/adulteração ->
+   erro genérico e a camada de armazenamento aplica a mensagem `O estado
+   criptografado não pôde ser aberto.`/estado de recuperação.
+2. Validar/migrar o estado em `atrium-core` (schema 12; schema futuro 422,
+   inclusive comparando `LegacyTenantStateEnvelope::schema_version()`) e
+   aplicar defaults/auditoria — fora deste crate. Depois de migrar um tenant
+   legado, regravar no formato `StateEnvelope` atual.
 3. Antes de gravar, `check_expected_revision(current, expected)`; conflito =
-   `SecurityError::RevisionConflict` (409) sem tocar em disco.
+   `SecurityError::RevisionConflict` (409) sem tocar em disco. A revisão hex
+   do envelope legado é opaca (string) para o Senda; não é uma `Revision` de
+   18 bytes base64url.
 4. `Revision::generate()` + `StateEnvelope::encrypt(&key, &json,
     schema_version, app_version, revision, updated_at)` e escrita atômica
    (temporário 0600 + rename), responsabilidade de `atrium-storage`.
@@ -424,11 +548,19 @@ Fluxo de estado (`app-state.json`):
    private`.
 
 Backup:
-1. `create_encrypted_backup(&key, &json_bytes, BackupMetadata { ... })`.
+1. `create_encrypted_backup(&key, &json_bytes, BackupMetadata { ... })`: o
+   `json_bytes` precisa passar em `validate_senda_compatible_json` (objeto
+   compacto, sem `1.0`/expoente, inteiros seguros, frações decimais simples na
+   forma curta e sem chaves numéricas que o JS reordene); metadados vazios são
+   normalizados. A
+   validação é feita dentro de `create_encrypted_backup` e o erro é
+   `InvalidInput` com a mensagem `JSON do backup incompatível com
+   JSON.parse/stringify do Senda: ...`.
 2. Leitura: `EncryptedBackup::parse_json(texto)` →
-   `decrypt(&key, Some(&workspaceId))` → validação/migração do estado em
-   `atrium-core` (422 para schema futuro) → `save` com a revisão atual
-   capturada dentro da fila de mutações (regra do Senda). Lembre que o
+   `decrypt(&key, Some(&workspaceId))` (que já exige JSON válido e retorna
+   falha de descriptografia se o texto aberto não for JSON) → validação/migração
+   do estado em `atrium-core` (422 para schema futuro) → `save` com a revisão
+   atual capturada dentro da fila de mutações (regra do Senda). Lembre que o
    `decrypt` daqui não valida schema; o vínculo de escritório é verificado
    por `decrypt` e deve ser chamado com o workspace de destino.
 3. Snapshot pré-restauração: mesmo formato com `purpose:
@@ -449,9 +581,15 @@ Documentos/cofre/e-mail: `VersionedEnvelope` (`version 1` ou `2`) +
   só após `decrypt_json` e `restore_snapshot`; cookies com os helpers;
   mutações autenticadas usam `require_csrf` (401/403); `verify_totp` +
   `TotpReplayGuard` por usuário/passo persistido; `consume_recovery_code`
-  contra hashes+sal do usuário; `create_trusted_device`/
-  `find_trusted_device`/`retain_trusted_devices` para `keller_trusted`;
-  `sign_setup_token`/`verify_setup_token` para cadastros/convites.
+  contra hashes+sal de 16 B do usuário; `add_trusted_device`/
+  `find_trusted_device` para `keller_trusted` (a cota de 10 só é aplicada se
+  `create_trusted_device` for seguido de `retain_trusted_devices` ou se usar o
+  `add_trusted_device`); `sign_setup_token`/`verify_setup_token` para
+  cadastros/convites; remapear o erro do TOTP para 401/403 conforme a rota.
+- Snapshot de sessões/dispositivos: o servidor deve recompor os campos do
+  Senda omitidos por `Session`/`TrustedDevice` (seção 9) ou persistir o
+  subconjunto assumindo esse gap; `TrustedDevice::created_at_ms` precisa ser
+  convertido para ISO em `security.json`.
 - Throttle: antes do login, `assert_allowed_keys` nas três chaves de
   `login_keys` (endereço real do socket); em falha de credencial/MFA,
   `record_failures` e persistir `security.json`; em sucesso, limpar
@@ -470,7 +608,9 @@ Documentos/cofre/e-mail: `VersionedEnvelope` (`version 1` ou `2`) +
   estado/busca.
 - Erros HTTP: `SecurityError::status_code()` dá o código base (401, 403, 409,
   429, 400, 500) e `error_code()` os códigos de contrato
-  (`ROLE_ESCALATION`, `PRINCIPAL_TRANSFER_REQUIRED`).
+  (`ROLE_ESCALATION`, `PRINCIPAL_TRANSFER_REQUIRED`); rotas de acesso a
+  processo podem usar `REVISION_CONFLICT_CODE` (`REVISION_CONFLICT`) para
+  `RevisionConflict`, lembrando que o 409 de `/api/state` não tem código.
 
 ## O que falta (fora deste crate)
 
@@ -493,3 +633,13 @@ Documentos/cofre/e-mail: `VersionedEnvelope` (`version 1` ou `2`) +
 - Migração/hidratação de `security.json` legado (usuário mestre sem lista
   `users`, `mfaEnabled` ausente etc.) e bridge de `loginAttempts` com os
   demais campos do arquivo em um único save serializado.
+- Snapshot de sessão/dispositivo em formato exato do Senda (campos extras
+  omitidos por `Session`/`TrustedDevice`, ver seção 9) e conversão de
+  `TrustedDevice.createdAt` para ISO; enquanto isso, o storage/servidor deve
+  recompor os campos ao persistir.
+- Risco residual do RNG: `random_bytes` usa `OsRng::fill_bytes` (a biblioteca
+  `rand 0.8` pode entrar em pânico se o RNG do SO falhar); as funções de
+  criptografia são fallíveis (`Result`), mas a geração síncrona de tokens/
+  revisões/salts não propaga esse erro. Baixa probabilidade; se houver
+  requisito de ausência absoluta de pânico, migrar para `try_fill_bytes` com
+  erro tipado (mudança de assinatura).
