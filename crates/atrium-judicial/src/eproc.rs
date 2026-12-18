@@ -10,8 +10,8 @@
 //! alteração. A chave de acesso vive apenas em memória, é redigida no `Debug`
 //! das requisições e nunca aparece em resultado, erro ou metadado.
 
-use std::collections::BTreeSet;
-use std::sync::LazyLock;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{LazyLock, Mutex};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,18 @@ use crate::http::{
 use crate::text::{collapse_whitespace, decode_html_entities, html_to_text};
 
 const EPROC_USER_AGENT: &str = "ATRIUM/2.5 (consulta-publica-eproc; +https://atrium.adv.br)";
+
+fn regex_cached(padrao: &str) -> Option<Regex> {
+    static CACHE: LazyLock<Mutex<HashMap<String, Option<Regex>>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let mut guard = CACHE.lock().ok()?;
+    if let Some(existente) = guard.get(padrao) {
+        return existente.clone();
+    }
+    let compilado = Regex::new(padrao).ok();
+    guard.insert(padrao.to_string(), compilado.clone());
+    compilado
+}
 const EPROC_ACCEPT: &str = "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8";
 pub const EPROC_MAX_ERROR_CHARS: usize = 300;
 
@@ -966,7 +978,7 @@ fn find_cnj(html: &str) -> String {
 
 fn get_by_id(html: &str, id: &str) -> String {
     let padrao = format!(r#"(?is)id=["']{}["'][^>]*>([\s\S]*?)<"#, regex::escape(id));
-    let Some(re) = Regex::new(&padrao).ok() else {
+    let Some(re) = regex_cached(&padrao) else {
         return String::new();
     };
     re.captures(html)
@@ -978,7 +990,7 @@ fn get_by_id(html: &str, id: &str) -> String {
 fn find_field(html: &str, label_pattern: &str) -> String {
     let container =
         format!(r"(?is)(?:{label_pattern})[:\s]+([a-zA-Z0-9À-ÿªº°][^<\r\n]+?)(?:<|\r|\n|$)");
-    if let Ok(re) = Regex::new(&container) {
+    if let Some(re) = regex_cached(&container) {
         if let Some(valor) = re
             .captures(html)
             .and_then(|c| c.get(1))
@@ -991,7 +1003,7 @@ fn find_field(html: &str, label_pattern: &str) -> String {
     }
     let next_tag =
         format!(r"(?is)(?:{label_pattern})[:\s]*</[a-z0-9]+>\s*<[a-z0-9]+[^>]*>([\s\S]*?)</");
-    if let Ok(re) = Regex::new(&next_tag) {
+    if let Some(re) = regex_cached(&next_tag) {
         if let Some(valor) = re
             .captures(html)
             .and_then(|c| c.get(1))
@@ -1129,8 +1141,7 @@ pub fn parse_eproc_case_details(html: &str) -> EprocCaseDetails {
             por_id
         } else {
             let por_aria =
-                Regex::new(r#"(?is)aria-description=["']Classe da ação:["'][^>]*>([\s\S]*?)</"#)
-                    .ok()
+                regex_cached(r#"(?is)aria-description=["']Classe da ação:["'][^>]*>([\s\S]*?)</"#)
                     .and_then(|re| {
                         re.captures(html)
                             .and_then(|c| c.get(1))
@@ -1193,10 +1204,9 @@ pub fn parse_eproc_case_details(html: &str) -> EprocCaseDetails {
         }
     };
     let case_value = {
-        let re = Regex::new(
+        let re = regex_cached(
             r"(?is)Valor\s*(?:da)?\s*Causa[:\s]*[\r\n\s]*(?:<[^>]*>)?(R\$\s*[\d.,]+|[\d.,]+)",
-        )
-        .ok();
+        );
         let valor = re
             .as_ref()
             .and_then(|re| {
@@ -1268,18 +1278,17 @@ pub fn parse_eproc_parties(html: &str) -> Vec<EprocParty> {
     }
     let mut parties: Vec<EprocParty> = Vec::new();
 
-    let tabela_re = Regex::new(
+    let tabela_re = regex_cached(
         r#"(?is)<table[^>]+id=["']tblPartesERepresentantes["'][^>]*>([\s\S]*?)</table>"#,
-    )
-    .ok();
+    );
     if let Some(tabela) = tabela_re
         .as_ref()
         .and_then(|re| re.captures(html))
         .and_then(|c| c.get(1))
         .map(|m| m.as_str())
     {
-        let tr_re = Regex::new(r"(?is)<tr[^>]*>([\s\S]*?)</tr>").ok();
-        let td_re = Regex::new(r"(?is)<td[^>]*>([\s\S]*?)</td>").ok();
+        let tr_re = regex_cached(r"(?is)<tr[^>]*>([\s\S]*?)</tr>");
+        let td_re = regex_cached(r"(?is)<td[^>]*>([\s\S]*?)</td>");
         if let (Some(tr_re), Some(td_re)) = (tr_re, td_re) {
             for tr in tr_re.captures_iter(tabela) {
                 let row_html = tr.get(1).map(|m| m.as_str()).unwrap_or("");
@@ -1359,24 +1368,22 @@ pub fn parse_eproc_parties(html: &str) -> Vec<EprocParty> {
 
     // Fallback genérico para variações de tabela eproc.
     let tabelas: Vec<String> = {
-        let infra: Vec<String> = Regex::new(
+        let infra: Vec<String> = regex_cached(
             r#"(?is)<table[^>]*class=["'][^"']*infraTable[^"']*["'][^>]*>[\s\S]*?</table>"#,
         )
-        .ok()
         .map(|re| re.find_iter(html).map(|m| m.as_str().to_string()).collect())
         .unwrap_or_default();
         if !infra.is_empty() {
             infra
         } else {
-            Regex::new(r"(?is)<table[^>]*>[\s\S]*?</table>")
-                .ok()
+            regex_cached(r"(?is)<table[^>]*>[\s\S]*?</table>")
                 .map(|re| re.find_iter(html).map(|m| m.as_str().to_string()).collect())
                 .unwrap_or_default()
         }
     };
-    let marcador_tabela = Regex::new(r"(?i)Partes|Polo|Autor|Réu|Exequente|Executado").ok();
-    let tr_re = Regex::new(r"(?is)<tr[^>]*>[\s\S]*?</tr>").ok();
-    let td_re = Regex::new(r"(?is)<td[^>]*>[\s\S]*?</td>").ok();
+    let marcador_tabela = regex_cached(r"(?i)Partes|Polo|Autor|Réu|Exequente|Executado");
+    let tr_re = regex_cached(r"(?is)<tr[^>]*>[\s\S]*?</tr>");
+    let td_re = regex_cached(r"(?is)<td[^>]*>[\s\S]*?</td>");
     let (Some(marcador_tabela), Some(tr_re), Some(td_re)) = (marcador_tabela, tr_re, td_re) else {
         return parties;
     };
@@ -1483,7 +1490,7 @@ pub struct EprocMovement {
 
 fn parse_br_date_to_iso_eproc(date_str: &str) -> Option<String> {
     // A data pode vir com texto ao redor; procura o primeiro DD/MM/AAAA.
-    let re = Regex::new(r"(\d{2})/(\d{2})/(\d{4})(?:\s+(\d{2}):(\d{2})(?::(\d{2}))?)?").ok()?;
+    let re = regex_cached(r"(\d{2})/(\d{2})/(\d{4})(?:\s+(\d{2}):(\d{2})(?::(\d{2}))?)?")?;
     let c = re.captures(date_str)?;
     let dia = c.get(1)?.as_str();
     let mes = c.get(2)?.as_str();
@@ -1513,23 +1520,23 @@ pub fn parse_eproc_movements(html: &str) -> Vec<EprocMovement> {
         return Vec::new();
     }
     let tabela_re =
-        Regex::new(r#"(?is)<table[^>]+id=["']tblEventos["'][^>]*>([\s\S]*?)</table>"#).ok();
+        regex_cached(r#"(?is)<table[^>]+id=["']tblEventos["'][^>]*>([\s\S]*?)</table>"#);
     let alvo = tabela_re
         .as_ref()
         .and_then(|re| re.captures(html))
         .and_then(|c| c.get(1))
         .map(|m| m.as_str())
         .unwrap_or(html);
-    let tr_re = Regex::new(r"(?is)<tr[^>]*>[\s\S]*?</tr>").ok();
-    let td_raw_re = Regex::new(r"(?is)<td[^>]*>([\s\S]*?)</td>").ok();
-    let th_re = Regex::new(r"(?is)<th[^>]*>([\s\S]*?)</th>").ok();
+    let tr_re = regex_cached(r"(?is)<tr[^>]*>[\s\S]*?</tr>");
+    let td_raw_re = regex_cached(r"(?is)<td[^>]*>([\s\S]*?)</td>");
+    let th_re = regex_cached(r"(?is)<th[^>]*>([\s\S]*?)</th>");
     let (Some(tr_re), Some(td_raw_re), Some(th_re)) = (tr_re, td_raw_re, th_re) else {
         return Vec::new();
     };
 
     let mut col_docs: Option<usize> = None;
     let mut col_user: Option<usize> = None;
-    let header_re = Regex::new(r"(?is)<tr[^>]*>[\s\S]*?<th[\s\S]*?</tr>").ok();
+    let header_re = regex_cached(r"(?is)<tr[^>]*>[\s\S]*?<th[\s\S]*?</tr>");
     if let Some(header) = header_re
         .as_ref()
         .and_then(|re| re.find(alvo))
@@ -1550,10 +1557,11 @@ pub fn parse_eproc_movements(html: &str) -> Vec<EprocMovement> {
         }
     }
 
-    let link_re =
-        Regex::new(r#"(?is)<a[^>]+href=["']([^"']*(?:documento|anexo|download|processo_documento|acessar_documento)[^"']*)["'][^>]*>([\s\S]*?)</a>"#).ok();
-    let href_re = Regex::new(r#"(?is)href=["']([^"']+)["']"#).ok();
-    let seq_re = Regex::new(r"^\d+").ok();
+    let link_re = regex_cached(
+        r#"(?is)<a[^>]+href=["']([^"']*(?:documento|anexo|download|processo_documento|acessar_documento)[^"']*)["'][^>]*>([\s\S]*?)</a>"#,
+    );
+    let href_re = regex_cached(r#"(?is)href=["']([^"']+)["']"#);
+    let seq_re = regex_cached(r"^\d+");
 
     let mut movements: Vec<EprocMovement> = Vec::new();
     for tr in tr_re.find_iter(alvo).map(|m| m.as_str()) {
@@ -1680,14 +1688,15 @@ pub fn parse_eproc_documents(html: &str) -> Vec<EprocDocument> {
     if html.trim().is_empty() {
         return Vec::new();
     }
-    let link_re =
-        Regex::new(r#"(?is)<a[^>]+href=["']([^"']*(?:acao=acessar_documento|acao=processo_documento|acao=arvore_documento|id_documento=|num_documento=|download)[^"']*)["'][^>]*>([\s\S]*?)</a>"#).ok();
-    let href_re = Regex::new(r#"(?is)href=["']([^"']+)["']"#).ok();
-    let id_re = Regex::new(r"(?i)[?&](?:id_documento|num_documento|doc|id)=([a-zA-Z0-9_-]+)").ok();
-    let pdf_re = Regex::new(r"(?i)\.pdf\b|tipo=pdf").ok();
-    let restricted_re = Regex::new(r"(?i)sigilo|restrito|bloqueado").ok();
-    let tree_re = Regex::new(r"(?i)arvore_documento_listar").ok();
-    let doc_param_re = Regex::new(r"(?i)[?&]doc=").ok();
+    let link_re = regex_cached(
+        r#"(?is)<a[^>]+href=["']([^"']*(?:acao=acessar_documento|acao=processo_documento|acao=arvore_documento|id_documento=|num_documento=|download)[^"']*)["'][^>]*>([\s\S]*?)</a>"#,
+    );
+    let href_re = regex_cached(r#"(?is)href=["']([^"']+)["']"#);
+    let id_re = regex_cached(r"(?i)[?&](?:id_documento|num_documento|doc|id)=([a-zA-Z0-9_-]+)");
+    let pdf_re = regex_cached(r"(?i)\.pdf\b|tipo=pdf");
+    let restricted_re = regex_cached(r"(?i)sigilo|restrito|bloqueado");
+    let tree_re = regex_cached(r"(?i)arvore_documento_listar");
+    let doc_param_re = regex_cached(r"(?i)[?&]doc=");
 
     let mut documents: Vec<EprocDocument> = Vec::new();
     let mut vistos: BTreeSet<String> = BTreeSet::new();
@@ -1758,8 +1767,8 @@ pub fn parse_eproc_documents(html: &str) -> Vec<EprocDocument> {
     }
 
     if documents.is_empty() {
-        if let Ok(badges_re) = Regex::new(r"(?is)<td>\s*([A-Z]{3,8}\d{1,4})\s*</td>") {
-            let code_re = Regex::new(r">\s*([A-Z0-9_-]{3,20})\s*<").ok();
+        if let Some(badges_re) = regex_cached(r"(?is)<td>\s*([A-Z]{3,8}\d{1,4})\s*</td>") {
+            let code_re = regex_cached(r">\s*([A-Z0-9_-]{3,20})\s*<");
             for badge in badges_re.find_iter(html).map(|m| m.as_str()) {
                 let Some(codigo) = code_re
                     .as_ref()
