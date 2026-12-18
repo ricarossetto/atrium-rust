@@ -14,7 +14,10 @@
 //!   listagem; abrir conteúdo é ato fora deste crate);
 //! - a projeção nunca calcula prazo, nunca cria `fatalDeadline` e nunca converte
 //!   ciência/status da fonte em tratamento humano;
-//! - `communication.status` jamais vira `treatmentStatus`.
+//! - `communication.status` jamais vira `treatmentStatus`;
+//! - transporte read-only [`execute_pje_read_only_request`] e
+//!   [`fetch_pje_confirmed_route`] aplicam o guard e só usam rotas confirmadas
+//!   do registro; login A1/TOTP/navegador/JSF autenticado permanece pendente.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{LazyLock, Mutex};
@@ -24,9 +27,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::cnj::format_cnj;
-use crate::error::{json_field, json_text};
+use crate::error::{json_field, json_text, sanitize_error_message};
 use crate::hash::sha1_hex_texto;
-use crate::http::{parse_url, resolve_url, UrlParts};
+use crate::http::{
+    current_unix_ms, encode_form_pairs, parse_retry_after_seconds, parse_url, resolve_url,
+    HttpClient, HttpMethod, HttpRequest, UrlParts,
+};
 use crate::text::{collapse_whitespace, digits_only, normalize_identity_text, strip_accents_char};
 
 fn regex_cached(padrao: &str) -> Option<Regex> {
@@ -843,6 +849,378 @@ pub fn assert_safe_pje_control(
         assert_trusted_pje_target(href, portal.url, portal)?;
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------------
+// Transporte PJe read-only sobre o guard (rotas confirmadas)
+// ---------------------------------------------------------------------
+
+/// Erro tipado do transporte PJe (bloqueio de guarda ou falha de transporte),
+/// sempre sanitizado e sem credenciais/cookies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(rename_all = "camelCase")]
+#[error("{message}")]
+pub struct PjeTransportError {
+    pub code: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched: Vec<String>,
+}
+
+impl PjeTransportError {
+    fn da_violacao(violacao: PjeReadOnlyViolation) -> Self {
+        Self {
+            code: violacao.code.to_string(),
+            message: sanitize_error_message(&violacao.message, &[]),
+            blocked_reason: None,
+            transport_code: None,
+            origin: violacao.origin,
+            status_code: None,
+            retry_after_seconds: None,
+            matched: violacao.matched,
+        }
+    }
+
+    fn boxed(self) -> Box<Self> {
+        Box::new(self)
+    }
+}
+
+/// Devolve a URL de uma rota confirmada de leitura do portal (`panel`,
+/// `acervo` ou `expedientes`). Rotas não registradas retornam `None`; nenhum
+/// endpoint é inventado.
+pub fn confirmed_pje_read_route(portal: &PjePortal, route_key: &str) -> Option<&'static str> {
+    if !matches!(route_key, "panel" | "acervo" | "expedientes") {
+        return None;
+    }
+    portal
+        .confirmed_routes
+        .iter()
+        .find(|(chave, _)| *chave == route_key)
+        .map(|(_, rota)| *rota)
+}
+
+fn corpo_classificacao_pje(request: &HttpRequest) -> String {
+    if let Some(campos) = request.form.as_ref() {
+        encode_form_pairs(campos)
+    } else {
+        request.body.clone().unwrap_or_default()
+    }
+}
+
+fn erro_transporte_pje(
+    erro: crate::http::TransportError,
+    origem: Option<String>,
+) -> Box<PjeTransportError> {
+    PjeTransportError {
+        code: "PJE-TRANSPORT-ERROR".to_string(),
+        message: sanitize_error_message(&erro.mensagem, &[]),
+        blocked_reason: None,
+        transport_code: Some(erro.codigo.as_str().to_string()),
+        origin: origem,
+        status_code: None,
+        retry_after_seconds: None,
+        matched: Vec::new(),
+    }
+    .boxed()
+}
+
+fn erro_status_pje(
+    status: u16,
+    retry_after: Option<&str>,
+    origem: Option<String>,
+) -> Box<PjeTransportError> {
+    let retry = retry_after
+        .and_then(|valor| parse_retry_after_seconds(valor, current_unix_ms(), 3_600_000));
+    let (code, message, blocked_reason) = match status {
+        401 | 403 => (
+            "PJE-AUTH-REQUIRED",
+            format!("O portal PJe exigiu autenticação ou recusou a sessão (HTTP {status})."),
+            Some("http_auth_required".to_string()),
+        ),
+        429 => (
+            "PJE-RATE-LIMITED",
+            "O portal PJe limitou requisições (HTTP 429). Tente novamente mais tarde.".to_string(),
+            Some("http_rate_limited".to_string()),
+        ),
+        500..=599 => (
+            "PJE-UNAVAILABLE",
+            format!("O portal PJe respondeu com erro HTTP {status}."),
+            Some("http_unavailable".to_string()),
+        ),
+        _ => (
+            "PJE-HTTP-ERROR",
+            format!("O portal PJe respondeu HTTP {status}."),
+            None,
+        ),
+    };
+    PjeTransportError {
+        code: code.to_string(),
+        message: sanitize_error_message(&message, &[]),
+        blocked_reason,
+        transport_code: None,
+        origin: origem,
+        status_code: Some(status),
+        retry_after_seconds: retry,
+        matched: Vec::new(),
+    }
+    .boxed()
+}
+
+fn executar_transporte_pje(
+    client: &dyn HttpClient,
+    request: &HttpRequest,
+    origem: Option<String>,
+) -> Result<crate::http::HttpResponse, Box<PjeTransportError>> {
+    let resposta = client
+        .execute(request)
+        .map_err(|erro| erro_transporte_pje(erro, origem.clone()))?;
+    if resposta.is_success() {
+        Ok(resposta)
+    } else {
+        Err(erro_status_pje(
+            resposta.status,
+            resposta.header("retry-after"),
+            origem,
+        ))
+    }
+}
+
+/// Executa uma requisição PJe somente leitura já coberta pelo guard
+/// (`classify_pje_request`) e pela allowlist de origens do portal. Bloqueia
+/// qualquer mutação, método fora de GET/POST, origem não confiável e POST de
+/// autenticação (login A1/SSO/browser permanece fora do transporte HTTP
+/// direto, pendente de navegador/A1). Não abre expediente nem altera estado.
+pub fn execute_pje_read_only_request(
+    client: &dyn HttpClient,
+    portal: &PjePortal,
+    request: &HttpRequest,
+) -> Result<crate::http::HttpResponse, Box<PjeTransportError>> {
+    let corpo = corpo_classificacao_pje(request);
+    let veredito = classify_pje_request(&PjeRequestInput {
+        method: request.method.as_str(),
+        url: &request.url,
+        body: &corpo,
+        portal: Some(portal),
+        resource_type: "xhr",
+        allow_local_helper: false,
+    });
+    if !veredito.allowed {
+        let mut erro = PjeTransportError::da_violacao(PjeReadOnlyViolation::new(format!(
+            "Requisição PJe bloqueada pelo modo somente leitura ({}).",
+            veredito.reason
+        )));
+        erro.blocked_reason = Some(veredito.reason.to_string());
+        erro.origin = veredito.origin;
+        erro.matched = veredito.matched.into_iter().map(str::to_string).collect();
+        return Err(erro.boxed());
+    }
+    if request.method == HttpMethod::Post && veredito.reason == "authentication" {
+        return Err(PjeTransportError {
+            code: "PJE-AUTH-NOT-IMPLEMENTED".to_string(),
+            message: "Autenticação PJe (A1/TOTP/navegador/SSO) não é executada pelo transporte HTTP direto; fluxo pendente de navegador/A1.".to_string(),
+            blocked_reason: Some("authentication_requires_browser".to_string()),
+            transport_code: None,
+            origin: veredito.origin,
+            status_code: None,
+            retry_after_seconds: None,
+            matched: Vec::new(),
+        }
+        .boxed());
+    }
+    let alvo = assert_trusted_pje_target(&request.url, portal.url, portal)
+        .map_err(|violacao| PjeTransportError::da_violacao(violacao).boxed())?;
+    let caminhos_confirmados = caminhos_leitura_confirmados(portal);
+    if !caminhos_confirmados.contains(&alvo.path) {
+        return Err(PjeTransportError {
+            code: "PJE-READ-ONLY-BLOCKED".to_string(),
+            message: "Requisição PJe bloqueada: o caminho não pertence às rotas confirmadas de leitura do portal.".to_string(),
+            blocked_reason: Some("blocked_unconfirmed_route".to_string()),
+            transport_code: None,
+            origin: Some(alvo.origin()),
+            status_code: None,
+            retry_after_seconds: None,
+            matched: Vec::new(),
+        }
+        .boxed());
+    }
+    if request.method == HttpMethod::Get && (request.form.is_some() || request.body.is_some()) {
+        return Err(PjeTransportError {
+            code: "PJE-READ-ONLY-BLOCKED".to_string(),
+            message: "Requisição GET PJe não pode carregar corpo.".to_string(),
+            blocked_reason: Some("blocked_body_on_get".to_string()),
+            transport_code: None,
+            origin: Some(alvo.origin()),
+            status_code: None,
+            retry_after_seconds: None,
+            matched: Vec::new(),
+        }
+        .boxed());
+    }
+    executar_transporte_pje(client, request, Some(alvo.origin()))
+}
+
+/// Busca uma rota confirmada de leitura do portal (`panel`/`acervo`/
+/// `expedientes`) via `GET`, passando pelo guard e pela allowlist. Rotas
+/// autenticadas/navegação JSF, login A1/TOTP e PJeOffice permanecem pendentes
+/// de navegador/A1; este helper não inventa URLs.
+pub fn fetch_pje_confirmed_route(
+    client: &dyn HttpClient,
+    portal: &PjePortal,
+    route_key: &str,
+) -> Result<crate::http::HttpResponse, Box<PjeTransportError>> {
+    fetch_pje_confirmed_route_with_target(client, portal, route_key, None, false)
+}
+
+/// Igual a [`fetch_pje_confirmed_route`], mas permite, somente em teste/config
+/// local explícita (`allow_insecure_loopback_http = true`), trocar a origem
+/// por `http://127.0.0.1[:porta]` mantendo o caminho confirmado do registro.
+/// Em produção o override é `None` e vale o HTTPS `*.jus.br` do portal.
+pub fn fetch_pje_confirmed_route_with_target(
+    client: &dyn HttpClient,
+    portal: &PjePortal,
+    route_key: &str,
+    base_url_override: Option<&str>,
+    allow_insecure_loopback_http: bool,
+) -> Result<crate::http::HttpResponse, Box<PjeTransportError>> {
+    let Some(url) = confirmed_pje_read_route(portal, route_key) else {
+        return Err(PjeTransportError {
+            code: "PJE-ROUTE-NOT-CONFIRMED".to_string(),
+            message: format!(
+                "Rota PJe '{}' não possui URL confirmada no registro; nenhum endpoint foi inventado.",
+                route_key
+            ),
+            blocked_reason: Some("route_not_confirmed".to_string()),
+            transport_code: None,
+            origin: None,
+            status_code: None,
+            retry_after_seconds: None,
+            matched: Vec::new(),
+        }
+        .boxed());
+    };
+    if let Some(base) = base_url_override {
+        if !allow_insecure_loopback_http {
+            return Err(PjeTransportError {
+                code: "PJE-READ-ONLY-BLOCKED".to_string(),
+                message:
+                    "Override local do PJe exige allow_insecure_loopback_http explícito de teste."
+                        .to_string(),
+                blocked_reason: Some("test_loopback_flag_required".to_string()),
+                transport_code: None,
+                origin: None,
+                status_code: None,
+                retry_after_seconds: None,
+                matched: Vec::new(),
+            }
+            .boxed());
+        }
+        let Some(base_partes) = parse_url(base.trim()) else {
+            return Err(PjeTransportError {
+                code: "PJE-READ-ONLY-BLOCKED".to_string(),
+                message: "Override local do PJe com URL inválida.".to_string(),
+                blocked_reason: Some("loopback_override_invalid".to_string()),
+                transport_code: None,
+                origin: None,
+                status_code: None,
+                retry_after_seconds: None,
+                matched: Vec::new(),
+            }
+            .boxed());
+        };
+        let loopback = base_partes.scheme.eq_ignore_ascii_case("http")
+            && base_partes.host.eq_ignore_ascii_case("127.0.0.1")
+            && (base_partes.path.is_empty() || base_partes.path == "/");
+        if !loopback {
+            return Err(PjeTransportError {
+                code: "PJE-READ-ONLY-BLOCKED".to_string(),
+                message: "Override local do PJe aceita somente http://127.0.0.1[:porta] em testes."
+                    .to_string(),
+                blocked_reason: Some("loopback_override_invalid".to_string()),
+                transport_code: None,
+                origin: Some(base_partes.origin()),
+                status_code: None,
+                retry_after_seconds: None,
+                matched: Vec::new(),
+            }
+            .boxed());
+        }
+        let Some(rota_partes) = parse_url(url) else {
+            return Err(PjeTransportError {
+                code: "PJE-ROUTE-NOT-CONFIRMED".to_string(),
+                message: "Rota PJe confirmada inválida.".to_string(),
+                blocked_reason: Some("route_not_confirmed".to_string()),
+                transport_code: None,
+                origin: None,
+                status_code: None,
+                retry_after_seconds: None,
+                matched: Vec::new(),
+            }
+            .boxed());
+        };
+        if !caminhos_leitura_confirmados(portal).contains(&rota_partes.path) {
+            return Err(PjeTransportError {
+                code: "PJE-READ-ONLY-BLOCKED".to_string(),
+                message: "Rota PJe fora da lista confirmada de leitura.".to_string(),
+                blocked_reason: Some("blocked_unconfirmed_route".to_string()),
+                transport_code: None,
+                origin: Some(base_partes.origin()),
+                status_code: None,
+                retry_after_seconds: None,
+                matched: Vec::new(),
+            }
+            .boxed());
+        }
+        let haystack = format!(
+            "{} {}",
+            rota_partes.path,
+            rota_partes.query.as_deref().unwrap_or("")
+        );
+        let mutantes = find_pje_mutation_tokens(&haystack);
+        if !mutantes.is_empty() {
+            return Err(PjeTransportError {
+                code: "PJE-READ-ONLY-BLOCKED".to_string(),
+                message: "Requisição PJe bloqueada pelo modo somente leitura (blocked_mutation)."
+                    .to_string(),
+                blocked_reason: Some("blocked_mutation".to_string()),
+                transport_code: None,
+                origin: Some(base_partes.origin()),
+                status_code: None,
+                retry_after_seconds: None,
+                matched: mutantes.into_iter().map(str::to_string).collect(),
+            }
+            .boxed());
+        }
+        let mut local_url = format!("{}{}", base_partes.origin(), rota_partes.path);
+        if let Some(query) = rota_partes.query.as_deref() {
+            local_url.push('?');
+            local_url.push_str(query);
+        }
+        let request = HttpRequest::get(local_url)
+            .with_header("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8")
+            .with_header(
+                "User-Agent",
+                "ATRIUM/1.0 (+monitoramento-judicial-readonly)",
+            );
+        return executar_transporte_pje(client, &request, Some(base_partes.origin()));
+    }
+    let request = HttpRequest::get(url)
+        .with_header("Accept", "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8")
+        .with_header(
+            "User-Agent",
+            "ATRIUM/1.0 (+monitoramento-judicial-readonly)",
+        );
+    execute_pje_read_only_request(client, portal, &request)
 }
 
 // ---------------------------------------------------------------------

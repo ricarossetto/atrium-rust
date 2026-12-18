@@ -7,13 +7,16 @@
 //!   datas, órgão, processo, destinatários e advogados citados, links seguros);
 //! - janela por workspace (60 dias na primeira captura, 2 dias nas seguintes,
 //!   sem marca d'água global) e rotação de termos por orçamento;
-//! - fila durável de falhas por termo/OAB (pura, sem persistência aqui).
+//! - fila durável de falhas por termo/OAB (pura, sem persistência aqui);
+//! - fluxo concreto [`fetch_djen_page`] sobre [`HttpClient`] com endpoint
+//!   oficial HTTPS, allowlist, retry/backoff limitado e `Retry-After`.
 //!
 //! O parser é somente leitura e apenas interpreta payloads; a persistência e a
 //! fusão com o estado oficial pertencem ao `atrium-core`/servidor.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -21,8 +24,11 @@ use serde_json::Value;
 
 use crate::cnj::format_cnj;
 use crate::dates::{derive_publication_date, DateOnly, PublicationDerivation};
-use crate::error::{json_field, json_text, JudicialError};
-use crate::http::{encode_query_pairs, parse_url, HttpRequest};
+use crate::error::{json_field, json_text, sanitize_error_message, JudicialError};
+use crate::http::{
+    encode_query_pairs, parse_retry_after_ms, parse_url, HttpClient, HttpRequest,
+    TransportErrorCode,
+};
 use crate::identities::SessionIdentity;
 use crate::text::{
     collapse_whitespace, decode_html_entities, digits_only, html_to_text, strip_accents_char,
@@ -583,10 +589,27 @@ pub fn build_djen_page_request(
     page: usize,
     page_size: usize,
 ) -> Result<HttpRequest, JudicialError> {
+    build_djen_page_request_with_policy(endpoint, query, page, page_size, false)
+}
+
+/// Variante do builder com opção explícita de loopback HTTP para testes
+/// sintéticos (`http://127.0.0.1[:porta]`); produção usa o endpoint oficial
+/// HTTPS (`build_djen_page_request`).
+pub fn build_djen_page_request_with_policy(
+    endpoint: Option<&str>,
+    query: &DjenQuery,
+    page: usize,
+    page_size: usize,
+    allow_loopback_http: bool,
+) -> Result<HttpRequest, JudicialError> {
     let endpoint_bruto = endpoint.unwrap_or(DJEN_DEFAULT_ENDPOINT);
     let url = parse_url(endpoint_bruto).ok_or(JudicialError::EndpointNotAllowed)?;
-    if !url.is_https()
-        || url.host != DJEN_OFFICIAL_HOST
+    let loopback_http = url.scheme.eq_ignore_ascii_case("http")
+        && url.host.eq_ignore_ascii_case("127.0.0.1")
+        && allow_loopback_http;
+    let host_ok = url.host == DJEN_OFFICIAL_HOST || loopback_http;
+    if (!url.is_https() && !loopback_http)
+        || !host_ok
         || url.username.is_some()
         || url.password.is_some()
     {
@@ -1328,6 +1351,306 @@ pub fn summarize_djen_capture_errors(queue: Option<&Value>) -> DjenCaptureErrors
             .terms
             .last()
             .and_then(|entrada| entrada.last_failed_at.clone()),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Fluxo concreto de captura de página DJEN (transporte injetado + parse)
+// ---------------------------------------------------------------------
+
+/// Opções do fluxo concreto DJEN (retry/backoff e loopback sintético).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DjenFetchOptions {
+    pub max_attempts: u32,
+    pub retry_base_delay_ms: u64,
+    pub retry_max_delay_ms: u64,
+    pub min_retry_after_ms: u64,
+    /// Somente testes/config local explícita: aceita `http://127.0.0.1`.
+    pub allow_loopback_http_test: bool,
+}
+
+impl Default for DjenFetchOptions {
+    fn default() -> Self {
+        Self {
+            max_attempts: 3,
+            retry_base_delay_ms: 2_000,
+            retry_max_delay_ms: 30_000,
+            min_retry_after_ms: 1_000,
+            allow_loopback_http_test: false,
+        }
+    }
+}
+
+/// Categoria pública de falha do fluxo DJEN (sem payload/PII).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DjenFetchErrorKind {
+    InvalidRequest,
+    RateLimited,
+    Server,
+    UnexpectedStatus,
+    Network,
+    Timeout,
+    Policy,
+    Parse,
+    Transport,
+}
+
+impl DjenFetchErrorKind {
+    /// Código estável em minúsculas.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "invalid_request",
+            Self::RateLimited => "rate_limited",
+            Self::Server => "server",
+            Self::UnexpectedStatus => "unexpected_status",
+            Self::Network => "network",
+            Self::Timeout => "timeout",
+            Self::Policy => "policy",
+            Self::Parse => "parse",
+            Self::Transport => "transport",
+        }
+    }
+}
+
+/// Erro tipado e sanitizado do fluxo DJEN.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(rename_all = "camelCase")]
+#[error("{message}")]
+pub struct DjenFetchError {
+    pub kind: DjenFetchErrorKind,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempts: Option<u32>,
+}
+
+impl DjenFetchError {
+    fn novo(kind: DjenFetchErrorKind, mensagem: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: sanitize_error_message(&mensagem.into(), &[]),
+            status_code: None,
+            retry_after_seconds: None,
+            attempts: None,
+        }
+    }
+
+    fn com_status(mut self, status: u16) -> Self {
+        self.status_code = Some(status);
+        self
+    }
+
+    fn com_retry_after(mut self, segundos: Option<u64>) -> Self {
+        self.retry_after_seconds = segundos;
+        self
+    }
+
+    fn com_tentativas(mut self, tentativas: u32) -> Self {
+        self.attempts = Some(tentativas);
+        self
+    }
+}
+
+/// Página DJEN confirmada e parseada (com contadores para controle de limites).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DjenPageOutcome {
+    pub page: DjenPage,
+    pub status_code: u16,
+    pub attempts: u32,
+    pub page_number: usize,
+    pub page_size: usize,
+    pub raw_received: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub final_url: Option<String>,
+    pub hops: u32,
+}
+
+fn agora_ms_djen() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn erro_djen_de_judicial(erro: JudicialError) -> DjenFetchError {
+    match erro {
+        JudicialError::EndpointNotAllowed => DjenFetchError::novo(
+            DjenFetchErrorKind::Policy,
+            "Endpoint DJEN bloqueado: somente o endpoint oficial HTTPS do CNJ é permitido.",
+        ),
+        JudicialError::InvalidTerm(mensagem) | JudicialError::InvalidWindow(mensagem) => {
+            DjenFetchError::novo(DjenFetchErrorKind::InvalidRequest, mensagem)
+        }
+        JudicialError::Parse { detalhe, .. } => {
+            DjenFetchError::novo(DjenFetchErrorKind::Parse, detalhe)
+        }
+        outro => DjenFetchError::novo(DjenFetchErrorKind::InvalidRequest, outro.to_string()),
+    }
+}
+
+fn classe_erro_transporte_djen(code: TransportErrorCode) -> DjenFetchErrorKind {
+    match code {
+        TransportErrorCode::Timeout => DjenFetchErrorKind::Timeout,
+        TransportErrorCode::NetworkError | TransportErrorCode::TransportError => {
+            DjenFetchErrorKind::Network
+        }
+        TransportErrorCode::TlsError | TransportErrorCode::ResponseTooLarge => {
+            DjenFetchErrorKind::Transport
+        }
+        TransportErrorCode::InvalidUrl
+        | TransportErrorCode::InsecureTransport
+        | TransportErrorCode::HostNotAllowed
+        | TransportErrorCode::RedirectBlocked
+        | TransportErrorCode::RedirectInvalid
+        | TransportErrorCode::TooManyRedirects => DjenFetchErrorKind::Policy,
+    }
+}
+
+fn atraso_djen(options: &DjenFetchOptions, tentativa: u32, retry_after_ms: Option<u64>) -> u64 {
+    let max_ms = options.retry_max_delay_ms;
+    if max_ms == 0 {
+        return 0;
+    }
+    if let Some(ms) = retry_after_ms {
+        return ms.max(options.min_retry_after_ms).min(max_ms);
+    }
+    let expoente = tentativa.saturating_sub(1).min(30);
+    let fator = 1u64.checked_shl(expoente).unwrap_or(u64::MAX);
+    options
+        .retry_base_delay_ms
+        .saturating_mul(fator)
+        .min(max_ms)
+}
+
+/// Busca uma página JSON do DJEN no endpoint oficial (ou loopback sintético
+/// explícito), com retry/backoff limitado honrando `Retry-After`, e parseia via
+/// [`parse_djen_response`]. A janela (60 dias na primeira captura/2 nas
+/// seguintes) é resolvida pelo chamador; este fluxo não mantém watermark.
+pub fn fetch_djen_page(
+    client: &dyn HttpClient,
+    endpoint: Option<&str>,
+    query: &DjenQuery,
+    page: usize,
+    page_size: usize,
+    options: &DjenFetchOptions,
+) -> Result<DjenPageOutcome, DjenFetchError> {
+    let request = build_djen_page_request_with_policy(
+        endpoint,
+        query,
+        page,
+        page_size,
+        options.allow_loopback_http_test,
+    )
+    .map_err(erro_djen_de_judicial)?;
+    let pagina_efetiva = page.max(1);
+    let tamanho_efetivo = page_size.clamp(1, DJEN_PAGE_SIZE_MAX as usize);
+    let max_attempts = options.max_attempts.clamp(1, 5);
+    let mut tentativa = 1u32;
+    loop {
+        match client.execute(&request) {
+            Ok(resposta) => {
+                let status = resposta.status;
+                if status == 429 || crate::http::is_transient_http_status(status) {
+                    let retry_after_ms = resposta
+                        .header("retry-after")
+                        .and_then(|valor| parse_retry_after_ms(valor, agora_ms_djen(), 3_600_000));
+                    if tentativa < max_attempts {
+                        let atraso = atraso_djen(options, tentativa, retry_after_ms);
+                        if atraso > 0 {
+                            std::thread::sleep(std::time::Duration::from_millis(atraso));
+                        }
+                        tentativa += 1;
+                        continue;
+                    }
+                    let kind = if status == 429 {
+                        DjenFetchErrorKind::RateLimited
+                    } else {
+                        DjenFetchErrorKind::Server
+                    };
+                    let mensagem = if status == 429 {
+                        "DJEN limitou requisições (HTTP 429). Tente novamente em instantes."
+                            .to_string()
+                    } else {
+                        format!("DJEN respondeu com erro transitório (HTTP {status}).")
+                    };
+                    return Err(DjenFetchError::novo(kind, mensagem)
+                        .com_status(status)
+                        .com_retry_after(retry_after_ms.map(|ms| ms.div_ceil(1_000)))
+                        .com_tentativas(tentativa));
+                }
+                if !(200..300).contains(&status) {
+                    return Err(DjenFetchError::novo(
+                        DjenFetchErrorKind::UnexpectedStatus,
+                        format!("DJEN respondeu HTTP {status}."),
+                    )
+                    .com_status(status)
+                    .com_tentativas(tentativa));
+                }
+                let parse_resultado = if resposta.body.trim().is_empty() {
+                    Err(JudicialError::parse("DJEN", "Resposta vazia do DJEN."))
+                } else {
+                    match serde_json::from_str::<Value>(&resposta.body) {
+                        Ok(payload) => parse_djen_response(&payload),
+                        Err(_) => Err(JudicialError::parse(
+                            "DJEN",
+                            "Resposta do DJEN não é um JSON válido.",
+                        )),
+                    }
+                };
+                match parse_resultado {
+                    Ok(pagina) => {
+                        let raw_received = pagina.items.len() + pagina.skipped_invalid;
+                        return Ok(DjenPageOutcome {
+                            page: pagina,
+                            status_code: status,
+                            attempts: tentativa,
+                            page_number: pagina_efetiva,
+                            page_size: tamanho_efetivo,
+                            raw_received,
+                            final_url: resposta.final_url,
+                            hops: resposta.hops,
+                        });
+                    }
+                    Err(erro) => {
+                        if tentativa < max_attempts {
+                            let atraso = atraso_djen(options, tentativa, None);
+                            if atraso > 0 {
+                                std::thread::sleep(std::time::Duration::from_millis(atraso));
+                            }
+                            tentativa += 1;
+                            continue;
+                        }
+                        let mut falha = erro_djen_de_judicial(erro);
+                        falha.status_code = Some(status);
+                        falha.attempts = Some(tentativa);
+                        return Err(falha);
+                    }
+                }
+            }
+            Err(erro) => {
+                let kind = classe_erro_transporte_djen(erro.codigo);
+                let retentavel = matches!(
+                    erro.codigo,
+                    TransportErrorCode::Timeout
+                        | TransportErrorCode::NetworkError
+                        | TransportErrorCode::TransportError
+                );
+                if retentavel && tentativa < max_attempts {
+                    let atraso = atraso_djen(options, tentativa, None);
+                    if atraso > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(atraso));
+                    }
+                    tentativa += 1;
+                    continue;
+                }
+                return Err(DjenFetchError::novo(kind, erro.mensagem).com_tentativas(tentativa));
+            }
+        }
     }
 }
 

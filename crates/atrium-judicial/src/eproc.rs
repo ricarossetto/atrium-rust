@@ -9,6 +9,8 @@
 //! (navegação/consulta), jamais ações de ciência, peticionamento, assinatura ou
 //! alteração. A chave de acesso vive apenas em memória, é redigida no `Debug`
 //! das requisições e nunca aparece em resultado, erro ou metadado.
+//! O fluxo concreto usa `ConcreteHttpClient` (TLS/allowlist) ou transporte
+//! injetado; testes locais usam servidor sintético em `127.0.0.1`.
 
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -21,8 +23,9 @@ use serde_json::Value;
 use crate::cnj::{clean_cnj, format_cnj, is_valid_cnj};
 use crate::error::{redact_secrets, sanitize_error_message, JudicialError};
 use crate::http::{
-    parse_url, resolve_url, validate_https_url_against_allowlist, CookieJar, HttpClient,
-    HttpMethod, HttpRequest, TransportErrorCode,
+    current_unix_ms, parse_retry_after_seconds, parse_url, redact_url_for_debug, resolve_url,
+    validate_https_url_against_allowlist, ConcreteHttpClient, ConcreteHttpConfig, CookieJar,
+    HttpClient, HttpMethod, HttpRequest, TransportErrorCode, UrlParts,
 };
 use crate::text::{collapse_whitespace, decode_html_entities, html_to_text};
 
@@ -67,6 +70,65 @@ pub struct EprocPortal {
     /// Observação pública de CAPTCHA na consulta por chave
     /// (`turnstile`/`hcaptcha`/`image`/`unknown`).
     pub public_captcha: &'static str,
+}
+
+/// Alvo concreto da consulta pública por chave (portal oficial ou, em testes
+/// sintéticos, endpoint local explicitamente habilitado).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EprocSearchTarget {
+    pub id: String,
+    pub court: String,
+    pub level: u8,
+    pub base_url: String,
+    pub public_search_path: String,
+    /// Somente para testes/configuração local explícita: aceita `http://127.0.0.1`.
+    pub allow_insecure_loopback_http: bool,
+}
+
+impl From<&EprocPortal> for EprocSearchTarget {
+    fn from(portal: &EprocPortal) -> Self {
+        Self {
+            id: portal.id.to_string(),
+            court: portal.court.to_string(),
+            level: portal.level,
+            base_url: portal.base_url.to_string(),
+            public_search_path: portal.public_search_path.to_string(),
+            allow_insecure_loopback_http: false,
+        }
+    }
+}
+
+impl EprocSearchTarget {
+    /// Allowlist derivada do host de `base_url` (fail-closed se vazio).
+    pub fn allowlist(&self) -> BTreeSet<String> {
+        let mut hosts = BTreeSet::new();
+        if let Some(url) = parse_url(self.base_url.trim()) {
+            hosts.insert(url.host);
+        }
+        hosts
+    }
+
+    fn validate_url(&self, url: &str) -> Result<UrlParts, JudicialError> {
+        let partes = parse_url(url).ok_or(JudicialError::EndpointNotAllowed)?;
+        if partes.username.is_some() || partes.password.is_some() {
+            return Err(JudicialError::EndpointNotAllowed);
+        }
+        let loopback_http = partes.scheme.eq_ignore_ascii_case("http")
+            && partes.host.eq_ignore_ascii_case("127.0.0.1")
+            && self.allow_insecure_loopback_http;
+        if !partes.is_https() && !loopback_http {
+            return Err(JudicialError::EndpointNotAllowed);
+        }
+        if !self.allowlist().contains(&partes.host)
+            && !self
+                .allowlist()
+                .iter()
+                .any(|permitido| partes.host.ends_with(&format!(".{permitido}")))
+        {
+            return Err(JudicialError::EndpointNotAllowed);
+        }
+        Ok(partes)
+    }
 }
 
 impl EprocPortal {
@@ -597,6 +659,14 @@ pub fn detect_eproc_captcha(html: &str) -> Option<CaptchaType> {
 pub fn build_eproc_public_key_form_request(
     portal: &EprocPortal,
 ) -> Result<HttpRequest, JudicialError> {
+    build_eproc_public_key_form_request_for(&EprocSearchTarget::from(portal))
+}
+
+/// Igual a [`build_eproc_public_key_form_request`], para um alvo explícito
+/// (usado em testes sintéticos com endpoint local). Mantém HTTPS/allowlist.
+pub fn build_eproc_public_key_form_request_for(
+    portal: &EprocSearchTarget,
+) -> Result<HttpRequest, JudicialError> {
     if portal.base_url.trim().is_empty() {
         return Err(JudicialError::EndpointNotAllowed);
     }
@@ -614,9 +684,9 @@ pub fn build_eproc_public_key_form_request(
             &format!("acao={}", EPROC_PUBLIC_KEY_SEARCH.key_search_action),
         );
     }
-    let url = resolve_url(portal.base_url, &path).ok_or(JudicialError::EndpointNotAllowed)?;
-    validate_https_url_against_allowlist(&url, &portal.allowlist())
-        .map_err(|_| JudicialError::EndpointNotAllowed)?;
+    let url =
+        resolve_url(portal.base_url.trim(), &path).ok_or(JudicialError::EndpointNotAllowed)?;
+    portal.validate_url(&url)?;
     Ok(HttpRequest::get(url)
         .with_header("Accept", EPROC_ACCEPT)
         .with_header("User-Agent", EPROC_USER_AGENT))
@@ -668,7 +738,7 @@ impl fmt::Debug for EprocPublicKeyForm {
             })
             .collect();
         f.debug_struct("EprocPublicKeyForm")
-            .field("action", &self.action)
+            .field("action", &redact_url_for_debug(&self.action))
             .field("method", &self.method)
             .field("fields", &campos)
             .field("process_field", &self.process_field)
@@ -774,12 +844,26 @@ pub fn build_eproc_public_key_search_request(
     access_key: &str,
     form: Option<&EprocPublicKeyForm>,
 ) -> Result<HttpRequest, JudicialError> {
+    build_eproc_public_key_search_request_for(
+        &EprocSearchTarget::from(portal),
+        cnj,
+        access_key,
+        form,
+    )
+}
+
+/// Igual a [`build_eproc_public_key_search_request`], para um alvo explícito.
+pub fn build_eproc_public_key_search_request_for(
+    portal: &EprocSearchTarget,
+    cnj: &str,
+    access_key: &str,
+    form: Option<&EprocPublicKeyForm>,
+) -> Result<HttpRequest, JudicialError> {
     let digitos = clean_cnj(cnj);
     if digitos.len() != 20 {
         return Err(JudicialError::InvalidCnj);
     }
     let cnj_formatado = format_cnj(&digitos);
-    let allowlist = portal.allowlist();
     if let Some(form) = form {
         let mut corpo = form.fields.clone();
         if let Some(item) = corpo
@@ -795,8 +879,7 @@ pub fn build_eproc_public_key_search_request(
         } else {
             corpo.push((form.key_field.clone(), access_key.to_string()));
         }
-        validate_https_url_against_allowlist(&form.action, &allowlist)
-            .map_err(|_| JudicialError::EndpointNotAllowed)?;
+        portal.validate_url(&form.action)?;
         return Ok(HttpRequest::post_form(form.action.clone(), corpo)
             .with_header("Accept", EPROC_ACCEPT)
             .with_header("User-Agent", EPROC_USER_AGENT)
@@ -808,8 +891,7 @@ pub fn build_eproc_public_key_search_request(
         return Err(JudicialError::UnknownSource);
     }
     let url = resolve_url(base, public_path).ok_or(JudicialError::EndpointNotAllowed)?;
-    validate_https_url_against_allowlist(&url, &allowlist)
-        .map_err(|_| JudicialError::EndpointNotAllowed)?;
+    portal.validate_url(&url)?;
     let corpo = vec![
         (
             EPROC_PUBLIC_KEY_SEARCH.action_field.to_string(),
@@ -885,6 +967,8 @@ pub struct EprocSearchFailure {
     pub error_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub captcha_type: Option<CaptchaType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_seconds: Option<u64>,
 }
 
 impl EprocSearchFailure {
@@ -897,6 +981,7 @@ impl EprocSearchFailure {
             cnj: None,
             error_code: None,
             captcha_type: None,
+            retry_after_seconds: None,
         }
     }
 
@@ -913,6 +998,11 @@ impl EprocSearchFailure {
 
     fn with_captcha(mut self, captcha: CaptchaType) -> Self {
         self.captcha_type = Some(captcha);
+        self
+    }
+
+    fn with_retry_after(mut self, segundos: Option<u64>) -> Self {
+        self.retry_after_seconds = segundos;
         self
     }
 
@@ -1930,7 +2020,7 @@ pub fn interpret_eproc_key_search_response(
                 EprocSearchFailureReason::RateLimited,
                 "O portal indicou limite de consultas (HTTP 429).",
             ),
-            401 | 407 => EprocSearchFailure::new(
+            401 | 403 | 407 => EprocSearchFailure::new(
                 EprocSearchFailureReason::AuthRequired,
                 format!("O portal exigiu autenticação (HTTP {status})."),
             ),
@@ -1954,7 +2044,7 @@ pub fn interpret_eproc_key_search_response(
                 "O portal indicou limite de consultas (HTTP 429).",
             ))
         }
-        401 | 407 => {
+        401 | 403 | 407 => {
             return Err(EprocSearchFailure::new(
                 EprocSearchFailureReason::AuthRequired,
                 format!("O portal exigiu autenticação (HTTP {status})."),
@@ -2088,11 +2178,121 @@ pub struct EprocPublicSearchResult {
 /// Fonte declarada no resultado de consulta pública.
 pub const EPROC_PUBLIC_SEARCH_SOURCE: &str = "EPROC_PUBLIC_KEY";
 
+fn redigir_texto_eproc(campo: &mut String, segredos: &[&str]) {
+    if !segredos.is_empty() {
+        *campo = redact_secrets(campo, segredos);
+    }
+}
+
+fn redigir_opcao_eproc(campo: &mut Option<String>, segredos: &[&str]) {
+    if let Some(valor) = campo {
+        redigir_texto_eproc(valor, segredos);
+    }
+}
+
+/// Redige por valor exato a chave de acesso (e formas codificadas) em todos os
+/// campos textuais do resultado público do eproc, mesmo que o portal ecoe o
+/// segredo em capa, partes, movimentos, documentos ou proveniência.
+fn redigir_resultado_eproc(resultado: &mut EprocPublicSearchResult, segredos: &[&str]) {
+    if segredos.is_empty() {
+        return;
+    }
+    redigir_texto_eproc(&mut resultado.portal_id, segredos);
+    redigir_texto_eproc(&mut resultado.cnj, segredos);
+    redigir_texto_eproc(&mut resultado.source, segredos);
+    redigir_texto_eproc(&mut resultado.collected_at, segredos);
+    let meta = &mut resultado.metadata;
+    redigir_texto_eproc(&mut meta.number, segredos);
+    redigir_texto_eproc(&mut meta.cnj, segredos);
+    redigir_texto_eproc(&mut meta.action_class, segredos);
+    redigir_texto_eproc(&mut meta.competence, segredos);
+    redigir_texto_eproc(&mut meta.distribution_date, segredos);
+    redigir_texto_eproc(&mut meta.judicial_unit, segredos);
+    redigir_texto_eproc(&mut meta.judge, segredos);
+    redigir_texto_eproc(&mut meta.status, segredos);
+    redigir_texto_eproc(&mut meta.case_value, segredos);
+    for parte in &mut resultado.parties {
+        redigir_texto_eproc(&mut parte.role, segredos);
+        redigir_texto_eproc(&mut parte.name, segredos);
+        redigir_texto_eproc(&mut parte.pole, segredos);
+        redigir_opcao_eproc(&mut parte.document_number, segredos);
+        redigir_opcao_eproc(&mut parte.oab, segredos);
+    }
+    for movimento in &mut resultado.movements {
+        redigir_texto_eproc(&mut movimento.raw_date, segredos);
+        redigir_opcao_eproc(&mut movimento.occurred_at, segredos);
+        redigir_texto_eproc(&mut movimento.description, segredos);
+        redigir_texto_eproc(&mut movimento.user, segredos);
+        for documento in &mut movimento.documents {
+            redigir_opcao_eproc(&mut documento.url, segredos);
+            redigir_texto_eproc(&mut documento.title, segredos);
+        }
+    }
+    for documento in &mut resultado.documents {
+        redigir_texto_eproc(&mut documento.id, segredos);
+        redigir_texto_eproc(&mut documento.title, segredos);
+        redigir_texto_eproc(&mut documento.kind, segredos);
+        redigir_opcao_eproc(&mut documento.access_url, segredos);
+    }
+    let prov = &mut resultado.provenance;
+    redigir_texto_eproc(&mut prov.portal_id, segredos);
+    redigir_texto_eproc(&mut prov.court, segredos);
+    redigir_texto_eproc(&mut prov.base_url, segredos);
+    redigir_texto_eproc(&mut prov.public_search_path, segredos);
+    redigir_texto_eproc(&mut prov.transport, segredos);
+    redigir_texto_eproc(&mut prov.final_url, segredos);
+}
+
+fn falha_status_formulario_eproc(
+    status: u16,
+    retry_after: Option<&str>,
+    portal_id: &str,
+    cnj: &str,
+    segredos: &[&str],
+) -> Option<Box<EprocSearchFailure>> {
+    if (200..300).contains(&status) {
+        return None;
+    }
+    let (reason, mensagem) = match status {
+        401 | 403 | 407 => (
+            EprocSearchFailureReason::AuthRequired,
+            format!("O portal exigiu autenticação (HTTP {status})."),
+        ),
+        429 => (
+            EprocSearchFailureReason::RateLimited,
+            "O portal indicou limite de consultas (HTTP 429).".to_string(),
+        ),
+        404 => (
+            EprocSearchFailureReason::PortalUnavailable,
+            "Endpoint de consulta pública indisponível (HTTP 404).".to_string(),
+        ),
+        500..=599 => (
+            EprocSearchFailureReason::PortalUnavailable,
+            format!("O portal respondeu com erro HTTP {status}."),
+        ),
+        _ => (
+            EprocSearchFailureReason::ParseError,
+            format!("A página do formulário respondeu HTTP {status}."),
+        ),
+    };
+    let retry = retry_after
+        .and_then(|valor| parse_retry_after_seconds(valor, current_unix_ms(), 3_600_000));
+    Some(
+        EprocSearchFailure::new(reason, mensagem)
+            .with_context(Some(portal_id), Some(cnj))
+            .with_error_code(format!("HTTP_{status}"))
+            .with_retry_after(retry)
+            .with_redaction(segredos)
+            .boxed(),
+    )
+}
+
 fn transport_failure_reason(code: TransportErrorCode) -> EprocSearchFailureReason {
     match code {
         TransportErrorCode::Timeout
         | TransportErrorCode::NetworkError
         | TransportErrorCode::ResponseTooLarge
+        | TransportErrorCode::TlsError
         | TransportErrorCode::TransportError => EprocSearchFailureReason::PortalUnavailable,
         TransportErrorCode::InvalidUrl
         | TransportErrorCode::InsecureTransport
@@ -2135,11 +2335,11 @@ fn armazenar_cookies_da_resposta(
 /// propagados em memória (`CookieJar`). Formulário irreconhecível falha com
 /// `PARSE_ERROR` sem POST; página HTTP 200 com apenas CNJ não é sucesso.
 ///
-/// O `HttpClient` injetado deve aplicar HTTPS/allowlist do portal, limites de
-/// timeout/tamanho de resposta, redirecionamentos controlados e nunca registrar
+/// O `HttpClient` injetado aplica HTTPS/allowlist do portal, limites de
+/// timeout/tamanho de resposta, redirecionamentos controlados e nunca registra
 /// segredos; a chave de acesso entra apenas em memória e o resultado e qualquer
-/// falha passam por redação por valor exato. Não há cliente TLS concreto neste
-/// crate e nenhum teste acessa a rede.
+/// falha passam por redação por valor exato. O cliente concreto padrão é
+/// [`ConcreteHttpClient`]; nenhum teste acessa portal real.
 pub fn search_eproc_public_key(
     client: &dyn HttpClient,
     portal_id: &str,
@@ -2165,12 +2365,58 @@ pub fn search_eproc_public_key(
         .with_error_code("UNKNOWN_PORTAL")
         .boxed());
     };
+    let target = EprocSearchTarget::from(portal);
+    search_eproc_public_key_for_target(client, &target, &digitos, access_key, collected_at)
+}
+
+/// Consulta pública por chave usando o cliente concreto padrão
+/// ([`ConcreteHttpClient`] com TLS verificado e allowlist exclusiva do portal).
+pub fn search_eproc_public_key_direct(
+    portal_id: &str,
+    cnj: &str,
+    access_key: &str,
+    collected_at: &str,
+) -> Result<EprocPublicSearchResult, Box<EprocSearchFailure>> {
+    let allowlist = get_eproc_portal(portal_id)
+        .map(EprocPortal::allowlist)
+        .unwrap_or_default();
+    let client = ConcreteHttpClient::new(ConcreteHttpConfig::default().with_allowlist(allowlist));
+    search_eproc_public_key(&client, portal_id, cnj, access_key, collected_at)
+}
+
+/// Fluxo completo de dois passos contra um alvo explícito (portal oficial ou
+/// endpoint sintético local em testes com `allow_insecure_loopback_http`).
+pub fn search_eproc_public_key_for_target(
+    client: &dyn HttpClient,
+    portal: &EprocSearchTarget,
+    cnj: &str,
+    access_key: &str,
+    collected_at: &str,
+) -> Result<EprocPublicSearchResult, Box<EprocSearchFailure>> {
+    let digitos = clean_cnj(cnj);
+    if digitos.len() != 20 || !is_valid_cnj(&digitos) {
+        return Err(EprocSearchFailure::new(
+            EprocSearchFailureReason::Unsupported,
+            "Número de processo (CNJ) inválido para consulta pública.",
+        )
+        .with_error_code("INVALID_CNJ")
+        .boxed());
+    }
+    if portal.id.trim().is_empty() {
+        return Err(EprocSearchFailure::new(
+            EprocSearchFailureReason::Unsupported,
+            "Portal eproc desconhecido ou não registrado para consulta pública.",
+        )
+        .with_context(None, Some(&digitos))
+        .with_error_code("UNKNOWN_PORTAL")
+        .boxed());
+    }
     if portal.public_search_path.trim().is_empty() {
         return Err(EprocSearchFailure::new(
             EprocSearchFailureReason::Unsupported,
             "Portal eproc sem caminho de consulta pública declarado.",
         )
-        .with_context(Some(portal.id), Some(&digitos))
+        .with_context(Some(portal.id.as_str()), Some(&digitos))
         .with_error_code("NO_PUBLIC_SEARCH_PATH")
         .boxed());
     }
@@ -2180,18 +2426,18 @@ pub fn search_eproc_public_key(
             EprocSearchFailureReason::AuthRequired,
             "Chave de acesso não informada para a consulta pública.",
         )
-        .with_context(Some(portal.id), Some(&digitos))
+        .with_context(Some(portal.id.as_str()), Some(&digitos))
         .with_error_code("MISSING_ACCESS_KEY")
         .boxed());
     }
     let segredos = [secret];
-    let form_request = match build_eproc_public_key_form_request(portal) {
+    let form_request = match build_eproc_public_key_form_request_for(portal) {
         Ok(req) => req.with_secret(secret),
         Err(_) => {
             return Err(fail_sanitized(
                 EprocSearchFailureReason::Unsupported,
                 "Não foi possível montar a consulta pública por chave para este portal.",
-                Some(portal.id),
+                Some(portal.id.as_str()),
                 Some(&digitos),
                 &segredos,
             )
@@ -2207,7 +2453,7 @@ pub fn search_eproc_public_key(
             let reason = transport_failure_reason(erro.codigo);
             return Err(
                 EprocSearchFailure::new(reason, erro.mensagem.replace(secret, "***"))
-                    .with_context(Some(portal.id), Some(&digitos))
+                    .with_context(Some(portal.id.as_str()), Some(&digitos))
                     .with_error_code(erro.codigo.as_str())
                     .with_redaction(&segredos)
                     .boxed(),
@@ -2216,23 +2462,57 @@ pub fn search_eproc_public_key(
     };
     armazenar_cookies_da_resposta(&mut cookie_jar, &form_request.url, &form_response);
 
+    if let Some(falha) = falha_status_formulario_eproc(
+        form_response.status,
+        form_response.header("retry-after"),
+        portal.id.as_str(),
+        &digitos,
+        &segredos,
+    ) {
+        return Err(falha);
+    }
+
     if let Some(captcha) = detect_eproc_captcha(&form_response.body) {
         return Err(EprocSearchFailure::new(
             EprocSearchFailureReason::CaptchaRequired,
             "O portal exige verificação por CAPTCHA; a consulta automática não prossegue sem intervenção humana.",
         )
-        .with_context(Some(portal.id), Some(&digitos))
+        .with_context(Some(portal.id.as_str()), Some(&digitos))
         .with_error_code("CAPTCHA_REQUIRED")
         .with_captcha(captcha)
         .boxed());
     }
 
-    let form = parse_eproc_public_key_form(&form_response.body, portal.base_url);
+    let form = parse_eproc_public_key_form(&form_response.body, &portal.base_url);
     let Some(form) = form else {
+        if let Some((reason, error)) = classify_eproc_key_search_failure(&form_response.body) {
+            let codigo = match reason {
+                EprocSearchFailureReason::CaptchaRequired => "CAPTCHA_REQUIRED",
+                EprocSearchFailureReason::HumanRequired => "HUMAN_REQUIRED",
+                EprocSearchFailureReason::AuthRequired => "AUTH_REQUIRED",
+                EprocSearchFailureReason::RateLimited => "RATE_LIMITED",
+                EprocSearchFailureReason::KeyExpired => "KEY_EXPIRED",
+                EprocSearchFailureReason::KeyInvalid => "KEY_INVALID",
+                EprocSearchFailureReason::NotFound => "NOT_FOUND",
+                EprocSearchFailureReason::PortalUnavailable => "PORTAL_UNAVAILABLE",
+                EprocSearchFailureReason::ParseError => "PARSE_ERROR",
+                EprocSearchFailureReason::Unsupported => "UNSUPPORTED",
+                EprocSearchFailureReason::DocumentRestricted => "DOCUMENT_RESTRICTED",
+            };
+            return Err(fail_sanitized(
+                reason,
+                error,
+                Some(portal.id.as_str()),
+                Some(&digitos),
+                &segredos,
+            )
+            .with_error_code(codigo)
+            .boxed());
+        }
         return Err(fail_sanitized(
             EprocSearchFailureReason::ParseError,
             "Formulário de consulta pública não reconhecido na resposta do portal.",
-            Some(portal.id),
+            Some(portal.id.as_str()),
             Some(&digitos),
             &segredos,
         )
@@ -2240,13 +2520,13 @@ pub fn search_eproc_public_key(
         .boxed());
     };
     let mut search_request =
-        match build_eproc_public_key_search_request(portal, &digitos, secret, Some(&form)) {
+        match build_eproc_public_key_search_request_for(portal, &digitos, secret, Some(&form)) {
             Ok(req) => req.with_header("Referer", form_request.url.clone()),
             Err(_) => {
                 return Err(fail_sanitized(
                     EprocSearchFailureReason::Unsupported,
                     "Não foi possível montar a requisição de consulta pública para este portal.",
-                    Some(portal.id),
+                    Some(portal.id.as_str()),
                     Some(&digitos),
                     &segredos,
                 )
@@ -2266,7 +2546,7 @@ pub fn search_eproc_public_key(
             let reason = transport_failure_reason(erro.codigo);
             return Err(
                 EprocSearchFailure::new(reason, erro.mensagem.replace(secret, "***"))
-                    .with_context(Some(portal.id), Some(&digitos))
+                    .with_context(Some(portal.id.as_str()), Some(&digitos))
                     .with_error_code(erro.codigo.as_str())
                     .with_redaction(&segredos)
                     .boxed(),
@@ -2281,8 +2561,11 @@ pub fn search_eproc_public_key(
     ) {
         Ok(resp) => resp,
         Err(mut falha) => {
-            falha.portal_id = Some(portal.id.to_string());
+            falha.portal_id = Some(portal.id.clone());
             falha.cnj = Some(digitos.clone());
+            falha.retry_after_seconds = source_response
+                .header("retry-after")
+                .and_then(|valor| parse_retry_after_seconds(valor, current_unix_ms(), 3_600_000));
             return Err(falha.with_redaction(&segredos).boxed());
         }
     };
@@ -2295,11 +2578,11 @@ pub fn search_eproc_public_key(
         &segredos,
     );
     let provenance = EprocSearchProvenance {
-        portal_id: portal.id.to_string(),
-        court: portal.court.to_string(),
+        portal_id: portal.id.clone(),
+        court: portal.court.clone(),
         level: portal.level,
-        base_url: portal.base_url.to_string(),
-        public_search_path: portal.public_search_path.to_string(),
+        base_url: portal.base_url.clone(),
+        public_search_path: portal.public_search_path.clone(),
         transport: client.transport_id().to_string(),
         assisted: false,
         final_url,
@@ -2313,8 +2596,8 @@ pub fn search_eproc_public_key(
             document_count: interpretacao.structure.document_count,
         },
     };
-    Ok(EprocPublicSearchResult {
-        portal_id: portal.id.to_string(),
+    let mut resultado = EprocPublicSearchResult {
+        portal_id: portal.id.clone(),
         cnj: interpretacao.cnj,
         source: EPROC_PUBLIC_SEARCH_SOURCE.to_string(),
         collected_at: collected_at.to_string(),
@@ -2323,7 +2606,9 @@ pub fn search_eproc_public_key(
         movements: interpretacao.movements,
         documents: interpretacao.documents,
         provenance,
-    })
+    };
+    redigir_resultado_eproc(&mut resultado, &segredos);
+    Ok(resultado)
 }
 
 /// Verifica se a requisição usa método `GET`/`POST` e destino HTTPS na
