@@ -13,6 +13,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::a1::{A1CertificateMetadata, A1Identity};
 use crate::error::redact_secrets;
 
 /// Método HTTP permitido nas integrações somente leitura.
@@ -438,6 +439,18 @@ impl TransportError {
 /// cookies de sessão em memória conforme o fluxo de consulta do portal.
 pub trait HttpClient {
     fn execute(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError>;
+
+    /// Executa apenas um salto HTTP sem seguir redirecionamentos `3xx`,
+    /// preservando `Location` e `Set-Cookie` para validação pré-salto pelo
+    /// chamador (ex.: guarda somente leitura do eproc TJRS).
+    fn execute_no_redirect(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        self.execute(request)
+    }
+
+    /// Informa se o transporte apresenta certificado cliente mTLS (A1).
+    fn has_client_identity(&self) -> bool {
+        false
+    }
 
     /// Identificador curto do transporte para proveniência (padrão: `injected`).
     fn transport_id(&self) -> &str {
@@ -897,6 +910,14 @@ impl CookieJar {
                 .join("; "),
         )
     }
+
+    /// Valores dos cookies armazenados para o host (uso interno de redação).
+    pub(crate) fn cookie_values(&self, host: &str) -> Vec<String> {
+        self.por_host
+            .get(&host.trim().to_ascii_lowercase())
+            .map(|cookies| cookies.values().cloned().collect())
+            .unwrap_or_default()
+    }
 }
 
 /// Códigos HTTP transitórios que admitem retentativa controlada (mesma lista
@@ -974,10 +995,13 @@ pub const DEFAULT_HTTP_USER_AGENT: &str = "ATRIUM/1.0 (+monitoramento-judicial-r
 ///
 /// `allowlist` é obrigatória e fail-closed (vazia bloqueia todo host). TLS é o
 /// padrão com verificação de certificado via raízes Mozilla (`webpki-roots`).
+/// Quando `a1_identity` está configurada, o cliente apresenta o certificado A1
+/// no handshake TLS (mTLS); mantenha na allowlist apenas origens confiáveis
+/// destinadas a receber essa identidade.
 /// `allow_insecure_loopback` só deve ser ligado em testes/configuração local
 /// explícita: libera `http://127.0.0.1[:porta]` (e somente esse host) para o
 /// servidor sintético; nenhum outro host HTTP é aceito.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct ConcreteHttpConfig {
     pub allowlist: Vec<String>,
     pub allow_insecure_loopback: bool,
@@ -996,7 +1020,40 @@ pub struct ConcreteHttpConfig {
     /// Envia/armazena cookies em memória por host via [`CookieJar`].
     pub automatic_cookies: bool,
     pub user_agent: String,
+    /// Identidade cliente A1 opcional (mTLS) mantida somente em memória.
+    pub a1_identity: Option<Arc<A1Identity>>,
+    /// Âncoras CA raiz explícitas apenas para testes locais em `127.0.0.1`.
+    test_root_certs_der: Vec<Vec<u8>>,
 }
+
+impl PartialEq for ConcreteHttpConfig {
+    fn eq(&self, other: &Self) -> bool {
+        let same_identity = match (&self.a1_identity, &other.a1_identity) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        self.allowlist == other.allowlist
+            && self.allow_insecure_loopback == other.allow_insecure_loopback
+            && self.connect_timeout == other.connect_timeout
+            && self.read_timeout == other.read_timeout
+            && self.write_timeout == other.write_timeout
+            && self.total_timeout == other.total_timeout
+            && self.max_body_bytes == other.max_body_bytes
+            && self.max_redirects == other.max_redirects
+            && self.max_retries == other.max_retries
+            && self.retry_base_delay == other.retry_base_delay
+            && self.retry_max_delay == other.retry_max_delay
+            && self.retry_min_delay == other.retry_min_delay
+            && self.retry_post == other.retry_post
+            && self.automatic_cookies == other.automatic_cookies
+            && self.user_agent == other.user_agent
+            && same_identity
+            && self.test_root_certs_der == other.test_root_certs_der
+    }
+}
+
+impl Eq for ConcreteHttpConfig {}
 
 impl Default for ConcreteHttpConfig {
     fn default() -> Self {
@@ -1016,6 +1073,8 @@ impl Default for ConcreteHttpConfig {
             retry_post: false,
             automatic_cookies: true,
             user_agent: DEFAULT_HTTP_USER_AGENT.to_string(),
+            a1_identity: None,
+            test_root_certs_der: Vec::new(),
         }
     }
 }
@@ -1038,6 +1097,11 @@ impl fmt::Debug for ConcreteHttpConfig {
             .field("retry_post", &self.retry_post)
             .field("automatic_cookies", &self.automatic_cookies)
             .field("user_agent", &self.user_agent)
+            .field(
+                "a1_identity",
+                &self.a1_identity.as_ref().map(|id| id.metadata()),
+            )
+            .field("test_root_certs_count", &self.test_root_certs_der.len())
             .finish()
     }
 }
@@ -1053,9 +1117,25 @@ impl ConcreteHttpConfig {
         self
     }
 
+    /// Configura identidade cliente A1 (mTLS) mantida somente em memória.
+    ///
+    /// A allowlist deve conter apenas as origens autorizadas a receber o
+    /// certificado cliente.
+    pub fn with_a1_identity(mut self, identity: Arc<A1Identity>) -> Self {
+        self.a1_identity = Some(identity);
+        self
+    }
+
     /// Liga HTTP loopback explícito (`127.0.0.1`) para testes sintéticos.
     pub fn allow_loopback_http_for_tests(mut self) -> Self {
         self.allow_insecure_loopback = true;
+        self
+    }
+
+    /// Define âncoras CA raiz explícitas (DER) somente para testes locais de
+    /// TLS/mTLS em `127.0.0.1`, preservando verificação estrita do servidor.
+    pub fn with_custom_root_certs_for_tests(mut self, roots_der: Vec<Vec<u8>>) -> Self {
+        self.test_root_certs_der = roots_der;
         self
     }
 }
@@ -1063,12 +1143,14 @@ impl ConcreteHttpConfig {
 /// Cliente HTTP(S) concreto, síncrono e somente leitura.
 ///
 /// Implementa TLS via `ureq` + `rustls` com provider criptográfico pure-Rust
-/// (`rustls-rustcrypto`) e raízes Mozilla; não usa OpenSSL, `native-tls` nem
-/// compilação C. Redirecionamentos são seguidos manualmente, validando cada
-/// salto contra HTTPS/allowlist, sem downgrade de esquema. O `Debug` nunca
-/// imprime valores de cookies ou segredos.
+/// (`rustls-rustcrypto`) e raízes Mozilla (com suporte opcional a mTLS via
+/// [`A1Identity`]); não usa OpenSSL, `native-tls` nem compilação C.
+/// Redirecionamentos são seguidos manualmente, validando cada salto contra
+/// HTTPS/allowlist, sem downgrade de esquema. O `Debug` nunca imprime valores
+/// de cookies, chave privada ou segredos.
 pub struct ConcreteHttpClient {
-    agent: ureq::Agent,
+    agent: Option<ureq::Agent>,
+    init_error: Option<TransportError>,
     config: ConcreteHttpConfig,
     allowlist: BTreeSet<String>,
     cookies: Mutex<CookieJar>,
@@ -1080,6 +1162,7 @@ impl fmt::Debug for ConcreteHttpClient {
             .field("config", &self.config)
             .field("allowlist_size", &self.allowlist.len())
             .field("automatic_cookies", &self.config.automatic_cookies)
+            .field("has_client_identity", &self.config.a1_identity.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -1103,13 +1186,28 @@ fn mapear_erro_ureq(erro: ureq::Error) -> TransportError {
             TransportErrorCode::Timeout,
             "Tempo limite excedido na consulta HTTP.",
         ),
-        ureq::Error::Io(_)
-        | ureq::Error::HostNotFound
-        | ureq::Error::ConnectionFailed
-        | ureq::Error::Protocol(_) => erro_estatico(
-            TransportErrorCode::NetworkError,
-            "Falha de rede ao consultar o endpoint.",
-        ),
+        ureq::Error::Io(io_err) => {
+            if io_err
+                .get_ref()
+                .is_some_and(|inner| inner.is::<rustls::Error>())
+            {
+                erro_estatico(
+                    TransportErrorCode::TlsError,
+                    "Falha de TLS/certificado ao consultar o endpoint.",
+                )
+            } else {
+                erro_estatico(
+                    TransportErrorCode::NetworkError,
+                    "Falha de rede ao consultar o endpoint.",
+                )
+            }
+        }
+        ureq::Error::HostNotFound | ureq::Error::ConnectionFailed | ureq::Error::Protocol(_) => {
+            erro_estatico(
+                TransportErrorCode::NetworkError,
+                "Falha de rede ao consultar o endpoint.",
+            )
+        }
         ureq::Error::Tls(_) | ureq::Error::Rustls(_) | ureq::Error::Pem(_) => erro_estatico(
             TransportErrorCode::TlsError,
             "Falha de TLS/certificado ao consultar o endpoint.",
@@ -1155,6 +1253,12 @@ fn texto_contem_segredo(valor: &str, segredos: &[String]) -> bool {
     }
     let referencias: Vec<&str> = segredos.iter().map(String::as_str).collect();
     redact_secrets(valor, &referencias) != valor
+}
+
+/// Resolve `Location` de redirecionamento conforme RFC 3986 §5.2.2
+/// (caminho relativo sem `?` não herda a query da URL anterior).
+pub(crate) fn resolve_redirect_url(base: &str, location: &str) -> Option<String> {
+    resolver_redirecionamento(base, location)
 }
 
 fn resolver_redirecionamento(base: &str, location: &str) -> Option<String> {
@@ -1264,32 +1368,113 @@ fn aplicar_cabecalhos<B>(
     Ok(req)
 }
 
+fn build_agent(config: &ConcreteHttpConfig) -> Result<ureq::Agent, TransportError> {
+    let provider = Arc::new(rustls_rustcrypto::provider());
+
+    let (root_certs_ureq, root_store) = if config.test_root_certs_der.is_empty() {
+        (ureq::tls::RootCerts::WebPki, None)
+    } else {
+        let mut store = rustls::RootCertStore::empty();
+        let ders = config
+            .test_root_certs_der
+            .iter()
+            .cloned()
+            .map(rustls::pki_types::CertificateDer::from);
+        let (added, _) = store.add_parsable_certificates(ders);
+        if added == 0 {
+            return Err(erro_estatico(
+                TransportErrorCode::TlsError,
+                "Nenhuma âncora CA raiz de teste válida foi informada.",
+            ));
+        }
+        let ureq_certs: Vec<ureq::tls::Certificate<'static>> = config
+            .test_root_certs_der
+            .iter()
+            .map(|der| ureq::tls::Certificate::from_der(der.as_slice()).to_owned())
+            .collect();
+        (
+            ureq::tls::RootCerts::Specific(Arc::new(ureq_certs)),
+            Some(store),
+        )
+    };
+
+    let mut tls_builder = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::Rustls)
+        .root_certs(root_certs_ureq)
+        .unversioned_rustls_crypto_provider(provider.clone());
+
+    if let Some(identity) = config.a1_identity.as_ref() {
+        let validation_store =
+            root_store.unwrap_or_else(|| rustls::RootCertStore { roots: Vec::new() });
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|_| {
+                erro_estatico(
+                    TransportErrorCode::TlsError,
+                    "Não foi possível inicializar versões TLS seguras para mTLS.",
+                )
+            })?
+            .with_root_certificates(validation_store)
+            .with_client_auth_cert(identity.rustls_cert_chain(), identity.rustls_private_key())
+            .map_err(|_| {
+                erro_estatico(
+                    TransportErrorCode::TlsError,
+                    "Certificado cliente A1 ou chave privada inválidos para mTLS.",
+                )
+            })?;
+        let client_cert = identity
+            .to_ureq_client_cert()
+            .map_err(|msg| erro_estatico(TransportErrorCode::TlsError, &msg))?;
+        tls_builder = tls_builder.client_cert(Some(client_cert));
+    }
+
+    let tls = tls_builder.build();
+    let agente_cfg = ureq::config::Config::builder()
+        .tls_config(tls)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .user_agent(config.user_agent.clone())
+        .timeout_connect(Some(config.connect_timeout))
+        .timeout_resolve(Some(config.connect_timeout))
+        .timeout_recv_response(Some(config.read_timeout))
+        .timeout_recv_body(Some(config.read_timeout))
+        .timeout_send_request(Some(config.write_timeout))
+        .timeout_send_body(Some(config.write_timeout))
+        .timeout_global(Some(config.total_timeout))
+        .timeout_per_call(Some(config.total_timeout))
+        .max_response_header_size(64 * 1024)
+        .build();
+    Ok(ureq::Agent::new_with_config(agente_cfg))
+}
+
 impl ConcreteHttpClient {
+    /// Cria o cliente concreto com TLS verificado, mTLS opcional e allowlist fail-closed.
+    pub fn try_new(config: ConcreteHttpConfig) -> Result<Self, TransportError> {
+        let allowlist = normalize_allowlist(&config.allowlist);
+        let agent = build_agent(&config)?;
+        Ok(Self {
+            agent: Some(agent),
+            init_error: None,
+            config,
+            allowlist,
+            cookies: Mutex::new(CookieJar::new()),
+        })
+    }
+
     /// Cria o cliente concreto com TLS verificado e allowlist fail-closed.
+    ///
+    /// Caso a configuração TLS/mTLS seja inválida, o cliente falha fechado em
+    /// toda chamada com [`TransportErrorCode::TlsError`] sem entrar em pânico.
+    /// Prefira [`Self::try_new`] quando usar identidade A1.
     pub fn new(config: ConcreteHttpConfig) -> Self {
         let allowlist = normalize_allowlist(&config.allowlist);
-        let tls = ureq::tls::TlsConfig::builder()
-            .provider(ureq::tls::TlsProvider::Rustls)
-            .root_certs(ureq::tls::RootCerts::WebPki)
-            .unversioned_rustls_crypto_provider(Arc::new(rustls_rustcrypto::provider()))
-            .build();
-        let agente_cfg = ureq::config::Config::builder()
-            .tls_config(tls)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .user_agent(config.user_agent.clone())
-            .timeout_connect(Some(config.connect_timeout))
-            .timeout_resolve(Some(config.connect_timeout))
-            .timeout_recv_response(Some(config.read_timeout))
-            .timeout_recv_body(Some(config.read_timeout))
-            .timeout_send_request(Some(config.write_timeout))
-            .timeout_send_body(Some(config.write_timeout))
-            .timeout_global(Some(config.total_timeout))
-            .timeout_per_call(Some(config.total_timeout))
-            .max_response_header_size(64 * 1024)
-            .build();
+        let (agent, init_error) = match build_agent(&config) {
+            Ok(agent) => (Some(agent), None),
+            Err(err) => (None, Some(err)),
+        };
         Self {
-            agent: ureq::Agent::new_with_config(agente_cfg),
+            agent,
+            init_error,
             config,
             allowlist,
             cookies: Mutex::new(CookieJar::new()),
@@ -1299,6 +1484,16 @@ impl ConcreteHttpClient {
     /// Configuração efetiva do cliente (sem segredos).
     pub fn config(&self) -> &ConcreteHttpConfig {
         &self.config
+    }
+
+    /// Indica se o cliente foi configurado com certificado cliente A1 (mTLS).
+    pub fn has_client_identity(&self) -> bool {
+        self.config.a1_identity.is_some()
+    }
+
+    /// Metadados mascarados do certificado cliente A1 configurado, quando houver.
+    pub fn client_identity_metadata(&self) -> Option<&A1CertificateMetadata> {
+        self.config.a1_identity.as_ref().map(|id| id.metadata())
     }
 
     fn validar_hop(&self, url: &str) -> Result<UrlParts, TransportError> {
@@ -1318,6 +1513,14 @@ impl ConcreteHttpClient {
             return Err(erro_estatico(
                 TransportErrorCode::InsecureTransport,
                 "A consulta exige HTTPS; transporte inseguro bloqueado.",
+            ));
+        }
+        if !self.config.test_root_certs_der.is_empty()
+            && !partes.host.eq_ignore_ascii_case("127.0.0.1")
+        {
+            return Err(erro_estatico(
+                TransportErrorCode::HostNotAllowed,
+                "Âncoras CA raiz de teste são permitidas exclusivamente para 127.0.0.1.",
             ));
         }
         if !host_is_allowed(&partes.host, &self.allowlist) {
@@ -1374,7 +1577,16 @@ impl ConcreteHttpClient {
         &self,
         request: &HttpRequest,
         deadline: Instant,
+        follow_redirects: bool,
     ) -> Result<HttpResponse, TransportError> {
+        let Some(agent) = self.agent.as_ref() else {
+            return Err(self.init_error.clone().unwrap_or_else(|| {
+                erro_estatico(
+                    TransportErrorCode::TlsError,
+                    "Cliente HTTP/TLS não pôde ser inicializado.",
+                )
+            }));
+        };
         cabecalhos_validos(&request.headers)?;
         let mut current_url = request.url.clone();
         let mut method = request.method;
@@ -1420,7 +1632,7 @@ impl ConcreteHttpClient {
                             "Requisição GET não pode carregar corpo.",
                         ));
                     }
-                    let req = aplicar_cabecalhos(self.agent.get(&current_url), &headers_hop)?;
+                    let req = aplicar_cabecalhos(agent.get(&current_url), &headers_hop)?;
                     let req = req
                         .config()
                         .timeout_global(Some(restante))
@@ -1443,7 +1655,7 @@ impl ConcreteHttpClient {
                     } else {
                         body.clone()
                     };
-                    let req = aplicar_cabecalhos(self.agent.post(&current_url), &headers_hop)?;
+                    let req = aplicar_cabecalhos(agent.post(&current_url), &headers_hop)?;
                     let req = req
                         .config()
                         .timeout_global(Some(restante))
@@ -1482,7 +1694,7 @@ impl ConcreteHttpClient {
                 self.armazenar_cookies(&origem_atual, &response_headers);
             }
 
-            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if follow_redirects && matches!(status, 301 | 302 | 303 | 307 | 308) {
                 if let Some(location) = response_headers
                     .iter()
                     .find(|(nome, _)| nome.eq_ignore_ascii_case("location"))
@@ -1523,7 +1735,10 @@ impl ConcreteHttpClient {
                     let loopback_permitido = proxima_partes.scheme.eq_ignore_ascii_case("http")
                         && proxima_partes.host.eq_ignore_ascii_case("127.0.0.1")
                         && self.config.allow_insecure_loopback;
+                    let custom_roots_bloqueado = !self.config.test_root_certs_der.is_empty()
+                        && !proxima_partes.host.eq_ignore_ascii_case("127.0.0.1");
                     if (!proxima_partes.is_https() && !loopback_permitido)
+                        || custom_roots_bloqueado
                         || proxima_partes.username.is_some()
                         || proxima_partes.password.is_some()
                         || !host_is_allowed(&proxima_partes.host, &self.allowlist)
@@ -1538,6 +1753,15 @@ impl ConcreteHttpClient {
                     }
                     let destino_cross_origin = origem_atual != proxima_partes.origin();
                     if destino_cross_origin {
+                        if self.config.a1_identity.is_some() {
+                            return Err(redigir_erro_transporte(
+                                erro_estatico(
+                                    TransportErrorCode::RedirectBlocked,
+                                    "Redirecionamento cross-origin bloqueado com certificado cliente A1 (mTLS) ativo.",
+                                ),
+                                &request.secrets,
+                            ));
+                        }
                         if matches!(status, 307 | 308) && method == HttpMethod::Post {
                             return Err(redigir_erro_transporte(
                                 erro_estatico(
@@ -1605,8 +1829,12 @@ impl ConcreteHttpClient {
     }
 }
 
-impl HttpClient for ConcreteHttpClient {
-    fn execute(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+impl ConcreteHttpClient {
+    fn execute_with_policy(
+        &self,
+        request: &HttpRequest,
+        follow_redirects: bool,
+    ) -> Result<HttpResponse, TransportError> {
         let pode_retentar_metodo =
             matches!(request.method, HttpMethod::Get) || self.config.retry_post;
         let max_retries = if pode_retentar_metodo {
@@ -1622,7 +1850,7 @@ impl HttpClient for ConcreteHttpClient {
             if restante_ate(deadline).is_none() {
                 return Err(erro_timeout_total());
             }
-            match self.executar_sem_retry(request, deadline) {
+            match self.executar_sem_retry(request, deadline, follow_redirects) {
                 Ok(resposta) => {
                     if is_transient_http_status(resposta.status) && retry < max_retries {
                         let retry_after = resposta.header("retry-after").map(str::to_string);
@@ -1656,9 +1884,27 @@ impl HttpClient for ConcreteHttpClient {
             }
         }
     }
+}
+
+impl HttpClient for ConcreteHttpClient {
+    fn execute(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        self.execute_with_policy(request, true)
+    }
+
+    fn execute_no_redirect(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        self.execute_with_policy(request, false)
+    }
+
+    fn has_client_identity(&self) -> bool {
+        self.config.a1_identity.is_some()
+    }
 
     fn transport_id(&self) -> &str {
-        "concrete-http-rustls"
+        if self.config.a1_identity.is_some() {
+            "concrete-http-rustls-mtls"
+        } else {
+            "concrete-http-rustls"
+        }
     }
 }
 

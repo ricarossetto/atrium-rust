@@ -19,13 +19,16 @@ use std::sync::{LazyLock, Mutex};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zeroize::Zeroizing;
 
+use crate::a1::A1CertificateMetadata;
 use crate::cnj::{clean_cnj, format_cnj, is_valid_cnj};
 use crate::error::{redact_secrets, sanitize_error_message, JudicialError};
 use crate::http::{
-    current_unix_ms, parse_retry_after_seconds, parse_url, redact_url_for_debug, resolve_url,
-    validate_https_url_against_allowlist, ConcreteHttpClient, ConcreteHttpConfig, CookieJar,
-    HttpClient, HttpMethod, HttpRequest, TransportErrorCode, UrlParts,
+    current_unix_ms, parse_retry_after_seconds, parse_url, redact_url_for_debug,
+    resolve_redirect_url, resolve_url, validate_https_url_against_allowlist, ConcreteHttpClient,
+    ConcreteHttpConfig, CookieJar, HttpClient, HttpMethod, HttpRequest, TransportErrorCode,
+    UrlParts,
 };
 use crate::text::{collapse_whitespace, decode_html_entities, html_to_text};
 
@@ -589,6 +592,9 @@ static CAPTCHA_TURNSTILE_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?i)cf-turnstile|challenges\.cloudflare\.com/turnstile").ok());
 static CAPTCHA_HCAPTCHA_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?i)h-captcha|hcaptcha\.com").ok());
+static CAPTCHA_RECAPTCHA_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?i)g-recaptcha|recaptcha/api\.js|www\.google\.com/recaptcha").ok()
+});
 static CAPTCHA_IMAGE_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?i)divInfraCaptcha").ok());
 static CAPTCHA_IMAGE_FIELD_RE: LazyLock<Option<Regex>> =
@@ -603,15 +609,17 @@ static CAPTCHA_IMAGE_SRC_RE: LazyLock<Option<Regex>> =
 pub enum CaptchaType {
     Turnstile,
     Hcaptcha,
+    Recaptcha,
     Image,
 }
 
 impl CaptchaType {
-    /// Nome estável do tipo (`turnstile`/`hcaptcha`/`image`).
+    /// Nome estável do tipo (`turnstile`/`hcaptcha`/`recaptcha`/`image`).
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Turnstile => "turnstile",
             Self::Hcaptcha => "hcaptcha",
+            Self::Recaptcha => "recaptcha",
             Self::Image => "image",
         }
     }
@@ -635,6 +643,13 @@ pub fn detect_eproc_captcha(html: &str) -> Option<CaptchaType> {
         .unwrap_or(false)
     {
         return Some(CaptchaType::Hcaptcha);
+    }
+    if CAPTCHA_RECAPTCHA_RE
+        .as_ref()
+        .map(|re| re.is_match(html))
+        .unwrap_or(false)
+    {
+        return Some(CaptchaType::Recaptcha);
     }
     let div = CAPTCHA_IMAGE_RE
         .as_ref()
@@ -2617,6 +2632,1353 @@ pub fn search_eproc_public_key_for_target(
 pub fn is_read_only_eproc_request(request: &HttpRequest, portal: &EprocPortal) -> bool {
     matches!(request.method, HttpMethod::Get | HttpMethod::Post)
         && validate_https_url_against_allowlist(&request.url, &portal.allowlist()).is_ok()
+}
+
+// ---------------------------------------------------------------------
+// Diagnóstico autenticado/TOTP somente leitura do eproc TJRS
+// ---------------------------------------------------------------------
+
+/// Ações e caminhos mutantes bloqueados por construção no diagnóstico eproc.
+const EPROC_MUTATING_TOKENS: &[&str] = &[
+    "ciencia",
+    "intimacao",
+    "intimar",
+    "citacao",
+    "citar",
+    "peticao",
+    "peticionar",
+    "peticionamento",
+    "petic",
+    "protocolo",
+    "protocolar",
+    "movimentacao",
+    "movimentar",
+    "lancar_movimento",
+    "assinar",
+    "assinatura",
+    "juntar",
+    "juntada",
+    "anexar",
+    "upload",
+    "incluir",
+    "gravar",
+    "enviar",
+    "transmitir",
+    "manifestacao",
+    "manifestar",
+    "prazo",
+    "abrir_prazo",
+    "cumprir",
+    "desistir",
+    "renunciar",
+    "recurso",
+    "recorrer",
+    "interpor",
+    "impugnar",
+    "contestar",
+    "contrarrazoes",
+    "responder",
+    "resposta",
+    "habilitar",
+    "desabilitar",
+    "substabelecer",
+    "solicitar",
+    "registrar_leitura",
+    "leitura",
+    "excluir",
+    "deletar",
+    "remover",
+    "apagar",
+    "alterar",
+    "editar",
+    "salvar",
+    "cancelar",
+    "confirmar",
+    "arquivar",
+];
+
+/// Marcadores explícitos permitidos (default-deny) para o `POST` de código TOTP.
+const EPROC_ALLOWED_TOTP_AUTH_MARKERS: &[&str] = &[
+    "autenticacao",
+    "totp",
+    "2fa",
+    "otp",
+    "mfa",
+    "login",
+    "sso",
+    "validar_codigo",
+    "verificacao_2fa",
+    "verificar_codigo",
+    "segundo_fator",
+];
+
+const EPROC_MAX_DIAG_REDIRECTS: u32 = 5;
+
+/// Erro tipado emitido sempre que um caminho ou ação mutante tenta atravessar o
+/// executor somente leitura do eproc.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
+#[serde(rename_all = "camelCase")]
+#[error("Operação mutante bloqueada no eproc (somente leitura): {reason}")]
+pub struct ReadOnlyViolation {
+    pub reason: String,
+    pub blocked_target: String,
+}
+
+impl ReadOnlyViolation {
+    fn new(reason: impl Into<String>, target: &str, secrets: &[&str]) -> Self {
+        let redacted_target = redact_secrets(&redact_url_for_debug(target), secrets);
+        Self {
+            reason: sanitize_error_message(&reason.into(), secrets),
+            blocked_target: collapse_whitespace(&redacted_target, 160),
+        }
+    }
+}
+
+fn decode_percent_once_latin1(valor: &str) -> String {
+    let bytes = valor.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if b == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+            } else {
+                out.push(b);
+                i += 1;
+            }
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    let mut decoded = String::with_capacity(out.len());
+    for chunk in out.utf8_chunks() {
+        decoded.push_str(chunk.valid());
+        // Fallback ISO-8859-1/Latin-1 apenas para bytes inválidos isolados,
+        // preservando trechos UTF-8 válidos (ex.: `?x=%FF&acao=ci%C3%AAncia`).
+        for &byte in chunk.invalid() {
+            decoded.push(char::from(byte));
+        }
+    }
+    decoded
+}
+
+fn decode_percent_repeated(valor: &str) -> String {
+    let mut current = valor.to_string();
+    for _ in 0..3 {
+        let next = decode_percent_once_latin1(&current);
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    current
+}
+
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036f}'
+            | '\u{1ab0}'..='\u{1aff}'
+            | '\u{1dc0}'..='\u{1dff}'
+            | '\u{20d0}'..='\u{20ff}'
+            | '\u{fe20}'..='\u{fe2f}'
+    )
+}
+
+fn normalize_plain_text(valor: &str) -> String {
+    valor
+        .chars()
+        .filter(|c| !is_combining_mark(*c))
+        .map(crate::text::strip_accents_char)
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+fn normalize_action_text(valor: &str) -> String {
+    normalize_plain_text(&decode_percent_repeated(valor))
+}
+
+fn find_mutating_token(valor: &str) -> Option<&'static str> {
+    let raw_norm = normalize_plain_text(valor);
+    let decoded_norm = normalize_action_text(valor);
+    let collapsed: String = decoded_norm
+        .chars()
+        .map(|c| {
+            if c.is_whitespace() || matches!(c, '-' | '/' | '.' | '+') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    for candidate in [raw_norm.as_str(), decoded_norm.as_str(), collapsed.as_str()] {
+        if let Some(token) = EPROC_MUTATING_TOKENS
+            .iter()
+            .copied()
+            .find(|token| candidate.contains(token))
+        {
+            return Some(token);
+        }
+    }
+    None
+}
+
+/// Bloqueia URLs/caminhos mutantes (ciência, intimação, citação, peticionamento,
+/// movimentação, inclusão, manifestação, assinatura, exclusão etc.) antes de
+/// qualquer requisição, incluindo formas percent-encoded (UTF-8 e Latin-1).
+pub fn ensure_eproc_read_only_url(url_or_path: &str) -> Result<(), ReadOnlyViolation> {
+    ensure_eproc_read_only_form(url_or_path, &[])
+}
+
+/// Bloqueia caminhos ou quaisquer nomes/valores de campos de formulário
+/// mutantes antes de qualquer requisição `GET`/`POST` no eproc TJRS.
+pub fn ensure_eproc_read_only_form(
+    url_or_path: &str,
+    form_fields: &[(String, String)],
+) -> Result<(), ReadOnlyViolation> {
+    ensure_eproc_read_only_form_with_secrets(url_or_path, form_fields, None, &[])
+}
+
+fn ensure_eproc_read_only_form_with_secrets(
+    url_or_path: &str,
+    form_fields: &[(String, String)],
+    exempt_numeric_totp_field: Option<&str>,
+    secrets: &[&str],
+) -> Result<(), ReadOnlyViolation> {
+    if let Some(token) = find_mutating_token(url_or_path) {
+        return Err(ReadOnlyViolation::new(
+            format!("Destino contém ação mutante bloqueada ({token})."),
+            url_or_path,
+            secrets,
+        ));
+    }
+    for (nome, valor) in form_fields {
+        if let Some(token) = find_mutating_token(nome) {
+            return Err(ReadOnlyViolation::new(
+                format!("Campo de formulário sugere ação mutante bloqueada ({token})."),
+                nome,
+                secrets,
+            ));
+        }
+        let skip_numeric_totp = exempt_numeric_totp_field
+            .is_some_and(|totp_name| nome == totp_name)
+            && is_valid_totp_code(valor);
+        if !skip_numeric_totp {
+            if let Some(token) = find_mutating_token(valor) {
+                return Err(ReadOnlyViolation::new(
+                    format!("Valor de campo de formulário mutante bloqueado ({token})."),
+                    nome,
+                    secrets,
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn has_allowed_totp_auth_marker(valor: &str) -> bool {
+    let norm = normalize_action_text(valor);
+    EPROC_ALLOWED_TOTP_AUTH_MARKERS
+        .iter()
+        .any(|marker| norm.contains(marker))
+}
+
+fn ensure_eproc_totp_post_allowed(
+    action_url: &str,
+    form_fields: &[(String, String)],
+    totp_field: &str,
+    secrets: &[&str],
+) -> Result<(), ReadOnlyViolation> {
+    ensure_eproc_read_only_form_with_secrets(action_url, form_fields, Some(totp_field), secrets)?;
+    let mut action_values = Vec::new();
+    let mut path_value = action_url.to_string();
+    if let Some(parsed) = parse_url(action_url) {
+        path_value = parsed.path;
+        if let Some(query) = parsed.query {
+            for pair in query.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    let k_norm = normalize_action_text(k);
+                    if k_norm == "acao" || k_norm == "action" {
+                        action_values.push(v.to_string());
+                    }
+                }
+            }
+        }
+    }
+    for (nome, valor) in form_fields {
+        let nome_norm = normalize_action_text(nome);
+        if matches!(nome_norm.as_str(), "acao" | "hdnacao" | "action") && !valor.trim().is_empty() {
+            action_values.push(valor.clone());
+        }
+    }
+    let allowed = if !action_values.is_empty() {
+        action_values
+            .iter()
+            .all(|val| has_allowed_totp_auth_marker(val))
+    } else {
+        has_allowed_totp_auth_marker(&path_value)
+    };
+    if !allowed {
+        return Err(ReadOnlyViolation::new(
+            "Destino de POST TOTP fora da allowlist de autenticação somente leitura.",
+            action_url,
+            secrets,
+        ));
+    }
+    Ok(())
+}
+
+/// Classificação honesta do diagnóstico autenticado somente leitura no eproc TJRS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EprocDiagnosticStatus {
+    SessionValid,
+    CaptchaRequired,
+    TotpRequired,
+    AuthRequired,
+    RateLimited,
+    PortalUnavailable,
+}
+
+impl EprocDiagnosticStatus {
+    /// Código textual estável em maiúsculas.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::SessionValid => "SESSION_VALID",
+            Self::CaptchaRequired => "CAPTCHA_REQUIRED",
+            Self::TotpRequired => "TOTP_REQUIRED",
+            Self::AuthRequired => "AUTH_REQUIRED",
+            Self::RateLimited => "RATE_LIMITED",
+            Self::PortalUnavailable => "PORTAL_UNAVAILABLE",
+        }
+    }
+}
+
+/// Resumo somente leitura extraído de um painel eproc reconhecido (sem PII).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EprocPanelSummary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub panel_title: Option<String>,
+    pub recognized_processes: usize,
+    pub process_numbers: Vec<String>,
+    pub has_logout_marker: bool,
+    pub detected_sections: Vec<String>,
+}
+
+/// Opções do diagnóstico autenticado/TOTP somente leitura do eproc TJRS.
+///
+/// Não implementa `Serialize` nem `Deserialize` para evitar serialização
+/// acidental do código TOTP; seu `Debug` sempre redige `totp_code`.
+pub struct EprocTjrsDiagnosticOptions {
+    pub portal_id: String,
+    pub start_url: Option<String>,
+    pub totp_code: Option<Zeroizing<String>>,
+    pub totp_field_name: Option<String>,
+    pub max_steps: u32,
+    /// Somente testes locais: libera `http://127.0.0.1` / `https://127.0.0.1`.
+    pub allow_loopback_http_test: bool,
+    /// Metadados mascarados do certificado A1 usado no cliente mTLS, quando houver.
+    pub client_cert_metadata: Option<A1CertificateMetadata>,
+}
+
+impl Default for EprocTjrsDiagnosticOptions {
+    fn default() -> Self {
+        Self {
+            portal_id: "tjrs-eproc-1g".to_string(),
+            start_url: None,
+            totp_code: None,
+            totp_field_name: None,
+            max_steps: 3,
+            allow_loopback_http_test: false,
+            client_cert_metadata: None,
+        }
+    }
+}
+
+impl fmt::Debug for EprocTjrsDiagnosticOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EprocTjrsDiagnosticOptions")
+            .field("portal_id", &self.portal_id)
+            .field(
+                "start_url",
+                &self.start_url.as_deref().map(redact_url_for_debug),
+            )
+            .field("totp_code", &self.totp_code.as_ref().map(|_| "<redacted>"))
+            .field("totp_field_name", &self.totp_field_name)
+            .field("max_steps", &self.max_steps)
+            .field("allow_loopback_http_test", &self.allow_loopback_http_test)
+            .field("client_cert_metadata", &self.client_cert_metadata)
+            .finish()
+    }
+}
+
+/// Resultado sanitizado do diagnóstico somente leitura do eproc TJRS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EprocDiagnosticOutcome {
+    pub portal_id: String,
+    pub status: EprocDiagnosticStatus,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub captcha_type: Option<CaptchaType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+    pub steps_executed: u32,
+    pub totp_submitted: bool,
+    pub transport: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub final_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_cert: Option<A1CertificateMetadata>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub panel_summary: Option<EprocPanelSummary>,
+    pub read_only_enforced: bool,
+}
+
+fn secret_refs(secrets: &[Zeroizing<String>]) -> Vec<&str> {
+    secrets
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn record_cookie_secrets(set_cookies: &[String], secrets: &mut Vec<Zeroizing<String>>) {
+    for raw in set_cookies {
+        let pair = raw.split(';').next().unwrap_or("").trim();
+        if let Some((_, val)) = pair.split_once('=') {
+            let trimmed = val.trim();
+            if trimmed.len() >= 4 && !secrets.iter().any(|existing| existing.as_str() == trimmed) {
+                secrets.push(Zeroizing::new(trimmed.to_string()));
+            }
+        }
+    }
+}
+
+fn validate_diagnostic_url(
+    url: &str,
+    portal: &EprocPortal,
+    allow_loopback_http_test: bool,
+) -> Result<UrlParts, String> {
+    let parts = parse_url(url).ok_or_else(|| "URL de diagnóstico eproc inválida.".to_string())?;
+    if parts.username.is_some() || parts.password.is_some() {
+        return Err(
+            "URL de diagnóstico eproc com credenciais embutidas foi bloqueada.".to_string(),
+        );
+    }
+    let loopback_host = parts.host.eq_ignore_ascii_case("127.0.0.1");
+    if allow_loopback_http_test
+        && loopback_host
+        && (parts.is_https() || parts.scheme.eq_ignore_ascii_case("http"))
+    {
+        return Ok(parts);
+    }
+    validate_https_url_against_allowlist(url, &portal.allowlist())
+        .map_err(|_| "Destino de diagnóstico eproc fora da allowlist HTTPS do TJRS.".to_string())
+}
+
+fn is_valid_totp_code(code: &str) -> bool {
+    let trimmed = code.trim();
+    (6..=8).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_digit())
+}
+
+struct TotpForm {
+    action: String,
+    hidden_fields: Vec<(String, String)>,
+    totp_field: String,
+}
+
+fn parse_totp_form(html: &str, base_url: &str, explicit_field: Option<&str>) -> Option<TotpForm> {
+    let form_re = FORM_RE.as_ref()?;
+    let input_re = INPUT_RE.as_ref()?;
+
+    for caps in form_re.captures_iter(html) {
+        let raw_action = decode_html_entities(caps.get(1)?.as_str())
+            .trim()
+            .to_string();
+        let inner = caps.get(2)?.as_str();
+        let action = if raw_action.is_empty() {
+            base_url.to_string()
+        } else {
+            resolve_url(base_url, &raw_action)?
+        };
+        let mut hidden_fields = Vec::new();
+        let mut detected_totp_field: Option<String> = None;
+
+        for input_match in input_re.find_iter(inner) {
+            let tag = input_match.as_str();
+            let name = decode_html_entities(&first_capture(&ATTR_NAME_RE, tag))
+                .trim()
+                .to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let input_type = first_capture(&ATTR_TYPE_RE, tag)
+                .trim()
+                .to_ascii_lowercase();
+            let value = decode_html_entities(&first_capture(&ATTR_VALUE_RE, tag));
+            if input_type == "hidden" {
+                hidden_fields.push((name, value));
+                continue;
+            }
+            if let Some(expected) = explicit_field {
+                if name.eq_ignore_ascii_case(expected) {
+                    detected_totp_field = Some(name);
+                    continue;
+                }
+            }
+            let name_norm = normalize_action_text(&name);
+            if matches!(
+                input_type.as_str(),
+                "" | "text" | "number" | "tel" | "password"
+            ) && (name_norm.contains("totp")
+                || name_norm.contains("otp")
+                || name_norm.contains("2fa")
+                || name_norm.contains("codigo")
+                || name_norm.contains("verificacao")
+                || name_norm.contains("token"))
+            {
+                detected_totp_field = Some(name);
+            }
+        }
+
+        if let Some(totp_field) = detected_totp_field {
+            return Some(TotpForm {
+                action,
+                hidden_fields,
+                totp_field,
+            });
+        }
+    }
+    None
+}
+
+fn html_requests_totp(html: &str, explicit_field: Option<&str>) -> bool {
+    let norm = normalize_action_text(html);
+    let has_text_hint = norm.contains("totp")
+        || norm.contains("segundo fator")
+        || norm.contains("2fa")
+        || norm.contains("autenticador")
+        || norm.contains("codigo de verificacao")
+        || norm.contains("token de seguranca")
+        || norm.contains("one-time password");
+    let has_form =
+        parse_totp_form(html, "https://eproc1g.tjrs.jus.br/eproc/", explicit_field).is_some();
+    has_form || (has_text_hint && norm.contains("<form"))
+}
+
+fn html_looks_like_login(html: &str) -> bool {
+    let norm = normalize_action_text(html);
+    norm.contains("type=\"password\"")
+        || norm.contains("type='password'")
+        || norm.contains("txtsenha")
+        || norm.contains("sso/login")
+        || norm.contains("efetuar login")
+        || norm.contains("entrar com certificado")
+        || norm.contains("acessar o sistema")
+}
+
+fn extract_html_title(html: &str) -> Option<String> {
+    let re = regex_cached(r"(?is)<title[^>]*>(.*?)</title>")?;
+    let raw = re.captures(html)?.get(1)?.as_str();
+    let cleaned = collapse_whitespace(&html_to_text(raw), 120);
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+fn record_existing_jar_cookies(
+    cookie_jar: &CookieJar,
+    origin: &str,
+    secrets: &mut Vec<Zeroizing<String>>,
+) {
+    for val in cookie_jar.cookie_values(origin) {
+        let trimmed = val.trim();
+        if trimmed.len() >= 4 && !secrets.iter().any(|existing| existing.as_str() == trimmed) {
+            secrets.push(Zeroizing::new(trimmed.to_string()));
+        }
+    }
+}
+
+fn extract_eproc_panel_summary(html: &str, secrets: &[&str]) -> Option<EprocPanelSummary> {
+    let norm = normalize_action_text(html);
+    let has_panel_marker = norm.contains("painel do advogado")
+        || norm.contains("painel_advogado")
+        || norm.contains("meus processos")
+        || norm.contains("processos ativos")
+        || norm.contains("tblprocessos");
+    let has_logout_marker = norm.contains("sair do sistema")
+        || norm.contains("acao=sair")
+        || norm.contains("encerrar sessao")
+        || norm.contains(">sair<");
+    if !has_panel_marker && !has_logout_marker {
+        return None;
+    }
+
+    let mut process_numbers = Vec::new();
+    let mut seen = BTreeSet::new();
+    if let Some(cnj_re) = regex_cached(r"\b\d{7}-\d{2}\.\d{4}\.\d\.\d{2}\.\d{4}\b") {
+        let plain = html_to_text(html);
+        for m in cnj_re.find_iter(&plain) {
+            let digits = clean_cnj(m.as_str());
+            if is_valid_cnj(&digits) && seen.insert(digits.clone()) {
+                process_numbers.push(format_cnj(&digits));
+                if process_numbers.len() >= 50 {
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut detected_sections = Vec::new();
+    if has_panel_marker {
+        detected_sections.push("painel".to_string());
+    }
+    if !process_numbers.is_empty() || norm.contains("tblprocessos") || norm.contains("processos") {
+        detected_sections.push("processos".to_string());
+    }
+    if has_logout_marker {
+        detected_sections.push("usuario_autenticado".to_string());
+    }
+
+    let panel_title = extract_html_title(html).map(|t| sanitize_error_message(&t, secrets));
+
+    Some(EprocPanelSummary {
+        panel_title,
+        recognized_processes: process_numbers.len(),
+        process_numbers,
+        has_logout_marker,
+        detected_sections,
+    })
+}
+
+fn finalize_diagnostic_outcome(
+    mut outcome: EprocDiagnosticOutcome,
+    secrets: &[Zeroizing<String>],
+) -> EprocDiagnosticOutcome {
+    let refs = secret_refs(secrets);
+    outcome.detail = sanitize_error_message(&outcome.detail, &refs);
+    outcome.final_url = outcome.final_url.map(|u| {
+        let safe = redact_url_for_debug(&u);
+        redact_secrets(&safe, &refs)
+    });
+    if let Some(summary) = outcome.panel_summary.as_mut() {
+        summary.panel_title = summary
+            .panel_title
+            .take()
+            .map(|t| sanitize_error_message(&t, &refs));
+        summary.detected_sections = summary
+            .detected_sections
+            .iter()
+            .map(|s| sanitize_error_message(s, &refs))
+            .collect();
+    }
+    outcome
+}
+
+/// Executa diagnóstico autenticado **estritamente somente leitura** para o
+/// eproc TJRS usando `client` (tipicamente com mTLS A1), `cookie_jar` por origem
+/// e etapa opcional de envio de código TOTP (`Zeroizing`, sempre redigido).
+///
+/// - Bloqueia por construção qualquer destino ou ação mutante com
+///   [`ReadOnlyViolation`];
+/// - Encerra imediatamente em `CAPTCHA_REQUIRED` sem tentar contorno;
+/// - Classifica honestamente `SESSION_VALID`, `CAPTCHA_REQUIRED`,
+///   `TOTP_REQUIRED`, `AUTH_REQUIRED`, `RATE_LIMITED` e `PORTAL_UNAVAILABLE`.
+pub fn diagnose_eproc_tjrs_read_only(
+    client: &dyn HttpClient,
+    cookie_jar: &mut CookieJar,
+    options: &EprocTjrsDiagnosticOptions,
+) -> Result<EprocDiagnosticOutcome, ReadOnlyViolation> {
+    let mut secrets: Vec<Zeroizing<String>> = Vec::new();
+    if let Some(code) = options.totp_code.as_ref() {
+        let trimmed = code.trim();
+        if !trimmed.is_empty() {
+            secrets.push(Zeroizing::new(trimmed.to_string()));
+        }
+    }
+
+    let portal = match get_eproc_portal(&options.portal_id) {
+        Some(p) if p.court == "TJRS" => p,
+        _ => {
+            return Ok(finalize_diagnostic_outcome(
+                EprocDiagnosticOutcome {
+                    portal_id: options.portal_id.clone(),
+                    status: EprocDiagnosticStatus::PortalUnavailable,
+                    detail: "Portal informado não pertence ao conjunto eproc/TJRS.".to_string(),
+                    captcha_type: None,
+                    retry_after_seconds: None,
+                    status_code: None,
+                    steps_executed: 0,
+                    totp_submitted: false,
+                    transport: client.transport_id().to_string(),
+                    final_url: None,
+                    client_cert: options.client_cert_metadata.clone(),
+                    panel_summary: None,
+                    read_only_enforced: true,
+                },
+                &secrets,
+            ));
+        }
+    };
+
+    let start_url = options.start_url.clone().unwrap_or_else(|| {
+        resolve_url(portal.base_url, portal.login_path)
+            .unwrap_or_else(|| format!("{}{}", portal.base_url, portal.login_path))
+    });
+    {
+        let refs = secret_refs(&secrets);
+        ensure_eproc_read_only_form_with_secrets(&start_url, &[], None, &refs)?;
+    }
+
+    if let Err(reason) =
+        validate_diagnostic_url(&start_url, portal, options.allow_loopback_http_test)
+    {
+        return Ok(finalize_diagnostic_outcome(
+            EprocDiagnosticOutcome {
+                portal_id: portal.id.to_string(),
+                status: EprocDiagnosticStatus::PortalUnavailable,
+                detail: reason,
+                captcha_type: None,
+                retry_after_seconds: None,
+                status_code: None,
+                steps_executed: 0,
+                totp_submitted: false,
+                transport: client.transport_id().to_string(),
+                final_url: Some(start_url),
+                client_cert: options.client_cert_metadata.clone(),
+                panel_summary: None,
+                read_only_enforced: true,
+            },
+            &secrets,
+        ));
+    }
+
+    if let Some(start_origin) = parse_url(&start_url).map(|p| p.origin()) {
+        record_existing_jar_cookies(cookie_jar, &start_origin, &mut secrets);
+    }
+
+    struct PendingDiagForm {
+        fields: Vec<(String, String)>,
+        exempt_totp_field: Option<String>,
+    }
+
+    let max_steps = options.max_steps.clamp(1, 4);
+    let mut current_url = start_url;
+    let mut next_form: Option<PendingDiagForm> = None;
+    let mut pending_totp_post = false;
+    let mut totp_submitted = false;
+    let mut steps_executed = 0u32;
+    let mut redirect_hops = 0u32;
+    let mut hop_is_redirect = false;
+
+    loop {
+        if !hop_is_redirect && steps_executed >= max_steps {
+            return Ok(finalize_diagnostic_outcome(
+                EprocDiagnosticOutcome {
+                    portal_id: portal.id.to_string(),
+                    status: if totp_submitted {
+                        EprocDiagnosticStatus::TotpRequired
+                    } else {
+                        EprocDiagnosticStatus::AuthRequired
+                    },
+                    detail: "Limite máximo de etapas do diagnóstico eproc/TJRS atingido."
+                        .to_string(),
+                    captcha_type: None,
+                    retry_after_seconds: None,
+                    status_code: None,
+                    steps_executed,
+                    totp_submitted,
+                    transport: client.transport_id().to_string(),
+                    final_url: Some(current_url),
+                    client_cert: options.client_cert_metadata.clone(),
+                    panel_summary: None,
+                    read_only_enforced: true,
+                },
+                &secrets,
+            ));
+        }
+
+        let origin = parse_url(&current_url)
+            .map(|p| p.origin())
+            .unwrap_or_default();
+        record_existing_jar_cookies(cookie_jar, &origin, &mut secrets);
+        let sent_form = next_form.take();
+        let current_is_post = sent_form.is_some();
+        let mut request = if let Some(ref pending) = sent_form {
+            let refs = secret_refs(&secrets);
+            if let Some(totp_field) = pending.exempt_totp_field.as_deref() {
+                ensure_eproc_totp_post_allowed(&current_url, &pending.fields, totp_field, &refs)?;
+            } else {
+                ensure_eproc_read_only_form_with_secrets(
+                    &current_url,
+                    &pending.fields,
+                    None,
+                    &refs,
+                )?;
+            }
+            let mut req = HttpRequest::post_form(current_url.clone(), pending.fields.clone())
+                .with_header("Accept", EPROC_ACCEPT)
+                .with_header("User-Agent", EPROC_USER_AGENT);
+            for s in &secrets {
+                req = req.with_secret(s.as_str());
+            }
+            req
+        } else {
+            let refs = secret_refs(&secrets);
+            ensure_eproc_read_only_form_with_secrets(&current_url, &[], None, &refs)?;
+            HttpRequest::get(current_url.clone())
+                .with_header("Accept", EPROC_ACCEPT)
+                .with_header("User-Agent", EPROC_USER_AGENT)
+        };
+        if let Some(cookie) = cookie_jar.cookie_header(&origin) {
+            request = request.with_header("Cookie", cookie);
+        }
+
+        if !hop_is_redirect {
+            steps_executed += 1;
+        }
+        hop_is_redirect = false;
+        if pending_totp_post && current_is_post {
+            totp_submitted = true;
+            pending_totp_post = false;
+        }
+
+        // Executa exatamente 1 salto sem auto-redirect: qualquer `Location` 3xx é
+        // validada contra `ensure_eproc_read_only_url` e allowlist antes de sair da máquina.
+        let response = match client.execute_no_redirect(&request) {
+            Ok(resp) => resp,
+            Err(err) => {
+                return Ok(finalize_diagnostic_outcome(
+                    EprocDiagnosticOutcome {
+                        portal_id: portal.id.to_string(),
+                        status: EprocDiagnosticStatus::PortalUnavailable,
+                        detail: format!(
+                            "Portal eproc/TJRS indisponível durante diagnóstico ({}): {}",
+                            err.codigo.as_str(),
+                            err.mensagem
+                        ),
+                        captcha_type: None,
+                        retry_after_seconds: None,
+                        status_code: None,
+                        steps_executed,
+                        totp_submitted,
+                        transport: client.transport_id().to_string(),
+                        final_url: Some(current_url),
+                        client_cert: options.client_cert_metadata.clone(),
+                        panel_summary: None,
+                        read_only_enforced: true,
+                    },
+                    &secrets,
+                ));
+            }
+        };
+
+        let effective_url = response
+            .final_url
+            .clone()
+            .unwrap_or_else(|| current_url.clone());
+        let effective_origin = parse_url(&effective_url)
+            .map(|p| p.origin())
+            .unwrap_or_else(|| origin.clone());
+        let set_cookies = response.set_cookie_headers();
+        if !set_cookies.is_empty() {
+            record_cookie_secrets(&set_cookies, &mut secrets);
+            cookie_jar.store_from_set_cookie(&effective_origin, &set_cookies);
+        }
+        {
+            let refs = secret_refs(&secrets);
+            ensure_eproc_read_only_form_with_secrets(&effective_url, &[], None, &refs)?;
+        }
+
+        if matches!(response.status, 301 | 302 | 303 | 307 | 308) {
+            let Some(location) = response.header("location") else {
+                return Ok(finalize_diagnostic_outcome(
+                    EprocDiagnosticOutcome {
+                        portal_id: portal.id.to_string(),
+                        status: EprocDiagnosticStatus::PortalUnavailable,
+                        detail: "Portal eproc/TJRS retornou redirecionamento sem destino válido."
+                            .to_string(),
+                        captcha_type: None,
+                        retry_after_seconds: None,
+                        status_code: Some(response.status),
+                        steps_executed,
+                        totp_submitted,
+                        transport: client.transport_id().to_string(),
+                        final_url: Some(effective_url),
+                        client_cert: options.client_cert_metadata.clone(),
+                        panel_summary: None,
+                        read_only_enforced: true,
+                    },
+                    &secrets,
+                ));
+            };
+            redirect_hops = redirect_hops.saturating_add(1);
+            if redirect_hops > EPROC_MAX_DIAG_REDIRECTS {
+                return Ok(finalize_diagnostic_outcome(
+                    EprocDiagnosticOutcome {
+                        portal_id: portal.id.to_string(),
+                        status: EprocDiagnosticStatus::PortalUnavailable,
+                        detail: "Redirecionamentos excessivos durante diagnóstico eproc/TJRS."
+                            .to_string(),
+                        captcha_type: None,
+                        retry_after_seconds: None,
+                        status_code: Some(response.status),
+                        steps_executed,
+                        totp_submitted,
+                        transport: client.transport_id().to_string(),
+                        final_url: Some(effective_url),
+                        client_cert: options.client_cert_metadata.clone(),
+                        panel_summary: None,
+                        read_only_enforced: true,
+                    },
+                    &secrets,
+                ));
+            }
+            let Some(next_url) = resolve_redirect_url(&effective_url, location) else {
+                return Ok(finalize_diagnostic_outcome(
+                    EprocDiagnosticOutcome {
+                        portal_id: portal.id.to_string(),
+                        status: EprocDiagnosticStatus::PortalUnavailable,
+                        detail: "Redirecionamento inválido retornado pelo eproc/TJRS.".to_string(),
+                        captcha_type: None,
+                        retry_after_seconds: None,
+                        status_code: Some(response.status),
+                        steps_executed,
+                        totp_submitted,
+                        transport: client.transport_id().to_string(),
+                        final_url: Some(effective_url),
+                        client_cert: options.client_cert_metadata.clone(),
+                        panel_summary: None,
+                        read_only_enforced: true,
+                    },
+                    &secrets,
+                ));
+            };
+            {
+                let refs = secret_refs(&secrets);
+                ensure_eproc_read_only_form_with_secrets(&next_url, &[], None, &refs)?;
+            }
+            if let Err(reason) =
+                validate_diagnostic_url(&next_url, portal, options.allow_loopback_http_test)
+            {
+                return Ok(finalize_diagnostic_outcome(
+                    EprocDiagnosticOutcome {
+                        portal_id: portal.id.to_string(),
+                        status: EprocDiagnosticStatus::PortalUnavailable,
+                        detail: reason,
+                        captcha_type: None,
+                        retry_after_seconds: None,
+                        status_code: Some(response.status),
+                        steps_executed,
+                        totp_submitted,
+                        transport: client.transport_id().to_string(),
+                        final_url: Some(effective_url),
+                        client_cert: options.client_cert_metadata.clone(),
+                        panel_summary: None,
+                        read_only_enforced: true,
+                    },
+                    &secrets,
+                ));
+            }
+            let next_origin = parse_url(&next_url).map(|p| p.origin()).unwrap_or_default();
+            let cross_origin = next_origin != effective_origin;
+            if cross_origin && client.has_client_identity() {
+                return Ok(finalize_diagnostic_outcome(
+                    EprocDiagnosticOutcome {
+                        portal_id: portal.id.to_string(),
+                        status: EprocDiagnosticStatus::PortalUnavailable,
+                        detail: "Redirecionamento cross-origin bloqueado com certificado cliente A1 (mTLS) ativo."
+                            .to_string(),
+                        captcha_type: None,
+                        retry_after_seconds: None,
+                        status_code: Some(response.status),
+                        steps_executed,
+                        totp_submitted,
+                        transport: client.transport_id().to_string(),
+                        final_url: Some(effective_url),
+                        client_cert: options.client_cert_metadata.clone(),
+                        panel_summary: None,
+                        read_only_enforced: true,
+                    },
+                    &secrets,
+                ));
+            }
+            if cross_origin && current_is_post && matches!(response.status, 307 | 308) {
+                return Ok(finalize_diagnostic_outcome(
+                    EprocDiagnosticOutcome {
+                        portal_id: portal.id.to_string(),
+                        status: EprocDiagnosticStatus::PortalUnavailable,
+                        detail: "Redirecionamento cross-origin de POST (307/308) bloqueado no diagnóstico eproc/TJRS."
+                            .to_string(),
+                        captcha_type: None,
+                        retry_after_seconds: None,
+                        status_code: Some(response.status),
+                        steps_executed,
+                        totp_submitted,
+                        transport: client.transport_id().to_string(),
+                        final_url: Some(effective_url),
+                        client_cert: options.client_cert_metadata.clone(),
+                        panel_summary: None,
+                        read_only_enforced: true,
+                    },
+                    &secrets,
+                ));
+            }
+            let degradar =
+                response.status == 303 || (matches!(response.status, 301 | 302) && current_is_post);
+            next_form = if degradar { None } else { sent_form };
+            record_existing_jar_cookies(cookie_jar, &next_origin, &mut secrets);
+            current_url = next_url;
+            hop_is_redirect = true;
+            continue;
+        }
+
+        if response.status == 429 {
+            let retry_after_seconds = response
+                .header("retry-after")
+                .and_then(|v| parse_retry_after_seconds(v, current_unix_ms(), 3_600_000));
+            return Ok(finalize_diagnostic_outcome(
+                EprocDiagnosticOutcome {
+                    portal_id: portal.id.to_string(),
+                    status: EprocDiagnosticStatus::RateLimited,
+                    detail: "Portal eproc/TJRS limitou requisições (HTTP 429).".to_string(),
+                    captcha_type: None,
+                    retry_after_seconds,
+                    status_code: Some(response.status),
+                    steps_executed,
+                    totp_submitted,
+                    transport: client.transport_id().to_string(),
+                    final_url: Some(effective_url),
+                    client_cert: options.client_cert_metadata.clone(),
+                    panel_summary: None,
+                    read_only_enforced: true,
+                },
+                &secrets,
+            ));
+        }
+        if response.status == 401 || response.status == 403 {
+            return Ok(finalize_diagnostic_outcome(
+                EprocDiagnosticOutcome {
+                    portal_id: portal.id.to_string(),
+                    status: EprocDiagnosticStatus::AuthRequired,
+                    detail: format!(
+                        "Portal eproc/TJRS exigiu autenticação válida (HTTP {}).",
+                        response.status
+                    ),
+                    captcha_type: None,
+                    retry_after_seconds: None,
+                    status_code: Some(response.status),
+                    steps_executed,
+                    totp_submitted,
+                    transport: client.transport_id().to_string(),
+                    final_url: Some(effective_url),
+                    client_cert: options.client_cert_metadata.clone(),
+                    panel_summary: None,
+                    read_only_enforced: true,
+                },
+                &secrets,
+            ));
+        }
+        if response.status >= 500 {
+            return Ok(finalize_diagnostic_outcome(
+                EprocDiagnosticOutcome {
+                    portal_id: portal.id.to_string(),
+                    status: EprocDiagnosticStatus::PortalUnavailable,
+                    detail: format!(
+                        "Portal eproc/TJRS respondeu com indisponibilidade (HTTP {}).",
+                        response.status
+                    ),
+                    captcha_type: None,
+                    retry_after_seconds: None,
+                    status_code: Some(response.status),
+                    steps_executed,
+                    totp_submitted,
+                    transport: client.transport_id().to_string(),
+                    final_url: Some(effective_url),
+                    client_cert: options.client_cert_metadata.clone(),
+                    panel_summary: None,
+                    read_only_enforced: true,
+                },
+                &secrets,
+            ));
+        }
+        if !(200..300).contains(&response.status) {
+            return Ok(finalize_diagnostic_outcome(
+                EprocDiagnosticOutcome {
+                    portal_id: portal.id.to_string(),
+                    status: EprocDiagnosticStatus::PortalUnavailable,
+                    detail: format!(
+                        "Portal eproc/TJRS respondeu HTTP {} inesperado para diagnóstico.",
+                        response.status
+                    ),
+                    captcha_type: None,
+                    retry_after_seconds: None,
+                    status_code: Some(response.status),
+                    steps_executed,
+                    totp_submitted,
+                    transport: client.transport_id().to_string(),
+                    final_url: Some(effective_url),
+                    client_cert: options.client_cert_metadata.clone(),
+                    panel_summary: None,
+                    read_only_enforced: true,
+                },
+                &secrets,
+            ));
+        }
+
+        let html = &response.body;
+        if let Some(captcha) = detect_eproc_captcha(html) {
+            return Ok(finalize_diagnostic_outcome(
+                EprocDiagnosticOutcome {
+                    portal_id: portal.id.to_string(),
+                    status: EprocDiagnosticStatus::CaptchaRequired,
+                    detail: format!(
+                        "CAPTCHA ({}) detectado no eproc/TJRS; diagnóstico encerrado sem tentativa de contorno.",
+                        captcha.as_str()
+                    ),
+                    captcha_type: Some(captcha),
+                    retry_after_seconds: None,
+                    status_code: Some(response.status),
+                    steps_executed,
+                    totp_submitted,
+                    transport: client.transport_id().to_string(),
+                    final_url: Some(effective_url),
+                    client_cert: options.client_cert_metadata.clone(),
+                    panel_summary: None,
+                    read_only_enforced: true,
+                },
+                &secrets,
+            ));
+        }
+
+        if html_requests_totp(html, options.totp_field_name.as_deref()) {
+            let Some(code_raw) = options.totp_code.as_ref() else {
+                return Ok(finalize_diagnostic_outcome(
+                    EprocDiagnosticOutcome {
+                        portal_id: portal.id.to_string(),
+                        status: EprocDiagnosticStatus::TotpRequired,
+                        detail: "Portal eproc/TJRS solicitou código TOTP (segundo fator)."
+                            .to_string(),
+                        captcha_type: None,
+                        retry_after_seconds: None,
+                        status_code: Some(response.status),
+                        steps_executed,
+                        totp_submitted,
+                        transport: client.transport_id().to_string(),
+                        final_url: Some(effective_url),
+                        client_cert: options.client_cert_metadata.clone(),
+                        panel_summary: None,
+                        read_only_enforced: true,
+                    },
+                    &secrets,
+                ));
+            };
+            if totp_submitted {
+                return Ok(finalize_diagnostic_outcome(
+                    EprocDiagnosticOutcome {
+                        portal_id: portal.id.to_string(),
+                        status: EprocDiagnosticStatus::TotpRequired,
+                        detail: "Código TOTP enviado não foi aceito pelo portal eproc/TJRS."
+                            .to_string(),
+                        captcha_type: None,
+                        retry_after_seconds: None,
+                        status_code: Some(response.status),
+                        steps_executed,
+                        totp_submitted,
+                        transport: client.transport_id().to_string(),
+                        final_url: Some(effective_url),
+                        client_cert: options.client_cert_metadata.clone(),
+                        panel_summary: None,
+                        read_only_enforced: true,
+                    },
+                    &secrets,
+                ));
+            }
+            let code_trimmed = code_raw.trim();
+            if !is_valid_totp_code(code_trimmed) {
+                return Ok(finalize_diagnostic_outcome(
+                    EprocDiagnosticOutcome {
+                        portal_id: portal.id.to_string(),
+                        status: EprocDiagnosticStatus::TotpRequired,
+                        detail: "Código TOTP informado possui formato inválido (esperados 6 a 8 dígitos)."
+                            .to_string(),
+                        captcha_type: None,
+                        retry_after_seconds: None,
+                        status_code: Some(response.status),
+                        steps_executed,
+                        totp_submitted: false,
+                        transport: client.transport_id().to_string(),
+                        final_url: Some(effective_url),
+                        client_cert: options.client_cert_metadata.clone(),
+                        panel_summary: None,
+                        read_only_enforced: true,
+                    },
+                    &secrets,
+                ));
+            }
+
+            let Some(form_spec) =
+                parse_totp_form(html, &effective_url, options.totp_field_name.as_deref())
+            else {
+                return Ok(finalize_diagnostic_outcome(
+                    EprocDiagnosticOutcome {
+                        portal_id: portal.id.to_string(),
+                        status: EprocDiagnosticStatus::TotpRequired,
+                        detail: "Formulário TOTP do eproc/TJRS não pôde ser reconhecido."
+                            .to_string(),
+                        captcha_type: None,
+                        retry_after_seconds: None,
+                        status_code: Some(response.status),
+                        steps_executed,
+                        totp_submitted: false,
+                        transport: client.transport_id().to_string(),
+                        final_url: Some(effective_url),
+                        client_cert: options.client_cert_metadata.clone(),
+                        panel_summary: None,
+                        read_only_enforced: true,
+                    },
+                    &secrets,
+                ));
+            };
+
+            let totp_field_name = form_spec.totp_field.clone();
+            let mut fields = form_spec.hidden_fields;
+            fields.push((totp_field_name.clone(), code_trimmed.to_string()));
+            {
+                let refs = secret_refs(&secrets);
+                ensure_eproc_totp_post_allowed(
+                    &form_spec.action,
+                    &fields,
+                    &totp_field_name,
+                    &refs,
+                )?;
+            }
+            if let Err(reason) =
+                validate_diagnostic_url(&form_spec.action, portal, options.allow_loopback_http_test)
+            {
+                return Ok(finalize_diagnostic_outcome(
+                    EprocDiagnosticOutcome {
+                        portal_id: portal.id.to_string(),
+                        status: EprocDiagnosticStatus::PortalUnavailable,
+                        detail: reason,
+                        captcha_type: None,
+                        retry_after_seconds: None,
+                        status_code: Some(response.status),
+                        steps_executed,
+                        totp_submitted: false,
+                        transport: client.transport_id().to_string(),
+                        final_url: Some(effective_url),
+                        client_cert: options.client_cert_metadata.clone(),
+                        panel_summary: None,
+                        read_only_enforced: true,
+                    },
+                    &secrets,
+                ));
+            }
+            if steps_executed >= max_steps {
+                return Ok(finalize_diagnostic_outcome(
+                    EprocDiagnosticOutcome {
+                        portal_id: portal.id.to_string(),
+                        status: EprocDiagnosticStatus::TotpRequired,
+                        detail: "Portal eproc/TJRS solicitou TOTP, mas o limite de etapas impediu o envio."
+                            .to_string(),
+                        captcha_type: None,
+                        retry_after_seconds: None,
+                        status_code: Some(response.status),
+                        steps_executed,
+                        totp_submitted: false,
+                        transport: client.transport_id().to_string(),
+                        final_url: Some(effective_url),
+                        client_cert: options.client_cert_metadata.clone(),
+                        panel_summary: None,
+                        read_only_enforced: true,
+                    },
+                    &secrets,
+                ));
+            }
+            current_url = form_spec.action;
+            next_form = Some(PendingDiagForm {
+                fields,
+                exempt_totp_field: Some(totp_field_name),
+            });
+            pending_totp_post = true;
+            continue;
+        }
+
+        if html_looks_like_login(html) {
+            return Ok(finalize_diagnostic_outcome(
+                EprocDiagnosticOutcome {
+                    portal_id: portal.id.to_string(),
+                    status: EprocDiagnosticStatus::AuthRequired,
+                    detail: "Portal eproc/TJRS apresentou tela de login; autenticação necessária."
+                        .to_string(),
+                    captcha_type: None,
+                    retry_after_seconds: None,
+                    status_code: Some(response.status),
+                    steps_executed,
+                    totp_submitted,
+                    transport: client.transport_id().to_string(),
+                    final_url: Some(effective_url),
+                    client_cert: options.client_cert_metadata.clone(),
+                    panel_summary: None,
+                    read_only_enforced: true,
+                },
+                &secrets,
+            ));
+        }
+
+        if let Some(summary) = extract_eproc_panel_summary(html, &secret_refs(&secrets)) {
+            return Ok(finalize_diagnostic_outcome(
+                EprocDiagnosticOutcome {
+                    portal_id: portal.id.to_string(),
+                    status: EprocDiagnosticStatus::SessionValid,
+                    detail: "Sessão autenticada e painel do eproc/TJRS reconhecidos em modo somente leitura."
+                        .to_string(),
+                    captcha_type: None,
+                    retry_after_seconds: None,
+                    status_code: Some(response.status),
+                    steps_executed,
+                    totp_submitted,
+                    transport: client.transport_id().to_string(),
+                    final_url: Some(effective_url),
+                    client_cert: options.client_cert_metadata.clone(),
+                    panel_summary: Some(summary),
+                    read_only_enforced: true,
+                },
+                &secrets,
+            ));
+        }
+
+        return Ok(finalize_diagnostic_outcome(
+            EprocDiagnosticOutcome {
+                portal_id: portal.id.to_string(),
+                status: EprocDiagnosticStatus::PortalUnavailable,
+                detail: "Resposta do portal eproc/TJRS não correspondeu a painel, login, TOTP ou CAPTCHA reconhecido."
+                    .to_string(),
+                captcha_type: None,
+                retry_after_seconds: None,
+                status_code: Some(response.status),
+                steps_executed,
+                totp_submitted,
+                transport: client.transport_id().to_string(),
+                final_url: Some(effective_url),
+                client_cert: options.client_cert_metadata.clone(),
+                panel_summary: None,
+                read_only_enforced: true,
+            },
+            &secrets,
+        ));
+    }
 }
 
 // ---------------------------------------------------------------------
