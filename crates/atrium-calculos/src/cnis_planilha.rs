@@ -240,10 +240,10 @@ pub fn parse_cnis_planilha(
     input: &CnisPlanilhaInput,
     origem_ocr: bool,
 ) -> Result<CnisExtrato, CnisExtratoError> {
-    let matriz = if let Some(content) = &input.content {
-        matriz_csv(content)?
-    } else if let Some(base64) = &input.base64 {
+    let matriz = if let Some(base64) = &input.base64 {
         crate::cnis_xlsx::matriz_de_base64(base64)?
+    } else if let Some(content) = &input.content {
+        matriz_csv(content)?
     } else {
         return Err(CnisExtratoError::new(
             "Envie a planilha como base64 (XLSX) ou conteúdo CSV.",

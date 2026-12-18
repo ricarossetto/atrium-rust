@@ -1,4 +1,6 @@
 use atrium_calculos::cnis_planilha::*;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use std::io::{Cursor, Write};
 
 const XLSX_MODELO: &str = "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";
 const XLSX_NUM: &str = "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";
@@ -51,4 +53,91 @@ fn planilha_xlsx_sem_cabecalho_e_aba_vazia() {
     assert!(parse_cnis_xlsx_base64("!!!").is_err());
     assert!(parse_cnis_xlsx_base64("UEsDBBQ=").is_err());
     assert!(parse_cnis_planilha_xlsx(&CnisPlanilhaInput::default()).is_err());
+}
+
+fn empacotar_xlsx(entradas: &[(&str, &str)]) -> String {
+    let cursor = Cursor::new(Vec::new());
+    let mut escritor = zip::ZipWriter::new(cursor);
+    let opcoes =
+        zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    for (nome, conteudo) in entradas {
+        escritor.start_file(*nome, opcoes).unwrap();
+        escritor.write_all(conteudo.as_bytes()).unwrap();
+    }
+    let cursor = escritor.finish().unwrap();
+    STANDARD.encode(cursor.into_inner())
+}
+
+#[test]
+fn xlsx_com_dimensao_invertida_falha_sem_panic() {
+    let xlsx = empacotar_xlsx(&[(
+        "xl/worksheets/sheet1.xml",
+        r#"<?xml version="1.0"?><worksheet><dimension ref="B2:A1"/><sheetData/></worksheet>"#,
+    )]);
+    let erro = parse_cnis_xlsx_base64(&xlsx).unwrap_err();
+    assert!(erro.0.contains("invertida"));
+}
+
+#[test]
+fn xlsx_com_celulas_extremas_falha_sem_oom() {
+    let xlsx = empacotar_xlsx(&[(
+        "xl/worksheets/sheet1.xml",
+        r#"<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1"><v>1</v></c><c r="XFD1048576"><v>2</v></c></row></sheetData></worksheet>"#,
+    )]);
+    let erro = parse_cnis_xlsx_base64(&xlsx).unwrap_err();
+    assert!(erro.0.contains("limite") || erro.0.contains("excede"));
+
+    let xlsx = empacotar_xlsx(&[(
+        "xl/worksheets/sheet1.xml",
+        r#"<?xml version="1.0"?><worksheet><dimension ref="A1:XFD1048576"/><sheetData/></worksheet>"#,
+    )]);
+    assert!(parse_cnis_xlsx_base64(&xlsx).is_err());
+}
+
+#[test]
+fn xlsx_com_shared_strings_abusivo_ou_zip_bomb_falha() {
+    let mut shared = String::from("<sst>");
+    for _ in 0..200_001 {
+        shared.push_str("<si/>");
+    }
+    shared.push_str("</sst>");
+    let xlsx = empacotar_xlsx(&[("xl/sharedStrings.xml", &shared)]);
+    let erro = parse_cnis_xlsx_base64(&xlsx).unwrap_err();
+    assert!(erro.0.contains("sharedStrings"));
+
+    let mut grande = String::new();
+    grande.push_str("<worksheet><sheetData>");
+    for indice in 0..6000 {
+        grande.push_str(&format!(
+            "<row r=\"{}\"><c r=\"A{}\"><v>1</v></c></row>",
+            indice + 1,
+            indice + 1
+        ));
+    }
+    grande.push_str("</sheetData></worksheet>");
+    let xlsx = empacotar_xlsx(&[("xl/worksheets/sheet1.xml", &grande)]);
+    let erro = parse_cnis_xlsx_base64(&xlsx).unwrap_err();
+    assert!(erro.0.contains("limite") || erro.0.contains("excede"));
+}
+
+#[test]
+fn xlsx_com_zip_bomb_de_entrada_rejeita_antes_do_calamine() {
+    let bomb = "0".repeat(atrium_calculos::cnis_xlsx::MAX_BYTES_XLSX_DESCOMPRIMIDOS + 1);
+    let xlsx = empacotar_xlsx(&[("xl/media/bomb.bin", &bomb)]);
+    let erro = parse_cnis_xlsx_base64(&xlsx).unwrap_err();
+    assert!(erro.0.contains("descompressão"));
+}
+
+#[test]
+fn xlsx_aceita_base64_com_quebras_e_prefere_base64_sobre_content() {
+    let com_quebras = format!("{}\n{}", &XLSX_MODELO[..20], &XLSX_MODELO[20..]);
+    let planilha = parse_cnis_xlsx_base64(&com_quebras).unwrap();
+    assert_eq!(planilha.resumo.competencias, 3);
+    let input = CnisPlanilhaInput {
+        content: Some("Competência;Remuneração\n01/2024;999,00".to_string()),
+        base64: Some(XLSX_MODELO.to_string()),
+    };
+    let planilha = parse_cnis_planilha(&input, false).unwrap();
+    assert_eq!(planilha.resumo.competencias, 3);
+    assert_eq!(planilha.vinculos.len(), 2);
 }

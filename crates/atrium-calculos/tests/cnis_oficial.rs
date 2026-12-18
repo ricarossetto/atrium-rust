@@ -129,3 +129,86 @@ fn merge_vinculos_extraidos_adiciona_novo() {
     assert_eq!(unido.added, 1);
     assert_eq!(unido.vinculos.len(), 2);
 }
+
+#[test]
+fn forma_de_contagem_domestico_e_empregado_domestico() {
+    assert_eq!(forma_de_contagem("DOMESTICO"), Some("empregado_domestico"));
+    assert_eq!(
+        forma_de_contagem("EMPREGADO_DOMESTICO"),
+        Some("empregado_domestico")
+    );
+    let result = json!({
+        "periodosContribuicao": [
+            {"descricao": "Casa Sintetica", "dataInicial": "01/2024", "dataFinal": "31/12/2024", "formaContagem": "DOMESTICO"}
+        ],
+        "salarios": [{"competencia": "2024-01", "valor": "1.000,00"}]
+    });
+    let mapeado = map_fabrica_cnis_result(&result);
+    assert_eq!(mapeado.vinculos.len(), 1);
+    assert_eq!(mapeado.vinculos[0].tipo, "empregado_domestico");
+    assert_eq!(
+        mapeado.vinculos[0].tipo_filiacao.as_deref(),
+        Some("DOMESTICO")
+    );
+    assert!(!mapeado
+        .avisos
+        .iter()
+        .any(|aviso| aviso.contains("Enquadramento não reconhecido")));
+}
+
+#[test]
+fn normaliza_valor_moeda_com_marcador_minusculo_e_variantes() {
+    assert_eq!(
+        normalize_fabrica_money(Some(&json!("r$ 10,00"))),
+        "10.00".to_string()
+    );
+    assert_eq!(
+        normalize_fabrica_money(Some(&json!("R$10,00"))),
+        "10.00".to_string()
+    );
+    assert_eq!(
+        normalize_fabrica_money(Some(&json!(" r$  1.234,56 "))),
+        "1234.56".to_string()
+    );
+    assert_eq!(normalize_fabrica_money(Some(&json!(""))), String::new());
+    assert_eq!(normalize_fabrica_money(Some(&json!(0))), "0.00".to_string());
+}
+
+#[test]
+fn texto_de_celula_trata_zero_false_e_utf16() {
+    let emojis = "😀".repeat(150);
+    let result = json!({
+        "dadosSegurado": {
+            "nome": emojis,
+            "cpf": 0,
+            "nit": false,
+            "mae": true
+        },
+        "periodosContribuicao": [
+            {"descricao": 0, "dataInicial": "01/01/2024", "dataFinal": "31/01/2024", "formaContagem": "EMPREGADO"}
+        ],
+        "salarios": []
+    });
+    let mapeado = map_fabrica_cnis_result(&result);
+    assert_eq!(mapeado.dados_segurado.nome.encode_utf16().count(), 200);
+    assert_eq!(mapeado.dados_segurado.cpf, "");
+    assert_eq!(mapeado.dados_segurado.nit, "");
+    assert_eq!(mapeado.dados_segurado.mae, "true");
+    assert_eq!(
+        mapeado.vinculos[0].empregador,
+        "Vínculo extraído do CNIS oficial"
+    );
+}
+
+#[test]
+fn merge_vinculos_extraidos_aplica_defaults_de_tipo_e_origem() {
+    let mut extraido = vinculo_extraido();
+    extraido.tipo = String::new();
+    extraido.origem = String::new();
+    extraido.inicio = Some("2024-05".to_string());
+    extraido.fim = Some("2024-06".to_string());
+    let unido = merge_vinculos_extraidos(&[], &[extraido]);
+    assert_eq!(unido.added, 1);
+    assert_eq!(unido.vinculos[0].tipo, "empregado");
+    assert_eq!(unido.vinculos[0].origem, "CNIS");
+}

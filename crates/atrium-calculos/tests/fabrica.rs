@@ -182,7 +182,7 @@ fn sempre_429_com_max_retries_zero() {
     let err = client.info().unwrap_err();
     assert_eq!(err.code, "FABRICA_RATE_LIMITED");
     assert_eq!(err.status_code, 429);
-    assert_eq!(err.retry_after_seconds, Some(3));
+    assert_eq!(err.retry_after_seconds, Some(3.0));
 }
 
 #[test]
@@ -299,7 +299,7 @@ fn funcoes_pure() {
         status: "ok".to_string(),
         ok: true,
         in_progress: false,
-        code: Some("200".to_string()),
+        code: Some(json!("200")),
         error_code: None,
         messages: Vec::new(),
         result: Some(json!({"dadosSegurado": {"nome": "Fulana", "cpf": "000.000.000-00"}})),
@@ -314,4 +314,268 @@ fn funcoes_pure() {
         vec!["code", "fields", "messages", "permalink", "status"]
     );
     assert!(!serde_json::to_string(&sum).unwrap().contains("Fulana"));
+}
+
+#[test]
+fn display_e_message_do_fabrica_error_tem_fallback() {
+    let erro = validar_indice("x").unwrap_err();
+    assert_eq!(
+        erro.message,
+        "Tabela de índices desconhecida na Fábrica de Cálculos."
+    );
+    assert_eq!(erro.to_string(), erro.message);
+    assert_eq!(erro.code, "FABRICA_INDEX_TABLE");
+
+    let erro = validar_tipo_documento("x").unwrap_err();
+    assert_eq!(
+        erro.message,
+        "Tipo de documento não suportado pela leitura oficial."
+    );
+    assert_eq!(erro.to_string(), erro.message);
+
+    let erro = describe_fabrica_error(&json!({"messages": [""]}), 422);
+    assert_eq!(erro.messages, vec!["".to_string()]);
+    assert_eq!(
+        erro.message,
+        "A Fábrica de Cálculos não conseguiu processar o conteúdo enviado."
+    );
+    assert_eq!(erro.to_string(), erro.message);
+
+    let erro = describe_fabrica_error(&json!({"messages": []}), 422);
+    assert!(erro.messages.is_empty());
+    assert!(!erro.message.is_empty());
+    assert_eq!(erro.to_string(), erro.message);
+
+    let erro = describe_fabrica_error(&json!({}), 500);
+    assert_eq!(erro.status_code, 502);
+    assert_eq!(erro.to_string(), "A Fábrica de Cálculos respondeu 500.");
+}
+
+#[test]
+fn envelope_le_mensagens_escalares_e_campos_crus() {
+    let envelope = read_fabrica_envelope(&json!({
+        "status": false,
+        "messages": [0, false, true, 42, null, "ok"],
+        "code": 422,
+        "errorCode": "E",
+        "result": null
+    }));
+    assert_eq!(envelope.status, "unknown");
+    assert_eq!(envelope.messages, vec!["", "", "true", "42", "", "ok"]);
+    assert_eq!(envelope.code, Some(json!(422)));
+    assert_eq!(envelope.error_code, Some(json!("E")));
+    assert!(envelope.result.is_none());
+    let envelope = read_fabrica_envelope(&json!({"status": 200, "result": {"x": 1}}));
+    assert_eq!(envelope.status, "200");
+    assert_eq!(envelope.result, Some(json!({"x": 1})));
+}
+
+#[test]
+fn serde_camelcase_e_alias_snake_case() {
+    let limites = serde_json::to_value(FABRICA_LIMITS).unwrap();
+    assert_eq!(limites["publicPostsPerMinute"], json!(30));
+    assert_eq!(limites["defaultUploadBytes"], json!(20 * 1024 * 1024));
+    assert_eq!(limites["cnisMaxPages"], json!(5000));
+    assert!(limites.get("public_posts_per_minute").is_none());
+    let por_snake: FabricaLimites =
+        serde_json::from_value(json!({"public_posts_per_minute": 1, "institutional_posts_per_minute": 2, "default_upload_bytes": 3, "judiciary_upload_bytes": 4, "cnis_max_pages": 5, "mcp_body_bytes": 6})).unwrap();
+    assert_eq!(por_snake.public_posts_per_minute, 1);
+    let por_camel: FabricaLimites = serde_json::from_value(limites).unwrap();
+    assert_eq!(por_camel, FABRICA_LIMITS);
+
+    let envelope = FabricaEnvelope {
+        status: "in-progress".to_string(),
+        ok: false,
+        in_progress: true,
+        code: Some(json!(200)),
+        error_code: Some(json!("E")),
+        messages: vec![],
+        result: None,
+        permalink: None,
+    };
+    let valor = serde_json::to_value(&envelope).unwrap();
+    assert_eq!(valor["inProgress"], json!(true));
+    assert_eq!(valor["errorCode"], json!("E"));
+    assert!(valor.get("in_progress").is_none());
+    assert!(valor.get("error_code").is_none());
+    let por_alias: FabricaEnvelope = serde_json::from_value(json!({
+        "status": "in-progress",
+        "ok": false,
+        "in_progress": true,
+        "code": null,
+        "error_code": "X",
+        "messages": [],
+        "result": null,
+        "permalink": null
+    }))
+    .unwrap();
+    assert!(por_alias.in_progress);
+    assert_eq!(por_alias.error_code, Some(json!("X")));
+}
+
+#[test]
+fn encoding_de_path_query_e_edges_de_url() {
+    assert_eq!(
+        build_query(&[
+            ("a b".to_string(), "x y".to_string()),
+            ("~!*'()".to_string(), "~!*'()".to_string()),
+            (String::new(), "x".to_string()),
+        ]),
+        "?a+b=x+y&%7E%21*%27%28%29=%7E%21*%27%28%29&=x"
+    );
+    assert_eq!(
+        build_query(&[("vazio".to_string(), String::new())]),
+        String::new()
+    );
+    let corpo = json!({"status": "ok", "messages": [], "result": {}});
+    let (mut client, requisicoes) = cliente(
+        vec![
+            resposta(200, corpo.clone(), Vec::new()),
+            resposta(200, corpo.clone(), Vec::new()),
+            resposta(200, corpo.clone(), Vec::new()),
+            resposta(200, corpo, Vec::new()),
+        ],
+        "chave-sintetica",
+        0,
+        sleeps(),
+    );
+    let _ = client.health("my service").unwrap();
+    let _ = client.health(" ").unwrap();
+    let _ = client.documentos_legais(Some("a b")).unwrap();
+    let _ = client.documentos_legais(Some("")).unwrap();
+    let urls: Vec<String> = requisicoes.borrow().iter().map(|r| r.url.clone()).collect();
+    assert_eq!(
+        urls[0],
+        format!("{FABRICA_BASE_URL}/status/my%20service/health")
+    );
+    assert_eq!(urls[1], format!("{FABRICA_BASE_URL}/status/%20/health"));
+    assert_eq!(
+        urls[2],
+        format!("{FABRICA_BASE_URL}/apps/api/v1/documentos-legais/a%20b")
+    );
+    assert_eq!(
+        urls[3],
+        format!("{FABRICA_BASE_URL}/apps/api/v1/documentos-legais")
+    );
+}
+
+#[test]
+fn todos_os_metodos_enviam_headers_completos_e_chave_trim() {
+    let corpo = json!({"status": "ok", "messages": [], "result": {}});
+    let respostas = (0..9)
+        .map(|_| resposta(200, corpo.clone(), Vec::new()))
+        .collect();
+    let (mut client, requisicoes) = cliente(respostas, " chave-sintetica ", 0, sleeps());
+    let _ = client.info().unwrap();
+    let _ = client.health("").unwrap();
+    let _ = client.fundamentos().unwrap();
+    let _ = client.marcos_temporais().unwrap();
+    let _ = client.calculadoras().unwrap();
+    let _ = client.documentos_legais(None).unwrap();
+    let _ = client.indices("tabela", None).unwrap();
+    let _ = client.calcular_rmi(json!({})).unwrap();
+    let _ = client
+        .criar_job_rmi(json!({}), Some("idem"), Some(2))
+        .unwrap();
+    let requisicoes = requisicoes.borrow();
+    assert_eq!(requisicoes.len(), 9);
+    for requisicao in requisicoes.iter() {
+        let header = |nome: &str| {
+            requisicao
+                .headers
+                .iter()
+                .find(|(k, _)| k == nome)
+                .map(|(_, v)| v.as_str())
+        };
+        assert_eq!(header("user-agent"), Some(FABRICA_USER_AGENT));
+        assert_eq!(header("accept-language"), Some(FABRICA_ACCEPT_LANGUAGE));
+        assert_eq!(header("x-api-key"), Some("chave-sintetica"));
+        assert_eq!(header("accept"), Some("application/json"));
+    }
+    assert_eq!(requisicoes[0].url, format!("{FABRICA_BASE_URL}/info"));
+    assert_eq!(
+        requisicoes[7]
+            .headers
+            .iter()
+            .find(|(k, _)| k == "content-type"),
+        Some(&("content-type".to_string(), "application/json".to_string()))
+    );
+}
+
+#[test]
+fn idempotencia_vazia_e_omitida_e_query_de_rmi() {
+    let corpo = json!({"status": "ok", "messages": [], "result": {}});
+    let (mut client, requisicoes) = cliente(
+        vec![
+            resposta(200, corpo.clone(), Vec::new()),
+            resposta(200, corpo, Vec::new()),
+        ],
+        "chave-sintetica",
+        0,
+        sleeps(),
+    );
+    let _ = client.criar_job_rmi(json!({}), Some(""), None).unwrap();
+    let _ = client
+        .calcular_rmi_com_query(
+            json!({}),
+            Some(&[("competencia".to_string(), "2024-01".to_string())]),
+        )
+        .unwrap();
+    let requisicoes = requisicoes.borrow();
+    assert!(requisicoes[0]
+        .headers
+        .iter()
+        .all(|(k, _)| k != "idempotency-key"));
+    assert_eq!(
+        requisicoes[1].url,
+        format!("{FABRICA_BASE_URL}/rgps/api/v1/calculos-rmi?competencia=2024-01")
+    );
+}
+
+#[test]
+fn retry_after_preserva_fracao_e_statusless_com_result_null() {
+    let (mut client, _) = cliente(
+        vec![resposta(
+            500,
+            json!({"status": "error", "messages": ["falha"]}),
+            vec![("retry-after", "0.5")],
+        )],
+        "chave-sintetica",
+        0,
+        sleeps(),
+    );
+    let erro = client.info().unwrap_err();
+    assert_eq!(erro.retry_after_seconds, Some(0.5));
+
+    let corpo = json!({"result": null, "nomeServico": "Fabrica", "descricao": "x"});
+    let (mut client, _) = cliente(
+        vec![resposta(200, corpo, Vec::new())],
+        "chave-sintetica",
+        0,
+        sleeps(),
+    );
+    let envelope = client.info().unwrap();
+    assert_eq!(envelope.status, "unknown");
+    assert_eq!(envelope.result.unwrap()["nomeServico"], json!("Fabrica"));
+}
+
+#[test]
+fn summarize_usa_fallback_de_status_e_permalink_vazio() {
+    let envelope = FabricaEnvelope {
+        status: String::new(),
+        ok: false,
+        in_progress: false,
+        code: Some(json!(422)),
+        error_code: None,
+        messages: vec!["m".to_string()],
+        result: Some(json!({"b": 1, "a": 2})),
+        permalink: Some(String::new()),
+    };
+    let resumo = summarize_fabrica_result(&envelope);
+    assert_eq!(resumo.status, "unknown");
+    assert_eq!(resumo.code, Some(json!(422)));
+    assert_eq!(resumo.permalink, None);
+    assert_eq!(resumo.fields, Some(vec!["a".to_string(), "b".to_string()]));
+    let valor = serde_json::to_value(&resumo).unwrap();
+    assert!(valor.get("permalink").is_some());
 }

@@ -14,6 +14,7 @@ pub fn forma_de_contagem(forma: &str) -> Option<&'static str> {
     match forma {
         "EMPREGADO" => Some("empregado"),
         "EMPREGADO_DOMESTICO" => Some("empregado_domestico"),
+        "DOMESTICO" => Some("empregado_domestico"),
         "CONTRIBUINTE_INDIVIDUAL" => Some("contribuinte_individual"),
         "CONTRIBUINTE" => Some("contribuinte_individual"),
         "TRABALHADOR_AVULSO" => Some("avulso"),
@@ -91,6 +92,27 @@ pub fn normalize_fabrica_date(value: Option<&str>) -> Option<String> {
     None
 }
 
+/// Remove a primeira ocorrência case-insensitive de `R$` e os espaços
+/// seguintes, como `/R\$\s*/i` do Senda.
+fn remover_marcador_reais(texto: &str) -> String {
+    let bytes = texto.as_bytes();
+    let mut indice = 0usize;
+    while indice + 1 < bytes.len() {
+        if (bytes[indice] == b'r' || bytes[indice] == b'R') && bytes[indice + 1] == b'$' {
+            let mut fim = indice + 2;
+            while fim < bytes.len() && bytes[fim].is_ascii_whitespace() {
+                fim += 1;
+            }
+            let mut saida = String::with_capacity(texto.len());
+            saida.push_str(&texto[..indice]);
+            saida.push_str(&texto[fim..]);
+            return saida;
+        }
+        indice += 1;
+    }
+    texto.to_string()
+}
+
 /// Normaliza um valor monetário da Fábrica para string decimal de 2 casas.
 pub fn normalize_fabrica_money(value: Option<&serde_json::Value>) -> String {
     match value {
@@ -101,7 +123,7 @@ pub fn normalize_fabrica_money(value: Option<&serde_json::Value>) -> String {
             _ => String::new(),
         },
         Some(serde_json::Value::String(s)) => {
-            let raw = s.trim().replace("R$", "").trim().to_string();
+            let raw = remover_marcador_reais(s.trim()).trim().to_string();
             if re_money_br().is_match(&raw) {
                 return raw.replace('.', "").replace(',', ".");
             }
@@ -121,12 +143,40 @@ pub fn normalize_fabrica_money(value: Option<&serde_json::Value>) -> String {
     }
 }
 
+/// Trunca por unidades UTF-16 como `String.prototype.slice`, sem quebrar
+/// pares substitutos (caracteres astrais).
+fn truncar_utf16(texto: &str, max: usize) -> String {
+    let mut saida = String::new();
+    let mut unidades = 0usize;
+    for caractere in texto.chars() {
+        let largura = caractere.len_utf16();
+        if unidades + largura > max {
+            break;
+        }
+        unidades += largura;
+        saida.push(caractere);
+    }
+    saida
+}
+
 fn texto_de_celula(value: Option<&serde_json::Value>, max: usize) -> String {
     match value {
         None => String::new(),
-        Some(serde_json::Value::String(s)) => s.chars().take(max).collect(),
-        Some(serde_json::Value::Number(n)) => n.to_string(),
-        Some(serde_json::Value::Bool(b)) => b.to_string(),
+        Some(serde_json::Value::String(s)) => truncar_utf16(s, max),
+        Some(serde_json::Value::Number(n)) => {
+            if n.as_f64().map(|valor| valor == 0.0).unwrap_or(false) {
+                String::new()
+            } else {
+                n.to_string()
+            }
+        }
+        Some(serde_json::Value::Bool(b)) => {
+            if *b {
+                "true".to_string()
+            } else {
+                String::new()
+            }
+        }
         Some(_) => String::new(),
     }
 }
