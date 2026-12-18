@@ -1,6 +1,7 @@
 //! Planilha de CNIS (CSV) e modelo de download. Espelha a parte CSV de
-//! `lib/calc/cnis-planilha.mjs`. A leitura binária XLSX fica documentada como
-//! lacuna deste port (sem dependência de planilha no crate).
+//! `lib/calc/cnis-planilha.mjs`. A leitura binária XLSX em base64
+//! (`cnis_xlsx`) também está disponível neste crate (dependência pura
+//! Rust `calamine`/`base64`).
 
 use crate::cnis::{normalizar_valor_monetario, remover_marcador_r};
 use crate::cnis_extrato::{
@@ -183,7 +184,7 @@ pub struct CnisPlanilhaInput {
     /// Conteúdo CSV.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
-    /// Conteúdo XLSX em base64 (não suportado neste port).
+    /// Conteúdo XLSX em base64 (lido como ZIP/XLSX em `matriz_de_base64`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base64: Option<String>,
 }
@@ -239,14 +240,14 @@ pub fn parse_cnis_planilha(
     input: &CnisPlanilhaInput,
     origem_ocr: bool,
 ) -> Result<CnisExtrato, CnisExtratoError> {
-    let matriz = if let Some(content) = &input.content {
+    let matriz = if let Some(base64) = &input.base64 {
+        crate::cnis_xlsx::matriz_de_base64(base64)?
+    } else if let Some(content) = &input.content {
         matriz_csv(content)?
-    } else if input.base64.is_some() {
-        return Err(CnisExtratoError::new(
-            "Planilha XLSX (base64) não é suportada neste port; envie conteúdo CSV.",
-        ));
     } else {
-        return Err(CnisExtratoError::new("Envie a planilha como conteúdo CSV."));
+        return Err(CnisExtratoError::new(
+            "Envie a planilha como base64 (XLSX) ou conteúdo CSV.",
+        ));
     };
     if matriz.is_empty() {
         return Err(CnisExtratoError::new(
@@ -455,6 +456,33 @@ pub fn parse_cnis_planilha(
         avisos,
         if origem_ocr { "ocr" } else { "planilha" },
     )
+}
+
+/// Lê uma planilha XLSX a partir do campo `base64` e consolida o extrato.
+pub fn parse_cnis_planilha_xlsx(
+    input: &CnisPlanilhaInput,
+) -> Result<CnisExtrato, CnisExtratoError> {
+    if input.base64.is_none() {
+        return Err(CnisExtratoError::new(
+            "A planilha XLSX requer o campo base64.",
+        ));
+    }
+    if input.content.is_some() {
+        return Err(CnisExtratoError::new(
+            "A planilha XLSX não aceita conteúdo CSV junto com base64.",
+        ));
+    }
+    parse_cnis_planilha(input, false)
+}
+
+/// Atalho para leitura XLSX em base64: decodifica, lê a primeira aba e
+/// consolida o extrato.
+pub fn parse_cnis_xlsx_base64(base64: &str) -> Result<CnisExtrato, CnisExtratoError> {
+    let input = CnisPlanilhaInput {
+        content: None,
+        base64: Some(base64.to_string()),
+    };
+    parse_cnis_planilha_xlsx(&input)
 }
 
 /// Modelo CSV de competências e remunerações para download.
