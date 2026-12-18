@@ -5,7 +5,8 @@
 # Uso:
 #   bash scripts/check-hygiene.sh [--help]
 #
-# Verificações (somente arquivos versionados):
+# Verificações (somente arquivos versionados; conteúdo e tamanho conferidos
+# tanto no índice quanto no working tree):
 #   1. `.env` ou `.env.*` versionado;
 #   2. chaves/certificados privados: extensões .pem, .key, .pfx, .p12, .p8,
 #      .jks, .keystore e cabeçalho de chave privada PEM em arquivo texto;
@@ -78,38 +79,51 @@ PRIVATE_KEY_HEADER_REGEX='-----BEGIN ([A-Z]+ )?PRIVATE KEY-----'
 TOKEN_REGEX='(gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}|pypi-[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})'
 
 FAILURES=0
+declare -A REPORTED_CONTENT=()
 
 fail() {
   echo "FALHA: $*" >&2
   FAILURES=$((FAILURES + 1))
 }
 
-# Procura um regex ERE no conteúdo dos arquivos versionados e informa apenas
-# os caminhos encontrados (não imprime a linha, para não vazar segredos).
+# Procura um regex ERE no conteúdo dos arquivos versionados (índice e working
+# tree) e informa apenas os caminhos encontrados (não imprime a linha, para não
+# vazar segredos).
 scan_content() {
   local message="$1"
   local pattern="$2"
-  local output status file
+  local output status file key
+  local mode
 
-  set +e
-  output=$(git grep -I -l -i -E -- "$pattern" 2>&1)
-  status=$?
-  set -e
+  for mode in working cached; do
+    set +e
+    if [[ "$mode" == "cached" ]]; then
+      output=$(git grep --cached -I -l -i -E -- "$pattern" 2>&1)
+    else
+      output=$(git grep -I -l -i -E -- "$pattern" 2>&1)
+    fi
+    status=$?
+    set -e
 
-  case "$status" in
-    0)
-      while IFS= read -r file; do
-        [[ -n "$file" ]] || continue
-        fail "$message em $file"
-      done <<< "$output"
-      ;;
-    1)
-      ;;
-    *)
-      echo "ERRO: git grep falhou (código $status): $output" >&2
-      exit 2
-      ;;
-  esac
+    case "$status" in
+      0)
+        while IFS= read -r file; do
+          [[ -n "$file" ]] || continue
+          key="$message::$file"
+          if [[ -z "${REPORTED_CONTENT[$key]:-}" ]]; then
+            REPORTED_CONTENT[$key]=1
+            fail "$message em $file"
+          fi
+        done <<< "$output"
+        ;;
+      1)
+        ;;
+      *)
+        echo "ERRO: git grep falhou (código $status): $output" >&2
+        exit 2
+        ;;
+    esac
+  done
 }
 
 for file in "${TRACKED_FILES[@]}"; do
@@ -134,18 +148,24 @@ for file in "${TRACKED_FILES[@]}"; do
       ;;
   esac
 
-  if [[ -f "$file" ]]; then
-    size=$(stat -c '%s' -- "$file" 2>/dev/null || wc -c < "$file")
-    if (( size > LARGE_LIMIT )); then
-      case "$lower" in
-        desktop/src-tauri/icons/*.png|desktop/src-tauri/icons/*.ico|desktop/src-tauri/icons/*.icns|desktop/src-tauri/icons/*.jpg|desktop/src-tauri/icons/*.jpeg|desktop/src-tauri/icons/*.webp)
-          # Exceção documentada: ícones binários justificados da casca desktop.
-          ;;
-        *)
-          fail "arquivo versionado acima de 5 MiB (${size} bytes): $file"
-          ;;
-      esac
-    fi
+  index_size=$(git cat-file -s ":$file" 2>/dev/null || echo 0)
+  work_size=0
+  if [[ -f "$file" && ! -L "$file" ]]; then
+    work_size=$(stat -c '%s' -- "$file" 2>/dev/null || wc -c < "$file")
+  fi
+  size="$index_size"
+  if (( work_size > size )); then
+    size="$work_size"
+  fi
+  if (( size > LARGE_LIMIT )); then
+    case "$lower" in
+      desktop/src-tauri/icons/*.png|desktop/src-tauri/icons/*.ico|desktop/src-tauri/icons/*.icns|desktop/src-tauri/icons/*.jpg|desktop/src-tauri/icons/*.jpeg|desktop/src-tauri/icons/*.webp)
+        # Exceção documentada: ícones binários justificados da casca desktop.
+        ;;
+      *)
+        fail "arquivo versionado acima de 5 MiB (${size} bytes): $file"
+        ;;
+    esac
   fi
 
   if [[ "$lower" =~ $FORBIDDEN_TERM_REGEX ]]; then
