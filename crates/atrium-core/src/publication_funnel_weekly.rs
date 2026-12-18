@@ -43,13 +43,13 @@ fn is_iso_week_format(value: &str) -> bool {
     if bytes.len() != 8 || !bytes[0..4].iter().all(u8::is_ascii_digit) {
         return false;
     }
-    if &value[4..6] != "-W" {
+    if bytes[4] != b'-' || bytes[5] != b'W' {
         return false;
     }
-    let week: u32 = match value[6..8].parse() {
-        Ok(number) => number,
-        Err(_) => return false,
-    };
+    if !bytes[6].is_ascii_digit() || !bytes[7].is_ascii_digit() {
+        return false;
+    }
+    let week = u32::from(bytes[6] - b'0') * 10 + u32::from(bytes[7] - b'0');
     (1..=53).contains(&week)
 }
 
@@ -66,6 +66,11 @@ fn to_iso_utc(ms: i64) -> String {
 
 /// Converte um instante ISO 8601 para a data civil em America/Sao_Paulo
 /// (`AAAA-MM-DD`), ou string vazia quando inválido.
+///
+/// Limitação assumida: usa o offset fixo `UTC-03:00` (regime brasileiro sem
+/// horário de verão desde 2019). Datas históricas com DST podem divergir do
+/// `Intl.DateTimeFormat('America/Sao_Paulo')` do Senda; entradas fora do
+/// formato ISO suportado retornam vazio em vez de lançar erro.
 pub fn sao_paulo_date_only(instant: &str) -> String {
     let Some(parsed) = parse_iso_timestamp_ms(instant) else {
         return String::new();
@@ -162,6 +167,10 @@ pub struct PublicationFunnelSnapshot {
 }
 
 /// Snapshot semanal do funil calculado sobre o acervo oficial.
+///
+/// Para `now` inválido o campo `at` preserva o texto informado (o Senda
+/// lançaria `RangeError` em `new Date(now).toISOString()`); o crate evita
+/// pânico e mantém o determinismo.
 pub fn compute_publication_funnel_snapshot(
     intimations: &[Publicacao],
     now: &str,
@@ -463,6 +472,58 @@ mod tests {
         assert_eq!(snapshot.discarded, 1);
         assert_eq!(snapshot.pending, 2);
         assert_eq!(snapshot.at.as_deref(), Some("2026-09-20T15:00:00.000Z"));
+    }
+
+    #[test]
+    fn semana_iso_rejeita_unicode_sem_panico() {
+        assert!(!is_iso_week_format("2026-éa"));
+        assert!(!is_iso_week_format("2026-Wéa"));
+        assert!(!is_iso_week_format("2026-W0é"));
+        assert!(is_iso_week_format("2026-W01"));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn api_publica_nao_panica_com_entrada_arbitraria(texto in ".*") {
+            let _ = sao_paulo_date_only(&texto);
+            let _ = iso_week_of(&texto);
+            let _ = iso_week_range(&texto);
+            let mut snapshot_value = serde_json::Map::new();
+            snapshot_value.insert("week".into(), Value::String(texto.clone()));
+            snapshot_value.insert("weekStart".into(), Value::String(texto.clone()));
+            snapshot_value.insert("weekEnd".into(), Value::String(texto.clone()));
+            snapshot_value.insert("at".into(), Value::String(texto.clone()));
+            let snapshot_json = Value::Object(snapshot_value);
+            let _ = normalize_publication_funnel_snapshot(Some(&snapshot_json));
+            let history_json = serde_json::json!({
+                "updatedAt": texto,
+                "weeks": [{"week": texto, "weekStart": texto, "weekEnd": texto}]
+            });
+            let history = normalize_publication_funnel_history(Some(&history_json));
+            let snapshot = PublicationFunnelSnapshot {
+                week: texto.clone(),
+                week_start: texto.clone(),
+                week_end: texto.clone(),
+                received: 1,
+                treated: 1,
+                discarded: 1,
+                pending: 1,
+                at: Some(texto.clone()),
+            };
+            let _ = upsert_publication_funnel_snapshot(Some(&history_json), &snapshot);
+            let _ = upsert_publication_funnel_snapshot(
+                Some(&history_json),
+                &PublicationFunnelSnapshot {
+                    week: "2026-W01".into(),
+                    week_start: "2026-01-05".into(),
+                    week_end: "2026-01-11".into(),
+                    at: Some(texto.clone()),
+                    ..PublicationFunnelSnapshot::default()
+                },
+            );
+            let _ = compute_publication_funnel_snapshot(&[], &texto);
+            let _ = history;
+        }
     }
 
     #[test]

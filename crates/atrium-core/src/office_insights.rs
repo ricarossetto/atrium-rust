@@ -11,7 +11,7 @@
 use crate::entities::Processo;
 use crate::state::AppState;
 use regex::Regex;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -66,6 +66,21 @@ fn js_number(value: Option<&Value>) -> f64 {
         parsed
     } else {
         0.0
+    }
+}
+
+fn serialize_money<S>(value: &f64, serializer: S) -> std::result::Result<S::Ok, S::Error>
+where
+    S: Serializer,
+{
+    if value.is_finite()
+        && value.fract() == 0.0
+        && *value >= i64::MIN as f64
+        && *value <= i64::MAX as f64
+    {
+        serializer.serialize_i64(*value as i64)
+    } else {
+        serializer.serialize_f64(*value)
     }
 }
 
@@ -136,8 +151,10 @@ pub struct FinancePortfolioRow {
     /// Quantidade de processos com valor.
     pub processes: u64,
     /// Total de honorários.
+    #[serde(serialize_with = "serialize_money")]
     pub fees: f64,
     /// Total de requisições.
+    #[serde(serialize_with = "serialize_money")]
     pub requisitions: f64,
 }
 
@@ -148,8 +165,10 @@ pub struct FinancePortfolioTotals {
     /// Quantidade de processos com valor.
     pub processes: u64,
     /// Total de honorários.
+    #[serde(serialize_with = "serialize_money")]
     pub fees: f64,
     /// Total de requisições.
+    #[serde(serialize_with = "serialize_money")]
     pub requisitions: f64,
 }
 
@@ -318,22 +337,51 @@ fn restore_extra_field(
     }
 }
 
+/// Resultado da restauração dos campos financeiros (espelho de
+/// `{ processes, changed }` do Senda).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcessFinanceRestore {
+    /// Lista restaurada, na mesma ordem de entrada.
+    pub processes: Vec<Processo>,
+    /// Verdadeiro quando algum campo foi alterado.
+    pub changed: bool,
+}
+
 /// Sem `finance.write`, os campos financeiros do processo voltam à versão
 /// oficial (`current_processes`). O restante do processo continua editável.
+///
+/// Quando `current_processes` tem ids repetidos, a **última** linha vence,
+/// como no `new Map` do Senda.
 pub fn restore_process_finance_fields(
     processes: &mut [Processo],
     current_processes: &[Processo],
 ) -> bool {
+    let current_by_id: std::collections::HashMap<&str, &Processo> = current_processes
+        .iter()
+        .map(|process| (process.id.as_str(), process))
+        .collect();
     let mut changed = false;
     for process in processes {
-        let previous = current_processes
-            .iter()
-            .find(|current| current.id == process.id);
+        let previous = current_by_id.get(process.id.as_str()).copied();
         for field in PROCESS_FINANCE_FIELDS {
             restore_extra_field(process, previous, field, &mut changed);
         }
     }
     changed
+}
+
+/// Variante que devolve o objeto `{ processes, changed }` do Senda sem perder
+/// a lista original (clona a entrada).
+pub fn restore_process_finance_fields_outcome(
+    processes: &[Processo],
+    current_processes: &[Processo],
+) -> ProcessFinanceRestore {
+    let mut restored = processes.to_vec();
+    let changed = restore_process_finance_fields(&mut restored, current_processes);
+    ProcessFinanceRestore {
+        processes: restored,
+        changed,
+    }
 }
 
 fn private_owner_segment(owner_id: &str) -> String {
@@ -401,7 +449,7 @@ fn term_oab_key(term: &Value) -> String {
         };
         raw.chars().filter(char::is_ascii_digit).collect()
     };
-    let mut uf = value_str(term, "oabUf").to_uppercase();
+    let mut uf = clean(value_str(term, "oabUf")).to_uppercase();
     if number.is_empty() || !is_uf(&uf) {
         let registration = clean_value(term, "registration");
         if let Some(captures) = REGISTRATION_OAB
@@ -996,5 +1044,109 @@ mod tests {
             forbidden.as_ref().err().map(|err| err.status_code),
             Some(403)
         );
+    }
+
+    #[test]
+    fn conflito_de_oab_considera_oabuf_com_espacos_e_codigos() {
+        let current = vec![json!({
+            "id": "office-1", "scope": "office", "oabNumber": "111", "oabUf": " RS "
+        })];
+        let result = merge_scoped_terms(
+            &current,
+            &[json!({"oabNumber": "111", "oabUf": "RS"})],
+            "private",
+            "u1",
+            &[],
+        );
+        let error = result.err();
+        assert_eq!(error.as_ref().map(|err| err.status_code), Some(409));
+        assert_eq!(
+            error.as_ref().and_then(|err| err.code),
+            Some("OFFICE_OAB_CONFLICT")
+        );
+        assert!(error
+            .as_ref()
+            .is_some_and(|err| err.message.contains("já está monitorada pelo escritório")));
+
+        let other_private = vec![
+            json!({"id": "outro", "scope": "private", "privateOwnerUserId": "u2", "oabNumber": "222", "oabUf": " RS "}),
+        ];
+        let result = merge_scoped_terms(
+            &other_private,
+            &[json!({"oabNumber": "222", "oabUf": "RS"})],
+            "private",
+            "u1",
+            &[],
+        );
+        let error = result.err();
+        assert_eq!(
+            error.as_ref().and_then(|err| err.code),
+            Some("PRIVATE_OAB_CONFLICT")
+        );
+    }
+
+    #[test]
+    fn restauracao_usa_ultimo_id_duplicado_e_expoe_resultado() {
+        let mut processes = vec![{
+            let mut p = Processo {
+                id: "p1".into(),
+                ..Default::default()
+            };
+            p.extra.insert("feeAmount".into(), json!(999));
+            p
+        }];
+        let current = vec![
+            {
+                let mut p = Processo {
+                    id: "p1".into(),
+                    ..Default::default()
+                };
+                p.extra.insert("feeAmount".into(), json!(100));
+                p
+            },
+            {
+                let mut p = Processo {
+                    id: "p1".into(),
+                    ..Default::default()
+                };
+                p.extra.insert("feeAmount".into(), json!(200));
+                p
+            },
+        ];
+        assert!(restore_process_finance_fields(&mut processes, &current));
+        assert_eq!(processes[0].extra.get("feeAmount"), Some(&json!(200)));
+
+        let outcome = restore_process_finance_fields_outcome(
+            &processes,
+            &[{
+                let mut p = Processo {
+                    id: "p1".into(),
+                    ..Default::default()
+                };
+                p.extra.insert("feeAmount".into(), json!(300));
+                p
+            }],
+        );
+        assert!(outcome.changed);
+        assert_eq!(
+            outcome.processes[0].extra.get("feeAmount"),
+            Some(&json!(300))
+        );
+        let serialized = serde_json::to_value(FinancePortfolio {
+            rows: vec![FinancePortfolioRow {
+                responsible: "Advogada Teste".into(),
+                processes: 1,
+                fees: 1200.0,
+                requisitions: 500.0,
+            }],
+            totals: FinancePortfolioTotals {
+                processes: 1,
+                fees: 1200.0,
+                requisitions: 500.0,
+            },
+        })
+        .unwrap_or(Value::Null);
+        assert_eq!(serialized["rows"][0]["fees"], json!(1200));
+        assert_eq!(serialized["totals"]["fees"], json!(1200));
     }
 }

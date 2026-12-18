@@ -43,57 +43,97 @@ pub fn is_financial_bucket(value: &str) -> bool {
     FINANCIAL_BUCKETS.iter().any(|(key, _)| *key == trimmed)
 }
 
-fn value_str<'a>(value: &'a Value, key: &str) -> &'a str {
-    value.get(key).and_then(Value::as_str).unwrap_or("")
+fn js_truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(number)) => number.as_f64().is_some_and(|n| n != 0.0),
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Array(_)) | Some(Value::Object(_)) => true,
+    }
 }
 
-fn value_f64(value: &Value, key: &str) -> f64 {
-    value
-        .get(key)
-        .and_then(Value::as_f64)
-        .filter(|number| number.is_finite())
-        .unwrap_or(0.0)
+fn js_string(value: &Value) -> String {
+    match value {
+        Value::Null => "null".into(),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                Value::Null => String::new(),
+                other => js_string(other),
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        Value::Object(_) => "[object Object]".into(),
+    }
+}
+
+fn js_or_string(value: Option<&Value>) -> String {
+    if js_truthy(value) {
+        value.map(js_string).unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+
+fn js_number(value: Option<&Value>) -> f64 {
+    let parsed = match value {
+        None | Some(Value::Null) => 0.0,
+        Some(Value::Bool(true)) => 1.0,
+        Some(Value::Bool(false)) => 0.0,
+        Some(Value::Number(number)) => number.as_f64().unwrap_or(0.0),
+        Some(Value::String(text)) => text.trim().parse::<f64>().unwrap_or(0.0),
+        _ => 0.0,
+    };
+    if parsed.is_finite() {
+        parsed
+    } else {
+        0.0
+    }
 }
 
 fn clean_entry(entry: &Value, at: Option<&str>) -> Value {
-    let given_at = entry.get("at").and_then(Value::as_str).unwrap_or("");
+    let given_at = js_or_string(entry.get("at"));
     let resolved_at = if !given_at.is_empty() {
         given_at
     } else {
-        at.unwrap_or("")
+        at.unwrap_or("").to_string()
     };
-    let bucket = value_str(entry, "bucket");
-    let action = value_str(entry, "action");
+    let bucket = js_or_string(entry.get("bucket"));
+    let action = js_or_string(entry.get("action"));
     let mut map = Map::new();
     map.insert(
         "bucket".into(),
-        Value::String(if is_financial_bucket(bucket) {
-            bucket.trim().to_string()
+        Value::String(if is_financial_bucket(&bucket) {
+            bucket
         } else {
             String::new()
         }),
     );
     map.insert(
         "bucketConfidence".into(),
-        Value::from(value_f64(entry, "bucketConfidence")),
+        Value::from(js_number(entry.get("bucketConfidence"))),
     );
     map.insert(
         "action".into(),
         Value::String(if action.is_empty() {
             "abstain".into()
         } else {
-            action.into()
+            action
         }),
     );
     map.insert(
         "reason".into(),
-        Value::String(value_str(entry, "reason").into()),
+        Value::String(js_or_string(entry.get("reason"))),
     );
     map.insert(
         "payloadHash".into(),
-        Value::String(value_str(entry, "payloadHash").into()),
+        Value::String(js_or_string(entry.get("payloadHash"))),
     );
-    map.insert("at".into(), Value::String(resolved_at.into()));
+    map.insert("at".into(), Value::String(resolved_at));
     Value::Object(map)
 }
 
@@ -106,7 +146,7 @@ fn normalize_entries(raw: Option<&Value>) -> Map<String, Value> {
         return entries;
     };
     for (id, entry) in source {
-        if entry.is_object() {
+        if entry.is_object() || entry.is_array() {
             entries.insert(id.clone(), clean_entry(entry, None));
         }
     }
@@ -116,13 +156,13 @@ fn normalize_entries(raw: Option<&Value>) -> Map<String, Value> {
 /// Normaliza o derivado de triagem financeira (bucket fora da lista é
 /// descartado; entrada nula não entra).
 pub fn normalize_financial_triage_store(value: Option<&Value>) -> Value {
-    let raw = value.filter(|value| value.is_object());
+    let raw = value.filter(|value| value.is_object() || value.is_array());
     let generated_at = raw
-        .map(|value| value_str(value, "generatedAt"))
-        .unwrap_or("");
+        .map(|value| js_or_string(value.get("generatedAt")))
+        .unwrap_or_default();
     let mut out = Map::new();
     out.insert("version".into(), Value::from(FINANCIAL_TRIAGE_VERSION));
-    out.insert("generatedAt".into(), Value::String(generated_at.into()));
+    out.insert("generatedAt".into(), Value::String(generated_at));
     out.insert("entries".into(), Value::Object(normalize_entries(raw)));
     Value::Object(out)
 }
@@ -198,33 +238,31 @@ pub fn prune_financial_triage_store(store: Option<&Value>, valid_ids: &[String])
 /// Chave estável do lançamento na conferência: `id` oficial quando existe,
 /// senão a chave de edição da UI (`editKey`).
 pub fn financial_triage_key(record: &Value) -> String {
-    let id = value_str(record, "id").trim();
-    if !id.is_empty() {
-        return id.to_string();
+    let id = js_or_string(record.get("id"));
+    let trimmed = id.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
     }
-    value_str(record, "editKey").trim().to_string()
+    js_or_string(record.get("editKey")).trim().to_string()
 }
 
 /// Texto enviado ao classificador: descrição + tipo + processo (nunca o nome
 /// do cliente).
+fn first_raw_trim(record: &Value, keys: &[&str]) -> String {
+    for key in keys {
+        let value = record.get(*key);
+        if js_truthy(value) {
+            return js_string(value.unwrap_or(&Value::Null)).trim().to_string();
+        }
+    }
+    String::new()
+}
+
 pub fn financial_triage_text(record: &Value) -> String {
-    let kind = {
-        let value = value_str(record, "kind").trim();
-        if value.is_empty() {
-            value_str(record, "type").trim()
-        } else {
-            value
-        }
-    };
-    let process = {
-        let value = value_str(record, "process").trim();
-        if value.is_empty() {
-            value_str(record, "processNumber").trim()
-        } else {
-            value
-        }
-    };
-    [value_str(record, "description").trim(), kind, process]
+    let description = js_or_string(record.get("description")).trim().to_string();
+    let kind = first_raw_trim(record, &["kind", "type"]);
+    let process = first_raw_trim(record, &["process", "processNumber"]);
+    [description, kind, process]
         .into_iter()
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
@@ -239,7 +277,7 @@ pub fn is_financial_triage_eligible(record: &Value) -> bool {
     if financial_triage_key(record).is_empty() {
         return false;
     }
-    !value_str(record, "description").trim().is_empty()
+    !js_or_string(record.get("description")).trim().is_empty()
 }
 
 /// Alvo de triagem financeira pronto para o lote.
@@ -287,17 +325,17 @@ pub fn financial_triage_pending(
 pub fn financial_triage_targets(
     records: &[Value],
     store: Option<&Value>,
-    limit: Option<usize>,
+    limit: Option<i64>,
     ids: Option<&[String]>,
     hash_of: Option<&dyn Fn(&str) -> String>,
 ) -> Vec<FinancialTriageTarget> {
     let wanted: Option<std::collections::HashSet<&str>> = ids
         .filter(|ids| !ids.is_empty())
         .map(|ids| ids.iter().map(String::as_str).collect());
-    let size = limit
-        .filter(|value| *value > 0)
-        .unwrap_or(FINANCIAL_TRIAGE_BATCH_LIMIT)
-        .clamp(1, FINANCIAL_TRIAGE_BATCH_LIMIT);
+    let size = match limit {
+        None | Some(0) => FINANCIAL_TRIAGE_BATCH_LIMIT,
+        Some(value) => value.min(FINANCIAL_TRIAGE_BATCH_LIMIT as i64).max(1) as usize,
+    };
     let pending = financial_triage_pending(records, store, hash_of);
     let filtered: Vec<FinancialTriageTarget> = match wanted {
         Some(wanted) => pending
@@ -323,22 +361,22 @@ fn push_records(
         if !entry.is_object() {
             continue;
         }
-        let id = value_str(entry, "id").trim();
-        let description = value_str(entry, "description").trim();
+        let id = js_or_string(entry.get("id")).trim().to_string();
+        let description = js_or_string(entry.get("description")).trim().to_string();
         if id.is_empty() || description.is_empty() {
             continue;
         }
-        let entry_process = value_str(entry, "process").trim();
-        let process = if process_number.trim().is_empty() {
-            entry_process
+        let chosen_process = if !process_number.is_empty() {
+            process_number.to_string()
         } else {
-            process_number.trim()
+            js_or_string(entry.get("process"))
         };
+        let process = chosen_process.trim().to_string();
         let mut map = Map::new();
-        map.insert("id".into(), Value::String(id.into()));
-        map.insert("description".into(), Value::String(description.into()));
+        map.insert("id".into(), Value::String(id));
+        map.insert("description".into(), Value::String(description));
         map.insert("kind".into(), Value::String(kind.into()));
-        map.insert("process".into(), Value::String(process.into()));
+        map.insert("process".into(), Value::String(process));
         map.insert("owner".into(), Value::String(owner.trim().into()));
         records.push(Value::Object(map));
     }
@@ -351,29 +389,35 @@ fn collect_from_state_value(state: &Value) -> Vec<Value> {
             if !process.is_object() {
                 continue;
             }
-            let id = value_str(process, "id").trim();
+            let id = js_or_string(process.get("id")).trim().to_string();
             let numero = {
-                let number = value_str(process, "number").trim();
-                if number.is_empty() {
-                    value_str(process, "processNumber").trim()
+                let raw = if js_truthy(process.get("number")) {
+                    js_string(process.get("number").unwrap_or(&Value::Null))
                 } else {
-                    number
-                }
+                    js_or_string(process.get("processNumber"))
+                };
+                raw.trim().to_string()
             };
-            push_records(&mut records, id, "despesa", process.get("expenses"), numero);
             push_records(
                 &mut records,
-                id,
-                "recebimento",
-                process.get("receipts"),
-                numero,
+                &id,
+                "despesa",
+                process.get("expenses"),
+                &numero,
             );
             push_records(
                 &mut records,
-                id,
+                &id,
+                "recebimento",
+                process.get("receipts"),
+                &numero,
+            );
+            push_records(
+                &mut records,
+                &id,
                 "parcela",
                 process.get("feeInstallments"),
-                numero,
+                &numero,
             );
         }
     }
@@ -382,28 +426,28 @@ fn collect_from_state_value(state: &Value) -> Vec<Value> {
             if !contact.is_object() {
                 continue;
             }
-            let id = value_str(contact, "id").trim();
-            let process = value_str(contact, "process").trim();
+            let id = js_or_string(contact.get("id")).trim().to_string();
+            let process = js_or_string(contact.get("process"));
             push_records(
                 &mut records,
-                id,
+                &id,
                 "despesa",
                 contact.get("expenses"),
-                process,
+                &process,
             );
             push_records(
                 &mut records,
-                id,
+                &id,
                 "recebimento",
                 contact.get("receipts"),
-                process,
+                &process,
             );
             push_records(
                 &mut records,
-                id,
+                &id,
                 "parcela",
                 contact.get("feeInstallments"),
-                process,
+                &process,
             );
         }
     }
@@ -588,5 +632,75 @@ mod tests {
         assert!(!serde_json::to_string(&registros)
             .unwrap_or_default()
             .contains("Cliente Teste"));
+    }
+
+    #[test]
+    fn bordas_de_coercao_bucket_raw_truthiness_e_limite() {
+        let store = normalize_financial_triage_store(Some(&json!({
+            "entries": {
+                "k": {
+                    "bucket": " custas ",
+                    "bucketConfidence": "0.8",
+                    "action": false,
+                    "reason": 123,
+                    "at": 456
+                }
+            }
+        })));
+        let entry = store["entries"]["k"].clone();
+        assert_eq!(entry["bucket"], " custas ", "bucket valida é gravado raw");
+        assert_eq!(entry["bucketConfidence"], 0.8);
+        assert_eq!(entry["action"], "abstain");
+        assert_eq!(entry["reason"], "123");
+        assert_eq!(entry["at"], "456");
+
+        let record = json!({
+            "id": "x", "description": "Descrição",
+            "kind": " ", "type": "despesa",
+            "process": " ", "processNumber": "5000001-11.2026.8.21.0001"
+        });
+        assert_eq!(
+            financial_triage_text(&record),
+            "Descrição",
+            "kind/process só com espaço são truthy e não caem para type/processNumber"
+        );
+
+        let state = json!({
+            "processes": [{
+                "id": "p", "number": " ", "processNumber": "5000",
+                "expenses": [{"id": "d", "description": "Desc", "process": "entrada"}]
+            }],
+            "contacts": [{
+                "id": "c", "process": " ",
+                "expenses": [{"id": "d2", "description": "Desc2", "process": "entrada2"}]
+            }]
+        });
+        let registros = collect_from_state_value(&state);
+        let d = registros
+            .iter()
+            .find(|item| item["id"] == "d")
+            .cloned()
+            .unwrap_or(Value::Null);
+        assert_eq!(d["process"], "entrada");
+        let d2 = registros
+            .iter()
+            .find(|item| item["id"] == "d2")
+            .cloned()
+            .unwrap_or(Value::Null);
+        assert_eq!(d2["process"], "");
+
+        let records = vec![
+            json!({"id": "a", "description": "A"}),
+            json!({"id": "b", "description": "B"}),
+        ];
+        let hash = |_text: &str| String::new();
+        assert_eq!(
+            financial_triage_targets(&records, None, Some(-5), None, Some(&hash)).len(),
+            1
+        );
+        assert_eq!(
+            financial_triage_targets(&records, None, Some(0), None, Some(&hash)).len(),
+            2
+        );
     }
 }

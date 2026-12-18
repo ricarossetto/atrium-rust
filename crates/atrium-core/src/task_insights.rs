@@ -16,6 +16,7 @@
 
 use crate::calendar::{date_to_serial, is_valid_date_only, parse_iso_timestamp_ms, serial_to_date};
 use crate::entities::Tarefa;
+use crate::text::strip_accents_lowercase;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -23,22 +24,47 @@ const TERMINAL_STATUSES: [&str; 2] = ["concluida", "cancelada"];
 const MS_PER_DAY: i64 = 86_400_000;
 const SAO_PAULO_OFFSET_HOURS: i64 = 3;
 
-fn extra_str<'a>(task: &'a Tarefa, key: &str) -> &'a str {
-    task.extra
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
+fn js_truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(number)) => number.as_f64().is_some_and(|n| n != 0.0),
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Array(_)) | Some(Value::Object(_)) => true,
+    }
 }
 
-fn first_extra_str<'a>(task: &'a Tarefa, keys: &[&str]) -> &'a str {
-    for key in keys {
-        let value = extra_str(task, key);
-        if !value.is_empty() {
-            return value;
-        }
+fn js_string(value: &Value) -> String {
+    match value {
+        Value::Null => "null".into(),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                Value::Null => String::new(),
+                other => js_string(other),
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        Value::Object(_) => "[object Object]".into(),
     }
-    ""
+}
+
+fn extra_raw(task: &Tarefa, key: &str) -> Option<String> {
+    let value = task.extra.get(key);
+    if js_truthy(value) {
+        value.map(js_string)
+    } else {
+        None
+    }
+}
+
+fn extra_text(task: &Tarefa, key: &str) -> String {
+    extra_raw(task, key)
+        .map(|value| value.trim().to_string())
+        .unwrap_or_default()
 }
 
 fn task_status(task: &Tarefa) -> &str {
@@ -50,15 +76,11 @@ fn task_title(task: &Tarefa) -> &str {
 }
 
 fn task_responsible(task: &Tarefa) -> String {
-    let typed = task.responsible.as_deref().map(str::trim).unwrap_or("");
-    if !typed.is_empty() {
-        return typed.to_string();
-    }
-    extra_str(task, "responsible").to_string()
-}
-
-fn task_absorbed_into(task: &Tarefa) -> &str {
-    extra_str(task, "absorbedInto")
+    task.responsible
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string()
 }
 
 fn task_deadline(task: &Tarefa) -> &str {
@@ -70,7 +92,7 @@ fn task_fatal_deadline(task: &Tarefa) -> &str {
 }
 
 fn is_open(task: &Tarefa) -> bool {
-    if !task.active || !task_absorbed_into(task).is_empty() {
+    if !task.active || js_truthy(task.extra.get("absorbedInto")) {
         return false;
     }
     !TERMINAL_STATUSES.contains(&task_status(task))
@@ -166,16 +188,18 @@ fn user_names(users: &[Value]) -> Vec<String> {
     users
         .iter()
         .filter_map(|user| {
-            let name = user
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .or_else(|| user.get("displayName").and_then(Value::as_str))
-                .map(str::trim)?;
-            if name.is_empty() {
+            let raw = if js_truthy(user.get("name")) {
+                user.get("name").map(js_string)
+            } else if js_truthy(user.get("displayName")) {
+                user.get("displayName").map(js_string)
+            } else {
+                None
+            }?;
+            let normalized = raw.trim().to_lowercase();
+            if normalized.is_empty() {
                 None
             } else {
-                Some(name.to_lowercase())
+                Some(normalized)
             }
         })
         .collect()
@@ -207,21 +231,22 @@ pub fn plan_task_consistency(tasks: &[Tarefa], users: &[Value], now: &str) -> Ta
         }
         let title = truncate_chars(task_title(task), 120);
         if task_status(task) == "concluida" {
-            let completed_at = first_extra_str(task, &["completedAt"]);
+            let completed_at = extra_text(task, "completedAt");
             if completed_at.is_empty() {
                 let proposed = {
-                    let candidate = first_extra_str(task, &["updatedAt", "createdAt"]);
-                    if candidate.is_empty() {
-                        now
+                    let raw = extra_raw(task, "updatedAt").or_else(|| extra_raw(task, "createdAt"));
+                    let trimmed = raw.as_deref().map(str::trim).unwrap_or("");
+                    if trimmed.is_empty() {
+                        now.to_string()
                     } else {
-                        candidate
+                        trimmed.to_string()
                     }
                 };
                 fixes.push(TaskConsistencyFix {
                     task_id: task_id.to_string(),
                     field: "completedAt".into(),
                     current: String::new(),
-                    proposed: proposed.to_string(),
+                    proposed,
                     evidence: "tarefa está em \"concluida\" e sem data de conclusão registrada"
                         .into(),
                     title: title.clone(),
@@ -241,15 +266,17 @@ pub fn plan_task_consistency(tasks: &[Tarefa], users: &[Value], now: &str) -> Ta
                 title: title.clone(),
             });
         }
-        let absorbed = task_absorbed_into(task);
-        if !absorbed.is_empty() && !por_id.contains(absorbed) {
-            suggestions.push(TaskConsistencySuggestion {
-                task_id: task_id.to_string(),
-                field: "absorbedInto".into(),
-                current: absorbed.to_string(),
-                evidence: "oficial apontada pela absorção não existe mais no acervo".into(),
-                title: title.clone(),
-            });
+        if let Some(raw_absorbed) = extra_raw(task, "absorbedInto") {
+            let absorbed = raw_absorbed.trim();
+            if !por_id.contains(absorbed) {
+                suggestions.push(TaskConsistencySuggestion {
+                    task_id: task_id.to_string(),
+                    field: "absorbedInto".into(),
+                    current: absorbed.to_string(),
+                    evidence: "oficial apontada pela absorção não existe mais no acervo".into(),
+                    title: title.clone(),
+                });
+            }
         }
         let status = task_status(task);
         if is_open(task) && status == "concluida" {
@@ -425,11 +452,28 @@ pub struct TaskAssignmentSuggestions {
 }
 
 fn task_type_key(task: &Tarefa) -> String {
-    let value = first_extra_str(task, &["actionType", "taskDefinition", "category"]);
-    if value.is_empty() {
-        "geral".into()
-    } else {
-        value.to_lowercase()
+    let value = extra_raw(task, "actionType")
+        .or_else(|| extra_raw(task, "taskDefinition"))
+        .or_else(|| extra_raw(task, "category"))
+        .unwrap_or_else(|| "geral".into());
+    value.trim().to_lowercase()
+}
+
+fn locale_compare(left: &str, right: &str) -> std::cmp::Ordering {
+    let left_norm = strip_accents_lowercase(left);
+    let right_norm = strip_accents_lowercase(right);
+    match left_norm.cmp(&right_norm) {
+        std::cmp::Ordering::Equal => {
+            for (left_char, right_char) in left.chars().zip(right.chars()) {
+                if left_char != right_char {
+                    let left_key = (u8::from(!left_char.is_lowercase()), left_char);
+                    let right_key = (u8::from(!right_char.is_lowercase()), right_char);
+                    return left_key.cmp(&right_key);
+                }
+            }
+            left.cmp(right)
+        }
+        other => other,
     }
 }
 
@@ -438,7 +482,7 @@ fn task_type_key(task: &Tarefa) -> String {
 pub fn suggest_task_assignments(
     tasks: &[Tarefa],
     users: &[Value],
-    max_suggestions: Option<usize>,
+    max_suggestions: Option<i64>,
 ) -> TaskAssignmentSuggestions {
     let mut por_tipo: std::collections::HashMap<String, std::collections::HashMap<String, usize>> =
         std::collections::HashMap::new();
@@ -446,7 +490,7 @@ pub fn suggest_task_assignments(
         if task_status(task) != "concluida" {
             continue;
         }
-        let autor = extra_str(task, "completedBy");
+        let autor = extra_text(task, "completedBy");
         if autor.is_empty() {
             continue;
         }
@@ -471,7 +515,7 @@ pub fn suggest_task_assignments(
         entries.sort_by(|(left_name, left_count), (right_name, right_count)| {
             right_count
                 .cmp(left_count)
-                .then_with(|| left_name.cmp(right_name))
+                .then_with(|| locale_compare(left_name, right_name))
         });
         let Some((nome, total)) = entries.first() else {
             continue;
@@ -500,10 +544,10 @@ pub fn suggest_task_assignments(
             ),
         });
     }
-    let limit = max_suggestions
-        .filter(|value| *value > 0)
-        .unwrap_or(10)
-        .max(1);
+    let limit = match max_suggestions {
+        None | Some(0) => 10,
+        Some(value) => value.max(1) as usize,
+    };
     sugestoes.truncate(limit);
     TaskAssignmentSuggestions {
         suggestions: sugestoes,
@@ -642,5 +686,77 @@ mod tests {
         assert_eq!(out.suggestions[0].name, "Advogada A");
         assert_eq!(out.suggestions[0].confidence, 0.67);
         assert!(out.suggestions[0].basis.starts_with("2 de 3 tarefa"));
+    }
+
+    #[test]
+    fn bordas_de_fallback_espacos_locale_e_limite() {
+        let concluida = tarefa(|task| {
+            task.id = "c".into();
+            task.status = "concluida".into();
+            task.extra.remove("completedAt");
+            task.extra.insert("updatedAt".into(), json!(" "));
+            task.extra
+                .insert("createdAt".into(), json!("2026-01-01T00:00:00Z"));
+        });
+        let plano = plan_task_consistency(&[concluida], &[], "AGORA");
+        assert_eq!(plano.fixes.len(), 1);
+        assert_eq!(
+            plano.fixes[0].proposed, "AGORA",
+            "updatedAt só com espaço é truthy e não cai para createdAt"
+        );
+
+        assert!(user_names(&[json!({"name": " ", "displayName": "Ana"})]).is_empty());
+        assert_eq!(user_names(&[json!({"name": 123})]), vec!["123"]);
+
+        let mut tipo_espaco = tarefa(|_| {});
+        tipo_espaco.extra.insert("actionType".into(), json!(" "));
+        tipo_espaco
+            .extra
+            .insert("taskDefinition".into(), json!("Definição"));
+        assert_eq!(task_type_key(&tipo_espaco), "");
+
+        assert_eq!(
+            locale_compare("ana", "Ana"),
+            std::cmp::Ordering::Less,
+            "desempate pt-BR aproximado: minúscula antes de maiúscula"
+        );
+        assert_eq!(locale_compare("Ávila", "Zoraide"), std::cmp::Ordering::Less);
+
+        let hist = |id: &str, by: &str| {
+            tarefa(|task| {
+                task.id = id.into();
+                task.status = "concluida".into();
+                task.extra
+                    .insert("taskDefinition".into(), json!("Minutar contestação"));
+                task.extra.insert("completedBy".into(), json!(by));
+            })
+        };
+        let aberta = |id: &str| {
+            tarefa(|task| {
+                task.id = id.into();
+                task.extra
+                    .insert("taskDefinition".into(), json!("Minutar contestação"));
+            })
+        };
+        let tasks = vec![
+            hist("h1", "Advogada A"),
+            hist("h2", "Advogada A"),
+            aberta("a1"),
+            aberta("a2"),
+            aberta("a3"),
+        ];
+        let users = vec![json!({"name": "Advogada A"})];
+        assert_eq!(
+            suggest_task_assignments(&tasks, &users, Some(-1))
+                .suggestions
+                .len(),
+            1
+        );
+        assert_eq!(
+            suggest_task_assignments(&tasks, &users, Some(0))
+                .suggestions
+                .len(),
+            3
+        );
     }
 }

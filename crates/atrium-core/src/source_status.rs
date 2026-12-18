@@ -60,7 +60,7 @@ pub fn merge_source_checks(current: &[Fonte], incoming: &[Fonte]) -> SourceCheck
     let mut merged: Vec<Fonte> = current.to_vec();
     let mut changed = false;
     for source in incoming {
-        if source.id.trim().is_empty() {
+        if source.id.is_empty() {
             continue;
         }
         match merged.iter().position(|item| item.id == source.id) {
@@ -199,5 +199,14 @@ mod tests {
         assert_eq!(saved[0].last_check.as_deref(), Some("2026-11-02T10:00:00Z"));
         assert_eq!(saved[0].name, "Nome editado");
         assert!(keep_newest_source_checks(Some(&current), &[]).is_empty());
+    }
+
+    #[test]
+    fn id_so_com_espaco_e_processado_como_no_senda() {
+        let source = fonte("   ", "Fonte", "ok", "", "2026-11-02T10:00:00Z");
+        let out = merge_source_checks(&[], &[source]);
+        assert!(out.changed);
+        assert_eq!(out.sources.len(), 1);
+        assert_eq!(out.sources[0].id, "   ");
     }
 }

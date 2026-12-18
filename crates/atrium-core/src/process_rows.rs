@@ -21,22 +21,79 @@ fn meaningful(value: &Value) -> bool {
     }
 }
 
-fn updated_at_ms(row: &Value) -> i64 {
-    let raw = row
-        .get("updatedAt")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .or_else(|| row.get("createdAt").and_then(Value::as_str))
-        .unwrap_or("");
-    crate::calendar::parse_iso_timestamp_ms(raw).unwrap_or(0)
+fn js_truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(number)) => number.as_f64().is_some_and(|n| n != 0.0),
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Array(_)) | Some(Value::Object(_)) => true,
+    }
 }
 
-fn clean_str(value: Option<&Value>) -> String {
-    value
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string()
+fn js_string(value: &Value) -> String {
+    match value {
+        Value::Null => "null".into(),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                Value::Null => String::new(),
+                other => js_string(other),
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        Value::Object(_) => "[object Object]".into(),
+    }
+}
+
+fn js_or_string(value: Option<&Value>) -> String {
+    if js_truthy(value) {
+        value.map(js_string).unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+
+fn row_id(row: &Value) -> String {
+    js_or_string(row.get("id"))
+}
+
+fn row_owner(row: &Value) -> String {
+    let private = row.get("privateOwnerUserId");
+    if js_truthy(private) {
+        return private
+            .map(js_string)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+    }
+    let owner = row.get("ownerUserId");
+    if js_truthy(owner) {
+        return owner.map(js_string).unwrap_or_default().trim().to_string();
+    }
+    String::new()
+}
+
+fn updated_at_ms(row: &Value) -> i64 {
+    let updated = row.get("updatedAt");
+    let raw = if js_truthy(updated) {
+        updated.map(js_string).unwrap_or_default()
+    } else {
+        let created = row.get("createdAt");
+        if js_truthy(created) {
+            created.map(js_string).unwrap_or_default()
+        } else {
+            String::new()
+        }
+    };
+    crate::calendar::parse_iso_timestamp_ms(&raw).unwrap_or(0)
+}
+
+fn js_len(value: &str) -> usize {
+    value.encode_utf16().count()
 }
 
 fn merge_rows(rows: &[Value]) -> Value {
@@ -59,13 +116,12 @@ fn merge_rows(rows: &[Value]) -> Value {
 
     let sources: Vec<String> = rows
         .iter()
-        .filter_map(|row| row.get("source").and_then(Value::as_str))
+        .map(|row| js_or_string(row.get("source")))
         .filter(|source| !source.is_empty())
-        .map(str::to_string)
         .collect();
     if !sources.is_empty() {
         let longest = sources.into_iter().fold(String::new(), |longest, source| {
-            if source.chars().count() > longest.chars().count() {
+            if js_len(&source) > js_len(&longest) {
                 source
             } else {
                 longest
@@ -83,29 +139,13 @@ fn merge_rows(rows: &[Value]) -> Value {
         let mut responsible: Vec<String> = merged
             .get("responsibleUserIds")
             .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_string)
-                    .collect()
-            })
+            .map(|items| items.iter().map(js_string).collect())
             .unwrap_or_default();
+        let mut seen: std::collections::HashSet<String> = responsible.iter().cloned().collect();
         for row in rows {
-            let owner = row
-                .get("privateOwnerUserId")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    row.get("ownerUserId")
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                })
-                .unwrap_or("");
-            if !owner.is_empty() && !responsible.iter().any(|item| item == owner) {
-                responsible.push(owner.to_string());
+            let owner = row_owner(row);
+            if !owner.is_empty() && seen.insert(owner.clone()) {
+                responsible.push(owner);
             }
         }
         merged.insert("scope".into(), Value::String("office".into()));
@@ -129,7 +169,7 @@ pub fn collapse_duplicate_process_rows(processes: &[Value]) -> Vec<Value> {
     let mut groups: std::collections::HashMap<String, Vec<usize>> =
         std::collections::HashMap::new();
     for (index, row) in processes.iter().enumerate() {
-        let id = clean_str(row.get("id"));
+        let id = row_id(row);
         if !id.is_empty() {
             groups.entry(id).or_default().push(index);
         }
@@ -142,7 +182,7 @@ pub fn collapse_duplicate_process_rows(processes: &[Value]) -> Vec<Value> {
     let mut emitted: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut result = Vec::new();
     for row in processes {
-        let id = clean_str(row.get("id"));
+        let id = row_id(row);
         if id.is_empty() {
             result.push(row.clone());
             continue;
@@ -182,6 +222,38 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0]["number"], "1");
         assert_eq!(out[0]["client"], "Novo");
+    }
+
+    #[test]
+    fn id_nao_e_trimado_para_agrupar_nem_emitir() {
+        let rows = vec![
+            json!({"id": "p1", "client": "A"}),
+            json!({"id": " p1", "client": "B"}),
+        ];
+        let out = collapse_duplicate_process_rows(&rows);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0]["id"], "p1");
+        assert_eq!(out[1]["id"], " p1");
+
+        let espacos = vec![
+            json!({"id": "   ", "client": "Primeiro"}),
+            json!({"id": "   ", "client": "Segundo"}),
+        ];
+        let merged = collapse_duplicate_process_rows(&espacos);
+        assert_eq!(merged.len(), 1, "id só com espaços é truthy e agrupa");
+        assert_eq!(merged[0]["client"], "Segundo");
+    }
+
+    #[test]
+    fn coerce_numeros_em_source_e_dono_como_string() {
+        let rows = vec![
+            json!({"id": "p2", "source": 123, "privateOwnerUserId": 456, "updatedAt": "2026-02-01T00:00:00Z"}),
+            json!({"id": "p2", "scope": "office", "updatedAt": "2026-01-01T00:00:00Z"}),
+        ];
+        let out = collapse_duplicate_process_rows(&rows);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0]["source"], "123");
+        assert_eq!(out[0]["responsibleUserIds"], json!(["456"]));
     }
 
     #[test]

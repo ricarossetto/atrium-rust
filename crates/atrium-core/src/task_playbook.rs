@@ -123,13 +123,16 @@ fn normalize(value: &str) -> String {
     normalize_search_text(value)
 }
 
-fn positive_limit(value: Option<usize>, fallback: usize) -> usize {
-    value.filter(|item| *item > 0).unwrap_or(fallback).max(1)
+fn positive_limit(value: Option<i64>, fallback: usize) -> usize {
+    match value {
+        None | Some(0) => fallback,
+        Some(limit) => limit.max(1) as usize,
+    }
 }
 
 /// Naturezas do playbook para um ato — determinístico e estável para a mesma
 /// entrada.
-pub fn map_act_to_playbook_actions(act_label: &str, max: Option<usize>) -> Vec<String> {
+pub fn map_act_to_playbook_actions(act_label: &str, max: Option<i64>) -> Vec<String> {
     let texto = normalize(act_label);
     if texto.is_empty() {
         return Vec::new();
@@ -161,6 +164,43 @@ fn extra_str<'a>(publication: &'a Publicacao, key: &str) -> &'a str {
         .unwrap_or("")
 }
 
+fn js_truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(number)) => number.as_f64().is_some_and(|n| n != 0.0),
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Array(_)) | Some(Value::Object(_)) => true,
+    }
+}
+
+fn js_string(value: &Value) -> String {
+    match value {
+        Value::Null => "null".into(),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                Value::Null => String::new(),
+                other => js_string(other),
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        Value::Object(_) => "[object Object]".into(),
+    }
+}
+
+fn extra_raw(publication: &Publicacao, key: &str) -> Option<String> {
+    let value = publication.extra.get(key);
+    if js_truthy(value) {
+        value.map(js_string)
+    } else {
+        None
+    }
+}
+
 fn truncate_chars(value: &str, max: usize) -> String {
     value.chars().take(max).collect()
 }
@@ -177,6 +217,7 @@ pub struct PlaybookDefinition {
     /// Nome oficial do modelo.
     pub name: String,
     /// Pontuação do modelo.
+    #[serde(serialize_with = "crate::publication_action_map::serialize_number")]
     pub points: f64,
     /// Área do modelo.
     pub area: String,
@@ -252,7 +293,7 @@ fn to_item(
     } else if fallback_to_action && models.is_empty() {
         let catalog_values = catalog_to_values(catalogo);
         map_publication_action_to_task_definition(action, &catalog_values)
-            .map(|mapped| (mapped.name, mapped.points as f64, mapped.area))
+            .map(|mapped| (mapped.name, mapped.points, mapped.area))
     } else {
         None
     };
@@ -285,7 +326,7 @@ fn to_item(
 pub fn build_publication_playbook(
     publication: &Publicacao,
     task_definitions: &[Value],
-    max_items: Option<usize>,
+    max_items: Option<i64>,
 ) -> PublicationPlaybook {
     let subject = extra_str(publication, "subject");
     let event = publication.event.trim();
@@ -304,34 +345,33 @@ pub fn build_publication_playbook(
         })
         .unwrap_or("")
         .to_string();
-    let full_text = extra_str(publication, "fullText");
-    let source_text = extra_str(publication, "sourceText");
-    let texto = [
-        full_text.trim(),
-        publication.text.trim(),
-        source_text.trim(),
-        publication.description.trim(),
-    ]
-    .into_iter()
-    .find(|part| !part.is_empty())
-    .unwrap_or("")
-    .to_string();
-    let catalogo = catalog_definitions(task_definitions);
-    let process = {
-        let process = publication.process.trim();
-        if !process.is_empty() {
-            process
-        } else {
-            let extra_process = extra_str(publication, "processNumber").trim();
-            if !extra_process.is_empty() {
-                extra_process
+    let texto = extra_raw(publication, "fullText")
+        .or_else(|| {
+            if !publication.text.is_empty() {
+                Some(publication.text.clone())
             } else {
-                extra_str(publication, "number").trim()
+                None
             }
-        }
+        })
+        .or_else(|| extra_raw(publication, "sourceText"))
+        .or_else(|| {
+            if !publication.description.is_empty() {
+                Some(publication.description.clone())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
+    let catalogo = catalog_definitions(task_definitions);
+    let process = if !publication.process.is_empty() {
+        publication.process.clone()
+    } else {
+        extra_raw(publication, "processNumber")
+            .or_else(|| extra_raw(publication, "number"))
+            .unwrap_or_default()
     };
     let label = [event, subject.trim(), title].join(" · ");
-    let analise = build_act_remedies(&label, &texto, process);
+    let analise = build_act_remedies(&label, &texto, &process);
 
     let mut items: Vec<PublicationPlaybookItem> = analise
         .items
@@ -522,5 +562,36 @@ mod tests {
             .items
             .iter()
             .any(|item| item.action == "contestar" && item.definition.is_none()));
+    }
+
+    #[test]
+    fn limite_negativo_vira_um_e_espacos_no_fulltext_nao_caem_para_text() {
+        let acoes = map_act_to_playbook_actions(
+            "Intimação — apresentar contestação e interpor recurso",
+            Some(-1),
+        );
+        assert_eq!(acoes.len(), 1, "Math.max(1, -1) do Senda");
+        let playbook = build_publication_playbook(
+            &Publicacao {
+                title: "Intimação — apresentar contestação".into(),
+                ..Default::default()
+            },
+            &catalogo(),
+            Some(-1),
+        );
+        assert_eq!(playbook.items.len(), 1);
+
+        let mut publication = Publicacao {
+            event: "Intimação · Notificação".into(),
+            text: "Indefiro o pedido de tutela de urgência.".into(),
+            process: "5000000-00.2026.8.21.0001".into(),
+            ..Default::default()
+        };
+        publication
+            .extra
+            .insert("fullText".into(), Value::String("   ".into()));
+        let bloqueado = build_publication_playbook(&publication, &catalogo(), None);
+        assert_eq!(bloqueado.act_kind, "desconhecido");
+        assert!(bloqueado.items.is_empty());
     }
 }

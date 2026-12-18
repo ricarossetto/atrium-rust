@@ -82,20 +82,50 @@ fn with_scope_office(record: &Value, remove_private_owner: bool) -> Value {
     Value::Object(next)
 }
 
-fn with_scope_private(record: &Value, owner: Option<&str>) -> Value {
+fn with_scope_private_owner(record: &Value, owner: &str) -> Value {
     let mut next = record.as_object().cloned().unwrap_or_default();
     insert_string(&mut next, "scope", PRIVATE);
-    match owner {
-        Some(owner) if !owner.is_empty() => insert_string(&mut next, "privateOwnerUserId", owner),
-        _ => {
-            next.remove("privateOwnerUserId");
-        }
-    }
+    insert_string(&mut next, "privateOwnerUserId", owner);
     Value::Object(next)
 }
 
+fn with_scope_private_no_owner(record: &Value) -> Value {
+    let mut next = record.as_object().cloned().unwrap_or_default();
+    insert_string(&mut next, "scope", PRIVATE);
+    next.remove("privateOwnerUserId");
+    Value::Object(next)
+}
+
+fn owner_raw(record: &Value) -> String {
+    for key in ["privateOwnerUserId", "ownerUserId"] {
+        if js_truthy(record.get(key)) {
+            return field_string(record, key);
+        }
+    }
+    String::new()
+}
+
 fn owner_of(record: &Value) -> String {
-    first_truthy_trim(record, &["privateOwnerUserId", "ownerUserId"])
+    owner_raw(record).trim().to_string()
+}
+
+fn owner_of_with_fallback(record: &Value, fallback: Option<&String>) -> String {
+    for key in ["privateOwnerUserId", "ownerUserId"] {
+        if js_truthy(record.get(key)) {
+            return field_trim(record, key);
+        }
+    }
+    fallback
+        .map(|value| value.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn owner_id_lookup(record: &Value) -> Option<String> {
+    if js_truthy(record.get("ownerId")) {
+        Some(field_string(record, "ownerId"))
+    } else {
+        None
+    }
 }
 
 fn term_owner_of(term: &Value) -> String {
@@ -143,11 +173,7 @@ pub fn normalize_monitoring_terms(terms: &[Value]) -> Vec<Value> {
     terms
         .iter()
         .filter(|term| {
-            !matches!(term, Value::Null)
-                && !term
-                    .get("active")
-                    .and_then(Value::as_bool)
-                    .is_some_and(|active| !active)
+            js_truthy(Some(term)) && !matches!(term.get("active"), Some(Value::Bool(false)))
         })
         .map(normalize_term_scope)
         .collect()
@@ -233,7 +259,11 @@ pub fn owner_matches_user(owner: &str, user: &Value) -> bool {
         return false;
     }
     ["id", "userId", "username"].iter().any(|key| {
-        let candidate = field_trim(user, key);
+        let candidate = if js_truthy(user.get(*key)) {
+            field_string(user, key).trim().to_string()
+        } else {
+            String::new()
+        };
         !candidate.is_empty() && candidate == value
     })
 }
@@ -255,11 +285,7 @@ pub fn process_index_for_state(processes: &[Value]) -> HashMap<String, Value> {
         if !id.is_empty() && !index.contains_key(&id) {
             index.insert(id, process.clone());
         }
-        if process
-            .get("captureSuppressed")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
+        if js_truthy(process.get("captureSuppressed")) {
             continue;
         }
         for key in ["number", "processNumber"] {
@@ -339,9 +365,12 @@ pub fn private_owner_for_record(
         }
     }
     let owner_type = field_string(record, "ownerType");
-    let owner_id = field_trim(record, "ownerId");
-    let mut linked_process = if owner_type == "process" && !owner_id.is_empty() {
-        process_index.get(&owner_id).cloned()
+    let owner_id = owner_id_lookup(record);
+    let mut linked_process = if owner_type == "process" {
+        owner_id
+            .as_ref()
+            .and_then(|id| process_index.get(id))
+            .cloned()
     } else {
         None
     };
@@ -358,8 +387,8 @@ pub fn private_owner_for_record(
             return owner_of(process);
         }
     }
-    if owner_type == "contact" && !owner_id.is_empty() {
-        if let Some(contact) = contact_index.get(&owner_id) {
+    if owner_type == "contact" {
+        if let Some(contact) = owner_id.as_ref().and_then(|id| contact_index.get(id)) {
             if field_string(contact, "scope") == PRIVATE {
                 return owner_of(contact);
             }
@@ -492,7 +521,7 @@ pub fn term_evidence(record: &Value, terms: &[Value]) -> Option<TermScope> {
 fn apply_suppressed_scope(record: &Value) -> Value {
     let owner = owner_of(record);
     if !owner.is_empty() {
-        with_scope_private(record, Some(&owner))
+        with_scope_private_owner(record, &owner)
     } else {
         with_scope_office(record, true)
     }
@@ -506,11 +535,7 @@ fn apply_publication_scope(
     if !record.is_object() {
         return record.clone();
     }
-    if record
-        .get("captureSuppressed")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
+    if js_truthy(record.get("captureSuppressed")) {
         return apply_suppressed_scope(record);
     }
     if let Some(evidence) = term_evidence(record, terms) {
@@ -518,13 +543,13 @@ fn apply_publication_scope(
             return with_scope_office(record, true);
         }
         if !evidence.private_owner_user_id.is_empty() {
-            return with_scope_private(record, Some(&evidence.private_owner_user_id));
+            return with_scope_private_owner(record, &evidence.private_owner_user_id);
         }
     }
     if field_string(record, "scope") == PRIVATE {
         let owner = owner_of(record);
         if !owner.is_empty() {
-            return with_scope_private(record, Some(&owner));
+            return with_scope_private_owner(record, &owner);
         }
         if let Some(from_private_terms) =
             scope_from_term_ids(record.get("monitoredTermIds"), terms_by_id)
@@ -532,17 +557,17 @@ fn apply_publication_scope(
             if from_private_terms.scope == PRIVATE
                 && !from_private_terms.private_owner_user_id.is_empty()
             {
-                return with_scope_private(record, Some(&from_private_terms.private_owner_user_id));
+                return with_scope_private_owner(record, &from_private_terms.private_owner_user_id);
             }
         }
-        return with_scope_private(record, None);
+        return with_scope_private_no_owner(record);
     }
     if let Some(from_terms) = scope_from_term_ids(record.get("monitoredTermIds"), terms_by_id) {
         if from_terms.scope == OFFICE {
             return with_scope_office(record, true);
         }
         if from_terms.scope == PRIVATE {
-            return with_scope_private(record, Some(&from_terms.private_owner_user_id));
+            return with_scope_private_owner(record, &from_terms.private_owner_user_id);
         }
     }
     with_scope_office(record, false)
@@ -554,12 +579,7 @@ pub fn has_office_term_evidence(
     terms: &[Value],
     terms_by_id: &HashMap<String, Value>,
 ) -> bool {
-    if !record.is_object()
-        || record
-            .get("captureSuppressed")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-    {
+    if !record.is_object() || js_truthy(record.get("captureSuppressed")) {
         return false;
     }
     if let Some(evidence) = term_evidence(record, terms) {
@@ -590,11 +610,7 @@ fn apply_process_scope(
     if !record.is_object() {
         return record.clone();
     }
-    if record
-        .get("captureSuppressed")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
+    if js_truthy(record.get("captureSuppressed")) {
         return apply_suppressed_scope(record);
     }
     let process_key_source = {
@@ -624,23 +640,20 @@ fn apply_process_scope(
         let mut next = record.as_object().cloned().unwrap_or_default();
         insert_string(&mut next, "scope", OFFICE);
         next.remove("privateOwnerUserId");
-        if !responsible.is_empty() {
-            next.insert("responsibleUserIds".into(), Value::Array(responsible));
-        }
+        next.insert("responsibleUserIds".into(), Value::Array(responsible));
         return Value::Object(next);
     }
     if field_string(record, "scope") == PRIVATE {
-        let mut owner = owner_of(record);
-        if owner.is_empty() && is_djen_process(record) && publication_scope == Some(PRIVATE) {
-            owner = publication_owner_by_process
-                .get(&key)
-                .map(|value| clean(value))
-                .unwrap_or_default();
-        }
+        let fallback = if is_djen_process(record) && publication_scope == Some(PRIVATE) {
+            publication_owner_by_process.get(&key)
+        } else {
+            None
+        };
+        let owner = owner_of_with_fallback(record, fallback);
         if !owner.is_empty() {
-            return with_scope_private(record, Some(&owner));
+            return with_scope_private_owner(record, &owner);
         }
-        return with_scope_private(record, None);
+        return with_scope_private_no_owner(record);
     }
     if publication_scope == Some(OFFICE) {
         return with_scope_office(record, true);
@@ -649,25 +662,18 @@ fn apply_process_scope(
         return with_scope_office(record, true);
     }
     if publication_scope == Some(PRIVATE) && is_djen_process(record) {
-        let owner = {
-            let explicit = owner_of(record);
-            if !explicit.is_empty() {
-                explicit
-            } else {
-                publication_owner_by_process
-                    .get(&process_digits(&process_key_source))
-                    .map(|value| clean(value))
-                    .unwrap_or_default()
-            }
-        };
+        let owner = owner_of_with_fallback(
+            record,
+            publication_owner_by_process.get(&process_digits(&process_key_source)),
+        );
         if !owner.is_empty() {
-            return with_scope_private(record, Some(&owner));
+            return with_scope_private_owner(record, &owner);
         }
-        return with_scope_private(record, None);
+        return with_scope_private_no_owner(record);
     }
     if let Some(from_terms) = scope_from_term_ids(record.get("monitoredTermIds"), terms_by_id) {
         if from_terms.scope == PRIVATE {
-            return with_scope_private(record, Some(&from_terms.private_owner_user_id));
+            return with_scope_private_owner(record, &from_terms.private_owner_user_id);
         }
     }
     with_scope_office(record, true)
@@ -723,20 +729,13 @@ pub fn apply_monitoring_scopes(state: &Value) -> Value {
         )
         .collect();
     for publication in publications {
-        if publication
-            .get("captureSuppressed")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
+        if js_truthy(publication.get("captureSuppressed")) {
             continue;
         }
-        let process_raw = {
-            let process = field_string(publication, "process");
-            if !clean(&process).is_empty() {
-                process
-            } else {
-                field_string(publication, "processNumber")
-            }
+        let process_raw = if js_truthy(publication.get("process")) {
+            field_string(publication, "process")
+        } else {
+            field_string(publication, "processNumber")
         };
         let digits = process_digits(&process_raw);
         if digits.is_empty() {
@@ -750,7 +749,7 @@ pub fn apply_monitoring_scopes(state: &Value) -> Value {
             publication_scope_by_process.insert(digits, OFFICE.into());
         } else if field_string(publication, "scope") == PRIVATE && current.is_none() {
             publication_scope_by_process.insert(digits.clone(), PRIVATE.into());
-            publication_owner_by_process.insert(digits, owner_of(publication));
+            publication_owner_by_process.insert(digits, owner_raw(publication));
         }
     }
 
@@ -781,17 +780,16 @@ pub fn apply_monitoring_scopes(state: &Value) -> Value {
         if !record.is_object() {
             return record.clone();
         }
-        if record
-            .get("captureSuppressed")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        {
+        if js_truthy(record.get("captureSuppressed")) {
             return apply_suppressed_scope(record);
         }
         let owner_type = field_string(record, "ownerType");
-        let owner_id = field_trim(record, "ownerId");
-        let mut linked = if owner_type == "process" && !owner_id.is_empty() {
-            process_index.get(&owner_id).cloned()
+        let owner_id = owner_id_lookup(record);
+        let mut linked = if owner_type == "process" {
+            owner_id
+                .as_ref()
+                .and_then(|id| process_index.get(id))
+                .cloned()
         } else {
             None
         };
@@ -816,18 +814,18 @@ pub fn apply_monitoring_scopes(state: &Value) -> Value {
             if field_string(process, "scope") == PRIVATE {
                 let owner = owner_of(process);
                 if !owner.is_empty() {
-                    return with_scope_private(record, Some(&owner));
+                    return with_scope_private_owner(record, &owner);
                 }
                 return record.clone();
             }
         }
-        if owner_type == "contact" && !owner_id.is_empty() {
+        if owner_type == "contact" {
             if let Some(index) = contact_index {
-                if let Some(contact) = index.get(&owner_id) {
+                if let Some(contact) = owner_id.as_ref().and_then(|id| index.get(id)) {
                     if field_string(contact, "scope") == PRIVATE {
                         let owner = owner_of(contact);
                         if !owner.is_empty() {
-                            return with_scope_private(record, Some(&owner));
+                            return with_scope_private_owner(record, &owner);
                         }
                         return record.clone();
                     }
@@ -837,14 +835,14 @@ pub fn apply_monitoring_scopes(state: &Value) -> Value {
         if field_string(record, "scope") == PRIVATE {
             let owner = owner_of(record);
             if !owner.is_empty() {
-                return with_scope_private(record, Some(&owner));
+                return with_scope_private_owner(record, &owner);
             }
-            return with_scope_private(record, None);
+            return with_scope_private_no_owner(record);
         }
         if let Some(from_terms) = scope_from_term_ids(record.get("monitoredTermIds"), &terms_by_id)
         {
             if from_terms.scope == PRIVATE {
-                return with_scope_private(record, Some(&from_terms.private_owner_user_id));
+                return with_scope_private_owner(record, &from_terms.private_owner_user_id);
             }
         }
         with_scope_office(record, true)
@@ -911,7 +909,7 @@ pub fn apply_monitoring_scopes(state: &Value) -> Value {
                 }
                 let owner = owner_of(source);
                 if !owner.is_empty() {
-                    with_scope_private(&record, Some(&owner))
+                    with_scope_private_owner(&record, &owner)
                 } else {
                     record
                 }
@@ -1098,5 +1096,128 @@ mod tests {
         assert!(owner_matches_user("u1", &user));
         assert!(owner_matches_user("ana@example.test", &user));
         assert!(!owner_matches_user("", &user));
+    }
+
+    #[test]
+    fn capture_suppressed_truthy_e_owner_id_sem_trim() {
+        let scoped = apply_monitoring_scopes(&json!({
+            "processes": [{
+                "id": "p-sup", "number": "5000006-00.2026.8.21.0001",
+                "scope": "office", "privateOwnerUserId": "u1", "captureSuppressed": "true"
+            }],
+            "intimations": [], "tasks": [], "contacts": [], "agenda": [], "documents": []
+        }));
+        assert_eq!(scoped["processes"][0]["scope"], "private");
+        assert_eq!(scoped["processes"][0]["privateOwnerUserId"], "u1");
+
+        let index = process_index_for_state(&[json!({
+            "id": "p-index", "number": "5000006-00.2026.8.21.0001",
+            "captureSuppressed": 1
+        })]);
+        assert!(index.contains_key("p-index"));
+        assert!(!index.contains_key("5000006-00.2026.8.21.0001"));
+
+        let process_index = HashMap::from([(
+            "p1".to_string(),
+            json!({"id": "p1", "scope": "private", "privateOwnerUserId": "u1"}),
+        )]);
+        let contact_index: HashMap<String, Value> = HashMap::new();
+        let terms_by_id: HashMap<String, Value> = HashMap::new();
+        assert_eq!(
+            private_owner_for_record(
+                &json!({"ownerType": "process", "ownerId": " p1 "}),
+                &terms_by_id,
+                &process_index,
+                &contact_index
+            ),
+            "",
+            "ownerId não é trimado no lookup direto"
+        );
+        assert_eq!(
+            private_owner_for_record(
+                &json!({"ownerType": "process", "ownerId": "p1"}),
+                &terms_by_id,
+                &process_index,
+                &contact_index
+            ),
+            "u1"
+        );
+    }
+
+    #[test]
+    fn dono_so_espaco_nao_cai_para_publicacao_e_formas_de_retorno() {
+        let scoped = apply_monitoring_scopes(&json!({
+            "processes": [{
+                "id": "djen:process:50000070020268210001",
+                "number": "5000007-00.2026.8.21.0001",
+                "source": "DJEN / CNJ Oficial",
+                "scope": "private",
+                "privateOwnerUserId": "   "
+            }],
+            "intimations": [{
+                "id": "pub7", "process": "5000007-00.2026.8.21.0001",
+                "scope": "private", "privateOwnerUserId": "u-pub"
+            }],
+            "tasks": [], "contacts": [], "agenda": [], "documents": []
+        }));
+        assert_eq!(scoped["processes"][0]["scope"], "private");
+        assert!(
+            scoped["processes"][0].get("privateOwnerUserId").is_none(),
+            "dono só com espaço encerra a cadeia || e não usa o dono da publicação"
+        );
+
+        let terms = vec![json!({"id": "office", "scope": "office"})];
+        let promoted = apply_monitoring_scopes(&json!({
+            "terms": terms,
+            "processes": [{
+                "id": "p-prom", "number": "5000008-00.2026.8.21.0001"
+            }],
+            "intimations": [{
+                "id": "pub8", "process": "5000008-00.2026.8.21.0001",
+                "monitoredTermIds": ["office"]
+            }],
+            "tasks": [], "contacts": [], "agenda": [], "documents": []
+        }));
+        assert_eq!(promoted["processes"][0]["scope"], "office");
+        assert_eq!(promoted["processes"][0]["responsibleUserIds"], json!([]));
+
+        let terms_priv = vec![json!({"id": "priv", "scope": "private"})];
+        let empty_owner = apply_monitoring_scopes(&json!({
+            "terms": terms_priv,
+            "processes": [{
+                "id": "p-empty", "number": "5000009-00.2026.8.21.0001"
+            }],
+            "intimations": [{
+                "id": "pub9", "process": "5000009-00.2026.8.21.0001",
+                "monitoredTermIds": ["priv"]
+            }],
+            "tasks": [], "contacts": [], "agenda": [], "documents": []
+        }));
+        let pub_empty = &empty_owner["intimations"][0];
+        assert_eq!(pub_empty["scope"], "private");
+        assert_eq!(
+            pub_empty.get("privateOwnerUserId"),
+            Some(&json!("")),
+            "fromTerms privado grava privateOwnerUserId string vazia"
+        );
+    }
+
+    #[test]
+    fn termos_ativos_usam_truthiness_js() {
+        let terms = normalize_monitoring_terms(&[
+            Value::Null,
+            json!(0),
+            json!(""),
+            json!(false),
+            json!({"id": "a", "active": false}),
+            json!({"id": "b", "active": "false"}),
+            json!({"id": "c"}),
+        ]);
+        let ids: Vec<String> = terms
+            .iter()
+            .filter_map(|term| term.get("id").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(ids, vec!["b", "c"]);
     }
 }

@@ -22,52 +22,92 @@ pub const TASK_RISK_BATCH_LIMIT: usize = 50;
 
 const TERMINAL_STATUSES: [&str; 2] = ["concluida", "cancelada"];
 
-fn value_str<'a>(value: &'a Value, key: &str) -> &'a str {
-    value.get(key).and_then(Value::as_str).unwrap_or("")
+fn js_truthy(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(number)) => number.as_f64().is_some_and(|n| n != 0.0),
+        Some(Value::String(text)) => !text.is_empty(),
+        Some(Value::Array(_)) | Some(Value::Object(_)) => true,
+    }
 }
 
-fn value_f64(value: &Value, key: &str) -> f64 {
-    value
-        .get(key)
-        .and_then(Value::as_f64)
-        .filter(|number| number.is_finite())
-        .unwrap_or(0.0)
+fn js_string(value: &Value) -> String {
+    match value {
+        Value::Null => "null".into(),
+        Value::Bool(flag) => flag.to_string(),
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| match item {
+                Value::Null => String::new(),
+                other => js_string(other),
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        Value::Object(_) => "[object Object]".into(),
+    }
+}
+
+fn js_or_string(value: Option<&Value>) -> String {
+    if js_truthy(value) {
+        value.map(js_string).unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+
+fn js_number(value: Option<&Value>) -> f64 {
+    let parsed = match value {
+        None | Some(Value::Null) => 0.0,
+        Some(Value::Bool(true)) => 1.0,
+        Some(Value::Bool(false)) => 0.0,
+        Some(Value::Number(number)) => number.as_f64().unwrap_or(0.0),
+        Some(Value::String(text)) => text.trim().parse::<f64>().unwrap_or(0.0),
+        _ => 0.0,
+    };
+    if parsed.is_finite() {
+        parsed
+    } else {
+        0.0
+    }
 }
 
 fn clean_entry(entry: &Value, at: Option<&str>) -> Value {
-    let given_at = entry.get("at").and_then(Value::as_str).unwrap_or("");
+    let given_at = js_or_string(entry.get("at"));
     let resolved_at = if !given_at.is_empty() {
         given_at
     } else {
-        at.unwrap_or("")
+        at.unwrap_or("").to_string()
     };
     let mut map = Map::new();
     map.insert(
         "risk".into(),
-        Value::String(value_str(entry, "risk").into()),
+        Value::String(js_or_string(entry.get("risk"))),
     );
     map.insert(
         "riskConfidence".into(),
-        Value::from(value_f64(entry, "riskConfidence")),
+        Value::from(js_number(entry.get("riskConfidence"))),
     );
-    let action = value_str(entry, "action");
+    let action = js_or_string(entry.get("action"));
     map.insert(
         "action".into(),
         Value::String(if action.is_empty() {
             "abstain".into()
         } else {
-            action.into()
+            action
         }),
     );
     map.insert(
         "reason".into(),
-        Value::String(value_str(entry, "reason").into()),
+        Value::String(js_or_string(entry.get("reason"))),
     );
     map.insert(
         "payloadHash".into(),
-        Value::String(value_str(entry, "payloadHash").into()),
+        Value::String(js_or_string(entry.get("payloadHash"))),
     );
-    map.insert("at".into(), Value::String(resolved_at.into()));
+    map.insert("at".into(), Value::String(resolved_at));
     Value::Object(map)
 }
 
@@ -80,7 +120,7 @@ fn normalize_entries(raw: Option<&Value>) -> Map<String, Value> {
         return entries;
     };
     for (id, entry) in source {
-        if entry.is_object() {
+        if entry.is_object() || entry.is_array() {
             entries.insert(id.clone(), clean_entry(entry, None));
         }
     }
@@ -90,13 +130,13 @@ fn normalize_entries(raw: Option<&Value>) -> Map<String, Value> {
 /// Normaliza o derivado de risco (descarta entradas inválidas e completa a
 /// forma de cada entrada).
 pub fn normalize_task_risk_store(value: Option<&Value>) -> Value {
-    let raw = value.filter(|value| value.is_object());
+    let raw = value.filter(|value| value.is_object() || value.is_array());
     let generated_at = raw
-        .map(|value| value_str(value, "generatedAt"))
-        .unwrap_or("");
+        .map(|value| js_or_string(value.get("generatedAt")))
+        .unwrap_or_default();
     let mut out = Map::new();
     out.insert("version".into(), Value::from(TASK_RISK_VERSION));
-    out.insert("generatedAt".into(), Value::String(generated_at.into()));
+    out.insert("generatedAt".into(), Value::String(generated_at));
     out.insert("entries".into(), Value::Object(normalize_entries(raw)));
     Value::Object(out)
 }
@@ -164,36 +204,8 @@ pub fn prune_task_risk_store(store: Option<&Value>, valid_ids: &[String]) -> Val
     next
 }
 
-fn extra_str<'a>(task: &'a Tarefa, key: &str) -> &'a str {
-    task.extra
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-}
-
-fn task_status(task: &Tarefa) -> &str {
-    task.status.trim()
-}
-
 fn task_absorbed(task: &Tarefa) -> bool {
-    !extra_str(task, "absorbedInto").is_empty()
-}
-
-fn js_number(value: Option<&Value>) -> f64 {
-    let parsed = match value {
-        None | Some(Value::Null) => 0.0,
-        Some(Value::Bool(true)) => 1.0,
-        Some(Value::Bool(false)) => 0.0,
-        Some(Value::Number(number)) => number.as_f64().unwrap_or(0.0),
-        Some(Value::String(text)) => text.trim().parse::<f64>().unwrap_or(0.0),
-        _ => 0.0,
-    };
-    if parsed.is_finite() {
-        parsed
-    } else {
-        0.0
-    }
+    js_truthy(task.extra.get("absorbedInto"))
 }
 
 fn time_logs_minutes(task: &Tarefa) -> f64 {
@@ -220,7 +232,7 @@ pub fn task_risk_text(task: &Tarefa) -> String {
     } else {
         title
     };
-    let status = task_status(task);
+    let status = task.status.trim();
     let status_text = if status.is_empty() {
         "não informada"
     } else {
@@ -280,7 +292,7 @@ pub fn is_task_risk_eligible(task: &Tarefa) -> bool {
     if task_absorbed(task) || !task.active {
         return false;
     }
-    if TERMINAL_STATUSES.contains(&task_status(task)) {
+    if TERMINAL_STATUSES.contains(&task.status.as_str()) {
         return false;
     }
     !task_title(task).is_empty() || !task.description.trim().is_empty()
@@ -311,7 +323,7 @@ pub fn task_risk_pending(
         }
         let text = task_risk_text(task);
         let hash = hash_of.map(|f| f(&text)).unwrap_or_default();
-        let id = task.id.trim();
+        let id = task.id.as_str();
         if let Some(current) = entries.get(id) {
             if !hash.is_empty() && string_field(current, "payloadHash") == hash {
                 continue;
@@ -331,17 +343,17 @@ pub fn task_risk_pending(
 pub fn task_risk_targets(
     tasks: &[Tarefa],
     store: Option<&Value>,
-    limit: Option<usize>,
+    limit: Option<i64>,
     ids: Option<&[String]>,
     hash_of: Option<&dyn Fn(&str) -> String>,
 ) -> Vec<TaskRiskTarget> {
     let wanted: Option<std::collections::HashSet<&str>> = ids
         .filter(|ids| !ids.is_empty())
         .map(|ids| ids.iter().map(String::as_str).collect());
-    let size = limit
-        .filter(|value| *value > 0)
-        .unwrap_or(TASK_RISK_BATCH_LIMIT)
-        .clamp(1, TASK_RISK_BATCH_LIMIT);
+    let size = match limit {
+        None | Some(0) => TASK_RISK_BATCH_LIMIT,
+        Some(value) => value.min(TASK_RISK_BATCH_LIMIT as i64).max(1) as usize,
+    };
     let pending = task_risk_pending(tasks, store, hash_of);
     let filtered: Vec<TaskRiskTarget> = match wanted {
         Some(wanted) => pending
@@ -433,5 +445,51 @@ mod tests {
         let only = task_risk_targets(&tasks, None, None, Some(&["x2".to_string()]), Some(&hash));
         assert_eq!(only.len(), 1);
         assert_eq!(only[0].id, "x2");
+    }
+
+    #[test]
+    fn bordas_de_trim_id_absorcao_limite_e_coercao() {
+        let mut com_espaco_status = tarefa(" t1 ");
+        com_espaco_status.status = "concluida ".into();
+        assert!(is_task_risk_eligible(&com_espaco_status));
+        let hash = |text: &str| format!("h-{}", text.len());
+        let pending = task_risk_pending(&[com_espaco_status.clone()], None, Some(&hash));
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, " t1 ", "id do alvo não é trimado");
+        let store = upsert_task_risk_entry(
+            None,
+            " t1 ",
+            &json!({"risk": "alto", "payloadHash": pending[0].hash}),
+            "2026-09-29T10:00:00Z",
+        );
+        assert!(task_risk_pending(&[com_espaco_status], Some(&store), Some(&hash)).is_empty());
+
+        for absorbed in [json!(" "), json!(true), json!(1)] {
+            let mut task = tarefa("abs");
+            task.extra.insert("absorbedInto".into(), absorbed);
+            assert!(!is_task_risk_eligible(&task));
+        }
+        let tasks = vec![tarefa("a"), tarefa("b")];
+        let hash = |_text: &str| String::new();
+        assert_eq!(
+            task_risk_targets(&tasks, None, Some(-5), None, Some(&hash)).len(),
+            1
+        );
+        assert_eq!(
+            task_risk_targets(&tasks, None, Some(0), None, Some(&hash)).len(),
+            2
+        );
+
+        let store = normalize_task_risk_store(Some(&json!({
+            "entries": {
+                "k": {"risk": 5, "riskConfidence": "0.9", "action": true, "reason": false, "at": 123}
+            }
+        })));
+        let entry = store["entries"]["k"].clone();
+        assert_eq!(entry["risk"], "5");
+        assert_eq!(entry["riskConfidence"], 0.9);
+        assert_eq!(entry["action"], "true");
+        assert_eq!(entry["reason"], "");
+        assert_eq!(entry["at"], "123");
     }
 }

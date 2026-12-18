@@ -171,8 +171,10 @@ pub use monitoring_scope::{
 };
 pub use office_insights::{
     access_audit_page, finance_portfolio, merge_scoped_terms, office_stats,
-    orphan_team_assignments, restore_process_finance_fields, FinancePortfolio, FinancePortfolioRow,
-    FinancePortfolioTotals, OfficeStats, ScopedTermsError, PROCESS_FINANCE_FIELDS,
+    orphan_team_assignments, restore_process_finance_fields,
+    restore_process_finance_fields_outcome, FinancePortfolio, FinancePortfolioRow,
+    FinancePortfolioTotals, OfficeStats, ProcessFinanceRestore, ScopedTermsError,
+    PROCESS_FINANCE_FIELDS,
 };
 pub use privacy::{
     can_access_agenda, can_access_calculation, can_access_contact, can_access_financial_entry,

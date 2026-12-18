@@ -7,7 +7,7 @@
 //! Nada aqui cria prazo, tarefa, tratamento ou ciência.
 
 use crate::entities::Publicacao;
-use crate::text::normalize_search_text;
+use crate::text::strip_accents_lowercase;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -145,7 +145,25 @@ const PUBLICATION_ACTION_RULES: [ActionRule; 10] = [
 ];
 
 fn normalize(value: &str) -> String {
-    normalize_search_text(value)
+    strip_accents_lowercase(value).trim().to_string()
+}
+
+pub(crate) fn serialize_number<S>(
+    value: &f64,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    if value.is_finite()
+        && value.fract() == 0.0
+        && *value >= i64::MIN as f64
+        && *value <= i64::MAX as f64
+    {
+        serializer.serialize_i64(*value as i64)
+    } else {
+        serializer.serialize_f64(*value)
+    }
 }
 
 fn clean(value: &str) -> String {
@@ -179,12 +197,14 @@ pub struct CatalogDefinition {
     /// Nome oficial do modelo.
     pub name: String,
     /// Pontuação do modelo.
+    #[serde(serialize_with = "serialize_number")]
     pub points: f64,
     /// Área do direito.
     pub area: String,
     /// Fase do fluxo.
     pub phase: String,
     /// Tempo estimado em minutos.
+    #[serde(serialize_with = "serialize_number")]
     pub estimated_minutes: f64,
 }
 
@@ -213,13 +233,14 @@ pub fn catalog_definitions(task_definitions: &[Value]) -> Vec<CatalogDefinition>
 }
 
 /// Item do catálogo escolhido para uma natureza.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MappedTaskDefinition {
     /// Nome oficial do modelo.
     pub name: String,
     /// Pontuação do modelo.
-    pub points: i64,
+    #[serde(serialize_with = "serialize_number")]
+    pub points: f64,
     /// Área do modelo.
     pub area: String,
     /// Palavras-chave que casaram (até três, separadas por vírgula).
@@ -275,7 +296,7 @@ pub fn map_publication_action_to_task_definition(
     let (_, winner, _, casadas) = &pontuados[0];
     Some(MappedTaskDefinition {
         name: winner.name.clone(),
-        points: winner.points as i64,
+        points: winner.points,
         area: winner.area.clone(),
         matched_by: casadas
             .iter()
@@ -466,5 +487,39 @@ mod tests {
             .description
             .contains("Referência da fonte: 08/10/2026"));
         assert!(tarefa.description.contains("não é o prazo"));
+    }
+
+    #[test]
+    fn pontos_decimais_e_espacos_internos_seguem_o_senda() {
+        let mapped = map_publication_action_to_task_definition(
+            "contestar",
+            &[json!({"name": "Contestar prazo", "points": 12.5, "area": "Cível"})],
+        );
+        assert_eq!(mapped.as_ref().map(|item| item.points), Some(12.5));
+        let serialized = serde_json::to_value(MappedTaskDefinition {
+            name: "Contestar prazo".into(),
+            points: 12.5,
+            area: "Cível".into(),
+            matched_by: "contest".into(),
+        })
+        .unwrap_or(Value::Null);
+        assert_eq!(serialized["points"], json!(12.5));
+
+        let mapped_inteiro = map_publication_action_to_task_definition(
+            "contestar",
+            &[json!({"name": "Contestar prazo", "points": 30})],
+        );
+        let serialized_inteiro =
+            serde_json::to_value(mapped_inteiro.unwrap_or_default()).unwrap_or(Value::Null);
+        assert_eq!(serialized_inteiro["points"], json!(30));
+
+        assert!(
+            map_publication_action_to_task_definition(
+                "manifestar",
+                &[json!({"name": "Prestar  informações ao juízo", "points": 12.5})],
+            )
+            .is_none(),
+            "normalização do Senda só faz trim e não colapsa espaços internos"
+        );
     }
 }
