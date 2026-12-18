@@ -1,0 +1,1779 @@
+//! Diagnóstico estritamente somente leitura dos coletores judiciais.
+//!
+//! Executa pré-validações do cofre (OAB, presença de certificado A1/PFX,
+//! verificação TOTP sem consumir o passo quando já não foi utilizado) e,
+//! quando aplicável e fora do modo `dryRun`, consultas somente leitura via
+//! [`atrium_judicial`]. Jamais peticiona, registra ciência ou altera estado
+//! em portais.
+//!
+//! Fluxos autenticados A1/mTLS/navegador ainda pendentes de runtime externo
+//! retornam status honesto (`not_implemented_live` ou `auth_required`) com o
+//! detalhe exato do que foi validado localmente.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use atrium_judicial::cnj::{clean_cnj, is_valid_cnj};
+use atrium_judicial::datajud::{
+    alias_for_process, normalize_api_key, search_datajud_processes_at, DataJudFlowErrorKind,
+    DataJudSearchOptions, DATAJUD_API_BASE, DATAJUD_API_HOST, DATAJUD_API_KEY_ENV,
+};
+use atrium_judicial::djen::{
+    djen_query_window, fetch_djen_page, sao_paulo_date_from_unix, DjenFetchErrorKind,
+    DjenFetchOptions, DjenQuery, DJEN_DEFAULT_ENDPOINT, DJEN_OFFICIAL_HOST,
+};
+use atrium_judicial::domicilio::{
+    capture_window_from_unix, list_domicilio_communications_with_policy, DomicilioListingParams,
+    DomicilioSession, DOMICILIO_ALLOWED_API_ORIGINS, DOMICILIO_BASE_URL,
+};
+use atrium_judicial::eproc::{
+    get_eproc_portal, search_eproc_public_key_for_target, EprocSearchFailureReason,
+    EprocSearchTarget,
+};
+use atrium_judicial::http::{ConcreteHttpClient, ConcreteHttpConfig, HttpClient};
+use atrium_judicial::pje::{
+    fetch_pje_confirmed_route_with_target, get_pje_portal_by_id, parse_pje_process_rows,
+    PjeProcessRowInput,
+};
+use atrium_judicial::redact_secrets;
+use atrium_judicial::text::html_to_text;
+use atrium_security::{JudicialCredential, SecretString, BRAZILIAN_UFS, MAX_PFX_BYTES};
+use serde::{Deserialize, Serialize};
+
+use crate::judicial_vault::{mask_oab, JudicialVaultService, VaultError};
+use crate::ports::Clock;
+use crate::timefmt::format_iso8601_utc;
+
+/// Portais aceitos pela rota `POST /api/judicial/collectors/diagnose`.
+pub const DIAGNOSE_PORTALS: &[&str] = &["tjrs", "eproc", "pje", "djen", "datajud", "domicilio"];
+/// Portal eproc padrão quando o pedido não especifica `portalId`.
+pub const DEFAULT_EPROC_PORTAL_ID: &str = "tjrs-eproc-1g";
+/// Portal PJe padrão quando o pedido não especifica `portalId`.
+pub const DEFAULT_PJE_PORTAL_ID: &str = "pje-trt4-1g";
+/// Limite do corpo JSON da rota de diagnóstico (64 KiB).
+pub const DIAGNOSE_BODY_LIMIT: usize = 64 * 1024;
+
+/// Status honesto devolvido pelo diagnóstico somente leitura.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnoseStatus {
+    Ok,
+    AuthRequired,
+    CaptchaRequired,
+    RateLimited,
+    Unavailable,
+    ConfigMissing,
+    NotImplementedLive,
+}
+
+impl DiagnoseStatus {
+    /// Nome estável em `snake_case`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::AuthRequired => "auth_required",
+            Self::CaptchaRequired => "captcha_required",
+            Self::RateLimited => "rate_limited",
+            Self::Unavailable => "unavailable",
+            Self::ConfigMissing => "config_missing",
+            Self::NotImplementedLive => "not_implemented_live",
+        }
+    }
+}
+
+/// Estado individual de uma etapa do diagnóstico.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepStatus {
+    Ok,
+    Warn,
+    Error,
+    Skipped,
+}
+
+/// Etapa detalhada e sanitizada do diagnóstico.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticStep {
+    pub step: String,
+    pub status: StepStatus,
+    pub detail: String,
+}
+
+impl DiagnosticStep {
+    fn new(step: impl Into<String>, status: StepStatus, detail: impl Into<String>) -> Self {
+        Self {
+            step: step.into(),
+            status,
+            detail: detail.into(),
+        }
+    }
+}
+
+/// Resumo público e redigido da credencial resolvida do cofre.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnoseCredentialSummary {
+    pub id: String,
+    pub portal: String,
+    pub label: String,
+    pub has_certificate: bool,
+    pub has_totp: bool,
+    pub oab_masked: String,
+}
+
+impl DiagnoseCredentialSummary {
+    fn from_credential(cred: &JudicialCredential) -> Self {
+        Self {
+            id: cred.id.clone(),
+            portal: cred.portal.clone(),
+            label: cred.label.clone(),
+            has_certificate: cred.certificate.is_some(),
+            has_totp: cred.totp.is_some(),
+            oab_masked: mask_oab(&cred.oab_number, &cred.oab_uf),
+        }
+    }
+}
+
+/// Entrada de `POST /api/judicial/collectors/diagnose`.
+///
+/// `access_key` e `totp_code` são redigidos no `Debug` e limpos no `Drop`.
+#[derive(Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnoseRequest {
+    #[serde(default)]
+    pub portal: String,
+    #[serde(default, alias = "portal_id")]
+    pub portal_id: Option<String>,
+    #[serde(default, alias = "credential_id")]
+    pub credential_id: Option<String>,
+    #[serde(default, alias = "oab_number", alias = "oab")]
+    pub oab_number: Option<String>,
+    #[serde(default, alias = "oab_uf")]
+    pub oab_uf: Option<String>,
+    #[serde(default)]
+    pub cnj: Option<String>,
+    #[serde(default, alias = "access_key")]
+    pub access_key: Option<String>,
+    #[serde(default, alias = "totp_code")]
+    pub totp_code: Option<String>,
+    #[serde(default, alias = "dry_run")]
+    pub dry_run: bool,
+}
+
+impl std::fmt::Debug for DiagnoseRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DiagnoseRequest")
+            .field("portal", &self.portal)
+            .field("portal_id", &self.portal_id)
+            .field("credential_id", &self.credential_id)
+            .field("oab_present", &self.oab_number.is_some())
+            .field("oab_uf", &self.oab_uf)
+            .field("cnj_present", &self.cnj.is_some())
+            .field(
+                "access_key",
+                &self.access_key.as_ref().map(|_| "<redigido>"),
+            )
+            .field("totp_code", &self.totp_code.as_ref().map(|_| "<redigido>"))
+            .field("dry_run", &self.dry_run)
+            .finish()
+    }
+}
+
+impl Drop for DiagnoseRequest {
+    fn drop(&mut self) {
+        if let Some(value) = self.access_key.as_mut() {
+            value.clear();
+        }
+        if let Some(value) = self.totp_code.as_mut() {
+            value.clear();
+        }
+    }
+}
+
+/// Resposta JSON de `POST /api/judicial/collectors/diagnose`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnoseResponse {
+    pub ok: bool,
+    pub read_only: bool,
+    pub portal: String,
+    pub status: DiagnoseStatus,
+    pub summary: String,
+    pub checked_at: String,
+    pub items_found: usize,
+    pub credential_summary: Option<DiagnoseCredentialSummary>,
+    pub diagnostics: Vec<DiagnosticStep>,
+}
+
+/// Fábrica de cliente HTTP síncrono (recebe a allowlist de hosts do alvo).
+pub type HttpClientFactory = Arc<dyn Fn(&[String]) -> Box<dyn HttpClient> + Send + Sync>;
+
+/// Configuração de transporte e segredos de runtime para os diagnósticos.
+///
+/// Em produção, usa [`ConcreteHttpClient`] com TLS verificado, allowlist
+/// oficial dos portais e `allow_loopback_http_test = false`. Testes injetam
+/// alvos locais em `127.0.0.1` sem jamais acessar a internet.
+#[derive(Clone, Default)]
+pub struct CollectorRuntime {
+    http_factory: Option<HttpClientFactory>,
+    datajud_api_key: Option<SecretString>,
+    djen_endpoint_override: Option<String>,
+    datajud_api_base_override: Option<String>,
+    eproc_target_override: Option<EprocSearchTarget>,
+    pje_base_url_override: Option<String>,
+    domicilio_session: Option<Arc<DomicilioSession>>,
+    domicilio_base_url_override: Option<String>,
+    allow_loopback_http_test: bool,
+}
+
+impl std::fmt::Debug for CollectorRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CollectorRuntime")
+            .field("custom_http_factory", &self.http_factory.is_some())
+            .field("datajud_api_key_present", &self.datajud_api_key.is_some())
+            .field(
+                "djen_override_present",
+                &self.djen_endpoint_override.is_some(),
+            )
+            .field(
+                "datajud_override_present",
+                &self.datajud_api_base_override.is_some(),
+            )
+            .field(
+                "eproc_override_present",
+                &self.eproc_target_override.is_some(),
+            )
+            .field(
+                "pje_override_present",
+                &self.pje_base_url_override.is_some(),
+            )
+            .field(
+                "domicilio_session_present",
+                &self.domicilio_session.is_some(),
+            )
+            .field("allow_loopback_http_test", &self.allow_loopback_http_test)
+            .finish()
+    }
+}
+
+impl CollectorRuntime {
+    /// Cria o runtime de produção lendo apenas `DATAJUD_API_KEY` do ambiente
+    /// (quando presente). TLS estrito, allowlist oficial e loopback desligado.
+    pub fn from_env() -> Self {
+        let key = std::env::var(DATAJUD_API_KEY_ENV)
+            .ok()
+            .map(|raw| normalize_api_key(&raw))
+            .filter(|value| !value.is_empty())
+            .map(SecretString::new);
+        Self {
+            datajud_api_key: key,
+            ..Self::default()
+        }
+    }
+
+    /// Define a chave pública do DataJud em memória (sobrescreve o ambiente).
+    pub fn with_datajud_api_key(mut self, api_key: impl Into<String>) -> Self {
+        let normalized = normalize_api_key(&api_key.into());
+        self.datajud_api_key = (!normalized.is_empty()).then(|| SecretString::new(normalized));
+        self
+    }
+
+    /// Injeta uma fábrica customizada de `HttpClient` (útil em testes).
+    pub fn with_http_factory(mut self, factory: HttpClientFactory) -> Self {
+        self.http_factory = Some(factory);
+        self
+    }
+
+    /// Override explícito de endpoint DJEN (somente testes locais).
+    pub fn with_djen_endpoint_override(mut self, endpoint: impl Into<String>) -> Self {
+        self.djen_endpoint_override = Some(endpoint.into());
+        self
+    }
+
+    /// Override explícito da base DataJud (somente testes locais).
+    pub fn with_datajud_api_base_override(mut self, api_base: impl Into<String>) -> Self {
+        self.datajud_api_base_override = Some(api_base.into());
+        self
+    }
+
+    /// Override explícito do alvo eproc (somente testes locais).
+    pub fn with_eproc_target_override(mut self, target: EprocSearchTarget) -> Self {
+        self.eproc_target_override = Some(target);
+        self
+    }
+
+    /// Override explícito de origem do PJe (somente testes locais).
+    pub fn with_pje_base_url_override(mut self, base_url: impl Into<String>) -> Self {
+        self.pje_base_url_override = Some(base_url.into());
+        self
+    }
+
+    /// Define uma sessão em memória do Domicílio Eletrônico.
+    pub fn with_domicilio_session(
+        mut self,
+        session: DomicilioSession,
+        base_url_override: Option<String>,
+    ) -> Self {
+        self.domicilio_session = Some(Arc::new(session));
+        self.domicilio_base_url_override = base_url_override;
+        self
+    }
+
+    /// Habilita HTTP loopback (`127.0.0.1`) exclusivamente para testes
+    /// sintéticos locais.
+    pub fn with_allow_loopback_http_test(mut self, allow: bool) -> Self {
+        self.allow_loopback_http_test = allow;
+        self
+    }
+
+    fn build_client(&self, allowlist: &[String]) -> Box<dyn HttpClient> {
+        if let Some(factory) = &self.http_factory {
+            return factory(allowlist);
+        }
+        let mut config = ConcreteHttpConfig::default().with_allowlist(allowlist.iter().cloned());
+        config.connect_timeout = Duration::from_secs(8);
+        config.read_timeout = Duration::from_secs(12);
+        config.write_timeout = Duration::from_secs(8);
+        config.total_timeout = Duration::from_secs(20);
+        config.max_retries = 0;
+        if self.allow_loopback_http_test {
+            config = config.allow_loopback_http_for_tests();
+        }
+        Box::new(ConcreteHttpClient::new(config))
+    }
+}
+
+fn trimmed_opt(value: &Option<String>) -> Option<String> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+fn digits_only(value: &str) -> String {
+    value.chars().filter(char::is_ascii_digit).collect()
+}
+
+fn normalize_oab_pair_opt(
+    number: Option<&str>,
+    uf: Option<&str>,
+) -> Result<Option<(String, String)>, String> {
+    let digits = number.map(digits_only).unwrap_or_default();
+    let uf_clean = uf
+        .map(|value| value.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    if digits.is_empty() && uf_clean.is_empty() {
+        return Ok(None);
+    }
+    if digits.is_empty() || uf_clean.is_empty() {
+        return Err("Informe número e UF da OAB em conjunto.".to_string());
+    }
+    if digits.len() < 3 || digits.len() > 12 {
+        return Err("Número da OAB inválido.".to_string());
+    }
+    if !BRAZILIAN_UFS.contains(&uf_clean.as_str()) {
+        return Err("UF da OAB inválida.".to_string());
+    }
+    Ok(Some((digits, uf_clean)))
+}
+
+fn collect_known_secrets(
+    request: &DiagnoseRequest,
+    credential: Option<&JudicialCredential>,
+    runtime: &CollectorRuntime,
+) -> Vec<String> {
+    let mut secrets = Vec::new();
+    let mut push = |value: &str| {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() && !secrets.iter().any(|existing| existing == trimmed) {
+            secrets.push(trimmed.to_string());
+        }
+    };
+    if let Some(key) = request.access_key.as_deref() {
+        push(key);
+    }
+    if let Some(code) = request.totp_code.as_deref() {
+        push(code);
+    }
+    if let Some(cred) = credential {
+        if let Some(cert) = &cred.certificate {
+            push(cert.password());
+        }
+        if let Some(totp) = &cred.totp {
+            push(totp.secret_base32());
+            if let Some(uri) = totp.otpauth_uri() {
+                push(uri.expose_secret());
+            }
+        }
+    }
+    if let Some(api_key) = &runtime.datajud_api_key {
+        push(api_key.expose_secret());
+    }
+    if let Some(session) = &runtime.domicilio_session {
+        push(&session.access_token);
+        push(&session.tenant_id);
+    }
+    secrets
+}
+
+fn finalize_response(mut response: DiagnoseResponse, secrets: &[String]) -> DiagnoseResponse {
+    response.read_only = true;
+    let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    if !refs.is_empty() {
+        response.summary = redact_secrets(&response.summary, &refs);
+        for step in &mut response.diagnostics {
+            step.detail = redact_secrets(&step.detail, &refs);
+        }
+    }
+    response
+}
+
+fn make_response(
+    portal: &str,
+    checked_at: &str,
+    status: DiagnoseStatus,
+    summary: impl Into<String>,
+    items_found: usize,
+    credential_summary: Option<DiagnoseCredentialSummary>,
+    diagnostics: Vec<DiagnosticStep>,
+) -> DiagnoseResponse {
+    DiagnoseResponse {
+        ok: status == DiagnoseStatus::Ok,
+        read_only: true,
+        portal: portal.to_string(),
+        status,
+        summary: summary.into(),
+        checked_at: checked_at.to_string(),
+        items_found,
+        credential_summary,
+        diagnostics,
+    }
+}
+
+fn host_from_url(url: &str) -> Option<String> {
+    atrium_judicial::http::parse_url(url).map(|parts| parts.host)
+}
+
+fn detect_pje_captcha(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("cf-turnstile")
+        || lower.contains("challenges.cloudflare.com/turnstile")
+        || lower.contains("h-captcha")
+        || lower.contains("hcaptcha.com")
+        || lower.contains("recaptcha")
+        || lower.contains("divinfracaptcha")
+}
+
+fn detect_pje_login_page(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("sso.cloud.pje.jus.br")
+        || lower.contains("type=\"password\"")
+        || lower.contains("type='password'")
+        || lower.contains("name=\"password\"")
+        || lower.contains("kc-form-login")
+        || lower.contains("fazer login")
+        || lower.contains("iniciar sessão")
+        || lower.contains("autenticação necessária")
+}
+
+/// Executa o diagnóstico estritamente somente leitura para o portal pedido.
+pub fn run_collector_diagnose(
+    vault: Option<&JudicialVaultService>,
+    workspace_id: &str,
+    request: &DiagnoseRequest,
+    runtime: &CollectorRuntime,
+    clock: &dyn Clock,
+) -> DiagnoseResponse {
+    let now_unix = clock.now_unix();
+    let checked_at = format_iso8601_utc(now_unix);
+    let portal = request.portal.trim().to_ascii_lowercase();
+    let mut diagnostics = Vec::new();
+
+    if !DIAGNOSE_PORTALS.contains(&portal.as_str()) {
+        let secrets = collect_known_secrets(request, None, runtime);
+        diagnostics.push(DiagnosticStep::new(
+            "portal",
+            StepStatus::Error,
+            "Portal não suportado. Use tjrs, eproc, pje, djen, datajud ou domicilio.",
+        ));
+        return finalize_response(
+            make_response(
+                if portal.is_empty() {
+                    "desconhecido"
+                } else {
+                    &portal
+                },
+                &checked_at,
+                DiagnoseStatus::ConfigMissing,
+                "Portal judicial não suportado para diagnóstico.",
+                0,
+                None,
+                diagnostics,
+            ),
+            &secrets,
+        );
+    }
+
+    diagnostics.push(DiagnosticStep::new(
+        "mode",
+        StepStatus::Ok,
+        if request.dry_run {
+            "Execução somente leitura em modo dry-run (sem requisições HTTP externas)."
+        } else {
+            "Execução estritamente somente leitura (sem escrita, ciência ou peticionamento)."
+        },
+    ));
+
+    // 1. Resolução opcional da credencial no cofre (exclusivamente em memória).
+    let mut resolved_credential: Option<JudicialCredential> = None;
+    let mut credential_summary: Option<DiagnoseCredentialSummary> = None;
+    let mut totp_check_failed = false;
+
+    if let Some(credential_id) = trimmed_opt(&request.credential_id) {
+        let Some(vault_svc) = vault else {
+            let secrets = collect_known_secrets(request, None, runtime);
+            diagnostics.push(DiagnosticStep::new(
+                "credential_lookup",
+                StepStatus::Error,
+                "Cofre de credenciais indisponível (chave de criptografia ausente).",
+            ));
+            return finalize_response(
+                make_response(
+                    &portal,
+                    &checked_at,
+                    DiagnoseStatus::ConfigMissing,
+                    "Cofre judicial indisponível para carregar a credencial solicitada.",
+                    0,
+                    None,
+                    diagnostics,
+                ),
+                &secrets,
+            );
+        };
+        let cred = match vault_svc.get_credential(workspace_id, &credential_id) {
+            Ok(Some(cred)) => cred,
+            Ok(None) => {
+                let secrets = collect_known_secrets(request, None, runtime);
+                diagnostics.push(DiagnosticStep::new(
+                    "credential_lookup",
+                    StepStatus::Error,
+                    "Credencial informada não foi encontrada no cofre do workspace.",
+                ));
+                return finalize_response(
+                    make_response(
+                        &portal,
+                        &checked_at,
+                        DiagnoseStatus::ConfigMissing,
+                        "Credencial não encontrada no cofre judicial.",
+                        0,
+                        None,
+                        diagnostics,
+                    ),
+                    &secrets,
+                );
+            }
+            Err(VaultError::DecryptionFailed) => {
+                let secrets = collect_known_secrets(request, None, runtime);
+                diagnostics.push(DiagnosticStep::new(
+                    "credential_lookup",
+                    StepStatus::Error,
+                    "Não foi possível descriptografar o cofre com a chave vigente.",
+                ));
+                return finalize_response(
+                    make_response(
+                        &portal,
+                        &checked_at,
+                        DiagnoseStatus::Unavailable,
+                        "Falha ao abrir o cofre de credenciais.",
+                        0,
+                        None,
+                        diagnostics,
+                    ),
+                    &secrets,
+                );
+            }
+            Err(_) => {
+                let secrets = collect_known_secrets(request, None, runtime);
+                diagnostics.push(DiagnosticStep::new(
+                    "credential_lookup",
+                    StepStatus::Error,
+                    "Falha ao acessar o cofre de credenciais.",
+                ));
+                return finalize_response(
+                    make_response(
+                        &portal,
+                        &checked_at,
+                        DiagnoseStatus::Unavailable,
+                        "Não foi possível carregar a credencial do cofre.",
+                        0,
+                        None,
+                        diagnostics,
+                    ),
+                    &secrets,
+                );
+            }
+        };
+
+        let summary = DiagnoseCredentialSummary::from_credential(&cred);
+        diagnostics.push(DiagnosticStep::new(
+            "credential_loaded",
+            StepStatus::Ok,
+            format!(
+                "Credencial '{}' ({}) carregada do cofre em memória.",
+                cred.label, cred.portal
+            ),
+        ));
+        if !summary.oab_masked.is_empty() {
+            diagnostics.push(DiagnosticStep::new(
+                "oab",
+                StepStatus::Ok,
+                format!("OAB presente na credencial: {}.", summary.oab_masked),
+            ));
+        } else {
+            diagnostics.push(DiagnosticStep::new(
+                "oab",
+                StepStatus::Warn,
+                "Credencial sem OAB/UF cadastrada.",
+            ));
+        }
+        if let Some(cert) = &cred.certificate {
+            if !cert.pfx().is_empty() && cert.pfx().len() <= MAX_PFX_BYTES {
+                diagnostics.push(DiagnosticStep::new(
+                    "certificate_a1",
+                    StepStatus::Ok,
+                    format!(
+                        "Certificado A1/PFX presente no cofre ({} bytes). Validação criptográfica PKCS#12/mTLS depende do runtime A1.",
+                        cert.pfx().len()
+                    ),
+                ));
+            } else {
+                diagnostics.push(DiagnosticStep::new(
+                    "certificate_a1",
+                    StepStatus::Error,
+                    "Certificado A1/PFX fora do limite válido.",
+                ));
+            }
+        } else {
+            diagnostics.push(DiagnosticStep::new(
+                "certificate_a1",
+                StepStatus::Warn,
+                "Credencial sem certificado A1/PFX cadastrado.",
+            ));
+        }
+        if cred.totp.is_some() {
+            if let Some(code) = trimmed_opt(&request.totp_code) {
+                match vault_svc.check_totp_readonly(workspace_id, &cred.id, &code) {
+                    Ok(true) => diagnostics.push(DiagnosticStep::new(
+                        "totp",
+                        StepStatus::Ok,
+                        "Código TOTP válido para a janela atual (verificado sem consumir o passo).",
+                    )),
+                    Ok(false) => {
+                        totp_check_failed = true;
+                        diagnostics.push(DiagnosticStep::new(
+                            "totp",
+                            StepStatus::Error,
+                            "Código TOTP inválido ou já utilizado.",
+                        ));
+                    }
+                    Err(_) => {
+                        totp_check_failed = true;
+                        diagnostics.push(DiagnosticStep::new(
+                            "totp",
+                            StepStatus::Error,
+                            "Não foi possível validar o código TOTP.",
+                        ));
+                    }
+                }
+            } else {
+                diagnostics.push(DiagnosticStep::new(
+                    "totp",
+                    StepStatus::Ok,
+                    "Segredo TOTP presente no cofre (informe totpCode para validar um código).",
+                ));
+            }
+        } else {
+            diagnostics.push(DiagnosticStep::new(
+                "totp",
+                StepStatus::Warn,
+                "Credencial sem segredo TOTP cadastrado.",
+            ));
+        }
+
+        credential_summary = Some(summary);
+        resolved_credential = Some(cred);
+    }
+
+    let secrets = collect_known_secrets(request, resolved_credential.as_ref(), runtime);
+
+    if totp_check_failed {
+        return finalize_response(
+            make_response(
+                &portal,
+                &checked_at,
+                DiagnoseStatus::AuthRequired,
+                "Código TOTP inválido ou já utilizado; nenhuma consulta autenticada foi enviada.",
+                0,
+                credential_summary,
+                diagnostics,
+            ),
+            &secrets,
+        );
+    }
+
+    let effective_oab_number = trimmed_opt(&request.oab_number).or_else(|| {
+        resolved_credential
+            .as_ref()
+            .filter(|cred| !cred.oab_number.is_empty())
+            .map(|cred| cred.oab_number.clone())
+    });
+    let effective_oab_uf = trimmed_opt(&request.oab_uf).or_else(|| {
+        resolved_credential
+            .as_ref()
+            .filter(|cred| !cred.oab_uf.is_empty())
+            .map(|cred| cred.oab_uf.clone())
+    });
+    let cnj_raw = trimmed_opt(&request.cnj);
+    let access_key = trimmed_opt(&request.access_key);
+
+    let response = match portal.as_str() {
+        "djen" => diagnose_djen(
+            now_unix,
+            &checked_at,
+            effective_oab_number.as_deref(),
+            effective_oab_uf.as_deref(),
+            cnj_raw.as_deref(),
+            request.dry_run,
+            runtime,
+            credential_summary,
+            diagnostics,
+        ),
+        "datajud" => diagnose_datajud(
+            &checked_at,
+            cnj_raw.as_deref(),
+            request.dry_run,
+            runtime,
+            credential_summary,
+            diagnostics,
+        ),
+        "eproc" | "tjrs" => diagnose_eproc_or_tjrs(
+            &portal,
+            &checked_at,
+            request.portal_id.as_deref(),
+            cnj_raw.as_deref(),
+            access_key.as_deref(),
+            resolved_credential.as_ref(),
+            request.dry_run,
+            runtime,
+            credential_summary,
+            diagnostics,
+        ),
+        "pje" => diagnose_pje(
+            &checked_at,
+            request.portal_id.as_deref(),
+            resolved_credential.as_ref(),
+            request.dry_run,
+            runtime,
+            credential_summary,
+            diagnostics,
+        ),
+        "domicilio" => diagnose_domicilio(
+            now_unix,
+            &checked_at,
+            resolved_credential.as_ref(),
+            request.dry_run,
+            runtime,
+            credential_summary,
+            diagnostics,
+        ),
+        _ => make_response(
+            &portal,
+            &checked_at,
+            DiagnoseStatus::ConfigMissing,
+            "Portal não suportado.",
+            0,
+            credential_summary,
+            diagnostics,
+        ),
+    };
+
+    finalize_response(response, &secrets)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diagnose_djen(
+    now_unix: i64,
+    checked_at: &str,
+    oab_number: Option<&str>,
+    oab_uf: Option<&str>,
+    cnj_raw: Option<&str>,
+    dry_run: bool,
+    runtime: &CollectorRuntime,
+    credential_summary: Option<DiagnoseCredentialSummary>,
+    mut diagnostics: Vec<DiagnosticStep>,
+) -> DiagnoseResponse {
+    let today = sao_paulo_date_from_unix(now_unix);
+    let window = djen_query_window(today, Some(7), None);
+
+    let query = if let Some(cnj) = cnj_raw {
+        let digits = clean_cnj(cnj);
+        if digits.len() != 20 || !is_valid_cnj(&digits) {
+            diagnostics.push(DiagnosticStep::new(
+                "parameters",
+                StepStatus::Error,
+                "Número de processo (CNJ) inválido para consulta no DJEN.",
+            ));
+            return make_response(
+                "djen",
+                checked_at,
+                DiagnoseStatus::ConfigMissing,
+                "Informe um CNJ válido (20 dígitos) ou par OAB/UF para diagnosticar o DJEN.",
+                0,
+                credential_summary,
+                diagnostics,
+            );
+        }
+        diagnostics.push(DiagnosticStep::new(
+            "parameters",
+            StepStatus::Ok,
+            format!(
+                "Consulta por CNJ preparada (janela {} a {}).",
+                window.start, window.end
+            ),
+        ));
+        DjenQuery::by_process(&digits, &window.start, &window.end)
+    } else {
+        match normalize_oab_pair_opt(oab_number, oab_uf) {
+            Ok(Some((num, uf))) => {
+                let masked = mask_oab(&num, &uf);
+                diagnostics.push(DiagnosticStep::new(
+                    "parameters",
+                    StepStatus::Ok,
+                    format!(
+                        "Consulta por {masked} preparada (janela {} a {}).",
+                        window.start, window.end
+                    ),
+                ));
+                DjenQuery::by_oab(&num, &uf, &window.start, &window.end)
+            }
+            Ok(None) => {
+                diagnostics.push(DiagnosticStep::new(
+                    "parameters",
+                    StepStatus::Error,
+                    "Informe OAB/UF, credentialId com OAB ou CNJ para consultar o DJEN.",
+                ));
+                return make_response(
+                    "djen",
+                    checked_at,
+                    DiagnoseStatus::ConfigMissing,
+                    "Parâmetros insuficientes para consultar o DJEN.",
+                    0,
+                    credential_summary,
+                    diagnostics,
+                );
+            }
+            Err(message) => {
+                diagnostics.push(DiagnosticStep::new(
+                    "parameters",
+                    StepStatus::Error,
+                    message,
+                ));
+                return make_response(
+                    "djen",
+                    checked_at,
+                    DiagnoseStatus::ConfigMissing,
+                    "OAB/UF inválida para consulta no DJEN.",
+                    0,
+                    credential_summary,
+                    diagnostics,
+                );
+            }
+        }
+    };
+
+    if dry_run {
+        diagnostics.push(DiagnosticStep::new(
+            "network",
+            StepStatus::Skipped,
+            "Modo dry-run: nenhuma requisição HTTP enviada ao DJEN.",
+        ));
+        return make_response(
+            "djen",
+            checked_at,
+            DiagnoseStatus::Ok,
+            "Pré-validação local do DJEN concluída (dry-run).",
+            0,
+            credential_summary,
+            diagnostics,
+        );
+    }
+
+    let endpoint = runtime
+        .djen_endpoint_override
+        .as_deref()
+        .unwrap_or(DJEN_DEFAULT_ENDPOINT);
+    let allowlist = match host_from_url(endpoint) {
+        Some(host) => vec![host],
+        None => vec![DJEN_OFFICIAL_HOST.to_string()],
+    };
+    let client = runtime.build_client(&allowlist);
+    let options = DjenFetchOptions {
+        max_attempts: 1,
+        retry_base_delay_ms: 0,
+        retry_max_delay_ms: 0,
+        min_retry_after_ms: 0,
+        allow_loopback_http_test: runtime.allow_loopback_http_test,
+    };
+
+    match fetch_djen_page(
+        client.as_ref(),
+        runtime.djen_endpoint_override.as_deref(),
+        &query,
+        1,
+        10,
+        &options,
+    ) {
+        Ok(outcome) => {
+            let count = outcome.page.items.len();
+            diagnostics.push(DiagnosticStep::new(
+                "djen_fetch",
+                StepStatus::Ok,
+                format!(
+                    "DJEN respondeu HTTP {} ({count} item(ns) válido(s), {} ignorado(s)).",
+                    outcome.status_code, outcome.page.skipped_invalid
+                ),
+            ));
+            make_response(
+                "djen",
+                checked_at,
+                DiagnoseStatus::Ok,
+                format!("Diagnóstico DJEN concluído: {count} comunicação(ões) encontrada(s)."),
+                count,
+                credential_summary,
+                diagnostics,
+            )
+        }
+        Err(error) => {
+            let status = match error.kind {
+                DjenFetchErrorKind::RateLimited => DiagnoseStatus::RateLimited,
+                DjenFetchErrorKind::InvalidRequest => DiagnoseStatus::ConfigMissing,
+                _ => DiagnoseStatus::Unavailable,
+            };
+            diagnostics.push(DiagnosticStep::new(
+                "djen_fetch",
+                StepStatus::Error,
+                error.message,
+            ));
+            make_response(
+                "djen",
+                checked_at,
+                status,
+                "Consulta somente leitura ao DJEN não pôde ser concluída.",
+                0,
+                credential_summary,
+                diagnostics,
+            )
+        }
+    }
+}
+
+fn diagnose_datajud(
+    checked_at: &str,
+    cnj_raw: Option<&str>,
+    dry_run: bool,
+    runtime: &CollectorRuntime,
+    credential_summary: Option<DiagnoseCredentialSummary>,
+    mut diagnostics: Vec<DiagnosticStep>,
+) -> DiagnoseResponse {
+    let api_key = runtime
+        .datajud_api_key
+        .as_ref()
+        .map(SecretString::expose_secret)
+        .filter(|value| !value.is_empty());
+
+    if api_key.is_some() {
+        diagnostics.push(DiagnosticStep::new(
+            "api_key",
+            StepStatus::Ok,
+            format!("{DATAJUD_API_KEY_ENV} configurada no ambiente (valor oculto)."),
+        ));
+    } else {
+        diagnostics.push(DiagnosticStep::new(
+            "api_key",
+            StepStatus::Error,
+            format!("{DATAJUD_API_KEY_ENV} ausente no ambiente do servidor."),
+        ));
+    }
+
+    let Some(cnj) = cnj_raw else {
+        diagnostics.push(DiagnosticStep::new(
+            "parameters",
+            StepStatus::Error,
+            "Informe um número de processo (CNJ) para diagnosticar o DataJud.",
+        ));
+        return make_response(
+            "datajud",
+            checked_at,
+            DiagnoseStatus::ConfigMissing,
+            "CNJ ausente para consulta ao DataJud.",
+            0,
+            credential_summary,
+            diagnostics,
+        );
+    };
+    let digits = clean_cnj(cnj);
+    if digits.len() != 20 || !is_valid_cnj(&digits) {
+        diagnostics.push(DiagnosticStep::new(
+            "parameters",
+            StepStatus::Error,
+            "Número de processo (CNJ) inválido.",
+        ));
+        return make_response(
+            "datajud",
+            checked_at,
+            DiagnoseStatus::ConfigMissing,
+            "CNJ inválido para consulta ao DataJud.",
+            0,
+            credential_summary,
+            diagnostics,
+        );
+    }
+    let Some(alias) = alias_for_process(&digits) else {
+        diagnostics.push(DiagnosticStep::new(
+            "parameters",
+            StepStatus::Error,
+            "Segmento/tribunal do CNJ não possui índice público no DataJud.",
+        ));
+        return make_response(
+            "datajud",
+            checked_at,
+            DiagnoseStatus::ConfigMissing,
+            "Tribunal sem índice público suportado no DataJud.",
+            0,
+            credential_summary,
+            diagnostics,
+        );
+    };
+    diagnostics.push(DiagnosticStep::new(
+        "parameters",
+        StepStatus::Ok,
+        format!("Alias público resolvido para o CNJ: {alias}."),
+    ));
+
+    let Some(api_key) = api_key else {
+        return make_response(
+            "datajud",
+            checked_at,
+            DiagnoseStatus::ConfigMissing,
+            format!("Configure {DATAJUD_API_KEY_ENV} para executar consultas no DataJud."),
+            0,
+            credential_summary,
+            diagnostics,
+        );
+    };
+
+    if dry_run {
+        diagnostics.push(DiagnosticStep::new(
+            "network",
+            StepStatus::Skipped,
+            "Modo dry-run: nenhuma requisição HTTP enviada ao DataJud.",
+        ));
+        return make_response(
+            "datajud",
+            checked_at,
+            DiagnoseStatus::Ok,
+            "Pré-validação local do DataJud concluída (dry-run).",
+            0,
+            credential_summary,
+            diagnostics,
+        );
+    }
+
+    let api_base = runtime
+        .datajud_api_base_override
+        .as_deref()
+        .unwrap_or(DATAJUD_API_BASE);
+    let allowlist = match host_from_url(api_base) {
+        Some(host) => vec![host],
+        None => vec![DATAJUD_API_HOST.to_string()],
+    };
+    let client = runtime.build_client(&allowlist);
+    let options = DataJudSearchOptions {
+        max_attempts: 1,
+        retry_base_delay_ms: 0,
+        retry_max_delay_ms: 0,
+        min_retry_after_ms: 0,
+        size: Some(5),
+        from: None,
+    };
+    match search_datajud_processes_at(
+        client.as_ref(),
+        api_base,
+        &alias,
+        &[digits],
+        api_key,
+        &options,
+    ) {
+        Ok(outcome) => {
+            let count = outcome.result.hits.len();
+            diagnostics.push(DiagnosticStep::new(
+                "datajud_search",
+                StepStatus::Ok,
+                format!(
+                    "DataJud ({}) respondeu HTTP {} ({count} processo(s) público(s), {} restrito(s) omitido(s)).",
+                    outcome.alias, outcome.status_code, outcome.result.restricted
+                ),
+            ));
+            make_response(
+                "datajud",
+                checked_at,
+                DiagnoseStatus::Ok,
+                format!("Diagnóstico DataJud concluído: {count} resultado(s) público(s)."),
+                count,
+                credential_summary,
+                diagnostics,
+            )
+        }
+        Err(error) => {
+            let status = match error.kind {
+                DataJudFlowErrorKind::Forbidden => DiagnoseStatus::AuthRequired,
+                DataJudFlowErrorKind::RateLimited => DiagnoseStatus::RateLimited,
+                DataJudFlowErrorKind::InvalidRequest | DataJudFlowErrorKind::NotAuthenticated => {
+                    DiagnoseStatus::ConfigMissing
+                }
+                _ => DiagnoseStatus::Unavailable,
+            };
+            diagnostics.push(DiagnosticStep::new(
+                "datajud_search",
+                StepStatus::Error,
+                error.message,
+            ));
+            make_response(
+                "datajud",
+                checked_at,
+                status,
+                "Consulta somente leitura ao DataJud não pôde ser concluída.",
+                0,
+                credential_summary,
+                diagnostics,
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diagnose_eproc_or_tjrs(
+    portal: &str,
+    checked_at: &str,
+    portal_id_opt: Option<&str>,
+    cnj_raw: Option<&str>,
+    access_key: Option<&str>,
+    credential: Option<&JudicialCredential>,
+    dry_run: bool,
+    runtime: &CollectorRuntime,
+    credential_summary: Option<DiagnoseCredentialSummary>,
+    mut diagnostics: Vec<DiagnosticStep>,
+) -> DiagnoseResponse {
+    let target = if let Some(override_target) = &runtime.eproc_target_override {
+        diagnostics.push(DiagnosticStep::new(
+            "portal_registry",
+            StepStatus::Ok,
+            format!(
+                "Alvo local configurado para diagnóstico: {}.",
+                override_target.id
+            ),
+        ));
+        override_target.clone()
+    } else {
+        let requested_id = portal_id_opt
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .unwrap_or(DEFAULT_EPROC_PORTAL_ID);
+        let Some(entry) = get_eproc_portal(requested_id) else {
+            diagnostics.push(DiagnosticStep::new(
+                "portal_registry",
+                StepStatus::Error,
+                "Identificador de portal eproc desconhecido no registro.",
+            ));
+            return make_response(
+                portal,
+                checked_at,
+                DiagnoseStatus::ConfigMissing,
+                "Portal eproc desconhecido.",
+                0,
+                credential_summary,
+                diagnostics,
+            );
+        };
+        diagnostics.push(DiagnosticStep::new(
+            "portal_registry",
+            StepStatus::Ok,
+            format!(
+                "Portal {} ({}) registrado; captcha público: {}; verificação ao vivo prévia: {}.",
+                entry.id,
+                entry.court,
+                entry.public_captcha,
+                if entry.live_sync_verified {
+                    "sim"
+                } else {
+                    "não"
+                }
+            ),
+        ));
+        EprocSearchTarget::from(entry)
+    };
+
+    match (cnj_raw, access_key) {
+        (Some(cnj), Some(key)) => {
+            let digits = clean_cnj(cnj);
+            if digits.len() != 20 || !is_valid_cnj(&digits) {
+                diagnostics.push(DiagnosticStep::new(
+                    "parameters",
+                    StepStatus::Error,
+                    "Número de processo (CNJ) inválido para consulta pública no eproc.",
+                ));
+                return make_response(
+                    portal,
+                    checked_at,
+                    DiagnoseStatus::ConfigMissing,
+                    "CNJ inválido para consulta pública por chave.",
+                    0,
+                    credential_summary,
+                    diagnostics,
+                );
+            }
+            diagnostics.push(DiagnosticStep::new(
+                "parameters",
+                StepStatus::Ok,
+                "CNJ válido e chave de acesso recebida apenas em memória (valor oculto).",
+            ));
+            if dry_run {
+                diagnostics.push(DiagnosticStep::new(
+                    "network",
+                    StepStatus::Skipped,
+                    "Modo dry-run: nenhuma requisição HTTP enviada ao eproc.",
+                ));
+                return make_response(
+                    portal,
+                    checked_at,
+                    DiagnoseStatus::Ok,
+                    "Pré-validação local da consulta pública por chave concluída (dry-run).",
+                    0,
+                    credential_summary,
+                    diagnostics,
+                );
+            }
+            let allowlist: Vec<String> = target.allowlist().into_iter().collect();
+            let client = runtime.build_client(&allowlist);
+            match search_eproc_public_key_for_target(
+                client.as_ref(),
+                &target,
+                &digits,
+                key,
+                checked_at,
+            ) {
+                Ok(result) => {
+                    diagnostics.push(DiagnosticStep::new(
+                        "eproc_public_search",
+                        StepStatus::Ok,
+                        format!(
+                            "Consulta pública concluída em {} ({} movimento(s), {} parte(s), {} documento(s)).",
+                            result.portal_id,
+                            result.movements.len(),
+                            result.parties.len(),
+                            result.documents.len()
+                        ),
+                    ));
+                    make_response(
+                        portal,
+                        checked_at,
+                        DiagnoseStatus::Ok,
+                        "Consulta pública somente leitura por chave concluída.",
+                        1,
+                        credential_summary,
+                        diagnostics,
+                    )
+                }
+                Err(failure) => {
+                    let status = match failure.reason {
+                        EprocSearchFailureReason::CaptchaRequired
+                        | EprocSearchFailureReason::HumanRequired => {
+                            DiagnoseStatus::CaptchaRequired
+                        }
+                        EprocSearchFailureReason::AuthRequired
+                        | EprocSearchFailureReason::KeyInvalid
+                        | EprocSearchFailureReason::KeyExpired => DiagnoseStatus::AuthRequired,
+                        EprocSearchFailureReason::RateLimited => DiagnoseStatus::RateLimited,
+                        _ => DiagnoseStatus::Unavailable,
+                    };
+                    diagnostics.push(DiagnosticStep::new(
+                        "eproc_public_search",
+                        StepStatus::Error,
+                        failure.error,
+                    ));
+                    make_response(
+                        portal,
+                        checked_at,
+                        status,
+                        "Consulta pública por chave não pôde ser concluída.",
+                        0,
+                        credential_summary,
+                        diagnostics,
+                    )
+                }
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            diagnostics.push(DiagnosticStep::new(
+                "parameters",
+                StepStatus::Warn,
+                "Para consulta pública no eproc informe CNJ e accessKey em conjunto.",
+            ));
+            make_response(
+                portal,
+                checked_at,
+                DiagnoseStatus::ConfigMissing,
+                "Informe CNJ e chave de acesso juntos para consulta pública, ou use credentialId para validar pré-requisitos A1/TOTP.",
+                0,
+                credential_summary,
+                diagnostics,
+            )
+        }
+        (None, None) => {
+            if credential.is_some() {
+                diagnostics.push(DiagnosticStep::new(
+                    "authenticated_a1",
+                    StepStatus::Skipped,
+                    "Login autenticado A1/mTLS/navegador ainda não está ativo neste servidor Rust; apenas os pré-requisitos do cofre (OAB, PFX, TOTP) foram validados.",
+                ));
+                make_response(
+                    portal,
+                    checked_at,
+                    DiagnoseStatus::NotImplementedLive,
+                    "Pré-requisitos validados no cofre; coleta autenticada A1/mTLS ainda não está disponível ao vivo neste runtime.",
+                    0,
+                    credential_summary,
+                    diagnostics,
+                )
+            } else {
+                diagnostics.push(DiagnosticStep::new(
+                    "parameters",
+                    StepStatus::Warn,
+                    "Nenhum credentialId nem par CNJ + accessKey foi informado.",
+                ));
+                make_response(
+                    portal,
+                    checked_at,
+                    DiagnoseStatus::ConfigMissing,
+                    "Informe credentialId para validar o cofre ou CNJ + accessKey para consulta pública.",
+                    0,
+                    credential_summary,
+                    diagnostics,
+                )
+            }
+        }
+    }
+}
+
+fn diagnose_pje(
+    checked_at: &str,
+    portal_id_opt: Option<&str>,
+    _credential: Option<&JudicialCredential>,
+    dry_run: bool,
+    runtime: &CollectorRuntime,
+    credential_summary: Option<DiagnoseCredentialSummary>,
+    mut diagnostics: Vec<DiagnosticStep>,
+) -> DiagnoseResponse {
+    let requested_id = portal_id_opt
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or(DEFAULT_PJE_PORTAL_ID);
+    let Some(portal) = get_pje_portal_by_id(requested_id) else {
+        diagnostics.push(DiagnosticStep::new(
+            "portal_registry",
+            StepStatus::Error,
+            "Portal PJe não consta nas rotas confirmadas.",
+        ));
+        return make_response(
+            "pje",
+            checked_at,
+            DiagnoseStatus::ConfigMissing,
+            "Portal PJe sem rota confirmada no registro.",
+            0,
+            credential_summary,
+            diagnostics,
+        );
+    };
+    diagnostics.push(DiagnosticStep::new(
+        "portal_registry",
+        StepStatus::Ok,
+        format!(
+            "Portal PJe {} ({}) encontrado com rota de leitura confirmada.",
+            portal.id, portal.court
+        ),
+    ));
+
+    if dry_run {
+        diagnostics.push(DiagnosticStep::new(
+            "network",
+            StepStatus::Skipped,
+            "Modo dry-run: nenhuma requisição HTTP enviada ao PJe.",
+        ));
+        diagnostics.push(DiagnosticStep::new(
+            "authenticated_a1",
+            StepStatus::Warn,
+            "Login autenticado PJe (A1/PJeOffice/navegador/JSF) ainda não está ativo neste runtime.",
+        ));
+        return make_response(
+            "pje",
+            checked_at,
+            DiagnoseStatus::NotImplementedLive,
+            "Rota PJe confirmada e pré-requisitos locais validados; login autenticado A1/PJeOffice ainda não está ativo.",
+            0,
+            credential_summary,
+            diagnostics,
+        );
+    }
+
+    let allow_host = runtime
+        .pje_base_url_override
+        .as_deref()
+        .and_then(host_from_url)
+        .or_else(|| host_from_url(portal.url))
+        .unwrap_or_else(|| "pje.trt4.jus.br".to_string());
+    let client = runtime.build_client(&[allow_host]);
+
+    match fetch_pje_confirmed_route_with_target(
+        client.as_ref(),
+        portal,
+        "panel",
+        runtime.pje_base_url_override.as_deref(),
+        runtime.allow_loopback_http_test,
+    ) {
+        Ok(response) => {
+            if response.status == 401 || response.status == 403 {
+                diagnostics.push(DiagnosticStep::new(
+                    "pje_fetch",
+                    StepStatus::Warn,
+                    format!("Rota PJe exigiu autenticação (HTTP {}).", response.status),
+                ));
+                return make_response(
+                    "pje",
+                    checked_at,
+                    DiagnoseStatus::AuthRequired,
+                    "O portal PJe exigiu sessão autenticada (A1/SSO ainda pendente).",
+                    0,
+                    credential_summary,
+                    diagnostics,
+                );
+            }
+            if response.status == 429 {
+                diagnostics.push(DiagnosticStep::new(
+                    "pje_fetch",
+                    StepStatus::Warn,
+                    "Portal PJe limitou requisições (HTTP 429).",
+                ));
+                return make_response(
+                    "pje",
+                    checked_at,
+                    DiagnoseStatus::RateLimited,
+                    "Limite temporário atingido no portal PJe.",
+                    0,
+                    credential_summary,
+                    diagnostics,
+                );
+            }
+            if !response.is_success() {
+                diagnostics.push(DiagnosticStep::new(
+                    "pje_fetch",
+                    StepStatus::Error,
+                    format!("Rota confirmada do PJe respondeu HTTP {}.", response.status),
+                ));
+                return make_response(
+                    "pje",
+                    checked_at,
+                    DiagnoseStatus::Unavailable,
+                    "Rota somente leitura do PJe indisponível no momento.",
+                    0,
+                    credential_summary,
+                    diagnostics,
+                );
+            }
+            if detect_pje_captcha(&response.body) {
+                diagnostics.push(DiagnosticStep::new(
+                    "pje_fetch",
+                    StepStatus::Warn,
+                    "Desafio CAPTCHA detectado na rota do PJe; nada foi contornado.",
+                ));
+                return make_response(
+                    "pje",
+                    checked_at,
+                    DiagnoseStatus::CaptchaRequired,
+                    "Portal PJe exigiu verificação humana (CAPTCHA).",
+                    0,
+                    credential_summary,
+                    diagnostics,
+                );
+            }
+            if detect_pje_login_page(&response.body) {
+                diagnostics.push(DiagnosticStep::new(
+                    "pje_fetch",
+                    StepStatus::Warn,
+                    "Portal PJe redirecionou para página de autenticação (SSO/senha); login A1/PJeOffice ainda não está ativo.",
+                ));
+                return make_response(
+                    "pje",
+                    checked_at,
+                    DiagnoseStatus::AuthRequired,
+                    "O portal PJe exigiu autenticação para acessar o painel.",
+                    0,
+                    credential_summary,
+                    diagnostics,
+                );
+            }
+            let text = html_to_text(&response.body);
+            let rows: Vec<PjeProcessRowInput> = text
+                .lines()
+                .enumerate()
+                .map(|(index, line)| PjeProcessRowInput {
+                    id: format!("row-{index}"),
+                    text: line.to_string(),
+                })
+                .collect();
+            let count = parse_pje_process_rows(&rows).len();
+            diagnostics.push(DiagnosticStep::new(
+                "pje_fetch",
+                StepStatus::Ok,
+                format!(
+                    "Rota confirmada do PJe respondeu HTTP {} ({count} processo(s) identificado(s) na listagem).",
+                    response.status
+                ),
+            ));
+            make_response(
+                "pje",
+                checked_at,
+                DiagnoseStatus::Ok,
+                format!("Diagnóstico somente leitura do PJe concluído ({count} processo(s))."),
+                count,
+                credential_summary,
+                diagnostics,
+            )
+        }
+        Err(error) => {
+            let status = match error.status_code {
+                Some(401 | 403) => DiagnoseStatus::AuthRequired,
+                Some(429) => DiagnoseStatus::RateLimited,
+                _ => match error.code.as_str() {
+                    "PJE-ROUTE-NOT-CONFIRMED" => DiagnoseStatus::ConfigMissing,
+                    _ => DiagnoseStatus::Unavailable,
+                },
+            };
+            diagnostics.push(DiagnosticStep::new(
+                "pje_fetch",
+                StepStatus::Error,
+                error.message,
+            ));
+            make_response(
+                "pje",
+                checked_at,
+                status,
+                "Consulta somente leitura ao PJe não pôde ser concluída.",
+                0,
+                credential_summary,
+                diagnostics,
+            )
+        }
+    }
+}
+
+fn diagnose_domicilio(
+    now_unix: i64,
+    checked_at: &str,
+    _credential: Option<&JudicialCredential>,
+    dry_run: bool,
+    runtime: &CollectorRuntime,
+    credential_summary: Option<DiagnoseCredentialSummary>,
+    mut diagnostics: Vec<DiagnosticStep>,
+) -> DiagnoseResponse {
+    let Some(session) = &runtime.domicilio_session else {
+        diagnostics.push(DiagnosticStep::new(
+            "session",
+            StepStatus::Warn,
+            "Sessão em memória (Bearer + tenantId) do Domicílio Eletrônico ausente; login A1/PDPJ autenticado ainda não está ativo neste runtime.",
+        ));
+        return make_response(
+            "domicilio",
+            checked_at,
+            DiagnoseStatus::AuthRequired,
+            "Sessão autenticada do Domicílio Eletrônico não está disponível em memória.",
+            0,
+            credential_summary,
+            diagnostics,
+        );
+    };
+
+    diagnostics.push(DiagnosticStep::new(
+        "session",
+        StepStatus::Ok,
+        "Sessão em memória do Domicílio Eletrônico presente (valores ocultos).",
+    ));
+
+    if dry_run {
+        diagnostics.push(DiagnosticStep::new(
+            "network",
+            StepStatus::Skipped,
+            "Modo dry-run: nenhuma requisição HTTP enviada ao Domicílio Eletrônico.",
+        ));
+        return make_response(
+            "domicilio",
+            checked_at,
+            DiagnoseStatus::Ok,
+            "Pré-validação local do Domicílio Eletrônico concluída (dry-run).",
+            0,
+            credential_summary,
+            diagnostics,
+        );
+    }
+
+    let window = capture_window_from_unix(now_unix, true);
+    let params = DomicilioListingParams::for_window(&window.data_inicio, &window.data_fim, 0);
+    let base_url = runtime
+        .domicilio_base_url_override
+        .as_deref()
+        .unwrap_or(DOMICILIO_BASE_URL);
+    let allowed_origins: Vec<String> = match &runtime.domicilio_base_url_override {
+        Some(custom) => atrium_judicial::http::parse_url(custom)
+            .map(|parts| vec![parts.origin()])
+            .unwrap_or_default(),
+        None => DOMICILIO_ALLOWED_API_ORIGINS
+            .iter()
+            .map(|origin| (*origin).to_string())
+            .collect(),
+    };
+    let allowlist: Vec<String> = allowed_origins
+        .iter()
+        .filter_map(|origin| host_from_url(origin))
+        .collect();
+    let client = runtime.build_client(&allowlist);
+
+    match list_domicilio_communications_with_policy(
+        client.as_ref(),
+        base_url,
+        session.as_ref(),
+        &params,
+        1,
+        &allowed_origins,
+        runtime.allow_loopback_http_test,
+    ) {
+        Ok(result) => {
+            let count = result.items.len();
+            diagnostics.push(DiagnosticStep::new(
+                "domicilio_list",
+                StepStatus::Ok,
+                format!(
+                    "Listagem somente leitura concluída ({} a {}, {count} comunicação(ões)).",
+                    result.data_inicio, result.data_fim
+                ),
+            ));
+            make_response(
+                "domicilio",
+                checked_at,
+                DiagnoseStatus::Ok,
+                format!("Diagnóstico do Domicílio Eletrônico concluído ({count} item(ns))."),
+                count,
+                credential_summary,
+                diagnostics,
+            )
+        }
+        Err(error) => {
+            let status = match error.code.as_str() {
+                "DOMICILIO_UNAUTHORIZED"
+                | "DOMICILIO_FORBIDDEN"
+                | "DOMICILIO_NOT_AUTHENTICATED" => DiagnoseStatus::AuthRequired,
+                "DOMICILIO_RATE_LIMITED" => DiagnoseStatus::RateLimited,
+                "DOMICILIO_WINDOW_INVALID" | "DOMICILIO_WINDOW_EXCEEDED" => {
+                    DiagnoseStatus::ConfigMissing
+                }
+                _ => DiagnoseStatus::Unavailable,
+            };
+            diagnostics.push(DiagnosticStep::new(
+                "domicilio_list",
+                StepStatus::Error,
+                error.message,
+            ));
+            make_response(
+                "domicilio",
+                checked_at,
+                status,
+                "Consulta somente leitura ao Domicílio Eletrônico não pôde ser concluída.",
+                0,
+                credential_summary,
+                diagnostics,
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ports::SystemClock;
+
+    #[test]
+    fn request_debug_redige_segredos() {
+        let request = DiagnoseRequest {
+            portal: "eproc".to_string(),
+            portal_id: None,
+            credential_id: None,
+            oab_number: None,
+            oab_uf: None,
+            cnj: Some("5000001-79.2026.8.21.0016".to_string()),
+            access_key: Some("CHAVE-SUPER-SECRETA".to_string()),
+            totp_code: Some("123456".to_string()),
+            dry_run: true,
+        };
+        let debug = format!("{request:?}");
+        assert!(!debug.contains("CHAVE-SUPER-SECRETA"));
+        assert!(!debug.contains("123456"));
+        assert!(debug.contains("<redigido>"));
+    }
+
+    #[test]
+    fn dry_run_de_portal_invalido_e_tjrs_sem_credencial() {
+        let runtime = CollectorRuntime::default();
+        let clock = SystemClock;
+        let bad_req = DiagnoseRequest {
+            portal: "inexistente".to_string(),
+            dry_run: true,
+            portal_id: None,
+            credential_id: None,
+            oab_number: None,
+            oab_uf: None,
+            cnj: None,
+            access_key: None,
+            totp_code: None,
+        };
+        let bad = run_collector_diagnose(None, "ws-default", &bad_req, &runtime, &clock);
+        assert!(!bad.ok);
+        assert!(bad.read_only);
+        assert_eq!(bad.status, DiagnoseStatus::ConfigMissing);
+
+        let tjrs_req = DiagnoseRequest {
+            portal: "tjrs".to_string(),
+            dry_run: true,
+            portal_id: None,
+            credential_id: None,
+            oab_number: None,
+            oab_uf: None,
+            cnj: None,
+            access_key: None,
+            totp_code: None,
+        };
+        let tjrs = run_collector_diagnose(None, "ws-default", &tjrs_req, &runtime, &clock);
+        assert!(!tjrs.ok);
+        assert!(tjrs.read_only);
+        assert_eq!(tjrs.status, DiagnoseStatus::ConfigMissing);
+    }
+}

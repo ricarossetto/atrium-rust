@@ -266,6 +266,7 @@ name = "atrium-server"
 version = "0.1.0"
 dependencies = [
  "atrium-core",
+ "atrium-judicial",
  "atrium-security",
  "atrium-storage",
  "axum",

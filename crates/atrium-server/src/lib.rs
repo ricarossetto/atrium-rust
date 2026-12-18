@@ -22,6 +22,8 @@
 pub mod app;
 pub mod config;
 pub mod error;
+pub mod judicial_diagnose;
+pub mod judicial_vault;
 pub mod ops;
 pub mod ports;
 pub mod reference;
@@ -32,16 +34,26 @@ pub mod timefmt;
 pub mod validator;
 
 pub use app::{
-    build_router, build_router_with_ports, serve, AppState, BuildError, ServeError,
-    API_CONTRACT_VERSION, API_STABILITY,
+    build_router, build_router_with_ports, build_router_with_ports_and_judicial, serve, AppState,
+    BuildError, ServeError, API_CONTRACT_VERSION, API_STABILITY,
 };
 pub use atrium_security::EncryptionKey;
-pub use atrium_storage::{WorkspaceLock, APP_STATE_FILE_NAME};
+pub use atrium_storage::{WorkspaceLock, APP_STATE_FILE_NAME, DEFAULT_WORKSPACE_ID};
 pub use config::{
     default_data_dir, default_static_dir, encryption_key_from_env, ConfigError, SecretText,
     ServerConfig,
 };
 pub use error::ApiError;
+pub use judicial_diagnose::{
+    run_collector_diagnose, CollectorRuntime, DiagnoseCredentialSummary, DiagnoseRequest,
+    DiagnoseResponse, DiagnoseStatus, DiagnosticStep, StepStatus, DIAGNOSE_PORTALS,
+};
+pub use judicial_vault::{
+    mask_oab, vault_audit_path, vault_file_path, vault_totp_state_path, workspace_vault_dir,
+    JudicialVaultService, PublicCredentialMetadata, UpsertCredentialInput, VaultAuditEntry,
+    VaultError, CREDENTIALS_BODY_LIMIT, DEFAULT_MAX_VAULT_ENVELOPE_BYTES, MAX_ENVELOPE_BYTES,
+    VAULT_AUDIT_FILE_NAME, VAULT_FILE_NAME, VAULT_TOTP_STATE_FILE_NAME,
+};
 pub use ports::{
     AuthStatus, AuthUser, LoginOutcome, SessionInfo, SetupInput, StateEnvelope, StateRepository,
     StateValidator, SystemClock, SCHEMA_VERSION, STATE_FILE_NAME,
