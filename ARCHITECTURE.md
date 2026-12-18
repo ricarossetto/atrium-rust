@@ -50,6 +50,7 @@ Este documento descreve as fronteiras entre crates e os invariantes que todo por
 - Sessões, CSRF obrigatório em toda mutação autenticada, TOTP RFC 6238 com anti-replay monotônico, códigos de recuperação, RBAC (`master_admin`, `admin`, papéis finos do Senda).
 - Throttle de autenticação persistido em `security.json`; decisões por socket/identidade, nunca por `X-Forwarded-For` espufado.
 - Lock de instância única por diretório de dados (chave derivada do hash do caminho, recuperação de lock órfão por PID morto).
+- Cofre de credenciais judiciais (`judicial_credentials`): envelope versionado `atrium-judicial-credentials-v1` por workspace (AES-256-GCM), certificado A1/PFX + senha, OAB/UF e titular opcionais, segredo TOTP/URI `otpauth`/payload de QR e geração de QR SVG; segredos em `SecretBytes`/`SecretString` zeráveis e redigidos, rotação por re-encrypt e helpers de arquivo atômico `0600`. O crate não valida criptograficamente o PFX (sandbox A1 do servidor/portal) nem decodifica imagem de QR (UI/servidor); a integração deve entregar o envelope ao `atrium-storage`.
 
 ### `atrium-storage` — persistência
 
@@ -101,6 +102,7 @@ Este documento descreve as fronteiras entre crates e os invariantes que todo por
 - `atrium-core`, `atrium-security`, `atrium-storage`, `atrium-calculos` e `atrium-judicial` estão implementados/testados/revisados como crates, mas **não estão totalmente integrados** ao servidor/CLI/UI.
 - `atrium-server` expõe rotas úteis de referência (health/version/auth/state/metadata/estáticos), porém persiste estado em arquivo de referência não cifrado e usa auth simplificada; **não é produção nem integração real completa**.
 - `atrium-ui` é uma demo Basic com dados sintéticos e sondagem read-only da API.
+- O cofre de credenciais judiciais existe como primitiva revisada em `atrium-security`, mas ainda não é exposto por rotas do servidor, CLI ou UI.
 - `desktop/` é casca Tauri pronta em código, pendente de build com libs de sistema e de integração com servidor/UI finais.
 - Antes de declarar "pronto", cada integração precisa de wiring real, testes de contrato e revisão independente.
 
@@ -120,7 +122,7 @@ Este documento descreve as fronteiras entre crates e os invariantes que todo por
 ## Contratos e fronteiras de integração (próximas fases)
 
 - **Server ↔ Storage:** `StateRepository` deve ser implementado por `atrium-storage::StateStore` (init no boot, load/save revisionado, 409/413/422/423/500, health recovery). O arquivo `state.reference.json` é temporário.
-- **Server ↔ Security:** `AuthService` deve ser implementado por `atrium-security` (scrypt, TOTP, recovery, RBAC fino, throttle persistido, sessões/CSRF seguros). O `ReferenceAuthService` é temporário.
+- **Server ↔ Security:** `AuthService` deve ser implementado por `atrium-security` (scrypt, TOTP, recovery, RBAC fino, throttle persistido, sessões/CSRF seguros). O `ReferenceAuthService` é temporário. O cofre de credenciais judiciais (`judicial_credentials`) deve atender os fluxos de cadastro/uso de A1/TOTP, com referência opaca na UI e segredo exposto só na fronteira do sandbox.
 - **Server ↔ Core:** `StateValidator` e projeções devem usar `atrium-core` (validação/sanitização, privacidade/escopo, regras de prazo/publicação/tarefa, merge/auditoria). A validação atual só checa objeto/schema básico.
 - **CLI ↔ Storage/Security:** `state inspect/migrate`, `backup create/restore`, `user/totp` devem chamar crates reais, sem duplicar regra.
 - **UI ↔ Server:** UI consome apenas contratos HTTP; nunca grava estado localmente como autoridade. Mutação real exige CSRF + revisão (`If-Match`/`expectedRevision`) e tratamento visível de 401/403/409/423.

@@ -6,10 +6,10 @@ Port incremental, guiado por paridade com o Senda (`<workspace>/projetos/Atrium-
 
 ## Estrutura do workspace
 
-| Crate / pasta | Responsabilidade | Estado real (main 12c60f3) |
+| Crate / pasta | Responsabilidade | Estado real (main 8bf624c) |
 |---|---|---|
 | `crates/atrium-core` | Modelo de domínio e contratos: estado schema 12, processos, publicações, tarefas, contatos, agenda, financeiro, cálculos salvos, CNJ, privacidade/merge, prazo sem inferência, busca full-text e validação/sanitização. | Implementado, testado e com revisão independente (REV-CORE-R2). |
-| `crates/atrium-security` | AES-256-GCM e envelopes (estado/documento/credencial/backup), base64url/ETag, sessão/CSRF, TOTP RFC 6238 anti-replay, códigos de recuperação, RBAC, throttle de autenticação e lock de instância. | Implementado, testado e com revisão independente (REV-SECURITY-R2). |
+| `crates/atrium-security` | AES-256-GCM e envelopes (estado/documento/credencial/backup), base64url/ETag, sessão/CSRF, TOTP RFC 6238 anti-replay, códigos de recuperação, RBAC, throttle de autenticação, lock de instância e cofre de credenciais judiciais por workspace (A1/PFX + senha + OAB/UF + TOTP/otpauth, QR SVG e rotação por re-encrypt). | Implementado, testado e com revisão independente (REV-SECURITY-R2); cofre de credenciais judiciais com revisão independente aprovada. |
 | `crates/atrium-storage` | Persistência atômica do app-state JSON, revisão otimista (409), backups `.atrium-backup` (schema 12), migrações 1→12, quarentena/recuperação e lock. | Implementado, testado e com revisão independente (REV-STORAGE-R2). |
 | `crates/atrium-calculos` | Cálculos Cível/Financeiro, Trabalhista, Previdenciário/CNIS e tempo de contribuição, com LC 142 (34/34 cenários do oráculo sintético). | Implementado, testado e com revisão independente (REV-CALCULOS-R3). |
 | `crates/atrium-judicial` | Base read-only: DJEN, DataJud, eproc (chave pública), PJe e Domicílio Eletrônico (PDPJ); parsers/normalizadores e transporte HTTP injetável. | Implementado (parsers/transporte base), testado e com revisão independente (REV-JUDICIAL-R2). Clientes TLS/A1/coletores reais pendentes. |
@@ -24,7 +24,7 @@ Detalhes em [`ARCHITECTURE.md`](ARCHITECTURE.md), matriz honesta em [`docs/PARIT
 ## O que já está portado (evidenciado)
 
 - **Core**: estado schema 12, validação/sanitização, entidades, CNJ, privacidade/segredo/escopo privado, merge/deduplicação de publicações, regras de prazo (sem inferência por texto), calendário, busca full-text, tarefas/contatos/recorrência.
-- **Security**: AES-256-GCM, envelopes compatíveis, revisão/ETag, sessão/CSRF, TOTP anti-replay, códigos de recuperação, RBAC, throttle persistido e lock de instância.
+- **Security**: AES-256-GCM, envelopes compatíveis, revisão/ETag, sessão/CSRF, TOTP anti-replay, códigos de recuperação, RBAC, throttle persistido, lock de instância e cofre de credenciais judiciais (envelope por workspace, segredos zerados/redigidos, rotação).
 - **Storage**: escrita atômica, revisão otimista, backup `.atrium-backup` schema 12, migrações 1→12, quarentena/recuperação e saúde de armazenamento.
 - **Cálculos**: motores cível/financeiro, trabalhista, previdenciário/CNIS/tempo/transições, LC 142 com oráculo sintético 34/34.
 - **Judicial**: parsers/normalizadores read-only (DJEN/DataJud/eproc/PJe/Domicílio) com testes sintéticos.
@@ -36,7 +36,7 @@ Detalhes em [`ARCHITECTURE.md`](ARCHITECTURE.md), matriz honesta em [`docs/PARIT
 
 - **Integração real servidor/CLI + storage/security/core** (item 44): o servidor ainda usa adaptadores de referência; falta wiring de `StateStore`, auth completa, validação/projeção do core, backup/restore/migrate na CLI.
 - **Clientes judiciais reais** (itens 43/45): TLS/A1, coletores operacionais read-only, conectores autenticados reais, rate limit/auditoria de produção.
-- **Cofre de credenciais** (item 46): armazenamento cifrado de credenciais/certificados judiciais com RBAC e rotação.
+- **Integração do cofre de credenciais** (item 46): a primitiva existe em `atrium-security` (cofre por workspace, A1/PFX+TOTP/QR, envelope AES-256-GCM, rotação); faltam wiring no servidor/CLI/UI, RBAC por usuário, revogação, backup/restore e uso no ambiente controlado de credenciais reais.
 - **UI real** (item 47): login/setup/CSRF, consumo real de coleções autorizadas, mutações com revisão, gestão segura de credenciais.
 - **Ambiente de testes com credenciais reais** (item 43): OAB/A1/senha/QR-TOTP somente em ambiente isolado e cofre cifrado; nunca no repo/CI/logs.
 - **Desktop release** (item pendente): build Tauri em runner/Colab com libs de sistema, empacotamento servidor+UI, assinatura/updater próprios.

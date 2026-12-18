@@ -202,8 +202,15 @@ cargo run --locked -p atrium-qa --bin qa-fuzz -- --iterations 1000 --seed 1
 cargo run --locked -p atrium-qa --bin qa-bench -- --small
 ```
 
-Cobertura atual: AES-GCM/envelopes/tokens/revisão/ETag/TOTP/recovery/throttle/scrypt/política de senha/lock (`atrium-security`) e estáticos/path adversarial/schema/contrato HTTP básico (`atrium-server`).  
-Lacuna conhecida: `atrium-core`, `atrium-calculos`, `atrium-judicial` e UI WASM ainda não têm propriedades/fuzz dedicados no `atrium-qa` (rodada futura).
+Cobertura atual: AES-GCM/envelopes/tokens/revisão/ETag/TOTP/recovery/throttle/scrypt/política de senha/lock (`atrium-security`), cofre de credenciais judiciais (envelope por workspace, redação de segredos, rotação, otpauth/QR) nos testes do `atrium-security`, e estáticos/path adversarial/schema/contrato HTTP básico (`atrium-server`).  
+Lacuna conhecida: `atrium-core`, `atrium-calculos`, `atrium-judicial` e UI WASM ainda não têm propriedades/fuzz dedicados no `atrium-qa` (rodada futura). O cofre de credenciais judiciais tem testes de integração e propriedades no `atrium-security`, mas ainda sem fuzz/bench dedicado no `atrium-qa`.
+
+Testes do cofre de credenciais judiciais (somente dados sintéticos):
+
+```bash
+cargo test -p atrium-security --test judicial_credentials
+cargo test -p atrium-security --test judicial_credentials_property
+```
 
 ## Matriz de CI atual (resumo)
 
@@ -238,6 +245,7 @@ Lacuna conhecida: `atrium-core`, `atrium-calculos`, `atrium-judicial` e UI WASM 
 
 Quando houver integração real com portais/serviços autenticados:
 
+- a primitiva de cofre já existe em `atrium-security::judicial_credentials` (A1/PFX+TOTP/QR, envelope por workspace, rotação); falta a integração no servidor/UI e o ambiente isolado;
 - usar **somente ambiente isolado** (máquina/conta dedicada), com cofre cifrado e menor privilégio;
 - carregar OAB/A1/certificado/senha/QR-TOTP por segredo local/variável de ambiente injetada no momento; nunca em arquivo versionado, fixture, log, screenshot ou relatório;
 - preferir primeiro ambiente de homologação/sandbox; em produção/read-only real, validar apenas consultas permitidas;

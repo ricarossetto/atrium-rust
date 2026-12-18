@@ -1,7 +1,7 @@
 # Roadmap — atrium-rust
 
 Status: planejamento vivo (sem datas inventadas; ordenar por dependência e risco).  
-Base: `main` 12c60f3 + relatórios/revisões em `<workspace>/entregas/atrium-rust/`.
+Base: `main` 8bf624c + relatórios/revisões em `<workspace>/entregas/atrium-rust/`.
 
 ## Princípios
 
@@ -21,15 +21,16 @@ Base: `main` 12c60f3 + relatórios/revisões em `<workspace>/entregas/atrium-rus
 
 ### Fase B — Clientes judiciais reais (read-only), TLS/A1 e coletores
 **Objetivo:** tornar operacionais os conectores judiciais com segurança.  
-**Depende de:** Fase A (auth/storage/config), decisões de cofre.  
+**Depende de:** Fase A (auth/storage/config) e da primitiva do cofre em `atrium-security` (Fase C parcial) para o ambiente controlado.  
 **Escopo:** cliente HTTP/TLS hardened; suporte A1 (PKCS#12) onde exigido; coletores DJEN/DataJud/eproc/PJe/Domicílio somente leitura; normalização para o formato do core; rate limit/backoff/auditoria; sem escrita/ciência/peticionamento.  
 **Critérios de aceite:** testes com fixtures/servidores mock; nenhum segredo/certificado real em repo; erros sensíveis redigidos; política read-only preservada.
 
 ### Fase C — Cofre de credenciais judiciais
-**Objetivo:** armazenar credenciais/certificados de forma segura.  
-**Depende de:** Fase A (`atrium-security` integrado) e Fase B (requisitos dos conectores).  
-**Escopo:** envelope cifrado por workspace/usuário autorizado; rotação/revogação; referência opaca na UI/CLI; zero exposição em logs/estado exportado.  
-**Critérios de aceite:** testes de criptografia/controle de acesso; backup/restore preserva envelope sem vazar segredo; RBAC aplicado.
+**Status:** primitiva portada para `atrium-security` (`judicial_credentials`, main 8bf624c) com revisão independente: cofre por workspace, A1/PFX + senha, OAB/UF/titular, TOTP/otpauth/QR SVG, envelope AES-256-GCM e rotação por re-encrypt.  
+**Objetivo:** operar o cofre no produto, sem expor segredos.  
+**Depende de:** Fase A (`atrium-security` integrado ao servidor/CLI) e Fase B (requisitos dos conectores).  
+**Escopo restante:** persistir pelo `atrium-storage` (envelope JSON, escrita atômica `0600`); rotas de cadastro/consulta/rotação/revogação com RBAC por usuário; referência opaca na UI/CLI; auditoria e backup/restore sem vazar segredo.  
+**Critérios de aceite:** testes de criptografia/controle de acesso; workspace errado nunca abre; backup/restore preserva envelope sem vazar segredo; RBAC aplicado; nenhum segredo em logs/estado exportado.
 
 ### Fase D — UI real (auth, estado, credenciais, fluxos)
 **Objetivo:** sair da demo para operação real com backend.  
@@ -66,4 +67,4 @@ Base: `main` 12c60f3 + relatórios/revisões em `<workspace>/entregas/atrium-rus
 1. Integrar `atrium-server` ao `StateStore` + `atrium-security` + validação do `atrium-core` (Fase A).
 2. Expor backup/restore/migrate na CLI usando storage real.
 3. Fazer UI consumir `/api/state` real (somente leitura autenticada) antes de mutações.
-4. Definir contrato de cofre de credenciais (Fase C) antes de clientes autenticados reais.
+4. Integrar o cofre de credenciais (Fase C) ao servidor/CLI/UI antes de clientes autenticados reais.
