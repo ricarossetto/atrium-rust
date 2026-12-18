@@ -286,10 +286,12 @@ pub fn sanitize_calculation_record(record: &Value) -> Option<Value> {
     }
     out.insert("schemaVersion".into(), Value::Number(1.into()));
     for key in [
+        "externalId",
         "scope",
         "privateOwnerUserId",
         "ownerUserId",
         "createdByUserId",
+        "promotedFromPrivateAt",
         "workspaceId",
         "captureSuppressed",
         "mergedInto",
