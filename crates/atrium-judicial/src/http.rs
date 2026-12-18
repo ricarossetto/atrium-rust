@@ -440,6 +440,18 @@ impl TransportError {
 pub trait HttpClient {
     fn execute(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError>;
 
+    /// Executa apenas um salto HTTP sem seguir redirecionamentos `3xx`,
+    /// preservando `Location` e `Set-Cookie` para validação pré-salto pelo
+    /// chamador (ex.: guarda somente leitura do eproc TJRS).
+    fn execute_no_redirect(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        self.execute(request)
+    }
+
+    /// Informa se o transporte apresenta certificado cliente mTLS (A1).
+    fn has_client_identity(&self) -> bool {
+        false
+    }
+
     /// Identificador curto do transporte para proveniência (padrão: `injected`).
     fn transport_id(&self) -> &str {
         "injected"
@@ -897,6 +909,14 @@ impl CookieJar {
                 .collect::<Vec<_>>()
                 .join("; "),
         )
+    }
+
+    /// Valores dos cookies armazenados para o host (uso interno de redação).
+    pub(crate) fn cookie_values(&self, host: &str) -> Vec<String> {
+        self.por_host
+            .get(&host.trim().to_ascii_lowercase())
+            .map(|cookies| cookies.values().cloned().collect())
+            .unwrap_or_default()
     }
 }
 
@@ -1489,6 +1509,14 @@ impl ConcreteHttpClient {
                 "A consulta exige HTTPS; transporte inseguro bloqueado.",
             ));
         }
+        if !self.config.test_root_certs_der.is_empty()
+            && !partes.host.eq_ignore_ascii_case("127.0.0.1")
+        {
+            return Err(erro_estatico(
+                TransportErrorCode::HostNotAllowed,
+                "Âncoras CA raiz de teste são permitidas exclusivamente para 127.0.0.1.",
+            ));
+        }
         if !host_is_allowed(&partes.host, &self.allowlist) {
             return Err(TransportError::new(
                 TransportErrorCode::HostNotAllowed,
@@ -1543,6 +1571,7 @@ impl ConcreteHttpClient {
         &self,
         request: &HttpRequest,
         deadline: Instant,
+        follow_redirects: bool,
     ) -> Result<HttpResponse, TransportError> {
         let Some(agent) = self.agent.as_ref() else {
             return Err(self.init_error.clone().unwrap_or_else(|| {
@@ -1659,7 +1688,7 @@ impl ConcreteHttpClient {
                 self.armazenar_cookies(&origem_atual, &response_headers);
             }
 
-            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if follow_redirects && matches!(status, 301 | 302 | 303 | 307 | 308) {
                 if let Some(location) = response_headers
                     .iter()
                     .find(|(nome, _)| nome.eq_ignore_ascii_case("location"))
@@ -1700,7 +1729,10 @@ impl ConcreteHttpClient {
                     let loopback_permitido = proxima_partes.scheme.eq_ignore_ascii_case("http")
                         && proxima_partes.host.eq_ignore_ascii_case("127.0.0.1")
                         && self.config.allow_insecure_loopback;
+                    let custom_roots_bloqueado = !self.config.test_root_certs_der.is_empty()
+                        && !proxima_partes.host.eq_ignore_ascii_case("127.0.0.1");
                     if (!proxima_partes.is_https() && !loopback_permitido)
+                        || custom_roots_bloqueado
                         || proxima_partes.username.is_some()
                         || proxima_partes.password.is_some()
                         || !host_is_allowed(&proxima_partes.host, &self.allowlist)
@@ -1715,6 +1747,15 @@ impl ConcreteHttpClient {
                     }
                     let destino_cross_origin = origem_atual != proxima_partes.origin();
                     if destino_cross_origin {
+                        if self.config.a1_identity.is_some() {
+                            return Err(redigir_erro_transporte(
+                                erro_estatico(
+                                    TransportErrorCode::RedirectBlocked,
+                                    "Redirecionamento cross-origin bloqueado com certificado cliente A1 (mTLS) ativo.",
+                                ),
+                                &request.secrets,
+                            ));
+                        }
                         if matches!(status, 307 | 308) && method == HttpMethod::Post {
                             return Err(redigir_erro_transporte(
                                 erro_estatico(
@@ -1782,8 +1823,12 @@ impl ConcreteHttpClient {
     }
 }
 
-impl HttpClient for ConcreteHttpClient {
-    fn execute(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+impl ConcreteHttpClient {
+    fn execute_with_policy(
+        &self,
+        request: &HttpRequest,
+        follow_redirects: bool,
+    ) -> Result<HttpResponse, TransportError> {
         let pode_retentar_metodo =
             matches!(request.method, HttpMethod::Get) || self.config.retry_post;
         let max_retries = if pode_retentar_metodo {
@@ -1799,7 +1844,7 @@ impl HttpClient for ConcreteHttpClient {
             if restante_ate(deadline).is_none() {
                 return Err(erro_timeout_total());
             }
-            match self.executar_sem_retry(request, deadline) {
+            match self.executar_sem_retry(request, deadline, follow_redirects) {
                 Ok(resposta) => {
                     if is_transient_http_status(resposta.status) && retry < max_retries {
                         let retry_after = resposta.header("retry-after").map(str::to_string);
@@ -1832,6 +1877,20 @@ impl HttpClient for ConcreteHttpClient {
                 }
             }
         }
+    }
+}
+
+impl HttpClient for ConcreteHttpClient {
+    fn execute(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        self.execute_with_policy(request, true)
+    }
+
+    fn execute_no_redirect(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        self.execute_with_policy(request, false)
+    }
+
+    fn has_client_identity(&self) -> bool {
+        self.config.a1_identity.is_some()
     }
 
     fn transport_id(&self) -> &str {

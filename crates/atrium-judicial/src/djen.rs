@@ -1863,6 +1863,11 @@ fn build_failed_term_entry(
     } else {
         default_scope_office()
     };
+    let private_owner_user_id = if scope == "private" {
+        term.private_owner_user_id.clone()
+    } else {
+        None
+    };
     DjenCaptureErrorEntry {
         term_id: term.term_id.clone(),
         oab_uf,
@@ -1871,7 +1876,7 @@ fn build_failed_term_entry(
         name: term.name.clone(),
         registration,
         scope,
-        private_owner_user_id: term.private_owner_user_id.clone(),
+        private_owner_user_id,
         window_start: Some(date_window.start.clone()),
         window_end: Some(date_window.end.clone()),
         message: normalize_capture_error_message(message, DJEN_CAPTURE_ERROR_MESSAGE_MAX),
@@ -2036,18 +2041,27 @@ pub fn collect_djen_workspace_terms(
         });
     }
 
-    let initial_capture_completed = selection.full_cycle_completed && failed_terms.is_empty();
-    let next_marker = next_djen_marker(
-        marker,
-        &options.completed_at,
-        Some(selection.next_cursor),
-        initial_capture_completed,
-    );
-    let partial = !failed_terms.is_empty()
-        || !selection.full_cycle_completed
-        || term_results
-            .iter()
-            .any(|t| t.truncated_by_page_limit || t.truncated_by_item_limit);
+    let any_term_truncated = term_results
+        .iter()
+        .any(|t| t.truncated_by_page_limit || t.truncated_by_item_limit);
+    let any_term_succeeded = term_results.iter().any(|t| !t.failed);
+    let initial_capture_completed = !selection.terms.is_empty()
+        && selection.full_cycle_completed
+        && failed_terms.is_empty()
+        && !any_term_truncated;
+    let next_marker = if selection.terms.is_empty() || !any_term_succeeded {
+        // Sem termos configurados ou com 100% de falha, preserva o marcador anterior
+        // (não grava initial_capture_completed_at nem last_successful_sync_at fictício).
+        marker.cloned().unwrap_or_default()
+    } else {
+        next_djen_marker(
+            marker,
+            &options.completed_at,
+            Some(selection.next_cursor),
+            initial_capture_completed,
+        )
+    };
+    let partial = !failed_terms.is_empty() || !selection.full_cycle_completed || any_term_truncated;
 
     DjenWorkspaceCollectionOutcome {
         window,

@@ -1665,6 +1665,30 @@ pub fn search_datajud_processes_at(
     api_key: &str,
     options: &DataJudSearchOptions,
 ) -> Result<DataJudSearchOutcome, DataJudFlowError> {
+    let mut ignored = false;
+    search_datajud_processes_with_deadline(
+        client,
+        api_base,
+        alias,
+        numbers,
+        api_key,
+        options,
+        None,
+        &mut ignored,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_datajud_processes_with_deadline(
+    client: &dyn HttpClient,
+    api_base: &str,
+    alias: &str,
+    numbers: &[String],
+    api_key: &str,
+    options: &DataJudSearchOptions,
+    deadline: Option<Instant>,
+    budget_exhausted: &mut bool,
+) -> Result<DataJudSearchOutcome, DataJudFlowError> {
     let chave = normalize_api_key(api_key);
     let segredos: Vec<&str> = if chave.is_empty() {
         Vec::new()
@@ -1716,9 +1740,25 @@ pub fn search_datajud_processes_at(
                         parse_retry_after_ms(valor, agora_ms_datajud(), 3_600_000)
                     });
                     if tentativa < max_attempts {
-                        let atraso = atraso_datajud(options, tentativa, retry_after_ms);
-                        if atraso > 0 {
-                            std::thread::sleep(std::time::Duration::from_millis(atraso));
+                        let atraso = Duration::from_millis(atraso_datajud(
+                            options,
+                            tentativa,
+                            retry_after_ms,
+                        ));
+                        if let Some(limit) = deadline {
+                            if !dormir_com_deadline(atraso, limit) {
+                                *budget_exhausted = true;
+                                return Err(DataJudFlowError::novo(
+                                    DataJudFlowErrorKind::Timeout,
+                                    "Orçamento de tempo da coleta DataJud esgotado durante retentativa.",
+                                    &segredos,
+                                )
+                                .com_status(status)
+                                .com_retry_after(retry_after_ms.map(|ms| ms.div_ceil(1_000)))
+                                .com_tentativas(tentativa));
+                            }
+                        } else if !atraso.is_zero() {
+                            std::thread::sleep(atraso);
                         }
                         tentativa += 1;
                         continue;
@@ -1820,9 +1860,19 @@ pub fn search_datajud_processes_at(
                         | TransportErrorCode::TransportError
                 );
                 if retentavel && tentativa < max_attempts {
-                    let atraso = atraso_datajud(options, tentativa, None);
-                    if atraso > 0 {
-                        std::thread::sleep(std::time::Duration::from_millis(atraso));
+                    let atraso = Duration::from_millis(atraso_datajud(options, tentativa, None));
+                    if let Some(limit) = deadline {
+                        if !dormir_com_deadline(atraso, limit) {
+                            *budget_exhausted = true;
+                            return Err(DataJudFlowError::novo(
+                                DataJudFlowErrorKind::Timeout,
+                                "Orçamento de tempo da coleta DataJud esgotado durante retentativa.",
+                                &segredos,
+                            )
+                            .com_tentativas(tentativa));
+                        }
+                    } else if !atraso.is_zero() {
+                        std::thread::sleep(atraso);
                     }
                     tentativa += 1;
                     continue;
@@ -1876,9 +1926,9 @@ fn fetch_datajud_public_key_for_run(
     client: &dyn HttpClient,
     key_page_url: Option<&str>,
     allow_loopback_http_for_tests: bool,
-) -> Result<String, DataJudFlowError> {
+) -> Result<Zeroizing<String>, DataJudFlowError> {
     match key_page_url {
-        None => fetch_datajud_public_key(client),
+        None => fetch_datajud_public_key(client).map(Zeroizing::new),
         Some(url_bruta) => {
             let url = parse_url(url_bruta).ok_or_else(|| {
                 DataJudFlowError::novo(
@@ -1901,7 +1951,7 @@ fn fetch_datajud_public_key_for_run(
             let req = HttpRequest::get(url.to_url_string())
                 .with_header("Accept", "text/html")
                 .with_header("User-Agent", USER_AGENT);
-            executar_busca_chave_datajud(client, &req)
+            executar_busca_chave_datajud(client, &req).map(Zeroizing::new)
         }
     }
 }
@@ -1909,7 +1959,7 @@ fn fetch_datajud_public_key_for_run(
 /// Opções da coleta multi-lote DataJud.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataJudBatchOptions {
-    /// Tamanho de lote por alias (`1..=20`).
+    /// Tamanho de lote por alias (`2..=20`, conforme `DATAJUD_MIN_BATCH_SIZE..=DATAJUD_MAX_BATCH_SIZE`).
     pub batch_size: usize,
     /// Teto de processos por execução (`1..=250`; valores maiores são limitados a 250).
     pub max_processes: usize,
@@ -2162,13 +2212,15 @@ fn run_datajud_batch_collection_internal(
         }
 
         batches_executed += 1;
-        let mut attempt_result = search_datajud_processes_at(
+        let mut attempt_result = search_datajud_processes_with_deadline(
             client,
             api_base,
             &alias,
             &lote,
             current_key.as_str(),
             &options.search_options,
+            Some(deadline),
+            &mut budget_exhausted,
         );
 
         let should_try_refresh = options.refresh_key_on_auth_error
@@ -2185,18 +2237,20 @@ fn run_datajud_batch_collection_internal(
                 key_page_url,
                 allow_loopback_http_for_tests,
             ) {
-                let nova_chave = Zeroizing::new(normalize_api_key(&nova_chave_bruta));
+                let nova_chave = Zeroizing::new(normalize_api_key(nova_chave_bruta.as_str()));
                 if !nova_chave.is_empty() && nova_chave.as_str() != current_key.as_str() {
                     current_key = nova_chave.clone();
                     refreshed_key = Some(nova_chave);
                     key_refreshed = true;
-                    attempt_result = search_datajud_processes_at(
+                    attempt_result = search_datajud_processes_with_deadline(
                         client,
                         api_base,
                         &alias,
                         &lote,
                         current_key.as_str(),
                         &options.search_options,
+                        Some(deadline),
+                        &mut budget_exhausted,
                     );
                 }
             }
