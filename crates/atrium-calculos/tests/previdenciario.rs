@@ -1416,8 +1416,9 @@ fn projecao_match_senda_vectors() {
         "competencias": serde_json::to_value(comps("1994-07", 305, "2500.00")).unwrap(),
         "mesesContribuicaoAnteriores": 91
     });
-    // Comportamento da produção atual (Senda d1b2aa7): sem tempo anterior o
-    // pedágio de 50% não é aplicável e a regra atingida é o pedágio de 100%.
+    // Comportamento da produção atual (Senda d1b2aa7): com 396 meses até a
+    // reforma (91 anteriores + 305 competências), o pedágio de 50% exige mais
+    // de 28 anos (não se aplica) e a regra atingida é o pedágio de 100%.
     let sem_expectativa = projetar_aposentadoria(&input(comum.clone())).unwrap();
     assert_eq!(sem_expectativa.der.as_deref(), Some("2025-01-31"));
     assert_eq!(

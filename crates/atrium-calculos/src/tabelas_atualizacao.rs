@@ -221,7 +221,7 @@ pub struct FatorAtualizacao {
 }
 
 /// Opções de atualização (perfil, parcialidade, série injetada).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct OpcoesAtualizacao<'a> {
     /// Perfil (`trf3-v1` ou `inpc`).
     pub perfil: Option<&'a str>,
@@ -233,12 +233,24 @@ pub struct OpcoesAtualizacao<'a> {
     pub fonte: Option<&'a str>,
 }
 
+impl<'a> Default for OpcoesAtualizacao<'a> {
+    /// Equivale ao JS `options.parcial !== false`: o corte parcial é ativo por
+    /// padrão, inclusive quando o chamador só informa `perfil`.
+    fn default() -> Self {
+        Self {
+            perfil: None,
+            parcial: true,
+            serie: None,
+            fonte: None,
+        }
+    }
+}
+
 impl<'a> OpcoesAtualizacao<'a> {
     /// Opções padrão: perfil nenhum; parcial ativo como no Senda.
     pub fn com_perfil(perfil: &'a str) -> Self {
         Self {
             perfil: Some(perfil),
-            parcial: true,
             ..Self::default()
         }
     }
@@ -278,7 +290,6 @@ pub fn fator_atualizacao_perfil(
     }
     if competencia > limite.as_str() {
         let fonte = fonte_serie(&serie_ref);
-        let perfil = perfil_correcao(perfil_id)?;
         return Ok(FatorAtualizacao {
             fator: parse_dec("1").unwrap_or_else(|_| Decimal::one()),
             indice: "1.000000".to_string(),
@@ -288,7 +299,8 @@ pub fn fator_atualizacao_perfil(
             substituicoes_inpc: Vec::new(),
             limite_aplicado: limite_aplicado.clone(),
             parcial: limite_aplicado.is_some(),
-            fonte: format!("{} — {}", perfil.nome, fonte),
+            // Igual ao JS: no ramo antecipado a fonte é apenas a da série.
+            fonte: fonte.to_string(),
         });
     }
     let mut fator = parse_dec("1").unwrap_or_else(|_| Decimal::one());

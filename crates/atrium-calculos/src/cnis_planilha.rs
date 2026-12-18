@@ -2,7 +2,7 @@
 //! `lib/calc/cnis-planilha.mjs`. A leitura binária XLSX fica documentada como
 //! lacuna deste port (sem dependência de planilha no crate).
 
-use crate::cnis::normalizar_valor_monetario;
+use crate::cnis::{normalizar_valor_monetario, remover_marcador_r};
 use crate::cnis_extrato::{
     consolidar_cnis, CnisExtrato, CnisExtratoError, CompetenciaExtrato, VinculoExtrato,
 };
@@ -129,18 +129,7 @@ pub fn valor_de_celula(celula: &str) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
-    let lower = raw.to_lowercase();
-    let mut texto = if let Some(pos) = lower.find("r$") {
-        let after = pos + 2;
-        let bytes = raw.as_bytes();
-        let mut idx = after;
-        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
-            idx += 1;
-        }
-        format!("{}{}", &raw[..pos], &raw[idx..])
-    } else {
-        raw.to_string()
-    };
+    let mut texto = remover_marcador_r(raw);
     texto = texto
         .chars()
         .filter(|c| !c.is_whitespace())

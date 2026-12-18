@@ -28,6 +28,13 @@ impl From<crate::tabelas::TabelaFiscalError> for RetornoError {
     }
 }
 
+// Divergência legal em aberto no Senda (main d1b2aa7): o código executável usa
+// alfa = 0.31 para ambos os sexos e soma 60 meses ao tempo da mulher. O teste
+// antigo do próprio Senda esperava alfa = 0.26 (coeficiente clássico da Lei
+// 9.876/1999), o que pode indicar regressão jurídica no JS, não apenas teste
+// defasado. Por decisão registrada no relatório, este port mantém paridade com
+// a produção do Senda; qualquer correção legal exige decisão humana, novo
+// oráculo e atualização conjunta dos testes.
 const ALFA: &str = "0.31";
 const ACRESCIMO_MULHER_MESES: i64 = 60;
 const ISENCAO_65: &str = "1903.98";

@@ -1120,7 +1120,11 @@ fn compute_item(
         .unwrap_or_else(Decimal::one);
     let corrigido = mul(&valor, &fator);
     let incide_juros = item.incide_juros.unwrap_or(rules.incide_juros);
-    let juros_de = item.juros_de.clone().unwrap_or_else(|| item.data.clone());
+    let juros_de = item
+        .juros_de
+        .clone()
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| item.data.clone());
     let jc_spec = input.juros_compensatorios.as_ref();
     let has_comp = item.especie == "debito"
         && incide_juros
@@ -1132,6 +1136,7 @@ fn compute_item(
     let comp_de = if has_comp {
         jc_spec
             .and_then(|jc| jc.juros_de.clone())
+            .filter(|value| !value.is_empty())
             .unwrap_or_else(|| item.data.clone())
     } else {
         juros_de.clone()
@@ -1246,7 +1251,7 @@ fn compute_item(
     let item_result = CivelItemResult {
         id: item.id.clone(),
         especie: item.especie.clone(),
-        descricao: item.descricao.clone(),
+        descricao: item.descricao.clone().filter(|value| !value.is_empty()),
         data: item.data.clone(),
         juros_de,
         incide_juros,

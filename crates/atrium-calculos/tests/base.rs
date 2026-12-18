@@ -1,4 +1,5 @@
 use atrium_calculos::calendar::*;
+use atrium_calculos::dados::INPC_FONTE;
 use atrium_calculos::decimal::*;
 use atrium_calculos::indices::*;
 use atrium_calculos::regimes::*;
@@ -806,7 +807,58 @@ fn fiscal_tables_2026_vectors() {
     .is_err());
 }
 
+#[test]
+fn multibyte_dates_do_not_panic_and_profile_defaults_match_js() {
+    // Regressão B2: entradas multibyte não podem cruzar a fronteira do byte 10.
+    for invalid in ["aééééé", "éééééééééé", "😀😀😀😀😀", "202é-01-01"] {
+        assert!(!is_weekend(invalid));
+        assert!(!is_business_day(invalid));
+        assert!(!is_national_holiday(invalid));
+        assert!(next_business_day(invalid).is_none());
+        let derivado = derive_publication_date(invalid);
+        assert!(derivado.available_at.is_none());
+        assert!(derivado.published_at.is_none());
+        assert!(!derivado.shifted);
+    }
+    // Prefixo ASCII de 10 bytes seguido de multibyte continua válido como no JS slice(0,10).
+    assert!(is_business_day("2026-09-18é"));
+    assert_eq!(next_business_day("2026-09-18é").unwrap(), "2026-09-21");
+
+    // Regressão S1: default de opções equivale a options.parcial !== false (true).
+    let padrao = OpcoesAtualizacao {
+        perfil: Some("trf3-v1"),
+        ..Default::default()
+    };
+    assert!(padrao.parcial);
+    let antecipado = fator_atualizacao("2026-11", "2026-12", &padrao).unwrap();
+    assert_eq!(antecipado.meses, 0);
+    assert_eq!(antecipado.indice, "1.000000");
+    assert_eq!(antecipado.fator, dec("1"));
+    assert_eq!(antecipado.limite_aplicado.as_deref(), Some("2026-10"));
+    // Ramo antecipado devolve apenas a fonte da série, como no JS.
+    assert_eq!(antecipado.fonte, INPC_FONTE);
+    let direto = fator_atualizacao_perfil("2026-11", "2026-12", "trf3-v1", true).unwrap();
+    assert_eq!(direto.fonte, INPC_FONTE);
+    // Parcial=false explícito continua respeitado e falha ao faltar valor.
+    let sem_parcial = OpcoesAtualizacao {
+        perfil: Some("trf3-v1"),
+        parcial: false,
+        ..Default::default()
+    };
+    assert!(fator_atualizacao("2026-11", "2026-12", &sem_parcial).is_err());
+}
+
 proptest! {
+    #[test]
+    fn prop_calendar_text_inputs_never_panic(chars in proptest::collection::vec(proptest::char::any(), 0..40)) {
+        let text: String = chars.into_iter().collect();
+        let _ = is_weekend(&text);
+        let _ = is_business_day(&text);
+        let _ = is_national_holiday(&text);
+        let _ = next_business_day(&text);
+        let _ = derive_publication_date(&text);
+    }
+
     #[test]
     fn prop_decimal_add_sub_identity(text in "[0-9]{1,6}\\.[0-9]{2}") {
         let value = dec(&text);

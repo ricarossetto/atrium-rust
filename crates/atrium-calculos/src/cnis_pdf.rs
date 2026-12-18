@@ -5,6 +5,7 @@
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
+use unicode_normalization::UnicodeNormalization;
 
 /// Erro determinístico de CNIS PDF.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -34,22 +35,15 @@ fn palavras_chave_re() -> &'static Regex {
     })
 }
 
+/// Reproduz `normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()`
+/// do Senda: decompõe qualquer caractere precomposto (inclusive ñ, å, etc.),
+/// remove a faixa de marcas combinantes U+0300..U+036F e converte a caixa.
 fn normalizar(texto: &str) -> String {
-    let lower = texto.to_lowercase();
-    let mut out = String::with_capacity(lower.len());
-    for ch in lower.chars() {
-        let mapped = match ch {
-            'á' | 'à' | 'â' | 'ã' | 'ä' => 'a',
-            'é' | 'è' | 'ê' | 'ë' => 'e',
-            'í' | 'ì' | 'î' | 'ï' => 'i',
-            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
-            'ú' | 'ù' | 'û' | 'ü' => 'u',
-            'ç' => 'c',
-            other => other,
-        };
-        out.push(mapped);
-    }
-    out
+    texto
+        .nfd()
+        .filter(|ch| !(0x0300..=0x036F).contains(&(*ch as u32)))
+        .collect::<String>()
+        .to_lowercase()
 }
 
 /// Métricas do portão de qualidade.
@@ -87,7 +81,8 @@ pub struct QualidadeTexto {
 /// Avalia se o texto extraído é utilizável ou exige OCR.
 pub fn avaliar_qualidade_texto(texto: Option<&str>) -> QualidadeTexto {
     let conteudo = texto.unwrap_or("");
-    let caracteres = conteudo.chars().count();
+    // JS `String.length` mede unidades UTF-16; replicamos para paridade de métrica.
+    let caracteres = conteudo.encode_utf16().count();
     let caracteres_controle = conteudo
         .chars()
         .filter(|ch| {
@@ -140,4 +135,28 @@ pub fn avaliar_qualidade_texto(texto: Option<&str>) -> QualidadeTexto {
 #[allow(dead_code)]
 fn _keep(error: CnisPdfError) -> String {
     error.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizacao_nfd_remove_diacriticos_e_caixa() {
+        assert_eq!(
+            normalizar("AñO Ångström BENEFÍCIO de\u{0303}"),
+            "ano angstrom beneficio de"
+        );
+        assert_eq!(
+            normalizar("Relações Previdenciárias"),
+            "relacoes previdenciarias"
+        );
+    }
+
+    #[test]
+    fn metrica_caracteres_usa_unidades_utf16() {
+        let texto = "😀".repeat(300);
+        let resultado = avaliar_qualidade_texto(Some(&texto));
+        assert_eq!(resultado.metricas.caracteres, 600);
+    }
 }

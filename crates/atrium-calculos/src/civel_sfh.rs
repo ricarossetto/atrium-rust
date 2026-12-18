@@ -3,7 +3,7 @@
 //! Espelha `lib/calc/civel-sfh.mjs`.
 
 use crate::decimal::{
-    add, div, max, mul, parse_dec, pow_int, round_to, sub, to_fixed_string, Decimal, RoundingMode,
+    add, div, mul, parse_dec, pow_int, round_to, sub, to_fixed_string, Decimal, RoundingMode,
 };
 use serde::{Deserialize, Serialize};
 
@@ -250,13 +250,7 @@ fn build_single_sfh_internal(
     let ju_anual_pct = parse_opt(&input.taxa_juros_anual_nominal_pct, "Taxa de juros anual")?;
     let tr_mensal_pct = parse_opt(&input.tr_mensal_pct, "TR mensal")?;
     let prazo_anos = input.prazo_anos.unwrap_or(0);
-    let total_meses = prazo_anos * 12;
-    let ciclo_recalc = max(
-        &Decimal::from_i64(1),
-        &Decimal::from_i64(input.ciclo_recalculo_meses.unwrap_or(12)),
-    );
     let ciclo_recalc_i64 = input.ciclo_recalculo_meses.unwrap_or(12).max(1);
-    let _ = &ciclo_recalc;
     let mip_pct = div(
         &parse_opt(&input.mip_pct_mensal, "MIP")?,
         &Decimal::from_i64(100),
@@ -281,6 +275,7 @@ fn build_single_sfh_internal(
             "O prazo do financiamento habitacional deve estar entre 1 e 40 anos.",
         ));
     }
+    let total_meses = prazo_anos * 12;
     if ju_anual_pct.is_negative() || tr_mensal_pct.is_negative() {
         return Err(SfhCivelError::new(
             "As taxas de juros e TR não podem ser negativas.",
@@ -324,10 +319,12 @@ fn build_single_sfh_internal(
                     prestacao_ciclo = round_or_half_down(&raw, use_half_down)?;
                 }
             } else if sistema == "SACRE" {
-                let ciclos_restantes = max(
-                    &Decimal::from_i64(1),
-                    &Decimal::from_i64((meses_restantes + ciclo_recalc_i64 - 1) / ciclo_recalc_i64),
-                );
+                let ciclos_restantes = if ciclo_recalc_i64 >= meses_restantes {
+                    1
+                } else {
+                    (meses_restantes + ciclo_recalc_i64 - 1) / ciclo_recalc_i64
+                };
+                let ciclos_restantes = Decimal::from_i64(ciclos_restantes.max(1));
                 let amort_ciclo = div(&saldo, &ciclos_restantes)?;
                 let juros_ano = mul(&ju_anual, &saldo);
                 let raw = div(

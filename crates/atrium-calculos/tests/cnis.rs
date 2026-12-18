@@ -287,3 +287,60 @@ fn cnis_planilha_csv_matches_senda_vectors() {
     assert_eq!(valor_de_celula("R$ 1.500,00").as_deref(), Some("1500.00"));
     assert_eq!(valor_de_celula("1234.5").as_deref(), Some("1234.50"));
 }
+
+#[test]
+fn regressao_multibyte_marcador_r_sem_panico() {
+    // Regressão B1: to_lowercase() pode alterar o tamanho em bytes (İ -> i + combining);
+    // o parser agora varre bytes ASCII da string original, sem fatiar por índice alheio.
+    assert!(normalizar_valor_monetario("İİİR$ç10,00").is_err());
+    assert!(normalizar_valor_monetario("İİİR$").is_err());
+    assert_eq!(
+        normalizar_valor_monetario("r$ 1.234,56").unwrap(),
+        "1234.56"
+    );
+    assert_eq!(
+        normalizar_valor_monetario("R$\t3.500,00").unwrap(),
+        "3500.00"
+    );
+
+    assert_eq!(valor_de_celula("İİİR$ç10,00"), None);
+    assert_eq!(valor_de_celula("r$ 10,00").as_deref(), Some("10.00"));
+
+    // Caminho público parse_cnis_planilha: célula ofensiva não derruba o processo.
+    let csv_ofensivo = [
+        "Competência;Remuneração;CNPJ;Empregador",
+        "01/2020;İİİR$ç10,00;33.333.333/0001-33;Empresa Ação",
+    ]
+    .join("\n");
+    let resultado = parse_cnis_planilha(
+        &CnisPlanilhaInput {
+            content: Some(csv_ofensivo),
+            base64: None,
+        },
+        false,
+    );
+    assert!(resultado.is_err());
+
+    let csv_valido = [
+        "Competência;Remuneração;CNPJ;Empregador",
+        "01/2020;R$ 1.234,56;33.333.333/0001-33;Empresa Ação",
+    ]
+    .join("\n");
+    let valido = parse_cnis_planilha(
+        &CnisPlanilhaInput {
+            content: Some(csv_valido),
+            base64: None,
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(valido.vinculos[0].competencias[0].salario, "1234.56");
+    assert_eq!(valido.vinculos[0].empregador, "Empresa Ação");
+}
+
+#[test]
+fn cnis_pdf_metricas_unicode_utf16() {
+    let emoji = "😀".repeat(300);
+    let qualidade = avaliar_qualidade_texto(Some(&emoji));
+    assert_eq!(qualidade.metricas.caracteres, 600);
+}

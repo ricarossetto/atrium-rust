@@ -681,3 +681,97 @@ impl ParseDecTest for String {
         parse_dec(self).unwrap()
     }
 }
+
+#[test]
+fn civel_regressoes_vazios_e_overflow() {
+    // Regressão I1: vetor sintético comparado ao Node/Senda (mesma entrada).
+    let a = build_civel_calculation(
+        &parse_input(serde_json::json!({
+            "atualizacaoAte": "2024-02-29",
+            "juros": {"tipo": "percentual-fixo", "percentual": "1"},
+            "itens": [{
+                "id": "a", "especie": "debito", "descricao": "",
+                "data": "2024-01-01", "jurosDe": "", "valor": "1000.00"
+            }]
+        })),
+        &SemDependencias,
+    )
+    .unwrap();
+    assert!(a.itens[0].descricao.is_none());
+    assert_eq!(a.itens[0].juros_de, "2024-01-01");
+    assert_eq!(a.itens[0].juros, "19.68");
+    assert_eq!(a.itens[0].total, "1019.68");
+    let item_json = serde_json::to_value(&a.itens[0]).unwrap();
+    assert!(item_json.get("descricao").unwrap().is_null());
+    let memoria = a.memoria.iter().find(|m| m.tipo == "juros").unwrap();
+    assert_eq!(memoria.de.as_deref(), Some("2024-01-01"));
+    assert_eq!(memoria.taxa_total.as_deref(), Some("1.967741935484"));
+    let meses = memoria.meses.as_ref().unwrap();
+    assert_eq!(meses.len(), 2);
+    assert_eq!(meses[0].dias, 30);
+    assert_eq!(meses[0].dias_no_mes, 31);
+    assert_eq!(meses[0].taxa_aplicada, "0.967741935484");
+    assert_eq!(meses[1].dias, 29);
+    assert_eq!(meses[1].dias_no_mes, 29);
+
+    let b = build_civel_calculation(
+        &parse_input(serde_json::json!({
+            "atualizacaoAte": "2024-02-29",
+            "juros": {"tipo": "percentual-fixo", "percentual": "0.5"},
+            "jurosCompensatorios": {
+                "percentual": "0.5", "jurosDe": "", "capitalizacao": "simples"
+            },
+            "itens": [{
+                "id": "b", "especie": "debito", "descricao": "Dano",
+                "data": "2024-01-01", "valor": "1000.00"
+            }]
+        })),
+        &SemDependencias,
+    )
+    .unwrap();
+    assert_eq!(b.itens[0].juros_compensatorios.as_deref(), Some("9.84"));
+    assert_eq!(b.itens[0].juros, "9.84");
+    assert_eq!(b.itens[0].total, "1019.68");
+    let memoria_comp = b
+        .memoria
+        .iter()
+        .find(|m| m.tipo == "juros-compensatorios")
+        .unwrap();
+    assert_eq!(memoria_comp.de.as_deref(), Some("2024-01-01"));
+    let memoria_juros = b.memoria.iter().find(|m| m.tipo == "juros").unwrap();
+    assert_eq!(memoria_juros.de.as_deref(), Some("2024-01-01"));
+
+    // Regressão I2: prazo_anos extremo não pode estourar i64 antes da validação.
+    let sfh_input: SfhInput = serde_json::from_value(serde_json::json!({
+        "sistema": "SACRE",
+        "valorImovel": "120000.00",
+        "valorFinanciado": "120000.00",
+        "taxaJurosAnualNominalPct": "12.00",
+        "trMensalPct": "0.50",
+        "prazoAnos": i64::MAX
+    }))
+    .unwrap();
+    let erro_sfh = build_sfh_calculation(&sfh_input).unwrap_err();
+    assert!(erro_sfh.0.contains("prazo"));
+
+    // Regressão I3: carência gigante é rejeitada antes de qualquer laço/alocação.
+    let amort_input: AmortizacaoInput = serde_json::from_value(serde_json::json!({
+        "sistema": "COMPARATIVO",
+        "valorBem": "100000.00",
+        "taxaJuros": "1.00",
+        "prazoMeses": 12,
+        "carenciaMeses": i64::MAX
+    }))
+    .unwrap();
+    let erro_amort = build_amortizacao_calculation(&amort_input).unwrap_err();
+    assert!(erro_amort.0.contains("carência"));
+    let amort_601: AmortizacaoInput = serde_json::from_value(serde_json::json!({
+        "sistema": "COMPARATIVO",
+        "valorBem": "100000.00",
+        "taxaJuros": "1.00",
+        "prazoMeses": 12,
+        "carenciaMeses": 601
+    }))
+    .unwrap();
+    assert!(build_amortizacao_calculation(&amort_601).is_err());
+}

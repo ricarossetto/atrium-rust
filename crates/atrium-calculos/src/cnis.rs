@@ -38,21 +38,31 @@ fn prefixo_total_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"(?i)^(total|soma|base|subtotal)").expect("regex de total"))
 }
 
+/// Remove a primeira marca `R$` (ASCII, sem diferenciar caixa) e os espaços
+/// seguintes, sem fatiar a string original por índices calculados em outra
+/// representação Unicode. A varredura é feita nos bytes UTF-8 da própria
+/// string: os bytes de `R`/`$` são ASCII e, portanto, fronteiras seguras de
+/// caractere; bytes multibyte (>= 0x80) nunca coincidem com eles.
+pub(crate) fn remover_marcador_r(valor: &str) -> String {
+    let bytes = valor.as_bytes();
+    let mut index = 0usize;
+    while index + 1 < bytes.len() {
+        let byte = bytes[index];
+        if (byte == b'r' || byte == b'R') && bytes[index + 1] == b'$' {
+            let after_prefix = index + 2;
+            let rest = &valor[after_prefix..];
+            let trimmed_rest = rest.trim_start();
+            let rest_start = after_prefix + (rest.len() - trimmed_rest.len());
+            return format!("{}{}", &valor[..index], &valor[rest_start..]);
+        }
+        index += 1;
+    }
+    valor.to_string()
+}
+
 /// Normaliza valores monetários brasileiros ou com ponto decimal.
 pub fn normalizar_valor_monetario(valor: &str) -> Result<String, CnisError> {
-    let lower = valor.to_lowercase();
-    let mut raw = if let Some(pos) = lower.find("r$") {
-        let after_prefix = pos + 2;
-        let bytes = valor.as_bytes();
-        let mut idx = after_prefix;
-        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
-            idx += 1;
-        }
-        format!("{}{}", &valor[..pos], &valor[idx..])
-    } else {
-        valor.to_string()
-    };
-    raw = raw.trim().to_string();
+    let raw = remover_marcador_r(valor).trim().to_string();
     if is_br_money(&raw) {
         return Ok(raw.replace('.', "").replace(',', "."));
     }

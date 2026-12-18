@@ -129,7 +129,7 @@ pub struct AmortizacaoInput {
     /// Prazo em meses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prazo_meses: Option<i64>,
-    /// Carência em meses.
+    /// Carência em meses (0 a 600; valores maiores são rejeitados).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carencia_meses: Option<i64>,
     /// Modo de carência (`juros_pagos` ou `juros_capitalizados`).
@@ -281,6 +281,11 @@ fn build_single_amortization(
     if !(1..=600).contains(&prazo) {
         return Err(AmortizacaoCivelError::new(
             "O prazo deve estar entre 1 e 600 meses.",
+        ));
+    }
+    if carencia_i64 > 600 {
+        return Err(AmortizacaoCivelError::new(
+            "A carência deve estar entre 0 e 600 meses.",
         ));
     }
     if !valor_bem.is_positive() {

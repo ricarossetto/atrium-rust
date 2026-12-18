@@ -56,8 +56,18 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+
+## Referência textual CaniveteMEI/tabelas-mei-clt
+
+A constante de fontes da vigência fiscal de 2026 em `src/tabelas.rs` cita
+`CaniveteMEI/tabelas-mei-clt (MIT)` apenas como referência funcional cruzada,
+texto preservado do Senda; os valores das tabelas fiscais vêm das leis,
+portarias e tabelas oficiais listadas ao lado. Nenhuma tabela ou trecho
+substancial foi copiado dessa origem. Se uma frente futura passar a derivar
+dados dela, o texto integral da licença MIT aplicável deverá ser incluído aqui.
+
 ## Dependências
 
 Todas pure Rust, sem `cc`, `openssl-sys`, `ring` ou compilador C: `num-bigint`,
-`num-traits`, `regex`, `serde`, `serde_json`, `thiserror`, `time`; testes com
-`proptest`.
+`num-traits`, `regex`, `serde`, `serde_json`, `thiserror`, `time`,
+`unicode-normalization`; testes com `proptest`.

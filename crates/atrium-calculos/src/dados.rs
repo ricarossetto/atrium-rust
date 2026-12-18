@@ -1,6 +1,6 @@
 //! Tabelas oficiais embutidas, geradas a partir de `lib/calc/dados/*.mjs` do Senda.
 //! Proveniência e fonte textual registrada em cada constante `*_FONTE`.
-//! NOTA.md: ver relatório CALCULOS-RELATORIO.md.
+//! Proveniência/licença: ver NOTICE.md do crate e CALCULOS-RELATORIO.md.
 
 pub const INPC_FONTE: &str =
     "INPC/IBGE — variação mensal (SGS/BCB, série 188), extraída em 2026-11-19.";

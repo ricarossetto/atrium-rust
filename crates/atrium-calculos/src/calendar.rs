@@ -315,13 +315,9 @@ const FIXED_NATIONAL_HOLIDAYS: &[&str] = &[
 
 fn parse_date_only(value: &str) -> Option<Date> {
     let raw = value.trim();
-    if raw.len() < 10 {
-        return None;
-    }
-    let candidate = &raw[..10];
-    if parts_from_iso(candidate, "data").is_err() {
-        return None;
-    }
+    // `get(..10)` só devolve fatia quando o índice 10 é fronteira de caractere;
+    // entradas multibyte curtas ou desalinhadas retornam None sem pânico.
+    let candidate = raw.get(..10)?;
     let parts = parts_from_iso(candidate, "data").ok()?;
     date_from_parts(parts).ok()
 }
