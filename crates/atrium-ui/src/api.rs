@@ -7,9 +7,14 @@
 //!
 //! Contratos cobertos:
 //! - `GET /api/health` (saúde operacional);
-//! - `GET /api/auth/status`, `POST /api/auth/setup|login|logout` e
+//! - `GET /api/auth/status`, `POST /api/auth/setup|setup/verify|login|logout` e
 //!   `POST /api/auth/password/forgot|reset` (contrato documentado no README;
-//!   rota ausente no servidor é exibida como 404 honesto);
+//!   rota ausente no servidor é exibida como 404 honesto). O setup real do
+//!   `atrium-server` é em duas etapas: `/api/auth/setup` devolve o desafio
+//!   `{setupToken, manualSecret, otpauthUrl, expiresAt}` e
+//!   `/api/auth/setup/verify` conclui com `{setupToken, code}` ou
+//!   `{setupToken, skipMfa:true}`; respostas legadas já autenticadas também
+//!   são aceitas;
 //! - `GET /api/state` (envelope `{revision, state}` ou estado direto, schema 12);
 //! - cofre judicial: `GET|POST /api/judicial/credentials` e
 //!   `DELETE /api/judicial/credentials/{id}` (metadados sem segredos; contrato
@@ -32,8 +37,11 @@ use crate::model::{
 pub const STATE_PATH: &str = "/api/state";
 /// Caminho do estado público de autenticação.
 pub const AUTH_STATUS_PATH: &str = "/api/auth/status";
-/// Cadastro do primeiro responsável.
+/// Cadastro do primeiro responsável (primeira etapa: desafio em duas etapas
+/// ou sessão imediata no adaptador legado).
 pub const AUTH_SETUP_PATH: &str = "/api/auth/setup";
+/// Conclusão do setup em duas etapas (`setupToken` + `code`/`skipMfa`).
+pub const AUTH_SETUP_VERIFY_PATH: &str = "/api/auth/setup/verify";
 /// Login de usuário e senha (com código TOTP quando exigido).
 pub const AUTH_LOGIN_PATH: &str = "/api/auth/login";
 /// Encerramento da sessão.
@@ -336,7 +344,15 @@ impl std::fmt::Debug for LoginRequest {
     }
 }
 
-/// Corpo do setup do primeiro responsável (senha redigida em `Debug`).
+/// Corpo do setup do primeiro responsável (senha e token de bootstrap
+/// redigidos em `Debug`).
+///
+/// `bootstrapToken` é opcional e só deve ser enviado quando o operador o
+/// fornecer: o `atrium-server` exige esse valor (comparado em tempo constante)
+/// quando configurado com `SETUP_BOOTSTRAP_TOKEN`/`ATRIUM_SETUP_BOOTSTRAP_TOKEN`
+/// e recusa o campo se o servidor não o tiver configurado. O `bootToken` do
+/// shell desktop (`ATRIUM_BOOT_TOKEN` em `GET /api/health`) é outro contrato e
+/// não deve ser reaproveitado como `bootstrapToken`.
 #[derive(Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetupRequest {
@@ -351,6 +367,20 @@ pub struct SetupRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oab_uf: Option<String>,
     pub enable_monitoring: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bootstrap_token: Option<String>,
+}
+
+impl SetupRequest {
+    /// Normaliza o token de bootstrap: vazio/só espaços equivale a ausente
+    /// (não enviar o campo evita `400 BOOTSTRAP_TOKEN_UNCONFIGURED`).
+    pub fn with_bootstrap_token(mut self, token: Option<&str>) -> Self {
+        self.bootstrap_token = token
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        self
+    }
 }
 
 impl std::fmt::Debug for SetupRequest {
@@ -367,8 +397,182 @@ impl std::fmt::Debug for SetupRequest {
             .field("oab", &self.oab)
             .field("oab_uf", &self.oab_uf)
             .field("enable_monitoring", &self.enable_monitoring)
+            .field(
+                "bootstrap_token",
+                &self.bootstrap_token.as_ref().map(|_| "[redigido]"),
+            )
             .finish()
     }
+}
+
+/// Corpo de `POST /api/auth/setup/verify` (token e código redigidos em `Debug`).
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupVerifyRequest {
+    pub setup_token: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub skip_mfa: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+impl SetupVerifyRequest {
+    /// Conclui o setup com o código TOTP do autenticador.
+    pub fn with_code(setup_token: &str, code: &str) -> Self {
+        let code = code.trim();
+        Self {
+            setup_token: setup_token.trim().to_string(),
+            code: if code.is_empty() {
+                None
+            } else {
+                Some(code.to_string())
+            },
+            skip_mfa: false,
+        }
+    }
+
+    /// Conclui o setup sem ativar segundo fator (`skipMfa: true`).
+    pub fn skip_mfa(setup_token: &str) -> Self {
+        Self {
+            setup_token: setup_token.trim().to_string(),
+            code: None,
+            skip_mfa: true,
+        }
+    }
+}
+
+impl std::fmt::Debug for SetupVerifyRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetupVerifyRequest")
+            .field(
+                "setup_token",
+                &if self.setup_token.is_empty() {
+                    "[vazio]"
+                } else {
+                    "[redigido]"
+                },
+            )
+            .field("code", &self.code.as_ref().map(|_| "[redigido]"))
+            .field("skip_mfa", &self.skip_mfa)
+            .finish()
+    }
+}
+
+/// Desafio do setup em duas etapas devolvido por `POST /api/auth/setup`.
+///
+/// `setupToken`, segredo TOTP e URI `otpauth://` são exibidos apenas nesta
+/// etapa, vivem somente em memória e são redigidos em `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SetupChallenge {
+    pub setup_token: String,
+    pub manual_secret: String,
+    pub otpauth_url: String,
+    pub expires_at_ms: Option<u64>,
+    /// QR opcional já validado como data URL raster (`png/jpeg/gif/webp`).
+    pub qr_data_url: Option<String>,
+    /// `true` apenas na pré-visualização local sem servidor.
+    pub demo_preview: bool,
+}
+
+impl SetupChallenge {
+    /// Pré-visualização sintética sem backend: nenhum token/servidor real.
+    pub fn demo_preview() -> Self {
+        Self {
+            setup_token: String::new(),
+            manual_secret: "DEMO-NAO-USAR".to_string(),
+            otpauth_url: "otpauth://totp/ATRIUM:DEMONSTRACAO?secret=DEMONSTRACAO&issuer=ATRIUM"
+                .to_string(),
+            expires_at_ms: None,
+            qr_data_url: None,
+            demo_preview: true,
+        }
+    }
+
+    /// `true` quando o desafio informou expiração e ela já passou.
+    pub fn is_expired(&self, now_ms: u64) -> bool {
+        self.expires_at_ms
+            .is_some_and(|expires_at_ms| now_ms >= expires_at_ms)
+    }
+
+    /// Rótulo seguro de validade (UTC), quando o servidor informou `expiresAt`.
+    pub fn expires_label(&self) -> Option<String> {
+        self.expires_at_ms.map(|ms| {
+            format!(
+                "Validade do desafio: {} (UTC).",
+                format_timestamp_ms_utc(ms)
+            )
+        })
+    }
+}
+
+impl std::fmt::Debug for SetupChallenge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetupChallenge")
+            .field(
+                "setup_token",
+                &if self.setup_token.is_empty() {
+                    "[vazio]"
+                } else {
+                    "[redigido]"
+                },
+            )
+            .field(
+                "manual_secret",
+                &if self.manual_secret.is_empty() {
+                    "[vazio]"
+                } else {
+                    "[redigido]"
+                },
+            )
+            .field(
+                "otpauth_url",
+                &if self.otpauth_url.is_empty() {
+                    "[vazio]"
+                } else {
+                    "[redigido]"
+                },
+            )
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field(
+                "qr_data_url",
+                &self.qr_data_url.as_ref().map(|_| "[redigido]"),
+            )
+            .field("demo_preview", &self.demo_preview)
+            .finish()
+    }
+}
+
+/// Resposta de `POST /api/auth/setup`: desafio em duas etapas (servidor real)
+/// ou sessão já autenticada (adaptador legado).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetupResponse {
+    Challenge(SetupChallenge),
+    Session(AuthSessionResponse),
+}
+
+/// Formata milissegundos Unix como `YYYY-MM-DDTHH:MM:SSZ` (UTC, sem dependências).
+pub fn format_timestamp_ms_utc(ms: u64) -> String {
+    let total_seconds = ms / 1000;
+    let days = (total_seconds / 86_400) as i64;
+    let seconds_of_day = total_seconds % 86_400;
+    let hour = seconds_of_day / 3_600;
+    let minute = (seconds_of_day % 3_600) / 60;
+    let second = seconds_of_day % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    let year = year + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 /// Pedido de recuperação de senha.
@@ -677,6 +881,108 @@ pub fn parse_auth_status(body: &str) -> Result<AuthStatus, ApiError> {
 pub fn parse_auth_session(body: &str) -> Result<AuthSessionResponse, ApiError> {
     serde_json::from_str(body)
         .map_err(|err| ApiError::Unavailable(format!("Resposta de autenticação ilegível: {err}")))
+}
+
+/// Extrai o `code` público estável de um corpo de erro JSON, sem ecoar HTML.
+pub fn error_code(body: &str) -> Option<String> {
+    serde_json::from_str::<Value>(body).ok().and_then(|value| {
+        value
+            .get("code")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|code| !code.is_empty())
+            .map(str::to_string)
+    })
+}
+
+fn first_json_string(object: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| {
+        object.get(*key).and_then(|value| match value {
+            Value::String(text) => {
+                let trimmed = text.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
+            Value::Number(number) => Some(number.to_string()),
+            _ => None,
+        })
+    })
+}
+
+fn timestamp_ms(value: Option<&Value>) -> Option<u64> {
+    let value = value?;
+    match value {
+        Value::Number(number) => number
+            .as_u64()
+            .or_else(|| number.as_f64().filter(|n| *n >= 0.0).map(|n| n as u64)),
+        Value::String(text) => text.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+/// Interpreta a resposta de `POST /api/auth/setup`.
+///
+/// O `atrium-server` real devolve o desafio
+/// `{setupToken, manualSecret, otpauthUrl, expiresAt}` sem cookie de sessão; o
+/// adaptador legado devolve `{authenticated, csrfToken, user, recoveryCodes?}`
+/// já autenticado. Ambos são tratados explicitamente, nunca por acidente.
+pub fn parse_setup_response(body: &str) -> Result<SetupResponse, ApiError> {
+    let value: Value = serde_json::from_str(body).map_err(|err| {
+        ApiError::Unavailable(format!("Resposta de cadastro inicial ilegível: {err}"))
+    })?;
+    let Some(object) = value.as_object() else {
+        return Err(ApiError::Unavailable(
+            "Resposta de cadastro inicial não é um objeto JSON.".to_string(),
+        ));
+    };
+    if object.get("ok").and_then(Value::as_bool) == Some(false) {
+        let message = object
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("O backend não confirmou a configuração inicial.");
+        return Err(ApiError::Server(200, message.to_string()));
+    }
+    let challenge_keys = [
+        "setupToken",
+        "setup_token",
+        "manualSecret",
+        "manual_secret",
+        "otpauthUrl",
+        "otpauth_url",
+        "expiresAt",
+        "expires_at",
+    ];
+    if challenge_keys.iter().any(|key| object.contains_key(*key)) {
+        let setup_token =
+            first_json_string(object, &["setupToken", "setup_token"]).ok_or_else(|| {
+                ApiError::Unavailable(
+                    "Desafio de configuração sem setupToken utilizável.".to_string(),
+                )
+            })?;
+        let manual_secret =
+            first_json_string(object, &["manualSecret", "manual_secret"]).unwrap_or_default();
+        let otpauth_url =
+            first_json_string(object, &["otpauthUrl", "otpauth_url"]).unwrap_or_default();
+        let expires_at_ms =
+            timestamp_ms(object.get("expiresAt").or_else(|| object.get("expires_at")));
+        let qr_data_url = ["qrDataUrl", "qr_data_url", "qrCode"]
+            .iter()
+            .find_map(|key| object.get(*key).and_then(Value::as_str))
+            .and_then(sanitize_qr_data_url);
+        return Ok(SetupResponse::Challenge(SetupChallenge {
+            setup_token,
+            manual_secret,
+            otpauth_url,
+            expires_at_ms,
+            qr_data_url,
+            demo_preview: false,
+        }));
+    }
+    let session: AuthSessionResponse = serde_json::from_value(value).map_err(|err| {
+        ApiError::Unavailable(format!(
+            "Resposta de cadastro inicial em formato inválido: {err}"
+        ))
+    })?;
+    Ok(SetupResponse::Session(session))
 }
 
 // ---------------------------------------------------------------------------
@@ -2287,13 +2593,143 @@ mod tests {
             oab: Some("123456".into()),
             oab_uf: Some("RS".into()),
             enable_monitoring: true,
+            bootstrap_token: Some("bootstrap-sintetico".into()),
         };
         assert!(!format!("{setup:?}").contains("senha-sintetica-super-secreta"));
+        assert!(!format!("{setup:?}").contains("bootstrap-sintetico"));
         let reset = ResetPasswordRequest {
             token: "token-sintetico".into(),
             password: "senha-sintetica".into(),
         };
         assert!(!format!("{reset:?}").contains("senha-sintetica"));
+    }
+
+    #[test]
+    fn setup_em_duas_etapas_parseia_desafio_sessao_e_qr_seguro() {
+        let challenge = parse_setup_response(
+            r#"{"setupToken":"setup-token-sintetico","manualSecret":"JBSWY3DPEHPK3PXP",
+                "otpauthUrl":"otpauth://totp/ATRIUM:ana?secret=JBSWY3DPEHPK3PXP&issuer=ATRIUM",
+                "expiresAt":1700000000000,
+                "qrDataUrl":"data:image/png;base64,QUJD"}"#,
+        )
+        .expect("desafio válido");
+        let SetupResponse::Challenge(challenge) = challenge else {
+            panic!("esperava desafio em duas etapas");
+        };
+        assert_eq!(challenge.setup_token, "setup-token-sintetico");
+        assert_eq!(challenge.manual_secret, "JBSWY3DPEHPK3PXP");
+        assert!(challenge.otpauth_url.starts_with("otpauth://totp/"));
+        assert_eq!(challenge.expires_at_ms, Some(1_700_000_000_000));
+        assert_eq!(
+            challenge.qr_data_url.as_deref(),
+            Some("data:image/png;base64,QUJD")
+        );
+        assert!(!challenge.demo_preview);
+        assert!(!challenge.is_expired(1_699_999_999_999));
+        assert!(challenge.is_expired(1_700_000_000_000));
+        assert_eq!(format_timestamp_ms_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            challenge.expires_label().as_deref(),
+            Some("Validade do desafio: 2023-11-14T22:13:20Z (UTC).")
+        );
+        let debug = format!("{challenge:?}");
+        for secret in [
+            "setup-token-sintetico",
+            "JBSWY3DPEHPK3PXP",
+            "secret=JBSWY3DPEHPK3PXP",
+            "data:image/png",
+        ] {
+            assert!(!debug.contains(secret), "desafio vazou no Debug: {secret}");
+        }
+
+        // QR inválido (HTML/SVG/JS) nunca é aceito para renderização.
+        for qr in [
+            "data:text/html,<b>x</b>",
+            "data:image/svg+xml;base64,PHN2Zz4=",
+            "javascript:alert(1)",
+        ] {
+            let body = format!(
+                r#"{{"setupToken":"tok","manualSecret":"SEG","otpauthUrl":"otpauth://totp/X?secret=SEG","expiresAt":"1700000000000","qrDataUrl":"{qr}"}}"#
+            );
+            let parsed = parse_setup_response(&body).expect("desafio com QR inválido");
+            let SetupResponse::Challenge(challenge) = parsed else {
+                panic!("esperava desafio");
+            };
+            assert!(challenge.qr_data_url.is_none(), "QR inválido aceito: {qr}");
+            assert_eq!(challenge.expires_at_ms, Some(1_700_000_000_000));
+        }
+
+        // Resposta legada (sessão imediata) continua aceita explicitamente.
+        let legacy = parse_setup_response(
+            r#"{"authenticated":true,"csrfToken":"csrf-1",
+                "user":{"username":"ana","displayName":"Ana","role":"master_admin"},
+                "recoveryCodes":["11111-22222"]}"#,
+        )
+        .expect("sessão legada");
+        let SetupResponse::Session(session) = legacy else {
+            panic!("esperava sessão legada");
+        };
+        assert!(session.authenticated);
+        assert_eq!(session.user.expect("usuário").username, "ana");
+        assert_eq!(session.recovery_codes.len(), 1);
+
+        assert!(parse_setup_response(r#"{"manualSecret":"SEG"}"#).is_err());
+        assert!(parse_setup_response("[1,2]").is_err());
+        assert!(parse_setup_response("não é JSON").is_err());
+        assert!(parse_setup_response(r#"{"ok":false,"message":"recusado"}"#).is_err());
+    }
+
+    #[test]
+    fn setup_verify_serializa_code_ou_skip_mfa_e_redige_segredos() {
+        let with_code = SetupVerifyRequest::with_code(" setup-token ", " 123456 ");
+        let json = serde_json::to_string(&with_code).expect("json");
+        assert_eq!(json, r#"{"setupToken":"setup-token","code":"123456"}"#);
+        let debug = format!("{with_code:?}");
+        assert!(!debug.contains("setup-token"));
+        assert!(!debug.contains("123456"));
+        assert!(debug.contains("redigido"));
+
+        let skip = SetupVerifyRequest::skip_mfa("setup-token");
+        let json = serde_json::to_string(&skip).expect("json");
+        assert_eq!(json, r#"{"setupToken":"setup-token","skipMfa":true}"#);
+        assert!(!json.contains("code"));
+        assert!(!format!("{skip:?}").contains("setup-token"));
+
+        let empty_code = SetupVerifyRequest::with_code("setup-token", "   ");
+        let json = serde_json::to_string(&empty_code).expect("json");
+        assert_eq!(json, r#"{"setupToken":"setup-token"}"#);
+    }
+
+    #[test]
+    fn bootstrap_token_e_enviado_quando_informado_e_nunca_em_debug() {
+        let request = SetupRequest {
+            username: "ana".into(),
+            display_name: "Ana".into(),
+            email: "ana@example.test".into(),
+            password: "senha-sintetica".into(),
+            ..SetupRequest::default()
+        }
+        .with_bootstrap_token(Some("  bootstrap-sintetico  "));
+        assert_eq!(
+            request.bootstrap_token.as_deref(),
+            Some("bootstrap-sintetico")
+        );
+        let json = serde_json::to_string(&request).expect("json");
+        assert!(json.contains(r#""bootstrapToken":"bootstrap-sintetico""#));
+        assert!(!format!("{request:?}").contains("bootstrap-sintetico"));
+
+        for empty in [None, Some(""), Some("   ")] {
+            let request = SetupRequest::default().with_bootstrap_token(empty);
+            assert!(request.bootstrap_token.is_none());
+            let json = serde_json::to_string(&request).expect("json");
+            assert!(!json.contains("bootstrapToken"));
+        }
+        assert_eq!(
+            error_code(r#"{"message":"x","code":"BOOTSTRAP_TOKEN_REQUIRED"}"#).as_deref(),
+            Some("BOOTSTRAP_TOKEN_REQUIRED")
+        );
+        assert_eq!(error_code("<html>x</html>"), None);
+        assert_eq!(error_code(r#"{"code":"  "}"#), None);
     }
 
     #[test]

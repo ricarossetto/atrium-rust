@@ -1762,6 +1762,20 @@ h3 {
   max-width: 760px;
 }
 
+.auth-challenge {
+  margin-top: var(--v2-space-3);
+  border-color: var(--v2-color-border-strong, var(--v2-color-border));
+}
+
+.auth-challenge h3 {
+  margin: 0 0 var(--v2-space-2);
+  font-size: 16px;
+}
+
+.auth-challenge .credential-qr {
+  margin-top: var(--v2-space-2);
+}
+
 .recovery-codes {
   margin: var(--v2-space-2) 0;
   padding: var(--v2-space-3);

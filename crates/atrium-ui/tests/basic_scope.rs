@@ -593,6 +593,17 @@ fn assets_do_crate_tem_sprite_completo_e_configuracao_wasm() {
     assert!(wasm_source.contains("health.degradation_detail()"));
     assert!(wasm_source.contains("RequestCache::NoStore"));
     assert!(wasm_source.contains("trap_sidebar_focus"));
+    assert!(wasm_source.contains("AUTH_SETUP_VERIFY_PATH"));
+    assert!(wasm_source.contains("parse_setup_response"));
+    assert!(wasm_source.contains("bootstrap_token"));
+    assert!(wasm_source.contains("skip_mfa"));
+    assert!(wasm_source.contains("auth-setup-code"));
+    assert!(wasm_source.contains("auth-bootstrap-token"));
+    assert!(wasm_source.contains("setup-preview"));
+    assert!(readme.contains("/api/auth/setup/verify"));
+    assert!(readme.contains("bootstrapToken"));
+    assert!(readme.contains("SETUP_BOOTSTRAP_TOKEN"));
+    assert!(readme.contains("ATRIUM_BOOT_TOKEN"));
     assert!(!wasm_source.contains(".unwrap()"));
     assert!(!wasm_source.contains(".expect("));
 }
