@@ -27,6 +27,9 @@ contém os seguintes materiais de terceiros/same-project:
   símbolos são idênticos ao material do Senda; o símbolo `atrium-icon-emblem`
   foi desenhado para este crate. São SVG próprio do produto, sem bibliotecas de
   ícones externas e sem emojis.
+- `assets/favicon.ico` e `assets/favicon.svg` derivam de
+  `Atrium-Senda/assets/icons/favicon.{ico,svg}` (mesmo projeto), copiados sem
+  alteração para evitar 404 em `/favicon.ico` no carregamento da aplicação.
 
 ## Dados
 
