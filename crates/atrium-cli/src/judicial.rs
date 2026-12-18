@@ -605,8 +605,15 @@ fn run_list(args: CredentialsListArgs) -> ExitCode {
                             masked
                         }
                     };
+                    let cert_note = if !item.certificate.is_empty() {
+                        let alg = item.certificate.algorithm.as_deref().unwrap_or("A1");
+                        let until = item.certificate.not_after.as_deref().unwrap_or("n/d");
+                        format!("  cert={alg} ate={until}")
+                    } else {
+                        String::new()
+                    };
                     println!(
-                        "{}  portal={}  label={}  {}  a1={}  totp={}",
+                        "{}  portal={}  label={}  {}  a1={}  totp={}{cert_note}",
                         item.id,
                         item.portal,
                         item.label,
@@ -770,6 +777,19 @@ fn run_add(args: CredentialsAddArgs) -> ExitCode {
                     if meta.has_pfx { "sim" } else { "nao" },
                     if meta.has_totp { "sim" } else { "nao" },
                 );
+                if !meta.certificate.is_empty() {
+                    println!(
+                        "Certificado A1 (mascarado): algoritmo={} valido_ate={} titular={} emissor={} fingerprint={}",
+                        meta.certificate.algorithm.as_deref().unwrap_or("n/d"),
+                        meta.certificate.not_after.as_deref().unwrap_or("n/d"),
+                        meta.certificate.holder_masked.as_deref().unwrap_or("n/d"),
+                        meta.certificate.issuer.as_deref().unwrap_or("n/d"),
+                        meta.certificate
+                            .fingerprint_sha256_masked
+                            .as_deref()
+                            .unwrap_or("n/d"),
+                    );
+                }
             }
             ExitCode::SUCCESS
         }
@@ -955,6 +975,15 @@ fn run_diagnose(args: DiagnoseArgs) -> ExitCode {
                     summary.oab_masked.as_str()
                 }
             );
+            if let Some(cert) = &summary.certificate {
+                println!(
+                    "Certificado A1 (mascarado): algoritmo={} valido_ate={} emissor={} fingerprint={}",
+                    cert.algorithm.as_deref().unwrap_or("n/d"),
+                    cert.not_after.as_deref().unwrap_or("n/d"),
+                    cert.issuer.as_deref().unwrap_or("n/d"),
+                    cert.fingerprint_sha256_masked.as_deref().unwrap_or("n/d"),
+                );
+            }
         }
         for step in &outcome.diagnostics {
             let tag = match step.status {

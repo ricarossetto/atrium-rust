@@ -28,12 +28,11 @@ use axum::routing::{get as axum_get, post as axum_post};
 use axum::{response::IntoResponse, Router};
 use serde_json::{json, Value};
 
+use support::pki::{generate_synthetic_pki, SYNTHETIC_HOLDER_CPF, SYNTHETIC_PFX_PASSWORD};
 use support::{
     get, send, setup_admin, test_config, Session, TEST_ENCRYPTION_KEY, TEST_SESSION_SECRET,
 };
 
-const SYNTHETIC_PFX_BYTES: &[u8] = b"PFX-SINTETICO-TESTE-0001-CONTEUDO-SECRETO";
-const SYNTHETIC_PFX_PASSWORD: &str = "Senha-A1-Sintetica-9988!";
 const SYNTHETIC_TOTP_SECRET: &str = "JBSWY3DPEHPK3PXP";
 const SYNTHETIC_TOTP_URI: &str =
     "otpauth://totp/TJRS:teste?secret=JBSWY3DPEHPK3PXP&issuer=TJRS&algorithm=SHA1&digits=6&period=30";
@@ -164,11 +163,11 @@ async fn send_json_with_session(
     send(router, method, uri, &headers, body).await
 }
 
-fn assert_no_secrets(haystack: &str, context: &str, extra_secrets: &[&str]) {
-    let pfx_b64 = base64_encode(SYNTHETIC_PFX_BYTES);
+fn assert_no_secrets(haystack: &str, context: &str, pfx_bytes: &[u8], extra_secrets: &[&str]) {
+    let pfx_b64 = base64_encode(pfx_bytes);
     let mut secrets = vec![
         pfx_b64.as_str(),
-        "PFX-SINTETICO-TESTE",
+        SYNTHETIC_HOLDER_CPF,
         SYNTHETIC_PFX_PASSWORD,
         SYNTHETIC_TOTP_SECRET,
         SYNTHETIC_TOTP_URI,
@@ -180,6 +179,9 @@ fn assert_no_secrets(haystack: &str, context: &str, extra_secrets: &[&str]) {
     ];
     secrets.extend_from_slice(extra_secrets);
     for secret in secrets {
+        if secret.is_empty() {
+            continue;
+        }
         assert!(
             !haystack.contains(secret),
             "segredo vazou em {context}: encontrado trecho proibido"
@@ -262,6 +264,7 @@ impl AuthService for RoleAuthService {
 
 #[tokio::test]
 async fn crud_completo_do_cofre_cifrado_0600_totp_antireplay_e_auditoria_sem_segredos() {
+    let pki = generate_synthetic_pki();
     let temp = tempfile::tempdir().expect("tempdir");
     let data_dir = temp.path().join("data");
     fs::create_dir_all(&data_dir).expect("data_dir");
@@ -281,7 +284,7 @@ async fn crud_completo_do_cofre_cifrado_0600_totp_antireplay_e_auditoria_sem_seg
     assert_eq!(legacy_get.status, StatusCode::OK);
 
     // Criação com PFX em data URL + password (contrato da atrium-ui) + totpUri + totpCode inicial.
-    let pfx_b64 = base64_encode(SYNTHETIC_PFX_BYTES);
+    let pfx_b64 = base64_encode(&pki.client_pfx);
     let initial_code =
         generate_totp(SYNTHETIC_TOTP_SECRET, totp_counter_at(clock.now_unix_ms())).expect("totp");
     let created = send_json_with_session(
@@ -305,7 +308,12 @@ async fn crud_completo_do_cofre_cifrado_0600_totp_antireplay_e_auditoria_sem_seg
     )
     .await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
-    assert_no_secrets(&created.text(), "POST create", &[&initial_code]);
+    assert_no_secrets(
+        &created.text(),
+        "POST create",
+        &pki.client_pfx,
+        &[&initial_code],
+    );
     let cred_json = created.json();
     let cred_id = cred_json["credential"]["id"]
         .as_str()
@@ -324,6 +332,21 @@ async fn crud_completo_do_cofre_cifrado_0600_totp_antireplay_e_auditoria_sem_seg
         "hasCertificate duplicado quebra consumidores serde(alias)"
     );
     assert_eq!(cred_json["credential"]["hasTotp"], true);
+    assert_eq!(
+        cred_json["credential"]["certificate"]["hasPrivateKey"],
+        true
+    );
+    assert!(cred_json["credential"]["certificate"]["algorithm"]
+        .as_str()
+        .is_some_and(|alg| !alg.is_empty()));
+    assert!(cred_json["credential"]["certificate"]["issuer"]
+        .as_str()
+        .is_some_and(|issuer| issuer.contains("AC Raiz Sintetica ATRIUM")));
+    assert!(
+        cred_json["credential"]["certificate"]["fingerprintSha256Masked"]
+            .as_str()
+            .is_some_and(|fp| !fp.is_empty())
+    );
 
     // Contrato espelho com serde(alias) (como atrium-ui@017cb74): não pode dar duplicate field.
     #[derive(serde::Deserialize)]
@@ -349,7 +372,12 @@ async fn crud_completo_do_cofre_cifrado_0600_totp_antireplay_e_auditoria_sem_seg
     let vault_path = vault_file_path(&data_dir, "ws-default").expect("vault path");
     assert!(vault_path.is_file());
     let vault_disk = fs::read_to_string(&vault_path).expect("ler cofre");
-    assert_no_secrets(&vault_disk, "arquivo cifrado em disco", &[&initial_code]);
+    assert_no_secrets(
+        &vault_disk,
+        "arquivo cifrado em disco",
+        &pki.client_pfx,
+        &[&initial_code],
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -376,7 +404,12 @@ async fn crud_completo_do_cofre_cifrado_0600_totp_antireplay_e_auditoria_sem_seg
     // GET lista apenas metadados redigidos e compatíveis com serde(alias).
     let listed = get(&router, "/api/judicial/credentials", Some(&admin.cookie)).await;
     assert_eq!(listed.status, StatusCode::OK);
-    assert_no_secrets(&listed.text(), "GET list", &[&initial_code]);
+    assert_no_secrets(
+        &listed.text(),
+        "GET list",
+        &pki.client_pfx,
+        &[&initial_code],
+    );
     let listed_items = listed.json()["credentials"]
         .as_array()
         .expect("arr")
@@ -422,7 +455,12 @@ async fn crud_completo_do_cofre_cifrado_0600_totp_antireplay_e_auditoria_sem_seg
     assert_eq!(updated.json()["credential"]["label"], "TJRS Atualizado");
     assert_eq!(updated.json()["credential"]["hasPfx"], true);
     assert_eq!(updated.json()["credential"]["hasTotp"], true);
-    assert_no_secrets(&updated.text(), "POST update", &[&initial_code]);
+    assert_no_secrets(
+        &updated.text(),
+        "POST update",
+        &pki.client_pfx,
+        &[&initial_code],
+    );
 
     // Avança 30 s: novo código TOTP é válido uma única vez.
     clock.advance_ms(30_000);
@@ -439,7 +477,12 @@ async fn crud_completo_do_cofre_cifrado_0600_totp_antireplay_e_auditoria_sem_seg
     .await;
     assert_eq!(valid_resp.status, StatusCode::OK);
     assert_eq!(valid_resp.json(), json!({ "valid": true }));
-    assert_no_secrets(&valid_resp.text(), "verify ok", &[&next_code]);
+    assert_no_secrets(
+        &valid_resp.text(),
+        "verify ok",
+        &pki.client_pfx,
+        &[&next_code],
+    );
 
     let replay_resp = send_json_with_session(
         &router,
@@ -472,6 +515,7 @@ async fn crud_completo_do_cofre_cifrado_0600_totp_antireplay_e_auditoria_sem_seg
     assert_no_secrets(
         &bad_conflict.text(),
         "erro conflito TOTP",
+        &pki.client_pfx,
         &["MFRGGZDFMZTWQ2LK"],
     );
 
@@ -490,7 +534,12 @@ async fn crud_completo_do_cofre_cifrado_0600_totp_antireplay_e_auditoria_sem_seg
     )
     .await;
     assert_eq!(bad_pass_only.status, StatusCode::BAD_REQUEST);
-    assert_no_secrets(&bad_pass_only.text(), "erro senha sem PFX", &[]);
+    assert_no_secrets(
+        &bad_pass_only.text(),
+        "erro senha sem PFX",
+        &pki.client_pfx,
+        &[],
+    );
 
     // Remoção sem corpo e sem Content-Type (contrato exato da atrium-ui).
     let deleted = send(
@@ -526,7 +575,12 @@ async fn crud_completo_do_cofre_cifrado_0600_totp_antireplay_e_auditoria_sem_seg
     // Verifica trilha de auditoria (0600, eventos esperados, zero segredos).
     let audit_path = vault_audit_path(&data_dir, "ws-default").expect("audit path");
     let audit_text = fs::read_to_string(&audit_path).expect("ler auditoria");
-    assert_no_secrets(&audit_text, "auditoria", &[&initial_code, &next_code]);
+    assert_no_secrets(
+        &audit_text,
+        "auditoria",
+        &pki.client_pfx,
+        &[&initial_code, &next_code],
+    );
     assert!(audit_text.contains("credential.created"));
     assert!(audit_text.contains("credential.updated"));
     assert!(audit_text.contains("credential.totp_verified"));
@@ -966,6 +1020,7 @@ async fn spawn_local_mock_server(state: MockServerState) -> String {
 
 #[tokio::test]
 async fn diagnose_dry_run_e_ao_vivo_contra_servidor_local_sem_vazar_segredos() {
+    let pki = generate_synthetic_pki();
     let eproc_posts = Arc::new(AtomicUsize::new(0));
     let djen_methods = Arc::new(Mutex::new(Vec::new()));
     let base_url = spawn_local_mock_server(MockServerState {
@@ -1020,7 +1075,7 @@ async fn diagnose_dry_run_e_ao_vivo_contra_servidor_local_sem_vazar_segredos() {
             "portal": "tjrs",
             "oab": "000000",
             "oabUf": "RS",
-            "pfxBase64": base64_encode(SYNTHETIC_PFX_BYTES),
+            "pfxBase64": base64_encode(&pki.client_pfx),
             "certificatePassword": SYNTHETIC_PFX_PASSWORD,
             "totpUri": SYNTHETIC_TOTP_URI,
         })),
@@ -1034,7 +1089,7 @@ async fn diagnose_dry_run_e_ao_vivo_contra_servidor_local_sem_vazar_segredos() {
     let totp_code =
         generate_totp(SYNTHETIC_TOTP_SECRET, totp_counter_at(clock.now_unix_ms())).expect("totp");
 
-    // 1. TJRS dry-run com credencial e TOTP válido -> honesto not_implemented_live.
+    // 1. TJRS dry-run com credencial A1 válida e TOTP válido -> ok (sem tocar rede).
     let tjrs_dry = send_json_with_session(
         &router,
         "POST",
@@ -1050,14 +1105,23 @@ async fn diagnose_dry_run_e_ao_vivo_contra_servidor_local_sem_vazar_segredos() {
     )
     .await;
     assert_eq!(tjrs_dry.status, StatusCode::OK);
-    assert_no_secrets(&tjrs_dry.text(), "tjrs dry-run", &[&totp_code]);
+    assert_no_secrets(
+        &tjrs_dry.text(),
+        "tjrs dry-run",
+        &pki.client_pfx,
+        &[&totp_code],
+    );
     let tjrs_json = tjrs_dry.json();
-    assert_eq!(tjrs_json["ok"], false);
+    assert_eq!(tjrs_json["ok"], true);
     assert_eq!(tjrs_json["readOnly"], true);
-    assert_eq!(tjrs_json["status"], "not_implemented_live");
+    assert_eq!(tjrs_json["status"], "ok");
     assert_eq!(tjrs_json["credentialSummary"]["oabMasked"], "OAB/RS ***000");
     assert_eq!(tjrs_json["credentialSummary"]["hasCertificate"], true);
     assert_eq!(tjrs_json["credentialSummary"]["hasTotp"], true);
+    assert_eq!(
+        tjrs_json["credentialSummary"]["certificate"]["hasPrivateKey"],
+        true
+    );
 
     // 2. TJRS dry-run com TOTP inválido -> auth_required.
     let tjrs_bad_totp = send_json_with_session(
@@ -1092,7 +1156,7 @@ async fn diagnose_dry_run_e_ao_vivo_contra_servidor_local_sem_vazar_segredos() {
     )
     .await;
     assert_eq!(djen.status, StatusCode::OK);
-    assert_no_secrets(&djen.text(), "djen live", &[]);
+    assert_no_secrets(&djen.text(), "djen live", &pki.client_pfx, &[]);
     assert_eq!(djen.json()["ok"], true);
     assert_eq!(djen.json()["readOnly"], true);
     assert_eq!(djen.json()["status"], "ok");
@@ -1117,7 +1181,7 @@ async fn diagnose_dry_run_e_ao_vivo_contra_servidor_local_sem_vazar_segredos() {
     )
     .await;
     assert_eq!(datajud.status, StatusCode::OK);
-    assert_no_secrets(&datajud.text(), "datajud live", &[]);
+    assert_no_secrets(&datajud.text(), "datajud live", &pki.client_pfx, &[]);
     assert_eq!(datajud.json()["ok"], true);
     assert_eq!(datajud.json()["readOnly"], true);
     assert_eq!(datajud.json()["itemsFound"], 1);
@@ -1138,7 +1202,7 @@ async fn diagnose_dry_run_e_ao_vivo_contra_servidor_local_sem_vazar_segredos() {
     )
     .await;
     assert_eq!(eproc.status, StatusCode::OK);
-    assert_no_secrets(&eproc.text(), "eproc live", &[]);
+    assert_no_secrets(&eproc.text(), "eproc live", &pki.client_pfx, &[]);
     assert_eq!(eproc.json()["ok"], true);
     assert_eq!(eproc.json()["readOnly"], true);
     assert_eq!(eproc.json()["itemsFound"], 1);
@@ -1158,7 +1222,7 @@ async fn diagnose_dry_run_e_ao_vivo_contra_servidor_local_sem_vazar_segredos() {
     )
     .await;
     assert_eq!(pje.status, StatusCode::OK);
-    assert_no_secrets(&pje.text(), "pje live", &[]);
+    assert_no_secrets(&pje.text(), "pje live", &pki.client_pfx, &[]);
     assert_eq!(pje.json()["ok"], true);
     assert_eq!(pje.json()["readOnly"], true);
     assert_eq!(pje.json()["itemsFound"], 1);
@@ -1177,7 +1241,7 @@ async fn diagnose_dry_run_e_ao_vivo_contra_servidor_local_sem_vazar_segredos() {
     )
     .await;
     assert_eq!(domicilio.status, StatusCode::OK);
-    assert_no_secrets(&domicilio.text(), "domicilio live", &[]);
+    assert_no_secrets(&domicilio.text(), "domicilio live", &pki.client_pfx, &[]);
     assert_eq!(domicilio.json()["ok"], true);
     assert_eq!(domicilio.json()["readOnly"], true);
     assert_eq!(domicilio.json()["itemsFound"], 1);
@@ -1185,7 +1249,12 @@ async fn diagnose_dry_run_e_ao_vivo_contra_servidor_local_sem_vazar_segredos() {
     // Auditoria não contém nenhum segredo usado no diagnóstico.
     let audit_text = fs::read_to_string(vault_audit_path(&data_dir, "ws-default").expect("path"))
         .expect("ler auditoria");
-    assert_no_secrets(&audit_text, "auditoria apos diagnose", &[&totp_code]);
+    assert_no_secrets(
+        &audit_text,
+        "auditoria apos diagnose",
+        &pki.client_pfx,
+        &[&totp_code],
+    );
     assert!(audit_text.contains("collector.diagnosed"));
 }
 
@@ -1242,7 +1311,7 @@ async fn diagnose_eproc_captcha_e_pje_login_e_domicilio_sem_sessao() {
     assert_eq!(eproc_cap.json()["ok"], false);
     assert_eq!(eproc_cap.json()["readOnly"], true);
     assert_eq!(eproc_posts.load(Ordering::SeqCst), 0);
-    assert_no_secrets(&eproc_cap.text(), "eproc captcha", &[]);
+    assert_no_secrets(&eproc_cap.text(), "eproc captcha", &[], &[]);
 
     // PJe pedindo login: reporta auth_required.
     let pje_auth = send_json_with_session(
@@ -1288,6 +1357,7 @@ async fn diagnose_eproc_captcha_e_pje_login_e_domicilio_sem_sessao() {
 
 #[tokio::test]
 async fn rejeita_envelope_acima_do_teto_com_413_sem_corromper_cofre() {
+    let pki = generate_synthetic_pki();
     let temp = tempfile::tempdir().expect("tempdir");
     let data_dir = temp.path().join("data");
     fs::create_dir_all(&data_dir).expect("data_dir");
@@ -1311,13 +1381,14 @@ async fn rejeita_envelope_acima_do_teto_com_413_sem_corromper_cofre() {
         clock.clone(),
     )
     .expect("auth");
-    // Teto reduzido para exercitar a recusa 413 antes de gravar sem alocar >64 MiB.
+    // Teto reduzido (6 KiB) para comportar o PFX EC P-256 inicial (~2 KiB em base64)
+    // e recusar o segundo PFX RSA-2048 válido antes de gravar, sem alocar >64 MiB.
     let vault = JudicialVaultService::new(
         &config.data_dir,
         config.encryption_key().expect("chave vault"),
         clock.clone(),
     )
-    .with_max_envelope_bytes(2048);
+    .with_max_envelope_bytes(6144);
     let router = build_router_with_ports_and_judicial(
         config,
         Arc::new(repository),
@@ -1329,7 +1400,7 @@ async fn rejeita_envelope_acima_do_teto_com_413_sem_corromper_cofre() {
     );
     let admin = setup_admin(&router).await;
 
-    // 1. Primeira credencial cabe com folga no teto de 2048 bytes.
+    // 1. Primeira credencial cabe com folga no teto de 6144 bytes.
     let first = send_json_with_session(
         &router,
         "POST",
@@ -1341,7 +1412,7 @@ async fn rejeita_envelope_acima_do_teto_com_413_sem_corromper_cofre() {
             "portal": "tjrs",
             "oab": "000000",
             "oabUf": "RS",
-            "pfxBase64": base64_encode(SYNTHETIC_PFX_BYTES),
+            "pfxBase64": base64_encode(&pki.client_pfx),
             "certificatePassword": SYNTHETIC_PFX_PASSWORD,
         })),
     )
@@ -1354,10 +1425,10 @@ async fn rejeita_envelope_acima_do_teto_com_413_sem_corromper_cofre() {
 
     let vault_path = vault_file_path(&data_dir, "ws-default").expect("vault path");
     let snapshot_before = fs::read(&vault_path).expect("ler cofre");
-    assert!(snapshot_before.len() <= 2048);
+    assert!(snapshot_before.len() <= 6144);
 
-    // 2. Segunda credencial excederia o teto -> 413 VAULT_TOO_LARGE antes de gravar.
-    let large_pfx = vec![b'P'; 2048];
+    // 2. Segunda credencial (PFX RSA-2048 válido) excede o teto -> 413 VAULT_TOO_LARGE antes de gravar.
+    let large_pfx = &pki.large_pfx;
     let rejected = send_json_with_session(
         &router,
         "POST",
@@ -1369,7 +1440,7 @@ async fn rejeita_envelope_acima_do_teto_com_413_sem_corromper_cofre() {
             "portal": "eproc",
             "oab": "000001",
             "oabUf": "RS",
-            "pfxBase64": base64_encode(&large_pfx),
+            "pfxBase64": base64_encode(large_pfx),
             "certificatePassword": SYNTHETIC_PFX_PASSWORD,
         })),
     )
@@ -1381,7 +1452,7 @@ async fn rejeita_envelope_acima_do_teto_com_413_sem_corromper_cofre() {
         rejected.text()
     );
     assert_eq!(rejected.json()["code"], "VAULT_TOO_LARGE");
-    assert_no_secrets(&rejected.text(), "413 VAULT_TOO_LARGE", &[]);
+    assert_no_secrets(&rejected.text(), "413 VAULT_TOO_LARGE", large_pfx, &[]);
 
     // 3. Atualização da primeira credencial também é recusada com 413 se estourar o teto.
     let rejected_update = send_json_with_session(
@@ -1396,7 +1467,7 @@ async fn rejeita_envelope_acima_do_teto_com_413_sem_corromper_cofre() {
             "portal": "tjrs",
             "oab": "000000",
             "oabUf": "RS",
-            "pfxBase64": base64_encode(&large_pfx),
+            "pfxBase64": base64_encode(large_pfx),
             "certificatePassword": SYNTHETIC_PFX_PASSWORD,
         })),
     )

@@ -34,8 +34,9 @@ pub mod timefmt;
 pub mod validator;
 
 pub use app::{
-    build_router, build_router_with_ports, build_router_with_ports_and_judicial, serve, AppState,
-    BuildError, ServeError, API_CONTRACT_VERSION, API_STABILITY,
+    build_router, build_router_with_ports, build_router_with_ports_and_judicial,
+    principal_context_from_session, serve, AppState, BuildError, ServeError, API_CONTRACT_VERSION,
+    API_STABILITY,
 };
 pub use atrium_security::EncryptionKey;
 pub use atrium_storage::{WorkspaceLock, APP_STATE_FILE_NAME, DEFAULT_WORKSPACE_ID};

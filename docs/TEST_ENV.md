@@ -77,6 +77,11 @@ read -r -s -p "CSRF token: " CSRF && echo
 Os dados ficam cifrados com AES-256-GCM em:
 `<DIR>/data/workspaces/ws-default/judicial-credentials.json` (permissão `0600`, gravação atômica).
 
+Ao enviar `pfxBase64` (ou `--pfx-file` na CLI), o servidor valida imediatamente o envelope PKCS#12 em pure Rust (`atrium-judicial::a1`, teto de 1 MiB e orçamento `PfxBudget`) fora da thread async (`spawn_blocking`):
+- confere a senha, a integridade do PFX, a presença e correspondência matemática da chave privada e do certificado folha, e a vigência (UTC);
+- preenche automaticamente os metadados reais mascarados em `certificate` (`algorithm`, `notBefore`, `notAfter`, `holderMasked`, `issuer`, `fingerprintSha256Masked`, `hasPrivateKey`), ignorando metadados arbitrários enviados pelo cliente;
+- recusa com `400 INVALID_CREDENTIAL` (sem ecoar senha, chave nem PFX) se a senha estiver errada, o arquivo estiver corrompido, sem chave privada ou se o certificado estiver **expirado** ou **ainda não vigente**.
+
 ### Via HTTP (`POST /api/judicial/credentials`)
 Portais aceitos no cofre: `tjrs`, `eproc`, `pje`, `domicilio`.
 Todas as rotas do cofre exigem sessão autenticada e papel administrativo (`master_admin`/`office_principal` ou permissão compatível do `RoleCatalog`). Mutações exigem `Content-Type: application/json`, `Origin`/`Sec-Fetch-Site` válidos quando presentes e `X-CSRF-Token`.
@@ -156,26 +161,42 @@ cargo run -p atrium-cli --locked -- judicial credentials list
 
 ## 4. Diagnóstico estritamente somente leitura dos coletores
 
-O diagnóstico **nunca** peticiona, **nunca** registra ciência e **nunca** altera estado em portais (`readOnly: true` em toda resposta).
+O diagnóstico **nunca** peticiona, **nunca** registra ciência e **nunca** altera estado em portais (`readOnly: true` em toda resposta). Ações mutantes (como `acao=registrar_ciencia`) são barradas por `ReadOnlyViolation` antes de sair da máquina.
 
 Portais suportados: `tjrs`, `eproc`, `pje`, `djen`, `datajud`, `domicilio`.
+
+Comportamento ativo neste ambiente em `127.0.0.1`:
+- **`tjrs` / `eproc` (autenticado com `credentialId`)**:
+  - em `dryRun: true`, valida cofre, decodificação pure-Rust do PFX, vigência e TOTP (se informado, sem consumir o passo) sem acessar a rede (`ok` se válido; `auth_required` se expirado ou TOTP inválido);
+  - em `dryRun: false`, monta `ConcreteHttpClient` com mTLS a partir do A1/PFX em memória, usa o `totpCode` informado (ou gera o código em memória a partir do segredo TOTP do cofre, sem jamais expô-lo) e executa `diagnose_eproc_tjrs_read_only`;
+  - inclui metadados mascarados do A1 em `credentialSummary.certificate` (zero senha, PFX, chave privada ou código TOTP).
+- **`djen`**: executa `collect_djen_workspace_terms` (janela inicial de 60 dias / rotina de 2 dias sem marca d'água global, deduplicação e orçamento limitado de páginas/itens).
+- **`datajud`**: executa `run_datajud_batch_collection` (teto de 250 processos por execução e refresh opcional único da chave pública em `401`/`403` quando `DATAJUD_API_KEY` está configurada).
+- **`pje` e `domicilio`**: diagnóstico somente leitura com classificação honesta (`auth_required` quando exigir SSO/PJeOffice ou sessão em memória ausente).
 
 ### Via HTTP (`POST /api/judicial/collectors/diagnose`)
 
 ```bash
-# Dry-run local (sem rede externa) validando credencial no cofre
+# Dry-run local (sem rede externa): valida cofre + PFX/A1 + vigência + TOTP
 curl -sS -b "$COOKIES" -X POST "$BASE/api/judicial/collectors/diagnose" \
   -H "Content-Type: application/json" \
   -H "X-CSRF-Token: $CSRF" \
   -d '{"portal":"tjrs","credentialId":"<CRED_ID>","dryRun":true}'
 
-# DJEN somente leitura por OAB/UF (janela de 7 dias)
+# Diagnóstico ao vivo mTLS/TOTP somente leitura no eproc TJRS
+# (opcionalmente inclua totpCode via env/jq sem gravar em argv/histórico)
+curl -sS -b "$COOKIES" -X POST "$BASE/api/judicial/collectors/diagnose" \
+  -H "Content-Type: application/json" \
+  -H "X-CSRF-Token: $CSRF" \
+  -d '{"portal":"tjrs","credentialId":"<CRED_ID>","dryRun":false}'
+
+# DJEN somente leitura multi-página por OAB/UF (janela 60/2 dias sem marca d'água global)
 curl -sS -b "$COOKIES" -X POST "$BASE/api/judicial/collectors/diagnose" \
   -H "Content-Type: application/json" \
   -H "X-CSRF-Token: $CSRF" \
   -d '{"portal":"djen","oabNumber":"000000","oabUf":"RS","dryRun":false}'
 
-# DataJud somente leitura (requer DATAJUD_API_KEY no ambiente do servidor)
+# DataJud somente leitura multi-lote (teto 250; requer DATAJUD_API_KEY no servidor)
 curl -sS -b "$COOKIES" -X POST "$BASE/api/judicial/collectors/diagnose" \
   -H "Content-Type: application/json" \
   -H "X-CSRF-Token: $CSRF" \
@@ -186,17 +207,25 @@ curl -sS -b "$COOKIES" -X POST "$BASE/api/judicial/collectors/diagnose" \
 
 ```bash
 source /tmp/atrium-test-env/env.sh
+# Dry-run local A1/TOTP
 cargo run -p atrium-cli --locked -- judicial diagnose --portal tjrs --credential-id <CRED_ID> --dry-run --json
+
+# Diagnóstico ao vivo mTLS/TOTP somente leitura no eproc TJRS
+cargo run -p atrium-cli --locked -- judicial diagnose --portal tjrs --credential-id <CRED_ID> --json
+
+# DJEN e DataJud somente leitura
+cargo run -p atrium-cli --locked -- judicial diagnose --portal djen --oab 000000 --uf RS --json
+cargo run -p atrium-cli --locked -- judicial diagnose --portal datajud --cnj 0001234-18.2024.8.21.0001 --json
 ```
 
 ### Interpretação honesta dos status
 - `ok`: validação/consulta somente leitura concluída com sucesso;
-- `config_missing`: faltam parâmetros obrigatórios (ex.: `DATAJUD_API_KEY`, CNJ, OAB/UF ou credencial ausente);
-- `auth_required`: portal exigiu sessão/chave/TOTP válido ou sessão em memória ausente (ex.: Domicílio sem Bearer/tenantId);
+- `config_missing`: faltam parâmetros obrigatórios (ex.: `DATAJUD_API_KEY`, CNJ, OAB/UF, credencial ausente ou credencial sem PFX para mTLS);
+- `auth_required`: certificado A1 expirado/inválido, código TOTP ausente/inválido/rejeitado pelo portal, ou portal exigindo sessão autenticada (ex.: Domicílio sem Bearer/tenantId ou PJe SSO);
 - `captcha_required`: desafio CAPTCHA detectado (nunca contornado automaticamente);
 - `rate_limited`: portal respondeu HTTP 429;
-- `unavailable`: erro de rede/TLS/política/resposta inesperada;
-- `not_implemented_live`: pré-requisitos do cofre (OAB, PFX carregado, TOTP) foram validados, mas o login autenticado A1/mTLS/navegador ainda não está ativo neste runtime Rust.
+- `unavailable`: erro de rede/TLS/política, resposta inesperada ou ação mutante bloqueada por `ReadOnlyViolation`;
+- `not_implemented_live`: fluxos autenticados ainda não habilitados ao vivo neste runtime (ex.: PJe SSO/PJeOffice ou eproc fora do TJRS).
 
 ---
 

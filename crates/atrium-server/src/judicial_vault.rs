@@ -17,12 +17,14 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use atrium_judicial::a1::{load_a1_identity, A1CertificateMetadata};
+use atrium_judicial::redact_secrets;
 pub use atrium_security::MAX_ENVELOPE_BYTES;
 use atrium_security::{
     constant_time_eq_str, generate_credential_id, CertificateCredential, CertificateMetadata,
     CredentialMetadata, EncryptionKey, JudicialCredential, JudicialCredentialEnvelope,
     JudicialCredentialVault, NewJudicialCredential, SecretString, SecurityError, TotpCredential,
-    TotpReplayGuard,
+    TotpReplayGuard, MAX_METADATA_FIELD_CHARS,
 };
 use atrium_storage::atomic::{atomic_write_bytes, ensure_private_dir, read_to_string_limited};
 use atrium_storage::{validate_workspace_id, DEFAULT_WORKSPACE_ID};
@@ -376,9 +378,37 @@ fn parse_totp_inputs(input: &UpsertCredentialInput) -> Result<Option<TotpCredent
     Ok(Some(chosen))
 }
 
+fn sanitize_metadata_field(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(MAX_METADATA_FIELD_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// Converte metadados mascarados extraídos pelo decodificador pure-Rust A1 em
+/// [`CertificateMetadata`] do cofre, respeitando sanitização e limites de tamanho.
+pub(crate) fn a1_metadata_to_certificate_metadata(
+    meta: &A1CertificateMetadata,
+) -> CertificateMetadata {
+    CertificateMetadata {
+        algorithm: sanitize_metadata_field(&meta.key_algorithm),
+        not_before: sanitize_metadata_field(&meta.not_before),
+        not_after: sanitize_metadata_field(&meta.not_after),
+        holder_masked: sanitize_metadata_field(&meta.subject_masked),
+        issuer: sanitize_metadata_field(&meta.issuer),
+        fingerprint_sha256_masked: sanitize_metadata_field(&meta.sha256_fingerprint_masked),
+        has_private_key: Some(meta.has_private_key),
+    }
+}
+
 fn parse_certificate_input(
     input: &UpsertCredentialInput,
-) -> Result<Option<CertificateCredential>, VaultError> {
+    now_unix: i64,
+) -> Result<Option<(CertificateCredential, CertificateMetadata)>, VaultError> {
     let Some(raw_pfx) = non_empty_trimmed(&input.pfx_base64) else {
         return Ok(None);
     };
@@ -389,7 +419,17 @@ fn parse_certificate_input(
     let password = input.certificate_password.clone().unwrap_or_default();
     let credential = CertificateCredential::from_pfx_base64(cleaned.expose_secret(), password)
         .map_err(map_security_error)?;
-    Ok(Some(credential))
+    let identity =
+        load_a1_identity(credential.pfx(), credential.password(), now_unix).map_err(|error| {
+            let mut safe = redact_secrets(&error.message, &[cleaned.expose_secret()]);
+            if credential.password().chars().count() >= 4 {
+                safe = redact_secrets(&safe, &[credential.password()]);
+            }
+            VaultError::InvalidInput(safe)
+        })?;
+    let metadata = a1_metadata_to_certificate_metadata(identity.metadata());
+    metadata.validate().map_err(map_security_error)?;
+    Ok(Some((credential, metadata)))
 }
 
 /// Garante permissão `0700` (no Unix) em `data_dir`, `data_dir/workspaces` e
@@ -617,6 +657,18 @@ impl JudicialVaultService {
         actor: &str,
     ) -> Result<(PublicCredentialMetadata, bool), VaultError> {
         let valid_ws = normalize_workspace(workspace_id)?;
+        let now_unix = self.clock.now_unix();
+        let incoming_certificate = parse_certificate_input(&input, now_unix)?;
+        if incoming_certificate.is_none()
+            && non_empty_trimmed(&input.certificate_password).is_some()
+        {
+            return Err(VaultError::InvalidInput(
+                "Para definir ou alterar a senha do certificado, envie o arquivo PFX em base64."
+                    .to_string(),
+            ));
+        }
+        let incoming_totp = parse_totp_inputs(&input)?;
+
         let _guard = self.lock.lock().map_err(|_| VaultError::Io)?;
         let (mut vault, _) = self.load_vault_locked(&valid_ws)?;
 
@@ -631,20 +683,21 @@ impl JudicialVaultService {
             None => generate_credential_id().map_err(map_security_error)?,
         };
 
-        let incoming_certificate = parse_certificate_input(&input)?;
-        if incoming_certificate.is_none()
-            && non_empty_trimmed(&input.certificate_password).is_some()
-        {
-            return Err(VaultError::InvalidInput(
-                "Para definir ou alterar a senha do certificado, envie o arquivo PFX em base64."
-                    .to_string(),
-            ));
-        }
-        let incoming_totp = parse_totp_inputs(&input)?;
-
         let (certificate, totp, metadata, created_at, totp_secret_changed) = match &existing {
             Some(prev) => {
-                let cert = incoming_certificate.or_else(|| prev.certificate.clone());
+                let (cert, meta) = match incoming_certificate {
+                    Some((new_cert, extracted_meta)) => (Some(new_cert), extracted_meta),
+                    None if prev.certificate.is_some() => {
+                        (prev.certificate.clone(), prev.metadata.clone())
+                    }
+                    None => (
+                        None,
+                        input
+                            .metadata
+                            .clone()
+                            .unwrap_or_else(|| prev.metadata.clone()),
+                    ),
+                };
                 let (next_totp, secret_changed) = match incoming_totp {
                     Some(new_totp) => {
                         let changed = prev.totp.as_ref().is_none_or(|old| {
@@ -654,10 +707,6 @@ impl JudicialVaultService {
                     }
                     None => (prev.totp.clone(), false),
                 };
-                let meta = input
-                    .metadata
-                    .clone()
-                    .unwrap_or_else(|| prev.metadata.clone());
                 (
                     cert,
                     next_totp,
@@ -667,14 +716,11 @@ impl JudicialVaultService {
                 )
             }
             None => {
-                let meta = input.metadata.clone().unwrap_or_default();
-                (
-                    incoming_certificate,
-                    incoming_totp,
-                    meta,
-                    self.now_iso(),
-                    true,
-                )
+                let (cert, meta) = match incoming_certificate {
+                    Some((new_cert, extracted_meta)) => (Some(new_cert), extracted_meta),
+                    None => (None, input.metadata.clone().unwrap_or_default()),
+                };
+                (cert, incoming_totp, meta, self.now_iso(), true)
             }
         };
 
@@ -1015,5 +1061,83 @@ mod tests {
         let svc = JudicialVaultService::new(temp.path(), key, Arc::new(SystemClock))
             .with_max_envelope_bytes(MAX_ENVELOPE_BYTES.saturating_add(1024));
         assert_eq!(svc.max_envelope_bytes(), MAX_ENVELOPE_BYTES);
+    }
+
+    #[test]
+    fn upsert_valida_pfx_senha_e_totp_antes_de_adquirir_lock_do_cofre() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let key = EncryptionKey::from_base64(SYNTHETIC_KEY).expect("chave");
+        let svc = JudicialVaultService::new(temp.path(), key, Arc::new(SystemClock));
+        // Mantém o mutex global retido na mesma thread: se `upsert` tentasse
+        // adquirir `self.lock` antes de validar PFX/senha/TOTP, travaria aqui.
+        let _held_guard = svc.lock.lock().expect("lock");
+
+        let bad_pfx = UpsertCredentialInput {
+            id: None,
+            label: "PFX inválido".to_string(),
+            portal: "tjrs".to_string(),
+            oab: "123456".to_string(),
+            oab_uf: "RS".to_string(),
+            holder_name: None,
+            pfx_base64: Some("UEZYLUlOVkFMSURP".to_string()),
+            pfx_file_name: None,
+            certificate_password: Some("senha-errada".to_string()),
+            totp_secret: None,
+            totp_uri: None,
+            qr_payload: None,
+            totp_code: None,
+            metadata: None,
+        };
+        assert!(matches!(
+            svc.upsert("ws-default", bad_pfx, "tester"),
+            Err(VaultError::InvalidInput(_))
+        ));
+
+        let pwd_without_pfx = UpsertCredentialInput {
+            id: None,
+            label: "Sem PFX".to_string(),
+            portal: "tjrs".to_string(),
+            oab: "123456".to_string(),
+            oab_uf: "RS".to_string(),
+            holder_name: None,
+            pfx_base64: None,
+            pfx_file_name: None,
+            certificate_password: Some("senha-sem-pfx".to_string()),
+            totp_secret: None,
+            totp_uri: None,
+            qr_payload: None,
+            totp_code: None,
+            metadata: None,
+        };
+        assert!(matches!(
+            svc.upsert("ws-default", pwd_without_pfx, "tester"),
+            Err(VaultError::InvalidInput(_))
+        ));
+
+        let bad_totp = UpsertCredentialInput {
+            id: None,
+            label: "TOTP inválido".to_string(),
+            portal: "tjrs".to_string(),
+            oab: "123456".to_string(),
+            oab_uf: "RS".to_string(),
+            holder_name: None,
+            pfx_base64: None,
+            pfx_file_name: None,
+            certificate_password: None,
+            totp_secret: Some("!!!invalido!!!".to_string()),
+            totp_uri: None,
+            qr_payload: None,
+            totp_code: None,
+            metadata: None,
+        };
+        assert!(matches!(
+            svc.upsert("ws-default", bad_totp, "tester"),
+            Err(VaultError::InvalidInput(_))
+        ));
+
+        assert!(
+            !temp.path().join(WORKSPACES_DIR_NAME).exists(),
+            "nenhum diretório de cofre deve ser criado ao rejeitar entrada inválida"
+        );
     }
 }

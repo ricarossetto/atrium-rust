@@ -7,6 +7,8 @@
 //! (diagnósticos em `dry_run: true`).
 
 use std::fs;
+use std::path::Path;
+use std::process::Command;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
@@ -329,6 +331,170 @@ fn sanitize_qr_data_url_e_totp_verify_falham_fechados() {
     assert!(meta.has_pfx);
 }
 
+fn run_openssl(args: &[&str], envs: &[(&str, &str)], context: &str) {
+    let mut cmd = Command::new("openssl");
+    cmd.args(args);
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    let output = cmd
+        .output()
+        .unwrap_or_else(|err| panic!("falha ao executar openssl ({context}): {err}"));
+    assert!(
+        output.status.success(),
+        "openssl falhou ({context}): {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn generate_synthetic_valid_pfx(password: &str) -> Vec<u8> {
+    let temp = tempfile::tempdir().expect("tempdir pfx");
+    let dir = temp.path();
+    fn p(path: &Path) -> &str {
+        path.to_str().expect("caminho UTF-8")
+    }
+    let ca_key = dir.join("ca.key");
+    let ca_cert = dir.join("ca.crt");
+    let ca_db = dir.join("index.txt");
+    let ca_serial = dir.join("serial");
+    let ca_newcerts = dir.join("newcerts");
+    let ca_cnf = dir.join("ca.cnf");
+    fs::create_dir_all(&ca_newcerts).expect("newcerts");
+    fs::write(&ca_db, b"").expect("index");
+    fs::write(&ca_serial, b"1000\n").expect("serial");
+    fs::write(
+        &ca_cnf,
+        format!(
+            "[ ca ]\n\
+             default_ca = CA_default\n\
+             [ CA_default ]\n\
+             dir = {}\n\
+             database = $dir/index.txt\n\
+             new_certs_dir = $dir/newcerts\n\
+             serial = $dir/serial\n\
+             certificate = $dir/ca.crt\n\
+             private_key = $dir/ca.key\n\
+             default_md = sha256\n\
+             policy = policy_any\n\
+             copy_extensions = copy\n\
+             unique_subject = no\n\
+             [ policy_any ]\n\
+             countryName = optional\n\
+             organizationName = optional\n\
+             commonName = supplied\n",
+            p(dir)
+        ),
+    )
+    .expect("ca.cnf");
+    run_openssl(
+        &[
+            "genpkey",
+            "-algorithm",
+            "EC",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-out",
+            p(&ca_key),
+        ],
+        &[],
+        "gen ca key",
+    );
+    run_openssl(
+        &[
+            "req",
+            "-new",
+            "-x509",
+            "-key",
+            p(&ca_key),
+            "-sha256",
+            "-days",
+            "30",
+            "-subj",
+            "/CN=AC Raiz Sintetica QA/O=ATRIUM Testes/C=BR",
+            "-out",
+            p(&ca_cert),
+        ],
+        &[],
+        "self-sign ca",
+    );
+    let client_key = dir.join("client.key");
+    let client_csr = dir.join("client.csr");
+    let client_cert = dir.join("client.crt");
+    let client_ext = dir.join("client.ext");
+    let client_pfx = dir.join("client.pfx");
+    fs::write(
+        &client_ext,
+        "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=clientAuth\n",
+    )
+    .expect("client.ext");
+    run_openssl(
+        &[
+            "genpkey",
+            "-algorithm",
+            "EC",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-out",
+            p(&client_key),
+        ],
+        &[],
+        "gen client key",
+    );
+    run_openssl(
+        &[
+            "req",
+            "-new",
+            "-key",
+            p(&client_key),
+            "-subj",
+            "/CN=ADVOGADA QA SINTETICA:12345678901/O=ICP-Sintetico/C=BR",
+            "-out",
+            p(&client_csr),
+        ],
+        &[],
+        "client csr",
+    );
+    run_openssl(
+        &[
+            "ca",
+            "-batch",
+            "-config",
+            p(&ca_cnf),
+            "-startdate",
+            "20240101000000Z",
+            "-enddate",
+            "20350101000000Z",
+            "-extfile",
+            p(&client_ext),
+            "-in",
+            p(&client_csr),
+            "-out",
+            p(&client_cert),
+        ],
+        &[],
+        "sign client cert",
+    );
+    run_openssl(
+        &[
+            "pkcs12",
+            "-export",
+            "-inkey",
+            p(&client_key),
+            "-in",
+            p(&client_cert),
+            "-certfile",
+            p(&ca_cert),
+            "-out",
+            p(&client_pfx),
+            "-passout",
+            "env:PFX_PASS",
+        ],
+        &[("PFX_PASS", password)],
+        "export client pfx",
+    );
+    fs::read(&client_pfx).expect("ler client pfx")
+}
+
 #[tokio::test]
 async fn contrato_http_cofre_judicial_diagnostico_e_ui() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -420,17 +586,50 @@ async fn contrato_http_cofre_judicial_diagnostico_e_ui() {
         ("x-csrf-token".to_string(), csrf.clone()),
     ];
 
-    // 4. Cadastro de credencial sintética; cofre em disco nunca guarda texto claro.
-    let pfx_raw = b"PFX-SINTETICO-CONTRACT-QA";
+    // 4. PFX não-DER é recusado com 400 INVALID_CREDENTIAL sem vazar segredos.
     let pfx_password = "Senha-A1-Contract-QA-7788!";
     let totp_secret = "JBSWY3DPEHPK3PXP";
+    let dummy_pfx = b"PFX-SINTETICO-CONTRACT-QA";
+    let bad_upsert_body = serde_json::to_vec(&json!({
+        "id": "cred-qa-http-bad",
+        "label": "TJRS Inválido",
+        "portal": "tjrs",
+        "oab": "123456",
+        "oabUf": "RS",
+        "pfxBase64": base64_encode(dummy_pfx),
+        "password": pfx_password,
+        "totpSecret": totp_secret
+    }))
+    .expect("bad upsert json");
+    let (bad_status, _, bad_body) = send(
+        &router,
+        "POST",
+        "/api/judicial/credentials",
+        &auth_headers,
+        bad_upsert_body,
+    )
+    .await;
+    assert_eq!(
+        bad_status,
+        StatusCode::BAD_REQUEST,
+        "bad upsert: {bad_body}"
+    );
+    let bad_json: Value = serde_json::from_str(&bad_body).expect("bad json");
+    assert_eq!(bad_json["code"], "INVALID_CREDENTIAL");
+    assert!(!bad_body.contains(pfx_password));
+    assert!(!bad_body.contains(totp_secret));
+    assert!(!bad_body.contains(&base64_encode(dummy_pfx)));
+
+    // 4b. Cadastro de credencial com PFX PKCS#12 sintético válido gerado em runtime;
+    // cofre em disco nunca guarda texto claro e extrai metadados mascarados reais.
+    let pfx_raw = generate_synthetic_valid_pfx(pfx_password);
     let upsert_body = serde_json::to_vec(&json!({
         "id": "cred-qa-http",
         "label": "TJRS Sintético",
         "portal": "tjrs",
         "oab": "123456",
         "oabUf": "RS",
-        "pfxBase64": base64_encode(pfx_raw),
+        "pfxBase64": base64_encode(&pfx_raw),
         "password": pfx_password,
         "totpSecret": totp_secret
     }))
@@ -446,12 +645,18 @@ async fn contrato_http_cofre_judicial_diagnostico_e_ui() {
     assert_eq!(status, StatusCode::CREATED, "upsert falhou: {save_body}");
     assert!(!save_body.contains(pfx_password));
     assert!(!save_body.contains(totp_secret));
+    assert!(!save_body.contains("12345678901"));
+    let saved_json: Value = serde_json::from_str(&save_body).expect("save json");
+    assert_eq!(
+        saved_json["credential"]["certificate"]["hasPrivateKey"],
+        true
+    );
 
     let vault_path = vault_file_path(dir.path(), DEFAULT_WORKSPACE_ID).expect("vault path");
     let disk_text = fs::read_to_string(&vault_path).expect("ler cofre em disco");
     assert!(!disk_text.contains(pfx_password));
     assert!(!disk_text.contains(totp_secret));
-    assert!(!disk_text.contains(&base64_encode(pfx_raw)));
+    assert!(!disk_text.contains(&base64_encode(&pfx_raw)));
 
     // 5. GET lista credenciais compatíveis com atrium_ui::api::parse_credentials.
     let (status, _, list_body) = send(

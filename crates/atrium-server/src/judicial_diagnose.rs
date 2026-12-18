@@ -1,46 +1,60 @@
 //! Diagnóstico estritamente somente leitura dos coletores judiciais.
 //!
-//! Executa pré-validações do cofre (OAB, presença de certificado A1/PFX,
-//! verificação TOTP sem consumir o passo quando já não foi utilizado) e,
-//! quando aplicável e fora do modo `dryRun`, consultas somente leitura via
-//! [`atrium_judicial`]. Jamais peticiona, registra ciência ou altera estado
-//! em portais.
+//! Executa pré-validações do cofre (OAB, validação criptográfica pure-Rust do
+//! certificado A1/PFX contra senha e vigência, verificação TOTP sem consumir o
+//! passo quando já não foi utilizado) e, fora do modo `dryRun`, consultas
+//! estritamente somente leitura via [`atrium_judicial`]:
+//! - `tjrs`/`eproc` autenticado: mTLS A1 + TOTP via `diagnose_eproc_tjrs_read_only`;
+//! - `eproc` público: consulta por CNJ + chave de acesso;
+//! - `djen`: `collect_djen_workspace_terms` (janela 60/2 dias, deduplicação e orçamento);
+//! - `datajud`: `run_datajud_batch_collection` (teto 250 + refresh opcional de chave em 401/403);
+//! - `pje` e `domicilio`: diagnóstico somente leitura com classificação honesta.
 //!
-//! Fluxos autenticados A1/mTLS/navegador ainda pendentes de runtime externo
-//! retornam status honesto (`not_implemented_live` ou `auth_required`) com o
-//! detalhe exato do que foi validado localmente.
+//! Jamais peticiona, registra ciência ou altera estado em portais.
+//!
+//! Fluxos ainda sem runtime autenticado ativo (ex.: PJe SSO/PJeOffice,
+//! Domicílio sem sessão em memória ou eproc fora do TJRS) retornam status
+//! honesto (`not_implemented_live` ou `auth_required`).
 
 use std::sync::Arc;
 use std::time::Duration;
 
+use atrium_judicial::a1::{load_a1_identity, A1Identity};
 use atrium_judicial::cnj::{clean_cnj, is_valid_cnj};
 use atrium_judicial::datajud::{
-    alias_for_process, normalize_api_key, search_datajud_processes_at, DataJudFlowErrorKind,
+    alias_for_process, normalize_api_key, run_datajud_batch_collection,
+    run_datajud_batch_collection_at, DataJudBatchOptions, DataJudFlowErrorKind,
     DataJudSearchOptions, DATAJUD_API_BASE, DATAJUD_API_HOST, DATAJUD_API_KEY_ENV,
+    DATAJUD_KEY_PAGE_HOST, DATAJUD_MAX_BATCH_SIZE, DATAJUD_MAX_PROCESSES_PER_RUN,
 };
 use atrium_judicial::djen::{
-    djen_query_window, fetch_djen_page, sao_paulo_date_from_unix, DjenFetchErrorKind,
-    DjenFetchOptions, DjenQuery, DJEN_DEFAULT_ENDPOINT, DJEN_OFFICIAL_HOST,
+    collect_djen_workspace_terms, djen_query_window, resolve_djen_capture_window,
+    sao_paulo_date_from_unix, DjenFetchOptions, DjenWorkspaceCollectionOptions, DjenWorkspaceTerm,
+    DJEN_DEFAULT_ENDPOINT, DJEN_OFFICIAL_HOST,
 };
 use atrium_judicial::domicilio::{
     capture_window_from_unix, list_domicilio_communications_with_policy, DomicilioListingParams,
     DomicilioSession, DOMICILIO_ALLOWED_API_ORIGINS, DOMICILIO_BASE_URL,
 };
 use atrium_judicial::eproc::{
-    get_eproc_portal, search_eproc_public_key_for_target, EprocSearchFailureReason,
-    EprocSearchTarget,
+    diagnose_eproc_tjrs_read_only, get_eproc_portal, search_eproc_public_key_for_target,
+    EprocDiagnosticStatus, EprocSearchFailureReason, EprocSearchTarget, EprocTjrsDiagnosticOptions,
 };
-use atrium_judicial::http::{ConcreteHttpClient, ConcreteHttpConfig, HttpClient};
+use atrium_judicial::http::{ConcreteHttpClient, ConcreteHttpConfig, CookieJar, HttpClient};
 use atrium_judicial::pje::{
     fetch_pje_confirmed_route_with_target, get_pje_portal_by_id, parse_pje_process_rows,
     PjeProcessRowInput,
 };
 use atrium_judicial::redact_secrets;
 use atrium_judicial::text::html_to_text;
-use atrium_security::{JudicialCredential, SecretString, BRAZILIAN_UFS, MAX_PFX_BYTES};
+use atrium_security::{
+    CertificateMetadata, JudicialCredential, SecretString, BRAZILIAN_UFS, MAX_PFX_BYTES,
+};
 use serde::{Deserialize, Serialize};
 
-use crate::judicial_vault::{mask_oab, JudicialVaultService, VaultError};
+use crate::judicial_vault::{
+    a1_metadata_to_certificate_metadata, mask_oab, JudicialVaultService, VaultError,
+};
 use crate::ports::Clock;
 use crate::timefmt::format_iso8601_utc;
 
@@ -120,10 +134,13 @@ pub struct DiagnoseCredentialSummary {
     pub has_certificate: bool,
     pub has_totp: bool,
     pub oab_masked: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub certificate: Option<CertificateMetadata>,
 }
 
 impl DiagnoseCredentialSummary {
     fn from_credential(cred: &JudicialCredential) -> Self {
+        let certificate = (!cred.metadata.is_empty()).then(|| cred.metadata.clone());
         Self {
             id: cred.id.clone(),
             portal: cred.portal.clone(),
@@ -131,6 +148,7 @@ impl DiagnoseCredentialSummary {
             has_certificate: cred.certificate.is_some(),
             has_totp: cred.totp.is_some(),
             oab_masked: mask_oab(&cred.oab_number, &cred.oab_uf),
+            certificate,
         }
     }
 }
@@ -220,10 +238,13 @@ pub struct CollectorRuntime {
     datajud_api_key: Option<SecretString>,
     djen_endpoint_override: Option<String>,
     datajud_api_base_override: Option<String>,
+    datajud_key_page_override: Option<String>,
     eproc_target_override: Option<EprocSearchTarget>,
+    eproc_diag_start_url_override: Option<String>,
     pje_base_url_override: Option<String>,
     domicilio_session: Option<Arc<DomicilioSession>>,
     domicilio_base_url_override: Option<String>,
+    test_root_certs_der: Vec<Vec<u8>>,
     allow_loopback_http_test: bool,
 }
 
@@ -241,8 +262,16 @@ impl std::fmt::Debug for CollectorRuntime {
                 &self.datajud_api_base_override.is_some(),
             )
             .field(
+                "datajud_key_page_override_present",
+                &self.datajud_key_page_override.is_some(),
+            )
+            .field(
                 "eproc_override_present",
                 &self.eproc_target_override.is_some(),
+            )
+            .field(
+                "eproc_diag_start_url_override_present",
+                &self.eproc_diag_start_url_override.is_some(),
             )
             .field(
                 "pje_override_present",
@@ -252,6 +281,7 @@ impl std::fmt::Debug for CollectorRuntime {
                 "domicilio_session_present",
                 &self.domicilio_session.is_some(),
             )
+            .field("test_root_certs_count", &self.test_root_certs_der.len())
             .field("allow_loopback_http_test", &self.allow_loopback_http_test)
             .finish()
     }
@@ -297,9 +327,22 @@ impl CollectorRuntime {
         self
     }
 
+    /// Override explícito da página de chave pública DataJud (somente testes locais).
+    pub fn with_datajud_key_page_override(mut self, key_page_url: impl Into<String>) -> Self {
+        self.datajud_key_page_override = Some(key_page_url.into());
+        self
+    }
+
     /// Override explícito do alvo eproc (somente testes locais).
     pub fn with_eproc_target_override(mut self, target: EprocSearchTarget) -> Self {
         self.eproc_target_override = Some(target);
+        self
+    }
+
+    /// Override explícito da URL inicial de diagnóstico autenticado/mTLS do
+    /// eproc TJRS (exclusivamente para testes locais em `127.0.0.1`).
+    pub fn with_eproc_diag_start_url_override(mut self, start_url: impl Into<String>) -> Self {
+        self.eproc_diag_start_url_override = Some(start_url.into());
         self
     }
 
@@ -320,6 +363,13 @@ impl CollectorRuntime {
         self
     }
 
+    /// Define âncoras CA raiz (DER) exclusivamente para testes TLS/mTLS locais
+    /// em `127.0.0.1`, preservando a verificação estrita do servidor.
+    pub fn with_custom_root_certs_for_tests(mut self, roots_der: Vec<Vec<u8>>) -> Self {
+        self.test_root_certs_der = roots_der;
+        self
+    }
+
     /// Habilita HTTP loopback (`127.0.0.1`) exclusivamente para testes
     /// sintéticos locais.
     pub fn with_allow_loopback_http_test(mut self, allow: bool) -> Self {
@@ -328,6 +378,14 @@ impl CollectorRuntime {
     }
 
     fn build_client(&self, allowlist: &[String]) -> Box<dyn HttpClient> {
+        self.build_client_with_identity(allowlist, None)
+    }
+
+    fn build_client_with_identity(
+        &self,
+        allowlist: &[String],
+        a1_identity: Option<Arc<A1Identity>>,
+    ) -> Box<dyn HttpClient> {
         if let Some(factory) = &self.http_factory {
             return factory(allowlist);
         }
@@ -337,6 +395,12 @@ impl CollectorRuntime {
         config.write_timeout = Duration::from_secs(8);
         config.total_timeout = Duration::from_secs(20);
         config.max_retries = 0;
+        if let Some(identity) = a1_identity {
+            config = config.with_a1_identity(identity);
+        }
+        if !self.test_root_certs_der.is_empty() {
+            config = config.with_custom_root_certs_for_tests(self.test_root_certs_der.clone());
+        }
         if self.allow_loopback_http_test {
             config = config.allow_loopback_http_for_tests();
         }
@@ -399,7 +463,9 @@ fn collect_known_secrets(
     }
     if let Some(cred) = credential {
         if let Some(cert) = &cred.certificate {
-            push(cert.password());
+            if cert.password().chars().count() >= 4 {
+                push(cert.password());
+            }
         }
         if let Some(totp) = &cred.totp {
             push(totp.secret_base32());
@@ -529,7 +595,10 @@ pub fn run_collector_diagnose(
     // 1. Resolução opcional da credencial no cofre (exclusivamente em memória).
     let mut resolved_credential: Option<JudicialCredential> = None;
     let mut credential_summary: Option<DiagnoseCredentialSummary> = None;
+    let mut loaded_a1_identity: Option<Arc<A1Identity>> = None;
+    let mut a1_validation_failed = false;
     let mut totp_check_failed = false;
+    let mut extra_generated_totp: Option<SecretString> = None;
 
     if let Some(credential_id) = trimmed_opt(&request.credential_id) {
         let Some(vault_svc) = vault else {
@@ -616,7 +685,7 @@ pub fn run_collector_diagnose(
             }
         };
 
-        let summary = DiagnoseCredentialSummary::from_credential(&cred);
+        let mut summary = DiagnoseCredentialSummary::from_credential(&cred);
         diagnostics.push(DiagnosticStep::new(
             "credential_loaded",
             StepStatus::Ok,
@@ -639,21 +708,45 @@ pub fn run_collector_diagnose(
             ));
         }
         if let Some(cert) = &cred.certificate {
-            if !cert.pfx().is_empty() && cert.pfx().len() <= MAX_PFX_BYTES {
-                diagnostics.push(DiagnosticStep::new(
-                    "certificate_a1",
-                    StepStatus::Ok,
-                    format!(
-                        "Certificado A1/PFX presente no cofre ({} bytes). Validação criptográfica PKCS#12/mTLS depende do runtime A1.",
-                        cert.pfx().len()
-                    ),
-                ));
-            } else {
+            if cert.pfx().is_empty() || cert.pfx().len() > MAX_PFX_BYTES {
+                a1_validation_failed = true;
                 diagnostics.push(DiagnosticStep::new(
                     "certificate_a1",
                     StepStatus::Error,
                     "Certificado A1/PFX fora do limite válido.",
                 ));
+            } else {
+                match load_a1_identity(cert.pfx(), cert.password(), now_unix) {
+                    Ok(identity) => {
+                        let a1_meta = identity.metadata();
+                        summary.certificate = Some(a1_metadata_to_certificate_metadata(a1_meta));
+                        diagnostics.push(DiagnosticStep::new(
+                            "certificate_a1",
+                            StepStatus::Ok,
+                            format!(
+                                "Certificado A1/PFX validado ({}, válido até {}, emissor: {}, fingerprint: {}).",
+                                a1_meta.key_algorithm,
+                                a1_meta.not_after,
+                                a1_meta.issuer,
+                                a1_meta.sha256_fingerprint_masked
+                            ),
+                        ));
+                        loaded_a1_identity = Some(Arc::new(identity));
+                    }
+                    Err(error) => {
+                        a1_validation_failed = true;
+                        let detail = if cert.password().chars().count() >= 4 {
+                            redact_secrets(&error.message, &[cert.password()])
+                        } else {
+                            error.message
+                        };
+                        diagnostics.push(DiagnosticStep::new(
+                            "certificate_a1",
+                            StepStatus::Error,
+                            detail,
+                        ));
+                    }
+                }
             }
         } else {
             diagnostics.push(DiagnosticStep::new(
@@ -662,7 +755,7 @@ pub fn run_collector_diagnose(
                 "Credencial sem certificado A1/PFX cadastrado.",
             ));
         }
-        if cred.totp.is_some() {
+        if let Some(totp) = &cred.totp {
             if let Some(code) = trimmed_opt(&request.totp_code) {
                 match vault_svc.check_totp_readonly(workspace_id, &cred.id, &code) {
                     Ok(true) => diagnostics.push(DiagnosticStep::new(
@@ -688,10 +781,15 @@ pub fn run_collector_diagnose(
                     }
                 }
             } else {
+                if !request.dry_run && matches!(portal.as_str(), "eproc" | "tjrs") {
+                    if let Ok(generated) = totp.generate_code(clock.now_unix_ms()) {
+                        extra_generated_totp = Some(SecretString::new(generated));
+                    }
+                }
                 diagnostics.push(DiagnosticStep::new(
                     "totp",
                     StepStatus::Ok,
-                    "Segredo TOTP presente no cofre (informe totpCode para validar um código).",
+                    "Segredo TOTP presente no cofre (geração em memória habilitada sem exposição).",
                 ));
             }
         } else {
@@ -706,7 +804,13 @@ pub fn run_collector_diagnose(
         resolved_credential = Some(cred);
     }
 
-    let secrets = collect_known_secrets(request, resolved_credential.as_ref(), runtime);
+    let mut secrets = collect_known_secrets(request, resolved_credential.as_ref(), runtime);
+    if let Some(generated) = &extra_generated_totp {
+        let value = generated.expose_secret().trim();
+        if !value.is_empty() && !secrets.iter().any(|existing| existing == value) {
+            secrets.push(value.to_string());
+        }
+    }
 
     if totp_check_failed {
         return finalize_response(
@@ -737,6 +841,11 @@ pub fn run_collector_diagnose(
     });
     let cnj_raw = trimmed_opt(&request.cnj);
     let access_key = trimmed_opt(&request.access_key);
+    let effective_totp_code = trimmed_opt(&request.totp_code).or_else(|| {
+        extra_generated_totp
+            .as_ref()
+            .map(|secret| secret.expose_secret().to_string())
+    });
 
     let response = match portal.as_str() {
         "djen" => diagnose_djen(
@@ -765,6 +874,9 @@ pub fn run_collector_diagnose(
             cnj_raw.as_deref(),
             access_key.as_deref(),
             resolved_credential.as_ref(),
+            loaded_a1_identity,
+            a1_validation_failed,
+            effective_totp_code,
             request.dry_run,
             runtime,
             credential_summary,
@@ -815,9 +927,14 @@ fn diagnose_djen(
     mut diagnostics: Vec<DiagnosticStep>,
 ) -> DiagnoseResponse {
     let today = sao_paulo_date_from_unix(now_unix);
-    let window = djen_query_window(today, Some(7), None);
+    let capture_window = resolve_djen_capture_window(None, None);
+    let window = djen_query_window(
+        today,
+        Some(i64::from(capture_window.lookback_days)),
+        capture_window.intimation_tracking_since.as_deref(),
+    );
 
-    let query = if let Some(cnj) = cnj_raw {
+    let term = if let Some(cnj) = cnj_raw {
         let digits = clean_cnj(cnj);
         if digits.len() != 20 || !is_valid_cnj(&digits) {
             diagnostics.push(DiagnosticStep::new(
@@ -839,11 +956,11 @@ fn diagnose_djen(
             "parameters",
             StepStatus::Ok,
             format!(
-                "Consulta por CNJ preparada (janela {} a {}).",
-                window.start, window.end
+                "Consulta multi-página por CNJ preparada (janela {} a {}, {}d sem marca d'água global).",
+                window.start, window.end, capture_window.lookback_days
             ),
         ));
-        DjenQuery::by_process(&digits, &window.start, &window.end)
+        DjenWorkspaceTerm::process("diag-cnj", digits)
     } else {
         match normalize_oab_pair_opt(oab_number, oab_uf) {
             Ok(Some((num, uf))) => {
@@ -852,11 +969,11 @@ fn diagnose_djen(
                     "parameters",
                     StepStatus::Ok,
                     format!(
-                        "Consulta por {masked} preparada (janela {} a {}).",
-                        window.start, window.end
+                        "Consulta multi-página por {masked} preparada (janela {} a {}, {}d sem marca d'água global).",
+                        window.start, window.end, capture_window.lookback_days
                     ),
                 ));
-                DjenQuery::by_oab(&num, &uf, &window.start, &window.end)
+                DjenWorkspaceTerm::oab("diag-oab", num, uf)
             }
             Ok(None) => {
                 diagnostics.push(DiagnosticStep::new(
@@ -919,7 +1036,12 @@ fn diagnose_djen(
         None => vec![DJEN_OFFICIAL_HOST.to_string()],
     };
     let client = runtime.build_client(&allowlist);
-    let options = DjenFetchOptions {
+    let mut collection_options = DjenWorkspaceCollectionOptions::new(today, checked_at);
+    collection_options.term_budget = Some(1);
+    collection_options.page_size = 20;
+    collection_options.max_pages = 3;
+    collection_options.max_items_per_term = 100;
+    collection_options.fetch_options = DjenFetchOptions {
         max_attempts: 1,
         retry_base_delay_ms: 0,
         retry_max_delay_ms: 0,
@@ -927,56 +1049,69 @@ fn diagnose_djen(
         allow_loopback_http_test: runtime.allow_loopback_http_test,
     };
 
-    match fetch_djen_page(
+    let outcome = collect_djen_workspace_terms(
         client.as_ref(),
         runtime.djen_endpoint_override.as_deref(),
-        &query,
-        1,
-        10,
-        &options,
-    ) {
-        Ok(outcome) => {
-            let count = outcome.page.items.len();
-            diagnostics.push(DiagnosticStep::new(
-                "djen_fetch",
-                StepStatus::Ok,
-                format!(
-                    "DJEN respondeu HTTP {} ({count} item(ns) válido(s), {} ignorado(s)).",
-                    outcome.status_code, outcome.page.skipped_invalid
-                ),
-            ));
-            make_response(
-                "djen",
-                checked_at,
-                DiagnoseStatus::Ok,
-                format!("Diagnóstico DJEN concluído: {count} comunicação(ões) encontrada(s)."),
-                count,
-                credential_summary,
-                diagnostics,
-            )
-        }
-        Err(error) => {
-            let status = match error.kind {
-                DjenFetchErrorKind::RateLimited => DiagnoseStatus::RateLimited,
-                DjenFetchErrorKind::InvalidRequest => DiagnoseStatus::ConfigMissing,
-                _ => DiagnoseStatus::Unavailable,
-            };
-            diagnostics.push(DiagnosticStep::new(
-                "djen_fetch",
-                StepStatus::Error,
-                error.message,
-            ));
-            make_response(
-                "djen",
-                checked_at,
-                status,
-                "Consulta somente leitura ao DJEN não pôde ser concluída.",
-                0,
-                credential_summary,
-                diagnostics,
-            )
-        }
+        &[term],
+        None,
+        &collection_options,
+    );
+    if outcome.communications.is_empty() && !outcome.failed_terms.is_empty() {
+        let message = outcome.failed_terms[0].message.clone();
+        let lower = message.to_ascii_lowercase();
+        let status = if lower.contains("429")
+            || lower.contains("limite de requisi")
+            || lower.contains("rate limit")
+        {
+            DiagnoseStatus::RateLimited
+        } else if lower.contains("inválid") || lower.contains("invalida") {
+            DiagnoseStatus::ConfigMissing
+        } else {
+            DiagnoseStatus::Unavailable
+        };
+        diagnostics.push(DiagnosticStep::new(
+            "djen_collect",
+            StepStatus::Error,
+            message,
+        ));
+        return make_response(
+            "djen",
+            checked_at,
+            status,
+            "Consulta somente leitura ao DJEN não pôde ser concluída.",
+            0,
+            credential_summary,
+            diagnostics,
+        );
     }
+
+    let count = outcome.communications.len();
+    diagnostics.push(DiagnosticStep::new(
+        "djen_collect",
+        if outcome.partial {
+            StepStatus::Warn
+        } else {
+            StepStatus::Ok
+        },
+        format!(
+            "DJEN multi-lote coletou {count} comunicação(ões) única(s) em {} página(s) (janela {} a {}, {}d, {} duplicata(s) ignorada(s){}).",
+            outcome.total_pages_fetched,
+            outcome.date_window.start,
+            outcome.date_window.end,
+            outcome.window.lookback_days,
+            outcome.duplicates_skipped,
+            if outcome.partial { ", parcial" } else { "" }
+        ),
+    ));
+    make_response(
+        "djen",
+        checked_at,
+        DiagnoseStatus::Ok,
+        format!("Diagnóstico DJEN concluído: {count} comunicação(ões) encontrada(s)."),
+        count,
+        credential_summary,
+        diagnostics,
+    )
 }
 
 fn diagnose_datajud(
@@ -1095,72 +1230,102 @@ fn diagnose_datajud(
         .datajud_api_base_override
         .as_deref()
         .unwrap_or(DATAJUD_API_BASE);
-    let allowlist = match host_from_url(api_base) {
-        Some(host) => vec![host],
-        None => vec![DATAJUD_API_HOST.to_string()],
-    };
-    let client = runtime.build_client(&allowlist);
-    let options = DataJudSearchOptions {
-        max_attempts: 1,
-        retry_base_delay_ms: 0,
-        retry_max_delay_ms: 0,
-        min_retry_after_ms: 0,
-        size: Some(5),
-        from: None,
-    };
-    match search_datajud_processes_at(
-        client.as_ref(),
-        api_base,
-        &alias,
-        &[digits],
-        api_key,
-        &options,
-    ) {
-        Ok(outcome) => {
-            let count = outcome.result.hits.len();
-            diagnostics.push(DiagnosticStep::new(
-                "datajud_search",
-                StepStatus::Ok,
-                format!(
-                    "DataJud ({}) respondeu HTTP {} ({count} processo(s) público(s), {} restrito(s) omitido(s)).",
-                    outcome.alias, outcome.status_code, outcome.result.restricted
-                ),
-            ));
-            make_response(
-                "datajud",
-                checked_at,
-                DiagnoseStatus::Ok,
-                format!("Diagnóstico DataJud concluído: {count} resultado(s) público(s)."),
-                count,
-                credential_summary,
-                diagnostics,
-            )
-        }
-        Err(error) => {
-            let status = match error.kind {
-                DataJudFlowErrorKind::Forbidden => DiagnoseStatus::AuthRequired,
-                DataJudFlowErrorKind::RateLimited => DiagnoseStatus::RateLimited,
-                DataJudFlowErrorKind::InvalidRequest | DataJudFlowErrorKind::NotAuthenticated => {
-                    DiagnoseStatus::ConfigMissing
-                }
-                _ => DiagnoseStatus::Unavailable,
-            };
-            diagnostics.push(DiagnosticStep::new(
-                "datajud_search",
-                StepStatus::Error,
-                error.message,
-            ));
-            make_response(
-                "datajud",
-                checked_at,
-                status,
-                "Consulta somente leitura ao DataJud não pôde ser concluída.",
-                0,
-                credential_summary,
-                diagnostics,
-            )
+    let refresh_key_on_auth_error =
+        runtime.datajud_api_base_override.is_none() || runtime.datajud_key_page_override.is_some();
+    let mut allowlist =
+        vec![host_from_url(api_base).unwrap_or_else(|| DATAJUD_API_HOST.to_string())];
+    if refresh_key_on_auth_error {
+        let key_host = runtime
+            .datajud_key_page_override
+            .as_deref()
+            .and_then(host_from_url)
+            .unwrap_or_else(|| DATAJUD_KEY_PAGE_HOST.to_string());
+        if !allowlist.iter().any(|existing| existing == &key_host) {
+            allowlist.push(key_host);
         }
     }
+    let client = runtime.build_client(&allowlist);
+    let batch_options = DataJudBatchOptions {
+        batch_size: DATAJUD_MAX_BATCH_SIZE,
+        max_processes: DATAJUD_MAX_PROCESSES_PER_RUN,
+        search_options: DataJudSearchOptions {
+            max_attempts: 1,
+            retry_base_delay_ms: 0,
+            retry_max_delay_ms: 0,
+            min_retry_after_ms: 0,
+            size: Some(5),
+            from: None,
+        },
+        max_run_duration: Duration::from_secs(20),
+        inter_batch_delay: Duration::ZERO,
+        refresh_key_on_auth_error,
+    };
+    let numbers = [digits];
+    let outcome = if let Some(api_base_override) = runtime.datajud_api_base_override.as_deref() {
+        run_datajud_batch_collection_at(
+            client.as_ref(),
+            api_base_override,
+            runtime.datajud_key_page_override.as_deref(),
+            runtime.allow_loopback_http_test,
+            &numbers,
+            api_key,
+            &batch_options,
+        )
+    } else {
+        run_datajud_batch_collection(client.as_ref(), &numbers, api_key, &batch_options)
+    };
+
+    if outcome.batches_succeeded == 0 && !outcome.failed_batches.is_empty() {
+        let error = &outcome.failed_batches[0].error;
+        let status = match error.kind {
+            DataJudFlowErrorKind::Forbidden => DiagnoseStatus::AuthRequired,
+            DataJudFlowErrorKind::RateLimited => DiagnoseStatus::RateLimited,
+            DataJudFlowErrorKind::InvalidRequest | DataJudFlowErrorKind::NotAuthenticated => {
+                DiagnoseStatus::ConfigMissing
+            }
+            _ => DiagnoseStatus::Unavailable,
+        };
+        diagnostics.push(DiagnosticStep::new(
+            "datajud_batch",
+            StepStatus::Error,
+            error.message.clone(),
+        ));
+        return make_response(
+            "datajud",
+            checked_at,
+            status,
+            "Consulta somente leitura ao DataJud não pôde ser concluída.",
+            0,
+            credential_summary,
+            diagnostics,
+        );
+    }
+
+    let count = outcome.hits.len();
+    diagnostics.push(DiagnosticStep::new(
+        "datajud_batch",
+        StepStatus::Ok,
+        format!(
+            "DataJud multi-lote (teto {DATAJUD_MAX_PROCESSES_PER_RUN}): {} lote(s) ok, {count} processo(s) público(s), {} restrito(s) omitido(s){}{}.",
+            outcome.batches_succeeded,
+            outcome.restricted_count,
+            if outcome.key_refreshed {
+                ", chave atualizada em memória"
+            } else {
+                ""
+            },
+            if outcome.partial { ", parcial" } else { "" }
+        ),
+    ));
+    make_response(
+        "datajud",
+        checked_at,
+        DiagnoseStatus::Ok,
+        format!("Diagnóstico DataJud concluído: {count} resultado(s) público(s)."),
+        count,
+        credential_summary,
+        diagnostics,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1171,6 +1336,9 @@ fn diagnose_eproc_or_tjrs(
     cnj_raw: Option<&str>,
     access_key: Option<&str>,
     credential: Option<&JudicialCredential>,
+    loaded_a1_identity: Option<Arc<A1Identity>>,
+    a1_validation_failed: bool,
+    effective_totp_code: Option<String>,
     dry_run: bool,
     runtime: &CollectorRuntime,
     credential_summary: Option<DiagnoseCredentialSummary>,
@@ -1343,20 +1511,184 @@ fn diagnose_eproc_or_tjrs(
         }
         (None, None) => {
             if credential.is_some() {
-                diagnostics.push(DiagnosticStep::new(
-                    "authenticated_a1",
-                    StepStatus::Skipped,
-                    "Login autenticado A1/mTLS/navegador ainda não está ativo neste servidor Rust; apenas os pré-requisitos do cofre (OAB, PFX, TOTP) foram validados.",
-                ));
-                make_response(
-                    portal,
-                    checked_at,
-                    DiagnoseStatus::NotImplementedLive,
-                    "Pré-requisitos validados no cofre; coleta autenticada A1/mTLS ainda não está disponível ao vivo neste runtime.",
-                    0,
-                    credential_summary,
-                    diagnostics,
-                )
+                if a1_validation_failed {
+                    return make_response(
+                        portal,
+                        checked_at,
+                        DiagnoseStatus::AuthRequired,
+                        "Certificado A1/PFX inválido, expirado ou incompatível com a senha; nenhuma requisição mTLS foi enviada.",
+                        0,
+                        credential_summary,
+                        diagnostics,
+                    );
+                }
+                let Some(identity) = loaded_a1_identity else {
+                    diagnostics.push(DiagnosticStep::new(
+                        "authenticated_a1",
+                        StepStatus::Warn,
+                        "Cadastre um certificado A1/PFX válido na credencial antes de executar o diagnóstico mTLS.",
+                    ));
+                    return make_response(
+                        portal,
+                        checked_at,
+                        DiagnoseStatus::ConfigMissing,
+                        "Credencial sem certificado A1/PFX para diagnóstico mTLS.",
+                        0,
+                        credential_summary,
+                        diagnostics,
+                    );
+                };
+                if target.court != "TJRS" {
+                    diagnostics.push(DiagnosticStep::new(
+                        "authenticated_a1",
+                        StepStatus::Skipped,
+                        "Diagnóstico autenticado mTLS ao vivo está ativo apenas para portais eproc/TJRS neste runtime.",
+                    ));
+                    return make_response(
+                        portal,
+                        checked_at,
+                        DiagnoseStatus::NotImplementedLive,
+                        "Pré-requisitos A1/TOTP validados no cofre; diagnóstico mTLS ao vivo ainda não disponível para este tribunal.",
+                        0,
+                        credential_summary,
+                        diagnostics,
+                    );
+                }
+                if dry_run {
+                    diagnostics.push(DiagnosticStep::new(
+                        "authenticated_a1",
+                        StepStatus::Ok,
+                        "Certificado A1/PFX e pré-requisitos do cofre validados localmente para mTLS somente leitura.",
+                    ));
+                    diagnostics.push(DiagnosticStep::new(
+                        "network",
+                        StepStatus::Skipped,
+                        "Modo dry-run: nenhuma requisição mTLS enviada ao eproc/TJRS.",
+                    ));
+                    return make_response(
+                        portal,
+                        checked_at,
+                        DiagnoseStatus::Ok,
+                        "Pré-validação local A1/TOTP do eproc/TJRS concluída (dry-run).",
+                        0,
+                        credential_summary,
+                        diagnostics,
+                    );
+                }
+
+                let allowlist: Vec<String> = match runtime.eproc_diag_start_url_override.as_deref()
+                {
+                    Some(start_url) => host_from_url(start_url).into_iter().collect(),
+                    None => target.allowlist().into_iter().collect(),
+                };
+                let client = runtime.build_client_with_identity(&allowlist, Some(identity.clone()));
+                let mut cookie_jar = CookieJar::new();
+                let options = EprocTjrsDiagnosticOptions {
+                    portal_id: target.id.clone(),
+                    start_url: runtime.eproc_diag_start_url_override.clone(),
+                    totp_code: effective_totp_code.map(Into::into),
+                    totp_field_name: None,
+                    max_steps: 3,
+                    allow_loopback_http_test: runtime.allow_loopback_http_test,
+                    client_cert_metadata: Some(identity.metadata().clone()),
+                };
+
+                match diagnose_eproc_tjrs_read_only(client.as_ref(), &mut cookie_jar, &options) {
+                    Ok(outcome) => {
+                        let (status, step_status, summary, items_found) = match outcome.status {
+                            EprocDiagnosticStatus::SessionValid => {
+                                let count = outcome
+                                    .panel_summary
+                                    .as_ref()
+                                    .map(|panel| panel.recognized_processes)
+                                    .unwrap_or(0);
+                                (
+                                    DiagnoseStatus::Ok,
+                                    StepStatus::Ok,
+                                    format!(
+                                        "Diagnóstico autenticado mTLS/TOTP no eproc/TJRS concluído ({count} processo(s) reconhecido(s))."
+                                    ),
+                                    count,
+                                )
+                            }
+                            EprocDiagnosticStatus::CaptchaRequired => (
+                                DiagnoseStatus::CaptchaRequired,
+                                StepStatus::Warn,
+                                "Portal eproc/TJRS exigiu verificação humana (CAPTCHA); nenhum contorno foi tentado."
+                                    .to_string(),
+                                0,
+                            ),
+                            EprocDiagnosticStatus::TotpRequired => (
+                                DiagnoseStatus::AuthRequired,
+                                StepStatus::Warn,
+                                "Portal eproc/TJRS exigiu código TOTP válido para concluir o diagnóstico."
+                                    .to_string(),
+                                0,
+                            ),
+                            EprocDiagnosticStatus::AuthRequired => (
+                                DiagnoseStatus::AuthRequired,
+                                StepStatus::Warn,
+                                "Portal eproc/TJRS exigiu autenticação válida para acessar o painel."
+                                    .to_string(),
+                                0,
+                            ),
+                            EprocDiagnosticStatus::RateLimited => (
+                                DiagnoseStatus::RateLimited,
+                                StepStatus::Warn,
+                                "Limite temporário atingido no portal eproc/TJRS.".to_string(),
+                                0,
+                            ),
+                            EprocDiagnosticStatus::PortalUnavailable => (
+                                DiagnoseStatus::Unavailable,
+                                StepStatus::Error,
+                                "Portal eproc/TJRS indisponível durante o diagnóstico mTLS."
+                                    .to_string(),
+                                0,
+                            ),
+                        };
+                        let totp_note = if outcome.totp_submitted {
+                            "TOTP submetido em memória"
+                        } else {
+                            "TOTP não submetido"
+                        };
+                        diagnostics.push(DiagnosticStep::new(
+                            "eproc_mtls_diagnose",
+                            step_status,
+                            format!(
+                                "{} (transporte: {}, etapas: {}, {totp_note}).",
+                                outcome.detail, outcome.transport, outcome.steps_executed
+                            ),
+                        ));
+                        make_response(
+                            portal,
+                            checked_at,
+                            status,
+                            summary,
+                            items_found,
+                            credential_summary,
+                            diagnostics,
+                        )
+                    }
+                    Err(violation) => {
+                        diagnostics.push(DiagnosticStep::new(
+                            "read_only_guard",
+                            StepStatus::Error,
+                            format!(
+                                "Ação mutante bloqueada pela guarda somente leitura: {} (alvo bloqueado: {}).",
+                                violation.reason, violation.blocked_target
+                            ),
+                        ));
+                        make_response(
+                            portal,
+                            checked_at,
+                            DiagnoseStatus::Unavailable,
+                            "Diagnóstico interrompido pela guarda somente leitura antes de enviar ação mutante.",
+                            0,
+                            credential_summary,
+                            diagnostics,
+                        )
+                    }
+                }
             } else {
                 diagnostics.push(DiagnosticStep::new(
                     "parameters",
@@ -1775,5 +2107,90 @@ mod tests {
         assert!(!tjrs.ok);
         assert!(tjrs.read_only);
         assert_eq!(tjrs.status, DiagnoseStatus::ConfigMissing);
+    }
+
+    #[test]
+    fn collect_known_secrets_ignora_senha_curta_e_redige_senha_longa() {
+        let req = DiagnoseRequest {
+            portal: "tjrs".to_string(),
+            portal_id: None,
+            credential_id: None,
+            oab_number: None,
+            oab_uf: None,
+            cnj: None,
+            access_key: None,
+            totp_code: None,
+            dry_run: true,
+        };
+        let runtime = CollectorRuntime::default();
+        let make_cred = |password: &str| {
+            let cert =
+                atrium_security::CertificateCredential::from_pfx_base64("QUJDRA==", password)
+                    .expect("cert");
+            JudicialCredential::create(atrium_security::NewJudicialCredential {
+                id: "cred-1".to_string(),
+                label: "TJRS".to_string(),
+                portal: "tjrs".to_string(),
+                oab_number: "123456".to_string(),
+                oab_uf: "RS".to_string(),
+                holder_name: None,
+                certificate: Some(cert),
+                totp: None,
+                metadata: CertificateMetadata::default(),
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                updated_at: "2026-01-01T00:00:00Z".to_string(),
+            })
+            .expect("cred")
+        };
+
+        let short_cred = make_cred("de");
+        let short_secrets = collect_known_secrets(&req, Some(&short_cred), &runtime);
+        assert!(
+            !short_secrets.iter().any(|s| s == "de"),
+            "senha curta não deve entrar na lista de redação"
+        );
+        let short_resp = finalize_response(
+            make_response(
+                "tjrs",
+                "2026-01-01T00:00:00Z",
+                DiagnoseStatus::Ok,
+                "Diagnóstico de teste concluído.",
+                0,
+                None,
+                vec![DiagnosticStep::new(
+                    "check",
+                    StepStatus::Ok,
+                    "Validação de credencial concluída.",
+                )],
+            ),
+            &short_secrets,
+        );
+        assert_eq!(short_resp.summary, "Diagnóstico de teste concluído.");
+        assert_eq!(
+            short_resp.diagnostics[0].detail,
+            "Validação de credencial concluída."
+        );
+
+        let long_cred = make_cred("senha-a1-real");
+        let long_secrets = collect_known_secrets(&req, Some(&long_cred), &runtime);
+        assert!(long_secrets.iter().any(|s| s == "senha-a1-real"));
+        let long_resp = finalize_response(
+            make_response(
+                "tjrs",
+                "2026-01-01T00:00:00Z",
+                DiagnoseStatus::Unavailable,
+                "Falha contendo senha-a1-real.",
+                0,
+                None,
+                vec![DiagnosticStep::new(
+                    "check",
+                    StepStatus::Error,
+                    "Detalhe com senha-a1-real.",
+                )],
+            ),
+            &long_secrets,
+        );
+        assert!(!long_resp.summary.contains("senha-a1-real"));
+        assert!(!long_resp.diagnostics[0].detail.contains("senha-a1-real"));
     }
 }
