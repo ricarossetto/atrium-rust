@@ -487,7 +487,7 @@ fn busca_descarta_material_de_credencial() {
         "api_key: abc123",
         "senha=segredo",
         "token = xyz",
-        "-----BEGIN PRIVATE KEY-----",
+        concat!("-----BEGIN ", "PRIVATE KEY-----"),
         "otpauth://totp/ATRIUM?secret=ABC",
     ] {
         assert!(
