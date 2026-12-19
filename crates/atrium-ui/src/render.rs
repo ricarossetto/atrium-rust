@@ -2012,7 +2012,9 @@ fn calc_run_panel(app: &App) -> String {
            <div class=\"field\"><label for=\"calc-run-kind\">Tipo (kind)</label>\
              <select id=\"calc-run-kind\" name=\"kind\" data-change=\"calc-run-kind\">\
              {kind_options}</select>\
-             <p class=\"field-hint\">Memorial HTML disponível para: {memorial_kinds_hint}.</p></div>\
+             <p class=\"field-hint\"><code>/run</code> usa <code>previdenciario</code> \
+             (com <code>modo: &quot;lc142&quot;</code> para LC 142); <code>lc142</code> aplica-se \
+             diretamente ao memorial HTML ({memorial_kinds_hint}).</p></div>\
            <div class=\"field\"><label for=\"calc-run-payload\">Payload JSON</label>\
              <textarea id=\"calc-run-payload\" name=\"payload\" rows=\"5\" \
              data-input=\"calc-run-payload\" autocomplete=\"off\" \
@@ -3649,7 +3651,7 @@ fn qr_inspect_panel(app: &App) -> String {
                         format!(
                             "<label class=\"qr-account-item{incompat}\" for=\"qr-account-{idx}\">\
                              <input type=\"radio\" id=\"qr-account-{idx}\" name=\"qr-account-select\" \
-                               value=\"{idx}\" data-action=\"credential-qr-select\" \
+                               value=\"{idx}\" data-change=\"credential-qr-select\" \
                                data-value=\"{idx}\"{checked}{disabled}>\
                              <span class=\"qr-account-meta\">\
                                <strong>#{idx} · {issuer}</strong> \

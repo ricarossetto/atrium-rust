@@ -15,7 +15,8 @@ use atrium_ui::api::{
     build_credential_payload, credentials_audit_path, extract_totp_from_qr_payload,
     is_otpauth_migration_uri, map_status, parse_calculation_memorial_response,
     parse_credential_audit_response, parse_qr_inspect_response, sanitize_memorial_filename,
-    ApiError, AuthUser, CalculationMemorialRequest, CredentialDraft, CredentialSecrets,
+    starts_with_ignore_ascii_case, ApiError, AuthUser, CalculationMemorialRequest,
+    CalculationMemorialResponse, CredentialDraft, CredentialPayload, CredentialSecrets,
     QrInspectRequest, QrTotpKind, TotpQrPayload, CREDENTIALS_AUDIT_LIMIT, MAX_QR_PAYLOAD_BYTES,
     MEMORIAL_CALCULATION_KINDS,
 };
@@ -304,8 +305,8 @@ fn qr_inspect_multi_conta_pre_selecao_redacao_e_xss() {
     assert!(!html.contains("<script>x</script>"));
     assert!(!html.contains("<img src=x onerror=alert(9)>"));
     assert!(html.contains("&lt;script&gt;x&lt;/script&gt;"));
-    assert!(html.contains("id=\"qr-account-1\" name=\"qr-account-select\" value=\"1\" data-action=\"credential-qr-select\" data-value=\"1\" disabled"));
-    assert!(html.contains("id=\"qr-account-2\" name=\"qr-account-select\" value=\"2\" data-action=\"credential-qr-select\" data-value=\"2\" checked"));
+    assert!(html.contains("id=\"qr-account-1\" name=\"qr-account-select\" value=\"1\" data-change=\"credential-qr-select\" data-value=\"1\" disabled"));
+    assert!(html.contains("id=\"qr-account-2\" name=\"qr-account-select\" value=\"2\" data-change=\"credential-qr-select\" data-value=\"2\" checked"));
 
     // Payload com qrAccountIndex presente vs omitido.
     let mut draft = CredentialDraft::with_defaults();
@@ -549,4 +550,202 @@ fn logout_limpa_memorial_qr_auditoria_e_deep_link() {
     assert!(app.credential_audit_filter_action.is_empty());
     assert!(app.credential_audit_filter_credential_id.is_empty());
     assert_eq!(app.pending_deep_link, None);
+}
+
+#[test]
+fn regressao_rev_b1_drop_e_prefixo_zero_alloc() {
+    assert!(std::mem::needs_drop::<CredentialPayload>());
+    assert!(std::mem::needs_drop::<CalculationMemorialResponse>());
+    assert!(starts_with_ignore_ascii_case(
+        "OTPAUTH-MIGRATION://offline?data=ABC",
+        "otpauth-migration://"
+    ));
+    assert!(starts_with_ignore_ascii_case(
+        "OtpAuth://totp/x",
+        "otpauth://"
+    ));
+    assert!(!starts_with_ignore_ascii_case("otp", "otpauth://"));
+    assert!(!starts_with_ignore_ascii_case("ção", "otpauth://"));
+    assert!(!starts_with_ignore_ascii_case(
+        "https://example.test",
+        "otpauth://"
+    ));
+
+    // Caso de erro em build_credential_payload (UF inválida) continua falhando sem ecoar segredo.
+    let mut draft = CredentialDraft::with_defaults();
+    draft.label = "TJRS".to_string();
+    draft.oab_uf = "INVALIDA".to_string();
+    let secrets = CredentialSecrets {
+        pfx_base64: "QUJDRA==".to_string(),
+        password: "senha-nao-ecoar".to_string(),
+        totp_secret: "JBSWY3DPEHPK3PXP".to_string(),
+        otpauth_uri: String::new(),
+    };
+    let err = build_credential_payload(&draft, &secrets).expect_err("UF inválida");
+    assert!(!err.contains("senha-nao-ecoar"));
+    assert!(!err.contains("QUJDRA"));
+}
+
+#[test]
+fn regressao_rev_b2_qr_inspect_seq_e_qr_account_index_sem_uri() {
+    let qr_a = parse_qr_inspect_response(
+        r#"{"ok":true,"format":"otpauth-migration","count":1,"accounts":[{"index":0,"issuer":"A","otpType":"TOTP","totpCompatible":true}]}"#,
+    )
+    .expect("qr a");
+    let qr_b = parse_qr_inspect_response(
+        r#"{"ok":true,"format":"otpauth-migration","count":1,"accounts":[{"index":1,"issuer":"B","otpType":"TOTP","totpCompatible":true}]}"#,
+    )
+    .expect("qr b");
+
+    let mut app = admin_app();
+    let seq1 = app.begin_qr_inspect();
+    // Usuário editou/limpou antes da resposta de A chegar.
+    assert!(app.clear_qr_inspection());
+    assert!(!app.qr_inspect_completed_seq(seq1, qr_a.clone()));
+    assert!(matches!(app.qr_inspect_state, QrInspectState::Idle));
+    assert_eq!(app.selected_qr_account_index, None);
+    assert_eq!(app.credential_draft.qr_account_index, None);
+
+    // Resposta atrasada seq2 não sobrescreve seq3 ativa.
+    let seq2 = app.begin_qr_inspect();
+    let seq3 = app.begin_qr_inspect();
+    assert!(!app.qr_inspect_completed_seq(seq2, qr_a));
+    assert!(!app.qr_inspect_failed_seq(seq2, &ApiError::Unavailable("velho".to_string())));
+    assert!(app.qr_inspect_completed_seq(seq3, qr_b));
+    assert_eq!(app.selected_qr_account_index, Some(1));
+    assert_eq!(app.credential_draft.qr_account_index, Some(1));
+
+    // Logout invalida qualquer seq em voo.
+    let seq4 = app.begin_qr_inspect();
+    app.auth_signed_out(None);
+    assert!(!app.qr_inspect_completed_seq(
+        seq4,
+        parse_qr_inspect_response(
+            r#"{"ok":true,"format":"otpauth-migration","count":0,"accounts":[]}"#
+        )
+        .expect("qr vazio"),
+    ));
+    assert!(matches!(app.qr_inspect_state, QrInspectState::Idle));
+
+    // build_credential_payload nunca emite qrAccountIndex quando otpauth_uri é None.
+    let mut draft = CredentialDraft::with_defaults();
+    draft.label = "TJRS".to_string();
+    draft.qr_account_index = Some(2);
+    let only_totp = CredentialSecrets {
+        totp_secret: "JBSWY3DPEHPK3PXP".to_string(),
+        otpauth_uri: "otpauth-migration://offline?data=IGNORADO".to_string(),
+        ..CredentialSecrets::default()
+    };
+    let payload_totp = build_credential_payload(&draft, &only_totp).expect("payload totp");
+    let json_totp = serde_json::to_value(&payload_totp).expect("json totp");
+    assert!(json_totp.get("otpauthUri").is_none());
+    assert!(json_totp.get("qrAccountIndex").is_none());
+
+    let only_pfx = CredentialSecrets {
+        pfx_base64: "QUJDRA==".to_string(),
+        password: "senha".to_string(),
+        ..CredentialSecrets::default()
+    };
+    let payload_pfx = build_credential_payload(&draft, &only_pfx).expect("payload pfx");
+    let json_pfx = serde_json::to_value(&payload_pfx).expect("json pfx");
+    assert!(json_pfx.get("otpauthUri").is_none());
+    assert!(json_pfx.get("qrAccountIndex").is_none());
+}
+
+#[test]
+fn regressao_rev_i2_i3_s3_contrato_memorial_audit_e_hint() {
+    // Limites exatos 160 / 64 / 160 em CalculationMemorialRequest.
+    let t160 = "T".repeat(160);
+    let t161 = "T".repeat(161);
+    let p64 = "1".repeat(64);
+    let p65 = "1".repeat(65);
+    let i160 = "I".repeat(160);
+    let i161 = "I".repeat(161);
+    assert!(CalculationMemorialRequest::new("previdenciario", &t160, &p64, &i160, "{}").is_ok());
+    assert!(CalculationMemorialRequest::new("previdenciario", &t161, &p64, &i160, "{}").is_err());
+    assert!(CalculationMemorialRequest::new("previdenciario", &t160, &p65, &i160, "{}").is_err());
+    assert!(CalculationMemorialRequest::new("previdenciario", &t160, &p64, &i161, "{}").is_err());
+
+    // Extração real de destaque + kpis de atrium_calculos::memorial::MemorialCalculo.
+    let body = serde_json::json!({
+        "ok": true,
+        "kind": "previdenciario",
+        "filename": "memorial-previdenciario.html",
+        "sha256": "deadbeef01234567deadbeef01234567deadbeef01234567deadbeef01234567",
+        "memorial": {
+            "destaque": {
+                "eyebrow": "RMI estimada",
+                "valorPrincipal": "R$ 3.812,45",
+                "subtitulo": "Regra de transição",
+                "secundarioRotulo": "Tempo total",
+                "secundarioValor": "35a 4m 12d",
+                "terciario": ""
+            },
+            "kpis": [
+                { "rotulo": "Salário de benefício", "valor": "R$ 4.100,00", "tom": "neutral" },
+                { "rotulo": "Fator previdenciário", "valor": "0,9299", "tom": "info" }
+            ],
+            "avisos": ["Conferir CNIS antes do protocolo."]
+        },
+        "html": "<!doctype html><html><body>ok</body></html>"
+    })
+    .to_string();
+    let parsed = parse_calculation_memorial_response(&body).expect("memorial real");
+    assert_eq!(
+        parsed.totals(),
+        vec![
+            ("RMI estimada".to_string(), "R$ 3.812,45".to_string()),
+            ("Tempo total".to_string(), "35a 4m 12d".to_string()),
+            (
+                "Salário de benefício".to_string(),
+                "R$ 4.100,00".to_string()
+            ),
+            ("Fator previdenciário".to_string(), "0,9299".to_string()),
+        ]
+    );
+    assert_eq!(parsed.warnings(), vec!["Conferir CNIS antes do protocolo."]);
+
+    let mut app = admin_app();
+    app.navigate(Screen::Calculos);
+    app.calc_memorial_completed(parsed);
+    let calc_html = render_app(&app);
+    assert!(calc_html.contains("RMI estimada"));
+    assert!(calc_html.contains("R$ 3.812,45"));
+    assert!(calc_html.contains("Salário de benefício"));
+    assert!(calc_html.contains("modo: &quot;lc142&quot;"));
+
+    // Outcomes reais "valid" / "invalid" e fallback "label" de VaultAuditEntry.
+    let audit = parse_credential_audit_response(
+        r#"{
+            "ok": true,
+            "workspaceId": "ws-default",
+            "total": 2,
+            "truncated": false,
+            "entries": [
+                {
+                    "timestamp": "2026-12-19T06:00:00Z",
+                    "action": "credential.totp_verified",
+                    "credentialId": "c-1",
+                    "portal": "tjrs",
+                    "actor": "admin",
+                    "label": "TJRS 1º grau",
+                    "outcome": "valid"
+                },
+                {
+                    "timestamp": "2026-12-19T06:01:00Z",
+                    "action": "credential.totp_verified",
+                    "credentialId": "c-1",
+                    "portal": "tjrs",
+                    "actor": "admin",
+                    "label": "TJRS 1º grau",
+                    "outcome": "invalid"
+                }
+            ]
+        }"#,
+    )
+    .expect("audit real");
+    assert_eq!(audit.entries[0].outcome_badge_class(), "is-ok");
+    assert_eq!(audit.entries[0].detail, "TJRS 1º grau");
+    assert_eq!(audit.entries[1].outcome_badge_class(), "is-danger");
+    assert_eq!(audit.entries[1].detail, "TJRS 1º grau");
 }

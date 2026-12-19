@@ -1032,6 +1032,7 @@ pub struct App {
     pub calc_memorial_state: CalcMemorialState,
     pub qr_inspect_state: QrInspectState,
     pub selected_qr_account_index: Option<usize>,
+    pub qr_inspect_seq: u64,
     pub credential_audit: CredentialAuditState,
     pub credential_audit_filter_action: String,
     pub credential_audit_filter_credential_id: String,
@@ -1169,6 +1170,7 @@ impl Default for App {
             calc_memorial_state: CalcMemorialState::default(),
             qr_inspect_state: QrInspectState::default(),
             selected_qr_account_index: None,
+            qr_inspect_seq: 0,
             credential_audit: CredentialAuditState::default(),
             credential_audit_filter_action: String::new(),
             credential_audit_filter_credential_id: String::new(),
@@ -1232,6 +1234,7 @@ impl std::fmt::Debug for App {
             .field("calc_memorial_state", &self.calc_memorial_state)
             .field("qr_inspect_state", &self.qr_inspect_state)
             .field("selected_qr_account_index", &self.selected_qr_account_index)
+            .field("qr_inspect_seq", &self.qr_inspect_seq)
             .field("credential_audit", &self.credential_audit)
             .field("pending_deep_link", &self.pending_deep_link)
             .finish_non_exhaustive()
@@ -1540,12 +1543,13 @@ impl App {
         self.document_error = None;
         self.document_notice = None;
         self.document_pending_delete = None;
-        self.calc_memorial_titulo.clear();
-        self.calc_memorial_processo.clear();
-        self.calc_memorial_interessado.clear();
+        scrub_string(&mut self.calc_memorial_titulo);
+        scrub_string(&mut self.calc_memorial_processo);
+        scrub_string(&mut self.calc_memorial_interessado);
         self.calc_memorial_state = CalcMemorialState::Idle;
         self.qr_inspect_state = QrInspectState::Idle;
         self.selected_qr_account_index = None;
+        self.qr_inspect_seq = self.qr_inspect_seq.wrapping_add(1);
         self.credential_audit = CredentialAuditState::NotLoaded;
         self.credential_audit_filter_action.clear();
         self.credential_audit_filter_credential_id.clear();
@@ -3158,28 +3162,49 @@ impl App {
     }
 
     pub fn clear_calc_memorial(&mut self) {
-        self.calc_memorial_titulo.clear();
-        self.calc_memorial_processo.clear();
-        self.calc_memorial_interessado.clear();
+        scrub_string(&mut self.calc_memorial_titulo);
+        scrub_string(&mut self.calc_memorial_processo);
+        scrub_string(&mut self.calc_memorial_interessado);
         self.calc_memorial_state = CalcMemorialState::Idle;
     }
 
     // ----- Onda 5: Inspeção multi-conta otpauth-migration -----
 
-    pub fn begin_qr_inspect(&mut self) {
+    pub fn begin_qr_inspect(&mut self) -> u64 {
+        self.qr_inspect_seq = self.qr_inspect_seq.wrapping_add(1);
         self.qr_inspect_state = QrInspectState::Inspecting;
         self.selected_qr_account_index = None;
         self.credential_draft.qr_account_index = None;
+        self.qr_inspect_seq
     }
 
     pub fn qr_inspect_completed(&mut self, response: QrInspectResponse) {
+        let seq = self.qr_inspect_seq;
+        self.qr_inspect_completed_seq(seq, response);
+    }
+
+    /// Aplica resultado de `inspect-qr` apenas se `seq` corresponder à requisição ativa.
+    pub fn qr_inspect_completed_seq(&mut self, seq: u64, response: QrInspectResponse) -> bool {
+        if self.qr_inspect_seq != seq {
+            return false;
+        }
         let auto = response.auto_selected_index();
         self.selected_qr_account_index = auto;
         self.credential_draft.qr_account_index = auto;
         self.qr_inspect_state = QrInspectState::Ready(response);
+        true
     }
 
     pub fn qr_inspect_failed(&mut self, error: &ApiError) {
+        let seq = self.qr_inspect_seq;
+        self.qr_inspect_failed_seq(seq, error);
+    }
+
+    /// Aplica erro de `inspect-qr` apenas se `seq` corresponder à requisição ativa.
+    pub fn qr_inspect_failed_seq(&mut self, seq: u64, error: &ApiError) -> bool {
+        if self.qr_inspect_seq != seq {
+            return false;
+        }
         self.selected_qr_account_index = None;
         self.credential_draft.qr_account_index = None;
         self.qr_inspect_state = if is_route_unavailable(error) {
@@ -3191,6 +3216,7 @@ impl App {
         } else {
             QrInspectState::Error(error.message())
         };
+        true
     }
 
     /// Seleciona apenas um índice compatível presente na última inspeção.
@@ -3211,11 +3237,13 @@ impl App {
         true
     }
 
-    /// Limpa inspeção e índice selecionado. Retorna `true` se havia estado ativo.
+    /// Limpa inspeção e índice selecionado, invalidando requisições em voo.
+    /// Retorna `true` se havia estado ativo.
     pub fn clear_qr_inspection(&mut self) -> bool {
         let had_state = !matches!(self.qr_inspect_state, QrInspectState::Idle)
             || self.selected_qr_account_index.is_some()
             || self.credential_draft.qr_account_index.is_some();
+        self.qr_inspect_seq = self.qr_inspect_seq.wrapping_add(1);
         self.qr_inspect_state = QrInspectState::Idle;
         self.selected_qr_account_index = None;
         self.credential_draft.qr_account_index = None;

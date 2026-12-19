@@ -50,18 +50,18 @@ use crate::api::{
     parse_ownership_transfer_response, parse_password_change_response, parse_qr_inspect_response,
     parse_revoke_trusted_device, parse_setup_response, parse_state, parse_state_save_response,
     parse_step_up_response, parse_totp_verify_response, parse_workspaces,
-    sanitize_memorial_filename, scrub_string, AcceptInviteRequest, AdminUserRoleRequest,
-    AdminUserStatusRequest, ApiError, AuthSessionResponse, BackupRestoreRequest,
-    CalculationMemorialRequest, CalculationRunRequest, CnisImportRequest, CreateInviteRequest,
-    CreateJudicialJobRequest, CredentialPayload, CredentialSecrets, DiagnoseRequest,
-    DiagnoseSecrets, ForgotPasswordRequest, LoginRequest, MfaDisableRequest, MfaRotateRequest,
-    MfaVerifyRequest, OwnershipTransferRequest, PasswordChangeRequest, QrInspectRequest,
-    QrTotpKind, ResetPasswordRequest, SetupRequest, SetupResponse, SetupVerifyRequest,
-    StepUpRequest, TotpVerifyRequest, UploadDocumentRequest, ADMIN_INVITES_PATH,
-    ADMIN_OWNERSHIP_TRANSFER_PATH, ADMIN_USERS_PATH, AUTH_FORGOT_PATH, AUTH_INVITE_ACCEPT_PATH,
-    AUTH_LOGIN_PATH, AUTH_LOGOUT_PATH, AUTH_MFA_DISABLE_PATH, AUTH_MFA_ENROLL_PATH,
-    AUTH_MFA_ROTATE_PATH, AUTH_MFA_VERIFY_PATH, AUTH_PASSWORD_CHANGE_PATH, AUTH_RESET_PATH,
-    AUTH_SETUP_PATH, AUTH_SETUP_VERIFY_PATH, AUTH_STATUS_PATH, AUTH_STEP_UP_PATH,
+    sanitize_memorial_filename, scrub_string, starts_with_ignore_ascii_case, AcceptInviteRequest,
+    AdminUserRoleRequest, AdminUserStatusRequest, ApiError, AuthSessionResponse,
+    BackupRestoreRequest, CalculationMemorialRequest, CalculationRunRequest, CnisImportRequest,
+    CreateInviteRequest, CreateJudicialJobRequest, CredentialPayload, CredentialSecrets,
+    DiagnoseRequest, DiagnoseSecrets, ForgotPasswordRequest, LoginRequest, MfaDisableRequest,
+    MfaRotateRequest, MfaVerifyRequest, OwnershipTransferRequest, PasswordChangeRequest,
+    QrInspectRequest, QrTotpKind, ResetPasswordRequest, SetupRequest, SetupResponse,
+    SetupVerifyRequest, StepUpRequest, TotpVerifyRequest, UploadDocumentRequest,
+    ADMIN_INVITES_PATH, ADMIN_OWNERSHIP_TRANSFER_PATH, ADMIN_USERS_PATH, AUTH_FORGOT_PATH,
+    AUTH_INVITE_ACCEPT_PATH, AUTH_LOGIN_PATH, AUTH_LOGOUT_PATH, AUTH_MFA_DISABLE_PATH,
+    AUTH_MFA_ENROLL_PATH, AUTH_MFA_ROTATE_PATH, AUTH_MFA_VERIFY_PATH, AUTH_PASSWORD_CHANGE_PATH,
+    AUTH_RESET_PATH, AUTH_SETUP_PATH, AUTH_SETUP_VERIFY_PATH, AUTH_STATUS_PATH, AUTH_STEP_UP_PATH,
     AUTH_TRUSTED_DEVICE_REVOKE_PATH, CALCULATIONS_CNIS_IMPORT_PATH, CALCULATIONS_MEMORIAL_PATH,
     CALCULATIONS_RUN_PATH, COMMUNICATIONS_LIMIT, CREDENTIALS_AUDIT_LIMIT, DOCUMENTS_LIMIT,
     DOCUMENTS_PATH, GLOBAL_SEARCH_LIMIT, JUDICIAL_COLLECTORS_DIAGNOSE_PATH,
@@ -317,9 +317,9 @@ fn read_location_search() -> Option<String> {
     read_location_prop("search")
 }
 
-/// Atualiza a query string via `history.pushState` sem duplicar entrada igual e
-/// ignorando erros em origens opacas/`file://`.
-fn push_deep_link(screen: Screen, account_tab: AccountTab) {
+/// Atualiza a query string via `history.pushState` ou `history.replaceState` sem
+/// duplicar entrada igual e ignorando erros em origens opacas/`file://`.
+fn update_history_deep_link(method: &str, screen: Screen, account_tab: AccountTab) {
     let target_query = format_deep_link_query(screen, account_tab);
     let current = read_location_search().unwrap_or_default();
     if current == target_query {
@@ -329,20 +329,32 @@ fn push_deep_link(screen: Screen, account_tab: AccountTab) {
     let Ok(history) = js_sys::Reflect::get(win.as_ref(), &JsValue::from_str("history")) else {
         return;
     };
-    let Ok(push_val) = js_sys::Reflect::get(&history, &JsValue::from_str("pushState")) else {
+    let Ok(fn_val) = js_sys::Reflect::get(&history, &JsValue::from_str(method)) else {
         return;
     };
-    let Some(push_fn) = push_val.dyn_ref::<js_sys::Function>() else {
+    let Some(history_fn) = fn_val.dyn_ref::<js_sys::Function>() else {
         return;
     };
     let pathname = read_location_prop("pathname").unwrap_or_default();
     let url = format!("{pathname}{target_query}");
-    let _ = push_fn.call3(
+    let _ = history_fn.call3(
         &history,
         &JsValue::NULL,
         &JsValue::from_str(""),
         &JsValue::from_str(&url),
     );
+}
+
+/// Empilha deep-link somente quando autenticado (mantém `pushState`/`popstate` simétricos).
+fn push_deep_link(screen: Screen, account_tab: AccountTab) {
+    if !with_app(|app| app.is_authenticated()) {
+        return;
+    }
+    update_history_deep_link("pushState", screen, account_tab);
+}
+
+fn replace_deep_link(screen: Screen, account_tab: AccountTab) {
+    update_history_deep_link("replaceState", screen, account_tab);
 }
 
 fn maybe_load_screen_data(screen: Screen, account_tab: AccountTab) {
@@ -388,6 +400,7 @@ fn apply_pending_deep_link_if_authenticated() {
         Some((link.screen, app.account_tab))
     });
     if let Some((screen, tab)) = applied {
+        replace_deep_link(screen, tab);
         maybe_load_screen_data(screen, tab);
     }
 }
@@ -1663,10 +1676,12 @@ fn submit_credential(form: &Element) {
     clear_textarea_value(form, "textarea[name=\"pfx\"]");
     clear_input_value(form, "input[name=\"password\"]");
     clear_textarea_value(form, "textarea[name=\"totp\"]");
-    let pending = PENDING_PFX.with(|cell| cell.borrow().clone());
     let mut pending_qr = PENDING_QR_TOTP.with(|cell| cell.borrow_mut().take());
-    let pfx_base64 = if pfx_field.trim().is_empty() {
-        pending.map(|(_, encoded)| encoded).unwrap_or_default()
+    let mut pfx_base64 = if pfx_field.trim().is_empty() {
+        PENDING_PFX
+            .with(|cell| cell.borrow().clone())
+            .map(|(_, encoded)| encoded)
+            .unwrap_or_default()
     } else {
         std::mem::take(&mut pfx_field)
     };
@@ -1681,21 +1696,38 @@ fn submit_credential(form: &Element) {
         scrub_string(&mut old);
     }
     let totp_trimmed = totp_candidate.trim();
-    let lower_totp = totp_trimmed.to_ascii_lowercase();
-    let is_migration = lower_totp.starts_with("otpauth-migration://");
-    let (multi_needs_selection, draft, csrf) = with_app(|app| {
+    let is_migration = starts_with_ignore_ascii_case(totp_trimmed, "otpauth-migration://");
+    let (no_compatible_accounts, multi_needs_selection, draft, csrf) = with_app(|app| {
+        let no_compat = is_migration
+            && matches!(
+                &app.qr_inspect_state,
+                QrInspectState::Ready(resp)
+                    if resp.accounts.iter().all(|acc| !acc.totp_compatible)
+            );
         let needs_sel = is_migration
+            && !no_compat
             && matches!(
                 &app.qr_inspect_state,
                 QrInspectState::Ready(resp) if resp.accounts.len() > 1
             )
             && app.selected_qr_account_index.is_none();
         (
+            no_compat,
             needs_sel,
             app.credential_draft.clone(),
             app.csrf_token.clone(),
         )
     });
+    if no_compatible_accounts {
+        scrub_string(&mut pfx_base64);
+        scrub_string(&mut password);
+        scrub_string(&mut totp_candidate);
+        with_app(|app| {
+            app.credential_failed("Nenhuma conta compatível com TOTP foi encontrada neste QR code.")
+        });
+        render_preserving_focus();
+        return;
+    }
     if multi_needs_selection {
         let keep = std::mem::take(&mut totp_candidate);
         PENDING_QR_TOTP.with(|cell| {
@@ -1703,6 +1735,7 @@ fn submit_credential(form: &Element) {
                 scrub_string(&mut prev);
             }
         });
+        scrub_string(&mut pfx_base64);
         scrub_string(&mut password);
         with_app(|app| {
             app.credential_failed(
@@ -1712,11 +1745,12 @@ fn submit_credential(form: &Element) {
         render_preserving_focus();
         return;
     }
-    let (totp_secret, otpauth_uri) = if lower_totp.starts_with("otpauth://") || is_migration {
-        (String::new(), totp_trimmed.to_string())
-    } else {
-        (totp_trimmed.to_string(), String::new())
-    };
+    let (totp_secret, otpauth_uri) =
+        if starts_with_ignore_ascii_case(totp_trimmed, "otpauth://") || is_migration {
+            (String::new(), totp_trimmed.to_string())
+        } else {
+            (totp_trimmed.to_string(), String::new())
+        };
     scrub_string(&mut totp_candidate);
     let mut secrets = CredentialSecrets {
         pfx_base64,
@@ -1738,7 +1772,10 @@ fn submit_credential(form: &Element) {
             spawn_save_credential(payload, csrf);
         }
         Err(message) => {
-            with_app(|app| app.credential_failed(message));
+            with_app(|app| {
+                app.clear_qr_totp_loaded();
+                app.credential_failed(message);
+            });
             render_preserving_focus();
         }
     }
@@ -2459,14 +2496,6 @@ fn handle_action(element: &Element, action: &str) {
         "credential-qr-inspect" => {
             trigger_qr_inspect();
         }
-        "credential-qr-select" => {
-            if let Ok(index) = value.trim().parse::<usize>() {
-                if with_app(|app| app.select_qr_account(index)) {
-                    render_preserving_focus();
-                    announce(&format!("Conta #{index} selecionada."));
-                }
-            }
-        }
         "credential-audit-refresh" => {
             spawn_credential_audit_load();
         }
@@ -2530,14 +2559,19 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
                 }
                 "credential-totp" => {
                     clear_pending_qr_totp();
-                    let had_inspect = with_app(|app| app.clear_qr_inspection());
-                    if had_inspect {
-                        if let Some(doc) = document() {
-                            if let Some(container) =
-                                doc.get_element_by_id("credential-qr-inspect-result")
-                            {
-                                container.set_inner_html("");
-                            }
+                    with_app(|app| app.clear_qr_totp_loaded());
+                    if let Some(doc) = document() {
+                        if let Some(container) =
+                            doc.get_element_by_id("credential-qr-inspect-result")
+                        {
+                            container.set_inner_html("");
+                        }
+                        if let Some(status) = doc.get_element_by_id("credential-qr-status") {
+                            status.set_class_name("field-hint");
+                            status.set_text_content(Some("Nenhuma imagem QR lida."));
+                        }
+                        if let Some(btn) = doc.get_element_by_id("credential-qr-inspect") {
+                            let _ = btn.remove_attribute("disabled");
                         }
                     }
                     scrub_string(&mut value);
@@ -2769,6 +2803,18 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
         if let Ok(Some(file_field)) = target.closest("[data-file=\"credential-qr-image\"]") {
             if let Ok(input) = file_field.dyn_into::<HtmlInputElement>() {
                 handle_qr_image_file(&input);
+            }
+            return;
+        }
+        // Seleção de conta TOTP da inspeção QR (suporta clique e teclado).
+        if let Ok(Some(radio)) = target.closest("[data-change=\"credential-qr-select\"]") {
+            if let Ok(input) = radio.dyn_into::<HtmlInputElement>() {
+                if let Ok(index) = input.value().trim().parse::<usize>() {
+                    if with_app(|app| app.select_qr_account(index)) {
+                        render_preserving_focus();
+                        announce(&format!("Conta #{index} selecionada."));
+                    }
+                }
             }
             return;
         }
@@ -4544,14 +4590,21 @@ async fn decode_qr_image_blob(blob: web_sys::Blob) {
     };
     let Ok(bitmap) = JsFuture::from(bitmap_promise).await else {
         clear_pending_qr_totp();
-        with_app(|app| {
-            app.set_qr_totp_error(
-                "Não foi possível decodificar a imagem do QR code. Cole a URI otpauth:// ou o \
-                 segredo base32 manualmente.",
-            )
-        });
+        if with_app(|app| app.admin_gate()) == AdminGate::Allowed {
+            with_app(|app| {
+                app.set_qr_totp_error(
+                    "Não foi possível decodificar a imagem do QR code. Cole a URI otpauth:// ou o \
+                     segredo base32 manualmente.",
+                )
+            });
+        }
         return;
     };
+    if with_app(|app| app.admin_gate()) != AdminGate::Allowed {
+        close_image_bitmap(&bitmap);
+        clear_pending_qr_totp();
+        return;
+    }
     let detect_fn = match js_sys::Reflect::get(&detector, &JsValue::from_str("detect")) {
         Ok(val) if val.is_function() => val.unchecked_into::<js_sys::Function>(),
         _ => {
@@ -4574,6 +4627,10 @@ async fn decode_qr_image_blob(blob: web_sys::Blob) {
         None => None,
     };
     close_image_bitmap(&bitmap);
+    if with_app(|app| app.admin_gate()) != AdminGate::Allowed {
+        clear_pending_qr_totp();
+        return;
+    }
     let Some(array_val) = results else {
         clear_pending_qr_totp();
         with_app(|app| {
@@ -4589,9 +4646,17 @@ async fn decode_qr_image_blob(blob: web_sys::Blob) {
     for index in 0..arr.length() {
         let entry = arr.get(index);
         if let Ok(raw_val) = js_sys::Reflect::get(&entry, &JsValue::from_str("rawValue")) {
-            if let Some(raw_text) = raw_val.as_string() {
-                match extract_totp_from_qr_payload(&raw_text) {
+            if let Some(mut raw_text) = raw_val.as_string() {
+                let extracted = extract_totp_from_qr_payload(&raw_text);
+                scrub_string(&mut raw_text);
+                match extracted {
                     Ok(payload) => {
+                        if with_app(|app| app.admin_gate()) != AdminGate::Allowed {
+                            let mut inner = payload.into_inner();
+                            scrub_string(&mut inner);
+                            clear_pending_qr_totp();
+                            return;
+                        }
                         let kind = payload.kind();
                         let inner = payload.into_inner();
                         let auto_req = if kind == QrTotpKind::OtpAuthMigration {
@@ -4606,11 +4671,9 @@ async fn decode_qr_image_blob(blob: web_sys::Blob) {
                         });
                         with_app(|app| app.set_qr_totp_loaded(kind));
                         if let Some(req) = auto_req {
-                            let csrf = with_app(|app| {
-                                app.begin_qr_inspect();
-                                app.csrf_token.clone()
-                            });
-                            spawn_inspect_qr(req, csrf);
+                            let (seq, csrf) =
+                                with_app(|app| (app.begin_qr_inspect(), app.csrf_token.clone()));
+                            spawn_inspect_qr(req, csrf, seq);
                         } else {
                             announce("QR TOTP carregado em memória.");
                         }
@@ -5319,14 +5382,17 @@ fn trigger_calc_memorial_generate() {
             return;
         };
         drop(req);
-        match http_request(
+        let outcome = http_request(
             "POST",
             CALCULATIONS_MEMORIAL_PATH,
             Some(body),
             csrf.as_deref(),
         )
-        .await
-        {
+        .await;
+        if !with_app(|app| app.is_authenticated()) {
+            return;
+        }
+        match outcome {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_calculation_memorial_response(&outcome.body) {
                     Ok(resp) => {
@@ -5386,28 +5452,35 @@ fn trigger_html_download(html: &str, raw_filename: &str) -> Result<(), String> {
     let anchor_res = doc
         .create_element("a")
         .map_err(|_| "Falha ao criar link de download".to_string());
-    if let Ok(anchor) = anchor_res {
-        let _ = anchor.set_attribute("href", &object_url);
-        let _ = anchor.set_attribute("download", &safe_name);
-        let _ = anchor.set_attribute("rel", "noopener");
-        let _ = anchor.set_attribute("hidden", "");
-        let body = doc.body();
-        if let Some(ref b) = body {
-            let _ = b.append_child(&anchor);
+    let anchor_err = match anchor_res {
+        Ok(anchor) => {
+            let _ = anchor.set_attribute("href", &object_url);
+            let _ = anchor.set_attribute("download", &safe_name);
+            let _ = anchor.set_attribute("rel", "noopener");
+            let _ = anchor.set_attribute("hidden", "");
+            let body = doc.body();
+            if let Some(ref b) = body {
+                let _ = b.append_child(&anchor);
+            }
+            if let Ok(html_anchor) = anchor.clone().dyn_into::<HtmlElement>() {
+                html_anchor.click();
+            }
+            if let Some(ref b) = body {
+                let _ = b.remove_child(&anchor);
+            }
+            None
         }
-        if let Ok(html_anchor) = anchor.clone().dyn_into::<HtmlElement>() {
-            html_anchor.click();
-        }
-        if let Some(ref b) = body {
-            let _ = b.remove_child(&anchor);
-        }
-    }
+        Err(err) => Some(err),
+    };
     if let Ok(revoke_val) = js_sys::Reflect::get(&url_ns, &JsValue::from_str("revokeObjectURL")) {
         if let Some(revoke_fn) = revoke_val.dyn_ref::<js_sys::Function>() {
             let _ = revoke_fn.call1(&url_ns, &object_url_val);
         }
     }
-    Ok(())
+    match anchor_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 fn trigger_calc_memorial_download() {
@@ -5459,6 +5532,7 @@ fn trigger_qr_inspect() {
         Ok(req) => req,
         Err(msg) => {
             scrub_string(&mut raw);
+            clear_pending_qr_totp();
             with_app(|app| app.qr_inspect_failed(&ApiError::Validation(msg.to_string())));
             render_preserving_focus();
             return;
@@ -5475,12 +5549,9 @@ fn trigger_qr_inspect() {
     {
         el.set_value("");
     }
-    let csrf = with_app(|app| {
-        app.begin_qr_inspect();
-        app.csrf_token.clone()
-    });
+    let (seq, csrf) = with_app(|app| (app.begin_qr_inspect(), app.csrf_token.clone()));
     render_preserving_focus();
-    spawn_inspect_qr(req, csrf);
+    spawn_inspect_qr(req, csrf, seq);
 }
 
 fn maybe_inspect_pasted_migration_text(event: &Event) -> bool {
@@ -5515,6 +5586,7 @@ fn maybe_inspect_pasted_migration_text(event: &Event) -> bool {
         Ok(req) => req,
         Err(msg) => {
             scrub_string(&mut text);
+            clear_pending_qr_totp();
             with_app(|app| app.qr_inspect_failed(&ApiError::Validation(msg.to_string())));
             render_preserving_focus();
             return true;
@@ -5525,58 +5597,74 @@ fn maybe_inspect_pasted_migration_text(event: &Event) -> bool {
             scrub_string(&mut prev);
         }
     });
-    let csrf = with_app(|app| {
-        app.begin_qr_inspect();
-        app.csrf_token.clone()
-    });
+    let (seq, csrf) = with_app(|app| (app.begin_qr_inspect(), app.csrf_token.clone()));
     render_preserving_focus();
-    spawn_inspect_qr(req, csrf);
+    spawn_inspect_qr(req, csrf, seq);
     true
 }
 
-fn spawn_inspect_qr(req: QrInspectRequest, csrf: Option<String>) {
+fn spawn_inspect_qr(req: QrInspectRequest, csrf: Option<String>, seq: u64) {
     wasm_bindgen_futures::spawn_local(async move {
         let Some(body) = json_body(&req) else {
             drop(req);
-            with_app(|app| {
-                app.qr_inspect_failed(&ApiError::Unavailable(
-                    "Não foi possível preparar a inspeção do QR.".to_string(),
-                ))
-            });
-            finish_async();
+            if with_app(|app| {
+                app.admin_gate() == AdminGate::Allowed
+                    && app.qr_inspect_failed_seq(
+                        seq,
+                        &ApiError::Unavailable(
+                            "Não foi possível preparar a inspeção do QR.".to_string(),
+                        ),
+                    )
+            }) {
+                finish_async();
+            }
             return;
         };
         drop(req);
         // `http_request_full` zeroiza o buffer `body` imediatamente após `init.set_body`.
-        match http_request(
+        let outcome = http_request(
             "POST",
             JUDICIAL_CREDENTIALS_INSPECT_QR_PATH,
             Some(body),
             csrf.as_deref(),
         )
-        .await
-        {
+        .await;
+        if with_app(|app| app.admin_gate()) != AdminGate::Allowed {
+            return;
+        }
+        let applied = match outcome {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
+                if !with_app(|app| app.qr_inspect_seq == seq) {
+                    return;
+                }
                 match parse_qr_inspect_response(&outcome.body) {
                     Ok(resp) => {
                         let count = resp.count;
-                        with_app(|app| app.qr_inspect_completed(resp));
-                        announce(&format!("QR inspecionado: {count} conta(s) encontrada(s)."));
+                        let ok = with_app(|app| app.qr_inspect_completed_seq(seq, resp));
+                        if ok {
+                            announce(&format!("QR inspecionado: {count} conta(s) encontrada(s)."));
+                        }
+                        ok
                     }
-                    Err(err) => with_app(|app| app.qr_inspect_failed(&err)),
+                    Err(err) => with_app(|app| app.qr_inspect_failed_seq(seq, &err)),
                 }
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
                     handle_session_401("A sessão expirou ao inspecionar o QR code.");
+                    true
                 } else {
-                    with_app(|app| app.qr_inspect_failed(&err));
+                    with_app(|app| app.qr_inspect_failed_seq(seq, &err))
                 }
             }
-            Err(detail) => with_app(|app| app.qr_inspect_failed(&ApiError::Unavailable(detail))),
+            Err(detail) => {
+                with_app(|app| app.qr_inspect_failed_seq(seq, &ApiError::Unavailable(detail)))
+            }
+        };
+        if applied {
+            finish_async();
         }
-        finish_async();
     });
 }
 
@@ -5613,7 +5701,11 @@ fn spawn_credential_audit_load() {
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
         let path = credentials_audit_path(CREDENTIALS_AUDIT_LIMIT, &action, &credential_id);
-        match http_request("GET", &path, None, None).await {
+        let outcome = http_request("GET", &path, None, None).await;
+        if with_app(|app| app.admin_gate()) != AdminGate::Allowed {
+            return;
+        }
+        match outcome {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_credential_audit_response(&outcome.body) {
                     Ok(resp) => with_app(|app| app.credential_audit_loaded(resp)),
