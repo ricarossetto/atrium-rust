@@ -215,6 +215,48 @@ impl From<crate::ports::StateRepositoryError> for ApiError {
     }
 }
 
+impl From<crate::ports::BackupError> for ApiError {
+    fn from(error: crate::ports::BackupError) -> Self {
+        match error {
+            crate::ports::BackupError::Unavailable => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Serviço de backups indisponível neste armazenamento.",
+            )
+            .with_code("BACKUPS_UNAVAILABLE"),
+            crate::ports::BackupError::InvalidName(message) => {
+                ApiError::bad_request(message).with_code("INVALID_BACKUP_NAME")
+            }
+            crate::ports::BackupError::NotFound => {
+                ApiError::not_found("Backup não encontrado.").with_code("BACKUP_NOT_FOUND")
+            }
+            crate::ports::BackupError::Invalid(message) => {
+                ApiError::bad_request(message).with_code("INVALID_BACKUP")
+            }
+            crate::ports::BackupError::WorkspaceMismatch => ApiError::forbidden(
+                "O backup pertence a outro escritório e não pode ser restaurado neste workspace.",
+            )
+            .with_code("WORKSPACE_MISMATCH"),
+            crate::ports::BackupError::PayloadTooLarge => {
+                ApiError::payload_too_large("O backup excede o limite aceito pelo servidor.")
+                    .with_code("PAYLOAD_TOO_LARGE")
+            }
+            crate::ports::BackupError::FutureSchema {
+                found_version,
+                current_version,
+            } => ApiError::unprocessable(format!(
+                "Este backup foi criado por uma versão mais nova do ATRIUM \
+                 (schema {found_version} > {current_version}). Atualize o ATRIUM."
+            ))
+            .with_code("FUTURE_SCHEMA"),
+            crate::ports::BackupError::RecoveryRequired => ApiError::locked(
+                "O sistema está em Modo de Recuperação e não permite criar backups agora.",
+            )
+            .with_code("RECOVERY_REQUIRED"),
+            crate::ports::BackupError::Io => ApiError::internal(),
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let mut body = serde_json::Map::new();

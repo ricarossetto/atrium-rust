@@ -320,6 +320,7 @@ dependencies = [
 name = "atrium-server"
 version = "0.1.0"
 dependencies = [
+ "atrium-calculos",
  "atrium-core",
  "atrium-judicial",
  "atrium-security",

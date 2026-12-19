@@ -15,6 +15,7 @@ name = "atrium-server"
 path = "src/main.rs"
 
 [dependencies]
+atrium-calculos = { path = "../atrium-calculos" }
 atrium-core = { path = "../atrium-core" }
 atrium-judicial = { path = "../atrium-judicial" }
 atrium-security = { path = "../atrium-security" }
