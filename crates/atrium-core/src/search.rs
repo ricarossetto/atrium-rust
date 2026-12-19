@@ -19,8 +19,8 @@ use crate::cnj::clean_cnj;
 use crate::privacy::{
     can_access_agenda, can_access_contact, can_access_financial_entry, can_access_process,
     can_access_publication, can_access_task, extra_is_secret, is_private_scope,
-    mask_process_secret, mask_publication_secret, mask_secret_value, owner_matches,
-    process_for_record, process_is_secret, publication_is_secret, SEGREDO_PLACEHOLDER,
+    mask_process_secret, mask_secret_value, owner_matches, process_for_record, process_is_secret,
+    publication_is_secret, SEGREDO_PLACEHOLDER,
 };
 use crate::roles::{
     TeamRef, UserAccess, PERM_AUDIT_READ, PERM_CLIENTS_READ_ALL, PERM_CRM_READ_ALL,
@@ -493,6 +493,14 @@ fn array_strings(value: &Value) -> Vec<String> {
     }
 }
 
+fn nivel_sigilo_is_positive(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v > 0.0),
+        Some(Value::String(s)) => s.trim().parse::<f64>().is_ok_and(|v| v > 0.0),
+        _ => false,
+    }
+}
+
 fn value_is_secret(value: &Value) -> bool {
     for key in [
         "restricted",
@@ -507,15 +515,14 @@ fn value_is_secret(value: &Value) -> bool {
             return true;
         }
     }
+    if nivel_sigilo_is_positive(value.get("nivelSigilo")) {
+        return true;
+    }
     if let Some(meta) = value.get("domicilioMeta") {
         if meta.get("segredoJustica").and_then(Value::as_bool) == Some(true) {
             return true;
         }
-        if meta
-            .get("nivelSigilo")
-            .and_then(Value::as_f64)
-            .is_some_and(|n| n > 0.0)
-        {
+        if nivel_sigilo_is_positive(meta.get("nivelSigilo")) {
             return true;
         }
     }
@@ -1225,20 +1232,26 @@ pub fn build_search_entries(state: &AppState, options: &SearchOptions<'_>) -> Ve
             ) {
                 continue;
             }
-            let secret = publication_is_secret(publication);
+            let process = process_for_record(
+                &state.processes,
+                publication.process_id.as_deref(),
+                &publication.process,
+            );
+            let secret =
+                publication_is_secret(publication) || process.is_some_and(process_is_secret);
             let masked = if secret {
-                match mask_publication_secret(publication) {
-                    Ok(value) => value,
-                    Err(_) => continue,
+                match serde_json::to_value(publication)
+                    .ok()
+                    .map(|value| mask_secret_value(&value))
+                    .and_then(|value| {
+                        serde_json::from_value::<crate::entities::Publicacao>(value).ok()
+                    }) {
+                    Some(value) => value,
+                    None => continue,
                 }
             } else {
                 publication.clone()
             };
-            let process = process_for_record(
-                &state.processes,
-                masked.process_id.as_deref(),
-                &masked.process,
-            );
             let process_ctx = process_context(process);
             if allow_type(options, SearchEntityType::Publication) {
                 let context = join_nonempty(
@@ -1366,7 +1379,11 @@ pub fn build_search_entries(state: &AppState, options: &SearchOptions<'_>) -> Ve
             ) {
                 continue;
             }
-            let secret = extra_is_secret(extra) || value_is_secret(&Value::Object(extra.clone()));
+            let process =
+                process_for_record(&state.processes, task.process_id.as_deref(), &task.process);
+            let secret = extra_is_secret(extra)
+                || value_is_secret(&Value::Object(extra.clone()))
+                || process.is_some_and(process_is_secret);
             let redact = |value: &str| -> String {
                 if secret && !value.trim().is_empty() {
                     SEGREDO_PLACEHOLDER.to_string()
@@ -1374,8 +1391,6 @@ pub fn build_search_entries(state: &AppState, options: &SearchOptions<'_>) -> Ve
                     value.to_string()
                 }
             };
-            let process =
-                process_for_record(&state.processes, task.process_id.as_deref(), &task.process);
             let process_ctx = process_context(process);
             let context = join_nonempty(
                 &[
@@ -1448,8 +1463,14 @@ pub fn build_search_entries(state: &AppState, options: &SearchOptions<'_>) -> Ve
             ) {
                 continue;
             }
+            let process = process_for_record(
+                &state.processes,
+                event.process_id.as_deref(),
+                &event.process,
+            );
             let secret = extra_is_secret(&event.extra)
-                || value_is_secret(&Value::Object(event.extra.clone()));
+                || value_is_secret(&Value::Object(event.extra.clone()))
+                || process.is_some_and(process_is_secret);
             let redact = |value: &str| -> String {
                 if secret && !value.trim().is_empty() {
                     SEGREDO_PLACEHOLDER.to_string()
@@ -1457,11 +1478,6 @@ pub fn build_search_entries(state: &AppState, options: &SearchOptions<'_>) -> Ve
                     value.to_string()
                 }
             };
-            let process = process_for_record(
-                &state.processes,
-                event.process_id.as_deref(),
-                &event.process,
-            );
             let process_ctx = process_context(process);
             let title = if event.title.trim().is_empty() {
                 "Compromisso".to_string()
@@ -1720,15 +1736,6 @@ pub fn build_search_entries(state: &AppState, options: &SearchOptions<'_>) -> Ve
             ) {
                 continue;
             }
-            let secret = extra_is_secret(&entry.extra)
-                || value_is_secret(&Value::Object(entry.extra.clone()));
-            let redact = |value: &str| -> String {
-                if secret && !value.trim().is_empty() {
-                    SEGREDO_PLACEHOLDER.to_string()
-                } else {
-                    value.to_string()
-                }
-            };
             let process_number = entry
                 .extra
                 .get("process")
@@ -1743,6 +1750,16 @@ pub fn build_search_entries(state: &AppState, options: &SearchOptions<'_>) -> Ve
                     .or_else(|| entry.extra.get("processId").and_then(Value::as_str)),
                 process_number,
             );
+            let secret = extra_is_secret(&entry.extra)
+                || value_is_secret(&Value::Object(entry.extra.clone()))
+                || process.is_some_and(process_is_secret);
+            let redact = |value: &str| -> String {
+                if secret && !value.trim().is_empty() {
+                    SEGREDO_PLACEHOLDER.to_string()
+                } else {
+                    value.to_string()
+                }
+            };
             let process_ctx = process_context(process);
             let title = if entry.description.trim().is_empty() {
                 "Lançamento financeiro".to_string()
@@ -1796,7 +1813,23 @@ pub fn build_search_entries(state: &AppState, options: &SearchOptions<'_>) -> Ve
             ) {
                 continue;
             }
-            let secret = value_is_secret(document);
+            let owner_type = obj_text(document, "ownerType");
+            let owner_id = obj_text(document, "ownerId");
+            let owner_process = if owner_type == "process" {
+                process_for_record(&state.processes, Some(&owner_id), "")
+            } else {
+                None
+            };
+            let process = process_for_record(
+                &state.processes,
+                obj_str(document, "processId"),
+                obj_str(document, "process")
+                    .or_else(|| obj_str(document, "processNumber"))
+                    .unwrap_or(""),
+            );
+            let secret = value_is_secret(document)
+                || process.is_some_and(process_is_secret)
+                || owner_process.is_some_and(process_is_secret);
             let effective = if secret {
                 mask_secret_value(document)
             } else {
@@ -1812,12 +1845,10 @@ pub fn build_search_entries(state: &AppState, options: &SearchOptions<'_>) -> Ve
             } else {
                 name.clone()
             };
-            let owner_type = obj_text(document, "ownerType");
-            let owner_id = obj_text(document, "ownerId");
             let owner = if secret {
                 SEGREDO_PLACEHOLDER.to_string()
             } else if owner_type == "process" {
-                process_for_record(&state.processes, Some(&owner_id), "")
+                owner_process
                     .map(|process| {
                         let rendered = match mask_process_secret(process) {
                             Ok(value) => value,
@@ -1845,13 +1876,6 @@ pub fn build_search_entries(state: &AppState, options: &SearchOptions<'_>) -> Ve
             } else {
                 String::new()
             };
-            let process = process_for_record(
-                &state.processes,
-                obj_str(document, "processId"),
-                obj_str(document, "process")
-                    .or_else(|| obj_str(document, "processNumber"))
-                    .unwrap_or(""),
-            );
             let process_ctx = if secret {
                 process
                     .map(|process| {

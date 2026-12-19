@@ -195,7 +195,14 @@ pub fn build_router(config: ServerConfig) -> Result<Router, BuildError> {
     repository.init()?;
     let session_secret = match config.session_secret_bytes() {
         Some(bytes) => bytes.to_vec(),
-        None => atrium_security::random_bytes(48),
+        None => {
+            if !cfg!(test) && !config.environment.eq_ignore_ascii_case("test") {
+                eprintln!(
+                    "[atrium-server] AVISO: ATRIUM_SESSION_SECRET ausente; segredo efêmero em memória será usado e desafios pendentes (setup, convites, resets de senha e MFA) serão invalidados ao reiniciar."
+                );
+            }
+            atrium_security::random_bytes(48)
+        }
     };
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let auth = SecurityAuthService::new(&config.data_dir, auth_key, session_secret, clock.clone())?;
@@ -1362,6 +1369,22 @@ async fn auth_login(State(state): State<AppState>, request: Request) -> Result<R
     Ok(login_response(&state, &outcome))
 }
 
+async fn read_optional_empty_or_json_body(
+    headers: &HeaderMap,
+    request: Request,
+    max_bytes: usize,
+) -> Result<(), ApiError> {
+    let content_type_present = headers.contains_key(header::CONTENT_TYPE);
+    let bytes = read_body_limited(request, max_bytes).await?;
+    if !bytes.is_empty() || content_type_present {
+        ensure_json_content_type(headers)?;
+        if !bytes.is_empty() {
+            let _: Value = parse_json_body(&bytes, "JSON inválido.")?;
+        }
+    }
+    Ok(())
+}
+
 async fn auth_logout(
     State(state): State<AppState>,
     request: Request,
@@ -1373,6 +1396,7 @@ async fn auth_logout(
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
     let (token, session) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
+    read_optional_empty_or_json_body(&headers, request, AUTH_BODY_LIMIT).await?;
     let auth = state.inner.auth.clone();
     let token_for_task = token.clone();
     let ctx_for_task = ctx.clone();
@@ -1407,6 +1431,7 @@ async fn auth_trusted_device_revoke(
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
     require_mutation_session_async(&state, ctx.clone(), csrf).await?;
+    read_optional_empty_or_json_body(&headers, request, AUTH_BODY_LIMIT).await?;
     let auth = state.inner.auth.clone();
     let revoked = tokio::task::spawn_blocking(move || auth.try_revoke_trusted_device(&ctx))
         .await
@@ -1564,7 +1589,7 @@ impl Drop for MfaDisableRequest {
 async fn auth_mfa_disable(
     State(state): State<AppState>,
     request: Request,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let ctx = context_from_request(&request);
     let headers = request.headers().clone();
     ensure_allowed_origin(&headers)?;
@@ -1584,10 +1609,16 @@ async fn auth_mfa_disable(
     tokio::task::spawn_blocking(move || auth.mfa_disable(&token, input, &ctx))
         .await
         .map_err(|_| ApiError::internal())??;
-    Ok(Json(json!({
+    let mut response = Json(json!({
         "ok": true,
         "mfaEnabled": false,
-    })))
+    }))
+    .into_response();
+    append_set_cookie(
+        &mut response,
+        &clear_trusted_device_cookie_header(state.inner.config.secure_cookie),
+    );
+    Ok(response)
 }
 
 #[derive(Default, Deserialize)]
@@ -1751,11 +1782,24 @@ async fn auth_step_up(
     let (token, _) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
     let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
     let mut body: StepUpRequest = parse_json_body(&bytes, "JSON inválido.")?;
+    let password = body
+        .password
+        .take()
+        .filter(|value| !value.is_empty())
+        .map(SecretString::new);
+    let code = non_empty_secret(body.code.take());
+    let recovery_code = non_empty_secret(body.recovery_code.take());
+    if password.is_none() && code.is_none() && recovery_code.is_none() {
+        return Err(ApiError::bad_request(
+            "Informe senha, código TOTP ou código de recuperação para confirmar.",
+        )
+        .with_code("STEP_UP_FACTOR_REQUIRED"));
+    }
     let input = StepUpIssueInput {
         scope: std::mem::take(&mut body.scope),
-        password: body.password.take().map(SecretString::new),
-        code: non_empty_secret(body.code.take()),
-        recovery_code: non_empty_secret(body.recovery_code.take()),
+        password,
+        code,
+        recovery_code,
     };
     let auth = state.inner.auth.clone();
     let issued = tokio::task::spawn_blocking(move || auth.issue_step_up(&token, input, &ctx))
@@ -2303,42 +2347,48 @@ async fn post_state(State(state): State<AppState>, request: Request) -> Result<R
     let (_, session) = require_mutation_session_async(&state, ctx, csrf).await?;
 
     let bytes = read_body_limited(request, state.inner.config.max_state_bytes).await?;
-    let body: Value = parse_json_body(&bytes, "JSON inválido.")?;
-    let next_state = body
-        .get("state")
-        .cloned()
-        .ok_or_else(|| ApiError::bad_request("Estado da aplicação inválido."))?;
-    if !next_state.is_object() {
-        return Err(ApiError::bad_request("Estado da aplicação inválido."));
-    }
-    state
-        .inner
-        .validator
-        .validate(&next_state)
-        .map_err(|error| match error {
-            crate::ports::StateValidationError::FutureSchema { found_version } => {
-                ApiError::unprocessable(format!(
-                    "Estes dados foram criados por uma versão mais nova do ATRIUM \
-                     (schema {found_version} > {SCHEMA_VERSION}). Atualize o ATRIUM."
-                ))
-                .with_code("FUTURE_SCHEMA")
+    let validator = state.inner.validator.clone();
+    let (next_state, body_expected) =
+        tokio::task::spawn_blocking(move || -> Result<(Value, Option<String>), ApiError> {
+            let body: Value = parse_json_body(&bytes, "JSON inválido.")?;
+            let next_state = body
+                .get("state")
+                .cloned()
+                .ok_or_else(|| ApiError::bad_request("Estado da aplicação inválido."))?;
+            if !next_state.is_object() {
+                return Err(ApiError::bad_request("Estado da aplicação inválido."));
             }
-            crate::ports::StateValidationError::Invalid(message) => ApiError::bad_request(message),
-        })?;
+            validator
+                .validate(&next_state)
+                .map_err(|error| match error {
+                    crate::ports::StateValidationError::FutureSchema { found_version } => {
+                        ApiError::unprocessable(format!(
+                            "Estes dados foram criados por uma versão mais nova do ATRIUM \
+                         (schema {found_version} > {SCHEMA_VERSION}). Atualize o ATRIUM."
+                        ))
+                        .with_code("FUTURE_SCHEMA")
+                    }
+                    crate::ports::StateValidationError::Invalid(message) => {
+                        ApiError::bad_request(message)
+                    }
+                })?;
+            let body_expected = match body
+                .get("expectedRevision")
+                .or_else(|| body.get("revision"))
+            {
+                Some(Value::Null) | None => None,
+                Some(Value::String(text)) => Some(text.clone()),
+                Some(_) => {
+                    return Err(ApiError::bad_request(
+                        "Revisão inválida. Envie expectedRevision como texto.",
+                    ))
+                }
+            };
+            Ok((next_state, body_expected))
+        })
+        .await
+        .map_err(|_| ApiError::internal())??;
     let principal = principal_context_from_session(&session, now_ms_i64(&state));
-
-    let body_expected = match body
-        .get("expectedRevision")
-        .or_else(|| body.get("revision"))
-    {
-        Some(Value::Null) | None => None,
-        Some(Value::String(text)) => Some(text.clone()),
-        Some(_) => {
-            return Err(ApiError::bad_request(
-                "Revisão inválida. Envie expectedRevision como texto.",
-            ))
-        }
-    };
     let header_raw = parse_if_match(&headers)?;
     let health = repo_health(state.inner.states.clone()).await?;
     if health.is_blocked() {
@@ -3184,7 +3234,13 @@ async fn static_or_unknown_api(
             "Método não permitido para este endereço.",
         ));
     }
-    match resolve_static_file(&state.inner.config.static_dir, &raw_path) {
+    let static_dir = state.inner.config.static_dir.clone();
+    let path_for_task = raw_path.clone();
+    let resolution =
+        tokio::task::spawn_blocking(move || resolve_static_file(&static_dir, &path_for_task))
+            .await
+            .map_err(|_| ApiError::internal())?;
+    match resolution {
         StaticResolution::InvalidPath => Err(ApiError::bad_request("Caminho inválido.")),
         StaticResolution::NotFound => Err(ApiError::not_found("Arquivo não encontrado.")),
         StaticResolution::File(file) => {

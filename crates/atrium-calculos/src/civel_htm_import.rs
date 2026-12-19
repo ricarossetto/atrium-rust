@@ -217,8 +217,16 @@ pub struct AuditoriaHtm {
     pub repaired_html: String,
 }
 
+/// Limite defensivo de tamanho do HTML de planilha legada (2 MiB).
+pub const MAX_HTM_BYTES: usize = 2 * 1024 * 1024;
+
 /// Audita e repara HTML de planilha legada.
 pub fn audit_legacy_htm_sheet(raw_html: &str) -> Result<AuditoriaHtm, HtmImportCivelError> {
+    if raw_html.len() > MAX_HTM_BYTES {
+        return Err(HtmImportCivelError::new(
+            "O conteúdo HTML da planilha excede o limite de 2 MiB.",
+        ));
+    }
     if raw_html.trim().is_empty() {
         return Err(HtmImportCivelError::new(
             "Informe o conteúdo HTML da planilha para análise.",

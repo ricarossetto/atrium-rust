@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use atrium_core::entities::TreatmentStatus;
 use atrium_core::privacy::{
-    extra_is_secret, is_private_scope, mask_secret_value, private_owner_of,
+    extra_is_secret, is_private_scope, mask_secret_value, private_owner_of, SEGREDO_PLACEHOLDER,
 };
 use atrium_core::projection::{project_state_for_principal, AccessMode, PrincipalContext};
 use atrium_core::search::contains_secret_material;
@@ -313,6 +313,8 @@ struct ProcessAccessSets {
     visible_digits: HashSet<String>,
     hidden_private_ids: HashSet<String>,
     hidden_private_digits: HashSet<String>,
+    secret_process_ids: HashSet<String>,
+    secret_process_digits: HashSet<String>,
 }
 
 fn record_process_identifiers(
@@ -461,6 +463,13 @@ fn collect_process_access_sets(
     if let Some(processes) = projected_state.get("processes").and_then(Value::as_array) {
         for process in processes {
             record_process_identifiers(process, &mut sets.visible_ids, &mut sets.visible_digits);
+            if item_is_secret(process) {
+                record_process_identifiers(
+                    process,
+                    &mut sets.secret_process_ids,
+                    &mut sets.secret_process_digits,
+                );
+            }
         }
     }
     let terms_by_id = build_terms_index(raw_state);
@@ -469,6 +478,13 @@ fn collect_process_access_sets(
         .and_then(Value::as_array)
     {
         for process in raw_processes {
+            if item_is_secret(process) {
+                record_process_identifiers(
+                    process,
+                    &mut sets.secret_process_ids,
+                    &mut sets.secret_process_digits,
+                );
+            }
             if is_suppressed_value(process)
                 || !principal.workspace_allows(process)
                 || process_is_hidden_private_for(process, principal)
@@ -490,6 +506,87 @@ fn item_is_secret(item: &Value) -> bool {
         return false;
     };
     extra_is_secret(obj)
+}
+
+fn value_links_secret_process(value: &Value, access: &ProcessAccessSets) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if access.secret_process_ids.is_empty() && access.secret_process_digits.is_empty() {
+        return false;
+    }
+    if let Some(pid) = obj
+        .get("processId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if access.secret_process_ids.contains(pid) {
+            return true;
+        }
+        let norm = digits_only(pid);
+        if !norm.is_empty() && access.secret_process_digits.contains(&norm) {
+            return true;
+        }
+    }
+    if obj.get("ownerType").and_then(Value::as_str) == Some("process") {
+        if let Some(oid) = obj
+            .get("ownerId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if access.secret_process_ids.contains(oid) {
+                return true;
+            }
+        }
+    }
+    for key in ["process", "processNumber", "number", "cnj"] {
+        if let Some(num) = obj
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let norm = digits_only(num);
+            if !norm.is_empty() && access.secret_process_digits.contains(&norm) {
+                return true;
+            }
+        }
+    }
+    if let Some(entrada) = obj.get("entrada") {
+        if value_links_secret_process(entrada, access) {
+            return true;
+        }
+    }
+    false
+}
+
+fn doc_meta_is_secret(meta: &DocumentMetadata, access: &ProcessAccessSets) -> bool {
+    let Some(pid) = meta
+        .process_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    if access.secret_process_ids.contains(pid) {
+        return true;
+    }
+    let norm = digits_only(pid);
+    !norm.is_empty() && access.secret_process_digits.contains(&norm)
+}
+
+fn comm_is_secret(process_number: Option<&str>, access: &ProcessAccessSets) -> bool {
+    let Some(raw) = process_number.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if access.secret_process_ids.contains(raw) {
+        return true;
+    }
+    let norm = digits_only(raw);
+    !norm.is_empty() && access.secret_process_digits.contains(&norm)
 }
 
 fn can_view_document_meta(
@@ -516,7 +613,7 @@ fn can_view_document_meta(
         .as_deref()
         .is_some_and(|owner| principal.matches_identity(owner));
     match meta.visibility_scope {
-        VisibilityScope::Private => is_owner,
+        VisibilityScope::Private => is_owner && !principal.is_secretary_restricted(),
         VisibilityScope::Workspace => {
             if is_owner
                 || has_all_read_permission(principal, "documents.read_all")
@@ -551,7 +648,9 @@ fn can_view_communication(
             return false;
         }
     }
-    if has_all_read_permission(principal, "publications.read_all") {
+    if has_all_read_permission(principal, "publications.read_all")
+        || principal.access_mode == AccessMode::Shadow
+    {
         return true;
     }
     match norm {
@@ -777,6 +876,7 @@ fn push_collection_matches(
     tokens: &[String],
     state: &Value,
     spec: &SearchSpec<'_>,
+    access: &ProcessAccessSets,
     seen_ids: &mut HashSet<(String, String)>,
 ) {
     let Some(items) = state.get(spec.collection).and_then(Value::as_array) else {
@@ -784,7 +884,9 @@ fn push_collection_matches(
     };
     for item in items {
         let masked_storage;
-        let effective = if spec.mask_secret && item_is_secret(item) {
+        let effective = if spec.mask_secret
+            && (item_is_secret(item) || value_links_secret_process(item, access))
+        {
             masked_storage = mask_secret_value(item);
             &masked_storage
         } else {
@@ -973,7 +1075,7 @@ pub(crate) async fn global_search(
                     title_keys: &["title", "name"],
                     subtitle_keys: &["process", "assignee", "status"],
                     extra_fields: &["description", "notes", "priority", "dueDate"],
-                    mask_secret: false,
+                    mask_secret: true,
                 },
                 SearchSpec {
                     collection: "intimations",
@@ -997,7 +1099,7 @@ pub(crate) async fn global_search(
                     title_keys: &["title", "name", "kind"],
                     subtitle_keys: &["client", "process", "type"],
                     extra_fields: &["notes", "summary", "description"],
-                    mask_secret: false,
+                    mask_secret: true,
                 },
                 SearchSpec {
                     collection: "documents",
@@ -1005,11 +1107,11 @@ pub(crate) async fn global_search(
                     title_keys: &["name", "title"],
                     subtitle_keys: &["mimeType", "processId", "process"],
                     extra_fields: &["notes", "category", "description"],
-                    mask_secret: false,
+                    mask_secret: true,
                 },
             ];
             for spec in &specs {
-                push_collection_matches(&mut hits, &tokens, &projected, spec, &mut seen);
+                push_collection_matches(&mut hits, &tokens, &projected, spec, &access, &mut seen);
             }
             push_collection_matches(
                 &mut hits,
@@ -1023,6 +1125,7 @@ pub(crate) async fn global_search(
                     extra_fields: &["summary", "body", "text", "notes"],
                     mask_secret: true,
                 },
+                &access,
                 &mut seen,
             );
 
@@ -1036,11 +1139,13 @@ pub(crate) async fn global_search(
                             if !seen.insert(("document".to_string(), meta.id.clone())) {
                                 continue;
                             }
-                            let safe_title = if contains_secret_material(&meta.title) {
-                                String::new()
-                            } else {
-                                meta.title.clone()
-                            };
+                            let is_secret = doc_meta_is_secret(&meta, &access);
+                            let indexed_title =
+                                if is_secret || contains_secret_material(&meta.title) {
+                                    String::new()
+                                } else {
+                                    meta.title.clone()
+                                };
                             let safe_mime = if contains_secret_material(&meta.mime_type) {
                                 String::new()
                             } else {
@@ -1052,15 +1157,17 @@ pub(crate) async fn global_search(
                                 .filter(|s| !contains_secret_material(s))
                                 .unwrap_or_default();
                             let fields = [
-                                ("name", safe_title.clone()),
+                                ("name", indexed_title.clone()),
                                 ("mimeType", safe_mime.clone()),
                                 ("processId", safe_pid),
                             ];
                             if let Some((matched_field, rank)) =
                                 match_tokens_in_fields(&tokens, &fields, 1)
                             {
-                                let display_title = if !safe_title.is_empty() {
-                                    safe_title
+                                let display_title = if is_secret {
+                                    SEGREDO_PLACEHOLDER.to_string()
+                                } else if !indexed_title.is_empty() {
+                                    indexed_title
                                 } else {
                                     meta.id.clone()
                                 };
@@ -1109,16 +1216,19 @@ pub(crate) async fn global_search(
                                 if !seen.insert(("communication".to_string(), comm.id.clone())) {
                                     continue;
                                 }
+                                let is_secret =
+                                    comm_is_secret(comm.process_number.as_deref(), &access);
                                 let safe_proc = comm
                                     .process_number
                                     .clone()
                                     .filter(|s| !s.is_empty() && !contains_secret_material(s))
                                     .unwrap_or_default();
-                                let safe_summary = if contains_secret_material(&comm.summary) {
-                                    String::new()
-                                } else {
-                                    comm.summary.clone()
-                                };
+                                let indexed_summary =
+                                    if is_secret || contains_secret_material(&comm.summary) {
+                                        String::new()
+                                    } else {
+                                        comm.summary.clone()
+                                    };
                                 let safe_organ = comm
                                     .organ
                                     .clone()
@@ -1127,17 +1237,28 @@ pub(crate) async fn global_search(
                                 let safe_source = comm.source.as_str().to_string();
                                 let fields = [
                                     ("processNumber", safe_proc.clone()),
-                                    ("summary", safe_summary.clone()),
+                                    ("summary", indexed_summary.clone()),
                                     ("source", safe_source),
                                     ("organ", safe_organ),
                                 ];
                                 if let Some((matched_field, rank)) =
                                     match_tokens_in_fields(&tokens, &fields, 1)
                                 {
+                                    let display_summary = if is_secret {
+                                        if comm.summary.trim().is_empty() {
+                                            String::new()
+                                        } else {
+                                            SEGREDO_PLACEHOLDER.to_string()
+                                        }
+                                    } else {
+                                        indexed_summary.chars().take(180).collect()
+                                    };
                                     let title = if !safe_proc.is_empty() {
                                         safe_proc
-                                    } else if !safe_summary.is_empty() {
-                                        safe_summary.chars().take(120).collect()
+                                    } else if is_secret {
+                                        SEGREDO_PLACEHOLDER.to_string()
+                                    } else if !indexed_summary.is_empty() {
+                                        indexed_summary.chars().take(120).collect()
                                     } else {
                                         comm.id.clone()
                                     };
@@ -1145,7 +1266,7 @@ pub(crate) async fn global_search(
                                         kind: "communication",
                                         id: comm.id,
                                         title,
-                                        subtitle: safe_summary.chars().take(180).collect(),
+                                        subtitle: display_summary,
                                         matched_field,
                                         updated_at: comm.published_at.unwrap_or(comm.updated_at),
                                         rank,
@@ -1522,8 +1643,12 @@ pub(crate) async fn enqueue_judicial_job(
     let now_ms = now_ms_i64(&state);
     let workspace_id = session_workspace(&session);
     let data_dir = state.inner.config.data_dir.clone();
+    let state_for_lock = state.clone();
 
     let job_json = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let _guard = state_for_lock
+            .job_claim_lock()
+            .map_err(|_| ApiError::internal())?;
         let store = CollectorQueueStore::for_workspace(&data_dir, &workspace_id, key)
             .map_err(|err| map_store_error(err, "INVALID_QUEUE"))?;
         let mut req = EnqueueJobRequest::for_portal(portal);
@@ -1906,6 +2031,14 @@ pub(crate) async fn run_judicial_job(
                         )
                         .with_code("JOB_NOT_CLAIMABLE"));
                     }
+                    if all_jobs.iter().any(|item| {
+                        item.portal == target.portal && item.status == CollectorJobStatus::Running
+                    }) {
+                        return Err(ApiError::conflict(
+                            "Existe um job anterior deste portal aguardando liberação de lease expirado na fila.",
+                        )
+                        .with_code("JOB_NOT_CLAIMABLE"));
+                    }
                     if target.next_attempt_at_ms > now_ms {
                         return Err(ApiError::conflict(
                             "O job solicitado ainda não está elegível para execução.",
@@ -2146,13 +2279,23 @@ pub(crate) async fn list_communications(
                     continue;
                 }
                 let status = if comm.read { "read" } else { "unread" };
+                let is_secret = comm_is_secret(comm.process_number.as_deref(), &access);
+                let summary = if is_secret {
+                    if comm.summary.trim().is_empty() {
+                        String::new()
+                    } else {
+                        SEGREDO_PLACEHOLDER.to_string()
+                    }
+                } else {
+                    comm.summary
+                };
                 filtered.push(json!({
                     "id": comm.id,
                     "source": comm.source.as_str(),
                     "processNumber": comm.process_number.unwrap_or_default(),
                     "organ": comm.organ.unwrap_or_default(),
                     "publishedAt": comm.published_at.unwrap_or_default(),
-                    "summary": comm.summary,
+                    "summary": summary,
                     "status": status,
                     "treatmentStatus": treatment_status_str(comm.treatment_status),
                 }));
@@ -2180,10 +2323,15 @@ pub(crate) async fn list_communications(
 // 5. Documentos cifrados
 // ---------------------------------------------------------------------------
 
-fn doc_meta_to_json(meta: &DocumentMetadata) -> Value {
+fn doc_meta_to_json(meta: &DocumentMetadata, secret: bool) -> Value {
     let mut obj = serde_json::Map::new();
     obj.insert("id".to_string(), json!(meta.id));
-    obj.insert("name".to_string(), json!(meta.title));
+    let name = if secret && !meta.title.trim().is_empty() {
+        SEGREDO_PLACEHOLDER
+    } else {
+        meta.title.as_str()
+    };
+    obj.insert("name".to_string(), json!(name));
     obj.insert("mimeType".to_string(), json!(meta.mime_type));
     obj.insert("sizeBytes".to_string(), json!(meta.size_bytes));
     obj.insert("sha256".to_string(), json!(meta.sha256));
@@ -2262,7 +2410,7 @@ pub(crate) async fn list_documents(
             .iter()
             .filter(|meta| can_view_document_meta(meta, &principal, &access))
             .take(limit)
-            .map(doc_meta_to_json)
+            .map(|meta| doc_meta_to_json(meta, doc_meta_is_secret(meta, &access)))
             .collect();
         Ok(filtered)
     })
@@ -2298,7 +2446,10 @@ pub(crate) async fn upload_document(
     let key = encryption_key_required(&state)?;
 
     let bytes = read_body_limited(request, DOCUMENTS_UPLOAD_BODY_LIMIT).await?;
-    let mut body: UploadDocumentBody = parse_json_body(&bytes, "JSON de documento inválido.")?;
+    let mut body: UploadDocumentBody =
+        tokio::task::spawn_blocking(move || parse_json_body(&bytes, "JSON de documento inválido."))
+            .await
+            .map_err(|_| ApiError::internal())??;
     let name = validate_document_name(&body.name)?;
     let mime_type = body.mime_type.trim().to_string();
     let process_id = body
@@ -2309,7 +2460,14 @@ pub(crate) async fn upload_document(
         .map(str::to_string);
     let encoded_raw = SecretString::new(std::mem::take(&mut body.content_base64));
     let is_private = body.private;
+    if is_private && !principal.can_create_private() {
+        return Err(ApiError::forbidden(
+            "Esta conta não tem permissão para criar documentos privados.",
+        )
+        .with_code("FORBIDDEN"));
+    }
 
+    let mut linked_process_secret = false;
     if let Some(pid) = process_id.as_deref() {
         let access = load_process_access_sets(&state, &principal).await?;
         if access.hidden_private_ids.contains(pid)
@@ -2321,6 +2479,9 @@ pub(crate) async fn upload_document(
             )
             .with_code("FORBIDDEN"));
         }
+        let norm = digits_only(pid);
+        linked_process_secret = access.secret_process_ids.contains(pid)
+            || (!norm.is_empty() && access.secret_process_digits.contains(&norm));
     }
 
     let workspace_id = session_workspace(&session);
@@ -2391,7 +2552,7 @@ pub(crate) async fn upload_document(
                 now_ms,
             )
             .map_err(|err| map_store_error(err, "INVALID_DOCUMENT"))?;
-        Ok(doc_meta_to_json(&meta))
+        Ok(doc_meta_to_json(&meta, linked_process_secret))
     })
     .await
     .map_err(|_| ApiError::internal())??;
@@ -2623,11 +2784,13 @@ mod tests {
             extra_fields: &["notes"],
             mask_secret: true,
         };
+        let access = ProcessAccessSets::default();
         push_collection_matches(
             &mut out,
             &["pessoa protegida".to_string()],
             &state,
             &spec,
+            &access,
             &mut seen,
         );
         assert!(out.is_empty());
@@ -2638,6 +2801,7 @@ mod tests {
             &["5009999-00".to_string()],
             &state,
             &spec,
+            &access,
             &mut seen,
         );
         assert_eq!(out.len(), 1);
@@ -2652,6 +2816,7 @@ mod tests {
             &["5008888-11".to_string()],
             &state,
             &spec,
+            &access,
             &mut seen,
         );
         assert_eq!(out.len(), 1);
@@ -2687,6 +2852,7 @@ mod tests {
             ]
         });
         let tokens = vec!["supersecretvalue123".to_string()];
+        let access = ProcessAccessSets::default();
         push_collection_matches(
             &mut out,
             &tokens,
@@ -2699,6 +2865,7 @@ mod tests {
                 extra_fields: &["notes"],
                 mask_secret: true,
             },
+            &access,
             &mut seen,
         );
         assert!(out.is_empty());

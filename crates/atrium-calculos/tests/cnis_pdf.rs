@@ -1312,14 +1312,30 @@ fn pdf_prescan_de_trailers_bem_formados_e_linear_ate_12mb() {
     }
 
     let tempo_200k = medir(200_000);
+    let limite_200k = if cfg!(debug_assertions) {
+        Duration::from_secs(4)
+    } else {
+        Duration::from_secs(2)
+    };
     assert!(
-        tempo_200k < Duration::from_secs(2),
+        tempo_200k < limite_200k,
         "pré-scan lento em 200 KB: {tempo_200k:?}"
     );
     let tempo_12mb = medir(12_000_000);
+    let limite_12mb = if cfg!(debug_assertions) {
+        Duration::from_secs(15)
+    } else {
+        Duration::from_secs(5)
+    };
     assert!(
-        tempo_12mb < Duration::from_secs(5),
+        tempo_12mb < limite_12mb,
         "pré-scan lento em 12 MB: {tempo_12mb:?}"
+    );
+    // 12 MB / 200 KB = 60x; crescimento linear fica bem abaixo de 240x (quadrático seria ~3600x).
+    let razao = tempo_12mb.as_secs_f64() / tempo_200k.as_secs_f64().max(0.005);
+    assert!(
+        razao < 240.0,
+        "pré-scan não linear (200 KB={tempo_200k:?}, 12 MB={tempo_12mb:?}, razão={razao:.1}x)"
     );
 }
 

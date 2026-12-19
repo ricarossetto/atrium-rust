@@ -300,6 +300,13 @@ pub fn can_access_process(
     if process.capture_suppressed {
         return false;
     }
+    if let (Some(pw), Some(uw)) = (&process.workspace_id, &user.workspace_id) {
+        let pw = pw.trim();
+        let uw = uw.trim();
+        if !pw.is_empty() && !uw.is_empty() && pw != uw {
+            return false;
+        }
+    }
     if is_private_scope(
         process.scope.as_deref(),
         process.private_owner_user_id.as_deref(),
@@ -314,11 +321,6 @@ pub fn can_access_process(
     }
     if user.has_permission(PERM_OFFICE_MANAGE) || user.has_permission(PERM_PROCESSES_READ_ALL) {
         return true;
-    }
-    if let (Some(pw), Some(uw)) = (&process.workspace_id, &user.workspace_id) {
-        if !pw.is_empty() && !uw.is_empty() && pw != uw {
-            return false;
-        }
     }
     let ids = [user.user_id.as_str(), user.username.as_str()];
     if process
@@ -347,26 +349,36 @@ pub fn can_access_process(
         .any(|g| grant_valid(g, user, now_ms))
 }
 
-/// Bloqueio por processo particular vinculado: se o processo existe e é
-/// particular de outro dono, o registro dependente fica inacessível.
-fn blocked_by_private_process(user: &UserAccess, process: Option<&Processo>) -> bool {
-    match process {
-        Some(p)
-            if is_private_scope(
-                p.scope.as_deref(),
-                p.private_owner_user_id.as_deref(),
-                p.owner_user_id.as_deref(),
-            ) =>
-        {
-            !is_owned_by(
-                p.scope.as_deref(),
-                p.private_owner_user_id.as_deref(),
-                p.owner_user_id.as_deref(),
-                user,
-            )
-        }
-        _ => false,
+/// Bloqueio por processo oculto vinculado: se o processo existe e está
+/// suprimido da captura, pertence a outro workspace ou é particular de outro
+/// dono, o registro dependente fica inacessível.
+fn blocked_by_hidden_process(user: &UserAccess, process: Option<&Processo>) -> bool {
+    let Some(p) = process else {
+        return false;
+    };
+    if p.capture_suppressed {
+        return true;
     }
+    if let (Some(pw), Some(uw)) = (&p.workspace_id, &user.workspace_id) {
+        let pw = pw.trim();
+        let uw = uw.trim();
+        if !pw.is_empty() && !uw.is_empty() && pw != uw {
+            return true;
+        }
+    }
+    if is_private_scope(
+        p.scope.as_deref(),
+        p.private_owner_user_id.as_deref(),
+        p.owner_user_id.as_deref(),
+    ) {
+        return !is_owned_by(
+            p.scope.as_deref(),
+            p.private_owner_user_id.as_deref(),
+            p.owner_user_id.as_deref(),
+            user,
+        );
+    }
+    false
 }
 
 /// Acesso a uma publicação (espelho de `canAccessPublication`).
@@ -402,7 +414,7 @@ pub fn can_access_publication(
         publication.process_id.as_deref(),
         &publication.process,
     );
-    if blocked_by_private_process(user, process) {
+    if blocked_by_hidden_process(user, process) {
         return false;
     }
     if owned_private {
@@ -428,21 +440,26 @@ pub fn can_access_task(
     if task.capture_suppressed {
         return false;
     }
-    if is_private_scope(
+    let private = is_private_scope(
         task.scope.as_deref(),
         task.private_owner_user_id.as_deref(),
         task.owner_user_id.as_deref(),
-    ) {
-        return is_owned_by(
-            task.scope.as_deref(),
-            task.private_owner_user_id.as_deref(),
-            task.owner_user_id.as_deref(),
-            user,
-        );
+    );
+    let owned_private = is_owned_by(
+        task.scope.as_deref(),
+        task.private_owner_user_id.as_deref(),
+        task.owner_user_id.as_deref(),
+        user,
+    );
+    if private && !owned_private {
+        return false;
     }
     let process = process_for_record(processes, task.process_id.as_deref(), &task.process);
-    if blocked_by_private_process(user, process) {
+    if blocked_by_hidden_process(user, process) {
         return false;
+    }
+    if private && owned_private {
+        return true;
     }
     if let Some(p) = process {
         return can_access_process(user, p, teams, now_ms);
@@ -500,7 +517,7 @@ pub fn can_access_contact(
         }
     }
     if let Some(p) = linked {
-        if blocked_by_private_process(user, Some(p)) {
+        if blocked_by_hidden_process(user, Some(p)) {
             return false;
         }
     }
@@ -548,19 +565,8 @@ pub fn can_access_agenda(
         return false;
     }
     let process = process_for_record(processes, event.process_id.as_deref(), &event.process);
-    if let Some(p) = process {
-        if is_private_scope(
-            p.scope.as_deref(),
-            p.private_owner_user_id.as_deref(),
-            p.owner_user_id.as_deref(),
-        ) {
-            return is_owned_by(
-                p.scope.as_deref(),
-                p.private_owner_user_id.as_deref(),
-                p.owner_user_id.as_deref(),
-                user,
-            );
-        }
+    if blocked_by_hidden_process(user, process) {
+        return false;
     }
     if private && owned_private {
         return true;
@@ -645,19 +651,8 @@ pub fn can_access_financial_entry(
         .as_deref()
         .or_else(|| entry.extra.get("processId").and_then(Value::as_str));
     let process = process_for_record(processes, process_id, process_number);
-    if let Some(p) = process {
-        if is_private_scope(
-            p.scope.as_deref(),
-            p.private_owner_user_id.as_deref(),
-            p.owner_user_id.as_deref(),
-        ) {
-            return is_owned_by(
-                p.scope.as_deref(),
-                p.private_owner_user_id.as_deref(),
-                p.owner_user_id.as_deref(),
-                user,
-            );
-        }
+    if blocked_by_hidden_process(user, process) {
+        return false;
     }
     if is_private_scope(
         entry.scope.as_deref(),
@@ -692,18 +687,20 @@ pub fn can_access_calculation(
     if calc.capture_suppressed {
         return false;
     }
-    if is_private_scope(
+    let private = is_private_scope(
         calc.scope.as_deref(),
         calc.private_owner_user_id.as_deref(),
         calc.owner_user_id.as_deref(),
-    ) {
-        return private_owner_matches(
-            calc.scope.as_deref(),
-            calc.private_owner_user_id.as_deref(),
-            calc.owner_user_id.as_deref(),
-            calc.created_by_user_id.as_deref(),
-            user,
-        );
+    );
+    let owned_private = private_owner_matches(
+        calc.scope.as_deref(),
+        calc.private_owner_user_id.as_deref(),
+        calc.owner_user_id.as_deref(),
+        calc.created_by_user_id.as_deref(),
+        user,
+    );
+    if private && !owned_private {
+        return false;
     }
     let process_number = map_str(&calc.extra, "process").unwrap_or("");
     let process_number = if process_number.is_empty() {
@@ -723,19 +720,13 @@ pub fn can_access_calculation(
         processes,
         &[(process_id, process_number), (input_id, input_number)],
     );
+    if blocked_by_hidden_process(user, process) {
+        return false;
+    }
+    if private && owned_private {
+        return true;
+    }
     if let Some(p) = process {
-        if is_private_scope(
-            p.scope.as_deref(),
-            p.private_owner_user_id.as_deref(),
-            p.owner_user_id.as_deref(),
-        ) {
-            return is_owned_by(
-                p.scope.as_deref(),
-                p.private_owner_user_id.as_deref(),
-                p.owner_user_id.as_deref(),
-                user,
-            );
-        }
         return can_access_process(user, p, teams, now_ms);
     }
     if user.has_permission(PERM_OFFICE_MANAGE)
@@ -752,7 +743,7 @@ pub fn can_access_calculation(
             return actor == user.display_name.as_deref().unwrap_or("") || actor == user.username;
         }
     }
-    true
+    false
 }
 
 /// Publicações pendentes de triagem visíveis ao usuário.
@@ -775,6 +766,14 @@ pub fn pending_publications_for(
         .count()
 }
 
+fn nivel_sigilo_is_positive(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v > 0.0),
+        Some(Value::String(s)) => s.trim().parse::<f64>().is_ok_and(|v| v > 0.0),
+        _ => false,
+    }
+}
+
 /// Verdadeiro quando o mapa de extensões sinaliza segredo de justiça.
 pub fn extra_is_secret(extra: &Map<String, Value>) -> bool {
     for key in [
@@ -790,6 +789,9 @@ pub fn extra_is_secret(extra: &Map<String, Value>) -> bool {
             return true;
         }
     }
+    if nivel_sigilo_is_positive(extra.get("nivelSigilo")) {
+        return true;
+    }
     if let Some(meta) = extra.get("domicilioMeta").and_then(Value::as_object) {
         if meta
             .get("segredoJustica")
@@ -798,11 +800,7 @@ pub fn extra_is_secret(extra: &Map<String, Value>) -> bool {
         {
             return true;
         }
-        if meta
-            .get("nivelSigilo")
-            .and_then(Value::as_f64)
-            .is_some_and(|n| n > 0.0)
-        {
+        if nivel_sigilo_is_positive(meta.get("nivelSigilo")) {
             return true;
         }
     }

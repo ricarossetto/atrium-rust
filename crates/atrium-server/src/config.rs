@@ -14,9 +14,11 @@
 //!   hexadecimal (64 caracteres). Sem ela o servidor falha fechado; nunca é
 //!   registrada em log nem exibida em `Debug`.
 //! - `ATRIUM_SESSION_SECRET` (ou `AUTH_SESSION_SECRET`): segredo de HMAC dos
-//!   tokens de setup em base64url com ao menos 32 bytes. Quando ausente, o
-//!   servidor gera um segredo efêmero em memória (nunca impresso); defini-lo
-//!   preserva desafios de setup entre reinícios.
+//!   tokens de setup, convites, resets de senha e desafios de ativação/rotação
+//!   de MFA em base64url com ao menos 32 bytes. Quando ausente, o servidor gera
+//!   um segredo efêmero em memória (nunca impresso) e registra aviso no
+//!   startup; defini-lo preserva desafios, convites e resets pendentes entre
+//!   reinícios.
 //! - `ATRIUM_BOOT_TOKEN`: token opcional de abertura passado pelo shell
 //!   desktop; quando definido e não vazio, é devolvido em `bootToken` por
 //!   `GET /api/health` (nunca registrado em log nem exibido em `Debug`).

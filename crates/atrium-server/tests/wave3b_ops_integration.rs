@@ -1005,7 +1005,9 @@ async fn jobs_coleta_comunicacoes_documentos_cifrados_e_workspaces() {
     assert_eq!(comms[0]["organ"], "TRF4");
     assert_eq!(comms[0]["summary"], "Intimação sintética de teste");
 
-    // Colaborador sem `publications.read_all` e sem o processo visível não vê a comunicação.
+    // I-07: em AccessMode::Shadow (padrão), colaborador sem `publications.read_all`
+    // vê comunicação de escritório não vinculada a processo privado alheio (alinhado
+    // a `GET /api/state` e `GET /api/documents`).
     let collab_comms = get(
         &router,
         "/api/communications?limit=10",
@@ -1018,7 +1020,7 @@ async fn jobs_coleta_comunicacoes_documentos_cifrados_e_workspaces() {
             .as_array()
             .expect("collab comms")
             .len(),
-        0
+        1
     );
 
     // 3. Documentos cifrados (0600, sem plaintext em disco, anti-traversal, limite 5 MiB).
