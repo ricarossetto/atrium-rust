@@ -446,7 +446,7 @@ pub(crate) fn normalize_totp_secret(secret: &str) -> Result<String> {
     if trimmed.len() > MAX_TOTP_SECRET_CHARS * 4 {
         return Err(invalid("Segredo TOTP excede o limite de tamanho."));
     }
-    let mut normalized = String::with_capacity(trimmed.len());
+    let mut normalized = Zeroizing::new(String::with_capacity(trimmed.len()));
     for character in trimmed.chars() {
         if character.is_whitespace() || character == '-' {
             continue;
@@ -464,10 +464,11 @@ pub(crate) fn normalize_totp_secret(secret: &str) -> Result<String> {
     {
         return Err(invalid("Segredo TOTP deve estar em base32 válido."));
     }
-    if base32_decode(&normalized).is_empty() {
+    let decoded = Zeroizing::new(base32_decode(&normalized));
+    if decoded.is_empty() {
         return Err(invalid("Segredo TOTP inválido."));
     }
-    Ok(normalized)
+    Ok(std::mem::take(&mut *normalized))
 }
 
 pub(crate) fn normalize_issuer(issuer: &str) -> Result<String> {
@@ -1015,22 +1016,54 @@ pub(crate) fn build_otpauth_uri_parts(
         Some(value) => Some(normalize_issuer(value)?),
         None => None,
     };
+    if issuer.is_none() && account.contains(':') {
+        return Err(invalid("Rótulo da URI otpauth inválido."));
+    }
     let normalized_secret = Zeroizing::new(normalize_totp_secret(secret_base32)?);
     let label = match &issuer {
         Some(value) => format!("{value}:{account}"),
         None => account,
     };
-    let mut uri = Zeroizing::new(format!(
-        "otpauth://totp/{}?secret={}",
-        percent_encode(&label),
-        normalized_secret.as_str()
-    ));
-    if let Some(issuer) = issuer {
-        uri.push_str("&issuer=");
-        uri.push_str(&percent_encode(&issuer));
+    if label.chars().count() > MAX_LABEL_CHARS * 2 {
+        return Err(invalid("Rótulo da URI otpauth inválido."));
     }
-    uri.push_str("&algorithm=SHA1&digits=6&period=30");
-    Ok(uri.to_string())
+    let encoded_label = percent_encode(&label);
+    let encoded_issuer = issuer.as_deref().map(percent_encode);
+    const PREFIX: &str = "otpauth://totp/";
+    const SECRET_PARAM: &str = "?secret=";
+    const ISSUER_PARAM: &str = "&issuer=";
+    const SUFFIX: &str = "&algorithm=SHA1&digits=6&period=30";
+    let capacity = PREFIX
+        .len()
+        .checked_add(encoded_label.len())
+        .and_then(|n| n.checked_add(SECRET_PARAM.len()))
+        .and_then(|n| n.checked_add(normalized_secret.len()))
+        .and_then(|n| {
+            n.checked_add(
+                encoded_issuer
+                    .as_deref()
+                    .map_or(0, |value| ISSUER_PARAM.len() + value.len()),
+            )
+        })
+        .and_then(|n| n.checked_add(SUFFIX.len()))
+        .ok_or_else(|| invalid("URI otpauth excede o limite de tamanho."))?;
+    if capacity > MAX_OTPAUTH_URI_BYTES {
+        return Err(invalid("URI otpauth excede o limite de tamanho."));
+    }
+    let mut uri = Zeroizing::new(String::with_capacity(capacity));
+    uri.push_str(PREFIX);
+    uri.push_str(&encoded_label);
+    uri.push_str(SECRET_PARAM);
+    uri.push_str(normalized_secret.as_str());
+    if let Some(encoded_issuer) = encoded_issuer {
+        uri.push_str(ISSUER_PARAM);
+        uri.push_str(&encoded_issuer);
+    }
+    uri.push_str(SUFFIX);
+    if uri.len() > MAX_OTPAUTH_URI_BYTES {
+        return Err(invalid("URI otpauth excede o limite de tamanho."));
+    }
+    Ok(std::mem::take(&mut *uri))
 }
 
 /// Constrói `otpauth://totp/...` com os padrões do ATRIUM (SHA1, 6 dígitos,

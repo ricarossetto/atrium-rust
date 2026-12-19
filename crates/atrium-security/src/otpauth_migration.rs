@@ -26,9 +26,10 @@ use crate::encoding::base32_encode;
 use crate::error::{Result, SecurityError};
 use crate::judicial_credentials::{
     build_otpauth_uri_parts, normalize_account, normalize_issuer, normalize_totp_secret,
-    percent_decode_bytes, starts_with_ignore_ascii_case, SecretString, TotpCredential, TotpUri,
-    MAX_LABEL_CHARS,
+    parse_otpauth_uri, percent_decode_bytes, starts_with_ignore_ascii_case, SecretString,
+    TotpCredential, TotpUri, MAX_LABEL_CHARS, MAX_OTPAUTH_URI_BYTES,
 };
+use crate::tokens::constant_time_eq_str;
 use crate::totp::{TOTP_DIGITS, TOTP_STEP_SECS};
 use base64::{engine::general_purpose, Engine as _};
 use serde::ser::SerializeStruct;
@@ -161,9 +162,10 @@ impl MigrationOtpEntry {
         resolve_issuer_and_account(self.issuer.as_deref(), &self.name).1
     }
 
-    /// Rótulo completo (`emissor:conta` quando há emissor).
+    /// Rótulo completo (`emissor:conta` quando há emissor e conta).
     pub fn label(&self) -> String {
         match resolve_issuer_and_account(self.issuer.as_deref(), &self.name) {
+            (Some(issuer), "") => issuer.to_owned(),
             (Some(issuer), account) => format!("{issuer}:{account}"),
             (None, account) => account.to_owned(),
         }
@@ -207,16 +209,15 @@ impl MigrationOtpEntry {
         self.otp_type
     }
 
-    /// `true` quando compatível com o verificador TOTP atual (`SHA1`, 6 dígitos,
-    /// `TOTP`, passo 30 s).
+    /// `true` quando a entrada pode ser convertida em [`TotpCredential`]
+    /// válido (`TOTP`, `SHA1`, 6 dígitos, passo 30 s, rótulo válido e URI
+    /// `otpauth://` dentro de [`MAX_OTPAUTH_URI_BYTES`]).
     pub fn is_totp_compatible(&self) -> bool {
-        self.algorithm == MigrationAlgorithm::Sha1
-            && self.digits == MigrationDigitCount::Six
-            && self.otp_type == MigrationOtpType::Totp
+        self.to_totp_credential().is_ok()
     }
 
     /// Converte para [`TotpUri`] validando compatibilidade com `totp.rs`
-    /// (`SHA1` e 6 dígitos).
+    /// (`SHA1` e 6 dígitos) e com os limites da URI `otpauth://`.
     pub fn to_totp_uri(&self) -> Result<TotpUri> {
         self.ensure_totp_compatible()?;
         let (issuer_raw, account_raw) =
@@ -229,10 +230,42 @@ impl MigrationOtpEntry {
         };
         let account = normalize_account(account_raw)
             .map_err(|_| invalid("Conta inválida na entrada de migração otpauth-migration."))?;
+        if issuer.is_none() && account.contains(':') {
+            return Err(invalid(
+                "Conta inválida na entrada de migração otpauth-migration.",
+            ));
+        }
+        let label_chars = match &issuer {
+            Some(value) => value
+                .chars()
+                .count()
+                .saturating_add(1)
+                .saturating_add(account.chars().count()),
+            None => account.chars().count(),
+        };
+        if label_chars > MAX_LABEL_CHARS * 2 {
+            return Err(invalid(
+                "Rótulo excede o limite na entrada de migração otpauth-migration.",
+            ));
+        }
         let normalized_secret = Zeroizing::new(
             normalize_totp_secret(self.secret.expose_secret())
                 .map_err(|_| invalid("Segredo TOTP inválido na migração otpauth-migration."))?,
         );
+        let normalized_uri = Zeroizing::new(
+            build_otpauth_uri_parts(issuer.as_deref(), &account, normalized_secret.as_str())
+                .map_err(|_| {
+                    invalid("Não foi possível normalizar a entrada de migração otpauth-migration.")
+                })?,
+        );
+        if normalized_uri.len() > MAX_OTPAUTH_URI_BYTES {
+            return Err(invalid(
+                "URI otpauth gerada pela migração otpauth-migration excede o limite de tamanho.",
+            ));
+        }
+        parse_otpauth_uri(&normalized_uri).map_err(|_| {
+            invalid("URI otpauth gerada pela migração otpauth-migration é inválida.")
+        })?;
         Ok(TotpUri::from_parts(
             issuer,
             account,
@@ -241,7 +274,8 @@ impl MigrationOtpEntry {
     }
 
     /// Converte para [`TotpCredential`] com URI `otpauth://totp/...`
-    /// normalizada (somente para entradas `SHA1` e 6 dígitos).
+    /// normalizada e revalidada contra [`parse_otpauth_uri`] (somente para
+    /// entradas `SHA1` e 6 dígitos).
     pub fn to_totp_credential(&self) -> Result<TotpCredential> {
         let uri = self.to_totp_uri()?;
         let normalized_uri = Zeroizing::new(
@@ -249,6 +283,19 @@ impl MigrationOtpEntry {
                 |_| invalid("Não foi possível normalizar a entrada de migração otpauth-migration."),
             )?,
         );
+        if normalized_uri.len() > MAX_OTPAUTH_URI_BYTES {
+            return Err(invalid(
+                "URI otpauth gerada pela migração otpauth-migration excede o limite de tamanho.",
+            ));
+        }
+        let reparsed = parse_otpauth_uri(&normalized_uri).map_err(|_| {
+            invalid("URI otpauth gerada pela migração otpauth-migration é inválida.")
+        })?;
+        if !constant_time_eq_str(reparsed.secret_base32(), uri.secret_base32()) {
+            return Err(invalid(
+                "Segredo TOTP diverge da URI gerada na migração otpauth-migration.",
+            ));
+        }
         Ok(TotpCredential::from_parts(
             uri.secret().clone(),
             Some(SecretString::from_zeroizing(normalized_uri)),
@@ -534,7 +581,11 @@ fn extract_migration_data_param(raw: &str) -> Result<Zeroizing<String>> {
                 "Parâmetro data vazio na URI de migração otpauth-migration.",
             ));
         }
-        if !value_bytes.is_ascii() {
+        if !value_bytes.is_ascii()
+            || value_bytes
+                .iter()
+                .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        {
             return Err(invalid(
                 "Parâmetro data inválido na URI de migração otpauth-migration.",
             ));
@@ -552,21 +603,23 @@ fn extract_migration_data_param(raw: &str) -> Result<Zeroizing<String>> {
 }
 
 fn decode_migration_base64(input: &str) -> Result<Zeroizing<Vec<u8>>> {
-    let trimmed = input.trim();
-    if trimmed.is_empty() {
+    if input.is_empty() {
         return Err(invalid(
             "Payload base64 vazio na migração otpauth-migration.",
         ));
     }
-    if trimmed.bytes().any(|byte| byte.is_ascii_whitespace()) {
+    if input
+        .bytes()
+        .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+    {
         return Err(invalid(
             "Payload base64 inválido na migração otpauth-migration.",
         ));
     }
 
-    let unpadded = trimmed.trim_end_matches('=');
-    let pad_count = trimmed.len().saturating_sub(unpadded.len());
-    if pad_count > 2 || (pad_count > 0 && !trimmed.len().is_multiple_of(4)) {
+    let unpadded = input.trim_end_matches('=');
+    let pad_count = input.len().saturating_sub(unpadded.len());
+    if pad_count > 2 || (pad_count > 0 && !input.len().is_multiple_of(4)) {
         return Err(invalid(
             "Padding base64 inválido na migração otpauth-migration.",
         ));
@@ -643,24 +696,30 @@ impl<'a> WireReader<'a> {
     fn read_varint(&mut self) -> Result<u64> {
         let mut value = 0u64;
         let mut shift = 0u32;
-        for index in 0..10 {
+        let mut index = 0usize;
+        loop {
             let &byte = self
                 .bytes
                 .get(self.pos)
                 .ok_or_else(|| invalid("Varint truncado no payload de migração."))?;
             self.pos += 1;
-            if index == 9 && byte != 0x01 {
-                return Err(invalid("Varint inválido no payload de migração."));
+            if index == 9 {
+                if (byte & 0x80) != 0 {
+                    return Err(invalid(
+                        "Varint excede o limite de 10 bytes no payload de migração.",
+                    ));
+                }
+                if byte != 0x01 {
+                    return Err(invalid("Varint inválido no payload de migração."));
+                }
             }
             value |= u64::from(byte & 0x7f) << shift;
             if (byte & 0x80) == 0 {
                 return Ok(value);
             }
             shift += 7;
+            index += 1;
         }
-        Err(invalid(
-            "Varint excede o limite de 10 bytes no payload de migração.",
-        ))
     }
 
     fn read_tag(&mut self) -> Result<(u32, u8)> {
@@ -840,8 +899,11 @@ fn decode_migration_protobuf(bytes: &[u8]) -> Result<MigrationPayload> {
 
 fn decode_utf8_field(slice: &[u8], max_chars: usize, message: &str) -> Result<String> {
     let text = std::str::from_utf8(slice).map_err(|_| invalid(message))?;
+    if text.chars().any(char::is_control) {
+        return Err(invalid(message));
+    }
     let trimmed = text.trim();
-    if trimmed.chars().count() > max_chars || trimmed.chars().any(char::is_control) {
+    if trimmed.chars().count() > max_chars {
         return Err(invalid(message));
     }
     Ok(trimmed.to_owned())
@@ -915,7 +977,7 @@ fn decode_otp_parameters(
                         "Campo secret duplicado no payload de migração otpauth-migration.",
                     ));
                 }
-                let raw_secret = Zeroizing::new(reader.read_length_delimited()?.to_vec());
+                let raw_secret = reader.read_length_delimited()?;
                 if raw_secret.len() < MIN_MIGRATION_SECRET_BYTES
                     || raw_secret.len() > MAX_MIGRATION_SECRET_BYTES
                 {
@@ -923,7 +985,7 @@ fn decode_otp_parameters(
                         "Segredo fora dos limites permitidos no payload de migração otpauth-migration.",
                     ));
                 }
-                let encoded = Zeroizing::new(base32_encode(&raw_secret));
+                let encoded = Zeroizing::new(base32_encode(raw_secret));
                 let normalized = Zeroizing::new(normalize_totp_secret(&encoded).map_err(|_| {
                     invalid("Segredo TOTP inválido no payload de migração otpauth-migration.")
                 })?);
@@ -1091,5 +1153,18 @@ mod tests {
         assert_eq!(mask_account("ab@exemplo.br"), "***@exemplo.br");
         assert_eq!(mask_account("abcde@exemplo.br"), "a***@exemplo.br");
         assert_eq!(mask_account("abcdef@exemplo.br"), "ab***@exemplo.br");
+    }
+
+    #[test]
+    fn decode_base64_rejeita_whitespace_e_controle_nas_bordas() {
+        for bad in [" AAAA", "AAAA ", "\nAAAA", "AAAA\r\n", "\tAAAA", "AA\x00AA"] {
+            assert!(
+                matches!(
+                    decode_migration_base64(bad),
+                    Err(SecurityError::InvalidCredential(_))
+                ),
+                "deveria recusar {bad:?}"
+            );
+        }
     }
 }

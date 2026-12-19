@@ -8,11 +8,13 @@ use atrium_security::{
     base32_encode, base64_encode, base64url_encode, generate_totp, parse_otpauth_migration_payload,
     parse_otpauth_migration_uri, parse_otpauth_uri, parse_totp_qr_payload,
     select_migration_entry_by_index, select_migration_entry_by_issuer, totp_counter_at,
-    MigrationAlgorithm, MigrationDigitCount, MigrationOtpType, SecurityError, TotpCredential,
-    TotpReplayGuard, MAX_MIGRATION_ENTRIES, MAX_MIGRATION_PAYLOAD_BYTES,
+    EncryptionKey, JudicialCredential, JudicialCredentialVault, MigrationAlgorithm,
+    MigrationDigitCount, MigrationOtpType, NewJudicialCredential, SecurityError, TotpCredential,
+    TotpReplayGuard, MAX_LABEL_CHARS, MAX_MIGRATION_ENTRIES, MAX_MIGRATION_PAYLOAD_BYTES,
     MAX_MIGRATION_SECRET_BYTES, MAX_MIGRATION_UNKNOWN_FIELDS, MAX_MIGRATION_URI_BYTES,
-    MIN_MIGRATION_SECRET_BYTES,
+    MAX_OTPAUTH_URI_BYTES, MIN_MIGRATION_SECRET_BYTES,
 };
+use proptest::prelude::*;
 
 // Vetor público sintético da RFC 6238 ("12345678901234567890").
 const SYNTH_SECRET_20: &[u8] = b"12345678901234567890";
@@ -852,4 +854,328 @@ fn rejeicoes_fail_closed_de_schema_wire_format_e_limites() {
 
     // Garante que a constante de limite de payload continua coerente com o limite da URI.
     assert_eq!(MAX_MIGRATION_PAYLOAD_BYTES, 6144);
+}
+
+#[test]
+fn regressao_b1_garante_validate_create_seal_open_e_rejeita_vetores_invalidos() {
+    let key = EncryptionKey::from_bytes([7u8; 32]);
+    let now = "2026-01-01T00:00:00.000Z";
+
+    // Fluxo válido completo: from_qr_payload -> validate -> qr_svg -> JudicialCredential::create -> seal/open.
+    let valid_entry = build_otp_params(
+        Some(SYNTH_SECRET_20),
+        Some("Eproc/TJRS:ana.sintetica"),
+        Some("Eproc/TJRS"),
+        Some(1),
+        Some(1),
+        Some(2),
+        None,
+    );
+    let valid_uri = migration_uri_percent_encoded(&build_migration_payload(
+        &[valid_entry],
+        Some(1),
+        Some(1),
+        Some(0),
+        Some(10),
+    ));
+    let parsed_entries = parse_otpauth_migration_uri(&valid_uri).unwrap();
+    assert!(parsed_entries[0].is_totp_compatible());
+    let cred = TotpCredential::from_qr_payload(&valid_uri).unwrap();
+    cred.validate().unwrap();
+    assert!(cred.qr_svg().unwrap().contains("<svg"));
+    let judicial = JudicialCredential::create(NewJudicialCredential {
+        id: "cred-migracao-1".to_owned(),
+        label: "Migração sintética TJRS".to_owned(),
+        portal: "tjrs".to_owned(),
+        totp: Some(cred),
+        created_at: now.to_owned(),
+        updated_at: now.to_owned(),
+        ..NewJudicialCredential::default()
+    })
+    .unwrap();
+    let mut vault = JudicialCredentialVault::new("ws-migracao").unwrap();
+    vault.save(judicial, now).unwrap();
+    let envelope = vault.seal(&key, now).unwrap();
+    let reopened = JudicialCredentialVault::open(&envelope, &key, "ws-migracao").unwrap();
+    assert_eq!(
+        reopened
+            .get("cred-migracao-1")
+            .unwrap()
+            .totp
+            .as_ref()
+            .unwrap()
+            .secret_base32(),
+        SYNTH_SECRET_B32
+    );
+
+    // Os 3 vetores de B-1:
+    // 1) issuer ausente + `:` na borda/isolado.
+    // 2) issuer + name > MAX_LABEL_CHARS * 2 (240 chars).
+    // 3) UTF-8 multibyte (4 bytes/char) gerando URI > MAX_OTPAUTH_URI_BYTES (4096 B).
+    let long_name = "a".repeat(MAX_LABEL_CHARS * 2);
+    let utf8_issuer = "😀".repeat(MAX_LABEL_CHARS);
+    let utf8_name = "😀".repeat(MAX_LABEL_CHARS - 1);
+    assert_eq!(utf8_issuer.chars().count(), MAX_LABEL_CHARS);
+    assert_eq!(utf8_name.chars().count(), MAX_LABEL_CHARS - 1);
+
+    let b1_cases: &[(&str, Option<&str>, &str)] = &[
+        ("colon_leading", None, ":conta"),
+        ("colon_trailing", None, "conta:"),
+        ("colon_only", None, ":"),
+        ("label_over_240", Some("TJRS"), &long_name),
+        ("utf8_uri_over_4096", Some(&utf8_issuer), &utf8_name),
+    ];
+    for (case_name, issuer, name) in b1_cases {
+        let entry = build_otp_params(
+            Some(SYNTH_SECRET_20),
+            Some(name),
+            *issuer,
+            Some(1),
+            Some(1),
+            Some(2),
+            None,
+        );
+        let uri = migration_uri_percent_encoded(&build_migration_payload(
+            &[entry],
+            Some(1),
+            Some(1),
+            Some(0),
+            Some(1),
+        ));
+        let entries = parse_otpauth_migration_uri(&uri).unwrap();
+        assert!(
+            !entries[0].is_totp_compatible(),
+            "caso {case_name} não deveria ser compatível"
+        );
+        assert!(
+            entries[0].to_totp_uri().is_err(),
+            "caso {case_name}: to_totp_uri deveria falhar"
+        );
+        let err = TotpCredential::from_qr_payload(&uri).unwrap_err();
+        assert!(
+            matches!(err, SecurityError::InvalidCredential(_)),
+            "caso {case_name}: erro inesperado {err:?}"
+        );
+        assert!(
+            err.to_string().contains("migração"),
+            "caso {case_name}: erro deveria mencionar migração: {err}"
+        );
+    }
+
+    // Limite exato de URI otpauth também protege build_otpauth_uri_parts via TotpUri::to_uri.
+    let oversized_totp =
+        atrium_security::TotpUri::new(&utf8_issuer, &utf8_name, SYNTH_SECRET_B32).unwrap();
+    let uri_err = oversized_totp.to_uri().unwrap_err();
+    assert!(matches!(uri_err, SecurityError::InvalidCredential(_)));
+    assert_eq!(MAX_OTPAUTH_URI_BYTES, 4096);
+}
+
+#[test]
+fn regressao_i1_rejeita_whitespace_e_controle_em_data() {
+    let entry = build_otp_params(
+        Some(SYNTH_SECRET_20),
+        Some("ana.sintetica"),
+        Some("TJRS"),
+        Some(1),
+        Some(1),
+        Some(2),
+        None,
+    );
+    let b64 = encode_query_component(&base64_encode(&build_migration_payload(
+        &[entry],
+        Some(1),
+        Some(1),
+        Some(0),
+        Some(1),
+    )));
+    let invalid_data_uris = [
+        format!("otpauth-migration://offline?data=%0A{b64}%0D"),
+        format!("otpauth-migration://offline?data=%0A{b64}%0D%0A"),
+        format!("otpauth-migration://offline?data=%20{b64}%20"),
+        format!("otpauth-migration://offline?data=%09{b64}"),
+        format!("otpauth-migration://offline?data= {b64}"),
+        format!("otpauth-migration://offline?data={b64}%20"),
+    ];
+    for bad_uri in invalid_data_uris {
+        assert!(
+            parse_otpauth_migration_uri(&bad_uri).is_err(),
+            "parse deveria rejeitar {bad_uri}"
+        );
+        assert!(
+            TotpCredential::from_qr_payload(&bad_uri).is_err(),
+            "from_qr_payload deveria rejeitar {bad_uri}"
+        );
+    }
+}
+
+#[test]
+fn regressao_s1_s3_s4_compatibilidade_varint_e_controle_em_utf8() {
+    // S-1: name vazio e issuer com `:` não são compatíveis; label() não deixa `:` solto.
+    let empty_name = build_otp_params(
+        Some(SYNTH_SECRET_20),
+        Some(""),
+        Some("Eproc/TJRS"),
+        Some(1),
+        Some(1),
+        Some(2),
+        None,
+    );
+    let empty_name_uri = migration_uri_percent_encoded(&build_migration_payload(
+        &[empty_name],
+        None,
+        None,
+        None,
+        None,
+    ));
+    let entry = &parse_otpauth_migration_uri(&empty_name_uri).unwrap()[0];
+    assert_eq!(entry.label(), "Eproc/TJRS");
+    assert!(!entry.is_totp_compatible());
+    assert!(entry.to_totp_credential().is_err());
+
+    let colon_issuer = build_otp_params(
+        Some(SYNTH_SECRET_20),
+        Some("ana.sintetica"),
+        Some("Eproc:TJRS"),
+        Some(1),
+        Some(1),
+        Some(2),
+        None,
+    );
+    let colon_issuer_uri = migration_uri_percent_encoded(&build_migration_payload(
+        &[colon_issuer],
+        None,
+        None,
+        None,
+        None,
+    ));
+    let entry = &parse_otpauth_migration_uri(&colon_issuer_uri).unwrap()[0];
+    assert!(!entry.is_totp_compatible());
+    assert!(entry.to_totp_credential().is_err());
+
+    // S-3: varint > 10 bytes vs overflow no 10º byte têm mensagens distintas e exatas.
+    let mut over_10_bytes = vec![0x10u8];
+    over_10_bytes.extend_from_slice(&[0x81; 10]);
+    over_10_bytes.push(0x01);
+    let err_over =
+        parse_otpauth_migration_uri(&migration_uri_percent_encoded(&over_10_bytes)).unwrap_err();
+    assert!(err_over.to_string().contains("10 bytes"), "msg={err_over}");
+
+    let mut overflow_10th = vec![0x10u8];
+    overflow_10th.extend_from_slice(&[0x80; 9]);
+    overflow_10th.push(0x02);
+    let err_overflow =
+        parse_otpauth_migration_uri(&migration_uri_percent_encoded(&overflow_10th)).unwrap_err();
+    assert!(
+        !err_overflow.to_string().contains("10 bytes"),
+        "msg={err_overflow}"
+    );
+
+    // S-4: controle nas bordas de name ou issuer é rejeitado antes de trim().
+    for (bad_name, bad_issuer) in [
+        ("\nana.sintetica", "TJRS"),
+        ("ana.sintetica\r", "TJRS"),
+        ("\tana.sintetica", "TJRS"),
+        ("ana.sintetica", "\nTJRS"),
+        ("ana.sintetica", "TJRS\r\n"),
+    ] {
+        let bad_entry = build_otp_params(
+            Some(SYNTH_SECRET_20),
+            Some(bad_name),
+            Some(bad_issuer),
+            Some(1),
+            Some(1),
+            Some(2),
+            None,
+        );
+        let uri = migration_uri_percent_encoded(&build_migration_payload(
+            &[bad_entry],
+            None,
+            None,
+            None,
+            None,
+        ));
+        assert!(
+            parse_otpauth_migration_uri(&uri).is_err(),
+            "deveria rejeitar name={bad_name:?} issuer={bad_issuer:?}"
+        );
+    }
+}
+
+proptest! {
+    #[test]
+    fn prop_payload_arbitrario_nunca_entra_em_panico_e_mantem_invariante(
+        raw in proptest::collection::vec(any::<u8>(), 0..256),
+        use_url_safe in any::<bool>(),
+    ) {
+        let encoded = if use_url_safe {
+            base64url_encode(&raw)
+        } else {
+            encode_query_component(&base64_encode(&raw))
+        };
+        let uri = format!("otpauth-migration://offline?data={encoded}");
+        if let Ok(entries) = parse_otpauth_migration_uri(&uri) {
+            for entry in entries {
+                let compat = entry.is_totp_compatible();
+                let converted = entry.to_totp_credential();
+                prop_assert_eq!(compat, converted.is_ok());
+                if let Ok(cred) = converted {
+                    prop_assert!(cred.validate().is_ok());
+                    prop_assert!(cred.qr_svg().is_ok());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prop_entradas_estruturadas_mantem_validate_qr_e_cofre(
+        secret in proptest::collection::vec(any::<u8>(), MIN_MIGRATION_SECRET_BYTES..=MAX_MIGRATION_SECRET_BYTES),
+        name in "[a-zA-Z0-9:@._ é😀\\-]{0,130}",
+        issuer in proptest::option::of("[a-zA-Z0-9:/._ é😀\\-]{0,125}"),
+        algorithm in 0u64..=4,
+        digits in 0u64..=2,
+        otp_type in 0u64..=2,
+    ) {
+        let entry_bytes = build_otp_params(
+            Some(&secret),
+            Some(&name),
+            issuer.as_deref(),
+            Some(algorithm),
+            Some(digits),
+            Some(otp_type),
+            None,
+        );
+        let payload = build_migration_payload(&[entry_bytes], Some(1), Some(1), Some(0), Some(1));
+        let uri = migration_uri_percent_encoded(&payload);
+        if let Ok(entries) = parse_otpauth_migration_uri(&uri) {
+            prop_assert_eq!(entries.len(), 1);
+            let entry = &entries[0];
+            let compat = entry.is_totp_compatible();
+            let converted = entry.to_totp_credential();
+            prop_assert_eq!(compat, converted.is_ok());
+            if let Ok(cred) = converted {
+                prop_assert!(cred.validate().is_ok());
+                prop_assert!(cred.qr_svg().is_ok());
+                let key = EncryptionKey::from_bytes([11u8; 32]);
+                let now = "2026-01-01T00:00:00.000Z";
+                let judicial = JudicialCredential::create(NewJudicialCredential {
+                    id: "cred-prop-mig".to_owned(),
+                    label: "Prop migração".to_owned(),
+                    portal: "eproc".to_owned(),
+                    totp: Some(cred.clone()),
+                    created_at: now.to_owned(),
+                    updated_at: now.to_owned(),
+                    ..NewJudicialCredential::default()
+                })
+                .unwrap();
+                let mut vault = JudicialCredentialVault::new("ws-prop").unwrap();
+                vault.save(judicial, now).unwrap();
+                let env = vault.seal(&key, now).unwrap();
+                let opened = JudicialCredentialVault::open(&env, &key, "ws-prop").unwrap();
+                prop_assert_eq!(
+                    opened.get("cred-prop-mig").unwrap().totp.as_ref().unwrap().secret_base32(),
+                    cred.secret_base32()
+                );
+            }
+        }
+    }
 }
