@@ -9,6 +9,8 @@
 //! Os helpers de mascaramento local de sigilo ficam em [`secrecy`] e devem ser
 //! substituídos pela autoridade de privacidade do `atrium-core` na integração.
 
+#![forbid(unsafe_code)]
+
 pub mod a1;
 pub mod cnj;
 pub mod collector_runner;

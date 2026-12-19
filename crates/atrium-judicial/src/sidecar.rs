@@ -29,9 +29,11 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::domicilio::{
     collect_domicilio_central_communications, collect_domicilio_central_communications_with_policy,
-    DomicilioCentralCollection, DomicilioError, DomicilioSession,
+    DomicilioCentralCollection, DomicilioError, DomicilioIntimation, DomicilioSession,
 };
-use crate::eproc::{ensure_eproc_read_only_url, normalize_action_text, ReadOnlyViolation};
+use crate::eproc::{
+    decode_percent_repeated, ensure_eproc_read_only_url, normalize_action_text, ReadOnlyViolation,
+};
 use crate::error::{redact_secrets, sanitize_error_message};
 use crate::http::{
     current_unix_ms, encode_form_pairs, parse_retry_after_seconds, parse_url, resolve_redirect_url,
@@ -64,10 +66,16 @@ const SIDECAR_MAX_TOKEN_BYTES: usize = 512;
 
 /// Caminho padrão de saúde somente leitura do PJeOffice local.
 pub const PJEOFFICE_HEALTH_PATH: &str = "/pjeoffice/status";
+/// Allowlist estrita (default-deny) de caminhos de health-check do PJeOffice.
+pub const PJEOFFICE_ALLOWED_HEALTH_PATHS: &[&str] = &["/pjeoffice/status", "/pjeoffice/versao"];
 /// Caminho padrão de leitura proxy de rota PJe confirmada no sidecar local.
 pub const PJEOFFICE_FETCH_PATH: &str = "/pjeoffice/read-only/fetch";
+/// Allowlist estrita (default-deny) de caminhos de proxy read-only PJeOffice.
+pub const PJEOFFICE_ALLOWED_FETCH_PATHS: &[&str] = &["/pjeoffice/read-only/fetch"];
 /// Caminho padrão de aquisição de sessão efêmera do Domicílio no sidecar local.
 pub const DOMICILIO_SIDECAR_SESSION_PATH: &str = "/domicilio/session";
+/// Allowlist estrita (default-deny) de caminhos de sessão do Domicílio no sidecar.
+pub const DOMICILIO_ALLOWED_SESSION_PATHS: &[&str] = &["/domicilio/session"];
 /// Validade padrão (15 min) quando o sidecar não informa expiração explícita.
 pub const DOMICILIO_SIDECAR_DEFAULT_SESSION_TTL_SECS: u64 = 900;
 /// Teto absoluto de validade (1 hora) para sessão efêmera em memória.
@@ -97,6 +105,7 @@ const SIDECAR_MUTATION_WORDS: &[&str] = &[
 pub enum SidecarErrorCode {
     InvalidUrl,
     NonLoopbackBlocked,
+    OriginBlocked,
     InsecureSchemeBlocked,
     InvalidToken,
     RedirectBlocked,
@@ -117,6 +126,7 @@ impl SidecarErrorCode {
         match self {
             Self::InvalidUrl => "INVALID_URL",
             Self::NonLoopbackBlocked => "NON_LOOPBACK_BLOCKED",
+            Self::OriginBlocked => "ORIGIN_BLOCKED",
             Self::InsecureSchemeBlocked => "INSECURE_SCHEME_BLOCKED",
             Self::InvalidToken => "INVALID_TOKEN",
             Self::RedirectBlocked => "REDIRECT_BLOCKED",
@@ -196,9 +206,13 @@ impl SidecarError {
         self
     }
 
-    /// `true` quando o erro decorre do bloqueio inviolável somente leitura.
+    /// `true` quando o erro decorre do bloqueio inviolável somente leitura
+    /// (inclui rota PJe não confirmada ou portal fora do registry oficial).
     pub fn is_read_only_violation(&self) -> bool {
-        self.code == SidecarErrorCode::ReadOnlyViolation
+        matches!(
+            self.code,
+            SidecarErrorCode::ReadOnlyViolation | SidecarErrorCode::RouteNotConfirmed
+        )
     }
 }
 
@@ -338,8 +352,10 @@ impl SidecarConfig {
                 "A URL base do sidecar deve informar apenas origem loopback (esquema://host[:porta]).",
             ));
         }
-        let token_bruto = token.into();
-        let validated_token = validate_sidecar_token(&token_bruto)?;
+        let mut token_bruto = token.into();
+        let validated_token = validate_sidecar_token(&token_bruto);
+        token_bruto.zeroize();
+        let validated_token = validated_token?;
         Ok(Self {
             base_origin: partes.origin(),
             token: validated_token,
@@ -442,6 +458,7 @@ fn build_sidecar_agent(config: &SidecarConfig) -> Result<ureq::Agent, SidecarErr
 
     let agent_cfg = ureq::config::Config::builder()
         .tls_config(tls)
+        .proxy(None)
         .max_redirects(0)
         .http_status_as_error(false)
         .user_agent("ATRIUM/1.0 (+loopback-sidecar-readonly)")
@@ -615,6 +632,34 @@ impl LoopbackSidecarClient {
                 "Caminho do endpoint do sidecar inválido.",
             ));
         }
+        let decoded = decode_percent_until_stable(path);
+        if decoded.chars().any(char::is_control) {
+            return Err(SidecarError::new(
+                SidecarErrorCode::ReadOnlyViolation,
+                "Caminho do sidecar com caractere de controle/byte nulo foi bloqueado.",
+            ));
+        }
+        let raw_no_query = path.split('?').next().unwrap_or(path);
+        let decoded_no_query = decoded.split('?').next().unwrap_or(&decoded);
+        let raw_lower = raw_no_query.to_ascii_lowercase();
+        if raw_lower.contains("%2f") || raw_lower.contains("%5c") {
+            return Err(SidecarError::new(
+                SidecarErrorCode::ReadOnlyViolation,
+                "Caminho do sidecar com separador codificado foi bloqueado.",
+            ));
+        }
+        for candidate in [raw_no_query, decoded_no_query] {
+            if candidate.contains('\\')
+                || candidate
+                    .split('/')
+                    .any(|segment| segment == ".." || segment == ".")
+            {
+                return Err(SidecarError::new(
+                    SidecarErrorCode::ReadOnlyViolation,
+                    "Traversal de caminho no sidecar foi bloqueado.",
+                ));
+            }
+        }
         let full = format!("{}{}", self.config.base_origin, path);
         let parsed = validate_loopback_sidecar_url(&full)?;
         if parsed.origin() != self.config.base_origin {
@@ -780,7 +825,9 @@ impl HttpClient for LoopbackSidecarClient {
                 SidecarErrorCode::InvalidUrl | SidecarErrorCode::InvalidToken => {
                     TransportErrorCode::InvalidUrl
                 }
-                SidecarErrorCode::NonLoopbackBlocked => TransportErrorCode::HostNotAllowed,
+                SidecarErrorCode::NonLoopbackBlocked | SidecarErrorCode::OriginBlocked => {
+                    TransportErrorCode::HostNotAllowed
+                }
                 SidecarErrorCode::InsecureSchemeBlocked => TransportErrorCode::InsecureTransport,
                 SidecarErrorCode::RedirectBlocked => TransportErrorCode::RedirectBlocked,
                 SidecarErrorCode::Timeout => TransportErrorCode::Timeout,
@@ -802,21 +849,79 @@ impl HttpClient for LoopbackSidecarClient {
     }
 }
 
+fn decode_percent_until_stable(text: &str) -> String {
+    let mut current = decode_percent_repeated(text);
+    for _ in 0..2 {
+        let next = decode_percent_repeated(&current);
+        if next == current {
+            break;
+        }
+        current = next;
+    }
+    current
+}
+
+fn is_combining_mark_local(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036f}'
+            | '\u{1ab0}'..='\u{1aff}'
+            | '\u{1dc0}'..='\u{1dff}'
+            | '\u{20d0}'..='\u{20ff}'
+            | '\u{fe20}'..='\u{fe2f}'
+    )
+}
+
+fn split_camel_and_normalize(text: &str) -> String {
+    let chars: Vec<char> = text
+        .chars()
+        .filter(|c| !is_combining_mark_local(*c))
+        .collect();
+    let mut out = String::with_capacity(chars.len() + 8);
+    for (idx, &c) in chars.iter().enumerate() {
+        if idx > 0 {
+            let prev = chars[idx - 1];
+            let next = chars.get(idx + 1).copied();
+            let boundary_lower_upper =
+                (prev.is_lowercase() || prev.is_ascii_digit()) && c.is_uppercase();
+            let boundary_acronym_word =
+                prev.is_uppercase() && c.is_uppercase() && next.is_some_and(char::is_lowercase);
+            if boundary_lower_upper || boundary_acronym_word {
+                out.push(' ');
+            }
+        }
+        let base = crate::text::strip_accents_char(c);
+        for lower in base.to_lowercase() {
+            out.push(lower);
+        }
+    }
+    out
+}
+
 fn find_sidecar_mutation_word(text: &str) -> Option<&'static str> {
-    let raw_lower = text.to_ascii_lowercase();
-    let decoded_norm = normalize_action_text(text);
-    for candidate in [raw_lower.as_str(), decoded_norm.as_str()] {
+    let decoded = decode_percent_until_stable(text);
+    let raw_split = split_camel_and_normalize(text);
+    let decoded_split = split_camel_and_normalize(&decoded);
+    let decoded_norm = normalize_action_text(&decoded);
+    for candidate in [
+        raw_split.as_str(),
+        decoded_split.as_str(),
+        decoded_norm.as_str(),
+    ] {
         for token in candidate
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .split(|c: char| !c.is_ascii_alphanumeric())
             .filter(|part| !part.is_empty())
         {
             if let Some(found) = SIDECAR_MUTATION_WORDS
                 .iter()
                 .copied()
-                .find(|bad| *bad == token || (*bad == "sign_doc" && token.contains("sign_doc")))
+                .find(|bad| *bad == token || (*bad == "sign_doc" && token.contains("signdoc")))
             {
                 return Some(found);
             }
+        }
+        if candidate.contains("sign_doc") || candidate.contains("signdoc") {
+            return Some("sign_doc");
         }
     }
     None
@@ -826,14 +931,27 @@ fn ensure_sidecar_text_read_only(text: &str, context: &str) -> Result<(), Sideca
     if text.is_empty() {
         return Ok(());
     }
-    ensure_eproc_read_only_url(text).map_err(SidecarError::from)?;
-    let pje_matches = find_pje_mutation_tokens(text);
-    if !pje_matches.is_empty() {
+    let decoded = decode_percent_until_stable(text);
+    if text.chars().any(char::is_control) || decoded.chars().any(char::is_control) {
         return Err(SidecarError::new(
             SidecarErrorCode::ReadOnlyViolation,
-            format!("Operação mutante bloqueada em {context} antes de contatar o sidecar."),
-        )
-        .with_matched(pje_matches.into_iter().map(str::to_string).collect()));
+            format!(
+                "Caractere de controle ou byte nulo bloqueado em {context} antes de contatar o sidecar."
+            ),
+        ));
+    }
+    ensure_eproc_read_only_url(text).map_err(SidecarError::from)?;
+    ensure_eproc_read_only_url(&decoded).map_err(SidecarError::from)?;
+    let decoded_norm = normalize_action_text(&decoded);
+    for candidate in [text, decoded.as_str(), decoded_norm.as_str()] {
+        let pje_matches = find_pje_mutation_tokens(candidate);
+        if !pje_matches.is_empty() {
+            return Err(SidecarError::new(
+                SidecarErrorCode::ReadOnlyViolation,
+                format!("Operação mutante bloqueada em {context} antes de contatar o sidecar."),
+            )
+            .with_matched(pje_matches.into_iter().map(str::to_string).collect()));
+        }
     }
     if let Some(word) = find_sidecar_mutation_word(text) {
         return Err(SidecarError::new(
@@ -845,6 +963,31 @@ fn ensure_sidecar_text_read_only(text: &str, context: &str) -> Result<(), Sideca
         .with_matched(vec![word.to_string()]));
     }
     Ok(())
+}
+
+fn validate_allowed_sidecar_path<'a>(
+    raw_path: &'a str,
+    allowlist: &[&str],
+    context: &str,
+) -> Result<&'a str, SidecarError> {
+    let path = raw_path.trim();
+    ensure_sidecar_text_read_only(path, context)?;
+    let decoded = decode_percent_until_stable(path);
+    if path.contains('?') || decoded.contains('?') {
+        return Err(SidecarError::new(
+            SidecarErrorCode::ReadOnlyViolation,
+            format!("Parâmetros de query não são permitidos em {context} (default-deny)."),
+        ));
+    }
+    if !allowlist.contains(&path) {
+        return Err(SidecarError::new(
+            SidecarErrorCode::ReadOnlyViolation,
+            format!(
+                "Caminho fora da allowlist confirmada de {context} foi bloqueado (default-deny)."
+            ),
+        ));
+    }
+    Ok(path)
 }
 
 fn sidecar_http_status_error(
@@ -896,8 +1039,11 @@ pub fn check_pjeoffice_read_only_health(
     client: &LoopbackSidecarClient,
     health_path: Option<&str>,
 ) -> Result<PjeOfficeHealthStatus, SidecarError> {
-    let path = health_path.unwrap_or(PJEOFFICE_HEALTH_PATH);
-    ensure_sidecar_text_read_only(path, "health-check PJeOffice")?;
+    let path = validate_allowed_sidecar_path(
+        health_path.unwrap_or(PJEOFFICE_HEALTH_PATH),
+        PJEOFFICE_ALLOWED_HEALTH_PATHS,
+        "health-check PJeOffice",
+    )?;
     let url = client.build_url_from_path(path)?;
     let req = HttpRequest::get(url)
         .with_header("Accept", "application/json,text/plain;q=0.8")
@@ -1076,11 +1222,14 @@ pub fn fetch_pje_via_sidecar_read_only(
     client: &LoopbackSidecarClient,
     request: &PjeSidecarFetchRequest,
 ) -> Result<PjeSidecarFetchResponse, SidecarError> {
-    let sidecar_path = request
-        .sidecar_path
-        .as_deref()
-        .unwrap_or(PJEOFFICE_FETCH_PATH);
-    ensure_sidecar_text_read_only(sidecar_path, "caminho do sidecar PJe")?;
+    let sidecar_path = validate_allowed_sidecar_path(
+        request
+            .sidecar_path
+            .as_deref()
+            .unwrap_or(PJEOFFICE_FETCH_PATH),
+        PJEOFFICE_ALLOWED_FETCH_PATHS,
+        "caminho do sidecar PJe",
+    )?;
     let (portal, target_url) = validate_pje_sidecar_read_only_request(
         &request.portal_id,
         &request.route_key,
@@ -1223,24 +1372,27 @@ pub fn acquire_domicilio_sidecar_session(
     now_unix: u64,
     max_ttl_secs: Option<u64>,
 ) -> Result<DomicilioSidecarSession, SidecarError> {
-    let path = session_path.unwrap_or(DOMICILIO_SIDECAR_SESSION_PATH);
-    ensure_sidecar_text_read_only(path, "sessão Domicílio no sidecar")?;
+    let path = validate_allowed_sidecar_path(
+        session_path.unwrap_or(DOMICILIO_SIDECAR_SESSION_PATH),
+        DOMICILIO_ALLOWED_SESSION_PATHS,
+        "sessão Domicílio no sidecar",
+    )?;
     let endpoint = client.build_url_from_path(path)?;
     let http_req = HttpRequest::get(endpoint)
         .with_header("Accept", "application/json")
         .with_secret(client.token_str());
-    let response = client.execute_sidecar(&http_req)?;
+    let mut response = client.execute_sidecar(&http_req)?;
     let sidecar_secrets = [client.token_str()];
 
     if !(200..300).contains(&response.status) {
-        return Err(sidecar_http_status_error(
-            &response,
-            &sidecar_secrets,
-            "sessão do Domicílio",
-        ));
+        let err = sidecar_http_status_error(&response, &sidecar_secrets, "sessão do Domicílio");
+        response.body.zeroize();
+        return Err(err);
     }
 
-    let payload: Value = serde_json::from_str(&response.body).map_err(|_| {
+    let parsed_result = serde_json::from_str::<Value>(&response.body);
+    response.body.zeroize();
+    let payload: Value = parsed_result.map_err(|_| {
         SidecarError::new(
             SidecarErrorCode::ParseError,
             "Resposta inválida do sidecar ao obter sessão do Domicílio.",
@@ -1335,7 +1487,8 @@ pub struct DomicilioSidecarCollectOptions<'a> {
 fn sidecar_error_from_domicilio(err: DomicilioError, secrets: &[&str]) -> SidecarError {
     let code = match err.code.as_str() {
         "DOMICILIO_WRITE_FORBIDDEN" => SidecarErrorCode::ReadOnlyViolation,
-        "DOMICILIO_CENTRAL_ORIGIN_BLOCKED" => SidecarErrorCode::NonLoopbackBlocked,
+        "DOMICILIO_CENTRAL_ORIGIN_BLOCKED" => SidecarErrorCode::OriginBlocked,
+        "DOMICILIO_NETWORK" => SidecarErrorCode::NetworkError,
         "DOMICILIO_UNAUTHORIZED" | "DOMICILIO_NOT_AUTHENTICATED" => SidecarErrorCode::HttpError,
         "DOMICILIO_CENTRAL_RESPONSE_INVALID" => SidecarErrorCode::ParseError,
         _ => SidecarErrorCode::HttpError,
@@ -1346,20 +1499,97 @@ fn sidecar_error_from_domicilio(err: DomicilioError, secrets: &[&str]) -> Sideca
         .redact(secrets)
 }
 
+fn redact_json_value(value: &mut Value, secrets: &[&str]) {
+    match value {
+        Value::String(s) => {
+            *s = redact_secrets(s, secrets);
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_json_value(item, secrets);
+            }
+        }
+        Value::Object(map) => {
+            let entries: Vec<(String, Value)> = std::mem::take(map).into_iter().collect();
+            for (k, mut v) in entries {
+                let clean_k = redact_secrets(&k, secrets);
+                redact_json_value(&mut v, secrets);
+                map.insert(clean_k, v);
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn redact_domicilio_intimation(intimation: &mut DomicilioIntimation, secrets: &[&str]) {
+    let redact_opt = |opt: &mut Option<String>| {
+        if let Some(val) = opt.as_mut() {
+            *val = redact_secrets(val, secrets);
+        }
+    };
+    intimation.id = redact_secrets(&intimation.id, secrets);
+    intimation.external_id = redact_secrets(&intimation.external_id, secrets);
+    intimation.kind = redact_secrets(&intimation.kind, secrets);
+    intimation.source = redact_secrets(&intimation.source, secrets);
+    intimation.source_portal = redact_secrets(&intimation.source_portal, secrets);
+    redact_opt(&mut intimation.court);
+    intimation.process = redact_secrets(&intimation.process, secrets);
+    intimation.process_number = redact_secrets(&intimation.process_number, secrets);
+    intimation.title = redact_secrets(&intimation.title, secrets);
+    intimation.event = redact_secrets(&intimation.event, secrets);
+    intimation.text = redact_secrets(&intimation.text, secrets);
+    redact_opt(&mut intimation.disponibilizado_em);
+    redact_opt(&mut intimation.source_reported_at);
+    redact_opt(&mut intimation.source_reported_deadline_at);
+    redact_opt(&mut intimation.source_reported_deadline_source);
+    redact_opt(&mut intimation.notice_deadline_at);
+    redact_opt(&mut intimation.source_collected_at);
+    if let Some(lawyers) = intimation.publication_lawyers.as_mut() {
+        for lawyer in lawyers {
+            redact_opt(&mut lawyer.name);
+            redact_opt(&mut lawyer.oab);
+            redact_opt(&mut lawyer.uf);
+        }
+    }
+    redact_opt(&mut intimation.lawyers);
+    if let Some(docs) = intimation.source_documents.as_mut() {
+        for doc in docs {
+            *doc = redact_secrets(doc, secrets);
+        }
+    }
+    redact_opt(&mut intimation.domicilio_meta_hash);
+    redact_opt(&mut intimation.full_text);
+    redact_opt(&mut intimation.full_text_source);
+    redact_opt(&mut intimation.domicilio_meta.tipo_comunicacao);
+    redact_opt(&mut intimation.domicilio_meta.tipo_intimacao);
+    redact_opt(&mut intimation.domicilio_meta.status_fonte);
+    redact_opt(&mut intimation.domicilio_meta.data_ciente);
+    redact_opt(&mut intimation.domicilio_meta.meio_envio);
+    intimation.status = redact_secrets(&intimation.status, secrets);
+    intimation.treatment_status = redact_secrets(&intimation.treatment_status, secrets);
+    intimation.created_at = redact_secrets(&intimation.created_at, secrets);
+    intimation.updated_at = redact_secrets(&intimation.updated_at, secrets);
+}
+
 fn redact_domicilio_collection(collection: &mut DomicilioCentralCollection, secrets: &[&str]) {
     if let Some(err) = collection.partial_error.as_mut() {
+        err.code = sanitize_error_message(&err.code, secrets);
         err.message = sanitize_error_message(&err.message, secrets);
     }
+    for item in &mut collection.items {
+        redact_json_value(item, secrets);
+    }
     for intimation in &mut collection.normalized.intimations {
-        intimation.title = redact_secrets(&intimation.title, secrets);
-        intimation.event = redact_secrets(&intimation.event, secrets);
-        intimation.text = redact_secrets(&intimation.text, secrets);
-        if let Some(full_text) = intimation.full_text.as_mut() {
-            *full_text = redact_secrets(full_text, secrets);
-        }
-        if let Some(lawyers) = intimation.lawyers.as_mut() {
-            *lawyers = redact_secrets(lawyers, secrets);
-        }
+        redact_domicilio_intimation(intimation, secrets);
+    }
+}
+
+struct DomicilioSessionGuard(DomicilioSession);
+
+impl Drop for DomicilioSessionGuard {
+    fn drop(&mut self) {
+        self.0.access_token.zeroize();
+        self.0.tenant_id.zeroize();
     }
 }
 
@@ -1368,9 +1598,10 @@ fn redact_domicilio_collection(collection: &mut DomicilioCentralCollection, secr
 /// quando `allowed_origins`/`allow_loopback_http_for_tests` são informados),
 /// em modo estritamente somente leitura.
 ///
-/// A cópia transitória de [`DomicilioSession`] é zerada em memória assim que a
-/// coleta termina, e `X-Sidecar-Token`/`Bearer`/`tenantId` são redigidos de
-/// qualquer erro ou coleção retornada.
+/// A cópia transitória de [`DomicilioSession`] é zerada em memória via `Drop`
+/// assim que a coleta termina (mesmo em caso de erro ou panic em cliente
+/// customizado), e `X-Sidecar-Token`/`Bearer`/`tenantId` são redigidos de
+/// qualquer erro ou coleção retornada (incluindo `items` brutos).
 pub fn collect_domicilio_via_sidecar_read_only(
     sidecar_client: &LoopbackSidecarClient,
     api_client: &dyn HttpClient,
@@ -1382,12 +1613,12 @@ pub fn collect_domicilio_via_sidecar_read_only(
         options.now_unix,
         options.max_session_ttl_secs,
     )?;
-    let mut session = session_guard.to_domicilio_session(options.now_unix)?;
+    let session = DomicilioSessionGuard(session_guard.to_domicilio_session(options.now_unix)?);
     let result = if options.allowed_origins.is_empty() && !options.allow_loopback_http_for_tests {
         collect_domicilio_central_communications(
             api_client,
             options.api_base_url,
-            &session,
+            &session.0,
             options.uf_oab,
             options.numero_oab,
             options.data_inicio,
@@ -1399,7 +1630,7 @@ pub fn collect_domicilio_via_sidecar_read_only(
         collect_domicilio_central_communications_with_policy(
             api_client,
             options.api_base_url,
-            &session,
+            &session.0,
             options.uf_oab,
             options.numero_oab,
             options.data_inicio,
@@ -1410,8 +1641,6 @@ pub fn collect_domicilio_via_sidecar_read_only(
             options.allow_loopback_http_for_tests,
         )
     };
-    session.access_token.zeroize();
-    session.tenant_id.zeroize();
     drop(session);
 
     let secrets = session_guard.secret_refs(sidecar_client.token_str());
@@ -1482,6 +1711,12 @@ mod test {
         );
         assert_eq!(
             validate_loopback_sidecar_url("file://127.0.0.1/etc/passwd")
+                .unwrap_err()
+                .code,
+            SidecarErrorCode::InsecureSchemeBlocked
+        );
+        assert_eq!(
+            validate_loopback_sidecar_url("gopher://127.0.0.1:8800/")
                 .unwrap_err()
                 .code,
             SidecarErrorCode::InsecureSchemeBlocked

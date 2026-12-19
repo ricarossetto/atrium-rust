@@ -2770,7 +2770,7 @@ fn decode_percent_once_latin1(valor: &str) -> String {
     decoded
 }
 
-fn decode_percent_repeated(valor: &str) -> String {
+pub(crate) fn decode_percent_repeated(valor: &str) -> String {
     let mut current = valor.to_string();
     for _ in 0..3 {
         let next = decode_percent_once_latin1(&current);

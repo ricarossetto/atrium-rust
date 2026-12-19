@@ -33,16 +33,17 @@ use crate::djen::{
 };
 use crate::domicilio::DomicilioIntimation;
 use crate::eproc::{
-    diagnose_eproc_portal_read_only, EprocDiagnosticOutcome, EprocDiagnosticStatus,
-    EprocPortalDiagnosticOptions,
+    diagnose_eproc_portal_read_only, normalize_action_text, EprocDiagnosticOutcome,
+    EprocDiagnosticStatus, EprocPortalDiagnosticOptions,
 };
 use crate::error::{redact_secrets, sanitize_error_message};
 use crate::hash::sha256_hex_texto;
 use crate::http::{redact_url_for_debug, CookieJar, HttpClient};
 use crate::sidecar::{
     check_pjeoffice_read_only_health, collect_domicilio_via_sidecar_read_only,
-    fetch_pje_via_sidecar_read_only, DomicilioSidecarCollectOptions, LoopbackSidecarClient,
-    PjeOfficeHealthStatus, PjeSidecarFetchRequest, SidecarErrorCode,
+    fetch_pje_via_sidecar_read_only, redact_domicilio_intimation, DomicilioSidecarCollectOptions,
+    LoopbackSidecarClient, PjeOfficeHealthStatus, PjeSidecarFetchRequest, SidecarError,
+    SidecarErrorCode,
 };
 
 /// Orçamento padrão de tempo por rodada unificada.
@@ -390,8 +391,13 @@ fn domicilio_dedup_key(item: &DomicilioIntimation) -> String {
 }
 
 fn message_looks_rate_limited(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    lower.contains("429") || lower.contains("rate limit") || lower.contains("limite")
+    let norm = normalize_action_text(msg);
+    norm.contains("429")
+        || norm.contains("rate limit")
+        || norm.contains("rate_limit")
+        || norm.contains("too many requests")
+        || norm.contains("limitou requisic")
+        || norm.contains("limite de requisic")
 }
 
 fn map_sidecar_error_status(
@@ -399,7 +405,9 @@ fn map_sidecar_error_status(
     status_code: Option<u16>,
 ) -> (CollectorSourceStatus, bool) {
     match err_code {
-        SidecarErrorCode::ReadOnlyViolation => (CollectorSourceStatus::ReadOnlyBlocked, false),
+        SidecarErrorCode::ReadOnlyViolation | SidecarErrorCode::RouteNotConfirmed => {
+            (CollectorSourceStatus::ReadOnlyBlocked, false)
+        }
         SidecarErrorCode::SessionExpired => (CollectorSourceStatus::AuthRequired, false),
         SidecarErrorCode::HttpError if status_code == Some(429) => {
             (CollectorSourceStatus::RateLimited, true)
@@ -407,8 +415,11 @@ fn map_sidecar_error_status(
         SidecarErrorCode::HttpError if matches!(status_code, Some(401 | 403)) => {
             (CollectorSourceStatus::AuthRequired, false)
         }
-        SidecarErrorCode::RouteNotConfirmed
-        | SidecarErrorCode::NonLoopbackBlocked
+        SidecarErrorCode::HttpError if matches!(status_code, Some(500..=599)) => {
+            (CollectorSourceStatus::Unavailable, true)
+        }
+        SidecarErrorCode::NonLoopbackBlocked
+        | SidecarErrorCode::OriginBlocked
         | SidecarErrorCode::InsecureSchemeBlocked
         | SidecarErrorCode::InvalidToken
         | SidecarErrorCode::InvalidUrl
@@ -420,16 +431,105 @@ fn map_sidecar_error_status(
     }
 }
 
+fn redact_djen_communication(item: &mut DjenCommunication, secrets: &[&str]) {
+    let redact_opt = |opt: &mut Option<String>| {
+        if let Some(val) = opt.as_mut() {
+            *val = redact_secrets(val, secrets);
+        }
+    };
+    item.id = redact_secrets(&item.id, secrets);
+    item.external_id = redact_secrets(&item.external_id, secrets);
+    item.process = redact_secrets(&item.process, secrets);
+    item.process_digits = redact_secrets(&item.process_digits, secrets);
+    item.court = redact_secrets(&item.court, secrets);
+    item.communication_type = redact_secrets(&item.communication_type, secrets);
+    item.document_type = redact_secrets(&item.document_type, secrets);
+    item.class_name = redact_secrets(&item.class_name, secrets);
+    item.title = redact_secrets(&item.title, secrets);
+    item.text = redact_secrets(&item.text, secrets);
+    redact_opt(&mut item.raw_html);
+    item.description = redact_secrets(&item.description, secrets);
+    item.recipient_names = redact_secrets(&item.recipient_names, secrets);
+    for rec in &mut item.recipients {
+        rec.name = redact_secrets(&rec.name, secrets);
+        rec.pole = redact_secrets(&rec.pole, secrets);
+    }
+    for lawyer in &mut item.publication_lawyers {
+        lawyer.name = redact_secrets(&lawyer.name, secrets);
+        lawyer.oab = redact_secrets(&lawyer.oab, secrets);
+        lawyer.uf = redact_secrets(&lawyer.uf, secrets);
+    }
+    item.lawyers = redact_secrets(&item.lawyers, secrets);
+    item.canceled_reason = redact_secrets(&item.canceled_reason, secrets);
+    redact_opt(&mut item.certificate_url);
+    redact_opt(&mut item.official_link);
+}
+
+fn redact_datajud_process(item: &mut DataJudProcess, secrets: &[&str]) {
+    let redact_opt = |opt: &mut Option<String>| {
+        if let Some(val) = opt.as_mut() {
+            *val = redact_secrets(val, secrets);
+        }
+    };
+    redact_opt(&mut item.action_class);
+    redact_opt(&mut item.subject);
+    redact_opt(&mut item.last_movement);
+    for mov in &mut item.movements {
+        mov.name = redact_secrets(&mov.name, secrets);
+        if let Some(organ) = mov.organ.as_mut() {
+            organ.name = redact_secrets(&organ.name, secrets);
+        }
+        for comp in &mut mov.complements {
+            comp.name = redact_secrets(&comp.name, secrets);
+            comp.value = redact_secrets(&comp.value, secrets);
+            redact_opt(&mut comp.description);
+        }
+    }
+    for party in &mut item.parties {
+        party.name = redact_secrets(&party.name, secrets);
+        for lawyer in &mut party.lawyers {
+            lawyer.name = redact_secrets(&lawyer.name, secrets);
+            redact_opt(&mut lawyer.oab);
+            redact_opt(&mut lawyer.uf);
+        }
+    }
+}
+
+fn redact_eproc_outcome(outcome: &mut EprocDiagnosticOutcome, refs: &[&str]) {
+    outcome.detail = sanitize_error_message(&outcome.detail, refs);
+    outcome.final_url = outcome.final_url.take().map(|u| redact_secrets(&u, refs));
+    if let Some(summary) = outcome.panel_summary.as_mut() {
+        summary.panel_title = summary
+            .panel_title
+            .take()
+            .map(|t| sanitize_error_message(&t, refs));
+        summary.detected_sections = summary
+            .detected_sections
+            .iter()
+            .map(|s| sanitize_error_message(s, refs))
+            .collect();
+    }
+}
+
 fn sanitize_report(report: &mut CollectionRoundReport, secrets: &[Zeroizing<String>]) {
     let refs: Vec<&str> = secrets.iter().map(|s| s.as_str()).collect();
     if refs.is_empty() {
         return;
     }
+    // Evita corromper dígitos de CNJ/datas com códigos TOTP puramente numéricos curtos (6..=8 dígitos).
+    let long_refs: Vec<&str> = refs
+        .iter()
+        .copied()
+        .filter(|s| s.len() >= 8 && !s.bytes().all(|b| b.is_ascii_digit()))
+        .collect();
     for res in &mut report.source_results {
+        res.portal_id = res
+            .portal_id
+            .take()
+            .map(|p| sanitize_error_message(&p, &refs));
         res.detail = res.detail.take().map(|d| sanitize_error_message(&d, &refs));
         if let Some(outcome) = res.eproc_outcome.as_mut() {
-            outcome.detail = sanitize_error_message(&outcome.detail, &refs);
-            outcome.final_url = outcome.final_url.take().map(|u| redact_secrets(&u, &refs));
+            redact_eproc_outcome(outcome, &refs);
         }
         if let Some(health) = res.pje_health.as_mut() {
             health.version = health
@@ -443,19 +543,34 @@ fn sanitize_report(report: &mut CollectionRoundReport, secrets: &[Zeroizing<Stri
         }
     }
     for fail in &mut report.failed_sources {
+        fail.portal_id = fail
+            .portal_id
+            .take()
+            .map(|p| sanitize_error_message(&p, &refs));
         fail.message = sanitize_error_message(&fail.message, &refs);
         fail.code = sanitize_error_message(&fail.code, &refs);
     }
     for outcome in &mut report.eproc_outcomes {
-        outcome.detail = sanitize_error_message(&outcome.detail, &refs);
-        outcome.final_url = outcome.final_url.take().map(|u| redact_secrets(&u, &refs));
+        redact_eproc_outcome(outcome, &refs);
     }
     for route in &mut report.pje_routes {
+        route.target_url = redact_secrets(&route.target_url, &refs);
         let redacted = redact_secrets(&route.body, &refs);
         if redacted != route.body {
             route.body_len = redacted.len();
             route.content_sha256 = sha256_hex_texto(&redacted);
             route.body = redacted;
+        }
+    }
+    if !long_refs.is_empty() {
+        for item in &mut report.djen_communications {
+            redact_djen_communication(item, &long_refs);
+        }
+        for hit in &mut report.datajud_hits {
+            redact_datajud_process(hit, &long_refs);
+        }
+        for intimation in &mut report.domicilio_intimations {
+            redact_domicilio_intimation(intimation, &long_refs);
         }
     }
 }
@@ -527,7 +642,10 @@ pub fn run_read_only_collection_round(
                         retry_after_seconds: None,
                         status_code: None,
                         detail: Some(msg.to_string()),
-                        next_djen_marker: None,
+                        next_djen_marker: match source {
+                            CollectorSourceConfig::Djen(src) => src.marker.clone(),
+                            _ => None,
+                        },
                         eproc_outcome: None,
                         pje_health: None,
                         read_only: true,
@@ -556,7 +674,10 @@ pub fn run_read_only_collection_round(
                     "Fonte ignorada porque o orçamento global de itens da rodada foi atingido."
                         .to_string(),
                 ),
-                next_djen_marker: None,
+                next_djen_marker: match source {
+                    CollectorSourceConfig::Djen(src) => src.marker.clone(),
+                    _ => None,
+                },
                 eproc_outcome: None,
                 pje_health: None,
                 read_only: true,
@@ -566,6 +687,35 @@ pub fn run_read_only_collection_round(
 
         match source {
             CollectorSourceConfig::Djen(src) => {
+                if src.options.end_date != plan.end_date {
+                    let msg = "Data final (end_date) do DJEN diverge de CollectionRoundPlan::end_date; marcador anterior preservado."
+                        .to_string();
+                    report.failed_sources.push(FailedSourceEntry {
+                        source: kind,
+                        portal_id: None,
+                        status: CollectorSourceStatus::Unavailable,
+                        code: "DJEN_END_DATE_MISMATCH".to_string(),
+                        message: msg.clone(),
+                        status_code: None,
+                        retry_after_seconds: None,
+                        retryable: false,
+                    });
+                    report.source_results.push(SourceRunSummary {
+                        source: kind,
+                        portal_id: None,
+                        status: CollectorSourceStatus::Unavailable,
+                        items_collected: 0,
+                        duplicates_skipped: 0,
+                        retry_after_seconds: None,
+                        status_code: None,
+                        detail: Some(msg),
+                        next_djen_marker: src.marker.clone(),
+                        eproc_outcome: None,
+                        pje_health: None,
+                        read_only: true,
+                    });
+                    continue;
+                }
                 let Some(client) = clients.djen else {
                     push_missing_client(&mut report, kind, None, "Cliente DJEN não fornecido.");
                     continue;
@@ -579,8 +729,10 @@ pub fn run_read_only_collection_round(
                 );
                 let mut added = 0usize;
                 let mut dups = outcome.duplicates_skipped;
+                let mut truncated_this_source = false;
                 for item in outcome.communications {
                     if report.total_items_collected >= max_total_items {
+                        truncated_this_source = true;
                         report.truncated_by_item_limit = true;
                         report.partial = true;
                         break;
@@ -612,7 +764,7 @@ pub fn run_read_only_collection_round(
                     } else {
                         CollectorSourceStatus::Unavailable
                     }
-                } else if outcome.partial {
+                } else if outcome.partial || truncated_this_source {
                     CollectorSourceStatus::Partial
                 } else {
                     CollectorSourceStatus::Ok
@@ -623,6 +775,11 @@ pub fn run_read_only_collection_round(
                         outcome.failed_terms.len(),
                         added
                     ))
+                } else if truncated_this_source {
+                    Some(
+                        "Coleta DJEN truncada pelo orçamento global de itens; marcador anterior preservado para evitar perda de publicações."
+                            .to_string(),
+                    )
                 } else {
                     None
                 };
@@ -648,6 +805,11 @@ pub fn run_read_only_collection_round(
                         retryable: true,
                     });
                 }
+                let next_marker = if truncated_this_source {
+                    src.marker.clone()
+                } else {
+                    Some(outcome.next_marker)
+                };
                 report.source_results.push(SourceRunSummary {
                     source: kind,
                     portal_id: None,
@@ -657,7 +819,7 @@ pub fn run_read_only_collection_round(
                     retry_after_seconds: None,
                     status_code: (status == CollectorSourceStatus::RateLimited).then_some(429),
                     detail,
-                    next_djen_marker: Some(outcome.next_marker),
+                    next_djen_marker: next_marker,
                     eproc_outcome: None,
                     pje_health: None,
                     read_only: true,
@@ -692,8 +854,10 @@ pub fn run_read_only_collection_round(
                 }
                 let mut added = 0usize;
                 let mut dups = 0usize;
+                let mut truncated_this_source = false;
                 for hit in outcome.hits {
                     if report.total_items_collected >= max_total_items {
+                        truncated_this_source = true;
                         report.truncated_by_item_limit = true;
                         report.partial = true;
                         break;
@@ -738,13 +902,19 @@ pub fn run_read_only_collection_round(
                     } else {
                         CollectorSourceStatus::Unavailable
                     }
-                } else if outcome.partial {
+                } else if outcome.partial || truncated_this_source {
                     CollectorSourceStatus::Partial
+                } else if outcome.budget_exhausted {
+                    CollectorSourceStatus::BudgetExhausted
                 } else {
                     CollectorSourceStatus::Ok
                 };
                 let status_code = first_error.and_then(|e| e.status_code);
-                let detail = first_error.map(|e| e.message.clone());
+                let detail = first_error.map(|e| e.message.clone()).or_else(|| {
+                    truncated_this_source.then(|| {
+                        "Hits DataJud truncados pelo orçamento global de itens.".to_string()
+                    })
+                });
                 if has_failures {
                     let (code, retryable) = match status {
                         CollectorSourceStatus::RateLimited => ("DATAJUD_RATE_LIMITED", true),
@@ -969,19 +1139,42 @@ pub fn run_read_only_collection_round(
 
                 let mut added = 0usize;
                 let mut dups = 0usize;
-                let mut route_errors = Vec::new();
+                let mut hit_time_budget = false;
+                let mut hit_item_limit = false;
+                let mut route_errors: Vec<(String, SidecarError)> = Vec::new();
                 for route_req in &src.routes {
                     if let Some(dl) = deadline {
                         if Instant::now() >= dl {
+                            hit_time_budget = true;
                             report.budget_exhausted = true;
                             report.partial = true;
                             break;
                         }
                     }
                     if report.total_items_collected >= max_total_items {
+                        hit_item_limit = true;
                         report.truncated_by_item_limit = true;
                         report.partial = true;
                         break;
+                    }
+                    if !route_req
+                        .portal_id
+                        .trim()
+                        .eq_ignore_ascii_case(src.portal_id.trim())
+                    {
+                        route_errors.push((
+                            route_req.portal_id.clone(),
+                            SidecarError {
+                                code: SidecarErrorCode::ReadOnlyViolation,
+                                message: "Rota PJe com portal_id divergente da fonte configurada foi bloqueada."
+                                    .to_string(),
+                                status_code: None,
+                                retry_after_seconds: None,
+                                blocked_target: Some(route_req.portal_id.clone()),
+                                matched: Vec::new(),
+                            },
+                        ));
+                        continue;
                     }
                     match fetch_pje_via_sidecar_read_only(sidecar_client, route_req) {
                         Ok(resp) => {
@@ -1009,24 +1202,38 @@ pub fn run_read_only_collection_round(
                             }
                         }
                         Err(err) => {
-                            route_errors.push(err);
+                            route_errors.push((route_req.portal_id.clone(), err));
                         }
                     }
                 }
                 report.total_duplicates_skipped += dups;
                 let max_retry = route_errors
                     .iter()
-                    .filter_map(|e| e.retry_after_seconds)
+                    .filter_map(|(_, e)| e.retry_after_seconds)
                     .max();
+                if hit_time_budget {
+                    report.failed_sources.push(FailedSourceEntry {
+                        source: kind,
+                        portal_id: Some(src.portal_id.clone()),
+                        status: CollectorSourceStatus::BudgetExhausted,
+                        code: "ROUND_BUDGET_EXHAUSTED".to_string(),
+                        message:
+                            "Orçamento global de tempo da rodada esgotado durante a coleta PJe."
+                                .to_string(),
+                        status_code: None,
+                        retry_after_seconds: None,
+                        retryable: true,
+                    });
+                }
                 let (status, status_code, detail) = if !route_errors.is_empty() {
-                    let first = &route_errors[0];
+                    let (_, first) = &route_errors[0];
                     let (first_status, _) = map_sidecar_error_status(first.code, first.status_code);
-                    for err in &route_errors {
+                    for (route_portal, err) in &route_errors {
                         let (err_status, retryable) =
                             map_sidecar_error_status(err.code, err.status_code);
                         report.failed_sources.push(FailedSourceEntry {
                             source: kind,
-                            portal_id: Some(src.portal_id.clone()),
+                            portal_id: Some(route_portal.clone()),
                             status: err_status,
                             code: format!("PJE_SIDECAR_{}", err.code.as_str()),
                             message: err.message.clone(),
@@ -1041,6 +1248,32 @@ pub fn run_read_only_collection_round(
                         first_status
                     };
                     (final_status, first.status_code, Some(first.message.clone()))
+                } else if hit_time_budget {
+                    if added > 0 {
+                        (
+                            CollectorSourceStatus::Partial,
+                            Some(200),
+                            Some(
+                                "Coleta PJe interrompida pelo orçamento global de tempo."
+                                    .to_string(),
+                            ),
+                        )
+                    } else {
+                        (
+                            CollectorSourceStatus::BudgetExhausted,
+                            None,
+                            Some(
+                                "Orçamento global de tempo esgotado antes de coletar rotas PJe."
+                                    .to_string(),
+                            ),
+                        )
+                    }
+                } else if hit_item_limit {
+                    (
+                        CollectorSourceStatus::Partial,
+                        Some(200),
+                        Some("Rotas PJe truncadas pelo orçamento global de itens.".to_string()),
+                    )
                 } else {
                     (CollectorSourceStatus::Ok, Some(200), None)
                 };
@@ -1087,8 +1320,10 @@ pub fn run_read_only_collection_round(
                     Ok(collection) => {
                         let mut added = 0usize;
                         let mut dups = 0usize;
+                        let mut truncated_this_source = false;
                         for intimation in collection.normalized.intimations {
                             if report.total_items_collected >= max_total_items {
+                                truncated_this_source = true;
                                 report.truncated_by_item_limit = true;
                                 report.partial = true;
                                 break;
@@ -1136,11 +1371,15 @@ pub fn run_read_only_collection_round(
                                 read_only: true,
                             });
                         } else {
-                            let status = if collection.truncated {
+                            let status = if collection.truncated || truncated_this_source {
                                 CollectorSourceStatus::Partial
                             } else {
                                 CollectorSourceStatus::Ok
                             };
+                            let detail = truncated_this_source.then(|| {
+                                "Intimações do Domicílio truncadas pelo orçamento global de itens."
+                                    .to_string()
+                            });
                             report.source_results.push(SourceRunSummary {
                                 source: kind,
                                 portal_id: None,
@@ -1149,7 +1388,7 @@ pub fn run_read_only_collection_round(
                                 duplicates_skipped: dups,
                                 retry_after_seconds: None,
                                 status_code: Some(200),
-                                detail: None,
+                                detail,
                                 next_djen_marker: None,
                                 eproc_outcome: None,
                                 pje_health: None,
