@@ -494,16 +494,18 @@ fn cnis_import_e_calculo_escapam_xss_e_tratam_404() {
 #[test]
 fn qr_local_na_tela_de_credenciais_nao_expoe_segredo() {
     let mut app = App::default();
-    app.navigate(Screen::Credenciais);
+    app.open_credentials_tab(atrium_ui::state::CredentialsTab::Create);
     app.set_qr_totp_loaded(QrTotpKind::OtpAuthUri);
     let html = render_app(&app);
     assert!(html.contains("credential-qr-file"));
     assert!(html.contains("credential-qr-paste"));
+    assert!(html.contains("WebAssembly"));
+    assert!(!html.contains("BarcodeDetector"));
     assert!(html.contains("URI otpauth:// carregada em memória"));
     assert!(html.contains("data-action=\"credential-qr-clear\""));
-    app.set_qr_totp_error("BarcodeDetector indisponível; cole manualmente.");
+    app.set_qr_totp_error("Não foi possível ler o QR; cole manualmente.");
     let html_err = render_app(&app);
-    assert!(html_err.contains("BarcodeDetector indisponível"));
+    assert!(html_err.contains("Não foi possível ler o QR"));
 }
 
 #[test]

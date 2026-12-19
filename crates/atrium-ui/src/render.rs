@@ -17,11 +17,12 @@ use crate::api::{
 use crate::model::{
     format_brl, format_date_br, month_name_pt, ContactRole, Priority, TaskStatus, Treatment,
 };
+use crate::qr::render_qr_svg;
 use crate::state::{
     AccountTab, AdminGate, App, AuthMode, CalcMemorialState, CalcRunState, CnisImportState,
-    CredentialAuditState, CredentialsState, DataSource, DiagnoseState, GlobalSearchState,
-    IntegrationsTab, LoadState, ProcessesTab, PublicationFilter, PublicationsTab, QrInspectState,
-    RemoteListState, Screen, TaskViewMode, Theme,
+    CredentialAuditState, CredentialsState, CredentialsTab, DataSource, DiagnoseState,
+    GlobalSearchState, IntegrationsTab, LoadState, ProcessesTab, PublicationFilter,
+    PublicationsTab, QrInspectState, RemoteListState, Screen, TaskViewMode, Theme,
 };
 
 pub use crate::model::{parse_calc_form, parse_percent_hundredths, parse_reais_to_cents};
@@ -2721,19 +2722,9 @@ fn auth_form(app: &App) -> String {
                 "text",
                 "one-time-code",
                 Some(
-                    "Digite o código gerado pelo aplicativo autenticador a partir do segredo \
-                     exibido acima. Se o desafio expirar, recomece o cadastro.",
+                    "Digite o código de 6 dígitos gerado pelo aplicativo autenticador, ou clique \
+                     em “Continuar sem 2FA” abaixo para ativar depois.",
                 ),
-            ));
-            fields.push_str(&format!(
-                "<label class=\"field-check\"><input type=\"checkbox\" id=\"auth-skip-mfa\" \
-                 data-input=\"auth-skip-mfa\"{checked}> Concluir sem ativar segundo fator \
-                 (<code>skipMfa: true</code>)</label>",
-                checked = if app.auth_form.skip_mfa {
-                    " checked"
-                } else {
-                    ""
-                },
             ));
         }
         AuthMode::Forgot => {
@@ -2820,8 +2811,8 @@ fn auth_form(app: &App) -> String {
         AuthMode::InviteAccept => "Aceitar convite",
     };
     let secondary_action = if mode == AuthMode::SetupVerify {
-        "<button type=\"button\" class=\"button button-secondary\" \
-         data-action=\"setup-skip-mfa\">Concluir sem MFA</button>"
+        "<button type=\"button\" id=\"setup-skip-mfa\" class=\"button button-secondary\" \
+         data-action=\"setup-skip-mfa\">Continuar sem 2FA</button>"
     } else {
         ""
     };
@@ -2876,19 +2867,46 @@ fn setup_challenge_panel(app: &App) -> String {
             escape_html(&challenge.otpauth_url)
         )
     };
-    let qr = match challenge
-        .qr_data_url
-        .as_deref()
-        .and_then(crate::api::sanitize_qr_data_url)
-    {
-        Some(qr) => format!(
-            "<div class=\"credential-qr\"><img src=\"{}\" \
-             alt=\"QR do autenticador para o desafio de configuração\" width=\"220\" height=\"220\">\
-             </div>",
-            escape_html(&qr)
-        ),
-        None => String::new(),
+    let otpauth_trimmed = challenge.otpauth_url.trim();
+    let qr_svg = if otpauth_trimmed.is_empty() {
+        None
+    } else {
+        render_qr_svg(otpauth_trimmed).ok()
     };
+    let qr = if let Some(svg) = qr_svg {
+        format!(
+            "<div class=\"credential-qr setup-qr-box\" id=\"setup-qr-svg-wrap\">\
+             {svg}\
+             <p class=\"field-hint\">Escaneie este QR Code com seu aplicativo autenticador \
+             (Google Authenticator, Authy, 1Password ou compatível).</p>\
+             </div>"
+        )
+    } else {
+        match challenge
+            .qr_data_url
+            .as_deref()
+            .and_then(crate::api::sanitize_qr_data_url)
+        {
+            Some(qr) => format!(
+                "<div class=\"credential-qr setup-qr-box\"><img src=\"{}\" \
+                 alt=\"QR do autenticador para o desafio de configuração\" width=\"220\" height=\"220\">\
+                 </div>",
+                escape_html(&qr)
+            ),
+            None => String::new(),
+        }
+    };
+    let manual_details =
+        if !challenge.manual_secret.trim().is_empty() || !otpauth_trimmed.is_empty() {
+            format!(
+                "<details class=\"setup-manual-details\">\
+             <summary>Não consegue ler o QR? Mostrar chave manual e URI</summary>\
+             <div class=\"setup-manual-body\">{secret}{uri}</div>\
+             </details>"
+            )
+        } else {
+            String::new()
+        };
     let expiry = match challenge.expires_label() {
         Some(label) => format!("<p class=\"record-meta\">{}</p>", escape_html(&label)),
         None => "<p class=\"record-meta\">O servidor não informou a validade deste desafio.</p>"
@@ -2897,14 +2915,13 @@ fn setup_challenge_panel(app: &App) -> String {
     format!(
         "<section class=\"card auth-challenge\" aria-labelledby=\"setup-challenge-title\">\
          <h3 id=\"setup-challenge-title\">Desafio de configuração em duas etapas</h3>\
-         <p class=\"record-meta\">Adicione a conta ao autenticador usando o segredo ou a URI \
-         abaixo, informe o código de 6 dígitos (ou conclua sem MFA). O segredo é exibido uma \
-         única vez; o setupToken, o segredo e o código ficam apenas em memória.</p>\
-         {preview}{secret}{uri}{qr}{expiry}",
+         <p class=\"record-meta\">Escaneie o QR Code no aplicativo autenticador e informe o código \
+         de 6 dígitos abaixo, ou clique em <strong>Continuar sem 2FA</strong> para concluir em um \
+         clique. O setupToken, o segredo e o código ficam apenas em memória.</p>\
+         {preview}{qr}{manual_details}{expiry}",
         preview = preview,
-        secret = secret,
-        uri = uri,
         qr = qr,
+        manual_details = manual_details,
         expiry = expiry,
     )
 }
@@ -3395,6 +3412,36 @@ fn access(app: &App) -> String {
 // Credenciais judiciais (administrativo)
 // ---------------------------------------------------------------------------
 
+fn credentials_tabs_bar(app: &App) -> String {
+    let tab_btn = |tab: CredentialsTab, label: &str| {
+        let active = app.credentials_tab == tab;
+        format!(
+            "<button type=\"button\" id=\"credentials-tab-{key}\" class=\"segmented-button{cls}\" \
+             data-action=\"open-credentials-tab\" data-value=\"{key}\" aria-pressed=\"{active}\">\
+             {label}</button>",
+            key = tab.key(),
+            cls = if active { " is-active" } else { "" },
+            label = escape_html(label),
+        )
+    };
+    format!(
+        "<div class=\"toolbar\"><div class=\"segmented\" role=\"group\" \
+         aria-label=\"Seções de credenciais judiciais\">{a}{b}{c}{d}</div></div>",
+        a = tab_btn(CredentialsTab::Vault, "Cofre"),
+        b = tab_btn(CredentialsTab::Create, "Novo Cadastro"),
+        c = tab_btn(CredentialsTab::Diagnose, "Diagnóstico"),
+        d = tab_btn(CredentialsTab::Audit, "Auditoria"),
+    )
+}
+
+fn credential_invalid_message<'a>(app: &'a App, field_id: &str) -> Option<&'a str> {
+    if app.credential_invalid_field == Some(field_id) {
+        app.credential_error.as_deref()
+    } else {
+        None
+    }
+}
+
 fn credential_field(
     id: &str,
     label: &str,
@@ -3402,6 +3449,7 @@ fn credential_field(
     value: &str,
     autocomplete: &str,
     hint: Option<&str>,
+    invalid_msg: Option<&str>,
 ) -> String {
     let hint_html = match hint {
         Some(hint) => format!(
@@ -3410,16 +3458,40 @@ fn credential_field(
         ),
         None => String::new(),
     };
-    let described = if hint.is_some() {
-        format!(" aria-describedby=\"{id}-hint\"")
-    } else {
+    let error_html = match invalid_msg {
+        Some(msg) => format!(
+            "<p class=\"field-error\" id=\"{id}-error\" role=\"alert\">{}</p>",
+            escape_html(msg)
+        ),
+        None => String::new(),
+    };
+    let mut described_ids = Vec::new();
+    if invalid_msg.is_some() {
+        described_ids.push(format!("{id}-error"));
+    }
+    if hint.is_some() {
+        described_ids.push(format!("{id}-hint"));
+    }
+    let described = if described_ids.is_empty() {
         String::new()
+    } else {
+        format!(" aria-describedby=\"{}\"", described_ids.join(" "))
+    };
+    let (wrap_cls, input_cls, invalid_attr) = if invalid_msg.is_some() {
+        (
+            "field is-invalid",
+            " class=\"is-invalid\"",
+            " aria-invalid=\"true\"",
+        )
+    } else {
+        ("field", "", "")
     };
     format!(
-        "<div class=\"field\"><label for=\"{id}\">{label}</label>\
+        "<div class=\"{wrap_cls}\" id=\"{id}-wrap\"><label for=\"{id}\">{label}</label>\
          <input id=\"{id}\" name=\"{name}\" type=\"{input_type}\" data-input=\"{id}\" \
-         value=\"{value}\" autocomplete=\"{autocomplete}\" spellcheck=\"false\"{described}>\
-         {hint_html}</div>",
+         value=\"{value}\" autocomplete=\"{autocomplete}\" spellcheck=\"false\"\
+         {input_cls}{invalid_attr}{described}>\
+         {error_html}{hint_html}</div>",
         label = escape_html(label),
         value = escape_html(value),
         name = escape_html(id.trim_start_matches("credential-")),
@@ -3441,17 +3513,58 @@ fn portal_label(portal: &str) -> &'static str {
 fn credential_form(app: &App) -> String {
     let gate = app.admin_gate();
     let is_preview = gate == AdminGate::DemoPreview;
+    let pfx_invalid = credential_invalid_message(app, "credential-pfx");
+    let portal_invalid = credential_invalid_message(app, "credential-portal");
+    let password_invalid = credential_invalid_message(app, "credential-password");
+    let totp_invalid = credential_invalid_message(app, "credential-totp");
+
     let pfx_status = if app.credential_draft.pfx_file_name.is_empty() {
-        "Nenhum arquivo selecionado.".to_string()
+        "<p id=\"credential-pfx-status\" class=\"field-hint\" role=\"status\">\
+         Nenhum arquivo .pfx/.p12 carregado.</p>"
+            .to_string()
     } else {
+        let size_meta = app
+            .credential_pfx_size_bytes
+            .map(|bytes| {
+                format!(
+                    " · <span class=\"tabular\">{}</span>",
+                    escape_html(&format_file_size(bytes as u64))
+                )
+            })
+            .unwrap_or_default();
         format!(
-            "Arquivo lido localmente: {}. O conteúdo não é exibido.",
-            app.credential_draft.pfx_file_name
+            "<div id=\"credential-pfx-status\" class=\"pfx-loaded-badge\" role=\"status\">\
+             <span class=\"badge is-ok\">Certificado A1 carregado em memória</span>\
+             <span class=\"pfx-file-meta\"><strong>{name}</strong>{size_meta}</span>\
+             <button type=\"button\" id=\"credential-pfx-clear\" \
+             class=\"button button-ghost button-small\" \
+             data-action=\"credential-pfx-clear\">Remover / trocar .pfx</button>\
+             </div>",
+            name = escape_html(&app.credential_draft.pfx_file_name),
         )
     };
+    let portal_error_html = portal_invalid
+        .map(|msg| {
+            format!(
+                "<p class=\"field-error\" id=\"credential-portal-error\" role=\"alert\">{}</p>",
+                escape_html(msg)
+            )
+        })
+        .unwrap_or_default();
+    let (portal_wrap_cls, portal_cls, portal_invalid_attr) = if portal_invalid.is_some() {
+        (
+            "field is-invalid",
+            " class=\"is-invalid\"",
+            " aria-invalid=\"true\" aria-describedby=\"credential-portal-error\"",
+        )
+    } else {
+        ("field", "", "")
+    };
     let portal_field = format!(
-        "<div class=\"field\"><label for=\"credential-portal\">Portal/fonte</label>\
-         <select id=\"credential-portal\" data-change=\"credential-portal\">{options}</select>\
+        "<div class=\"{portal_wrap_cls}\" id=\"credential-portal-wrap\">\
+         <label for=\"credential-portal\">Portal/fonte</label>\
+         <select id=\"credential-portal\" data-change=\"credential-portal\"{portal_cls}{portal_invalid_attr}>{options}</select>\
+         {portal_error_html}\
          <p class=\"field-hint\">Portais aceitos: tjrs, eproc, pje e domicilio.</p></div>",
         options = CREDENTIAL_PORTALS
             .iter()
@@ -3466,30 +3579,123 @@ fn credential_form(app: &App) -> String {
             ))
             .collect::<String>(),
     );
+    let pfx_error_html = pfx_invalid
+        .map(|msg| {
+            format!(
+                "<p class=\"field-error\" id=\"credential-pfx-error\" role=\"alert\">{}</p>",
+                escape_html(msg)
+            )
+        })
+        .unwrap_or_default();
+    let (pfx_wrap_cls, pfx_cls, pfx_invalid_attr) = if pfx_invalid.is_some() {
+        (
+            "field is-invalid",
+            " class=\"is-invalid\"",
+            " aria-invalid=\"true\" aria-describedby=\"credential-pfx-error credential-pfx-hint\"",
+        )
+    } else {
+        ("field", "", " aria-describedby=\"credential-pfx-hint\"")
+    };
+    let pfx_file_wrap_cls = if pfx_invalid.is_some() {
+        "field is-invalid"
+    } else {
+        "field"
+    };
+    let password_error_html = password_invalid
+        .map(|msg| {
+            format!(
+                "<p class=\"field-error\" id=\"credential-password-error\" role=\"alert\">{}</p>",
+                escape_html(msg)
+            )
+        })
+        .unwrap_or_default();
+    let (password_wrap_cls, password_cls, password_invalid_attr) = if password_invalid.is_some() {
+        (
+            "field is-invalid",
+            " class=\"is-invalid\"",
+            " aria-invalid=\"true\" aria-describedby=\"credential-password-error\"",
+        )
+    } else {
+        ("field", "", "")
+    };
+    let totp_error_html = totp_invalid
+        .map(|msg| {
+            format!(
+                "<p class=\"field-error\" id=\"credential-totp-error\" role=\"alert\">{}</p>",
+                escape_html(msg)
+            )
+        })
+        .unwrap_or_default();
+    let (totp_wrap_cls, totp_cls, totp_invalid_attr) = if totp_invalid.is_some() {
+        (
+            "field is-invalid",
+            " class=\"is-invalid\"",
+            " aria-invalid=\"true\" aria-describedby=\"credential-totp-error credential-totp-hint\"",
+        )
+    } else {
+        ("field", "", " aria-describedby=\"credential-totp-hint\"")
+    };
+    let submit_error_html = app
+        .credential_error
+        .as_deref()
+        .map(|msg| {
+            format!(
+                "<p class=\"banner is-error credential-submit-error\" id=\"credential-submit-error\" \
+                 role=\"alert\">{}</p>",
+                escape_html(msg)
+            )
+        })
+        .unwrap_or_default();
+
     format!(
         "<form class=\"card credential-form\" data-form=\"credential\" novalidate>\
-         <h2>Cadastrar credencial judicial</h2>\
-         <p class=\"muted\">Somente dados sintéticos nesta demonstração. Use um PFX de teste e um \
-         segredo TOTP de teste; nunca informe certificado, senha ou QR reais.</p>\
+         <h2>Novo cadastro de credencial judicial</h2>\
+         <p class=\"muted\">Preencha as etapas abaixo. Somente dados sintéticos nesta demonstração; \
+         use PFX e segredo TOTP de teste.</p>\
          {preview}\
+         <fieldset class=\"cred-step\"><legend>1. Identificação, portal e OAB</legend>\
+         <div class=\"form-grid\">{label}{portal}{holder}{oab}{uf}</div>\
+         </fieldset>\
+         <fieldset class=\"cred-step\"><legend>2. Certificado A1 (.pfx / .p12) e senha</legend>\
          <div class=\"form-grid\">\
-         {label}{portal}{holder}{oab}{uf}\
-         <div class=\"field\"><label for=\"credential-pfx-file\">Certificado A1/PFX (arquivo)</label>\
+         <div class=\"{pfx_file_wrap_cls}\" id=\"credential-pfx-file-wrap\">\
+         <label for=\"credential-pfx-file\">Certificado A1/PFX (arquivo)</label>\
          <input id=\"credential-pfx-file\" name=\"pfx-file\" type=\"file\" accept=\".pfx,.p12\" \
-         data-file=\"credential-pfx\"><p id=\"credential-pfx-status\" class=\"field-hint\" role=\"status\">{pfx_status}</p></div>\
-         <div class=\"field\"><label for=\"credential-pfx\">ou cole o PFX em base64</label>\
+         data-file=\"credential-pfx\">\
+         <p class=\"field-hint\">O arquivo fica carregado apenas em memória até o envio ou limpeza.</p>\
+         {pfx_status}</div>\
+         <div class=\"{pfx_wrap_cls}\" id=\"credential-pfx-wrap\">\
+         <label for=\"credential-pfx\">ou cole o PFX em base64</label>\
          <textarea id=\"credential-pfx\" name=\"pfx\" rows=\"3\" data-input=\"credential-pfx\" \
-         autocomplete=\"off\" spellcheck=\"false\" \
-         aria-describedby=\"credential-pfx-hint\"></textarea>\
+         autocomplete=\"off\" spellcheck=\"false\"{pfx_cls}{pfx_invalid_attr}></textarea>\
+         {pfx_error_html}\
          <p class=\"field-hint\" id=\"credential-pfx-hint\">O valor é lido no envio e limpo da tela; \
          nunca é exibido de volta.</p></div>\
-         <div class=\"field\"><label for=\"credential-password\">Senha do certificado</label>\
+         <div class=\"{password_wrap_cls}\" id=\"credential-password-wrap\">\
+         <label for=\"credential-password\">Senha do certificado</label>\
          <input id=\"credential-password\" name=\"password\" type=\"password\" \
-         data-input=\"credential-password\" value=\"\" autocomplete=\"new-password\">\
+         data-input=\"credential-password\" value=\"\" autocomplete=\"new-password\"\
+         {password_cls}{password_invalid_attr}>\
+         {password_error_html}\
          <p class=\"field-hint\">Enviada apenas no corpo da requisição; nunca é registrada.</p></div>\
-         <div class=\"field\"><label for=\"credential-totp\">Segredo TOTP ou URI otpauth (cole o conteúdo do QR)</label>\
+         </div></fieldset>\
+         <fieldset class=\"cred-step\"><legend>3. Segundo fator TOTP (QR Code ou URI)</legend>\
+         <div class=\"form-grid\">\
+         <div class=\"field\"><label for=\"credential-qr-file\">Ler imagem QR TOTP (PNG/JPEG/WebP, local no navegador)</label>\
+         <input id=\"credential-qr-file\" name=\"qr-image\" type=\"file\" \
+         accept=\"image/png,image/jpeg,image/webp\" data-file=\"credential-qr-image\">\
+         <div id=\"credential-qr-paste\" class=\"qr-paste-zone\" tabindex=\"0\" \
+         data-paste=\"credential-qr-image\" role=\"region\" aria-label=\"Área para colar imagem QR TOTP\">\
+         Selecione um arquivo acima ou cole aqui (Ctrl+V) uma imagem PNG/JPEG/WebP do QR code. \
+         A leitura é feita 100% localmente em WebAssembly (funciona em Chrome, Edge, Firefox e Safari, \
+         sem enviar a imagem ao servidor).</div>\
+         {qr_read_status}\
+         </div>\
+         <div class=\"{totp_wrap_cls}\" id=\"credential-totp-wrap\">\
+         <label for=\"credential-totp\">Segredo TOTP ou URI otpauth (cole o conteúdo do QR)</label>\
          <textarea id=\"credential-totp\" name=\"totp\" rows=\"3\" data-input=\"credential-totp\" \
-         autocomplete=\"off\" spellcheck=\"false\" aria-describedby=\"credential-totp-hint\"></textarea>\
+         autocomplete=\"off\" spellcheck=\"false\"{totp_cls}{totp_invalid_attr}></textarea>\
+         {totp_error_html}\
          <p class=\"field-hint\" id=\"credential-totp-hint\">Ex.: otpauth://totp/TJRS?secret=..., \
          otpauth-migration://offline?data=... ou o segredo base32. O valor não é reexibido.</p>\
          <div class=\"button-row qr-action-row\">\
@@ -3499,21 +3705,15 @@ fn credential_form(app: &App) -> String {
              data-action=\"credential-qr-clear\">Limpar</button>\
          </div>\
          <div id=\"credential-qr-inspect-result\">{qr_inspect_html}</div></div>\
-         <div class=\"field\"><label for=\"credential-qr-file\">Ler imagem QR TOTP (PNG/JPEG/WebP, local no navegador)</label>\
-         <input id=\"credential-qr-file\" name=\"qr-image\" type=\"file\" \
-         accept=\"image/png,image/jpeg,image/webp\" data-file=\"credential-qr-image\">\
-         <div id=\"credential-qr-paste\" class=\"qr-paste-zone\" tabindex=\"0\" \
-         data-paste=\"credential-qr-image\" role=\"region\" aria-label=\"Área para colar imagem QR TOTP\">\
-         Selecione um arquivo acima ou cole aqui (Ctrl+V) uma imagem PNG/JPEG/WebP do QR code. \
-         A leitura usa apenas <code>BarcodeDetector</code> local do navegador (sem dependências externas).</div>\
-         {qr_read_status}\
-         </div>\
-         </div>\
+         </div></fieldset>\
          <div class=\"banner is-warning\" role=\"note\"><span><strong>Aviso de segurança.</strong> \
          Certificado, senha e segredo TOTP são enviados por HTTPS ao backend, que é a autoridade do \
          cofre. Esta interface não os grava no navegador nem em log. Campos são limpos após o envio.</span></div>\
+         {submit_error_html}\
          <div class=\"button-row\"><button type=\"submit\" class=\"button button-primary\" \
          data-action=\"credential-submit\">{icon} Cadastrar no cofre</button>\
+         <button type=\"button\" class=\"button button-ghost\" \
+         data-action=\"open-credentials-tab\" data-value=\"vault\">Voltar ao cofre</button>\
          {busy}</div></form>",
         preview = if is_preview {
             "<p class=\"banner is-warning\" role=\"status\">Pré-visualização sem sessão: entre como \
@@ -3528,6 +3728,7 @@ fn credential_form(app: &App) -> String {
             &app.credential_draft.label,
             "off",
             Some("Ex.: TJRS 1º grau."),
+            credential_invalid_message(app, "credential-label"),
         ),
         portal = portal_field,
         holder = credential_field(
@@ -3537,6 +3738,7 @@ fn credential_form(app: &App) -> String {
             &app.credential_draft.holder_name,
             "off",
             Some("Nome da pessoa titular do certificado."),
+            credential_invalid_message(app, "credential-holder-name"),
         ),
         oab = credential_field(
             "credential-oab",
@@ -3545,6 +3747,7 @@ fn credential_form(app: &App) -> String {
             &app.credential_draft.oab,
             "off",
             None,
+            credential_invalid_message(app, "credential-oab"),
         ),
         uf = credential_field(
             "credential-oab-uf",
@@ -3553,8 +3756,8 @@ fn credential_form(app: &App) -> String {
             &app.credential_draft.oab_uf,
             "off",
             Some("Ex.: RS."),
+            credential_invalid_message(app, "credential-oab-uf"),
         ),
-        pfx_status = escape_html(&pfx_status),
         qr_read_status = if let Some(err) = &app.credential_qr_error {
             format!(
                 "<p id=\"credential-qr-status\" class=\"banner is-warning\" role=\"status\">{}</p>",
@@ -3799,7 +4002,7 @@ fn credential_feedback(app: &App) -> String {
     let mut html = String::new();
     if let Some(error) = &app.credential_error {
         html.push_str(&format!(
-            "<p class=\"banner is-error\" role=\"alert\">{}</p>",
+            "<p id=\"credential-feedback-error\" class=\"banner is-error\" role=\"alert\">{}</p>",
             escape_html(error)
         ));
     }
@@ -3975,7 +4178,10 @@ fn credential_list(app: &App) -> String {
          <p class=\"muted\">Metadados públicos apenas (rótulo, portal, OAB e fatores). O servidor \
          nunca devolve senha, PFX, segredo TOTP ou QR nesta listagem.</p>\
          {items_html}\
-         <div class=\"button-row\"><button type=\"button\" id=\"credentials-refresh\" \
+         <div class=\"button-row\">\
+         <button type=\"button\" id=\"credentials-go-create\" class=\"button button-primary\" \
+         data-action=\"open-credentials-tab\" data-value=\"create\">+ Nova credencial</button>\
+         <button type=\"button\" id=\"credentials-refresh\" \
          class=\"button button-secondary\" data-action=\"credentials-refresh\">{icon} Consultar \
          cofre</button></div></section>",
         icon = icon("refresh"),
@@ -4107,14 +4313,55 @@ fn collector_diagnose_panel(app: &App) -> String {
     }
     let running = matches!(app.diagnose_state, DiagnoseState::Running);
     let disabled = if running { " disabled" } else { "" };
+    let dry_selected_cls = if draft.dry_run { " is-selected" } else { "" };
+    let live_selected_cls = if !draft.dry_run { " is-selected" } else { "" };
+    let dry_checked = if draft.dry_run { " checked" } else { "" };
+    let live_checked = if !draft.dry_run { " checked" } else { "" };
+    let submit_label = if draft.dry_run {
+        "Executar simulação local"
+    } else {
+        "Executar diagnóstico ao vivo (somente leitura)"
+    };
+    let mode_summary = if draft.dry_run {
+        "<p id=\"diagnose-mode-summary\" class=\"banner is-notice\" role=\"status\">\
+         <strong>Modo selecionado: Simulação local (<code>dryRun: true</code>).</strong> \
+         Valida A1, TOTP e parâmetros localmente, sem conectar ao tribunal.</p>"
+    } else {
+        "<p id=\"diagnose-mode-summary\" class=\"banner is-warning\" role=\"status\">\
+         <strong>Modo selecionado: Diagnóstico ao vivo (somente leitura).</strong> \
+         Conecta ao portal oficial (TJRS/DJEN/DataJud) somente para leitura, sem ciência ou peticionamento.</p>"
+    };
     format!(
         "<section class=\"card diagnose-panel\" aria-labelledby=\"diagnose-title\">\
          <h2 id=\"diagnose-title\">Diagnóstico somente leitura dos coletores</h2>\
-         <p class=\"muted\">Testa conectividade e leitura via \
+         <p class=\"muted\">Testa parâmetros ou conectividade somente leitura via \
          <code>POST /api/judicial/collectors/diagnose</code> com <code>X-CSRF-Token</code>. \
          <code>accessKey</code> e <code>totpCode</code> ficam somente em memória e nunca são \
          gravados no navegador.</p>{preview}\
          <form class=\"diagnose-form\" data-form=\"collector-diagnose\" novalidate>\
+         <fieldset class=\"diagnose-mode-fieldset\">\
+           <legend>Modo de execução</legend>\
+           <div class=\"diagnose-mode-grid\">\
+             <label class=\"diagnose-mode-card{dry_selected_cls}\" for=\"diagnose-mode-dry-run\">\
+               <input type=\"radio\" id=\"diagnose-mode-dry-run\" name=\"diagnose-mode\" \
+                 value=\"dry-run\" data-change=\"diagnose-mode\"{dry_checked}>\
+               <span class=\"diagnose-mode-body\">\
+                 <span class=\"diagnose-mode-head\"><strong>Simulação local (<code>dryRun: true</code>)</strong>\
+                 <span class=\"badge is-info\">Sem rede externa</span></span>\
+                 <span class=\"field-hint\">Valida A1/TOTP/parâmetros localmente, sem conectar ao tribunal.</span>\
+               </span>\
+             </label>\
+             <label class=\"diagnose-mode-card{live_selected_cls}\" for=\"diagnose-mode-live\">\
+               <input type=\"radio\" id=\"diagnose-mode-live\" name=\"diagnose-mode\" \
+                 value=\"live\" data-change=\"diagnose-mode\"{live_checked}>\
+               <span class=\"diagnose-mode-body\">\
+                 <span class=\"diagnose-mode-head\"><strong>Diagnóstico ao vivo (somente leitura)</strong>\
+                 <span class=\"badge is-warn\">Somente leitura ao vivo</span></span>\
+                 <span class=\"field-hint\">Conecta ao portal oficial (TJRS/DJEN/DataJud) somente para leitura, sem ciência ou peticionamento.</span>\
+               </span>\
+             </label>\
+           </div>\
+         </fieldset>\
          <div class=\"form-grid\">\
            <div class=\"field\"><label for=\"diagnose-portal\">Portal/fonte</label>\
              <select id=\"diagnose-portal\" name=\"portal\" data-change=\"diagnose-portal\">\
@@ -4137,13 +4384,11 @@ fn collector_diagnose_panel(app: &App) -> String {
            <div class=\"field\"><label for=\"diagnose-totp-code\">Código TOTP (opcional, 6 dígitos)</label>\
              <input id=\"diagnose-totp-code\" name=\"totp-code\" type=\"text\" \
              inputmode=\"numeric\" value=\"\" autocomplete=\"one-time-code\"></div>\
-           <label class=\"field-check\"><input type=\"checkbox\" id=\"diagnose-dry-run\" \
-             name=\"dry-run\" data-input=\"diagnose-dry-run\"{dry_checked}> Executar em modo \
-             simulação (<code>dryRun: true</code>)</label>\
          </div>\
+         {mode_summary}\
          <div class=\"button-row\"><button type=\"submit\" id=\"diagnose-submit\" \
-         class=\"button button-secondary\" data-action=\"diagnose-submit\"{disabled}>\
-         Executar diagnóstico</button></div></form>{result}</section>",
+         class=\"button button-primary\" data-action=\"diagnose-submit\"{disabled}>\
+         {submit_label}</button></div></form>{result}</section>",
         preview = if is_preview {
             "<p class=\"banner is-warning\" role=\"status\">Pré-visualização sem sessão: entre como \
              administrador para executar o diagnóstico no servidor.</p>"
@@ -4153,7 +4398,6 @@ fn collector_diagnose_panel(app: &App) -> String {
         oab = escape_html(&draft.oab_number),
         uf = escape_html(&draft.oab_uf),
         cnj = escape_html(&draft.cnj),
-        dry_checked = if draft.dry_run { " checked" } else { "" },
         result = diagnose_result_panel(app),
     )
 }
@@ -4186,13 +4430,16 @@ fn credentials(app: &App) -> String {
         }
         AdminGate::Allowed => {}
     }
+    html.push_str(&credentials_tabs_bar(app));
     html.push_str(&credential_feedback(app));
-    html.push_str(&credential_form(app));
-    html.push_str(&credential_list(app));
-    html.push_str(&collector_diagnose_panel(app));
-    html.push_str(&credential_audit_panel(app));
+    match app.credentials_tab {
+        CredentialsTab::Vault => html.push_str(&credential_list(app)),
+        CredentialsTab::Create => html.push_str(&credential_form(app)),
+        CredentialsTab::Diagnose => html.push_str(&collector_diagnose_panel(app)),
+        CredentialsTab::Audit => html.push_str(&credential_audit_panel(app)),
+    }
     html.push_str(
-        "<section class=\"card\"><h2>Contrato de API usado</h2>\
+        "<details class=\"card contract-details\"><summary>Contrato de API usado</summary>\
          <ul class=\"plain-list\">\
          <li><code>GET /api/judicial/credentials</code> → metadados sem segredos \
          (<code>{id,label,portal,oab|oabNumber,oabUf,holderName?,hasPfx|hasCertificate,hasTotp,createdAt,updatedAt}</code>).</li>\
@@ -4208,7 +4455,7 @@ fn credentials(app: &App) -> String {
          <li>Toda mutação/diagnóstico exige <code>X-CSRF-Token</code> da sessão; 401/403/404/409/422/423/429 são \
          exibidos como falha, nunca como sucesso. Se o servidor ainda não tiver as rotas (404), \
          a tela informa que o módulo ainda não está habilitado neste servidor.</li>\
-         </ul></section>",
+         </ul></details>",
     );
     html
 }
@@ -4968,7 +5215,7 @@ mod tests {
             (Screen::Calculos, "data-form=\"calculation\""),
             (Screen::Integracoes, "API do ATRIUM"),
             (Screen::Acesso, "data-form=\"auth\""),
-            (Screen::Credenciais, "data-form=\"credential\""),
+            (Screen::Credenciais, "credentials-tab-vault"),
         ];
         for (screen, marker) in cases {
             let mut app = App::default();
@@ -5256,13 +5503,17 @@ mod tests {
         let html = render_app(&app);
         assert!(html.contains("data-mode=\"setup-verify\""));
         assert!(html.contains("Desafio de configuração em duas etapas"));
+        assert!(html.contains("id=\"setup-qr-svg-wrap\""));
+        assert!(html.contains("class=\"qr-svg\""));
+        assert!(html.contains("<details class=\"setup-manual-details\">"));
         assert!(html.contains("id=\"setup-manual-secret\""));
         assert!(html.contains("JBSWY3DPEHPK3PXP"));
         assert!(html.contains("otpauth://totp/ATRIUM:ana"));
-        assert!(html.contains("src=\"data:image/png;base64,QUJD\""));
         assert!(html.contains("2023-11-14T22:13:20Z"));
         assert!(html.contains("auth-setup-code"));
-        assert!(html.contains("auth-skip-mfa"));
+        assert!(!html.contains("id=\"auth-skip-mfa\""));
+        assert!(html.contains("id=\"setup-skip-mfa\""));
+        assert!(html.contains("Continuar sem 2FA"));
         assert!(html.contains("data-action=\"setup-skip-mfa\""));
         assert!(html.contains("data-action=\"setup-restart\""));
         assert!(!html.contains("SETUP-TOKEN-NAO-RENDERIZAR"));
@@ -5365,7 +5616,7 @@ mod tests {
     #[test]
     fn credenciais_negam_sem_papel_e_mostram_formulario_em_preview() {
         let mut app = App::default();
-        app.navigate(Screen::Credenciais);
+        app.open_credentials_tab(CredentialsTab::Create);
         let html = render_app(&app);
         assert!(html.contains("Pré-visualização"));
         assert!(html.contains("data-form=\"credential\""));
@@ -5414,7 +5665,7 @@ mod tests {
     fn campos_de_credencial_escapam_html_no_value() {
         let payload = "x\"><img src=x onerror=alert(1)><input value=\"";
         let mut app = App::default();
-        app.navigate(Screen::Credenciais);
+        app.open_credentials_tab(CredentialsTab::Create);
         app.credential_draft.label = payload.to_string();
         app.credential_draft.oab = payload.to_string();
         app.credential_draft.oab_uf = payload.to_string();

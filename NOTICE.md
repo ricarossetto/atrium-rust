@@ -119,6 +119,20 @@ workspace (`atrium-calculos` em `atrium-server`; `atrium-security` e
 suporte BER PKCS#12 RFC 7292 (`crates/atrium-judicial/src/a1.rs`) são próprias
 em pure Rust.
 
+A entrega **Item 99** (`atrium-ui` — leitor QR pure-Rust/WASM e QR SVG no
+setup 2FA) adicionou apenas pacotes pure-Rust do registro crates.io em
+`crates/atrium-ui` (conferidos contra `Cargo.lock` e `cargo tree -p atrium-ui`,
+sem crate `image`, sem `rayon` e sem dependências C):
+
+- `qrcodegen` (`1.8.0`, MIT, zero dependências, `#![forbid(unsafe_code)]`) —
+  geração SVG inline do QR Code no setup 2FA.
+- `rqrr` (`0.11.0`, `(MIT OR Apache-2.0) AND ISC`, compilado com
+  `default-features = false`, sem a feature `img`/`image`) — decodificação local
+  de QR Code em host e `wasm32-unknown-unknown`. Transitivas ativas: `g2p`
+  (`1.2.2`, MIT/Apache-2.0), `g2gen` (`1.2.2`, MIT/Apache-2.0, proc-macro),
+  `g2poly` (`1.2.2`, MIT/Apache-2.0), `lru` (`0.18.5`, MIT) e `foldhash`
+  (`0.2.0`, Zlib, via `hashbrown` `0.17.2`).
+
 Na árvore normal Linux (`cargo tree --workspace --locked -e normal --target
 x86_64-unknown-linux-gnu`), não há presença ativa de `cc`, `ring`,
 `aws-lc-sys`, `openssl-sys`, `rayon`, `rayon-core`, `crossbeam-deque`,

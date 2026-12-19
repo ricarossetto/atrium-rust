@@ -13,8 +13,10 @@ workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-# Dependências do cliente HTTP/JSON (puras, sem compilador C).
+# Dependências do cliente HTTP/JSON e QR Code (puras, sem compilador C).
 [dependencies]
+qrcodegen = "1.8"
+rqrr = { version = "0.11", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
@@ -31,6 +33,11 @@ web-sys = { version = "0.3", features = [
     "Window",
     "Element",
     "HtmlElement",
+    "HtmlCanvasElement",
+    "HtmlImageElement",
+    "CanvasRenderingContext2d",
+    "ImageBitmap",
+    "ImageData",
     "Event",
     "EventTarget",
     "KeyboardEvent",

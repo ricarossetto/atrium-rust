@@ -24,14 +24,14 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    Document, Element, Event, Headers, HtmlElement, HtmlInputElement, HtmlSelectElement,
-    HtmlTextAreaElement, Request, RequestCache, RequestCredentials, RequestInit, RequestMode,
-    Response, Window,
+    CanvasRenderingContext2d, Document, Element, Event, Headers, HtmlCanvasElement, HtmlElement,
+    HtmlImageElement, HtmlInputElement, HtmlSelectElement, HtmlTextAreaElement, ImageBitmap,
+    Request, RequestCache, RequestCredentials, RequestInit, RequestMode, Response, Window,
 };
 
 use crate::api::{
     admin_invite_delete_path, admin_user_role_path, admin_user_status_path,
-    build_credential_payload, build_diagnose_request, classify_cnis_file_name,
+    build_credential_payload_detailed, build_diagnose_request, classify_cnis_file_name,
     communications_list_path, credential_delete_path, credential_totp_verify_path,
     credentials_audit_path, document_delete_path, documents_list_path, encode_base64, error_code,
     extract_totp_from_qr_payload, format_invite_accept_error, global_search_path,
@@ -70,15 +70,16 @@ use crate::api::{
     SYSTEM_BACKUPS_PATH, SYSTEM_BACKUPS_RESTORE_PATH, WORKSPACES_PATH,
 };
 use crate::model::{Priority, Treatment};
+use crate::qr::decode_qr_from_rgba_scrubbing;
 use crate::render::{
     parse_auth_mode, parse_contact_role, parse_priority, parse_publication_filter,
     parse_screen_key, parse_task_mode, parse_task_status, parse_treatment, render_app,
 };
 use crate::state::{
-    format_deep_link_query, parse_deep_link, AccountTab, AdminGate, App, AuthMode,
-    CalcMemorialState, CredentialsState, DataSource, IntegrationsTab, ProcessesTab,
-    PublicationsTab, QrInspectState, RemoteListState, Screen, StateSaveRequestPlan, TaskViewMode,
-    Theme,
+    format_deep_link_query_full, parse_deep_link, AccountTab, AdminGate, App, AuthMode,
+    CalcMemorialState, CredentialAuditState, CredentialsState, CredentialsTab, DataSource,
+    IntegrationsTab, ProcessesTab, PublicationsTab, QrInspectState, RemoteListState, Screen,
+    StateSaveRequestPlan, TaskViewMode, Theme,
 };
 
 type EventListener = Closure<dyn Fn(Event)>;
@@ -91,7 +92,7 @@ thread_local! {
     static PENDING_PFX: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
     /// Arquivo CNIS lido em memória: (nome, formato, base64). Limpo após envio/logout.
     static PENDING_CNIS_FILE: RefCell<Option<(String, String, String)>> = const { RefCell::new(None) };
-    /// Segredo/URI TOTP decodificado localmente via BarcodeDetector. Apenas memória.
+    /// Segredo/URI TOTP decodificado localmente em pure-Rust/WASM (`rqrr`). Apenas memória.
     static PENDING_QR_TOTP: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Documento selecionado para envio cifrado: (nome, mime, base64). Apenas memória.
     static PENDING_DOCUMENT: RefCell<Option<(String, String, String)>> = const { RefCell::new(None) };
@@ -317,10 +318,59 @@ fn read_location_search() -> Option<String> {
     read_location_prop("search")
 }
 
+fn focus_and_scroll_invalid_field(field_id: Option<&str>) {
+    let Some(doc) = document() else { return };
+    let target = field_id
+        .and_then(|id| doc.get_element_by_id(id))
+        .or_else(|| doc.get_element_by_id("credential-submit-error"))
+        .or_else(|| doc.get_element_by_id("credential-feedback-error"));
+    if let Some(el) = target {
+        el.scroll_into_view();
+        focus_element(&el);
+    }
+}
+
+fn clear_credential_invalid_dom(field_id: &str) {
+    let Some(doc) = document() else { return };
+    if let Some(el) = doc.get_element_by_id(field_id) {
+        let _ = el.remove_attribute("aria-invalid");
+        let _ = el.remove_attribute("class");
+        if field_id == "credential-pfx" {
+            let _ = el.set_attribute("aria-describedby", "credential-pfx-hint");
+        } else if field_id == "credential-totp" {
+            let _ = el.set_attribute("aria-describedby", "credential-totp-hint");
+        } else if field_id == "credential-label"
+            || field_id == "credential-holder-name"
+            || field_id == "credential-oab-uf"
+        {
+            let hint_id = format!("{field_id}-hint");
+            let _ = el.set_attribute("aria-describedby", &hint_id);
+        } else {
+            let _ = el.remove_attribute("aria-describedby");
+        }
+    }
+    if let Some(wrap) = doc.get_element_by_id(&format!("{field_id}-wrap")) {
+        wrap.set_class_name("field");
+    }
+    if field_id == "credential-pfx" {
+        if let Some(file_wrap) = doc.get_element_by_id("credential-pfx-file-wrap") {
+            file_wrap.set_class_name("field");
+        }
+    }
+    if let Some(err_el) = doc.get_element_by_id(&format!("{field_id}-error")) {
+        err_el.remove();
+    }
+}
+
 /// Atualiza a query string via `history.pushState` ou `history.replaceState` sem
 /// duplicar entrada igual e ignorando erros em origens opacas/`file://`.
-fn update_history_deep_link(method: &str, screen: Screen, account_tab: AccountTab) {
-    let target_query = format_deep_link_query(screen, account_tab);
+fn update_history_deep_link(
+    method: &str,
+    screen: Screen,
+    account_tab: AccountTab,
+    credentials_tab: CredentialsTab,
+) {
+    let target_query = format_deep_link_query_full(screen, account_tab, credentials_tab);
     let current = read_location_search().unwrap_or_default();
     if current == target_query {
         return;
@@ -346,18 +396,22 @@ fn update_history_deep_link(method: &str, screen: Screen, account_tab: AccountTa
 }
 
 /// Empilha deep-link somente quando autenticado (mantém `pushState`/`popstate` simétricos).
-fn push_deep_link(screen: Screen, account_tab: AccountTab) {
+fn push_deep_link(screen: Screen, account_tab: AccountTab, credentials_tab: CredentialsTab) {
     if !with_app(|app| app.is_authenticated()) {
         return;
     }
-    update_history_deep_link("pushState", screen, account_tab);
+    update_history_deep_link("pushState", screen, account_tab, credentials_tab);
 }
 
-fn replace_deep_link(screen: Screen, account_tab: AccountTab) {
-    update_history_deep_link("replaceState", screen, account_tab);
+fn replace_deep_link(screen: Screen, account_tab: AccountTab, credentials_tab: CredentialsTab) {
+    update_history_deep_link("replaceState", screen, account_tab, credentials_tab);
 }
 
-fn maybe_load_screen_data(screen: Screen, account_tab: AccountTab) {
+fn maybe_load_screen_data(
+    screen: Screen,
+    account_tab: AccountTab,
+    credentials_tab: CredentialsTab,
+) {
     match screen {
         Screen::Credenciais => {
             if with_app(|app| {
@@ -365,6 +419,14 @@ fn maybe_load_screen_data(screen: Screen, account_tab: AccountTab) {
                     && app.admin_gate() == AdminGate::Allowed
             }) {
                 spawn_credentials_load();
+            }
+            if credentials_tab == CredentialsTab::Audit
+                && with_app(|app| {
+                    matches!(app.credential_audit, CredentialAuditState::NotLoaded)
+                        && app.admin_gate() == AdminGate::Allowed
+                })
+            {
+                spawn_credential_audit_load();
             }
         }
         Screen::Acesso => match account_tab {
@@ -397,11 +459,11 @@ fn apply_pending_deep_link_if_authenticated() {
         }
         let link = app.take_pending_deep_link()?;
         app.apply_deep_link(link);
-        Some((link.screen, app.account_tab))
+        Some((link.screen, app.account_tab, app.credentials_tab))
     });
-    if let Some((screen, tab)) = applied {
-        replace_deep_link(screen, tab);
-        maybe_load_screen_data(screen, tab);
+    if let Some((screen, account_tab, credentials_tab)) = applied {
+        replace_deep_link(screen, account_tab, credentials_tab);
+        maybe_load_screen_data(screen, account_tab, credentials_tab);
     }
 }
 
@@ -1419,11 +1481,12 @@ fn handle_pfx_file(input: &HtmlInputElement) {
                     render_preserving_focus();
                     return;
                 }
+                let size_bytes = bytes.len();
                 let encoded = encode_base64(&bytes);
                 PENDING_PFX.with(|cell| *cell.borrow_mut() = Some((name.clone(), encoded)));
-                with_app(|app| app.credential_draft.pfx_file_name = name);
+                with_app(|app| app.set_credential_pfx_loaded(name, size_bytes));
                 render_preserving_focus();
-                announce("Arquivo de certificado lido localmente.");
+                announce("Certificado A1 carregado em memória.");
             }
             Err(detail) => {
                 with_app(|app| {
@@ -1723,9 +1786,13 @@ fn submit_credential(form: &Element) {
         scrub_string(&mut password);
         scrub_string(&mut totp_candidate);
         with_app(|app| {
-            app.credential_failed("Nenhuma conta compatível com TOTP foi encontrada neste QR code.")
+            app.credential_failed_on_field(
+                "credential-totp",
+                "Nenhuma conta compatível com TOTP foi encontrada neste QR code.",
+            )
         });
-        render_preserving_focus();
+        render_now();
+        focus_and_scroll_invalid_field(Some("credential-totp"));
         return;
     }
     if multi_needs_selection {
@@ -1738,11 +1805,13 @@ fn submit_credential(form: &Element) {
         scrub_string(&mut pfx_base64);
         scrub_string(&mut password);
         with_app(|app| {
-            app.credential_failed(
+            app.credential_failed_on_field(
+                "credential-totp",
                 "Selecione uma conta compatível da inspeção do QR antes de salvar.",
             )
         });
-        render_preserving_focus();
+        render_now();
+        focus_and_scroll_invalid_field(Some("credential-totp"));
         return;
     }
     let (totp_secret, otpauth_uri) =
@@ -1758,7 +1827,7 @@ fn submit_credential(form: &Element) {
         totp_secret,
         otpauth_uri,
     };
-    let result = build_credential_payload(&draft, &secrets);
+    let result = build_credential_payload_detailed(&draft, &secrets);
     secrets.scrub();
     match result {
         Ok(payload) => {
@@ -1771,12 +1840,15 @@ fn submit_credential(form: &Element) {
             render_preserving_focus();
             spawn_save_credential(payload, csrf);
         }
-        Err(message) => {
+        Err(err) => {
+            let field = err.field;
+            let message = err.message;
             with_app(|app| {
                 app.clear_qr_totp_loaded();
-                app.credential_failed(message);
+                app.credential_failed_on_field(field, message);
             });
-            render_preserving_focus();
+            render_now();
+            focus_and_scroll_invalid_field(Some(field));
         }
     }
 }
@@ -1843,7 +1915,25 @@ fn submit_collector_diagnose(form: &Element) {
     let oab_number = input_value(form, "input[name=\"oab-number\"]");
     let oab_uf = input_value(form, "input[name=\"oab-uf\"]");
     let cnj = input_value(form, "input[name=\"cnj\"]");
-    let dry_run = input_checked(form, "#diagnose-dry-run");
+    let dry_run = if form
+        .query_selector("input[name=\"diagnose-mode\"]:checked")
+        .ok()
+        .flatten()
+        .and_then(|el| el.dyn_into::<HtmlInputElement>().ok())
+        .is_some_and(|radio| radio.value() == "live")
+    {
+        false
+    } else if form
+        .query_selector("#diagnose-mode-dry-run")
+        .ok()
+        .flatten()
+        .and_then(|el| el.dyn_into::<HtmlInputElement>().ok())
+        .is_some()
+    {
+        input_checked(form, "#diagnose-mode-dry-run")
+    } else {
+        with_app(|app| app.diagnose_draft.dry_run)
+    };
     let (draft, csrf) = with_app(|app| {
         if let Some(portal) = portal {
             app.diagnose_draft.portal = portal;
@@ -1991,27 +2081,41 @@ fn handle_action(element: &Element, action: &str) {
                 return;
             };
             with_app(|app| app.navigate(screen));
-            push_deep_link(screen, AccountTab::Account);
+            push_deep_link(screen, AccountTab::Account, CredentialsTab::Vault);
             render_now();
             focus_page_title();
             announce(&format!("Tela {} aberta.", screen.label()));
-            maybe_load_screen_data(screen, AccountTab::Account);
+            maybe_load_screen_data(screen, AccountTab::Account, CredentialsTab::Vault);
         }
         "open-account-tab" => {
             let Some(tab) = AccountTab::from_key(&value) else {
                 return;
             };
             with_app(|app| app.open_account_tab(tab));
-            push_deep_link(Screen::Acesso, tab);
+            push_deep_link(Screen::Acesso, tab, CredentialsTab::Vault);
             render_now();
             focus_page_title();
-            maybe_load_screen_data(Screen::Acesso, tab);
+            maybe_load_screen_data(Screen::Acesso, tab, CredentialsTab::Vault);
+        }
+        "open-credentials-tab" => {
+            let Some(tab) = CredentialsTab::from_key(&value) else {
+                return;
+            };
+            with_app(|app| app.open_credentials_tab(tab));
+            push_deep_link(Screen::Credenciais, AccountTab::Account, tab);
+            render_now();
+            focus_page_title();
+            maybe_load_screen_data(Screen::Credenciais, AccountTab::Account, tab);
         }
         "open-publication" => {
             let selected = with_app(|app| app.select_publication(&id));
             if selected {
                 with_app(|app| app.navigate(Screen::Publicacoes));
-                push_deep_link(Screen::Publicacoes, AccountTab::Account);
+                push_deep_link(
+                    Screen::Publicacoes,
+                    AccountTab::Account,
+                    CredentialsTab::Vault,
+                );
                 render_now();
                 focus_page_title();
                 announce("Publicação aberta.");
@@ -2219,6 +2323,20 @@ fn handle_action(element: &Element, action: &str) {
             with_app(|app| app.dismiss_credential_feedback());
             render_preserving_focus();
         }
+        "credential-pfx-clear" => {
+            clear_pending_pfx();
+            if let Some(doc) = document() {
+                if let Some(el) = doc
+                    .get_element_by_id("credential-pfx-file")
+                    .and_then(|el| el.dyn_into::<HtmlInputElement>().ok())
+                {
+                    el.set_value("");
+                }
+            }
+            with_app(|app| app.clear_credential_pfx());
+            render_preserving_focus();
+            announce("Certificado .pfx removido da memória.");
+        }
         "credential-qr-clear" => {
             clear_pending_qr_totp();
             if let Some(doc) = document() {
@@ -2418,9 +2536,9 @@ fn handle_action(element: &Element, action: &str) {
             let kind = value.clone();
             let dest = with_app(|app| {
                 app.open_global_search_item(&kind, &id);
-                (app.screen, app.account_tab)
+                (app.screen, app.account_tab, app.credentials_tab)
             });
-            push_deep_link(dest.0, dest.1);
+            push_deep_link(dest.0, dest.1, dest.2);
             render_now();
             focus_page_title();
             match kind.trim().to_ascii_lowercase().as_str() {
@@ -2557,9 +2675,19 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
                 "calc-run-payload" => {
                     with_app(|app| app.calc_run_payload = value);
                 }
+                "credential-pfx" => {
+                    if with_app(|app| app.clear_credential_invalid_field("credential-pfx")) {
+                        clear_credential_invalid_dom("credential-pfx");
+                    }
+                    scrub_string(&mut value);
+                }
                 "credential-totp" => {
                     clear_pending_qr_totp();
-                    with_app(|app| app.clear_qr_totp_loaded());
+                    with_app(|app| {
+                        app.clear_qr_totp_loaded();
+                        let _ = app.clear_credential_invalid_field("credential-totp");
+                    });
+                    clear_credential_invalid_dom("credential-totp");
                     if let Some(doc) = document() {
                         if let Some(container) =
                             doc.get_element_by_id("credential-qr-inspect-result")
@@ -2719,18 +2847,38 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
             }
             "credential-label" => {
                 app.credential_draft.label = value;
+                if app.clear_credential_invalid_field("credential-label") {
+                    clear_credential_invalid_dom("credential-label");
+                }
                 false
             }
             "credential-holder-name" => {
                 app.credential_draft.holder_name = value;
+                if app.clear_credential_invalid_field("credential-holder-name") {
+                    clear_credential_invalid_dom("credential-holder-name");
+                }
                 false
             }
             "credential-oab" => {
                 app.credential_draft.oab = value;
+                if app.clear_credential_invalid_field("credential-oab") {
+                    clear_credential_invalid_dom("credential-oab");
+                }
                 false
             }
             "credential-oab-uf" => {
                 app.credential_draft.oab_uf = value;
+                if app.clear_credential_invalid_field("credential-oab-uf") {
+                    clear_credential_invalid_dom("credential-oab-uf");
+                }
+                false
+            }
+            "credential-password" => {
+                let mut secret = value;
+                scrub_string(&mut secret);
+                if app.clear_credential_invalid_field("credential-password") {
+                    clear_credential_invalid_dom("credential-password");
+                }
                 false
             }
             "diagnose-oab-number" => {
@@ -2799,7 +2947,7 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
             }
             return;
         }
-        // Imagem QR TOTP: decodificada localmente via BarcodeDetector (sem enviar nada).
+        // Imagem QR TOTP: decodificada localmente em pure-Rust/WASM (`rqrr`).
         if let Ok(Some(file_field)) = target.closest("[data-file=\"credential-qr-image\"]") {
             if let Ok(input) = file_field.dyn_into::<HtmlInputElement>() {
                 handle_qr_image_file(&input);
@@ -2882,9 +3030,28 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
             }
             return;
         }
+        if let Ok(Some(radio)) = target.closest("[data-change=\"diagnose-mode\"]") {
+            if let Ok(input) = radio.dyn_into::<HtmlInputElement>() {
+                let is_dry_run = input.value() != "live";
+                with_app(|app| app.diagnose_draft.dry_run = is_dry_run);
+                render_preserving_focus();
+                announce(if is_dry_run {
+                    "Modo simulação local ativado."
+                } else {
+                    "Modo diagnóstico ao vivo somente leitura ativado."
+                });
+            }
+            return;
+        }
         if let Ok(Some(select)) = target.closest("[data-change=\"credential-portal\"]") {
             if let Ok(select) = select.dyn_into::<HtmlSelectElement>() {
-                with_app(|app| app.credential_draft.portal = select.value());
+                let cleared = with_app(|app| {
+                    app.credential_draft.portal = select.value();
+                    app.clear_credential_invalid_field("credential-portal")
+                });
+                if cleared {
+                    clear_credential_invalid_dom("credential-portal");
+                }
             }
             return;
         }
@@ -3055,13 +3222,13 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
             let is_auth = with_app(|app| app.is_authenticated());
             match parsed {
                 Some(link) if is_auth => {
-                    let tab = with_app(|app| {
+                    let (account_tab, credentials_tab) = with_app(|app| {
                         app.apply_deep_link(link);
-                        app.account_tab
+                        (app.account_tab, app.credentials_tab)
                     });
                     render_now();
                     focus_page_title();
-                    maybe_load_screen_data(link.screen, tab);
+                    maybe_load_screen_data(link.screen, account_tab, credentials_tab);
                 }
                 Some(link) => {
                     with_app(|app| app.set_pending_deep_link(Some(link)));
@@ -4427,7 +4594,9 @@ fn submit_calc_run(form: &Element) {
     });
 }
 
-// ----- Leitura local de imagem QR TOTP via BarcodeDetector -----
+// ----- Leitura local de imagem QR TOTP em pure-Rust/WASM (`rqrr`) -----
+
+const MAX_QR_CANVAS_SIDE: u32 = 2048;
 
 fn handle_qr_image_file(input: &HtmlInputElement) {
     if with_app(|app| app.admin_gate()) != AdminGate::Allowed {
@@ -4515,185 +4684,255 @@ fn handle_qr_paste_event(event: &Event) {
     });
 }
 
-async fn decode_qr_image_blob(blob: web_sys::Blob) {
-    let Some(win) = window() else {
-        with_app(|app| app.set_qr_totp_error("Janela do navegador indisponível."));
-        return;
-    };
-    let ctor_val = match js_sys::Reflect::get(win.as_ref(), &JsValue::from_str("BarcodeDetector")) {
-        Ok(val) if val.is_function() => val,
-        _ => {
-            clear_pending_qr_totp();
-            with_app(|app| {
-                app.set_qr_totp_error(
-                    "Este navegador não oferece BarcodeDetector nativo para ler QR localmente. \
-                     Cole a URI otpauth:// ou o segredo base32 manualmente no campo acima.",
-                )
-            });
-            return;
-        }
-    };
-    let options = js_sys::Object::new();
-    let formats = js_sys::Array::new();
-    formats.push(&JsValue::from_str("qr_code"));
-    let _ = js_sys::Reflect::set(&options, &JsValue::from_str("formats"), &formats);
-    let ctor: js_sys::Function = ctor_val.unchecked_into();
-    let args = js_sys::Array::of1(&options);
-    let Ok(detector) = js_sys::Reflect::construct(&ctor, &args) else {
-        clear_pending_qr_totp();
-        with_app(|app| {
-            app.set_qr_totp_error(
-                "Não foi possível inicializar o leitor BarcodeDetector neste navegador. \
-                 Cole a URI otpauth:// ou o segredo base32 manualmente.",
-            )
-        });
-        return;
-    };
-    let create_bitmap = match js_sys::Reflect::get(
-        win.as_ref(),
-        &JsValue::from_str("createImageBitmap"),
-    ) {
-        Ok(val) if val.is_function() => val.unchecked_into::<js_sys::Function>(),
-        _ => {
-            clear_pending_qr_totp();
-            with_app(|app| {
-                app.set_qr_totp_error(
-                        "Este navegador não suporta decodificação local da imagem (createImageBitmap). \
-                         Cole a URI otpauth:// ou o segredo base32 manualmente.",
-                    )
-            });
-            return;
-        }
-    };
-    let bitmap_promise = match create_bitmap.call1(win.as_ref(), blob.as_ref()) {
-        Ok(val) => match val.dyn_into::<js_sys::Promise>() {
-            Ok(p) => p,
-            Err(_) => {
-                clear_pending_qr_totp();
-                with_app(|app| {
-                    app.set_qr_totp_error(
-                        "Falha ao preparar a imagem do QR code. Cole a URI manualmente.",
-                    )
-                });
-                return;
-            }
-        },
-        Err(_) => {
-            clear_pending_qr_totp();
-            with_app(|app| {
-                app.set_qr_totp_error(
-                    "Não foi possível abrir a imagem selecionada. Verifique se é um PNG/JPEG/WebP válido.",
-                )
-            });
-            return;
-        }
-    };
-    let Ok(bitmap) = JsFuture::from(bitmap_promise).await else {
-        clear_pending_qr_totp();
-        if with_app(|app| app.admin_gate()) == AdminGate::Allowed {
-            with_app(|app| {
-                app.set_qr_totp_error(
-                    "Não foi possível decodificar a imagem do QR code. Cole a URI otpauth:// ou o \
-                     segredo base32 manualmente.",
-                )
-            });
-        }
-        return;
-    };
-    if with_app(|app| app.admin_gate()) != AdminGate::Allowed {
-        close_image_bitmap(&bitmap);
-        clear_pending_qr_totp();
-        return;
+fn safe_qr_data_url_mime(raw_mime: &str) -> &'static str {
+    match raw_mime.trim().to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => "image/jpeg",
+        "image/webp" => "image/webp",
+        _ => "image/png",
     }
-    let detect_fn = match js_sys::Reflect::get(&detector, &JsValue::from_str("detect")) {
-        Ok(val) if val.is_function() => val.unchecked_into::<js_sys::Function>(),
-        _ => {
-            close_image_bitmap(&bitmap);
-            clear_pending_qr_totp();
-            with_app(|app| {
-                app.set_qr_totp_error(
-                    "O leitor BarcodeDetector não expõe detect(). Cole a URI manualmente.",
-                )
-            });
-            return;
-        }
-    };
-    let detect_res = detect_fn.call1(&detector, &bitmap);
-    let results = match detect_res
-        .ok()
-        .and_then(|v| v.dyn_into::<js_sys::Promise>().ok())
-    {
-        Some(promise) => JsFuture::from(promise).await.ok(),
-        None => None,
-    };
-    close_image_bitmap(&bitmap);
-    if with_app(|app| app.admin_gate()) != AdminGate::Allowed {
-        clear_pending_qr_totp();
-        return;
-    }
-    let Some(array_val) = results else {
-        clear_pending_qr_totp();
-        with_app(|app| {
-            app.set_qr_totp_error(
-                "Não foi possível ler o QR code na imagem. Cole a URI otpauth:// ou o segredo \
-                 base32 manualmente.",
-            )
-        });
-        return;
-    };
-    let arr = js_sys::Array::from(&array_val);
-    let mut last_err = "Nenhum QR code legível foi encontrado na imagem. Cole a URI otpauth:// ou o segredo base32 manualmente.";
-    for index in 0..arr.length() {
-        let entry = arr.get(index);
-        if let Ok(raw_val) = js_sys::Reflect::get(&entry, &JsValue::from_str("rawValue")) {
-            if let Some(mut raw_text) = raw_val.as_string() {
-                let extracted = extract_totp_from_qr_payload(&raw_text);
-                scrub_string(&mut raw_text);
-                match extracted {
-                    Ok(payload) => {
-                        if with_app(|app| app.admin_gate()) != AdminGate::Allowed {
-                            let mut inner = payload.into_inner();
-                            scrub_string(&mut inner);
-                            clear_pending_qr_totp();
-                            return;
-                        }
-                        let kind = payload.kind();
-                        let inner = payload.into_inner();
-                        let auto_req = if kind == QrTotpKind::OtpAuthMigration {
-                            QrInspectRequest::new(&inner).ok()
-                        } else {
-                            None
-                        };
-                        PENDING_QR_TOTP.with(|cell| {
-                            if let Some(mut prev) = cell.borrow_mut().replace(inner) {
-                                scrub_string(&mut prev);
-                            }
-                        });
-                        with_app(|app| app.set_qr_totp_loaded(kind));
-                        if let Some(req) = auto_req {
-                            let (seq, csrf) =
-                                with_app(|app| (app.begin_qr_inspect(), app.csrf_token.clone()));
-                            spawn_inspect_qr(req, csrf, seq);
-                        } else {
-                            announce("QR TOTP carregado em memória.");
-                        }
-                        return;
-                    }
-                    Err(msg) => {
-                        last_err = msg;
-                    }
-                }
-            }
-        }
-    }
-    clear_pending_qr_totp();
-    with_app(|app| app.set_qr_totp_error(last_err));
 }
 
-fn close_image_bitmap(bitmap: &JsValue) {
-    if let Ok(close_fn) = js_sys::Reflect::get(bitmap, &JsValue::from_str("close")) {
-        if let Some(func) = close_fn.dyn_ref::<js_sys::Function>() {
-            let _ = func.call0(bitmap);
+fn cap_qr_dimensions(nat_w: u32, nat_h: u32) -> Option<(u32, u32)> {
+    if nat_w == 0 || nat_h == 0 {
+        return None;
+    }
+    let max_side = nat_w.max(nat_h);
+    if max_side > MAX_QR_CANVAS_SIDE {
+        let ratio = f64::from(MAX_QR_CANVAS_SIDE) / f64::from(max_side);
+        let dw = (f64::from(nat_w) * ratio).round().max(1.0) as u32;
+        let dh = (f64::from(nat_h) * ratio).round().max(1.0) as u32;
+        Some((dw.min(MAX_QR_CANVAS_SIDE), dh.min(MAX_QR_CANVAS_SIDE)))
+    } else {
+        Some((nat_w, nat_h))
+    }
+}
+
+/// Lê os pixels RGBA da imagem em `<canvas>` offscreen (`<= 2048 px`, fundo branco),
+/// sem usar URLs `blob:` (respeitando `img-src 'self' data:` da CSP estrita).
+async fn extract_qr_rgba_from_blob(
+    doc: &Document,
+    blob: &web_sys::Blob,
+) -> Result<(Vec<u8>, u32, u32), &'static str> {
+    let canvas_el = doc.create_element("canvas").map_err(|_| {
+        "Não foi possível criar canvas local para ler o QR code. Cole a URI manualmente."
+    })?;
+    let canvas = canvas_el.dyn_into::<HtmlCanvasElement>().map_err(|_| {
+        "Canvas HTML indisponível para leitura local do QR code. Cole a URI manualmente."
+    })?;
+
+    // Caminho principal: createImageBitmap(blob) — não aciona img-src da CSP e evita base64.
+    let maybe_create_bitmap = window()
+        .and_then(|win| {
+            js_sys::Reflect::get(win.as_ref(), &JsValue::from_str("createImageBitmap")).ok()
+        })
+        .filter(JsValue::is_function)
+        .map(|val| val.unchecked_into::<js_sys::Function>());
+
+    if let (Some(win), Some(create_bitmap)) = (window(), maybe_create_bitmap) {
+        let promise_val = create_bitmap
+            .call1(win.as_ref(), blob.as_ref())
+            .map_err(|_| "Não foi possível abrir a imagem selecionada. Verifique se é um PNG/JPEG/WebP válido.")?;
+        let promise = promise_val
+            .dyn_into::<js_sys::Promise>()
+            .map_err(|_| "Falha ao preparar a imagem do QR code. Cole a URI manualmente.")?;
+        let bitmap_val = JsFuture::from(promise).await.map_err(|_| {
+            "Não foi possível decodificar a imagem do QR code. Verifique se é um PNG/JPEG/WebP válido."
+        })?;
+        let bitmap = bitmap_val.dyn_into::<ImageBitmap>().map_err(|_| {
+            "Formato de bitmap inesperado ao ler o QR code. Cole a URI manualmente."
+        })?;
+        let Some((draw_w, draw_h)) = cap_qr_dimensions(bitmap.width(), bitmap.height()) else {
+            bitmap.close();
+            return Err(
+                "A imagem selecionada não possui dimensões válidas. Cole a URI manualmente.",
+            );
+        };
+        canvas.set_width(draw_w);
+        canvas.set_height(draw_h);
+        let Some(ctx) = canvas
+            .get_context("2d")
+            .ok()
+            .flatten()
+            .and_then(|c| c.dyn_into::<CanvasRenderingContext2d>().ok())
+        else {
+            bitmap.close();
+            canvas.set_width(0);
+            canvas.set_height(0);
+            return Err(
+                "Contexto 2D indisponível para leitura local do QR code. Cole a URI manualmente.",
+            );
+        };
+        let dw_f = f64::from(draw_w);
+        let dh_f = f64::from(draw_h);
+        ctx.set_fill_style_str("#ffffff");
+        ctx.fill_rect(0.0, 0.0, dw_f, dh_f);
+        let draw_res =
+            ctx.draw_image_with_image_bitmap_and_dw_and_dh(&bitmap, 0.0, 0.0, dw_f, dh_f);
+        bitmap.close();
+        if draw_res.is_err() {
+            ctx.clear_rect(0.0, 0.0, dw_f, dh_f);
+            canvas.set_width(0);
+            canvas.set_height(0);
+            return Err("Não foi possível renderizar a imagem do QR code localmente. Cole a URI manualmente.");
+        }
+        let image_data = ctx.get_image_data(0.0, 0.0, dw_f, dh_f);
+        ctx.clear_rect(0.0, 0.0, dw_f, dh_f);
+        canvas.set_width(0);
+        canvas.set_height(0);
+        let image_data = image_data.map_err(|_| {
+            "Não foi possível extrair os pixels da imagem do QR code. Cole a URI manualmente."
+        })?;
+        return Ok((image_data.data().0, draw_w, draw_h));
+    }
+
+    // Fallback sem createImageBitmap: data URL compatível com img-src 'self' data:.
+    let buffer = JsFuture::from(blob.array_buffer()).await.map_err(|_| {
+        "Não foi possível ler os bytes da imagem selecionada. Cole a URI manualmente."
+    })?;
+    let mut bytes = js_sys::Uint8Array::new(&buffer).to_vec();
+    if bytes.len() > MAX_QR_IMAGE_BYTES {
+        bytes.fill(0);
+        std::hint::black_box(&bytes);
+        return Err("A imagem QR excede o limite de 5 MiB. Cole a URI manualmente.");
+    }
+    let mime = safe_qr_data_url_mime(&blob.type_());
+    let mut b64 = encode_base64(&bytes);
+    bytes.fill(0);
+    std::hint::black_box(&bytes);
+    let mut data_url = format!("data:{mime};base64,{b64}");
+    scrub_string(&mut b64);
+
+    let Ok(img) = HtmlImageElement::new() else {
+        scrub_string(&mut data_url);
+        return Err(
+            "Não foi possível preparar o leitor local de imagem QR. Cole a URI manualmente.",
+        );
+    };
+    img.set_src(&data_url);
+    scrub_string(&mut data_url);
+    let decode_res = JsFuture::from(img.decode()).await;
+    if decode_res.is_err() {
+        img.set_src("");
+        return Err("Não foi possível decodificar a imagem do QR code. Verifique se é um PNG/JPEG/WebP válido.");
+    }
+    let Some((draw_w, draw_h)) = cap_qr_dimensions(img.natural_width(), img.natural_height())
+    else {
+        img.set_src("");
+        return Err("A imagem selecionada não possui dimensões válidas. Cole a URI manualmente.");
+    };
+    canvas.set_width(draw_w);
+    canvas.set_height(draw_h);
+    let Some(ctx) = canvas
+        .get_context("2d")
+        .ok()
+        .flatten()
+        .and_then(|c| c.dyn_into::<CanvasRenderingContext2d>().ok())
+    else {
+        canvas.set_width(0);
+        canvas.set_height(0);
+        img.set_src("");
+        return Err(
+            "Contexto 2D indisponível para leitura local do QR code. Cole a URI manualmente.",
+        );
+    };
+    let dw_f = f64::from(draw_w);
+    let dh_f = f64::from(draw_h);
+    ctx.set_fill_style_str("#ffffff");
+    ctx.fill_rect(0.0, 0.0, dw_f, dh_f);
+    let draw_res = ctx.draw_image_with_html_image_element_and_dw_and_dh(&img, 0.0, 0.0, dw_f, dh_f);
+    img.set_src("");
+    if draw_res.is_err() {
+        ctx.clear_rect(0.0, 0.0, dw_f, dh_f);
+        canvas.set_width(0);
+        canvas.set_height(0);
+        return Err(
+            "Não foi possível renderizar a imagem do QR code localmente. Cole a URI manualmente.",
+        );
+    }
+    let image_data = ctx.get_image_data(0.0, 0.0, dw_f, dh_f);
+    ctx.clear_rect(0.0, 0.0, dw_f, dh_f);
+    canvas.set_width(0);
+    canvas.set_height(0);
+    let image_data = image_data.map_err(|_| {
+        "Não foi possível extrair os pixels da imagem do QR code. Cole a URI manualmente."
+    })?;
+    Ok((image_data.data().0, draw_w, draw_h))
+}
+
+async fn decode_qr_image_blob(blob: web_sys::Blob) {
+    let Some(doc) = document() else {
+        clear_pending_qr_totp();
+        with_app(|app| app.set_qr_totp_error("Documento do navegador indisponível."));
+        return;
+    };
+    let (mut rgba, draw_w, draw_h) = match extract_qr_rgba_from_blob(&doc, &blob).await {
+        Ok(pixels) => pixels,
+        Err(msg) => {
+            clear_pending_qr_totp();
+            if with_app(|app| app.admin_gate()) == AdminGate::Allowed {
+                with_app(|app| app.set_qr_totp_error(msg));
+            }
+            return;
+        }
+    };
+    if with_app(|app| app.admin_gate()) != AdminGate::Allowed {
+        rgba.fill(0);
+        std::hint::black_box(&rgba);
+        clear_pending_qr_totp();
+        return;
+    }
+    let decoded = decode_qr_from_rgba_scrubbing(&mut rgba, draw_w, draw_h);
+    if with_app(|app| app.admin_gate()) != AdminGate::Allowed {
+        if let Ok(mut secret_text) = decoded {
+            scrub_string(&mut secret_text);
+        }
+        clear_pending_qr_totp();
+        return;
+    }
+    let mut raw_text = match decoded {
+        Ok(text) => text,
+        Err(msg) => {
+            clear_pending_qr_totp();
+            with_app(|app| app.set_qr_totp_error(msg));
+            return;
+        }
+    };
+    let extracted = extract_totp_from_qr_payload(&raw_text);
+    scrub_string(&mut raw_text);
+    match extracted {
+        Ok(payload) => {
+            if with_app(|app| app.admin_gate()) != AdminGate::Allowed {
+                let mut inner = payload.into_inner();
+                scrub_string(&mut inner);
+                clear_pending_qr_totp();
+                return;
+            }
+            let kind = payload.kind();
+            let inner = payload.into_inner();
+            let auto_req = if kind == QrTotpKind::OtpAuthMigration {
+                QrInspectRequest::new(&inner).ok()
+            } else {
+                None
+            };
+            PENDING_QR_TOTP.with(|cell| {
+                if let Some(mut prev) = cell.borrow_mut().replace(inner) {
+                    scrub_string(&mut prev);
+                }
+            });
+            with_app(|app| {
+                let _ = app.clear_credential_invalid_field("credential-totp");
+                app.set_qr_totp_loaded(kind);
+            });
+            if let Some(req) = auto_req {
+                let (seq, csrf) = with_app(|app| (app.begin_qr_inspect(), app.csrf_token.clone()));
+                spawn_inspect_qr(req, csrf, seq);
+            } else {
+                announce("QR TOTP carregado em memória.");
+            }
+        }
+        Err(msg) => {
+            clear_pending_qr_totp();
+            with_app(|app| app.set_qr_totp_error(msg));
         }
     }
 }

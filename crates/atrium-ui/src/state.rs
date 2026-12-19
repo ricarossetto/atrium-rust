@@ -140,11 +140,12 @@ impl Screen {
     }
 }
 
-/// Deep-link SPA tipado para query string (`?screen=<slug>[&tab=<account|admin|backups>]`).
+/// Deep-link SPA tipado para query string (`?screen=<slug>[&tab=<aba>]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeepLink {
     pub screen: Screen,
     pub account_tab: Option<AccountTab>,
+    pub credentials_tab: Option<CredentialsTab>,
 }
 
 /// Serializa uma tela (e aba de `Acesso`) em query string segura para `history.pushState`.
@@ -156,17 +157,33 @@ pub fn format_deep_link_query(screen: Screen, account_tab: AccountTab) -> String
     }
 }
 
+/// Serializa uma tela (incluindo abas de `Acesso` e `Credenciais`) para `history.pushState`.
+/// Mantém `?screen=credenciais` limpo para a aba padrão (`Vault`).
+pub fn format_deep_link_query_full(
+    screen: Screen,
+    account_tab: AccountTab,
+    credentials_tab: CredentialsTab,
+) -> String {
+    if screen == Screen::Credenciais && credentials_tab != CredentialsTab::Vault {
+        format!("?screen=credenciais&tab={}", credentials_tab.key())
+    } else {
+        format_deep_link_query(screen, account_tab)
+    }
+}
+
 /// Parse estritamente fail-closed de `window.location.search`.
-/// Aceita apenas `?screen=<slug>` e opcionalmente `&tab=<account|admin|backups>`
-/// quando `screen=acesso`. Valores desconhecidos, parâmetros extras, duplicatas
-/// ou caracteres de controle retornam `None`.
+/// Aceita apenas `?screen=<slug>` e opcionalmente:
+/// - `&tab=<account|admin|backups>` quando `screen=acesso`;
+/// - `&tab=<vault|create|diagnose|audit>` quando `screen=credenciais`.
+///
+/// Valores desconhecidos, parâmetros extras, duplicatas ou caracteres de controle retornam `None`.
 pub fn parse_deep_link(search: &str) -> Option<DeepLink> {
     let raw = search.strip_prefix('?').unwrap_or(search);
     if raw.is_empty() || raw.len() > 512 || raw.chars().any(char::is_control) {
         return None;
     }
     let mut screen: Option<Screen> = None;
-    let mut tab: Option<AccountTab> = None;
+    let mut raw_tab: Option<&str> = None;
     for pair in raw.split('&') {
         let (key, value) = pair.split_once('=')?;
         match key {
@@ -177,28 +194,81 @@ pub fn parse_deep_link(search: &str) -> Option<DeepLink> {
                 screen = Some(Screen::from_slug(value)?);
             }
             "tab" => {
-                if tab.is_some() {
+                if raw_tab.is_some() {
                     return None;
                 }
-                let parsed = match value {
-                    "account" => AccountTab::Account,
-                    "admin" => AccountTab::Admin,
-                    "backups" => AccountTab::Backups,
-                    _ => return None,
-                };
-                tab = Some(parsed);
+                raw_tab = Some(value);
             }
             _ => return None,
         }
     }
     let screen = screen?;
-    if screen != Screen::Acesso && tab.is_some() {
-        return None;
+    match (screen, raw_tab) {
+        (Screen::Acesso, Some(value)) => {
+            let parsed = match value {
+                "account" => AccountTab::Account,
+                "admin" => AccountTab::Admin,
+                "backups" => AccountTab::Backups,
+                _ => return None,
+            };
+            Some(DeepLink {
+                screen,
+                account_tab: Some(parsed),
+                credentials_tab: None,
+            })
+        }
+        (Screen::Credenciais, Some(value)) => {
+            let parsed = match value {
+                "vault" => CredentialsTab::Vault,
+                "create" => CredentialsTab::Create,
+                "diagnose" => CredentialsTab::Diagnose,
+                "audit" => CredentialsTab::Audit,
+                _ => return None,
+            };
+            Some(DeepLink {
+                screen,
+                account_tab: None,
+                credentials_tab: Some(parsed),
+            })
+        }
+        (_, None) => Some(DeepLink {
+            screen,
+            account_tab: None,
+            credentials_tab: None,
+        }),
+        (_, Some(_)) => None,
     }
-    Some(DeepLink {
-        screen,
-        account_tab: if screen == Screen::Acesso { tab } else { None },
-    })
+}
+
+/// Aba interna da tela `Credenciais` (preserva exatamente 10 variantes de `Screen`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CredentialsTab {
+    #[default]
+    Vault,
+    Create,
+    Diagnose,
+    Audit,
+}
+
+impl CredentialsTab {
+    pub fn key(self) -> &'static str {
+        match self {
+            CredentialsTab::Vault => "vault",
+            CredentialsTab::Create => "create",
+            CredentialsTab::Diagnose => "diagnose",
+            CredentialsTab::Audit => "audit",
+        }
+    }
+
+    pub fn from_key(value: &str) -> Option<Self> {
+        match value.trim() {
+            "vault" | "cofre" => Some(CredentialsTab::Vault),
+            "create" | "novo" | "cadastro" => Some(CredentialsTab::Create),
+            "diagnose" | "diagnostico" => Some(CredentialsTab::Diagnose),
+            "audit" | "auditoria" => Some(CredentialsTab::Audit),
+            _ => None,
+        }
+    }
 }
 
 /// Aba interna da tela `Acesso` (mantém `Screen` compatível com o contrato
@@ -924,8 +994,11 @@ pub struct App {
     pub task_seq: u64,
 
     // ----- Cofre judicial -----
+    pub credentials_tab: CredentialsTab,
     pub credentials: CredentialsState,
     pub credential_draft: CredentialDraft,
+    pub credential_pfx_size_bytes: Option<usize>,
+    pub credential_invalid_field: Option<&'static str>,
     pub credential_busy: bool,
     pub credential_error: Option<String>,
     pub credential_notice: Option<String>,
@@ -1086,8 +1159,11 @@ impl Default for App {
             task_draft: TaskDraft::default(),
             task_form_error: None,
             task_seq: 1,
+            credentials_tab: CredentialsTab::Vault,
             credentials: CredentialsState::default(),
             credential_draft: CredentialDraft::with_defaults(),
+            credential_pfx_size_bytes: None,
+            credential_invalid_field: None,
             credential_busy: false,
             credential_error: None,
             credential_notice: None,
@@ -1211,6 +1287,7 @@ impl std::fmt::Debug for App {
             .field("auth_trusted_device", &self.auth_trusted_device)
             .field("auth_revoke_busy", &self.auth_revoke_busy)
             .field("state_save_busy", &self.state_save_busy)
+            .field("credentials_tab", &self.credentials_tab)
             .field("credentials", &self.credentials)
             .field("credential_qr_loaded_kind", &self.credential_qr_loaded_kind)
             .field("diagnose_state", &self.diagnose_state)
@@ -1260,6 +1337,8 @@ impl App {
         self.screen = screen;
         if screen == Screen::Acesso {
             self.account_tab = AccountTab::Account;
+        } else if screen == Screen::Credenciais {
+            self.credentials_tab = CredentialsTab::Vault;
         }
         self.sidebar_open = false;
     }
@@ -1268,6 +1347,13 @@ impl App {
     pub fn open_account_tab(&mut self, tab: AccountTab) {
         self.screen = Screen::Acesso;
         self.account_tab = tab;
+        self.sidebar_open = false;
+    }
+
+    /// Abre a tela `Credenciais` na aba desejada (Cofre, Novo Cadastro, Diagnóstico ou Auditoria).
+    pub fn open_credentials_tab(&mut self, tab: CredentialsTab) {
+        self.screen = Screen::Credenciais;
+        self.credentials_tab = tab;
         self.sidebar_open = false;
     }
 
@@ -1473,8 +1559,11 @@ impl App {
         self.auth_mode = AuthMode::Login;
         self.auth_form.clear_secrets();
         self.auth_form.trust_browser = false;
+        self.credentials_tab = CredentialsTab::Vault;
         self.credentials = CredentialsState::NotLoaded;
         self.credential_draft.reset();
+        self.credential_pfx_size_bytes = None;
+        self.credential_invalid_field = None;
         self.credential_pending_delete = None;
         self.credential_pending_totp_verify = None;
         self.credential_totp_busy = false;
@@ -2457,8 +2546,32 @@ impl App {
         };
     }
 
+    pub fn set_credential_pfx_loaded(&mut self, name: String, size_bytes: usize) {
+        self.credential_draft.pfx_file_name = name;
+        self.credential_pfx_size_bytes = Some(size_bytes);
+        if self.credential_invalid_field == Some("credential-pfx") {
+            self.credential_invalid_field = None;
+            self.credential_error = None;
+        }
+    }
+
+    pub fn clear_credential_pfx(&mut self) {
+        self.credential_draft.pfx_file_name.clear();
+        self.credential_pfx_size_bytes = None;
+    }
+
+    pub fn clear_credential_invalid_field(&mut self, field: &str) -> bool {
+        if self.credential_invalid_field == Some(field) {
+            self.credential_invalid_field = None;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn begin_credential_submit(&mut self) {
         self.credential_busy = true;
+        self.credential_invalid_field = None;
         self.credential_error = None;
         self.credential_notice = None;
     }
@@ -2472,9 +2585,12 @@ impl App {
     ) {
         self.credential_busy = false;
         self.credential_draft.reset();
+        self.credential_pfx_size_bytes = None;
+        self.credential_invalid_field = None;
         self.clear_qr_inspection();
         self.credential_qr = qr_data_url;
         self.credential_otpauth = otpauth_uri;
+        self.credentials_tab = CredentialsTab::Vault;
         let label = metadata
             .as_ref()
             .map(CredentialMetadata::label_with_portal)
@@ -2493,6 +2609,14 @@ impl App {
 
     pub fn credential_failed(&mut self, message: impl Into<String>) {
         self.credential_busy = false;
+        self.credential_invalid_field = None;
+        self.credential_error = Some(message.into());
+    }
+
+    pub fn credential_failed_on_field(&mut self, field: &'static str, message: impl Into<String>) {
+        self.credential_busy = false;
+        self.credentials_tab = CredentialsTab::Create;
+        self.credential_invalid_field = Some(field);
         self.credential_error = Some(message.into());
     }
 
@@ -2548,6 +2672,7 @@ impl App {
     }
 
     pub fn dismiss_credential_feedback(&mut self) {
+        self.credential_invalid_field = None;
         self.credential_error = None;
         self.credential_notice = None;
         self.credential_totp_error = None;
@@ -3288,6 +3413,9 @@ impl App {
         match link.screen {
             Screen::Acesso => {
                 self.open_account_tab(link.account_tab.unwrap_or(AccountTab::Account));
+            }
+            Screen::Credenciais => {
+                self.open_credentials_tab(link.credentials_tab.unwrap_or(CredentialsTab::Vault));
             }
             screen => self.navigate(screen),
         }

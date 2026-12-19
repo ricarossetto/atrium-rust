@@ -23,7 +23,7 @@ use atrium_ui::api::{
 use atrium_ui::render::render_app;
 use atrium_ui::state::{
     format_deep_link_query, parse_deep_link, AccountTab, App, CalcMemorialState,
-    CredentialAuditState, DeepLink, QrInspectState, Screen,
+    CredentialAuditState, CredentialsTab, DeepLink, QrInspectState, Screen,
 };
 
 fn admin_app() -> App {
@@ -286,7 +286,7 @@ fn qr_inspect_multi_conta_pre_selecao_redacao_e_xss() {
     assert!(multi_dbg.contains("[mascarado redigido]"));
 
     let mut app = admin_app();
-    app.navigate(Screen::Credenciais);
+    app.open_credentials_tab(CredentialsTab::Create);
     app.qr_inspect_completed(multi);
     assert_eq!(app.selected_qr_account_index, None);
     // Conta incompatível (#1) e índice inexistente (#99) devem ser recusados.
@@ -413,7 +413,7 @@ fn trilha_auditoria_encoding_redacao_badges_erros_e_xss() {
     assert!(entry_dbg.contains("[redigido]"));
 
     let mut app = admin_app();
-    app.navigate(Screen::Credenciais);
+    app.open_credentials_tab(CredentialsTab::Audit);
     app.credential_audit_loaded(parsed);
     let html = render_app(&app);
     assert!(html.contains("Trilha de Auditoria do Cofre"));
@@ -461,7 +461,8 @@ fn deep_link_round_trip_todas_as_10_telas_e_fail_closed() {
                 parse_deep_link("?screen=acesso"),
                 Some(DeepLink {
                     screen: Screen::Acesso,
-                    account_tab: None
+                    account_tab: None,
+                    credentials_tab: None,
                 })
             );
         } else {
@@ -497,6 +498,7 @@ fn deep_link_round_trip_todas_as_10_telas_e_fail_closed() {
     app.set_pending_deep_link(Some(DeepLink {
         screen: Screen::Acesso,
         account_tab: Some(AccountTab::Backups),
+        credentials_tab: None,
     }));
     let link = app.take_pending_deep_link().expect("pending");
     app.apply_deep_link(link);
@@ -533,6 +535,7 @@ fn logout_limpa_memorial_qr_auditoria_e_deep_link() {
     app.set_pending_deep_link(Some(DeepLink {
         screen: Screen::Credenciais,
         account_tab: None,
+        credentials_tab: Some(CredentialsTab::Audit),
     }));
 
     app.auth_signed_out(Some("logout".to_string()));

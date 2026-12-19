@@ -222,8 +222,11 @@ fn setup_em_duas_etapas_com_bootstrap_e_recovery_codes_uma_unica_vez() {
     assert!(html.contains("data-mode=\"setup-verify\""));
     assert!(html.contains("JBSWY3DPEHPK3PXP"));
     assert!(html.contains("otpauth://totp/ATRIUM:advogada.teste"));
-    assert!(html.contains("data:image/png;base64,QUJD"));
+    assert!(html.contains("id=\"setup-qr-svg-wrap\""));
+    assert!(html.contains("<svg "));
+    assert!(html.contains("class=\"qr-svg\""));
     assert!(html.contains("auth-setup-code"));
+    assert!(html.contains("Continuar sem 2FA"));
     assert!(html.contains("data-action=\"setup-skip-mfa\""));
     assert!(!html.contains("bootstrap-sintetico"));
     assert!(!html.contains("setup-token-sintetico"));
@@ -390,7 +393,7 @@ fn erros_do_setup_sao_honestos_e_expiracao_permite_reenvio() {
 #[test]
 fn credenciais_respeitam_papel_e_mapeiam_404_sem_sucesso_ficticio() {
     let mut app = App::default();
-    app.navigate(Screen::Credenciais);
+    app.open_credentials_tab(atrium_ui::state::CredentialsTab::Create);
     let html = render_app(&app);
     assert!(html.contains("Pré-visualização"));
     assert!(html.contains("data-form=\"credential\""));
@@ -417,6 +420,7 @@ fn credenciais_respeitam_papel_e_mapeiam_404_sem_sucesso_ficticio() {
         },
         Some("csrf".to_string()),
     );
+    app.open_credentials_tab(atrium_ui::state::CredentialsTab::Vault);
     app.credentials_loaded(vec![CredentialMetadata {
         id: "cred-1".to_string(),
         label: "TJRS".to_string(),
@@ -595,7 +599,8 @@ fn trusted_device_conflito_recarregar_tarefas_e_diagnostico_renderizam_com_segur
     assert!(tasks_html.contains("data-form=\"task-add\""));
     assert!(tasks_html.contains("data-action=\"task-toggle\""));
 
-    app.navigate(Screen::Credenciais);
+    app.open_credentials_tab(atrium_ui::state::CredentialsTab::Vault);
+    app.open_credentials_tab(atrium_ui::state::CredentialsTab::Vault);
     app.credentials_loaded(vec![CredentialMetadata {
         id: "cred-tjrs".to_string(),
         label: "TJRS Principal".to_string(),
@@ -608,6 +613,17 @@ fn trusted_device_conflito_recarregar_tarefas_e_diagnostico_renderizam_com_segur
         ..CredentialMetadata::default()
     }]);
     app.request_credential_totp_verify("cred-tjrs");
+    let vault_html = render_app(&app);
+    assert!(vault_html.contains("data-form=\"credential-totp-verify\""));
+
+    app.open_credentials_tab(atrium_ui::state::CredentialsTab::Create);
+    let create_html = render_app(&app);
+    for portal in ["tjrs", "eproc", "pje", "domicilio"] {
+        assert!(create_html.contains(&format!("value=\"{portal}\"")));
+    }
+    assert!(create_html.contains("id=\"credential-holder-name\""));
+
+    app.open_credentials_tab(atrium_ui::state::CredentialsTab::Diagnose);
     app.collector_diagnose_completed(atrium_ui::api::CollectorDiagnoseResponse {
         ok: true,
         read_only: Some(true),
@@ -623,11 +639,6 @@ fn trusted_device_conflito_recarregar_tarefas_e_diagnostico_renderizam_com_segur
         }],
     });
     let cred_html = render_app(&app);
-    for portal in ["tjrs", "eproc", "pje", "domicilio"] {
-        assert!(cred_html.contains(&format!("value=\"{portal}\"")));
-    }
-    assert!(cred_html.contains("id=\"credential-holder-name\""));
-    assert!(cred_html.contains("data-form=\"credential-totp-verify\""));
     assert!(cred_html.contains("data-form=\"collector-diagnose\""));
     assert!(cred_html.contains("id=\"diagnose-access-key\""));
     assert!(cred_html.contains("readOnly=true"));
