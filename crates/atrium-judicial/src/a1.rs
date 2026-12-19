@@ -15,6 +15,7 @@
 //! `Debug`, `Display`, `Serialize` ou mensagens de erro.
 
 use std::fmt;
+use std::ops::Deref;
 
 use cbc::cipher::{block_padding::Pkcs7, BlockCipherDecrypt, BlockModeDecrypt, KeyInit, KeyIvInit};
 use der::oid::ObjectIdentifier;
@@ -59,6 +60,8 @@ const A1_MAX_SCRYPT_PARALLELISM: u64 = 4;
 const A1_MAX_SCRYPT_ENTRIES: usize = 4;
 const A1_MAX_KEY_MATCH_ATTEMPTS: usize = 32;
 const A1_MAX_DER_DEPTH: usize = 8;
+const A1_MAX_BER_DEPTH: usize = 16;
+const A1_MAX_BER_NODES: usize = 65_536;
 
 /// Profundidade máxima da cadeia de certificados montada a partir do PFX.
 const A1_MAX_CHAIN_LEN: usize = 16;
@@ -568,7 +571,7 @@ fn parse_and_match_a1_pfx(
 }
 
 // ---------------------------------------------------------------------
-// Pré-validação DER leve contra OOM/CPU DoS em envelopes PKCS#12/PFX
+// Pré-validação DER/BER leve contra OOM/CPU DoS em envelopes PKCS#12/PFX
 // ---------------------------------------------------------------------
 
 #[derive(Default)]
@@ -707,6 +710,152 @@ struct DerTlv<'a> {
     value: &'a [u8],
 }
 
+enum OctetBytes<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Zeroizing<Vec<u8>>),
+}
+
+impl Deref for OctetBytes<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(slice) => slice,
+            Self::Owned(buf) => buf.as_slice(),
+        }
+    }
+}
+
+impl OctetBytes<'_> {
+    /// Uso restrito a campos públicos não sensíveis (ex.: certificado X.509 e `localKeyId`).
+    fn into_vec(self) -> Vec<u8> {
+        match self {
+            Self::Borrowed(slice) => slice.to_vec(),
+            Self::Owned(mut buf) => std::mem::take(&mut *buf),
+        }
+    }
+
+    fn into_zeroizing_vec(self) -> Zeroizing<Vec<u8>> {
+        match self {
+            Self::Borrowed(slice) => Zeroizing::new(slice.to_vec()),
+            Self::Owned(buf) => buf,
+        }
+    }
+}
+
+fn parse_definite_length(bytes: &[u8], pos: &mut usize, len_byte: u8) -> Option<usize> {
+    if len_byte < 0x80 {
+        return Some(usize::from(len_byte));
+    }
+    let num_octets = usize::from(len_byte & 0x7f);
+    if num_octets == 0 || num_octets > std::mem::size_of::<usize>() {
+        return None;
+    }
+    let end = pos.checked_add(num_octets)?;
+    let slice = bytes.get(*pos..end)?;
+    // Exige codificação mínima de comprimento.
+    if slice.first() == Some(&0) {
+        return None;
+    }
+    let mut acc = 0usize;
+    for &b in slice {
+        acc = acc.checked_shl(8)?.checked_add(usize::from(b))?;
+    }
+    if acc < 0x80 {
+        return None;
+    }
+    *pos = end;
+    Some(acc)
+}
+
+/// Localiza o terminador `EOC` (`0x00 0x00`) correspondente a uma tag construída
+/// BER de comprimento indefinido (`0x80`), aplicando limites de profundidade e nós.
+fn scan_ber_indefinite_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut pos = start;
+    let mut depth = 1usize;
+    let mut nodes = 0usize;
+
+    while pos < bytes.len() {
+        let tag = *bytes.get(pos)?;
+        if tag == 0x00 {
+            let second = *bytes.get(pos.checked_add(1)?)?;
+            if second != 0x00 {
+                return None;
+            }
+            depth -= 1;
+            if depth == 0 {
+                return Some(pos);
+            }
+            pos = pos.checked_add(2)?;
+            continue;
+        }
+
+        nodes = nodes.checked_add(1)?;
+        if nodes > A1_MAX_BER_NODES {
+            return None;
+        }
+
+        // Tags de múltiplos octetos não são esperadas em estruturas PKCS#12/PBES2/MAC.
+        if (tag & 0x1f) == 0x1f {
+            return None;
+        }
+        pos = pos.checked_add(1)?;
+        let len_byte = *bytes.get(pos)?;
+        pos = pos.checked_add(1)?;
+
+        if len_byte == 0x80 {
+            // X.690 §8.1.3.6: comprimento indefinido é válido apenas em tags construídas.
+            if (tag & 0x20) == 0 {
+                return None;
+            }
+            depth = depth.checked_add(1)?;
+            if depth > A1_MAX_BER_DEPTH {
+                return None;
+            }
+        } else {
+            let len = parse_definite_length(bytes, &mut pos, len_byte)?;
+            pos = pos.checked_add(len)?;
+            if pos > bytes.len() {
+                return None;
+            }
+        }
+    }
+
+    None
+}
+
+fn concat_constructed_octets(
+    bytes: &[u8],
+    depth: usize,
+    nodes: &mut usize,
+    out: &mut Zeroizing<Vec<u8>>,
+) -> Option<()> {
+    if depth > A1_MAX_BER_DEPTH {
+        return None;
+    }
+    let mut cur = DerCursor::new(bytes);
+    while !cur.is_empty() {
+        *nodes = nodes.checked_add(1)?;
+        if *nodes > A1_MAX_BER_NODES {
+            return None;
+        }
+        let child = cur.read_tlv()?;
+        match child.tag {
+            0x04 => {
+                if out.len().checked_add(child.value.len())? > A1_MAX_PFX_BYTES {
+                    return None;
+                }
+                out.extend_from_slice(child.value);
+            }
+            0x24 => {
+                concat_constructed_octets(child.value, depth + 1, nodes, out)?;
+            }
+            _ => return None,
+        }
+    }
+    Some(())
+}
+
 struct DerCursor<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -723,43 +872,28 @@ impl<'a> DerCursor<'a> {
 
     fn read_tlv(&mut self) -> Option<DerTlv<'a>> {
         let tag = *self.bytes.get(self.pos)?;
-        // Tags de múltiplos octetos não são esperadas em estruturas PKCS#12/PBES2/MAC.
-        if (tag & 0x1f) == 0x1f {
+        // Tags de múltiplos octetos e EOC solto (0x00) não são esperados em PKCS#12/PBES2/MAC.
+        if tag == 0x00 || (tag & 0x1f) == 0x1f {
             return None;
         }
         self.pos = self.pos.checked_add(1)?;
         let len_byte = *self.bytes.get(self.pos)?;
         self.pos = self.pos.checked_add(1)?;
-        let len = if len_byte < 0x80 {
-            usize::from(len_byte)
-        } else if len_byte == 0x80 {
-            // Rejeita BER de comprimento indefinido.
-            return None;
+        let (value, next_pos) = if len_byte == 0x80 {
+            // X.690 §8.1.3.6: comprimento indefinido é válido apenas em tags construídas.
+            if (tag & 0x20) == 0 {
+                return None;
+            }
+            let eoc_start = scan_ber_indefinite_end(self.bytes, self.pos)?;
+            let value = self.bytes.get(self.pos..eoc_start)?;
+            (value, eoc_start.checked_add(2)?)
         } else {
-            let num_octets = usize::from(len_byte & 0x7f);
-            if num_octets == 0 || num_octets > std::mem::size_of::<usize>() {
-                return None;
-            }
-            let slice = self
-                .bytes
-                .get(self.pos..self.pos.checked_add(num_octets)?)?;
-            // DER exige codificação mínima de comprimento.
-            if slice.first() == Some(&0) {
-                return None;
-            }
-            let mut acc = 0usize;
-            for &b in slice {
-                acc = acc.checked_shl(8)?.checked_add(usize::from(b))?;
-            }
-            if acc < 0x80 {
-                return None;
-            }
-            self.pos = self.pos.checked_add(num_octets)?;
-            acc
+            let len = parse_definite_length(self.bytes, &mut self.pos, len_byte)?;
+            let end = self.pos.checked_add(len)?;
+            let value = self.bytes.get(self.pos..end)?;
+            (value, end)
         };
-        let end = self.pos.checked_add(len)?;
-        let value = self.bytes.get(self.pos..end)?;
-        self.pos = end;
+        self.pos = next_pos;
         Some(DerTlv { tag, value })
     }
 
@@ -780,9 +914,38 @@ impl<'a> DerCursor<'a> {
         (tlv.tag == (0xa0 | tag_num)).then_some(tlv.value)
     }
 
-    fn read_octet_string(&mut self) -> Option<&'a [u8]> {
+    /// Lê um `OCTET STRING` primitivo (`0x04`, zero-copy) ou construído BER (`0x24`,
+    /// definido ou indefinido), concatenando segmentos `0x04`/`0x24` em `Zeroizing<Vec<u8>>`.
+    fn read_octet_string_zeroizing(&mut self) -> Option<OctetBytes<'a>> {
         let tlv = self.read_tlv()?;
-        (tlv.tag == 0x04).then_some(tlv.value)
+        match tlv.tag {
+            0x04 => Some(OctetBytes::Borrowed(tlv.value)),
+            0x24 => {
+                let mut out =
+                    Zeroizing::new(Vec::with_capacity(tlv.value.len().min(A1_MAX_PFX_BYTES)));
+                let mut nodes = 0usize;
+                concat_constructed_octets(tlv.value, 1, &mut nodes, &mut out)?;
+                Some(OctetBytes::Owned(out))
+            }
+            _ => None,
+        }
+    }
+
+    /// Lê um `[tag_num] IMPLICIT OCTET STRING` primitivo (`0x80 | tag_num`, zero-copy)
+    /// ou construído BER (`0xa0 | tag_num`, definido ou indefinido), concatenando
+    /// segmentos `0x04`/`0x24` em `Zeroizing<Vec<u8>>`.
+    fn read_implicit_octet_string_zeroizing(&mut self, tag_num: u8) -> Option<OctetBytes<'a>> {
+        let tlv = self.read_tlv()?;
+        if tlv.tag == (0x80 | tag_num) {
+            Some(OctetBytes::Borrowed(tlv.value))
+        } else if tlv.tag == (0xa0 | tag_num) {
+            let mut out = Zeroizing::new(Vec::with_capacity(tlv.value.len().min(A1_MAX_PFX_BYTES)));
+            let mut nodes = 0usize;
+            concat_constructed_octets(tlv.value, 1, &mut nodes, &mut out)?;
+            Some(OctetBytes::Owned(out))
+        } else {
+            None
+        }
     }
 
     fn read_oid(&mut self) -> Option<String> {
@@ -927,14 +1090,14 @@ struct DecodedPkcs12Archive {
     certs: Vec<DecodedCertBag>,
 }
 
-enum PfxEncSpec<'a> {
+enum PfxEncSpec {
     Pbes2 {
-        params_raw: &'a [u8],
+        params_raw: Vec<u8>,
         kdf: PfxKdfCost,
     },
     Pbes1 {
         oid: &'static str,
-        salt: &'a [u8],
+        salt: Zeroizing<Vec<u8>>,
         iterations: u64,
     },
 }
@@ -944,7 +1107,7 @@ enum PfxKdfCost {
     Scrypt { n: u64, r: u64, p: u64 },
 }
 
-impl PfxEncSpec<'_> {
+impl PfxEncSpec {
     fn charge(&self, budget: &mut PfxBudget, secrets: &[&str]) -> Result<(), A1Error> {
         match self {
             Self::Pbes2 { kdf, .. } => match kdf {
@@ -969,10 +1132,10 @@ fn decode_pkcs12_budgeted(
     let mut root = DerCursor::new(pfx_bytes);
     let pfx_seq = root
         .read_sequence()
-        .ok_or_else(|| corrupt("Envelope DER do PFX/PKCS#12 inválido."))?;
+        .ok_or_else(|| corrupt("Envelope DER/BER do PFX/PKCS#12 inválido."))?;
     if !root.is_empty() {
         return Err(corrupt(
-            "Envelope DER do PFX/PKCS#12 contém bytes excedentes.",
+            "Envelope DER/BER do PFX/PKCS#12 contém bytes excedentes.",
         ));
     }
 
@@ -1019,7 +1182,7 @@ fn decode_pkcs12_budgeted(
     }
     let mut content_os_cursor = DerCursor::new(content_ctx);
     let safes_bytes = content_os_cursor
-        .read_octet_string()
+        .read_octet_string_zeroizing()
         .ok_or_else(|| corrupt("OctetString de authSafe inválido."))?;
     if !content_os_cursor.is_empty() {
         return Err(corrupt("OctetString de authSafe contém bytes excedentes."));
@@ -1039,7 +1202,7 @@ fn decode_pkcs12_budgeted(
         None => None,
     };
 
-    let mut safes_root = DerCursor::new(safes_bytes);
+    let mut safes_root = DerCursor::new(&safes_bytes);
     let safes_seq = safes_root
         .read_sequence()
         .ok_or_else(|| corrupt("AuthenticatedSafe do PFX/PKCS#12 inválido."))?;
@@ -1050,13 +1213,14 @@ fn decode_pkcs12_budgeted(
     }
     let parsed_safes = parse_auth_safe_items(safes_seq, &mut budget, secrets)?;
 
-    // Fase 2: verifica MAC e descriptografa usando o mesmo `PfxBudget` cumulativo.
+    // Fase 2: verifica MAC sobre o conteúdo concatenado de authSafe (RFC 7292 §4)
+    // e descriptografa usando o mesmo `PfxBudget` cumulativo.
     if let Some(mac_spec) = mac_spec {
-        if verify_mac_spec(&mac_spec, effective_password, safes_bytes).is_err() {
+        if verify_mac_spec(&mac_spec, effective_password, &safes_bytes).is_err() {
             if password.is_empty() {
                 budget.charge_iterations(mac_spec.iterations, "MAC", secrets)?;
                 effective_password = PfxPassword::ZeroLength;
-                verify_mac_spec(&mac_spec, effective_password, safes_bytes).map_err(|_| {
+                verify_mac_spec(&mac_spec, effective_password, &safes_bytes).map_err(|_| {
                     A1Error::new(
                         A1ErrorKind::WrongPassword,
                         "Senha incorreta ou falha de integridade ao abrir o certificado PFX/PKCS#12.",
@@ -1095,7 +1259,7 @@ fn decode_pkcs12_budgeted(
                 }
                 let plaintext = decrypt_precharged(
                     &spec,
-                    ciphertext,
+                    &ciphertext,
                     effective_password,
                     &mut budget,
                     secrets,
@@ -1120,8 +1284,8 @@ fn decode_pkcs12_budgeted(
 
 struct MacSpec<'a> {
     oid: String,
-    salt: &'a [u8],
-    digest: &'a [u8],
+    salt: OctetBytes<'a>,
+    digest: OctetBytes<'a>,
     iterations: u64,
 }
 
@@ -1147,10 +1311,10 @@ fn parse_mac_data<'a>(mac_seq: &'a [u8], secrets: &[&str]) -> Result<MacSpec<'a>
         ));
     }
     let digest = di
-        .read_octet_string()
+        .read_octet_string_zeroizing()
         .ok_or_else(|| corrupt("Resumo de MAC inválido."))?;
     let salt = cur
-        .read_octet_string()
+        .read_octet_string_zeroizing()
         .ok_or_else(|| corrupt("Salt de MAC inválido."))?;
     let iterations = if cur.is_empty() {
         1u64
@@ -1179,7 +1343,7 @@ where
         return false;
     };
     let key_len = <D as hmac::digest::OutputSizeUser>::output_size();
-    let Ok(key) = password.derive_pkcs12_key::<D>(spec.salt, Pkcs12KeyType::Mac, rounds, key_len)
+    let Ok(key) = password.derive_pkcs12_key::<D>(&spec.salt, Pkcs12KeyType::Mac, rounds, key_len)
     else {
         return false;
     };
@@ -1187,7 +1351,7 @@ where
         return false;
     };
     mac.update(data);
-    mac.verify_slice(spec.digest).is_ok()
+    mac.verify_slice(&spec.digest).is_ok()
 }
 
 fn verify_mac_spec(spec: &MacSpec<'_>, password: PfxPassword<'_>, data: &[u8]) -> Result<(), ()> {
@@ -1204,37 +1368,37 @@ fn verify_mac_spec(spec: &MacSpec<'_>, password: PfxPassword<'_>, data: &[u8]) -
     ok.then_some(()).ok_or(())
 }
 
-enum ParsedSafeItem<'a> {
-    Data(Vec<ParsedSafeBag<'a>>),
+enum ParsedSafeItem {
+    Data(Vec<ParsedSafeBag>),
     EncryptedData {
-        spec: PfxEncSpec<'a>,
-        ciphertext: &'a [u8],
+        spec: PfxEncSpec,
+        ciphertext: Zeroizing<Vec<u8>>,
         depth: usize,
     },
 }
 
-enum ParsedSafeBag<'a> {
+enum ParsedSafeBag {
     Key {
         local_key_id: Option<Vec<u8>>,
-        key_der: &'a [u8],
+        key_der: Zeroizing<Vec<u8>>,
     },
     Cert {
         local_key_id: Option<Vec<u8>>,
-        cert_der: &'a [u8],
+        cert_der: Vec<u8>,
     },
     ShroudedKey {
         local_key_id: Option<Vec<u8>>,
-        spec: PfxEncSpec<'a>,
-        ciphertext: &'a [u8],
+        spec: PfxEncSpec,
+        ciphertext: Zeroizing<Vec<u8>>,
     },
-    NestedSafeContents(Vec<ParsedSafeBag<'a>>),
+    NestedSafeContents(Vec<ParsedSafeBag>),
 }
 
-fn parse_auth_safe_items<'a>(
-    safes_seq: &'a [u8],
+fn parse_auth_safe_items(
+    safes_seq: &[u8],
     budget: &mut PfxBudget,
     secrets: &[&str],
-) -> Result<Vec<ParsedSafeItem<'a>>, A1Error> {
+) -> Result<Vec<ParsedSafeItem>, A1Error> {
     let corrupt = |msg: &str| A1Error::new(A1ErrorKind::CorruptedPfx, msg, secrets);
     let mut items = Vec::new();
     let mut safes = DerCursor::new(safes_seq);
@@ -1255,12 +1419,12 @@ fn parse_auth_safe_items<'a>(
     Ok(items)
 }
 
-fn parse_auth_safe_item<'a>(
-    safe_seq: &'a [u8],
+fn parse_auth_safe_item(
+    safe_seq: &[u8],
     budget: &mut PfxBudget,
     secrets: &[&str],
     depth: usize,
-) -> Result<ParsedSafeItem<'a>, A1Error> {
+) -> Result<ParsedSafeItem, A1Error> {
     if depth > A1_MAX_DER_DEPTH {
         return Err(A1Error::new(
             A1ErrorKind::CorruptedPfx,
@@ -1284,12 +1448,12 @@ fn parse_auth_safe_item<'a>(
         OID_DATA => {
             let mut os_cur = DerCursor::new(content_ctx);
             let data_bytes = os_cur
-                .read_octet_string()
+                .read_octet_string_zeroizing()
                 .ok_or_else(|| corrupt("OctetString de seção de dados inválido."))?;
             if !os_cur.is_empty() {
                 return Err(corrupt("Seção de dados contém bytes excedentes."));
             }
-            let bags = parse_safe_contents_bags(data_bytes, budget, secrets, depth + 1)?;
+            let bags = parse_safe_contents_bags(&data_bytes, budget, secrets, depth + 1)?;
             Ok(ParsedSafeItem::Data(bags))
         }
         OID_ENCRYPTED_DATA => {
@@ -1319,15 +1483,15 @@ fn parse_auth_safe_item<'a>(
                 .ok_or_else(|| corrupt("Algoritmo de EncryptedData inválido."))?;
             let spec = parse_encryption_algorithm(alg_seq, secrets)?;
             let ciphertext = if eci.is_empty() {
-                &[][..]
+                Zeroizing::new(Vec::new())
             } else {
-                let tlv = eci
-                    .read_tlv()
+                let ct = eci
+                    .read_implicit_octet_string_zeroizing(0)
                     .ok_or_else(|| corrupt("encryptedContent de EncryptedData inválido."))?;
-                if tlv.tag != 0x80 || !eci.is_empty() {
+                if !eci.is_empty() {
                     return Err(corrupt("encryptedContent de EncryptedData inválido."));
                 }
-                tlv.value
+                ct.into_zeroizing_vec()
             };
             if !ciphertext.is_empty() {
                 spec.charge(budget, secrets)?;
@@ -1356,20 +1520,20 @@ fn extract_local_key_id_attr(attrs_bytes: &[u8]) -> Option<Vec<u8>> {
             let set_tlv = attr.read_tlv()?;
             if set_tlv.tag == 0x31 {
                 return DerCursor::new(set_tlv.value)
-                    .read_octet_string()
-                    .map(<[u8]>::to_vec);
+                    .read_octet_string_zeroizing()
+                    .map(OctetBytes::into_vec);
             }
         }
     }
     None
 }
 
-fn parse_safe_contents_bags<'a>(
-    data_bytes: &'a [u8],
+fn parse_safe_contents_bags(
+    data_bytes: &[u8],
     budget: &mut PfxBudget,
     secrets: &[&str],
     depth: usize,
-) -> Result<Vec<ParsedSafeBag<'a>>, A1Error> {
+) -> Result<Vec<ParsedSafeBag>, A1Error> {
     if depth > A1_MAX_DER_DEPTH {
         return Err(A1Error::new(
             A1ErrorKind::CorruptedPfx,
@@ -1431,7 +1595,7 @@ fn parse_safe_contents_bags<'a>(
                 }
                 bags.push(ParsedSafeBag::Key {
                     local_key_id,
-                    key_der: bag_val_ctx,
+                    key_der: Zeroizing::new(bag_val_ctx.to_vec()),
                 });
             }
             OID_CERT_BAG => {
@@ -1447,6 +1611,9 @@ fn parse_safe_contents_bags<'a>(
                 let cb_seq = cb_root
                     .read_sequence()
                     .ok_or_else(|| corrupt("CertBag inválido no PFX/PKCS#12."))?;
+                if !cb_root.is_empty() {
+                    return Err(corrupt("CertBag contém bytes excedentes."));
+                }
                 let mut cb = DerCursor::new(cb_seq);
                 let cert_type = cb
                     .read_oid()
@@ -1461,12 +1628,18 @@ fn parse_safe_contents_bags<'a>(
                 let cert_ctx = cb
                     .read_context_explicit(0)
                     .ok_or_else(|| corrupt("certValue de CertBag ausente ou inválido."))?;
-                let cert_der = DerCursor::new(cert_ctx)
-                    .read_octet_string()
+                let mut cert_os_cur = DerCursor::new(cert_ctx);
+                let cert_der = cert_os_cur
+                    .read_octet_string_zeroizing()
                     .ok_or_else(|| corrupt("OctetString de certificado inválido."))?;
+                if !cert_os_cur.is_empty() {
+                    return Err(corrupt(
+                        "OctetString de certificado contém bytes excedentes.",
+                    ));
+                }
                 bags.push(ParsedSafeBag::Cert {
                     local_key_id,
-                    cert_der,
+                    cert_der: cert_der.into_vec(),
                 });
             }
             OID_SHROUDED_KEY_BAG => {
@@ -1482,19 +1655,25 @@ fn parse_safe_contents_bags<'a>(
                 let epki_seq = epki_root
                     .read_sequence()
                     .ok_or_else(|| corrupt("ShroudedKeyBag inválido no PFX/PKCS#12."))?;
+                if !epki_root.is_empty() {
+                    return Err(corrupt("ShroudedKeyBag contém bytes excedentes."));
+                }
                 let mut epki = DerCursor::new(epki_seq);
                 let alg_seq = epki
                     .read_sequence()
                     .ok_or_else(|| corrupt("Algoritmo de ShroudedKeyBag inválido."))?;
                 let spec = parse_encryption_algorithm(alg_seq, secrets)?;
                 let encrypted_data = epki
-                    .read_octet_string()
+                    .read_octet_string_zeroizing()
                     .ok_or_else(|| corrupt("Dados cifrados de ShroudedKeyBag inválidos."))?;
+                if !epki.is_empty() {
+                    return Err(corrupt("ShroudedKeyBag contém campos inesperados."));
+                }
                 spec.charge(budget, secrets)?;
                 bags.push(ParsedSafeBag::ShroudedKey {
                     local_key_id,
                     spec,
-                    ciphertext: encrypted_data,
+                    ciphertext: encrypted_data.into_zeroizing_vec(),
                 });
             }
             OID_SECRET_BAG => {
@@ -1520,7 +1699,7 @@ fn parse_safe_contents_bags<'a>(
 }
 
 fn exec_safe_contents_bags(
-    bags: Vec<ParsedSafeBag<'_>>,
+    bags: Vec<ParsedSafeBag>,
     password: PfxPassword<'_>,
     budget: &mut PfxBudget,
     archive: &mut DecodedPkcs12Archive,
@@ -1534,7 +1713,7 @@ fn exec_safe_contents_bags(
             } => {
                 archive.keys.push(DecodedKeyBag {
                     local_key_id,
-                    key_der: Zeroizing::new(key_der.to_vec()),
+                    key_der,
                 });
             }
             ParsedSafeBag::Cert {
@@ -1543,7 +1722,7 @@ fn exec_safe_contents_bags(
             } => {
                 archive.certs.push(DecodedCertBag {
                     local_key_id,
-                    der: cert_der.to_vec(),
+                    der: cert_der,
                 });
             }
             ParsedSafeBag::ShroudedKey {
@@ -1551,7 +1730,7 @@ fn exec_safe_contents_bags(
                 spec,
                 ciphertext,
             } => {
-                let key_der = decrypt_precharged(&spec, ciphertext, password, budget, secrets)?;
+                let key_der = decrypt_precharged(&spec, &ciphertext, password, budget, secrets)?;
                 archive.keys.push(DecodedKeyBag {
                     local_key_id,
                     key_der,
@@ -1565,10 +1744,7 @@ fn exec_safe_contents_bags(
     Ok(())
 }
 
-fn parse_encryption_algorithm<'a>(
-    alg_seq: &'a [u8],
-    secrets: &[&str],
-) -> Result<PfxEncSpec<'a>, A1Error> {
+fn parse_encryption_algorithm(alg_seq: &[u8], secrets: &[&str]) -> Result<PfxEncSpec, A1Error> {
     let corrupt = |msg: &str| A1Error::new(A1ErrorKind::CorruptedPfx, msg, secrets);
     let mut cur = DerCursor::new(alg_seq);
     let oid = cur
@@ -1596,9 +1772,23 @@ fn parse_encryption_algorithm<'a>(
                         .read_sequence()
                         .ok_or_else(|| corrupt("Parâmetros PBKDF2 inválidos."))?;
                     let mut p = DerCursor::new(params_seq);
-                    let _salt = p
-                        .read_tlv()
+                    let salt_tag = p
+                        .bytes
+                        .get(p.pos)
+                        .copied()
                         .ok_or_else(|| corrupt("Salt PBKDF2 inválido."))?;
+                    if salt_tag == 0x04 || salt_tag == 0x24 {
+                        let _salt = p
+                            .read_octet_string_zeroizing()
+                            .ok_or_else(|| corrupt("Salt PBKDF2 inválido."))?;
+                    } else {
+                        let salt_tlv = p
+                            .read_tlv()
+                            .ok_or_else(|| corrupt("Salt PBKDF2 inválido."))?;
+                        if salt_tlv.tag != 0x30 {
+                            return Err(corrupt("Salt PBKDF2 inválido."));
+                        }
+                    }
                     let iterations = p
                         .read_non_negative_u64()
                         .ok_or_else(|| corrupt("Iterações PBKDF2 inválidas ou negativas."))?;
@@ -1626,7 +1816,7 @@ fn parse_encryption_algorithm<'a>(
                         .ok_or_else(|| corrupt("Parâmetros scrypt inválidos."))?;
                     let mut p = DerCursor::new(params_seq);
                     let _salt = p
-                        .read_octet_string()
+                        .read_octet_string_zeroizing()
                         .ok_or_else(|| corrupt("Salt scrypt inválido."))?;
                     let cost_n = p
                         .read_non_negative_u64()
@@ -1664,7 +1854,7 @@ fn parse_encryption_algorithm<'a>(
                 }
             };
             Ok(PfxEncSpec::Pbes2 {
-                params_raw: pbes2_raw,
+                params_raw: pbes2_raw.to_vec(),
                 kdf,
             })
         }
@@ -1679,8 +1869,9 @@ fn parse_encryption_algorithm<'a>(
                 .ok_or_else(|| corrupt("Parâmetros PBES1 inválidos."))?;
             let mut p = DerCursor::new(params_seq);
             let salt = p
-                .read_octet_string()
-                .ok_or_else(|| corrupt("Salt PBES1 inválido."))?;
+                .read_octet_string_zeroizing()
+                .ok_or_else(|| corrupt("Salt PBES1 inválido."))?
+                .into_zeroizing_vec();
             let iterations = p
                 .read_non_negative_u64()
                 .ok_or_else(|| corrupt("Iterações PBES1 inválidas ou negativas."))?;
@@ -1726,7 +1917,7 @@ where
 }
 
 fn decrypt_budgeted_once(
-    spec: &PfxEncSpec<'_>,
+    spec: &PfxEncSpec,
     ciphertext: &[u8],
     password: PfxPassword<'_>,
     secrets: &[&str],
@@ -1796,7 +1987,7 @@ fn decrypt_budgeted_once(
 /// Se a senha for vazia e o primeiro intento falhar, cobra o custo novamente
 /// antes de tentar `PfxPassword::ZeroLength`.
 fn decrypt_precharged(
-    spec: &PfxEncSpec<'_>,
+    spec: &PfxEncSpec,
     ciphertext: &[u8],
     password: PfxPassword<'_>,
     budget: &mut PfxBudget,
