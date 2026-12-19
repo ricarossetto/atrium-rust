@@ -585,16 +585,21 @@ fn eproc_authenticated_transport_scope(
 ) -> (Vec<String>, Vec<String>) {
     use std::collections::BTreeSet;
 
-    if let Some(start_url) = runtime.eproc_diag_start_url_override.as_deref() {
-        let mut allow_hosts = BTreeSet::new();
-        let mut mtls_origins = BTreeSet::new();
-        if let Some(parts) = atrium_judicial::http::parse_url(start_url) {
-            allow_hosts.insert(parts.host.clone());
-            if parts.is_https() && parts.username.is_none() && parts.password.is_none() {
-                mtls_origins.insert(parts.origin());
+    if runtime.allow_loopback_http_test {
+        if let Some(start_url) = runtime.eproc_diag_start_url_override.as_deref() {
+            let mut allow_hosts = BTreeSet::new();
+            let mut mtls_origins = BTreeSet::new();
+            if let Some(parts) = atrium_judicial::http::parse_url(start_url) {
+                if parts.host.eq_ignore_ascii_case("127.0.0.1")
+                    && parts.username.is_none()
+                    && parts.password.is_none()
+                {
+                    allow_hosts.insert(parts.host.clone());
+                    if parts.is_https() {
+                        mtls_origins.insert(parts.origin());
+                    }
+                }
             }
-        }
-        if runtime.allow_loopback_http_test {
             for raw in &runtime.eproc_diag_sso_origins_override {
                 let Some(parts) = atrium_judicial::http::parse_url(raw.trim()) else {
                     continue;
@@ -611,11 +616,11 @@ fn eproc_authenticated_transport_scope(
                     mtls_origins.insert(parts.origin());
                 }
             }
+            return (
+                allow_hosts.into_iter().collect(),
+                mtls_origins.into_iter().collect(),
+            );
         }
-        return (
-            allow_hosts.into_iter().collect(),
-            mtls_origins.into_iter().collect(),
-        );
     }
 
     let allow_hosts = portal_entry
@@ -1697,7 +1702,10 @@ fn diagnose_eproc_or_tjrs(
                 let mut cookie_jar = CookieJar::new();
                 let options = EprocTjrsDiagnosticOptions {
                     portal_id: target.id.clone(),
-                    start_url: runtime.eproc_diag_start_url_override.clone(),
+                    start_url: runtime
+                        .allow_loopback_http_test
+                        .then(|| runtime.eproc_diag_start_url_override.clone())
+                        .flatten(),
                     totp_code: effective_totp_code.map(Into::into),
                     totp_field_name: None,
                     max_steps: 6,
@@ -2341,7 +2349,8 @@ mod tests {
         assert!(mtls2.contains(&"https://keycloak-httpd-mtls.tjrs.jus.br".to_string()));
         assert!(!allow2.contains(&"eproc1g.tjrs.jus.br".to_string()));
 
-        // Overrides SSO só entram quando loopback está ativo e são estritamente https://127.0.0.1[:porta].
+        // Overrides de start_url e SSO só entram quando loopback está ativo e são
+        // estritamente 127.0.0.1 (política simétrica — S-3).
         let prod_with_override = CollectorRuntime::default()
             .with_eproc_diag_start_url_override("https://127.0.0.1:41001/eproc/login")
             .with_eproc_diag_sso_origins_override([
@@ -2349,9 +2358,18 @@ mod tests {
                 "https://evil.example",
                 "http://127.0.0.1:41003",
             ]);
-        let (_, prod_mtls) =
+        let (prod_allow, prod_mtls) =
             eproc_authenticated_transport_scope(&prod_with_override, Some(tjrs1), &target1);
-        assert_eq!(prod_mtls, vec!["https://127.0.0.1:41001".to_string()]);
+        assert!(
+            !prod_allow.iter().any(|h| h == "127.0.0.1"),
+            "sem allow_loopback_http_test, override loopback não deve entrar em allowlist"
+        );
+        assert!(
+            !prod_mtls.iter().any(|o| o.contains("127.0.0.1")),
+            "sem allow_loopback_http_test, override loopback não deve entrar em mtls_origins"
+        );
+        assert!(prod_allow.contains(&"eproc1g.tjrs.jus.br".to_string()));
+        assert!(prod_mtls.contains(&"https://sso.cloud.pje.jus.br".to_string()));
 
         let loopback_with_override = prod_with_override.with_allow_loopback_http_test(true);
         let (loop_allow, loop_mtls) =

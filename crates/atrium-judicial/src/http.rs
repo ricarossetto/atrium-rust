@@ -163,6 +163,9 @@ fn campo_sensivel(nome: &str) -> bool {
         "password",
         "secret",
         "totp",
+        "otp",
+        "2fa",
+        "mfa",
         "accesskey",
         "access_key",
         "chave",
@@ -184,15 +187,33 @@ fn valor_redigido(valor: &str, segredos: &[String]) -> String {
     redact_secrets(valor, &referencias)
 }
 
-fn query_debug_segura(query: &str) -> String {
+fn campo_url_redirecionamento(nome: &str) -> bool {
+    matches!(
+        nome.trim().to_ascii_lowercase().as_str(),
+        "redirect_uri" | "return_url" | "callback" | "next" | "continue" | "url"
+    )
+}
+
+fn query_debug_segura_depth(query: &str, depth: u8) -> String {
     query
         .split('&')
         .map(|par| match par.split_once('=') {
             Some((nome, _)) if campo_sensivel(nome) => format!("{nome}=***"),
-            Some((nome, _)) => {
+            Some((nome, valor)) => {
                 let decoded_nome = crate::eproc::decode_percent_repeated(nome);
                 if campo_sensivel(&decoded_nome) {
                     format!("{nome}=***")
+                } else if depth < 2 && campo_url_redirecionamento(&decoded_nome) {
+                    let decoded_val = crate::eproc::decode_percent_repeated(valor);
+                    if parse_url(&decoded_val).is_some()
+                        || decoded_val.contains('?')
+                        || decoded_val.contains('@')
+                    {
+                        let redacted_nested = url_debug_segura_depth(&decoded_val, &[], depth + 1);
+                        format!("{nome}={redacted_nested}")
+                    } else {
+                        par.to_string()
+                    }
                 } else {
                     par.to_string()
                 }
@@ -204,7 +225,7 @@ fn query_debug_segura(query: &str) -> String {
         .join("&")
 }
 
-fn url_debug_segura(url: &str, segredos: &[String]) -> String {
+fn url_debug_segura_depth(url: &str, segredos: &[String], depth: u8) -> String {
     let sanitizada = match parse_url(url) {
         Some(mut partes) => {
             if partes.username.is_some() {
@@ -214,16 +235,50 @@ fn url_debug_segura(url: &str, segredos: &[String]) -> String {
                 partes.password = Some("***".to_string());
             }
             if let Some(query) = partes.query.take() {
-                partes.query = Some(query_debug_segura(&query));
+                partes.query = Some(query_debug_segura_depth(&query, depth));
             }
             if partes.fragment.is_some() {
                 partes.fragment = Some("***".to_string());
             }
             partes.to_url_string()
         }
-        None => url.to_string(),
+        None => {
+            if url.starts_with('/')
+                && !url.contains('@')
+                && !url.contains("://")
+                && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                let (sem_frag, tem_frag) = match url.split_once('#') {
+                    Some((antes, _)) => (antes, true),
+                    None => (url, false),
+                };
+                let mut out = match sem_frag.split_once('?') {
+                    Some((caminho, query)) => {
+                        format!("{caminho}?{}", query_debug_segura_depth(query, depth))
+                    }
+                    None => sem_frag.to_string(),
+                };
+                if tem_frag {
+                    out.push_str("#***");
+                }
+                out
+            } else if url.contains("://")
+                || url.contains('@')
+                || url.contains('?')
+                || url.contains('#')
+                || url.chars().any(|c| c.is_control() || c.is_whitespace())
+            {
+                "<invalid-url>".to_string()
+            } else {
+                url.to_string()
+            }
+        }
     };
     valor_redigido(&sanitizada, segredos)
+}
+
+fn url_debug_segura(url: &str, segredos: &[String]) -> String {
+    url_debug_segura_depth(url, segredos, 0)
 }
 
 /// Redige credenciais/query sensível de uma URL para uso em `Debug`/telemetria.
@@ -2027,11 +2082,25 @@ impl HttpClient for ConcreteHttpClient {
     }
 
     fn allows_mtls_origin(&self, origin: &str) -> Option<bool> {
+        if self.init_error.is_some() {
+            return Some(false);
+        }
         if self.mtls_allowed_origins.is_empty() {
             None
         } else {
-            let normalized = parse_url(origin).map(|p| p.origin()).unwrap_or_default();
-            Some(self.mtls_allowed_origins.contains(&normalized))
+            let Some(parts) = parse_url(origin) else {
+                return Some(false);
+            };
+            if !parts.is_https()
+                || parts.username.is_some()
+                || parts.password.is_some()
+                || (!parts.path.is_empty() && parts.path != "/")
+                || parts.query.is_some()
+                || parts.fragment.is_some()
+            {
+                return Some(false);
+            }
+            Some(self.mtls_allowed_origins.contains(&parts.origin()))
         }
     }
 
@@ -2268,5 +2337,70 @@ mod test {
         assert!(!debug_query.contains("QUERY-NAO-REGISTRADO"));
         assert!(debug_query.contains("token=***"));
         assert!(debug_query.contains("acao=x"));
+    }
+
+    #[test]
+    fn s1_url_debug_segura_malformada_e_redirect_uri_recursivo_e_variantes_otp() {
+        // URL malformada com credenciais/query/espaço/controle falha fechado.
+        let malformed_space = "https://user:pass@sso.cloud.pje.jus.br/cb?code=SECRET_123 bad";
+        let redacted_space = redact_url_for_debug(malformed_space);
+        assert_eq!(redacted_space, "<invalid-url>");
+        assert!(!redacted_space.contains("user"));
+        assert!(!redacted_space.contains("pass"));
+        assert!(!redacted_space.contains("SECRET_123"));
+
+        let malformed_ctrl = "https://sso.cloud.pje.jus.br/cb?code=SECRET_CTRL\n";
+        assert_eq!(redact_url_for_debug(malformed_ctrl), "<invalid-url>");
+
+        // redirect_uri com parâmetros sensíveis aninhados.
+        let nested = "https://sso.cloud.pje.jus.br/auth?client_id=eproc&redirect_uri=https%3A%2F%2Feproc1g.tjrs.jus.br%2Fcb%3Fcode%3DNESTED_CODE%26state%3DNESTED_STATE";
+        let redacted_nested = redact_url_for_debug(nested);
+        assert!(!redacted_nested.contains("NESTED_CODE"));
+        assert!(!redacted_nested.contains("NESTED_STATE"));
+        assert!(redacted_nested.contains("client_id=eproc"));
+
+        // Variantes de OTP/2FA.
+        let otp_url = "https://eproc1g.tjrs.jus.br/auth?otp_code=111222&txtOtp=333444&codigo_2fa=555666&verificacao_2fa=777888";
+        let redacted_otp = redact_url_for_debug(otp_url);
+        for secret in ["111222", "333444", "555666", "777888"] {
+            assert!(
+                !redacted_otp.contains(secret),
+                "vazou {secret} em {redacted_otp}"
+            );
+        }
+    }
+
+    #[test]
+    fn s2_allows_mtls_origin_fail_closed_em_init_error_e_url_invalida() {
+        let invalid_cfg = ConcreteHttpConfig::default()
+            .with_allowlist(["sso.cloud.pje.jus.br"])
+            .with_mtls_allowed_origins(["https://*.jus.br"]);
+        let broken_client = ConcreteHttpClient::new(invalid_cfg);
+        assert_eq!(
+            broken_client.allows_mtls_origin("https://sso.cloud.pje.jus.br"),
+            Some(false)
+        );
+
+        let valid_cfg = ConcreteHttpConfig::default()
+            .with_allowlist(["sso.cloud.pje.jus.br"])
+            .with_mtls_allowed_origins(["https://sso.cloud.pje.jus.br"]);
+        let client = ConcreteHttpClient::try_new(valid_cfg).unwrap();
+        assert_eq!(
+            client.allows_mtls_origin("https://sso.cloud.pje.jus.br"),
+            Some(true)
+        );
+        for bad in [
+            "https://user:pass@sso.cloud.pje.jus.br",
+            "https://sso.cloud.pje.jus.br/auth",
+            "https://sso.cloud.pje.jus.br?x=1",
+            "https://sso.cloud.pje.jus.br#frag",
+            "http://sso.cloud.pje.jus.br",
+        ] {
+            assert_eq!(
+                client.allows_mtls_origin(bad),
+                Some(false),
+                "allows_mtls_origin deveria rejeitar {bad}"
+            );
+        }
     }
 }

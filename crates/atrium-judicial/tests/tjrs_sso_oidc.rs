@@ -1499,3 +1499,226 @@ fn concrete_http_mtls_allowed_origins_escopo_e_validacao() {
     assert_eq!(err.codigo, TransportErrorCode::RedirectBlocked);
     assert_eq!(target_denied.connection_count(), 0);
 }
+
+// ---------------------------------------------------------------------
+// 8. Regressões R2: B-1, I-1, I-3 (loopback TLS/mTLS e guarda somente leitura)
+// ---------------------------------------------------------------------
+
+#[test]
+fn b1_post_processo_e_acesso_falham_fechado_com_zero_requisicoes() {
+    for action in [
+        "controlador.php?acao=processo_distribuir",
+        "controlador.php?acao=processo_baixar",
+        "controlador.php?acao=acesso_conceder",
+    ] {
+        // 1. TOTP form apontando para ação processual/acesso -> ReadOnlyViolation com 0 POSTs.
+        let mock_totp = MockMtlsClient::new(
+            vec![HttpResponse::new(
+                200,
+                format!(
+                    r#"<html><body><form id="kc-otp-login-form" method="post" action="https://eproc1g.tjrs.jus.br/eproc/{action}"><input name="otp" type="text"></form></body></html>"#
+                ),
+            )],
+            true,
+        );
+        let mut jar = CookieJar::new();
+        let err = diagnose_eproc_tjrs_read_only(
+            &mock_totp,
+            &mut jar,
+            &EprocTjrsDiagnosticOptions {
+                totp_code: Some(Zeroizing::new("123456".to_string())),
+                ..EprocTjrsDiagnosticOptions::default()
+            },
+        )
+        .expect_err("POST TOTP para ação processo/acesso deve falhar fechado");
+        assert!(
+            err.reason.contains("fora da allowlist"),
+            "motivo inesperado para {action}: {err:?}"
+        );
+        assert_eq!(
+            mock_totp.recorded().len(),
+            1,
+            "nenhum POST deve ser disparado para {action}"
+        );
+
+        // 2. Cert auth form POST apontando para ação processual/acesso -> ReadOnlyViolation com 0 POSTs.
+        let mock_cert = MockMtlsClient::new(
+            vec![HttpResponse::new(
+                200,
+                format!(
+                    r#"<html><body><form method="post" action="https://eproc1g.tjrs.jus.br/eproc/{action}"><button type="submit">Entrar com Certificado Digital</button></form></body></html>"#
+                ),
+            )],
+            true,
+        );
+        let mut jar_cert = CookieJar::new();
+        let err_cert = diagnose_eproc_tjrs_read_only(
+            &mock_cert,
+            &mut jar_cert,
+            &EprocTjrsDiagnosticOptions::default(),
+        )
+        .expect_err("POST cert para ação processo/acesso deve falhar fechado");
+        assert!(
+            err_cert.reason.contains("fora da allowlist"),
+            "motivo inesperado para cert {action}: {err_cert:?}"
+        );
+        assert_eq!(
+            mock_cert.recorded().len(),
+            1,
+            "nenhum POST cert deve ser disparado para {action}"
+        );
+    }
+}
+
+#[test]
+fn i1_i3_cadeia_longa_federada_tjrs_pdpj_keycloak_mtls_totp_painel_em_loopback() {
+    let pki = generate_pki();
+    let totp_secret = "741852";
+    let oidc_code = "OIDC-CODE-LONG-9988";
+    let oidc_state = "OIDC-STATE-LONG-7766";
+
+    // Servidor C: host mTLS dedicado (simula keycloak-httpd-mtls.tjrs.jus.br).
+    // Recebe 4 redirects internos pós-mTLS -> 200 tela TOTP; POST TOTP -> 3 redirects para B.
+    let portal_a_origin_slot = Arc::new(Mutex::new(String::new()));
+    let idp_b_origin_slot = Arc::new(Mutex::new(String::new()));
+    let idp_b_for_c = Arc::clone(&idp_b_origin_slot);
+    let mtls_c = LocalTlsServer::start(&pki, true, move |req| {
+        let idp_b = idp_b_for_c.lock().unwrap().clone();
+        match (req.method.as_str(), req.target.as_str()) {
+            ("GET", p) if p.starts_with("/kc/auth") => LocalResp::redirect("/kc/mtls-hop-1"),
+            ("GET", "/kc/mtls-hop-1") => LocalResp::redirect("/kc/mtls-hop-2"),
+            ("GET", "/kc/mtls-hop-2") => LocalResp::redirect("/kc/mtls-hop-3"),
+            ("GET", "/kc/mtls-hop-3") => LocalResp::redirect("/kc/login-actions/otp"),
+            ("GET", "/kc/login-actions/otp") => LocalResp::html(
+                200,
+                r#"<html><body><form id="kc-otp-login-form" method="post" action="/kc/login-actions/authenticate"><input type="hidden" name="execution" value="EXEC-LONG-11"><input name="otp" type="text"></form></body></html>"#,
+            ),
+            ("POST", "/kc/login-actions/authenticate") => {
+                assert!(req.body.contains(&format!("otp={totp_secret}")));
+                LocalResp::redirect(format!(
+                    "{idp_b}/broker/tjrs/endpoint?code={oidc_code}&state={oidc_state}"
+                ))
+            }
+            _ => LocalResp::html(404, "not found C"),
+        }
+    });
+    let mtls_c_host_port = mtls_c.origin.strip_prefix("https://").unwrap().to_string();
+
+    // Servidor B: IdP PDPJ/Keycloak (simula sso.cloud.pje.jus.br / keycloak-eks.tjrs.jus.br).
+    let portal_a_for_b = Arc::clone(&portal_a_origin_slot);
+    let mtls_c_hp_for_b = mtls_c_host_port.clone();
+    let idp_b = LocalTlsServer::start(&pki, false, move |req| {
+        let portal_a = portal_a_for_b.lock().unwrap().clone();
+        match req.target.as_str() {
+            p if p.starts_with("/pdpj/auth") => LocalResp::redirect("/pdpj/broker/tjrs/login"),
+            "/pdpj/broker/tjrs/login" => LocalResp::redirect("/kc/pre-auth"),
+            "/kc/pre-auth" => LocalResp::redirect("/kc/auth?client_id=pdpj"),
+            p if p.starts_with("/kc/auth") => LocalResp::html(
+                200,
+                format!(
+                    r#"<html><body>
+                        <a href="https://www.tjrs.jus.br/ajuda/certificado-digital">Dúvidas sobre Certificado Digital</a>
+                        <form id="kc-form-login" method="post" action="/kc/login-actions/authenticate">
+                            <input name="username" type="text">
+                            <input name="password" type="password">
+                            <button id="kc-login-certificate" type="button" onclick="document.location.host = '{mtls_c_hp_for_b}'">Certificado Digital</button>
+                        </form>
+                    </body></html>"#
+                ),
+            ),
+            p if p.starts_with("/broker/tjrs/endpoint") => {
+                LocalResp::redirect("/login-actions/post-broker-login")
+            }
+            "/login-actions/post-broker-login" => {
+                LocalResp::redirect("/broker/after-post-broker-login")
+            }
+            "/broker/after-post-broker-login" => LocalResp::redirect(format!(
+                "{portal_a}/eproc/externo_controlador.php?acao=SSO/callback&code={oidc_code}&state={oidc_state}"
+            )),
+            _ => LocalResp::html(404, "not found B"),
+        }
+    });
+    *idp_b_origin_slot.lock().unwrap() = idp_b.origin.clone();
+
+    // Servidor A: Portal eproc TJRS (inicia com 2 redirects -> B, e finaliza com 3 redirects pós-callback -> painel).
+    // Total de redirects: 5 (etapa 1) + 4 (etapa 2) + 6 (etapa 3) = 15 redirects (> 12 cumulativo!).
+    let idp_b_for_a = idp_b.origin.clone();
+    let portal_a = LocalTlsServer::start(&pki, false, move |req| match req.target.as_str() {
+        "/eproc/" => LocalResp::redirect("/eproc/externo_controlador.php?acao=SSO/login"),
+        "/eproc/externo_controlador.php?acao=SSO/login" => {
+            LocalResp::redirect(format!("{idp_b_for_a}/pdpj/auth?kc_idp_hint=tjrs"))
+        }
+        p if p.starts_with("/eproc/externo_controlador.php?acao=SSO/callback") => {
+            LocalResp::redirect("/eproc/controlador.php?acao=principal")
+        }
+        "/eproc/controlador.php?acao=principal" => {
+            LocalResp::redirect("/eproc/controlador.php?acao=painel_adv_listar")
+        }
+        "/eproc/controlador.php?acao=painel_adv_listar" => LocalResp::html(
+            200,
+            r#"<html><head><title>Painel do Advogado - eproc TJRS</title></head><body>
+                <h1>Painel do Advogado</h1>
+                <a href="/eproc/controlador.php?acao=certificado_configurar">Configurar Certificado Digital</a>
+                <a href="/eproc/controlador.php?acao=sair">Sair do sistema</a>
+                <table id="tblProcessos"><tr><td>5000001-79.2026.8.21.0016</td></tr></table>
+            </body></html>"#,
+        ),
+        _ => LocalResp::html(404, "not found A"),
+    });
+    *portal_a_origin_slot.lock().unwrap() = portal_a.origin.clone();
+
+    let client = build_mtls_client(&pki, &[&portal_a.origin, &idp_b.origin, &mtls_c.origin]);
+    let mut jar = CookieJar::new();
+    let outcome = diagnose_eproc_tjrs_read_only(
+        &client,
+        &mut jar,
+        &EprocTjrsDiagnosticOptions {
+            start_url: Some(format!("{}/eproc/", portal_a.origin)),
+            totp_code: Some(Zeroizing::new(totp_secret.to_string())),
+            allow_loopback_http_test: true,
+            ..EprocTjrsDiagnosticOptions::default()
+        },
+    )
+    .expect("cadeia federada longa deve concluir com sucesso");
+
+    assert_eq!(outcome.status, EprocDiagnosticStatus::SessionValid);
+    assert!(outcome.totp_submitted);
+    assert!(outcome.read_only_enforced);
+    let summary = outcome.panel_summary.as_ref().expect("panel_summary");
+    assert_eq!(summary.recognized_processes, 1);
+
+    let serialized = serde_json::to_string(&outcome).unwrap();
+    assert!(!serialized.contains(totp_secret));
+    assert!(!serialized.contains(oidc_code));
+    assert!(!serialized.contains(oidc_state));
+    assert!(!serialized.contains("EXEC-LONG-11"));
+}
+
+#[test]
+fn i3_painel_autenticado_com_link_e_form_certificado_retorna_session_valid_sem_desvio() {
+    let mock = MockMtlsClient::new(
+        vec![HttpResponse::new(
+            200,
+            r#"<html><head><title>Painel do Advogado</title></head><body>
+                <h1>Painel do Advogado</h1>
+                <a href="https://eproc1g.tjrs.jus.br/eproc/controlador.php?acao=certificado_gerenciar">Certificado Digital</a>
+                <form method="post" action="https://eproc1g.tjrs.jus.br/eproc/controlador.php?acao=processo_distribuir">
+                    <button type="submit">Certificado</button>
+                </form>
+                <a href="/eproc/controlador.php?acao=sair">Sair do sistema</a>
+                <table id="tblProcessos"><tr><td>5000001-79.2026.8.21.0016</td></tr></table>
+            </body></html>"#,
+        )],
+        true,
+    );
+    let mut jar = CookieJar::new();
+    let outcome =
+        diagnose_eproc_tjrs_read_only(&mock, &mut jar, &EprocTjrsDiagnosticOptions::default())
+            .expect("painel autenticado não deve ser desviado por controles de certificado");
+    assert_eq!(outcome.status, EprocDiagnosticStatus::SessionValid);
+    assert_eq!(
+        mock.recorded().len(),
+        1,
+        "não deve enviar requisições adicionais após reconhecer o painel autenticado"
+    );
+}
