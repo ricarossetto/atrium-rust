@@ -113,7 +113,8 @@ use atrium_storage::migrations::run_state_migrations;
 use atrium_storage::workspace::{validate_file_name, validate_workspace_id, WorkspacePaths};
 use atrium_storage::{
     validate_document_id, validate_registry_workspace_id, CollectorPortal, CollectorQueueStore,
-    DocumentsStore, EnqueueJobRequest, PutDocumentInput, VisibilityScope, WorkspaceRegistry,
+    CommunicationSource, CommunicationsStore, DocumentsStore, EnqueueJobRequest, NewCommunication,
+    PutDocumentInput, VisibilityScope, WorkspaceRegistry,
 };
 use atrium_ui::api::{
     map_state_mutation_error, parse_admin_invite_revoke_response, parse_admin_invites,
@@ -1578,14 +1579,38 @@ fn check_judicial_sidecar(
     coverage: &mut Coverage,
 ) -> Result<(), String> {
     let _ = is_loopback_host(url);
-    if validate_loopback_sidecar_url(url).is_err() {
-        coverage.sidecar_url_blocked += 1;
+    match validate_loopback_sidecar_url(url) {
+        Ok(parts) => {
+            if !is_loopback_host(&parts.host)
+                || !matches!(parts.scheme.as_str(), "http" | "https")
+                || parts.port == Some(0)
+                || parts.username.is_some()
+                || parts.password.is_some()
+            {
+                return Err(format!(
+                    "validate_loopback_sidecar_url aceitou URL insegura: scheme={} host={} port={:?}",
+                    parts.scheme, parts.host, parts.port
+                ));
+            }
+        }
+        Err(_) => coverage.sidecar_url_blocked += 1,
     }
     let _ = SidecarConfig::new(url, "tok-fuzz-sintetico");
-    if validate_pje_sidecar_read_only_request("pje-trt4-1g", "expedientes", method, Some(query), "")
-        .is_err()
-    {
-        coverage.sidecar_guard_blocked += 1;
+    let pje_res = validate_pje_sidecar_read_only_request(
+        "pje-trt4-1g",
+        "expedientes",
+        method,
+        Some(query),
+        "",
+    );
+    match pje_res {
+        Ok(_) if method != "GET" => {
+            return Err(format!(
+                "validate_pje_sidecar_read_only_request aceitou verbo mutante {method}"
+            ));
+        }
+        Ok(_) => {}
+        Err(_) => coverage.sidecar_guard_blocked += 1,
     }
     Ok(())
 }
@@ -1599,58 +1624,48 @@ fn check_storage_wave3(
 ) -> Result<(), String> {
     let _ = validate_registry_workspace_id(workspace_id);
     let _ = validate_document_id(doc_id);
-    let key = EncryptionKey::from_bytes(*key_bytes);
     let pid = std::process::id();
     let dir = std::env::temp_dir().join(format!("atrium-qa-fuzz-w3-{pid}"));
     let _ = std::fs::remove_dir_all(&dir);
-    let reg = WorkspaceRegistry::new(&dir);
-    let _ = reg.register(
-        "ws-fuzz-w3",
-        "Workspace Fuzz W3",
-        wave3_fixtures::WAVE3_NOW_MS,
-    );
-    let _ = reg.register(workspace_id, "Adversarial", wave3_fixtures::WAVE3_NOW_MS);
-
-    let queue = CollectorQueueStore::for_workspace(&dir, "ws-fuzz-w3", key)
-        .map_err(|err| format!("queue fuzz init falhou: {err}"))?;
-    let mut req = EnqueueJobRequest::for_portal(CollectorPortal::Djen);
-    req.term_id = Some("term-fuzz".to_string());
-    let job = queue
-        .enqueue_job(&req, wave3_fixtures::WAVE3_NOW_MS)
-        .map_err(|err| format!("queue fuzz enqueue falhou: {err}"))?;
-    let claimed = queue
-        .claim_next_due_job(
-            "fuzz-worker",
-            Some(CollectorPortal::Djen),
-            Some(10_000),
+    let outcome = (|| -> Result<(), String> {
+        let key = EncryptionKey::from_bytes(*key_bytes);
+        let reg = WorkspaceRegistry::new(&dir);
+        let _ = reg.register(
+            "ws-fuzz-w3",
+            "Workspace Fuzz W3",
             wave3_fixtures::WAVE3_NOW_MS,
-        )
-        .map_err(|err| format!("queue fuzz claim falhou: {err}"))?
-        .ok_or_else(|| "queue fuzz claim retornou None".to_string())?;
-    if claimed.job.job_id != job.job_id {
-        let _ = std::fs::remove_dir_all(&dir);
-        return Err("queue fuzz claim retornou job diferente".into());
-    }
+        );
+        let _ = reg.register(workspace_id, "Adversarial", wave3_fixtures::WAVE3_NOW_MS);
 
-    let docs =
-        DocumentsStore::for_workspace(&dir, "ws-fuzz-w3", EncryptionKey::from_bytes(*key_bytes))
-            .map_err(|err| format!("docs fuzz init falhou: {err}"))?;
-    let _ = docs.put(
-        PutDocumentInput {
-            id: doc_id,
-            process_id: Some("proc-fuzz"),
-            title: "SEGREDO-DOC-FUZZ",
-            mime_type: "application/octet-stream",
-            visibility_scope: VisibilityScope::Workspace,
-            owner_user_id: None,
-            bytes: payload,
-        },
-        wave3_fixtures::WAVE3_NOW_MS,
-    );
-    let saved = docs
-        .put(
+        let queue = CollectorQueueStore::for_workspace(&dir, "ws-fuzz-w3", key)
+            .map_err(|err| format!("queue fuzz init falhou: {err}"))?;
+        let mut req = EnqueueJobRequest::for_portal(CollectorPortal::Djen);
+        req.term_id = Some("term-fuzz".to_string());
+        let job = queue
+            .enqueue_job(&req, wave3_fixtures::WAVE3_NOW_MS)
+            .map_err(|err| format!("queue fuzz enqueue falhou: {err}"))?;
+        let claimed = queue
+            .claim_next_due_job(
+                "fuzz-worker",
+                Some(CollectorPortal::Djen),
+                Some(10_000),
+                wave3_fixtures::WAVE3_NOW_MS,
+            )
+            .map_err(|err| format!("queue fuzz claim falhou: {err}"))?
+            .ok_or_else(|| "queue fuzz claim retornou None".to_string())?;
+        if claimed.job.job_id != job.job_id {
+            return Err("queue fuzz claim retornou job diferente".into());
+        }
+
+        let docs = DocumentsStore::for_workspace(
+            &dir,
+            "ws-fuzz-w3",
+            EncryptionKey::from_bytes(*key_bytes),
+        )
+        .map_err(|err| format!("docs fuzz init falhou: {err}"))?;
+        let _ = docs.put(
             PutDocumentInput {
-                id: "doc-fuzz-ok",
+                id: doc_id,
                 process_id: Some("proc-fuzz"),
                 title: "SEGREDO-DOC-FUZZ",
                 mime_type: "application/octet-stream",
@@ -1659,21 +1674,81 @@ fn check_storage_wave3(
                 bytes: payload,
             },
             wave3_fixtures::WAVE3_NOW_MS,
+        );
+        let saved = docs
+            .put(
+                PutDocumentInput {
+                    id: "doc-fuzz-ok",
+                    process_id: Some("proc-fuzz"),
+                    title: "SEGREDO-DOC-FUZZ",
+                    mime_type: "application/octet-stream",
+                    visibility_scope: VisibilityScope::Workspace,
+                    owner_user_id: None,
+                    bytes: payload,
+                },
+                wave3_fixtures::WAVE3_NOW_MS,
+            )
+            .map_err(|err| format!("docs fuzz put falhou: {err}"))?;
+        let loaded = docs
+            .get(&saved.id)
+            .map_err(|err| format!("docs fuzz get falhou: {err}"))?
+            .ok_or_else(|| "docs fuzz get retornou None".to_string())?;
+        if loaded.bytes != payload {
+            return Err("docs fuzz roundtrip divergiu".into());
+        }
+        if format!("{loaded:?}").contains("SEGREDO-DOC-FUZZ") {
+            return Err("título vazou em Debug de LoadedDocument".into());
+        }
+
+        // REV-QA-WAVE3 I-2: exercita CommunicationsStore (upsert, idempotência e redação Debug).
+        let comms = CommunicationsStore::for_workspace(
+            &dir,
+            "ws-fuzz-w3",
+            EncryptionKey::from_bytes(*key_bytes),
         )
-        .map_err(|err| format!("docs fuzz put falhou: {err}"))?;
-    let loaded = docs
-        .get(&saved.id)
-        .map_err(|err| format!("docs fuzz get falhou: {err}"))?
-        .ok_or_else(|| "docs fuzz get retornou None".to_string())?;
-    if loaded.bytes != payload {
-        let _ = std::fs::remove_dir_all(&dir);
-        return Err("docs fuzz roundtrip divergiu".into());
-    }
-    if format!("{loaded:?}").contains("SEGREDO-DOC-FUZZ") {
-        let _ = std::fs::remove_dir_all(&dir);
-        return Err("título vazou em Debug de LoadedDocument".into());
-    }
+        .map_err(|err| format!("comms fuzz init falhou: {err}"))?;
+        let item = NewCommunication {
+            source: CommunicationSource::Djen,
+            external_id: Some("fuzz-comm-1".to_string()),
+            process_number: Some("0000001-00.2024.8.21.0001".to_string()),
+            organ: Some("Vara Fuzz".to_string()),
+            published_at: Some("2026-01-10".to_string()),
+            summary: "SEGREDO-COMM-FUZZ".to_string(),
+            body: Some("CORPO-SEGREDO-COMM-FUZZ".to_string()),
+            deadline_ref: None,
+        };
+        let first = comms
+            .upsert_batch(std::slice::from_ref(&item), wave3_fixtures::WAVE3_NOW_MS)
+            .map_err(|err| format!("comms fuzz upsert 1 falhou: {err}"))?;
+        let second = comms
+            .upsert_batch(
+                std::slice::from_ref(&item),
+                wave3_fixtures::WAVE3_NOW_MS + 1,
+            )
+            .map_err(|err| format!("comms fuzz upsert 2 falhou: {err}"))?;
+        if first.inserted != 1 || second.inserted != 0 || second.deduplicated != 1 {
+            return Err("comms fuzz idempotência violada".into());
+        }
+        let rec = comms
+            .get(
+                &comms
+                    .list_page(&Default::default())
+                    .map_err(|err| format!("comms fuzz list_page falhou: {err}"))?
+                    .items
+                    .first()
+                    .ok_or_else(|| "comms fuzz list_page retornou vazio".to_string())?
+                    .id,
+            )
+            .map_err(|err| format!("comms fuzz get falhou: {err}"))?
+            .ok_or_else(|| "comms fuzz get retornou None".to_string())?;
+        let comm_dbg = format!("{rec:?}");
+        if comm_dbg.contains("SEGREDO-COMM-FUZZ") || comm_dbg.contains("CORPO-SEGREDO-COMM-FUZZ") {
+            return Err("conteúdo vazou em Debug de CommunicationRecord".into());
+        }
+        Ok(())
+    })();
     let _ = std::fs::remove_dir_all(&dir);
+    outcome?;
     coverage.storage_wave3_checked += 1;
     Ok(())
 }
@@ -1695,15 +1770,62 @@ fn check_ui_wave3_contracts(json_text: &str, coverage: &mut Coverage) -> Result<
 
     // Qualquer resposta com ok: false precisa falhar nos parsers de confirmação.
     if let Ok(value) = serde_json::from_str::<Value>(json_text) {
-        if value.get("ok").and_then(Value::as_bool) == Some(false)
-            && parse_mfa_verify_response(json_text).is_ok()
-        {
-            return Err("parse_mfa_verify_response aceitou ok: false".into());
-        }
-        if value.get("ok").and_then(Value::as_bool) == Some(false)
-            && parse_step_up_response(json_text).is_ok()
-        {
-            return Err("parse_step_up_response aceitou ok: false".into());
+        if value.get("ok").and_then(Value::as_bool) == Some(false) {
+            for (name, rejected) in [
+                (
+                    "parse_mfa_enroll_response",
+                    parse_mfa_enroll_response(json_text).is_err(),
+                ),
+                (
+                    "parse_mfa_verify_response",
+                    parse_mfa_verify_response(json_text).is_err(),
+                ),
+                (
+                    "parse_mfa_disable_response",
+                    parse_mfa_disable_response(json_text).is_err(),
+                ),
+                (
+                    "parse_mfa_rotate_response",
+                    parse_mfa_rotate_response(json_text).is_err(),
+                ),
+                (
+                    "parse_step_up_response",
+                    parse_step_up_response(json_text).is_err(),
+                ),
+                (
+                    "parse_password_change_response",
+                    parse_password_change_response(json_text).is_err(),
+                ),
+                ("parse_admin_users", parse_admin_users(json_text).is_err()),
+                (
+                    "parse_admin_invites",
+                    parse_admin_invites(json_text).is_err(),
+                ),
+                (
+                    "parse_create_invite_response",
+                    parse_create_invite_response(json_text).is_err(),
+                ),
+                (
+                    "parse_admin_invite_revoke_response",
+                    parse_admin_invite_revoke_response(json_text).is_err(),
+                ),
+                (
+                    "parse_admin_user_mutation_response",
+                    parse_admin_user_mutation_response(json_text).is_err(),
+                ),
+                (
+                    "parse_ownership_transfer_response",
+                    parse_ownership_transfer_response(json_text).is_err(),
+                ),
+                (
+                    "parse_cnis_import_response",
+                    parse_cnis_import_response(json_text).is_err(),
+                ),
+            ] {
+                if !rejected {
+                    return Err(format!("{name} aceitou ok: false"));
+                }
+            }
         }
     }
     coverage.ui_wave3_checked += 1;

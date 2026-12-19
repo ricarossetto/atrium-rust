@@ -333,9 +333,17 @@ fn a1_roundtrip_ber_valido_com_mac_e_chunked_24_a0() {
     assert_eq!(err.kind, A1ErrorKind::WrongPassword);
     assert!(!format!("{err} | {err:?}").contains(wrong_pw));
 
-    // BER indefinido com 0x24 E [0] implícito construído 0xa0 chunked (via -nomac).
+    // BER indefinido com 0x24 E [0] implícito construído 0xa0 chunked (via -nomac -certpbe AES-256-CBC).
     let der_nomac = generate_synthetic_der_pfx(SYNTHETIC_PFX_PASSWORD, true).expect("der nomac");
     let ber_24_a0 = reencode_pfx_der_to_ber(&der_nomac, 32, true).expect("ber 0x24+0xa0");
+    assert!(
+        ber_24_a0.windows(3).any(|w| w == [0x24, 0x80, 0x04]),
+        "ber_24_a0 precisa conter OCTET STRING construído chunked (0x24 0x80 0x04)"
+    );
+    assert!(
+        ber_24_a0.windows(3).any(|w| w == [0xa0, 0x80, 0x04]),
+        "ber_24_a0 precisa conter [0] implícito construído chunked (0xa0 0x80 0x04)"
+    );
     let ber_24_a0_meta = inspect_a1_pfx(&ber_24_a0, SYNTHETIC_PFX_PASSWORD, WAVE3_NOW_SECS)
         .expect("inspect ber 0x24+0xa0");
     assert_eq!(ber_24_a0_meta.validity_status, A1ValidityStatus::Valid);
@@ -365,19 +373,33 @@ fn sidecar_redacao_recursiva_domicilio_items_e_zero_hit_em_bloqueio() {
     )
     .expect("sidecar client");
 
-    // 1. Requisição PJe com traversal / %25 / verbo mutante não emite hit HTTP.
-    let blocked = fetch_pje_via_sidecar_read_only(
+    // 1a. Bloqueio de traversal em sidecar_path (com query limpa) -> 0 hits HTTP.
+    let blocked_path = fetch_pje_via_sidecar_read_only(
+        &sidecar_client,
+        &PjeSidecarFetchRequest {
+            portal_id: "pje-trt4-1g".to_string(),
+            route_key: "expedientes".to_string(),
+            query_suffix: Some("pagina=1".to_string()),
+            sidecar_path: Some("/pjeoffice/read-only/../admin".to_string()),
+        },
+    )
+    .expect_err("traversal em sidecar_path deve bloquear");
+    assert_eq!(blocked_path.code, SidecarErrorCode::ReadOnlyViolation);
+    assert_eq!(mock_sidecar.hits(), 0, "bloqueio de path exige 0 hits");
+
+    // 1b. Bloqueio de query_suffix mutante/%25 (com sidecar_path padrão) -> 0 hits HTTP.
+    let blocked_query = fetch_pje_via_sidecar_read_only(
         &sidecar_client,
         &PjeSidecarFetchRequest {
             portal_id: "pje-trt4-1g".to_string(),
             route_key: "expedientes".to_string(),
             query_suffix: Some("acao=dar%255Fciencia".to_string()),
-            sidecar_path: Some("/pjeoffice/read-only/../admin".to_string()),
+            sidecar_path: None,
         },
     )
-    .expect_err("traversal e mutação devem bloquear");
-    assert_eq!(blocked.code, SidecarErrorCode::ReadOnlyViolation);
-    assert_eq!(mock_sidecar.hits(), 0, "bloqueio read-only exige 0 hits");
+    .expect_err("query mutante/%25 deve bloquear");
+    assert_eq!(blocked_query.code, SidecarErrorCode::ReadOnlyViolation);
+    assert_eq!(mock_sidecar.hits(), 0, "bloqueio de query exige 0 hits");
 
     // 2. Redação recursiva em DomicilioIntimation e collection.items (incluindo chaves).
     let api_body =
@@ -453,6 +475,15 @@ fn sidecar_redacao_recursiva_domicilio_items_e_zero_hit_em_bloqueio() {
     };
     let round_report = run_read_only_collection_round(&plan, &mut clients);
     assert!(round_report.read_only);
+    assert_eq!(
+        round_report.source_results[0].status,
+        CollectorSourceStatus::Ok,
+        "rodada Domicílio sidecar precisa concluir com Ok para validar redação"
+    );
+    assert!(
+        round_report.total_items_collected >= 1,
+        "rodada Domicílio sidecar precisa coletar ao menos 1 item"
+    );
     let serialized_round = serde_json::to_string(&round_report).expect("ser round");
     for secret in [sidecar_token, bearer_token, tenant_id] {
         assert!(

@@ -188,8 +188,9 @@ mutações. As iterações rotacionam uniformemente pelas **dezesseis seções**
 14. **judicial-sidecar** — validação loopback de URLs/origens e guarda read-only
     PJe (`%25`, NFD, camelCase, snake_case, `%00`, traversal, verbos mutantes);
 15. **storage-wave3** — entradas adversariais em `WorkspaceRegistry`,
-    `CollectorQueueStore` e `DocumentsStore` com roundtrip cifrado e redação
-    de `Debug` em diretório temporário isolado;
+    `CollectorQueueStore`, `DocumentsStore` e `CommunicationsStore` com
+    roundtrip cifrado, idempotência e redação de `Debug` em diretório temporário
+    isolado;
 16. **ui-wave3-contracts** — parsers Wave 3 da UI (`parse_mfa_*`,
     `parse_step_up_response`, `parse_password_change_response`, `parse_admin_*`,
     `parse_create_invite_response`, `parse_ownership_transfer_response`,

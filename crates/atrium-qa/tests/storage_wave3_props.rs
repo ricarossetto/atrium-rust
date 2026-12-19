@@ -424,7 +424,20 @@ fn collector_queue_concorrencia_multi_handle_sobre_mesmo_diretorio() {
     assert_eq!(
         job_ids.len(),
         handles_count,
-        "nenhum lost update no enqueue"
+        "cada thread precisa retornar um job_id distinto"
+    );
+    // REV-QA-WAVE3 B-2: relê a fila em disco via novo handle para comprovar ausência de lost update.
+    let reader =
+        CollectorQueueStore::for_workspace(&root, "ws-race", key_a()).expect("handle reader");
+    let persisted_ids: HashSet<String> = reader
+        .list_jobs(None, None)
+        .expect("list_jobs pós-enqueue")
+        .into_iter()
+        .map(|job| job.job_id)
+        .collect();
+    assert_eq!(
+        persisted_ids, job_ids,
+        "todos os 6 jobs precisam sobreviver em disco sem lost update"
     );
 
     // 6 handles independentes disputam o lease exclusivo do portal DJEN ao mesmo tempo.

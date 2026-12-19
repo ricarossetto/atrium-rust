@@ -327,7 +327,15 @@ proptest! {
         // Janela ±1 passo.
         prop_assert!(verify_totp(&secret, &code, now_ms + 30_000));
         prop_assert!(verify_totp(&secret, &code, now_ms - 30_000));
-        prop_assert!(!verify_totp(&secret, &code, now_ms + 60_000));
+        let code_plus_1 = generate_totp(&secret, counter + 1)
+            .map_err(|error| TestCaseError::fail(format!("{error}")))?;
+        let code_plus_2 = generate_totp(&secret, counter + 2)
+            .map_err(|error| TestCaseError::fail(format!("{error}")))?;
+        let code_plus_3 = generate_totp(&secret, counter + 3)
+            .map_err(|error| TestCaseError::fail(format!("{error}")))?;
+        if code != code_plus_1 && code != code_plus_2 && code != code_plus_3 {
+            prop_assert!(!verify_totp(&secret, &code, now_ms + 60_000));
+        }
         prop_assert!(!verify_totp(&secret, "abcdef", now_ms));
 
         let mut guard = TotpReplayGuard::default();

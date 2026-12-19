@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use atrium_qa::wave3_fixtures::{synthetic_png_data_url, WAVE3_NOW_MS};
-use atrium_security::{base64_encode, generate_totp, totp_counter_at};
+use atrium_security::{base64_decode, base64_encode, generate_totp, totp_counter_at};
 use atrium_server::ports::Clock;
 use atrium_server::{
     build_router_with_ports, CoreStateValidator, PasswordResetDelivery, PasswordResetMessage,
@@ -954,13 +954,20 @@ async fn sessions_enc_json_persiste_em_reinicio_e_falha_fechado_em_chave_errada_
         "JSON corrompido em sessions.enc.json deve falhar fechado"
     );
 
-    let mut flipped = saved_snap.clone();
-    let idx = flipped.len() / 2;
-    flipped[idx] ^= 0x55;
-    fs::write(&snap_path, &flipped).expect("bitflip");
+    // Bitflip dentro do campo `encrypted.ciphertext` decodificado para garantir
+    // falha na autenticação AES-GCM (não no parse JSON/base64).
+    let mut env_json: Value = serde_json::from_slice(&saved_snap).expect("envelope json");
+    let raw_ct_b64 = env_json["encrypted"]["ciphertext"]
+        .as_str()
+        .expect("ciphertext base64");
+    let mut ct_bytes = base64_decode(raw_ct_b64).expect("decode ciphertext");
+    ct_bytes[0] ^= 0x55;
+    env_json["encrypted"]["ciphertext"] = json!(base64_encode(&ct_bytes));
+    let tampered_bytes = serde_json::to_vec(&env_json).expect("ser tampered envelope");
+    fs::write(&snap_path, &tampered_bytes).expect("bitflip ciphertext");
     assert!(
         build_server(&data_dir, ENC_KEY_A, clock.clone(), None).is_err(),
-        "bitflip em sessions.enc.json deve falhar fechado"
+        "bitflip no ciphertext de sessions.enc.json deve falhar fechado na tag AES-GCM"
     );
 
     // Restaura e valida que o arquivo original não foi destruído.
@@ -992,8 +999,30 @@ proptest! {
         let _ = parse_ownership_transfer_response(&raw);
         let _ = parse_cnis_import_response(&raw);
 
-        // ok: false deve sempre ser rejeitado fail-closed nos parsers de confirmação.
-        let denied = json!({ "ok": false, "mfaEnabled": true, "stepUpToken": secret_a }).to_string();
+        // ok: false deve sempre ser rejeitado fail-closed nos 13 parsers de confirmação,
+        // mesmo quando todos os demais campos obrigatórios estão preenchidos.
+        let denied = json!({
+            "ok": false,
+            "enrollToken": secret_a,
+            "manualSecret": secret_b,
+            "otpauthUrl": "otpauth://totp/QA?secret=JBSWY3DPEHPK3PXP",
+            "mfaEnabled": true,
+            "recoveryCodes": ["11111-22222"],
+            "stepUpToken": secret_a,
+            "scope": "account:mfa",
+            "sessionsRevoked": 1,
+            "users": [{ "id": "u-1", "username": "qa", "role": "collaborator" }],
+            "invites": [{ "id": "inv-1", "email": "qa@example.test", "role": "associate" }],
+            "invite": { "id": "inv-1", "email": "qa@example.test", "role": "associate" },
+            "inviteToken": secret_a,
+            "revoked": true,
+            "user": { "id": "u-1", "username": "qa", "role": "collaborator" },
+            "previousOwnerId": "u-1",
+            "newOwnerId": "u-2",
+            "source": "cnis_pdf",
+            "links": []
+        })
+        .to_string();
         prop_assert!(parse_mfa_enroll_response(&denied).is_err());
         prop_assert!(parse_mfa_verify_response(&denied).is_err());
         prop_assert!(parse_mfa_disable_response(&denied).is_err());
@@ -1002,6 +1031,9 @@ proptest! {
         prop_assert!(parse_password_change_response(&denied).is_err());
         prop_assert!(parse_admin_users(&denied).is_err());
         prop_assert!(parse_admin_invites(&denied).is_err());
+        prop_assert!(parse_create_invite_response(&denied).is_err());
+        prop_assert!(parse_admin_invite_revoke_response(&denied).is_err());
+        prop_assert!(parse_admin_user_mutation_response(&denied).is_err());
         prop_assert!(parse_ownership_transfer_response(&denied).is_err());
         prop_assert!(parse_cnis_import_response(&denied).is_err());
 
@@ -1100,8 +1132,5 @@ proptest! {
         };
         let d_cnis = format!("{cnis_resp:?}");
         prop_assert!(!d_cnis.contains(&secret_a) && !d_cnis.contains(&secret_b));
-
-        // Base64 válido só para confirmar que import do helper não fica ocioso.
-        prop_assert!(!base64_encode(secret_a.as_bytes()).is_empty());
     }
 }

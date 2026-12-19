@@ -314,12 +314,15 @@ fn path_str(path: &Path) -> Result<&str, String> {
 /// Gera em diretório temporário (removido ao final) um PFX DER sintético
 /// assinado por CA efêmera EC P-256 usando `openssl` local (zero rede).
 pub fn generate_synthetic_der_pfx(password: &str, nomac: bool) -> Result<Vec<u8>, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static PFX_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let pid = std::process::id();
+    let seq = PFX_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("atrium-qa-w3-pfx-{pid}-{nanos}"));
+    let dir = std::env::temp_dir().join(format!("atrium-qa-w3-pfx-{pid}-{nanos}-{seq}"));
     let result = (|| -> Result<Vec<u8>, String> {
         let newcerts = dir.join("newcerts");
         fs::create_dir_all(&newcerts).map_err(|e| format!("mkdir pfx tmp: {e}"))?;
@@ -457,7 +460,9 @@ pub fn generate_synthetic_der_pfx(password: &str, nomac: bool) -> Result<Vec<u8>
             "env:PFX_PASS",
         ];
         if nomac {
-            export_args.push("-nomac");
+            // OpenSSL 3 omite `pkcs7-encryptedData` com `-nomac` isolado; explicitar
+            // `-certpbe AES-256-CBC` garante `0x80` interno para conversão em `0xa0 0x80 0x04`.
+            export_args.extend(["-nomac", "-certpbe", "AES-256-CBC"]);
         }
         run_openssl_cmd(&export_args, &[("PFX_PASS", password)], "export pfx")?;
         fs::read(&client_pfx).map_err(|e| format!("ler client.pfx: {e}"))

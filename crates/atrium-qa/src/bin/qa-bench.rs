@@ -730,6 +730,14 @@ fn run() -> Result<(), String> {
         wave3_fixtures::generate_synthetic_der_pfx(wave3_fixtures::SYNTHETIC_PFX_PASSWORD, true)?;
     let ber_pfx = wave3_fixtures::reencode_pfx_der_to_ber(&der_nomac, 32, true)?;
     ensure(
+        ber_pfx.windows(3).any(|w| w == [0x24, 0x80, 0x04]),
+        "ber_pfx sintético precisa conter OCTET STRING construído chunked (0x24 0x80 0x04)",
+    )?;
+    ensure(
+        ber_pfx.windows(3).any(|w| w == [0xa0, 0x80, 0x04]),
+        "ber_pfx sintético precisa conter [0] implícito construído chunked (0xa0 0x80 0x04)",
+    )?;
+    ensure(
         inspect_a1_pfx(
             &ber_pfx,
             wave3_fixtures::SYNTHETIC_PFX_PASSWORD,
@@ -877,11 +885,37 @@ fn run() -> Result<(), String> {
                     },
                     wave3_fixtures::WAVE3_NOW_MS,
                 )?;
-                docs.get("doc-bench-01")
+                docs.get("doc-bench-01")?
+                    .ok_or_else(|| "doc-bench-01 ausente após put".to_string())
+                    .map_err(atrium_storage::StorageError::InvalidState)
             },
         )?);
 
         let allowed_dom_origins = vec!["http://127.0.0.1:9999".to_string()];
+        // Pré-validação semântica (REV-QA-WAVE3 S-2): confirma que o sidecar retorna e normaliza itens.
+        let dom_warmup = collect_domicilio_via_sidecar_read_only(
+            &sidecar_client,
+            &mock_dom_api,
+            &DomicilioSidecarCollectOptions {
+                session_path: None,
+                api_base_url: "http://127.0.0.1:9999/api/v1/comunicacao",
+                allowed_origins: &allowed_dom_origins,
+                allow_loopback_http_for_tests: true,
+                uf_oab: "RS",
+                numero_oab: "000001",
+                data_inicio: "2026-01-25",
+                data_fim: "2026-01-31",
+                max_pages: 1,
+                collected_at: "2026-01-31T12:00:00.000Z",
+                now_unix: wave3_fixtures::WAVE3_NOW_SECS as u64,
+                max_session_ttl_secs: Some(900),
+            },
+        )
+        .map_err(|e| format!("pré-validação Domicílio falhou: {e}"))?;
+        ensure(
+            !dom_warmup.items.is_empty() && !dom_warmup.normalized.intimations.is_empty(),
+            "pré-validação Domicílio precisa retornar itens e intimações normalizadas",
+        )?;
         results.push(measure_ok(
             iterations,
             warmup,
