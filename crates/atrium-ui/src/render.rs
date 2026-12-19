@@ -874,6 +874,14 @@ fn documents_panel(app: &App) -> String {
             )
         }
     };
+    let clear_file_btn = if app.document_upload_name.is_some() {
+        format!(
+            "<button type=\"button\" id=\"document-clear-file\" class=\"button button-ghost\" \
+             data-action=\"document-clear-file\"{disabled}>Limpar arquivo</button>"
+        )
+    } else {
+        String::new()
+    };
     format!(
         "<section id=\"documents-panel\" class=\"card\" aria-labelledby=\"documents-title\">\
          <div class=\"toolbar\"><h2 id=\"documents-title\">Documentos cifrados</h2>\
@@ -894,6 +902,7 @@ fn documents_panel(app: &App) -> String {
          <div class=\"button-row\">\
            <button type=\"submit\" id=\"document-upload-submit\" class=\"button button-primary\" \
            data-action=\"document-upload-submit\"{disabled}>Enviar documento</button>\
+           {clear_file_btn}\
          </div></form>{list_html}</section>",
         refresh_icon = icon("refresh"),
     )
@@ -2115,7 +2124,7 @@ fn judicial_jobs_panel(app: &App) -> String {
                 .map(|job| {
                     let badge_cls = match job.status.trim().to_ascii_lowercase().as_str() {
                         "succeeded" | "completed" | "done" | "ok" | "concluido" => "is-success",
-                        "failed" | "error" | "falhou" => "is-danger",
+                        "failed" | "failed_permanent" | "error" | "falhou" => "is-danger",
                         "running" | "in_progress" | "executando" => "is-info",
                         _ => "is-warning",
                     };

@@ -53,6 +53,7 @@ Rotas implementadas hoje pelo `atrium-server` deste repositório: `GET /api/auth
 | `POST /api/auth/logout` | `{}` + `X-CSRF-Token` | `{ok, user}`; cookie de sessão expirado |
 | `POST /api/auth/password/forgot` | `{identifier}` | `{ok, message?}` (documentado; 404 no servidor atual) |
 | `POST /api/auth/password/reset` | `{token, newPassword}` | `{ok, message?}` (documentado; 404 no servidor atual) |
+| `POST /api/auth/invite/accept` | `{inviteToken, username, displayName, password, email?}` (público, sem CSRF) | `201 {ok: true, user}` (redireciona para login; `401` = convite inválido/expirado, `409` = conta já existente/limite, `404`/`501` honestos, `429` preserva `Retry-After`; segredos zeroizados e redigidos em `Debug`) |
 | `POST /api/auth/mfa/enroll` | `{}` + `X-CSRF-Token` | `{enrollToken, manualSecret, otpauthUrl, expiresAt, qrDataUrl?}` (QR apenas raster validado; 404 honesto se ausente) |
 | `POST /api/auth/mfa/verify` | `{enrollToken, code}` + `X-CSRF-Token` | `{ok, mfaEnabled, recoveryCodes}` (confirma ativação inicial **ou** desafio de rotação TOTP; `recoveryCodes` exibidos uma única vez até dispensar/logout) |
 | `POST /api/auth/mfa/disable` | `{password, code?, recoveryCode?}` + `X-CSRF-Token` | `{ok, mfaEnabled}` (campos limpos imediatamente no envio) |
@@ -79,7 +80,23 @@ Rotas ainda opcionais no `atrium-server` atual: a UI trata `404` como indisponib
 | `POST /api/calculations/cnis/import` | `{format: "xlsx"|"pdf"|"csv"|"text", contentBase64?, text?}` + `X-CSRF-Token` | `{ok, source, links, warnings}` (teto de 10 MiB validado em bytes e base64 antes do envio; `Debug` redige `links`; saída escapada contra XSS; limpa nome do arquivo selecionado em falha/envio) |
 | `POST /api/calculations/run` | `{kind, payload}` + `X-CSRF-Token` | `{ok, kind, result}` (saída escapada em `<pre>`) |
 
-Observação de expiração de sessão: respostas `401` com `code: "NOT_AUTHENTICATED"` ou `"UNAUTHENTICATED"` (ou qualquer `401` em rotas que não aceitam credenciais) encerram a sessão local e limpam buffers em memória (`PENDING_PFX`, `PENDING_CNIS_FILE`, `PENDING_QR_TOTP`); `401` de credencial/TOTP inválido (`INVALID_CREDENTIALS`, `INVALID_MFA_CODE`, `MFA_REQUIRED`) mantém a sessão ativa.
+## Contratos da Onda 3B-3 (Busca Global, Fila de Coleta, Comunicações, Documentos e Workspaces)
+
+Novas seções entram como abas internas (`ProcessesTab`, `PublicationsTab`, `IntegrationsTab`) e barra de busca no `topbar`, preservando intactas as 10 variantes públicas de `Screen`. Rotas ausentes (`404`/`501`) degradam com aviso claro em pt-BR sem travar a interface.
+
+| Rota | Corpo / Cabeçalhos | Resposta usada pela UI |
+|---|---|---|
+| `GET /api/search?q=<termo>&limit=25` | sessão | `{ok, query, total?, items|results: [{kind|entityType, id, title, subtitle|snippet|context, matchedField?, updatedAt?}]}` (anti-resposta obsoleta via `global_search_seq`; escape HTML completo; `Debug` redige título e trecho) |
+| `GET /api/judicial/jobs` | sessão | `{ok, jobs|items: [{id|jobId, portal, mode?, kind?, status, dryRun?, attempts, maxAttempts?, lastError|lastErrorKind?, createdAt|createdAtMs?, updatedAt|updatedAtMs?, nextRunAt|nextAttemptAtMs?}]}` (inclui `failed_permanent` com badge `is-danger`) |
+| `POST /api/judicial/jobs` | `{portal, dryRun, kind?, credentialId?, oabNumber?, oabUf?, cnj?}` + `X-CSRF-Token` | `{ok, job}` |
+| `POST /api/judicial/jobs/{id}/run` | `{}` + `X-CSRF-Token` | `{ok, job}` |
+| `GET /api/communications?limit=50` | sessão | `{ok, communications|items: [{id, processCnj|processNumber?, court|organ?, kind?, summary, recipient?, publishedAt|ingestedAt|updatedAt?, status|treatmentStatus?}]}` (`Debug` redige CNJ, resumo e destinatário) |
+| `GET /api/documents?limit=50` | sessão | `{ok, documents|items: [{id, name, mimeType, sizeBytes, processId?, sha256?, encrypted?, createdAt}]}` (`Debug` redige nome, vínculo e digest) |
+| `POST /api/documents` | `{name, mimeType, contentBase64, processId?}` + `X-CSRF-Token` | `{ok, document}` (limite de 5 MiB validado sem cópia duplicada; base64 apenas em memória em `PENDING_DOCUMENT`, com botão **Limpar arquivo** e zeroização em `http_request_full`/`Drop`/logout/`401`) |
+| `DELETE /api/documents/{id}` | `X-CSRF-Token` | `{ok, deleted}` (confirmação dupla; falha não apaga eventual upload pendente) |
+| `GET /api/workspaces` | sessão | `{ok, activeWorkspaceId?, workspaces|items: [{id|workspaceId, displayName|name, slug?, active?, isDefault?, role?}]}` (exibido no chip do topo e no cartão de sessão; carregado apenas com sessão ativa) |
+
+Observação de expiração de sessão: respostas `401` com `code: "NOT_AUTHENTICATED"` ou `"UNAUTHENTICATED"` (ou qualquer `401` em rotas que não aceitam credenciais) encerram a sessão local e limpam buffers em memória (`PENDING_PFX`, `PENDING_CNIS_FILE`, `PENDING_QR_TOTP`, `PENDING_DOCUMENT`); `401` de credencial/TOTP inválido (`INVALID_CREDENTIALS`, `INVALID_MFA_CODE`, `MFA_REQUIRED`) mantém a sessão ativa.
 
 ### Leitura local de imagem QR para TOTP (Credenciais judiciais)
 
@@ -190,6 +207,7 @@ O `build-wasm.sh` usa `bootstrap.js` externo (`import init from "./atrium_ui.js"
 - `src/*.rs` trazem testes unitários de modelos, estado, API (DTOs, estados legados, setup em duas etapas, `bootstrapToken`, `skipMfa`, QR seguro, auth, cofre, redação de segredos) e renderização (desafio, expiração, recoveryCodes uma vez, pré-visualização demo).
 - `tests/basic_scope.rs` cobre as 8 telas, navegação, filtros, privacidade/segredo (inclusive busca de Processos por nome mascarado), leitura x tratamento, cálculo válido/inválido/overflow, 401/403/409/5xx, `storeStatus`/`stateStatus` (fixtures `READY`, `NEW_INSTALL` com `storeIntegrity=ok` como sucesso sem `role="alert"`, `NEW_INSTALL` degradado, `RECOVERY_REQUIRED`/`RECOVERY`/`FUTURE_SCHEMA_ERROR` como erro), sondagem da API e integridade de `index.html`/`assets/icons.svg`/favicons/licenças/build script (sprite completo, um `h1` por tela, sem script inline, `.table-link` ≥ 44px no mobile, bootstrap externo sem `\n` literal, favicon.ico emitido no dist).
 - `tests/real_ui.rs` cobre o estado real rico (todas as coleções, segredo mascarado, particular autorizada), as 10 telas em tema claro/escuro, sessão/CSRF sem vazamento, gate administrativo do cofre, 404 do cofre, falhas 401/403/404/409/429 duráveis com fallback identificado, instalação nova vazia e os marcadores de CSS/sprite.
+- `tests/wave3b_polish.rs` cobre preservação das 10 variantes de `Screen`, remoção de `"secretary"` de `ADMIN_ASSIGNABLE_ROLES`, aceite de convite (validação estrita, erros contextuais `401`/`409`/`404`/`501`/`429`, redação `Debug`), busca global (7 tipos + entidades de `SearchResult`, `results`, `404`/`501`, anti-stale, XSS), fila de coleta (`CollectorJob` incluindo `failed_permanent`), comunicações (`CommunicationRecord`), documentos (`UploadDocumentRequest` 5 MiB, limpeza explícita, preservação em falha de `DELETE`, redação `Debug`) e workspaces (`WorkspaceRecord` `displayName`/`isDefault`).
 - Testes de DOM/navegador real não rodam no `cargo test`; a validação em Chromium contra o `atrium-server` real foi executada localmente. A rodada do setup em duas etapas (`ui-setup-browser.json`) cobriu: (a) servidor com `ATRIUM_BOOT_TOKEN`/`bootToken` no health e sem `SETUP_BOOTSTRAP_TOKEN` — setup por loopback com `skipMfa`, login/logout e confirmação de que o `bootToken` não foi encaminhado; (b) servidor com `SETUP_BOOTSTRAP_TOKEN` — `403` sem token, `403` com token inválido, desafio com token correto, `401` de código TOTP inválido mantendo o desafio, código correto com 8 `recoveryCodes` exibidos/dispensados, segredos fora do DOM e MFA exigido no login seguinte. A rodada anterior da UI real (24 passos) tem evidências em `ui-real-browser.json` e `ui-real-screenshots/`. A cobertura HTTP completa sob CSP no CI permanece pendente.
 
 ## Licenças e proveniência

@@ -10,13 +10,14 @@
 
 use atrium_ui::api::{
     communications_list_path, document_delete_path, documents_list_path, encode_base64,
-    format_file_size, global_search_path, judicial_job_run_path, parse_communications,
-    parse_document_delete_response, parse_document_saved, parse_documents,
-    parse_global_search_response, parse_invite_accept_response, parse_judicial_job_response,
-    parse_judicial_jobs, parse_workspaces, role_display_label, sanitize_document_name,
-    validate_base64_size_limit, AcceptInviteRequest, ApiError, AuthUser, CreateJudicialJobRequest,
-    UploadDocumentRequest, ADMIN_ASSIGNABLE_ROLES, COMMUNICATIONS_LIMIT, DOCUMENTS_LIMIT,
-    GLOBAL_SEARCH_LIMIT, MAX_DOCUMENT_BYTES,
+    format_file_size, format_invite_accept_error, global_search_path, judicial_job_run_path,
+    map_status_with_retry_after, parse_communications, parse_document_delete_response,
+    parse_document_saved, parse_documents, parse_global_search_response,
+    parse_invite_accept_response, parse_judicial_job_response, parse_judicial_jobs,
+    parse_workspaces, role_display_label, sanitize_document_name, validate_base64_size_limit,
+    AcceptInviteRequest, ApiError, AuthUser, CreateJudicialJobRequest, UploadDocumentRequest,
+    ADMIN_ASSIGNABLE_ROLES, COMMUNICATIONS_LIMIT, DOCUMENTS_LIMIT, GLOBAL_SEARCH_LIMIT,
+    MAX_DOCUMENT_BYTES,
 };
 use atrium_ui::render::{parse_auth_mode, render_app};
 use atrium_ui::state::{
@@ -499,4 +500,298 @@ fn fila_de_coleta_comunicacoes_documentos_e_workspaces_com_xss_escapado() {
     assert!(matches!(app.communications, RemoteListState::NotLoaded));
     assert!(matches!(app.judicial_jobs, RemoteListState::NotLoaded));
     assert!(!app.global_search_open);
+}
+
+#[test]
+fn regressao_r2_dtos_reais_atrium_core_e_storage() {
+    // 1. SearchResult de atrium-core (entityType, context, snippet, results).
+    let search = parse_global_search_response(
+        r#"{
+            "ok": true,
+            "query": "contrato",
+            "results": [
+                {
+                    "entityType": "appointment",
+                    "target": "/trabalho/agenda",
+                    "id": "ag-1",
+                    "title": "Audiência <script>alert(1)</script>",
+                    "context": "Sala 2",
+                    "snippet": "Testemunha convocada",
+                    "matchedField": "title",
+                    "relevance": 120
+                },
+                {
+                    "entityType": "movement",
+                    "target": "/trabalho/processos",
+                    "id": "mov-1",
+                    "title": "Despacho",
+                    "context": "1ª Vara Cível",
+                    "snippet": "",
+                    "matchedField": "summary",
+                    "relevance": 80
+                }
+            ]
+        }"#,
+    )
+    .expect("SearchResult real");
+    assert_eq!(search.items.len(), 2);
+    assert_eq!(search.items[0].kind, "appointment");
+    assert_eq!(search.items[0].kind_label(), "Compromisso");
+    assert_eq!(search.items[0].subtitle, "Testemunha convocada");
+    assert_eq!(search.items[0].target_screen_key(), Some("agenda"));
+    assert_eq!(search.items[1].kind_label(), "Andamento");
+    assert_eq!(search.items[1].subtitle, "1ª Vara Cível");
+    // S-1: Debug redige título e trecho.
+    let search_dbg = format!("{:?}", search.items[0]);
+    assert!(!search_dbg.contains("Audiência"));
+    assert!(!search_dbg.contains("Testemunha convocada"));
+    assert!(search_dbg.contains("[redigido]"));
+
+    let mut app = authenticated_app();
+    app.open_global_search_item("appointment", "ag-1");
+    assert_eq!(app.screen, Screen::Agenda);
+    app.open_global_search_item("lead", "lead-1");
+    assert_eq!(app.screen, Screen::Contatos);
+    app.open_global_search_item("note", "note-1");
+    assert_eq!(app.screen, Screen::Publicacoes);
+    assert_eq!(app.publications_tab, PublicationsTab::Publications);
+    app.open_global_search_item("movement", "mov-1");
+    assert_eq!(app.screen, Screen::Processos);
+    assert_eq!(app.processes_tab, ProcessesTab::Processes);
+
+    // 2. WorkspaceRecord de atrium-storage (workspaceId, displayName, isDefault).
+    let ws = parse_workspaces(
+        r#"{
+            "ok": true,
+            "workspaces": [
+                {
+                    "workspaceId": "ws-default",
+                    "displayName": "Escritório Principal",
+                    "status": "active",
+                    "isDefault": true,
+                    "createdAt": "2026-12-19T00:00:00Z",
+                    "updatedAt": "2026-12-19T00:00:00Z"
+                }
+            ]
+        }"#,
+    )
+    .expect("WorkspaceRecord real");
+    assert_eq!(
+        ws.active_workspace().map(|w| w.label()),
+        Some("Escritório Principal".to_string())
+    );
+    assert_eq!(ws.active_workspace_id.as_deref(), Some("ws-default"));
+
+    // Quando outro workspace está explicitamente `active: true`, ele vence `isDefault`.
+    let ws_multi = parse_workspaces(
+        r#"{
+            "ok": true,
+            "workspaces": [
+                {"workspaceId": "ws-default", "displayName": "Padrão", "isDefault": true},
+                {"workspaceId": "ws-filial", "displayName": "Filial", "active": true}
+            ]
+        }"#,
+    )
+    .expect("múltiplos workspaces");
+    assert_eq!(ws_multi.active_workspace_id.as_deref(), Some("ws-filial"));
+    assert_eq!(
+        ws_multi.active_workspace().map(|w| w.id.as_str()),
+        Some("ws-filial")
+    );
+    assert!(!ws_multi.items[0].active);
+    assert!(ws_multi.items[1].active);
+
+    // 3. CollectorJob de atrium-storage (jobId, mode, status=failed_permanent, *AtMs, lastErrorKind).
+    let jobs = parse_judicial_jobs(
+        r#"{
+            "ok": true,
+            "jobs": [
+                {
+                    "jobId": "cj-99",
+                    "portal": "djen",
+                    "mode": "first_capture",
+                    "status": "failed_permanent",
+                    "attempts": 5,
+                    "maxAttempts": 5,
+                    "createdAtMs": 1766102400000,
+                    "updatedAtMs": 1766106000000,
+                    "nextAttemptAtMs": 1766109600000,
+                    "lastErrorKind": "certificate_error"
+                }
+            ]
+        }"#,
+    )
+    .expect("CollectorJob real");
+    assert_eq!(jobs[0].id, "cj-99");
+    assert_eq!(jobs[0].status_label(), "Falhou permanentemente");
+    assert_eq!(jobs[0].mode_label(), "Primeira captura");
+    assert_eq!(jobs[0].last_error, "certificate_error");
+    assert!(!jobs[0].created_at.is_empty());
+    assert!(!jobs[0].updated_at.is_empty());
+    assert!(!jobs[0].next_run_at.is_empty());
+    app.open_integrations_tab(IntegrationsTab::Jobs);
+    app.judicial_jobs_loaded(jobs);
+    let jobs_html = render_app(&app);
+    assert!(jobs_html.contains("Falhou permanentemente"));
+    assert!(jobs_html.contains("badge is-danger"));
+    assert!(jobs_html.contains("certificate_error"));
+
+    // 4. CommunicationRecord de atrium-storage (processNumber, organ, treatmentStatus, ingestedAt).
+    let comms = parse_communications(
+        r#"{
+            "ok": true,
+            "communications": [
+                {
+                    "id": "cm-1",
+                    "source": "djen",
+                    "processNumber": "5009999-11.2026.8.21.0001",
+                    "organ": "2ª Vara Federal",
+                    "publishedAt": null,
+                    "summary": "Teor sigiloso de intimação",
+                    "treatmentStatus": "untreated",
+                    "ingestedAt": "2026-12-19T03:00:00Z",
+                    "updatedAt": "2026-12-19T03:05:00Z"
+                }
+            ]
+        }"#,
+    )
+    .expect("CommunicationRecord real");
+    assert_eq!(comms[0].court, "2ª Vara Federal");
+    assert_eq!(comms[0].status, "untreated");
+    assert_eq!(comms[0].published_at, "2026-12-19T03:00:00Z");
+    let comm_dbg = format!("{:?}", comms[0]);
+    assert!(!comm_dbg.contains("5009999-11.2026.8.21.0001"));
+    assert!(!comm_dbg.contains("Teor sigiloso"));
+    assert!(comm_dbg.contains("[redigido]"));
+
+    // S-1: DocumentItem redige nome, vínculo e digest em Debug.
+    let doc_dbg = format!(
+        "{:?}",
+        parse_document_saved(
+            r#"{"ok":true,"document":{"id":"d-7","name":"ContratoConfidencial.pdf","mimeType":"application/pdf","sizeBytes":100,"processId":"proc-sigiloso","sha256":"abcdef123456"}}"#
+        )
+        .expect("doc salvo")
+    );
+    assert!(!doc_dbg.contains("ContratoConfidencial.pdf"));
+    assert!(!doc_dbg.contains("proc-sigiloso"));
+    assert!(!doc_dbg.contains("abcdef123456"));
+    assert!(doc_dbg.contains("[redigido]"));
+}
+
+#[test]
+fn regressao_r2_invite_erros_validacao_e_docs_buffer_ux() {
+    // I-4: mensagens contextuais de aceite de convite para 401, 409, 404/501, 400 e 429.
+    let err_401 = map_status_with_retry_after(
+        401,
+        r#"{"code":"INVALID_INVITE","message":"Convite inválido ou expirado."}"#,
+        None,
+    )
+    .expect("401");
+    let msg_401 = format_invite_accept_error(&err_401);
+    assert!(msg_401.starts_with("Convite inválido ou expirado (401)."));
+    assert!(!msg_401.contains("Sessão não autenticada"));
+
+    let err_409 = map_status_with_retry_after(
+        409,
+        r#"{"message":"Já existe uma conta cadastrada com estes dados."}"#,
+        None,
+    )
+    .expect("409");
+    let msg_409 = format_invite_accept_error(&err_409);
+    assert!(msg_409.starts_with("Não foi possível criar a conta (409)."));
+    assert!(!msg_409.contains("Conflito de revisão"));
+    assert!(!msg_409.contains("recarregue"));
+
+    let err_404 = ApiError::NotFound("rota ausente".to_string());
+    assert!(format_invite_accept_error(&err_404).contains("Aceite de convite indisponível"));
+    let err_501 = ApiError::Server(501, "não implementado".to_string());
+    assert!(format_invite_accept_error(&err_501).contains("Aceite de convite indisponível"));
+
+    let err_429 =
+        map_status_with_retry_after(429, r#"{"message":"Muitas tentativas."}"#, Some("45"))
+            .expect("429");
+    assert!(format_invite_accept_error(&err_429).contains("45"));
+
+    // S-2: pré-validação estrita de AcceptInviteRequest::new.
+    assert!(AcceptInviteRequest::new(
+        "tok com espaco",
+        "maria",
+        "Maria Silva",
+        "SenhaFort3!",
+        "SenhaFort3!",
+        ""
+    )
+    .is_err());
+    assert!(AcceptInviteRequest::new(
+        &"x".repeat(2049),
+        "maria",
+        "Maria Silva",
+        "SenhaFort3!",
+        "SenhaFort3!",
+        ""
+    )
+    .is_err());
+    assert!(AcceptInviteRequest::new(
+        "tok-valido",
+        ".maria",
+        "Maria Silva",
+        "SenhaFort3!",
+        "SenhaFort3!",
+        ""
+    )
+    .is_err());
+    assert!(AcceptInviteRequest::new(
+        "tok-valido",
+        "maria",
+        "Ma",
+        "SenhaFort3!",
+        "SenhaFort3!",
+        ""
+    )
+    .is_err());
+    assert!(AcceptInviteRequest::new(
+        "tok-valido",
+        "maria",
+        &"N".repeat(101),
+        "SenhaFort3!",
+        "SenhaFort3!",
+        ""
+    )
+    .is_err());
+
+    // B-1 / S-2: validate_base64_size_limit parametriza a mensagem de limite a partir de max_bytes.
+    let err_limit = validate_base64_size_limit("QUJDREVGR0hJSktM", 4).expect_err("acima de 4 B");
+    assert!(
+        err_limit.contains("4 B"),
+        "mensagem inesperada: {err_limit}"
+    );
+    assert!(!err_limit.contains("5 MiB"));
+
+    // I-2 / S-2: falha de DELETE não apaga seleção pendente de upload; botão "Limpar arquivo" aparece.
+    let mut app = authenticated_app();
+    app.open_processes_tab(ProcessesTab::Documents);
+    app.document_upload_name = Some("peticao.pdf".to_string());
+    app.document_upload_mime = "application/pdf".to_string();
+    let html_with_file = render_app(&app);
+    assert!(html_with_file.contains("id=\"document-clear-file\""));
+    assert!(html_with_file.contains("Limpar arquivo"));
+
+    app.document_delete_failed(&ApiError::Server(500, "erro ao excluir".to_string()));
+    assert_eq!(app.document_upload_name.as_deref(), Some("peticao.pdf"));
+    assert_eq!(app.document_upload_mime, "application/pdf");
+    assert!(app
+        .document_error
+        .as_deref()
+        .unwrap_or("")
+        .contains("erro ao excluir"));
+
+    app.begin_document_upload();
+    assert!(app.document_upload_name.is_none());
+    assert!(app.document_upload_mime.is_empty());
+
+    app.document_upload_name = Some("anexo.pdf".to_string());
+    app.document_upload_mime = "application/pdf".to_string();
+    app.clear_document_selection();
+    assert!(app.document_upload_name.is_none());
+    assert!(app.document_upload_mime.is_empty());
 }

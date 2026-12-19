@@ -3128,18 +3128,19 @@ impl App {
     pub fn open_global_search_item(&mut self, kind: &str, id: &str) {
         let normalized = kind.trim().to_ascii_lowercase();
         match normalized.as_str() {
-            "process" => {
+            "process" | "movement" => {
                 self.open_processes_tab(ProcessesTab::Processes);
-                if self.data.processes.iter().any(|p| p.id == id) {
+                if normalized == "process" && self.data.processes.iter().any(|p| p.id == id) {
                     self.selected_process = Some(id.to_string());
                 }
             }
             "document" => {
                 self.open_processes_tab(ProcessesTab::Documents);
             }
-            "publication" => {
+            "publication" | "note" => {
                 self.open_publications_tab(PublicationsTab::Publications);
-                if self.data.publications.iter().any(|p| p.id == id) {
+                if normalized == "publication" && self.data.publications.iter().any(|p| p.id == id)
+                {
                     self.selected_publication = Some(id.to_string());
                 }
             }
@@ -3149,8 +3150,11 @@ impl App {
             "task" => {
                 self.navigate(Screen::Tarefas);
             }
-            "contact" => {
+            "contact" | "lead" => {
                 self.navigate(Screen::Contatos);
+            }
+            "appointment" => {
+                self.navigate(Screen::Agenda);
             }
             "calculation" => {
                 self.navigate(Screen::Calculos);
@@ -3254,8 +3258,16 @@ impl App {
 
     pub fn begin_document_upload(&mut self) {
         self.document_busy = true;
+        self.document_upload_name = None;
+        self.document_upload_mime.clear();
         self.document_error = None;
         self.document_notice = None;
+    }
+
+    pub fn clear_document_selection(&mut self) {
+        self.document_upload_name = None;
+        self.document_upload_mime.clear();
+        self.document_error = None;
     }
 
     pub fn document_uploaded(&mut self, doc: DocumentItem) {
@@ -3284,14 +3296,14 @@ impl App {
         self.document_pending_delete = None;
         self.document_upload_name = None;
         self.document_upload_mime.clear();
-        self.document_error = Some(if is_route_unavailable(err) {
-            format!(
-                "Documentos cifrados ainda não estão disponíveis neste servidor. {}",
-                err.message()
-            )
-        } else {
-            err.message()
-        });
+        self.document_error = Some(document_error_message(err));
+    }
+
+    /// Falha de `DELETE /api/documents/{id}`: preserva qualquer upload pendente em memória.
+    pub fn document_delete_failed(&mut self, err: &ApiError) {
+        self.document_busy = false;
+        self.document_pending_delete = None;
+        self.document_error = Some(document_error_message(err));
     }
 
     pub fn request_document_delete(&mut self, id: &str) {
@@ -3346,6 +3358,17 @@ impl App {
                 None
             }
         })
+    }
+}
+
+fn document_error_message(err: &ApiError) -> String {
+    if is_route_unavailable(err) {
+        format!(
+            "Documentos cifrados ainda não estão disponíveis neste servidor. {}",
+            err.message()
+        )
+    } else {
+        err.message()
     }
 }
 

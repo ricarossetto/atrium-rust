@@ -34,28 +34,29 @@ use crate::api::{
     build_credential_payload, build_diagnose_request, classify_cnis_file_name,
     communications_list_path, credential_delete_path, credential_totp_verify_path,
     document_delete_path, documents_list_path, encode_base64, error_code,
-    extract_totp_from_qr_payload, global_search_path, is_session_expired_401,
-    is_supported_qr_image, judicial_job_run_path, login_requires_mfa, map_state_mutation_error,
-    map_status_with_retry_after, normalize_pfx_file_name, parse_admin_invite_revoke_response,
-    parse_admin_invites, parse_admin_user_mutation_response, parse_admin_users, parse_auth_session,
-    parse_auth_status, parse_backup_create_response, parse_backup_restore_response,
-    parse_backups_list, parse_calculation_run_response, parse_cnis_import_response,
-    parse_collector_diagnose_response, parse_communications, parse_create_invite_response,
-    parse_credential_saved, parse_credentials, parse_document_delete_response,
-    parse_document_saved, parse_documents, parse_global_search_response, parse_health,
-    parse_invite_accept_response, parse_judicial_job_response, parse_judicial_jobs,
-    parse_mfa_disable_response, parse_mfa_enroll_response, parse_mfa_rotate_response,
-    parse_mfa_verify_response, parse_ownership_transfer_response, parse_password_change_response,
-    parse_revoke_trusted_device, parse_setup_response, parse_state, parse_state_save_response,
-    parse_step_up_response, parse_totp_verify_response, parse_workspaces, scrub_string,
-    AcceptInviteRequest, AdminUserRoleRequest, AdminUserStatusRequest, ApiError,
-    AuthSessionResponse, BackupRestoreRequest, CalculationRunRequest, CnisImportRequest,
-    CreateInviteRequest, CreateJudicialJobRequest, CredentialPayload, CredentialSecrets,
-    DiagnoseRequest, DiagnoseSecrets, ForgotPasswordRequest, LoginRequest, MfaDisableRequest,
-    MfaRotateRequest, MfaVerifyRequest, OwnershipTransferRequest, PasswordChangeRequest,
-    ResetPasswordRequest, SetupRequest, SetupResponse, SetupVerifyRequest, StepUpRequest,
-    TotpVerifyRequest, UploadDocumentRequest, ADMIN_INVITES_PATH, ADMIN_OWNERSHIP_TRANSFER_PATH,
-    ADMIN_USERS_PATH, AUTH_FORGOT_PATH, AUTH_INVITE_ACCEPT_PATH, AUTH_LOGIN_PATH, AUTH_LOGOUT_PATH,
+    extract_totp_from_qr_payload, format_invite_accept_error, global_search_path,
+    is_session_expired_401, is_supported_qr_image, judicial_job_run_path, login_requires_mfa,
+    map_state_mutation_error, map_status_with_retry_after, normalize_pfx_file_name,
+    parse_admin_invite_revoke_response, parse_admin_invites, parse_admin_user_mutation_response,
+    parse_admin_users, parse_auth_session, parse_auth_status, parse_backup_create_response,
+    parse_backup_restore_response, parse_backups_list, parse_calculation_run_response,
+    parse_cnis_import_response, parse_collector_diagnose_response, parse_communications,
+    parse_create_invite_response, parse_credential_saved, parse_credentials,
+    parse_document_delete_response, parse_document_saved, parse_documents,
+    parse_global_search_response, parse_health, parse_invite_accept_response,
+    parse_judicial_job_response, parse_judicial_jobs, parse_mfa_disable_response,
+    parse_mfa_enroll_response, parse_mfa_rotate_response, parse_mfa_verify_response,
+    parse_ownership_transfer_response, parse_password_change_response, parse_revoke_trusted_device,
+    parse_setup_response, parse_state, parse_state_save_response, parse_step_up_response,
+    parse_totp_verify_response, parse_workspaces, scrub_string, AcceptInviteRequest,
+    AdminUserRoleRequest, AdminUserStatusRequest, ApiError, AuthSessionResponse,
+    BackupRestoreRequest, CalculationRunRequest, CnisImportRequest, CreateInviteRequest,
+    CreateJudicialJobRequest, CredentialPayload, CredentialSecrets, DiagnoseRequest,
+    DiagnoseSecrets, ForgotPasswordRequest, LoginRequest, MfaDisableRequest, MfaRotateRequest,
+    MfaVerifyRequest, OwnershipTransferRequest, PasswordChangeRequest, ResetPasswordRequest,
+    SetupRequest, SetupResponse, SetupVerifyRequest, StepUpRequest, TotpVerifyRequest,
+    UploadDocumentRequest, ADMIN_INVITES_PATH, ADMIN_OWNERSHIP_TRANSFER_PATH, ADMIN_USERS_PATH,
+    AUTH_FORGOT_PATH, AUTH_INVITE_ACCEPT_PATH, AUTH_LOGIN_PATH, AUTH_LOGOUT_PATH,
     AUTH_MFA_DISABLE_PATH, AUTH_MFA_ENROLL_PATH, AUTH_MFA_ROTATE_PATH, AUTH_MFA_VERIFY_PATH,
     AUTH_PASSWORD_CHANGE_PATH, AUTH_RESET_PATH, AUTH_SETUP_PATH, AUTH_SETUP_VERIFY_PATH,
     AUTH_STATUS_PATH, AUTH_STEP_UP_PATH, AUTH_TRUSTED_DEVICE_REVOKE_PATH,
@@ -302,8 +303,20 @@ struct HttpOutcome {
     etag: Option<String>,
 }
 
+struct ScrubOptString(Option<String>);
+
+impl Drop for ScrubOptString {
+    fn drop(&mut self) {
+        if let Some(mut raw) = self.0.take() {
+            scrub_string(&mut raw);
+        }
+    }
+}
+
 /// Executa uma requisição `fetch` com cookies `same-origin`, `cache: no-store`,
 /// e opcionalmente `X-CSRF-Token`, `If-Match` e `X-Step-Up-Token`.
+/// Zeroiza o buffer `body` imediatamente após passá-lo ao `RequestInit` (e em
+/// qualquer retorno antecipado de erro via `Drop`).
 async fn http_request_full(
     method: &str,
     url: &str,
@@ -312,6 +325,7 @@ async fn http_request_full(
     if_match: Option<&str>,
     step_up_token: Option<&str>,
 ) -> Result<HttpOutcome, String> {
+    let mut body_guard = ScrubOptString(body);
     let win = window().ok_or_else(|| "window indisponível".to_string())?;
     let init = RequestInit::new();
     init.set_method(method);
@@ -322,8 +336,9 @@ async fn http_request_full(
     headers
         .set("Accept", "application/json")
         .map_err(js_error_text)?;
-    if let Some(body) = &body {
-        init.set_body(&JsValue::from_str(body));
+    if let Some(mut raw) = body_guard.0.take() {
+        init.set_body(&JsValue::from_str(&raw));
+        scrub_string(&mut raw);
         headers
             .set("Content-Type", "application/json")
             .map_err(js_error_text)?;
@@ -667,7 +682,9 @@ async fn run_login(username: String, password: String, code: Option<String>, tru
                     Ok(session) => {
                         if apply_session_success(session) {
                             load_state().await;
-                            load_workspaces().await;
+                            if with_app(|app| app.is_authenticated()) {
+                                load_workspaces().await;
+                            }
                         }
                     }
                     Err(error) => with_app(|app| app.auth_failed(error.message())),
@@ -701,7 +718,9 @@ async fn run_setup(payload: SetupRequest) {
                 Ok(SetupResponse::Session(session)) => {
                     if apply_session_success(session) {
                         load_state().await;
-                        load_workspaces().await;
+                        if with_app(|app| app.is_authenticated()) {
+                            load_workspaces().await;
+                        }
                     }
                 }
                 Err(error) => with_app(|app| app.auth_failed(error.message())),
@@ -747,7 +766,9 @@ async fn run_setup_verify(setup_token: String, code: Option<String>, skip_mfa: b
                 Ok(session) => {
                     if apply_session_success(session) {
                         load_state().await;
-                        load_workspaces().await;
+                        if with_app(|app| app.is_authenticated()) {
+                            load_workspaces().await;
+                        }
                     }
                 }
                 Err(error) => with_app(|app| app.auth_failed(error.message())),
@@ -1496,6 +1517,7 @@ fn submit_auth(form: &Element) {
                         app.auth_form.display_name = display_name;
                         app.auth_form.username = username;
                         app.auth_form.email = email;
+                        app.auth_form.clear_secrets();
                         app.begin_auth_submit();
                     });
                     render_now();
@@ -2266,6 +2288,19 @@ fn handle_action(element: &Element, action: &str) {
         "documents-refresh" => {
             spawn_documents_load();
         }
+        "document-clear-file" => {
+            clear_pending_document();
+            if let Some(doc) = document() {
+                if let Ok(Some(el)) = doc.query_selector("#document-file") {
+                    if let Ok(input) = el.dyn_into::<HtmlInputElement>() {
+                        input.set_value("");
+                    }
+                }
+            }
+            with_app(|app| app.clear_document_selection());
+            render_preserving_focus();
+            announce("Arquivo selecionado removido da memória.");
+        }
         "document-request-delete" => {
             with_app(|app| app.request_document_delete(&id));
             render_preserving_focus();
@@ -2429,10 +2464,6 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
             }
             "auth-trust-browser" => {
                 app.auth_form.trust_browser = checked;
-                false
-            }
-            "auth-invite-token" => {
-                app.auth_form.invite_token = value;
                 false
             }
             "global-search-query" => {
@@ -2959,8 +2990,10 @@ async fn probe_api() {
 
     // 3. /api/state (somente leitura; projeção autorizada pelo servidor)
     load_state().await;
-    // 4. /api/workspaces (falha 404/501 degradada silenciosamente na aba Conta)
-    load_workspaces().await;
+    // 4. /api/workspaces (apenas se a sessão permanece ativa após /api/state)
+    if with_app(|app| app.is_authenticated()) {
+        load_workspaces().await;
+    }
 }
 
 fn spawn_api_probe() {
@@ -4370,7 +4403,7 @@ pub fn start() -> Result<(), JsValue> {
 
 fn spawn_invite_accept(payload: AcceptInviteRequest) {
     wasm_bindgen_futures::spawn_local(async move {
-        let Some(mut body) = json_body(&payload) else {
+        let Some(body) = json_body(&payload) else {
             drop(payload);
             with_app(|app| {
                 app.auth_failed("Não foi possível preparar o aceite de convite.".to_string())
@@ -4379,14 +4412,8 @@ fn spawn_invite_accept(payload: AcceptInviteRequest) {
             return;
         };
         drop(payload);
-        let result = http_request(
-            "POST",
-            AUTH_INVITE_ACCEPT_PATH,
-            Some(std::mem::take(&mut body)),
-            None,
-        )
-        .await;
-        scrub_string(&mut body);
+        // `http_request_full` zeroiza o buffer `body` imediatamente após `init.set_body`.
+        let result = http_request("POST", AUTH_INVITE_ACCEPT_PATH, Some(body), None).await;
         match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_invite_accept_response(&outcome.body) {
@@ -4399,14 +4426,7 @@ fn spawn_invite_accept(payload: AcceptInviteRequest) {
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
-                let message = if outcome.status == 404 {
-                    format!(
-                        "Aceite de convite indisponível neste servidor (404). {}",
-                        err.message()
-                    )
-                } else {
-                    err.message()
-                };
+                let message = format_invite_accept_error(&err);
                 with_app(|app| app.auth_failed(message));
             }
             Err(detail) => with_app(|app| {
@@ -4454,8 +4474,9 @@ fn submit_global_search(form: &Element) {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
                     handle_session_401("A sessão expirou durante a busca global.");
+                } else {
+                    with_app(|app| app.global_search_failed(seq, &err));
                 }
-                with_app(|app| app.global_search_failed(seq, &err));
             }
             Err(detail) => {
                 with_app(|app| app.global_search_failed(seq, &ApiError::Unavailable(detail)))
@@ -4489,8 +4510,9 @@ fn spawn_judicial_jobs_load() {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
                     handle_session_401("A sessão expirou ao carregar a fila de coleta.");
+                } else {
+                    with_app(|app| app.judicial_jobs_load_failed(&err));
                 }
-                with_app(|app| app.judicial_jobs_load_failed(&err));
             }
             Err(detail) => {
                 with_app(|app| app.judicial_jobs_load_failed(&ApiError::Unavailable(detail)))
@@ -4570,8 +4592,9 @@ fn submit_judicial_job_create(form: &Element) {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
                     handle_session_401("A sessão expirou ao agendar o job.");
+                } else {
+                    with_app(|app| app.judicial_job_mutation_failed(&err));
                 }
-                with_app(|app| app.judicial_job_mutation_failed(&err));
             }
             Err(detail) => {
                 with_app(|app| app.judicial_job_mutation_failed(&ApiError::Unavailable(detail)))
@@ -4609,8 +4632,9 @@ fn spawn_judicial_job_run(id: String) {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
                     handle_session_401("A sessão expirou ao executar o job.");
+                } else {
+                    with_app(|app| app.judicial_job_mutation_failed(&err));
                 }
-                with_app(|app| app.judicial_job_mutation_failed(&err));
             }
             Err(detail) => {
                 with_app(|app| app.judicial_job_mutation_failed(&ApiError::Unavailable(detail)))
@@ -4645,8 +4669,9 @@ fn spawn_communications_load() {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
                     handle_session_401("A sessão expirou ao carregar comunicações.");
+                } else {
+                    with_app(|app| app.communications_load_failed(&err));
                 }
-                with_app(|app| app.communications_load_failed(&err));
             }
             Err(detail) => {
                 with_app(|app| app.communications_load_failed(&ApiError::Unavailable(detail)))
@@ -4681,8 +4706,9 @@ fn spawn_documents_load() {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
                     handle_session_401("A sessão expirou ao carregar documentos.");
+                } else {
+                    with_app(|app| app.documents_load_failed(&err));
                 }
-                with_app(|app| app.documents_load_failed(&err));
             }
             Err(detail) => {
                 with_app(|app| app.documents_load_failed(&ApiError::Unavailable(detail)))
@@ -4731,6 +4757,12 @@ fn handle_document_file(input: &HtmlInputElement) {
         match JsFuture::from(promise).await {
             Ok(buffer) => {
                 let mut bytes = js_sys::Uint8Array::new(&buffer).to_vec();
+                if !with_app(|app| app.is_authenticated()) {
+                    bytes.fill(0);
+                    std::hint::black_box(&bytes);
+                    clear_pending_document();
+                    return;
+                }
                 if bytes.is_empty() {
                     clear_pending_document();
                     with_app(|app| {
@@ -4773,6 +4805,9 @@ fn handle_document_file(input: &HtmlInputElement) {
             }
             Err(detail) => {
                 clear_pending_document();
+                if !with_app(|app| app.is_authenticated()) {
+                    return;
+                }
                 with_app(|app| {
                     app.document_mutation_failed(&ApiError::Validation(format!(
                         "Não foi possível ler o arquivo: {}.",
@@ -4833,7 +4868,7 @@ fn submit_document_upload(form: &Element) {
     });
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
-        let Some(mut body) = json_body(&req) else {
+        let Some(body) = json_body(&req) else {
             drop(req);
             with_app(|app| {
                 app.document_mutation_failed(&ApiError::Unavailable(
@@ -4844,14 +4879,8 @@ fn submit_document_upload(form: &Element) {
             return;
         };
         drop(req);
-        let result = http_request(
-            "POST",
-            DOCUMENTS_PATH,
-            Some(std::mem::take(&mut body)),
-            csrf.as_deref(),
-        )
-        .await;
-        scrub_string(&mut body);
+        // `http_request_full` zeroiza o buffer `body` imediatamente após `init.set_body`.
+        let result = http_request("POST", DOCUMENTS_PATH, Some(body), csrf.as_deref()).await;
         match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_document_saved(&outcome.body) {
@@ -4863,8 +4892,9 @@ fn submit_document_upload(form: &Element) {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
                     handle_session_401("A sessão expirou ao enviar o documento.");
+                } else {
+                    with_app(|app| app.document_mutation_failed(&err));
                 }
-                with_app(|app| app.document_mutation_failed(&err));
             }
             Err(detail) => {
                 with_app(|app| app.document_mutation_failed(&ApiError::Unavailable(detail)))
@@ -4895,18 +4925,19 @@ fn spawn_document_delete(id: String) {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_document_delete_response(&outcome.body) {
                     Ok(_) => with_app(|app| app.document_deleted(&id)),
-                    Err(err) => with_app(|app| app.document_mutation_failed(&err)),
+                    Err(err) => with_app(|app| app.document_delete_failed(&err)),
                 }
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
                     handle_session_401("A sessão expirou ao remover o documento.");
+                } else {
+                    with_app(|app| app.document_delete_failed(&err));
                 }
-                with_app(|app| app.document_mutation_failed(&err));
             }
             Err(detail) => {
-                with_app(|app| app.document_mutation_failed(&ApiError::Unavailable(detail)))
+                with_app(|app| app.document_delete_failed(&ApiError::Unavailable(detail)))
             }
         }
         finish_async();
