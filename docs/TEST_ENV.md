@@ -171,11 +171,13 @@ cargo run -p atrium-cli --locked -- judicial credentials add \
   --uf RS \
   --pfx-file /caminho/privado/certificado.pfx \
   --password-file /caminho/privado/senha.txt \
-  --totp-uri-file /caminho/privado/otpauth.txt \
+  --qr-payload-file /caminho/privado/otpauth-migration.txt \
   --qr-account-index 0
 
 cargo run -p atrium-cli --locked -- judicial credentials list
 ```
+
+Para URI única `otpauth://totp/...` (sem exportação multi-conta), use `--totp-uri-file /caminho/privado/otpauth.txt` sem `--qr-account-index` (a flag `--qr-account-index` exige `--qr-payload-file`, `--qr-payload-env` ou `--qr-payload-stdin`).
 
 A CLI também disponibiliza `atrium judicial queue list|enqueue` (fila durável cifrada `collector-queue.enc.json`), `atrium key rotate` (rotação atômica multi-workspace de `ATRIUM_ENCRYPTION_KEY`, com `--dry-run` e rollback) e `atrium user list|unlock|reset-mfa` (recuperação local sob `WorkspaceLock`).
 

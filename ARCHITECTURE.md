@@ -10,19 +10,24 @@ Este documento descreve as fronteiras entre crates e os invariantes que todo por
                          └───────────┬─────────────┘
                                      │ HTTP/JSON (mesmos contratos do Senda)
 ┌───────────────┐       ┌────────────▼────────────┐      ┌──────────────────┐
-│ atrium-cli    │──────▶│   atrium-server (axum)  │◀─────│ desktop/ (Tauri) │
-└───────┬───────┘       └───────┬────┬────┬───────┘      └──────────────────┘
-        │                       │    │    │
-        │              ┌────────▼──┐ │ ┌──▼─────────────────┐
-        │              │atrium-    │ │ │  atrium-security   │
-        │              │storage    │ │ └─────────┬──────────┘
-        │              └────────┬──┘ │           │
-        └──────────────────────▶│────┼────────▶ atrium-core ◀────────┐
-                                │    │                               │
-                    ┌───────────▼──┐ └──▶ ┌──────────────────▼───────┐
-                    │atrium-       │      │     atrium-judicial      │
-                    │calculos      │      └──────────────────────────┘
-                    └──────────────┘
+│  atrium-cli   │──────▶│  atrium-server (axum)   │◀─────│ desktop/ (Tauri) │
+└──┬─────────┬──┘       └──┬────┬─────┬────┬───┬──┘      └──────────────────┘
+   │         │             │    │     │    │   │
+   │         ▼             ▼    │     │    │   ▼
+   │  ┌──────────────────────┐  │     │    │ ┌─────────────────┐
+   │  │    atrium-storage    │  │     │    │ │ atrium-calculos │
+   │  └────┬───────────┬─────┘  │     │    │ └─────────────────┘
+   │       │           │        │     │    ▼
+   │       │           │        │     │ ┌──────────────────┐
+   │       │           │        │     │ │ atrium-judicial  │
+   │       │           ▼        ▼     │ └──────────────────┘
+   │       │     ┌─────────────────┐  │
+   └───────┼────▶│ atrium-security │  │
+           │     └─────────────────┘  │
+           ▼                          ▼
+     ┌───────────────────────────────────┐
+     │            atrium-core            │
+     └───────────────────────────────────┘
 ```
 
 - `atrium-core` não depende de rede, disco, relógio de sistema ou crates de segurança. É o contrato de domínio, estado e projeção por principal.
@@ -108,7 +113,7 @@ Este documento descreve as fronteiras entre crates e os invariantes que todo por
   - **Administração:** `GET /api/admin/users`, `GET/POST /api/admin/invites`, `DELETE /api/admin/invites/{id}`, `POST /api/admin/users/{id}/status`, `POST /api/admin/users/{id}/role`, `POST /api/admin/ownership/transfer`.
   - **Estado projetado:** `GET/POST /api/state` (`project_state_for_principal` + `merge_projected_write` + ETag por principal; `server_authoritative_documents` e `server_authoritative_communications` permanecem `false` em `POST /api/state`).
   - **Backups (`ops_http.rs`):** `GET/POST /api/system/backups`, `POST /api/system/backups/restore` (step-up `backup:restore` de uso único).
-  - **Cálculos (`calculations_http.rs`):** `POST /api/calculations/cnis/import` (teto 10 MiB decodificados), `POST /api/calculations/run`, `POST /api/calculations/memorial` (JSON + HTML CSP-safe `script-src 'none'`, SHA-256, `<= 2 MiB`, `Cache-Control: no-store`).
+  - **Cálculos (`calculations_http.rs`):** `POST /api/calculations/cnis/import` (teto 10 MiB decodificados), `POST /api/calculations/run`, `POST /api/calculations/memorial` (JSON + HTML CSP-safe `script-src 'none'`, SHA-256, body `<= 2 MiB`, HTML `<= 1 MiB`, `Cache-Control: no-store`).
   - **Busca/comunicações/documentos/workspaces (`ops_http.rs`):** `GET /api/search` (projetado/mascarado inclusive para `"publications"` legada e `communications`), `GET /api/communications`, `GET/POST /api/documents` (teto 5 MiB), `DELETE /api/documents/{id}`, `GET /api/workspaces`.
   - **Cofre judicial, fila e diagnóstico:** `GET/POST /api/judicial/credentials` (DTO plano sem `#[serde(flatten)]`, suporte a `qrAccountIndex`), `POST /api/judicial/credentials/inspect-qr` (anti-eco de segredo em `issuer`/domínio), `GET /api/judicial/credentials/audit` (anti-symlink com `lexical_absolute_path`, sanitização pré-filtro, `Cache-Control: no-store`), `DELETE /api/judicial/credentials/{id}`, `POST /api/judicial/credentials/{id}/totp/verify`, `POST /api/judicial/collectors/diagnose`, `GET/POST /api/judicial/jobs`, `POST /api/judicial/jobs/{id}/run` (com `dryRun`).
 - **Pendências no servidor:** transporte SMTP externo real (`PasswordResetDelivery`), `server_authoritative_documents`/`communications` em `POST /api/state`, seleção multi-workspace em sessões além de `ws-default`, famílias restantes do Senda (IA, e-mail completo, Google/INPI, feedback/reset de fábrica, CORS configurável).
