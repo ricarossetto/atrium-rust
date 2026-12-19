@@ -749,3 +749,20 @@ fn regressao_rev_i2_i3_s3_contrato_memorial_audit_e_hint() {
     assert_eq!(audit.entries[1].outcome_badge_class(), "is-danger");
     assert_eq!(audit.entries[1].detail, "TJRS 1º grau");
 }
+
+#[test]
+fn listeners_globais_wasm_nao_usam_fnmut_reentrante() {
+    // Regressão do Item 96 (E2E real em Chromium headless): `html_anchor.click()`
+    // em `trigger_html_download` dispara um evento `click` síncrono que borbulha
+    // até `document`. Com `Closure<dyn FnMut(Event)>`, o wasm-bindgen lança
+    // "closure invoked recursively or after being dropped".
+    let wasm_src = include_str!("../src/wasm.rs");
+    assert!(
+        wasm_src.contains("type EventListener = Closure<dyn Fn(Event)>;"),
+        "EventListener deve usar Closure<dyn Fn(Event)> para tolerar eventos sintéticos."
+    );
+    assert!(
+        !wasm_src.contains("FnMut(Event)"),
+        "Nenhum listener DOM global em wasm.rs deve usar FnMut(Event)."
+    );
+}
