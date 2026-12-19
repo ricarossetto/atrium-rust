@@ -266,6 +266,11 @@ pub trait StateRepository: Send + Sync {
         }
     }
 
+    /// Identificador do workspace associado a este repositório, quando aplicável.
+    fn workspace_id(&self) -> Option<&str> {
+        None
+    }
+
     /// Lista backups `.atrium-backup` do store, quando suportado.
     fn list_backups(&self) -> Result<Vec<BackupEntryDto>, BackupError> {
         Err(BackupError::Unavailable)

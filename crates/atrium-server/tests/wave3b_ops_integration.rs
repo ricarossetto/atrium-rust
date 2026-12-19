@@ -13,10 +13,12 @@ use std::sync::Arc;
 
 use atrium_security::EncryptionKey;
 use atrium_server::{
-    build_router, build_router_with_ports, CoreStateValidator, SecurityAuthService, SystemClock,
+    build_router, build_router_with_ports, CoreStateValidator, SecurityAuthService,
+    StateRepository, StorageStateRepository, SystemClock,
 };
 use atrium_storage::{
-    CommunicationSource, CommunicationsStore, NewCommunication, WorkspaceRegistry,
+    CollectorPortal, CollectorQueueStore, CommunicationSource, CommunicationsStore,
+    NewCommunication, WorkspaceRegistry,
 };
 use axum::http::StatusCode;
 use axum::Router;
@@ -933,6 +935,14 @@ async fn jobs_coleta_comunicacoes_documentos_cifrados_e_workspaces() {
         .expect("job.id")
         .to_string();
     assert_eq!(enqueue.json()["job"]["status"], "pending");
+    assert_eq!(enqueue.json()["job"]["dryRun"], true);
+    assert_eq!(enqueue.json()["job"]["oabNumber"], "123456");
+    assert_eq!(enqueue.json()["job"]["oabUf"], "RS");
+    assert!(enqueue.json()["job"]["maxAttempts"].as_u64().unwrap_or(0) >= 1);
+    assert!(!enqueue.json()["job"]["createdAt"]
+        .as_str()
+        .unwrap_or("")
+        .is_empty());
 
     let list_jobs = get(&router, "/api/judicial/jobs", Some(&admin.cookie)).await;
     assert_eq!(list_jobs.status, StatusCode::OK);
@@ -947,10 +957,23 @@ async fn jobs_coleta_comunicacoes_documentos_cifrados_e_workspaces() {
     )
     .await;
     assert_eq!(run_job.status, StatusCode::OK, "{}", run_job.text());
-    assert_eq!(run_job.json()["job"]["status"], "completed");
-    assert_eq!(run_job.json()["job"]["attempts"], 1);
+    assert_eq!(run_job.json()["job"]["status"], "pending");
+    assert_eq!(run_job.json()["job"]["attempts"], 0);
+    assert_eq!(run_job.json()["job"]["dryRun"], true);
     assert_eq!(run_job.json()["report"]["dryRun"], true);
     assert_eq!(run_job.json()["report"]["readOnly"], true);
+    assert_eq!(run_job.json()["report"]["queueMutated"], false);
+    assert_eq!(run_job.json()["report"]["watermarkAdvanced"], false);
+
+    // dryRun jamais pode marcar first_capture_completed nem avançar watermark_ms (B-02).
+    let key_for_queue = EncryptionKey::from_base64(TEST_ENCRYPTION_KEY).expect("key");
+    let queue_store =
+        CollectorQueueStore::for_workspace(&data_dir, "ws-default", key_for_queue).expect("queue");
+    let djen_state = queue_store
+        .portal_state(CollectorPortal::Djen)
+        .expect("portal_state");
+    assert!(!djen_state.first_capture_completed);
+    assert_eq!(djen_state.watermark_ms, None);
 
     // 2. Comunicações cifradas no store real.
     let key = EncryptionKey::from_base64(TEST_ENCRYPTION_KEY).expect("key");
@@ -979,6 +1002,7 @@ async fn jobs_coleta_comunicacoes_documentos_cifrados_e_workspaces() {
         .clone();
     assert_eq!(comms.len(), 1);
     assert_eq!(comms[0]["source"], "djen");
+    assert_eq!(comms[0]["organ"], "TRF4");
     assert_eq!(comms[0]["summary"], "Intimação sintética de teste");
 
     // Colaborador sem `publications.read_all` e sem o processo visível não vê a comunicação.
@@ -1005,7 +1029,7 @@ async fn jobs_coleta_comunicacoes_documentos_cifrados_e_workspaces() {
         Some(&admin.cookie),
         Some(&admin.csrf),
         &json!({
-            "name": "peticao-inicial.pdf",
+            "name": "peticao-inicial-10%.pdf",
             "mimeType": "application/pdf",
             "contentBase64": STANDARD.encode(secret_payload),
             "private": true,
@@ -1013,6 +1037,11 @@ async fn jobs_coleta_comunicacoes_documentos_cifrados_e_workspaces() {
     )
     .await;
     assert_eq!(uploaded.status, StatusCode::CREATED, "{}", uploaded.text());
+    assert_eq!(uploaded.json()["document"]["encrypted"], true);
+    assert!(!uploaded.json()["document"]["sha256"]
+        .as_str()
+        .unwrap_or("")
+        .is_empty());
     let doc_id = uploaded.json()["document"]["id"]
         .as_str()
         .expect("document.id")
@@ -1147,5 +1176,938 @@ async fn jobs_coleta_comunicacoes_documentos_cifrados_e_workspaces() {
     let workspaces = ws_json["workspaces"].as_array().expect("workspaces array");
     assert_eq!(workspaces.len(), 1);
     assert_eq!(workspaces[0]["id"], "ws-default");
+    assert_eq!(workspaces[0]["active"], true);
     assert!(!ws_resp.text().contains("ws-outro-escritorio"));
+}
+
+// ---------------------------------------------------------------------------
+// Regressões R2 (S-04: B-01..B-04, I-01..I-06, S-01..S-05)
+// ---------------------------------------------------------------------------
+
+fn enable_enforced_and_set_roles(
+    data_dir: &Path,
+    static_dir: &Path,
+    legacy_roles: &[(&str, &str)],
+) -> Router {
+    let sec_path = data_dir.join("security.json");
+    let mut sec_json: Value =
+        serde_json::from_slice(&fs::read(&sec_path).expect("read security.json")).expect("json");
+    if let Some(ws) = sec_json["workspaces"].as_array_mut() {
+        for item in ws {
+            item["accessMode"] = json!("enforced");
+        }
+    }
+    if let Some(users) = sec_json["users"].as_array_mut() {
+        for user in users {
+            for (uname, role) in legacy_roles {
+                if user["username"] == *uname {
+                    user["role"] = json!(*role);
+                }
+            }
+        }
+    }
+    fs::write(
+        &sec_path,
+        serde_json::to_vec_pretty(&sec_json).expect("serialize"),
+    )
+    .expect("write security.json");
+    build_router(test_config(data_dir, static_dir)).expect("rebuild enforced router")
+}
+
+async fn login_user(router: &Router, username: &str, password: &str) -> Session {
+    let resp = post_json(
+        router,
+        "/api/auth/login",
+        None,
+        None,
+        &json!({ "username": username, "password": password }),
+    )
+    .await;
+    assert_eq!(
+        resp.status,
+        StatusCode::OK,
+        "login de {username} falhou: {}",
+        resp.text()
+    );
+    let csrf = resp.json()["csrfToken"]
+        .as_str()
+        .expect("csrfToken")
+        .to_string();
+    Session {
+        cookie: resp.session_cookie(),
+        csrf,
+    }
+}
+
+#[tokio::test]
+async fn jobs_contrato_ui_oab_number_uf_dry_run_tjrs_e_run_vazio() {
+    let (_temp, data_dir, router) = build_real_env();
+    let admin = setup_admin(&router).await;
+
+    // Payload exato da UI: oabNumber, oabUf, dryRun: true.
+    let enqueue = post_json(
+        &router,
+        "/api/judicial/jobs",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({
+            "portal": "djen",
+            "dryRun": true,
+            "kind": "capture",
+            "oabNumber": "987654",
+            "oabUf": "rs",
+        }),
+    )
+    .await;
+    assert_eq!(enqueue.status, StatusCode::CREATED, "{}", enqueue.text());
+    let job = &enqueue.json()["job"];
+    let job_id = job["id"].as_str().expect("job.id").to_string();
+    assert_eq!(job["dryRun"], true);
+    assert_eq!(job["mode"], "dry_run");
+    assert_eq!(job["oabNumber"], "987654");
+    assert_eq!(job["oabUf"], "RS");
+
+    // UI clica "Executar" enviando corpo vazio `{}`: deve manter dryRun: true sem tocar rede nem watermark.
+    let run_empty = post_json(
+        &router,
+        &format!("/api/judicial/jobs/{job_id}/run"),
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(run_empty.status, StatusCode::OK, "{}", run_empty.text());
+    assert_eq!(run_empty.json()["job"]["status"], "pending");
+    assert_eq!(run_empty.json()["job"]["attempts"], 0);
+    assert_eq!(run_empty.json()["job"]["dryRun"], true);
+    assert_eq!(run_empty.json()["report"]["dryRun"], true);
+    assert_eq!(run_empty.json()["report"]["queueMutated"], false);
+    assert_eq!(run_empty.json()["report"]["watermarkAdvanced"], false);
+
+    let key = EncryptionKey::from_base64(TEST_ENCRYPTION_KEY).expect("key");
+    let queue_store = CollectorQueueStore::for_workspace(&data_dir, "ws-default", key).expect("q");
+    let djen_state = queue_store
+        .portal_state(CollectorPortal::Djen)
+        .expect("djen portal_state");
+    assert!(!djen_state.first_capture_completed);
+    assert_eq!(djen_state.watermark_ms, None);
+
+    // Portal `tjrs` aceito e preservado no retorno (I-04).
+    let tjrs = post_json(
+        &router,
+        "/api/judicial/jobs",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({
+            "portal": "tjrs",
+            "dryRun": true,
+            "oabNumber": "12345",
+            "oabUf": "RS",
+        }),
+    )
+    .await;
+    assert_eq!(tjrs.status, StatusCode::CREATED, "{}", tjrs.text());
+    assert_eq!(tjrs.json()["job"]["portal"], "tjrs");
+    assert_eq!(tjrs.json()["job"]["dryRun"], true);
+    assert_eq!(tjrs.json()["job"]["oabNumber"], "12345");
+    assert_eq!(tjrs.json()["job"]["oabUf"], "RS");
+
+    let tjrs_default = post_json(
+        &router,
+        "/api/judicial/jobs",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({
+            "portal": "tjrs",
+            "dryRun": true,
+        }),
+    )
+    .await;
+    assert_eq!(tjrs_default.status, StatusCode::CREATED);
+    assert_eq!(tjrs_default.json()["job"]["portal"], "tjrs");
+    assert_eq!(tjrs_default.json()["job"]["portalId"], "tjrs-eproc-1g");
+}
+
+#[tokio::test]
+async fn jobs_run_segundo_job_pendente_retorna_409_sem_corromper_primeiro() {
+    let (_temp, data_dir, router) = build_real_env();
+    let admin = setup_admin(&router).await;
+
+    let enq_a = post_json(
+        &router,
+        "/api/judicial/jobs",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({ "portal": "djen", "oabNumber": "111111", "oabUf": "RS", "dryRun": false }),
+    )
+    .await;
+    assert_eq!(enq_a.status, StatusCode::CREATED, "{}", enq_a.text());
+    let job_a_id = enq_a.json()["job"]["id"]
+        .as_str()
+        .expect("job_a.id")
+        .to_string();
+
+    let enq_b = post_json(
+        &router,
+        "/api/judicial/jobs",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({ "portal": "djen", "oabNumber": "222222", "oabUf": "RS", "dryRun": false }),
+    )
+    .await;
+    assert_eq!(enq_b.status, StatusCode::CREATED, "{}", enq_b.text());
+    let job_b_id = enq_b.json()["job"]["id"]
+        .as_str()
+        .expect("job_b.id")
+        .to_string();
+    assert_ne!(job_a_id, job_b_id);
+
+    let key = EncryptionKey::from_base64(TEST_ENCRYPTION_KEY).expect("key");
+    let queue_store = CollectorQueueStore::for_workspace(&data_dir, "ws-default", key).expect("q");
+    let before = queue_store
+        .list_jobs(None, None)
+        .expect("list before")
+        .into_iter()
+        .find(|j| j.job_id == job_a_id)
+        .expect("job_a before");
+
+    let run_b = post_json(
+        &router,
+        &format!("/api/judicial/jobs/{job_b_id}/run"),
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(run_b.status, StatusCode::CONFLICT, "{}", run_b.text());
+    assert_eq!(run_b.json()["code"], "JOB_NOT_CLAIMABLE");
+
+    let after = queue_store
+        .list_jobs(None, None)
+        .expect("list after")
+        .into_iter()
+        .find(|j| j.job_id == job_a_id)
+        .expect("job_a after");
+    assert_eq!(after.attempts, 0);
+    assert_eq!(after.next_attempt_at_ms, before.next_attempt_at_ms);
+    assert_eq!(after.last_error_kind, None);
+    let portal_state = queue_store
+        .portal_state(CollectorPortal::Djen)
+        .expect("portal state");
+    assert_eq!(portal_state.consecutive_failures, 0);
+    assert!(portal_state.active_lease.is_none());
+}
+
+#[tokio::test]
+async fn documentos_delete_rbac_e_privacidade_em_cascata() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("data_dir");
+    let static_dir = temp.path().join("ui");
+    let router = build_router(test_config(&data_dir, &static_dir)).expect("build_router");
+
+    let admin = setup_admin(&router).await;
+    let (manager_id, _) = invite_and_login_user_with_office_role(
+        &router,
+        &admin,
+        "manager@example.test",
+        "manager",
+        "admin",
+        Some("office_manager"),
+    )
+    .await;
+    let (collab_id, _) = invite_and_login_user(
+        &router,
+        &admin,
+        "owner@example.test",
+        "owner",
+        "collaborator",
+    )
+    .await;
+    let _ = invite_and_login_user_with_office_role(
+        &router,
+        &admin,
+        "sec@example.test",
+        "sec",
+        "collaborator",
+        Some("paralegal"),
+    )
+    .await;
+    let _ = manager_id;
+
+    // Grava estado direto no store para simular processo privado pertencente a `owner`.
+    let key = EncryptionKey::from_base64(TEST_ENCRYPTION_KEY).expect("key");
+    let repo = StorageStateRepository::new(
+        &data_dir,
+        key,
+        test_config(&data_dir, &static_dir).version,
+        Default::default(),
+    )
+    .expect("repo");
+    repo.save(
+        None,
+        json!({
+            "schemaVersion": 12,
+            "dataVersion": 12,
+            "processes": [
+                {
+                    "id": "proc-pub",
+                    "title": "Processo Público",
+                    "number": "5001111-11.2024.4.04.7100",
+                    "scope": "office",
+                    "responsibleUserIds": [collab_id]
+                },
+                {
+                    "id": "proc-priv-owner",
+                    "title": "Processo Particular Advogada",
+                    "number": "5007777-77.2024.4.04.7100",
+                    "scope": "private",
+                    "privateOwnerUserId": collab_id,
+                    "ownerUserId": collab_id
+                }
+            ],
+            "contacts": [],
+            "tasks": [],
+            "intimations": [],
+            "agenda": [],
+            "calculations": []
+        }),
+    )
+    .expect("save state");
+
+    // Comunicação ligada ao processo privado de `owner`.
+    let comms_store = CommunicationsStore::for_workspace(
+        &data_dir,
+        "ws-default",
+        EncryptionKey::from_base64(TEST_ENCRYPTION_KEY).expect("key"),
+    )
+    .expect("comms");
+    comms_store
+        .upsert_batch(
+            &[NewCommunication {
+                source: CommunicationSource::Djen,
+                external_id: Some("comm-priv-cascade".to_string()),
+                process_number: Some("5007777-77.2024.4.04.7100".to_string()),
+                organ: Some("TRF4".to_string()),
+                published_at: Some("2024-12-01T10:00:00Z".to_string()),
+                summary: "Comunicação do processo privado".to_string(),
+                body: None,
+                deadline_ref: None,
+            }],
+            1_767_225_600_000,
+        )
+        .expect("upsert comm");
+
+    let router = enable_enforced_and_set_roles(&data_dir, &static_dir, &[("sec", "secretary")]);
+    let admin = login_user(&router, USERNAME, PASSWORD).await;
+    let manager = login_user(&router, "manager", COLLAB_PASSWORD).await;
+    let owner = login_user(&router, "owner", COLLAB_PASSWORD).await;
+    let sec = login_user(&router, "sec", COLLAB_PASSWORD).await;
+
+    // Admin envia doc Workspace no processo público e doc Workspace sem processId.
+    let admin_pub_doc = post_json(
+        &router,
+        "/api/documents",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({
+            "name": "doc-publico-admin.pdf",
+            "mimeType": "application/pdf",
+            "contentBase64": STANDARD.encode(b"conteudo-admin-pub"),
+            "processId": "proc-pub",
+        }),
+    )
+    .await;
+    assert_eq!(admin_pub_doc.status, StatusCode::CREATED);
+    let admin_pub_doc_id = admin_pub_doc.json()["document"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    let admin_orphan_doc = post_json(
+        &router,
+        "/api/documents",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({
+            "name": "doc-geral-escritorio.pdf",
+            "mimeType": "application/pdf",
+            "contentBase64": STANDARD.encode(b"conteudo-admin-geral"),
+        }),
+    )
+    .await;
+    assert_eq!(admin_orphan_doc.status, StatusCode::CREATED);
+    let admin_orphan_doc_id = admin_orphan_doc.json()["document"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    // Colaborador enxerga doc do processo público, mas NÃO vê doc sem processId em enforced.
+    let owner_docs = get(&router, "/api/documents?limit=20", Some(&owner.cookie)).await;
+    assert_eq!(owner_docs.status, StatusCode::OK);
+    let owner_docs_json = owner_docs.json();
+    let owner_ids: Vec<&str> = owner_docs_json["documents"]
+        .as_array()
+        .expect("docs")
+        .iter()
+        .filter_map(|d| d["id"].as_str())
+        .collect();
+    assert!(owner_ids.contains(&admin_pub_doc_id.as_str()));
+    assert!(!owner_ids.contains(&admin_orphan_doc_id.as_str()));
+
+    // Colaborador e secretária NÃO conseguem deletar doc Workspace do admin.
+    let collab_del = send(
+        &router,
+        "DELETE",
+        &format!("/api/documents/{admin_pub_doc_id}"),
+        &[
+            ("cookie".to_string(), owner.cookie.clone()),
+            ("x-csrf-token".to_string(), owner.csrf.clone()),
+        ],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(collab_del.status, StatusCode::FORBIDDEN);
+
+    let sec_del = send(
+        &router,
+        "DELETE",
+        &format!("/api/documents/{admin_pub_doc_id}"),
+        &[
+            ("cookie".to_string(), sec.cookie.clone()),
+            ("x-csrf-token".to_string(), sec.csrf.clone()),
+        ],
+        Vec::new(),
+    )
+    .await;
+    assert!(
+        matches!(
+            sec_del.status,
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+        ),
+        "secretária apagou doc do admin: {}",
+        sec_del.status
+    );
+
+    // Owner envia doc Workspace ligado a seu processo PRIVADO e um doc explicitamente privado.
+    let priv_proc_doc = post_json(
+        &router,
+        "/api/documents",
+        Some(&owner.cookie),
+        Some(&owner.csrf),
+        &json!({
+            "name": "doc-vinculado-privado.pdf",
+            "mimeType": "application/pdf",
+            "contentBase64": STANDARD.encode(b"segredo-cascata"),
+            "processId": "proc-priv-owner",
+        }),
+    )
+    .await;
+    assert_eq!(priv_proc_doc.status, StatusCode::CREATED);
+    let priv_proc_doc_id = priv_proc_doc.json()["document"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    let priv_doc = post_json(
+        &router,
+        "/api/documents",
+        Some(&owner.cookie),
+        Some(&owner.csrf),
+        &json!({
+            "name": "nota-privada-owner.pdf",
+            "mimeType": "application/pdf",
+            "contentBase64": STANDARD.encode(b"segredo-priv"),
+            "private": true,
+        }),
+    )
+    .await;
+    assert_eq!(priv_doc.status, StatusCode::CREATED);
+    let priv_doc_id = priv_doc.json()["document"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    // Cascata de privacidade: nem office_manager nem admin veem ou deletam doc/comunicação privados de terceiro.
+    for (label, session) in [("manager", &manager), ("admin", &admin)] {
+        let docs_resp = get(&router, "/api/documents?limit=20", Some(&session.cookie)).await;
+        assert_eq!(docs_resp.status, StatusCode::OK);
+        let text = docs_resp.text();
+        assert!(
+            !text.contains(&priv_proc_doc_id),
+            "{label} viu doc em cascata do processo privado"
+        );
+        assert!(
+            !text.contains(&priv_doc_id),
+            "{label} viu doc privado de terceiro"
+        );
+
+        let del_priv_proc = send(
+            &router,
+            "DELETE",
+            &format!("/api/documents/{priv_proc_doc_id}"),
+            &[
+                ("cookie".to_string(), session.cookie.clone()),
+                ("x-csrf-token".to_string(), session.csrf.clone()),
+            ],
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(del_priv_proc.status, StatusCode::NOT_FOUND);
+
+        let del_priv = send(
+            &router,
+            "DELETE",
+            &format!("/api/documents/{priv_doc_id}"),
+            &[
+                ("cookie".to_string(), session.cookie.clone()),
+                ("x-csrf-token".to_string(), session.csrf.clone()),
+            ],
+            Vec::new(),
+        )
+        .await;
+        assert_eq!(del_priv.status, StatusCode::NOT_FOUND);
+
+        let comms_resp = get(
+            &router,
+            "/api/communications?limit=20",
+            Some(&session.cookie),
+        )
+        .await;
+        assert_eq!(comms_resp.status, StatusCode::OK);
+        assert!(
+            !comms_resp
+                .text()
+                .contains("Comunicação do processo privado"),
+            "{label} viu comunicação do processo privado de terceiro"
+        );
+
+        let upload_into_priv = post_json(
+            &router,
+            "/api/documents",
+            Some(&session.cookie),
+            Some(&session.csrf),
+            &json!({
+                "name": "tentativa.pdf",
+                "mimeType": "application/pdf",
+                "contentBase64": STANDARD.encode(b"x"),
+                "processId": "proc-priv-owner",
+            }),
+        )
+        .await;
+        assert_eq!(upload_into_priv.status, StatusCode::FORBIDDEN);
+    }
+
+    // Owner continua vendo sua própria comunicação e seus documentos.
+    let owner_comms = get(&router, "/api/communications?limit=20", Some(&owner.cookie)).await;
+    assert_eq!(owner_comms.status, StatusCode::OK);
+    assert!(owner_comms
+        .text()
+        .contains("Comunicação do processo privado"));
+}
+
+#[tokio::test]
+async fn busca_global_bloqueia_publications_legada_mascara_segredo_e_pagina_comunicacoes() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("data_dir");
+    let static_dir = temp.path().join("ui");
+    let router = build_router(test_config(&data_dir, &static_dir)).expect("build_router");
+
+    let admin = setup_admin(&router).await;
+    let admin_status = get(&router, "/api/auth/status", Some(&admin.cookie)).await;
+    let admin_id = admin_status.json()["user"]["id"]
+        .as_str()
+        .expect("admin_id")
+        .to_string();
+    let (collab_id, _) = invite_and_login_user(
+        &router,
+        &admin,
+        "busca@example.test",
+        "buscac",
+        "collaborator",
+    )
+    .await;
+    let _ = invite_and_login_user_with_office_role(
+        &router,
+        &admin,
+        "secb@example.test",
+        "secb",
+        "collaborator",
+        Some("paralegal"),
+    )
+    .await;
+
+    let key = EncryptionKey::from_base64(TEST_ENCRYPTION_KEY).expect("key");
+    let repo = StorageStateRepository::new(
+        &data_dir,
+        key,
+        test_config(&data_dir, &static_dir).version,
+        Default::default(),
+    )
+    .expect("repo");
+    repo.save(
+        None,
+        json!({
+            "schemaVersion": 12,
+            "dataVersion": 12,
+            "processes": [
+                {
+                    "id": "proc-vis",
+                    "title": "Processo Visível Busca",
+                    "number": "5001000-10.2024.4.04.7100",
+                    "scope": "office",
+                    "responsibleUserIds": [collab_id]
+                },
+                {
+                    "id": "proc-sigilo",
+                    "title": "SegredoTituloUltra",
+                    "number": "5009999-00.2024.4.04.7100",
+                    "client": "ClienteSegredoUltra",
+                    "scope": "office",
+                    "segredoJustica": true
+                },
+                {
+                    "id": "proc-sem-titulo",
+                    "number": "5008888-11.2024.4.04.7100",
+                    "client": "Cliente Sem Titulo",
+                    "scope": "office"
+                }
+            ],
+            "contacts": [],
+            "tasks": [],
+            "publications": [
+                {
+                    "id": "leg-priv",
+                    "title": "PubPrivadaUnica",
+                    "scope": "private",
+                    "privateOwnerUserId": admin_id
+                },
+                {
+                    "id": "leg-beta",
+                    "title": "PubBetaEquipe",
+                    "scope": "office",
+                    "assignedTeamIds": ["team-beta"]
+                },
+                {
+                    "id": "leg-colab",
+                    "title": "PubColabVisivel",
+                    "scope": "office",
+                    "processId": "proc-vis"
+                }
+            ],
+            "intimations": [],
+            "agenda": [],
+            "calculations": []
+        }),
+    )
+    .expect("save state");
+
+    // 205 comunicações: 5 antigas visíveis (`proc-vis`) e 200 recentes invisíveis (`proc-outro`).
+    let comms_store = CommunicationsStore::for_workspace(
+        &data_dir,
+        "ws-default",
+        EncryptionKey::from_base64(TEST_ENCRYPTION_KEY).expect("key"),
+    )
+    .expect("comms");
+    let mut batch = Vec::with_capacity(205);
+    for i in 0..5 {
+        batch.push(NewCommunication {
+            source: CommunicationSource::Djen,
+            external_id: Some(format!("old-vis-{i}")),
+            process_number: Some("5001000-10.2024.4.04.7100".to_string()),
+            organ: Some("TRF4".to_string()),
+            published_at: Some(format!("2024-01-0{}T10:00:00Z", i + 1)),
+            summary: format!("AntigaVisivel item {i}"),
+            body: None,
+            deadline_ref: None,
+        });
+    }
+    for i in 0..200 {
+        batch.push(NewCommunication {
+            source: CommunicationSource::Djen,
+            external_id: Some(format!("new-hid-{i}")),
+            process_number: Some("5005555-55.2024.4.04.7100".to_string()),
+            organ: Some("TJRS".to_string()),
+            published_at: Some("2024-12-15T10:00:00Z".to_string()),
+            summary: format!("RecenteOculta item {i}"),
+            body: None,
+            deadline_ref: None,
+        });
+    }
+    comms_store
+        .upsert_batch(&batch, 1_767_225_600_000)
+        .expect("seed 205 comms");
+
+    let router = enable_enforced_and_set_roles(&data_dir, &static_dir, &[("secb", "secretary")]);
+    let admin = login_user(&router, USERNAME, PASSWORD).await;
+    let collab = login_user(&router, "buscac", COLLAB_PASSWORD).await;
+    let sec = login_user(&router, "secb", COLLAB_PASSWORD).await;
+
+    // B-04: coleção legada `publications` respeita privacidade, equipe e bloqueio de secretary.
+    assert_eq!(
+        get(
+            &router,
+            "/api/search?q=PubPrivadaUnica",
+            Some(&collab.cookie)
+        )
+        .await
+        .json()["total"],
+        0
+    );
+    assert_eq!(
+        get(&router, "/api/search?q=PubBetaEquipe", Some(&collab.cookie))
+            .await
+            .json()["total"],
+        0
+    );
+    assert_eq!(
+        get(
+            &router,
+            "/api/search?q=PubColabVisivel",
+            Some(&collab.cookie)
+        )
+        .await
+        .json()["total"],
+        1
+    );
+    for term in ["PubPrivadaUnica", "PubBetaEquipe", "PubColabVisivel"] {
+        assert_eq!(
+            get(&router, &format!("/api/search?q={term}"), Some(&sec.cookie))
+                .await
+                .json()["total"],
+            0,
+            "secretária acessou publication legada '{term}'"
+        );
+    }
+
+    // I-01: processo com segredoJustica é mascarado na busca.
+    assert_eq!(
+        get(
+            &router,
+            "/api/search?q=ClienteSegredoUltra",
+            Some(&admin.cookie)
+        )
+        .await
+        .json()["total"],
+        0
+    );
+    assert_eq!(
+        get(
+            &router,
+            "/api/search?q=SegredoTituloUltra",
+            Some(&admin.cookie)
+        )
+        .await
+        .json()["total"],
+        0
+    );
+    let sigilo_hit = get(&router, "/api/search?q=5009999-00", Some(&admin.cookie)).await;
+    assert_eq!(sigilo_hit.status, StatusCode::OK);
+    assert_eq!(sigilo_hit.json()["total"], 1);
+    assert!(!sigilo_hit.text().contains("ClienteSegredoUltra"));
+    assert!(!sigilo_hit.text().contains("SegredoTituloUltra"));
+
+    // S-03: matchedField reporta a chave real `number` quando `title` está ausente.
+    let num_hit = get(&router, "/api/search?q=5008888-11", Some(&admin.cookie)).await;
+    assert_eq!(num_hit.status, StatusCode::OK);
+    assert_eq!(num_hit.json()["items"][0]["matchedField"], "number");
+
+    // I-02: paginação pós-200 itens em /api/communications e /api/search.
+    let collab_comms = get(
+        &router,
+        "/api/communications?limit=10",
+        Some(&collab.cookie),
+    )
+    .await;
+    assert_eq!(collab_comms.status, StatusCode::OK);
+    let items = collab_comms.json()["communications"]
+        .as_array()
+        .expect("comms")
+        .clone();
+    assert_eq!(items.len(), 5, "não paginou além dos 200 itens recentes");
+
+    let search_old_comm = get(&router, "/api/search?q=AntigaVisivel", Some(&collab.cookie)).await;
+    assert_eq!(search_old_comm.status, StatusCode::OK);
+    assert_eq!(search_old_comm.json()["total"], 5);
+}
+
+#[tokio::test]
+async fn calculos_lc142_tempo_trabalhista_fator_malformado_e_limites_corpo() {
+    let (_temp, _data_dir, router) = build_real_env();
+    let admin = setup_admin(&router).await;
+
+    // 1. LC 142 (cenário real da fixture sintética 34/34).
+    let oracle_raw = fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../atrium-calculos/tests/fixtures/lc142-rust-oracle.json"
+    ))
+    .expect("read lc142 oracle fixture");
+    let oracle: Value = serde_json::from_str(&oracle_raw).expect("parse lc142 fixture");
+    let case_calc = oracle["cases"][0]["calculation"].clone();
+    let lc142_resp = post_json(
+        &router,
+        "/api/calculations/run",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({
+            "kind": "previdenciario",
+            "payload": {
+                "lc142": case_calc,
+            }
+        }),
+    )
+    .await;
+    assert_eq!(lc142_resp.status, StatusCode::OK, "{}", lc142_resp.text());
+    assert_eq!(
+        lc142_resp.json()["result"]["legal_validation_performed"],
+        false
+    );
+
+    // 2. tempo_contribuicao.
+    let tempo_resp = post_json(
+        &router,
+        "/api/calculations/run",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({
+            "kind": "tempo_contribuicao",
+            "payload": {
+                "vinculos": [
+                    {
+                        "inicio": "2010-01-01",
+                        "fim": "2020-01-01",
+                        "empresa": "Empresa Sintética SA",
+                        "tipo": "empregado"
+                    }
+                ]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(tempo_resp.status, StatusCode::OK, "{}", tempo_resp.text());
+    assert_eq!(tempo_resp.json()["kind"], "tempo_contribuicao");
+    assert!(tempo_resp.json()["result"]["total"].is_object());
+
+    // 3. trabalhista.
+    let trab_resp = post_json(
+        &router,
+        "/api/calculations/run",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({
+            "kind": "trabalhista",
+            "payload": {
+                "salario": "3000.00",
+                "admissao": "2024-01-01",
+                "desligamento": "2025-01-01",
+                "tipoDesligamento": "sem_justa_causa",
+                "saldoFgts": "3000.00"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(trab_resp.status, StatusCode::OK, "{}", trab_resp.text());
+    assert_eq!(trab_resp.json()["kind"], "trabalhista");
+    assert!(trab_resp.json()["result"]["resumo"].is_object());
+
+    // 4. I-05: fatorPrevidenciario malformado junto a competencias -> 400.
+    let bad_fator = post_json(
+        &router,
+        "/api/calculations/run",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({
+            "kind": "previdenciario",
+            "payload": {
+                "sexo": "masculino",
+                "competencias": [
+                    { "competencia": "2024-01", "salario": "3000.00" }
+                ],
+                "fatorPrevidenciario": {
+                    "idadeAnos": "abc",
+                    "tempoContribuicaoMeses": 360,
+                    "expectativaSobrevidaAnos": "22.5"
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(bad_fator.status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_fator.json()["code"], "INVALID_CALCULATION_PAYLOAD");
+
+    // Float inteiro (360.0) aceito em tempoContribuicaoMeses.
+    let float_int_fator = post_json(
+        &router,
+        "/api/calculations/run",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({
+            "kind": "previdenciario",
+            "payload": {
+                "sexo": "feminino",
+                "idadeAnos": 60,
+                "tempoContribuicaoMeses": 360.0,
+                "expectativaSobrevidaAnos": "25.0"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        float_int_fator.status,
+        StatusCode::OK,
+        "{}",
+        float_int_fator.text()
+    );
+    assert_eq!(float_int_fator.json()["result"]["alfa"], "0.26");
+
+    // 5. S-01: CSV UTF-8 com BOM (`\u{feff}`).
+    let bom_csv = "\u{feff}Competência;Remuneração;CNPJ;Empregador;Indicador\n01/2024;2.500,00;11.111.111/0001-11;BOM Ltda;\n";
+    let bom_resp = post_json(
+        &router,
+        "/api/calculations/cnis/import",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({
+            "format": "csv",
+            "contentBase64": STANDARD.encode(bom_csv.as_bytes()),
+        }),
+    )
+    .await;
+    assert_eq!(bom_resp.status, StatusCode::OK, "{}", bom_resp.text());
+    assert_eq!(bom_resp.json()["links"].as_array().expect("links").len(), 1);
+
+    // 6. CNIS > 10 MiB decodificado -> 413 PAYLOAD_TOO_LARGE.
+    let oversized_cnis = vec![b'X'; 10 * 1024 * 1024 + 1];
+    let cnis_413 = post_json(
+        &router,
+        "/api/calculations/cnis/import",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({
+            "format": "xlsx",
+            "contentBase64": STANDARD.encode(&oversized_cnis),
+        }),
+    )
+    .await;
+    assert_eq!(cnis_413.status, StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 7. Confirma que outra rota (`/api/system/backups/restore`) segue limitada a 64 KiB.
+    let restore_token = issue_step_up(&router, &admin, "backup:restore").await;
+    let huge_restore_body =
+        serde_json::to_vec(&json!({ "name": format!("{}.atrium-backup", "a".repeat(70 * 1024)) }))
+            .expect("json");
+    let restore_413 = send(
+        &router,
+        "POST",
+        "/api/system/backups/restore",
+        &[
+            ("cookie".to_string(), admin.cookie.clone()),
+            ("x-csrf-token".to_string(), admin.csrf.clone()),
+            ("x-step-up-token".to_string(), restore_token),
+        ],
+        huge_restore_body,
+    )
+    .await;
+    assert_eq!(restore_413.status, StatusCode::PAYLOAD_TOO_LARGE);
 }

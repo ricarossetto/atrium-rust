@@ -16,7 +16,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use atrium_core::entities::TreatmentStatus;
-use atrium_core::projection::{project_state_for_principal, PrincipalContext};
+use atrium_core::privacy::{
+    extra_is_secret, is_private_scope, mask_secret_value, private_owner_of,
+};
+use atrium_core::projection::{project_state_for_principal, AccessMode, PrincipalContext};
 use atrium_core::search::contains_secret_material;
 use atrium_core::text::{digits_only, strip_accents_lowercase};
 use atrium_judicial::cnj::clean_cnj;
@@ -31,13 +34,14 @@ use atrium_judicial::djen::{
     DJEN_OFFICIAL_HOST,
 };
 use atrium_judicial::redact_secrets;
-use atrium_security::{random_bytes, EncryptionKey, SecretBytes, SecurityError};
+use atrium_security::{random_bytes, EncryptionKey, SecretBytes, SecretString, SecurityError};
 use atrium_storage::{
-    format_iso8601_ms, validate_document_id, validate_file_name, CollectorErrorKind, CollectorJob,
-    CollectorJobStatus, CollectorPortal, CollectorQueueStore, CommunicationSource,
+    format_iso8601_ms, validate_document_id, validate_file_name, CaptureMode, CollectorErrorKind,
+    CollectorJob, CollectorJobStatus, CollectorPortal, CollectorQueueStore, CommunicationSource,
     CommunicationsQuery, CommunicationsStore, DocumentMetadata, DocumentsStore, EnqueueJobRequest,
     InformationalDeadlineRef, NewCommunication, PutDocumentInput, RunMetrics, StorageError,
-    VisibilityScope, WorkspaceRegistry, WorkspaceStatus, BACKUP_SUFFIX,
+    VisibilityScope, WorkspaceRegistry, WorkspaceStatus, BACKUP_SUFFIX, MAX_COMMUNICATIONS_ITEMS,
+    MAX_PAGE_LIMIT,
 };
 use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::{header, StatusCode};
@@ -89,7 +93,10 @@ fn is_office_admin(auth: &dyn AuthService, session: &SessionInfo) -> bool {
     let role = session.user.role.trim().to_ascii_lowercase();
     let office_role = session.office_role_id.trim().to_ascii_lowercase();
     session.is_principal
-        || matches!(role.as_str(), "master_admin" | "admin" | "office_principal")
+        || matches!(
+            role.as_str(),
+            "master_admin" | "admin" | "office_principal" | "office_manager"
+        )
         || matches!(office_role.as_str(), "office_principal" | "office_manager")
         || auth.has_permission(session, "office.principal")
         || auth.has_permission(session, "office.manage")
@@ -101,6 +108,19 @@ fn require_office_admin(state: &AppState, session: &SessionInfo) -> Result<(), A
             "Esta operação exige permissão administrativa do escritório.",
         )
         .with_code("FORBIDDEN"));
+    }
+    Ok(())
+}
+
+fn ensure_backup_workspace(state: &AppState, session: &SessionInfo) -> Result<(), ApiError> {
+    let session_ws = session_workspace(session);
+    if let Some(repo_ws) = state.inner.states.workspace_id() {
+        if repo_ws != session_ws {
+            return Err(ApiError::forbidden(
+                "O workspace da sessão não corresponde ao repositório de backups deste servidor.",
+            )
+            .with_code("WORKSPACE_MISMATCH"));
+        }
     }
     Ok(())
 }
@@ -240,7 +260,7 @@ fn validate_document_name(raw: &str) -> Result<String, ApiError> {
     if name.is_empty()
         || name.chars().count() > MAX_DOCUMENT_NAME_CHARS
         || name.starts_with('.')
-        || name.contains(['/', '\\', '%', '\0'])
+        || name.contains(['/', '\\', '\0'])
         || name.contains("..")
         || name.chars().any(char::is_control)
     {
@@ -283,57 +303,150 @@ fn has_all_read_permission(principal: &PrincipalContext, perm: &str) -> bool {
         || principal.has_permission("office.principal")
 }
 
-fn collect_visible_process_sets(projected_state: &Value) -> (HashSet<String>, HashSet<String>) {
-    let mut ids = HashSet::new();
-    let mut digits = HashSet::new();
-    if let Some(processes) = projected_state.get("processes").and_then(Value::as_array) {
-        for process in processes {
-            if let Some(id) = process
-                .get("id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                ids.insert(id.to_string());
-            }
-            for key in ["number", "cnj", "processNumber"] {
-                if let Some(num) = process.get(key).and_then(Value::as_str) {
-                    let norm = digits_only(num);
-                    if !norm.is_empty() {
-                        digits.insert(norm);
-                    }
-                }
+#[derive(Default)]
+struct ProcessAccessSets {
+    visible_ids: HashSet<String>,
+    visible_digits: HashSet<String>,
+    hidden_private_ids: HashSet<String>,
+    hidden_private_digits: HashSet<String>,
+}
+
+fn record_process_identifiers(
+    process: &Value,
+    ids: &mut HashSet<String>,
+    digits: &mut HashSet<String>,
+) {
+    if let Some(id) = process
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        ids.insert(id.to_string());
+    }
+    for key in ["number", "cnj", "processNumber"] {
+        if let Some(num) = process.get(key).and_then(Value::as_str) {
+            let norm = digits_only(num);
+            if !norm.is_empty() {
+                digits.insert(norm);
             }
         }
     }
-    (ids, digits)
+}
+
+fn is_suppressed_value(record: &Value) -> bool {
+    match record.get("captureSuppressed") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(_)) | Some(Value::Object(_)) => true,
+    }
+}
+
+fn process_is_hidden_private_for(process: &Value, principal: &PrincipalContext) -> bool {
+    let Some(obj) = process.as_object() else {
+        return false;
+    };
+    for key in ["scope", "privateOwnerUserId", "ownerUserId"] {
+        if let Some(value) = obj.get(key) {
+            if !value.is_null() && !value.is_string() {
+                return true;
+            }
+        }
+    }
+    let scope = obj.get("scope").and_then(Value::as_str);
+    let private_owner = obj.get("privateOwnerUserId").and_then(Value::as_str);
+    let owner = obj.get("ownerUserId").and_then(Value::as_str);
+    if !is_private_scope(scope, private_owner, owner) {
+        return false;
+    }
+    if principal.is_unknown() || principal.is_secretary_restricted() {
+        return true;
+    }
+    let effective_owner = private_owner_of(private_owner, owner).or_else(|| {
+        obj.get("createdByUserId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+    match effective_owner.as_deref() {
+        Some(owner_id) => !principal.matches_identity(owner_id),
+        None => true,
+    }
+}
+
+fn collect_process_access_sets(
+    raw_state: Option<&Value>,
+    projected_state: &Value,
+    principal: &PrincipalContext,
+) -> ProcessAccessSets {
+    let mut sets = ProcessAccessSets::default();
+    if let Some(processes) = projected_state.get("processes").and_then(Value::as_array) {
+        for process in processes {
+            record_process_identifiers(process, &mut sets.visible_ids, &mut sets.visible_digits);
+        }
+    }
+    if let Some(raw_processes) = raw_state
+        .and_then(|s| s.get("processes"))
+        .and_then(Value::as_array)
+    {
+        for process in raw_processes {
+            if is_suppressed_value(process) || process_is_hidden_private_for(process, principal) {
+                record_process_identifiers(
+                    process,
+                    &mut sets.hidden_private_ids,
+                    &mut sets.hidden_private_digits,
+                );
+            }
+        }
+    }
+    sets
+}
+
+fn item_is_secret(item: &Value) -> bool {
+    let Some(obj) = item.as_object() else {
+        return false;
+    };
+    extra_is_secret(obj)
 }
 
 fn can_view_document_meta(
     meta: &DocumentMetadata,
     principal: &PrincipalContext,
-    visible_process_ids: &HashSet<String>,
+    access: &ProcessAccessSets,
 ) -> bool {
     if principal.is_unknown() {
         return false;
     }
+    let process_id = meta
+        .process_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    // Cascata de privacidade/supressão antes de broad_read ou dono do documento (B-03).
+    if let Some(pid) = process_id {
+        if access.hidden_private_ids.contains(pid) {
+            return false;
+        }
+    }
+    let is_owner = meta
+        .owner_user_id
+        .as_deref()
+        .is_some_and(|owner| principal.matches_identity(owner));
     match meta.visibility_scope {
-        VisibilityScope::Private => meta
-            .owner_user_id
-            .as_deref()
-            .is_some_and(|owner| principal.matches_identity(owner)),
+        VisibilityScope::Private => is_owner,
         VisibilityScope::Workspace => {
-            if has_all_read_permission(principal, "documents.read_all") {
+            if is_owner
+                || has_all_read_permission(principal, "documents.read_all")
+                || principal.access_mode == AccessMode::Shadow
+            {
                 return true;
             }
-            match meta
-                .process_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                Some(process_id) => visible_process_ids.contains(process_id),
-                None => true,
+            match process_id {
+                Some(pid) => access.visible_ids.contains(pid),
+                None => false,
             }
         }
     }
@@ -342,35 +455,48 @@ fn can_view_document_meta(
 fn can_view_communication(
     process_number: Option<&str>,
     principal: &PrincipalContext,
-    visible_process_digits: &HashSet<String>,
+    access: &ProcessAccessSets,
 ) -> bool {
     if principal.is_unknown() || principal.is_secretary_restricted() {
         return false;
     }
+    let norm = process_number
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(digits_only)
+        .filter(|s| !s.is_empty());
+    // Cascata de privacidade/supressão antes de broad_read (B-03).
+    if let Some(ref digits) = norm {
+        if access.hidden_private_digits.contains(digits) {
+            return false;
+        }
+    }
     if has_all_read_permission(principal, "publications.read_all") {
         return true;
     }
-    let Some(raw) = process_number.map(str::trim).filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    let norm = digits_only(raw);
-    !norm.is_empty() && visible_process_digits.contains(&norm)
+    match norm {
+        Some(digits) => access.visible_digits.contains(&digits),
+        None => false,
+    }
 }
 
-async fn load_projected_state_for_session(
+async fn load_process_access_sets(
     state: &AppState,
     principal: &PrincipalContext,
-) -> Result<Value, ApiError> {
+) -> Result<ProcessAccessSets, ApiError> {
     let envelope = repo_load(state.inner.states.clone()).await?;
     let Some(raw) = envelope.and_then(|env| env.state) else {
-        return Ok(json!({}));
+        return Ok(ProcessAccessSets::default());
     };
     let p = principal.clone();
-    let projected = tokio::task::spawn_blocking(move || project_state_for_principal(&raw, &p))
-        .await
-        .map_err(|_| ApiError::internal())?
-        .map_err(|_| ApiError::internal())?;
-    Ok(projected.state)
+    tokio::task::spawn_blocking(move || -> Result<ProcessAccessSets, ApiError> {
+        let projected = project_state_for_principal(&raw, &p)
+            .map_err(|_| ApiError::internal())?
+            .state;
+        Ok(collect_process_access_sets(Some(&raw), &projected, &p))
+    })
+    .await
+    .map_err(|_| ApiError::internal())?
 }
 
 // ---------------------------------------------------------------------------
@@ -385,6 +511,7 @@ pub(crate) async fn list_system_backups(
     let ctx = context_from_request(&request);
     let (_, session) = require_session_async(&state, ctx).await?;
     require_office_admin(&state, &session)?;
+    ensure_backup_workspace(&state, &session)?;
 
     let repo = state.inner.states.clone();
     let backups = tokio::task::spawn_blocking(move || repo.list_backups())
@@ -409,6 +536,7 @@ pub(crate) async fn create_system_backup(
         .and_then(|value| value.to_str().ok());
     let (_, session) = require_mutation_session_async(&state, ctx, csrf).await?;
     require_office_admin(&state, &session)?;
+    ensure_backup_workspace(&state, &session)?;
 
     let content_type_present = headers.contains_key(header::CONTENT_TYPE);
     let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
@@ -454,6 +582,7 @@ pub(crate) async fn restore_system_backup(
         .and_then(|value| value.to_str().ok());
     let (token, session) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
     require_office_admin(&state, &session)?;
+    ensure_backup_workspace(&state, &session)?;
     let step_up_token = step_up_header_required(&headers)?;
 
     let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
@@ -528,28 +657,29 @@ fn first_clean(obj: &serde_json::Map<String, Value>, keys: &[&str]) -> String {
 fn match_tokens_in_fields(
     tokens: &[String],
     fields: &[(&'static str, String)],
+    primary_count: usize,
 ) -> Option<(String, u8)> {
-    let normalized_fields: Vec<(&'static str, String)> = fields
+    let normalized_fields: Vec<(&'static str, String, bool)> = fields
         .iter()
-        .filter(|(_, val)| !val.is_empty() && !contains_secret_material(val))
-        .map(|(name, val)| (*name, strip_accents_lowercase(val)))
+        .enumerate()
+        .filter(|(_, (_, val))| !val.is_empty() && !contains_secret_material(val))
+        .map(|(idx, (name, val))| (*name, strip_accents_lowercase(val), idx < primary_count))
         .collect();
     if normalized_fields.is_empty() {
         return None;
     }
-    let mut first_hit: Option<(&'static str, usize)> = None;
+    let mut first_hit: Option<(&'static str, bool)> = None;
     for token in tokens {
         let hit = normalized_fields
             .iter()
-            .enumerate()
-            .find(|(_, (_, hay))| hay.contains(token.as_str()));
-        let (idx, (name, _)) = hit?;
+            .find(|(_, hay, _)| hay.contains(token.as_str()));
+        let (name, _, is_primary) = hit?;
         if first_hit.is_none() {
-            first_hit = Some((*name, idx));
+            first_hit = Some((*name, *is_primary));
         }
     }
-    let (matched_name, field_idx) = first_hit?;
-    let rank = if field_idx == 0 { 0 } else { 1 };
+    let (matched_name, is_primary) = first_hit?;
+    let rank = if is_primary { 0 } else { 1 };
     Some((matched_name.to_string(), rank))
 }
 
@@ -559,6 +689,7 @@ struct SearchSpec<'a> {
     title_keys: &'a [&'static str],
     subtitle_keys: &'a [&'static str],
     extra_fields: &'a [&'static str],
+    mask_secret: bool,
 }
 
 fn push_collection_matches(
@@ -572,7 +703,14 @@ fn push_collection_matches(
         return;
     };
     for item in items {
-        let Some(obj) = item.as_object() else {
+        let masked_storage;
+        let effective = if spec.mask_secret && item_is_secret(item) {
+            masked_storage = mask_secret_value(item);
+            &masked_storage
+        } else {
+            item
+        };
+        let Some(obj) = effective.as_object() else {
             continue;
         };
         let id = first_clean(obj, &["id", "key", "code"]);
@@ -587,14 +725,12 @@ fn push_collection_matches(
         );
 
         let mut fields: Vec<(&'static str, String)> = Vec::new();
-        if let Some(&first_title) = spec.title_keys.first() {
-            fields.push((first_title, title.clone()));
-        }
-        for &k in spec.title_keys.iter().skip(1) {
+        for &k in spec.title_keys {
             if let Some(val) = clean_text_opt(obj.get(k)) {
                 fields.push((k, val));
             }
         }
+        let primary_count = fields.len();
         for &k in spec.subtitle_keys {
             if let Some(val) = clean_text_opt(obj.get(k)) {
                 fields.push((k, val));
@@ -605,7 +741,8 @@ fn push_collection_matches(
                 fields.push((k, val));
             }
         }
-        if let Some((matched_field, rank)) = match_tokens_in_fields(tokens, &fields) {
+        if let Some((matched_field, rank)) = match_tokens_in_fields(tokens, &fields, primary_count)
+        {
             let display_title = if !title.is_empty() {
                 title
             } else if !subtitle.is_empty() {
@@ -624,6 +761,34 @@ fn push_collection_matches(
             });
         }
     }
+}
+
+/// Projeta a coleção legada `state["publications"]` usando o mesmo motor de
+/// `intimations` de `atrium-core`, bloqueando `secretary`, privados de
+/// terceiros, outra equipe em modo `enforced` e vínculos privados em cascata (B-04).
+fn project_legacy_publications(
+    raw: &Value,
+    principal: &PrincipalContext,
+) -> Result<Value, ApiError> {
+    let Some(raw_obj) = raw.as_object() else {
+        return Ok(json!({}));
+    };
+    let Some(legacy_pubs) = raw_obj.get("publications").and_then(Value::as_array) else {
+        return Ok(json!({}));
+    };
+    if legacy_pubs.is_empty() {
+        return Ok(json!({}));
+    }
+    let mut synthetic = serde_json::Map::new();
+    synthetic.insert("intimations".to_string(), Value::Array(legacy_pubs.clone()));
+    for ctx_key in ["processes", "contacts", "monitoredTerms"] {
+        if let Some(val) = raw_obj.get(ctx_key) {
+            synthetic.insert(ctx_key.to_string(), val.clone());
+        }
+    }
+    let projected = project_state_for_principal(&Value::Object(synthetic), principal)
+        .map_err(|_| ApiError::internal())?;
+    Ok(projected.state)
 }
 
 /// `GET /api/search?q=<termo>&limit=<n>`
@@ -687,16 +852,21 @@ pub(crate) async fn global_search(
 
     let (total, items) =
         tokio::task::spawn_blocking(move || -> Result<(usize, Vec<Value>), ApiError> {
-            let projected = match envelope.and_then(|env| env.state) {
+            let raw_state = envelope.and_then(|env| env.state);
+            let projected = match raw_state.as_ref() {
                 Some(raw) => {
-                    project_state_for_principal(&raw, &principal)
+                    project_state_for_principal(raw, &principal)
                         .map_err(|_| ApiError::internal())?
                         .state
                 }
                 None => json!({}),
             };
+            let projected_legacy_pubs = match raw_state.as_ref() {
+                Some(raw) => project_legacy_publications(raw, &principal)?,
+                None => json!({}),
+            };
 
-            let (visible_proc_ids, visible_proc_digits) = collect_visible_process_sets(&projected);
+            let access = collect_process_access_sets(raw_state.as_ref(), &projected, &principal);
             let mut seen = HashSet::new();
             let mut hits: Vec<SearchItemCandidate> = Vec::new();
 
@@ -707,6 +877,7 @@ pub(crate) async fn global_search(
                     title_keys: &["title", "name", "number"],
                     subtitle_keys: &["client", "number", "court"],
                     extra_fields: &["cnj", "subject", "notes", "status", "vara", "feeNotes"],
+                    mask_secret: true,
                 },
                 SearchSpec {
                     collection: "contacts",
@@ -714,6 +885,7 @@ pub(crate) async fn global_search(
                     title_keys: &["name", "company"],
                     subtitle_keys: &["email", "phone", "document"],
                     extra_fields: &["cpf", "cnpj", "notes", "role", "city"],
+                    mask_secret: false,
                 },
                 SearchSpec {
                     collection: "tasks",
@@ -721,13 +893,7 @@ pub(crate) async fn global_search(
                     title_keys: &["title", "name"],
                     subtitle_keys: &["process", "assignee", "status"],
                     extra_fields: &["description", "notes", "priority", "dueDate"],
-                },
-                SearchSpec {
-                    collection: "publications",
-                    kind: "publication",
-                    title_keys: &["title", "process", "processNumber"],
-                    subtitle_keys: &["court", "organ", "client"],
-                    extra_fields: &["summary", "body", "text", "notes"],
+                    mask_secret: false,
                 },
                 SearchSpec {
                     collection: "intimations",
@@ -735,6 +901,15 @@ pub(crate) async fn global_search(
                     title_keys: &["title", "process", "processNumber"],
                     subtitle_keys: &["court", "organ", "client"],
                     extra_fields: &["summary", "body", "text", "notes"],
+                    mask_secret: true,
+                },
+                SearchSpec {
+                    collection: "communications",
+                    kind: "communication",
+                    title_keys: &["title", "process", "processNumber"],
+                    subtitle_keys: &["court", "organ", "client"],
+                    extra_fields: &["summary", "body", "text", "notes"],
+                    mask_secret: true,
                 },
                 SearchSpec {
                     collection: "calculations",
@@ -742,6 +917,7 @@ pub(crate) async fn global_search(
                     title_keys: &["title", "name", "kind"],
                     subtitle_keys: &["client", "process", "type"],
                     extra_fields: &["notes", "summary", "description"],
+                    mask_secret: false,
                 },
                 SearchSpec {
                     collection: "documents",
@@ -749,35 +925,70 @@ pub(crate) async fn global_search(
                     title_keys: &["name", "title"],
                     subtitle_keys: &["mimeType", "processId", "process"],
                     extra_fields: &["notes", "category", "description"],
+                    mask_secret: false,
                 },
             ];
             for spec in &specs {
                 push_collection_matches(&mut hits, &tokens, &projected, spec, &mut seen);
             }
+            push_collection_matches(
+                &mut hits,
+                &tokens,
+                &projected_legacy_pubs,
+                &SearchSpec {
+                    collection: "intimations",
+                    kind: "publication",
+                    title_keys: &["title", "process", "processNumber"],
+                    subtitle_keys: &["court", "organ", "client"],
+                    extra_fields: &["summary", "body", "text", "notes"],
+                    mask_secret: true,
+                },
+                &mut seen,
+            );
 
             if let Some(key) = docs_key {
                 if let Ok(store) = DocumentsStore::for_workspace(&data_dir, &workspace_id, key) {
                     if let Ok(docs) = store.list(None) {
                         for meta in docs {
-                            if !can_view_document_meta(&meta, &principal, &visible_proc_ids) {
+                            if !can_view_document_meta(&meta, &principal, &access) {
                                 continue;
                             }
                             if !seen.insert(("document".to_string(), meta.id.clone())) {
                                 continue;
                             }
+                            let safe_title = if contains_secret_material(&meta.title) {
+                                String::new()
+                            } else {
+                                meta.title.clone()
+                            };
+                            let safe_mime = if contains_secret_material(&meta.mime_type) {
+                                String::new()
+                            } else {
+                                meta.mime_type.clone()
+                            };
+                            let safe_pid = meta
+                                .process_id
+                                .clone()
+                                .filter(|s| !contains_secret_material(s))
+                                .unwrap_or_default();
                             let fields = [
-                                ("name", meta.title.clone()),
-                                ("mimeType", meta.mime_type.clone()),
-                                ("processId", meta.process_id.clone().unwrap_or_default()),
+                                ("name", safe_title.clone()),
+                                ("mimeType", safe_mime.clone()),
+                                ("processId", safe_pid),
                             ];
                             if let Some((matched_field, rank)) =
-                                match_tokens_in_fields(&tokens, &fields)
+                                match_tokens_in_fields(&tokens, &fields, 1)
                             {
+                                let display_title = if !safe_title.is_empty() {
+                                    safe_title
+                                } else {
+                                    meta.id.clone()
+                                };
                                 hits.push(SearchItemCandidate {
                                     kind: "document",
                                     id: meta.id,
-                                    title: meta.title,
-                                    subtitle: meta.mime_type,
+                                    title: display_title,
+                                    subtitle: safe_mime,
                                     matched_field,
                                     updated_at: meta.created_at,
                                     rank,
@@ -793,50 +1004,78 @@ pub(crate) async fn global_search(
                     if let Ok(store) =
                         CommunicationsStore::for_workspace(&data_dir, &workspace_id, key)
                     {
-                        let query_opts = CommunicationsQuery {
-                            limit: MAX_LIST_LIMIT,
-                            ..CommunicationsQuery::default()
-                        };
-                        if let Ok(page) = store.list_page(&query_opts) {
+                        let mut offset = 0usize;
+                        while offset < MAX_COMMUNICATIONS_ITEMS {
+                            let query_opts = CommunicationsQuery {
+                                offset,
+                                limit: MAX_PAGE_LIMIT,
+                                ..CommunicationsQuery::default()
+                            };
+                            let Ok(page) = store.list_page(&query_opts) else {
+                                break;
+                            };
+                            if page.items.is_empty() {
+                                break;
+                            }
+                            let fetched = page.items.len();
                             for comm in page.items {
                                 if !can_view_communication(
                                     comm.process_number.as_deref(),
                                     &principal,
-                                    &visible_proc_digits,
+                                    &access,
                                 ) {
                                     continue;
                                 }
                                 if !seen.insert(("communication".to_string(), comm.id.clone())) {
                                     continue;
                                 }
-                                let title = comm
+                                let safe_proc = comm
                                     .process_number
                                     .clone()
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or_else(|| comm.summary.chars().take(120).collect());
+                                    .filter(|s| !s.is_empty() && !contains_secret_material(s))
+                                    .unwrap_or_default();
+                                let safe_summary = if contains_secret_material(&comm.summary) {
+                                    String::new()
+                                } else {
+                                    comm.summary.clone()
+                                };
+                                let safe_organ = comm
+                                    .organ
+                                    .clone()
+                                    .filter(|s| !contains_secret_material(s))
+                                    .unwrap_or_default();
+                                let safe_source = comm.source.as_str().to_string();
                                 let fields = [
-                                    (
-                                        "processNumber",
-                                        comm.process_number.clone().unwrap_or_default(),
-                                    ),
-                                    ("summary", comm.summary.clone()),
-                                    ("source", comm.source.as_str().to_string()),
-                                    ("organ", comm.organ.clone().unwrap_or_default()),
+                                    ("processNumber", safe_proc.clone()),
+                                    ("summary", safe_summary.clone()),
+                                    ("source", safe_source),
+                                    ("organ", safe_organ),
                                 ];
                                 if let Some((matched_field, rank)) =
-                                    match_tokens_in_fields(&tokens, &fields)
+                                    match_tokens_in_fields(&tokens, &fields, 1)
                                 {
+                                    let title = if !safe_proc.is_empty() {
+                                        safe_proc
+                                    } else if !safe_summary.is_empty() {
+                                        safe_summary.chars().take(120).collect()
+                                    } else {
+                                        comm.id.clone()
+                                    };
                                     hits.push(SearchItemCandidate {
                                         kind: "communication",
                                         id: comm.id,
                                         title,
-                                        subtitle: comm.summary.chars().take(180).collect(),
+                                        subtitle: safe_summary.chars().take(180).collect(),
                                         matched_field,
                                         updated_at: comm.published_at.unwrap_or(comm.updated_at),
                                         rank,
                                     });
                                 }
                             }
+                            if !page.has_more {
+                                break;
+                            }
+                            offset = offset.saturating_add(fetched);
                         }
                     }
                 }
@@ -903,17 +1142,131 @@ fn error_kind_str(kind: CollectorErrorKind) -> &'static str {
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ParsedJobTerm {
+    dry_run: bool,
+    is_tjrs: bool,
+    oab_number: Option<String>,
+    oab_uf: Option<String>,
+    cnj: Option<String>,
+    portal_id: Option<String>,
+    credential_id: Option<String>,
+}
+
+fn parse_job_term_id(raw: Option<&str>) -> ParsedJobTerm {
+    let mut parsed = ParsedJobTerm::default();
+    let Some(mut rest) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return parsed;
+    };
+    if let Some(after_dry) = rest.strip_prefix("dry:") {
+        parsed.dry_run = true;
+        rest = after_dry;
+    }
+    if let Some(after_tjrs) = rest.strip_prefix("tjrs:") {
+        parsed.is_tjrs = true;
+        rest = after_tjrs;
+    }
+    if let Some(cnj) = rest.strip_prefix("cnj:") {
+        let cleaned = digits_only(cnj);
+        if !cleaned.is_empty() {
+            parsed.cnj = Some(cleaned);
+        }
+    } else if let Some(oab_part) = rest.strip_prefix("oab:") {
+        if let Some((uf, num)) = oab_part.split_once(':') {
+            let uf_clean = uf.trim().to_ascii_uppercase();
+            let num_clean = digits_only(num);
+            if !num_clean.is_empty() {
+                parsed.oab_number = Some(num_clean);
+                if uf_clean.len() == 2 && uf_clean.bytes().all(|b| b.is_ascii_alphabetic()) {
+                    parsed.oab_uf = Some(uf_clean);
+                }
+            }
+        }
+    } else if let Some(pid) = rest.strip_prefix("portal:") {
+        let cleaned = sanitize_term_segment(pid);
+        if !cleaned.is_empty() {
+            parsed.portal_id = Some(cleaned);
+        }
+    } else if let Some(cid) = rest.strip_prefix("cred:") {
+        let cleaned = sanitize_term_segment(cid);
+        if !cleaned.is_empty() {
+            parsed.credential_id = Some(cleaned);
+        }
+    }
+    parsed
+}
+
+fn parse_enqueue_portal(raw: &str) -> Result<(CollectorPortal, bool), ApiError> {
+    let normalized = raw.trim().to_ascii_lowercase();
+    if normalized == "tjrs" {
+        return Ok((CollectorPortal::Eproc, true));
+    }
+    CollectorPortal::parse(&normalized)
+        .map(|portal| (portal, false))
+        .map_err(|_| {
+            ApiError::bad_request(
+                "Portal inválido. Use djen, datajud, eproc, pje, tjrs ou domicilio.",
+            )
+            .with_code("INVALID_PORTAL")
+        })
+}
+
 fn job_to_json(job: &CollectorJob) -> Value {
-    json!({
-        "id": job.job_id,
-        "portal": job.portal.as_str(),
-        "status": job_status_str(job.status),
-        "workspaceId": job.workspace_id,
-        "attempts": job.attempts,
-        "scheduledAt": format_iso8601_ms(job.next_attempt_at_ms),
-        "updatedAt": format_iso8601_ms(job.updated_at_ms),
-        "lastError": job.last_error_kind.map(error_kind_str),
-    })
+    let parsed = parse_job_term_id(job.term_id.as_deref());
+    let portal_label = if parsed.is_tjrs {
+        "tjrs"
+    } else {
+        job.portal.as_str()
+    };
+    let mode_label = if parsed.dry_run {
+        "dry_run"
+    } else {
+        match job.mode {
+            CaptureMode::FirstCapture => "first_capture",
+            CaptureMode::Routine => "routine",
+        }
+    };
+    let mut obj = serde_json::Map::new();
+    obj.insert("id".to_string(), json!(job.job_id));
+    obj.insert("portal".to_string(), json!(portal_label));
+    obj.insert("status".to_string(), json!(job_status_str(job.status)));
+    obj.insert("mode".to_string(), json!(mode_label));
+    obj.insert("dryRun".to_string(), json!(parsed.dry_run));
+    obj.insert("workspaceId".to_string(), json!(job.workspace_id));
+    obj.insert("attempts".to_string(), json!(job.attempts));
+    obj.insert("maxAttempts".to_string(), json!(job.max_attempts));
+    obj.insert(
+        "scheduledAt".to_string(),
+        json!(format_iso8601_ms(job.next_attempt_at_ms)),
+    );
+    obj.insert(
+        "createdAt".to_string(),
+        json!(format_iso8601_ms(job.created_at_ms)),
+    );
+    obj.insert(
+        "updatedAt".to_string(),
+        json!(format_iso8601_ms(job.updated_at_ms)),
+    );
+    obj.insert(
+        "lastError".to_string(),
+        json!(job.last_error_kind.map(error_kind_str)),
+    );
+    if let Some(oab) = parsed.oab_number {
+        obj.insert("oabNumber".to_string(), json!(oab));
+    }
+    if let Some(uf) = parsed.oab_uf {
+        obj.insert("oabUf".to_string(), json!(uf));
+    }
+    if let Some(cnj) = parsed.cnj {
+        obj.insert("cnj".to_string(), json!(cnj));
+    }
+    if let Some(pid) = parsed.portal_id {
+        obj.insert("portalId".to_string(), json!(pid));
+    }
+    if let Some(cid) = parsed.credential_id {
+        obj.insert("credentialId".to_string(), json!(cid));
+    }
+    Value::Object(obj)
 }
 
 fn sanitize_term_segment(raw: &str) -> String {
@@ -930,11 +1283,19 @@ fn derive_term_id(
     uf: Option<&str>,
     portal_id: Option<&str>,
     credential_id: Option<&str>,
+    dry_run: bool,
+    is_tjrs: bool,
 ) -> Option<String> {
-    if let Some(raw_cnj) = cnj.map(digits_only).filter(|s| !s.is_empty()) {
-        return Some(format!("cnj:{raw_cnj}"));
+    let mut prefix = String::new();
+    if dry_run {
+        prefix.push_str("dry:");
     }
-    if let Some(raw_oab) = oab.map(digits_only).filter(|s| !s.is_empty()) {
+    if is_tjrs {
+        prefix.push_str("tjrs:");
+    }
+    let body = if let Some(raw_cnj) = cnj.map(digits_only).filter(|s| !s.is_empty()) {
+        Some(format!("cnj:{raw_cnj}"))
+    } else if let Some(raw_oab) = oab.map(digits_only).filter(|s| !s.is_empty()) {
         let uf_clean = uf
             .map(|s| {
                 s.trim()
@@ -945,21 +1306,28 @@ fn derive_term_id(
             })
             .filter(|s| s.len() == 2)
             .unwrap_or_else(|| "BR".to_string());
-        return Some(format!("oab:{uf_clean}:{raw_oab}"));
-    }
-    if let Some(pid) = portal_id
+        Some(format!("oab:{uf_clean}:{raw_oab}"))
+    } else if let Some(pid) = portal_id
         .map(sanitize_term_segment)
         .filter(|s| !s.is_empty())
     {
-        return Some(format!("portal:{pid}"));
+        Some(format!("portal:{pid}"))
+    } else {
+        credential_id
+            .map(sanitize_term_segment)
+            .filter(|s| !s.is_empty())
+            .map(|cid| format!("cred:{cid}"))
+    };
+    match (prefix.is_empty(), body) {
+        (true, None) => None,
+        (true, Some(segment)) => Some(segment),
+        (false, Some(segment)) => {
+            let mut combined = format!("{prefix}{segment}");
+            combined.truncate(128);
+            Some(combined)
+        }
+        (false, None) => Some(format!("{prefix}all")),
     }
-    if let Some(cid) = credential_id
-        .map(sanitize_term_segment)
-        .filter(|s| !s.is_empty())
-    {
-        return Some(format!("cred:{cid}"));
-    }
-    None
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -969,9 +1337,9 @@ struct EnqueueJobBody {
     portal: String,
     #[serde(default, alias = "credential_id")]
     credential_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "oabNumber", alias = "oab_number")]
     oab: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "oabUf", alias = "oab_uf")]
     uf: Option<String>,
     #[serde(default)]
     cnj: Option<String>,
@@ -988,9 +1356,9 @@ struct RunJobBody {
     dry_run: Option<bool>,
     #[serde(default, alias = "credential_id")]
     credential_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "oabNumber", alias = "oab_number")]
     oab: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "oabUf", alias = "oab_uf")]
     uf: Option<String>,
     #[serde(default)]
     cnj: Option<String>,
@@ -1045,19 +1413,21 @@ pub(crate) async fn enqueue_judicial_job(
 
     let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
     let body: EnqueueJobBody = parse_json_body(&bytes, "JSON de job inválido.")?;
-    let portal =
-        CollectorPortal::parse(&body.portal.trim().to_ascii_lowercase()).map_err(|_| {
-            ApiError::bad_request("Portal inválido. Use djen, datajud, eproc, pje ou domicilio.")
-                .with_code("INVALID_PORTAL")
-        })?;
+    let (portal, is_tjrs) = parse_enqueue_portal(&body.portal)?;
+    let dry_run = body.dry_run.unwrap_or(false);
+    let portal_id_eff = body
+        .portal_id
+        .as_deref()
+        .or(is_tjrs.then_some("tjrs-eproc-1g"));
     let term_id = derive_term_id(
         body.cnj.as_deref(),
         body.oab.as_deref(),
         body.uf.as_deref(),
-        body.portal_id.as_deref(),
+        portal_id_eff,
         body.credential_id.as_deref(),
+        dry_run,
+        is_tjrs,
     );
-    let _dry_run = body.dry_run.unwrap_or(false);
     let now_ms = now_ms_i64(&state);
     let workspace_id = session_workspace(&session);
     let data_dir = state.inner.config.data_dir.clone();
@@ -1185,6 +1555,7 @@ fn execute_collector_job_live(
     );
     plan.max_duration = Duration::from_secs(30);
 
+    let parsed_term = parse_job_term_id(job.term_id.as_deref());
     match job.portal {
         CollectorPortal::Djen => {
             let endpoint = runtime.djen_endpoint();
@@ -1201,27 +1572,14 @@ fn execute_collector_job_live(
                 .as_deref()
                 .map(clean_cnj)
                 .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    job.term_id
-                        .as_deref()
-                        .and_then(|t| t.strip_prefix("cnj:"))
-                        .map(str::to_string)
-                });
+                .or_else(|| parsed_term.cnj.clone());
             let (oab_num, oab_uf) = match (body.oab.as_deref(), body.uf.as_deref()) {
                 (Some(oab), Some(uf)) => {
                     let o = digits_only(oab);
                     let u = uf.trim().to_ascii_uppercase();
                     ((!o.is_empty()).then_some(o), (!u.is_empty()).then_some(u))
                 }
-                _ => match job
-                    .term_id
-                    .as_deref()
-                    .and_then(|t| t.strip_prefix("oab:"))
-                    .and_then(|rest| rest.split_once(':'))
-                {
-                    Some((u, o)) => (Some(o.to_string()), Some(u.to_string())),
-                    None => (None, None),
-                },
+                _ => (parsed_term.oab_number.clone(), parsed_term.oab_uf.clone()),
             };
             if cnj_clean.is_some() || (oab_num.is_some() && oab_uf.is_some()) {
                 terms.push(DjenWorkspaceTerm {
@@ -1299,12 +1657,7 @@ fn execute_collector_job_live(
                 .as_deref()
                 .map(clean_cnj)
                 .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    job.term_id
-                        .as_deref()
-                        .and_then(|t| t.strip_prefix("cnj:"))
-                        .map(str::to_string)
-                })
+                .or_else(|| parsed_term.cnj.clone())
             {
                 numbers.push(cnj);
             }
@@ -1390,7 +1743,7 @@ pub(crate) async fn run_judicial_job(
         }
     }
 
-    let dry_run = body.dry_run.unwrap_or(false);
+    let dry_run_override = body.dry_run;
     let workspace_id = session_workspace(&session);
     let data_dir = state.inner.config.data_dir.clone();
     let runtime = state.inner.collector_runtime.clone();
@@ -1402,17 +1755,28 @@ pub(crate) async fn run_judicial_job(
             let store = CollectorQueueStore::for_workspace(&data_dir, &workspace_id, queue_key)
                 .map_err(|err| map_store_error(err, "INVALID_QUEUE"))?;
 
-            let claimed = {
+            enum Dispatch {
+                DryRun {
+                    job: CollectorJob,
+                    is_tjrs: bool,
+                },
+                Live {
+                    claimed: atrium_storage::ClaimedJob,
+                    is_tjrs: bool,
+                },
+            }
+
+            let dispatch = {
                 let _guard = state_for_lock
                     .job_claim_lock()
                     .map_err(|_| ApiError::internal())?;
                 let all_jobs = store
                     .list_jobs(None, None)
                     .map_err(|err| map_store_error(err, "INVALID_QUEUE"))?;
-                let Some(target) = all_jobs.into_iter().find(|item| item.job_id == job_id) else {
-                    return Err(
-                        ApiError::not_found("Job de coleta não encontrado.").with_code("JOB_NOT_FOUND")
-                    );
+                let Some(target) = all_jobs.iter().find(|item| item.job_id == job_id).cloned()
+                else {
+                    return Err(ApiError::not_found("Job de coleta não encontrado.")
+                        .with_code("JOB_NOT_FOUND"));
                 };
                 match target.status {
                     CollectorJobStatus::Running => {
@@ -1425,116 +1789,200 @@ pub(crate) async fn run_judicial_job(
                     }
                     CollectorJobStatus::Pending => {}
                 }
-                let next_due = store
-                    .claim_next_due_job("server-http", Some(target.portal), None, now_ms)
-                    .map_err(|err| map_store_error(err, "INVALID_QUEUE"))?;
-                match next_due {
-                    Some(claimed) if claimed.job.job_id == job_id => claimed,
-                    Some(other) => {
-                        let _ = store.fail_job_with_backoff(
-                            &other.job.job_id,
-                            other.lease_token(),
-                            CollectorErrorKind::InternalError,
-                            Some(0),
-                            None,
-                            now_ms,
-                        );
+                let parsed = parse_job_term_id(target.term_id.as_deref());
+                let effective_dry_run = dry_run_override.unwrap_or(parsed.dry_run);
+                if effective_dry_run {
+                    // Em dryRun nunca reservamos, concluímos nem avançamos watermark_ms /
+                    // first_capture_completed, preservando a janela inicial de 60 dias (B-02).
+                    Dispatch::DryRun {
+                        job: target,
+                        is_tjrs: parsed.is_tjrs,
+                    }
+                } else {
+                    let portal_state = store
+                        .portal_state(target.portal)
+                        .map_err(|err| map_store_error(err, "INVALID_QUEUE"))?;
+                    if portal_state
+                        .active_lease
+                        .as_ref()
+                        .is_some_and(|lease| lease.is_active_at(now_ms))
+                    {
                         return Err(ApiError::conflict(
-                            "Outro job deste portal está na frente da fila ou ainda não venceu o agendamento.",
+                            "Já existe uma coleta em andamento neste portal.",
                         )
                         .with_code("JOB_NOT_CLAIMABLE"));
                     }
-                    None => {
+                    if target.next_attempt_at_ms > now_ms {
                         return Err(ApiError::conflict(
                             "O job solicitado ainda não está elegível para execução.",
                         )
                         .with_code("JOB_NOT_CLAIMABLE"));
                     }
+                    let mut eligible: Vec<&CollectorJob> = all_jobs
+                        .iter()
+                        .filter(|item| {
+                            item.status == CollectorJobStatus::Pending
+                                && item.portal == target.portal
+                                && item.next_attempt_at_ms <= now_ms
+                        })
+                        .collect();
+                    eligible.sort_by(|left, right| {
+                        left.next_attempt_at_ms
+                            .cmp(&right.next_attempt_at_ms)
+                            .then_with(|| left.created_at_ms.cmp(&right.created_at_ms))
+                            .then_with(|| left.job_id.cmp(&right.job_id))
+                    });
+                    if eligible.first().map(|j| j.job_id.as_str()) != Some(job_id.as_str()) {
+                        return Err(ApiError::conflict(
+                            "Outro job deste portal está na frente da fila.",
+                        )
+                        .with_code("JOB_NOT_CLAIMABLE"));
+                    }
+                    let next_due = store
+                        .claim_next_due_job("server-http", Some(target.portal), None, now_ms)
+                        .map_err(|err| map_store_error(err, "INVALID_QUEUE"))?;
+                    match next_due {
+                        Some(claimed) if claimed.job.job_id == job_id => Dispatch::Live {
+                            claimed,
+                            is_tjrs: parsed.is_tjrs,
+                        },
+                        Some(_) | None => {
+                            // Não mutamos nem aplicamos backoff em outro job da fila (B-02).
+                            return Err(ApiError::conflict(
+                                "O job solicitado não pôde ser reservado porque outro job ficou elegível primeiro.",
+                            )
+                            .with_code("JOB_NOT_CLAIMABLE"));
+                        }
+                    }
                 }
             };
 
-            let (round_report, failure_info) = if dry_run {
-                let now_unix = (now_ms / 1000).max(0) as u64;
-                let end_date = sao_paulo_date_from_unix(now_ms / 1000);
-                let plan = CollectionRoundPlan::new(
-                    &workspace_id,
-                    format!("dry-run-{}", claimed.job.job_id),
-                    format_iso8601_ms(now_ms),
-                    end_date,
-                    now_unix,
-                );
-                let mut empty_clients = CollectionRoundClients::default();
-                let report = run_read_only_collection_round(&plan, &mut empty_clients);
-                (report, None)
-            } else {
-                let (report, err_kind, retry_after_ms, http_status) =
-                    execute_collector_job_live(&runtime, &workspace_id, &claimed.job, &body, now_ms);
-                (report, err_kind.map(|k| (k, retry_after_ms, http_status)))
-            };
+            match dispatch {
+                Dispatch::DryRun { job, is_tjrs } => {
+                    let now_unix = (now_ms / 1000).max(0) as u64;
+                    let end_date = sao_paulo_date_from_unix(now_ms / 1000);
+                    let plan = CollectionRoundPlan::new(
+                        &workspace_id,
+                        format!("dry-run-{}", job.job_id),
+                        format_iso8601_ms(now_ms),
+                        end_date,
+                        now_unix,
+                    );
+                    let mut empty_clients = CollectionRoundClients::default();
+                    let round_report = run_read_only_collection_round(&plan, &mut empty_clients);
+                    let portal_label = if is_tjrs { "tjrs" } else { job.portal.as_str() };
+                    let report_json = json!({
+                        "roundId": round_report.round_id,
+                        "portal": portal_label,
+                        "dryRun": true,
+                        "readOnly": round_report.read_only,
+                        "queueMutated": false,
+                        "watermarkAdvanced": false,
+                        "itemsCollected": round_report.total_items_collected,
+                        "duplicatesSkipped": round_report.total_duplicates_skipped,
+                        "ingested": 0,
+                        "failedSources": [],
+                        "collectedAt": round_report.collected_at,
+                    });
+                    Ok((job_to_json(&job), report_json))
+                }
+                Dispatch::Live { claimed, is_tjrs } => {
+                    let (round_report, err_kind, retry_after_ms, http_status) =
+                        execute_collector_job_live(
+                            &runtime,
+                            &workspace_id,
+                            &claimed.job,
+                            &body,
+                            now_ms,
+                        );
+                    let failure_info = err_kind.map(|k| (k, retry_after_ms, http_status));
+                    // Relê o relógio após a execução de rede (I-03).
+                    let finished_ms = now_ms_i64(&state_for_lock).max(now_ms);
 
-            let ingested = ingest_round_communications(
-                &data_dir,
-                &workspace_id,
-                comms_key,
-                &round_report,
-                now_ms,
-            )?;
+                    let ingested = match ingest_round_communications(
+                        &data_dir,
+                        &workspace_id,
+                        comms_key,
+                        &round_report,
+                        finished_ms,
+                    ) {
+                        Ok(count) => count,
+                        Err(err) => {
+                            let _ = store.fail_job_with_backoff(
+                                &claimed.job.job_id,
+                                claimed.lease_token(),
+                                CollectorErrorKind::InternalError,
+                                None,
+                                None,
+                                finished_ms,
+                            );
+                            return Err(err);
+                        }
+                    };
 
-            let final_job = match failure_info {
-                None => store
-                    .complete_job(
-                        &claimed.job.job_id,
-                        claimed.lease_token(),
-                        RunMetrics {
-                            items_fetched: round_report.total_items_collected as u64,
-                            items_ingested: ingested as u64,
-                            http_status: round_report
-                                .source_results
-                                .first()
-                                .and_then(|s| s.status_code),
-                            advance_watermark_to_ms: None,
-                        },
-                        now_ms,
-                    )
-                    .map_err(|err| map_store_error(err, "INVALID_QUEUE"))?,
-                Some((error_kind, retry_after_ms, http_status)) => store
-                    .fail_job_with_backoff(
-                        &claimed.job.job_id,
-                        claimed.lease_token(),
-                        error_kind,
-                        retry_after_ms,
-                        http_status,
-                        now_ms,
-                    )
-                    .map_err(|err| map_store_error(err, "INVALID_QUEUE"))?,
-            };
+                    let final_job = match failure_info {
+                        None => store
+                            .complete_job(
+                                &claimed.job.job_id,
+                                claimed.lease_token(),
+                                RunMetrics {
+                                    items_fetched: round_report.total_items_collected as u64,
+                                    items_ingested: ingested as u64,
+                                    http_status: round_report
+                                        .source_results
+                                        .first()
+                                        .and_then(|s| s.status_code),
+                                    advance_watermark_to_ms: None,
+                                },
+                                finished_ms,
+                            )
+                            .map_err(|err| map_store_error(err, "INVALID_QUEUE"))?,
+                        Some((error_kind, retry_after_ms, http_status)) => store
+                            .fail_job_with_backoff(
+                                &claimed.job.job_id,
+                                claimed.lease_token(),
+                                error_kind,
+                                retry_after_ms,
+                                http_status,
+                                finished_ms,
+                            )
+                            .map_err(|err| map_store_error(err, "INVALID_QUEUE"))?,
+                    };
 
-            let failed_sources: Vec<Value> = round_report
-                .failed_sources
-                .iter()
-                .map(|entry| {
-                    json!({
-                        "source": entry.source.as_str(),
-                        "status": entry.status,
-                        "code": entry.code,
-                        "message": redact_secrets(&entry.message, &[]),
-                        "statusCode": entry.status_code,
-                    })
-                })
-                .collect();
+                    let failed_sources: Vec<Value> = round_report
+                        .failed_sources
+                        .iter()
+                        .map(|entry| {
+                            json!({
+                                "source": entry.source.as_str(),
+                                "status": entry.status,
+                                "code": entry.code,
+                                "message": redact_secrets(&entry.message, &[]),
+                                "statusCode": entry.status_code,
+                            })
+                        })
+                        .collect();
 
-            let report_json = json!({
-                "roundId": round_report.round_id,
-                "portal": claimed.job.portal.as_str(),
-                "dryRun": dry_run,
-                "readOnly": round_report.read_only,
-                "itemsCollected": round_report.total_items_collected,
-                "duplicatesSkipped": round_report.total_duplicates_skipped,
-                "ingested": ingested,
-                "failedSources": failed_sources,
-                "collectedAt": round_report.collected_at,
-            });
-            Ok((job_to_json(&final_job), report_json))
+                    let portal_label = if is_tjrs {
+                        "tjrs"
+                    } else {
+                        claimed.job.portal.as_str()
+                    };
+                    let report_json = json!({
+                        "roundId": round_report.round_id,
+                        "portal": portal_label,
+                        "dryRun": false,
+                        "readOnly": round_report.read_only,
+                        "queueMutated": true,
+                        "itemsCollected": round_report.total_items_collected,
+                        "duplicatesSkipped": round_report.total_duplicates_skipped,
+                        "ingested": ingested,
+                        "failedSources": failed_sources,
+                        "collectedAt": round_report.collected_at,
+                    });
+                    Ok((job_to_json(&final_job), report_json))
+                }
+            }
         })
         .await
         .map_err(|_| ApiError::internal())??;
@@ -1580,42 +2028,49 @@ pub(crate) async fn list_communications(
     let workspace_id = session_workspace(&session);
     let data_dir = state.inner.config.data_dir.clone();
 
-    let visible_digits = if has_all_read_permission(&principal, "publications.read_all") {
-        HashSet::new()
-    } else {
-        let projected = load_projected_state_for_session(&state, &principal).await?;
-        collect_visible_process_sets(&projected).1
-    };
+    let access = load_process_access_sets(&state, &principal).await?;
 
     let items = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, ApiError> {
         let store = CommunicationsStore::for_workspace(&data_dir, &workspace_id, key)
             .map_err(|err| map_store_error(err, "COMMUNICATIONS_ERROR"))?;
-        let page = store
-            .list_page(&CommunicationsQuery {
-                limit: MAX_LIST_LIMIT,
-                ..CommunicationsQuery::default()
-            })
-            .map_err(|err| map_store_error(err, "COMMUNICATIONS_ERROR"))?;
-        let filtered: Vec<Value> = page
-            .items
-            .into_iter()
-            .filter(|comm| {
-                can_view_communication(comm.process_number.as_deref(), &principal, &visible_digits)
-            })
-            .take(limit)
-            .map(|comm| {
+        let mut filtered: Vec<Value> = Vec::new();
+        let mut offset = 0usize;
+        while filtered.len() < limit && offset < MAX_COMMUNICATIONS_ITEMS {
+            let page = store
+                .list_page(&CommunicationsQuery {
+                    offset,
+                    limit: MAX_PAGE_LIMIT,
+                    ..CommunicationsQuery::default()
+                })
+                .map_err(|err| map_store_error(err, "COMMUNICATIONS_ERROR"))?;
+            if page.items.is_empty() {
+                break;
+            }
+            let fetched = page.items.len();
+            for comm in page.items {
+                if !can_view_communication(comm.process_number.as_deref(), &principal, &access) {
+                    continue;
+                }
                 let status = if comm.read { "read" } else { "unread" };
-                json!({
+                filtered.push(json!({
                     "id": comm.id,
                     "source": comm.source.as_str(),
                     "processNumber": comm.process_number.unwrap_or_default(),
+                    "organ": comm.organ.unwrap_or_default(),
                     "publishedAt": comm.published_at.unwrap_or_default(),
                     "summary": comm.summary,
                     "status": status,
                     "treatmentStatus": treatment_status_str(comm.treatment_status),
-                })
-            })
-            .collect();
+                }));
+                if filtered.len() >= limit {
+                    break;
+                }
+            }
+            if !page.has_more {
+                break;
+            }
+            offset = offset.saturating_add(fetched);
+        }
         Ok(filtered)
     })
     .await
@@ -1637,6 +2092,8 @@ fn doc_meta_to_json(meta: &DocumentMetadata) -> Value {
     obj.insert("name".to_string(), json!(meta.title));
     obj.insert("mimeType".to_string(), json!(meta.mime_type));
     obj.insert("sizeBytes".to_string(), json!(meta.size_bytes));
+    obj.insert("sha256".to_string(), json!(meta.sha256));
+    obj.insert("encrypted".to_string(), json!(true));
     if let Some(process_id) = &meta.process_id {
         obj.insert("processId".to_string(), json!(process_id));
     }
@@ -1698,12 +2155,7 @@ pub(crate) async fn list_documents(
     let workspace_id = session_workspace(&session);
     let data_dir = state.inner.config.data_dir.clone();
 
-    let visible_proc_ids = if has_all_read_permission(&principal, "documents.read_all") {
-        HashSet::new()
-    } else {
-        let projected = load_projected_state_for_session(&state, &principal).await?;
-        collect_visible_process_sets(&projected).0
-    };
+    let access = load_process_access_sets(&state, &principal).await?;
 
     let docs = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, ApiError> {
         let store = DocumentsStore::for_workspace(&data_dir, &workspace_id, key)
@@ -1714,7 +2166,7 @@ pub(crate) async fn list_documents(
         all.reverse();
         let filtered: Vec<Value> = all
             .iter()
-            .filter(|meta| can_view_document_meta(meta, &principal, &visible_proc_ids))
+            .filter(|meta| can_view_document_meta(meta, &principal, &access))
             .take(limit)
             .map(doc_meta_to_json)
             .collect();
@@ -1761,19 +2213,14 @@ pub(crate) async fn upload_document(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let encoded_raw = std::mem::take(&mut body.content_base64);
+    let encoded_raw = SecretString::new(std::mem::take(&mut body.content_base64));
     let is_private = body.private;
 
-    let visible_proc_ids =
-        if process_id.is_some() && !has_all_read_permission(&principal, "documents.read_all") {
-            let projected = load_projected_state_for_session(&state, &principal).await?;
-            collect_visible_process_sets(&projected).0
-        } else {
-            HashSet::new()
-        };
     if let Some(pid) = process_id.as_deref() {
-        if !has_all_read_permission(&principal, "documents.read_all")
-            && !visible_proc_ids.contains(pid)
+        let access = load_process_access_sets(&state, &principal).await?;
+        if access.hidden_private_ids.contains(pid)
+            || (!has_all_read_permission(&principal, "documents.read_all")
+                && !access.visible_ids.contains(pid))
         {
             return Err(ApiError::forbidden(
                 "Processo vinculado não está acessível para esta conta.",
@@ -1788,27 +2235,34 @@ pub(crate) async fn upload_document(
     let now_ms = now_ms_i64(&state);
 
     let doc_json = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
-        let compact: String = encoded_raw
+        let mut compact_raw: String = encoded_raw
+            .expose_secret()
             .chars()
             .filter(|ch| !ch.is_ascii_whitespace())
             .collect();
-        if compact.is_empty() {
+        if compact_raw.is_empty() {
+            scrub_string(&mut compact_raw);
             return Err(
                 ApiError::bad_request("Conteúdo base64 do documento ausente ou vazio.")
                     .with_code("INVALID_DOCUMENT"),
             );
         }
+        let compact = SecretString::new(compact_raw);
         let max_b64_len = MAX_DOCUMENT_UPLOAD_BYTES.div_ceil(3).saturating_mul(4);
-        if compact.len() > max_b64_len {
+        if compact.expose_secret().len() > max_b64_len {
             return Err(
                 ApiError::payload_too_large("O documento excede o limite de 5 MiB.")
                     .with_code("PAYLOAD_TOO_LARGE"),
             );
         }
-        let decoded = SecretBytes::new(STANDARD.decode(compact.as_bytes()).map_err(|_| {
-            ApiError::bad_request("Conteúdo base64 do documento inválido.")
-                .with_code("INVALID_DOCUMENT")
-        })?);
+        let decoded = SecretBytes::new(
+            STANDARD
+                .decode(compact.expose_secret().as_bytes())
+                .map_err(|_| {
+                    ApiError::bad_request("Conteúdo base64 do documento inválido.")
+                        .with_code("INVALID_DOCUMENT")
+                })?,
+        );
         let decoded_slice = decoded.expose_secret();
         if decoded_slice.is_empty() {
             return Err(ApiError::bad_request("O documento enviado está vazio.")
@@ -1890,12 +2344,8 @@ pub(crate) async fn delete_document(
             .with_code("INVALID_DOCUMENT_ID")
     })?;
 
-    let visible_proc_ids = if has_all_read_permission(&principal, "documents.read_all") {
-        HashSet::new()
-    } else {
-        let projected = load_projected_state_for_session(&state, &principal).await?;
-        collect_visible_process_sets(&projected).0
-    };
+    let actor_is_admin = is_office_admin(state.inner.auth.as_ref(), &session);
+    let access = load_process_access_sets(&state, &principal).await?;
 
     let workspace_id = session_workspace(&session);
     let data_dir = state.inner.config.data_dir.clone();
@@ -1912,10 +2362,21 @@ pub(crate) async fn delete_document(
                 ApiError::not_found("Documento não encontrado.").with_code("DOCUMENT_NOT_FOUND")
             );
         };
-        if !can_view_document_meta(&meta, &principal, &visible_proc_ids) {
+        // Nunca revela existência de documento privado ou vinculado a processo privado de terceiro.
+        if !can_view_document_meta(&meta, &principal, &access) {
             return Err(
                 ApiError::not_found("Documento não encontrado.").with_code("DOCUMENT_NOT_FOUND")
             );
+        }
+        let is_owner = meta
+            .owner_user_id
+            .as_deref()
+            .is_some_and(|owner| principal.matches_identity(owner));
+        if !is_owner && !actor_is_admin {
+            return Err(ApiError::forbidden(
+                "Apenas o proprietário do documento ou um administrador pode removê-lo.",
+            )
+            .with_code("FORBIDDEN"));
         }
         let deleted = store
             .delete(&doc_id, now_ms)
@@ -1971,6 +2432,7 @@ pub(crate) async fn list_workspaces(
                     "id": rec.workspace_id,
                     "name": rec.display_name,
                     "status": workspace_status_str(rec.status),
+                    "active": true,
                 })
             })
             .collect();
@@ -1979,6 +2441,7 @@ pub(crate) async fn list_workspaces(
                 "id": current_ws_clone,
                 "name": current_ws_clone,
                 "status": "active",
+                "active": true,
             }));
         }
         Ok(authorized)
@@ -2007,10 +2470,99 @@ mod tests {
         assert!(validate_backup_name("a%2e%2e.atrium-backup").is_err());
 
         assert!(validate_document_name("contrato-social.pdf").is_ok());
+        assert!(validate_document_name("desconto_10%_contrato.pdf").is_ok());
         assert!(validate_document_name("../segredo.pdf").is_err());
         assert!(validate_document_name("sub/arquivo.pdf").is_err());
         assert!(validate_document_name("a\\b.pdf").is_err());
         assert!(validate_document_name(".env").is_err());
+    }
+
+    #[test]
+    fn parse_job_term_id_preserva_dry_run_tjrs_e_oab() {
+        let term =
+            derive_term_id(None, Some("123456"), Some("rs"), None, None, true, true).expect("term");
+        assert_eq!(term, "dry:tjrs:oab:RS:123456");
+        let parsed = parse_job_term_id(Some(&term));
+        assert!(parsed.dry_run);
+        assert!(parsed.is_tjrs);
+        assert_eq!(parsed.oab_number.as_deref(), Some("123456"));
+        assert_eq!(parsed.oab_uf.as_deref(), Some("RS"));
+
+        let dry_only = derive_term_id(None, None, None, None, None, true, false).expect("dry");
+        assert_eq!(dry_only, "dry:all");
+        let parsed_dry = parse_job_term_id(Some(&dry_only));
+        assert!(parsed_dry.dry_run);
+        assert!(!parsed_dry.is_tjrs);
+        assert_eq!(parsed_dry.oab_number, None);
+
+        assert_eq!(
+            derive_term_id(None, None, None, None, None, false, false),
+            None
+        );
+    }
+
+    #[test]
+    fn busca_mascara_segredo_de_justica_e_reporta_matched_field_real() {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        let state = json!({
+            "processes": [
+                {
+                    "id": "proc-sec",
+                    "number": "5009999-00.2024.4.04.7100",
+                    "title": "Ação Ultra Sigilosa",
+                    "client": "Pessoa Protegida",
+                    "segredoJustica": true
+                },
+                {
+                    "id": "proc-num",
+                    "number": "5008888-11.2024.4.04.7100",
+                    "client": "Cliente Normal"
+                }
+            ]
+        });
+        let spec = SearchSpec {
+            collection: "processes",
+            kind: "process",
+            title_keys: &["title", "name", "number"],
+            subtitle_keys: &["client", "number", "court"],
+            extra_fields: &["notes"],
+            mask_secret: true,
+        };
+        push_collection_matches(
+            &mut out,
+            &["pessoa protegida".to_string()],
+            &state,
+            &spec,
+            &mut seen,
+        );
+        assert!(out.is_empty());
+
+        seen.clear();
+        push_collection_matches(
+            &mut out,
+            &["5009999-00".to_string()],
+            &state,
+            &spec,
+            &mut seen,
+        );
+        assert_eq!(out.len(), 1);
+        assert!(!out[0].title.contains("Ultra Sigilosa"));
+        assert!(!out[0].subtitle.contains("Pessoa Protegida"));
+        assert_eq!(out[0].matched_field, "number");
+
+        out.clear();
+        seen.clear();
+        push_collection_matches(
+            &mut out,
+            &["5008888-11".to_string()],
+            &state,
+            &spec,
+            &mut seen,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].matched_field, "number");
+        assert_eq!(out[0].rank, 0);
     }
 
     #[test]
@@ -2051,6 +2603,7 @@ mod tests {
                 title_keys: &["title", "name"],
                 subtitle_keys: &["client"],
                 extra_fields: &["notes"],
+                mask_secret: true,
             },
             &mut seen,
         );

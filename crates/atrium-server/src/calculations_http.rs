@@ -27,6 +27,7 @@ use atrium_calculos::previdenciario::{build_previdenciario_calculation, Previden
 use atrium_calculos::retorno::fator_previdenciario;
 use atrium_calculos::tempo_contribuicao::{calcular_tempo_contribuicao, TempoInput};
 use atrium_calculos::trabalhista::{build_trabalhista_calculation, TrabalhistaInput};
+use atrium_security::SecretString;
 use axum::extract::{Request, State};
 use axum::Json;
 use base64::engine::general_purpose::STANDARD;
@@ -120,8 +121,9 @@ fn ensure_calculations_allowed(
 }
 
 fn normalize_base64_input(raw: &str) -> Result<String, ApiError> {
-    let compact: String = raw.chars().filter(|ch| !ch.is_ascii_whitespace()).collect();
+    let mut compact: String = raw.chars().filter(|ch| !ch.is_ascii_whitespace()).collect();
     if compact.is_empty() {
+        scrub_string(&mut compact);
         return Err(
             ApiError::bad_request("Conteúdo base64 do arquivo CNIS ausente ou vazio.")
                 .with_code("INVALID_CNIS_INPUT"),
@@ -129,6 +131,7 @@ fn normalize_base64_input(raw: &str) -> Result<String, ApiError> {
     }
     let max_encoded_len = MAX_CNIS_UPLOAD_BYTES.div_ceil(3).saturating_mul(4);
     if compact.len() > max_encoded_len {
+        scrub_string(&mut compact);
         return Err(
             ApiError::payload_too_large("O arquivo CNIS excede o limite de 10 MiB.")
                 .with_code("PAYLOAD_TOO_LARGE"),
@@ -137,12 +140,61 @@ fn normalize_base64_input(raw: &str) -> Result<String, ApiError> {
     Ok(compact)
 }
 
-fn decode_base64_limited(raw: &str) -> Result<(String, Vec<u8>), ApiError> {
-    let compact = normalize_base64_input(raw)?;
-    let decoded = STANDARD.decode(compact.as_bytes()).map_err(|_| {
-        ApiError::bad_request("Conteúdo base64 do arquivo CNIS inválido.")
-            .with_code("INVALID_CNIS_INPUT")
-    })?;
+/// Valida o alfabeto, o padding e o tamanho exato decodificado de um payload
+/// base64 **sem** alocar o buffer binário decodificado, evitando dupla
+/// decodificação quando `atrium-calculos` recebe a string base64 (S-01).
+fn validate_base64_limited(raw: &str) -> Result<SecretString, ApiError> {
+    let mut compact = normalize_base64_input(raw)?;
+    let bytes = compact.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        scrub_string(&mut compact);
+        return Err(
+            ApiError::bad_request("Conteúdo base64 do arquivo CNIS inválido.")
+                .with_code("INVALID_CNIS_INPUT"),
+        );
+    }
+    let padding = if bytes.ends_with(b"==") {
+        2usize
+    } else if bytes.ends_with(b"=") {
+        1usize
+    } else {
+        0usize
+    };
+    let body_len = bytes.len() - padding;
+    let alphabet_ok = bytes[..body_len]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/');
+    if !alphabet_ok {
+        scrub_string(&mut compact);
+        return Err(
+            ApiError::bad_request("Conteúdo base64 do arquivo CNIS inválido.")
+                .with_code("INVALID_CNIS_INPUT"),
+        );
+    }
+    let decoded_len = (bytes.len() / 4).saturating_mul(3).saturating_sub(padding);
+    if decoded_len == 0 {
+        scrub_string(&mut compact);
+        return Err(ApiError::bad_request("O arquivo CNIS enviado está vazio.")
+            .with_code("INVALID_CNIS_INPUT"));
+    }
+    if decoded_len > MAX_CNIS_UPLOAD_BYTES {
+        scrub_string(&mut compact);
+        return Err(
+            ApiError::payload_too_large("O arquivo CNIS excede o limite de 10 MiB.")
+                .with_code("PAYLOAD_TOO_LARGE"),
+        );
+    }
+    Ok(SecretString::new(compact))
+}
+
+fn decode_base64_bytes_limited(raw: &str) -> Result<Vec<u8>, ApiError> {
+    let compact = validate_base64_limited(raw)?;
+    let decoded = STANDARD
+        .decode(compact.expose_secret().as_bytes())
+        .map_err(|_| {
+            ApiError::bad_request("Conteúdo base64 do arquivo CNIS inválido.")
+                .with_code("INVALID_CNIS_INPUT")
+        })?;
     if decoded.is_empty() {
         return Err(ApiError::bad_request("O arquivo CNIS enviado está vazio.")
             .with_code("INVALID_CNIS_INPUT"));
@@ -153,7 +205,7 @@ fn decode_base64_limited(raw: &str) -> Result<(String, Vec<u8>), ApiError> {
                 .with_code("PAYLOAD_TOO_LARGE"),
         );
     }
-    Ok((compact, decoded))
+    Ok(decoded)
 }
 
 fn extrato_to_links(extrato: &CnisExtrato) -> Vec<Value> {
@@ -218,33 +270,47 @@ fn import_from_text_or_fallback(
 }
 
 fn extract_text_payload(
-    text: Option<String>,
-    content_base64: Option<String>,
-) -> Result<String, ApiError> {
+    text: Option<SecretString>,
+    content_base64: Option<SecretString>,
+) -> Result<SecretString, ApiError> {
     if let Some(raw_text) = text {
-        if raw_text.len() > MAX_CNIS_UPLOAD_BYTES {
+        let raw_slice = raw_text.expose_secret();
+        if raw_slice.len() > MAX_CNIS_UPLOAD_BYTES {
             return Err(
                 ApiError::payload_too_large("O texto CNIS excede o limite de 10 MiB.")
                     .with_code("PAYLOAD_TOO_LARGE"),
             );
         }
-        let trimmed = raw_text.trim();
+        let stripped = raw_slice.strip_prefix('\u{feff}').unwrap_or(raw_slice);
+        let trimmed = stripped.trim();
         if !trimmed.is_empty() {
-            return Ok(trimmed.to_string());
+            return Ok(SecretString::new(trimmed.to_string()));
         }
     }
     if let Some(b64) = content_base64 {
-        let (_, bytes) = decode_base64_limited(&b64)?;
-        let decoded_text = String::from_utf8(bytes).map_err(|_| {
-            ApiError::bad_request("O conteúdo do arquivo CNIS deve estar em UTF-8 válido.")
-                .with_code("INVALID_CNIS_INPUT")
-        })?;
-        let trimmed = decoded_text.trim();
+        let mut bytes = decode_base64_bytes_limited(b64.expose_secret())?;
+        let slice = bytes
+            .strip_prefix(&[0xEF, 0xBB, 0xBF])
+            .unwrap_or(bytes.as_slice());
+        let decoded_text = match std::str::from_utf8(slice) {
+            Ok(text) => text,
+            Err(_) => {
+                bytes.fill(0);
+                std::hint::black_box(&bytes);
+                return Err(ApiError::bad_request(
+                    "O arquivo CNIS não está em UTF-8 válido. Converta CSV/TXT salvos em Windows-1252/ISO-8859-1 para UTF-8.",
+                )
+                .with_code("INVALID_CNIS_INPUT"));
+            }
+        };
+        let trimmed = decoded_text.trim().to_string();
+        bytes.fill(0);
+        std::hint::black_box(&bytes);
         if trimmed.is_empty() {
             return Err(ApiError::bad_request("O arquivo CNIS enviado está vazio.")
                 .with_code("INVALID_CNIS_INPUT"));
         }
-        return Ok(trimmed.to_string());
+        return Ok(SecretString::new(trimmed));
     }
     Err(
         ApiError::bad_request("Envie o conteúdo do extrato CNIS em texto ou base64.")
@@ -254,8 +320,8 @@ fn extract_text_payload(
 
 fn run_cnis_import(
     format: String,
-    content_base64: Option<String>,
-    text: Option<String>,
+    content_base64: Option<SecretString>,
+    text: Option<SecretString>,
 ) -> Result<Value, ApiError> {
     match format.as_str() {
         "xlsx" => {
@@ -263,8 +329,8 @@ fn run_cnis_import(
                 ApiError::bad_request("A importação XLSX exige o campo contentBase64.")
                     .with_code("INVALID_CNIS_INPUT")
             })?;
-            let (compact, _) = decode_base64_limited(&b64)?;
-            let extrato = parse_cnis_xlsx_base64(&compact).map_err(|err| {
+            let compact = validate_base64_limited(b64.expose_secret())?;
+            let extrato = parse_cnis_xlsx_base64(compact.expose_secret()).map_err(|err| {
                 ApiError::bad_request(err.to_string()).with_code("INVALID_CNIS_FILE")
             })?;
             Ok(json!({
@@ -280,15 +346,15 @@ fn run_cnis_import(
                 ApiError::bad_request("A importação PDF exige o campo contentBase64.")
                     .with_code("INVALID_CNIS_INPUT")
             })?;
-            let (compact, _) = decode_base64_limited(&b64)?;
+            let compact = validate_base64_limited(b64.expose_secret())?;
             let options = OpcoesExtracaoPdf {
                 max_bytes: MAX_CNIS_UPLOAD_BYTES,
                 ..OpcoesExtracaoPdf::default()
             };
-            let analysis =
-                analisar_pdf_cnis_base64_com_opcoes(&compact, &options).map_err(|err| {
-                    ApiError::bad_request(err.to_string()).with_code("INVALID_CNIS_FILE")
-                })?;
+            let analysis = analisar_pdf_cnis_base64_com_opcoes(compact.expose_secret(), &options)
+                .map_err(|err| {
+                ApiError::bad_request(err.to_string()).with_code("INVALID_CNIS_FILE")
+            })?;
             let mut extra_warnings = Vec::new();
             if analysis.texto.trim().is_empty() {
                 extra_warnings.push(
@@ -333,11 +399,17 @@ fn run_cnis_import(
         }
         "csv" => {
             let csv_text = extract_text_payload(text, content_base64)?;
-            let input = CnisPlanilhaInput {
-                content: Some(csv_text),
+            let mut input = CnisPlanilhaInput {
+                content: Some(csv_text.expose_secret().to_string()),
                 base64: None,
             };
-            let extrato = parse_cnis_planilha(&input, false).map_err(|err| {
+            let res = parse_cnis_planilha(&input, false);
+            if let Some(content) = input.content.as_mut() {
+                scrub_string(content);
+            }
+            drop(input);
+            drop(csv_text);
+            let extrato = res.map_err(|err| {
                 ApiError::bad_request(err.to_string()).with_code("INVALID_CNIS_FILE")
             })?;
             Ok(json!({
@@ -350,7 +422,7 @@ fn run_cnis_import(
         }
         "text" => {
             let raw_text = extract_text_payload(text, content_base64)?;
-            import_from_text_or_fallback(&raw_text, "text", Vec::new())
+            import_from_text_or_fallback(raw_text.expose_secret(), "text", Vec::new())
         }
         _ => Err(
             ApiError::bad_request("Formato CNIS inválido. Use xlsx, pdf, csv ou text.")
@@ -369,8 +441,30 @@ fn value_as_f64_opt(value: Option<&Value>) -> Option<f64> {
 
 fn value_as_i64_opt(value: Option<&Value>) -> Option<i64> {
     match value {
-        Some(Value::Number(num)) => num.as_i64(),
-        Some(Value::String(text)) => text.trim().parse::<i64>().ok(),
+        Some(Value::Number(num)) => {
+            if let Some(i) = num.as_i64() {
+                return Some(i);
+            }
+            let f = num.as_f64()?;
+            if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f < i64::MAX as f64 {
+                Some(f as i64)
+            } else {
+                None
+            }
+        }
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if let Ok(i) = trimmed.parse::<i64>() {
+                return Some(i);
+            }
+            let normalized = trimmed.replace(',', ".");
+            let f = normalized.parse::<f64>().ok()?;
+            if f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f < i64::MAX as f64 {
+                Some(f as i64)
+            } else {
+                None
+            }
+        }
         _ => None,
     }
 }
@@ -386,35 +480,75 @@ fn value_as_string_opt(value: Option<&Value>) -> Option<String> {
     }
 }
 
-fn extract_fator_request(
-    payload: &Map<String, Value>,
-) -> Option<(String, f64, i64, Option<String>)> {
-    let source = payload
-        .get("fatorPrevidenciario")
-        .and_then(Value::as_object)
-        .unwrap_or(payload);
+type FatorParams = (String, f64, i64, Option<String>);
+
+fn extract_fator_request(payload: &Map<String, Value>) -> Result<Option<FatorParams>, ApiError> {
+    const FATOR_KEYS: &[&str] = &[
+        "expectativaSobrevidaAnos",
+        "expectativa_sobrevida_anos",
+        "expectativaSobrevida",
+        "idadeAnos",
+        "idade_anos",
+        "idade",
+        "tempoContribuicaoMeses",
+        "tempo_contribuicao_meses",
+        "mesesContribuicao",
+    ];
+    let (source, explicit) = match payload.get("fatorPrevidenciario") {
+        Some(Value::Object(obj)) => (obj, true),
+        Some(Value::Null) => (payload, false),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "O campo fatorPrevidenciario deve ser um objeto JSON.",
+            )
+            .with_code("INVALID_CALCULATION_PAYLOAD"));
+        }
+        None => {
+            let any_top_level = FATOR_KEYS.iter().any(|k| payload.contains_key(*k));
+            (payload, any_top_level)
+        }
+    };
+    if !explicit {
+        return Ok(None);
+    }
     let expectativa = value_as_string_opt(
         source
             .get("expectativaSobrevidaAnos")
             .or_else(|| source.get("expectativa_sobrevida_anos"))
             .or_else(|| source.get("expectativaSobrevida")),
-    )?;
+    )
+    .ok_or_else(|| {
+        ApiError::bad_request(
+            "Parâmetro expectativaSobrevidaAnos ausente ou inválido em fatorPrevidenciario.",
+        )
+        .with_code("INVALID_CALCULATION_PAYLOAD")
+    })?;
     let idade = value_as_f64_opt(
         source
             .get("idadeAnos")
             .or_else(|| source.get("idade_anos"))
             .or_else(|| source.get("idade")),
-    )?;
+    )
+    .ok_or_else(|| {
+        ApiError::bad_request("Parâmetro idadeAnos ausente ou inválido em fatorPrevidenciario.")
+            .with_code("INVALID_CALCULATION_PAYLOAD")
+    })?;
     let meses = value_as_i64_opt(
         source
             .get("tempoContribuicaoMeses")
             .or_else(|| source.get("tempo_contribuicao_meses"))
             .or_else(|| source.get("mesesContribuicao")),
-    )?;
+    )
+    .ok_or_else(|| {
+        ApiError::bad_request(
+            "Parâmetro tempoContribuicaoMeses ausente ou inválido em fatorPrevidenciario.",
+        )
+        .with_code("INVALID_CALCULATION_PAYLOAD")
+    })?;
     let sexo = value_as_string_opt(source.get("sexo").or_else(|| payload.get("sexo")))
         .unwrap_or_else(|| "masculino".to_string())
         .to_ascii_lowercase();
-    Some((sexo, idade, meses, Some(expectativa)))
+    Ok(Some((sexo, idade, meses, Some(expectativa))))
 }
 
 fn run_calculation(kind: &str, payload: Value) -> Result<Value, ApiError> {
@@ -431,7 +565,11 @@ fn run_calculation(kind: &str, payload: Value) -> Result<Value, ApiError> {
                 return import_from_text_or_fallback(text, "text", Vec::new());
             }
             if let Some(content) = object.get("content").and_then(Value::as_str) {
-                return run_cnis_import("csv".to_string(), None, Some(content.to_string()));
+                return run_cnis_import(
+                    "csv".to_string(),
+                    None,
+                    Some(SecretString::new(content.to_string())),
+                );
             }
             if let Some(b64) = object
                 .get("contentBase64")
@@ -444,7 +582,7 @@ fn run_calculation(kind: &str, payload: Value) -> Result<Value, ApiError> {
                     .unwrap_or("xlsx")
                     .trim()
                     .to_ascii_lowercase();
-                return run_cnis_import(fmt, Some(b64.to_string()), None);
+                return run_cnis_import(fmt, Some(SecretString::new(b64.to_string())), None);
             }
             Err(ApiError::bad_request(
                 "Payload CNIS inválido. Envie text, content ou contentBase64.",
@@ -464,7 +602,7 @@ fn run_calculation(kind: &str, payload: Value) -> Result<Value, ApiError> {
                 })?;
                 return Ok(result);
             }
-            let fator_req = extract_fator_request(object);
+            let fator_req = extract_fator_request(object)?;
             let has_competencias = object
                 .get("competencias")
                 .and_then(Value::as_array)
@@ -571,8 +709,8 @@ pub(crate) async fn import_cnis(
                 .with_code("INVALID_CNIS_FORMAT"),
         );
     }
-    let content_base64 = body.content_base64.take();
-    let text = body.text.take();
+    let content_base64 = body.content_base64.take().map(SecretString::new);
+    let text = body.text.take().map(SecretString::new);
 
     let result = tokio::task::spawn_blocking(move || run_cnis_import(format, content_base64, text))
         .await

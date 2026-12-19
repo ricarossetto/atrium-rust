@@ -5,12 +5,18 @@
 //! [`crate::ports::StateRepository`]. As operações fazem E/S e criptografia;
 //! os handlers assíncronos as executam em `tokio::task::spawn_blocking`.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::Path;
 use std::sync::Arc;
+use std::time::UNIX_EPOCH;
 
 use atrium_core::CoreError;
 use atrium_security::SecurityError;
-use atrium_storage::{StateStore, StorageError, StorageLimits, WorkspacePaths};
+use atrium_storage::{
+    format_iso8601_ms, StateStore, StorageError, StorageLimits, WorkspacePaths, BACKUP_FILE_PREFIX,
+    BACKUP_SUFFIX, SAFETY_SNAPSHOT_PREFIX,
+};
 use serde_json::Value;
 
 use crate::ports::{
@@ -131,16 +137,20 @@ impl StateRepository for StorageStateRepository {
         })
     }
 
+    fn workspace_id(&self) -> Option<&str> {
+        Some(self.store.workspace_id())
+    }
+
     fn list_backups(&self) -> Result<Vec<BackupEntryDto>, BackupError> {
+        const MAX_LISTED_BACKUPS: usize = 500;
         let files = self.store.list_backups().map_err(map_backup_error)?;
+        let backups_dir = self.store.paths().backups_dir();
         let mut entries: Vec<BackupEntryDto> = files
             .into_iter()
+            .take(MAX_LISTED_BACKUPS)
             .map(|info| {
-                let created_at = self
-                    .store
-                    .read_backup_file(&info.file_name)
-                    .map(|record| record.created_at)
-                    .unwrap_or_default();
+                let path = backups_dir.join(&info.file_name);
+                let created_at = extract_backup_created_at(&path, &info.file_name);
                 BackupEntryDto {
                     name: info.file_name,
                     size_bytes: info.size_bytes,
@@ -212,4 +222,70 @@ fn map_backup_error(error: StorageError) -> BackupError {
         StorageError::RecoveryRequired(_) => BackupError::RecoveryRequired,
         _ => BackupError::Io,
     }
+}
+
+/// Extrai `createdAt` lendo apenas o cabeçalho (máx. 512 bytes) do arquivo
+/// `.atrium-backup` para evitar carregar/parsear ciphertexts multi-megabyte em
+/// `GET /api/system/backups`; recorre ao timestamp do nome ou mtime se ausente.
+fn extract_backup_created_at(path: &Path, file_name: &str) -> String {
+    const HEAD_LIMIT_BYTES: u64 = 512;
+    if let Ok(file) = File::open(path) {
+        let mut head = String::new();
+        if file
+            .take(HEAD_LIMIT_BYTES)
+            .read_to_string(&mut head)
+            .is_ok()
+        {
+            if let Some(ts) = parse_json_string_field(&head, "createdAt") {
+                return ts;
+            }
+        }
+    }
+    if let Some(ts) = parse_backup_slug_timestamp(file_name) {
+        return ts;
+    }
+    fs::metadata(path)
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|mtime| mtime.duration_since(UNIX_EPOCH).ok())
+        .map(|dur| format_iso8601_ms(dur.as_millis().min(i64::MAX as u128) as i64))
+        .unwrap_or_default()
+}
+
+fn parse_json_string_field(head: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let pos = head.find(&needle)?;
+    let after_key = head.get(pos + needle.len()..)?;
+    let after_colon = after_key.trim_start().strip_prefix(':')?;
+    let after_quote = after_colon.trim_start().strip_prefix('"')?;
+    let end = after_quote.find('"')?;
+    let value = after_quote.get(..end)?.trim();
+    if value.is_empty() || value.len() > 64 || value.chars().any(char::is_control) {
+        return None;
+    }
+    Some(value.to_string())
+}
+
+fn parse_backup_slug_timestamp(file_name: &str) -> Option<String> {
+    let stem = file_name.strip_suffix(BACKUP_SUFFIX)?;
+    let raw = stem
+        .strip_prefix(BACKUP_FILE_PREFIX)
+        .or_else(|| stem.strip_prefix(SAFETY_SNAPSHOT_PREFIX))?;
+    // Formato gerado por timestamp_slug: YYYY-MM-DDTHH-MM-SS-mmmZ
+    let bytes = raw.as_bytes();
+    if bytes.len() < 24 || bytes[10] != b'T' || bytes[23] != b'Z' {
+        return None;
+    }
+    let date = raw.get(0..10)?;
+    let hh = raw.get(11..13)?;
+    let mm = raw.get(14..16)?;
+    let ss = raw.get(17..19)?;
+    let ms = raw.get(20..23)?;
+    if ![hh, mm, ss, ms]
+        .iter()
+        .all(|part| part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some(format!("{date}T{hh}:{mm}:{ss}.{ms}Z"))
 }
