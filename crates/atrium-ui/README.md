@@ -1,6 +1,6 @@
 # atrium-ui — interface Rust/WASM do ATRIUM (escopo Basic)
 
-Interface do ATRIUM em Rust para `wasm32-unknown-unknown`, sem Node e sem JavaScript próprio no produto. O escopo **Basic** cobre as oito telas: Dashboard, Processos, Publicações, Tarefas (Lista e Kanban), Agenda, Contatos, Cálculos e Integrações/Fontes. A etapa **UI real** acrescenta a tela de **Acesso** (sessão) e a tela administrativa de **Credenciais judiciais**, alimenta as telas com as coleções reais de `GET /api/state` quando há sessão e mantém a demonstração sintética identificada como fallback quando não há backend, sessão ou estado.
+Interface do ATRIUM em Rust para `wasm32-unknown-unknown`, sem Node e sem JavaScript próprio no produto. O escopo **Basic** cobre as oito telas: Dashboard, Processos, Publicações, Tarefas (Lista e Kanban), Agenda, Contatos, Cálculos e Integrações/Fontes. A etapa **UI real** acrescenta a tela de **Acesso** (sessão, MFA, step-up e troca de senha, com as abas administrativas internas **Administração** — usuários, convites, papéis e titularidade — e **Backups** — snapshots e restauração com confirmação dupla, preservando as 10 variantes públicas de `Screen`), a tela administrativa de **Credenciais judiciais** (com leitura/colagem local de imagem QR via `BarcodeDetector`) e a importação CNIS (XLSX/PDF/CSV/texto) + execução de cálculos no servidor na aba **Cálculos**, alimentando as telas com as coleções reais de `GET /api/state` quando há sessão e mantendo a demonstração sintética identificada como fallback quando não há backend, sessão ou estado.
 
 ## Stack escolhida
 
@@ -52,7 +52,41 @@ Rotas implementadas hoje pelo `atrium-server` deste repositório: `GET /api/auth
 | `POST /api/auth/trusted-device/revoke` | `{}` + `X-CSRF-Token` (`same-origin`, `no-store`) | `{ok, revoked?}`; trata `200`/`401`/`403`/`500` de forma honesta e só limpa o indicador local quando confirmado |
 | `POST /api/auth/logout` | `{}` + `X-CSRF-Token` | `{ok, user}`; cookie de sessão expirado |
 | `POST /api/auth/password/forgot` | `{identifier}` | `{ok, message?}` (documentado; 404 no servidor atual) |
-| `POST /api/auth/password/reset` | `{token, password}` | `{ok, message?}` (documentado; 404 no servidor atual) |
+| `POST /api/auth/password/reset` | `{token, newPassword}` | `{ok, message?}` (documentado; 404 no servidor atual) |
+| `POST /api/auth/mfa/enroll` | `{}` + `X-CSRF-Token` | `{enrollToken, manualSecret, otpauthUrl, expiresAt, qrDataUrl?}` (QR apenas raster validado; 404 honesto se ausente) |
+| `POST /api/auth/mfa/verify` | `{enrollToken, code}` + `X-CSRF-Token` | `{ok, mfaEnabled, recoveryCodes}` (confirma ativação inicial **ou** desafio de rotação TOTP; `recoveryCodes` exibidos uma única vez até dispensar/logout) |
+| `POST /api/auth/mfa/disable` | `{password, code?, recoveryCode?}` + `X-CSRF-Token` | `{ok, mfaEnabled}` (campos limpos imediatamente no envio) |
+| `POST /api/auth/mfa/rotate` | `{action, code?, recoveryCode?}` + `X-CSRF-Token` + `X-Step-Up-Token` (`account:mfa`) | `{ok, recoveryCodes?, enrollToken?, manualSecret?, otpauthUrl?, expiresAt?, qrDataUrl?}`; ações alinhadas ao servidor: `"totp"` (exige `code` ou `recoveryCode` atual para iniciar novo desafio TOTP, confirmado em `POST /api/auth/mfa/verify` com `{enrollToken, code}`) e `"recovery_codes"` (regenera códigos de recuperação) |
+| `POST /api/auth/step-up` | `{scope, password?, code?, recoveryCode?}` + `X-CSRF-Token` | `{stepUpToken, scope, expiresAt}` (`stepUpToken` apenas em memória, redigido em `Debug`, limpo após uso/expiração/logout; nunca em `localStorage`/DOM; exige `password` atual e, quando MFA está ativo, `code` ou `recoveryCode`) |
+| `POST /api/auth/password/change` | `{currentPassword, newPassword}` + `X-CSRF-Token` | `{ok, sessionsRevoked}` (campos `type=password` sempre `value=""` no DOM; limpa indicador local de dispositivo confiável) |
+
+## Contratos de Administração, Backups e Cálculos CNIS/Servidor
+
+Rotas ainda opcionais no `atrium-server` atual: a UI trata `404` como indisponibilidade explícita e nunca finge sucesso. Telas **Administração** e **Backups** só aparecem na navegação e só enviam requisições quando `AuthUser::is_admin()` é verdadeiro.
+
+| Rota | Corpo / Cabeçalhos | Resposta usada pela UI |
+|---|---|---|
+| `GET /api/admin/users` | sessão admin | `{users: [{id, username, displayName, email, role, officeRoleId?, isPrincipal?, status, mfaEnabled, createdAt}]}` (exibe papel efetivo `officeRoleId` sem perder proteção de `isPrincipal`; permite aprovar contas `pending_approval` diretamente para `active`) |
+| `GET /api/admin/invites` | sessão admin | `{invites: [{id, email, role, officeRoleId?, status, expiresAt, createdAt}]}` |
+| `POST /api/admin/invites` | `{email, role}` + `X-CSRF-Token` | `201 {invite, inviteToken}` (`inviteToken` exibido uma única vez até dispensar/logout) |
+| `DELETE /api/admin/invites/{id}` | `X-CSRF-Token` | `{ok, revoked}` |
+| `POST /api/admin/users/{id}/status` | `{status}` (`active`/`suspended`/`inactive`) + `X-CSRF-Token` | `{ok, user}` |
+| `POST /api/admin/users/{id}/role` | `{role}` + `X-CSRF-Token` | `{ok, user}` |
+| `POST /api/admin/ownership/transfer` | `{targetUserId}` + `X-CSRF-Token` + `X-Step-Up-Token` (`office:ownership`) | `{ok, previousOwnerId, newOwnerId}` (exige confirmação explícita na tela; encerra a sessão local porque o servidor revoga a sessão do titular anterior) |
+| `GET /api/system/backups` | sessão admin | `{backups: [{name, sizeBytes, createdAt}]}` |
+| `POST /api/system/backups` | `{}` + `X-CSRF-Token` | `201 {ok, backup}` |
+| `POST /api/system/backups/restore` | `{name}` + `X-CSRF-Token` + `X-Step-Up-Token` (`backup:restore`) | `{ok, restoredFrom, revision}` (exige confirmação dupla: seleção + checkbox) |
+| `POST /api/calculations/cnis/import` | `{format: "xlsx"|"pdf"|"csv"|"text", contentBase64?, text?}` + `X-CSRF-Token` | `{ok, source, links, warnings}` (teto de 10 MiB validado em bytes e base64 antes do envio; `Debug` redige `links`; saída escapada contra XSS; limpa nome do arquivo selecionado em falha/envio) |
+| `POST /api/calculations/run` | `{kind, payload}` + `X-CSRF-Token` | `{ok, kind, result}` (saída escapada em `<pre>`) |
+
+Observação de expiração de sessão: respostas `401` com `code: "NOT_AUTHENTICATED"` ou `"UNAUTHENTICATED"` (ou qualquer `401` em rotas que não aceitam credenciais) encerram a sessão local e limpam buffers em memória (`PENDING_PFX`, `PENDING_CNIS_FILE`, `PENDING_QR_TOTP`); `401` de credencial/TOTP inválido (`INVALID_CREDENTIALS`, `INVALID_MFA_CODE`, `MFA_REQUIRED`) mantém a sessão ativa.
+
+### Leitura local de imagem QR para TOTP (Credenciais judiciais)
+
+- Permite selecionar ou colar (`Ctrl+V`) uma imagem PNG/JPEG/WebP (limite de 5 MiB) no campo de QR da tela de credenciais.
+- Usa exclusivamente `BarcodeDetector` e `createImageBitmap` nativos do navegador via `js_sys::Reflect`, sem script inline e sem dependências externas (100% compatível com CSP `script-src 'self' 'wasm-unsafe-eval'`).
+- Payloads `otpauth://totp/...`, `otpauth://hotp/...` ou segredos base32 válidos são guardados apenas em memória (`PENDING_QR_TOTP`) até o envio/limpeza/logout — nunca em `localStorage`, `sessionStorage`, console ou DOM persistente.
+- Quando o navegador não suporta `BarcodeDetector` ou a imagem não contém QR legível, a UI exibe aviso honesto em pt-BR orientando colar a URI `otpauth://` ou o segredo base32 manualmente.
 
 ### Setup em duas etapas (primeiro acesso)
 

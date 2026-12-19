@@ -8,13 +8,18 @@
 //! Campos sensíveis (senha, PFX, segredo TOTP) nunca são re-renderizados no
 //! HTML: o formulário os lê do DOM no envio e os limpa em seguida.
 
-use crate::api::{StateSummary, CREDENTIAL_PORTALS, DIAGNOSE_PORTALS};
+use crate::api::{
+    invite_status_label, role_display_label, step_up_scope_label, summarize_cnis_link,
+    user_status_label, StateSummary, ADMIN_ASSIGNABLE_ROLES, ADMIN_USER_STATUSES,
+    CALCULATION_KINDS, CREDENTIAL_PORTALS, DIAGNOSE_PORTALS, STEP_UP_SCOPES,
+};
 use crate::model::{
     format_brl, format_date_br, month_name_pt, ContactRole, Priority, TaskStatus, Treatment,
 };
 use crate::state::{
-    AdminGate, App, AuthMode, CredentialsState, DataSource, DiagnoseState, LoadState,
-    PublicationFilter, Screen, TaskViewMode, Theme,
+    AccountTab, AdminGate, App, AuthMode, CalcRunState, CnisImportState, CredentialsState,
+    DataSource, DiagnoseState, LoadState, PublicationFilter, RemoteListState, Screen, TaskViewMode,
+    Theme,
 };
 
 pub use crate::model::{parse_calc_form, parse_percent_hundredths, parse_reais_to_cents};
@@ -75,7 +80,11 @@ pub fn screen_data_key(screen: Screen) -> &'static str {
 }
 
 fn nav_button(app: &App, screen: Screen, badge: Option<usize>) -> String {
-    let active = app.screen == screen;
+    let active = if screen == Screen::Acesso {
+        app.screen == Screen::Acesso && app.account_tab == AccountTab::Account
+    } else {
+        app.screen == screen
+    };
     let current = if active { " aria-current=\"page\"" } else { "" };
     let badge_html = match badge {
         Some(count) if count > 0 => {
@@ -114,6 +123,39 @@ fn sidebar(app: &App) -> String {
     } else {
         nav_button(app, Screen::Credenciais, None)
     };
+    let admin_nav = if app.is_admin() {
+        let admin_active = app.screen == Screen::Acesso && app.account_tab == AccountTab::Admin;
+        let backups_active = app.screen == Screen::Acesso && app.account_tab == AccountTab::Backups;
+        let item = |id: &str, tab: &str, label: &str, icon_name: &str, active: bool| {
+            format!(
+                "<button type=\"button\" id=\"{id}\" class=\"nav-item{cls}\" \
+                 data-action=\"open-account-tab\" data-value=\"{tab}\"{current}>{icon}\
+                 <span>{label}</span></button>",
+                cls = if active { " is-active" } else { "" },
+                current = if active { " aria-current=\"page\"" } else { "" },
+                icon = icon(icon_name),
+            )
+        };
+        format!(
+            "{}{}",
+            item(
+                "nav-administracao",
+                "admin",
+                "Administração",
+                "contacts",
+                admin_active
+            ),
+            item(
+                "nav-backups",
+                "backups",
+                "Backups",
+                "source-database",
+                backups_active
+            ),
+        )
+    } else {
+        String::new()
+    };
     format!(
         "<aside id=\"sidebar\" class=\"sidebar{open_class}\" aria-label=\"Navegação principal\"{dialog_attrs}>\
         <div class=\"brand\">\
@@ -129,7 +171,7 @@ fn sidebar(app: &App) -> String {
           <p class=\"nav-group-title\">Relacionamento e gestão</p>\
           {contacts}{calculations}\
           <p class=\"nav-group-title\">Sistema</p>\
-          {integrations}{credentials}{access}\
+          {integrations}{credentials}{admin_nav}{access}\
         </nav>\
         <div class=\"sidebar-user\">\
           <p><strong>{user}</strong></p><p>{oab}</p><p>{email}</p>\
@@ -149,6 +191,7 @@ fn sidebar(app: &App) -> String {
         calculations = nav_button(app, Screen::Calculos, None),
         integrations = nav_button(app, Screen::Integracoes, None),
         credentials = credentials_nav,
+        admin_nav = admin_nav,
         access = nav_button(app, Screen::Acesso, None),
         user = escape_html(&app.displayed_user_name()),
         oab = escape_html(&app.displayed_oab()),
@@ -1444,7 +1487,198 @@ fn calculations(app: &App) -> String {
             }
         }
     }
+    html.push_str(&cnis_import_panel(app));
+    html.push_str(&calc_run_panel(app));
     html
+}
+
+fn cnis_import_panel(app: &App) -> String {
+    let demo_banner = if !app.is_authenticated() {
+        "<p class=\"banner is-warning\" role=\"status\">Modo demonstração / sem sessão: entre em \
+         <strong>Acesso e conta</strong> para importar extratos CNIS no servidor. Nenhuma \
+         requisição é enviada sem sessão autenticada.</p>"
+    } else {
+        ""
+    };
+    let file_status = match (&app.cnis_file_name, &app.cnis_file_format) {
+        (Some(name), Some(fmt)) => format!(
+            "Arquivo selecionado: {name} (formato {fmt}). O conteúdo fica apenas em memória até \
+             o envio."
+        ),
+        _ => "Nenhum arquivo selecionado. Limite: 10 MiB (.xlsx, .pdf, .csv ou .txt).".to_string(),
+    };
+    let busy = matches!(app.cnis_state, CnisImportState::Loading);
+    let disabled = if busy { " disabled" } else { "" };
+    let result_html = match &app.cnis_state {
+        CnisImportState::Idle => String::new(),
+        CnisImportState::Loading => {
+            "<p class=\"muted\" role=\"status\" aria-busy=\"true\">Enviando extrato CNIS ao \
+             servidor…</p>"
+                .to_string()
+        }
+        CnisImportState::Unavailable(msg) => format!(
+            "<p class=\"banner is-warning\" role=\"status\"><strong>Importação CNIS indisponível \
+             neste servidor.</strong> {}</p>",
+            escape_html(msg)
+        ),
+        CnisImportState::Error(msg) => format!(
+            "<p class=\"banner is-error\" role=\"alert\"><strong>Falha na importação CNIS.</strong> \
+             {}</p>",
+            escape_html(msg)
+        ),
+        CnisImportState::Loaded(resp) => {
+            let source_label = if resp.source.trim().is_empty() {
+                "não informada".to_string()
+            } else {
+                resp.source.clone()
+            };
+            let warnings_html = if resp.warnings.is_empty() {
+                String::new()
+            } else {
+                let items: String = resp
+                    .warnings
+                    .iter()
+                    .map(|w| format!("<li>{}</li>", escape_html(w)))
+                    .collect();
+                format!(
+                    "<div class=\"banner is-warning\" role=\"status\"><div><strong>Avisos da \
+                     importação</strong><ul class=\"diagnose-list\">{items}</ul></div></div>"
+                )
+            };
+            let links_html = if resp.links.is_empty() {
+                "<p class=\"muted\">Nenhum vínculo retornado em <code>links[]</code>.</p>"
+                    .to_string()
+            } else {
+                let rows: String = resp
+                    .links
+                    .iter()
+                    .map(|raw| {
+                        let summary = summarize_cnis_link(raw);
+                        format!(
+                            "<tr><td>{}</td><td class=\"tabular\">{}</td><td>{}</td>\
+                             <td>{}</td><td>{}</td></tr>",
+                            escape_html(&summary.employer),
+                            escape_html(&summary.cnpj),
+                            escape_html(&summary.period),
+                            escape_html(&summary.competencies),
+                            escape_html(&summary.indicators),
+                        )
+                    })
+                    .collect();
+                format!(
+                    "<div class=\"table-wrap\" role=\"region\" aria-label=\"Vínculos CNIS importados\" \
+                     tabindex=\"0\"><table class=\"data-table\"><thead><tr>\
+                     <th scope=\"col\">Empregador / vínculo</th><th scope=\"col\">CNPJ / doc.</th>\
+                     <th scope=\"col\">Período</th><th scope=\"col\">Competências</th>\
+                     <th scope=\"col\">Indicadores</th></tr></thead><tbody>{rows}</tbody></table></div>"
+                )
+            };
+            format!(
+                "<section id=\"cnis-import-result\" class=\"diagnose-result\" role=\"status\" \
+                 aria-labelledby=\"cnis-result-title\">\
+                 <h3 id=\"cnis-result-title\">Resultado da importação CNIS</h3>\
+                 <p class=\"record-meta\">Origem: <strong>{source}</strong> · \
+                 {count} vínculo(s) encontrado(s)</p>{warnings_html}{links_html}</section>",
+                source = escape_html(&source_label),
+                count = resp.links.len(),
+            )
+        }
+    };
+    format!(
+        "<section class=\"card calc-form\" aria-labelledby=\"cnis-import-title\">\
+         <h2 id=\"cnis-import-title\">Importação CNIS (XLSX, PDF, CSV ou texto)</h2>\
+         <p class=\"muted\">Lê o arquivo apenas em memória (máx. 10 MiB) e envia para \
+         <code>POST /api/calculations/cnis/import</code> com <code>X-CSRF-Token</code>. O arquivo \
+         e o texto são limpos após o envio e nunca são gravados no navegador.</p>{demo_banner}\
+         <form class=\"cnis-form\" data-form=\"cnis-import\" novalidate>\
+         <div class=\"form-grid\">\
+           <div class=\"field\"><label for=\"cnis-file\">Arquivo CNIS (.xlsx, .pdf, .csv ou .txt)</label>\
+             <input id=\"cnis-file\" name=\"cnis-file\" type=\"file\" \
+             accept=\".xlsx,.pdf,.csv,.txt\" data-file=\"cnis-upload\">\
+             <p id=\"cnis-file-status\" class=\"field-hint\" role=\"status\">{file_status}</p></div>\
+           <div class=\"field\"><label for=\"cnis-text\">ou cole o texto do extrato CNIS</label>\
+             <textarea id=\"cnis-text\" name=\"cnis-text\" rows=\"4\" autocomplete=\"off\" \
+             spellcheck=\"false\"></textarea>\
+             <p class=\"field-hint\">Usado como <code>format: &quot;text&quot;</code> quando \
+             nenhum arquivo estiver anexado; limpo após o envio.</p></div>\
+         </div>\
+         <div class=\"button-row\"><button type=\"submit\" id=\"cnis-import-submit\" \
+         class=\"button button-primary\" data-action=\"cnis-import-submit\"{disabled}>\
+         Importar CNIS</button></div></form>{result_html}</section>",
+        file_status = escape_html(&file_status),
+    )
+}
+
+fn calc_run_panel(app: &App) -> String {
+    let demo_banner = if !app.is_authenticated() {
+        "<p class=\"banner is-warning\" role=\"status\">Modo demonstração / sem sessão: a \
+         execução no servidor exige sessão autenticada.</p>"
+    } else {
+        ""
+    };
+    let kind_options: String = CALCULATION_KINDS
+        .iter()
+        .map(|kind| {
+            let selected = if app.calc_run_kind == *kind {
+                " selected"
+            } else {
+                ""
+            };
+            format!(
+                "<option value=\"{k}\"{selected}>{k}</option>",
+                k = escape_html(kind)
+            )
+        })
+        .collect();
+    let busy = matches!(app.calc_run_state, CalcRunState::Running);
+    let disabled = if busy { " disabled" } else { "" };
+    let result_html = match &app.calc_run_state {
+        CalcRunState::Idle => String::new(),
+        CalcRunState::Running => {
+            "<p class=\"muted\" role=\"status\" aria-busy=\"true\">Executando cálculo no \
+             servidor…</p>"
+                .to_string()
+        }
+        CalcRunState::Unavailable(msg) => format!(
+            "<p class=\"banner is-warning\" role=\"status\"><strong>Cálculo no servidor \
+             indisponível.</strong> {}</p>",
+            escape_html(msg)
+        ),
+        CalcRunState::Error(msg) => format!(
+            "<p class=\"banner is-error\" role=\"alert\"><strong>Falha ao executar cálculo.</strong> \
+             {}</p>",
+            escape_html(msg)
+        ),
+        CalcRunState::Ready(resp) => format!(
+            "<section id=\"calc-run-result\" class=\"diagnose-result\" role=\"status\" \
+             aria-labelledby=\"calc-run-result-title\">\
+             <h3 id=\"calc-run-result-title\">Resultado do servidor ({kind})</h3>\
+             <pre class=\"recovery-codes\">{json}</pre></section>",
+            kind = escape_html(&resp.kind),
+            json = escape_html(&resp.pretty_result()),
+        ),
+    };
+    format!(
+        "<section class=\"card calc-form\" aria-labelledby=\"calc-run-title\">\
+         <h2 id=\"calc-run-title\">Executar cálculo no servidor</h2>\
+         <p class=\"muted\">Envia <code>{{ kind, payload }}</code> para \
+         <code>POST /api/calculations/run</code> com <code>X-CSRF-Token</code>. Quando um CNIS é \
+         importado, o campo abaixo é preenchido automaticamente com os vínculos.</p>{demo_banner}\
+         <form class=\"calc-run-form\" data-form=\"calc-run\" novalidate>\
+         <div class=\"form-grid\">\
+           <div class=\"field\"><label for=\"calc-run-kind\">Tipo (kind)</label>\
+             <select id=\"calc-run-kind\" name=\"kind\" data-change=\"calc-run-kind\">\
+             {kind_options}</select></div>\
+           <div class=\"field\"><label for=\"calc-run-payload\">Payload JSON</label>\
+             <textarea id=\"calc-run-payload\" name=\"payload\" rows=\"5\" autocomplete=\"off\" \
+             spellcheck=\"false\">{payload}</textarea>\
+             <p class=\"field-hint\">Objeto JSON enviado ao motor de cálculo do servidor.</p></div>\
+         </div>\
+         <div class=\"button-row\"><button type=\"submit\" id=\"calc-run-submit\" \
+         class=\"button button-secondary\" data-action=\"calc-run-submit\"{disabled}>\
+         Executar cálculo</button></div></form>{result_html}</section>",
+        payload = escape_html(&app.calc_run_payload),
+    )
 }
 
 fn integrations(app: &App) -> String {
@@ -1987,9 +2221,38 @@ fn session_card(app: &App) -> String {
     } else {
         String::new()
     };
+    let mfa_badge = match user.mfa_enabled {
+        Some(true) => "<span class=\"badge is-success\">MFA ativo</span>",
+        Some(false) => "<span class=\"badge is-warning\">MFA inativo</span>",
+        None => "<span class=\"badge is-neutral\">MFA não informado</span>",
+    };
+    let step_up_row = match &app.step_up_grant {
+        Some(grant) => {
+            let expires = grant
+                .expires_label()
+                .map(|e| format!(" · até {e}"))
+                .unwrap_or_default();
+            format!(
+                "<dt>Step-up em memória</dt><dd><span class=\"badge is-info\">{}</span>{}</dd>",
+                escape_html(step_up_scope_label(&grant.scope)),
+                escape_html(&expires),
+            )
+        }
+        None => String::new(),
+    };
+    let clear_step_up = if app.step_up_grant.is_some() {
+        "<button type=\"button\" id=\"clear-step-up\" class=\"button button-ghost button-small\" \
+         data-action=\"clear-step-up\">Limpar token step-up</button>"
+    } else {
+        ""
+    };
     let admin_link = if user.is_admin() {
         "<button type=\"button\" class=\"button button-secondary\" data-action=\"navigate\" \
-         data-screen=\"credenciais\">Abrir credenciais judiciais</button>"
+         data-screen=\"credenciais\">Credenciais judiciais</button>\
+         <button type=\"button\" class=\"button button-secondary\" data-action=\"open-account-tab\" \
+         data-value=\"admin\">Administração</button>\
+         <button type=\"button\" class=\"button button-secondary\" data-action=\"open-account-tab\" \
+         data-value=\"backups\">Backups</button>"
     } else {
         ""
     };
@@ -1997,10 +2260,14 @@ fn session_card(app: &App) -> String {
         "<section class=\"card session-card\" aria-labelledby=\"session-title\">\
          <h2 id=\"session-title\">Sessão ativa</h2>\
          <dl><dt>Nome</dt><dd>{name}</dd><dt>Usuário</dt><dd>{username}</dd>\
-         <dt>Papel</dt><dd>{role}</dd><dt>E-mail</dt><dd>{email}</dd>{oab}{trusted_row}</dl>\
-         <p class=\"muted\">O token CSRF e a sessão ficam apenas em memória; o cookie de sessão é \
-         <code>HttpOnly</code> e pertence ao servidor.</p>\
+         <dt>Papel</dt><dd>{role}</dd><dt>E-mail</dt><dd>{email}</dd>{oab}\
+         <dt>Segundo fator</dt><dd>{mfa_badge}</dd>{trusted_row}{step_up_row}</dl>\
+         <p class=\"muted\">O token CSRF, o stepUpToken e a sessão ficam apenas em memória; o \
+         cookie de sessão é <code>HttpOnly</code> e pertence ao servidor.</p>\
          <div class=\"button-row\">\
+         <button type=\"button\" id=\"open-step-up\" class=\"button button-secondary\" \
+         data-action=\"open-step-up\" data-value=\"account:mfa\">Reautenticar (step-up)</button>\
+         {clear_step_up}\
          <button type=\"button\" id=\"logout-session\" class=\"button button-secondary\" \
          data-action=\"logout\">{logout_icon} Sair</button>{revoke_button}{admin_link}</div></section>",
         name = escape_html(&user.label()),
@@ -2012,10 +2279,276 @@ fn session_card(app: &App) -> String {
             user.email.as_str()
         }),
         oab = oab,
+        mfa_badge = mfa_badge,
         trusted_row = trusted_row,
+        step_up_row = step_up_row,
+        clear_step_up = clear_step_up,
         logout_icon = icon("logout"),
         revoke_button = revoke_button,
         admin_link = admin_link,
+    )
+}
+
+fn step_up_modal(app: &App) -> String {
+    if !app.step_up_modal_open {
+        return String::new();
+    }
+    let scope_options: String = STEP_UP_SCOPES
+        .iter()
+        .map(|scope| {
+            let selected = if app.step_up_modal_scope == *scope {
+                " selected"
+            } else {
+                ""
+            };
+            format!(
+                "<option value=\"{s}\"{selected}>{label}</option>",
+                s = escape_html(scope),
+                label = escape_html(step_up_scope_label(scope)),
+            )
+        })
+        .collect();
+    let error = match &app.step_up_error {
+        Some(err) => format!(
+            "<p class=\"banner is-error\" role=\"alert\">{}</p>",
+            escape_html(err)
+        ),
+        None => String::new(),
+    };
+    let disabled = if app.step_up_busy { " disabled" } else { "" };
+    format!(
+        "<div class=\"modal-backdrop\" role=\"presentation\">\
+         <section id=\"step-up-modal\" class=\"card modal-dialog\" role=\"dialog\" \
+         aria-modal=\"true\" aria-labelledby=\"step-up-modal-title\">\
+         <h2 id=\"step-up-modal-title\">Reautenticação (Step-up)</h2>\
+         <p class=\"muted\">Confirme sua identidade via <code>POST /api/auth/step-up</code>. O \
+         <code>stepUpToken</code> retornado fica apenas em memória, é redigido em diagnósticos \
+         e é limpo após o uso ou logout.</p>{error}\
+         <form class=\"auth-form\" data-form=\"step-up\" novalidate>\
+         <div class=\"form-grid\">\
+           <div class=\"field\"><label for=\"step-up-scope\">Escopo</label>\
+             <select id=\"step-up-scope\" name=\"scope\" data-change=\"step-up-scope\">\
+             {scope_options}</select></div>\
+           <div class=\"field\"><label for=\"step-up-password\">Senha atual (obrigatória)</label>\
+             <input id=\"step-up-password\" name=\"password\" type=\"password\" value=\"\" \
+             autocomplete=\"current-password\">\
+             <p class=\"field-hint\">Quando o MFA estiver ativo, informe também o código TOTP ou de recuperação.</p></div>\
+           <div class=\"field\"><label for=\"step-up-code\">Código TOTP (opcional, 6 dígitos)</label>\
+             <input id=\"step-up-code\" name=\"code\" type=\"text\" inputmode=\"numeric\" \
+             value=\"\" autocomplete=\"one-time-code\"></div>\
+           <div class=\"field\"><label for=\"step-up-recovery\">Código de recuperação (opcional)</label>\
+             <input id=\"step-up-recovery\" name=\"recovery-code\" type=\"text\" value=\"\" \
+             autocomplete=\"off\"></div>\
+         </div>\
+         <div class=\"button-row\">\
+           <button type=\"submit\" id=\"step-up-submit\" class=\"button button-primary\" \
+           data-action=\"step-up-submit\"{disabled}>Confirmar identidade</button>\
+           <button type=\"button\" id=\"step-up-cancel\" class=\"button button-ghost\" \
+           data-action=\"close-step-up\">Cancelar</button>\
+         </div></form></section></div>"
+    )
+}
+
+fn mfa_management_card(app: &App) -> String {
+    let error = match &app.mfa_error {
+        Some(err) => format!(
+            "<p class=\"banner is-error\" role=\"alert\">{}</p>",
+            escape_html(err)
+        ),
+        None => String::new(),
+    };
+    let notice = match &app.mfa_notice {
+        Some(msg) => format!(
+            "<p class=\"banner is-notice\" role=\"status\">{}</p>",
+            escape_html(msg)
+        ),
+        None => String::new(),
+    };
+    let step_up_notice = match &app.step_up_notice {
+        Some(msg) => format!(
+            "<p class=\"banner is-info\" role=\"status\">{}</p>",
+            escape_html(msg)
+        ),
+        None => String::new(),
+    };
+    let disabled = if app.mfa_busy { " disabled" } else { "" };
+    let challenge_panel = if let Some(challenge) = &app.mfa_enroll_challenge {
+        let secret = if challenge.manual_secret.trim().is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<p class=\"record-meta\"><strong>Segredo manual:</strong></p>\
+                 <code class=\"secret-once\" id=\"mfa-manual-secret\">{}</code>",
+                escape_html(&challenge.manual_secret)
+            )
+        };
+        let uri = if challenge.otpauth_url.trim().is_empty() {
+            String::new()
+        } else {
+            format!(
+                "<p class=\"record-meta\"><strong>URI otpauth:</strong></p>\
+                 <code class=\"secret-once\" id=\"mfa-otpauth-url\">{}</code>",
+                escape_html(&challenge.otpauth_url)
+            )
+        };
+        let qr = match challenge
+            .qr_data_url
+            .as_deref()
+            .and_then(crate::api::sanitize_qr_data_url)
+        {
+            Some(qr) => format!(
+                "<div class=\"credential-qr\"><img src=\"{}\" \
+                 alt=\"QR do autenticador para ativação de MFA\" width=\"220\" height=\"220\"></div>",
+                escape_html(&qr)
+            ),
+            None => String::new(),
+        };
+        let expiry = challenge
+            .expires_label()
+            .map(|l| format!("<p class=\"record-meta\">{}</p>", escape_html(&l)))
+            .unwrap_or_default();
+        let form_name = "mfa-verify";
+        let heading = if challenge.is_rotation {
+            "Confirmar rotação de MFA"
+        } else {
+            "Confirmar ativação de MFA"
+        };
+        format!(
+            "<div class=\"auth-challenge card\">\
+             <h3>{heading}</h3>{secret}{uri}{qr}{expiry}\
+             <form class=\"auth-form\" data-form=\"{form_name}\" novalidate>\
+             <div class=\"form-grid\">\
+               <div class=\"field\"><label for=\"mfa-verify-code\">Código do autenticador (6 dígitos)</label>\
+                 <input id=\"mfa-verify-code\" name=\"code\" type=\"text\" inputmode=\"numeric\" \
+                 value=\"\" autocomplete=\"one-time-code\"></div>\
+             </div>\
+             <div class=\"button-row\">\
+               <button type=\"submit\" id=\"mfa-verify-submit\" class=\"button button-primary\" \
+               data-action=\"mfa-verify-submit\"{disabled}>Confirmar código</button>\
+               <button type=\"button\" class=\"button button-ghost\" \
+               data-action=\"mfa-cancel-challenge\">Cancelar</button>\
+             </div></form></div>"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "<section class=\"card auth-card\" aria-labelledby=\"mfa-manage-title\">\
+         <h2 id=\"mfa-manage-title\">Segundo fator (MFA / TOTP)</h2>\
+         <p class=\"muted\">Ative, confirme, rotacione ou desative o segundo fator da sua conta. \
+         A rotação exige <code>X-Step-Up-Token</code> no escopo <code>account:mfa</code>.</p>\
+         {notice}{error}{step_up_notice}\
+         <div class=\"button-row\">\
+           <button type=\"button\" id=\"mfa-enroll-start\" class=\"button button-primary\" \
+           data-action=\"mfa-enroll\"{disabled}>Ativar MFA</button>\
+           <button type=\"button\" id=\"mfa-step-up\" class=\"button button-secondary\" \
+           data-action=\"open-step-up\" data-value=\"account:mfa\">Reautenticar (account:mfa)</button>\
+           <button type=\"button\" id=\"mfa-rotate-codes\" class=\"button button-ghost\" \
+           data-action=\"mfa-rotate-codes\"{disabled}>Regenerar códigos de recuperação</button>\
+         </div>\
+         {challenge_panel}\
+         <hr class=\"section-divider\">\
+         <h3>Rotacionar segredo TOTP</h3>\
+         <p class=\"muted\">Exige <code>X-Step-Up-Token</code> (<code>account:mfa</code>) e o \
+         segundo fator atual (<code>code</code> ou <code>recoveryCode</code>). A confirmação do \
+         novo segredo é enviada para <code>POST /api/auth/mfa/verify</code>.</p>\
+         <form class=\"auth-form\" data-form=\"mfa-rotate-start\" novalidate>\
+         <div class=\"form-grid\">\
+           <div class=\"field\"><label for=\"mfa-rotate-current-code\">Código TOTP atual (6 dígitos)</label>\
+             <input id=\"mfa-rotate-current-code\" name=\"code\" type=\"text\" inputmode=\"numeric\" \
+             value=\"\" autocomplete=\"one-time-code\"></div>\
+           <div class=\"field\"><label for=\"mfa-rotate-current-recovery\">ou código de recuperação atual</label>\
+             <input id=\"mfa-rotate-current-recovery\" name=\"recovery-code\" type=\"text\" value=\"\" \
+             autocomplete=\"off\"></div>\
+         </div>\
+         <div class=\"button-row\">\
+           <button type=\"submit\" id=\"mfa-rotate-start\" class=\"button button-secondary\" \
+           data-action=\"mfa-rotate-start-submit\"{disabled}>Rotacionar segredo TOTP</button>\
+         </div></form>\
+         <hr class=\"section-divider\">\
+         <h3>Desativar MFA</h3>\
+         <form class=\"auth-form\" data-form=\"mfa-disable\" novalidate>\
+         <div class=\"form-grid\">\
+           <div class=\"field\"><label for=\"mfa-disable-password\">Senha atual</label>\
+             <input id=\"mfa-disable-password\" name=\"password\" type=\"password\" value=\"\" \
+             autocomplete=\"current-password\"></div>\
+           <div class=\"field\"><label for=\"mfa-disable-code\">Código TOTP (opcional)</label>\
+             <input id=\"mfa-disable-code\" name=\"code\" type=\"text\" inputmode=\"numeric\" \
+             value=\"\" autocomplete=\"one-time-code\"></div>\
+           <div class=\"field\"><label for=\"mfa-disable-recovery\">ou código de recuperação</label>\
+             <input id=\"mfa-disable-recovery\" name=\"recovery-code\" type=\"text\" value=\"\" \
+             autocomplete=\"off\"></div>\
+         </div>\
+         <div class=\"button-row\">\
+           <button type=\"submit\" id=\"mfa-disable-submit\" class=\"button button-danger\" \
+           data-action=\"mfa-disable-submit\"{disabled}>Desativar MFA</button>\
+         </div></form></section>"
+    )
+}
+
+fn password_change_card(app: &App) -> String {
+    let error = match &app.password_change_error {
+        Some(err) => format!(
+            "<p class=\"banner is-error\" role=\"alert\">{}</p>",
+            escape_html(err)
+        ),
+        None => String::new(),
+    };
+    let notice = match &app.password_change_notice {
+        Some(msg) => format!(
+            "<p class=\"banner is-notice\" role=\"status\">{}</p>",
+            escape_html(msg)
+        ),
+        None => String::new(),
+    };
+    let disabled = if app.password_change_busy {
+        " disabled"
+    } else {
+        ""
+    };
+    format!(
+        "<section class=\"card auth-card\" aria-labelledby=\"password-change-title\">\
+         <h2 id=\"password-change-title\">Trocar senha</h2>\
+         <p class=\"muted\">Envia <code>POST /api/auth/password/change</code> com \
+         <code>X-CSRF-Token</code>. Os campos de senha nascem vazios, nunca são re-renderizados \
+         e são limpos imediatamente no envio.</p>{notice}{error}\
+         <form class=\"auth-form\" data-form=\"password-change\" novalidate>\
+         <div class=\"form-grid\">\
+           <div class=\"field\"><label for=\"pwd-current\">Senha atual</label>\
+             <input id=\"pwd-current\" name=\"current-password\" type=\"password\" value=\"\" \
+             autocomplete=\"current-password\"></div>\
+           <div class=\"field\"><label for=\"pwd-new\">Nova senha</label>\
+             <input id=\"pwd-new\" name=\"new-password\" type=\"password\" value=\"\" \
+             autocomplete=\"new-password\"></div>\
+         </div>\
+         <div class=\"button-row\">\
+           <button type=\"submit\" id=\"pwd-change-submit\" class=\"button button-primary\" \
+           data-action=\"password-change-submit\"{disabled}>Alterar senha</button>\
+         </div></form></section>"
+    )
+}
+
+fn account_tabs_bar(app: &App) -> String {
+    if !app.is_admin() {
+        return String::new();
+    }
+    let tab_btn = |tab: AccountTab, label: &str| {
+        let active = app.account_tab == tab;
+        format!(
+            "<button type=\"button\" id=\"account-tab-{key}\" class=\"segmented-button{cls}\" \
+             data-action=\"open-account-tab\" data-value=\"{key}\" aria-pressed=\"{active}\">\
+             {label}</button>",
+            key = tab.key(),
+            cls = if active { " is-active" } else { "" },
+            label = escape_html(label),
+        )
+    };
+    format!(
+        "<div class=\"toolbar\"><div class=\"segmented\" role=\"group\" \
+         aria-label=\"Seções da conta e administração\">{a}{b}{c}</div></div>",
+        a = tab_btn(AccountTab::Account, "Conta e MFA"),
+        b = tab_btn(AccountTab::Admin, "Administração"),
+        c = tab_btn(AccountTab::Backups, "Backups"),
     )
 }
 
@@ -2034,8 +2567,21 @@ fn access(app: &App) -> String {
                 escape_html(error)
             ));
         }
-        html.push_str(&session_card(app));
-        html.push_str(&recovery_codes_panel(app));
+        html.push_str(&account_tabs_bar(app));
+        match app.account_tab {
+            AccountTab::Account => {
+                html.push_str(&session_card(app));
+                html.push_str(&recovery_codes_panel(app));
+                html.push_str(&mfa_management_card(app));
+                html.push_str(&password_change_card(app));
+            }
+            AccountTab::Admin => {
+                html.push_str(&administration_sections(app));
+            }
+            AccountTab::Backups => {
+                html.push_str(&backups_sections(app));
+            }
+        }
         return html;
     }
     let status = if !app.auth_checked {
@@ -2185,6 +2731,15 @@ fn credential_form(app: &App) -> String {
          autocomplete=\"off\" spellcheck=\"false\" aria-describedby=\"credential-totp-hint\"></textarea>\
          <p class=\"field-hint\" id=\"credential-totp-hint\">Ex.: otpauth://totp/TJRS?secret=... ou o \
          segredo base32. O valor não é reexibido.</p></div>\
+         <div class=\"field\"><label for=\"credential-qr-file\">Ler imagem QR TOTP (PNG/JPEG/WebP, local no navegador)</label>\
+         <input id=\"credential-qr-file\" name=\"qr-image\" type=\"file\" \
+         accept=\"image/png,image/jpeg,image/webp\" data-file=\"credential-qr-image\">\
+         <div id=\"credential-qr-paste\" class=\"qr-paste-zone\" tabindex=\"0\" \
+         data-paste=\"credential-qr-image\" role=\"region\" aria-label=\"Área para colar imagem QR TOTP\">\
+         Selecione um arquivo acima ou cole aqui (Ctrl+V) uma imagem PNG/JPEG/WebP do QR code. \
+         A leitura usa apenas <code>BarcodeDetector</code> local do navegador (sem dependências externas).</div>\
+         {qr_read_status}\
+         </div>\
          </div>\
          <div class=\"banner is-warning\" role=\"note\"><span><strong>Aviso de segurança.</strong> \
          Certificado, senha e segredo TOTP são enviados por HTTPS ao backend, que é a autoridade do \
@@ -2232,6 +2787,27 @@ fn credential_form(app: &App) -> String {
             Some("Ex.: RS."),
         ),
         pfx_status = escape_html(&pfx_status),
+        qr_read_status = if let Some(err) = &app.credential_qr_error {
+            format!(
+                "<p id=\"credential-qr-status\" class=\"banner is-warning\" role=\"status\">{}</p>",
+                escape_html(err)
+            )
+        } else if let Some(msg) = &app.credential_qr_status {
+            let clear_btn = if app.credential_qr_loaded_kind.is_some() {
+                " <button type=\"button\" class=\"button button-ghost button-small\" \
+                 data-action=\"credential-qr-clear\">Limpar QR em memória</button>"
+            } else {
+                ""
+            };
+            format!(
+                "<p id=\"credential-qr-status\" class=\"field-hint\" role=\"status\">{} {clear_btn}</p>",
+                escape_html(msg)
+            )
+        } else {
+            "<p id=\"credential-qr-status\" class=\"field-hint\" role=\"status\">Nenhuma imagem QR \
+             lida.</p>"
+                .to_string()
+        },
         icon = icon("shield"),
         busy = if app.credential_busy {
             "<span class=\"muted\" role=\"status\" aria-busy=\"true\">Enviando ao cofre…</span>"
@@ -2655,6 +3231,481 @@ fn credentials(app: &App) -> String {
     html
 }
 
+// ---------------------------------------------------------------------------
+// Administração de usuários, convites, papéis e titularidade (admin only)
+// ---------------------------------------------------------------------------
+
+fn administration_sections(app: &App) -> String {
+    let mut html = String::new();
+    if !app.is_admin() {
+        let message = if app.is_authenticated() {
+            "Sua sessão não tem papel administrativo para acessar usuários, convites ou \
+             titularidade. O backend é a autoridade da permissão."
+        } else {
+            "Entre como administrador em Acesso e conta para gerenciar usuários, convites e \
+             titularidade. Nenhuma requisição foi feita."
+        };
+        html.push_str(&format!(
+            "<section class=\"banner is-error\" role=\"alert\"><span><strong>Acesso restrito a \
+             administradores.</strong> {message}</span></section>"
+        ));
+        return html;
+    }
+    if let Some(err) = &app.admin_error {
+        html.push_str(&format!(
+            "<p class=\"banner is-error\" role=\"alert\">{}</p>",
+            escape_html(err)
+        ));
+    }
+    if let Some(msg) = &app.admin_notice {
+        html.push_str(&format!(
+            "<p class=\"banner is-notice\" role=\"status\">{}</p>",
+            escape_html(msg)
+        ));
+    }
+    if let Some(msg) = &app.step_up_notice {
+        html.push_str(&format!(
+            "<p class=\"banner is-info\" role=\"status\">{}</p>",
+            escape_html(msg)
+        ));
+    }
+    if let Some(token) = &app.pending_invite_token {
+        let email = app
+            .pending_invite_email
+            .as_deref()
+            .unwrap_or("destinatário");
+        html.push_str(&format!(
+            "<section class=\"card auth-recovery\" role=\"status\" aria-labelledby=\"invite-token-title\">\
+             <h2 id=\"invite-token-title\">Token de convite (exibição única)</h2>\
+             <p>Convite criado para <strong>{email}</strong>. Copie e entregue este token por canal \
+             seguro; ele não será exibido novamente.</p>\
+             <code class=\"secret-once\" id=\"invite-token-once\">{token}</code>\
+             <button type=\"button\" id=\"dismiss-invite-token\" class=\"button button-secondary\" \
+             data-action=\"dismiss-invite-token\">Já copiei o token</button></section>",
+            email = escape_html(email),
+            token = escape_html(token),
+        ));
+    }
+
+    // Usuários
+    let users_body = match &app.admin_users {
+        RemoteListState::NotLoaded => {
+            "<p class=\"muted\">Lista de usuários ainda não consultada.</p>".to_string()
+        }
+        RemoteListState::Loading => {
+            "<p class=\"muted\" role=\"status\" aria-busy=\"true\">Consultando usuários…</p>"
+                .to_string()
+        }
+        RemoteListState::Unavailable(msg) => format!(
+            "<p class=\"banner is-warning\" role=\"status\"><strong>Usuários indisponíveis neste \
+             servidor.</strong> {}</p>",
+            escape_html(msg)
+        ),
+        RemoteListState::Forbidden(msg) => format!(
+            "<p class=\"banner is-error\" role=\"alert\"><strong>Acesso negado.</strong> {}</p>",
+            escape_html(msg)
+        ),
+        RemoteListState::Error(msg) => format!(
+            "<p class=\"banner is-error\" role=\"alert\"><strong>Erro ao consultar usuários.</strong> \
+             {}</p>",
+            escape_html(msg)
+        ),
+        RemoteListState::Loaded(users) if users.is_empty() => empty_state(
+            "Nenhum usuário listado",
+            "O servidor respondeu com a lista de usuários vazia.",
+        ),
+        RemoteListState::Loaded(users) => {
+            let disabled = if app.admin_busy { " disabled" } else { "" };
+            let rows: String = users
+                .iter()
+                .map(|user| {
+                    let mfa_badge = if user.mfa_enabled {
+                        "<span class=\"badge is-success\">Ativo</span>"
+                    } else {
+                        "<span class=\"badge is-warning\">Inativo</span>"
+                    };
+                    let status_known = ADMIN_USER_STATUSES
+                        .iter()
+                        .any(|s| user.status.eq_ignore_ascii_case(s));
+                    let pending_option = if status_known {
+                        String::new()
+                    } else {
+                        format!(
+                            "<option value=\"\" selected disabled>{}</option>",
+                            escape_html(&user_status_label(&user.status))
+                        )
+                    };
+                    let status_options: String = std::iter::once(pending_option)
+                        .chain(ADMIN_USER_STATUSES.iter().map(|s| {
+                            let selected = if user.status.eq_ignore_ascii_case(s) {
+                                " selected"
+                            } else {
+                                ""
+                            };
+                            format!(
+                                "<option value=\"{s}\"{selected}>{label}</option>",
+                                label = escape_html(&user_status_label(s)),
+                            )
+                        }))
+                        .collect();
+                    let effective_role = user.effective_role();
+                    let role_options: String = ADMIN_ASSIGNABLE_ROLES
+                        .iter()
+                        .map(|r| {
+                            let selected = if effective_role.eq_ignore_ascii_case(r) {
+                                " selected"
+                            } else {
+                                ""
+                            };
+                            format!(
+                                "<option value=\"{r}\"{selected}>{label}</option>",
+                                label = escape_html(&role_display_label(r)),
+                            )
+                        })
+                        .collect();
+                    let controls = if user.is_principal_or_master() {
+                        "<span class=\"muted\">Titular (protegido)</span>".to_string()
+                    } else {
+                        format!(
+                            "<div class=\"inline-controls\">\
+                             <select id=\"user-status-{id}\" data-change=\"admin-user-status\" \
+                             data-id=\"{id}\" aria-label=\"Status de {name}\"{disabled}>{status_options}</select>\
+                             <select id=\"user-role-{id}\" data-change=\"admin-user-role\" \
+                             data-id=\"{id}\" aria-label=\"Papel de {name}\"{disabled}>{role_options}</select>\
+                             </div>",
+                            id = escape_html(&user.id),
+                            name = escape_html(&user.label()),
+                        )
+                    };
+                    format!(
+                        "<tr><td><strong>{name}</strong><br><span class=\"muted\">{username}</span></td>\
+                         <td>{email}</td><td>{role}</td><td>{status}</td><td>{mfa_badge}</td>\
+                         <td>{controls}</td></tr>",
+                        name = escape_html(&user.label()),
+                        username = escape_html(&user.username),
+                        email = escape_html(&user.email),
+                        role = escape_html(&role_display_label(effective_role)),
+                        status = escape_html(&user_status_label(&user.status)),
+                    )
+                })
+                .collect();
+            format!(
+                "<div class=\"table-wrap\" role=\"region\" aria-label=\"Lista de usuários\" tabindex=\"0\">\
+                 <table class=\"data-table\"><thead><tr>\
+                 <th scope=\"col\">Usuário</th><th scope=\"col\">E-mail</th>\
+                 <th scope=\"col\">Papel</th><th scope=\"col\">Status</th>\
+                 <th scope=\"col\">MFA</th><th scope=\"col\">Ações</th>\
+                 </tr></thead><tbody>{rows}</tbody></table></div>"
+            )
+        }
+    };
+    html.push_str(&format!(
+        "<section class=\"card credential-vault\" aria-labelledby=\"admin-users-title\">\
+         <h2 id=\"admin-users-title\">Usuários do escritório</h2>\
+         {users_body}\
+         <div class=\"button-row\"><button type=\"button\" id=\"admin-refresh\" \
+         class=\"button button-secondary\" data-action=\"admin-refresh\">{icon} Atualizar usuários e \
+         convites</button></div></section>",
+        icon = icon("refresh"),
+    ));
+
+    // Convites
+    let invite_role_options: String = ADMIN_ASSIGNABLE_ROLES
+        .iter()
+        .map(|r| {
+            let selected = if app.invite_draft_role == *r {
+                " selected"
+            } else {
+                ""
+            };
+            format!(
+                "<option value=\"{r}\"{selected}>{label}</option>",
+                label = escape_html(&role_display_label(r)),
+            )
+        })
+        .collect();
+    let invites_list = match &app.admin_invites {
+        RemoteListState::NotLoaded => {
+            "<p class=\"muted\">Lista de convites ainda não consultada.</p>".to_string()
+        }
+        RemoteListState::Loading => {
+            "<p class=\"muted\" role=\"status\" aria-busy=\"true\">Consultando convites…</p>"
+                .to_string()
+        }
+        RemoteListState::Unavailable(msg) => format!(
+            "<p class=\"banner is-warning\" role=\"status\"><strong>Convites indisponíveis neste \
+             servidor.</strong> {}</p>",
+            escape_html(msg)
+        ),
+        RemoteListState::Forbidden(msg) => format!(
+            "<p class=\"banner is-error\" role=\"alert\"><strong>Acesso negado.</strong> {}</p>",
+            escape_html(msg)
+        ),
+        RemoteListState::Error(msg) => format!(
+            "<p class=\"banner is-error\" role=\"alert\"><strong>Erro ao consultar convites.</strong> \
+             {}</p>",
+            escape_html(msg)
+        ),
+        RemoteListState::Loaded(invites) if invites.is_empty() => empty_state(
+            "Nenhum convite registrado",
+            "Não há convites pendentes ou recentes no servidor.",
+        ),
+        RemoteListState::Loaded(invites) => {
+            let disabled = if app.admin_busy { " disabled" } else { "" };
+            let rows: String = invites
+                .iter()
+                .map(|inv| {
+                    let revoke = if inv.status.eq_ignore_ascii_case("revoked")
+                        || inv.status.eq_ignore_ascii_case("accepted")
+                    {
+                        String::new()
+                    } else {
+                        format!(
+                            "<button type=\"button\" class=\"button button-danger button-small\" \
+                             data-action=\"admin-invite-revoke\" data-id=\"{id}\"{disabled}>\
+                             Revogar</button>",
+                            id = escape_html(&inv.id),
+                        )
+                    };
+                    format!(
+                        "<li class=\"credential-item\"><div><strong>{email}</strong>\
+                         <span class=\"badge is-info\">{role}</span>\
+                         <span class=\"badge is-neutral\">{status}</span>\
+                         <span class=\"record-meta\">Expira: {expires}</span>{revoke}</div></li>",
+                        email = escape_html(&inv.email),
+                        role = escape_html(&role_display_label(inv.effective_role())),
+                        status = escape_html(&invite_status_label(&inv.status)),
+                        expires = escape_html(if inv.expires_at.trim().is_empty() {
+                            "n/d"
+                        } else {
+                            inv.expires_at.as_str()
+                        }),
+                    )
+                })
+                .collect();
+            format!("<ul class=\"credential-list\">{rows}</ul>")
+        }
+    };
+    let disabled = if app.admin_busy { " disabled" } else { "" };
+    html.push_str(&format!(
+        "<section class=\"card credential-vault\" aria-labelledby=\"admin-invites-title\">\
+         <h2 id=\"admin-invites-title\">Convites</h2>\
+         <form class=\"auth-form\" data-form=\"admin-invite-create\" novalidate>\
+         <div class=\"form-grid\">\
+           <div class=\"field\"><label for=\"invite-email\">E-mail do convidado</label>\
+             <input id=\"invite-email\" name=\"email\" type=\"email\" \
+             data-input=\"invite-email\" value=\"{email}\" autocomplete=\"off\"></div>\
+           <div class=\"field\"><label for=\"invite-role\">Papel inicial</label>\
+             <select id=\"invite-role\" name=\"role\" data-change=\"invite-role\">\
+             {invite_role_options}</select></div>\
+         </div>\
+         <div class=\"button-row\">\
+           <button type=\"submit\" id=\"invite-create-submit\" class=\"button button-primary\" \
+           data-action=\"invite-create-submit\"{disabled}>Criar convite</button>\
+         </div></form>{invites_list}</section>",
+        email = escape_html(&app.invite_draft_email),
+    ));
+
+    // Transferência de titularidade
+    let current_id = app
+        .auth_user
+        .as_ref()
+        .map(|u| u.id.as_str())
+        .unwrap_or_default();
+    let mut target_options = String::from("<option value=\"\">Selecione um usuário…</option>");
+    for user in app.admin_users.items() {
+        if !user.id.is_empty() && user.id != current_id {
+            let selected = if app.ownership_target_select == user.id {
+                " selected"
+            } else {
+                ""
+            };
+            target_options.push_str(&format!(
+                "<option value=\"{id}\"{selected}>{label} ({role})</option>",
+                id = escape_html(&user.id),
+                label = escape_html(&user.label()),
+                role = escape_html(&role_display_label(user.effective_role())),
+            ));
+        }
+    }
+    let confirm_panel = match &app.pending_ownership_target {
+        Some(target_id) => format!(
+            "<div class=\"banner is-warning\" role=\"alert\"><span><strong>Confirmação explícita:</strong> \
+             transferir a titularidade do escritório para <code>{target}</code> exige \
+             <code>X-Step-Up-Token</code> (escopo <code>office:ownership</code>).</span>\
+             <div class=\"banner-actions\">\
+               <button type=\"button\" id=\"ownership-confirm\" class=\"button button-danger button-small\" \
+               data-action=\"ownership-confirm\"{disabled}>Confirmar transferência</button>\
+               <button type=\"button\" class=\"button button-ghost button-small\" \
+               data-action=\"ownership-cancel\">Cancelar</button>\
+             </div></div>",
+            target = escape_html(target_id),
+        ),
+        None => String::new(),
+    };
+    html.push_str(&format!(
+        "<section class=\"card credential-vault\" aria-labelledby=\"ownership-title\">\
+         <h2 id=\"ownership-title\">Transferência de titularidade</h2>\
+         <p class=\"muted\">Ação crítica protegida por <code>X-Step-Up-Token</code> no escopo \
+         <code>office:ownership</code> e confirmação explícita.</p>\
+         <div class=\"form-grid\">\
+           <div class=\"field\"><label for=\"ownership-target\">Novo titular</label>\
+             <select id=\"ownership-target\" name=\"target\" data-change=\"ownership-target\">\
+             {target_options}</select></div>\
+         </div>\
+         <div class=\"button-row\">\
+           <button type=\"button\" id=\"ownership-step-up\" class=\"button button-secondary\" \
+           data-action=\"open-step-up\" data-value=\"office:ownership\">Reautenticar (office:ownership)</button>\
+           <button type=\"button\" id=\"ownership-request\" class=\"button button-danger\" \
+           data-action=\"ownership-request\"{disabled}>Solicitar transferência</button>\
+         </div>{confirm_panel}</section>"
+    ));
+    html
+}
+
+// ---------------------------------------------------------------------------
+// Backups e restauração (admin only)
+// ---------------------------------------------------------------------------
+
+fn backups_sections(app: &App) -> String {
+    let mut html = String::new();
+    if !app.is_admin() {
+        let message = if app.is_authenticated() {
+            "Sua sessão não tem papel administrativo para consultar, criar ou restaurar backups."
+        } else {
+            "Entre como administrador em Acesso e conta para gerenciar backups. Nenhuma requisição \
+             foi feita."
+        };
+        html.push_str(&format!(
+            "<section class=\"banner is-error\" role=\"alert\"><span><strong>Acesso restrito a \
+             administradores.</strong> {message}</span></section>"
+        ));
+        return html;
+    }
+    if let Some(err) = &app.backups_error {
+        html.push_str(&format!(
+            "<p class=\"banner is-error\" role=\"alert\">{}</p>",
+            escape_html(err)
+        ));
+    }
+    if let Some(msg) = &app.backups_notice {
+        html.push_str(&format!(
+            "<p class=\"banner is-notice\" role=\"status\">{}</p>",
+            escape_html(msg)
+        ));
+    }
+    if let Some(msg) = &app.step_up_notice {
+        html.push_str(&format!(
+            "<p class=\"banner is-info\" role=\"status\">{}</p>",
+            escape_html(msg)
+        ));
+    }
+    let disabled = if app.backups_busy { " disabled" } else { "" };
+    let list_html = match &app.backups {
+        RemoteListState::NotLoaded => {
+            "<p class=\"muted\">Lista de backups ainda não consultada.</p>".to_string()
+        }
+        RemoteListState::Loading => {
+            "<p class=\"muted\" role=\"status\" aria-busy=\"true\">Consultando backups…</p>"
+                .to_string()
+        }
+        RemoteListState::Unavailable(msg) => format!(
+            "<p class=\"banner is-warning\" role=\"status\"><strong>Backups indisponíveis neste \
+             servidor.</strong> {}</p>",
+            escape_html(msg)
+        ),
+        RemoteListState::Forbidden(msg) => format!(
+            "<p class=\"banner is-error\" role=\"alert\"><strong>Acesso negado.</strong> {}</p>",
+            escape_html(msg)
+        ),
+        RemoteListState::Error(msg) => format!(
+            "<p class=\"banner is-error\" role=\"alert\"><strong>Erro ao consultar backups.</strong> \
+             {}</p>",
+            escape_html(msg)
+        ),
+        RemoteListState::Loaded(items) if items.is_empty() => empty_state(
+            "Nenhum backup disponível",
+            "Crie um backup para gerar um ponto de restauração.",
+        ),
+        RemoteListState::Loaded(items) => {
+            let rows: String = items
+                .iter()
+                .map(|entry| {
+                    format!(
+                        "<tr><td><code>{name}</code></td><td class=\"tabular\">{size}</td>\
+                         <td>{created}</td><td><button type=\"button\" \
+                         class=\"button button-danger button-small\" \
+                         data-action=\"backup-request-restore\" data-value=\"{name}\"{disabled}>\
+                         Restaurar</button></td></tr>",
+                        name = escape_html(&entry.name),
+                        size = escape_html(&entry.size_label()),
+                        created = escape_html(if entry.created_at.trim().is_empty() {
+                            "n/d"
+                        } else {
+                            entry.created_at.as_str()
+                        }),
+                    )
+                })
+                .collect();
+            format!(
+                "<div class=\"table-wrap\" role=\"region\" aria-label=\"Lista de backups\" tabindex=\"0\">\
+                 <table class=\"data-table\"><thead><tr>\
+                 <th scope=\"col\">Arquivo</th><th scope=\"col\">Tamanho</th>\
+                 <th scope=\"col\">Criado em</th><th scope=\"col\">Ação</th>\
+                 </tr></thead><tbody>{rows}</tbody></table></div>"
+            )
+        }
+    };
+    let restore_panel = match &app.backup_pending_restore {
+        Some(name) => {
+            let checked = if app.backup_restore_confirmed {
+                " checked"
+            } else {
+                ""
+            };
+            let exec_disabled = if app.backups_busy || !app.backup_restore_confirmed {
+                " disabled"
+            } else {
+                ""
+            };
+            format!(
+                "<section class=\"card auth-challenge\" role=\"alert\" \
+                 aria-labelledby=\"backup-restore-title\">\
+                 <h3 id=\"backup-restore-title\">Confirmação dupla de restauração</h3>\
+                 <p>Backup selecionado: <code>{name}</code>. Esta operação exige \
+                 <code>X-CSRF-Token</code> e <code>X-Step-Up-Token</code> (escopo \
+                 <code>backup:restore</code>).</p>\
+                 <label class=\"field-check\"><input type=\"checkbox\" id=\"backup-restore-confirm\" \
+                 data-input=\"backup-restore-confirm\"{checked}> Confirmo que desejo restaurar \
+                 este backup e substituir os dados atuais no servidor.</label>\
+                 <div class=\"button-row\">\
+                   <button type=\"button\" id=\"backup-step-up\" class=\"button button-secondary\" \
+                   data-action=\"open-step-up\" data-value=\"backup:restore\">Reautenticar (backup:restore)</button>\
+                   <button type=\"button\" id=\"backup-restore-execute\" class=\"button button-danger\" \
+                   data-action=\"backup-restore-execute\"{exec_disabled}>Confirmar restauração</button>\
+                   <button type=\"button\" class=\"button button-ghost\" \
+                   data-action=\"backup-restore-cancel\">Cancelar</button>\
+                 </div></section>",
+                name = escape_html(name),
+            )
+        }
+        None => String::new(),
+    };
+    html.push_str(&format!(
+        "<section class=\"card credential-vault\" aria-labelledby=\"backups-title\">\
+         <h2 id=\"backups-title\">Backups no servidor</h2>\
+         <div class=\"button-row\">\
+           <button type=\"button\" id=\"backups-refresh\" class=\"button button-secondary\" \
+           data-action=\"backups-refresh\">{icon} Atualizar lista</button>\
+           <button type=\"button\" id=\"backup-create\" class=\"button button-primary\" \
+           data-action=\"backup-create\"{disabled}>Criar backup</button>\
+         </div>\
+         {list_html}{restore_panel}</section>",
+        icon = icon("refresh"),
+    ));
+    html
+}
+
 fn screen_content(app: &App) -> String {
     match app.screen {
         Screen::Dashboard => dashboard(app),
@@ -2679,24 +3730,37 @@ pub fn render_app(app: &App) -> String {
         ""
     };
     let main_inert = if app.sidebar_open { " inert" } else { "" };
+    let shell_inert = if app.step_up_modal_open { " inert" } else { "" };
+    let mobile_nav_raw = mobile_nav(app);
+    let mobile_nav_html = if app.step_up_modal_open && !mobile_nav_raw.contains(" inert>") {
+        mobile_nav_raw.replacen(
+            "aria-label=\"Navegação rápida\">",
+            "aria-label=\"Navegação rápida\" inert>",
+            1,
+        )
+    } else {
+        mobile_nav_raw
+    };
     format!(
         "<div class=\"atrium-app theme-{theme}\" data-theme=\"{theme_str}\" data-density=\"{density}\">\
         <a class=\"skip-link\" href=\"#appMain\">Pular para o conteúdo principal</a>\
-        <div class=\"app-shell\">{sidebar}{scrim}\
+        <div class=\"app-shell\"{shell_inert}>{sidebar}{scrim}\
         <div class=\"shell-main\"{main_inert}>{topbar}{banners}\
         <main id=\"appMain\" class=\"app-main\" tabindex=\"-1\">{content}</main>\
-        </div></div>{mobile_nav}<div id=\"announcer\" class=\"sr-only\" \
+        </div></div>{mobile_nav}{step_up_modal}<div id=\"announcer\" class=\"sr-only\" \
         aria-live=\"polite\" role=\"status\"></div></div>",
         theme = app.theme.as_str(),
         theme_str = app.theme.as_str(),
         density = if app.density_basic { "basic" } else { "pro" },
         sidebar = sidebar(app),
         scrim = scrim,
+        shell_inert = shell_inert,
         main_inert = main_inert,
         topbar = topbar(app),
         banners = banners(app),
         content = screen_content(app),
-        mobile_nav = mobile_nav(app),
+        mobile_nav = mobile_nav_html,
+        step_up_modal = step_up_modal(app),
     )
 }
 
