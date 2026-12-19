@@ -77,7 +77,7 @@ read -r -s -p "CSRF token: " CSRF && echo
 Os dados ficam cifrados com AES-256-GCM em:
 `<DIR>/data/workspaces/ws-default/judicial-credentials.json` (permissão `0600`, gravação atômica).
 
-Ao enviar `pfxBase64` (ou `--pfx-file` na CLI), o servidor valida imediatamente o envelope PKCS#12 em pure Rust (`atrium-judicial::a1`, teto de 1 MiB e orçamento `PfxBudget`) fora da thread async (`spawn_blocking`):
+Ao enviar `pfxBase64` (ou `--pfx-file` na CLI), o servidor valida imediatamente o envelope PKCS#12 em pure Rust (`atrium-judicial::a1`, suporte DER e BER RFC 7292 incluindo comprimento indefinido `0x80` + terminador `EOC`, `OCTET STRING` construída `0x24` e `[0] IMPLICIT OCTET STRING` construída `0xa0`, teto de 1 MiB e orçamento `PfxBudget`) fora da thread async (`spawn_blocking`):
 - confere a senha, a integridade do PFX, a presença e correspondência matemática da chave privada e do certificado folha, e a vigência (UTC);
 - preenche automaticamente os metadados reais mascarados em `certificate` (`algorithm`, `notBefore`, `notAfter`, `holderMasked`, `issuer`, `fingerprintSha256Masked`, `hasPrivateKey`), ignorando metadados arbitrários enviados pelo cliente;
 - recusa com `400 INVALID_CREDENTIAL` (sem ecoar senha, chave nem PFX) se a senha estiver errada, o arquivo estiver corrompido, sem chave privada ou se o certificado estiver **expirado** ou **ainda não vigente**.
@@ -115,7 +115,23 @@ rm -f "$PFX_TMP"
 unset A1_PASS TOTP_VAL
 ```
 
-Também são aceitos `password`, `totpSecret`, `totpUri` (`otpauthUri`) e `totpCode` (opcional, para validar um código inicial antes de gravar).
+Também são aceitos `password`, `totpSecret`, `totpUri` (`otpauthUri`), `qrAccountIndex` (`0..N-1`, para escolher uma conta compatível de QR `otpauth-migration://` multi-conta) e `totpCode` (opcional, para validar um código inicial antes de gravar).
+
+### Inspecionar QR `otpauth-migration://` multi-conta (sem expor segredos)
+
+Antes de cadastrar uma exportação do autenticador com múltiplas contas, inspecione os índices e a compatibilidade sem exibir `secret`, Base32 ou URI bruta:
+
+```bash
+read -r -s -p "URI otpauth-migration://: " QR_URI && echo
+QR_URI="$QR_URI" jq -n '{qrPayload: env.QR_URI}' \
+  | curl -sS -b "$COOKIES" -X POST "$BASE/api/judicial/credentials/inspect-qr" \
+      -H "Content-Type: application/json" \
+      -H "X-CSRF-Token: $CSRF" \
+      --data-binary @-
+unset QR_URI
+```
+
+Em seguida, envie `qrAccountIndex` no `POST /api/judicial/credentials` (ou `--qr-account-index <INDICE>` na CLI) junto do mesmo payload QR. Índices fora da faixa, contas incompatíveis ou divergência entre `qrPayload` e `otpauthUri` falham fechados com `400 INVALID_QR_ACCOUNT_INDEX`.
 
 ### Listar credenciais (apenas metadados redigidos)
 
@@ -145,6 +161,9 @@ Use com o servidor parado (a CLI adquire `WorkspaceLock` nas escritas e recusa o
 ```bash
 source /tmp/atrium-test-env/env.sh
 
+cargo run -p atrium-cli --locked -- judicial credentials inspect-qr \
+  --qr-payload-file /caminho/privado/otpauth-migration.txt --json
+
 cargo run -p atrium-cli --locked -- judicial credentials add \
   --portal tjrs \
   --label "TJRS Principal" \
@@ -152,10 +171,15 @@ cargo run -p atrium-cli --locked -- judicial credentials add \
   --uf RS \
   --pfx-file /caminho/privado/certificado.pfx \
   --password-file /caminho/privado/senha.txt \
-  --totp-uri-file /caminho/privado/otpauth.txt
+  --qr-payload-file /caminho/privado/otpauth-migration.txt \
+  --qr-account-index 0
 
 cargo run -p atrium-cli --locked -- judicial credentials list
 ```
+
+Para URI única `otpauth://totp/...` (sem exportação multi-conta), use `--totp-uri-file /caminho/privado/otpauth.txt` sem `--qr-account-index` (a flag `--qr-account-index` exige `--qr-payload-file`, `--qr-payload-env` ou `--qr-payload-stdin`).
+
+A CLI também disponibiliza `atrium judicial queue list|enqueue` (fila durável cifrada `collector-queue.enc.json`), `atrium key rotate` (rotação atômica multi-workspace de `ATRIUM_ENCRYPTION_KEY`, com `--dry-run` e rollback) e `atrium user list|unlock|reset-mfa` (recuperação local sob `WorkspaceLock`).
 
 ---
 
@@ -218,6 +242,31 @@ cargo run -p atrium-cli --locked -- judicial diagnose --portal djen --oab 000000
 cargo run -p atrium-cli --locked -- judicial diagnose --portal datajud --cnj 0001234-18.2024.8.21.0001 --json
 ```
 
+### Fila durável de coleta (`POST /api/judicial/jobs`)
+
+Para testar o agendamento persistido por workspace (`collector-queue.enc.json`, AES-256-GCM, `0600`) sem tocar em portais externos, crie um job com `dryRun: true` e execute-o:
+
+```bash
+curl -sS -b "$COOKIES" -X POST "$BASE/api/judicial/jobs" \
+  -H "Content-Type: application/json" \
+  -H "X-CSRF-Token: $CSRF" \
+  -d '{"portal":"tjrs","dryRun":true}'
+
+curl -sS -b "$COOKIES" "$BASE/api/judicial/jobs"
+
+curl -sS -b "$COOKIES" -X POST "$BASE/api/judicial/jobs/<JOB_ID>/run" \
+  -H "Content-Type: application/json" \
+  -H "X-CSRF-Token: $CSRF" \
+  -d '{"dryRun":true}'
+```
+
+Em `dryRun: true`, a fila não reserva lease, não conclui o job nem avança o marcador de janela de captura (`queueMutated: false`, `watermarkAdvanced: false`).
+
+### Resultado de validação real (ambiente isolado) e bloqueio GeoIP
+
+- **Certificado A1 ICP-Brasil + QR TOTP (local, `dryRun: true`):** os decodificadores pure-Rust BER PKCS#12 (RFC 7292 — envelopes com comprimento indefinido `0x80` + terminador `EOC`, `0x24` e `[0] IMPLICIT` `0xa0` em `crates/atrium-judicial/src/a1.rs`) e protobuf `otpauth-migration://` (`crates/atrium-security/src/otpauth_migration.rs`) foram validados em ambiente isolado com certificado A1 ICP-Brasil real e TOTP real no `dryRun: true` local. Nenhum dado pessoal, CPF, número de OAB, senha, segredo Base32, certificado ou caminho de cofre privado é registrado neste repositório.
+- **Bloqueio GeoIP em VPS fora do Brasil:** chamadas ao vivo para TJRS (`eproc1g.tjrs.jus.br`) e DJEN (`comunicaapi.pje.jus.br`) originadas de VPS fora do Brasil retornam bloqueio GeoIP (`403` Cloudflare/CloudFront). A validação ao vivo estritamente somente leitura desses dois portais exige execução a partir de IP brasileiro. O DataJud CNJ responde normalmente.
+
 ### Interpretação honesta dos status
 - `ok`: validação/consulta somente leitura concluída com sucesso;
 - `config_missing`: faltam parâmetros obrigatórios (ex.: `DATAJUD_API_KEY`, CNJ, OAB/UF, credencial ausente ou credencial sem PFX para mTLS);
@@ -231,8 +280,16 @@ cargo run -p atrium-cli --locked -- judicial diagnose --portal datajud --cnj 000
 
 ## 5. Conferir a trilha de auditoria sem segredos
 
+Via arquivo local:
+
 ```bash
 cat /tmp/atrium-test-env/data/workspaces/ws-default/judicial-credentials-audit.jsonl
+```
+
+Via HTTP administrativo (resposta com `Cache-Control: no-store`, leitura anti-symlink limitada a 2 MiB e filtros estritos `limit` `1..=200`, `credentialId` e `action`):
+
+```bash
+curl -sS -b "$COOKIES" "$BASE/api/judicial/credentials/audit?limit=50"
 ```
 
 Cada linha registra apenas `action`, `actor`, `credentialId` (quando aplicável), `portal`, `label` (quando aplicável), `outcome` e `timestamp`. Nenhum valor secreto é gravado.
