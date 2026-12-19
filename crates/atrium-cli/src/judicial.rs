@@ -1,31 +1,49 @@
-//! Subcomandos `atrium judicial` (cofre de credenciais e diagnóstico somente
-//! leitura dos coletores).
+//! Subcomandos `atrium judicial` (cofre de credenciais, fila durável de coleta e
+//! diagnóstico somente leitura dos coletores).
 //!
-//! Reutiliza diretamente [`atrium_server::JudicialVaultService`] e
-//! [`atrium_server::run_collector_diagnose`], adquirindo [`WorkspaceLock`] em
-//! toda mutação do cofre e exigindo `ATRIUM_ENCRYPTION_KEY`. Nenhum segredo é
-//! aceito em argumentos da linha de comando nem impresso em stdout/stderr.
+//! Reutiliza diretamente [`atrium_server::JudicialVaultService`],
+//! [`atrium_server::run_collector_diagnose`] e
+//! [`atrium_security::parse_otpauth_migration_uri`], adquirindo
+//! [`WorkspaceLock`] em toda mutação do cofre e exigindo
+//! `ATRIUM_ENCRYPTION_KEY` quando necessário. Nenhum segredo é aceito em
+//! argumentos da linha de comando nem impresso em stdout/stderr.
 
-use std::fs;
-use std::io::{self, IsTerminal, Read, Write};
+use std::fs::File;
+use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::sync::Arc;
 
+use atrium_security::{
+    constant_time_eq_str, parse_otpauth_migration_uri, select_migration_entry_by_index,
+    SecretString, TotpCredential,
+};
 use atrium_server::{
     default_data_dir, encryption_key_from_env, mask_oab, run_collector_diagnose, CollectorRuntime,
-    DiagnoseRequest, EncryptionKey, JudicialVaultService, SystemClock, UpsertCredentialInput,
-    VaultError, WorkspaceLock, DEFAULT_WORKSPACE_ID,
+    DiagnoseRequest, JudicialVaultService, SystemClock, UpsertCredentialInput, VaultError,
+    DEFAULT_WORKSPACE_ID,
 };
 use clap::{Args, Subcommand};
+use serde_json::{json, Value};
+
+use crate::common::{
+    acquire_lock_creating, print_json, read_secret_stdin_limited, reject_data_dir_symlink,
+    require_key, resolve_optional_secret, warn_if_loose_permissions_meta, MAX_QR_INPUT_BYTES,
+    MAX_SECRET_FILE_BYTES,
+};
+use crate::queue;
 
 const MAX_PFX_FILE_BYTES: u64 = 1024 * 1024;
-const MAX_SECRET_FILE_BYTES: u64 = 8 * 1024;
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum JudicialCommands {
     #[command(about = "Gerencia credenciais judiciais no cofre cifrado", subcommand)]
     Credentials(CredentialsCommands),
+    #[command(
+        about = "Inspeciona e enfileira jobs na fila durável cifrada de coletores",
+        subcommand
+    )]
+    Queue(queue::QueueCommands),
     #[command(about = "Executa diagnóstico estritamente somente leitura de um coletor")]
     Diagnose(Box<DiagnoseArgs>),
 }
@@ -34,12 +52,40 @@ pub(crate) enum JudicialCommands {
 pub(crate) enum CredentialsCommands {
     #[command(about = "Lista somente metadados redigidos das credenciais")]
     List(CredentialsListArgs),
+    #[command(about = "Inspeciona contas de um QR otpauth-migration:// sem expor segredos")]
+    InspectQr(CredentialsInspectQrArgs),
     #[command(about = "Cadastra ou atualiza credencial judicial (sem ecoar segredos)")]
     Add(Box<CredentialsAddArgs>),
     #[command(about = "Remove/revoga uma credencial judicial do cofre")]
     Remove(CredentialsRemoveArgs),
     #[command(about = "Verifica um código TOTP contra o cofre com anti-replay")]
     VerifyTotp(CredentialsVerifyTotpArgs),
+}
+
+#[derive(Debug, Args)]
+pub(crate) struct CredentialsInspectQrArgs {
+    #[arg(
+        long,
+        value_name = "ARQUIVO",
+        conflicts_with_all = ["qr_payload_env", "qr_payload_stdin"],
+        help = "Lê a URI otpauth-migration:// a partir de arquivo"
+    )]
+    qr_payload_file: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "VAR",
+        conflicts_with_all = ["qr_payload_file", "qr_payload_stdin"],
+        help = "Lê a URI otpauth-migration:// de uma variável de ambiente"
+    )]
+    qr_payload_env: Option<String>,
+    #[arg(
+        long,
+        conflicts_with_all = ["qr_payload_file", "qr_payload_env"],
+        help = "Lê a URI otpauth-migration:// da entrada padrão (stdin)"
+    )]
+    qr_payload_stdin: bool,
+    #[arg(long, help = "Emite a saída em JSON (sem segredos)")]
+    json: bool,
 }
 
 #[derive(Debug, Args)]
@@ -178,6 +224,12 @@ pub(crate) struct CredentialsAddArgs {
         help = "Lê o payload de QR da entrada padrão (stdin)"
     )]
     qr_payload_stdin: bool,
+    #[arg(
+        long,
+        value_name = "INDICE",
+        help = "Índice (0..N-1) da conta a importar de um QR otpauth-migration:// com múltiplas contas"
+    )]
+    qr_account_index: Option<usize>,
     #[arg(
         long,
         value_name = "ARQUIVO",
@@ -344,185 +396,114 @@ pub(crate) struct DiagnoseArgs {
 pub(crate) fn run(command: JudicialCommands) -> ExitCode {
     match command {
         JudicialCommands::Credentials(CredentialsCommands::List(args)) => run_list(args),
+        JudicialCommands::Credentials(CredentialsCommands::InspectQr(args)) => run_inspect_qr(args),
         JudicialCommands::Credentials(CredentialsCommands::Add(args)) => run_add(*args),
         JudicialCommands::Credentials(CredentialsCommands::Remove(args)) => run_remove(args),
         JudicialCommands::Credentials(CredentialsCommands::VerifyTotp(args)) => {
             run_verify_totp(args)
         }
+        JudicialCommands::Queue(command) => queue::run(command),
         JudicialCommands::Diagnose(args) => run_diagnose(*args),
     }
 }
 
-fn require_key(operation: &str) -> Result<EncryptionKey, ExitCode> {
-    match encryption_key_from_env() {
-        Ok(Some(key)) => Ok(key),
+fn run_inspect_qr(args: CredentialsInspectQrArgs) -> ExitCode {
+    let mut stdin_used = false;
+    let use_stdin =
+        args.qr_payload_stdin || (args.qr_payload_file.is_none() && args.qr_payload_env.is_none());
+    let payload = match resolve_optional_secret(
+        args.qr_payload_file.as_deref(),
+        args.qr_payload_env.as_deref(),
+        use_stdin,
+        "URI otpauth-migration://offline?data=...: ",
+        "payload de QR",
+        &mut stdin_used,
+        MAX_QR_INPUT_BYTES,
+    ) {
+        Ok(Some(value)) => value,
         Ok(None) => {
             eprintln!(
-                "[falha] ATRIUM_ENCRYPTION_KEY ausente; defina uma chave de 32 bytes em \
-                 base64/base64url/hexadecimal para {operation}."
+                "[falha] Informe a URI otpauth-migration:// via --qr-payload-file, --qr-payload-env ou --qr-payload-stdin."
             );
-            Err(ExitCode::from(1))
+            return ExitCode::from(1);
         }
+        Err(message) => {
+            eprintln!("[falha] {message}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let entries = match parse_otpauth_migration_uri(payload.expose_secret()) {
+        Ok(entries) => entries,
         Err(error) => {
             eprintln!("[falha] {error}");
-            Err(ExitCode::from(1))
+            return ExitCode::from(1);
         }
-    }
-}
+    };
 
-fn acquire_lock(data_dir: &Path) -> Result<WorkspaceLock, ExitCode> {
-    if let Err(error) = fs::create_dir_all(data_dir) {
-        eprintln!("[falha] Não foi possível criar o diretório de dados: {error}");
-        return Err(ExitCode::from(1));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Err(error) = fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700)) {
-            eprintln!(
-                "[falha] Não foi possível ajustar permissão 0700 no diretório de dados: {error}"
-            );
-            return Err(ExitCode::from(1));
-        }
-    }
-    match WorkspaceLock::acquire(data_dir) {
-        Ok(lock) => Ok(lock),
-        Err(error) => {
-            let text = error.to_string();
-            if let Some(pid) = extract_locked_pid(&error) {
-                eprintln!("[ATRIUM_INSTANCE_LOCKED] pid={pid}");
-            }
-            eprintln!("[falha] {text}");
-            Err(ExitCode::from(1))
-        }
-    }
-}
-
-fn extract_locked_pid(error: &impl std::fmt::Debug) -> Option<i64> {
-    let text = format!("{error:?}");
-    let marker = "holder_pid: ";
-    let start = text.find(marker)? + marker.len();
-    let digits: String = text[start..]
-        .chars()
-        .take_while(|ch| ch.is_ascii_digit() || *ch == '-')
-        .collect();
-    digits.parse::<i64>().ok()
-}
-
-fn warn_if_loose_permissions(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::metadata(path) {
-            if (meta.permissions().mode() & 0o077) != 0 {
-                eprintln!(
-                    "[aviso] O arquivo '{}' permite acesso a grupo/outros; recomende chmod 600.",
-                    path.display()
-                );
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-}
-
-fn read_secret_file(path: &Path, field: &str) -> Result<String, String> {
-    let meta = fs::metadata(path)
-        .map_err(|_| format!("Não foi possível acessar o arquivo de {field}."))?;
-    if !meta.is_file() {
-        return Err(format!(
-            "O caminho informado para {field} não é um arquivo."
-        ));
-    }
-    if meta.len() > MAX_SECRET_FILE_BYTES {
-        return Err(format!("O arquivo de {field} excede o limite de tamanho."));
-    }
-    warn_if_loose_permissions(path);
-    let content = fs::read_to_string(path)
-        .map_err(|_| format!("Não foi possível ler o arquivo de {field}."))?;
-    Ok(content.trim_end_matches(['\r', '\n']).to_string())
-}
-
-fn read_secret_env(var_name: &str, field: &str) -> Result<String, String> {
-    let trimmed = var_name.trim();
-    if trimmed.is_empty() {
-        return Err(format!("Nome de variável vazio para {field}."));
-    }
-    std::env::var(trimmed)
-        .map_err(|_| format!("Variável de ambiente '{trimmed}' ausente para {field}."))
-}
-
-#[cfg(unix)]
-struct EchoGuard {
-    active: bool,
-}
-
-#[cfg(unix)]
-impl EchoGuard {
-    fn disable_echo() -> Self {
-        let status = Command::new("stty").arg("-echo").status();
-        Self {
-            active: status.is_ok_and(|exit| exit.success()),
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for EchoGuard {
-    fn drop(&mut self) {
-        if self.active {
-            let _ = Command::new("stty").arg("echo").status();
-        }
-    }
-}
-
-fn read_secret_stdin(prompt: &str) -> Result<String, String> {
-    let stdin = io::stdin();
-    let is_tty = stdin.is_terminal();
-    let mut line = String::new();
-    if is_tty {
-        let mut stderr = io::stderr();
-        let _ = write!(stderr, "{prompt}");
-        let _ = stderr.flush();
-        #[cfg(unix)]
-        let _guard = EchoGuard::disable_echo();
-        let read_result = stdin.read_line(&mut line);
-        let _ = writeln!(stderr);
-        read_result.map_err(|_| "Falha ao ler segredo da entrada padrão.".to_string())?;
+    if args.json {
+        let accounts: Vec<Value> = entries
+            .iter()
+            .map(|entry| {
+                json!({
+                    "index": entry.index(),
+                    "issuer": entry.resolved_issuer(),
+                    "accountMasked": entry.masked_name(),
+                    "algorithm": entry.algorithm().as_str(),
+                    "digits": entry.digits().as_u32(),
+                    "otpType": entry.otp_type().as_str(),
+                    "totpCompatible": entry.is_totp_compatible(),
+                })
+            })
+            .collect();
+        print_json(&json!({
+            "ok": true,
+            "count": accounts.len(),
+            "accounts": accounts,
+        }));
+    } else if entries.is_empty() {
+        println!("Nenhuma conta encontrada no QR de migração.");
     } else {
-        let mut limited = stdin.take(MAX_SECRET_FILE_BYTES + 1);
-        limited
-            .read_to_string(&mut line)
-            .map_err(|_| "Falha ao ler segredo da entrada padrão.".to_string())?;
-        if line.len() as u64 > MAX_SECRET_FILE_BYTES {
-            return Err("Conteúdo recebido pela entrada padrão excede o limite.".to_string());
+        println!("Contas encontradas no QR de migração: {}", entries.len());
+        for entry in entries {
+            println!(
+                "[{}] emissor={}  conta={}  algoritmo={}  digitos={}  tipo={}  compativel_totp={}",
+                entry.index(),
+                entry.resolved_issuer().unwrap_or("(ausente)"),
+                entry.masked_name(),
+                entry.algorithm().as_str(),
+                entry.digits().as_u32(),
+                entry.otp_type().as_str(),
+                if entry.is_totp_compatible() {
+                    "sim"
+                } else {
+                    "nao"
+                },
+            );
         }
     }
-    Ok(line.trim_end_matches(['\r', '\n']).to_string())
+    ExitCode::SUCCESS
 }
 
-fn resolve_optional_secret(
-    file: Option<&Path>,
-    env_var: Option<&str>,
-    use_stdin: bool,
-    prompt: &str,
-    field: &str,
-    stdin_used: &mut bool,
-) -> Result<Option<String>, String> {
-    if let Some(path) = file {
-        return read_secret_file(path, field).map(Some);
+fn starts_with_migration_scheme(raw: &str) -> bool {
+    let prefix = "otpauth-migration://";
+    raw.trim()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn select_migration_totp_uri(qr_payload: &str, index: usize) -> Result<TotpCredential, String> {
+    if !starts_with_migration_scheme(qr_payload) {
+        return Err(
+            "--qr-account-index exige um payload no formato otpauth-migration://.".to_string(),
+        );
     }
-    if let Some(var) = env_var {
-        return read_secret_env(var, field).map(Some);
-    }
-    if use_stdin {
-        if *stdin_used {
-            return Err("Apenas um segredo pode ser lido via stdin por execução.".to_string());
-        }
-        *stdin_used = true;
-        return read_secret_stdin(prompt).map(Some);
-    }
-    Ok(None)
+    let entries = parse_otpauth_migration_uri(qr_payload).map_err(|error| error.to_string())?;
+    let selected =
+        select_migration_entry_by_index(&entries, index).map_err(|error| error.to_string())?;
+    selected
+        .to_totp_credential()
+        .map_err(|error| error.to_string())
 }
 
 fn encode_base64(bytes: &[u8]) -> String {
@@ -553,8 +534,11 @@ fn encode_base64(bytes: &[u8]) -> String {
 }
 
 fn read_pfx_base64(path: &Path) -> Result<String, String> {
-    let meta =
-        fs::metadata(path).map_err(|_| "Não foi possível acessar o arquivo PFX.".to_string())?;
+    let file =
+        File::open(path).map_err(|_| "Não foi possível acessar o arquivo PFX.".to_string())?;
+    let meta = file
+        .metadata()
+        .map_err(|_| "Não foi possível inspecionar o arquivo PFX.".to_string())?;
     if !meta.is_file() {
         return Err("O caminho informado para --pfx-file não é um arquivo.".to_string());
     }
@@ -564,8 +548,14 @@ fn read_pfx_base64(path: &Path) -> Result<String, String> {
     if meta.len() > MAX_PFX_FILE_BYTES {
         return Err("O arquivo PFX excede o limite de 1 MiB.".to_string());
     }
-    warn_if_loose_permissions(path);
-    let bytes = fs::read(path).map_err(|_| "Não foi possível ler o arquivo PFX.".to_string())?;
+    warn_if_loose_permissions_meta(path, &meta);
+    let mut bytes = Vec::new();
+    file.take(MAX_PFX_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Não foi possível ler o arquivo PFX.".to_string())?;
+    if bytes.len() as u64 > MAX_PFX_FILE_BYTES {
+        return Err("O arquivo PFX excede o limite de 1 MiB.".to_string());
+    }
     Ok(encode_base64(&bytes))
 }
 
@@ -573,14 +563,11 @@ fn print_vault_error(prefix: &str, error: &VaultError) {
     eprintln!("[falha] {prefix}: {error}");
 }
 
-fn print_json(value: &serde_json::Value) {
-    if let Ok(text) = serde_json::to_string_pretty(value) {
-        println!("{text}");
-    }
-}
-
 fn run_list(args: CredentialsListArgs) -> ExitCode {
     let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    if let Err(code) = reject_data_dir_symlink(&data_dir) {
+        return code;
+    }
     let key = match require_key("listar credenciais judiciais") {
         Ok(key) => key,
         Err(code) => return code,
@@ -638,7 +625,7 @@ fn run_add(args: CredentialsAddArgs) -> ExitCode {
         Ok(key) => key,
         Err(code) => return code,
     };
-    let _lock = match acquire_lock(&data_dir) {
+    let _lock = match acquire_lock_creating(&data_dir) {
         Ok(lock) => lock,
         Err(code) => return code,
     };
@@ -662,6 +649,7 @@ fn run_add(args: CredentialsAddArgs) -> ExitCode {
         "Senha do certificado A1: ",
         "senha do certificado",
         &mut stdin_used,
+        MAX_SECRET_FILE_BYTES,
     ) {
         Ok(value) => value,
         Err(message) => {
@@ -670,7 +658,10 @@ fn run_add(args: CredentialsAddArgs) -> ExitCode {
         }
     };
     if pfx_base64.is_some() && certificate_password.is_none() && io::stdin().is_terminal() {
-        match read_secret_stdin("Senha do certificado A1 (vazia se sem senha): ") {
+        match read_secret_stdin_limited(
+            "Senha do certificado A1 (vazia se sem senha): ",
+            MAX_SECRET_FILE_BYTES,
+        ) {
             Ok(value) => certificate_password = Some(value),
             Err(message) => {
                 eprintln!("[falha] {message}");
@@ -686,6 +677,7 @@ fn run_add(args: CredentialsAddArgs) -> ExitCode {
         "Segredo TOTP (base32): ",
         "segredo TOTP",
         &mut stdin_used,
+        MAX_SECRET_FILE_BYTES,
     ) {
         Ok(value) => value,
         Err(message) => {
@@ -693,13 +685,14 @@ fn run_add(args: CredentialsAddArgs) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let totp_uri = match resolve_optional_secret(
+    let mut totp_uri = match resolve_optional_secret(
         args.totp_uri_file.as_deref(),
         args.totp_uri_env.as_deref(),
         args.totp_uri_stdin,
         "URI otpauth://totp/...: ",
         "URI otpauth",
         &mut stdin_used,
+        MAX_SECRET_FILE_BYTES,
     ) {
         Ok(value) => value,
         Err(message) => {
@@ -707,13 +700,14 @@ fn run_add(args: CredentialsAddArgs) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let qr_payload = match resolve_optional_secret(
+    let mut qr_payload = match resolve_optional_secret(
         args.qr_payload_file.as_deref(),
         args.qr_payload_env.as_deref(),
         args.qr_payload_stdin,
         "Payload do QR Code: ",
         "payload de QR",
         &mut stdin_used,
+        MAX_QR_INPUT_BYTES,
     ) {
         Ok(value) => value,
         Err(message) => {
@@ -728,6 +722,7 @@ fn run_add(args: CredentialsAddArgs) -> ExitCode {
         "Código TOTP inicial (6 dígitos): ",
         "código TOTP",
         &mut stdin_used,
+        MAX_SECRET_FILE_BYTES,
     ) {
         Ok(value) => value,
         Err(message) => {
@@ -735,6 +730,57 @@ fn run_add(args: CredentialsAddArgs) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+
+    if let Some(account_index) = args.qr_account_index {
+        let Some(raw_qr) = qr_payload.take() else {
+            eprintln!(
+                "[falha] --qr-account-index exige --qr-payload-file, --qr-payload-env ou --qr-payload-stdin."
+            );
+            return ExitCode::from(1);
+        };
+        let selected = match select_migration_totp_uri(raw_qr.expose_secret(), account_index) {
+            Ok(cred) => cred,
+            Err(message) => {
+                eprintln!("[falha] {message}");
+                return ExitCode::from(1);
+            }
+        };
+        if let Some(ref existing_uri) = totp_uri {
+            let parsed_existing =
+                match TotpCredential::from_otpauth_uri(existing_uri.expose_secret()) {
+                    Ok(cred) => cred,
+                    Err(error) => {
+                        eprintln!("[falha] {error}");
+                        return ExitCode::from(1);
+                    }
+                };
+            if !constant_time_eq_str(parsed_existing.secret_base32(), selected.secret_base32()) {
+                eprintln!("[falha] URI otpauth informada diverge da conta selecionada no QR.");
+                return ExitCode::from(1);
+            }
+        } else if let Some(uri) = selected.otpauth_uri() {
+            totp_uri = Some(uri.clone());
+        } else {
+            totp_uri = None;
+            if let Some(ref existing_secret) = totp_secret {
+                let parsed_existing =
+                    match TotpCredential::from_secret(existing_secret.expose_secret()) {
+                        Ok(cred) => cred,
+                        Err(error) => {
+                            eprintln!("[falha] {error}");
+                            return ExitCode::from(1);
+                        }
+                    };
+                if !constant_time_eq_str(parsed_existing.secret_base32(), selected.secret_base32())
+                {
+                    eprintln!("[falha] Segredo TOTP informado diverge da conta selecionada no QR.");
+                    return ExitCode::from(1);
+                }
+            } else {
+                qr_payload = Some(SecretString::new(selected.secret_base32().to_string()));
+            }
+        }
+    }
 
     let input = UpsertCredentialInput {
         id: args.id,
@@ -750,11 +796,11 @@ fn run_add(args: CredentialsAddArgs) -> ExitCode {
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
             .map(str::to_string),
-        certificate_password,
-        totp_secret,
-        totp_uri,
-        qr_payload,
-        totp_code,
+        certificate_password: certificate_password.map(|s| s.expose_secret().to_string()),
+        totp_secret: totp_secret.map(|s| s.expose_secret().to_string()),
+        totp_uri: totp_uri.map(|s| s.expose_secret().to_string()),
+        qr_payload: qr_payload.map(|s| s.expose_secret().to_string()),
+        totp_code: totp_code.map(|s| s.expose_secret().to_string()),
         metadata: None,
     };
 
@@ -806,7 +852,7 @@ fn run_remove(args: CredentialsRemoveArgs) -> ExitCode {
         Ok(key) => key,
         Err(code) => return code,
     };
-    let _lock = match acquire_lock(&data_dir) {
+    let _lock = match acquire_lock_creating(&data_dir) {
         Ok(lock) => lock,
         Err(code) => return code,
     };
@@ -837,7 +883,7 @@ fn run_verify_totp(args: CredentialsVerifyTotpArgs) -> ExitCode {
         Ok(key) => key,
         Err(code) => return code,
     };
-    let _lock = match acquire_lock(&data_dir) {
+    let _lock = match acquire_lock_creating(&data_dir) {
         Ok(lock) => lock,
         Err(code) => return code,
     };
@@ -849,6 +895,7 @@ fn run_verify_totp(args: CredentialsVerifyTotpArgs) -> ExitCode {
         "Código TOTP (6 dígitos): ",
         "código TOTP",
         &mut stdin_used,
+        MAX_SECRET_FILE_BYTES,
     ) {
         Ok(Some(value)) => value,
         Ok(None) => {
@@ -861,7 +908,12 @@ fn run_verify_totp(args: CredentialsVerifyTotpArgs) -> ExitCode {
         }
     };
     let service = JudicialVaultService::new(&data_dir, key, Arc::new(SystemClock));
-    match service.verify_totp(&args.workspace, &args.id, &code, "atrium-cli") {
+    match service.verify_totp(
+        &args.workspace,
+        &args.id,
+        code.expose_secret(),
+        "atrium-cli",
+    ) {
         Ok(valid) => {
             if args.json {
                 print_json(&serde_json::json!({ "valid": valid }));
@@ -907,6 +959,7 @@ fn run_diagnose(args: DiagnoseArgs) -> ExitCode {
         "Chave de acesso do processo: ",
         "chave de acesso",
         &mut stdin_used,
+        MAX_SECRET_FILE_BYTES,
     ) {
         Ok(value) => value,
         Err(message) => {
@@ -921,6 +974,7 @@ fn run_diagnose(args: DiagnoseArgs) -> ExitCode {
         "Código TOTP (6 dígitos): ",
         "código TOTP",
         &mut stdin_used,
+        MAX_SECRET_FILE_BYTES,
     ) {
         Ok(value) => value,
         Err(message) => {
@@ -939,8 +993,8 @@ fn run_diagnose(args: DiagnoseArgs) -> ExitCode {
         oab_number: args.oab,
         oab_uf: args.uf,
         cnj: args.cnj,
-        access_key,
-        totp_code,
+        access_key: access_key.map(|s| s.expose_secret().to_string()),
+        totp_code: totp_code.map(|s| s.expose_secret().to_string()),
         dry_run: args.dry_run,
     };
     let outcome =

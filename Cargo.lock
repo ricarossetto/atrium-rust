@@ -227,7 +227,9 @@ dependencies = [
 name = "atrium-cli"
 version = "0.1.0"
 dependencies = [
+ "atrium-security",
  "atrium-server",
+ "atrium-storage",
  "clap",
  "serde_json",
  "tempfile",
