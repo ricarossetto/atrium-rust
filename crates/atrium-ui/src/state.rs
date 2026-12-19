@@ -942,6 +942,17 @@ impl Default for JudicialJobDraft {
     }
 }
 
+/// Classificação de urgência de tarefa relativa a `App::today_iso`.
+/// Usada para manter vencidas e "vence hoje" sempre no topo (desktop e celular).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TaskUrgency {
+    Overdue = 0,
+    DueToday = 1,
+    Upcoming = 2,
+    NoDueDate = 3,
+    Closed = 4,
+}
+
 /// Estado completo da aplicação (único store da UI).
 ///
 /// `Debug` é redigido para os segredos de sessão (CSRF, códigos de recuperação
@@ -951,6 +962,7 @@ pub struct App {
     pub screen: Screen,
     pub theme: Theme,
     pub density_basic: bool,
+    pub today_iso: String,
     pub data: DemoData,
     pub source: DataSource,
     pub load: LoadState,
@@ -1138,6 +1150,7 @@ impl Default for App {
             screen: Screen::Dashboard,
             theme: Theme::Light,
             density_basic: true,
+            today_iso: "2026-06-18".to_string(),
             data: demo_data(),
             source: DataSource::Demo,
             load: LoadState::DemoReady,
@@ -2088,15 +2101,57 @@ impl App {
         visible
     }
 
+    /// Classifica a urgência da tarefa comparando `due_on` (AAAA-MM-DD) com `self.today_iso`.
+    pub fn task_urgency(&self, task: &Task) -> TaskUrgency {
+        if !task.is_open() {
+            return TaskUrgency::Closed;
+        }
+        let due = task.due_on.trim();
+        let today = self.today_iso.trim();
+        if due.len() < 10 || today.len() < 10 {
+            return TaskUrgency::NoDueDate;
+        }
+        let due_day = &due[..10];
+        let today_day = &today[..10];
+        if due_day < today_day {
+            TaskUrgency::Overdue
+        } else if due_day == today_day {
+            TaskUrgency::DueToday
+        } else {
+            TaskUrgency::Upcoming
+        }
+    }
+
     pub fn filtered_tasks(&self) -> Vec<&Task> {
         let query = normalize_query(&self.task_query);
-        self.data
+        let mut tasks: Vec<&Task> = self
+            .data
             .tasks
             .iter()
             .filter(|item| {
                 matches_query(&item.title, &query) || matches_query(&item.client, &query)
             })
-            .collect()
+            .collect();
+        tasks.sort_by(|a, b| {
+            let ua = self.task_urgency(a);
+            let ub = self.task_urgency(b);
+            let pa = match a.priority {
+                Priority::High => 0u8,
+                Priority::Normal => 1u8,
+                Priority::Low => 2u8,
+            };
+            let pb = match b.priority {
+                Priority::High => 0u8,
+                Priority::Normal => 1u8,
+                Priority::Low => 2u8,
+            };
+            ua.cmp(&ub)
+                .then_with(|| a.due_on.trim().cmp(b.due_on.trim()))
+                .then_with(|| b.fatal.cmp(&a.fatal))
+                .then_with(|| pa.cmp(&pb))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        tasks
     }
 
     pub fn tasks_by_status(&self, status: TaskStatus) -> Vec<&Task> {

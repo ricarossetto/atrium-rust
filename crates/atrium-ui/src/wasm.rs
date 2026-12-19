@@ -162,9 +162,9 @@ fn apply_document_chrome(doc: &Document) {
         .flatten()
     {
         let color = if theme == "light" {
-            "#F3F4F2"
+            "#F5F5F7"
         } else {
-            "#111315"
+            "#101014"
         };
         let _ = meta.set_attribute("content", color);
     }
@@ -4947,14 +4947,26 @@ async fn decode_qr_image_blob(blob: web_sys::Blob) -> bool {
     }
 }
 
+fn current_local_iso_date() -> String {
+    let now = js_sys::Date::new_0();
+    format!(
+        "{:04}-{:02}-{:02}",
+        now.get_full_year(),
+        now.get_month() + 1,
+        now.get_date()
+    )
+}
+
 /// Ponto de entrada chamado pelo carregador wasm-bindgen ao iniciar a página.
 #[wasm_bindgen(start)]
 pub fn start() -> Result<(), JsValue> {
     let doc = document().ok_or_else(|| JsValue::from_str("documento indisponível"))?;
     let theme = Theme::from_str_or_light(read_theme_preference().as_deref());
     let initial_link = read_location_search().and_then(|s| parse_deep_link(&s));
+    let today_iso = current_local_iso_date();
     with_app(|app| {
         app.theme = theme;
+        app.today_iso = today_iso;
         if let Some(link) = initial_link {
             app.set_pending_deep_link(Some(link));
         }
