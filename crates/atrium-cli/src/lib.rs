@@ -2,7 +2,11 @@
 //! inicialização do servidor). Usa a biblioteca `atrium-server` sem duplicar
 //! regras de rede, sessão ou persistência.
 
+mod common;
 mod judicial;
+mod key;
+mod queue;
+mod user;
 
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
@@ -60,8 +64,15 @@ enum Commands {
     State(StateCommands),
     #[command(about = "Backups cifrados .atrium-backup", subcommand)]
     Backup(BackupCommands),
+    #[command(about = "Rotação segura da chave AES-256-GCM", subcommand)]
+    Key(key::KeyCommands),
     #[command(
-        about = "Cofre judicial e diagnóstico somente leitura de coletores",
+        about = "Inspeção e recuperação local de contas de usuário",
+        subcommand
+    )]
+    User(user::UserCommands),
+    #[command(
+        about = "Cofre judicial, fila de coleta e diagnóstico somente leitura",
         subcommand
     )]
     Judicial(judicial::JudicialCommands),
@@ -247,6 +258,8 @@ pub async fn run() -> ExitCode {
         Commands::Backup(BackupCommands::Create(args)) => run_backup_create(args),
         Commands::Backup(BackupCommands::List(args)) => run_backup_list(args),
         Commands::Backup(BackupCommands::Restore(args)) => run_backup_restore(args),
+        Commands::Key(command) => key::run(command),
+        Commands::User(command) => user::run(command),
         Commands::Judicial(command) => judicial::run(command),
     }
 }
