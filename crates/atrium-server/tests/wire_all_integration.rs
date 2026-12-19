@@ -1457,3 +1457,482 @@ async fn new_install_admin_rejeita_segredos_e_campos_proibidos_sem_persistir() {
     .await;
     assert_eq!(ok_save.status, StatusCode::OK, "{}", ok_save.text());
 }
+
+struct SsoServersGuard {
+    child: Child,
+    port_a: u16,
+    port_b: u16,
+    evil_marker: PathBuf,
+}
+
+impl Drop for SsoServersGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn spawn_python_tjrs_sso_servers(
+    ca_cert_pem: &std::path::Path,
+    server_cert_pem: &std::path::Path,
+    server_key_pem: &std::path::Path,
+    expected_totp: &str,
+    evil_marker: PathBuf,
+) -> SsoServersGuard {
+    let script = r#"
+import os, ssl, threading, urllib.parse
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+ca_pem = os.environ["MTLS_CA_PEM"]
+cert_pem = os.environ["MTLS_CERT_PEM"]
+key_pem = os.environ["MTLS_KEY_PEM"]
+expected_totp = os.environ["EXPECTED_TOTP"]
+evil_marker = os.environ["EVIL_MARKER_FILE"]
+
+PORTAL_COOKIE = "PORTAL_COOKIE_SRV_111"
+PORTAL_AUTH = "PORTAL_AUTH_SRV_333"
+SSO_COOKIE = "SSO_COOKIE_SRV_222"
+OIDC_CODE = "SECRET_OIDC_SRV_9988"
+OIDC_STATE = "SECRET_STATE_SRV_7766"
+OIDC_SESS_STATE = "SECRET_SESS_STATE_SRV_5544"
+KC_SESS = "SEC_KC_SESS_3322"
+KC_EXEC = "SEC_KC_EXEC_1100"
+KC_TAB = "SEC_KC_TAB_8899"
+
+ports = {}
+
+def mark_evil(reason):
+    with open(evil_marker, "a", encoding="utf-8") as f:
+        f.write(reason + "\n")
+
+class PortalHandler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+    def do_GET(self):
+        cookie = self.headers.get("Cookie", "")
+        if SSO_COOKIE in cookie:
+            mark_evil("sso_cookie_leaked_to_portal")
+            self.send_response(500)
+            self.end_headers()
+            return
+        if self.path == "/eproc/redir_evil_loopback":
+            self.send_response(302)
+            self.send_header("Location", f"https://127.0.0.1:{ports['c']}/steal")
+            self.end_headers()
+            return
+        if self.path == "/eproc/redir_evil_host":
+            self.send_response(302)
+            self.send_header("Location", "https://evil.example/steal")
+            self.end_headers()
+            return
+        if self.path.startswith("/eproc/externo_controlador.php?acao=processo_consulta_publica_chave/consultar"):
+            self.send_response(302)
+            self.send_header("Location", "https://sso.cloud.pje.jus.br/auth/realms/pje/protocol/openid-connect/auth")
+            self.end_headers()
+            return
+        if self.path == "/eproc/externo_controlador.php?acao=SSO/login":
+            redirect_uri = urllib.parse.quote(
+                f"https://127.0.0.1:{ports['a']}/eproc/externo_controlador.php?acao=SSO/callback",
+                safe="",
+            )
+            loc = (
+                f"https://127.0.0.1:{ports['b']}/auth/realms/pje/protocol/openid-connect/auth"
+                f"?kc_idp_hint=tjrs&client_id=eproc-tjrs-1g&redirect_uri={redirect_uri}"
+                f"&response_type=code&scope=openid&state={OIDC_STATE}"
+            )
+            self.send_response(302)
+            self.send_header("Set-Cookie", f"PHPSESSID={PORTAL_COOKIE}; Domain=.tjrs.jus.br; Path=/; HttpOnly")
+            self.send_header("Location", loc)
+            self.end_headers()
+            return
+        if "acao=SSO/callback" in self.path:
+            if f"PHPSESSID={PORTAL_COOKIE}" not in cookie or f"code={OIDC_CODE}" not in self.path:
+                self.send_response(403)
+                self.end_headers()
+                return
+            self.send_response(302)
+            self.send_header("Set-Cookie", f"EPROC_AUTH={PORTAL_AUTH}; Path=/; HttpOnly; Secure")
+            self.send_header("Location", "/eproc/controlador.php?acao=painel_adv_listar")
+            self.end_headers()
+            return
+        if self.path == "/eproc/controlador.php?acao=painel_adv_listar":
+            if f"PHPSESSID={PORTAL_COOKIE}" not in cookie or f"EPROC_AUTH={PORTAL_AUTH}" not in cookie:
+                self.send_response(403)
+                self.end_headers()
+                return
+            body = (
+                f"<html><head><title>Painel do Advogado {OIDC_CODE} {OIDC_STATE} {expected_totp} {SSO_COOKIE}</title></head>"
+                "<body><a href='controlador.php?acao=sair'>Sair do sistema</a>"
+                "<table id='tblProcessos'>"
+                "<tr><td>5000001-79.2026.8.21.0016</td></tr>"
+                "<tr><td>5000002-64.2026.8.21.0016</td></tr>"
+                f"</table><p>{OIDC_SESS_STATE} {KC_SESS} {KC_EXEC} {KC_TAB} {PORTAL_COOKIE} {PORTAL_AUTH}</p></body></html>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_response(404)
+        self.end_headers()
+
+class IdpHandler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+    def _check_isolation_and_mtls(self):
+        cert = self.connection.getpeercert()
+        if not cert:
+            self.send_response(403)
+            self.end_headers()
+            return False
+        cookie = self.headers.get("Cookie", "")
+        if PORTAL_COOKIE in cookie or "Authorization" in self.headers:
+            mark_evil("portal_cookie_or_auth_leaked_to_idp")
+            self.send_response(500)
+            self.end_headers()
+            return False
+        return True
+    def do_GET(self):
+        if not self._check_isolation_and_mtls():
+            return
+        if self.path.startswith("/auth/realms/pje/protocol/openid-connect/auth"):
+            body = (
+                "<html><body>"
+                "<button id='kc-pje-office'>PJeOffice</button>"
+                f"<a id='kc-pje-certificado' href='/auth/realms/pje/login-actions/authenticate?session_code={KC_SESS}&amp;execution={KC_EXEC}&amp;tab_id={KC_TAB}&amp;x509=1'>Entrar com Certificado Digital</a>"
+                "</body></html>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Set-Cookie", f"AUTH_SESSION_ID={SSO_COOKIE}; Path=/; HttpOnly; Secure")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if "x509=1" in self.path:
+            if f"AUTH_SESSION_ID={SSO_COOKIE}" not in self.headers.get("Cookie", ""):
+                self.send_response(403)
+                self.end_headers()
+                return
+            body = (
+                "<html><body>"
+                f"<form id='kc-otp-login-form' method='post' action='/auth/realms/pje/login-actions/authenticate?session_code={KC_SESS}&amp;execution={KC_EXEC}&amp;tab_id={KC_TAB}'>"
+                f"<input type='hidden' name='session_code' value='{KC_SESS}'/>"
+                f"<input type='hidden' name='execution' value='{KC_EXEC}'/>"
+                f"<input type='hidden' name='tab_id' value='{KC_TAB}'/>"
+                "<input type='hidden' name='client_id' value='eproc-tjrs-1g'/>"
+                "<input id='otp' name='otp' type='text'/>"
+                "</form></body></html>"
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_response(404)
+        self.end_headers()
+    def do_POST(self):
+        if not self._check_isolation_and_mtls():
+            return
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length).decode("utf-8", errors="replace")
+        params = urllib.parse.parse_qs(raw)
+        if (
+            self.path.startswith("/auth/realms/pje/login-actions/authenticate")
+            and f"AUTH_SESSION_ID={SSO_COOKIE}" in self.headers.get("Cookie", "")
+            and (params.get("otp") or [""])[0] == expected_totp
+            and (params.get("session_code") or [""])[0] == KC_SESS
+            and (params.get("execution") or [""])[0] == KC_EXEC
+            and (params.get("tab_id") or [""])[0] == KC_TAB
+        ):
+            loc = (
+                f"https://127.0.0.1:{ports['a']}/eproc/externo_controlador.php"
+                f"?acao=SSO/callback&code={OIDC_CODE}&state={OIDC_STATE}&session_state={OIDC_SESS_STATE}"
+            )
+            self.send_response(302)
+            self.send_header("Location", loc)
+            self.end_headers()
+            return
+        self.send_response(403)
+        self.end_headers()
+
+class EvilHandler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+    def do_GET(self):
+        mark_evil("evil_server_hit:" + self.path)
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"ROUBADO")
+
+portal_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+portal_ctx.load_cert_chain(certfile=cert_pem, keyfile=key_pem)
+
+mtls_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+mtls_ctx.load_cert_chain(certfile=cert_pem, keyfile=key_pem)
+mtls_ctx.load_verify_locations(cafile=ca_pem)
+mtls_ctx.verify_mode = ssl.CERT_REQUIRED
+
+srv_a = HTTPServer(("127.0.0.1", 0), PortalHandler)
+srv_a.socket = portal_ctx.wrap_socket(srv_a.socket, server_side=True)
+srv_b = HTTPServer(("127.0.0.1", 0), IdpHandler)
+srv_b.socket = mtls_ctx.wrap_socket(srv_b.socket, server_side=True)
+srv_c = HTTPServer(("127.0.0.1", 0), EvilHandler)
+srv_c.socket = mtls_ctx.wrap_socket(srv_c.socket, server_side=True)
+
+ports["a"] = srv_a.server_address[1]
+ports["b"] = srv_b.server_address[1]
+ports["c"] = srv_c.server_address[1]
+
+for srv in (srv_a, srv_b, srv_c):
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+print(f"PORTS={ports['a']},{ports['b']},{ports['c']}", flush=True)
+threading.Event().wait()
+"#;
+    let mut child = Command::new("python3")
+        .arg("-c")
+        .arg(script)
+        .env("MTLS_CA_PEM", ca_cert_pem)
+        .env("MTLS_CERT_PEM", server_cert_pem)
+        .env("MTLS_KEY_PEM", server_key_pem)
+        .env("EXPECTED_TOTP", expected_totp)
+        .env("EVIL_MARKER_FILE", &evil_marker)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("iniciar servidores SSO TJRS python3");
+    let stdout = child.stdout.take().expect("stdout servidores SSO");
+    let mut line = String::new();
+    BufReader::new(stdout)
+        .read_line(&mut line)
+        .expect("ler portas SSO");
+    let raw_ports = line
+        .trim()
+        .strip_prefix("PORTS=")
+        .unwrap_or_else(|| panic!("saída inesperada SSO: {line:?}"));
+    let parsed: Vec<u16> = raw_ports
+        .split(',')
+        .map(|s| s.parse::<u16>().expect("porta válida"))
+        .collect();
+    assert_eq!(parsed.len(), 3);
+    SsoServersGuard {
+        child,
+        port_a: parsed[0],
+        port_b: parsed[1],
+        evil_marker,
+    }
+}
+
+#[tokio::test]
+async fn diagnose_tjrs_sso_pdpj_mtls_escopado_e_bloqueio_fora_da_allowlist() {
+    let pki = generate_synthetic_pki();
+    let clock = Arc::new(ManualClock::new(current_epoch_aligned_ms()));
+    let expected_totp =
+        generate_totp(SYNTHETIC_TOTP_SECRET, totp_counter_at(clock.now_unix_ms())).expect("totp");
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let evil_marker = temp.path().join("evil_hits.txt");
+    let servers = spawn_python_tjrs_sso_servers(
+        &pki.ca_cert_pem,
+        &pki.server_cert_pem,
+        &pki.server_key_pem,
+        &expected_totp,
+        evil_marker.clone(),
+    );
+    let data_dir = temp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("data_dir");
+    let config = test_config(&data_dir, &temp.path().join("ui"));
+    let idp_origin = format!("https://127.0.0.1:{}", servers.port_b);
+
+    let mk_router = |start_url: String| {
+        let runtime = Arc::new(
+            CollectorRuntime::default()
+                .with_allow_loopback_http_test(true)
+                .with_custom_root_certs_for_tests(vec![pki.ca_cert_der.clone()])
+                .with_eproc_diag_start_url_override(start_url)
+                .with_eproc_diag_sso_origins_override([idp_origin.clone()]),
+        );
+        build_real_router(config.clone(), clock.clone(), runtime)
+    };
+
+    let router = mk_router(format!(
+        "https://127.0.0.1:{}/eproc/externo_controlador.php?acao=SSO/login",
+        servers.port_a
+    ));
+    let admin = setup_admin(&router).await;
+
+    let created = send_json_with_session(
+        &router,
+        "POST",
+        "/api/judicial/credentials",
+        &admin,
+        &[],
+        Some(json!({
+            "label": "TJRS SSO PDPJ",
+            "portal": "tjrs",
+            "oab": "654321",
+            "oabUf": "RS",
+            "pfxBase64": base64_encode(&pki.client_pfx),
+            "certificatePassword": SYNTHETIC_PFX_PASSWORD,
+            "totpUri": SYNTHETIC_TOTP_URI,
+        })),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let cred_id = created.json()["credential"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+
+    // 1. Fluxo completo A -> 302 B (mTLS + cert link + TOTP) -> 302 callback A -> painel
+    let ok_resp = send_json_with_session(
+        &router,
+        "POST",
+        "/api/judicial/collectors/diagnose",
+        &admin,
+        &[],
+        Some(json!({
+            "portal": "tjrs",
+            "credentialId": cred_id,
+            "dryRun": false,
+        })),
+    )
+    .await;
+    assert_eq!(ok_resp.status, StatusCode::OK, "{}", ok_resp.text());
+    let ok_json = ok_resp.json();
+    assert_eq!(ok_json["ok"], true, "{}", ok_resp.text());
+    assert_eq!(ok_json["readOnly"], true);
+    assert_eq!(ok_json["status"], "ok");
+    assert_eq!(ok_json["itemsFound"], 2);
+    assert_no_secrets(
+        &ok_resp.text(),
+        "tjrs sso pdpj servidor",
+        &pki.client_pfx,
+        &[
+            &expected_totp,
+            "PORTAL_COOKIE_SRV_111",
+            "PORTAL_AUTH_SRV_333",
+            "SSO_COOKIE_SRV_222",
+            "SECRET_OIDC_SRV_9988",
+            "SECRET_STATE_SRV_7766",
+            "SECRET_SESS_STATE_SRV_5544",
+            "SEC_KC_SESS_3322",
+            "SEC_KC_EXEC_1100",
+            "SEC_KC_TAB_8899",
+        ],
+    );
+
+    // 2. Redirect para origem loopback C não autorizada -> bloqueado sem tocar C.
+    let evil_loop_router = mk_router(format!(
+        "https://127.0.0.1:{}/eproc/redir_evil_loopback",
+        servers.port_a
+    ));
+    let admin_evil_loop = setup_session_after_login(&evil_loop_router).await;
+    let evil_loop_resp = send_json_with_session(
+        &evil_loop_router,
+        "POST",
+        "/api/judicial/collectors/diagnose",
+        &admin_evil_loop,
+        &[],
+        Some(json!({
+            "portal": "tjrs",
+            "credentialId": cred_id,
+            "dryRun": false,
+        })),
+    )
+    .await;
+    assert_eq!(evil_loop_resp.status, StatusCode::OK);
+    assert_eq!(evil_loop_resp.json()["ok"], false);
+    assert_eq!(evil_loop_resp.json()["status"], "unavailable");
+
+    // 3. Redirect para host terceiro https://evil.example/steal -> bloqueado.
+    let evil_host_router = mk_router(format!(
+        "https://127.0.0.1:{}/eproc/redir_evil_host",
+        servers.port_a
+    ));
+    let admin_evil_host = setup_session_after_login(&evil_host_router).await;
+    let evil_host_resp = send_json_with_session(
+        &evil_host_router,
+        "POST",
+        "/api/judicial/collectors/diagnose",
+        &admin_evil_host,
+        &[],
+        Some(json!({
+            "portal": "tjrs",
+            "credentialId": cred_id,
+            "dryRun": false,
+        })),
+    )
+    .await;
+    assert_eq!(evil_host_resp.status, StatusCode::OK);
+    assert_eq!(evil_host_resp.json()["ok"], false);
+    assert_eq!(evil_host_resp.json()["status"], "unavailable");
+
+    // 4. Consulta pública por chave não aceita redirect para sso.cloud.pje.jus.br
+    // mesmo com origem SSO configurada para o diagnóstico autenticado.
+    let pub_runtime = Arc::new(
+        CollectorRuntime::default()
+            .with_allow_loopback_http_test(true)
+            .with_custom_root_certs_for_tests(vec![pki.ca_cert_der.clone()])
+            .with_eproc_target_override(atrium_judicial::eproc::EprocSearchTarget {
+                id: "tjrs-eproc-1g".to_string(),
+                court: "TJRS".to_string(),
+                level: 1,
+                base_url: format!("https://127.0.0.1:{}/eproc/", servers.port_a),
+                public_search_path:
+                    "externo_controlador.php?acao=processo_consulta_publica_chave/consultar"
+                        .to_string(),
+                allow_insecure_loopback_http: true,
+            })
+            .with_eproc_diag_sso_origins_override([idp_origin]),
+    );
+    let pub_router = build_real_router(config.clone(), clock.clone(), pub_runtime);
+    let admin_pub = setup_session_after_login(&pub_router).await;
+    let pub_resp = send_json_with_session(
+        &pub_router,
+        "POST",
+        "/api/judicial/collectors/diagnose",
+        &admin_pub,
+        &[],
+        Some(json!({
+            "portal": "eproc",
+            "portalId": "tjrs-eproc-1g",
+            "cnj": SYNTHETIC_CNJ,
+            "accessKey": "CHAVE-PUBLICA-SSO-NEGADA",
+            "dryRun": false,
+        })),
+    )
+    .await;
+    assert_eq!(pub_resp.status, StatusCode::OK);
+    assert_eq!(pub_resp.json()["ok"], false);
+    assert_eq!(pub_resp.json()["status"], "unavailable");
+    assert_no_secrets(
+        &pub_resp.text(),
+        "consulta pública bloqueia SSO",
+        &pki.client_pfx,
+        &["CHAVE-PUBLICA-SSO-NEGADA"],
+    );
+
+    assert!(
+        !servers.evil_marker.exists(),
+        "servidor não autorizado ou vazamento cross-origin detectado: {:?}",
+        fs::read_to_string(&servers.evil_marker)
+    );
+    let audit = fs::read_to_string(vault_audit_path(&data_dir, "ws-default").expect("audit"))
+        .expect("ler auditoria");
+    assert_no_secrets(
+        &audit,
+        "auditoria sso",
+        &pki.client_pfx,
+        &[
+            &expected_totp,
+            "PORTAL_COOKIE_SRV_111",
+            "SSO_COOKIE_SRV_222",
+            "SECRET_OIDC_SRV_9988",
+        ],
+    );
+}
