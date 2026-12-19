@@ -7,7 +7,7 @@
 use crate::persistence::{sanitize_record, MAX_RECORD_CHARACTERS, MAX_RESULT_CHARACTERS};
 use crate::sha256::sha256_hex;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 
 /// Versão do formato de proveniência do registro LC 142.
 pub const LC142_RECORD_VERSION: i64 = 1;
@@ -15,6 +15,7 @@ pub const LC142_RECORD_VERSION: i64 = 1;
 pub const LC142_SCHEMA_VERSION: i64 = 1;
 const MAX_ID: usize = 80;
 const MAX_TITULO: usize = 160;
+const MAX_ATOR: usize = 120;
 
 /// Erro determinístico de persistência LC 142.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -265,16 +266,21 @@ pub fn preparar_registro_lc142(
     };
 
     let resultado_limpo = sanitize_record(input.resultado, 0);
-    let corpo = json!({
+    let mut corpo = json!({
         "id": registro_id,
         "tipo": "previdenciario",
         "titulo": registro_titulo,
         "entrada": entrada,
         "resultado": resultado_limpo,
         "createdAt": criado_em,
-        "createdBy": input.ator.map(|s| json!(s)).unwrap_or(Value::Null),
         "schemaVersion": LC142_SCHEMA_VERSION
     });
+    if let Some(ator) = input.ator.map(str::trim).filter(|s| !s.is_empty()) {
+        let ator_truncado: String = ator.chars().take(MAX_ATOR).collect();
+        if let Some(obj) = corpo.as_object_mut() {
+            obj.insert("createdBy".to_string(), Value::String(ator_truncado));
+        }
+    }
 
     let tamanho = serde_json::to_string(&sanitize_record(&corpo, 0))
         .map(|s| s.chars().count())
@@ -421,7 +427,11 @@ pub fn reconstruir_cenario(registro: &Value) -> Result<CenarioReconstruido, Lc14
     };
     let mut calculation = cenario.clone();
     let politica_clonada = politica.clone();
-    if let Some(snapshot) = politica_clonada.get("snapshot").cloned() {
+    if let Some(snapshot) = politica_clonada
+        .get("snapshot")
+        .filter(|v| !v.is_null())
+        .cloned()
+    {
         let raw_opt = calculation
             .get("options")
             .and_then(|o| o.get("rule_policy"))
@@ -430,7 +440,7 @@ pub fn reconstruir_cenario(registro: &Value) -> Result<CenarioReconstruido, Lc14
         if let Some(raw) = raw_opt {
             if let Ok(mut parsed) = serde_json::from_str::<Value>(&raw) {
                 if let Some(lc142) = parsed.get_mut("lc142").and_then(Value::as_object_mut) {
-                    if !lc142.contains_key("snapshot") {
+                    if lc142.get("snapshot").is_none_or(Value::is_null) {
                         lc142.insert("snapshot".to_string(), snapshot);
                         if let Ok(serialized) = serde_json::to_string(&parsed) {
                             if let Some(options) = calculation
@@ -499,6 +509,3 @@ pub fn conferir_recalculo(
     }
     Ok(true)
 }
-
-#[allow(dead_code)]
-fn _keep_map_import(_: &Map<String, Value>) {}
