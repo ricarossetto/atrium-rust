@@ -25,7 +25,7 @@ use crate::a1::A1CertificateMetadata;
 use crate::cnj::{clean_cnj, format_cnj, is_valid_cnj};
 use crate::error::{redact_secrets, sanitize_error_message, JudicialError};
 use crate::http::{
-    current_unix_ms, parse_retry_after_seconds, parse_url, redact_url_for_debug,
+    current_unix_ms, encode_form_pairs, parse_retry_after_seconds, parse_url, redact_url_for_debug,
     resolve_redirect_url, resolve_url, validate_https_url_against_allowlist, ConcreteHttpClient,
     ConcreteHttpConfig, CookieJar, HttpClient, HttpMethod, HttpRequest, TransportErrorCode,
     UrlParts,
@@ -134,6 +134,46 @@ impl EprocSearchTarget {
     }
 }
 
+/// Política explícita de hosts SSO/IdP e mTLS para um portal eproc.
+///
+/// Todos os hosts declarados são verificados por igualdade exata (sem curingas
+/// nem liberação automática de subdomínios).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EprocSsoPolicy {
+    /// Hosts externos SSO/IdP autorizados em redirects e `form action` HTTPS.
+    pub sso_hosts: &'static [&'static str],
+    /// Hosts externos SSO/IdP autorizados a receber certificado cliente A1 (mTLS).
+    pub mtls_sso_hosts: &'static [&'static str],
+}
+
+/// Hosts oficiais PDPJ/OIDC compartilhados pelos portais eproc com `acao=SSO/login`.
+const PDPJ_SSO_HOSTS: &[&str] = &["sso.cloud.pje.jus.br", "certificado.sso.cloud.pje.jus.br"];
+
+/// Hosts oficiais SSO/Keycloak/mTLS verificados no Senda para TJRS (1G/2G) + PDPJ.
+const TJRS_SSO_HOSTS: &[&str] = &[
+    "sso.cloud.pje.jus.br",
+    "certificado.sso.cloud.pje.jus.br",
+    "keycloak-httpd-mtls.tjrs.jus.br",
+    "keycloak-eks.tjrs.jus.br",
+];
+
+/// Hosts oficiais SSO/Keycloak/mTLS verificados no Senda para a família TRF4 + PDPJ.
+const TRF4_SSO_HOSTS: &[&str] = &[
+    "sso.cloud.pje.jus.br",
+    "certificado.sso.cloud.pje.jus.br",
+    "eproc-sso.trf4.jus.br",
+    "eproc-sso-certificado.trf4.jus.br",
+];
+
+const EMPTY_SSO_HOSTS: &[&str] = &[];
+
+/// Subconjunto de hosts explicitamente dedicados à negociação mTLS/certificado.
+const KNOWN_CERT_MTLS_HOSTS: &[&str] = &[
+    "certificado.sso.cloud.pje.jus.br",
+    "keycloak-httpd-mtls.tjrs.jus.br",
+    "eproc-sso-certificado.trf4.jus.br",
+];
+
 impl EprocPortal {
     /// `true` quando o portal está ativo no registry (permite consulta por chave).
     pub fn public_key_supported(&self) -> bool {
@@ -147,6 +187,83 @@ impl EprocPortal {
             hosts.insert(url.host);
         }
         hosts
+    }
+
+    /// Política explícita de hosts SSO/IdP e mTLS associada a este portal.
+    pub fn sso_policy(&self) -> EprocSsoPolicy {
+        match self.id {
+            "tjrs-eproc-1g" | "tjrs-eproc-2g" => EprocSsoPolicy {
+                sso_hosts: TJRS_SSO_HOSTS,
+                mtls_sso_hosts: TJRS_SSO_HOSTS,
+            },
+            "trf4-eproc-2g" | "jfrs-eproc-1g" | "jfsc-eproc-1g" | "jfpr-eproc-1g" => {
+                EprocSsoPolicy {
+                    sso_hosts: TRF4_SSO_HOSTS,
+                    mtls_sso_hosts: TRF4_SSO_HOSTS,
+                }
+            }
+            "tjsp-eproc-1g" | "tjsp-eproc-2g" | "tjrj-eproc-1g" => EprocSsoPolicy {
+                sso_hosts: PDPJ_SSO_HOSTS,
+                mtls_sso_hosts: PDPJ_SSO_HOSTS,
+            },
+            _ => EprocSsoPolicy {
+                sso_hosts: EMPTY_SSO_HOSTS,
+                mtls_sso_hosts: EMPTY_SSO_HOSTS,
+            },
+        }
+    }
+
+    /// Allowlist exata de hosts SSO/IdP externos autorizados para este portal.
+    pub fn sso_allowlist(&self) -> BTreeSet<String> {
+        self.sso_policy()
+            .sso_hosts
+            .iter()
+            .map(|h| h.to_ascii_lowercase())
+            .collect()
+    }
+
+    /// Allowlist exata de hosts autorizados a receber mTLS (host principal do
+    /// portal + hosts SSO/mTLS explícitos).
+    pub fn mtls_allowlist(&self) -> BTreeSet<String> {
+        let mut hosts = self.allowlist();
+        for host in self.sso_policy().mtls_sso_hosts {
+            hosts.insert(host.to_ascii_lowercase());
+        }
+        hosts
+    }
+
+    /// Allowlist exata de hosts permitidos durante o diagnóstico autenticado
+    /// somente leitura (host principal do portal + hosts SSO/IdP explícitos).
+    pub fn diagnostic_allowlist(&self) -> BTreeSet<String> {
+        let mut hosts = self.allowlist();
+        for host in self.sso_policy().sso_hosts {
+            hosts.insert(host.to_ascii_lowercase());
+        }
+        hosts
+    }
+
+    /// `true` quando `host` corresponde exatamente a um host SSO/IdP autorizado.
+    pub fn is_sso_host_allowed(&self, host: &str) -> bool {
+        let norm = host.trim().to_ascii_lowercase();
+        self.sso_policy()
+            .sso_hosts
+            .iter()
+            .any(|allowed| norm == *allowed)
+    }
+
+    /// `true` quando `host` corresponde exatamente ao host principal do portal
+    /// ou a um host SSO/mTLS autorizado a receber o certificado cliente A1.
+    pub fn is_mtls_host_allowed(&self, host: &str) -> bool {
+        let norm = host.trim().to_ascii_lowercase();
+        if let Some(base) = parse_url(self.base_url) {
+            if norm == base.host {
+                return true;
+            }
+        }
+        self.sso_policy()
+            .mtls_sso_hosts
+            .iter()
+            .any(|allowed| norm == *allowed)
     }
 }
 
@@ -2706,13 +2823,38 @@ const EPROC_ALLOWED_TOTP_AUTH_MARKERS: &[&str] = &[
     "mfa",
     "login",
     "sso",
+    "authenticate",
+    "login-actions",
+    "openid-connect",
+    "openid-connect/auth",
     "validar_codigo",
     "verificacao_2fa",
     "verificar_codigo",
     "segundo_fator",
 ];
 
-const EPROC_MAX_DIAG_REDIRECTS: u32 = 5;
+/// Marcadores explícitos permitidos (default-deny) para submissão `POST` de
+/// seleção de certificado digital / mTLS em fluxo SSO Keycloak/eproc.
+const EPROC_ALLOWED_CERT_AUTH_MARKERS: &[&str] = &[
+    "autenticacao",
+    "login",
+    "sso",
+    "authenticate",
+    "login-actions",
+    "openid-connect",
+    "openid-connect/auth",
+    "certificado",
+    "certificate",
+    "x509",
+    "mtls",
+    "login_cert",
+    "entrar_cert",
+    "kc-pje-certificado",
+    "broker",
+];
+
+const EPROC_MAX_DIAG_REDIRECTS_PER_STEP: u32 = 12;
+const EPROC_MAX_DIAG_REDIRECTS_TOTAL: u32 = 24;
 
 /// Erro tipado emitido sempre que um caminho ou ação mutante tenta atravessar o
 /// executor somente leitura do eproc.
@@ -2884,11 +3026,81 @@ fn ensure_eproc_read_only_form_with_secrets(
     Ok(())
 }
 
+/// Verifica correspondência de marcador com fronteira de token/segmento
+/// (evita falsos positivos por substring como `"sso"` em `"processo"` ou `"acesso"`).
+fn contains_marker_with_token_boundary(haystack: &str, marker: &str) -> bool {
+    if marker.is_empty() {
+        return false;
+    }
+    haystack.match_indices(marker).any(|(idx, _)| {
+        let before_ok = haystack[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = haystack[idx + marker.len()..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        before_ok && after_ok
+    })
+}
+
 fn has_allowed_totp_auth_marker(valor: &str) -> bool {
     let norm = normalize_action_text(valor);
     EPROC_ALLOWED_TOTP_AUTH_MARKERS
         .iter()
-        .any(|marker| norm.contains(marker))
+        .any(|marker| contains_marker_with_token_boundary(&norm, marker))
+}
+
+fn has_allowed_cert_auth_marker(valor: &str) -> bool {
+    let norm = normalize_action_text(valor);
+    EPROC_ALLOWED_CERT_AUTH_MARKERS
+        .iter()
+        .any(|marker| contains_marker_with_token_boundary(&norm, marker))
+}
+
+fn ensure_eproc_cert_post_allowed(
+    action_url: &str,
+    form_fields: &[(String, String)],
+    secrets: &[&str],
+) -> Result<(), ReadOnlyViolation> {
+    ensure_eproc_read_only_form_with_secrets(action_url, form_fields, None, secrets)?;
+    let mut action_values = Vec::new();
+    let mut path_value = action_url.to_string();
+    if let Some(parsed) = parse_url(action_url) {
+        path_value = parsed.path;
+        if let Some(query) = parsed.query {
+            for pair in query.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    let k_norm = normalize_action_text(k);
+                    if k_norm == "acao" || k_norm == "action" {
+                        action_values.push(v.to_string());
+                    }
+                }
+            }
+        }
+    }
+    for (nome, valor) in form_fields {
+        let nome_norm = normalize_action_text(nome);
+        if matches!(nome_norm.as_str(), "acao" | "hdnacao" | "action") && !valor.trim().is_empty() {
+            action_values.push(valor.clone());
+        }
+    }
+    let allowed = if !action_values.is_empty() {
+        action_values
+            .iter()
+            .all(|val| has_allowed_cert_auth_marker(val))
+    } else {
+        has_allowed_cert_auth_marker(&path_value)
+    };
+    if !allowed {
+        return Err(ReadOnlyViolation::new(
+            "Destino de POST de certificado fora da allowlist de autenticação somente leitura.",
+            action_url,
+            secrets,
+        ));
+    }
+    Ok(())
 }
 
 fn ensure_eproc_totp_post_allowed(
@@ -2997,7 +3209,7 @@ impl Default for EprocTjrsDiagnosticOptions {
             start_url: None,
             totp_code: None,
             totp_field_name: None,
-            max_steps: 3,
+            max_steps: 6,
             allow_loopback_http_test: false,
             client_cert_metadata: None,
         }
@@ -3054,16 +3266,132 @@ fn secret_refs(secrets: &[Zeroizing<String>]) -> Vec<&str> {
         .collect()
 }
 
+fn is_sensitive_param_name(nome: &str) -> bool {
+    let norm = normalize_action_text(nome);
+    if matches!(
+        norm.as_str(),
+        "code"
+            | "state"
+            | "execution"
+            | "tab_id"
+            | "otp"
+            | "nonce"
+            | "session_state"
+            | "session_code"
+            | "id_token"
+            | "access_token"
+            | "refresh_token"
+            | "code_verifier"
+            | "code_challenge"
+            | "credentialid"
+            | "selectedcredentialid"
+    ) {
+        return true;
+    }
+    [
+        "session",
+        "token",
+        "totp",
+        "otp",
+        "2fa",
+        "mfa",
+        "password",
+        "senha",
+        "secret",
+        "csrf",
+        "cookie",
+        "authorization",
+        "auth",
+        "chave",
+        "key",
+        "sid",
+    ]
+    .iter()
+    .any(|marca| norm.contains(marca))
+}
+
+fn record_secret_value(raw: &str, secrets: &mut Vec<Zeroizing<String>>) {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 4 && !secrets.iter().any(|existing| existing.as_str() == trimmed) {
+        secrets.push(Zeroizing::new(trimmed.to_string()));
+    }
+    let decoded = decode_percent_repeated(trimmed);
+    let decoded_trimmed = decoded.trim();
+    if decoded_trimmed != trimmed
+        && decoded_trimmed.len() >= 4
+        && !secrets
+            .iter()
+            .any(|existing| existing.as_str() == decoded_trimmed)
+    {
+        secrets.push(Zeroizing::new(decoded_trimmed.to_string()));
+    }
+}
+
+fn record_url_secrets_depth(url: &str, secrets: &mut Vec<Zeroizing<String>>, depth: u8) {
+    if depth > 2 {
+        return;
+    }
+    let Some(parts) = parse_url(url) else {
+        return;
+    };
+    if let Some(user) = parts.username.as_deref() {
+        record_secret_value(user, secrets);
+    }
+    if let Some(pass) = parts.password.as_deref() {
+        record_secret_value(pass, secrets);
+    }
+    if let Some(query) = parts.query.as_deref() {
+        for pair in query.split('&') {
+            let Some((raw_name, raw_val)) = pair.split_once('=') else {
+                continue;
+            };
+            let decoded_name = decode_percent_repeated(raw_name);
+            let name_norm = decoded_name.trim().to_ascii_lowercase();
+            if is_sensitive_param_name(&decoded_name) {
+                record_secret_value(raw_val, secrets);
+            }
+            if matches!(
+                name_norm.as_str(),
+                "redirect_uri" | "return_url" | "callback"
+            ) {
+                let nested = decode_percent_repeated(raw_val);
+                record_url_secrets_depth(&nested, secrets, depth.saturating_add(1));
+            }
+        }
+    }
+    if let Some(fragment) = parts.fragment.as_deref() {
+        record_secret_value(fragment, secrets);
+    }
+}
+
+fn record_url_secrets(url: &str, secrets: &mut Vec<Zeroizing<String>>) {
+    record_url_secrets_depth(url, secrets, 0);
+}
+
+fn record_hidden_field_secrets(fields: &[(String, String)], secrets: &mut Vec<Zeroizing<String>>) {
+    for (nome, valor) in fields {
+        if is_sensitive_param_name(nome) {
+            record_secret_value(valor, secrets);
+        }
+    }
+}
+
 fn record_cookie_secrets(set_cookies: &[String], secrets: &mut Vec<Zeroizing<String>>) {
     for raw in set_cookies {
         let pair = raw.split(';').next().unwrap_or("").trim();
         if let Some((_, val)) = pair.split_once('=') {
-            let trimmed = val.trim();
-            if trimmed.len() >= 4 && !secrets.iter().any(|existing| existing.as_str() == trimmed) {
-                secrets.push(Zeroizing::new(trimmed.to_string()));
-            }
+            record_secret_value(val, secrets);
         }
     }
+}
+
+fn reject_scheme_downgrade(from_url: &str, to_url: &str) -> Result<(), String> {
+    let from_https = parse_url(from_url).is_some_and(|p| p.is_https());
+    let to_https = parse_url(to_url).is_some_and(|p| p.is_https());
+    if from_https && !to_https {
+        return Err("Downgrade de HTTPS para HTTP bloqueado no diagnóstico eproc.".to_string());
+    }
+    Ok(())
 }
 
 fn validate_diagnostic_url(
@@ -3084,17 +3412,204 @@ fn validate_diagnostic_url(
     {
         return Ok(parts);
     }
-    validate_https_url_against_allowlist(url, &portal.allowlist()).map_err(|_| {
-        format!(
+    if !parts.is_https() {
+        return Err(
+            "Destino de diagnóstico eproc exige HTTPS; transporte inseguro bloqueado.".to_string(),
+        );
+    }
+    if !matches!(parts.port, None | Some(443)) {
+        return Err(
+            "Destino de diagnóstico eproc com porta não padrão bloqueado fora de loopback."
+                .to_string(),
+        );
+    }
+    let host_lower = parts.host.to_ascii_lowercase();
+    if !portal.diagnostic_allowlist().contains(&host_lower) {
+        return Err(format!(
             "Destino de diagnóstico eproc fora da allowlist HTTPS de {}.",
             portal.court
-        )
-    })
+        ));
+    }
+    Ok(parts)
+}
+
+fn is_mtls_destination_allowed(
+    url: &str,
+    portal: &EprocPortal,
+    start_origin: &str,
+    allow_loopback_http_test: bool,
+    client: &dyn HttpClient,
+) -> bool {
+    let Some(parts) = parse_url(url) else {
+        return false;
+    };
+    if !parts.is_https() || parts.username.is_some() || parts.password.is_some() {
+        return false;
+    }
+    let origin = parts.origin();
+    if allow_loopback_http_test && parts.host.eq_ignore_ascii_case("127.0.0.1") {
+        if origin == start_origin {
+            return client.allows_mtls_origin(&origin) != Some(false);
+        }
+        return client.allows_mtls_origin(&origin) == Some(true);
+    }
+    if !matches!(parts.port, None | Some(443)) {
+        return false;
+    }
+    portal.is_mtls_host_allowed(&parts.host) && client.allows_mtls_origin(&origin) != Some(false)
+}
+
+fn is_portal_origin(
+    effective_origin: &str,
+    start_origin: &str,
+    portal: &EprocPortal,
+    allow_loopback_http_test: bool,
+) -> bool {
+    if allow_loopback_http_test
+        && parse_url(effective_origin).is_some_and(|p| p.host.eq_ignore_ascii_case("127.0.0.1"))
+    {
+        return effective_origin == start_origin;
+    }
+    parse_url(portal.base_url).is_some_and(|base| base.origin() == effective_origin)
 }
 
 fn is_valid_totp_code(code: &str) -> bool {
     let trimmed = code.trim();
     (6..=8).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_digit())
+}
+
+static DIAG_FORM_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?is)<form\b([^>]*)>(.*?)</form>").ok());
+static DIAG_ANCHOR_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?is)<a\b([^>]*)>(.*?)</a>").ok());
+static DIAG_BUTTON_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?is)<button\b([^>]*)>(.*?)</button>").ok());
+static ATTR_ACTION_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"(?is)\baction\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).ok());
+static ATTR_METHOD_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"(?is)\bmethod\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).ok());
+static ATTR_HREF_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"(?is)\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).ok());
+static ATTR_ID_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"(?is)\bid\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).ok());
+static ATTR_CLASS_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"(?is)\bclass\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).ok());
+static ATTR_ONCLICK_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"(?is)\bonclick\s*=\s*(?:"([^"]*)"|'([^']*)')"#).ok());
+static ONCLICK_LOCATION_HOST_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r#"(?is)(?:\b(?:document|window)\.)?\blocation\.host\s*=\s*(?:'([^']+)'|"([^"]+)")"#)
+        .ok()
+});
+static ONCLICK_LOCATION_HREF_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r#"(?is)(?:\b(?:document|window)\.)?\blocation(?:\.href)?\s*=\s*(?:'([^']+)'|"([^"]+)")"#,
+    )
+    .ok()
+});
+
+/// Resolve `action`/`href` conforme RFC 3986 §5.2.2:
+/// - destino relativo não-vazio sem `?` NÃO herda `base.query` e descarta `#fragment`;
+/// - `action=""` vazio mantém `base.path` e `base.query` sem `#fragment`.
+fn resolve_form_or_link_url(base_url: &str, raw_target: &str) -> Option<String> {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() {
+        return match parse_url(base_url) {
+            Some(mut parts) => {
+                parts.fragment = None;
+                Some(parts.to_url_string())
+            }
+            None => Some(
+                base_url
+                    .split_once('#')
+                    .map(|(a, _)| a)
+                    .unwrap_or(base_url)
+                    .to_string(),
+            ),
+        };
+    }
+    resolve_redirect_url(base_url, trimmed)
+}
+
+fn append_query_fields(action_url: &str, fields: &[(String, String)]) -> String {
+    if fields.is_empty() {
+        return action_url.to_string();
+    }
+    let encoded = encode_form_pairs(fields);
+    if encoded.is_empty() {
+        return action_url.to_string();
+    }
+    if action_url.contains('?') {
+        format!("{action_url}&{encoded}")
+    } else {
+        format!("{action_url}?{encoded}")
+    }
+}
+
+fn extract_onclick_cert_url(onclick: &str, base_url: &str) -> Option<String> {
+    if is_pjeoffice_marker(onclick) {
+        return None;
+    }
+    if let Some(caps) = ONCLICK_LOCATION_HOST_RE
+        .as_ref()
+        .and_then(|re| re.captures(onclick))
+    {
+        let raw_host = caps
+            .get(1)
+            .or_else(|| caps.get(2))
+            .map(|m| m.as_str().trim())
+            .unwrap_or_default();
+        if raw_host.is_empty()
+            || raw_host.contains("://")
+            || raw_host.contains('/')
+            || raw_host.contains('?')
+            || raw_host.contains('#')
+            || raw_host.contains('@')
+            || raw_host.chars().any(char::is_whitespace)
+        {
+            return None;
+        }
+        let mut base = parse_url(base_url)?;
+        if let Some((host_part, port_str)) = raw_host.rsplit_once(':') {
+            let port: u16 = port_str.parse().ok()?;
+            if host_part.is_empty() {
+                return None;
+            }
+            base.host = host_part.to_ascii_lowercase();
+            base.port = Some(port);
+        } else {
+            base.host = raw_host.to_ascii_lowercase();
+            base.port = None;
+        }
+        base.fragment = None;
+        let rebuilt = base.to_url_string();
+        return parse_url(&rebuilt).map(|p| p.to_url_string());
+    }
+    if let Some(caps) = ONCLICK_LOCATION_HREF_RE
+        .as_ref()
+        .and_then(|re| re.captures(onclick))
+    {
+        let raw_href = caps
+            .get(1)
+            .or_else(|| caps.get(2))
+            .map(|m| m.as_str().trim())
+            .unwrap_or_default();
+        if raw_href.is_empty()
+            || raw_href.starts_with('#')
+            || raw_href.to_ascii_lowercase().starts_with("javascript:")
+        {
+            return None;
+        }
+        return resolve_redirect_url(base_url, raw_href);
+    }
+    None
+}
+
+fn attr_value_any(re: &Option<Regex>, attrs: &str) -> String {
+    re.as_ref()
+        .and_then(|regex| regex.captures(attrs))
+        .and_then(|caps| caps.get(1).or_else(|| caps.get(2)).or_else(|| caps.get(3)))
+        .map(|m| decode_html_entities(m.as_str()).trim().to_string())
+        .unwrap_or_default()
 }
 
 struct TotpForm {
@@ -3104,19 +3619,23 @@ struct TotpForm {
 }
 
 fn parse_totp_form(html: &str, base_url: &str, explicit_field: Option<&str>) -> Option<TotpForm> {
-    let form_re = FORM_RE.as_ref()?;
+    let form_re = DIAG_FORM_RE.as_ref()?;
     let input_re = INPUT_RE.as_ref()?;
 
     for caps in form_re.captures_iter(html) {
-        let raw_action = decode_html_entities(caps.get(1)?.as_str())
-            .trim()
-            .to_string();
+        let form_attrs = caps.get(1)?.as_str();
+        let raw_action = attr_value_any(&ATTR_ACTION_RE, form_attrs);
+        let form_id_class = format!(
+            "{} {}",
+            attr_value_any(&ATTR_ID_RE, form_attrs),
+            attr_value_any(&ATTR_CLASS_RE, form_attrs)
+        );
+        let form_id_norm = normalize_action_text(&form_id_class);
         let inner = caps.get(2)?.as_str();
-        let action = if raw_action.is_empty() {
-            base_url.to_string()
-        } else {
-            resolve_url(base_url, &raw_action)?
-        };
+        let form_is_otp = form_id_norm.contains("otp")
+            || form_id_norm.contains("totp")
+            || form_id_norm.contains("2fa");
+        let action = resolve_form_or_link_url(base_url, &raw_action)?;
         let mut hidden_fields = Vec::new();
         let mut detected_totp_field: Option<String> = None;
 
@@ -3143,15 +3662,18 @@ fn parse_totp_form(html: &str, base_url: &str, explicit_field: Option<&str>) -> 
                 }
             }
             let name_norm = normalize_action_text(&name);
-            if matches!(
+            let allowed_input_type = matches!(
                 input_type.as_str(),
                 "" | "text" | "number" | "tel" | "password"
-            ) && (name_norm.contains("totp")
-                || name_norm.contains("otp")
-                || name_norm.contains("2fa")
-                || name_norm.contains("codigo")
-                || name_norm.contains("verificacao")
-                || name_norm.contains("token"))
+            );
+            if allowed_input_type
+                && (name_norm.contains("totp")
+                    || name_norm.contains("otp")
+                    || name_norm.contains("2fa")
+                    || name_norm.contains("codigo")
+                    || name_norm.contains("verificacao")
+                    || name_norm.contains("token")
+                    || (form_is_otp && name_norm == "code"))
             {
                 detected_totp_field = Some(name);
             }
@@ -3166,6 +3688,421 @@ fn parse_totp_form(html: &str, base_url: &str, explicit_field: Option<&str>) -> 
         }
     }
     None
+}
+
+enum CertAuthAction {
+    GetLink(String),
+    Form {
+        method: HttpMethod,
+        action: String,
+        fields: Vec<(String, String)>,
+    },
+}
+
+fn is_pjeoffice_marker(text: &str) -> bool {
+    let norm = normalize_action_text(text);
+    norm.contains("pjeoffice")
+        || norm.contains("kc-pje-office")
+        || norm.contains("login-pje-office")
+        || norm.contains("127.0.0.1:8800")
+}
+
+fn html_requires_pjeoffice(html: &str) -> bool {
+    let norm = normalize_action_text(html);
+    norm.contains("kc-pje-office")
+        || norm.contains("login-pje-office")
+        || norm.contains("pjeoffice-code")
+        || norm.contains("pjeoffice-rest")
+        || norm.contains("127.0.0.1:8800/pjeoffice")
+        || norm.contains("entrar com pjeoffice")
+        || norm.contains("assinador pjeoffice")
+        || norm.contains("pjeoffice pro")
+}
+
+fn html_is_waf_challenge(html: &str) -> bool {
+    let norm = normalize_action_text(html);
+    if norm.contains("cf-chl-bypass")
+        || norm.contains("cf-browser-verification")
+        || norm.contains("cf-challenge")
+        || norm.contains("__cf_chl_")
+        || norm.contains("just a moment...")
+        || norm.contains("attention required! | cloudflare")
+        || norm.contains("checking your browser before accessing")
+        || norm.contains("_incapsula_resource")
+        || norm.contains("incapsula incident id")
+    {
+        return true;
+    }
+    let has_waf_vendor = norm.contains("cloudflare")
+        || norm.contains("akamai")
+        || norm.contains("imperva")
+        || norm.contains("incapsula");
+    has_waf_vendor
+        && (norm.contains("access denied")
+            || norm.contains("request blocked")
+            || norm.contains("enable javascript and cookies"))
+}
+
+fn url_targets_cert_endpoint(url: &str) -> bool {
+    if let Some(parts) = parse_url(url) {
+        if KNOWN_CERT_MTLS_HOSTS.contains(&parts.host.as_str()) {
+            return true;
+        }
+        let path_query = format!("{} {}", parts.path, parts.query.unwrap_or_default());
+        let norm = normalize_action_text(&path_query);
+        if is_pjeoffice_marker(&norm) {
+            return false;
+        }
+        return norm.contains("kc-pje-certificado")
+            || norm.contains("kc-login-certificate")
+            || norm.contains("login_cert")
+            || norm.contains("entrar_cert")
+            || norm.contains("x509")
+            || norm.contains("certificado")
+            || norm.contains("mtls");
+    }
+    false
+}
+
+fn control_mentions_certificate(id_class_name: &str, visible_text: &str) -> bool {
+    let meta = normalize_action_text(id_class_name);
+    let text = normalize_action_text(visible_text);
+    if is_pjeoffice_marker(&meta) || is_pjeoffice_marker(&text) {
+        return false;
+    }
+    meta.contains("kc-login-certificate")
+        || meta.contains("kc-pje-certificado")
+        || meta.contains("logincertificate")
+        || meta.contains("btncertificado")
+        || meta.contains("btn-certificado")
+        || meta.contains("x509")
+        || meta.contains("certificado")
+        || text.contains("certificado digital")
+        || text.contains("entrar com certificado")
+        || text.contains("acessar com certificado")
+        || text.contains("login com certificado")
+        || text.contains("autenticar com certificado")
+        || text.contains("x.509")
+        || text.contains("x509")
+        || text.contains("mtls")
+}
+
+fn looks_like_help_or_faq_link(meta: &str, visible: &str, url: &str) -> bool {
+    let combined = format!(
+        "{} {} {}",
+        normalize_action_text(meta),
+        normalize_action_text(visible),
+        normalize_action_text(url)
+    );
+    [
+        "duvida",
+        "ajuda",
+        "faq",
+        "manual",
+        "suporte",
+        "como instalar",
+        "saiba mais",
+        "orientacoes",
+    ]
+    .iter()
+    .any(|hint| combined.contains(hint))
+}
+
+fn cert_candidate_priority(
+    target_url: &str,
+    portal: &EprocPortal,
+    start_origin: &str,
+    allow_loopback_http_test: bool,
+    client: &dyn HttpClient,
+) -> u8 {
+    let is_mtls_allowed = is_mtls_destination_allowed(
+        target_url,
+        portal,
+        start_origin,
+        allow_loopback_http_test,
+        client,
+    );
+    let is_diag_allowed =
+        validate_diagnostic_url(target_url, portal, allow_loopback_http_test).is_ok();
+    let is_known_mtls_host =
+        parse_url(target_url).is_some_and(|p| KNOWN_CERT_MTLS_HOSTS.contains(&p.host.as_str()));
+    let is_cert_endpoint = url_targets_cert_endpoint(target_url);
+
+    if is_mtls_allowed && (is_known_mtls_host || is_cert_endpoint) {
+        4
+    } else if is_mtls_allowed {
+        3
+    } else if is_diag_allowed && is_cert_endpoint {
+        2
+    } else if is_diag_allowed {
+        1
+    } else {
+        0
+    }
+}
+
+fn parse_cert_auth_action(
+    html: &str,
+    base_url: &str,
+    portal: &EprocPortal,
+    start_origin: &str,
+    allow_loopback_http_test: bool,
+    client: &dyn HttpClient,
+) -> Option<CertAuthAction> {
+    let mut best: Option<(u8, CertAuthAction)> = None;
+    let mut consider = |target_url: &str, action: CertAuthAction| {
+        let prio = cert_candidate_priority(
+            target_url,
+            portal,
+            start_origin,
+            allow_loopback_http_test,
+            client,
+        );
+        let replace = match best {
+            Some((best_prio, _)) => prio > best_prio,
+            None => true,
+        };
+        if replace {
+            best = Some((prio, action));
+        }
+    };
+
+    // 1. Links `<a href="...">` (ou `<a>` com `onclick` seguro) para mTLS/certificado/X.509.
+    if let Some(anchor_re) = DIAG_ANCHOR_RE.as_ref() {
+        for caps in anchor_re.captures_iter(html) {
+            let (Some(attrs_m), Some(inner_m)) = (caps.get(1), caps.get(2)) else {
+                continue;
+            };
+            let attrs = attrs_m.as_str();
+            let raw_href = attr_value_any(&ATTR_HREF_RE, attrs);
+            let onclick = attr_value_any(&ATTR_ONCLICK_RE, attrs);
+            let id_val = attr_value_any(&ATTR_ID_RE, attrs);
+            let class_val = attr_value_any(&ATTR_CLASS_RE, attrs);
+            let meta = format!("{id_val} {class_val} {onclick}");
+            let visible = html_to_text(inner_m.as_str());
+            if is_pjeoffice_marker(&meta)
+                || is_pjeoffice_marker(&raw_href)
+                || is_pjeoffice_marker(&visible)
+            {
+                continue;
+            }
+            let href_lower = raw_href.to_ascii_lowercase();
+            let resolved = if !raw_href.is_empty()
+                && !raw_href.starts_with('#')
+                && !href_lower.starts_with("javascript:")
+                && !href_lower.starts_with("mailto:")
+                && !href_lower.starts_with("data:")
+            {
+                resolve_redirect_url(base_url, &raw_href)
+            } else if !onclick.is_empty() && control_mentions_certificate(&meta, &visible) {
+                extract_onclick_cert_url(&onclick, base_url)
+            } else {
+                None
+            };
+            let Some(resolved) = resolved else {
+                continue;
+            };
+            let targets_cert = url_targets_cert_endpoint(&resolved);
+            let mentions_cert = control_mentions_certificate(&meta, &visible);
+            if !targets_cert && !mentions_cert {
+                continue;
+            }
+            if !targets_cert && looks_like_help_or_faq_link(&meta, &visible, &resolved) {
+                continue;
+            }
+            consider(&resolved, CertAuthAction::GetLink(resolved.clone()));
+        }
+    }
+
+    // 2. Controles `type="button"` (dentro ou fora de `<form>`) com `onclick` seguro
+    //    (ex.: `#kc-login-certificate` com `document.location.host = '...'`).
+    //    Nunca submetem `<form>`; só geram navegação GET quando `onclick` produz URL válida.
+    if let Some(input_re) = INPUT_RE.as_ref() {
+        for m in input_re.find_iter(html) {
+            let tag = m.as_str();
+            let input_type = first_capture(&ATTR_TYPE_RE, tag)
+                .trim()
+                .to_ascii_lowercase();
+            if input_type != "button" {
+                continue;
+            }
+            let onclick = attr_value_any(&ATTR_ONCLICK_RE, tag);
+            if onclick.is_empty() {
+                continue;
+            }
+            let name = decode_html_entities(&first_capture(&ATTR_NAME_RE, tag))
+                .trim()
+                .to_string();
+            let value = decode_html_entities(&first_capture(&ATTR_VALUE_RE, tag));
+            let meta = format!(
+                "{} {} {} {}",
+                attr_value_any(&ATTR_ID_RE, tag),
+                attr_value_any(&ATTR_CLASS_RE, tag),
+                name,
+                onclick
+            );
+            if !control_mentions_certificate(&meta, &value) {
+                continue;
+            }
+            if let Some(resolved) = extract_onclick_cert_url(&onclick, base_url) {
+                consider(&resolved, CertAuthAction::GetLink(resolved.clone()));
+            }
+        }
+    }
+    if let Some(btn_re) = DIAG_BUTTON_RE.as_ref() {
+        for b_caps in btn_re.captures_iter(html) {
+            let (Some(b_attrs_m), Some(b_inner_m)) = (b_caps.get(1), b_caps.get(2)) else {
+                continue;
+            };
+            let b_attrs = b_attrs_m.as_str();
+            let b_type = first_capture(&ATTR_TYPE_RE, b_attrs)
+                .trim()
+                .to_ascii_lowercase();
+            let onclick = attr_value_any(&ATTR_ONCLICK_RE, b_attrs);
+            if b_type != "button" || onclick.is_empty() {
+                continue;
+            }
+            let b_name = decode_html_entities(&first_capture(&ATTR_NAME_RE, b_attrs))
+                .trim()
+                .to_string();
+            let meta = format!(
+                "{} {} {} {}",
+                attr_value_any(&ATTR_ID_RE, b_attrs),
+                attr_value_any(&ATTR_CLASS_RE, b_attrs),
+                b_name,
+                onclick
+            );
+            let visible = html_to_text(b_inner_m.as_str());
+            if !control_mentions_certificate(&meta, &visible) {
+                continue;
+            }
+            if let Some(resolved) = extract_onclick_cert_url(&onclick, base_url) {
+                consider(&resolved, CertAuthAction::GetLink(resolved.clone()));
+            }
+        }
+    }
+
+    // 3. Formulários `<form>` com controle real de submit (`type="submit"` ou `<button>` submit)
+    //    para certificado/mTLS (ignora `type="button"` / `type="reset"` e PJeOffice).
+    if let Some(form_re) = DIAG_FORM_RE.as_ref() {
+        for caps in form_re.captures_iter(html) {
+            let (Some(attrs_m), Some(inner_m)) = (caps.get(1), caps.get(2)) else {
+                continue;
+            };
+            let form_attrs = attrs_m.as_str();
+            let inner = inner_m.as_str();
+            let raw_action = attr_value_any(&ATTR_ACTION_RE, form_attrs);
+            if raw_action.to_ascii_lowercase().starts_with("javascript:")
+                || is_pjeoffice_marker(&raw_action)
+            {
+                continue;
+            }
+            let Some(action) = resolve_form_or_link_url(base_url, &raw_action) else {
+                continue;
+            };
+            let method = if attr_value_any(&ATTR_METHOD_RE, form_attrs).eq_ignore_ascii_case("post")
+            {
+                HttpMethod::Post
+            } else {
+                HttpMethod::Get
+            };
+
+            let form_meta = format!(
+                "{} {}",
+                attr_value_any(&ATTR_ID_RE, form_attrs),
+                attr_value_any(&ATTR_CLASS_RE, form_attrs)
+            );
+            let mut matched =
+                url_targets_cert_endpoint(&action) || control_mentions_certificate(&form_meta, "");
+            let mut button_field: Option<(String, String)> = None;
+            let mut hidden_fields = Vec::new();
+
+            if let Some(input_re) = INPUT_RE.as_ref() {
+                for m in input_re.find_iter(inner) {
+                    let tag = m.as_str();
+                    let name = decode_html_entities(&first_capture(&ATTR_NAME_RE, tag))
+                        .trim()
+                        .to_string();
+                    let input_type = first_capture(&ATTR_TYPE_RE, tag)
+                        .trim()
+                        .to_ascii_lowercase();
+                    let value = decode_html_entities(&first_capture(&ATTR_VALUE_RE, tag));
+                    if input_type == "hidden" && !name.is_empty() {
+                        hidden_fields.push((name, value));
+                        continue;
+                    }
+                    if matches!(input_type.as_str(), "submit" | "image") {
+                        let meta = format!(
+                            "{} {} {} {}",
+                            attr_value_any(&ATTR_ID_RE, tag),
+                            attr_value_any(&ATTR_CLASS_RE, tag),
+                            name,
+                            attr_value_any(&ATTR_ONCLICK_RE, tag)
+                        );
+                        if !matched && control_mentions_certificate(&meta, &value) {
+                            matched = true;
+                            if !name.is_empty() {
+                                button_field = Some((name, value));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !matched {
+                if let Some(btn_re) = DIAG_BUTTON_RE.as_ref() {
+                    for b_caps in btn_re.captures_iter(inner) {
+                        let (Some(b_attrs_m), Some(b_inner_m)) = (b_caps.get(1), b_caps.get(2))
+                        else {
+                            continue;
+                        };
+                        let b_attrs = b_attrs_m.as_str();
+                        let b_type = first_capture(&ATTR_TYPE_RE, b_attrs)
+                            .trim()
+                            .to_ascii_lowercase();
+                        if !matches!(b_type.as_str(), "" | "submit") {
+                            continue;
+                        }
+                        let b_name = decode_html_entities(&first_capture(&ATTR_NAME_RE, b_attrs))
+                            .trim()
+                            .to_string();
+                        let b_value = decode_html_entities(&first_capture(&ATTR_VALUE_RE, b_attrs));
+                        let meta = format!(
+                            "{} {} {} {}",
+                            attr_value_any(&ATTR_ID_RE, b_attrs),
+                            attr_value_any(&ATTR_CLASS_RE, b_attrs),
+                            b_name,
+                            attr_value_any(&ATTR_ONCLICK_RE, b_attrs)
+                        );
+                        let visible = html_to_text(b_inner_m.as_str());
+                        if control_mentions_certificate(&meta, &visible) {
+                            matched = true;
+                            if !b_name.is_empty() {
+                                button_field = Some((b_name, b_value));
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if matched && !is_pjeoffice_marker(&form_meta) {
+                if let Some(pair) = button_field {
+                    hidden_fields.push(pair);
+                }
+                consider(
+                    &action,
+                    CertAuthAction::Form {
+                        method,
+                        action: action.clone(),
+                        fields: hidden_fields,
+                    },
+                );
+            }
+        }
+    }
+
+    best.map(|(_, action)| action)
 }
 
 fn html_requests_totp(html: &str, base_url: &str, explicit_field: Option<&str>) -> bool {
@@ -3190,6 +4127,11 @@ fn html_looks_like_login(html: &str) -> bool {
         || norm.contains("efetuar login")
         || norm.contains("entrar com certificado")
         || norm.contains("acessar o sistema")
+        || norm.contains("kc-form-login")
+        || norm.contains("kc-header-wrapper")
+        || norm.contains("openid-connect/auth")
+        || norm.contains("login-actions/authenticate")
+        || norm.contains("sso.cloud.pje")
 }
 
 fn extract_html_title(html: &str) -> Option<String> {
@@ -3343,9 +4285,14 @@ pub fn diagnose_eproc_tjrs_read_only(
 ///   [`ReadOnlyViolation`] (`execute_no_redirect` hop-a-hop, decodificação
 ///   percentual via `utf8_chunks`, remoção de marcas NFD e normalização
 ///   espaço/`+`→`_`);
-/// - Bloqueia redirecionamento cross-origin quando mTLS A1 está ativo;
-/// - Encerra imediatamente em `CAPTCHA_REQUIRED` sem tentar contorno;
-/// - Mantém código TOTP e valores de cookie em `Zeroizing`, sempre redigidos.
+/// - Permite saltos cross-origin com mTLS A1 apenas entre o host do portal e os
+///   hosts SSO/IdP explícitos autorizados em [`EprocPortal::mtls_allowlist`]
+///   (ou origens HTTPS loopback explicitamente autorizadas pelo cliente), com
+///   cookies isolados por origem exata e sem propagar `Authorization`;
+/// - Encerra imediatamente em `CAPTCHA_REQUIRED` sem tentar contorno e
+///   classifica desafios PJeOffice-only como `AUTH_REQUIRED` (`pjeoffice_required`);
+/// - Mantém código TOTP, parâmetros OIDC sensíveis e valores de cookie em
+///   `Zeroizing`, sempre redigidos.
 pub fn diagnose_eproc_portal_read_only(
     portal_id: &str,
     client: &dyn HttpClient,
@@ -3387,6 +4334,7 @@ pub fn diagnose_eproc_portal_read_only(
         resolve_url(portal.base_url, portal.login_path)
             .unwrap_or_else(|| format!("{}{}", portal.base_url, portal.login_path))
     });
+    record_url_secrets(&start_url, &mut secrets);
     {
         let refs = secret_refs(&secrets);
         ensure_eproc_read_only_form_with_secrets(&start_url, &[], None, &refs)?;
@@ -3415,23 +4363,63 @@ pub fn diagnose_eproc_portal_read_only(
         ));
     }
 
-    if let Some(start_origin) = parse_url(&start_url).map(|p| p.origin()) {
-        record_existing_jar_cookies(cookie_jar, &start_origin, &mut secrets);
+    let start_origin = parse_url(&start_url)
+        .map(|p| p.origin())
+        .unwrap_or_default();
+    if client.has_client_identity()
+        && !is_mtls_destination_allowed(
+            &start_url,
+            portal,
+            &start_origin,
+            options.allow_loopback_http_test,
+            client,
+        )
+    {
+        return Ok(finalize_diagnostic_outcome(
+            EprocDiagnosticOutcome {
+                portal_id: portal.id.to_string(),
+                status: EprocDiagnosticStatus::PortalUnavailable,
+                detail: format!(
+                    "Origem inicial fora da allowlist mTLS autorizada para eproc/{court_label}."
+                ),
+                captcha_type: None,
+                retry_after_seconds: None,
+                status_code: None,
+                steps_executed: 0,
+                totp_submitted: false,
+                transport: client.transport_id().to_string(),
+                final_url: Some(start_url),
+                client_cert: options.client_cert_metadata.clone(),
+                panel_summary: None,
+                read_only_enforced: true,
+            },
+            &secrets,
+        ));
+    }
+
+    record_existing_jar_cookies(cookie_jar, &start_origin, &mut secrets);
+
+    enum PendingFormKind {
+        Totp(String),
+        CertPost,
     }
 
     struct PendingDiagForm {
         fields: Vec<(String, String)>,
-        exempt_totp_field: Option<String>,
+        kind: PendingFormKind,
     }
 
-    let max_steps = options.max_steps.clamp(1, 4);
+    let max_steps = options.max_steps.clamp(1, 8);
     let mut current_url = start_url;
     let mut next_form: Option<PendingDiagForm> = None;
     let mut pending_totp_post = false;
     let mut totp_submitted = false;
     let mut steps_executed = 0u32;
-    let mut redirect_hops = 0u32;
+    let mut step_redirect_hops = 0u32;
+    let mut total_redirect_hops = 0u32;
     let mut hop_is_redirect = false;
+    let mut redirect_chain_visited: BTreeSet<String> = BTreeSet::new();
+    let mut visited_cert_targets: BTreeSet<String> = BTreeSet::new();
 
     loop {
         if !hop_is_redirect && steps_executed >= max_steps {
@@ -3464,20 +4452,24 @@ pub fn diagnose_eproc_portal_read_only(
         let origin = parse_url(&current_url)
             .map(|p| p.origin())
             .unwrap_or_default();
+        record_url_secrets(&current_url, &mut secrets);
         record_existing_jar_cookies(cookie_jar, &origin, &mut secrets);
         let sent_form = next_form.take();
         let current_is_post = sent_form.is_some();
         let mut request = if let Some(ref pending) = sent_form {
             let refs = secret_refs(&secrets);
-            if let Some(totp_field) = pending.exempt_totp_field.as_deref() {
-                ensure_eproc_totp_post_allowed(&current_url, &pending.fields, totp_field, &refs)?;
-            } else {
-                ensure_eproc_read_only_form_with_secrets(
-                    &current_url,
-                    &pending.fields,
-                    None,
-                    &refs,
-                )?;
+            match &pending.kind {
+                PendingFormKind::Totp(totp_field) => {
+                    ensure_eproc_totp_post_allowed(
+                        &current_url,
+                        &pending.fields,
+                        totp_field,
+                        &refs,
+                    )?;
+                }
+                PendingFormKind::CertPost => {
+                    ensure_eproc_cert_post_allowed(&current_url, &pending.fields, &refs)?;
+                }
             }
             let mut req = HttpRequest::post_form(current_url.clone(), pending.fields.clone())
                 .with_header("Accept", EPROC_ACCEPT)
@@ -3489,9 +4481,13 @@ pub fn diagnose_eproc_portal_read_only(
         } else {
             let refs = secret_refs(&secrets);
             ensure_eproc_read_only_form_with_secrets(&current_url, &[], None, &refs)?;
-            HttpRequest::get(current_url.clone())
+            let mut req = HttpRequest::get(current_url.clone())
                 .with_header("Accept", EPROC_ACCEPT)
-                .with_header("User-Agent", EPROC_USER_AGENT)
+                .with_header("User-Agent", EPROC_USER_AGENT);
+            for s in &secrets {
+                req = req.with_secret(s.as_str());
+            }
+            req
         };
         if let Some(cookie) = cookie_jar.cookie_header(&origin) {
             request = request.with_header("Cookie", cookie);
@@ -3507,7 +4503,8 @@ pub fn diagnose_eproc_portal_read_only(
         }
 
         // Executa exatamente 1 salto sem auto-redirect: qualquer `Location` 3xx é
-        // validada contra `ensure_eproc_read_only_url` e allowlist antes de sair da máquina.
+        // validada contra `ensure_eproc_read_only_url`, downgrade, loop, allowlist
+        // explícita de SSO e escopo mTLS antes de abrir conexão.
         let response = match client.execute_no_redirect(&request) {
             Ok(resp) => resp,
             Err(err) => {
@@ -3540,6 +4537,7 @@ pub fn diagnose_eproc_portal_read_only(
             .final_url
             .clone()
             .unwrap_or_else(|| current_url.clone());
+        record_url_secrets(&effective_url, &mut secrets);
         let effective_origin = parse_url(&effective_url)
             .map(|p| p.origin())
             .unwrap_or_else(|| origin.clone());
@@ -3576,8 +4574,12 @@ pub fn diagnose_eproc_portal_read_only(
                     &secrets,
                 ));
             };
-            redirect_hops = redirect_hops.saturating_add(1);
-            if redirect_hops > EPROC_MAX_DIAG_REDIRECTS {
+            record_url_secrets(location, &mut secrets);
+            step_redirect_hops = step_redirect_hops.saturating_add(1);
+            total_redirect_hops = total_redirect_hops.saturating_add(1);
+            if step_redirect_hops > EPROC_MAX_DIAG_REDIRECTS_PER_STEP
+                || total_redirect_hops > EPROC_MAX_DIAG_REDIRECTS_TOTAL
+            {
                 return Ok(finalize_diagnostic_outcome(
                     EprocDiagnosticOutcome {
                         portal_id: portal.id.to_string(),
@@ -3621,9 +4623,53 @@ pub fn diagnose_eproc_portal_read_only(
                     &secrets,
                 ));
             };
+            record_url_secrets(&next_url, &mut secrets);
+            redirect_chain_visited.insert(effective_url.clone());
+            if redirect_chain_visited.contains(&next_url) {
+                return Ok(finalize_diagnostic_outcome(
+                    EprocDiagnosticOutcome {
+                        portal_id: portal.id.to_string(),
+                        status: EprocDiagnosticStatus::PortalUnavailable,
+                        detail: format!(
+                            "Loop de redirecionamento detectado durante diagnóstico eproc/{court_label}."
+                        ),
+                        captcha_type: None,
+                        retry_after_seconds: None,
+                        status_code: Some(response.status),
+                        steps_executed,
+                        totp_submitted,
+                        transport: client.transport_id().to_string(),
+                        final_url: Some(effective_url),
+                        client_cert: options.client_cert_metadata.clone(),
+                        panel_summary: None,
+                        read_only_enforced: true,
+                    },
+                    &secrets,
+                ));
+            }
             {
                 let refs = secret_refs(&secrets);
                 ensure_eproc_read_only_form_with_secrets(&next_url, &[], None, &refs)?;
+            }
+            if let Err(reason) = reject_scheme_downgrade(&effective_url, &next_url) {
+                return Ok(finalize_diagnostic_outcome(
+                    EprocDiagnosticOutcome {
+                        portal_id: portal.id.to_string(),
+                        status: EprocDiagnosticStatus::PortalUnavailable,
+                        detail: reason,
+                        captcha_type: None,
+                        retry_after_seconds: None,
+                        status_code: Some(response.status),
+                        steps_executed,
+                        totp_submitted,
+                        transport: client.transport_id().to_string(),
+                        final_url: Some(effective_url),
+                        client_cert: options.client_cert_metadata.clone(),
+                        panel_summary: None,
+                        read_only_enforced: true,
+                    },
+                    &secrets,
+                ));
             }
             if let Err(reason) =
                 validate_diagnostic_url(&next_url, portal, options.allow_loopback_http_test)
@@ -3649,7 +4695,16 @@ pub fn diagnose_eproc_portal_read_only(
             }
             let next_origin = parse_url(&next_url).map(|p| p.origin()).unwrap_or_default();
             let cross_origin = next_origin != effective_origin;
-            if cross_origin && client.has_client_identity() {
+            if cross_origin
+                && client.has_client_identity()
+                && !is_mtls_destination_allowed(
+                    &next_url,
+                    portal,
+                    &start_origin,
+                    options.allow_loopback_http_test,
+                    client,
+                )
+            {
                 return Ok(finalize_diagnostic_outcome(
                     EprocDiagnosticOutcome {
                         portal_id: portal.id.to_string(),
@@ -3819,6 +4874,29 @@ pub fn diagnose_eproc_portal_read_only(
             ));
         }
 
+        if html_is_waf_challenge(html) {
+            return Ok(finalize_diagnostic_outcome(
+                EprocDiagnosticOutcome {
+                    portal_id: portal.id.to_string(),
+                    status: EprocDiagnosticStatus::CaptchaRequired,
+                    detail: format!(
+                        "Desafio WAF/verificação humana detectado durante acesso ao eproc/{court_label}; diagnóstico encerrado sem tentativa de contorno."
+                    ),
+                    captcha_type: None,
+                    retry_after_seconds: None,
+                    status_code: Some(response.status),
+                    steps_executed,
+                    totp_submitted,
+                    transport: client.transport_id().to_string(),
+                    final_url: Some(effective_url),
+                    client_cert: options.client_cert_metadata.clone(),
+                    panel_summary: None,
+                    read_only_enforced: true,
+                },
+                &secrets,
+            ));
+        }
+
         if html_requests_totp(html, &effective_url, options.totp_field_name.as_deref()) {
             let Some(code_raw) = options.totp_code.as_ref() else {
                 return Ok(finalize_diagnostic_outcome(
@@ -3912,6 +4990,8 @@ pub fn diagnose_eproc_portal_read_only(
                 ));
             };
 
+            record_url_secrets(&form_spec.action, &mut secrets);
+            record_hidden_field_secrets(&form_spec.hidden_fields, &mut secrets);
             let totp_field_name = form_spec.totp_field.clone();
             let mut fields = form_spec.hidden_fields;
             fields.push((totp_field_name.clone(), code_trimmed.to_string()));
@@ -3924,6 +5004,26 @@ pub fn diagnose_eproc_portal_read_only(
                     &refs,
                 )?;
             }
+            if let Err(reason) = reject_scheme_downgrade(&effective_url, &form_spec.action) {
+                return Ok(finalize_diagnostic_outcome(
+                    EprocDiagnosticOutcome {
+                        portal_id: portal.id.to_string(),
+                        status: EprocDiagnosticStatus::PortalUnavailable,
+                        detail: reason,
+                        captcha_type: None,
+                        retry_after_seconds: None,
+                        status_code: Some(response.status),
+                        steps_executed,
+                        totp_submitted: false,
+                        transport: client.transport_id().to_string(),
+                        final_url: Some(effective_url),
+                        client_cert: options.client_cert_metadata.clone(),
+                        panel_summary: None,
+                        read_only_enforced: true,
+                    },
+                    &secrets,
+                ));
+            }
             if let Err(reason) =
                 validate_diagnostic_url(&form_spec.action, portal, options.allow_loopback_http_test)
             {
@@ -3932,6 +5032,39 @@ pub fn diagnose_eproc_portal_read_only(
                         portal_id: portal.id.to_string(),
                         status: EprocDiagnosticStatus::PortalUnavailable,
                         detail: reason,
+                        captcha_type: None,
+                        retry_after_seconds: None,
+                        status_code: Some(response.status),
+                        steps_executed,
+                        totp_submitted: false,
+                        transport: client.transport_id().to_string(),
+                        final_url: Some(effective_url),
+                        client_cert: options.client_cert_metadata.clone(),
+                        panel_summary: None,
+                        read_only_enforced: true,
+                    },
+                    &secrets,
+                ));
+            }
+            let action_origin = parse_url(&form_spec.action)
+                .map(|p| p.origin())
+                .unwrap_or_default();
+            if action_origin != effective_origin
+                && client.has_client_identity()
+                && !is_mtls_destination_allowed(
+                    &form_spec.action,
+                    portal,
+                    &start_origin,
+                    options.allow_loopback_http_test,
+                    client,
+                )
+            {
+                return Ok(finalize_diagnostic_outcome(
+                    EprocDiagnosticOutcome {
+                        portal_id: portal.id.to_string(),
+                        status: EprocDiagnosticStatus::PortalUnavailable,
+                        detail: "Destino de formulário TOTP cross-origin bloqueado com certificado cliente A1 (mTLS) ativo."
+                            .to_string(),
                         captcha_type: None,
                         retry_after_seconds: None,
                         status_code: Some(response.status),
@@ -3968,13 +5101,206 @@ pub fn diagnose_eproc_portal_read_only(
                     &secrets,
                 ));
             }
+            redirect_chain_visited.clear();
+            step_redirect_hops = 0;
             current_url = form_spec.action;
             next_form = Some(PendingDiagForm {
                 fields,
-                exempt_totp_field: Some(totp_field_name),
+                kind: PendingFormKind::Totp(totp_field_name),
             });
             pending_totp_post = true;
             continue;
+        }
+
+        // Avaliar painel autenticado na origem do portal ANTES de procurar
+        // controles de certificado, evitando que links/menus de "certificado"
+        // dentro do painel já autenticado desviem o diagnóstico.
+        if !html_looks_like_login(html)
+            && is_portal_origin(
+                &effective_origin,
+                &start_origin,
+                portal,
+                options.allow_loopback_http_test,
+            )
+        {
+            if let Some(summary) = extract_eproc_panel_summary(html, &secret_refs(&secrets)) {
+                return Ok(finalize_diagnostic_outcome(
+                    EprocDiagnosticOutcome {
+                        portal_id: portal.id.to_string(),
+                        status: EprocDiagnosticStatus::SessionValid,
+                        detail: format!(
+                            "Sessão autenticada e painel do eproc/{court_label} reconhecidos em modo somente leitura."
+                        ),
+                        captcha_type: None,
+                        retry_after_seconds: None,
+                        status_code: Some(response.status),
+                        steps_executed,
+                        totp_submitted,
+                        transport: client.transport_id().to_string(),
+                        final_url: Some(effective_url),
+                        client_cert: options.client_cert_metadata.clone(),
+                        panel_summary: Some(summary),
+                        read_only_enforced: true,
+                    },
+                    &secrets,
+                ));
+            }
+        }
+
+        if client.has_client_identity() {
+            if let Some(cert_action) = parse_cert_auth_action(
+                html,
+                &effective_url,
+                portal,
+                &start_origin,
+                options.allow_loopback_http_test,
+                client,
+            ) {
+                let (target_url, maybe_form, get_fields) = match cert_action {
+                    CertAuthAction::GetLink(url) => (url, None, Vec::new()),
+                    CertAuthAction::Form {
+                        method: HttpMethod::Get,
+                        action,
+                        fields,
+                    } => (append_query_fields(&action, &fields), None, fields),
+                    CertAuthAction::Form {
+                        method: HttpMethod::Post,
+                        action,
+                        fields,
+                    } => (action, Some(fields), Vec::new()),
+                };
+                record_url_secrets(&target_url, &mut secrets);
+                if let Some(ref fields) = maybe_form {
+                    record_hidden_field_secrets(fields, &mut secrets);
+                }
+                if !get_fields.is_empty() {
+                    record_hidden_field_secrets(&get_fields, &mut secrets);
+                }
+                {
+                    let refs = secret_refs(&secrets);
+                    if let Some(ref fields) = maybe_form {
+                        ensure_eproc_cert_post_allowed(&target_url, fields, &refs)?;
+                    } else {
+                        ensure_eproc_read_only_form_with_secrets(
+                            &target_url,
+                            &get_fields,
+                            None,
+                            &refs,
+                        )?;
+                    }
+                }
+                if let Err(reason) = reject_scheme_downgrade(&effective_url, &target_url) {
+                    return Ok(finalize_diagnostic_outcome(
+                        EprocDiagnosticOutcome {
+                            portal_id: portal.id.to_string(),
+                            status: EprocDiagnosticStatus::PortalUnavailable,
+                            detail: reason,
+                            captcha_type: None,
+                            retry_after_seconds: None,
+                            status_code: Some(response.status),
+                            steps_executed,
+                            totp_submitted,
+                            transport: client.transport_id().to_string(),
+                            final_url: Some(effective_url),
+                            client_cert: options.client_cert_metadata.clone(),
+                            panel_summary: None,
+                            read_only_enforced: true,
+                        },
+                        &secrets,
+                    ));
+                }
+                if let Err(reason) =
+                    validate_diagnostic_url(&target_url, portal, options.allow_loopback_http_test)
+                {
+                    return Ok(finalize_diagnostic_outcome(
+                        EprocDiagnosticOutcome {
+                            portal_id: portal.id.to_string(),
+                            status: EprocDiagnosticStatus::PortalUnavailable,
+                            detail: reason,
+                            captcha_type: None,
+                            retry_after_seconds: None,
+                            status_code: Some(response.status),
+                            steps_executed,
+                            totp_submitted,
+                            transport: client.transport_id().to_string(),
+                            final_url: Some(effective_url),
+                            client_cert: options.client_cert_metadata.clone(),
+                            panel_summary: None,
+                            read_only_enforced: true,
+                        },
+                        &secrets,
+                    ));
+                }
+                let target_origin = parse_url(&target_url)
+                    .map(|p| p.origin())
+                    .unwrap_or_default();
+                if !is_mtls_destination_allowed(
+                    &target_url,
+                    portal,
+                    &start_origin,
+                    options.allow_loopback_http_test,
+                    client,
+                ) {
+                    return Ok(finalize_diagnostic_outcome(
+                        EprocDiagnosticOutcome {
+                            portal_id: portal.id.to_string(),
+                            status: EprocDiagnosticStatus::PortalUnavailable,
+                            detail: if target_origin != effective_origin {
+                                "Destino de autenticação por certificado cross-origin bloqueado com certificado cliente A1 (mTLS) ativo."
+                                    .to_string()
+                            } else {
+                                "Destino de autenticação por certificado fora da allowlist mTLS."
+                                    .to_string()
+                            },
+                            captcha_type: None,
+                            retry_after_seconds: None,
+                            status_code: Some(response.status),
+                            steps_executed,
+                            totp_submitted,
+                            transport: client.transport_id().to_string(),
+                            final_url: Some(effective_url),
+                            client_cert: options.client_cert_metadata.clone(),
+                            panel_summary: None,
+                            read_only_enforced: true,
+                        },
+                        &secrets,
+                    ));
+                }
+                if !visited_cert_targets.contains(&target_url) && steps_executed < max_steps {
+                    visited_cert_targets.insert(target_url.clone());
+                    redirect_chain_visited.clear();
+                    step_redirect_hops = 0;
+                    current_url = target_url;
+                    next_form = maybe_form.map(|fields| PendingDiagForm {
+                        fields,
+                        kind: PendingFormKind::CertPost,
+                    });
+                    continue;
+                }
+            }
+        }
+
+        if html_requires_pjeoffice(html) {
+            return Ok(finalize_diagnostic_outcome(
+                EprocDiagnosticOutcome {
+                    portal_id: portal.id.to_string(),
+                    status: EprocDiagnosticStatus::AuthRequired,
+                    detail: format!(
+                        "SSO do eproc/{court_label} exigiu assinatura local via PJeOffice (pjeoffice_required); mTLS TLS direto indisponível nesta etapa."
+                    ),
+                    captcha_type: None,
+                    retry_after_seconds: None,
+                    status_code: Some(response.status),
+                    steps_executed,
+                    totp_submitted,
+                    transport: client.transport_id().to_string(),
+                    final_url: Some(effective_url),
+                    client_cert: options.client_cert_metadata.clone(),
+                    panel_summary: None,
+                    read_only_enforced: true,
+                },
+                &secrets,
+            ));
         }
 
         if html_looks_like_login(html) {
@@ -3994,29 +5320,6 @@ pub fn diagnose_eproc_portal_read_only(
                     final_url: Some(effective_url),
                     client_cert: options.client_cert_metadata.clone(),
                     panel_summary: None,
-                    read_only_enforced: true,
-                },
-                &secrets,
-            ));
-        }
-
-        if let Some(summary) = extract_eproc_panel_summary(html, &secret_refs(&secrets)) {
-            return Ok(finalize_diagnostic_outcome(
-                EprocDiagnosticOutcome {
-                    portal_id: portal.id.to_string(),
-                    status: EprocDiagnosticStatus::SessionValid,
-                    detail: format!(
-                        "Sessão autenticada e painel do eproc/{court_label} reconhecidos em modo somente leitura."
-                    ),
-                    captcha_type: None,
-                    retry_after_seconds: None,
-                    status_code: Some(response.status),
-                    steps_executed,
-                    totp_submitted,
-                    transport: client.transport_id().to_string(),
-                    final_url: Some(effective_url),
-                    client_cert: options.client_cert_metadata.clone(),
-                    panel_summary: Some(summary),
                     read_only_enforced: true,
                 },
                 &secrets,
@@ -4773,5 +6076,215 @@ mod test {
         let mov5 = parse_eproc_movements(cinco_celulas);
         assert_eq!(mov5.len(), 1);
         assert_eq!(mov5[0].user, "Servidor Teste");
+    }
+
+    #[test]
+    fn b1_guarda_somente_leitura_rejeita_processo_e_acesso_sem_falso_positivo_sso() {
+        let blocked_actions = [
+            "https://eproc1g.tjrs.jus.br/eproc/controlador.php?acao=processo_distribuir",
+            "https://eproc1g.tjrs.jus.br/eproc/controlador.php?acao=processo_baixar",
+            "https://eproc1g.tjrs.jus.br/eproc/controlador.php?acao=processo_concluir",
+            "https://eproc1g.tjrs.jus.br/eproc/controlador.php?acao=processo_vincular",
+            "https://eproc1g.tjrs.jus.br/eproc/controlador.php?acao=acesso_conceder",
+        ];
+        for url in blocked_actions {
+            let totp_fields = vec![("otp".to_string(), "123456".to_string())];
+            assert!(
+                ensure_eproc_totp_post_allowed(url, &totp_fields, "otp", &[]).is_err(),
+                "POST TOTP deveria falhar fechado para {url}"
+            );
+            assert!(
+                ensure_eproc_cert_post_allowed(url, &[], &[]).is_err(),
+                "POST cert deveria falhar fechado para {url}"
+            );
+        }
+
+        let allowed_totp = [
+            "https://eproc1g.tjrs.jus.br/eproc/externo_controlador.php?acao=SSO/login",
+            "https://eproc1g.tjrs.jus.br/eproc/controlador.php?acao=entrar_sso",
+            "https://sso.cloud.pje.jus.br/auth/realms/pje/login-actions/authenticate",
+            "https://sso.cloud.pje.jus.br/auth/realms/pje/protocol/openid-connect/auth",
+            "https://eproc1g.tjrs.jus.br/eproc/autenticacao_2fa.php",
+        ];
+        for url in allowed_totp {
+            let totp_fields = vec![("otp".to_string(), "123456".to_string())];
+            assert!(
+                ensure_eproc_totp_post_allowed(url, &totp_fields, "otp", &[]).is_ok(),
+                "POST TOTP legítimo deveria ser permitido para {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn i2_parse_totp_e_cert_nao_herdam_base_query_nem_fragmento() {
+        let base_oidc = "https://sso.cloud.pje.jus.br/auth/realms/pje/protocol/openid-connect/auth?kc_idp_hint=tjrs&state=SECRET_STATE&code=SECRET_CODE#secfrag";
+        let html_rel = r#"<form id="kc-otp-login-form" method="post" action="/auth/realms/pje/login-actions/authenticate#frag"><input name="otp" type="text"></form>"#;
+        let form = parse_totp_form(html_rel, base_oidc, None).expect("form totp");
+        assert_eq!(
+            form.action,
+            "https://sso.cloud.pje.jus.br/auth/realms/pje/login-actions/authenticate"
+        );
+        assert!(!form.action.contains("SECRET_STATE"));
+        assert!(!form.action.contains("SECRET_CODE"));
+        assert!(!form.action.contains('#'));
+
+        let html_empty = r#"<form id="kc-otp-login-form" method="post" action=""><input name="otp" type="text"></form>"#;
+        let form_empty = parse_totp_form(html_empty, base_oidc, None).expect("form empty action");
+        assert!(!form_empty.action.contains("#secfrag"));
+        assert!(form_empty.action.contains("kc_idp_hint=tjrs"));
+
+        struct DummyMtlsClient;
+        impl HttpClient for DummyMtlsClient {
+            fn execute(&self, _: &HttpRequest) -> Result<HttpResponse, TransportError> {
+                unreachable!()
+            }
+            fn has_client_identity(&self) -> bool {
+                true
+            }
+            fn allows_mtls_origin(&self, _: &str) -> Option<bool> {
+                Some(true)
+            }
+        }
+        let portal = get_eproc_portal("tjrs-eproc-1g").unwrap();
+        let base_cb = "https://eproc1g.tjrs.jus.br/eproc/externo_controlador.php?acao=SSO/callback&code=SECRET_CODE&state=SECRET_STATE#frag";
+        let html_link =
+            r#"<a href="/realms/tjrs/certificado#f">Entrar com Certificado Digital</a>"#;
+        let cert_action = parse_cert_auth_action(
+            html_link,
+            base_cb,
+            portal,
+            "https://eproc1g.tjrs.jus.br",
+            false,
+            &DummyMtlsClient,
+        )
+        .expect("cert action");
+        match cert_action {
+            CertAuthAction::GetLink(url) => {
+                assert_eq!(url, "https://eproc1g.tjrs.jus.br/realms/tjrs/certificado");
+                assert!(!url.contains("SECRET_CODE"));
+                assert!(!url.contains("SECRET_STATE"));
+                assert!(!url.contains('#'));
+            }
+            CertAuthAction::Form { .. } => panic!("esperava GetLink"),
+        }
+    }
+
+    #[test]
+    fn i3_parse_cert_auth_action_button_onclick_faq_e_get_form() {
+        struct DummyMtlsClient;
+        impl HttpClient for DummyMtlsClient {
+            fn execute(&self, _: &HttpRequest) -> Result<HttpResponse, TransportError> {
+                unreachable!()
+            }
+            fn has_client_identity(&self) -> bool {
+                true
+            }
+            fn allows_mtls_origin(&self, origin: &str) -> Option<bool> {
+                Some(
+                    origin.contains("keycloak-httpd-mtls.tjrs.jus.br")
+                        || origin.contains("sso.cloud.pje.jus.br"),
+                )
+            }
+        }
+        let portal = get_eproc_portal("tjrs-eproc-1g").unwrap();
+        let base_kc = "https://keycloak-eks.tjrs.jus.br/auth/realms/tjrs/protocol/openid-connect/auth?client_id=pdpj";
+
+        // 1. type="button" sem onclick dentro de #kc-form-login NÃO submete o formulário.
+        let html_btn_no_onclick = r#"
+            <form id="kc-form-login" method="post" action="/auth/realms/tjrs/login-actions/authenticate">
+                <input name="username" type="text">
+                <input name="password" type="password">
+                <button id="kc-login-certificate" type="button">Entrar com Certificado Digital</button>
+            </form>
+        "#;
+        assert!(
+            parse_cert_auth_action(
+                html_btn_no_onclick,
+                base_kc,
+                portal,
+                "https://eproc1g.tjrs.jus.br",
+                false,
+                &DummyMtlsClient,
+            )
+            .is_none(),
+            "type=button sem onclick não pode submeter form de usuário/senha"
+        );
+
+        // 2. Link FAQ de certificado antes do botão onclick de mTLS: botão mTLS vence!
+        let html_faq_and_onclick = r#"
+            <a href="https://www.tjrs.jus.br/ajuda/certificado-digital">Dúvidas sobre Certificado Digital</a>
+            <form id="kc-form-login" method="post" action="/auth/realms/tjrs/login-actions/authenticate">
+                <input name="username" type="text">
+                <button id="kc-login-certificate" type="button" onclick="document.location.host = 'keycloak-httpd-mtls.tjrs.jus.br'">Certificado Digital</button>
+            </form>
+        "#;
+        match parse_cert_auth_action(
+            html_faq_and_onclick,
+            base_kc,
+            portal,
+            "https://eproc1g.tjrs.jus.br",
+            false,
+            &DummyMtlsClient,
+        ) {
+            Some(CertAuthAction::GetLink(url)) => {
+                assert_eq!(
+                    url,
+                    "https://keycloak-httpd-mtls.tjrs.jus.br/auth/realms/tjrs/protocol/openid-connect/auth?client_id=pdpj"
+                );
+            }
+            _ => panic!("deveria selecionar GetLink via onclick do host mTLS"),
+        }
+
+        // 3. <form method="get"> preserva hidden_fields para serialização na query.
+        let html_get_form = r#"
+            <form method="get" action="/auth/realms/tjrs/certificado">
+                <input type="hidden" name="session_code" value="SC123">
+                <button type="submit">Entrar com Certificado</button>
+            </form>
+        "#;
+        match parse_cert_auth_action(
+            html_get_form,
+            base_kc,
+            portal,
+            "https://eproc1g.tjrs.jus.br",
+            false,
+            &DummyMtlsClient,
+        ) {
+            Some(CertAuthAction::Form {
+                method: HttpMethod::Get,
+                action,
+                fields,
+            }) => {
+                assert_eq!(
+                    action,
+                    "https://keycloak-eks.tjrs.jus.br/auth/realms/tjrs/certificado"
+                );
+                assert_eq!(
+                    fields,
+                    vec![("session_code".to_string(), "SC123".to_string())]
+                );
+                assert_eq!(
+                    append_query_fields(&action, &fields),
+                    "https://keycloak-eks.tjrs.jus.br/auth/realms/tjrs/certificado?session_code=SC123"
+                );
+            }
+            _ => panic!("esperava Form GET com hidden_fields"),
+        }
+    }
+
+    #[test]
+    fn s1_is_sensitive_param_name_cobre_variantes_otp_e_2fa() {
+        for param in [
+            "otp_code",
+            "txtOtp",
+            "codigo_2fa",
+            "verificacao_2fa",
+            "mfa_code",
+        ] {
+            assert!(
+                is_sensitive_param_name(param),
+                "{param} deve ser tratado como sensível"
+            );
+        }
     }
 }

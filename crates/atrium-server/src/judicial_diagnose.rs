@@ -38,7 +38,8 @@ use atrium_judicial::domicilio::{
 };
 use atrium_judicial::eproc::{
     diagnose_eproc_tjrs_read_only, get_eproc_portal, search_eproc_public_key_for_target,
-    EprocDiagnosticStatus, EprocSearchFailureReason, EprocSearchTarget, EprocTjrsDiagnosticOptions,
+    EprocDiagnosticStatus, EprocPortal, EprocSearchFailureReason, EprocSearchTarget,
+    EprocTjrsDiagnosticOptions,
 };
 use atrium_judicial::http::{ConcreteHttpClient, ConcreteHttpConfig, CookieJar, HttpClient};
 use atrium_judicial::pje::{
@@ -241,6 +242,7 @@ pub struct CollectorRuntime {
     datajud_key_page_override: Option<String>,
     eproc_target_override: Option<EprocSearchTarget>,
     eproc_diag_start_url_override: Option<String>,
+    eproc_diag_sso_origins_override: Vec<String>,
     pje_base_url_override: Option<String>,
     domicilio_session: Option<Arc<DomicilioSession>>,
     domicilio_base_url_override: Option<String>,
@@ -272,6 +274,10 @@ impl std::fmt::Debug for CollectorRuntime {
             .field(
                 "eproc_diag_start_url_override_present",
                 &self.eproc_diag_start_url_override.is_some(),
+            )
+            .field(
+                "eproc_diag_sso_origins_override_count",
+                &self.eproc_diag_sso_origins_override.len(),
             )
             .field(
                 "pje_override_present",
@@ -346,6 +352,18 @@ impl CollectorRuntime {
         self
     }
 
+    /// Override explícito de origens SSO/mTLS locais (`https://127.0.0.1[:porta]`)
+    /// para testes de integração multi-origem com `allow_loopback_http_test = true`.
+    /// Entradas não-HTTPS ou fora de `127.0.0.1` são ignoradas em modo fail-closed.
+    pub fn with_eproc_diag_sso_origins_override<I, S>(mut self, origins: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.eproc_diag_sso_origins_override = origins.into_iter().map(Into::into).collect();
+        self
+    }
+
     /// Override explícito de origem do PJe (somente testes locais).
     pub fn with_pje_base_url_override(mut self, base_url: impl Into<String>) -> Self {
         self.pje_base_url_override = Some(base_url.into());
@@ -378,13 +396,14 @@ impl CollectorRuntime {
     }
 
     fn build_client(&self, allowlist: &[String]) -> Box<dyn HttpClient> {
-        self.build_client_with_identity(allowlist, None)
+        self.build_client_with_identity_and_mtls(allowlist, None, &[])
     }
 
-    fn build_client_with_identity(
+    fn build_client_with_identity_and_mtls(
         &self,
         allowlist: &[String],
         a1_identity: Option<Arc<A1Identity>>,
+        mtls_allowed_origins: &[String],
     ) -> Box<dyn HttpClient> {
         if let Some(factory) = &self.http_factory {
             return factory(allowlist);
@@ -397,6 +416,9 @@ impl CollectorRuntime {
         config.max_retries = 0;
         if let Some(identity) = a1_identity {
             config = config.with_a1_identity(identity);
+        }
+        if !mtls_allowed_origins.is_empty() {
+            config = config.with_mtls_allowed_origins(mtls_allowed_origins.iter().cloned());
         }
         if !self.test_root_certs_der.is_empty() {
             config = config.with_custom_root_certs_for_tests(self.test_root_certs_der.clone());
@@ -554,6 +576,66 @@ fn make_response(
 
 fn host_from_url(url: &str) -> Option<String> {
     atrium_judicial::http::parse_url(url).map(|parts| parts.host)
+}
+
+fn eproc_authenticated_transport_scope(
+    runtime: &CollectorRuntime,
+    portal_entry: Option<&EprocPortal>,
+    target: &EprocSearchTarget,
+) -> (Vec<String>, Vec<String>) {
+    use std::collections::BTreeSet;
+
+    if runtime.allow_loopback_http_test {
+        if let Some(start_url) = runtime.eproc_diag_start_url_override.as_deref() {
+            let mut allow_hosts = BTreeSet::new();
+            let mut mtls_origins = BTreeSet::new();
+            if let Some(parts) = atrium_judicial::http::parse_url(start_url) {
+                if parts.host.eq_ignore_ascii_case("127.0.0.1")
+                    && parts.username.is_none()
+                    && parts.password.is_none()
+                {
+                    allow_hosts.insert(parts.host.clone());
+                    if parts.is_https() {
+                        mtls_origins.insert(parts.origin());
+                    }
+                }
+            }
+            for raw in &runtime.eproc_diag_sso_origins_override {
+                let Some(parts) = atrium_judicial::http::parse_url(raw.trim()) else {
+                    continue;
+                };
+                if parts.is_https()
+                    && parts.host.eq_ignore_ascii_case("127.0.0.1")
+                    && parts.username.is_none()
+                    && parts.password.is_none()
+                    && (parts.path == "/" || parts.path.is_empty())
+                    && parts.query.is_none()
+                    && parts.fragment.is_none()
+                {
+                    allow_hosts.insert(parts.host.clone());
+                    mtls_origins.insert(parts.origin());
+                }
+            }
+            return (
+                allow_hosts.into_iter().collect(),
+                mtls_origins.into_iter().collect(),
+            );
+        }
+    }
+
+    let allow_hosts = portal_entry
+        .map(EprocPortal::diagnostic_allowlist)
+        .unwrap_or_else(|| target.allowlist());
+    let mtls_origins: BTreeSet<String> = portal_entry
+        .map(EprocPortal::mtls_allowlist)
+        .unwrap_or_else(|| target.allowlist())
+        .into_iter()
+        .map(|host| format!("https://{host}"))
+        .collect();
+    (
+        allow_hosts.into_iter().collect(),
+        mtls_origins.into_iter().collect(),
+    )
 }
 
 fn detect_pje_captcha(body: &str) -> bool {
@@ -1378,7 +1460,7 @@ fn diagnose_eproc_or_tjrs(
     credential_summary: Option<DiagnoseCredentialSummary>,
     mut diagnostics: Vec<DiagnosticStep>,
 ) -> DiagnoseResponse {
-    let target = if let Some(override_target) = &runtime.eproc_target_override {
+    let (portal_entry, target) = if let Some(override_target) = &runtime.eproc_target_override {
         diagnostics.push(DiagnosticStep::new(
             "portal_registry",
             StepStatus::Ok,
@@ -1387,7 +1469,7 @@ fn diagnose_eproc_or_tjrs(
                 override_target.id
             ),
         ));
-        override_target.clone()
+        (None, override_target.clone())
     } else {
         let requested_id = portal_id_opt
             .map(str::trim)
@@ -1424,7 +1506,7 @@ fn diagnose_eproc_or_tjrs(
                 }
             ),
         ));
-        EprocSearchTarget::from(entry)
+        (Some(entry), EprocSearchTarget::from(entry))
     };
 
     match (cnj_raw, access_key) {
@@ -1610,19 +1692,23 @@ fn diagnose_eproc_or_tjrs(
                     );
                 }
 
-                let allowlist: Vec<String> = match runtime.eproc_diag_start_url_override.as_deref()
-                {
-                    Some(start_url) => host_from_url(start_url).into_iter().collect(),
-                    None => target.allowlist().into_iter().collect(),
-                };
-                let client = runtime.build_client_with_identity(&allowlist, Some(identity.clone()));
+                let (allowlist, mtls_allowed_origins) =
+                    eproc_authenticated_transport_scope(runtime, portal_entry, &target);
+                let client = runtime.build_client_with_identity_and_mtls(
+                    &allowlist,
+                    Some(identity.clone()),
+                    &mtls_allowed_origins,
+                );
                 let mut cookie_jar = CookieJar::new();
                 let options = EprocTjrsDiagnosticOptions {
                     portal_id: target.id.clone(),
-                    start_url: runtime.eproc_diag_start_url_override.clone(),
+                    start_url: runtime
+                        .allow_loopback_http_test
+                        .then(|| runtime.eproc_diag_start_url_override.clone())
+                        .flatten(),
                     totp_code: effective_totp_code.map(Into::into),
                     totp_field_name: None,
-                    max_steps: 3,
+                    max_steps: 6,
                     allow_loopback_http_test: runtime.allow_loopback_http_test,
                     client_cert_metadata: Some(identity.metadata().clone()),
                 };
@@ -2226,5 +2312,117 @@ mod tests {
         );
         assert!(!long_resp.summary.contains("senha-a1-real"));
         assert!(!long_resp.diagnostics[0].detail.contains("senha-a1-real"));
+    }
+
+    #[test]
+    fn eproc_authenticated_scope_inclui_sso_e_mtls_sem_alargar_consulta_publica() {
+        let runtime = CollectorRuntime::default();
+        let tjrs1 = get_eproc_portal("tjrs-eproc-1g").expect("tjrs-eproc-1g");
+        let target1 = EprocSearchTarget::from(tjrs1);
+        let (allow1, mtls1) = eproc_authenticated_transport_scope(&runtime, Some(tjrs1), &target1);
+        let expected_hosts_1 = vec![
+            "certificado.sso.cloud.pje.jus.br".to_string(),
+            "eproc1g.tjrs.jus.br".to_string(),
+            "keycloak-eks.tjrs.jus.br".to_string(),
+            "keycloak-httpd-mtls.tjrs.jus.br".to_string(),
+            "sso.cloud.pje.jus.br".to_string(),
+        ];
+        assert_eq!(allow1, expected_hosts_1);
+        assert_eq!(
+            mtls1,
+            expected_hosts_1
+                .iter()
+                .map(|host| format!("https://{host}"))
+                .collect::<Vec<_>>()
+        );
+        // Consulta pública por chave permanece restrita ao host único do portal.
+        let public1: Vec<String> = target1.allowlist().into_iter().collect();
+        assert_eq!(public1, vec!["eproc1g.tjrs.jus.br".to_string()]);
+        assert!(!allow1.iter().any(|h| h == "eproc2g.tjrs.jus.br"));
+        assert!(!allow1.iter().any(|h| h.contains('*')));
+
+        let tjrs2 = get_eproc_portal("tjrs-eproc-2g").expect("tjrs-eproc-2g");
+        let target2 = EprocSearchTarget::from(tjrs2);
+        let (allow2, mtls2) = eproc_authenticated_transport_scope(&runtime, Some(tjrs2), &target2);
+        assert!(allow2.contains(&"eproc2g.tjrs.jus.br".to_string()));
+        assert!(allow2.contains(&"sso.cloud.pje.jus.br".to_string()));
+        assert!(mtls2.contains(&"https://keycloak-httpd-mtls.tjrs.jus.br".to_string()));
+        assert!(!allow2.contains(&"eproc1g.tjrs.jus.br".to_string()));
+
+        // Overrides de start_url e SSO só entram quando loopback está ativo e são
+        // estritamente 127.0.0.1 (política simétrica — S-3).
+        let prod_with_override = CollectorRuntime::default()
+            .with_eproc_diag_start_url_override("https://127.0.0.1:41001/eproc/login")
+            .with_eproc_diag_sso_origins_override([
+                "https://127.0.0.1:41002",
+                "https://evil.example",
+                "http://127.0.0.1:41003",
+            ]);
+        let (prod_allow, prod_mtls) =
+            eproc_authenticated_transport_scope(&prod_with_override, Some(tjrs1), &target1);
+        assert!(
+            !prod_allow.iter().any(|h| h == "127.0.0.1"),
+            "sem allow_loopback_http_test, override loopback não deve entrar em allowlist"
+        );
+        assert!(
+            !prod_mtls.iter().any(|o| o.contains("127.0.0.1")),
+            "sem allow_loopback_http_test, override loopback não deve entrar em mtls_origins"
+        );
+        assert!(prod_allow.contains(&"eproc1g.tjrs.jus.br".to_string()));
+        assert!(prod_mtls.contains(&"https://sso.cloud.pje.jus.br".to_string()));
+
+        let loopback_with_override = prod_with_override.with_allow_loopback_http_test(true);
+        let (loop_allow, loop_mtls) =
+            eproc_authenticated_transport_scope(&loopback_with_override, Some(tjrs1), &target1);
+        assert_eq!(loop_allow, vec!["127.0.0.1".to_string()]);
+        assert_eq!(
+            loop_mtls,
+            vec![
+                "https://127.0.0.1:41001".to_string(),
+                "https://127.0.0.1:41002".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn diagnose_public_search_nao_recebe_hosts_sso_na_allowlist() {
+        use atrium_judicial::http::{
+            HttpRequest, HttpResponse, TransportError, TransportErrorCode,
+        };
+        let captured_allowlist = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_bg = captured_allowlist.clone();
+
+        struct RejectClient;
+        impl HttpClient for RejectClient {
+            fn execute(&self, _req: &HttpRequest) -> Result<HttpResponse, TransportError> {
+                Err(TransportError::new(
+                    TransportErrorCode::HostNotAllowed,
+                    "host bloqueado no teste",
+                ))
+            }
+        }
+
+        let factory: HttpClientFactory = Arc::new(move |allowlist| {
+            *captured_bg.lock().expect("lock") = allowlist.to_vec();
+            Box::new(RejectClient)
+        });
+        let runtime = CollectorRuntime::default().with_http_factory(factory);
+        let req = DiagnoseRequest {
+            portal: "eproc".to_string(),
+            portal_id: Some("tjrs-eproc-1g".to_string()),
+            credential_id: None,
+            oab_number: None,
+            oab_uf: None,
+            cnj: Some("5000001-79.2026.8.21.0016".to_string()),
+            access_key: Some("CHAVE-PUBLICA-SINTETICA".to_string()),
+            totp_code: None,
+            dry_run: false,
+        };
+        let resp = run_collector_diagnose(None, "ws-default", &req, &runtime, &SystemClock);
+        assert!(!resp.ok);
+        assert_eq!(
+            *captured_allowlist.lock().expect("lock"),
+            vec!["eproc1g.tjrs.jus.br".to_string()]
+        );
     }
 }
