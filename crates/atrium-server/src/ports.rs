@@ -283,6 +283,9 @@ pub struct AuthUser {
     /// Equipes do usuário.
     #[serde(rename = "teamIds", default)]
     pub team_ids: Vec<String>,
+    /// Indica se a conta possui segundo fator (MFA) ativo.
+    #[serde(rename = "mfaEnabled", default)]
+    pub mfa_enabled: bool,
 }
 
 /// Sessão autenticada resolvida a partir do cookie.
@@ -517,6 +520,11 @@ impl fmt::Display for PasswordResetMessage {
 ///
 /// Sem SMTP configurado, a implementação padrão apenas registra evento auditado
 /// sem o token; testes podem injetar um sink em memória.
+///
+/// **Segurança (temporização):** implementações reais de rede/SMTP **devem**
+/// enfileirar o envio de forma assíncrona (fila/task desacoplada) e retornar
+/// imediatamente, evitando canal lateral de latência exclusivamente para contas
+/// ativas em `POST /api/auth/password/forgot`.
 pub trait PasswordResetDelivery: Send + Sync {
     /// Entrega (ou enfileira) a instrução de redefinição fora-de-banda.
     fn deliver(&self, message: PasswordResetMessage);
@@ -627,8 +635,11 @@ impl fmt::Debug for MfaDisableInput {
 pub enum MfaRotateAction {
     /// Regenera códigos de recuperação invalidando os anteriores.
     RecoveryCodes,
-    /// Inicia ou confirma rotação do segredo TOTP.
+    /// Inicia ou confirma rotação do segredo TOTP (exige step-up `account:mfa`).
     Totp,
+    /// Alias de confirmação de rotação TOTP pendente sem exigir 2º step-up
+    /// (exige `enrollToken` de finalidade `Rotate` e código TOTP do novo segredo).
+    Confirm,
 }
 
 /// Entrada de `POST /api/auth/mfa/rotate`. `Debug` redige códigos e tokens.

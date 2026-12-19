@@ -422,6 +422,7 @@ impl StoredUser {
             permissions: self.permissions(),
             is_principal: self.is_principal(),
             team_ids: Vec::new(),
+            mfa_enabled: false,
         }
     }
 }

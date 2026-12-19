@@ -1518,3 +1518,1165 @@ async fn convites_status_papeis_rbac_e_transferencia_de_titularidade() {
     );
     assert_eq!(ana_owner_login.json()["user"]["isPrincipal"], true);
 }
+
+fn spaced_totp(code: &str) -> String {
+    if code.len() == 6 {
+        format!("{} {}", &code[..3], &code[3..])
+    } else {
+        code.to_string()
+    }
+}
+
+fn clears_trusted_cookie(set_cookies: &[String]) -> bool {
+    set_cookies.iter().any(|raw| {
+        let lower = raw.to_ascii_lowercase();
+        lower.starts_with("keller_trusted=;") && lower.contains("max-age=0")
+    })
+}
+
+async fn login_with_trusted(
+    router: &Router,
+    username: &str,
+    password: &str,
+    ua: &str,
+) -> (Session, String) {
+    let resp = post_json_headers(
+        router,
+        "/api/auth/login",
+        &[("user-agent", ua)],
+        &json!({
+            "username": username,
+            "password": password,
+            "trustBrowser": true,
+        }),
+    )
+    .await;
+    assert_eq!(
+        resp.status,
+        StatusCode::OK,
+        "login trusted: {}",
+        resp.text()
+    );
+    let session = Session {
+        cookie: resp.session_cookie(),
+        csrf: resp.json()["csrfToken"].as_str().expect("csrf").to_string(),
+    };
+    let trusted = cookie_value(&resp.set_cookies(), "keller_trusted").expect("keller_trusted");
+    (session, format!("keller_trusted={trusted}"))
+}
+
+async fn status_with_trusted(router: &Router, trusted_cookie: &str, ua: &str) -> Value {
+    send(
+        router,
+        "GET",
+        "/api/auth/status",
+        &[
+            ("cookie".to_string(), trusted_cookie.to_string()),
+            ("user-agent".to_string(), ua.to_string()),
+        ],
+        Vec::new(),
+    )
+    .await
+    .json()
+}
+
+#[tokio::test]
+async fn mfa_rotate_sem_avancar_relogio_aliases_e_revogacao_de_dispositivo_confiavel() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    let config = test_config(&data_dir, &temp.path().join("ui"));
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let router = build_real_router(config.clone(), clock.clone(), None).expect("router");
+    let ua = "AtriumRotateUA/2.0";
+    let _initial = setup_admin(&router).await;
+    let (session, trusted_before_mfa) = login_with_trusted(&router, USERNAME, PASSWORD, ua).await;
+
+    // I-03: mfaEnabled começa false em /api/auth/status e /api/auth/login.
+    assert_eq!(
+        get(&router, "/api/auth/status", Some(&session.cookie))
+            .await
+            .json()["user"]["mfaEnabled"],
+        false
+    );
+    let login_before = post_json(
+        &router,
+        "/api/auth/login",
+        None,
+        None,
+        &json!({ "username": USERNAME, "password": PASSWORD }),
+    )
+    .await;
+    assert_eq!(login_before.json()["user"]["mfaEnabled"], false);
+
+    // Enroll de ativação.
+    let enroll = post_json(
+        &router,
+        "/api/auth/mfa/enroll",
+        Some(&session.cookie),
+        Some(&session.csrf),
+        &json!({}),
+    )
+    .await
+    .json();
+    let secret1 = enroll["manualSecret"]
+        .as_str()
+        .expect("secret1")
+        .to_string();
+    let enroll_token = enroll["enrollToken"].as_str().expect("token").to_string();
+
+    // B-03: action="confirm" NÃO pode confirmar um desafio Activate (somente Rotate).
+    let code_activate =
+        generate_totp(&secret1, totp_counter_at(clock.now_unix_ms())).expect("totp");
+    let bad_confirm_activate = post_json(
+        &router,
+        "/api/auth/mfa/rotate",
+        Some(&session.cookie),
+        Some(&session.csrf),
+        &json!({
+            "action": "confirm",
+            "enrollToken": enroll_token,
+            "code": code_activate,
+        }),
+    )
+    .await;
+    assert_eq!(bad_confirm_activate.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(bad_confirm_activate.json()["code"], "INVALID_MFA_CODE");
+
+    // S-03 + I-06: verify aceita código com espaços internos, revoga e limpa keller_trusted.
+    let verify = post_json(
+        &router,
+        "/api/auth/mfa/verify",
+        Some(&session.cookie),
+        Some(&session.csrf),
+        &json!({
+            "enrollToken": enroll_token,
+            "code": spaced_totp(&code_activate),
+        }),
+    )
+    .await;
+    assert_eq!(verify.status, StatusCode::OK, "verify: {}", verify.text());
+    assert!(
+        clears_trusted_cookie(&verify.set_cookies()),
+        "mfa/verify deve limpar keller_trusted"
+    );
+    assert_eq!(
+        status_with_trusted(&router, &trusted_before_mfa, ua).await["authenticated"],
+        false
+    );
+
+    // I-03: mfaEnabled agora é true em /api/auth/status e /api/auth/login.
+    assert_eq!(
+        get(&router, "/api/auth/status", Some(&session.cookie))
+            .await
+            .json()["user"]["mfaEnabled"],
+        true
+    );
+    clock.advance_ms(30_000);
+    let login_code = generate_totp(&secret1, totp_counter_at(clock.now_unix_ms())).expect("t");
+    let login_with_mfa = post_json_headers(
+        &router,
+        "/api/auth/login",
+        &[("user-agent", ua)],
+        &json!({
+            "username": USERNAME,
+            "password": PASSWORD,
+            "code": login_code,
+            "trustBrowser": true,
+        }),
+    )
+    .await;
+    assert_eq!(login_with_mfa.status, StatusCode::OK);
+    assert_eq!(login_with_mfa.json()["user"]["mfaEnabled"], true);
+    let trusted_after_mfa = format!(
+        "keller_trusted={}",
+        cookie_value(&login_with_mfa.set_cookies(), "keller_trusted").expect("trusted")
+    );
+    let logged = Session {
+        cookie: login_with_mfa.session_cookie(),
+        csrf: login_with_mfa.json()["csrfToken"]
+            .as_str()
+            .expect("csrf")
+            .to_string(),
+    };
+
+    // B-03 Caso 1 (UI f6e56b5): step-up + rotate action="totp" com MESMO code SEM avançar +30s!
+    clock.advance_ms(30_000);
+    let same_step_code = generate_totp(&secret1, totp_counter_at(clock.now_unix_ms())).expect("t");
+    let su_wrong_check = post_json(
+        &router,
+        "/api/auth/step-up",
+        Some(&logged.cookie),
+        Some(&logged.csrf),
+        &json!({ "scope": "account:mfa", "password": PASSWORD, "code": same_step_code }),
+    )
+    .await;
+    assert_eq!(su_wrong_check.status, StatusCode::OK);
+    let su_wrong_tok = su_wrong_check.json()["stepUpToken"]
+        .as_str()
+        .expect("tok")
+        .to_string();
+
+    // Código inválido enviado com step-up válido continua falhando com 401 INVALID_MFA_CODE.
+    let bad_rotate_code = post_json_headers(
+        &router,
+        "/api/auth/mfa/rotate",
+        &[
+            ("cookie", &logged.cookie),
+            ("x-csrf-token", &logged.csrf),
+            ("x-step-up-token", &su_wrong_tok),
+        ],
+        &json!({ "action": "totp", "code": "000000" }),
+    )
+    .await;
+    assert_eq!(bad_rotate_code.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(bad_rotate_code.json()["code"], "INVALID_MFA_CODE");
+
+    // Replay do mesmo step no login continua recusado!
+    let replay_login = post_json(
+        &router,
+        "/api/auth/login",
+        None,
+        None,
+        &json!({ "username": USERNAME, "password": PASSWORD, "code": same_step_code }),
+    )
+    .await;
+    assert_eq!(replay_login.status, StatusCode::UNAUTHORIZED);
+
+    // Agora emite novo step-up na próxima janela e imediatamente chama rotate action="totp"
+    // com o MESMO code (inclusive com espaço interno) SEM avançar o relógio!
+    clock.advance_ms(30_000);
+    let step_ui = generate_totp(&secret1, totp_counter_at(clock.now_unix_ms())).expect("t");
+    let su_ui = post_json(
+        &router,
+        "/api/auth/step-up",
+        Some(&logged.cookie),
+        Some(&logged.csrf),
+        &json!({ "scope": "account:mfa", "password": PASSWORD, "code": step_ui }),
+    )
+    .await;
+    assert_eq!(su_ui.status, StatusCode::OK);
+    let su_ui_tok = su_ui.json()["stepUpToken"]
+        .as_str()
+        .expect("tok")
+        .to_string();
+    let rotate_same_step = post_json_headers(
+        &router,
+        "/api/auth/mfa/rotate",
+        &[
+            ("cookie", &logged.cookie),
+            ("x-csrf-token", &logged.csrf),
+            ("x-step-up-token", &su_ui_tok),
+        ],
+        &json!({ "action": "totp", "code": spaced_totp(&step_ui) }),
+    )
+    .await;
+    assert_eq!(
+        rotate_same_step.status,
+        StatusCode::OK,
+        "rotate same step: {}",
+        rotate_same_step.text()
+    );
+    let rot_enroll_1 = rotate_same_step.json()["enrollToken"]
+        .as_str()
+        .expect("enrollToken")
+        .to_string();
+    let secret2 = rotate_same_step.json()["manualSecret"]
+        .as_str()
+        .expect("secret2")
+        .to_string();
+    assert_ne!(secret2, secret1);
+
+    // B-03 Caso 3 + I-06 + S-03: action="confirm" sem segundo X-Step-Up-Token e com espaço interno.
+    // Avança a janela TOTP antes de confirmar o novo segredo para preservar a monotonicidade
+    // anti-replay do `TotpReplayGuard` da conta em `atrium-security::confirm_mfa_enroll`.
+    clock.advance_ms(30_000);
+    let confirm_new_code =
+        generate_totp(&secret2, totp_counter_at(clock.now_unix_ms())).expect("new totp");
+    let confirm_alias = post_json(
+        &router,
+        "/api/auth/mfa/rotate",
+        Some(&logged.cookie),
+        Some(&logged.csrf),
+        &json!({
+            "action": "confirm",
+            "enrollToken": rot_enroll_1,
+            "code": spaced_totp(&confirm_new_code),
+        }),
+    )
+    .await;
+    assert_eq!(
+        confirm_alias.status,
+        StatusCode::OK,
+        "confirm alias: {}",
+        confirm_alias.text()
+    );
+    assert_eq!(confirm_alias.json()["mfaEnabled"], true);
+    assert!(
+        clears_trusted_cookie(&confirm_alias.set_cookies()),
+        "confirm de rotação deve limpar keller_trusted"
+    );
+    assert_eq!(
+        status_with_trusted(&router, &trusted_after_mfa, ua).await["authenticated"],
+        false
+    );
+
+    // B-03 Caso 2: alias action="rotate" SEM code, imediatamente após step-up sem avançar relógio!
+    clock.advance_ms(30_000);
+    let step_no_code = generate_totp(&secret2, totp_counter_at(clock.now_unix_ms())).expect("t");
+    let su_no_code = post_json(
+        &router,
+        "/api/auth/step-up",
+        Some(&logged.cookie),
+        Some(&logged.csrf),
+        &json!({ "scope": "account:mfa", "password": PASSWORD, "code": step_no_code }),
+    )
+    .await;
+    assert_eq!(su_no_code.status, StatusCode::OK);
+    let su_no_code_tok = su_no_code.json()["stepUpToken"]
+        .as_str()
+        .expect("tok")
+        .to_string();
+    let rotate_no_code = post_json_headers(
+        &router,
+        "/api/auth/mfa/rotate",
+        &[
+            ("cookie", &logged.cookie),
+            ("x-csrf-token", &logged.csrf),
+            ("x-step-up-token", &su_no_code_tok),
+        ],
+        &json!({ "action": "rotate" }),
+    )
+    .await;
+    assert_eq!(
+        rotate_no_code.status,
+        StatusCode::OK,
+        "rotate alias sem code: {}",
+        rotate_no_code.text()
+    );
+    assert!(rotate_no_code.json()["enrollToken"].as_str().is_some());
+
+    // B-03 Caso 4: alias action="regenerate_recovery_codes" com step-up account:mfa.
+    clock.advance_ms(30_000);
+    let step_rc = generate_totp(&secret2, totp_counter_at(clock.now_unix_ms())).expect("t");
+    let su_rc = post_json(
+        &router,
+        "/api/auth/step-up",
+        Some(&logged.cookie),
+        Some(&logged.csrf),
+        &json!({ "scope": "account:mfa", "password": PASSWORD, "code": step_rc }),
+    )
+    .await;
+    assert_eq!(su_rc.status, StatusCode::OK);
+    let su_rc_tok = su_rc.json()["stepUpToken"]
+        .as_str()
+        .expect("tok")
+        .to_string();
+    let regen_alias = post_json_headers(
+        &router,
+        "/api/auth/mfa/rotate",
+        &[
+            ("cookie", &logged.cookie),
+            ("x-csrf-token", &logged.csrf),
+            ("x-step-up-token", &su_rc_tok),
+        ],
+        &json!({ "action": "regenerate_recovery_codes" }),
+    )
+    .await;
+    assert_eq!(
+        regen_alias.status,
+        StatusCode::OK,
+        "regenerate_recovery_codes: {}",
+        regen_alias.text()
+    );
+    assert_eq!(
+        regen_alias.json()["recoveryCodes"].as_array().map(Vec::len),
+        Some(8)
+    );
+
+    // Após reinício, ambos os cookies keller_trusted revogados continuam inválidos.
+    drop(router);
+    let router2 = build_real_router(config, clock, None).expect("router 2");
+    assert_eq!(
+        status_with_trusted(&router2, &trusted_before_mfa, ua).await["authenticated"],
+        false
+    );
+    assert_eq!(
+        status_with_trusted(&router2, &trusted_after_mfa, ua).await["authenticated"],
+        false
+    );
+}
+
+#[tokio::test]
+async fn password_reset_alias_password_e_forgot_throttle_spray_e_multi_ip() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    let config = test_config(&data_dir, &temp.path().join("ui"));
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let sink = Arc::new(RecordingResetDelivery::default());
+    let router =
+        build_real_router(config.clone(), clock.clone(), Some(sink.clone())).expect("router");
+    let _admin = setup_admin(&router).await;
+
+    // B-02: /api/auth/password/reset aceita alias "password" além de "newPassword".
+    let forgot_alias = post_json(
+        &router,
+        "/api/auth/password/forgot",
+        None,
+        None,
+        &json!({ "identifier": "admin@example.test" }),
+    )
+    .await;
+    assert_eq!(forgot_alias.status, StatusCode::OK);
+    let delivered = sink.take_all();
+    assert_eq!(delivered.len(), 1);
+    let reset_tok = delivered[0].token.expose_secret().to_string();
+    let reset_with_alias = post_json(
+        &router,
+        "/api/auth/password/reset",
+        None,
+        None,
+        &json!({ "token": reset_tok, "password": NEW_PASSWORD }),
+    )
+    .await;
+    assert_eq!(
+        reset_with_alias.status,
+        StatusCode::OK,
+        "reset alias password: {}",
+        reset_with_alias.text()
+    );
+    assert_eq!(
+        post_json(
+            &router,
+            "/api/auth/login",
+            None,
+            None,
+            &json!({ "username": USERNAME, "password": NEW_PASSWORD }),
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+
+    // B-04 (1): Spray de 20 identificadores aleatórios pelo mesmo IP bloqueia no 21º com 429.
+    let spray_peer: SocketAddr = "198.51.100.77:50000".parse().expect("peer");
+    for i in 0..20 {
+        let payload = serde_json::to_vec(&json!({
+            "identifier": format!("spray-{i}@example.test")
+        }))
+        .expect("json");
+        let resp = send_with_peer(
+            &router,
+            "POST",
+            "/api/auth/password/forgot",
+            Some(spray_peer),
+            &[("content-type".to_string(), "application/json".to_string())],
+            payload,
+        )
+        .await;
+        assert_eq!(resp.status, StatusCode::OK, "spray {i}: {}", resp.text());
+    }
+    let spray_blocked = send_with_peer(
+        &router,
+        "POST",
+        "/api/auth/password/forgot",
+        Some(spray_peer),
+        &[("content-type".to_string(), "application/json".to_string())],
+        serde_json::to_vec(&json!({ "identifier": "spray-extra@example.test" })).expect("json"),
+    )
+    .await;
+    assert_eq!(spray_blocked.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(spray_blocked.json()["code"], "TOO_MANY_ATTEMPTS");
+    assert!(spray_blocked.header("retry-after").is_some());
+
+    // PII não aparece em claro nas chaves de loginAttempts.
+    let sec_text = fs::read_to_string(security_path(&data_dir)).expect("security.json");
+    assert!(!sec_text.contains("spray-0@example.test"));
+    assert!(!sec_text.contains("spray-extra@example.test"));
+    let sec_json: Value = serde_json::from_str(&sec_text).expect("json");
+    let attempts_count = sec_json["loginAttempts"]
+        .as_object()
+        .map(|map| map.len())
+        .unwrap_or(0);
+    assert!(attempts_count <= 2000);
+
+    // B-04 (2): Bombardeio multi-IP contra o mesmo identificador bloqueia após 5 IPs.
+    let victim = "alvo-multi-ip@example.test";
+    for i in 1..=5 {
+        let peer: SocketAddr = format!("10.10.0.{i}:50000").parse().expect("peer");
+        let resp = send_with_peer(
+            &router,
+            "POST",
+            "/api/auth/password/forgot",
+            Some(peer),
+            &[("content-type".to_string(), "application/json".to_string())],
+            serde_json::to_vec(&json!({ "identifier": victim })).expect("json"),
+        )
+        .await;
+        assert_eq!(resp.status, StatusCode::OK, "multi-ip {i}: {}", resp.text());
+    }
+    let sixth_ip: SocketAddr = "10.10.0.6:50000".parse().expect("peer");
+    let multi_blocked = send_with_peer(
+        &router,
+        "POST",
+        "/api/auth/password/forgot",
+        Some(sixth_ip),
+        &[("content-type".to_string(), "application/json".to_string())],
+        serde_json::to_vec(&json!({ "identifier": victim })).expect("json"),
+    )
+    .await;
+    assert_eq!(multi_blocked.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(multi_blocked.json()["code"], "TOO_MANY_ATTEMPTS");
+    assert!(multi_blocked.header("retry-after").is_some());
+    assert!(!fs::read_to_string(security_path(&data_dir))
+        .expect("security.json")
+        .contains(victim));
+}
+
+#[tokio::test]
+async fn role_member_kind_auto_trusted_revocation_ownership_e_erros_workspace() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    let config = test_config(&data_dir, &temp.path().join("ui"));
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let router = build_real_router(config.clone(), clock.clone(), None).expect("router");
+    let _initial = setup_admin(&router).await;
+    let admin_ua = "AdminOwnerUA/1.0";
+    let ana_ua = "AnaMemberUA/1.0";
+    let (admin, admin_trusted) = login_with_trusted(&router, USERNAME, PASSWORD, admin_ua).await;
+
+    let (_, ana_id) = create_invite_and_accept(
+        &router,
+        &admin,
+        "ana@example.test",
+        "associate",
+        "ana",
+        "Ana Advogada",
+        PASSWORD,
+    )
+    .await;
+
+    // I-02: ID inexistente retorna 404 USER_NOT_FOUND nas três rotas admin.
+    assert_eq!(
+        post_json(
+            &router,
+            "/api/admin/users/inexistente/status",
+            Some(&admin.cookie),
+            Some(&admin.csrf),
+            &json!({ "status": "suspended" }),
+        )
+        .await
+        .json()["code"],
+        "USER_NOT_FOUND"
+    );
+    let r404 = post_json(
+        &router,
+        "/api/admin/users/inexistente/role",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({ "role": "paralegal" }),
+    )
+    .await;
+    assert_eq!(r404.status, StatusCode::NOT_FOUND);
+    assert_eq!(r404.json()["code"], "USER_NOT_FOUND");
+    let su_404 = post_json(
+        &router,
+        "/api/auth/step-up",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({ "scope": "office:ownership", "password": PASSWORD }),
+    )
+    .await
+    .json()["stepUpToken"]
+        .as_str()
+        .expect("tok")
+        .to_string();
+    let t404 = post_json_headers(
+        &router,
+        "/api/admin/ownership/transfer",
+        &[
+            ("cookie", &admin.cookie),
+            ("x-csrf-token", &admin.csrf),
+            ("x-step-up-token", &su_404),
+        ],
+        &json!({ "targetUserId": "inexistente" }),
+    )
+    .await;
+    assert_eq!(t404.status, StatusCode::NOT_FOUND);
+    assert_eq!(t404.json()["code"], "USER_NOT_FOUND");
+
+    // I-01 + B-05: troca associate (lawyer) -> paralegal (staff) -> associate (lawyer)
+    // enviando APENAS {"role": "..."} e provando revogação do keller_trusted do alvo.
+    let (ana_session1, ana_trusted1) = login_with_trusted(&router, "ana", PASSWORD, ana_ua).await;
+    let to_paralegal = post_json(
+        &router,
+        &format!("/api/admin/users/{ana_id}/role"),
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({ "role": "paralegal" }),
+    )
+    .await;
+    assert_eq!(
+        to_paralegal.status,
+        StatusCode::OK,
+        "to paralegal: {}",
+        to_paralegal.text()
+    );
+    assert_eq!(to_paralegal.json()["user"]["role"], "collaborator");
+    assert_eq!(to_paralegal.json()["user"]["officeRoleId"], "paralegal");
+    assert_eq!(
+        get(&router, "/api/auth/status", Some(&ana_session1.cookie))
+            .await
+            .json()["authenticated"],
+        false
+    );
+    assert_eq!(
+        status_with_trusted(&router, &ana_trusted1, ana_ua).await["authenticated"],
+        false
+    );
+
+    let back_to_associate = post_json(
+        &router,
+        &format!("/api/admin/users/{ana_id}/role"),
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({ "role": "associate" }),
+    )
+    .await;
+    assert_eq!(
+        back_to_associate.status,
+        StatusCode::OK,
+        "back to associate: {}",
+        back_to_associate.text()
+    );
+    assert_eq!(back_to_associate.json()["user"]["role"], "collaborator");
+    assert_eq!(
+        back_to_associate.json()["user"]["officeRoleId"],
+        "associate"
+    );
+
+    // S-06: restart após suspended e inactive mantém sessão e keller_trusted revogados.
+    let (ana_s_susp, ana_t_susp) = login_with_trusted(&router, "ana", PASSWORD, ana_ua).await;
+    assert_eq!(
+        post_json(
+            &router,
+            &format!("/api/admin/users/{ana_id}/status"),
+            Some(&admin.cookie),
+            Some(&admin.csrf),
+            &json!({ "status": "suspended" }),
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    drop(router);
+    let router_susp = build_real_router(config.clone(), clock.clone(), None).expect("router susp");
+    assert_eq!(
+        get(&router_susp, "/api/auth/status", Some(&ana_s_susp.cookie))
+            .await
+            .json()["authenticated"],
+        false
+    );
+    assert_eq!(
+        status_with_trusted(&router_susp, &ana_t_susp, ana_ua).await["authenticated"],
+        false
+    );
+
+    assert_eq!(
+        post_json(
+            &router_susp,
+            &format!("/api/admin/users/{ana_id}/status"),
+            Some(&admin.cookie),
+            Some(&admin.csrf),
+            &json!({ "status": "active" }),
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    let (ana_s_inact, ana_t_inact) =
+        login_with_trusted(&router_susp, "ana", PASSWORD, ana_ua).await;
+    assert_eq!(
+        post_json(
+            &router_susp,
+            &format!("/api/admin/users/{ana_id}/status"),
+            Some(&admin.cookie),
+            Some(&admin.csrf),
+            &json!({ "status": "inactive" }),
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    drop(router_susp);
+    let router_inact =
+        build_real_router(config.clone(), clock.clone(), None).expect("router inact");
+    assert_eq!(
+        get(&router_inact, "/api/auth/status", Some(&ana_s_inact.cookie))
+            .await
+            .json()["authenticated"],
+        false
+    );
+    assert_eq!(
+        status_with_trusted(&router_inact, &ana_t_inact, ana_ua).await["authenticated"],
+        false
+    );
+
+    // Reativa Ana, abre keller_trusted dela e transfere titularidade:
+    // B-05 exige revogação de keller_trusted de AMBOS e Set-Cookie de limpeza na resposta HTTP.
+    assert_eq!(
+        post_json(
+            &router_inact,
+            &format!("/api/admin/users/{ana_id}/status"),
+            Some(&admin.cookie),
+            Some(&admin.csrf),
+            &json!({ "status": "active" }),
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+    let (_ana_s_owner, ana_t_owner) =
+        login_with_trusted(&router_inact, "ana", PASSWORD, ana_ua).await;
+    let su_transfer = post_json(
+        &router_inact,
+        "/api/auth/step-up",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({ "scope": "office:ownership", "password": PASSWORD }),
+    )
+    .await
+    .json()["stepUpToken"]
+        .as_str()
+        .expect("tok")
+        .to_string();
+    let transfer = post_json_headers(
+        &router_inact,
+        "/api/admin/ownership/transfer",
+        &[
+            ("cookie", &admin.cookie),
+            ("x-csrf-token", &admin.csrf),
+            ("x-step-up-token", &su_transfer),
+        ],
+        &json!({ "targetUserId": ana_id }),
+    )
+    .await;
+    assert_eq!(
+        transfer.status,
+        StatusCode::OK,
+        "transfer: {}",
+        transfer.text()
+    );
+    assert!(
+        clears_trusted_cookie(&transfer.set_cookies()),
+        "ownership/transfer deve limpar keller_trusted"
+    );
+    drop(router_inact);
+
+    let router_after = build_real_router(config.clone(), clock.clone(), None).expect("router");
+    assert_eq!(
+        status_with_trusted(&router_after, &admin_trusted, admin_ua).await["authenticated"],
+        false
+    );
+    assert_eq!(
+        status_with_trusted(&router_after, &ana_t_owner, ana_ua).await["authenticated"],
+        false
+    );
+    assert_eq!(
+        status_with_trusted(&router_after, &ana_trusted1, ana_ua).await["authenticated"],
+        false
+    );
+
+    // I-02 + I-04: usuário de outro workspace no security.json falha fechado (403 WORKSPACE_MISMATCH).
+    let sec_path = security_path(&data_dir);
+    let mut sec_json: Value =
+        serde_json::from_str(&fs::read_to_string(&sec_path).expect("lê security")).expect("json");
+    let mut foreign = sec_json["users"][0].clone();
+    let foreign_id = "usr-outro-ws";
+    foreign["id"] = json!(foreign_id);
+    foreign["username"] = json!("estrangeira");
+    foreign["email"] = json!("estrangeira@outro.test");
+    foreign["workspaceId"] = json!("ws-outro");
+    foreign["isPrincipal"] = json!(false);
+    foreign["role"] = json!("associate");
+    foreign["officeRoleId"] = json!("associate");
+    foreign["status"] = json!("active");
+    sec_json["users"]
+        .as_array_mut()
+        .expect("users")
+        .push(foreign);
+    fs::write(
+        &sec_path,
+        serde_json::to_vec_pretty(&sec_json).expect("serializa"),
+    )
+    .expect("grava security");
+    drop(router_after);
+
+    let router_ws = build_real_router(config, clock, None).expect("router ws");
+    let ana_owner = post_json(
+        &router_ws,
+        "/api/auth/login",
+        None,
+        None,
+        &json!({ "username": "ana", "password": PASSWORD }),
+    )
+    .await;
+    assert_eq!(ana_owner.status, StatusCode::OK);
+    let ana_s = Session {
+        cookie: ana_owner.session_cookie(),
+        csrf: ana_owner.json()["csrfToken"]
+            .as_str()
+            .expect("csrf")
+            .to_string(),
+    };
+
+    let foreign_login = post_json(
+        &router_ws,
+        "/api/auth/login",
+        None,
+        None,
+        &json!({ "username": "estrangeira", "password": PASSWORD }),
+    )
+    .await;
+    assert_eq!(foreign_login.status, StatusCode::FORBIDDEN);
+    assert_eq!(foreign_login.json()["code"], "WORKSPACE_MISMATCH");
+
+    let ws_status = post_json(
+        &router_ws,
+        &format!("/api/admin/users/{foreign_id}/status"),
+        Some(&ana_s.cookie),
+        Some(&ana_s.csrf),
+        &json!({ "status": "suspended" }),
+    )
+    .await;
+    assert_eq!(ws_status.status, StatusCode::FORBIDDEN);
+    assert_eq!(ws_status.json()["code"], "WORKSPACE_MISMATCH");
+
+    let ws_role = post_json(
+        &router_ws,
+        &format!("/api/admin/users/{foreign_id}/role"),
+        Some(&ana_s.cookie),
+        Some(&ana_s.csrf),
+        &json!({ "role": "paralegal" }),
+    )
+    .await;
+    assert_eq!(ws_role.status, StatusCode::FORBIDDEN);
+    assert_eq!(ws_role.json()["code"], "WORKSPACE_MISMATCH");
+
+    let su_ws = post_json(
+        &router_ws,
+        "/api/auth/step-up",
+        Some(&ana_s.cookie),
+        Some(&ana_s.csrf),
+        &json!({ "scope": "office:ownership", "password": PASSWORD }),
+    )
+    .await
+    .json()["stepUpToken"]
+        .as_str()
+        .expect("tok")
+        .to_string();
+    let ws_transfer = post_json_headers(
+        &router_ws,
+        "/api/admin/ownership/transfer",
+        &[
+            ("cookie", &ana_s.cookie),
+            ("x-csrf-token", &ana_s.csrf),
+            ("x-step-up-token", &su_ws),
+        ],
+        &json!({ "targetUserId": foreign_id }),
+    )
+    .await;
+    assert_eq!(ws_transfer.status, StatusCode::FORBIDDEN);
+    assert_eq!(ws_transfer.json()["code"], "WORKSPACE_MISMATCH");
+
+    // Não-titular (admin antigo) recebe 409 PRINCIPAL_TRANSFER_REQUIRED ao tentar transferir.
+    let old_admin_login = post_json(
+        &router_ws,
+        "/api/auth/login",
+        None,
+        None,
+        &json!({ "username": USERNAME, "password": PASSWORD }),
+    )
+    .await;
+    assert_eq!(old_admin_login.status, StatusCode::OK);
+    let old_admin = Session {
+        cookie: old_admin_login.session_cookie(),
+        csrf: old_admin_login.json()["csrfToken"]
+            .as_str()
+            .expect("csrf")
+            .to_string(),
+    };
+    let su_old = post_json(
+        &router_ws,
+        "/api/auth/step-up",
+        Some(&old_admin.cookie),
+        Some(&old_admin.csrf),
+        &json!({ "scope": "office:ownership", "password": PASSWORD }),
+    )
+    .await
+    .json()["stepUpToken"]
+        .as_str()
+        .expect("tok")
+        .to_string();
+    let non_principal_transfer = post_json_headers(
+        &router_ws,
+        "/api/admin/ownership/transfer",
+        &[
+            ("cookie", &old_admin.cookie),
+            ("x-csrf-token", &old_admin.csrf),
+            ("x-step-up-token", &su_old),
+        ],
+        &json!({ "targetUserId": ana_id }),
+    )
+    .await;
+    assert_eq!(non_principal_transfer.status, StatusCode::CONFLICT);
+    assert_eq!(
+        non_principal_transfer.json()["code"],
+        "PRINCIPAL_TRANSFER_REQUIRED"
+    );
+}
+
+#[tokio::test]
+async fn sabotagem_sessions_rollback_setup_novo_e_username_maiusculo_e_concorrencia() {
+    // S-01: se sessions.enc.json falhar no primeiro setup_verify (previous_security == None),
+    // security.json recém-criado é removido no rollback e retorna HTTP 500.
+    let temp1 = tempfile::tempdir().expect("tempdir");
+    let data_dir1 = temp1.path().join("data");
+    fs::create_dir_all(&data_dir1).expect("data dir");
+    let config1 = test_config(&data_dir1, &temp1.path().join("ui"));
+    let router1 = build_router(config1).expect("router 1");
+    let begin = post_json(
+        &router1,
+        "/api/auth/setup",
+        None,
+        None,
+        &json!({
+            "username": USERNAME,
+            "displayName": "Admin",
+            "email": "admin@example.test",
+            "password": PASSWORD,
+        }),
+    )
+    .await;
+    assert_eq!(
+        begin.status,
+        StatusCode::OK,
+        "setup begin: {}",
+        begin.text()
+    );
+    let setup_token = begin.json()["setupToken"]
+        .as_str()
+        .expect("setupToken")
+        .to_string();
+    let snap1 = sessions_path(&data_dir1);
+    let sec1 = security_path(&data_dir1);
+    // `setup_begin` já persistiu `security.json` com `pendingSetup`; o caso
+    // `previous_security == None` é coberto por teste unitário em `security_account.rs`.
+    let sec1_before_verify: Value =
+        serde_json::from_slice(&fs::read(&sec1).expect("security.json criado no setup_begin"))
+            .expect("json antes");
+    assert_eq!(sec1_before_verify["configured"], false);
+    fs::create_dir_all(&snap1).expect("sabota sessions.enc.json como diretório");
+    let verify_fail = post_json(
+        &router1,
+        "/api/auth/setup/verify",
+        None,
+        None,
+        &json!({ "setupToken": setup_token, "skipMfa": true }),
+    )
+    .await;
+    assert_eq!(verify_fail.status, StatusCode::INTERNAL_SERVER_ERROR);
+    let sec1_after: Value =
+        serde_json::from_slice(&fs::read(&sec1).expect("security.json após rollback"))
+            .expect("json depois");
+    assert_eq!(
+        sec1_after["configured"], false,
+        "rollback deve restaurar configured=false quando sessions.enc.json falha"
+    );
+    assert_eq!(sec1_after["users"].as_array().map(Vec::len), Some(0));
+    assert!(sec1_after["pending"].is_object());
+    assert_eq!(sec1_after["pending"]["verificationAttempts"], 1);
+
+    // S-06 + S-02 + B-01: rollback com security.json existente mantém estado em memória e disco,
+    // username em maiúsculas no security.json hidrata sessão após reinício, e concorrência de
+    // accept_invite / reset_password com /api/auth/status funciona sem deadlock nem duplo consumo.
+    let temp2 = tempfile::tempdir().expect("tempdir");
+    let data_dir2 = temp2.path().join("data");
+    fs::create_dir_all(&data_dir2).expect("data dir");
+    let config2 = test_config(&data_dir2, &temp2.path().join("ui"));
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+    let sink = Arc::new(RecordingResetDelivery::default());
+    let router2 =
+        build_real_router(config2.clone(), clock.clone(), Some(sink.clone())).expect("router 2");
+    let admin = setup_admin(&router2).await;
+
+    // Sabota sessions.enc.json com diretório e tenta password/change + logout -> 500,
+    // security.json restaurado (bytes idênticos), senha e sessão em memória intactas.
+    let sec2 = security_path(&data_dir2);
+    let snap2 = sessions_path(&data_dir2);
+    let sec_before = fs::read(&sec2).expect("security antes");
+    fs::remove_file(&snap2).expect("remove snapshot");
+    fs::create_dir_all(&snap2).expect("sabota snapshot");
+    let pw_change_fail = post_json(
+        &router2,
+        "/api/auth/password/change",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({ "currentPassword": PASSWORD, "newPassword": THIRD_PASSWORD }),
+    )
+    .await;
+    assert_eq!(pw_change_fail.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        fs::read(&sec2).expect("security depois de password/change"),
+        sec_before,
+        "security.json deve ser restaurado ao falhar gravação de sessions.enc.json"
+    );
+    let logout_fail = post_json(
+        &router2,
+        "/api/auth/logout",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(logout_fail.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        fs::read(&sec2).expect("security depois"),
+        sec_before,
+        "security.json deve ser restaurado no rollback"
+    );
+    assert_eq!(
+        get(&router2, "/api/auth/status", Some(&admin.cookie))
+            .await
+            .json()["authenticated"],
+        true,
+        "memória deve permanecer intacta após falha de E/S"
+    );
+    fs::remove_dir_all(&snap2).expect("remove diretório sabotado");
+
+    // B-01: concorrência de accept_invite e /api/auth/status (exatamente 1 aceita).
+    let inv = post_json(
+        &router2,
+        "/api/admin/invites",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({ "email": "concorrente@example.test", "role": "associate" }),
+    )
+    .await;
+    assert_eq!(inv.status, StatusCode::CREATED);
+    let inv_token = inv.json()["inviteToken"]
+        .as_str()
+        .expect("token")
+        .to_string();
+    let payload_inv = json!({
+        "inviteToken": inv_token,
+        "username": "concorrente",
+        "displayName": "Concorrente",
+        "password": PASSWORD,
+    });
+    let (acc1, acc2, status_during) = tokio::join!(
+        post_json(
+            &router2,
+            "/api/auth/invite/accept",
+            None,
+            None,
+            &payload_inv
+        ),
+        post_json(
+            &router2,
+            "/api/auth/invite/accept",
+            None,
+            None,
+            &payload_inv
+        ),
+        get(&router2, "/api/auth/status", Some(&admin.cookie)),
+    );
+    assert_eq!(status_during.status, StatusCode::OK);
+    let ok_count = [acc1.status, acc2.status]
+        .into_iter()
+        .filter(|status| *status == StatusCode::CREATED)
+        .count();
+    let err_count = [acc1.status, acc2.status]
+        .into_iter()
+        .filter(|status| *status == StatusCode::UNAUTHORIZED || *status == StatusCode::CONFLICT)
+        .count();
+    assert_eq!(
+        ok_count, 1,
+        "exatamente um accept_invite concorrente deve vencer"
+    );
+    assert_eq!(err_count, 1, "o segundo accept_invite deve falhar limpo");
+
+    // B-01: concorrência de password/reset e /api/auth/status (exatamente 1 redefine).
+    let _ = post_json(
+        &router2,
+        "/api/auth/password/forgot",
+        None,
+        None,
+        &json!({ "identifier": "concorrente@example.test" }),
+    )
+    .await;
+    let reset_tok = sink.take_all()[0].token.expose_secret().to_string();
+    let payload_reset = json!({ "token": reset_tok, "newPassword": NEW_PASSWORD });
+    let (res1, res2, status_during_reset) = tokio::join!(
+        post_json(
+            &router2,
+            "/api/auth/password/reset",
+            None,
+            None,
+            &payload_reset
+        ),
+        post_json(
+            &router2,
+            "/api/auth/password/reset",
+            None,
+            None,
+            &payload_reset
+        ),
+        get(&router2, "/api/auth/status", Some(&admin.cookie)),
+    );
+    assert_eq!(status_during_reset.status, StatusCode::OK);
+    let reset_ok_count = [res1.status, res2.status]
+        .into_iter()
+        .filter(|status| *status == StatusCode::OK)
+        .count();
+    let reset_err_count = [res1.status, res2.status]
+        .into_iter()
+        .filter(|status| *status == StatusCode::UNAUTHORIZED)
+        .count();
+    assert_eq!(
+        reset_ok_count, 1,
+        "exatamente um reset concorrente deve vencer"
+    );
+    assert_eq!(
+        reset_err_count, 1,
+        "o segundo reset concorrente deve falhar 401"
+    );
+
+    // S-02: regrava username em maiúsculas no security.json e confirma hidratação da sessão no boot.
+    let login_for_upper = post_json(
+        &router2,
+        "/api/auth/login",
+        None,
+        None,
+        &json!({ "username": USERNAME, "password": PASSWORD }),
+    )
+    .await;
+    let upper_cookie = login_for_upper.session_cookie();
+    drop(router2);
+
+    let mut sec_upper: Value =
+        serde_json::from_str(&fs::read_to_string(&sec2).expect("lê security")).expect("json");
+    sec_upper["users"][0]["username"] = json!("ADMIN");
+    fs::write(
+        &sec2,
+        serde_json::to_vec_pretty(&sec_upper).expect("serializa"),
+    )
+    .expect("grava security maiúsculo");
+
+    let router3 = build_real_router(config2, clock, None).expect("router 3");
+    let st_upper = get(&router3, "/api/auth/status", Some(&upper_cookie)).await;
+    assert_eq!(st_upper.status, StatusCode::OK);
+    assert_eq!(st_upper.json()["authenticated"], true);
+}

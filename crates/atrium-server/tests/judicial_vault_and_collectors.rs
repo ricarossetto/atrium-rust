@@ -247,6 +247,7 @@ impl AuthService for RoleAuthService {
                 permissions: permissions.clone(),
                 is_principal,
                 team_ids: Vec::new(),
+                mfa_enabled: false,
             },
             csrf_token: self.csrf.clone(),
             expires_at_unix: i64::MAX / 2,

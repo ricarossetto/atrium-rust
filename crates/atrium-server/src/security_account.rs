@@ -250,6 +250,30 @@ impl fmt::Debug for StoredStepUpEntry {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct StoredStepUpMfaGrant {
+    pub(super) session_id: String,
+    pub(super) step: u64,
+    pub(super) issued_at_ms: u64,
+    pub(super) expires_at_ms: u64,
+}
+
+impl fmt::Debug for StoredStepUpMfaGrant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredStepUpMfaGrant")
+            .field("session_id", &REDACTED)
+            .field("step", &REDACTED)
+            .field("issued_at_ms", &self.issued_at_ms)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
+}
+
+pub(super) fn strip_whitespace(raw: &str) -> String {
+    raw.chars().filter(|ch| !ch.is_whitespace()).collect()
+}
+
 pub(super) fn is_exact_b64url_32(value: &str) -> bool {
     base64url_decode(value)
         .map(|decoded| decoded.len() == 32 && base64url_encode(&decoded) == value)
@@ -380,6 +404,11 @@ pub(super) fn validate_and_prune_security_extensions(
             let parsed = pending.to_pending()?;
             if parsed.expires_at_ms() <= now_ms {
                 user.pending_mfa_enroll = None;
+            }
+        }
+        if let Some(grant) = &user.step_up_mfa_grant {
+            if grant.expires_at_ms <= now_ms || grant.issued_at_ms > now_ms {
+                user.step_up_mfa_grant = None;
             }
         }
     }
@@ -547,9 +576,6 @@ pub(super) fn apply_workspace_accounts(
             user.status = account_status_to_public(record.status()).to_string();
             user.salt = record.salt_base64().to_string();
             user.password_hash = record.password_hash_base64().to_string();
-            user.updated_at = Some(format_iso8601_ms(
-                record.updated_at_ms().min(i64::MAX as u64) as i64,
-            ));
             apply_mfa_config(user, record.mfa(), iso);
         }
     }
@@ -582,6 +608,7 @@ pub(super) fn apply_workspace_accounts(
                 .mfa()
                 .pending_enroll()
                 .map(StoredPendingMfaEnroll::from_pending),
+            step_up_mfa_grant: None,
             permission_overrides: record.permission_overrides().to_vec(),
             member_kind: Some(record.member_kind().to_string()),
             is_principal: record.is_principal(),
@@ -686,6 +713,9 @@ pub(super) fn filter_valid_devices_for_snapshot(
     result
 }
 
+/// Sela sessões e dispositivos confiáveis sob a invariante single-workspace por
+/// `data_dir` (`state.default_workspace_id`). Qualquer sessão/dispositivo fora
+/// desse workspace falha fechado na autenticação/selagem (`WORKSPACE_MISMATCH`).
 pub(super) fn seal_sessions_for_disk(
     key: &EncryptionKey,
     state: &SecurityState,
@@ -725,17 +755,26 @@ pub(super) fn load_sessions_snapshot(
     let opened = open_sessions_snapshot_bytes(&bytes, key, &state.default_workspace_id, now_ms)
         .map_err(map_security_error)?;
 
-    let active_users: HashMap<&str, (&str, &str)> = state
+    // Invariante single-workspace: apenas contas ativas do `default_workspace_id`
+    // podem hidratar sessões/dispositivos de `sessions.enc.json`, com normalização
+    // de caixa em ambos os lados (`S-02` e `I-04`).
+    let default_ws = state.default_workspace_id.as_str();
+    let active_users: HashMap<String, (&str, &str)> = state
         .users
         .iter()
         .filter(|user| user.status == "active")
-        .map(|user| {
+        .filter_map(|user| {
             let ws = if user.workspace_id.trim().is_empty() {
-                state.default_workspace_id.as_str()
+                default_ws
             } else {
                 user.workspace_id.as_str()
             };
-            (user.username.as_str(), (user.id.as_str(), ws))
+            (ws == default_ws).then(|| {
+                (
+                    user.username.trim().to_ascii_lowercase(),
+                    (user.id.as_str(), ws),
+                )
+            })
         })
         .collect();
     let active_workspaces: HashSet<&str> = state
@@ -751,7 +790,7 @@ pub(super) fn load_sessions_snapshot(
         .into_iter()
         .filter(|(_, session)| {
             let normalized = session.username.trim().to_ascii_lowercase();
-            match active_users.get(normalized.as_str()) {
+            match active_users.get(&normalized) {
                 Some(&(user_id, user_ws)) => {
                     (session.user_id.is_empty() || session.user_id == user_id)
                         && session.workspace_id == user_ws
@@ -769,7 +808,7 @@ pub(super) fn load_sessions_snapshot(
         .into_iter()
         .filter(|device| {
             let normalized = device.username.trim().to_ascii_lowercase();
-            match active_users.get(normalized.as_str()) {
+            match active_users.get(&normalized) {
                 Some(&(_, user_ws)) => {
                     device.workspace_id == user_ws && active_workspaces.contains(user_ws)
                 }
@@ -793,8 +832,13 @@ pub(super) fn persist_security_and_sessions(
     let previous_security = fs::read(security_path).ok();
     atomic_write_bytes(security_path, security_bytes).map_err(|_| AuthError::Internal)?;
     if atomic_write_bytes(sessions_path, sessions_bytes).is_err() {
-        if let Some(prev) = previous_security {
-            let _ = atomic_write_bytes(security_path, &prev);
+        match previous_security {
+            Some(prev) => {
+                let _ = atomic_write_bytes(security_path, &prev);
+            }
+            None => {
+                let _ = fs::remove_file(security_path);
+            }
         }
         return Err(AuthError::Internal);
     }
@@ -892,5 +936,26 @@ pub(super) fn mfa_verify_outcome(
     MfaVerifyOutcome {
         mfa_enabled: true,
         recovery_codes: result.recovery_codes().to_vec(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rollback_remove_security_json_novo_quando_sessions_falha() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let sec_path = temp.path().join("security.json");
+        let snap_path = temp.path().join("sessions.enc.json");
+        fs::create_dir_all(&snap_path).expect("diretório bloqueando arquivo");
+        assert!(!sec_path.exists());
+
+        let result = persist_security_and_sessions(&sec_path, &snap_path, b"{}", b"{}");
+        assert!(matches!(result, Err(AuthError::Internal)));
+        assert!(
+            !sec_path.exists(),
+            "security.json recém-criado deve ser removido quando sessions.enc.json falha"
+        );
     }
 }

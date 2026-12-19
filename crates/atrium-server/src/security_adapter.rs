@@ -22,16 +22,18 @@ use atrium_security::{
     add_trusted_device, assert_no_exclusive_principal_permission,
     assert_principal_mutation_allowed, begin_mfa_enroll, confirm_mfa_enroll, constant_time_eq_str,
     consume_recovery_code, consume_step_up_proof, decrypt_text, encrypt_text, find_trusted_device,
-    generate_recovery_codes, generate_salt_base64, generate_totp_secret, hash_password,
-    issue_step_up_proof, random_token_base64url, regenerate_recovery_codes, rotate_mfa_totp,
-    sha256_base64url, sign_setup_token, validate_password_strength, verify_mfa_second_factor,
-    verify_password, verify_setup_token, verify_step_up_proof_with_cache, AcceptInviteInput,
-    AesGcmPayload, CreateInviteInput, CustomOfficeRole, EncryptionKey, InviteStatus, LoginAttempts,
-    MfaSecondFactor, NewSession, OwnershipTransferInput, RoleCatalog, RoleChangeInput, SecretBytes,
-    SecretString, SecurityError, Session, SessionStore, SetupTokenPayload, StepUpContext,
-    StepUpReplayCache, StepUpScope, TotpReplayGuard, TrustedDevice, DEFAULT_MFA_ISSUER,
-    INVITE_DEFAULT_TTL_MS, MAX_INVITE_TOKEN_BYTES, MAX_PASSWORD_RESET_TOKEN_BYTES,
-    PASSWORD_RESET_DEFAULT_TTL_MS, STEP_UP_RECOMMENDED_TTL_MS,
+    generate_recovery_codes, generate_salt_base64, generate_totp, generate_totp_secret,
+    hash_password, issue_step_up_proof, match_totp_step, random_token_base64url,
+    regenerate_recovery_codes, rotate_mfa_totp, sha256_base64url, sha256_hex, sign_setup_token,
+    totp_counter_at, validate_password_strength, verify_mfa_second_factor, verify_password,
+    verify_setup_token, verify_step_up_proof_with_cache, AcceptInviteInput, AesGcmPayload,
+    CreateInviteInput, CustomOfficeRole, EncryptionKey, InviteStatus, LoginAttempts,
+    MfaEnrollPurpose, MfaSecondFactor, NewSession, OwnershipTransferInput, RoleCatalog,
+    RoleChangeInput, SecretBytes, SecretString, SecurityError, Session, SessionStore,
+    SetupTokenPayload, StepUpContext, StepUpReplayCache, StepUpScope, TotpReplayGuard,
+    TrustedDevice, DEFAULT_MFA_ISSUER, INVITE_DEFAULT_TTL_MS, LOGIN_ATTEMPT_MAX_ENTRIES,
+    MAX_ACCOUNTS_PER_WORKSPACE, MAX_INVITE_TOKEN_BYTES, MAX_PASSWORD_RESET_TOKEN_BYTES,
+    PASSWORD_RESET_DEFAULT_TTL_MS, STEP_UP_MAX_TTL_MS, STEP_UP_RECOMMENDED_TTL_MS,
 };
 use atrium_storage::atomic::atomic_write_bytes;
 use atrium_storage::{format_iso8601_ms, parse_iso8601_ms};
@@ -54,9 +56,9 @@ use self::security_account::{
     apply_workspace_accounts, build_mfa_config, build_workspace_accounts, clone_session_store,
     load_sessions_snapshot, map_security_error, mfa_challenge_dto, mfa_verify_outcome,
     persist_security_and_sessions, resolve_role_pair, seal_sessions_for_disk, session_keys_set,
-    set_session_mfa_verified, stored_status_to_account, sync_step_up_state,
+    set_session_mfa_verified, stored_status_to_account, strip_whitespace, sync_step_up_state,
     validate_and_prune_security_extensions, StoredInvite, StoredPasswordReset,
-    StoredPendingMfaEnroll, StoredStepUpEntry,
+    StoredPendingMfaEnroll, StoredStepUpEntry, StoredStepUpMfaGrant,
 };
 
 const DEFAULT_WORKSPACE_ID: &str = "ws-default";
@@ -126,6 +128,8 @@ struct StoredUser {
     totp_last_used_step: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending_mfa_enroll: Option<StoredPendingMfaEnroll>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    step_up_mfa_grant: Option<StoredStepUpMfaGrant>,
     #[serde(default)]
     permission_overrides: Vec<String>,
     #[serde(default)]
@@ -164,6 +168,7 @@ impl fmt::Debug for StoredUser {
             )
             .field("recovery_hashes_count", &self.recovery_hashes.len())
             .field("pending_mfa_enroll", &self.pending_mfa_enroll)
+            .field("step_up_mfa_grant", &self.step_up_mfa_grant)
             .field("is_principal", &self.is_principal)
             .finish()
     }
@@ -501,6 +506,7 @@ fn normalize_state(state: &mut SecurityState, now_ms: u64) {
                     recovery_hashes: state.recovery_hashes.clone(),
                     totp_last_used_step: state.totp_last_used_step,
                     pending_mfa_enroll: None,
+                    step_up_mfa_grant: None,
                     permission_overrides: Vec::new(),
                     member_kind: None,
                     is_principal: true,
@@ -795,6 +801,9 @@ impl SecurityAuthService {
             return Err(AuthError::InvalidCredentials);
         }
         let workspace_id = Self::effective_workspace_id(&inner.state, user);
+        if workspace_id != inner.state.default_workspace_id {
+            return Err(AuthError::WorkspaceMismatch);
+        }
         let Some(workspace) = Self::workspace_for(&inner.state, &workspace_id) else {
             return Err(AuthError::InvalidCredentials);
         };
@@ -941,6 +950,7 @@ impl SecurityAuthService {
             permissions,
             is_principal: Self::effective_is_principal(user, &Self::effective_office_role(user)),
             team_ids: user.team_ids.clone(),
+            mfa_enabled: user.has_active_mfa(),
         }
     }
 
@@ -950,12 +960,16 @@ impl SecurityAuthService {
             .state
             .users
             .iter()
-            .position(|user| user.username == normalized)?;
+            .position(|user| user.username.trim().to_ascii_lowercase() == normalized)?;
         let user = &inner.state.users[index];
         if user.status != "active" {
             return None;
         }
         let workspace_id = Self::effective_workspace_id(&inner.state, user);
+        // Invariante single-workspace por `data_dir` (`sessions.enc.json` único).
+        if workspace_id != inner.state.default_workspace_id {
+            return None;
+        }
         let workspace = Self::workspace_for(&inner.state, &workspace_id)?;
         if workspace.status != "active" {
             return None;
@@ -1041,6 +1055,9 @@ impl SecurityAuthService {
             return None;
         }
         let workspace_id = Self::effective_workspace_id(&inner.state, &user);
+        if workspace_id != inner.state.default_workspace_id {
+            return None;
+        }
         let workspace = Self::workspace_for(&inner.state, &workspace_id)?.clone();
         if workspace.status != "active" {
             return None;
@@ -1464,6 +1481,7 @@ impl AuthService for SecurityAuthService {
             recovery_hashes,
             totp_last_used_step,
             pending_mfa_enroll: None,
+            step_up_mfa_grant: None,
             permission_overrides: Vec::new(),
             member_kind: None,
             is_principal: true,
@@ -1675,6 +1693,9 @@ impl AuthService for SecurityAuthService {
         }
 
         let workspace_id = Self::effective_workspace_id(&inner.state, &user);
+        if workspace_id != inner.state.default_workspace_id {
+            return Err(AuthError::WorkspaceMismatch);
+        }
         let iso = self.iso_now();
         let mut next_state = inner.state.clone();
         {
@@ -1914,6 +1935,7 @@ impl AuthService for SecurityAuthService {
         if let Err(error) = inner.attempts.assert_allowed(&throttle_key, now) {
             return Err(throttled_from(error));
         }
+        let clean_code = strip_whitespace(input.code.expose_secret());
         let mut mfa = build_mfa_config(&user)?;
         let result = confirm_mfa_enroll(
             &mut mfa,
@@ -1921,8 +1943,8 @@ impl AuthService for SecurityAuthService {
             self.session_secret.expose_secret(),
             &user.id,
             &workspace_id,
-            input.enroll_token.expose_secret(),
-            input.code.expose_secret().trim(),
+            input.enroll_token.expose_secret().trim(),
+            &clean_code,
             now,
         );
         let iso = self.iso_now();
@@ -1950,6 +1972,7 @@ impl AuthService for SecurityAuthService {
         };
         let mut next_state = inner.state.clone();
         apply_mfa_config(&mut next_state.users[index], &mfa, &iso);
+        next_state.users[index].step_up_mfa_grant = None;
         next_state.updated_at = Some(iso);
         Self::sync_master_legacy(&mut next_state);
         let mut next_attempts = inner.attempts.clone();
@@ -1963,10 +1986,20 @@ impl AuthService for SecurityAuthService {
             true,
             now,
         );
+        // I-06: ativar ou rotacionar MFA revoga navegadores confiáveis antigos.
+        let mut next_trusted_sessions = inner.trusted_sessions.clone();
+        Self::revoke_devices_for_user(
+            &mut next_state,
+            &mut next_trusted_sessions,
+            &workspace_id,
+            &user.username,
+        );
+        Self::prune_trusted_sessions(&mut next_trusted_sessions, &next_state, &next_sessions);
         self.persist_both(&next_state, &next_attempts, &next_sessions, now)?;
         inner.state = next_state;
         inner.attempts = next_attempts;
         inner.sessions = next_sessions;
+        inner.trusted_sessions = next_trusted_sessions;
         Ok(mfa_verify_outcome(&activation))
     }
 
@@ -2046,6 +2079,7 @@ impl AuthService for SecurityAuthService {
             stored.recovery_hashes = Vec::new();
             stored.totp_last_used_step = mfa.replay_guard().last_used_step;
             stored.pending_mfa_enroll = None;
+            stored.step_up_mfa_grant = None;
             stored.updated_at = Some(iso.clone());
         }
         next_state.updated_at = Some(iso);
@@ -2086,15 +2120,6 @@ impl AuthService for SecurityAuthService {
             workspace_id: &workspace_id,
             scope: StepUpScope::AccountMfa,
         };
-        verify_step_up_proof_with_cache(
-            &inner.step_up_cache,
-            self.session_secret.expose_secret(),
-            step_up_token,
-            step_up_ctx,
-            now,
-        )
-        .map_err(|_| AuthError::StepUpRequired)?;
-
         let throttle_key = atrium_security::mfa_key(&user.username, ctx.remote_address.as_deref());
         let mut mfa = build_mfa_config(&user)?;
         let iso = self.iso_now();
@@ -2110,6 +2135,113 @@ impl AuthService for SecurityAuthService {
             .map(SecretString::expose_secret)
             .map(str::trim)
             .filter(|value| !value.is_empty());
+        let enroll_opt = input
+            .enroll_token
+            .as_ref()
+            .map(SecretString::expose_secret)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+
+        // `action: "confirm"` confirma um desafio `Rotate` pendente sem exigir
+        // segundo `X-Step-Up-Token`, pois o `enrollToken` HMAC já comprova a
+        // autorização inicial via step-up.
+        if input.action == MfaRotateAction::Confirm {
+            let Some(enroll_token) = enroll_opt else {
+                return Err(AuthError::Validation(
+                    "Token de desafio de rotação MFA obrigatório.".to_string(),
+                ));
+            };
+            let Some(raw_code) = code_opt else {
+                return Err(AuthError::Validation(
+                    "Informe o código TOTP gerado pelo novo autenticador.".to_string(),
+                ));
+            };
+            if mfa
+                .pending_enroll()
+                .map(atrium_security::PendingMfaEnroll::purpose)
+                != Some(MfaEnrollPurpose::Rotate)
+            {
+                return Err(AuthError::UnauthorizedWithCode {
+                    message: "Não há rotação de MFA pendente para confirmar.".to_string(),
+                    code: "INVALID_MFA_CODE",
+                });
+            }
+            if let Err(error) = inner.attempts.assert_allowed(&throttle_key, now) {
+                return Err(throttled_from(error));
+            }
+            let clean_code = strip_whitespace(raw_code);
+            let activation = match confirm_mfa_enroll(
+                &mut mfa,
+                &self.key,
+                self.session_secret.expose_secret(),
+                &user.id,
+                &workspace_id,
+                enroll_token,
+                &clean_code,
+                now,
+            ) {
+                Ok(result) => result,
+                Err(error) => {
+                    let mut next_state = inner.state.clone();
+                    apply_mfa_config(&mut next_state.users[index], &mfa, &iso);
+                    next_state.updated_at = Some(iso);
+                    let mut next_attempts = inner.attempts.clone();
+                    if matches!(error, SecurityError::Unauthenticated) {
+                        next_attempts.record_failure(&throttle_key, now);
+                    }
+                    self.persist_parts(&next_state, &next_attempts)?;
+                    inner.state = next_state;
+                    inner.attempts = next_attempts;
+                    return Err(match error {
+                        SecurityError::Unauthenticated => AuthError::UnauthorizedWithCode {
+                            message: "Código ou token de rotação de MFA inválido.".to_string(),
+                            code: "INVALID_MFA_CODE",
+                        },
+                        other => map_security_error(other),
+                    });
+                }
+            };
+            let mut next_state = inner.state.clone();
+            apply_mfa_config(&mut next_state.users[index], &mfa, &iso);
+            next_state.users[index].step_up_mfa_grant = None;
+            next_state.updated_at = Some(iso);
+            Self::sync_master_legacy(&mut next_state);
+            let mut next_attempts = inner.attempts.clone();
+            next_attempts.clear(&throttle_key);
+            let next_sessions = set_session_mfa_verified(
+                &inner.sessions,
+                Some(&session_id),
+                &workspace_id,
+                &user.username,
+                true,
+                now,
+            );
+            let mut next_trusted_sessions = inner.trusted_sessions.clone();
+            Self::revoke_devices_for_user(
+                &mut next_state,
+                &mut next_trusted_sessions,
+                &workspace_id,
+                &user.username,
+            );
+            Self::prune_trusted_sessions(&mut next_trusted_sessions, &next_state, &next_sessions);
+            self.persist_both(&next_state, &next_attempts, &next_sessions, now)?;
+            inner.state = next_state;
+            inner.attempts = next_attempts;
+            inner.sessions = next_sessions;
+            inner.trusted_sessions = next_trusted_sessions;
+            return Ok(MfaRotateOutcome::TotpConfirmed(mfa_verify_outcome(
+                &activation,
+            )));
+        }
+
+        verify_step_up_proof_with_cache(
+            &inner.step_up_cache,
+            self.session_secret.expose_secret(),
+            step_up_token,
+            step_up_ctx,
+            now,
+        )
+        .map_err(|_| AuthError::StepUpRequired)?;
 
         match input.action {
             MfaRotateAction::RecoveryCodes => {
@@ -2129,10 +2261,7 @@ impl AuthService for SecurityAuthService {
                     let clean_code;
                     let sf_clean = match sf {
                         MfaSecondFactor::Totp(raw) => {
-                            clean_code = raw
-                                .chars()
-                                .filter(|ch| !ch.is_whitespace())
-                                .collect::<String>();
+                            clean_code = strip_whitespace(raw);
                             MfaSecondFactor::Totp(&clean_code)
                         }
                         MfaSecondFactor::RecoveryCode(raw) => MfaSecondFactor::RecoveryCode(raw),
@@ -2177,6 +2306,7 @@ impl AuthService for SecurityAuthService {
                 )
                 .map_err(map_security_error)?;
                 sync_step_up_state(&mut next_state, &next_cache, now);
+                next_state.users[index].step_up_mfa_grant = None;
                 next_state.updated_at = Some(iso);
                 Self::sync_master_legacy(&mut next_state);
                 self.persist_both(&next_state, &next_attempts, &inner.sessions, now)?;
@@ -2186,14 +2316,8 @@ impl AuthService for SecurityAuthService {
                 Ok(MfaRotateOutcome::RecoveryCodes(new_codes))
             }
             MfaRotateAction::Totp => {
-                if let Some(enroll_token) = input
-                    .enroll_token
-                    .as_ref()
-                    .map(SecretString::expose_secret)
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                {
-                    let Some(totp_code) = code_opt else {
+                if let Some(enroll_token) = enroll_opt {
+                    let Some(raw_code) = code_opt else {
                         return Err(AuthError::Validation(
                             "Informe o código TOTP gerado pelo novo autenticador.".to_string(),
                         ));
@@ -2201,6 +2325,7 @@ impl AuthService for SecurityAuthService {
                     if let Err(error) = inner.attempts.assert_allowed(&throttle_key, now) {
                         return Err(throttled_from(error));
                     }
+                    let clean_code = strip_whitespace(raw_code);
                     let activation = match confirm_mfa_enroll(
                         &mut mfa,
                         &self.key,
@@ -2208,7 +2333,7 @@ impl AuthService for SecurityAuthService {
                         &user.id,
                         &workspace_id,
                         enroll_token,
-                        totp_code,
+                        &clean_code,
                         now,
                     ) {
                         Ok(result) => result,
@@ -2244,6 +2369,7 @@ impl AuthService for SecurityAuthService {
                     .map_err(map_security_error)?;
                     let mut next_state = inner.state.clone();
                     apply_mfa_config(&mut next_state.users[index], &mfa, &iso);
+                    next_state.users[index].step_up_mfa_grant = None;
                     sync_step_up_state(&mut next_state, &next_cache, now);
                     next_state.updated_at = Some(iso);
                     Self::sync_master_legacy(&mut next_state);
@@ -2257,11 +2383,24 @@ impl AuthService for SecurityAuthService {
                         true,
                         now,
                     );
+                    let mut next_trusted_sessions = inner.trusted_sessions.clone();
+                    Self::revoke_devices_for_user(
+                        &mut next_state,
+                        &mut next_trusted_sessions,
+                        &workspace_id,
+                        &user.username,
+                    );
+                    Self::prune_trusted_sessions(
+                        &mut next_trusted_sessions,
+                        &next_state,
+                        &next_sessions,
+                    );
                     self.persist_both(&next_state, &next_attempts, &next_sessions, now)?;
                     inner.state = next_state;
                     inner.attempts = next_attempts;
                     inner.sessions = next_sessions;
                     inner.step_up_cache = next_cache;
+                    inner.trusted_sessions = next_trusted_sessions;
                     return Ok(MfaRotateOutcome::TotpConfirmed(mfa_verify_outcome(
                         &activation,
                     )));
@@ -2273,52 +2412,174 @@ impl AuthService for SecurityAuthService {
                         code: None,
                     });
                 }
-                let Some(sf) = Self::parse_second_factor(code_opt, recovery_opt) else {
-                    return Err(AuthError::Validation(
-                        "Informe o código TOTP ou código de recuperação atual para iniciar a rotação."
-                            .to_string(),
-                    ));
-                };
-                if let Err(error) = inner.attempts.assert_allowed(&throttle_key, now) {
-                    return Err(throttled_from(error));
-                }
-                let clean_code;
-                let sf_clean = match sf {
-                    MfaSecondFactor::Totp(raw) => {
-                        clean_code = raw
-                            .chars()
-                            .filter(|ch| !ch.is_whitespace())
-                            .collect::<String>();
-                        MfaSecondFactor::Totp(&clean_code)
-                    }
-                    MfaSecondFactor::RecoveryCode(raw) => MfaSecondFactor::RecoveryCode(raw),
-                };
                 let account_label = if !user.email.trim().is_empty() {
                     user.email.as_str()
                 } else {
                     user.username.as_str()
                 };
-                let challenge = match rotate_mfa_totp(
-                    &mut mfa,
-                    &self.key,
-                    self.session_secret.expose_secret(),
-                    &user.id,
-                    &workspace_id,
-                    account_label,
-                    DEFAULT_MFA_ISSUER,
-                    sf_clean,
-                    now,
-                ) {
-                    Ok(challenge) => challenge,
-                    Err(error) => {
-                        if matches!(error, SecurityError::Unauthenticated) {
-                            self.record_failures_locked(&mut inner, &[throttle_key.as_str()], now)?;
-                            return Err(AuthError::UnauthorizedWithCode {
-                                message: "Código de autenticação inválido.".to_string(),
-                                code: "INVALID_MFA_CODE",
-                            });
+                let original_last_step = mfa.replay_guard().last_used_step;
+
+                let challenge = match Self::parse_second_factor(code_opt, recovery_opt) {
+                    None => {
+                        // O step-up `account:mfa` de uso único acabou de provar
+                        // senha + segundo fator: cria o desafio `Rotate` oficial
+                        // via `atrium_security::rotate_mfa_totp` sem rebaixar
+                        // `totpLastUsedStep` (evitando colisão de janela de 30s).
+                        let encrypted = mfa.encrypted_totp().ok_or(AuthError::Internal)?;
+                        let secret = SecretString::new(
+                            decrypt_text(&self.key, encrypted).map_err(|_| AuthError::Internal)?,
+                        );
+                        let current_step = totp_counter_at(now);
+                        let synthetic_code = SecretString::new(
+                            generate_totp(secret.expose_secret(), current_step)
+                                .map_err(|_| AuthError::Internal)?,
+                        );
+                        let mut temp_mfa = atrium_security::MfaConfig::from_persisted(
+                            true,
+                            Some(encrypted.clone()),
+                            mfa.recovery_salt().map(str::to_string),
+                            mfa.recovery_hashes().to_vec(),
+                            current_step.checked_sub(1),
+                            mfa.pending_enroll().cloned(),
+                        )
+                        .map_err(|_| AuthError::Internal)?;
+                        let challenge = rotate_mfa_totp(
+                            &mut temp_mfa,
+                            &self.key,
+                            self.session_secret.expose_secret(),
+                            &user.id,
+                            &workspace_id,
+                            account_label,
+                            DEFAULT_MFA_ISSUER,
+                            MfaSecondFactor::Totp(synthetic_code.expose_secret()),
+                            now,
+                        )
+                        .map_err(map_security_error)?;
+                        let preserved_step =
+                            match (original_last_step, temp_mfa.replay_guard().last_used_step) {
+                                (Some(a), Some(b)) => Some(a.max(b)),
+                                (a, b) => a.or(b),
+                            };
+                        mfa = atrium_security::MfaConfig::from_persisted(
+                            true,
+                            temp_mfa.encrypted_totp().cloned(),
+                            temp_mfa.recovery_salt().map(str::to_string),
+                            temp_mfa.recovery_hashes().to_vec(),
+                            preserved_step,
+                            temp_mfa.pending_enroll().cloned(),
+                        )
+                        .map_err(|_| AuthError::Internal)?;
+                        challenge
+                    }
+                    Some(sf) => {
+                        if let Err(error) = inner.attempts.assert_allowed(&throttle_key, now) {
+                            return Err(throttled_from(error));
                         }
-                        return Err(map_security_error(error));
+                        let clean_code;
+                        let sf_clean = match sf {
+                            MfaSecondFactor::Totp(raw) => {
+                                clean_code = strip_whitespace(raw);
+                                MfaSecondFactor::Totp(&clean_code)
+                            }
+                            MfaSecondFactor::RecoveryCode(raw) => {
+                                MfaSecondFactor::RecoveryCode(raw)
+                            }
+                        };
+                        match rotate_mfa_totp(
+                            &mut mfa,
+                            &self.key,
+                            self.session_secret.expose_secret(),
+                            &user.id,
+                            &workspace_id,
+                            account_label,
+                            DEFAULT_MFA_ISSUER,
+                            sf_clean,
+                            now,
+                        ) {
+                            Ok(challenge) => challenge,
+                            Err(SecurityError::Unauthenticated) => {
+                                // Permite o mesmo passo TOTP consumido pelo próprio
+                                // `step-up account:mfa` desta sessão na janela de 30s,
+                                // sem jamais abrir replay no login ou em outra sessão.
+                                let same_grant_step = if let MfaSecondFactor::Totp(digits) =
+                                    sf_clean
+                                {
+                                    user.step_up_mfa_grant.as_ref().and_then(|grant| {
+                                        let grant_valid =
+                                            constant_time_eq_str(&grant.session_id, &session_id)
+                                                && now >= grant.issued_at_ms
+                                                && now <= grant.expires_at_ms
+                                                && now.saturating_sub(grant.issued_at_ms)
+                                                    <= STEP_UP_MAX_TTL_MS;
+                                        if !grant_valid {
+                                            return None;
+                                        }
+                                        let encrypted = mfa.encrypted_totp()?;
+                                        let secret = SecretString::new(
+                                            decrypt_text(&self.key, encrypted).ok()?,
+                                        );
+                                        let matched =
+                                            match_totp_step(secret.expose_secret(), digits, now)?;
+                                        (matched == grant.step).then_some(matched)
+                                    })
+                                } else {
+                                    None
+                                };
+                                if let Some(matched_step) = same_grant_step {
+                                    let encrypted =
+                                        mfa.encrypted_totp().ok_or(AuthError::Internal)?;
+                                    let mut temp_mfa = atrium_security::MfaConfig::from_persisted(
+                                        true,
+                                        Some(encrypted.clone()),
+                                        mfa.recovery_salt().map(str::to_string),
+                                        mfa.recovery_hashes().to_vec(),
+                                        matched_step.checked_sub(1),
+                                        mfa.pending_enroll().cloned(),
+                                    )
+                                    .map_err(|_| AuthError::Internal)?;
+                                    let challenge = rotate_mfa_totp(
+                                        &mut temp_mfa,
+                                        &self.key,
+                                        self.session_secret.expose_secret(),
+                                        &user.id,
+                                        &workspace_id,
+                                        account_label,
+                                        DEFAULT_MFA_ISSUER,
+                                        sf_clean,
+                                        now,
+                                    )
+                                    .map_err(map_security_error)?;
+                                    let preserved_step = match (
+                                        original_last_step,
+                                        temp_mfa.replay_guard().last_used_step,
+                                    ) {
+                                        (Some(a), Some(b)) => Some(a.max(b)),
+                                        (a, b) => a.or(b),
+                                    };
+                                    mfa = atrium_security::MfaConfig::from_persisted(
+                                        true,
+                                        temp_mfa.encrypted_totp().cloned(),
+                                        temp_mfa.recovery_salt().map(str::to_string),
+                                        temp_mfa.recovery_hashes().to_vec(),
+                                        preserved_step,
+                                        temp_mfa.pending_enroll().cloned(),
+                                    )
+                                    .map_err(|_| AuthError::Internal)?;
+                                    challenge
+                                } else {
+                                    self.record_failures_locked(
+                                        &mut inner,
+                                        &[throttle_key.as_str()],
+                                        now,
+                                    )?;
+                                    return Err(AuthError::UnauthorizedWithCode {
+                                        message: "Código de autenticação inválido.".to_string(),
+                                        code: "INVALID_MFA_CODE",
+                                    });
+                                }
+                            }
+                            Err(error) => return Err(map_security_error(error)),
+                        }
                     }
                 };
                 let mut next_cache = inner.step_up_cache.clone();
@@ -2332,6 +2593,7 @@ impl AuthService for SecurityAuthService {
                 .map_err(map_security_error)?;
                 let mut next_state = inner.state.clone();
                 apply_mfa_config(&mut next_state.users[index], &mfa, &iso);
+                next_state.users[index].step_up_mfa_grant = None;
                 sync_step_up_state(&mut next_state, &next_cache, now);
                 next_state.updated_at = Some(iso);
                 Self::sync_master_legacy(&mut next_state);
@@ -2345,6 +2607,9 @@ impl AuthService for SecurityAuthService {
                     &challenge,
                 )))
             }
+            MfaRotateAction::Confirm => Err(AuthError::Validation(
+                "Ação de confirmação inválida.".to_string(),
+            )),
         }
     }
 
@@ -2402,6 +2667,7 @@ impl AuthService for SecurityAuthService {
 
         let mut mfa = build_mfa_config(&user)?;
         let mut state_changed = false;
+        let mut consumed_totp_step: Option<u64> = None;
         if mfa.is_enabled() {
             let code_opt = input
                 .code
@@ -2418,6 +2684,7 @@ impl AuthService for SecurityAuthService {
             if code_opt.is_none() && recovery_opt.is_none() {
                 return Err(AuthError::MfaRequired);
             }
+            let prev_step = mfa.replay_guard().last_used_step;
             if Self::verify_second_factor_clean(&mut mfa, &self.key, code_opt, recovery_opt, now)
                 .is_err()
             {
@@ -2426,6 +2693,10 @@ impl AuthService for SecurityAuthService {
                     message: "Código de autenticação inválido.".to_string(),
                     code: "INVALID_CREDENTIALS",
                 });
+            }
+            let next_step = mfa.replay_guard().last_used_step;
+            if next_step != prev_step {
+                consumed_totp_step = next_step;
             }
             state_changed = true;
         }
@@ -2450,13 +2721,28 @@ impl AuthService for SecurityAuthService {
         let had_attempts = next_attempts.get(&throttle_key).is_some();
         next_attempts.clear(&throttle_key);
         let mut next_state = inner.state.clone();
-        if state_changed {
+        let new_grant = if scope == StepUpScope::AccountMfa {
+            consumed_totp_step.map(|step| StoredStepUpMfaGrant {
+                session_id: session_id.clone(),
+                step,
+                issued_at_ms: now,
+                expires_at_ms: proof.expires_at_ms(),
+            })
+        } else {
+            None
+        };
+        let grant_changed =
+            next_state.users[index].step_up_mfa_grant.is_some() || new_grant.is_some();
+        if state_changed || grant_changed {
             let iso = self.iso_now();
-            apply_mfa_config(&mut next_state.users[index], &mfa, &iso);
+            if state_changed {
+                apply_mfa_config(&mut next_state.users[index], &mfa, &iso);
+            }
+            next_state.users[index].step_up_mfa_grant = new_grant;
             next_state.updated_at = Some(iso);
             Self::sync_master_legacy(&mut next_state);
         }
-        if state_changed || had_attempts {
+        if state_changed || grant_changed || had_attempts {
             self.persist_both(&next_state, &next_attempts, &next_sessions, now)?;
         } else {
             self.persist_sessions_only(&next_state, &next_sessions, now)?;
@@ -2547,6 +2833,7 @@ impl AuthService for SecurityAuthService {
             let stored = &mut next_state.users[index];
             stored.salt = new_salt.expose_secret().to_string();
             stored.password_hash = new_hash.expose_secret().to_string();
+            stored.step_up_mfa_grant = None;
             stored.updated_at = Some(iso.clone());
         }
         next_state
@@ -2586,26 +2873,44 @@ impl AuthService for SecurityAuthService {
     ) -> Result<String, AuthError> {
         let normalized = input.identifier.trim().to_ascii_lowercase();
         let ip = atrium_security::remote_address_key(ctx.remote_address.as_deref());
-        let throttle_key = if normalized.is_empty() {
-            format!("pwdForgot:{ip}:_")
+        // B-04: três barreiras (par IP+identificador, IP isolado, identificador
+        // entre IPs), sem vazar PII em `loginAttempts` e com teto global.
+        let id_hash = if normalized.is_empty() {
+            "_".to_string()
         } else {
-            format!("pwdForgot:{ip}:{normalized}")
+            sha256_hex(normalized.as_bytes())[..24].to_string()
         };
+        let key_pair = format!("pwdForgot:{ip}:{id_hash}");
+        let key_addr = format!("address:{ip}");
+        let key_id = format!("pwdForgotId:{id_hash}");
+        let key_refs = [key_pair.as_str(), key_addr.as_str(), key_id.as_str()];
         let message_to_deliver: Option<PasswordResetMessage> = {
             let mut inner = self.lock_inner()?;
             let now = self.now_ms();
-            if let Err(error) = inner.attempts.assert_allowed(&throttle_key, now) {
+            if let Err(error) = inner.attempts.assert_allowed_keys(&key_refs, now) {
                 return Err(throttled_from(error));
             }
+            let new_keys = key_refs
+                .iter()
+                .filter(|key| inner.attempts.get(key).is_none())
+                .count();
+            if inner.attempts.len().saturating_add(new_keys) > LOGIN_ATTEMPT_MAX_ENTRIES {
+                return Err(AuthError::Throttled {
+                    message: SESSION_THROTTLE_MESSAGE.to_string(),
+                    retry_after_secs: Some(60),
+                });
+            }
             let mut next_attempts = inner.attempts.clone();
-            next_attempts.register_login_attempt(&throttle_key, now);
+            for key in &key_refs {
+                next_attempts.register_login_attempt(key, now);
+            }
             let workspace_id = inner.state.default_workspace_id.clone();
             let candidate_email = if normalized.is_empty() {
                 None
             } else {
                 inner.state.users.iter().find_map(|user| {
                     let user_ws = Self::effective_workspace_id(&inner.state, user);
-                    let matches = user.username == normalized
+                    let matches = user.username.trim().to_ascii_lowercase() == normalized
                         || (!user.email.trim().is_empty()
                             && user.email.trim().to_ascii_lowercase() == normalized);
                     if user_ws == workspace_id
@@ -2683,64 +2988,81 @@ impl AuthService for SecurityAuthService {
     ) -> Result<(), AuthError> {
         let ip = atrium_security::remote_address_key(ctx.remote_address.as_deref());
         let throttle_key = format!("pwdReset:{ip}");
-        let mut inner = self.lock_inner()?;
-        let now = self.now_ms();
-        if let Err(error) = inner.attempts.assert_allowed(&throttle_key, now) {
-            return Err(throttled_from(error));
-        }
-
         let token = input.token.expose_secret();
-        let workspace_id = inner.state.default_workspace_id.clone();
-        // Pré-checagem rápida em tempo constante: tokens inválidos/expirados/reusados
-        // falham sem jamais executar scrypt.
         let token_shape_ok = !token.is_empty()
             && token.len() <= MAX_PASSWORD_RESET_TOKEN_BYTES
             && !token
                 .bytes()
                 .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace());
-        let precheck_ok = if token_shape_ok {
-            let candidate_hash = SecretString::new(sha256_base64url(token.as_bytes()));
-            let mut matched_active = false;
-            for reset in &inner.state.password_resets {
-                let hash_eq =
-                    constant_time_eq_str(&reset.token_hash, candidate_hash.expose_secret());
-                let active_user = inner.state.users.iter().any(|user| {
-                    user.id == reset.user_id
-                        && Self::effective_workspace_id(&inner.state, user) == workspace_id
-                        && user.status == "active"
-                });
-                if hash_eq
-                    && reset.workspace_id == workspace_id
-                    && now < reset.expires_at_ms
-                    && active_user
-                {
-                    matched_active = true;
-                }
-            }
-            matched_active
-        } else {
-            false
-        };
-        if !precheck_ok {
-            self.record_failures_locked(&mut inner, &[throttle_key.as_str()], now)?;
-            return Err(AuthError::UnauthorizedWithCode {
-                message: "Token de redefinição inválido ou expirado.".to_string(),
-                code: "INVALID_RESET_TOKEN",
-            });
-        }
 
-        let mut accounts =
-            build_workspace_accounts(&inner.state, &inner.roles, &workspace_id, now)?;
-        let mut next_sessions = clone_session_store(&inner.sessions, now);
-        let mut next_devices: Vec<TrustedDevice> = inner
-            .state
-            .trusted_devices
-            .iter()
-            .map(TrustedDevicePersisted::to_device)
-            .collect();
+        // B-01: lock curto apenas para throttle, pré-checagem constante e snapshot.
+        let (
+            now,
+            workspace_id,
+            snapshot_reset,
+            snapshot_user,
+            mut accounts,
+            mut temp_sessions,
+            mut temp_devices,
+        ) = {
+            let mut inner = self.lock_inner()?;
+            let now = self.now_ms();
+            if let Err(error) = inner.attempts.assert_allowed(&throttle_key, now) {
+                return Err(throttled_from(error));
+            }
+            let workspace_id = inner.state.default_workspace_id.clone();
+            let matched = if token_shape_ok {
+                let candidate_hash = SecretString::new(sha256_base64url(token.as_bytes()));
+                let mut found: Option<(StoredPasswordReset, StoredUser)> = None;
+                for reset in &inner.state.password_resets {
+                    let hash_eq =
+                        constant_time_eq_str(&reset.token_hash, candidate_hash.expose_secret());
+                    let active_user = inner.state.users.iter().find(|user| {
+                        user.id == reset.user_id
+                            && Self::effective_workspace_id(&inner.state, user) == workspace_id
+                            && user.status == "active"
+                    });
+                    if hash_eq && reset.workspace_id == workspace_id && now < reset.expires_at_ms {
+                        if let Some(user) = active_user {
+                            found = Some((reset.clone(), user.clone()));
+                        }
+                    }
+                }
+                found
+            } else {
+                None
+            };
+            let Some((snapshot_reset, snapshot_user)) = matched else {
+                self.record_failures_locked(&mut inner, &[throttle_key.as_str()], now)?;
+                return Err(AuthError::UnauthorizedWithCode {
+                    message: "Token de redefinição inválido ou expirado.".to_string(),
+                    code: "INVALID_RESET_TOKEN",
+                });
+            };
+            let accounts =
+                build_workspace_accounts(&inner.state, &inner.roles, &workspace_id, now)?;
+            let temp_sessions = clone_session_store(&inner.sessions, now);
+            let temp_devices: Vec<TrustedDevice> = inner
+                .state
+                .trusted_devices
+                .iter()
+                .map(TrustedDevicePersisted::to_device)
+                .collect();
+            (
+                now,
+                workspace_id,
+                snapshot_reset,
+                snapshot_user,
+                accounts,
+                temp_sessions,
+                temp_devices,
+            )
+        };
+
+        // scrypt + verificação HMAC executam FORA do mutex global (`B-01`).
         let reset_result = match accounts.confirm_password_reset(
-            &mut next_sessions,
-            &mut next_devices,
+            &mut temp_sessions,
+            &mut temp_devices,
             self.session_secret.expose_secret(),
             token,
             input.new_password.expose_secret(),
@@ -2748,7 +3070,9 @@ impl AuthService for SecurityAuthService {
         ) {
             Ok(result) => result,
             Err(SecurityError::Unauthenticated) => {
-                self.record_failures_locked(&mut inner, &[throttle_key.as_str()], now)?;
+                let mut inner = self.lock_inner()?;
+                let fail_now = self.now_ms().max(now);
+                self.record_failures_locked(&mut inner, &[throttle_key.as_str()], fail_now)?;
                 return Err(AuthError::UnauthorizedWithCode {
                     message: "Token de redefinição inválido ou expirado.".to_string(),
                     code: "INVALID_RESET_TOKEN",
@@ -2757,30 +3081,75 @@ impl AuthService for SecurityAuthService {
             Err(error) => return Err(map_security_error(error)),
         };
 
-        let iso = self.iso_now();
-        let mut next_state = inner.state.clone();
-        apply_workspace_accounts(&mut next_state, &accounts, &workspace_id, &iso);
-        next_state.trusted_devices = next_devices
-            .iter()
-            .map(TrustedDevicePersisted::from_device)
-            .collect();
-        Self::sync_master_legacy(&mut next_state);
-        let mut next_trusted_sessions = inner.trusted_sessions.clone();
-        if let Some(target_user) = inner
+        let Some(updated_account) = accounts.account(&reset_result.user_id) else {
+            return Err(AuthError::Internal);
+        };
+        let new_salt = SecretString::new(updated_account.salt_base64());
+        let new_hash = SecretString::new(updated_account.password_hash_base64());
+
+        // Readquire o mutex e revalida TOCTOU contra corridas concorrentes.
+        let mut inner = self.lock_inner()?;
+        let commit_now = self.now_ms().max(now);
+        if let Err(error) = inner.attempts.assert_allowed(&throttle_key, commit_now) {
+            return Err(throttled_from(error));
+        }
+        let reset_still_valid = inner.state.password_resets.iter().any(|reset| {
+            reset.user_id == snapshot_reset.user_id
+                && reset.workspace_id == workspace_id
+                && commit_now < reset.expires_at_ms
+                && constant_time_eq_str(&reset.token_hash, &snapshot_reset.token_hash)
+                && constant_time_eq_str(&reset.nonce_hash, &snapshot_reset.nonce_hash)
+        });
+        let Some(target_index) = inner
             .state
             .users
             .iter()
-            .find(|user| user.id == reset_result.user_id)
-        {
-            Self::revoke_devices_for_user(
-                &mut next_state,
-                &mut next_trusted_sessions,
-                &workspace_id,
-                &target_user.username,
-            );
+            .position(|user| user.id == snapshot_user.id)
+        else {
+            return Err(AuthError::UnauthorizedWithCode {
+                message: "Token de redefinição inválido ou expirado.".to_string(),
+                code: "INVALID_RESET_TOKEN",
+            });
+        };
+        let live_user = &inner.state.users[target_index];
+        let user_still_valid = live_user.status == "active"
+            && Self::effective_workspace_id(&inner.state, live_user) == workspace_id
+            && constant_time_eq_str(&live_user.salt, &snapshot_user.salt)
+            && constant_time_eq_str(&live_user.password_hash, &snapshot_user.password_hash);
+        if !reset_still_valid || !user_still_valid {
+            return Err(AuthError::UnauthorizedWithCode {
+                message: "Token de redefinição inválido ou expirado.".to_string(),
+                code: "INVALID_RESET_TOKEN",
+            });
         }
+
+        let iso = self.iso_now();
+        let mut next_state = inner.state.clone();
+        let target_username = next_state.users[target_index].username.clone();
+        {
+            let stored = &mut next_state.users[target_index];
+            stored.salt = new_salt.expose_secret().to_string();
+            stored.password_hash = new_hash.expose_secret().to_string();
+            stored.step_up_mfa_grant = None;
+            stored.updated_at = Some(iso.clone());
+        }
+        next_state
+            .password_resets
+            .retain(|reset| reset.user_id != snapshot_user.id);
+        next_state.updated_at = Some(iso);
+        Self::sync_master_legacy(&mut next_state);
+
+        let mut next_sessions = clone_session_store(&inner.sessions, commit_now);
+        next_sessions.revoke_all_for_user_in_workspace(&workspace_id, &target_username, None);
+        let mut next_trusted_sessions = inner.trusted_sessions.clone();
+        Self::revoke_devices_for_user(
+            &mut next_state,
+            &mut next_trusted_sessions,
+            &workspace_id,
+            &target_username,
+        );
         Self::prune_trusted_sessions(&mut next_trusted_sessions, &next_state, &next_sessions);
-        self.persist_both(&next_state, &inner.attempts, &next_sessions, now)?;
+        self.persist_both(&next_state, &inner.attempts, &next_sessions, commit_now)?;
         inner.state = next_state;
         inner.sessions = next_sessions;
         inner.trusted_sessions = next_trusted_sessions;
@@ -2951,72 +3320,85 @@ impl AuthService for SecurityAuthService {
     ) -> Result<AcceptedInviteUserDto, AuthError> {
         let ip = atrium_security::remote_address_key(ctx.remote_address.as_deref());
         let throttle_key = format!("inviteAccept:{ip}");
-        let mut inner = self.lock_inner()?;
-        let now = self.now_ms();
-        if let Err(error) = inner.attempts.assert_allowed(&throttle_key, now) {
-            return Err(throttled_from(error));
-        }
-
         let token = input.invite_token.expose_secret();
-        let workspace_id = inner.state.default_workspace_id.clone();
         let token_shape_ok = !token.is_empty()
             && token.len() <= MAX_INVITE_TOKEN_BYTES
             && !token
                 .bytes()
                 .any(|byte| byte.is_ascii_control() || byte.is_ascii_whitespace());
-        let matched_email = if token_shape_ok {
-            let candidate_hash = SecretString::new(sha256_base64url(token.as_bytes()));
-            let mut found_email: Option<String> = None;
-            for invite in &inner.state.invites {
-                let hash_eq =
-                    constant_time_eq_str(&invite.token_hash, candidate_hash.expose_secret());
-                if hash_eq
-                    && invite.workspace_id == workspace_id
-                    && invite.status == InviteStatus::Pending
-                    && now < invite.expires_at_ms
-                {
-                    found_email = Some(invite.email.clone());
-                }
+
+        // B-01: lock curto apenas para throttle, pré-checagem constante e snapshot.
+        let (now, workspace_id, snapshot_invite, email_to_use, roles_snapshot, mut accounts) = {
+            let mut inner = self.lock_inner()?;
+            let now = self.now_ms();
+            if let Err(error) = inner.attempts.assert_allowed(&throttle_key, now) {
+                return Err(throttled_from(error));
             }
-            found_email
-        } else {
-            None
-        };
-        let Some(invite_email) = matched_email else {
-            self.record_failures_locked(&mut inner, &[throttle_key.as_str()], now)?;
-            return Err(AuthError::UnauthorizedWithCode {
-                message: "Convite inválido ou expirado.".to_string(),
-                code: "INVALID_INVITE",
-            });
-        };
-        let email_to_use = match input
-            .email
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            Some(supplied) => supplied,
-            None => invite_email.as_str(),
+            let workspace_id = inner.state.default_workspace_id.clone();
+            let matched = if token_shape_ok {
+                let candidate_hash = SecretString::new(sha256_base64url(token.as_bytes()));
+                let mut found: Option<StoredInvite> = None;
+                for invite in &inner.state.invites {
+                    let hash_eq =
+                        constant_time_eq_str(&invite.token_hash, candidate_hash.expose_secret());
+                    if hash_eq
+                        && invite.workspace_id == workspace_id
+                        && invite.status == InviteStatus::Pending
+                        && now < invite.expires_at_ms
+                    {
+                        found = Some(invite.clone());
+                    }
+                }
+                found
+            } else {
+                None
+            };
+            let Some(snapshot_invite) = matched else {
+                self.record_failures_locked(&mut inner, &[throttle_key.as_str()], now)?;
+                return Err(AuthError::UnauthorizedWithCode {
+                    message: "Convite inválido ou expirado.".to_string(),
+                    code: "INVALID_INVITE",
+                });
+            };
+            let email_to_use = input
+                .email
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| snapshot_invite.email.clone());
+            let accounts =
+                build_workspace_accounts(&inner.state, &inner.roles, &workspace_id, now)?;
+            let roles_snapshot = inner.roles.clone();
+            (
+                now,
+                workspace_id,
+                snapshot_invite,
+                email_to_use,
+                roles_snapshot,
+                accounts,
+            )
         };
 
-        let mut accounts =
-            build_workspace_accounts(&inner.state, &inner.roles, &workspace_id, now)?;
+        // scrypt + verificação HMAC executam FORA do mutex global (`B-01`).
         let public_account = match accounts.accept_invite(
-            &inner.roles,
+            &roles_snapshot,
             self.session_secret.expose_secret(),
             token,
             AcceptInviteInput {
                 user_id: None,
                 username: &input.username,
                 display_name: &input.display_name,
-                email: email_to_use,
+                email: &email_to_use,
                 password: input.password.expose_secret(),
             },
             now,
         ) {
             Ok(account) => account,
             Err(SecurityError::Unauthenticated) => {
-                self.record_failures_locked(&mut inner, &[throttle_key.as_str()], now)?;
+                let mut inner = self.lock_inner()?;
+                let fail_now = self.now_ms().max(now);
+                self.record_failures_locked(&mut inner, &[throttle_key.as_str()], fail_now)?;
                 return Err(AuthError::UnauthorizedWithCode {
                     message: "Convite inválido ou expirado.".to_string(),
                     code: "INVALID_INVITE",
@@ -3025,9 +3407,102 @@ impl AuthService for SecurityAuthService {
             Err(error) => return Err(map_security_error(error)),
         };
 
-        let iso = self.iso_now();
+        let Some(created_record) = accounts.account(&public_account.id) else {
+            return Err(AuthError::Internal);
+        };
+        let new_user_salt = SecretString::new(created_record.salt_base64());
+        let new_user_hash = SecretString::new(created_record.password_hash_base64());
+
+        // Readquire o mutex e revalida TOCTOU (convite, unicidade, papel e teto).
+        let mut inner = self.lock_inner()?;
+        let commit_now = self.now_ms().max(now);
+        if let Err(error) = inner.attempts.assert_allowed(&throttle_key, commit_now) {
+            return Err(throttled_from(error));
+        }
+        let Some(invite_index) = inner.state.invites.iter().position(|invite| {
+            invite.id == snapshot_invite.id
+                && invite.workspace_id == workspace_id
+                && invite.status == InviteStatus::Pending
+                && commit_now < invite.expires_at_ms
+                && constant_time_eq_str(&invite.token_hash, &snapshot_invite.token_hash)
+                && constant_time_eq_str(&invite.nonce_hash, &snapshot_invite.nonce_hash)
+        }) else {
+            return Err(AuthError::UnauthorizedWithCode {
+                message: "Convite inválido ou expirado.".to_string(),
+                code: "INVALID_INVITE",
+            });
+        };
+        inner
+            .roles
+            .assert_member_kind_matches_role(
+                created_record.office_role_id(),
+                created_record.member_kind(),
+                &workspace_id,
+            )
+            .map_err(map_security_error)?;
+        let ws_account_count = inner
+            .state
+            .users
+            .iter()
+            .filter(|user| Self::effective_workspace_id(&inner.state, user) == workspace_id)
+            .count();
+        if ws_account_count >= MAX_ACCOUNTS_PER_WORKSPACE {
+            return Err(AuthError::Conflict {
+                message: "Limite de contas do workspace atingido.".to_string(),
+                code: None,
+            });
+        }
+        if inner.state.users.iter().any(|existing| {
+            existing.id == created_record.id()
+                || existing.username.trim().to_ascii_lowercase() == created_record.username()
+                || (!existing.email.trim().is_empty()
+                    && existing.email.trim().to_ascii_lowercase() == created_record.email())
+        }) {
+            return Err(AuthError::Conflict {
+                message: "Já existe uma conta cadastrada com estes dados.".to_string(),
+                code: None,
+            });
+        }
+
+        let created_iso =
+            format_iso8601_ms(created_record.created_at_ms().min(i64::MAX as u64) as i64);
+        let updated_iso = format_iso8601_ms(commit_now.min(i64::MAX as u64) as i64);
+        let new_user = StoredUser {
+            id: created_record.id().to_string(),
+            username: created_record.username().to_string(),
+            display_name: created_record.display_name().to_string(),
+            email: created_record.email().to_string(),
+            oab: String::new(),
+            oab_uf: String::new(),
+            judicial_monitoring_enabled: false,
+            workspace_id: created_record.workspace_id().to_string(),
+            role: created_record.role().to_string(),
+            office_role_id: created_record.office_role_id().to_string(),
+            status: security_account::account_status_to_public(created_record.status()).to_string(),
+            mfa_enabled: Some(false),
+            salt: new_user_salt.expose_secret().to_string(),
+            password_hash: new_user_hash.expose_secret().to_string(),
+            encrypted_totp: None,
+            recovery_salt: None,
+            recovery_hashes: Vec::new(),
+            totp_last_used_step: None,
+            pending_mfa_enroll: None,
+            step_up_mfa_grant: None,
+            permission_overrides: created_record.permission_overrides().to_vec(),
+            member_kind: Some(created_record.member_kind().to_string()),
+            is_principal: false,
+            team_ids: Vec::new(),
+            created_at: Some(created_iso),
+            updated_at: Some(updated_iso.clone()),
+            extra: Map::new(),
+        };
         let mut next_state = inner.state.clone();
-        apply_workspace_accounts(&mut next_state, &accounts, &workspace_id, &iso);
+        next_state.users.push(new_user);
+        next_state.invites[invite_index].status = InviteStatus::Accepted;
+        next_state.invites[invite_index].accepted_by_user_id =
+            Some(created_record.id().to_string());
+        next_state.invites[invite_index].accepted_at_ms = Some(commit_now);
+        next_state.updated_at = Some(updated_iso);
         self.persist_parts(&next_state, &inner.attempts)?;
         inner.state = next_state;
         Ok(accepted_user_dto(&public_account))
@@ -3124,6 +3599,7 @@ impl AuthService for SecurityAuthService {
                     )
                     .map_err(map_security_error)?;
                 apply_workspace_accounts(&mut next_state, &accounts, &workspace_id, &iso);
+                next_state.users[target_index].step_up_mfa_grant = None;
                 next_state.trusted_devices = next_devices
                     .iter()
                     .map(TrustedDevicePersisted::from_device)
@@ -3189,6 +3665,7 @@ impl AuthService for SecurityAuthService {
                     )
                     .map_err(map_security_error)?;
                 next_state.users[target_index].status = "inactive".to_string();
+                next_state.users[target_index].step_up_mfa_grant = None;
                 next_state.users[target_index].updated_at = Some(iso.clone());
                 next_state
                     .password_resets
@@ -3255,12 +3732,50 @@ impl AuthService for SecurityAuthService {
             });
         };
         let target_snapshot = inner.state.users[target_index].clone();
+        // I-02: validação explícita de pertencimento ao workspace.
+        let target_ws = Self::effective_workspace_id(&inner.state, &target_snapshot);
+        if target_ws != workspace_id {
+            return Err(AuthError::WorkspaceMismatch);
+        }
         let (next_role, next_office_role_id) =
             resolve_role_pair(&input.role, input.office_role_id.as_deref());
         let next_overrides = input
             .permission_overrides
             .unwrap_or_else(|| target_snapshot.permission_overrides.clone());
         assert_no_exclusive_principal_permission(&next_overrides).map_err(map_security_error)?;
+
+        // I-01: quando `memberKind` é omitido e o tipo atual conflita com o novo
+        // papel (`lawyer` <-> `staff`), deriva automaticamente o tipo compatível.
+        let target_office_role = Self::effective_office_role(&target_snapshot);
+        let derived_member_kind = if input.member_kind.is_none() {
+            let current_kind = inner.roles.default_member_kind(
+                target_snapshot.member_kind.as_deref(),
+                &target_office_role,
+                &target_snapshot.oab,
+                &workspace_id,
+            );
+            inner
+                .roles
+                .assert_member_kind_matches_role(&next_office_role_id, current_kind, &workspace_id)
+                .is_err()
+                .then(|| {
+                    inner
+                        .roles
+                        .default_member_kind(
+                            None,
+                            &next_office_role_id,
+                            &target_snapshot.oab,
+                            &workspace_id,
+                        )
+                        .to_string()
+                })
+        } else {
+            None
+        };
+        let next_member_kind = input
+            .member_kind
+            .as_deref()
+            .or(derived_member_kind.as_deref());
 
         let mut accounts =
             build_workspace_accounts(&inner.state, &inner.roles, &workspace_id, now)?;
@@ -3275,7 +3790,7 @@ impl AuthService for SecurityAuthService {
                     next_role: &next_role,
                     next_office_role_id: &next_office_role_id,
                     next_permission_overrides: &next_overrides,
-                    next_member_kind: input.member_kind.as_deref(),
+                    next_member_kind,
                 },
                 now,
             )
@@ -3283,7 +3798,15 @@ impl AuthService for SecurityAuthService {
         let iso = self.iso_now();
         let mut next_state = inner.state.clone();
         apply_workspace_accounts(&mut next_state, &accounts, &workspace_id, &iso);
+        next_state.users[target_index].step_up_mfa_grant = None;
         let mut next_trusted_sessions = inner.trusted_sessions.clone();
+        // B-05: revoga dispositivos confiáveis do usuário cujo papel mudou.
+        Self::revoke_devices_for_user(
+            &mut next_state,
+            &mut next_trusted_sessions,
+            &workspace_id,
+            &target_snapshot.username,
+        );
         Self::prune_trusted_sessions(&mut next_trusted_sessions, &next_state, &next_sessions);
         Self::sync_master_legacy(&mut next_state);
         self.persist_both(&next_state, &inner.attempts, &next_sessions, now)?;
@@ -3305,7 +3828,29 @@ impl AuthService for SecurityAuthService {
         let now = self.now_ms();
         let (actor_index, workspace_id) =
             Self::require_active_session_user_index(&mut inner, session_token, now)?;
-        let actor_id = inner.state.users[actor_index].id.clone();
+        let actor = inner.state.users[actor_index].clone();
+        let actor_office_role = Self::effective_office_role(&actor);
+        if !Self::effective_is_principal(&actor, &actor_office_role) {
+            return Err(map_security_error(SecurityError::PrincipalTransferRequired));
+        }
+        // I-02: checagem explícita de existência (404) e workspace (403).
+        let Some(target_index) = inner
+            .state
+            .users
+            .iter()
+            .position(|user| user.id == target_user_id)
+        else {
+            return Err(AuthError::NotFound {
+                message: "Conta de destino não encontrada.".to_string(),
+                code: Some("USER_NOT_FOUND"),
+            });
+        };
+        let target_snapshot = inner.state.users[target_index].clone();
+        let target_ws = Self::effective_workspace_id(&inner.state, &target_snapshot);
+        if target_ws != workspace_id {
+            return Err(AuthError::WorkspaceMismatch);
+        }
+        let actor_id = actor.id.clone();
         let session_id = SessionStore::key_for_token(session_token);
         let mut accounts =
             build_workspace_accounts(&inner.state, &inner.roles, &workspace_id, now)?;
@@ -3328,9 +3873,24 @@ impl AuthService for SecurityAuthService {
         let iso = self.iso_now();
         let mut next_state = inner.state.clone();
         apply_workspace_accounts(&mut next_state, &accounts, &workspace_id, &iso);
+        next_state.users[actor_index].step_up_mfa_grant = None;
+        next_state.users[target_index].step_up_mfa_grant = None;
         sync_step_up_state(&mut next_state, &next_cache, now);
         Self::sync_master_legacy(&mut next_state);
         let mut next_trusted_sessions = inner.trusted_sessions.clone();
+        // B-05: revoga dispositivos confiáveis de AMBOS (antigo e novo titular).
+        Self::revoke_devices_for_user(
+            &mut next_state,
+            &mut next_trusted_sessions,
+            &workspace_id,
+            &transferred.previous_owner.username,
+        );
+        Self::revoke_devices_for_user(
+            &mut next_state,
+            &mut next_trusted_sessions,
+            &workspace_id,
+            &transferred.new_owner.username,
+        );
         Self::prune_trusted_sessions(&mut next_trusted_sessions, &next_state, &next_sessions);
         self.persist_both(&next_state, &inner.attempts, &next_sessions, now)?;
         inner.state = next_state;
