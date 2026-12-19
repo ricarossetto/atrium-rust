@@ -187,15 +187,15 @@ fn validate_memorial_meta_field(
     let Some(value) = raw else {
         return Ok(None);
     };
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    if trimmed.chars().any(char::is_control) {
+    if value.chars().any(char::is_control) {
         return Err(ApiError::bad_request(format!(
             "O campo {label} contém caracteres de controle inválidos."
         ))
         .with_code("INVALID_CALCULATION_PAYLOAD"));
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
     }
     if trimmed.chars().count() > max_chars {
         return Err(ApiError::bad_request(format!(
@@ -228,8 +228,10 @@ fn sanitize_memorial_filename(raw: &str) -> String {
     let trimmed = out.trim_matches('.');
     if trimmed.is_empty() {
         "memorial.html".to_string()
-    } else {
+    } else if trimmed.ends_with(".html") {
         trimmed.to_string()
+    } else {
+        format!("{trimmed}.html")
     }
 }
 
@@ -937,7 +939,10 @@ fn generate_memorial_bundle(
 
     let (effective_kind, mut memorial) = match requested_kind {
         "lc142" => {
-            let lc142_input = object.get("lc142").unwrap_or(&payload);
+            let lc142_input = object
+                .get("lc142")
+                .filter(|value| !value.is_null())
+                .unwrap_or(&payload);
             let lc142_result = run_lc142_payload(lc142_input)?;
             if lc142_result.get("status").and_then(Value::as_str) == Some("blocked") {
                 return Err(ApiError::unprocessable(
@@ -951,7 +956,7 @@ fn generate_memorial_bundle(
             ("lc142", memorial)
         }
         "previdenciario" => {
-            if let Some(lc142_input) = object.get("lc142") {
+            if let Some(lc142_input) = object.get("lc142").filter(|value| !value.is_null()) {
                 let lc142_result = run_lc142_payload(lc142_input)?;
                 if lc142_result.get("status").and_then(Value::as_str) == Some("blocked") {
                     return Err(ApiError::unprocessable(
@@ -1232,6 +1237,10 @@ mod tests {
             "memorial.xy.html"
         );
         assert_eq!(sanitize_memorial_filename(".../\\"), "memorial.html");
+        assert_eq!(
+            sanitize_memorial_filename("sem-extensao"),
+            "sem-extensao.html"
+        );
         assert!(validate_memorial_meta_field(
             Some("a".repeat(MEMORIAL_MAX_TITULO_CHARS + 1)),
             MEMORIAL_MAX_TITULO_CHARS,
@@ -1240,6 +1249,18 @@ mod tests {
         .is_err());
         assert!(validate_memorial_meta_field(
             Some("linha1\nlinha2".to_string()),
+            MEMORIAL_MAX_TITULO_CHARS,
+            "titulo"
+        )
+        .is_err());
+        assert!(validate_memorial_meta_field(
+            Some("X\n".to_string()),
+            MEMORIAL_MAX_TITULO_CHARS,
+            "titulo"
+        )
+        .is_err());
+        assert!(validate_memorial_meta_field(
+            Some("\tX".to_string()),
             MEMORIAL_MAX_TITULO_CHARS,
             "titulo"
         )

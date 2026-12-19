@@ -2585,18 +2585,112 @@ fn parse_zeroized_json_body<T: DeserializeOwned>(
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UpsertCredentialHttpRequest {
-    #[serde(flatten)]
-    input: UpsertCredentialInput,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    portal: String,
+    #[serde(default, alias = "oabNumber", alias = "oab_number")]
+    oab: String,
+    #[serde(default, alias = "oab_uf")]
+    oab_uf: String,
+    #[serde(default, alias = "holder_name")]
+    holder_name: Option<String>,
+    #[serde(default, alias = "pfx_base64")]
+    pfx_base64: Option<String>,
+    #[serde(default, alias = "pfx_file_name")]
+    pfx_file_name: Option<String>,
+    #[serde(
+        default,
+        alias = "password",
+        alias = "certificate_password",
+        alias = "pfxPassword"
+    )]
+    certificate_password: Option<String>,
+    #[serde(default, alias = "totp_secret")]
+    totp_secret: Option<String>,
+    #[serde(
+        default,
+        alias = "otpauthUri",
+        alias = "otpauth_uri",
+        alias = "totp_uri"
+    )]
+    totp_uri: Option<String>,
+    #[serde(
+        default,
+        alias = "qr_payload",
+        alias = "totpQrPayload",
+        alias = "totp_qr_payload"
+    )]
+    qr_payload: Option<String>,
+    #[serde(default, alias = "totp_code", alias = "verificationCode")]
+    totp_code: Option<String>,
+    #[serde(default)]
+    metadata: Option<atrium_security::CertificateMetadata>,
     #[serde(default, alias = "qr_account_index")]
     qr_account_index: Option<usize>,
 }
 
+impl UpsertCredentialHttpRequest {
+    fn into_parts(mut self) -> (UpsertCredentialInput, Option<usize>) {
+        let input = UpsertCredentialInput {
+            id: self.id.take(),
+            label: std::mem::take(&mut self.label),
+            portal: std::mem::take(&mut self.portal),
+            oab: std::mem::take(&mut self.oab),
+            oab_uf: std::mem::take(&mut self.oab_uf),
+            holder_name: self.holder_name.take(),
+            pfx_base64: self.pfx_base64.take(),
+            pfx_file_name: self.pfx_file_name.take(),
+            certificate_password: self.certificate_password.take(),
+            totp_secret: self.totp_secret.take(),
+            totp_uri: self.totp_uri.take(),
+            qr_payload: self.qr_payload.take(),
+            totp_code: self.totp_code.take(),
+            metadata: self.metadata.take(),
+        };
+        let qr_account_index = self.qr_account_index.take();
+        (input, qr_account_index)
+    }
+}
+
 impl std::fmt::Debug for UpsertCredentialHttpRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redact = |value: &Option<String>| {
+            value
+                .as_deref()
+                .filter(|text| !text.trim().is_empty())
+                .map(|_| "<redigido>")
+        };
         f.debug_struct("UpsertCredentialHttpRequest")
-            .field("input", &self.input)
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("portal", &self.portal)
+            .field("oab_present", &!self.oab.trim().is_empty())
+            .field("oab_uf", &self.oab_uf)
+            .field("holder_name_present", &self.holder_name.is_some())
+            .field("pfx_base64", &redact(&self.pfx_base64))
+            .field("pfx_file_name_present", &self.pfx_file_name.is_some())
+            .field("certificate_password", &redact(&self.certificate_password))
+            .field("totp_secret", &redact(&self.totp_secret))
+            .field("totp_uri", &redact(&self.totp_uri))
+            .field("qr_payload", &redact(&self.qr_payload))
+            .field("totp_code", &redact(&self.totp_code))
+            .field("metadata", &self.metadata)
             .field("qr_account_index", &self.qr_account_index)
             .finish()
+    }
+}
+
+impl Drop for UpsertCredentialHttpRequest {
+    fn drop(&mut self) {
+        scrub_opt_string(&mut self.pfx_base64);
+        scrub_opt_string(&mut self.certificate_password);
+        scrub_opt_string(&mut self.totp_secret);
+        scrub_opt_string(&mut self.totp_uri);
+        scrub_opt_string(&mut self.qr_payload);
+        scrub_opt_string(&mut self.totp_code);
     }
 }
 
@@ -2666,14 +2760,17 @@ fn validate_audit_filter_value(
     max_chars: usize,
     label: &str,
 ) -> Result<Option<String>, ApiError> {
+    if raw.chars().any(char::is_control) {
+        return Err(ApiError::bad_request(format!(
+            "Parâmetro {label} inválido na consulta de auditoria."
+        ))
+        .with_code("INVALID_AUDIT_QUERY"));
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
-    if trimmed.chars().any(char::is_control)
-        || trimmed.contains(['/', '\\'])
-        || trimmed.contains("..")
-    {
+    if trimmed.contains(['/', '\\']) || trimmed.contains("..") {
         return Err(ApiError::bad_request(format!(
             "Parâmetro {label} inválido na consulta de auditoria."
         ))
@@ -2692,8 +2789,11 @@ fn parse_audit_query_params(
     raw_query: Option<&str>,
 ) -> Result<(usize, Option<String>, Option<String>), ApiError> {
     let mut limit: Option<usize> = None;
+    let mut seen_limit = false;
     let mut credential_id: Option<String> = None;
+    let mut seen_credential_id = false;
     let mut action: Option<String> = None;
+    let mut seen_action = false;
     if let Some(query) = raw_query {
         for pair in query.split('&') {
             if pair.is_empty() {
@@ -2704,9 +2804,16 @@ fn parse_audit_query_params(
             let value = decode_percent_query_strict(raw_value)?;
             match key.as_str() {
                 "limit" => {
-                    if limit.is_some() {
+                    if seen_limit {
                         return Err(ApiError::bad_request(
                             "Parâmetro limit duplicado na consulta de auditoria.",
+                        )
+                        .with_code("INVALID_AUDIT_QUERY"));
+                    }
+                    seen_limit = true;
+                    if value.chars().any(char::is_control) {
+                        return Err(ApiError::bad_request(
+                            "Parâmetro limit inválido; informe um inteiro entre 1 e 200.",
                         )
                         .with_code("INVALID_AUDIT_QUERY"));
                     }
@@ -2732,12 +2839,13 @@ fn parse_audit_query_params(
                     limit = Some(parsed);
                 }
                 "credentialId" | "credential_id" => {
-                    if credential_id.is_some() {
+                    if seen_credential_id {
                         return Err(ApiError::bad_request(
                             "Parâmetro credentialId duplicado na consulta de auditoria.",
                         )
                         .with_code("INVALID_AUDIT_QUERY"));
                     }
+                    seen_credential_id = true;
                     credential_id = validate_audit_filter_value(
                         value,
                         atrium_security::MAX_CREDENTIAL_ID_CHARS,
@@ -2745,12 +2853,13 @@ fn parse_audit_query_params(
                     )?;
                 }
                 "action" => {
-                    if action.is_some() {
+                    if seen_action {
                         return Err(ApiError::bad_request(
                             "Parâmetro action duplicado na consulta de auditoria.",
                         )
                         .with_code("INVALID_AUDIT_QUERY"));
                     }
+                    seen_action = true;
                     action = validate_audit_filter_value(value, 120, "action")?;
                 }
                 _ => {}
@@ -2806,10 +2915,9 @@ async fn upsert_judicial_credential(
     let bytes = read_body_limited(request, CREDENTIALS_BODY_LIMIT)
         .await
         .map_err(|err| err.with_code("PAYLOAD_TOO_LARGE"))?;
-    let mut http_req: UpsertCredentialHttpRequest =
+    let http_req: UpsertCredentialHttpRequest =
         parse_zeroized_json_body(bytes, "JSON de credencial inválido.")?;
-    let qr_account_index = http_req.qr_account_index.take();
-    let mut input = std::mem::take(&mut http_req.input);
+    let (mut input, qr_account_index) = http_req.into_parts();
     let workspace_id = session_workspace(&session);
     let actor = session.user.username.clone();
     let (credential, created) = tokio::task::spawn_blocking(move || {
@@ -3134,5 +3242,48 @@ mod tests {
         assert!(has_dot_path_segment("/api/%252e%252e/state"));
         assert!(!has_dot_path_segment("/api/state"));
         assert!(!has_dot_path_segment("/api/system/api-metadata"));
+    }
+
+    #[test]
+    fn upsert_credential_http_request_plano_redige_debug_e_preserva_aliases() {
+        let raw = serde_json::json!({
+            "label": "TJRS UI",
+            "portal": "tjrs",
+            "oabNumber": "123456",
+            "oab_uf": "RS",
+            "password": "senha-ultra-secreta-ui",
+            "otpauthUri": "otpauth-migration://offline?data=SEGREDO_MIGRACAO",
+            "qrAccountIndex": 1
+        });
+        let req: UpsertCredentialHttpRequest =
+            serde_json::from_value(raw).expect("desserializa dto plano");
+        let debug = format!("{req:?}");
+        assert!(!debug.contains("senha-ultra-secreta-ui"));
+        assert!(!debug.contains("SEGREDO_MIGRACAO"));
+        assert!(debug.contains("<redigido>"));
+        let (input, idx) = req.into_parts();
+        assert_eq!(input.oab, "123456");
+        assert_eq!(input.oab_uf, "RS");
+        assert_eq!(
+            input.certificate_password.as_deref(),
+            Some("senha-ultra-secreta-ui")
+        );
+        assert_eq!(
+            input.totp_uri.as_deref(),
+            Some("otpauth-migration://offline?data=SEGREDO_MIGRACAO")
+        );
+        assert_eq!(idx, Some(1));
+
+        let alias_raw = serde_json::json!({
+            "label": "TJRS QR Alias",
+            "portal": "tjrs",
+            "totpQrPayload": "otpauth://totp/Eproc:x?secret=JBSWY3DPEHPK3PXP",
+            "qr_account_index": 0
+        });
+        let alias_req: UpsertCredentialHttpRequest =
+            serde_json::from_value(alias_raw).expect("desserializa aliases");
+        let (alias_input, alias_idx) = alias_req.into_parts();
+        assert!(alias_input.qr_payload.is_some());
+        assert_eq!(alias_idx, Some(0));
     }
 }

@@ -492,6 +492,54 @@ async fn memorial_previdenciario_lc142_civel_trabalhista_xss_sha256_e_seguranca(
     assert_eq!(too_long_title.status, StatusCode::BAD_REQUEST);
     assert_eq!(too_long_title.json()["code"], "INVALID_CALCULATION_PAYLOAD");
 
+    // S-2: caractere de controle na extremidade de titulo -> 400.
+    let ctrl_title = post_json(
+        &router,
+        "/api/calculations/memorial",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({
+            "kind": "trabalhista",
+            "titulo": "Titulo\n",
+            "payload": {
+                "salario": "3000.00",
+                "admissao": "2024-01-01",
+                "desligamento": "2025-01-01",
+                "tipoDesligamento": "sem_justa_causa",
+                "saldoFgts": "3000.00"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(ctrl_title.status, StatusCode::BAD_REQUEST);
+    assert_eq!(ctrl_title.json()["code"], "INVALID_CALCULATION_PAYLOAD");
+
+    // S-3: previdenciario com lc142: null segue fluxo previdenciário normal.
+    let prev_null_lc142 = post_json(
+        &router,
+        "/api/calculations/memorial",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({
+            "kind": "previdenciario",
+            "payload": {
+                "lc142": null,
+                "sexo": "masculino",
+                "competencias": [
+                    { "competencia": "2024-01", "salario": "3000.00" }
+                ]
+            }
+        }),
+    )
+    .await;
+    assert_eq!(
+        prev_null_lc142.status,
+        StatusCode::OK,
+        "{}",
+        prev_null_lc142.text()
+    );
+    assert_eq!(prev_null_lc142.json()["kind"], "previdenciario");
+
     // Previdenciário masculino (alfa 0,31) e feminino (alfa 0,26, sem +5 anos).
     let prev_h = post_json(
         &router,
@@ -1170,15 +1218,21 @@ async fn credentials_audit_vazio_ordenacao_filtros_rbac_anti_symlink_e_sigilo() 
         })
     );
 
-    // Validação estrita de query params.
+    // Validação estrita de query params (inclui S-2: controles nas extremidades e duplicatas vazias).
     for bad_query in [
         "limit=0",
         "limit=201",
         "limit=-1",
         "limit=abc",
         "limit=10&limit=20",
+        "limit=&limit=10",
+        "limit=10%0A",
         "credentialId=../escape",
+        "credentialId=%09abc",
+        "credentialId=&credentialId=abc",
         "action=a%0Ab",
+        "action=credential.created%0A",
+        "action=&action=credential.created",
     ] {
         let resp = get(
             &router,
@@ -1329,6 +1383,9 @@ async fn credentials_audit_vazio_ordenacao_filtros_rbac_anti_symlink_e_sigilo() 
     disk.push_str(
         "{\"action\":\"credential.created\",\"actor\":\"secret=MINHA_SENHA_SECRETA\",\"credentialId\":\"cred-s\",\"portal\":\"tjrs\",\"label\":\"otpauth-migration://offline?data=SEGREDO_VAZADO\",\"outcome\":\"ok\",\"timestamp\":\"2099-01-01T00:00:00Z\"}\n",
     );
+    disk.push_str(
+        "{\"action\":\"secret=ACAO_SECRETA\",\"actor\":\"admin\",\"credentialId\":\"secret=CRED_SECRETA\",\"portal\":\"tjrs\",\"outcome\":\"ok\",\"timestamp\":\"2098-01-01T00:00:00Z\"}\n",
+    );
     fs::write(&audit_path, disk).expect("rewrite audit");
 
     let sanitized = get(
@@ -1341,14 +1398,37 @@ async fn credentials_audit_vazio_ordenacao_filtros_rbac_anti_symlink_e_sigilo() 
     let san_text = sanitized.text();
     assert!(!san_text.contains("MINHA_SENHA_SECRETA"));
     assert!(!san_text.contains("SEGREDO_VAZADO"));
+    assert!(!san_text.contains("ACAO_SECRETA"));
+    assert!(!san_text.contains("CRED_SECRETA"));
     assert!(!san_text.contains("otpauth-migration://"));
     let san_entries = sanitized.json()["entries"]
         .as_array()
         .expect("entries")
         .clone();
-    assert_eq!(san_entries.len(), 5);
+    assert_eq!(san_entries.len(), 6);
     assert_eq!(san_entries[0]["actor"], "[redigido]");
     assert_eq!(san_entries[0]["detail"], "[redigido]");
+    assert_eq!(san_entries[1]["action"], "[redigido]");
+    assert_eq!(san_entries[1]["credentialId"], "[redigido]");
+
+    // S-1: filtros não permitem oráculo sobre valores brutos antes da redação.
+    let oracle_action = get(
+        &router,
+        "/api/judicial/credentials/audit?action=secret%3DACAO_SECRETA",
+        Some(&admin.cookie),
+    )
+    .await;
+    assert_eq!(oracle_action.status, StatusCode::OK);
+    assert_eq!(oracle_action.json()["total"], 0);
+
+    let oracle_cred = get(
+        &router,
+        "/api/judicial/credentials/audit?credentialId=secret%3DCRED_SECRETA",
+        Some(&admin.cookie),
+    )
+    .await;
+    assert_eq!(oracle_cred.status, StatusCode::OK);
+    assert_eq!(oracle_cred.json()["total"], 0);
 
     // Bloqueio anti-symlink no arquivo de auditoria (Unix).
     #[cfg(unix)]
@@ -1383,5 +1463,461 @@ async fn credentials_audit_vazio_ordenacao_filtros_rbac_anti_symlink_e_sigilo() 
         .await;
         assert_eq!(dangling_resp.status, StatusCode::FORBIDDEN);
         assert_eq!(dangling_resp.json()["code"], "VAULT_UNSAFE_PATH");
+    }
+}
+
+#[tokio::test]
+async fn b1_contrato_ui_otpauth_uri_com_qr_account_index_e_migracao_direta() {
+    let (_temp, data_dir, clock, router) = build_clock_env();
+    let admin = setup_admin(&router).await;
+
+    let entry_ok = build_otp_entry(SYNTH_SECRET_0, SYNTH_ACCOUNT_0, "Eproc TJRS", 1, 1, 2);
+    let entry_sha256 = build_otp_entry(SYNTH_SECRET_1, SYNTH_ACCOUNT_1, "TRF4", 2, 2, 2);
+    let multi_uri = build_migration_uri(&[entry_ok.clone(), entry_sha256], 1, 1, 0);
+    let multi_upper = format!(
+        "OTPAUTH-MIGRATION://{}",
+        multi_uri
+            .strip_prefix("otpauth-migration://")
+            .expect("prefixo migration")
+    );
+    let single_migration_uri = build_migration_uri(&[entry_ok], 1, 1, 0);
+    let single_otpauth_uri = format!(
+        "otpauth://totp/Eproc:{SYNTH_ACCOUNT_0}?secret={SYNTH_SECRET_0_B32}&issuer=Eproc&algorithm=SHA1&digits=6&period=30"
+    );
+
+    // 1. Contrato exato atrium-ui (cf35c2c): otpauthUri + qrAccountIndex (multi-conta).
+    let ui_multi_ok = post_json(
+        &router,
+        "/api/judicial/credentials",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({
+            "label": "UI Multi TJRS",
+            "portal": "tjrs",
+            "otpauthUri": &multi_uri,
+            "qrAccountIndex": 0
+        }),
+    )
+    .await;
+    assert_eq!(
+        ui_multi_ok.status,
+        StatusCode::CREATED,
+        "{}",
+        ui_multi_ok.text()
+    );
+    assert!(!ui_multi_ok.text().contains(SYNTH_SECRET_0_B32));
+    assert!(!ui_multi_ok.text().contains(SYNTH_ACCOUNT_0));
+    let cred_id = ui_multi_ok.json()["credential"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    let code = generate_totp(
+        &base32_encode(SYNTH_SECRET_0),
+        totp_counter_at(clock.now_unix_ms()),
+    )
+    .expect("totp");
+    let verify = post_json(
+        &router,
+        &format!("/api/judicial/credentials/{cred_id}/totp/verify"),
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({ "code": code }),
+    )
+    .await;
+    assert_eq!(verify.status, StatusCode::OK, "{}", verify.text());
+    assert_eq!(verify.json()["valid"], true);
+
+    // 2. OTPAUTH-MIGRATION:// (caixa alta) + conta incompatível -> 400 INVALID_QR_ACCOUNT_INDEX.
+    let ui_upper_incompat = post_json(
+        &router,
+        "/api/judicial/credentials",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({
+            "label": "UI Upper Incompatível",
+            "portal": "tjrs",
+            "otpauthUri": &multi_upper,
+            "qrAccountIndex": 1
+        }),
+    )
+    .await;
+    assert_eq!(ui_upper_incompat.status, StatusCode::BAD_REQUEST);
+    assert_eq!(ui_upper_incompat.json()["code"], "INVALID_QR_ACCOUNT_INDEX");
+    assert!(!ui_upper_incompat.text().contains(SYNTH_SECRET_1_B32));
+
+    // 3. otpauth:// simples em otpauthUri com qrAccountIndex: 0 (201) e 1 (400).
+    let ui_single_bad = post_json(
+        &router,
+        "/api/judicial/credentials",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({
+            "label": "UI Simples idx 1",
+            "portal": "tjrs",
+            "otpauthUri": &single_otpauth_uri,
+            "qrAccountIndex": 1
+        }),
+    )
+    .await;
+    assert_eq!(ui_single_bad.status, StatusCode::BAD_REQUEST);
+    assert_eq!(ui_single_bad.json()["code"], "INVALID_QR_ACCOUNT_INDEX");
+
+    let ui_single_ok = post_json(
+        &router,
+        "/api/judicial/credentials",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({
+            "label": "UI Simples idx 0",
+            "portal": "tjrs",
+            "otpauthUri": &single_otpauth_uri,
+            "qrAccountIndex": 0
+        }),
+    )
+    .await;
+    assert_eq!(
+        ui_single_ok.status,
+        StatusCode::CREATED,
+        "{}",
+        ui_single_ok.text()
+    );
+
+    // 4. otpauth-migration:// direta de conta única sem qrAccountIndex -> 201; multi-conta -> 400.
+    let direct_single = post_json(
+        &router,
+        "/api/judicial/credentials",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({
+            "label": "Migração única direta",
+            "portal": "tjrs",
+            "otpauthUri": &single_migration_uri
+        }),
+    )
+    .await;
+    assert_eq!(
+        direct_single.status,
+        StatusCode::CREATED,
+        "{}",
+        direct_single.text()
+    );
+
+    let direct_multi = post_json(
+        &router,
+        "/api/judicial/credentials",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({
+            "label": "Migração multi direta",
+            "portal": "tjrs",
+            "otpauthUri": &multi_uri
+        }),
+    )
+    .await;
+    assert_eq!(direct_multi.status, StatusCode::BAD_REQUEST);
+    assert_eq!(direct_multi.json()["code"], "INVALID_CREDENTIAL");
+
+    // 5. Base32 puro em otpauthUri (sem índice) continua rejeitado.
+    let bare_in_uri = post_json(
+        &router,
+        "/api/judicial/credentials",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({
+            "label": "Base32 em otpauthUri",
+            "portal": "tjrs",
+            "otpauthUri": SYNTH_SECRET_0_B32
+        }),
+    )
+    .await;
+    assert_eq!(bare_in_uri.status, StatusCode::BAD_REQUEST);
+    assert_eq!(bare_in_uri.json()["code"], "INVALID_CREDENTIAL");
+
+    // 6. qrPayload + otpauthUri divergentes com qrAccountIndex -> 400; iguais -> 201; alias totpQrPayload -> 201.
+    let divergent = post_json(
+        &router,
+        "/api/judicial/credentials",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({
+            "label": "Divergente",
+            "portal": "tjrs",
+            "qrPayload": &multi_uri,
+            "otpauthUri": &single_otpauth_uri,
+            "qrAccountIndex": 0
+        }),
+    )
+    .await;
+    assert_eq!(divergent.status, StatusCode::BAD_REQUEST);
+    assert_eq!(divergent.json()["code"], "INVALID_QR_ACCOUNT_INDEX");
+
+    let matching_both = post_json(
+        &router,
+        "/api/judicial/credentials",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({
+            "label": "Ambos iguais",
+            "portal": "tjrs",
+            "qrPayload": &multi_uri,
+            "otpauthUri": &multi_uri,
+            "qrAccountIndex": 0
+        }),
+    )
+    .await;
+    assert_eq!(
+        matching_both.status,
+        StatusCode::CREATED,
+        "{}",
+        matching_both.text()
+    );
+
+    let alias_totp_qr = post_json(
+        &router,
+        "/api/judicial/credentials",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({
+            "label": "Alias totpQrPayload",
+            "portal": "tjrs",
+            "totpQrPayload": &multi_uri,
+            "qrAccountIndex": 0
+        }),
+    )
+    .await;
+    assert_eq!(
+        alias_totp_qr.status,
+        StatusCode::CREATED,
+        "{}",
+        alias_totp_qr.text()
+    );
+
+    // Zero segredo na auditoria em disco.
+    let audit_disk =
+        fs::read_to_string(vault_audit_path(&data_dir, "ws-default").expect("audit path"))
+            .expect("read audit");
+    assert!(!audit_disk.contains(SYNTH_SECRET_0_B32));
+    assert!(!audit_disk.contains(SYNTH_ACCOUNT_0));
+    assert!(!audit_disk.contains("otpauth-migration://"));
+}
+
+#[tokio::test]
+async fn i1_inspect_qr_nao_ecoa_segredo_em_issuer_ou_dominio() {
+    let (_temp, _data_dir, router) = build_real_env();
+    let admin = setup_admin(&router).await;
+
+    // 1. otpauth:// com segredo Base32 em issuer e domínio da conta.
+    let embedded_uri = format!(
+        "otpauth://totp/{SYNTH_SECRET_0_B32}:adv@{SYNTH_SECRET_0_B32}?secret={SYNTH_SECRET_0_B32}&issuer={SYNTH_SECRET_0_B32}&algorithm=SHA1&digits=6&period=30"
+    );
+    let resp = post_json(
+        &router,
+        "/api/judicial/credentials/inspect-qr",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({ "qrPayload": &embedded_uri }),
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.text());
+    let text = resp.text();
+    assert!(!text.contains(SYNTH_SECRET_0_B32), "vazou segredo: {text}");
+    let body = resp.json();
+    assert!(body["accounts"][0].get("issuer").is_none());
+    assert_eq!(body["accounts"][0]["accountMasked"], "***");
+    assert_eq!(body["accounts"][0]["labelMasked"], "***");
+
+    // 2. otpauth-migration:// com segredo em caixa baixa/hífens no domínio e segredo puro no issuer.
+    let disguised_secret = "gezd-gnbv-gy3t-qojq-gezd-gnbv-gy3t-qojq";
+    let mig_entry = build_otp_entry(
+        SYNTH_SECRET_0,
+        &format!("adv@{disguised_secret}"),
+        SYNTH_SECRET_0_B32,
+        1,
+        1,
+        2,
+    );
+    let mig_uri = build_migration_uri(&[mig_entry], 1, 1, 0);
+    let mig_resp = post_json(
+        &router,
+        "/api/judicial/credentials/inspect-qr",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({ "qrPayload": &mig_uri }),
+    )
+    .await;
+    assert_eq!(mig_resp.status, StatusCode::OK, "{}", mig_resp.text());
+    let mig_text = mig_resp.text();
+    assert!(!mig_text.contains(SYNTH_SECRET_0_B32));
+    assert!(!mig_text.contains(disguised_secret));
+    let mig_body = mig_resp.json();
+    assert!(mig_body["accounts"][0].get("issuer").is_none());
+    assert_eq!(mig_body["accounts"][0]["accountMasked"], "***");
+    assert_eq!(mig_body["accounts"][0]["labelMasked"], "***");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn b2_audit_anti_symlink_data_dir_trailing_slash_workspaces_e_nao_regular() {
+    use atrium_security::EncryptionKey;
+    use atrium_server::VaultError;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let real_data = temp.path().join("real-data");
+    let real_ws = real_data.join("workspaces").join("ws-default");
+    fs::create_dir_all(&real_ws).expect("real_ws");
+    let real_audit = real_ws.join("judicial-credentials-audit.jsonl");
+    fs::write(
+        &real_audit,
+        "{\"action\":\"credential.created\",\"actor\":\"SEGREDO_ALVO_SYMLINK\",\"portal\":\"tjrs\",\"timestamp\":\"2099-01-01T00:00:00Z\"}\n",
+    )
+    .expect("write audit");
+
+    let link_data = temp.path().join("link-data");
+    std::os::unix::fs::symlink(&real_data, &link_data).expect("symlink data_dir");
+
+    let clock = Arc::new(FixedClock::new(FIXED_UNIX_SECS));
+
+    // 1. data_dir symlink em todas as formas: <link>, <link>/, <link>/., <link>//./
+    for candidate in [
+        link_data.clone(),
+        PathBuf::from(format!("{}/", link_data.display())),
+        PathBuf::from(format!("{}/.", link_data.display())),
+        PathBuf::from(format!("{}//./", link_data.display())),
+    ] {
+        let key = EncryptionKey::from_base64(TEST_ENCRYPTION_KEY).expect("chave");
+        let svc = JudicialVaultService::new(&candidate, key, clock.clone());
+        let res = svc.read_audit_filtered("ws-default", 50, None, None);
+        assert!(
+            matches!(res, Err(VaultError::UnsafePath(_))),
+            "esperado UnsafePath para data_dir={}, obteve {res:?}",
+            candidate.display()
+        );
+    }
+
+    // 2. Via HTTP com data_dir terminado em "/." -> 403 VAULT_UNSAFE_PATH sem vazar alvo.
+    let (_env_temp, env_data, _clock, router) = build_clock_env();
+    let admin = setup_admin(&router).await;
+    let env_ws_root = env_data.join("workspaces");
+    let decoy_ws_root = _env_temp.path().join("decoy-workspaces");
+    let decoy_ws = decoy_ws_root.join("ws-default");
+    fs::create_dir_all(&decoy_ws).expect("decoy_ws");
+    fs::write(
+        decoy_ws.join("judicial-credentials-audit.jsonl"),
+        "{\"action\":\"credential.created\",\"actor\":\"SEGREDO_WS_SYMLINK\",\"portal\":\"tjrs\",\"timestamp\":\"2099-01-01T00:00:00Z\"}\n",
+    )
+    .expect("write decoy ws");
+    std::os::unix::fs::symlink(&decoy_ws_root, &env_ws_root).expect("symlink workspaces");
+    let ws_link_resp = get(
+        &router,
+        "/api/judicial/credentials/audit",
+        Some(&admin.cookie),
+    )
+    .await;
+    assert_eq!(ws_link_resp.status, StatusCode::FORBIDDEN);
+    assert_eq!(ws_link_resp.json()["code"], "VAULT_UNSAFE_PATH");
+    assert!(!ws_link_resp.text().contains("SEGREDO_WS_SYMLINK"));
+
+    // 3. Symlink em workspaces/ws-default/ -> 403 VAULT_UNSAFE_PATH.
+    fs::remove_file(&env_ws_root).expect("remove workspaces symlink");
+    fs::create_dir_all(&env_ws_root).expect("create real workspaces");
+    std::os::unix::fs::symlink(&decoy_ws, env_ws_root.join("ws-default"))
+        .expect("symlink ws-default");
+    let ws_dir_resp = get(
+        &router,
+        "/api/judicial/credentials/audit",
+        Some(&admin.cookie),
+    )
+    .await;
+    assert_eq!(ws_dir_resp.status, StatusCode::FORBIDDEN);
+    assert_eq!(ws_dir_resp.json()["code"], "VAULT_UNSAFE_PATH");
+    assert!(!ws_dir_resp.text().contains("SEGREDO_WS_SYMLINK"));
+
+    // 4. Diretório no lugar de judicial-credentials-audit.jsonl -> 403 VAULT_UNSAFE_PATH.
+    fs::remove_file(env_ws_root.join("ws-default")).expect("remove ws symlink");
+    let audit_as_dir = env_ws_root
+        .join("ws-default")
+        .join("judicial-credentials-audit.jsonl");
+    fs::create_dir_all(&audit_as_dir).expect("create audit dir");
+    let dir_resp = get(
+        &router,
+        "/api/judicial/credentials/audit",
+        Some(&admin.cookie),
+    )
+    .await;
+    assert_eq!(dir_resp.status, StatusCode::FORBIDDEN);
+    assert_eq!(dir_resp.json()["code"], "VAULT_UNSAFE_PATH");
+
+    // 5. FIFO no lugar de judicial-credentials-audit.jsonl -> 403 VAULT_UNSAFE_PATH (sem bloquear).
+    fs::remove_dir(&audit_as_dir).expect("remove audit dir");
+    let fifo_status = std::process::Command::new("mkfifo")
+        .arg(&audit_as_dir)
+        .status();
+    if fifo_status.is_ok_and(|s| s.success()) {
+        let fifo_resp = get(
+            &router,
+            "/api/judicial/credentials/audit",
+            Some(&admin.cookie),
+        )
+        .await;
+        assert_eq!(fifo_resp.status, StatusCode::FORBIDDEN);
+        assert_eq!(fifo_resp.json()["code"], "VAULT_UNSAFE_PATH");
+    }
+
+    // 6. Confirma HTTP real com ServerConfig data_dir = "<link>/" e "<link>/." -> 403 VAULT_UNSAFE_PATH.
+    let link_static = temp.path().join("ui");
+    for suffix in ["/", "/."] {
+        let mut cfg = test_config(
+            std::path::Path::new(&format!("{}{suffix}", link_data.display())),
+            &link_static,
+        );
+        cfg.bind_addr = "127.0.0.1:0".parse().expect("addr");
+        let auth = SecurityAuthService::new(
+            &real_data,
+            cfg.encryption_key().expect("k"),
+            cfg.session_secret_bytes()
+                .map(Vec::from)
+                .unwrap_or_else(|| atrium_security::random_bytes(48)),
+            clock.clone(),
+        )
+        .expect("auth");
+        let repo = StorageStateRepository::new(
+            &real_data,
+            cfg.encryption_key().expect("k"),
+            cfg.version.clone(),
+            Default::default(),
+        )
+        .expect("repo");
+        repo.init().expect("init");
+        let vault = JudicialVaultService::new(
+            &cfg.data_dir,
+            cfg.encryption_key().expect("k"),
+            clock.clone(),
+        );
+        let http_router = build_router_with_ports_and_judicial(
+            cfg,
+            Arc::new(repo),
+            Arc::new(auth),
+            Arc::new(CoreStateValidator),
+            clock.clone(),
+            Some(Arc::new(vault)),
+            Arc::new(CollectorRuntime::default()),
+        );
+        let http_admin = setup_admin(&http_router).await;
+        let resp = get(
+            &http_router,
+            "/api/judicial/credentials/audit",
+            Some(&http_admin.cookie),
+        )
+        .await;
+        assert_eq!(
+            resp.status,
+            StatusCode::FORBIDDEN,
+            "suffix {suffix} deveria bloquear: {}",
+            resp.text()
+        );
+        assert_eq!(resp.json()["code"], "VAULT_UNSAFE_PATH");
+        assert!(!resp.text().contains("SEGREDO_ALVO_SYMLINK"));
+        let _ = fs::remove_file(real_data.join("security.json"));
+        let _ = fs::remove_file(real_data.join("sessions.enc.json"));
     }
 }

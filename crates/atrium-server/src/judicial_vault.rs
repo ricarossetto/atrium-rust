@@ -22,12 +22,12 @@ use atrium_judicial::a1::{load_a1_identity, A1CertificateMetadata};
 use atrium_judicial::redact_secrets;
 pub use atrium_security::MAX_ENVELOPE_BYTES;
 use atrium_security::{
-    constant_time_eq_str, generate_credential_id, parse_otpauth_migration_payload,
-    parse_otpauth_migration_uri, parse_otpauth_uri, parse_totp_qr_payload,
-    select_migration_entry_by_index, CertificateCredential, CertificateMetadata,
-    CredentialMetadata, EncryptionKey, JudicialCredential, JudicialCredentialEnvelope,
-    JudicialCredentialVault, NewJudicialCredential, SecretString, SecurityError, TotpCredential,
-    TotpReplayGuard, MAX_METADATA_FIELD_CHARS,
+    constant_time_eq_str, generate_credential_id, lexical_absolute_path,
+    parse_otpauth_migration_payload, parse_otpauth_migration_uri, parse_otpauth_uri,
+    parse_totp_qr_payload, select_migration_entry_by_index, CertificateCredential,
+    CertificateMetadata, CredentialMetadata, EncryptionKey, JudicialCredential,
+    JudicialCredentialEnvelope, JudicialCredentialVault, NewJudicialCredential, SecretString,
+    SecurityError, TotpCredential, TotpReplayGuard, MAX_METADATA_FIELD_CHARS,
 };
 use atrium_storage::atomic::{
     atomic_write_bytes, check_dir_not_symlink_if_exists, ensure_private_dir,
@@ -206,7 +206,12 @@ pub struct UpsertCredentialInput {
         alias = "totp_uri"
     )]
     pub totp_uri: Option<String>,
-    #[serde(default, alias = "qr_payload")]
+    #[serde(
+        default,
+        alias = "qr_payload",
+        alias = "totpQrPayload",
+        alias = "totp_qr_payload"
+    )]
     pub qr_payload: Option<String>,
     #[serde(default, alias = "totp_code", alias = "verificationCode")]
     pub totp_code: Option<String>,
@@ -360,9 +365,28 @@ fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
-fn mask_account_display(account: &str) -> String {
+fn normalize_secret_cmp(raw: &str) -> String {
+    raw.chars()
+        .filter(|character| !character.is_whitespace() && *character != '-' && *character != '=')
+        .map(|character| character.to_ascii_lowercase())
+        .collect()
+}
+
+fn contains_extracted_secret(text: &str, secret_base32: &str) -> bool {
+    let needle = SecretString::new(normalize_secret_cmp(secret_base32));
+    if needle.is_empty() {
+        return false;
+    }
+    let haystack = SecretString::new(normalize_secret_cmp(text));
+    haystack.expose_secret().contains(needle.expose_secret())
+}
+
+fn mask_account_display(account: &str, secret_base32: &str) -> String {
     let trimmed = account.trim();
-    if trimmed.is_empty() || contains_sensitive_text(trimmed) {
+    if trimmed.is_empty()
+        || contains_sensitive_text(trimmed)
+        || contains_extracted_secret(trimmed, secret_base32)
+    {
         return "***".to_string();
     }
     let masked = if let Some((local, domain)) = trimmed.split_once('@') {
@@ -384,7 +408,10 @@ fn mask_account_display(account: &str) -> String {
         .filter(|character| !character.is_control())
         .take(MAX_QR_DISPLAY_CHARS)
         .collect();
-    if cleaned.is_empty() || contains_sensitive_text(&cleaned) {
+    if cleaned.is_empty()
+        || contains_sensitive_text(&cleaned)
+        || contains_extracted_secret(&cleaned, secret_base32)
+    {
         "***".to_string()
     } else {
         cleaned
@@ -400,7 +427,7 @@ fn mask_plain_account(trimmed: &str) -> String {
     }
 }
 
-fn sanitize_qr_issuer(raw: Option<&str>) -> Option<String> {
+fn sanitize_qr_issuer(raw: Option<&str>, secret_base32: &str) -> Option<String> {
     let value = raw?.trim();
     if value.is_empty() {
         return None;
@@ -412,14 +439,17 @@ fn sanitize_qr_issuer(raw: Option<&str>) -> Option<String> {
         .collect::<String>()
         .trim()
         .to_string();
-    if cleaned.is_empty() || contains_sensitive_text(&cleaned) {
+    if cleaned.is_empty()
+        || contains_sensitive_text(&cleaned)
+        || contains_extracted_secret(&cleaned, secret_base32)
+    {
         None
     } else {
         Some(cleaned)
     }
 }
 
-fn sanitize_qr_masked_value(raw: &str) -> String {
+fn sanitize_qr_masked_value(raw: &str, secret_base32: &str) -> String {
     let cleaned: String = raw
         .chars()
         .filter(|character| !character.is_control())
@@ -427,7 +457,10 @@ fn sanitize_qr_masked_value(raw: &str) -> String {
         .collect::<String>()
         .trim()
         .to_string();
-    if cleaned.is_empty() || contains_sensitive_text(&cleaned) {
+    if cleaned.is_empty()
+        || contains_sensitive_text(&cleaned)
+        || contains_extracted_secret(&cleaned, secret_base32)
+    {
         "***".to_string()
     } else {
         cleaned
@@ -482,10 +515,17 @@ pub fn inspect_qr_payload(raw_qr: &str) -> Result<InspectQrResponse, VaultError>
             .entries()
             .iter()
             .map(|entry| {
-                let issuer = sanitize_qr_issuer(entry.resolved_issuer());
-                let account_masked = sanitize_qr_masked_value(&entry.masked_name());
+                let secret_b32 = entry.secret_base32();
+                let issuer = sanitize_qr_issuer(entry.resolved_issuer(), secret_b32);
+                let account_masked = if contains_extracted_secret(entry.account(), secret_b32) {
+                    "***".to_string()
+                } else {
+                    sanitize_qr_masked_value(&entry.masked_name(), secret_b32)
+                };
                 let label_masked = match &issuer {
-                    Some(iss) => sanitize_qr_masked_value(&format!("{iss}:{account_masked}")),
+                    Some(iss) => {
+                        sanitize_qr_masked_value(&format!("{iss}:{account_masked}"), secret_b32)
+                    }
                     None => account_masked.clone(),
                 };
                 InspectedQrAccount {
@@ -518,10 +558,11 @@ pub fn inspect_qr_payload(raw_qr: &str) -> Result<InspectQrResponse, VaultError>
         let parsed = parse_otpauth_uri(trimmed).map_err(|err| {
             VaultError::InvalidQrPayload(safe_qr_error(&err, trimmed, "URI otpauth TOTP inválida."))
         })?;
-        let issuer = sanitize_qr_issuer(parsed.issuer());
-        let account_masked = mask_account_display(parsed.account());
+        let secret_b32 = parsed.secret_base32();
+        let issuer = sanitize_qr_issuer(parsed.issuer(), secret_b32);
+        let account_masked = mask_account_display(parsed.account(), secret_b32);
         let label_masked = match &issuer {
-            Some(iss) => sanitize_qr_masked_value(&format!("{iss}:{account_masked}")),
+            Some(iss) => sanitize_qr_masked_value(&format!("{iss}:{account_masked}"), secret_b32),
             None => account_masked.clone(),
         };
         return Ok(InspectQrResponse {
@@ -550,10 +591,11 @@ pub fn inspect_qr_payload(raw_qr: &str) -> Result<InspectQrResponse, VaultError>
     ))
 }
 
-/// Resolve a seleção explícita `qrAccountIndex` em `input.qr_payload` antes de
-/// invocar [`JudicialVaultService::upsert`], mantendo zeroização em sucesso e
-/// erro. Quando `qr_account_index` é `None`, preserva integralmente o
-/// comportamento existente.
+/// Resolve a seleção explícita `qrAccountIndex` em `input.qr_payload` ou
+/// `input.totp_uri` (`otpauthUri` enviado pela UI) antes de invocar
+/// [`JudicialVaultService::upsert`], mantendo zeroização em sucesso e erro.
+/// Quando `qr_account_index` é `None`, preserva integralmente o comportamento
+/// existente.
 pub fn resolve_qr_account_index(
     input: &mut UpsertCredentialInput,
     qr_account_index: Option<usize>,
@@ -561,20 +603,52 @@ pub fn resolve_qr_account_index(
     let Some(idx) = qr_account_index else {
         return Ok(());
     };
-    let Some(raw_owned) = input.qr_payload.take() else {
-        return Err(VaultError::InvalidQrAccountIndex(
-            "O campo qrAccountIndex exige o envio de qrPayload.".to_string(),
-        ));
+    let qr_present = non_empty_trimmed(&input.qr_payload).is_some();
+    let uri_present = non_empty_trimmed(&input.totp_uri).is_some();
+    let (target_is_uri, raw_secret) = match (qr_present, uri_present) {
+        (false, false) => {
+            scrub_opt_string(&mut input.qr_payload);
+            scrub_opt_string(&mut input.totp_uri);
+            return Err(VaultError::InvalidQrAccountIndex(
+                "O campo qrAccountIndex exige o envio de qrPayload ou otpauthUri.".to_string(),
+            ));
+        }
+        (true, true) => {
+            let qr_owned = input.qr_payload.take().unwrap_or_default();
+            let uri_owned = input.totp_uri.take().unwrap_or_default();
+            let qr_secret = SecretString::new(qr_owned);
+            let uri_secret = SecretString::new(uri_owned);
+            if !constant_time_eq_str(
+                qr_secret.expose_secret().trim(),
+                uri_secret.expose_secret().trim(),
+            ) {
+                return Err(VaultError::InvalidQrAccountIndex(
+                    "Os campos qrPayload e otpauthUri divergem com qrAccountIndex informado."
+                        .to_string(),
+                ));
+            }
+            (false, qr_secret)
+        }
+        (true, false) => {
+            scrub_opt_string(&mut input.totp_uri);
+            let qr_owned = input.qr_payload.take().unwrap_or_default();
+            (false, SecretString::new(qr_owned))
+        }
+        (false, true) => {
+            scrub_opt_string(&mut input.qr_payload);
+            let uri_owned = input.totp_uri.take().unwrap_or_default();
+            (true, SecretString::new(uri_owned))
+        }
     };
-    let raw_secret = SecretString::new(raw_owned);
     let trimmed = raw_secret.expose_secret().trim();
     if trimmed.is_empty() {
         return Err(VaultError::InvalidQrAccountIndex(
-            "O campo qrAccountIndex exige o envio de qrPayload não vazio.".to_string(),
+            "O campo qrAccountIndex exige o envio de qrPayload ou otpauthUri não vazio."
+                .to_string(),
         ));
     }
 
-    if starts_with_ignore_ascii_case(trimmed, "otpauth-migration://") {
+    let normalized_uri = if starts_with_ignore_ascii_case(trimmed, "otpauth-migration://") {
         let entries = parse_otpauth_migration_uri(trimmed).map_err(|err| {
             VaultError::InvalidQrPayload(safe_qr_error(
                 &err,
@@ -594,19 +668,15 @@ pub fn resolve_qr_account_index(
                 "A conta selecionada no QR Code não é compatível com TOTP (exige TOTP, SHA1 e 6 dígitos).",
             ))
         })?;
-        let normalized_uri = selected
+        selected
             .otpauth_uri()
             .map(|uri| uri.expose_secret().to_string())
             .ok_or_else(|| {
                 VaultError::InvalidQrPayload(
                     "Não foi possível converter a conta selecionada do QR Code.".to_string(),
                 )
-            })?;
-        input.qr_payload = Some(normalized_uri);
-        return Ok(());
-    }
-
-    if starts_with_ignore_ascii_case(trimmed, "otpauth://") {
+            })?
+    } else if starts_with_ignore_ascii_case(trimmed, "otpauth://") {
         if idx != 0 {
             return Err(VaultError::InvalidQrAccountIndex(
                 "Índice de conta inválido para URI otpauth simples; apenas o índice 0 é aceito."
@@ -616,24 +686,27 @@ pub fn resolve_qr_account_index(
         let selected = parse_totp_qr_payload(trimmed).map_err(|err| {
             VaultError::InvalidQrPayload(safe_qr_error(&err, trimmed, "URI otpauth TOTP inválida."))
         })?;
-        let normalized_uri = selected
+        selected
             .otpauth_uri()
             .map(|uri| uri.expose_secret().to_string())
-            .ok_or_else(|| {
-                VaultError::InvalidQrPayload("URI otpauth TOTP inválida.".to_string())
-            })?;
-        input.qr_payload = Some(normalized_uri);
-        return Ok(());
-    }
-
-    if idx != 0 {
+            .ok_or_else(|| VaultError::InvalidQrPayload("URI otpauth TOTP inválida.".to_string()))?
+    } else if idx != 0 {
         return Err(VaultError::InvalidQrAccountIndex(
             "Índice de conta inválido para o payload QR informado.".to_string(),
         ));
+    } else {
+        return Err(VaultError::InvalidQrPayload(
+            "O campo qrAccountIndex exige uma URI otpauth-migration:// ou otpauth://totp/."
+                .to_string(),
+        ));
+    };
+
+    if target_is_uri {
+        input.totp_uri = Some(normalized_uri);
+    } else {
+        input.qr_payload = Some(normalized_uri);
     }
-    Err(VaultError::InvalidQrPayload(
-        "O campo qrAccountIndex exige uma URI otpauth-migration:// ou otpauth://totp/.".to_string(),
-    ))
+    Ok(())
 }
 
 fn normalize_workspace(workspace_id: &str) -> Result<String, VaultError> {
@@ -724,7 +797,13 @@ fn parse_totp_inputs(input: &UpsertCredentialInput) -> Result<Option<TotpCredent
         parsed.push(TotpCredential::from_secret(secret).map_err(map_security_error)?);
     }
     if let Some(uri) = non_empty_trimmed(&input.totp_uri) {
-        parsed.push(TotpCredential::from_otpauth_uri(uri).map_err(map_security_error)?);
+        let cred = if starts_with_ignore_ascii_case(uri, "otpauth-migration://") {
+            TotpCredential::from_qr_payload(uri)
+        } else {
+            TotpCredential::from_otpauth_uri(uri)
+        }
+        .map_err(map_security_error)?;
+        parsed.push(cred);
     }
     if let Some(qr) = non_empty_trimmed(&input.qr_payload) {
         parsed.push(TotpCredential::from_qr_payload(qr).map_err(map_security_error)?);
@@ -966,11 +1045,12 @@ impl JudicialVaultService {
             }
             _ => VaultError::Io,
         };
-        check_dir_not_symlink_if_exists(&self.data_dir, "data_dir").map_err(map_dir_err)?;
-        let workspaces_root = self.data_dir.join(WORKSPACES_DIR_NAME);
+        let normalized_data_dir = lexical_absolute_path(&self.data_dir);
+        check_dir_not_symlink_if_exists(&normalized_data_dir, "data_dir").map_err(map_dir_err)?;
+        let workspaces_root = normalized_data_dir.join(WORKSPACES_DIR_NAME);
         check_dir_not_symlink_if_exists(&workspaces_root, WORKSPACES_DIR_NAME)
             .map_err(map_dir_err)?;
-        let ws_dir = workspace_vault_dir(&self.data_dir, valid_ws)?;
+        let ws_dir = workspace_vault_dir(&normalized_data_dir, valid_ws)?;
         check_dir_not_symlink_if_exists(&ws_dir, valid_ws).map_err(map_dir_err)?;
         let path = ws_dir.join(VAULT_AUDIT_FILE_NAME);
         if path.parent() != Some(ws_dir.as_path())
@@ -1383,23 +1463,9 @@ impl JudicialVaultService {
     ) -> Result<AuditQueryResult, VaultError> {
         let valid_ws = normalize_workspace(workspace_id)?;
         let safe_limit = limit.clamp(1, MAX_AUDIT_LIMIT);
-        let mut raw_entries = self.read_audit(&valid_ws)?;
-        raw_entries.reverse();
-        raw_entries.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
-
-        let filtered: Vec<VaultAuditEntry> = raw_entries
+        let raw_entries = self.read_audit(&valid_ws)?;
+        let mut sanitized: Vec<AuditEntryDto> = raw_entries
             .into_iter()
-            .filter(|entry| {
-                credential_id.is_none_or(|target| entry.credential_id.as_deref() == Some(target))
-                    && action.is_none_or(|target| entry.action == target)
-            })
-            .collect();
-
-        let total = filtered.len();
-        let truncated = total > safe_limit;
-        let entries = filtered
-            .into_iter()
-            .take(safe_limit)
             .map(|entry| AuditEntryDto {
                 timestamp: sanitize_audit_field(&entry.timestamp),
                 action: sanitize_audit_field(&entry.action),
@@ -1422,6 +1488,20 @@ impl JudicialVaultService {
                     .filter(|s| !s.is_empty()),
             })
             .collect();
+        sanitized.reverse();
+        sanitized.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+
+        let filtered: Vec<AuditEntryDto> = sanitized
+            .into_iter()
+            .filter(|entry| {
+                credential_id.is_none_or(|target| entry.credential_id.as_deref() == Some(target))
+                    && action.is_none_or(|target| entry.action == target)
+            })
+            .collect();
+
+        let total = filtered.len();
+        let truncated = total > safe_limit;
+        let entries = filtered.into_iter().take(safe_limit).collect();
 
         Ok(AuditQueryResult {
             ok: true,
