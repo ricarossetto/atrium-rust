@@ -727,18 +727,20 @@ pub struct ForgotPasswordRequest {
     pub identifier: String,
 }
 
-/// Conclusão da recuperação de senha (senha redigida em `Debug`).
+/// Conclusão da recuperação de senha (token e nova senha redigidos em `Debug`).
+/// Alinhado ao `atrium-server` do Item 76 (`{ "token", "newPassword" }`).
 #[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ResetPasswordRequest {
     pub token: String,
-    pub password: String,
+    pub new_password: String,
 }
 
 impl std::fmt::Debug for ResetPasswordRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ResetPasswordRequest")
             .field("token", &"[redigido]")
-            .field("password", &"[redigida]")
+            .field("new_password", &"[redigida]")
             .finish()
     }
 }
@@ -3576,7 +3578,30 @@ pub fn parse_mfa_disable_response(body: &str) -> Result<MfaDisableResponse, ApiE
     })
 }
 
-/// Corpo de `POST /api/auth/mfa/rotate` (`Debug` redige código e `enroll_token`).
+/// Classifica se um HTTP `401` representa sessão expirada/ausente (deve encerrar
+/// a sessão local) versus falha pontual de credencial/segundo fator digitado.
+///
+/// Em endpoints que recebem senha/TOTP/código de recuperação (`accepts_credentials = true`),
+/// apenas códigos explícitos de sessão (`NOT_AUTHENTICATED`, `UNAUTHENTICATED`,
+/// `SESSION_EXPIRED`, `INVALID_SESSION`) derrubam a sessão local.
+pub fn is_session_expired_401(status: u16, body: &str, accepts_credentials: bool) -> bool {
+    if status != 401 {
+        return false;
+    }
+    match error_code(body).as_deref() {
+        Some("NOT_AUTHENTICATED" | "UNAUTHENTICATED" | "SESSION_EXPIRED" | "INVALID_SESSION") => {
+            true
+        }
+        Some(_) => false,
+        None => !accepts_credentials,
+    }
+}
+
+/// Corpo de `POST /api/auth/mfa/rotate` alinhado ao Item 76 (`Debug` redige segredos).
+///
+/// O servidor aceita exclusivamente `action: "recovery_codes"` ou `action: "totp"`
+/// e exige `X-Step-Up-Token` em toda chamada a `/api/auth/mfa/rotate`.
+/// Para iniciar a rotação TOTP, é obrigatório informar `code` ou `recoveryCode` atual.
 #[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MfaRotateRequest {
@@ -3584,18 +3609,38 @@ pub struct MfaRotateRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub enroll_token: Option<String>,
 }
 
 impl MfaRotateRequest {
-    pub fn start_rotate() -> Self {
-        Self {
-            action: "rotate".to_string(),
-            code: None,
-            enroll_token: None,
+    /// Inicia a rotação do segredo TOTP (`action: "totp"`), exigindo o segundo fator atual.
+    pub fn start_totp_rotate(code: &str, recovery_code: &str) -> Result<Self, &'static str> {
+        let digits: String = code.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let code_opt = if digits.is_empty() {
+            None
+        } else if digits.len() == 6 && digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            Some(digits)
+        } else {
+            return Err("Informe um código TOTP atual com 6 dígitos.");
+        };
+        let recovery_opt = opt_trimmed(recovery_code);
+        if code_opt.is_none() && recovery_opt.is_none() {
+            return Err(
+                "Informe o código TOTP ou código de recuperação atual para iniciar a rotação.",
+            );
         }
+        Ok(Self {
+            action: "totp".to_string(),
+            code: code_opt,
+            recovery_code: recovery_opt,
+            enroll_token: None,
+        })
     }
 
+    /// Confirma a rotação TOTP em `/api/auth/mfa/rotate` (alternativa a `/api/auth/mfa/verify`;
+    /// exige um novo `X-Step-Up-Token` quando enviada para `/rotate`).
     pub fn confirm_rotate(enroll_token: &str, code: &str) -> Result<Self, &'static str> {
         let token = enroll_token.trim();
         if token.is_empty() {
@@ -3606,16 +3651,19 @@ impl MfaRotateRequest {
             return Err("Informe um código TOTP de 6 dígitos.");
         }
         Ok(Self {
-            action: "confirm".to_string(),
+            action: "totp".to_string(),
             code: Some(digits),
+            recovery_code: None,
             enroll_token: Some(token.to_string()),
         })
     }
 
+    /// Regenera códigos de recuperação (`action: "recovery_codes"`).
     pub fn regenerate_recovery_codes() -> Self {
         Self {
-            action: "regenerate_recovery_codes".to_string(),
+            action: "recovery_codes".to_string(),
             code: None,
+            recovery_code: None,
             enroll_token: None,
         }
     }
@@ -3626,6 +3674,7 @@ impl std::fmt::Debug for MfaRotateRequest {
         f.debug_struct("MfaRotateRequest")
             .field("action", &self.action)
             .field("code", &redacted_opt(&self.code))
+            .field("recovery_code", &redacted_opt(&self.recovery_code))
             .field("enroll_token", &redacted_opt(&self.enroll_token))
             .finish()
     }
@@ -3871,8 +3920,10 @@ pub struct AdminUserItem {
     pub display_name: String,
     pub email: String,
     pub role: String,
+    pub office_role_id: String,
     pub status: String,
     pub mfa_enabled: bool,
+    pub is_principal: bool,
     pub created_at: String,
 }
 
@@ -3886,11 +3937,26 @@ impl AdminUserItem {
         ])
     }
 
+    /// Papel efetivo do escritório (`officeRoleId` quando preenchido, senão `role`).
+    pub fn effective_role(&self) -> &str {
+        let office = self.office_role_id.trim();
+        if !office.is_empty() {
+            office
+        } else {
+            self.role.trim()
+        }
+    }
+
     pub fn is_principal_or_master(&self) -> bool {
-        matches!(
-            self.role.trim().to_ascii_lowercase().as_str(),
-            "office_principal" | "master_admin"
-        )
+        self.is_principal
+            || self
+                .office_role_id
+                .trim()
+                .eq_ignore_ascii_case("office_principal")
+            || matches!(
+                self.role.trim().to_ascii_lowercase().as_str(),
+                "office_principal" | "master_admin"
+            )
     }
 }
 
@@ -3905,14 +3971,22 @@ fn parse_admin_user_value(value: &Value) -> Option<AdminUserItem> {
         .or_else(|| obj.get("mfa_enabled"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let is_principal = obj
+        .get("isPrincipal")
+        .or_else(|| obj.get("is_principal"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     Some(AdminUserItem {
         id,
         username: first_json_string(obj, &["username"]).unwrap_or_default(),
         display_name: first_json_string(obj, &["displayName", "display_name"]).unwrap_or_default(),
         email: first_json_string(obj, &["email"]).unwrap_or_default(),
         role: first_json_string(obj, &["role"]).unwrap_or_default(),
+        office_role_id: first_json_string(obj, &["officeRoleId", "office_role_id"])
+            .unwrap_or_default(),
         status: first_json_string(obj, &["status"]).unwrap_or_default(),
         mfa_enabled,
+        is_principal,
         created_at: format_json_datetime(obj.get("createdAt").or_else(|| obj.get("created_at"))),
     })
 }
@@ -3936,9 +4010,22 @@ pub struct AdminInviteItem {
     pub id: String,
     pub email: String,
     pub role: String,
+    pub office_role_id: String,
     pub status: String,
     pub expires_at: String,
     pub created_at: String,
+}
+
+impl AdminInviteItem {
+    /// Papel efetivo do escritório (`officeRoleId` quando preenchido, senão `role`).
+    pub fn effective_role(&self) -> &str {
+        let office = self.office_role_id.trim();
+        if !office.is_empty() {
+            office
+        } else {
+            self.role.trim()
+        }
+    }
 }
 
 fn parse_admin_invite_value(value: &Value) -> Option<AdminInviteItem> {
@@ -3951,6 +4038,8 @@ fn parse_admin_invite_value(value: &Value) -> Option<AdminInviteItem> {
         id,
         email: first_json_string(obj, &["email"]).unwrap_or_default(),
         role: first_json_string(obj, &["role"]).unwrap_or_default(),
+        office_role_id: first_json_string(obj, &["officeRoleId", "office_role_id"])
+            .unwrap_or_default(),
         status: first_json_string(obj, &["status"]).unwrap_or_default(),
         expires_at: format_json_datetime(obj.get("expiresAt").or_else(|| obj.get("expires_at"))),
         created_at: format_json_datetime(obj.get("createdAt").or_else(|| obj.get("created_at"))),
@@ -4326,6 +4415,10 @@ impl CnisImportRequest {
         if encoded.is_empty() || !is_base64_text(&encoded) {
             return Err("Conteúdo base64 do arquivo CNIS inválido.");
         }
+        let max_base64_len = MAX_CNIS_UPLOAD_BYTES.div_ceil(3) * 4;
+        if encoded.len() > max_base64_len {
+            return Err("O arquivo CNIS excede o limite de 10 MiB.");
+        }
         Ok(Self {
             format,
             content_base64: Some(encoded),
@@ -4429,13 +4522,27 @@ pub fn summarize_cnis_link(value: &Value) -> CnisLinkSummary {
     }
 }
 
-/// Resposta de `POST /api/calculations/cnis/import`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Resposta de `POST /api/calculations/cnis/import` (`Debug` redige `links` por PII).
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct CnisImportResponse {
     pub ok: bool,
     pub source: String,
     pub links: Vec<Value>,
     pub warnings: Vec<String>,
+}
+
+impl std::fmt::Debug for CnisImportResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CnisImportResponse")
+            .field("ok", &self.ok)
+            .field("source", &self.source)
+            .field(
+                "links",
+                &format!("[{} vínculo(s) redigido(s)]", self.links.len()),
+            )
+            .field("warnings", &format!("[{} aviso(s)]", self.warnings.len()))
+            .finish()
+    }
 }
 
 pub fn parse_cnis_import_response(body: &str) -> Result<CnisImportResponse, ApiError> {
@@ -4583,13 +4690,15 @@ impl std::fmt::Debug for TotpQrPayload {
 }
 
 /// Valida imagem permitida para leitura local de QR code (`png`/`jpeg`/`webp`).
+/// Quando `mime` é informado explicitamente, ele é autoritativo (evita aceitar
+/// `image/svg+xml` renomeado para `.png`); fallback por extensão só ocorre com MIME vazio.
 pub fn is_supported_qr_image(mime: &str, file_name: &str) -> bool {
     let mime_lower = mime.trim().to_ascii_lowercase();
-    if matches!(
-        mime_lower.as_str(),
-        "image/png" | "image/jpeg" | "image/jpg" | "image/webp"
-    ) {
-        return true;
+    if !mime_lower.is_empty() {
+        return matches!(
+            mime_lower.as_str(),
+            "image/png" | "image/jpeg" | "image/jpg" | "image/webp"
+        );
     }
     let name_lower = file_name.trim().to_ascii_lowercase();
     name_lower.ends_with(".png")
@@ -4911,9 +5020,11 @@ mod tests {
         assert!(!format!("{setup:?}").contains("bootstrap-sintetico"));
         let reset = ResetPasswordRequest {
             token: "token-sintetico".into(),
-            password: "senha-sintetica".into(),
+            new_password: "senha-sintetica".into(),
         };
         assert!(!format!("{reset:?}").contains("senha-sintetica"));
+        let reset_json = serde_json::to_string(&reset).expect("json reset");
+        assert!(reset_json.contains(r#""newPassword":"senha-sintetica""#));
     }
 
     #[test]

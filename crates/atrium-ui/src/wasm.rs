@@ -33,29 +33,30 @@ use crate::api::{
     admin_invite_delete_path, admin_user_role_path, admin_user_status_path,
     build_credential_payload, build_diagnose_request, classify_cnis_file_name,
     credential_delete_path, credential_totp_verify_path, encode_base64, error_code,
-    extract_totp_from_qr_payload, is_supported_qr_image, login_requires_mfa,
-    map_state_mutation_error, map_status_with_retry_after, normalize_pfx_file_name,
-    parse_admin_invite_revoke_response, parse_admin_invites, parse_admin_user_mutation_response,
-    parse_admin_users, parse_auth_session, parse_auth_status, parse_backup_create_response,
-    parse_backup_restore_response, parse_backups_list, parse_calculation_run_response,
-    parse_cnis_import_response, parse_collector_diagnose_response, parse_create_invite_response,
-    parse_credential_saved, parse_credentials, parse_health, parse_mfa_disable_response,
-    parse_mfa_enroll_response, parse_mfa_rotate_response, parse_mfa_verify_response,
-    parse_ownership_transfer_response, parse_password_change_response, parse_revoke_trusted_device,
-    parse_setup_response, parse_state, parse_state_save_response, parse_step_up_response,
-    parse_totp_verify_response, AdminUserRoleRequest, AdminUserStatusRequest, ApiError,
-    AuthSessionResponse, BackupRestoreRequest, CalculationRunRequest, CnisImportRequest,
-    CreateInviteRequest, CredentialPayload, CredentialSecrets, DiagnoseRequest, DiagnoseSecrets,
-    ForgotPasswordRequest, LoginRequest, MfaDisableRequest, MfaRotateRequest, MfaVerifyRequest,
-    OwnershipTransferRequest, PasswordChangeRequest, ResetPasswordRequest, SetupRequest,
-    SetupResponse, SetupVerifyRequest, StepUpRequest, TotpVerifyRequest, ADMIN_INVITES_PATH,
-    ADMIN_OWNERSHIP_TRANSFER_PATH, ADMIN_USERS_PATH, AUTH_FORGOT_PATH, AUTH_LOGIN_PATH,
-    AUTH_LOGOUT_PATH, AUTH_MFA_DISABLE_PATH, AUTH_MFA_ENROLL_PATH, AUTH_MFA_ROTATE_PATH,
-    AUTH_MFA_VERIFY_PATH, AUTH_PASSWORD_CHANGE_PATH, AUTH_RESET_PATH, AUTH_SETUP_PATH,
-    AUTH_SETUP_VERIFY_PATH, AUTH_STATUS_PATH, AUTH_STEP_UP_PATH, AUTH_TRUSTED_DEVICE_REVOKE_PATH,
-    CALCULATIONS_CNIS_IMPORT_PATH, CALCULATIONS_RUN_PATH, JUDICIAL_COLLECTORS_DIAGNOSE_PATH,
-    JUDICIAL_CREDENTIALS_PATH, MAX_CNIS_UPLOAD_BYTES, MAX_PFX_BYTES, MAX_QR_IMAGE_BYTES,
-    STATE_PATH, SYSTEM_BACKUPS_PATH, SYSTEM_BACKUPS_RESTORE_PATH,
+    extract_totp_from_qr_payload, is_session_expired_401, is_supported_qr_image,
+    login_requires_mfa, map_state_mutation_error, map_status_with_retry_after,
+    normalize_pfx_file_name, parse_admin_invite_revoke_response, parse_admin_invites,
+    parse_admin_user_mutation_response, parse_admin_users, parse_auth_session, parse_auth_status,
+    parse_backup_create_response, parse_backup_restore_response, parse_backups_list,
+    parse_calculation_run_response, parse_cnis_import_response, parse_collector_diagnose_response,
+    parse_create_invite_response, parse_credential_saved, parse_credentials, parse_health,
+    parse_mfa_disable_response, parse_mfa_enroll_response, parse_mfa_rotate_response,
+    parse_mfa_verify_response, parse_ownership_transfer_response, parse_password_change_response,
+    parse_revoke_trusted_device, parse_setup_response, parse_state, parse_state_save_response,
+    parse_step_up_response, parse_totp_verify_response, AdminUserRoleRequest,
+    AdminUserStatusRequest, ApiError, AuthSessionResponse, BackupRestoreRequest,
+    CalculationRunRequest, CnisImportRequest, CreateInviteRequest, CredentialPayload,
+    CredentialSecrets, DiagnoseRequest, DiagnoseSecrets, ForgotPasswordRequest, LoginRequest,
+    MfaDisableRequest, MfaRotateRequest, MfaVerifyRequest, OwnershipTransferRequest,
+    PasswordChangeRequest, ResetPasswordRequest, SetupRequest, SetupResponse, SetupVerifyRequest,
+    StepUpRequest, TotpVerifyRequest, ADMIN_INVITES_PATH, ADMIN_OWNERSHIP_TRANSFER_PATH,
+    ADMIN_USERS_PATH, AUTH_FORGOT_PATH, AUTH_LOGIN_PATH, AUTH_LOGOUT_PATH, AUTH_MFA_DISABLE_PATH,
+    AUTH_MFA_ENROLL_PATH, AUTH_MFA_ROTATE_PATH, AUTH_MFA_VERIFY_PATH, AUTH_PASSWORD_CHANGE_PATH,
+    AUTH_RESET_PATH, AUTH_SETUP_PATH, AUTH_SETUP_VERIFY_PATH, AUTH_STATUS_PATH, AUTH_STEP_UP_PATH,
+    AUTH_TRUSTED_DEVICE_REVOKE_PATH, CALCULATIONS_CNIS_IMPORT_PATH, CALCULATIONS_RUN_PATH,
+    JUDICIAL_COLLECTORS_DIAGNOSE_PATH, JUDICIAL_CREDENTIALS_PATH, MAX_CNIS_UPLOAD_BYTES,
+    MAX_PFX_BYTES, MAX_QR_IMAGE_BYTES, STATE_PATH, SYSTEM_BACKUPS_PATH,
+    SYSTEM_BACKUPS_RESTORE_PATH,
 };
 use crate::model::{Priority, Treatment};
 use crate::render::{
@@ -386,16 +387,12 @@ fn clear_pending_pfx() {
             encoded.clear();
         }
     });
-    PENDING_CNIS_FILE.with(|cell| {
-        if let Some((_, _, mut encoded)) = cell.borrow_mut().take() {
-            encoded.clear();
-        }
-    });
-    PENDING_QR_TOTP.with(|cell| {
-        if let Some(mut secret) = cell.borrow_mut().take() {
-            secret.clear();
-        }
-    });
+}
+
+fn clear_all_pending_secrets() {
+    clear_pending_pfx();
+    clear_pending_cnis();
+    clear_pending_qr_totp();
 }
 
 fn clear_pending_cnis() {
@@ -540,7 +537,7 @@ async fn load_state() {
         Ok(outcome) => {
             let error = http_error(&outcome);
             if outcome.status == 401 {
-                clear_pending_pfx();
+                clear_all_pending_secrets();
                 with_app(|app| {
                     app.auth_signed_out(Some(
                         "A sessão expirou. Entre novamente para acessar os dados.".to_string(),
@@ -614,7 +611,7 @@ async fn run_save_state(plan: StateSaveRequestPlan) {
             );
             let expired = outcome.status == 401;
             if expired {
-                clear_pending_pfx();
+                clear_all_pending_secrets();
             }
             with_app(|app| app.state_mutation_failed(&error, expired));
         }
@@ -808,7 +805,10 @@ async fn run_forgot(identifier: String) {
 }
 
 async fn run_reset(token: String, password: String) {
-    let payload = ResetPasswordRequest { token, password };
+    let payload = ResetPasswordRequest {
+        token,
+        new_password: password,
+    };
     let Some(body) = json_body(&payload) else {
         with_app(|app| app.auth_failed("Não foi possível preparar a redefinição."));
         finish_async();
@@ -853,14 +853,14 @@ async fn run_logout() {
     .await
     {
         Ok(outcome) if (200..300).contains(&outcome.status) => {
-            clear_pending_pfx();
+            clear_all_pending_secrets();
             with_app(|app| {
                 app.auth_signed_out(Some("Sessão encerrada.".to_string()));
                 app.api_unauthenticated("Sessão encerrada pelo usuário.");
             });
         }
         Ok(outcome) if outcome.status == 401 => {
-            clear_pending_pfx();
+            clear_all_pending_secrets();
             with_app(|app| {
                 app.auth_signed_out(Some("A sessão já estava expirada.".to_string()));
                 app.api_unauthenticated("Sessão expirada.".to_string());
@@ -902,7 +902,7 @@ async fn run_revoke_trusted_device() {
         }
         Ok(outcome) if outcome.status == 401 => {
             let error = http_error(&outcome);
-            clear_pending_pfx();
+            clear_all_pending_secrets();
             with_app(|app| {
                 app.auth_signed_out(None);
                 app.api_unauthenticated(error.message());
@@ -974,7 +974,7 @@ fn spawn_logout() {
 fn credential_http_failure(outcome: &HttpOutcome) {
     let error = http_error(outcome);
     if matches!(&error, ApiError::Unauthorized { .. }) {
-        clear_pending_pfx();
+        clear_all_pending_secrets();
     }
     with_app(|app| {
         if matches!(&error, ApiError::Unauthorized { .. }) {
@@ -1020,7 +1020,7 @@ fn credential_mutation_http_failure(outcome: &HttpOutcome) {
     let error = http_error(outcome);
     let code = error_code(&outcome.body);
     if matches!(&error, ApiError::Unauthorized { .. }) {
-        clear_pending_pfx();
+        clear_all_pending_secrets();
         with_app(|app| {
             app.session_expired(
                 "A sessão expirou ao acessar o cofre judicial. Entre novamente como administrador.",
@@ -1145,7 +1145,7 @@ async fn run_totp_verify(id: String, payload: TotpVerifyRequest, csrf: Option<St
             let error = http_error(&outcome);
             let code = error_code(&outcome.body);
             if outcome.status == 401 {
-                clear_pending_pfx();
+                clear_all_pending_secrets();
                 with_app(|app| {
                     app.session_expired(
                         "A sessão expirou ao verificar TOTP. Entre novamente como administrador.",
@@ -1195,7 +1195,7 @@ async fn run_collector_diagnose(payload: DiagnoseRequest, csrf: Option<String>) 
         Ok(outcome) => {
             let error = http_error(&outcome);
             if outcome.status == 401 {
-                clear_pending_pfx();
+                clear_all_pending_secrets();
                 with_app(|app| {
                     app.session_expired(
                         "A sessão expirou ao executar o diagnóstico. Entre novamente.",
@@ -2004,21 +2004,6 @@ fn handle_action(element: &Element, action: &str) {
             with_app(|app| app.cancel_mfa_challenge());
             render_preserving_focus();
         }
-        "mfa-rotate-start" => {
-            let token = with_app(|app| app.take_step_up_token("account:mfa", now_ms()));
-            let Some(step_up) = token else {
-                with_app(|app| {
-                    app.open_step_up_modal("account:mfa");
-                    app.step_up_error = Some(
-                        "Reautentique-se para o escopo account:mfa antes de rotacionar o segredo TOTP."
-                            .to_string(),
-                    );
-                });
-                render_now();
-                return;
-            };
-            spawn_mfa_rotate(MfaRotateRequest::start_rotate(), Some(step_up));
-        }
         "mfa-rotate-codes" => {
             let token = with_app(|app| app.take_step_up_token("account:mfa", now_ms()));
             let Some(step_up) = token else {
@@ -2135,6 +2120,7 @@ fn handle_action(element: &Element, action: &str) {
         | "diagnose-submit"
         | "step-up-submit"
         | "mfa-verify-submit"
+        | "mfa-rotate-start-submit"
         | "mfa-disable-submit"
         | "password-change-submit"
         | "invite-create-submit"
@@ -2507,9 +2493,9 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
                 event.prevent_default();
                 submit_mfa_verify(&form);
             }
-            Some("mfa-rotate-confirm") => {
+            Some("mfa-rotate-start") => {
                 event.prevent_default();
-                submit_mfa_rotate_confirm(&form);
+                submit_mfa_rotate_start(&form);
             }
             Some("mfa-disable") => {
                 event.prevent_default();
@@ -2575,8 +2561,12 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
             announce("Navegação fechada.");
             return;
         }
-        if key_event.key() == "Tab" && open {
-            trap_sidebar_focus(key_event);
+        if key_event.key() == "Tab" {
+            if modal_open {
+                trap_focus_in(key_event, "#step-up-modal");
+            } else if open {
+                trap_sidebar_focus(key_event);
+            }
         }
     });
     listen(&doc, "keydown", keydown)?;
@@ -2589,11 +2579,16 @@ fn same_element(a: &Element, b: &Element) -> bool {
 
 /// Mantém o foco contido no drawer móvel enquanto `sidebar_open` (Tab/Shift+Tab).
 fn trap_sidebar_focus(key_event: &web_sys::KeyboardEvent) {
+    trap_focus_in(key_event, "#sidebar");
+}
+
+/// Mantém o foco contido no container modal/drawer ativo (Tab/Shift+Tab).
+fn trap_focus_in(key_event: &web_sys::KeyboardEvent, selector: &str) {
     let Some(doc) = document() else { return };
-    let Ok(Some(sidebar)) = doc.query_selector("#sidebar") else {
+    let Ok(Some(container)) = doc.query_selector(selector) else {
         return;
     };
-    let Ok(list) = sidebar.query_selector_all(
+    let Ok(list) = container.query_selector_all(
         "button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), \
          textarea:not([disabled]), [tabindex]:not([tabindex=\"-1\"])",
     ) else {
@@ -2754,7 +2749,7 @@ fn spawn_api_probe() {
 // ---------------------------------------------------------------------------
 
 fn handle_session_401(detail: &str) {
-    clear_pending_pfx();
+    clear_all_pending_secrets();
     with_app(|app| {
         app.session_expired(detail.to_string());
     });
@@ -2810,9 +2805,7 @@ fn submit_step_up(form: &Element) {
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
-                if outcome.status == 401
-                    && error_code(&outcome.body).as_deref() == Some("UNAUTHENTICATED")
-                {
+                if is_session_expired_401(outcome.status, &outcome.body, true) {
                     handle_session_401("A sessão expirou ao confirmar identidade.");
                 } else {
                     with_app(|app| app.step_up_failed(&err));
@@ -2849,7 +2842,7 @@ fn spawn_mfa_enroll() {
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
-                if outcome.status == 401 {
+                if is_session_expired_401(outcome.status, &outcome.body, false) {
                     handle_session_401("A sessão expirou ao iniciar ativação do MFA.");
                 }
                 with_app(|app| app.mfa_action_failed(AUTH_MFA_ENROLL_PATH, &err));
@@ -2881,7 +2874,7 @@ fn submit_mfa_verify(form: &Element) {
         with_app(|app| {
             app.cancel_mfa_challenge();
             app.mfa_error =
-                Some("O desafio de ativação MFA expirou. Inicie novamente.".to_string());
+                Some("O desafio de ativação/rotação MFA expirou. Inicie novamente.".to_string());
         });
         render_preserving_focus();
         return;
@@ -2921,6 +2914,9 @@ fn submit_mfa_verify(form: &Element) {
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
+                if is_session_expired_401(outcome.status, &outcome.body, true) {
+                    handle_session_401("A sessão expirou ao confirmar o código MFA.");
+                }
                 with_app(|app| app.mfa_action_failed(AUTH_MFA_VERIFY_PATH, &err));
             }
             Err(detail) => with_app(|app| {
@@ -2965,6 +2961,16 @@ fn spawn_mfa_rotate(payload: MfaRotateRequest, step_up_token: Option<String>) {
                         if resp.enroll_token.is_some() {
                             if let Some(challenge) = resp.into_challenge() {
                                 with_app(|app| app.mfa_enroll_started(challenge));
+                            } else {
+                                with_app(|app| {
+                                    app.mfa_action_failed(
+                                        AUTH_MFA_ROTATE_PATH,
+                                        &ApiError::Server(
+                                            200,
+                                            "Resposta de rotação MFA incompleta.".to_string(),
+                                        ),
+                                    )
+                                });
                             }
                         } else {
                             with_app(|app| app.mfa_recovery_codes_rotated(resp.recovery_codes));
@@ -2975,6 +2981,9 @@ fn spawn_mfa_rotate(payload: MfaRotateRequest, step_up_token: Option<String>) {
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
+                if is_session_expired_401(outcome.status, &outcome.body, true) {
+                    handle_session_401("A sessão expirou ao rotacionar MFA.");
+                }
                 with_app(|app| app.mfa_action_failed(AUTH_MFA_ROTATE_PATH, &err));
             }
             Err(detail) => with_app(|app| {
@@ -2985,27 +2994,34 @@ fn spawn_mfa_rotate(payload: MfaRotateRequest, step_up_token: Option<String>) {
     });
 }
 
-fn submit_mfa_rotate_confirm(form: &Element) {
+fn submit_mfa_rotate_start(form: &Element) {
     let code = input_value(form, "input[name=\"code\"]");
+    let recovery_code = input_value(form, "input[name=\"recovery-code\"]");
     clear_input_value(form, "input[name=\"code\"]");
-    let (enroll_token, step_up) = with_app(|app| {
-        let token = app
-            .mfa_enroll_challenge
-            .as_ref()
-            .map(|c| c.enroll_token.clone())
-            .unwrap_or_default();
-        let step_up = app.take_step_up_token("account:mfa", now_ms());
-        (token, step_up)
-    });
-    match MfaRotateRequest::confirm_rotate(&enroll_token, &code) {
-        Ok(req) => spawn_mfa_rotate(req, step_up),
+    clear_input_value(form, "input[name=\"recovery-code\"]");
+    let req = match MfaRotateRequest::start_totp_rotate(&code, &recovery_code) {
+        Ok(req) => req,
         Err(msg) => {
             with_app(|app| {
                 app.mfa_action_failed(AUTH_MFA_ROTATE_PATH, &ApiError::Validation(msg.to_string()))
             });
             render_preserving_focus();
+            return;
         }
-    }
+    };
+    let step_up = with_app(|app| app.take_step_up_token("account:mfa", now_ms()));
+    let Some(step_up) = step_up else {
+        with_app(|app| {
+            app.open_step_up_modal("account:mfa");
+            app.step_up_error = Some(
+                "Reautentique-se para o escopo account:mfa antes de rotacionar o segredo TOTP."
+                    .to_string(),
+            );
+        });
+        render_now();
+        return;
+    };
+    spawn_mfa_rotate(req, Some(step_up));
 }
 
 fn submit_mfa_disable(form: &Element) {
@@ -3054,6 +3070,9 @@ fn submit_mfa_disable(form: &Element) {
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
+                if is_session_expired_401(outcome.status, &outcome.body, true) {
+                    handle_session_401("A sessão expirou ao desativar o MFA.");
+                }
                 with_app(|app| app.mfa_action_failed(AUTH_MFA_DISABLE_PATH, &err));
             }
             Err(detail) => with_app(|app| {
@@ -3111,6 +3130,9 @@ fn submit_password_change(form: &Element) {
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
+                if is_session_expired_401(outcome.status, &outcome.body, true) {
+                    handle_session_401("A sessão expirou ao alterar a senha.");
+                }
                 with_app(|app| app.password_change_failed(&err));
             }
             Err(detail) => {
@@ -3142,8 +3164,11 @@ fn spawn_admin_load() {
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
-                if outcome.status == 401 {
+                if is_session_expired_401(outcome.status, &outcome.body, false) {
                     handle_session_401("A sessão expirou ao listar usuários.");
+                    with_app(|app| app.admin_users_failed(&err));
+                    finish_async();
+                    return;
                 }
                 with_app(|app| app.admin_users_failed(&err));
             }
@@ -3158,6 +3183,9 @@ fn spawn_admin_load() {
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
+                if is_session_expired_401(outcome.status, &outcome.body, false) {
+                    handle_session_401("A sessão expirou ao listar convites.");
+                }
                 with_app(|app| app.admin_invites_failed(&err));
             }
             Err(detail) => with_app(|app| app.admin_invites_failed(&ApiError::Unavailable(detail))),
@@ -3167,6 +3195,9 @@ fn spawn_admin_load() {
 }
 
 fn submit_admin_invite_create(form: &Element) {
+    if !with_app(|app| app.is_admin()) {
+        return;
+    }
     let email = input_value(form, "input[name=\"email\"]");
     let role = form
         .query_selector("select[name=\"role\"]")
@@ -3215,6 +3246,9 @@ fn submit_admin_invite_create(form: &Element) {
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
+                if is_session_expired_401(outcome.status, &outcome.body, false) {
+                    handle_session_401("A sessão expirou ao criar convite.");
+                }
                 with_app(|app| app.admin_mutation_failed(ADMIN_INVITES_PATH, &err));
             }
             Err(detail) => with_app(|app| {
@@ -3226,6 +3260,9 @@ fn submit_admin_invite_create(form: &Element) {
 }
 
 fn spawn_admin_invite_revoke(id: String) {
+    if !with_app(|app| app.is_admin()) {
+        return;
+    }
     let csrf = with_app(|app| {
         app.begin_admin_mutation();
         app.csrf_token.clone()
@@ -3248,6 +3285,9 @@ fn spawn_admin_invite_revoke(id: String) {
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
+                if is_session_expired_401(outcome.status, &outcome.body, false) {
+                    handle_session_401("A sessão expirou ao revogar convite.");
+                }
                 with_app(|app| app.admin_mutation_failed(&path, &err));
             }
             Err(detail) => {
@@ -3259,6 +3299,9 @@ fn spawn_admin_invite_revoke(id: String) {
 }
 
 fn spawn_admin_user_status(id: String, status: String) {
+    if !with_app(|app| app.is_admin()) {
+        return;
+    }
     let payload = match AdminUserStatusRequest::new(&status) {
         Ok(req) => req,
         Err(msg) => {
@@ -3310,6 +3353,9 @@ fn spawn_admin_user_status(id: String, status: String) {
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
+                if is_session_expired_401(outcome.status, &outcome.body, false) {
+                    handle_session_401("A sessão expirou ao atualizar status do usuário.");
+                }
                 with_app(|app| app.admin_mutation_failed(&path, &err));
             }
             Err(detail) => {
@@ -3321,6 +3367,9 @@ fn spawn_admin_user_status(id: String, status: String) {
 }
 
 fn spawn_admin_user_role(id: String, role: String) {
+    if !with_app(|app| app.is_admin()) {
+        return;
+    }
     let payload = match AdminUserRoleRequest::new(&role) {
         Ok(req) => req,
         Err(msg) => {
@@ -3372,6 +3421,9 @@ fn spawn_admin_user_role(id: String, role: String) {
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
+                if is_session_expired_401(outcome.status, &outcome.body, false) {
+                    handle_session_401("A sessão expirou ao atualizar papel do usuário.");
+                }
                 with_app(|app| app.admin_mutation_failed(&path, &err));
             }
             Err(detail) => {
@@ -3383,6 +3435,9 @@ fn spawn_admin_user_role(id: String, role: String) {
 }
 
 fn spawn_ownership_transfer(target_user_id: String, step_up_token: String) {
+    if !with_app(|app| app.is_admin()) {
+        return;
+    }
     let payload = match OwnershipTransferRequest::new(&target_user_id) {
         Ok(req) => req,
         Err(msg) => {
@@ -3424,9 +3479,12 @@ fn spawn_ownership_transfer(target_user_id: String, step_up_token: String) {
         {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_ownership_transfer_response(&outcome.body) {
-                    Ok(resp) => with_app(|app| {
-                        app.ownership_transferred(&resp.previous_owner_id, &resp.new_owner_id)
-                    }),
+                    Ok(resp) => {
+                        clear_all_pending_secrets();
+                        with_app(|app| {
+                            app.ownership_transferred(&resp.previous_owner_id, &resp.new_owner_id)
+                        });
+                    }
                     Err(err) => with_app(|app| {
                         app.admin_mutation_failed(ADMIN_OWNERSHIP_TRANSFER_PATH, &err)
                     }),
@@ -3434,6 +3492,9 @@ fn spawn_ownership_transfer(target_user_id: String, step_up_token: String) {
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
+                if is_session_expired_401(outcome.status, &outcome.body, false) {
+                    handle_session_401("A sessão expirou ao transferir titularidade.");
+                }
                 with_app(|app| app.admin_mutation_failed(ADMIN_OWNERSHIP_TRANSFER_PATH, &err));
             }
             Err(detail) => with_app(|app| {
@@ -3465,7 +3526,7 @@ fn spawn_backups_load() {
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
-                if outcome.status == 401 {
+                if is_session_expired_401(outcome.status, &outcome.body, false) {
                     handle_session_401("A sessão expirou ao listar backups.");
                 }
                 with_app(|app| app.backups_failed(&err));
@@ -3504,6 +3565,9 @@ fn spawn_backup_create() {
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
+                if is_session_expired_401(outcome.status, &outcome.body, false) {
+                    handle_session_401("A sessão expirou ao criar backup.");
+                }
                 with_app(|app| app.backup_mutation_failed(SYSTEM_BACKUPS_PATH, &err));
             }
             Err(detail) => with_app(|app| {
@@ -3515,6 +3579,9 @@ fn spawn_backup_create() {
 }
 
 fn spawn_backup_restore(name: String, step_up_token: String) {
+    if !with_app(|app| app.is_admin()) {
+        return;
+    }
     let payload = match BackupRestoreRequest::new(&name) {
         Ok(req) => req,
         Err(msg) => {
@@ -3566,6 +3633,9 @@ fn spawn_backup_restore(name: String, step_up_token: String) {
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
+                if is_session_expired_401(outcome.status, &outcome.body, false) {
+                    handle_session_401("A sessão expirou ao restaurar backup.");
+                }
                 with_app(|app| app.backup_mutation_failed(SYSTEM_BACKUPS_RESTORE_PATH, &err));
             }
             Err(detail) => with_app(|app| {
@@ -3582,6 +3652,22 @@ fn spawn_backup_restore(name: String, step_up_token: String) {
 // ----- Importação CNIS e execução de cálculo no servidor -----
 
 fn handle_cnis_file(input: &HtmlInputElement) {
+    if !with_app(|app| app.is_authenticated()) {
+        clear_pending_cnis();
+        input.set_value("");
+        with_app(|app| {
+            app.cnis_file_name = None;
+            app.cnis_file_format = None;
+            app.cnis_import_failed(&ApiError::Unauthorized {
+                detail: Some(
+                    "Modo demonstração / sem sessão: entre em Acesso antes de importar CNIS."
+                        .to_string(),
+                ),
+            });
+        });
+        render_preserving_focus();
+        return;
+    }
     let Some(files) = input.files() else { return };
     let Some(file) = files.get(0) else { return };
     let Some((name, format)) = classify_cnis_file_name(&file.name()) else {
@@ -3663,7 +3749,7 @@ fn submit_cnis_import(form: &Element) {
             app.cnis_file_format = None;
             app.cnis_import_failed(&ApiError::Unauthorized {
                 detail: Some(
-                    "Modo demonstração / sem sessão: entre em Acesso e conta antes de importar CNIS."
+                    "Modo demonstração / sem sessão: entre em Acesso antes de importar CNIS."
                         .to_string(),
                 ),
             });
@@ -3719,7 +3805,7 @@ fn submit_cnis_import(form: &Element) {
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
-                if outcome.status == 401 {
+                if is_session_expired_401(outcome.status, &outcome.body, false) {
                     handle_session_401("A sessão expirou ao importar CNIS.");
                 }
                 with_app(|app| app.cnis_import_failed(&err));
@@ -3743,8 +3829,8 @@ fn submit_calc_run(form: &Element) {
         with_app(|app| {
             app.calc_run_failed(&ApiError::Unauthorized {
                 detail: Some(
-                    "Modo demonstração / sem sessão: entre em Acesso e conta antes de executar \
-                     cálculos no servidor."
+                    "Modo demonstração / sem sessão: entre em Acesso antes de executar cálculos \
+                     no servidor."
                         .to_string(),
                 ),
             })
@@ -3752,6 +3838,10 @@ fn submit_calc_run(form: &Element) {
         render_preserving_focus();
         return;
     }
+    with_app(|app| {
+        app.calc_run_kind = kind.clone();
+        app.calc_run_payload = payload_text.clone();
+    });
     let req = match CalculationRunRequest::new(&kind, &payload_text) {
         Ok(req) => req,
         Err(msg) => {
@@ -3761,8 +3851,6 @@ fn submit_calc_run(form: &Element) {
         }
     };
     let csrf = with_app(|app| {
-        app.calc_run_kind = kind;
-        app.calc_run_payload = payload_text;
         app.begin_calc_run();
         app.csrf_token.clone()
     });
@@ -3787,7 +3875,7 @@ fn submit_calc_run(form: &Element) {
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
-                if outcome.status == 401 {
+                if is_session_expired_401(outcome.status, &outcome.body, false) {
                     handle_session_401("A sessão expirou ao executar cálculo.");
                 }
                 with_app(|app| app.calc_run_failed(&err));
@@ -3801,6 +3889,17 @@ fn submit_calc_run(form: &Element) {
 // ----- Leitura local de imagem QR TOTP via BarcodeDetector -----
 
 fn handle_qr_image_file(input: &HtmlInputElement) {
+    if with_app(|app| app.admin_gate()) != AdminGate::Allowed {
+        clear_pending_qr_totp();
+        input.set_value("");
+        with_app(|app| {
+            app.set_qr_totp_error(
+                "Sem sessão administrativa: entre como administrador para ler imagem QR.",
+            )
+        });
+        render_preserving_focus();
+        return;
+    }
     let Some(files) = input.files() else { return };
     let Some(file) = files.get(0) else { return };
     let mime = file.type_();
@@ -3834,6 +3933,9 @@ fn handle_qr_image_file(input: &HtmlInputElement) {
 }
 
 fn handle_qr_paste_event(event: &Event) {
+    if with_app(|app| app.admin_gate()) != AdminGate::Allowed {
+        return;
+    }
     let Ok(clipboard) = js_sys::Reflect::get(event.as_ref(), &JsValue::from_str("clipboardData"))
     else {
         return;

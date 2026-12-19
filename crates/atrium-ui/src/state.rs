@@ -2451,8 +2451,10 @@ impl App {
     pub fn password_changed(&mut self, sessions_revoked: u64) {
         self.password_change_busy = false;
         self.password_change_error = None;
+        self.auth_trusted_device = false;
         self.password_change_notice = Some(format!(
-            "Senha alterada com sucesso. Sessões revogadas pelo servidor: {sessions_revoked}."
+            "Senha alterada com sucesso. Sessões revogadas pelo servidor: {sessions_revoked}. \
+             Dispositivos confiáveis foram revogados."
         ));
     }
 
@@ -2587,13 +2589,13 @@ impl App {
     }
 
     pub fn ownership_transferred(&mut self, previous_owner_id: &str, new_owner_id: &str) {
-        self.admin_busy = false;
-        self.admin_error = None;
-        self.pending_ownership_target = None;
-        self.admin_notice = Some(format!(
-            "Titularidade transferida de {previous_owner_id} para {new_owner_id}. Recarregue a \
-             lista de usuários para conferir os papéis atualizados."
-        ));
+        let message = format!(
+            "Titularidade transferida de {previous_owner_id} para {new_owner_id}. \
+             A sessão anterior foi encerrada pelo servidor; entre novamente para continuar."
+        );
+        self.auth_signed_out(Some(message.clone()));
+        self.api.authenticated = Some(false);
+        self.api.detail = Some(message);
     }
 
     pub fn admin_mutation_failed(&mut self, endpoint: &str, error: &ApiError) {
@@ -2698,6 +2700,8 @@ impl App {
     // ----- Importação CNIS e execução de cálculo no servidor -----
 
     pub fn begin_cnis_import(&mut self) {
+        self.cnis_file_name = None;
+        self.cnis_file_format = None;
         self.cnis_state = CnisImportState::Loading;
     }
 
@@ -2716,6 +2720,8 @@ impl App {
     }
 
     pub fn cnis_import_failed(&mut self, error: &ApiError) {
+        self.cnis_file_name = None;
+        self.cnis_file_format = None;
         self.cnis_state = match error {
             ApiError::NotFound(_) => CnisImportState::Unavailable(
                 "Rota de importação CNIS ainda não habilitada neste servidor \

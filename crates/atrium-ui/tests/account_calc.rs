@@ -8,16 +8,17 @@
 
 use atrium_ui::api::{
     admin_invite_delete_path, admin_user_role_path, admin_user_status_path,
-    classify_cnis_file_name, extract_totp_from_qr_payload, is_supported_qr_image,
-    parse_admin_invite_revoke_response, parse_admin_invites, parse_admin_user_mutation_response,
-    parse_admin_users, parse_backup_create_response, parse_backup_restore_response,
-    parse_backups_list, parse_calculation_run_response, parse_cnis_import_response,
-    parse_create_invite_response, parse_mfa_disable_response, parse_mfa_enroll_response,
-    parse_mfa_rotate_response, parse_mfa_verify_response, parse_ownership_transfer_response,
-    parse_password_change_response, parse_step_up_response, ApiError, AuthUser,
-    BackupRestoreRequest, CalculationRunRequest, CnisImportRequest, CreateInviteRequest,
-    MfaDisableRequest, MfaRotateRequest, MfaVerifyRequest, OwnershipTransferRequest,
-    PasswordChangeRequest, QrTotpKind, StepUpRequest, TotpQrPayload,
+    classify_cnis_file_name, extract_totp_from_qr_payload, is_session_expired_401,
+    is_supported_qr_image, parse_admin_invite_revoke_response, parse_admin_invites,
+    parse_admin_user_mutation_response, parse_admin_users, parse_backup_create_response,
+    parse_backup_restore_response, parse_backups_list, parse_calculation_run_response,
+    parse_cnis_import_response, parse_create_invite_response, parse_mfa_disable_response,
+    parse_mfa_enroll_response, parse_mfa_rotate_response, parse_mfa_verify_response,
+    parse_ownership_transfer_response, parse_password_change_response, parse_step_up_response,
+    ApiError, AuthUser, BackupRestoreRequest, CalculationRunRequest, CnisImportRequest,
+    CreateInviteRequest, MfaDisableRequest, MfaRotateRequest, MfaVerifyRequest,
+    OwnershipTransferRequest, PasswordChangeRequest, QrTotpKind, ResetPasswordRequest,
+    StepUpRequest, TotpQrPayload, MAX_CNIS_UPLOAD_BYTES,
 };
 use atrium_ui::render::render_app;
 use atrium_ui::state::{
@@ -87,6 +88,12 @@ fn debug_redige_todos_os_segredos_novos() {
     assert!(!disable_dbg.contains("SenhaSuperSecreta1!"));
     assert!(!disable_dbg.contains("654321"));
     assert!(!disable_dbg.contains("99999-88888"));
+
+    let rotate_start =
+        MfaRotateRequest::start_totp_rotate("654321", "11111-22222").expect("rotate start");
+    let rotate_start_dbg = format!("{rotate_start:?}");
+    assert!(!rotate_start_dbg.contains("654321"));
+    assert!(!rotate_start_dbg.contains("11111-22222"));
 
     let rotate_req =
         MfaRotateRequest::confirm_rotate("ROT-ENROLL-TOK", "112233").expect("rotate req");
@@ -348,6 +355,8 @@ fn telas_admin_e_backups_respeitam_papel_e_confirmacao_dupla() {
         display_name: "Maria Teste".to_string(),
         email: "maria@example.test".to_string(),
         role: "associate".to_string(),
+        office_role_id: "associate".to_string(),
+        is_principal: false,
         status: "active".to_string(),
         mfa_enabled: true,
         created_at: "2026-01-01".to_string(),
@@ -357,6 +366,7 @@ fn telas_admin_e_backups_respeitam_papel_e_confirmacao_dupla() {
             id: "inv-1".to_string(),
             email: "novo@example.test".to_string(),
             role: "associate".to_string(),
+            office_role_id: "associate".to_string(),
             status: "pending".to_string(),
             expires_at: "2026-12-30".to_string(),
             created_at: "2026-12-19".to_string(),
@@ -494,4 +504,245 @@ fn qr_local_na_tela_de_credenciais_nao_expoe_segredo() {
     app.set_qr_totp_error("BarcodeDetector indisponível; cole manualmente.");
     let html_err = render_app(&app);
     assert!(html_err.contains("BarcodeDetector indisponível"));
+}
+
+#[test]
+fn regressao_rev_b1_rotacao_mfa_alinhada_ao_servidor() {
+    assert!(MfaRotateRequest::start_totp_rotate("", "").is_err());
+    assert!(MfaRotateRequest::start_totp_rotate("12345", "").is_err());
+
+    let start_code = MfaRotateRequest::start_totp_rotate("123456", "").expect("start com code");
+    let start_code_json: serde_json::Value =
+        serde_json::to_value(&start_code).expect("json start code");
+    assert_eq!(start_code_json["action"], "totp");
+    assert_eq!(start_code_json["code"], "123456");
+    assert!(start_code_json.get("recoveryCode").is_none());
+
+    let start_rec =
+        MfaRotateRequest::start_totp_rotate("", "ABCD-EFGH").expect("start com recovery");
+    let start_rec_json: serde_json::Value =
+        serde_json::to_value(&start_rec).expect("json start rec");
+    assert_eq!(start_rec_json["action"], "totp");
+    assert_eq!(start_rec_json["recoveryCode"], "ABCD-EFGH");
+    assert!(start_rec_json.get("code").is_none());
+
+    let regen = MfaRotateRequest::regenerate_recovery_codes();
+    let regen_json: serde_json::Value = serde_json::to_value(&regen).expect("json regen");
+    assert_eq!(regen_json["action"], "recovery_codes");
+
+    let confirm = MfaRotateRequest::confirm_rotate("ROT-TOK", "654321").expect("confirm");
+    let confirm_json: serde_json::Value = serde_json::to_value(&confirm).expect("json confirm");
+    assert_eq!(confirm_json["action"], "totp");
+    assert_eq!(confirm_json["enrollToken"], "ROT-TOK");
+    assert_eq!(confirm_json["code"], "654321");
+
+    // Renderização: formulário de início de rotação envia fator atual, e
+    // confirmação do desafio usa POST /api/auth/mfa/verify.
+    let mut app = App::default();
+    app.auth_signed_in(admin_user(), Some("csrf-rot".to_string()));
+    app.open_account_tab(AccountTab::Account);
+    let html_start = render_app(&app);
+    assert!(html_start.contains(r#"data-form="mfa-rotate-start""#));
+    assert!(html_start.contains(r#"id="mfa-rotate-current-code""#));
+    assert!(html_start.contains(r#"id="mfa-rotate-current-recovery""#));
+
+    let resp = parse_mfa_rotate_response(
+        r#"{
+            "ok": true,
+            "enrollToken": "ROT-ENROLL-SRV",
+            "manualSecret": "JBSWY3DPEHPK3PXP",
+            "otpauthUrl": "otpauth://totp/ATRIUM:titular?secret=JBSWY3DPEHPK3PXP",
+            "expiresAt": 1900000000000
+        }"#,
+    )
+    .expect("rotate challenge");
+    let challenge = resp.into_challenge().expect("challenge");
+    assert!(challenge.is_rotation);
+    app.mfa_enroll_started(challenge);
+    let html_confirm = render_app(&app);
+    assert!(html_confirm.contains(r#"data-form="mfa-verify""#));
+    assert!(!html_confirm.contains(r#"data-form="mfa-rotate-confirm""#));
+}
+
+#[test]
+fn regressao_rev_i1_office_role_is_principal_e_pending_approval() {
+    // Payloads reais do AdminUserDto / AdminInviteDto em rust-server-account (3d782f1).
+    let users = parse_admin_users(
+        r#"{"users":[
+            {
+                "id": "u-owner",
+                "username": "titular",
+                "displayName": "Titular Real",
+                "email": "titular@example.test",
+                "role": "admin",
+                "officeRoleId": "office_principal",
+                "status": "active",
+                "mfaEnabled": true,
+                "isPrincipal": true,
+                "createdAt": "2026-12-01T10:00:00Z"
+            },
+            {
+                "id": "u-part",
+                "username": "socia",
+                "displayName": "Socia Teste",
+                "email": "socia@example.test",
+                "role": "collaborator",
+                "officeRoleId": "partner",
+                "status": "pending_approval",
+                "mfaEnabled": false,
+                "isPrincipal": false,
+                "createdAt": "2026-12-10T10:00:00Z"
+            }
+        ]}"#,
+    )
+    .expect("admin users real dto");
+    assert_eq!(users.len(), 2);
+    assert!(users[0].is_principal_or_master());
+    assert_eq!(users[0].effective_role(), "office_principal");
+    assert!(!users[1].is_principal_or_master());
+    assert_eq!(users[1].effective_role(), "partner");
+
+    let invites = parse_admin_invites(
+        r#"{"invites":[{
+            "id": "inv-real",
+            "email": "para@example.test",
+            "role": "collaborator",
+            "officeRoleId": "paralegal",
+            "status": "pending",
+            "expiresAt": 1900000000000,
+            "createdAt": 1899999000000
+        }]}"#,
+    )
+    .expect("admin invites real dto");
+    assert_eq!(invites[0].effective_role(), "paralegal");
+
+    let mut app = App::default();
+    app.auth_signed_in(admin_user(), Some("csrf-i1".to_string()));
+    app.open_account_tab(AccountTab::Admin);
+    app.admin_users_loaded(users);
+    app.admin_invites_loaded(invites);
+    let html = render_app(&app);
+    assert!(html.contains("Titular (protegido)"));
+    assert!(html.contains("Sócio(a)"));
+    assert!(html.contains("Paralegal"));
+    assert!(html.contains(r#"<option value="" selected disabled>Pendente de aprovação</option>"#));
+    assert!(html.contains(r#"<option value="partner" selected>Sócio(a)</option>"#));
+    assert!(!html.contains(r#"<option value="active" selected>Ativo</option>"#));
+}
+
+#[test]
+fn regressao_rev_i2_401_trusted_device_e_ownership_revoga_sessao() {
+    assert!(is_session_expired_401(
+        401,
+        r#"{"code":"NOT_AUTHENTICATED","error":"Sessão necessária."}"#,
+        true
+    ));
+    assert!(is_session_expired_401(
+        401,
+        r#"{"code":"UNAUTHENTICATED","error":"Sessão inválida."}"#,
+        true
+    ));
+    assert!(!is_session_expired_401(
+        401,
+        r#"{"code":"INVALID_CREDENTIALS","error":"Senha incorreta."}"#,
+        true
+    ));
+    assert!(!is_session_expired_401(
+        401,
+        r#"{"code":"INVALID_MFA_CODE","error":"Código inválido."}"#,
+        true
+    ));
+    assert!(!is_session_expired_401(
+        401,
+        r#"{"code":"MFA_REQUIRED","error":"MFA obrigatório."}"#,
+        true
+    ));
+    assert!(!is_session_expired_401(401, "{}", true));
+    assert!(is_session_expired_401(401, "{}", false));
+    assert!(!is_session_expired_401(
+        403,
+        r#"{"code":"NOT_AUTHENTICATED"}"#,
+        false
+    ));
+
+    let mut app = App::default();
+    app.auth_signed_in(admin_user(), Some("csrf-i2".to_string()));
+    app.auth_trusted_device = true;
+    app.password_changed(2);
+    assert!(!app.auth_trusted_device);
+    assert!(app
+        .password_change_notice
+        .as_deref()
+        .is_some_and(|m| m.contains("confi")));
+
+    app.auth_trusted_device = true;
+    app.ownership_transferred("u-admin", "u-partner");
+    assert!(!app.is_authenticated());
+    assert!(app.csrf_token.is_none());
+    assert!(!app.auth_trusted_device);
+    assert_eq!(app.api.authenticated, Some(false));
+    assert!(app
+        .auth_notice
+        .as_deref()
+        .is_some_and(|m| m.contains("encerrada")));
+}
+
+#[test]
+fn regressao_rev_i3_e_s1_s2_s3_s4() {
+    // I-3: limpar metadados do arquivo CNIS em begin_cnis_import e cnis_import_failed.
+    let mut app = App {
+        cnis_file_name: Some("extrato.pdf".to_string()),
+        cnis_file_format: Some("pdf".to_string()),
+        ..Default::default()
+    };
+    app.begin_cnis_import();
+    assert!(app.cnis_file_name.is_none());
+    assert!(app.cnis_file_format.is_none());
+
+    app.cnis_file_name = Some("outro.xlsx".to_string());
+    app.cnis_file_format = Some("xlsx".to_string());
+    app.cnis_import_failed(&ApiError::NotFound("ausente".to_string()));
+    assert!(app.cnis_file_name.is_none());
+    assert!(app.cnis_file_format.is_none());
+
+    // S-1: Debug de CnisImportResponse redige links.
+    let cnis_resp = parse_cnis_import_response(
+        r#"{
+            "ok": true,
+            "source": "pdf",
+            "links": [{"employer": "Empregador PII Secreto", "cnpj": "12.345.678/0001-99"}],
+            "warnings": ["aviso"]
+        }"#,
+    )
+    .expect("cnis resp");
+    let cnis_dbg = format!("{cnis_resp:?}");
+    assert!(!cnis_dbg.contains("Empregador PII Secreto"));
+    assert!(!cnis_dbg.contains("12.345.678/0001-99"));
+
+    // S-2: MIME tem precedência sobre extensão; limite de base64 no CNIS.
+    assert!(!is_supported_qr_image("image/svg+xml", "fake.png"));
+    assert!(!is_supported_qr_image("text/html", "fake.jpg"));
+    assert!(is_supported_qr_image("", "ok.png"));
+    let oversized_b64 = "A".repeat(MAX_CNIS_UPLOAD_BYTES.div_ceil(3) * 4 + 4);
+    assert!(CnisImportRequest::from_file("pdf", &oversized_b64).is_err());
+
+    // S-3: modal de step-up deixa shell inert e rotula senha obrigatória.
+    app.auth_signed_in(admin_user(), Some("csrf-s3".to_string()));
+    app.open_step_up_modal("account:mfa");
+    let modal_html = render_app(&app);
+    assert!(modal_html.contains("Senha atual (obrigatória)"));
+    assert!(modal_html.contains(r#"class="app-shell" inert>"#));
+    assert!(modal_html.contains(r#"aria-label="Navegação rápida" inert>"#));
+
+    // S-4: ResetPasswordRequest serializa newPassword.
+    let reset = ResetPasswordRequest {
+        token: "TOK-RESET-SEGREDO".to_string(),
+        new_password: "NovaSenhaForte1!".to_string(),
+    };
+    let reset_json: serde_json::Value = serde_json::to_value(&reset).expect("reset json");
+    assert_eq!(reset_json["newPassword"], "NovaSenhaForte1!");
+    assert!(reset_json.get("password").is_none());
+    let reset_dbg = format!("{reset:?}");
+    assert!(!reset_dbg.contains("TOK-RESET-SEGREDO"));
+    assert!(!reset_dbg.contains("NovaSenhaForte1!"));
 }

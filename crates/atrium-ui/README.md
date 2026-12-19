@@ -52,13 +52,13 @@ Rotas implementadas hoje pelo `atrium-server` deste repositório: `GET /api/auth
 | `POST /api/auth/trusted-device/revoke` | `{}` + `X-CSRF-Token` (`same-origin`, `no-store`) | `{ok, revoked?}`; trata `200`/`401`/`403`/`500` de forma honesta e só limpa o indicador local quando confirmado |
 | `POST /api/auth/logout` | `{}` + `X-CSRF-Token` | `{ok, user}`; cookie de sessão expirado |
 | `POST /api/auth/password/forgot` | `{identifier}` | `{ok, message?}` (documentado; 404 no servidor atual) |
-| `POST /api/auth/password/reset` | `{token, password}` | `{ok, message?}` (documentado; 404 no servidor atual) |
+| `POST /api/auth/password/reset` | `{token, newPassword}` | `{ok, message?}` (documentado; 404 no servidor atual) |
 | `POST /api/auth/mfa/enroll` | `{}` + `X-CSRF-Token` | `{enrollToken, manualSecret, otpauthUrl, expiresAt, qrDataUrl?}` (QR apenas raster validado; 404 honesto se ausente) |
-| `POST /api/auth/mfa/verify` | `{enrollToken, code}` + `X-CSRF-Token` | `{ok, mfaEnabled, recoveryCodes}` (`recoveryCodes` exibidos uma única vez até dispensar/logout) |
+| `POST /api/auth/mfa/verify` | `{enrollToken, code}` + `X-CSRF-Token` | `{ok, mfaEnabled, recoveryCodes}` (confirma ativação inicial **ou** desafio de rotação TOTP; `recoveryCodes` exibidos uma única vez até dispensar/logout) |
 | `POST /api/auth/mfa/disable` | `{password, code?, recoveryCode?}` + `X-CSRF-Token` | `{ok, mfaEnabled}` (campos limpos imediatamente no envio) |
-| `POST /api/auth/mfa/rotate` | `{action, code?, enrollToken?}` + `X-CSRF-Token` + `X-Step-Up-Token` (`account:mfa`) | `{ok, recoveryCodes?, enrollToken?, manualSecret?, otpauthUrl?, expiresAt?, qrDataUrl?}`; ações usadas pela UI: `"rotate"` (inicia novo desafio TOTP), `"confirm"` (confirma com `enrollToken` + `code`) e `"regenerate_recovery_codes"` |
-| `POST /api/auth/step-up` | `{scope, password?, code?, recoveryCode?}` + `X-CSRF-Token` | `{stepUpToken, scope, expiresAt}` (`stepUpToken` apenas em memória, redigido em `Debug`, limpo após uso/expiração/logout; nunca em `localStorage`/DOM) |
-| `POST /api/auth/password/change` | `{currentPassword, newPassword}` + `X-CSRF-Token` | `{ok, sessionsRevoked}` (campos `type=password` sempre `value=""` no DOM) |
+| `POST /api/auth/mfa/rotate` | `{action, code?, recoveryCode?}` + `X-CSRF-Token` + `X-Step-Up-Token` (`account:mfa`) | `{ok, recoveryCodes?, enrollToken?, manualSecret?, otpauthUrl?, expiresAt?, qrDataUrl?}`; ações alinhadas ao servidor: `"totp"` (exige `code` ou `recoveryCode` atual para iniciar novo desafio TOTP, confirmado em `POST /api/auth/mfa/verify` com `{enrollToken, code}`) e `"recovery_codes"` (regenera códigos de recuperação) |
+| `POST /api/auth/step-up` | `{scope, password?, code?, recoveryCode?}` + `X-CSRF-Token` | `{stepUpToken, scope, expiresAt}` (`stepUpToken` apenas em memória, redigido em `Debug`, limpo após uso/expiração/logout; nunca em `localStorage`/DOM; exige `password` atual e, quando MFA está ativo, `code` ou `recoveryCode`) |
+| `POST /api/auth/password/change` | `{currentPassword, newPassword}` + `X-CSRF-Token` | `{ok, sessionsRevoked}` (campos `type=password` sempre `value=""` no DOM; limpa indicador local de dispositivo confiável) |
 
 ## Contratos de Administração, Backups e Cálculos CNIS/Servidor
 
@@ -66,18 +66,20 @@ Rotas ainda opcionais no `atrium-server` atual: a UI trata `404` como indisponib
 
 | Rota | Corpo / Cabeçalhos | Resposta usada pela UI |
 |---|---|---|
-| `GET /api/admin/users` | sessão admin | `{users: [{id, username, displayName, email, role, status, mfaEnabled, createdAt}]}` |
-| `GET /api/admin/invites` | sessão admin | `{invites: [{id, email, role, status, expiresAt, createdAt}]}` |
+| `GET /api/admin/users` | sessão admin | `{users: [{id, username, displayName, email, role, officeRoleId?, isPrincipal?, status, mfaEnabled, createdAt}]}` (exibe papel efetivo `officeRoleId` sem perder proteção de `isPrincipal`; permite aprovar contas `pending_approval` diretamente para `active`) |
+| `GET /api/admin/invites` | sessão admin | `{invites: [{id, email, role, officeRoleId?, status, expiresAt, createdAt}]}` |
 | `POST /api/admin/invites` | `{email, role}` + `X-CSRF-Token` | `201 {invite, inviteToken}` (`inviteToken` exibido uma única vez até dispensar/logout) |
 | `DELETE /api/admin/invites/{id}` | `X-CSRF-Token` | `{ok, revoked}` |
 | `POST /api/admin/users/{id}/status` | `{status}` (`active`/`suspended`/`inactive`) + `X-CSRF-Token` | `{ok, user}` |
 | `POST /api/admin/users/{id}/role` | `{role}` + `X-CSRF-Token` | `{ok, user}` |
-| `POST /api/admin/ownership/transfer` | `{targetUserId}` + `X-CSRF-Token` + `X-Step-Up-Token` (`office:ownership`) | `{ok, previousOwnerId, newOwnerId}` (exige confirmação explícita na tela) |
+| `POST /api/admin/ownership/transfer` | `{targetUserId}` + `X-CSRF-Token` + `X-Step-Up-Token` (`office:ownership`) | `{ok, previousOwnerId, newOwnerId}` (exige confirmação explícita na tela; encerra a sessão local porque o servidor revoga a sessão do titular anterior) |
 | `GET /api/system/backups` | sessão admin | `{backups: [{name, sizeBytes, createdAt}]}` |
 | `POST /api/system/backups` | `{}` + `X-CSRF-Token` | `201 {ok, backup}` |
 | `POST /api/system/backups/restore` | `{name}` + `X-CSRF-Token` + `X-Step-Up-Token` (`backup:restore`) | `{ok, restoredFrom, revision}` (exige confirmação dupla: seleção + checkbox) |
-| `POST /api/calculations/cnis/import` | `{format: "xlsx"|"pdf"|"csv"|"text", contentBase64?, text?}` + `X-CSRF-Token` | `{ok, source, links, warnings}` (teto de 10 MiB validado antes da leitura em memória; saída escapada contra XSS) |
+| `POST /api/calculations/cnis/import` | `{format: "xlsx"|"pdf"|"csv"|"text", contentBase64?, text?}` + `X-CSRF-Token` | `{ok, source, links, warnings}` (teto de 10 MiB validado em bytes e base64 antes do envio; `Debug` redige `links`; saída escapada contra XSS; limpa nome do arquivo selecionado em falha/envio) |
 | `POST /api/calculations/run` | `{kind, payload}` + `X-CSRF-Token` | `{ok, kind, result}` (saída escapada em `<pre>`) |
+
+Observação de expiração de sessão: respostas `401` com `code: "NOT_AUTHENTICATED"` ou `"UNAUTHENTICATED"` (ou qualquer `401` em rotas que não aceitam credenciais) encerram a sessão local e limpam buffers em memória (`PENDING_PFX`, `PENDING_CNIS_FILE`, `PENDING_QR_TOTP`); `401` de credencial/TOTP inválido (`INVALID_CREDENTIALS`, `INVALID_MFA_CODE`, `MFA_REQUIRED`) mantém a sessão ativa.
 
 ### Leitura local de imagem QR para TOTP (Credenciais judiciais)
 

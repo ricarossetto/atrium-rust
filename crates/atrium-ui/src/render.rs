@@ -2329,9 +2329,10 @@ fn step_up_modal(app: &App) -> String {
            <div class=\"field\"><label for=\"step-up-scope\">Escopo</label>\
              <select id=\"step-up-scope\" name=\"scope\" data-change=\"step-up-scope\">\
              {scope_options}</select></div>\
-           <div class=\"field\"><label for=\"step-up-password\">Senha atual (opcional)</label>\
+           <div class=\"field\"><label for=\"step-up-password\">Senha atual (obrigatória)</label>\
              <input id=\"step-up-password\" name=\"password\" type=\"password\" value=\"\" \
-             autocomplete=\"current-password\"></div>\
+             autocomplete=\"current-password\">\
+             <p class=\"field-hint\">Quando o MFA estiver ativo, informe também o código TOTP ou de recuperação.</p></div>\
            <div class=\"field\"><label for=\"step-up-code\">Código TOTP (opcional, 6 dígitos)</label>\
              <input id=\"step-up-code\" name=\"code\" type=\"text\" inputmode=\"numeric\" \
              value=\"\" autocomplete=\"one-time-code\"></div>\
@@ -2406,11 +2407,7 @@ fn mfa_management_card(app: &App) -> String {
             .expires_label()
             .map(|l| format!("<p class=\"record-meta\">{}</p>", escape_html(&l)))
             .unwrap_or_default();
-        let form_name = if challenge.is_rotation {
-            "mfa-rotate-confirm"
-        } else {
-            "mfa-verify"
-        };
+        let form_name = "mfa-verify";
         let heading = if challenge.is_rotation {
             "Confirmar rotação de MFA"
         } else {
@@ -2446,12 +2443,28 @@ fn mfa_management_card(app: &App) -> String {
            data-action=\"mfa-enroll\"{disabled}>Ativar MFA</button>\
            <button type=\"button\" id=\"mfa-step-up\" class=\"button button-secondary\" \
            data-action=\"open-step-up\" data-value=\"account:mfa\">Reautenticar (account:mfa)</button>\
-           <button type=\"button\" id=\"mfa-rotate-start\" class=\"button button-secondary\" \
-           data-action=\"mfa-rotate-start\"{disabled}>Rotacionar segredo TOTP</button>\
            <button type=\"button\" id=\"mfa-rotate-codes\" class=\"button button-ghost\" \
            data-action=\"mfa-rotate-codes\"{disabled}>Regenerar códigos de recuperação</button>\
          </div>\
          {challenge_panel}\
+         <hr class=\"section-divider\">\
+         <h3>Rotacionar segredo TOTP</h3>\
+         <p class=\"muted\">Exige <code>X-Step-Up-Token</code> (<code>account:mfa</code>) e o \
+         segundo fator atual (<code>code</code> ou <code>recoveryCode</code>). A confirmação do \
+         novo segredo é enviada para <code>POST /api/auth/mfa/verify</code>.</p>\
+         <form class=\"auth-form\" data-form=\"mfa-rotate-start\" novalidate>\
+         <div class=\"form-grid\">\
+           <div class=\"field\"><label for=\"mfa-rotate-current-code\">Código TOTP atual (6 dígitos)</label>\
+             <input id=\"mfa-rotate-current-code\" name=\"code\" type=\"text\" inputmode=\"numeric\" \
+             value=\"\" autocomplete=\"one-time-code\"></div>\
+           <div class=\"field\"><label for=\"mfa-rotate-current-recovery\">ou código de recuperação atual</label>\
+             <input id=\"mfa-rotate-current-recovery\" name=\"recovery-code\" type=\"text\" value=\"\" \
+             autocomplete=\"off\"></div>\
+         </div>\
+         <div class=\"button-row\">\
+           <button type=\"submit\" id=\"mfa-rotate-start\" class=\"button button-secondary\" \
+           data-action=\"mfa-rotate-start-submit\"{disabled}>Rotacionar segredo TOTP</button>\
+         </div></form>\
          <hr class=\"section-divider\">\
          <h3>Desativar MFA</h3>\
          <form class=\"auth-form\" data-form=\"mfa-disable\" novalidate>\
@@ -3311,9 +3324,19 @@ fn administration_sections(app: &App) -> String {
                     } else {
                         "<span class=\"badge is-warning\">Inativo</span>"
                     };
-                    let status_options: String = ADMIN_USER_STATUSES
+                    let status_known = ADMIN_USER_STATUSES
                         .iter()
-                        .map(|s| {
+                        .any(|s| user.status.eq_ignore_ascii_case(s));
+                    let pending_option = if status_known {
+                        String::new()
+                    } else {
+                        format!(
+                            "<option value=\"\" selected disabled>{}</option>",
+                            escape_html(&user_status_label(&user.status))
+                        )
+                    };
+                    let status_options: String = std::iter::once(pending_option)
+                        .chain(ADMIN_USER_STATUSES.iter().map(|s| {
                             let selected = if user.status.eq_ignore_ascii_case(s) {
                                 " selected"
                             } else {
@@ -3323,12 +3346,13 @@ fn administration_sections(app: &App) -> String {
                                 "<option value=\"{s}\"{selected}>{label}</option>",
                                 label = escape_html(&user_status_label(s)),
                             )
-                        })
+                        }))
                         .collect();
+                    let effective_role = user.effective_role();
                     let role_options: String = ADMIN_ASSIGNABLE_ROLES
                         .iter()
                         .map(|r| {
-                            let selected = if user.role.eq_ignore_ascii_case(r) {
+                            let selected = if effective_role.eq_ignore_ascii_case(r) {
                                 " selected"
                             } else {
                                 ""
@@ -3360,7 +3384,7 @@ fn administration_sections(app: &App) -> String {
                         name = escape_html(&user.label()),
                         username = escape_html(&user.username),
                         email = escape_html(&user.email),
-                        role = escape_html(&role_display_label(&user.role)),
+                        role = escape_html(&role_display_label(effective_role)),
                         status = escape_html(&user_status_label(&user.status)),
                     )
                 })
@@ -3449,7 +3473,7 @@ fn administration_sections(app: &App) -> String {
                          <span class=\"badge is-neutral\">{status}</span>\
                          <span class=\"record-meta\">Expira: {expires}</span>{revoke}</div></li>",
                         email = escape_html(&inv.email),
-                        role = escape_html(&role_display_label(&inv.role)),
+                        role = escape_html(&role_display_label(inv.effective_role())),
                         status = escape_html(&invite_status_label(&inv.status)),
                         expires = escape_html(if inv.expires_at.trim().is_empty() {
                             "n/d"
@@ -3500,7 +3524,7 @@ fn administration_sections(app: &App) -> String {
                 "<option value=\"{id}\"{selected}>{label} ({role})</option>",
                 id = escape_html(&user.id),
                 label = escape_html(&user.label()),
-                role = escape_html(&role_display_label(&user.role)),
+                role = escape_html(&role_display_label(user.effective_role())),
             ));
         }
     }
@@ -3706,10 +3730,21 @@ pub fn render_app(app: &App) -> String {
         ""
     };
     let main_inert = if app.sidebar_open { " inert" } else { "" };
+    let shell_inert = if app.step_up_modal_open { " inert" } else { "" };
+    let mobile_nav_raw = mobile_nav(app);
+    let mobile_nav_html = if app.step_up_modal_open && !mobile_nav_raw.contains(" inert>") {
+        mobile_nav_raw.replacen(
+            "aria-label=\"Navegação rápida\">",
+            "aria-label=\"Navegação rápida\" inert>",
+            1,
+        )
+    } else {
+        mobile_nav_raw
+    };
     format!(
         "<div class=\"atrium-app theme-{theme}\" data-theme=\"{theme_str}\" data-density=\"{density}\">\
         <a class=\"skip-link\" href=\"#appMain\">Pular para o conteúdo principal</a>\
-        <div class=\"app-shell\">{sidebar}{scrim}\
+        <div class=\"app-shell\"{shell_inert}>{sidebar}{scrim}\
         <div class=\"shell-main\"{main_inert}>{topbar}{banners}\
         <main id=\"appMain\" class=\"app-main\" tabindex=\"-1\">{content}</main>\
         </div></div>{mobile_nav}{step_up_modal}<div id=\"announcer\" class=\"sr-only\" \
@@ -3719,11 +3754,12 @@ pub fn render_app(app: &App) -> String {
         density = if app.density_basic { "basic" } else { "pro" },
         sidebar = sidebar(app),
         scrim = scrim,
+        shell_inert = shell_inert,
         main_inert = main_inert,
         topbar = topbar(app),
         banners = banners(app),
         content = screen_content(app),
-        mobile_nav = mobile_nav(app),
+        mobile_nav = mobile_nav_html,
         step_up_modal = step_up_modal(app),
     )
 }
