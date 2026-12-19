@@ -384,6 +384,9 @@ pub fn project_state_for_principal(
                         reason.record_in(&mut stats, key == "processes");
                     }
                 }
+            } else if key == "publications" {
+                // Defesa em profundidade: formato inválido na chave legada falha fechado.
+                stats.hidden_unauthorized += 1;
             }
             out.insert(key.clone(), Value::Array(kept));
             continue;

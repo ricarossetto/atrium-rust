@@ -285,6 +285,7 @@ pub(crate) fn managed_collections_for_map(map: &Map<String, Value>) -> Vec<Strin
         "tasks",
         "intimations",
         "communications",
+        "publications",
         "contacts",
         "leads",
         "agenda",
@@ -554,6 +555,12 @@ impl<'a> AccessContext<'a> {
             .and_then(Value::as_array)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
+        // Proteção defensiva para chave raiz legada "publications" (quando presente).
+        let legacy_publications = persisted
+            .get("publications")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let terms = persisted
             .get("terms")
             .and_then(Value::as_array)
@@ -574,7 +581,7 @@ impl<'a> AccessContext<'a> {
             }
         }
         let mut alias_targets = BTreeMap::new();
-        for pub_item in intimations {
+        for pub_item in intimations.iter().chain(legacy_publications.iter()) {
             if let Some(target) = trimmed_field(pub_item, "mergedInto") {
                 let norm_target = normalize_collision_key(target);
                 for key in record_lookup_keys(pub_item, false) {
@@ -664,8 +671,9 @@ impl<'a> AccessContext<'a> {
             }
         }
 
-        // Passo 2: identifica publicações ocultas (incluindo aliases privados/suprimidos/cross-ws).
-        for pub_item in intimations {
+        // Passo 2: identifica publicações ocultas (incluindo chave legada "publications"
+        // e aliases privados/suprimidos/cross-ws).
+        for pub_item in intimations.iter().chain(legacy_publications.iter()) {
             if !pub_item.is_object() {
                 continue;
             }
@@ -1443,7 +1451,7 @@ impl<'a> AccessContext<'a> {
         match collection {
             "processes" => self.eval_process(item),
             "tasks" => self.eval_task_access(item),
-            "intimations" | "communications" => self.eval_publication_access(item),
+            "intimations" | "communications" | "publications" => self.eval_publication_access(item),
             "contacts" | "leads" => self.eval_contact_access(item),
             "agenda" | "events" => self.eval_agenda_access(item),
             "documents" => self.eval_document_access(item),
