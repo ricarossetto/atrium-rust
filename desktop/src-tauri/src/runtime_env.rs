@@ -162,6 +162,7 @@ impl fmt::Display for RuntimeEnvError {
 impl std::error::Error for RuntimeEnvError {}
 
 /// Plataforma alvo para resolução pura e testável dos diretórios padrão.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OsPlatform {
     Windows,
@@ -375,11 +376,56 @@ impl SecretRedactor {
         Self { secrets }
     }
 
+    /// Maior comprimento em bytes entre os segredos registrados (0 se vazio).
+    pub fn max_secret_len(&self) -> usize {
+        self.secrets.first().map_or(0, String::len)
+    }
+
     pub fn redact(&self, text: &str) -> String {
         let mut output = text.to_owned();
         for secret in &self.secrets {
             if output.contains(secret.as_str()) {
                 output = output.replace(secret.as_str(), "[redigido]");
+            }
+        }
+        output
+    }
+
+    /// Redige qualquer segredo que comece antes de `max_bytes` usando o restante
+    /// de `text` como janela de sobreposição (overlap), e nunca emite bytes
+    /// originais a partir de `max_bytes`.
+    pub fn redact_prefix(&self, text: &str, max_bytes: usize) -> String {
+        let mut limit = max_bytes.min(text.len());
+        while limit > 0 && !text.is_char_boundary(limit) {
+            limit -= 1;
+        }
+        let mut output = String::with_capacity(limit);
+        let mut cursor = 0usize;
+        while cursor < limit {
+            let next_match = self
+                .secrets
+                .iter()
+                .filter_map(|secret| {
+                    let rest = &text[cursor..];
+                    let offset = rest.find(secret.as_str())?;
+                    let start = cursor + offset;
+                    if start < limit {
+                        Some((start, secret.len()))
+                    } else {
+                        None
+                    }
+                })
+                .min_by_key(|&(start, len)| (start, std::cmp::Reverse(len)));
+            match next_match {
+                Some((start, len)) => {
+                    output.push_str(&text[cursor..start]);
+                    output.push_str("[redigido]");
+                    cursor = start + len;
+                }
+                None => {
+                    output.push_str(&text[cursor..limit]);
+                    break;
+                }
             }
         }
         output
@@ -489,24 +535,45 @@ where
                     generate_secret_base64url(SESSION_SECRET_GENERATED_BYTES, fill_random)?;
                 let suffix = random_hex_suffix(6, fill_random)?;
                 let contents = format_runtime_env_content(&generated_key, &generated_session);
-                atomic_write_private_file(&runtime_env_path, contents.as_bytes(), &suffix)
-                    .map_err(|error| RuntimeEnvError::Io {
+                match atomic_create_private_file(&runtime_env_path, contents.as_bytes(), &suffix) {
+                    Ok(()) => {
+                        let (session_secret, session_secret_source) = match maybe_env_session {
+                            Some(secret) => (secret, SecretSource::ParentEnv),
+                            None => (generated_session, SecretSource::GeneratedPersisted),
+                        };
+                        Ok(RuntimeEnv {
+                            encryption_key: generated_key,
+                            session_secret,
+                            encryption_key_source: SecretSource::GeneratedPersisted,
+                            session_secret_source,
+                            runtime_env_path,
+                            created_file: true,
+                        })
+                    }
+                    // Se outro processo criou `runtime.env` entre a checagem e
+                    // a gravação, preserva o arquivo existente e relê com todas
+                    // as validações fail-closed em vez de sobrescrever chaves.
+                    Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+                        let parsed = load_runtime_env_file(&runtime_env_path)?;
+                        let (session_secret, session_secret_source) = match maybe_env_session {
+                            Some(secret) => (secret, SecretSource::ParentEnv),
+                            None => (parsed.session_secret, SecretSource::RuntimeFile),
+                        };
+                        Ok(RuntimeEnv {
+                            encryption_key: parsed.encryption_key,
+                            session_secret,
+                            encryption_key_source: SecretSource::RuntimeFile,
+                            session_secret_source,
+                            runtime_env_path,
+                            created_file: false,
+                        })
+                    }
+                    Err(error) => Err(RuntimeEnvError::Io {
                         action: "gravar arquivo de chaves",
-                        path: runtime_env_path.clone(),
+                        path: runtime_env_path,
                         detail: error.to_string(),
-                    })?;
-                let (session_secret, session_secret_source) = match maybe_env_session {
-                    Some(secret) => (secret, SecretSource::ParentEnv),
-                    None => (generated_session, SecretSource::GeneratedPersisted),
-                };
-                Ok(RuntimeEnv {
-                    encryption_key: generated_key,
-                    session_secret,
-                    encryption_key_source: SecretSource::GeneratedPersisted,
-                    session_secret_source,
-                    runtime_env_path,
-                    created_file: true,
-                })
+                    }),
+                }
             }
         }
     }
@@ -516,8 +583,18 @@ fn path_entry_exists(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok()
 }
 
+const EXISTING_WORKSPACE_DATA_ENTRIES: &[&str] = &[
+    "app-state.json",
+    "security.json",
+    "runtime.json",
+    "sessions.enc.json",
+    "workspaces",
+    "backups",
+    "documents",
+];
+
 fn has_existing_workspace_data(data_dir: &Path) -> bool {
-    ["app-state.json", "security.json"]
+    EXISTING_WORKSPACE_DATA_ENTRIES
         .iter()
         .any(|name| path_entry_exists(&data_dir.join(name)))
 }
@@ -591,13 +668,12 @@ fn load_runtime_env_file(path: &Path) -> Result<ParsedRuntimeEnv, RuntimeEnvErro
             });
         }
         if (opened_meta.permissions().mode() & 0o077) != 0 {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|error| {
-                RuntimeEnvError::Io {
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|error| RuntimeEnvError::Io {
                     action: "restringir permissão do arquivo de chaves para 0600",
                     path: path.to_path_buf(),
                     detail: error.to_string(),
-                }
-            })?;
+                })?;
         }
     }
     let mut bytes = Vec::new();
@@ -816,6 +892,93 @@ pub fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
     }
 }
 
+fn temp_file_path(parent: &Path, target: &Path, unique_suffix: &str) -> PathBuf {
+    let file_name = target
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "runtime.env".to_string());
+    parent.join(format!(
+        ".{file_name}.tmp-{}-{unique_suffix}",
+        std::process::id()
+    ))
+}
+
+fn write_private_new_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    let result = (|| -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(contents)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(error) = result {
+        let _ = fs::remove_file(path);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn sync_parent_dir(parent: &Path) {
+    #[cfg(unix)]
+    {
+        if let Ok(dir) = File::open(parent) {
+            let _ = dir.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = parent;
+}
+
+/// Cria arquivo privado (`0600` no Unix) de forma atômica e exclusiva:
+/// falha com `ErrorKind::AlreadyExists` sem sobrescrever caso o destino já
+/// exista (inclusive em corrida concorrente ou se for link simbólico).
+pub fn atomic_create_private_file(
+    target: &Path,
+    contents: &[u8],
+    unique_suffix: &str,
+) -> std::io::Result<()> {
+    let Some(parent) = target.parent() else {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "caminho de destino sem diretório pai",
+        ));
+    };
+    ensure_private_dir(parent)?;
+    let tmp = temp_file_path(parent, target, unique_suffix);
+    write_private_new_file(&tmp, contents)?;
+    match fs::hard_link(&tmp, target) {
+        Ok(()) => {
+            let _ = fs::remove_file(&tmp);
+            sync_parent_dir(parent);
+            Ok(())
+        }
+        // Fallback para sistemas de arquivos sem suporte a hard link: `create_new`
+        // (O_CREAT | O_EXCL) continua impedindo sobrescrita em corrida.
+        Err(error) if error.kind() == ErrorKind::Unsupported => {
+            let _ = fs::remove_file(&tmp);
+            write_private_new_file(target, contents)?;
+            sync_parent_dir(parent);
+            Ok(())
+        }
+        Err(error) => {
+            let _ = fs::remove_file(&tmp);
+            Err(error)
+        }
+    }
+}
+
 /// Grava arquivo privado (`0600` no Unix) de forma atômica:
 /// temporário exclusivo no mesmo diretório + `write_all` + `sync_all` +
 /// `rename` (com tentativas curtas no Windows) + `fsync` do diretório pai.
@@ -831,53 +994,22 @@ pub fn atomic_write_private_file(
         ));
     };
     ensure_private_dir(parent)?;
-    let file_name = target
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "runtime.env".to_string());
-    let tmp = parent.join(format!(
-        ".{file_name}.tmp-{}-{unique_suffix}",
-        std::process::id()
-    ));
-    let result = (|| -> std::io::Result<()> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&tmp)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        file.write_all(contents)?;
-        file.sync_all()?;
-        drop(file);
-        rename_with_retry(&tmp, target)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(target, fs::Permissions::from_mode(0o600))?;
-            if let Ok(dir) = File::open(parent) {
-                let _ = dir.sync_all();
-            }
-        }
-        Ok(())
-    })();
+    let tmp = temp_file_path(parent, target, unique_suffix);
+    write_private_new_file(&tmp, contents)?;
+    let result = rename_with_retry(&tmp, target);
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
+        return result;
     }
-    result
+    sync_parent_dir(parent);
+    Ok(())
 }
 
 /// Grava arquivo privado gerando sufixo aleatório do CSPRNG.
 pub fn write_private_file_atomic(target: &Path, contents: &[u8]) -> std::io::Result<()> {
     let mut rng = fill_csprng;
-    let suffix = random_hex_suffix(6, &mut rng)
-        .map_err(|error| std::io::Error::new(ErrorKind::Other, error.to_string()))?;
+    let suffix =
+        random_hex_suffix(6, &mut rng).map_err(|error| std::io::Error::other(error.to_string()))?;
     atomic_write_private_file(target, contents, &suffix)
 }
 
@@ -1005,16 +1137,15 @@ const BASE64URL_ALPHABET: &[u8; 64] =
 /// Codifica bytes em base64url sem padding (RFC 4648 §5).
 pub fn base64url_encode_no_pad(bytes: &[u8]) -> String {
     let mut output = String::with_capacity((bytes.len() * 4).div_ceil(3));
-    let mut chunks = bytes.chunks_exact(3);
-    for chunk in &mut chunks {
+    let (chunks, remainder) = bytes.as_chunks::<3>();
+    for chunk in chunks {
         let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
         output.push(BASE64URL_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
         output.push(BASE64URL_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
         output.push(BASE64URL_ALPHABET[((n >> 6) & 0x3f) as usize] as char);
         output.push(BASE64URL_ALPHABET[(n & 0x3f) as usize] as char);
     }
-    match chunks.remainder() {
-        [] => {}
+    match remainder {
         [a] => {
             let n = u32::from(*a) << 16;
             output.push(BASE64URL_ALPHABET[((n >> 18) & 0x3f) as usize] as char);
@@ -1026,7 +1157,7 @@ pub fn base64url_encode_no_pad(bytes: &[u8]) -> String {
             output.push(BASE64URL_ALPHABET[((n >> 12) & 0x3f) as usize] as char);
             output.push(BASE64URL_ALPHABET[((n >> 6) & 0x3f) as usize] as char);
         }
-        _ => unreachable!(),
+        [] | [_, _, _, ..] => {}
     }
     output
 }
@@ -1064,7 +1195,7 @@ fn decode_base64_with(input: &str, url_safe: bool) -> Result<Vec<u8>, ()> {
     if pad_count > 2 || unpadded.contains('=') {
         return Err(());
     }
-    if pad_count > 0 && trimmed.len() % 4 != 0 {
+    if pad_count > 0 && !trimmed.len().is_multiple_of(4) {
         return Err(());
     }
     if unpadded.len() % 4 == 1 {
@@ -1072,8 +1203,8 @@ fn decode_base64_with(input: &str, url_safe: bool) -> Result<Vec<u8>, ()> {
     }
     let bytes = unpadded.as_bytes();
     let mut output = Vec::with_capacity((bytes.len() * 3) / 4);
-    let mut chunks = bytes.chunks_exact(4);
-    for chunk in &mut chunks {
+    let (chunks, remainder) = bytes.as_chunks::<4>();
+    for chunk in chunks {
         let a = u32::from(decode_base64_sextet(chunk[0], url_safe)?);
         let b = u32::from(decode_base64_sextet(chunk[1], url_safe)?);
         let c = u32::from(decode_base64_sextet(chunk[2], url_safe)?);
@@ -1083,7 +1214,7 @@ fn decode_base64_with(input: &str, url_safe: bool) -> Result<Vec<u8>, ()> {
         output.push(((n >> 8) & 0xff) as u8);
         output.push((n & 0xff) as u8);
     }
-    match chunks.remainder() {
+    match remainder {
         [] => {}
         [x, y] => {
             let a = u32::from(decode_base64_sextet(*x, url_safe)?);
@@ -1355,7 +1486,7 @@ mod tests {
         let valid_session = base64url_encode_no_pad(&[7u8; 32]);
         let short_key = "curta-demais-123";
         let cases = vec![
-            format!("linha_sem_igual\n"),
+            "linha_sem_igual\n".to_string(),
             format!("ATRIUM_ENCRYPTION_KEY={short_key}\nATRIUM_SESSION_SECRET={valid_session}\n"),
             format!("ATRIUM_ENCRYPTION_KEY={SYNTHETIC_KEY_URL}\n"),
             format!("ATRIUM_ENCRYPTION_KEY={SYNTHETIC_KEY_URL}\nATRIUM_SESSION_SECRET=curto\n"),
@@ -1394,16 +1525,121 @@ mod tests {
 
     #[test]
     fn refuses_to_generate_new_key_when_existing_workspace_data_present() {
-        let temp = TempDirGuard::new("existing-data");
-        fs::write(temp.path().join("app-state.json"), b"{}").unwrap();
-        let mut rng = deterministic_rng(3);
-        let err = bootstrap_runtime_env_with(temp.path(), &lookup_map(&[]), &mut rng)
-            .expect_err("não deve sobrescrever dados sem runtime.env");
-        assert!(matches!(
-            err,
-            RuntimeEnvError::MissingRuntimeEnvForExistingData { .. }
-        ));
-        assert!(!temp.path().join(RUNTIME_ENV_FILE_NAME).exists());
+        for (name, is_dir) in [
+            ("app-state.json", false),
+            ("security.json", false),
+            ("runtime.json", false),
+            ("sessions.enc.json", false),
+            ("workspaces", true),
+            ("backups", true),
+            ("documents", true),
+        ] {
+            let temp = TempDirGuard::new(&format!("existing-data-{name}"));
+            let entry = temp.path().join(name);
+            if is_dir {
+                fs::create_dir_all(&entry).unwrap();
+            } else {
+                fs::write(&entry, b"{}").unwrap();
+            }
+            let mut rng = deterministic_rng(3);
+            let err = bootstrap_runtime_env_with(temp.path(), &lookup_map(&[]), &mut rng)
+                .expect_err("não deve gerar chave nova sobre dados existentes sem runtime.env");
+            assert!(
+                matches!(
+                    err,
+                    RuntimeEnvError::MissingRuntimeEnvForExistingData { .. }
+                ),
+                "esperado MissingRuntimeEnvForExistingData para {name}, obteve {err:?}"
+            );
+            assert!(
+                !temp.path().join(RUNTIME_ENV_FILE_NAME).exists(),
+                "runtime.env não deveria ser criado quando {name} existe"
+            );
+        }
+    }
+
+    #[test]
+    fn atomic_create_private_file_never_overwrites_existing_or_symlink() {
+        let temp = TempDirGuard::new("atomic-create-excl");
+        let target = temp.path().join(RUNTIME_ENV_FILE_NAME);
+        atomic_create_private_file(&target, b"original", "sufixo1")
+            .expect("primeira criação deve ter sucesso");
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let err = atomic_create_private_file(&target, b"sobrescrito", "sufixo2")
+            .expect_err("não deve sobrescrever arquivo existente");
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+
+        let entries: Vec<String> = fs::read_dir(temp.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![RUNTIME_ENV_FILE_NAME.to_string()]);
+
+        #[cfg(unix)]
+        {
+            let link_target = temp.path().join("alvo.txt");
+            fs::write(&link_target, b"intacto").unwrap();
+            let link_path = temp.path().join("link.env");
+            std::os::unix::fs::symlink(&link_target, &link_path).unwrap();
+            let err = atomic_create_private_file(&link_path, b"novo", "sufixo3")
+                .expect_err("não deve seguir nem sobrescrever symlink");
+            assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(&link_target).unwrap(), b"intacto");
+            assert!(fs::symlink_metadata(&link_path)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+
+            let dangling_target = temp.path().join("inexistente.txt");
+            let dangling_link = temp.path().join("quebrado.env");
+            std::os::unix::fs::symlink(&dangling_target, &dangling_link).unwrap();
+            let err = atomic_create_private_file(&dangling_link, b"novo", "sufixo4")
+                .expect_err("não deve gravar através de symlink quebrado");
+            assert_eq!(err.kind(), ErrorKind::AlreadyExists);
+            assert!(!dangling_target.exists());
+        }
+    }
+
+    #[test]
+    fn redactor_prefix_handles_boundary_overlap_and_utf8() {
+        let empty = SecretRedactor::new(&[]);
+        assert_eq!(empty.max_secret_len(), 0);
+        assert_eq!(empty.redact_prefix("abcdef", 4), "abcd");
+
+        let secret_a = SecretString::new("SEGREDOLONGO_ABCDEFGHIJKL".to_string());
+        let secret_b = SecretString::new("OUTRO_SEGREDO_1234567890".to_string());
+        let redactor = SecretRedactor::new(&[&secret_a, &secret_b]);
+        assert_eq!(redactor.max_secret_len(), secret_a.expose().len());
+
+        // Segredo começando antes do limite e cruzando `max_bytes`.
+        let crossed = format!("0123456789{}tail", secret_a.expose());
+        let out = redactor.redact_prefix(&crossed, 16);
+        assert_eq!(out, "0123456789[redigido]");
+        assert!(!out.contains("SEGREDO"));
+
+        // Segredo começando exatamente no limite: não emite nada de `>= max_bytes`.
+        let at_limit = format!("0123456789{}", secret_a.expose());
+        assert_eq!(redactor.redact_prefix(&at_limit, 10), "0123456789");
+
+        // Substituição mais curta que o segredo não deve puxar um segundo segredo
+        // parcial que começou em índice >= max_bytes.
+        let shifted = format!("01234{}{}", secret_a.expose(), secret_b.expose());
+        let shifted_out = redactor.redact_prefix(&shifted, 18);
+        assert_eq!(shifted_out, "01234[redigido]");
+        assert!(!shifted_out.contains("OUTRO"));
+
+        // Fronteira UTF-8 multibyte não deve entrar em pânico.
+        let utf8 = format!("ação{}fim", secret_a.expose());
+        let utf8_out = redactor.redact_prefix(&utf8, 3);
+        assert_eq!(utf8_out, "aç");
     }
 
     #[test]

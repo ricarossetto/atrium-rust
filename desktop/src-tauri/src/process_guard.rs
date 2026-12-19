@@ -317,7 +317,7 @@ pub fn process_image_path(pid: u32) -> Option<PathBuf> {
         if pid == 0 {
             return None;
         }
-        return std::fs::read_link(format!("/proc/{pid}/exe")).ok();
+        std::fs::read_link(format!("/proc/{pid}/exe")).ok()
     }
     #[cfg(target_os = "macos")]
     {
