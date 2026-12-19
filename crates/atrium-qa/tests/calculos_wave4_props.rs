@@ -15,22 +15,23 @@ use atrium_calculos::conferencia_indices::{
 };
 use atrium_calculos::lc142::calculate_case;
 use atrium_calculos::lc142_persistence::{
-    conferir_recalculo, hash_ordenado, preparar_registro_lc142, reconstruir_cenario,
+    conferir_recalculo, hash_ordenado, json_ordenado, preparar_registro_lc142, reconstruir_cenario,
     PrepararRegistroLc142Input,
 };
 use atrium_calculos::memorial::{
-    format_br_decimal_str, gerar_memorial_previdenciario, renderizar_memorial_html,
-    HARD_MAX_BYTES_HTML,
+    format_br_decimal_str, gerar_memorial_previdenciario, renderizar_memorial_html, KpiMemorial,
+    TomKpi, HARD_MAX_BYTES_HTML,
 };
 use atrium_calculos::retorno::fator_previdenciario;
 use atrium_core::calculations::validate_calculation_record;
 use atrium_qa::wave2_fixtures::SYNTHETIC_NOW_ISO;
 use atrium_qa::wave4_fixtures::{
     synthetic_lc142_calc_and_result, synthetic_memorial_opcoes, synthetic_prev_and_fator,
-    XSS_PAYLOADS,
+    synthetic_prev_and_fator_corrigido, XSS_PAYLOADS,
 };
 use proptest::prelude::*;
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 
 fn assert_html_tags_safe(html: &str) -> Result<(), TestCaseError> {
     let lower = html.to_ascii_lowercase();
@@ -92,14 +93,14 @@ fn arb_decimal_parts() -> impl Strategy<Value = (i8, u64, String)> {
     )
 }
 
-fn arb_nested_json_pairs() -> impl Strategy<Value = Vec<(String, Value)>> {
+fn arb_nested_json_map() -> impl Strategy<Value = BTreeMap<String, Value>> {
     let leaf = prop_oneof![
         Just(Value::Null),
         any::<bool>().prop_map(Value::Bool),
         (-10_000i64..=10_000i64).prop_map(|n| json!(n)),
         "[a-zA-Z0-9_.-]{0,12}".prop_map(Value::String),
     ];
-    proptest::collection::vec(("[a-z]{1,8}", leaf), 1..=8)
+    proptest::collection::btree_map("[a-z]{1,8}", leaf, 1..=8)
 }
 
 proptest! {
@@ -292,7 +293,7 @@ proptest! {
             proptest::collection::vec(any::<char>(), 1..=180)
                 .prop_map(|chars| Some(chars.into_iter().collect::<String>())),
         ],
-        pairs in arb_nested_json_pairs(),
+        pairs in arb_nested_json_map(),
     ) {
         let (calc, res) = synthetic_lc142_calc_and_result().map_err(TestCaseError::fail)?;
         let registro = preparar_registro_lc142(&PrepararRegistroLc142Input {
@@ -317,34 +318,96 @@ proptest! {
             .is_some_and(|s| !s.is_empty());
         prop_assert_eq!(registro.get("createdBy").is_some(), expect_actor);
 
-        // Invariância de `hash_ordenado` à permutação das chaves do objeto JSON.
-        let mut forward = Map::new();
-        let mut reversed = Map::new();
-        for (k, v) in &pairs {
-            forward.insert(k.clone(), v.clone());
-        }
-        for (k, v) in pairs.iter().rev() {
-            reversed.insert(k.clone(), v.clone());
-        }
-        let nested_a = json!({ "b": Value::Object(forward.clone()), "a": Value::Object(reversed.clone()) });
-        let nested_b = json!({ "a": Value::Object(forward), "b": Value::Object(reversed) });
-        prop_assert_eq!(hash_ordenado(&nested_a), hash_ordenado(&nested_b));
+        // I-1 (REV-QA-WAVE4): chaves garantidamente distintas serializadas em ordem direta
+        // e reversa; `json_ordenado` precisa ordenar lexicograficamente em saída compacta,
+        // `hash_ordenado` coincide entre ambas e diverge ao alterar um valor folha.
+        let ordered_keys: Vec<String> = pairs.keys().cloned().collect();
+        let fwd_entries: Vec<String> = pairs
+            .iter()
+            .map(|(k, v)| {
+                let ek = serde_json::to_string(k).expect("key json");
+                let ev = serde_json::to_string(v).expect("val json");
+                format!("{ek}:{ev}")
+            })
+            .collect();
+        let rev_entries: Vec<String> = pairs
+            .iter()
+            .rev()
+            .map(|(k, v)| {
+                let ek = serde_json::to_string(k).expect("key json");
+                let ev = serde_json::to_string(v).expect("val json");
+                format!("{ek}:{ev}")
+            })
+            .collect();
+        let expected_compact = format!("{{{}}}", fwd_entries.join(","));
+        let json_fwd: Value = serde_json::from_str(&expected_compact)
+            .map_err(|e| TestCaseError::fail(format!("parse fwd: {e}")))?;
+        let json_rev: Value = serde_json::from_str(&format!("{{{}}}", rev_entries.join(",")))
+            .map_err(|e| TestCaseError::fail(format!("parse rev: {e}")))?;
+        prop_assert_eq!(json_ordenado(&json_fwd), expected_compact.clone());
+        prop_assert_eq!(json_ordenado(&json_rev), expected_compact);
+        let hash_fwd = hash_ordenado(&json_fwd);
+        let hash_rev = hash_ordenado(&json_rev);
+        prop_assert_eq!(&hash_fwd, &hash_rev);
+
+        // Mutar um valor folha precisa mudar o hash ordenado.
+        let first_key = &ordered_keys[0];
+        let mut mutated = json_fwd.clone();
+        mutated[first_key] = if mutated[first_key] == json!("__alt__") {
+            json!("__alt2__")
+        } else {
+            json!("__alt__")
+        };
+        prop_assert_ne!(hash_ordenado(&mutated), hash_fwd);
     }
 }
 
 #[test]
 fn memorial_aborta_dentro_de_loops_acima_de_max_bytes_html() {
-    // I-2: com 120 competências, o HTML excede com folga o piso de 4096 bytes dentro do loop de tabela.
+    // B-2 / I-2: gera memorial previdenciário com correção INPC ativa (tabela real
+    // de 120 competências) e limite 8.192 B (acima do prefixo fixo de ~4.861 B).
     let (prev, fator) =
-        synthetic_prev_and_fator(120, "masculino").expect("prev/fator sintéticos 120m");
-    let opcoes = synthetic_memorial_opcoes("LIMITE", 4_096);
+        synthetic_prev_and_fator_corrigido(120, "masculino").expect("prev/fator corrigido 120m");
+    let opcoes = synthetic_memorial_opcoes("LIMITE", 8_192);
     let memorial = gerar_memorial_previdenciario(&prev, Some(&fator), &opcoes)
         .expect("memorial estruturado 120m");
-    let err = renderizar_memorial_html(&memorial, &opcoes)
-        .expect_err("render HTML deve abortar dentro do loop acima de 4096 bytes");
     assert!(
-        err.to_string().contains("4096"),
-        "mensagem inesperada: {err}"
+        memorial.total_linhas_originais >= 120,
+        "esperava tabela com >= 120 linhas reais, obteve {}",
+        memorial.total_linhas_originais
+    );
+
+    // Controle positivo: prefixo + cabeçalho + hero + KPIs + 1ª seção cabem em 8.192 B,
+    // provando que os erros abaixo ocorrem DENTRO dos loops de tabela/KPIs e não na linha 2129.
+    let mut compacto = memorial.clone();
+    compacto.secoes.truncate(1);
+    assert!(
+        renderizar_memorial_html(&compacto, &opcoes).is_ok(),
+        "memorial compacto deve caber em 8192 bytes"
+    );
+
+    let err_tabela = renderizar_memorial_html(&memorial, &opcoes)
+        .expect_err("render HTML deve abortar dentro do loop da tabela de 120 competências");
+    assert!(
+        err_tabela.to_string().contains("8192 bytes"),
+        "mensagem inesperada (tabela): {err_tabela}"
+    );
+
+    // Também cobre aborto dentro do loop de KPIs.
+    let mut com_kpis = compacto;
+    com_kpis.kpis = vec![
+        KpiMemorial {
+            rotulo: "KPI".to_string(),
+            valor: "\"".repeat(400),
+            tom: TomKpi::Neutro,
+        };
+        20
+    ];
+    let err_kpi = renderizar_memorial_html(&com_kpis, &opcoes)
+        .expect_err("render HTML deve abortar dentro do loop de KPIs");
+    assert!(
+        err_kpi.to_string().contains("8192 bytes"),
+        "mensagem inesperada (KPIs): {err_kpi}"
     );
 }
 
@@ -402,6 +465,16 @@ fn conferencia_indices_fronteira_9999_12_e_fator_zero_explicito() {
         .expect("fator zero não pode dividir por zero");
     assert_eq!(zero_res.fontes[0].status, "divergente");
     assert_eq!(zero_res.fontes[0].diferenca_percentual, None);
+
+    // S-1: tabela vazia na fronteira 9999-12..=9999-12 (exercita saída do loop no ramo de lacuna).
+    let vazia = json!({});
+    let lacunas_vazia = detectar_lacunas_competencia(&vazia, "9999-12", "9999-12", "ipca")
+        .expect("fronteira 9999-12 com tabela vazia");
+    assert_eq!(lacunas_vazia, vec!["9999-12".to_string()]);
+    let conf_vazia = conferir_indices_oficiais(&calculo, &vazia, &opcoes)
+        .expect("conferência 9999-12 com tabela vazia");
+    assert_eq!(conf_vazia.fontes[0].status, "sem-dado");
+    assert_eq!(conf_vazia.fontes[0].lacunas, vec!["9999-12".to_string()]);
 }
 
 #[test]

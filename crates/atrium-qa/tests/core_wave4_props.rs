@@ -81,6 +81,17 @@ proptest! {
             "history": [{ "action": format!("Ato {marker}"), "actor": format!("Ator {marker}") }]
         });
 
+        // Controle positivo (S-2): antes de ligar o sigilo, o marcador aparece no bloco.
+        let lines_plain =
+            build_task_context_lines(Some(&pub_obj), Some(&proc_obj), Some(&task_obj), limit);
+        let block_plain =
+            build_task_context_block(Some(&pub_obj), Some(&proc_obj), Some(&task_obj));
+        prop_assert!(!lines_plain.is_empty());
+        prop_assert!(
+            block_plain.contains(&marker),
+            "controle positivo falhou: marcador ausente antes do sigilo: {block_plain}"
+        );
+
         let target = match flag_on {
             0 => &mut pub_obj,
             1 => &mut proc_obj,
@@ -129,13 +140,18 @@ proptest! {
         let t_a1 = make_synthetic_task("ta-1", &cnj, "pa-1", "2026-03-01", "private", Some(owner_a), "ws-alpha", "2026-01-10T10:00:00.000Z");
         let t_a2 = make_synthetic_task("ta-2", &cnj, "pa-2", "2026-03-01", "private", Some(owner_a), "ws-alpha", "2026-01-11T10:00:00.000Z");
         let t_b1 = make_synthetic_task("tb-1", &cnj, "pb-1", "2026-03-01", "private", Some(owner_b), ws_b, "2026-01-10T10:00:00.000Z");
+        // B-1: isolamento cross-workspace independente com MESMO dono e MESMO CNJ (private e office).
+        let t_a_ws_beta = make_synthetic_task("ta-ws-beta", &cnj, "pa-ws-beta", "2026-03-01", "private", Some(owner_a), "ws-beta", "2026-01-10T10:00:00.000Z");
         let t_off = make_synthetic_task("toff-1", &cnj, "poff-1", "2026-03-01", "office", None, "ws-alpha", "2026-01-10T10:00:00.000Z");
+        let t_off_ws_beta = make_synthetic_task("toff-ws-beta", &cnj, "poff-ws-beta", "2026-03-01", "office", None, "ws-beta", "2026-01-10T10:00:00.000Z");
 
         prop_assert!(tasks_share_isolated_scope(&t_a1, None, &t_a2, None));
         prop_assert!(!tasks_share_isolated_scope(&t_a1, None, &t_b1, None));
+        prop_assert!(!tasks_share_isolated_scope(&t_a1, None, &t_a_ws_beta, None));
         prop_assert!(!tasks_share_isolated_scope(&t_a1, None, &t_off, None));
+        prop_assert!(!tasks_share_isolated_scope(&t_off, None, &t_off_ws_beta, None));
 
-        let mut tasks = vec![t_a1, t_a2, t_b1, t_off];
+        let mut tasks = vec![t_a1, t_a2, t_b1, t_a_ws_beta, t_off, t_off_ws_beta];
         if include_ownerless {
             tasks.push(make_synthetic_task("town-0", &cnj, "pown-0", "2026-03-01", "private", None, "ws-alpha", "2026-01-10T10:00:00.000Z"));
         }
@@ -151,24 +167,47 @@ proptest! {
         let pair_ids: BTreeSet<&str> = [plan.pairs[0].a_id.as_str(), plan.pairs[0].b_id.as_str()].into_iter().collect();
         prop_assert!(pair_ids.contains("ta-1") && pair_ids.contains("ta-2"));
 
-        // Absorção autônoma deve recusar par cruzado com "escopo-incompativel".
-        let cross_verdict = TaskDuplicateVerdict {
-            key: "ta-1|tb-1".to_string(),
-            a_id: "ta-1".to_string(),
-            b_id: "tb-1".to_string(),
-            verdict: "mesma".to_string(),
-            confidence: 0.99,
-            reason: "teste cruzado".to_string(),
-        };
-        let auto_plan = plan_task_auto_absorptions(&tasks, &[cross_verdict], 0.9, 5, None);
+        // Absorção autônoma deve recusar pares cruzados (dono distinto e workspace distinto) com "escopo-incompativel".
+        let cross_verdicts = vec![
+            TaskDuplicateVerdict {
+                key: "ta-1|tb-1".to_string(),
+                a_id: "ta-1".to_string(),
+                b_id: "tb-1".to_string(),
+                verdict: "mesma".to_string(),
+                confidence: 0.99,
+                reason: "teste cruzado dono".to_string(),
+            },
+            TaskDuplicateVerdict {
+                key: "ta-1|ta-ws-beta".to_string(),
+                a_id: "ta-1".to_string(),
+                b_id: "ta-ws-beta".to_string(),
+                verdict: "mesma".to_string(),
+                confidence: 0.99,
+                reason: "teste cruzado workspace private".to_string(),
+            },
+            TaskDuplicateVerdict {
+                key: "toff-1|toff-ws-beta".to_string(),
+                a_id: "toff-1".to_string(),
+                b_id: "toff-ws-beta".to_string(),
+                verdict: "mesma".to_string(),
+                confidence: 0.99,
+                reason: "teste cruzado workspace office".to_string(),
+            },
+        ];
+        let auto_plan = plan_task_auto_absorptions(&tasks, &cross_verdicts, 0.9, 5, None);
         prop_assert!(auto_plan.absorptions.is_empty());
-        prop_assert_eq!(auto_plan.kept[0].motivo.as_str(), "escopo-incompativel");
+        prop_assert_eq!(auto_plan.kept.len(), 3);
+        for kept in &auto_plan.kept {
+            prop_assert_eq!(kept.motivo.as_str(), "escopo-incompativel");
+        }
 
-        // Consolidação deve absorver APENAS ta-1 (mesmo dono/workspace) e recusar tb-1/toff-1/etc.
+        // Consolidação deve absorver APENAS ta-1 (mesmo dono/workspace) e recusar tb-1/ta-ws-beta/toff-*/etc.
         let pubs = vec![
             make_synthetic_publication("pa-1", &cnj, "2026-03-01", "private", Some(owner_a), "ws-alpha", "ta-1"),
             make_synthetic_publication("pa-2", &cnj, "2026-03-01", "private", Some(owner_a), "ws-alpha", "ta-2"),
             make_synthetic_publication("pb-1", &cnj, "2026-03-01", "private", Some(owner_b), ws_b, "tb-1"),
+            make_synthetic_publication("pa-ws-beta", &cnj, "2026-03-01", "private", Some(owner_a), "ws-beta", "ta-ws-beta"),
+            make_synthetic_publication("poff-ws-beta", &cnj, "2026-03-01", "office", None, "ws-beta", "toff-ws-beta"),
         ];
         let mut state = AppState {
             schema_version: 12,
@@ -178,7 +217,15 @@ proptest! {
             intimations: pubs,
             ..AppState::default()
         };
-        let losers = vec!["ta-1".to_string(), "tb-1".to_string(), "toff-1".to_string(), "town-0".to_string(), "tsup-1".to_string()];
+        let losers = vec![
+            "ta-1".to_string(),
+            "tb-1".to_string(),
+            "ta-ws-beta".to_string(),
+            "toff-1".to_string(),
+            "toff-ws-beta".to_string(),
+            "town-0".to_string(),
+            "tsup-1".to_string(),
+        ];
         let outcome = apply_task_group_consolidation(&mut state, "ta-2", &losers, "QA", "2026-01-15T12:00:00.000Z", "dup", "humana");
         prop_assert!(outcome.changed);
         prop_assert_eq!(&outcome.absorbed, &vec!["ta-1".to_string()]);
@@ -187,6 +234,16 @@ proptest! {
         prop_assert_eq!(audit.get("scope").and_then(Value::as_str), Some("private"));
         prop_assert_eq!(audit.get("privateOwnerUserId").and_then(Value::as_str), Some(owner_a));
         prop_assert_eq!(audit.get("workspaceId").and_then(Value::as_str), Some("ws-alpha"));
+
+        // S-2: vínculo da publicação no mesmo escopo foi reescrito; outros donos/workspaces intactos.
+        let pa1 = state.intimations.iter().find(|p| p.id == "pa-1").expect("pa-1");
+        let pb1 = state.intimations.iter().find(|p| p.id == "pb-1").expect("pb-1");
+        let pa_beta = state.intimations.iter().find(|p| p.id == "pa-ws-beta").expect("pa-ws-beta");
+        let poff_beta = state.intimations.iter().find(|p| p.id == "poff-ws-beta").expect("poff-ws-beta");
+        prop_assert_eq!(&pa1.linked_task_ids, &vec!["ta-2".to_string()]);
+        prop_assert_eq!(&pb1.linked_task_ids, &vec!["tb-1".to_string()]);
+        prop_assert_eq!(&pa_beta.linked_task_ids, &vec!["ta-ws-beta".to_string()]);
+        prop_assert_eq!(&poff_beta.linked_task_ids, &vec!["toff-ws-beta".to_string()]);
 
         // Desfazer restaura ta-1 ao fluxo ativo.
         let undo = undo_task_group_consolidation(&mut state, "ta-1", "QA", "2026-01-15T12:05:00.000Z");
@@ -251,6 +308,27 @@ proptest! {
         let list = resolve_member_id_list(&json!(["Alice Martins", "alice", "João Silva", "Ex Colaborador"]), &members, 5);
         prop_assert_eq!(list, vec!["u-alice".to_string()]);
         let _ = item_visible_to_member(Some(&members[0]), &[], &[text_a_copy(&tarefa)]);
+
+        // S-2: com > 20 membros ativos, `follower_user_ids` é cortado exatamente em MAX_TASK_FOLLOWERS (20).
+        let many_members: Vec<Value> = (0..25)
+            .map(|i| {
+                json!({
+                    "id": format!("u-m{i}"),
+                    "username": format!("m{i}"),
+                    "displayName": format!("Membro Sintético {i}"),
+                    "status": "active"
+                })
+            })
+            .collect();
+        let many_ids: Vec<String> = (0..25).map(|i| format!("u-m{i}")).collect();
+        let capped_task = json!({
+            "assigneeUserId": "u-m0",
+            "followerUserIds": many_ids,
+        });
+        let capped = resolve_task_assignees(&capped_task, &many_members);
+        prop_assert_eq!(capped.assignee_user_id.as_deref(), Some("u-m0"));
+        prop_assert_eq!(capped.follower_user_ids.len(), MAX_TASK_FOLLOWERS);
+        prop_assert!(!capped.follower_user_ids.contains(&"u-m0".to_string()));
     }
 }
 

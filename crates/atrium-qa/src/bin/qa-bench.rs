@@ -1007,10 +1007,14 @@ fn run() -> Result<(), String> {
         },
     )?);
 
-    let (mem_prev, mem_fator) = wave4_fixtures::synthetic_prev_and_fator(36, "feminino")?;
+    let (mem_prev, mem_fator) = wave4_fixtures::synthetic_prev_and_fator_corrigido(36, "feminino")?;
     let mem_opcoes = wave4_fixtures::synthetic_memorial_opcoes("Bench Sintético", 512_000);
     let mem_pre = gerar_memorial_previdenciario(&mem_prev, Some(&mem_fator), &mem_opcoes)
         .map_err(|e| format!("pré-validação memorial falhou: {e}"))?;
+    ensure(
+        mem_pre.total_linhas_originais >= 36,
+        "pré-validação memorial 36m precisa construir tabela de >= 36 linhas",
+    )?;
     let mem_html_pre = renderizar_memorial_html(&mem_pre, &mem_opcoes)
         .map_err(|e| format!("pré-validação HTML do memorial falhou: {e}"))?;
     ensure(
@@ -1041,18 +1045,31 @@ fn run() -> Result<(), String> {
         || conferir_indices_oficiais(&conf_calc, &conf_table, &conf_opts),
     )?);
 
-    let (dup_state, _dup_pubs) = wave4_fixtures::synthetic_duplicate_review_batch(4);
-    let dup_pre = plan_task_duplicate_candidate_pairs(&dup_state.tasks, None, None, 100);
+    let (dup_state, dup_pubs) = wave4_fixtures::synthetic_duplicate_review_batch(4);
+    let pub_by_id: std::collections::BTreeMap<&str, &Publicacao> =
+        dup_pubs.iter().map(|p| (p.id.as_str(), p)).collect();
+    let resolve_pub = |task: &atrium_core::entities::Tarefa| -> Option<&Publicacao> {
+        task.intimation_id
+            .as_deref()
+            .and_then(|id| pub_by_id.get(id).copied())
+    };
+    let dup_pre =
+        plan_task_duplicate_candidate_pairs(&dup_state.tasks, Some(&resolve_pub), None, 100);
     ensure(
-        dup_pre.pairs.len() >= 4,
-        "pré-validação duplicate_review precisa retornar pares isolados",
+        dup_pre.pairs.len() >= 5,
+        "pré-validação duplicate_review precisa retornar pares isolados dos 5 baldes",
     )?;
     results.push(measure_true(
         iterations,
         warmup,
         "core_task_duplicate_review_batch",
         || {
-            let plan = plan_task_duplicate_candidate_pairs(&dup_state.tasks, None, None, 100);
+            let plan = plan_task_duplicate_candidate_pairs(
+                &dup_state.tasks,
+                Some(&resolve_pub),
+                None,
+                100,
+            );
             !plan.pairs.is_empty()
         },
     )?);

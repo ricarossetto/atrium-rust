@@ -280,6 +280,7 @@ enum FuzzCase {
         url_safe: bool,
         percent_encode: bool,
         adversarial_uri: String,
+        adversarial_expect_rejection: bool,
         selected_index: usize,
     },
     CalculosMemorialXss {
@@ -691,11 +692,14 @@ fn next_case(rng: &mut DeterministicRng, iteration: u64) -> FuzzCase {
         },
         16 => {
             let count = 1 + rng.index(4);
+            let (adversarial_uri, adversarial_expect_rejection) =
+                wave4_fixtures::adversarial_otpauth_migration_uri(rng);
             FuzzCase::OtpauthMigration {
                 valid_entries: wave4_fixtures::synthetic_migration_entries(rng, count),
                 url_safe: rng.coin(),
                 percent_encode: rng.coin(),
-                adversarial_uri: wave4_fixtures::adversarial_otpauth_migration_uri(rng),
+                adversarial_uri,
+                adversarial_expect_rejection,
                 selected_index: rng.index(count),
             }
         }
@@ -703,7 +707,7 @@ fn next_case(rng: &mut DeterministicRng, iteration: u64) -> FuzzCase {
             xss_text: wave4_fixtures::adversarial_memorial_xss(rng),
             decimal_text: wave4_fixtures::adversarial_decimal_str(rng),
             sexo: ["masculino", "feminino"][rng.index(2)].to_string(),
-            max_bytes: if round == 0 { 4_096 } else { 256_000 },
+            max_bytes: if round == 0 { 8_192 } else { 256_000 },
             zero_factor: round == 0 || rng.coin(),
         },
         18 => FuzzCase::CoreTasksWave4 {
@@ -815,12 +819,14 @@ fn check_case(
             url_safe,
             percent_encode,
             adversarial_uri,
+            adversarial_expect_rejection,
             selected_index,
         } => check_otpauth_migration(
             valid_entries,
             *url_safe,
             *percent_encode,
             adversarial_uri,
+            *adversarial_expect_rejection,
             *selected_index,
             coverage,
         ),
@@ -2033,6 +2039,7 @@ fn check_otpauth_migration(
     url_safe: bool,
     percent_encode: bool,
     adversarial_uri: &str,
+    adversarial_expect_rejection: bool,
     selected_index: usize,
     coverage: &mut Coverage,
 ) -> Result<(), String> {
@@ -2077,10 +2084,12 @@ fn check_otpauth_migration(
     }
     coverage.migration_roundtrip_ok += 1;
 
-    // 2. Entrada adversarial/malformada: zero pânico, erro sanitizado.
+    // 2. Entrada adversarial/malformada: zero pânico, erro sanitizado e falha explícita
+    // caso um ramo sabidamente inválido/incompatível (0..=10) seja aceito como TOTP válido.
     match parse_otpauth_migration_payload(adversarial_uri) {
         Ok(adv_payload) => {
-            // Caso SHA256/8 dígitos (aceito no parse): deve falhar em to_totp_credential.
+            let mut any_rejected = false;
+            // Caso SHA256/SHA512/8 dígitos (aceito no parse): deve falhar em to_totp_credential.
             for item in adv_payload.entries() {
                 if !item.is_totp_compatible() {
                     if let Err(err) = item.to_totp_credential() {
@@ -2089,11 +2098,17 @@ fn check_otpauth_migration(
                         {
                             return Err("erro de incompatibilidade vazou segredo ou data=".into());
                         }
+                        any_rejected = true;
                         coverage.migration_rejected += 1;
                     } else {
                         return Err("entrada incompatível converteu para TotpCredential".into());
                     }
                 }
+            }
+            if adversarial_expect_rejection && !any_rejected {
+                return Err(
+                    "ramo adversarial de otpauth-migration foi aceito como TOTP compatível".into(),
+                );
             }
         }
         Err(err) => {
@@ -2114,8 +2129,8 @@ fn check_calculos_memorial_xss(
     zero_factor: bool,
     coverage: &mut Coverage,
 ) -> Result<(), String> {
-    // 1. Memorial HTML com payload hostil + verificação de CSP, tags reais e limite.
-    let (prev, fator) = wave4_fixtures::synthetic_prev_and_fator(24, sexo)?;
+    // 1. Memorial HTML com payload hostil + tabela real de 24 competências corrigidas (B-2).
+    let (prev, fator) = wave4_fixtures::synthetic_prev_and_fator_corrigido(24, sexo)?;
     let expected_alfa = if sexo == "feminino" { "0,26" } else { "0,31" };
     if fator.acrescimo_mulher_anos != 0.0 {
         return Err("acrescimo_mulher_anos precisa ser 0.0".into());
@@ -2123,6 +2138,12 @@ fn check_calculos_memorial_xss(
     let opcoes = wave4_fixtures::synthetic_memorial_opcoes(xss_text, max_bytes);
     let mem = gerar_memorial_previdenciario(&prev, Some(&fator), &opcoes)
         .map_err(|err| format!("memorial estruturado falhou: {err}"))?;
+    if mem.total_linhas_originais < 24 {
+        return Err(format!(
+            "memorial corrigido 24m sem tabela completa: {} linhas",
+            mem.total_linhas_originais
+        ));
+    }
     if let Some(fm) = &mem.fator_previdenciario {
         if fm.alfa != expected_alfa || fm.acrescimo_mulher_anos != "0,00" {
             return Err(format!(
@@ -2140,7 +2161,7 @@ fn check_calculos_memorial_xss(
     }
     match html_res {
         Ok(html) => {
-            if html.len() > max_bytes.clamp(4_096, 4 * 1024 * 1024) {
+            if html.len() > max_bytes.clamp(4_096, atrium_calculos::memorial::HARD_MAX_BYTES_HTML) {
                 return Err("HTML excedeu max_bytes_html".into());
             }
             let lower = html.to_ascii_lowercase();
@@ -2302,7 +2323,7 @@ fn check_core_tasks_wave4(
         return Err("task_context_brief sob sigilo omitiu SEGREDO_PLACEHOLDER".into());
     }
 
-    // 3. task_duplicate_review: isolamento privado/workspace + coerência de auditoria (B-2).
+    // 3. task_duplicate_review: isolamento privado, cross-workspace independente (B-1) e auditoria.
     let owner_a = if owner_a_is_alice { "u-alice" } else { "u-bob" };
     let owner_b = if owner_a_is_alice { "u-bob" } else { "u-alice" };
     let t_a1 = wave4_fixtures::make_synthetic_task(
@@ -2332,13 +2353,51 @@ fn check_core_tasks_wave4(
         "2026-03-01",
         "private",
         Some(owner_b),
+        "ws-alpha",
+        "2026-01-10T10:00:00.000Z",
+    );
+    let t_a_ws_beta = wave4_fixtures::make_synthetic_task(
+        "fa-ws-beta",
+        &cnj,
+        "fp-4",
+        "2026-03-01",
+        "private",
+        Some(owner_a),
+        "ws-beta",
+        "2026-01-10T10:00:00.000Z",
+    );
+    let t_off_alpha = wave4_fixtures::make_synthetic_task(
+        "foff-alpha",
+        &cnj,
+        "fp-5",
+        "2026-03-01",
+        "office",
+        None,
+        "ws-alpha",
+        "2026-01-10T10:00:00.000Z",
+    );
+    let t_off_beta = wave4_fixtures::make_synthetic_task(
+        "foff-beta",
+        &cnj,
+        "fp-6",
+        "2026-03-01",
+        "office",
+        None,
         "ws-beta",
         "2026-01-10T10:00:00.000Z",
     );
     if tasks_share_isolated_scope(&t_a1, None, &t_b1, None) {
-        return Err("tarefas de donos/workspaces diferentes compartilharam escopo".into());
+        return Err("tarefas de donos diferentes compartilharam escopo".into());
     }
-    let tasks = vec![t_a1, t_a2, t_b1];
+    if tasks_share_isolated_scope(&t_a1, None, &t_a_ws_beta, None) {
+        return Err(
+            "tarefas privadas do mesmo dono em workspaces distintos compartilharam escopo".into(),
+        );
+    }
+    if tasks_share_isolated_scope(&t_off_alpha, None, &t_off_beta, None) {
+        return Err("tarefas office em workspaces distintos compartilharam escopo".into());
+    }
+    let tasks = vec![t_a1, t_a2, t_b1, t_a_ws_beta, t_off_alpha, t_off_beta];
     let plan = plan_task_duplicate_candidate_pairs(&tasks, None, None, 10);
     if plan.pairs.len() != 1 {
         return Err(format!(
@@ -2356,14 +2415,20 @@ fn check_core_tasks_wave4(
     let outcome = apply_task_group_consolidation(
         &mut state,
         "fa-2",
-        &["fa-1".to_string(), "fb-1".to_string()],
+        &[
+            "fa-1".to_string(),
+            "fb-1".to_string(),
+            "fa-ws-beta".to_string(),
+            "foff-alpha".to_string(),
+            "foff-beta".to_string(),
+        ],
         "QA",
         wave2_fixtures::SYNTHETIC_NOW_ISO,
         "dup",
         "humana",
     );
     if outcome.absorbed != vec!["fa-1".to_string()] || outcome.audit_entries.len() != 1 {
-        return Err("consolidação não isolou fa-1/fb-1 corretamente".into());
+        return Err("consolidação não isolou fa-1 de outros donos/workspaces".into());
     }
     let audit = &outcome.audit_entries[0];
     if audit.get("scope").and_then(Value::as_str) != Some("private")

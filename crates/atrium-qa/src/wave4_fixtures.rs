@@ -8,7 +8,9 @@ use atrium_calculos::lc142::calculate_case;
 use atrium_calculos::memorial::{
     ContextoEscritorio, ContextoProcesso, MemorialLimites, MemorialOpcoes,
 };
-use atrium_calculos::previdenciario::{build_previdenciario_calculation, PrevidenciarioResult};
+use atrium_calculos::previdenciario::{
+    build_previdenciario_calculation, CompetenciaInput, PrevidenciarioResult,
+};
 use atrium_calculos::retorno::{fator_previdenciario, FatorPrevidenciarioResult};
 use atrium_core::entities::{Publicacao, Tarefa};
 use atrium_core::state::AppState;
@@ -185,33 +187,37 @@ pub fn synthetic_migration_entries(
 
 /// Gera payload protobuf adversarial contendo varints longos, wire types inválidos,
 /// campo 0, limites estourados, HOTP/MD5/SHA256/8 dígitos e controles em `data=`.
-pub fn adversarial_otpauth_migration_uri(rng: &mut DeterministicRng) -> String {
+///
+/// O booleano retornado indica `expect_rejection`: `true` para os ramos `0..=10`
+/// (que têm de falhar no parse ou em `to_totp_credential`) e `false` apenas para
+/// o ramo `11` de bytes aleatórios.
+pub fn adversarial_otpauth_migration_uri(rng: &mut DeterministicRng) -> (String, bool) {
     match rng.index(12) {
         0 => {
             // Varint com 11 bytes (continuação ligada em todos os 10 primeiros bytes).
             let mut raw = vec![0x10];
             raw.extend(std::iter::repeat_n(0x81u8, 10));
             raw.push(0x01);
-            encode_migration_uri(&raw, false, true)
+            (encode_migration_uri(&raw, false, true), true)
         }
         1 => {
             // Wire type inválido/deprecated (3, 4, 6 ou 7).
             let wire = [3u8, 4, 6, 7][rng.index(4)];
             let mut raw = Vec::new();
             pb_tag(&mut raw, 1, wire);
-            encode_migration_uri(&raw, false, true)
+            (encode_migration_uri(&raw, false, true), true)
         }
         2 => {
             // Campo 0 (proibido no protobuf).
             let mut raw = Vec::new();
             pb_tag(&mut raw, 0, 0);
             pb_varint(&mut raw, 1);
-            encode_migration_uri(&raw, false, true)
+            (encode_migration_uri(&raw, false, true), true)
         }
         3 => {
             // Payload acima de MAX_MIGRATION_PAYLOAD_BYTES.
             let raw = vec![0x10u8; MAX_MIGRATION_PAYLOAD_BYTES + 16];
-            encode_migration_uri(&raw, false, false)
+            (encode_migration_uri(&raw, false, false), true)
         }
         4 => {
             // Mais entradas que MAX_MIGRATION_ENTRIES.
@@ -227,7 +233,7 @@ pub fn adversarial_otpauth_migration_uri(rng: &mut DeterministicRng) -> String {
                 })
                 .collect();
             let raw = encode_migration_payload(&entries, 1, 1, 0, 1);
-            encode_migration_uri(&raw, true, false)
+            (encode_migration_uri(&raw, true, false), true)
         }
         5 => {
             // HOTP proibido.
@@ -241,7 +247,7 @@ pub fn adversarial_otpauth_migration_uri(rng: &mut DeterministicRng) -> String {
                 counter: Some(42),
             };
             let raw = encode_migration_payload(&[entry], 1, 1, 0, 7);
-            encode_migration_uri(&raw, false, true)
+            (encode_migration_uri(&raw, false, true), true)
         }
         6 => {
             // MD5 proibido.
@@ -255,7 +261,7 @@ pub fn adversarial_otpauth_migration_uri(rng: &mut DeterministicRng) -> String {
                 counter: None,
             };
             let raw = encode_migration_payload(&[entry], 1, 1, 0, 8);
-            encode_migration_uri(&raw, false, true)
+            (encode_migration_uri(&raw, false, true), true)
         }
         7 => {
             // SHA256, 8 dígitos ou SHA512+8 dígitos (aceito no parse, recusado em to_totp_credential).
@@ -274,12 +280,15 @@ pub fn adversarial_otpauth_migration_uri(rng: &mut DeterministicRng) -> String {
                 counter: None,
             };
             let raw = encode_migration_payload(&[entry], 1, 1, 0, 9);
-            encode_migration_uri(&raw, true, false)
+            (encode_migration_uri(&raw, true, false), true)
         }
         8 => {
             // Whitespace / controle em `data=`.
             let ws = ["%20", "%0A", "%09", "%00", " "][rng.index(5)];
-            format!("otpauth-migration://offline?data=AAAA{ws}BBBB")
+            (
+                format!("otpauth-migration://offline?data=AAAA{ws}BBBB"),
+                true,
+            )
         }
         9 => {
             // Segredo acima de MAX_MIGRATION_SECRET_BYTES.
@@ -293,18 +302,18 @@ pub fn adversarial_otpauth_migration_uri(rng: &mut DeterministicRng) -> String {
                 counter: None,
             };
             let raw = encode_migration_payload(&[entry], 1, 1, 0, 10);
-            encode_migration_uri(&raw, false, true)
+            (encode_migration_uri(&raw, false, true), true)
         }
         10 => {
             // Length-delimited truncado.
             let raw = vec![0x0a, 0x40, 0x0a, 0x10, 0x01, 0x02];
-            encode_migration_uri(&raw, false, true)
+            (encode_migration_uri(&raw, false, true), true)
         }
         _ => {
             // Bytes aleatórios empacotados como migration URI.
             let len = rng.index(96);
             let raw = rng.bytes(len);
-            encode_migration_uri(&raw, rng.coin(), rng.coin())
+            (encode_migration_uri(&raw, rng.coin(), rng.coin()), false)
         }
     }
 }
@@ -353,6 +362,42 @@ pub fn synthetic_prev_and_fator(
     input.sexo = Some(sexo.to_string());
     let prev = build_previdenciario_calculation(&input)
         .map_err(|e| format!("previdenciário sintético falhou: {e}"))?;
+    let fator = fator_previdenciario(sexo, 60.0, 360, Some("24.0"))
+        .map_err(|e| format!("fator previdenciário sintético falhou: {e}"))?;
+    Ok((prev, fator))
+}
+
+/// Monta par `(PrevidenciarioResult, FatorPrevidenciarioResult)` com correção
+/// monetária INPC ativa (`corrigir_salarios: Some(true)`), encerrando em
+/// `2024-12` (dentro da tabela embutida `INPC_MENSAL` para `months <= 132`),
+/// garantindo que `gerar_memorial_previdenciario` construa a tabela de salários
+/// corrigidos com exatamente `months` linhas.
+pub fn synthetic_prev_and_fator_corrigido(
+    months: usize,
+    sexo: &str,
+) -> Result<(PrevidenciarioResult, FatorPrevidenciarioResult), String> {
+    if months == 0 || months > 132 {
+        return Err("months para correção INPC deve estar em 1..=132".to_string());
+    }
+    let end_index = 2024 * 12 + 11; // 2024-12
+    let start_index = end_index + 1 - months;
+    let mut competencias = Vec::with_capacity(months);
+    for idx in 0..months {
+        let ym = start_index + idx;
+        let year = ym / 12;
+        let month = (ym % 12) + 1;
+        competencias.push(CompetenciaInput {
+            competencia: format!("{year:04}-{month:02}"),
+            salario: format!("{:.2}", 2500.0 + (idx as f64) * 25.0),
+        });
+    }
+    let mut input = synthetic_previdenciario_input(1);
+    input.sexo = Some(sexo.to_string());
+    input.competencias = competencias;
+    input.referencia_correcao = Some("2025-01".to_string());
+    input.corrigir_salarios = Some(true);
+    let prev = build_previdenciario_calculation(&input)
+        .map_err(|e| format!("previdenciário corrigido sintético falhou: {e}"))?;
     let fator = fator_previdenciario(sexo, 60.0, 360, Some("24.0"))
         .map_err(|e| format!("fator previdenciário sintético falhou: {e}"))?;
     Ok((prev, fator))
@@ -560,14 +605,15 @@ pub fn synthetic_duplicate_review_batch(pairs_per_bucket: usize) -> (AppState, V
         ..AppState::default()
     };
     let mut pubs = Vec::new();
-    let scopes: [(&str, Option<&str>, &str); 4] = [
+    let cnj = synthetic_cnj(700);
+    let scopes: [(&str, Option<&str>, &str); 5] = [
         ("office", None, "ws-alpha"),
         ("private", Some("u-alice"), "ws-alpha"),
         ("private", Some("u-bob"), "ws-alpha"),
         ("office", None, "ws-beta"),
+        ("private", Some("u-alice"), "ws-beta"),
     ];
     for (bucket_idx, (scope, owner, ws)) in scopes.iter().enumerate() {
-        let cnj = synthetic_cnj(700 + bucket_idx as u32);
         for item in 0..pairs_per_bucket {
             let id_a = format!("t-b{bucket_idx}-i{item}-a");
             let id_b = format!("t-b{bucket_idx}-i{item}-b");

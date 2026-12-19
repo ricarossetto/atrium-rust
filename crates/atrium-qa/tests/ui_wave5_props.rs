@@ -25,7 +25,8 @@ fn all_screens() -> Vec<Screen> {
 }
 
 fn arb_text() -> impl Strategy<Value = String> {
-    proptest::collection::vec(any::<char>(), 0..=80).prop_map(|chars| chars.into_iter().collect())
+    // S-3: inclui strings acima de 120 chars para acionar truncamento de stem em sanitize_memorial_filename.
+    proptest::collection::vec(any::<char>(), 0..=220).prop_map(|chars| chars.into_iter().collect())
 }
 
 fn arb_secret_marker(prefix: &'static str) -> impl Strategy<Value = String> {
@@ -243,4 +244,13 @@ proptest! {
         .to_string();
         prop_assert!(parse_credential_audit_response(&audit_false).is_err());
     }
+}
+
+#[test]
+fn sanitize_memorial_filename_trunca_stem_acima_de_120_chars() {
+    let long_input = format!("{}.html", "m".repeat(200));
+    let safe = sanitize_memorial_filename(&long_input);
+    assert!(safe.ends_with(".html"));
+    assert_eq!(safe.len(), 125); // 120 chars + ".html"
+    assert_eq!(sanitize_memorial_filename(&safe), safe);
 }
