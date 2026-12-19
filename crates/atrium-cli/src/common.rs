@@ -5,7 +5,9 @@
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
-use std::process::{Command, ExitCode};
+#[cfg(unix)]
+use std::process::Command;
+use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use atrium_security::{
