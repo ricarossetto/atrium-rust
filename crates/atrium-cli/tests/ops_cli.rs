@@ -1733,75 +1733,82 @@ fn symlinks_recusados_em_data_dir_backups_e_cofre_slug() {
     let _ = seed_full_data_dir(&real_dir, DEFAULT_WORKSPACE_ID, OLD_KEY_B64);
     symlink(&real_dir, &link_dir).expect("cria symlink data_dir");
 
-    // 1. --data-dir symlink é recusado com lock ativo no diretório real em todos os comandos
+    // 1. --data-dir symlink (sem barra, com barra final `/`, com `/.` e `//./`) é recusado com lock ativo no diretório real
     let _lock = WorkspaceLock::acquire(&real_dir).expect("segura lock real");
-    for args in [
-        vec![
-            "user",
-            "list",
-            "--data-dir",
-            link_dir.to_str().expect("utf8"),
-        ],
-        vec![
-            "user",
-            "unlock",
-            "--username",
-            "bob",
-            "--data-dir",
-            link_dir.to_str().expect("utf8"),
-        ],
-        vec![
-            "user",
-            "reset-mfa",
-            "--username",
-            "alice",
-            "--confirm",
-            "--data-dir",
-            link_dir.to_str().expect("utf8"),
-        ],
-        vec![
-            "judicial",
-            "queue",
-            "list",
-            "--data-dir",
-            link_dir.to_str().expect("utf8"),
-        ],
-        vec![
-            "judicial",
-            "queue",
-            "enqueue",
-            "--portal",
-            "djen",
-            "--data-dir",
-            link_dir.to_str().expect("utf8"),
-        ],
-        vec![
-            "judicial",
-            "credentials",
-            "list",
-            "--data-dir",
-            link_dir.to_str().expect("utf8"),
-        ],
-        vec![
-            "key",
-            "rotate",
-            "--data-dir",
-            link_dir.to_str().expect("utf8"),
-            "--new-key-env",
-            "NEXT_KEY_ENV",
-        ],
-    ] {
-        let out = clean_command()
-            .env("ATRIUM_ENCRYPTION_KEY", OLD_KEY_B64)
-            .env("NEXT_KEY_ENV", NEW_KEY_B64)
-            .args(&args)
-            .output()
-            .expect("executa com symlink data_dir");
-        assert!(
-            !out.status.success(),
-            "comando {args:?} aceitou --data-dir symlink!"
-        );
+    let link_base = link_dir.to_str().expect("utf8").to_string();
+    let link_variants = [
+        link_base.clone(),
+        format!("{link_base}/"),
+        format!("{link_base}/."),
+        format!("{link_base}//./"),
+    ];
+    for variant in &link_variants {
+        for args in [
+            vec!["user", "list", "--data-dir", variant.as_str()],
+            vec![
+                "user",
+                "unlock",
+                "--username",
+                "bob",
+                "--data-dir",
+                variant.as_str(),
+            ],
+            vec![
+                "user",
+                "reset-mfa",
+                "--username",
+                "alice",
+                "--confirm",
+                "--data-dir",
+                variant.as_str(),
+            ],
+            vec!["judicial", "queue", "list", "--data-dir", variant.as_str()],
+            vec![
+                "judicial",
+                "queue",
+                "enqueue",
+                "--portal",
+                "djen",
+                "--data-dir",
+                variant.as_str(),
+            ],
+            vec![
+                "judicial",
+                "credentials",
+                "list",
+                "--data-dir",
+                variant.as_str(),
+            ],
+            vec![
+                "key",
+                "rotate",
+                "--data-dir",
+                variant.as_str(),
+                "--new-key-env",
+                "NEXT_KEY_ENV",
+            ],
+        ] {
+            let out = clean_command()
+                .env("ATRIUM_ENCRYPTION_KEY", OLD_KEY_B64)
+                .env("NEXT_KEY_ENV", NEW_KEY_B64)
+                .args(&args)
+                .output()
+                .expect("executa com symlink data_dir");
+            assert!(
+                !out.status.success(),
+                "comando {args:?} aceitou --data-dir symlink ({variant})!"
+            );
+        }
     }
+    let env_slash = clean_command()
+        .env("ATRIUM_DATA_DIR", format!("{link_base}/"))
+        .args(["user", "unlock", "--username", "bob"])
+        .output()
+        .expect("unlock com ATRIUM_DATA_DIR symlink/");
+    assert!(
+        !env_slash.status.success(),
+        "ATRIUM_DATA_DIR symlink/ não deveria ter sido aceito!"
+    );
     drop(_lock);
 
     // 2. backups/ symlink impede escape e não altera diretório externo

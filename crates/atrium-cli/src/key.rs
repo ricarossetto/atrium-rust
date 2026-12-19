@@ -16,11 +16,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use atrium_security::{
-    constant_time_eq_str, decrypt_bytes, encrypt_bytes, open_credential_record,
-    reencrypt_credential_envelope, AesGcmPayload, EncryptionKey, JudicialCredentialEnvelope,
-    JudicialCredentialVault, LegacyTenantStateEnvelope, SecretBytes, SessionsSnapshotEnvelope,
-    StateEnvelope, ENVELOPE_ALGORITHM, MAX_ENVELOPE_BYTES, MAX_SNAPSHOT_BYTES,
-    SESSIONS_SNAPSHOT_SCHEMA,
+    constant_time_eq_str, decrypt_bytes, encrypt_bytes, lexical_absolute_path,
+    open_credential_record, reencrypt_credential_envelope, AesGcmPayload, EncryptionKey,
+    JudicialCredentialEnvelope, JudicialCredentialVault, LegacyTenantStateEnvelope, SecretBytes,
+    SessionsSnapshotEnvelope, StateEnvelope, ENVELOPE_ALGORITHM, MAX_ENVELOPE_BYTES,
+    MAX_SNAPSHOT_BYTES, SESSIONS_SNAPSHOT_SCHEMA,
 };
 use atrium_server::{default_data_dir, vault_file_path, APP_STATE_FILE_NAME, DEFAULT_WORKSPACE_ID};
 use atrium_storage::atomic::{
@@ -197,15 +197,18 @@ fn resolve_workspace_paths_any(data_dir: &Path, ws_id: &str) -> Result<Workspace
 fn verify_dirs_no_symlink(dirs: &[PathBuf]) -> Result<(), String> {
     let mut seen = BTreeSet::new();
     for dir in dirs {
-        if !seen.insert(dir.clone()) {
+        let normalized = lexical_absolute_path(dir);
+        if !seen.insert(normalized.clone()) {
             continue;
         }
-        check_dir_not_symlink_if_exists(dir, "diretório recusado por segurança").map_err(|_| {
-            format!(
-                "Diretório inválido ou link simbólico recusado: {}",
-                dir.display()
-            )
-        })?;
+        check_dir_not_symlink_if_exists(&normalized, "diretório recusado por segurança").map_err(
+            |_| {
+                format!(
+                    "Diretório inválido ou link simbólico recusado: {}",
+                    dir.display()
+                )
+            },
+        )?;
     }
     Ok(())
 }
@@ -907,9 +910,10 @@ fn validate_document_blob_workspace(
 }
 
 fn collect_document_blob_paths(documents_dir: &Path) -> Result<Vec<PathBuf>, String> {
-    check_dir_not_symlink_if_exists(documents_dir, "documents")
+    let normalized_dir = lexical_absolute_path(documents_dir);
+    check_dir_not_symlink_if_exists(&normalized_dir, "documents")
         .map_err(|error| format!("Diretório documents inválido: {error}"))?;
-    let entries = match fs::read_dir(documents_dir) {
+    let entries = match fs::read_dir(&normalized_dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(_) => {
@@ -1142,7 +1146,7 @@ fn artifact_to_json(plan: &PlannedArtifact, status: &str) -> Value {
 }
 
 fn run_rotate(args: KeyRotateArgs) -> ExitCode {
-    let data_dir = args.data_dir.clone().unwrap_or_else(default_data_dir);
+    let data_dir = lexical_absolute_path(args.data_dir.as_deref().unwrap_or(&default_data_dir()));
     let old_key_bytes = match require_key_bytes_from_env("rotacionar a chave de criptografia") {
         Ok(bytes) => bytes,
         Err(code) => return code,

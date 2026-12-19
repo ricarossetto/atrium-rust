@@ -9,8 +9,8 @@ use std::process::{Command, ExitCode};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use atrium_security::{
-    base64_decode, base64url_decode, constant_time_eq, EncryptionKey, SecretBytes, SecretString,
-    SecurityError,
+    base64_decode, base64url_decode, constant_time_eq, lexical_absolute_path, EncryptionKey,
+    SecretBytes, SecretString, SecurityError,
 };
 use atrium_storage::atomic::check_dir_not_symlink_if_exists;
 use atrium_storage::WorkspaceLock;
@@ -102,7 +102,8 @@ pub(crate) fn secret_bytes_equal(left: &SecretBytes, right: &SecretBytes) -> boo
 /// não-diretório, impedindo bypass de `WorkspaceLock` por hash lexical e
 /// redirecionamento de leituras/gravações.
 pub(crate) fn reject_data_dir_symlink(data_dir: &Path) -> Result<(), ExitCode> {
-    check_dir_not_symlink_if_exists(data_dir, "data_dir").map_err(|_| {
+    let normalized = lexical_absolute_path(data_dir);
+    check_dir_not_symlink_if_exists(&normalized, "data_dir").map_err(|_| {
         eprintln!(
             "[falha] Diretório de dados inválido (link simbólico ou não-diretório recusado): {}",
             data_dir.display()
@@ -112,28 +113,30 @@ pub(crate) fn reject_data_dir_symlink(data_dir: &Path) -> Result<(), ExitCode> {
 }
 
 pub(crate) fn acquire_lock_creating(data_dir: &Path) -> Result<WorkspaceLock, ExitCode> {
-    reject_data_dir_symlink(data_dir)?;
-    if let Err(error) = fs::create_dir_all(data_dir) {
+    let normalized = lexical_absolute_path(data_dir);
+    reject_data_dir_symlink(&normalized)?;
+    if let Err(error) = fs::create_dir_all(&normalized) {
         eprintln!("[falha] Não foi possível criar o diretório de dados: {error}");
         return Err(ExitCode::from(1));
     }
-    reject_data_dir_symlink(data_dir)?;
+    reject_data_dir_symlink(&normalized)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Err(error) = fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700)) {
+        if let Err(error) = fs::set_permissions(&normalized, fs::Permissions::from_mode(0o700)) {
             eprintln!(
                 "[falha] Não foi possível ajustar permissão 0700 no diretório de dados: {error}"
             );
             return Err(ExitCode::from(1));
         }
     }
-    acquire_workspace_lock(data_dir)
+    acquire_workspace_lock(&normalized)
 }
 
 pub(crate) fn acquire_lock_existing(data_dir: &Path) -> Result<WorkspaceLock, ExitCode> {
-    reject_data_dir_symlink(data_dir)?;
-    match fs::symlink_metadata(data_dir) {
+    let normalized = lexical_absolute_path(data_dir);
+    reject_data_dir_symlink(&normalized)?;
+    match fs::symlink_metadata(&normalized) {
         Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
             eprintln!(
                 "[falha] Diretório de dados inválido (link simbólico ou não-diretório recusado): {}",
@@ -157,7 +160,7 @@ pub(crate) fn acquire_lock_existing(data_dir: &Path) -> Result<WorkspaceLock, Ex
             return Err(ExitCode::from(1));
         }
     }
-    acquire_workspace_lock(data_dir)
+    acquire_workspace_lock(&normalized)
 }
 
 fn acquire_workspace_lock(data_dir: &Path) -> Result<WorkspaceLock, ExitCode> {
