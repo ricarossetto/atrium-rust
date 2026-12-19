@@ -33,7 +33,8 @@ pronto e o que pertence a outras camadas.
 | RBAC | `rbac` | Pronto: 26 permissões, 9 papéis de fábrica, papéis próprios por workspace, titularidade, escalonamento, Secretaria legada |
 | Throttle persistente | `throttle` | Pronto: 3 barreiras, backoff progressivo, hidratação/serialização e leitura/escrita de `security.json` |
 | Lock de instância | `instance_lock` | Pronto: caminho por hash do data dir, exclusivo, takeover, PID órfão, liberação segura por PID/token; riscos operacionais documentados |
-| Credenciais judiciais | `judicial_credentials` | Pronto: modelo A1/PFX + senha + OAB/UF + TOTP/otpauth, envelope AES-256-GCM vinculado a schema/workspace, cofre por workspace, rotação por re-encrypt, QR SVG puro, redação de segredos |
+| Credenciais judiciais | `judicial_credentials` | Pronto: modelo A1/PFX + senha + OAB/UF + TOTP/otpauth/otpauth-migration, envelope AES-256-GCM vinculado a schema/workspace, cofre por workspace, rotação por re-encrypt, QR SVG puro, redação de segredos |
+| Migração Google Authenticator | `otpauth_migration` | Pronto: decodificador pure-Rust do protobuf `MigrationPayload` (`otpauth-migration://offline?data=...`), sem novas dependências, limites anti-DoS, `Zeroizing` e redação completa |
 | Tokens com domínio (interno) | `domain_token` | Pronto (privado ao crate): HMAC-SHA256 com prefixo de domínio `<domínio>.<base64url(JSON)>.<base64url(MAC)>`, segredo ≥ 32 B, teto de tamanho, comparação em tempo constante e `Zeroizing` |
 | MFA de conta | `mfa` | Pronto (primitiva; HTTP pendente): ativação/rotação (`begin_mfa_enroll`, `rotate_mfa_totp`, `confirm_mfa_enroll`), desativação, regeneração de códigos e verificação de segundo fator |
 | Provas de step-up | `step_up` | Pronto (primitiva; HTTP pendente): 5 escopos (`vault:write`, `account:mfa`, `account:password`, `office:ownership`, `backup:restore`), emissão/verificação/consumo com `StepUpReplayCache` limitado e `hydrate` validado |
@@ -699,11 +700,30 @@ real é embutido no crate: testes usam apenas PFX/senhas/segredos sintéticos.
   `TotpReplayGuard::verify_and_consume` (anti-replay monotônico). Testes
   cobrem o vetor RFC 6238 (`287082` em 59 s) e o parser/builder.
 - `parse_totp_qr_payload`/`TotpCredential::from_qr_payload` aceitam payload
-  colado de QR: URI `otpauth://totp/...` ou segredo base32 direto (sem URI
-  associada). `otpauth-migration://` (formato protobuf do Google
-  Authenticator, detectado sem diferenciar maiúsculas/minúsculas) retorna erro
-  tipado e fica fora do escopo; a UI pode orientar
-  exportação como URI otpauth padrão.
+  colado de QR: URI `otpauth://totp/...`, URI
+  `otpauth-migration://offline?data=...` (formato protobuf `MigrationPayload`
+  do Google Authenticator, detectado sem diferenciar maiúsculas/minúsculas; se
+  houver exatamente 1 conta `TOTP` compatível com `SHA1`/6 dígitos, extrai o
+  segredo em `SecretString` e a URI `otpauth://totp/...` normalizada; com
+  múltiplas contas ou parâmetros incompatíveis, falha fechado com erro
+  `InvalidCredential` sem ecoar segredos nem `data=`) ou segredo base32 direto
+  (sem URI associada).
+- Para fluxos com múltiplas contas no QR de exportação, use o módulo
+  `otpauth_migration`: `parse_otpauth_migration_payload(uri)` (retorna
+  `MigrationPayload` com `version`, `batch_size`, `batch_index`, `batch_id` e
+  `entries`), `parse_otpauth_migration_uri(uri) -> Result<Vec<MigrationOtpEntry>>`,
+  `select_migration_entry_by_index(entries, index)`,
+  `select_migration_entry_by_issuer(entries, issuer)` e os métodos
+  `MigrationOtpEntry::masked_name`/`masked_label`/`is_totp_compatible`/
+  `to_totp_uri`/`to_totp_credential`. Limites: `MAX_MIGRATION_URI_BYTES` (8192),
+  `MAX_MIGRATION_PAYLOAD_BYTES` (6144), `MAX_MIGRATION_ENTRIES` (32),
+  `MAX_MIGRATION_UNKNOWN_FIELDS` (64) e segredo de 5 a 80 bytes
+  (`MIN_MIGRATION_SECRET_BYTES..=MAX_MIGRATION_SECRET_BYTES`). Rejeita
+  fail-closed: `MD5`, algoritmos/dígitos desconhecidos, `HOTP`,
+  `OTP_TYPE_UNSPECIFIED`, wire types 3/4/6/7, varint truncado ou >10 bytes e
+  overflow em campos length-delimited; `SHA256`, `SHA512` e 8 dígitos são
+  recusados na conversão para `TotpCredential`/`TotpUri`. `Debug`, `Display` e
+  `Serialize` sempre redigem o segredo e mascaram o nome da conta.
 - QR SVG é puro Rust (`qrcode` com `std`+`svg`, sem C, nível de correção M,
   SVG inline com dimensão mínima de 240 px e zona silenciosa — o múltiplo de
   módulo pode resultar em ~240–265 px conforme o payload). A **decodificação**
@@ -746,8 +766,9 @@ real é embutido no crate: testes usam apenas PFX/senhas/segredos sintéticos.
 - O crate não valida cadeia/ICP-Brasil, vigência real ou assinatura do PFX
   (isso é do sandbox A1/servidor, como em `a1-sandbox.mjs`); `metadata` é
   informado pelo chamador e deve ser preenchido só com dados mascarados.
-- Não há decodificação de imagem QR nem suporte a `otpauth-migration://`;
-  ambas ficam na UI/servidor/missão futura.
+- Não há decodificação de imagem QR; ela fica na UI/servidor. O módulo
+  `otpauth_migration` decodifica `otpauth-migration://offline?data=...` em
+  pure-Rust (seleção interativa de múltiplas contas fica na UI/CLI/servidor).
 - O cofre novo usa envelope próprio (`schema` + `workspaceId`); a migração do
   `judicial-integrations.json` legado do Senda (`version: 2`) é manual e fica
   no servidor/storage (que pode abrir o legado com `VersionedEnvelope` e
@@ -999,12 +1020,12 @@ mutações no storage.
   omitidos por `Session`/`TrustedDevice`, ver seção 9) e conversão de
   `TrustedDevice.createdAt` para ISO; enquanto isso, o storage/servidor deve
   recompor os campos ao persistir.
-- Cofre judicial: rotas HTTP/CLI, validação pure-Rust do PFX e metadados
-  mascarados já estão implementados em `atrium-server`/`atrium-cli`/
-  `atrium-judicial`; permanecem fora deste crate decodificação de imagem QR
-  (UI), subcomando HTTP/CLI de rotação de chave, fluxo de
-  `otpauth-migration://` e migração do arquivo legado do Senda para o envelope
-  `judicial_credentials`.
+- Cofre judicial: rotas HTTP/CLI, validação pure-Rust do PFX, metadados
+  mascarados e decodificador `otpauth-migration://` (em `atrium-security`) já
+  estão implementados; permanecem fora deste crate decodificação de imagem QR
+  (UI), fluxo de seleção de múltiplas contas `otpauth-migration://` na
+  UI/CLI/servidor, subcomando HTTP/CLI de rotação de chave e migração do
+  arquivo legado do Senda para o envelope `judicial_credentials`.
 - Risco residual do RNG: `random_bytes` usa `OsRng::fill_bytes` (a biblioteca
   `rand 0.8` pode entrar em pânico se o RNG do SO falhar); as funções de
   criptografia são fallíveis (`Result`), mas a geração síncrona de tokens/

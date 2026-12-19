@@ -7,7 +7,7 @@
 //! TOTP RFC 6238 anti-replay, códigos de recuperação, RBAC do escritório,
 //! throttle de autenticação persistido em `security.json`, lock de instância
 //! única por diretório de dados, cofre de credenciais judiciais por workspace
-//! (A1/PFX, OAB/UF, TOTP/otpauth/QR, sem vazamento de segredos), ciclo de vida
+//! (A1/PFX, OAB/UF, TOTP/otpauth/otpauth-migration/QR, sem vazamento de segredos), ciclo de vida
 //! de MFA da conta, provas de step-up por escopo, gestão de contas (troca e
 //! redefinição de senha, convites, aprovação, papéis e transferência de
 //! titularidade) e snapshot cifrado persistente de sessões/dispositivos.
@@ -49,6 +49,7 @@ pub mod error;
 pub mod instance_lock;
 pub mod judicial_credentials;
 pub mod mfa;
+pub mod otpauth_migration;
 pub mod password;
 pub mod rbac;
 pub mod recovery;
@@ -109,6 +110,13 @@ pub use mfa::{
     verify_mfa_second_factor, MfaActivationResult, MfaConfig, MfaEnrollChallenge, MfaEnrollPurpose,
     MfaSecondFactor, PendingMfaEnroll, PublicMfaStatus, DEFAULT_MFA_ISSUER, MAX_MFA_TOKEN_BYTES,
     MFA_ENROLL_TTL_MS, MFA_MAX_VERIFY_ATTEMPTS, MFA_TOKEN_DOMAIN,
+};
+pub use otpauth_migration::{
+    parse_otpauth_migration_payload, parse_otpauth_migration_uri, select_migration_entry_by_index,
+    select_migration_entry_by_issuer, MigrationAlgorithm, MigrationDigitCount, MigrationOtpEntry,
+    MigrationOtpType, MigrationPayload, MAX_MIGRATION_ENTRIES, MAX_MIGRATION_PAYLOAD_BYTES,
+    MAX_MIGRATION_SECRET_BYTES, MAX_MIGRATION_UNKNOWN_FIELDS, MAX_MIGRATION_URI_BYTES,
+    MIN_MIGRATION_SECRET_BYTES,
 };
 pub use password::{
     derive_key_scrypt, derive_workspace_key, generate_salt_base64, hash_password,

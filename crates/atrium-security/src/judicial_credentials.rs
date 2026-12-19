@@ -24,7 +24,8 @@
 //! do servidor/portal); valida presença, limite de tamanho, formato dos campos
 //! e integridade do cofre. A decodificação de imagem de QR Code fica na
 //! UI/servidor: aqui há geração de SVG puro em Rust e aceitação do payload
-//! colado (`otpauth://...` ou base32 direto).
+//! colado (`otpauth://...`, `otpauth-migration://offline?data=...` com uma
+//! única conta TOTP compatível, ou base32 direto).
 //!
 //! Integração: prefira selar o cofre/registro e entregar os bytes JSON ao
 //! `atrium-storage` (escrita atômica 0600 + fsync + rename). Os helpers
@@ -37,6 +38,7 @@ use crate::crypto::{
 };
 use crate::encoding::{base32_decode, base64_decode, base64_encode, hex_lower};
 use crate::error::{Result, SecurityError};
+use crate::otpauth_migration::{parse_single_migration_totp_credential, MAX_MIGRATION_URI_BYTES};
 use crate::tokens::{constant_time_eq, constant_time_eq_str, random_bytes, random_token_base64url};
 use crate::totp::{generate_totp, totp_counter_at, TotpReplayGuard, TOTP_DIGITS, TOTP_STEP_SECS};
 use qrcode::render::svg;
@@ -113,6 +115,11 @@ impl SecretString {
     /// Cria um segredo a partir de um texto (o texto original é movido).
     pub fn new(value: impl Into<String>) -> Self {
         Self(Zeroizing::new(value.into()))
+    }
+
+    /// Constrói a partir de um buffer já protegido por `Zeroizing`.
+    pub(crate) fn from_zeroizing(value: Zeroizing<String>) -> Self {
+        Self(value)
     }
 
     /// Expõe o conteúdo apenas no ponto de uso autorizado (servidor/portal).
@@ -434,12 +441,12 @@ fn validate_certificate_password(password: &str) -> Result<()> {
     Ok(())
 }
 
-fn normalize_totp_secret(secret: &str) -> Result<String> {
+pub(crate) fn normalize_totp_secret(secret: &str) -> Result<String> {
     let trimmed = secret.trim();
     if trimmed.len() > MAX_TOTP_SECRET_CHARS * 4 {
         return Err(invalid("Segredo TOTP excede o limite de tamanho."));
     }
-    let mut normalized = String::with_capacity(trimmed.len());
+    let mut normalized = Zeroizing::new(String::with_capacity(trimmed.len()));
     for character in trimmed.chars() {
         if character.is_whitespace() || character == '-' {
             continue;
@@ -457,13 +464,14 @@ fn normalize_totp_secret(secret: &str) -> Result<String> {
     {
         return Err(invalid("Segredo TOTP deve estar em base32 válido."));
     }
-    if base32_decode(&normalized).is_empty() {
+    let decoded = Zeroizing::new(base32_decode(&normalized));
+    if decoded.is_empty() {
         return Err(invalid("Segredo TOTP inválido."));
     }
-    Ok(normalized)
+    Ok(std::mem::take(&mut *normalized))
 }
 
-fn normalize_issuer(issuer: &str) -> Result<String> {
+pub(crate) fn normalize_issuer(issuer: &str) -> Result<String> {
     let trimmed = issuer.trim();
     if trimmed.is_empty()
         || trimmed.chars().count() > MAX_LABEL_CHARS
@@ -475,7 +483,7 @@ fn normalize_issuer(issuer: &str) -> Result<String> {
     Ok(trimmed.to_owned())
 }
 
-fn normalize_account(account: &str) -> Result<String> {
+pub(crate) fn normalize_account(account: &str) -> Result<String> {
     let trimmed = account.trim();
     if trimmed.is_empty()
         || trimmed.chars().count() > MAX_LABEL_CHARS * 2
@@ -486,7 +494,7 @@ fn normalize_account(account: &str) -> Result<String> {
     Ok(trimmed.to_owned())
 }
 
-fn percent_decode(input: &str) -> Result<String> {
+pub(crate) fn percent_decode_bytes(input: &str) -> Result<Zeroizing<Vec<u8>>> {
     fn hex_value(byte: u8) -> Option<u8> {
         match byte {
             b'0'..=b'9' => Some(byte - b'0'),
@@ -496,7 +504,7 @@ fn percent_decode(input: &str) -> Result<String> {
         }
     }
     let bytes = input.as_bytes();
-    let mut output = Vec::with_capacity(bytes.len());
+    let mut output = Zeroizing::new(Vec::with_capacity(bytes.len()));
     let mut index = 0usize;
     while index < bytes.len() {
         if bytes[index] == b'%' {
@@ -514,7 +522,16 @@ fn percent_decode(input: &str) -> Result<String> {
             index += 1;
         }
     }
-    String::from_utf8(output).map_err(|_| invalid("URI otpauth com UTF-8 inválido."))
+    Ok(output)
+}
+
+fn percent_decode(input: &str) -> Result<String> {
+    let mut bytes = percent_decode_bytes(input)?;
+    String::from_utf8(std::mem::take(&mut *bytes)).map_err(|err| {
+        let mut raw = err.into_bytes();
+        raw.zeroize();
+        invalid("URI otpauth com UTF-8 inválido.")
+    })
 }
 
 fn percent_encode(input: &str) -> String {
@@ -702,6 +719,20 @@ impl TotpUri {
         })
     }
 
+    /// Constrói a partir de partes já validadas (uso interno do decodificador
+    /// de migração).
+    pub(crate) fn from_parts(
+        issuer: Option<String>,
+        account: String,
+        secret: SecretString,
+    ) -> Self {
+        Self {
+            issuer,
+            account,
+            secret,
+        }
+    }
+
     /// Emissor opcional (presente na URI ou derivado do rótulo).
     pub fn issuer(&self) -> Option<&str> {
         self.issuer.as_deref()
@@ -812,22 +843,42 @@ impl TotpCredential {
         })
     }
 
-    /// Aceita payload colado de QR Code: URI `otpauth://totp/...` ou segredo
-    /// base32 direto. `otpauth-migration://` não é suportado (erro tipado).
+    /// Constrói a partir de segredo e URI já validados (uso interno do
+    /// decodificador de migração).
+    pub(crate) fn from_parts(secret: SecretString, otpauth_uri: Option<SecretString>) -> Self {
+        Self {
+            secret,
+            otpauth_uri,
+        }
+    }
+
+    /// Aceita payload colado de QR Code: URI `otpauth://totp/...`, URI
+    /// `otpauth-migration://offline?data=...` (apenas com exatamente 1 conta
+    /// TOTP `SHA1`/6 dígitos; múltiplas contas exigem seleção explícita via
+    /// [`crate::parse_otpauth_migration_uri`]) ou segredo base32 direto.
     pub fn from_qr_payload(payload: &str) -> Result<Self> {
         let text = payload.trim();
         if text.is_empty() {
             return Err(invalid("Payload de QR Code vazio."));
         }
-        if text.len() > MAX_QR_PAYLOAD_BYTES {
+        let is_migration = starts_with_ignore_ascii_case(text, "otpauth-migration://");
+        let max_len = if is_migration {
+            MAX_MIGRATION_URI_BYTES
+        } else {
+            MAX_QR_PAYLOAD_BYTES
+        };
+        if text.len() > max_len {
             return Err(invalid("Payload de QR Code excede o limite de tamanho."));
         }
         if text.chars().any(char::is_control) {
             return Err(invalid("Payload de QR Code contém caracteres de controle."));
         }
+        if is_migration {
+            return parse_single_migration_totp_credential(text);
+        }
         if contains_ignore_ascii_case(text, "otpauth-migration:") {
             return Err(invalid(
-                "Payload de migração otpauth-migration não é suportado; use uma URI otpauth://totp/.",
+                "URI de migração otpauth-migration inválida; use otpauth-migration://offline?data=...",
             ));
         }
         if starts_with_ignore_ascii_case(text, "otpauth://") {
@@ -941,7 +992,7 @@ impl Serialize for TotpCredential {
     }
 }
 
-fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
+pub(crate) fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
     text.get(..prefix.len())
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
@@ -955,7 +1006,7 @@ fn contains_ignore_ascii_case(text: &str, needle: &str) -> bool {
         .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
-fn build_otpauth_uri_parts(
+pub(crate) fn build_otpauth_uri_parts(
     issuer: Option<&str>,
     account: &str,
     secret_base32: &str,
@@ -965,22 +1016,54 @@ fn build_otpauth_uri_parts(
         Some(value) => Some(normalize_issuer(value)?),
         None => None,
     };
+    if issuer.is_none() && account.contains(':') {
+        return Err(invalid("Rótulo da URI otpauth inválido."));
+    }
     let normalized_secret = Zeroizing::new(normalize_totp_secret(secret_base32)?);
     let label = match &issuer {
         Some(value) => format!("{value}:{account}"),
         None => account,
     };
-    let mut uri = Zeroizing::new(format!(
-        "otpauth://totp/{}?secret={}",
-        percent_encode(&label),
-        normalized_secret.as_str()
-    ));
-    if let Some(issuer) = issuer {
-        uri.push_str("&issuer=");
-        uri.push_str(&percent_encode(&issuer));
+    if label.chars().count() > MAX_LABEL_CHARS * 2 {
+        return Err(invalid("Rótulo da URI otpauth inválido."));
     }
-    uri.push_str("&algorithm=SHA1&digits=6&period=30");
-    Ok(uri.to_string())
+    let encoded_label = percent_encode(&label);
+    let encoded_issuer = issuer.as_deref().map(percent_encode);
+    const PREFIX: &str = "otpauth://totp/";
+    const SECRET_PARAM: &str = "?secret=";
+    const ISSUER_PARAM: &str = "&issuer=";
+    const SUFFIX: &str = "&algorithm=SHA1&digits=6&period=30";
+    let capacity = PREFIX
+        .len()
+        .checked_add(encoded_label.len())
+        .and_then(|n| n.checked_add(SECRET_PARAM.len()))
+        .and_then(|n| n.checked_add(normalized_secret.len()))
+        .and_then(|n| {
+            n.checked_add(
+                encoded_issuer
+                    .as_deref()
+                    .map_or(0, |value| ISSUER_PARAM.len() + value.len()),
+            )
+        })
+        .and_then(|n| n.checked_add(SUFFIX.len()))
+        .ok_or_else(|| invalid("URI otpauth excede o limite de tamanho."))?;
+    if capacity > MAX_OTPAUTH_URI_BYTES {
+        return Err(invalid("URI otpauth excede o limite de tamanho."));
+    }
+    let mut uri = Zeroizing::new(String::with_capacity(capacity));
+    uri.push_str(PREFIX);
+    uri.push_str(&encoded_label);
+    uri.push_str(SECRET_PARAM);
+    uri.push_str(normalized_secret.as_str());
+    if let Some(encoded_issuer) = encoded_issuer {
+        uri.push_str(ISSUER_PARAM);
+        uri.push_str(&encoded_issuer);
+    }
+    uri.push_str(SUFFIX);
+    if uri.len() > MAX_OTPAUTH_URI_BYTES {
+        return Err(invalid("URI otpauth excede o limite de tamanho."));
+    }
+    Ok(std::mem::take(&mut *uri))
 }
 
 /// Constrói `otpauth://totp/...` com os padrões do ATRIUM (SHA1, 6 dígitos,

@@ -781,7 +781,7 @@ fn totp_uri_builder_parser_e_qr() {
         RFC_SECRET_BASE32
     );
 
-    // Payload de QR colado: URI, base32 direto; migração não suportada.
+    // Payload de QR colado: URI, base32 direto e migração inválida (campo protobuf 0).
     let from_uri = parse_totp_qr_payload(&uri).unwrap();
     assert_eq!(from_uri.secret_base32(), RFC_SECRET_BASE32);
     assert!(from_uri.otpauth_uri().is_some());
