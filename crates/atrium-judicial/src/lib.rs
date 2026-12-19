@@ -9,8 +9,11 @@
 //! Os helpers de mascaramento local de sigilo ficam em [`secrecy`] e devem ser
 //! substituídos pela autoridade de privacidade do `atrium-core` na integração.
 
+#![forbid(unsafe_code)]
+
 pub mod a1;
 pub mod cnj;
+pub mod collector_runner;
 pub mod datajud;
 pub mod dates;
 pub mod djen;
@@ -22,6 +25,7 @@ pub mod http;
 pub mod identities;
 pub mod pje;
 pub mod secrecy;
+pub mod sidecar;
 pub mod text;
 
 /// Nome lógico do crate, usado em diagnósticos e na rota `/api/version`.

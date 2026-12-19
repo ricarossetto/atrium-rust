@@ -2770,7 +2770,7 @@ fn decode_percent_once_latin1(valor: &str) -> String {
     decoded
 }
 
-fn decode_percent_repeated(valor: &str) -> String {
+pub(crate) fn decode_percent_repeated(valor: &str) -> String {
     let mut current = valor.to_string();
     for _ in 0..3 {
         let next = decode_percent_once_latin1(&current);
@@ -2802,7 +2802,7 @@ fn normalize_plain_text(valor: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn normalize_action_text(valor: &str) -> String {
+pub(crate) fn normalize_action_text(valor: &str) -> String {
     normalize_plain_text(&decode_percent_repeated(valor))
 }
 
@@ -3084,8 +3084,12 @@ fn validate_diagnostic_url(
     {
         return Ok(parts);
     }
-    validate_https_url_against_allowlist(url, &portal.allowlist())
-        .map_err(|_| "Destino de diagnóstico eproc fora da allowlist HTTPS do TJRS.".to_string())
+    validate_https_url_against_allowlist(url, &portal.allowlist()).map_err(|_| {
+        format!(
+            "Destino de diagnóstico eproc fora da allowlist HTTPS de {}.",
+            portal.court
+        )
+    })
 }
 
 fn is_valid_totp_code(code: &str) -> bool {
@@ -3164,7 +3168,7 @@ fn parse_totp_form(html: &str, base_url: &str, explicit_field: Option<&str>) -> 
     None
 }
 
-fn html_requests_totp(html: &str, explicit_field: Option<&str>) -> bool {
+fn html_requests_totp(html: &str, base_url: &str, explicit_field: Option<&str>) -> bool {
     let norm = normalize_action_text(html);
     let has_text_hint = norm.contains("totp")
         || norm.contains("segundo fator")
@@ -3173,8 +3177,7 @@ fn html_requests_totp(html: &str, explicit_field: Option<&str>) -> bool {
         || norm.contains("codigo de verificacao")
         || norm.contains("token de seguranca")
         || norm.contains("one-time password");
-    let has_form =
-        parse_totp_form(html, "https://eproc1g.tjrs.jus.br/eproc/", explicit_field).is_some();
+    let has_form = parse_totp_form(html, base_url, explicit_field).is_some();
     has_form || (has_text_hint && norm.contains("<form"))
 }
 
@@ -3285,19 +3288,69 @@ fn finalize_diagnostic_outcome(
     outcome
 }
 
+/// Opções do diagnóstico autenticado/TOTP somente leitura para qualquer portal
+/// eproc registrado em [`EPROC_PORTALS`].
+pub type EprocPortalDiagnosticOptions = EprocTjrsDiagnosticOptions;
+
 /// Executa diagnóstico autenticado **estritamente somente leitura** para o
 /// eproc TJRS usando `client` (tipicamente com mTLS A1), `cookie_jar` por origem
 /// e etapa opcional de envio de código TOTP (`Zeroizing`, sempre redigido).
 ///
-/// - Bloqueia por construção qualquer destino ou ação mutante com
-///   [`ReadOnlyViolation`];
-/// - Encerra imediatamente em `CAPTCHA_REQUIRED` sem tentar contorno;
-/// - Classifica honestamente `SESSION_VALID`, `CAPTCHA_REQUIRED`,
-///   `TOTP_REQUIRED`, `AUTH_REQUIRED`, `RATE_LIMITED` e `PORTAL_UNAVAILABLE`.
+/// Wrapper 100% retrocompatível sobre [`diagnose_eproc_portal_read_only`]:
+/// mantém a restrição ao tribunal `TJRS` quando chamado diretamente.
 pub fn diagnose_eproc_tjrs_read_only(
     client: &dyn HttpClient,
     cookie_jar: &mut CookieJar,
     options: &EprocTjrsDiagnosticOptions,
+) -> Result<EprocDiagnosticOutcome, ReadOnlyViolation> {
+    let Some(portal) = get_eproc_portal(&options.portal_id).filter(|p| p.court == "TJRS") else {
+        let mut secrets: Vec<Zeroizing<String>> = Vec::new();
+        if let Some(code) = options.totp_code.as_ref() {
+            let trimmed = code.trim();
+            if !trimmed.is_empty() {
+                secrets.push(Zeroizing::new(trimmed.to_string()));
+            }
+        }
+        let refs = secret_refs(&secrets);
+        return Ok(finalize_diagnostic_outcome(
+            EprocDiagnosticOutcome {
+                portal_id: sanitize_error_message(&options.portal_id, &refs),
+                status: EprocDiagnosticStatus::PortalUnavailable,
+                detail: "Portal informado não pertence ao conjunto eproc/TJRS.".to_string(),
+                captcha_type: None,
+                retry_after_seconds: None,
+                status_code: None,
+                steps_executed: 0,
+                totp_submitted: false,
+                transport: client.transport_id().to_string(),
+                final_url: None,
+                client_cert: options.client_cert_metadata.clone(),
+                panel_summary: None,
+                read_only_enforced: true,
+            },
+            &secrets,
+        ));
+    };
+    diagnose_eproc_portal_read_only(portal.id, client, cookie_jar, options)
+}
+
+/// Executa diagnóstico autenticado **estritamente somente leitura** para
+/// qualquer portal eproc já registrado em [`EPROC_PORTALS`] (ou aliases
+/// legados de [`EPROC_LEGACY_PORTAL_ALIASES`]), sem inventar URLs novas.
+///
+/// - Rejeita portais desconhecidos fora do registry com `PORTAL_UNAVAILABLE`;
+/// - Bloqueia por construção qualquer destino ou ação mutante com
+///   [`ReadOnlyViolation`] (`execute_no_redirect` hop-a-hop, decodificação
+///   percentual via `utf8_chunks`, remoção de marcas NFD e normalização
+///   espaço/`+`→`_`);
+/// - Bloqueia redirecionamento cross-origin quando mTLS A1 está ativo;
+/// - Encerra imediatamente em `CAPTCHA_REQUIRED` sem tentar contorno;
+/// - Mantém código TOTP e valores de cookie em `Zeroizing`, sempre redigidos.
+pub fn diagnose_eproc_portal_read_only(
+    portal_id: &str,
+    client: &dyn HttpClient,
+    cookie_jar: &mut CookieJar,
+    options: &EprocPortalDiagnosticOptions,
 ) -> Result<EprocDiagnosticOutcome, ReadOnlyViolation> {
     let mut secrets: Vec<Zeroizing<String>> = Vec::new();
     if let Some(code) = options.totp_code.as_ref() {
@@ -3307,29 +3360,28 @@ pub fn diagnose_eproc_tjrs_read_only(
         }
     }
 
-    let portal = match get_eproc_portal(&options.portal_id) {
-        Some(p) if p.court == "TJRS" => p,
-        _ => {
-            return Ok(finalize_diagnostic_outcome(
-                EprocDiagnosticOutcome {
-                    portal_id: options.portal_id.clone(),
-                    status: EprocDiagnosticStatus::PortalUnavailable,
-                    detail: "Portal informado não pertence ao conjunto eproc/TJRS.".to_string(),
-                    captcha_type: None,
-                    retry_after_seconds: None,
-                    status_code: None,
-                    steps_executed: 0,
-                    totp_submitted: false,
-                    transport: client.transport_id().to_string(),
-                    final_url: None,
-                    client_cert: options.client_cert_metadata.clone(),
-                    panel_summary: None,
-                    read_only_enforced: true,
-                },
-                &secrets,
-            ));
-        }
+    let Some(portal) = get_eproc_portal(portal_id) else {
+        let refs = secret_refs(&secrets);
+        return Ok(finalize_diagnostic_outcome(
+            EprocDiagnosticOutcome {
+                portal_id: sanitize_error_message(portal_id, &refs),
+                status: EprocDiagnosticStatus::PortalUnavailable,
+                detail: "Portal informado não pertence ao registro oficial eproc.".to_string(),
+                captcha_type: None,
+                retry_after_seconds: None,
+                status_code: None,
+                steps_executed: 0,
+                totp_submitted: false,
+                transport: client.transport_id().to_string(),
+                final_url: None,
+                client_cert: options.client_cert_metadata.clone(),
+                panel_summary: None,
+                read_only_enforced: true,
+            },
+            &secrets,
+        ));
     };
+    let court_label = portal.court;
 
     let start_url = options.start_url.clone().unwrap_or_else(|| {
         resolve_url(portal.base_url, portal.login_path)
@@ -3391,8 +3443,9 @@ pub fn diagnose_eproc_tjrs_read_only(
                     } else {
                         EprocDiagnosticStatus::AuthRequired
                     },
-                    detail: "Limite máximo de etapas do diagnóstico eproc/TJRS atingido."
-                        .to_string(),
+                    detail: format!(
+                        "Limite máximo de etapas do diagnóstico eproc/{court_label} atingido."
+                    ),
                     captcha_type: None,
                     retry_after_seconds: None,
                     status_code: None,
@@ -3463,7 +3516,7 @@ pub fn diagnose_eproc_tjrs_read_only(
                         portal_id: portal.id.to_string(),
                         status: EprocDiagnosticStatus::PortalUnavailable,
                         detail: format!(
-                            "Portal eproc/TJRS indisponível durante diagnóstico ({}): {}",
+                            "Portal eproc/{court_label} indisponível durante diagnóstico ({}): {}",
                             err.codigo.as_str(),
                             err.mensagem
                         ),
@@ -3506,8 +3559,9 @@ pub fn diagnose_eproc_tjrs_read_only(
                     EprocDiagnosticOutcome {
                         portal_id: portal.id.to_string(),
                         status: EprocDiagnosticStatus::PortalUnavailable,
-                        detail: "Portal eproc/TJRS retornou redirecionamento sem destino válido."
-                            .to_string(),
+                        detail: format!(
+                            "Portal eproc/{court_label} retornou redirecionamento sem destino válido."
+                        ),
                         captcha_type: None,
                         retry_after_seconds: None,
                         status_code: Some(response.status),
@@ -3528,8 +3582,9 @@ pub fn diagnose_eproc_tjrs_read_only(
                     EprocDiagnosticOutcome {
                         portal_id: portal.id.to_string(),
                         status: EprocDiagnosticStatus::PortalUnavailable,
-                        detail: "Redirecionamentos excessivos durante diagnóstico eproc/TJRS."
-                            .to_string(),
+                        detail: format!(
+                            "Redirecionamentos excessivos durante diagnóstico eproc/{court_label}."
+                        ),
                         captcha_type: None,
                         retry_after_seconds: None,
                         status_code: Some(response.status),
@@ -3549,7 +3604,9 @@ pub fn diagnose_eproc_tjrs_read_only(
                     EprocDiagnosticOutcome {
                         portal_id: portal.id.to_string(),
                         status: EprocDiagnosticStatus::PortalUnavailable,
-                        detail: "Redirecionamento inválido retornado pelo eproc/TJRS.".to_string(),
+                        detail: format!(
+                            "Redirecionamento inválido retornado pelo eproc/{court_label}."
+                        ),
                         captcha_type: None,
                         retry_after_seconds: None,
                         status_code: Some(response.status),
@@ -3618,8 +3675,9 @@ pub fn diagnose_eproc_tjrs_read_only(
                     EprocDiagnosticOutcome {
                         portal_id: portal.id.to_string(),
                         status: EprocDiagnosticStatus::PortalUnavailable,
-                        detail: "Redirecionamento cross-origin de POST (307/308) bloqueado no diagnóstico eproc/TJRS."
-                            .to_string(),
+                        detail: format!(
+                            "Redirecionamento cross-origin de POST (307/308) bloqueado no diagnóstico eproc/{court_label}."
+                        ),
                         captcha_type: None,
                         retry_after_seconds: None,
                         status_code: Some(response.status),
@@ -3651,7 +3709,7 @@ pub fn diagnose_eproc_tjrs_read_only(
                 EprocDiagnosticOutcome {
                     portal_id: portal.id.to_string(),
                     status: EprocDiagnosticStatus::RateLimited,
-                    detail: "Portal eproc/TJRS limitou requisições (HTTP 429).".to_string(),
+                    detail: format!("Portal eproc/{court_label} limitou requisições (HTTP 429)."),
                     captcha_type: None,
                     retry_after_seconds,
                     status_code: Some(response.status),
@@ -3672,7 +3730,7 @@ pub fn diagnose_eproc_tjrs_read_only(
                     portal_id: portal.id.to_string(),
                     status: EprocDiagnosticStatus::AuthRequired,
                     detail: format!(
-                        "Portal eproc/TJRS exigiu autenticação válida (HTTP {}).",
+                        "Portal eproc/{court_label} exigiu autenticação válida (HTTP {}).",
                         response.status
                     ),
                     captcha_type: None,
@@ -3695,7 +3753,7 @@ pub fn diagnose_eproc_tjrs_read_only(
                     portal_id: portal.id.to_string(),
                     status: EprocDiagnosticStatus::PortalUnavailable,
                     detail: format!(
-                        "Portal eproc/TJRS respondeu com indisponibilidade (HTTP {}).",
+                        "Portal eproc/{court_label} respondeu com indisponibilidade (HTTP {}).",
                         response.status
                     ),
                     captcha_type: None,
@@ -3718,7 +3776,7 @@ pub fn diagnose_eproc_tjrs_read_only(
                     portal_id: portal.id.to_string(),
                     status: EprocDiagnosticStatus::PortalUnavailable,
                     detail: format!(
-                        "Portal eproc/TJRS respondeu HTTP {} inesperado para diagnóstico.",
+                        "Portal eproc/{court_label} respondeu HTTP {} inesperado para diagnóstico.",
                         response.status
                     ),
                     captcha_type: None,
@@ -3743,7 +3801,7 @@ pub fn diagnose_eproc_tjrs_read_only(
                     portal_id: portal.id.to_string(),
                     status: EprocDiagnosticStatus::CaptchaRequired,
                     detail: format!(
-                        "CAPTCHA ({}) detectado no eproc/TJRS; diagnóstico encerrado sem tentativa de contorno.",
+                        "CAPTCHA ({}) detectado no eproc/{court_label}; diagnóstico encerrado sem tentativa de contorno.",
                         captcha.as_str()
                     ),
                     captcha_type: Some(captcha),
@@ -3761,14 +3819,15 @@ pub fn diagnose_eproc_tjrs_read_only(
             ));
         }
 
-        if html_requests_totp(html, options.totp_field_name.as_deref()) {
+        if html_requests_totp(html, &effective_url, options.totp_field_name.as_deref()) {
             let Some(code_raw) = options.totp_code.as_ref() else {
                 return Ok(finalize_diagnostic_outcome(
                     EprocDiagnosticOutcome {
                         portal_id: portal.id.to_string(),
                         status: EprocDiagnosticStatus::TotpRequired,
-                        detail: "Portal eproc/TJRS solicitou código TOTP (segundo fator)."
-                            .to_string(),
+                        detail: format!(
+                            "Portal eproc/{court_label} solicitou código TOTP (segundo fator)."
+                        ),
                         captcha_type: None,
                         retry_after_seconds: None,
                         status_code: Some(response.status),
@@ -3788,8 +3847,9 @@ pub fn diagnose_eproc_tjrs_read_only(
                     EprocDiagnosticOutcome {
                         portal_id: portal.id.to_string(),
                         status: EprocDiagnosticStatus::TotpRequired,
-                        detail: "Código TOTP enviado não foi aceito pelo portal eproc/TJRS."
-                            .to_string(),
+                        detail: format!(
+                            "Código TOTP enviado não foi aceito pelo portal eproc/{court_label}."
+                        ),
                         captcha_type: None,
                         retry_after_seconds: None,
                         status_code: Some(response.status),
@@ -3834,8 +3894,9 @@ pub fn diagnose_eproc_tjrs_read_only(
                     EprocDiagnosticOutcome {
                         portal_id: portal.id.to_string(),
                         status: EprocDiagnosticStatus::TotpRequired,
-                        detail: "Formulário TOTP do eproc/TJRS não pôde ser reconhecido."
-                            .to_string(),
+                        detail: format!(
+                            "Formulário TOTP do eproc/{court_label} não pôde ser reconhecido."
+                        ),
                         captcha_type: None,
                         retry_after_seconds: None,
                         status_code: Some(response.status),
@@ -3890,8 +3951,9 @@ pub fn diagnose_eproc_tjrs_read_only(
                     EprocDiagnosticOutcome {
                         portal_id: portal.id.to_string(),
                         status: EprocDiagnosticStatus::TotpRequired,
-                        detail: "Portal eproc/TJRS solicitou TOTP, mas o limite de etapas impediu o envio."
-                            .to_string(),
+                        detail: format!(
+                            "Portal eproc/{court_label} solicitou TOTP, mas o limite de etapas impediu o envio."
+                        ),
                         captcha_type: None,
                         retry_after_seconds: None,
                         status_code: Some(response.status),
@@ -3920,8 +3982,9 @@ pub fn diagnose_eproc_tjrs_read_only(
                 EprocDiagnosticOutcome {
                     portal_id: portal.id.to_string(),
                     status: EprocDiagnosticStatus::AuthRequired,
-                    detail: "Portal eproc/TJRS apresentou tela de login; autenticação necessária."
-                        .to_string(),
+                    detail: format!(
+                        "Portal eproc/{court_label} apresentou tela de login; autenticação necessária."
+                    ),
                     captcha_type: None,
                     retry_after_seconds: None,
                     status_code: Some(response.status),
@@ -3942,8 +4005,9 @@ pub fn diagnose_eproc_tjrs_read_only(
                 EprocDiagnosticOutcome {
                     portal_id: portal.id.to_string(),
                     status: EprocDiagnosticStatus::SessionValid,
-                    detail: "Sessão autenticada e painel do eproc/TJRS reconhecidos em modo somente leitura."
-                        .to_string(),
+                    detail: format!(
+                        "Sessão autenticada e painel do eproc/{court_label} reconhecidos em modo somente leitura."
+                    ),
                     captcha_type: None,
                     retry_after_seconds: None,
                     status_code: Some(response.status),
@@ -3963,8 +4027,9 @@ pub fn diagnose_eproc_tjrs_read_only(
             EprocDiagnosticOutcome {
                 portal_id: portal.id.to_string(),
                 status: EprocDiagnosticStatus::PortalUnavailable,
-                detail: "Resposta do portal eproc/TJRS não correspondeu a painel, login, TOTP ou CAPTCHA reconhecido."
-                    .to_string(),
+                detail: format!(
+                    "Resposta do portal eproc/{court_label} não correspondeu a painel, login, TOTP ou CAPTCHA reconhecido."
+                ),
                 captcha_type: None,
                 retry_after_seconds: None,
                 status_code: Some(response.status),
