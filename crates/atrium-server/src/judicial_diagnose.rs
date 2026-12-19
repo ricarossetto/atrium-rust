@@ -406,6 +406,40 @@ impl CollectorRuntime {
         }
         Box::new(ConcreteHttpClient::new(config))
     }
+
+    pub(crate) fn build_http_client(&self, allowlist: &[String]) -> Box<dyn HttpClient> {
+        self.build_client(allowlist)
+    }
+
+    pub(crate) fn djen_endpoint(&self) -> String {
+        self.djen_endpoint_override
+            .clone()
+            .unwrap_or_else(|| DJEN_DEFAULT_ENDPOINT.to_string())
+    }
+
+    pub(crate) fn datajud_api_base(&self) -> String {
+        self.datajud_api_base_override
+            .clone()
+            .unwrap_or_else(|| DATAJUD_API_BASE.to_string())
+    }
+
+    pub(crate) fn datajud_key_page(&self) -> Option<String> {
+        self.datajud_key_page_override.clone()
+    }
+
+    pub(crate) fn datajud_api_key(&self) -> Option<String> {
+        self.datajud_api_key
+            .as_ref()
+            .map(|secret| secret.expose_secret().to_string())
+    }
+
+    pub(crate) fn allow_loopback_http_test(&self) -> bool {
+        self.allow_loopback_http_test
+    }
+
+    pub(crate) fn host_from_url_checked(url: &str) -> Option<String> {
+        host_from_url(url)
+    }
 }
 
 fn trimmed_opt(value: &Option<String>) -> Option<String> {

@@ -100,6 +100,68 @@ impl StoreHealthInfo {
     }
 }
 
+/// Metadados seguros de um backup `.atrium-backup` devolvidos pela API HTTP.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupEntryDto {
+    /// Nome do arquivo em `backups/`.
+    pub name: String,
+    /// Tamanho do arquivo em bytes.
+    pub size_bytes: u64,
+    /// Instante de criação ISO 8601 UTC (vazio se indisponível).
+    pub created_at: String,
+}
+
+/// Resultado de uma restauração de backup pela API HTTP.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupRestoreDto {
+    /// Nome do arquivo restaurado.
+    pub restored_from: String,
+    /// Nova revisão gravada após a restauração.
+    pub revision: String,
+    /// Snapshot de segurança criado antes da restauração, quando houver.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub safety_snapshot: Option<String>,
+}
+
+/// Erro das operações de backup/restore HTTP (sem vazar caminhos ou segredos).
+#[derive(Debug, Error)]
+pub enum BackupError {
+    /// Repositório não suporta operações de backup HTTP.
+    #[error("backups indisponíveis")]
+    Unavailable,
+    /// Nome do arquivo de backup inválido ou tentativa de traversal.
+    #[error("{0}")]
+    InvalidName(String),
+    /// Backup não encontrado no diretório de backups.
+    #[error("backup não encontrado")]
+    NotFound,
+    /// Conteúdo de backup inválido ou checksum divergente.
+    #[error("{0}")]
+    Invalid(String),
+    /// Backup pertence a outro workspace.
+    #[error("workspace divergente")]
+    WorkspaceMismatch,
+    /// Backup excede o limite de tamanho.
+    #[error("backup acima do limite permitido")]
+    PayloadTooLarge,
+    /// Schema futuro não suportado.
+    #[error("schema futuro")]
+    FutureSchema {
+        /// Versão encontrada no backup.
+        found_version: u64,
+        /// Versão suportada.
+        current_version: u32,
+    },
+    /// Store bloqueado em modo de recuperação / schema futuro.
+    #[error("estado em modo de recuperação")]
+    RecoveryRequired,
+    /// Falha de entrada/saída ou interna.
+    #[error("falha de entrada/saída")]
+    Io,
+}
+
 /// Falha do repositório de estado. O detalhe interno nunca chega ao cliente.
 #[derive(Debug, Error)]
 pub enum StateRepositoryError {
@@ -202,6 +264,25 @@ pub trait StateRepository: Send + Sync {
                 last_migration_at: None,
             }),
         }
+    }
+
+    /// Lista backups `.atrium-backup` do store, quando suportado.
+    fn list_backups(&self) -> Result<Vec<BackupEntryDto>, BackupError> {
+        Err(BackupError::Unavailable)
+    }
+
+    /// Cria um backup manual do estado atual, quando suportado.
+    fn create_backup(&self, _created_by: &str) -> Result<BackupEntryDto, BackupError> {
+        Err(BackupError::Unavailable)
+    }
+
+    /// Restaura um arquivo `.atrium-backup` do diretório `backups/`.
+    fn restore_backup_file(
+        &self,
+        _file_name: &str,
+        _actor: &str,
+    ) -> Result<BackupRestoreDto, BackupError> {
+        Err(BackupError::Unavailable)
     }
 }
 
@@ -1196,6 +1277,18 @@ pub trait AuthService: Send + Sync {
         Err(AuthError::NotImplemented(
             "Step-up indisponível neste provedor de autenticação.".to_string(),
         ))
+    }
+
+    /// Verifica e consome atomicamente (uso único) uma prova de step-up para
+    /// o escopo indicado (`backup:restore`, etc.). Falha fechada por padrão.
+    fn consume_step_up(
+        &self,
+        _session_token: &str,
+        _step_up_token: &str,
+        _scope: &str,
+        _ctx: &AuthContext,
+    ) -> Result<(), AuthError> {
+        Err(AuthError::StepUpRequired)
     }
 
     /// Troca a senha da conta autenticada e revoga outras sessões no workspace.

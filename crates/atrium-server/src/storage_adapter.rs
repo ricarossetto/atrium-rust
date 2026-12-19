@@ -5,13 +5,18 @@
 //! [`crate::ports::StateRepository`]. As operações fazem E/S e criptografia;
 //! os handlers assíncronos as executam em `tokio::task::spawn_blocking`.
 
+use std::fs;
 use std::sync::Arc;
 
 use atrium_core::CoreError;
+use atrium_security::SecurityError;
 use atrium_storage::{StateStore, StorageError, StorageLimits, WorkspacePaths};
 use serde_json::Value;
 
-use crate::ports::{StateEnvelope, StateRepository, StateRepositoryError, StoreHealthInfo};
+use crate::ports::{
+    BackupEntryDto, BackupError, BackupRestoreDto, StateEnvelope, StateRepository,
+    StateRepositoryError, StoreHealthInfo,
+};
 
 /// Repositório de estado real usando `atrium-storage`.
 pub struct StorageStateRepository {
@@ -124,5 +129,87 @@ impl StateRepository for StorageStateRepository {
                 .and_then(|details| serde_json::to_value(details).ok()),
             last_migration_at: health.last_migration_at.clone(),
         })
+    }
+
+    fn list_backups(&self) -> Result<Vec<BackupEntryDto>, BackupError> {
+        let files = self.store.list_backups().map_err(map_backup_error)?;
+        let mut entries: Vec<BackupEntryDto> = files
+            .into_iter()
+            .map(|info| {
+                let created_at = self
+                    .store
+                    .read_backup_file(&info.file_name)
+                    .map(|record| record.created_at)
+                    .unwrap_or_default();
+                BackupEntryDto {
+                    name: info.file_name,
+                    size_bytes: info.size_bytes,
+                    created_at,
+                }
+            })
+            .collect();
+        entries.sort_by(|left, right| {
+            right
+                .created_at
+                .cmp(&left.created_at)
+                .then_with(|| right.name.cmp(&left.name))
+        });
+        Ok(entries)
+    }
+
+    fn create_backup(&self, created_by: &str) -> Result<BackupEntryDto, BackupError> {
+        let record = self
+            .store
+            .create_backup(created_by)
+            .map_err(map_backup_error)?;
+        let size_bytes = fs::metadata(&record.path)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        Ok(BackupEntryDto {
+            name: record.file_name,
+            size_bytes,
+            created_at: record.created_at,
+        })
+    }
+
+    fn restore_backup_file(
+        &self,
+        file_name: &str,
+        actor: &str,
+    ) -> Result<BackupRestoreDto, BackupError> {
+        let outcome = self
+            .store
+            .restore_backup_file(file_name, actor)
+            .map_err(map_backup_error)?;
+        Ok(BackupRestoreDto {
+            restored_from: file_name.to_string(),
+            revision: outcome.revision,
+            safety_snapshot: outcome.safety_snapshot,
+        })
+    }
+}
+
+fn map_backup_error(error: StorageError) -> BackupError {
+    match error {
+        StorageError::BackupNotFound(_) => BackupError::NotFound,
+        StorageError::InvalidFileName(_) => {
+            BackupError::InvalidName("Nome de backup inválido.".to_string())
+        }
+        StorageError::BackupInvalid(message) => BackupError::Invalid(message),
+        StorageError::InvalidState(message) => BackupError::Invalid(message),
+        StorageError::Security(SecurityError::WorkspaceMismatch) => BackupError::WorkspaceMismatch,
+        StorageError::PayloadTooLarge { .. } => BackupError::PayloadTooLarge,
+        StorageError::FutureSchema { found, current } => BackupError::FutureSchema {
+            found_version: u64::from(found),
+            current_version: current,
+        },
+        StorageError::Core(CoreError::FutureSchema { found, current }) => {
+            BackupError::FutureSchema {
+                found_version: u64::from(found),
+                current_version: current,
+            }
+        }
+        StorageError::RecoveryRequired(_) => BackupError::RecoveryRequired,
+        _ => BackupError::Io,
     }
 }

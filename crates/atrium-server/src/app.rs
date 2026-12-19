@@ -83,7 +83,7 @@ const LEGACY_SESSION_COOKIE_NAME: &str = "keller_session";
 /// Vida máxima do cookie de sessão, em segundos (8 horas, como no Senda).
 const SESSION_COOKIE_MAX_AGE: u64 = 8 * 3600;
 /// Limite do corpo JSON das rotas de autenticação (64 KiB).
-const AUTH_BODY_LIMIT: usize = 64 * 1024;
+pub(crate) const AUTH_BODY_LIMIT: usize = 64 * 1024;
 
 /// Erro ao montar o roteador com os adaptadores reais padrão.
 #[derive(Debug, Error)]
@@ -143,21 +143,31 @@ impl ServeError {
     }
 }
 
-struct AppInner {
-    config: ServerConfig,
-    states: Arc<dyn StateRepository>,
-    auth: Arc<dyn AuthService>,
+pub(crate) struct AppInner {
+    pub(crate) config: ServerConfig,
+    pub(crate) states: Arc<dyn StateRepository>,
+    pub(crate) auth: Arc<dyn AuthService>,
     validator: Arc<dyn StateValidator>,
-    clock: Arc<dyn Clock>,
+    pub(crate) clock: Arc<dyn Clock>,
     vault: Option<Arc<JudicialVaultService>>,
-    collector_runtime: Arc<CollectorRuntime>,
+    pub(crate) collector_runtime: Arc<CollectorRuntime>,
+    claim_lock: std::sync::Mutex<()>,
     started_at: Instant,
 }
 
 /// Estado compartilhado das rotas (clonável, barato).
 #[derive(Clone)]
 pub struct AppState {
-    inner: Arc<AppInner>,
+    pub(crate) inner: Arc<AppInner>,
+}
+
+impl AppState {
+    pub(crate) fn job_claim_lock(
+        &self,
+    ) -> Result<std::sync::MutexGuard<'_, ()>, std::sync::PoisonError<std::sync::MutexGuard<'_, ()>>>
+    {
+        self.inner.claim_lock.lock()
+    }
 }
 
 /// Monta o roteador com os adaptadores reais: `atrium-storage` para estado,
@@ -257,6 +267,7 @@ pub fn build_router_with_ports_and_judicial(
             clock,
             vault,
             collector_runtime,
+            claim_lock: std::sync::Mutex::new(()),
             started_at: Instant::now(),
         }),
     };
@@ -299,6 +310,36 @@ pub fn build_router_with_ports_and_judicial(
         .route("/api/state", get(get_state).post(post_state))
         .route("/api/system/api-metadata", get(api_metadata))
         .route(
+            "/api/system/backups",
+            get(crate::ops_http::list_system_backups).post(crate::ops_http::create_system_backup),
+        )
+        .route(
+            "/api/system/backups/restore",
+            post(crate::ops_http::restore_system_backup),
+        )
+        .route(
+            "/api/calculations/cnis/import",
+            post(crate::calculations_http::import_cnis),
+        )
+        .route(
+            "/api/calculations/run",
+            post(crate::calculations_http::run_calculation_handler),
+        )
+        .route("/api/search", get(crate::ops_http::global_search))
+        .route(
+            "/api/communications",
+            get(crate::ops_http::list_communications),
+        )
+        .route(
+            "/api/documents",
+            get(crate::ops_http::list_documents).post(crate::ops_http::upload_document),
+        )
+        .route(
+            "/api/documents/{id}",
+            delete(crate::ops_http::delete_document),
+        )
+        .route("/api/workspaces", get(crate::ops_http::list_workspaces))
+        .route(
             "/api/judicial/credentials",
             get(list_judicial_credentials).post(upsert_judicial_credential),
         )
@@ -313,6 +354,14 @@ pub fn build_router_with_ports_and_judicial(
         .route(
             "/api/judicial/collectors/diagnose",
             post(diagnose_judicial_collector),
+        )
+        .route(
+            "/api/judicial/jobs",
+            get(crate::ops_http::list_judicial_jobs).post(crate::ops_http::enqueue_judicial_job),
+        )
+        .route(
+            "/api/judicial/jobs/{id}/run",
+            post(crate::ops_http::run_judicial_job),
         )
         .fallback(static_or_unknown_api)
         .method_not_allowed_fallback(method_not_allowed)
@@ -503,7 +552,7 @@ fn trusted_token_from(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-fn context_from_request(request: &Request) -> AuthContext {
+pub(crate) fn context_from_request(request: &Request) -> AuthContext {
     let headers = request.headers();
     let session_tokens = session_tokens_from(headers);
     let trusted_token = trusted_token_from(headers);
@@ -535,13 +584,13 @@ fn normalized_peer_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
-fn scrub_string(value: &mut String) {
+pub(crate) fn scrub_string(value: &mut String) {
     let mut bytes = std::mem::take(value).into_bytes();
     bytes.fill(0);
     std::hint::black_box(&bytes);
 }
 
-fn scrub_opt_string(value: &mut Option<String>) {
+pub(crate) fn scrub_opt_string(value: &mut Option<String>) {
     if let Some(text) = value.as_mut() {
         scrub_string(text);
     }
@@ -558,7 +607,7 @@ async fn resolve_session_async(
         .map_err(|_| ApiError::internal())
 }
 
-async fn require_session_async(
+pub(crate) async fn require_session_async(
     state: &AppState,
     ctx: AuthContext,
 ) -> Result<(String, SessionInfo), ApiError> {
@@ -567,7 +616,7 @@ async fn require_session_async(
     })
 }
 
-async fn require_mutation_session_async(
+pub(crate) async fn require_mutation_session_async(
     state: &AppState,
     ctx: AuthContext,
     csrf: Option<&str>,
@@ -690,7 +739,7 @@ pub fn principal_context_from_session(session: &SessionInfo, now_ms: i64) -> Pri
     ctx
 }
 
-fn now_ms_i64(state: &AppState) -> i64 {
+pub(crate) fn now_ms_i64(state: &AppState) -> i64 {
     state.inner.clock.now_unix_ms().min(i64::MAX as u64) as i64
 }
 
@@ -782,7 +831,7 @@ fn not_modified(etag: &str) -> Response {
     response
 }
 
-async fn read_body_limited(request: Request, limit: usize) -> Result<Bytes, ApiError> {
+pub(crate) async fn read_body_limited(request: Request, limit: usize) -> Result<Bytes, ApiError> {
     to_bytes(request.into_body(), limit).await.map_err(|_| {
         ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -791,14 +840,14 @@ async fn read_body_limited(request: Request, limit: usize) -> Result<Bytes, ApiE
     })
 }
 
-fn parse_json_body<T: DeserializeOwned>(
+pub(crate) fn parse_json_body<T: DeserializeOwned>(
     bytes: &[u8],
     invalid_message: &str,
 ) -> Result<T, ApiError> {
     serde_json::from_slice(bytes).map_err(|_| ApiError::bad_request(invalid_message))
 }
 
-fn ensure_json_content_type(headers: &HeaderMap) -> Result<(), ApiError> {
+pub(crate) fn ensure_json_content_type(headers: &HeaderMap) -> Result<(), ApiError> {
     let raw = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -827,7 +876,7 @@ fn origin_rejected() -> ApiError {
 
 /// Valida `Origin`/`Sec-Fetch-Site` quando presentes (mesma origem do `Host`)
 /// sem exigir cabeçalhos que clientes não-navegador não enviam.
-fn ensure_allowed_origin(headers: &HeaderMap) -> Result<(), ApiError> {
+pub(crate) fn ensure_allowed_origin(headers: &HeaderMap) -> Result<(), ApiError> {
     if let Some(site) = headers
         .get("sec-fetch-site")
         .and_then(|value| value.to_str().ok())
@@ -940,7 +989,7 @@ fn public_recovery_details(details: Option<&Value>) -> Option<Value> {
     Some(Value::Object(output))
 }
 
-async fn repo_load(
+pub(crate) async fn repo_load(
     states: Arc<dyn StateRepository>,
 ) -> Result<Option<crate::ports::StateEnvelope>, StateRepositoryError> {
     match tokio::task::spawn_blocking(move || states.load()).await {
@@ -1359,7 +1408,7 @@ async fn auth_trusted_device_revoke(
 // Conta, MFA, step-up, senha, convites, papéis e titularidade
 // ---------------------------------------------------------------------------
 
-fn step_up_header_required(headers: &HeaderMap) -> Result<String, ApiError> {
+pub(crate) fn step_up_header_required(headers: &HeaderMap) -> Result<String, ApiError> {
     headers
         .get("x-step-up-token")
         .and_then(|value| value.to_str().ok())
@@ -2450,7 +2499,10 @@ fn is_judicial_admin(auth: &dyn AuthService, session: &SessionInfo) -> bool {
         || auth.has_permission(session, "integrations.manage")
 }
 
-fn require_judicial_admin(state: &AppState, session: &SessionInfo) -> Result<(), ApiError> {
+pub(crate) fn require_judicial_admin(
+    state: &AppState,
+    session: &SessionInfo,
+) -> Result<(), ApiError> {
     if !is_judicial_admin(state.inner.auth.as_ref(), session) {
         return Err(ApiError::forbidden(
             "Esta operação exige permissão administrativa do escritório.",
@@ -2489,7 +2541,7 @@ fn map_vault_error(error: VaultError) -> ApiError {
     }
 }
 
-fn session_workspace(session: &SessionInfo) -> String {
+pub(crate) fn session_workspace(session: &SessionInfo) -> String {
     let trimmed = session.workspace_id.trim();
     if trimmed.is_empty() {
         atrium_storage::DEFAULT_WORKSPACE_ID.to_string()

@@ -3902,4 +3902,48 @@ impl AuthService for SecurityAuthService {
             new_owner_id: transferred.new_owner.id,
         })
     }
+
+    fn consume_step_up(
+        &self,
+        session_token: &str,
+        step_up_token: &str,
+        scope: &str,
+        _ctx: &AuthContext,
+    ) -> Result<(), AuthError> {
+        let mut inner = self.lock_inner()?;
+        let now = self.now_ms();
+        let (index, workspace_id) =
+            Self::require_active_session_user_index(&mut inner, session_token, now)?;
+        let user_id = inner.state.users[index].id.clone();
+        let parsed_scope =
+            StepUpScope::parse(scope.trim()).map_err(|_| AuthError::StepUpRequired)?;
+        let session_id = SessionStore::key_for_token(session_token);
+        let step_up_ctx = StepUpContext {
+            session_id: &session_id,
+            user_id: &user_id,
+            workspace_id: &workspace_id,
+            scope: parsed_scope,
+        };
+        let mut next_cache = inner.step_up_cache.clone();
+        consume_step_up_proof(
+            &mut next_cache,
+            self.session_secret.expose_secret(),
+            step_up_token,
+            step_up_ctx,
+            now,
+        )
+        .map_err(|error| match error {
+            SecurityError::Throttled { retry_after_secs } => AuthError::Throttled {
+                message: SESSION_THROTTLE_MESSAGE.to_string(),
+                retry_after_secs: Some(retry_after_secs),
+            },
+            _ => AuthError::StepUpRequired,
+        })?;
+        let mut next_state = inner.state.clone();
+        sync_step_up_state(&mut next_state, &next_cache, now);
+        self.persist_parts(&next_state, &inner.attempts)?;
+        inner.state = next_state;
+        inner.step_up_cache = next_cache;
+        Ok(())
+    }
 }
