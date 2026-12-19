@@ -517,9 +517,29 @@ pub fn is_valid_competence_lc142(value: &str) -> bool {
     parse_competence_lc142(value).is_ok()
 }
 
+/// Formata um inteiro de 2 dígitos com zero à esquerda (espelha `pad2` de `calendar-30360.mjs`).
+pub fn pad2(value: u32) -> String {
+    format!("{value:02}")
+}
+
+/// Formata um ano de 4 dígitos com zero à esquerda (espelha `pad4` de `calendar-30360.mjs`).
+pub fn pad4(value: i32) -> String {
+    format!("{value:04}")
+}
+
+/// Compara duas strings ISO lexicograficamente, devolvendo `-1`, `0` ou `1`
+/// (espelha `compareIso` de `calendar-30360.mjs`).
+pub fn compare_iso(a: &str, b: &str) -> i8 {
+    match a.cmp(b) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
 /// Competência de uma data decomposta.
 pub fn competence_of_lc142(date: &DateParts) -> String {
-    format!("{:04}-{:02}", date.year, date.month)
+    format!("{}-{}", pad4(date.year), pad2(date.month))
 }
 
 /// Próxima competência.
