@@ -44,8 +44,9 @@ use crate::judicial_diagnose::{
     run_collector_diagnose, CollectorRuntime, DiagnoseRequest, DIAGNOSE_BODY_LIMIT,
 };
 use crate::judicial_vault::{
-    JudicialVaultService, UpsertCredentialInput, VaultError, CREDENTIALS_BODY_LIMIT,
-    MAX_ENVELOPE_BYTES,
+    inspect_qr_payload, resolve_qr_account_index, JudicialVaultService, UpsertCredentialInput,
+    VaultError, CREDENTIALS_BODY_LIMIT, DEFAULT_AUDIT_LIMIT, INSPECT_QR_BODY_LIMIT,
+    MAX_AUDIT_LIMIT, MAX_ENVELOPE_BYTES,
 };
 use crate::ports::{
     AcceptInviteDtoInput, AuthContext, AuthError, AuthService, ChangeUserRoleDtoInput, Clock,
@@ -325,6 +326,10 @@ pub fn build_router_with_ports_and_judicial(
             "/api/calculations/run",
             post(crate::calculations_http::run_calculation_handler),
         )
+        .route(
+            "/api/calculations/memorial",
+            post(crate::calculations_http::memorial_handler),
+        )
         .route("/api/search", get(crate::ops_http::global_search))
         .route(
             "/api/communications",
@@ -342,6 +347,14 @@ pub fn build_router_with_ports_and_judicial(
         .route(
             "/api/judicial/credentials",
             get(list_judicial_credentials).post(upsert_judicial_credential),
+        )
+        .route(
+            "/api/judicial/credentials/inspect-qr",
+            post(inspect_judicial_credential_qr),
+        )
+        .route(
+            "/api/judicial/credentials/audit",
+            get(get_judicial_credential_audit),
         )
         .route(
             "/api/judicial/credentials/{id}",
@@ -2527,11 +2540,20 @@ fn map_vault_error(error: VaultError) -> ApiError {
         VaultError::InvalidInput(message) => {
             ApiError::bad_request(message).with_code("INVALID_CREDENTIAL")
         }
+        VaultError::InvalidQrPayload(message) => {
+            ApiError::bad_request(message).with_code("INVALID_QR_PAYLOAD")
+        }
+        VaultError::InvalidQrAccountIndex(message) => {
+            ApiError::bad_request(message).with_code("INVALID_QR_ACCOUNT_INDEX")
+        }
         VaultError::NotFound => ApiError::not_found("Credencial judicial não encontrada.")
             .with_code("CREDENTIAL_NOT_FOUND"),
         VaultError::WorkspaceMismatch => {
             ApiError::forbidden("Cofre de credenciais incompatível com o workspace da sessão.")
                 .with_code("WORKSPACE_MISMATCH")
+        }
+        VaultError::UnsafePath(message) => {
+            ApiError::forbidden(message).with_code("VAULT_UNSAFE_PATH")
         }
         VaultError::VaultTooLarge => ApiError::payload_too_large(
             "O cofre de credenciais excedeu o limite seguro de tamanho. Remova credenciais antigas antes de adicionar novas.",
@@ -2539,6 +2561,312 @@ fn map_vault_error(error: VaultError) -> ApiError {
         .with_code("VAULT_TOO_LARGE"),
         VaultError::DecryptionFailed | VaultError::Io => ApiError::internal(),
     }
+}
+
+fn no_store_json(status: StatusCode, body: Value) -> Response {
+    let mut response = (status, Json(body)).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn parse_zeroized_json_body<T: DeserializeOwned>(
+    bytes: Bytes,
+    invalid_message: &str,
+) -> Result<T, ApiError> {
+    let mut raw = Vec::from(bytes);
+    let parsed = parse_json_body(&raw, invalid_message);
+    raw.fill(0);
+    std::hint::black_box(&raw);
+    parsed
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpsertCredentialHttpRequest {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    portal: String,
+    #[serde(default, alias = "oabNumber", alias = "oab_number")]
+    oab: String,
+    #[serde(default, alias = "oab_uf")]
+    oab_uf: String,
+    #[serde(default, alias = "holder_name")]
+    holder_name: Option<String>,
+    #[serde(default, alias = "pfx_base64")]
+    pfx_base64: Option<String>,
+    #[serde(default, alias = "pfx_file_name")]
+    pfx_file_name: Option<String>,
+    #[serde(
+        default,
+        alias = "password",
+        alias = "certificate_password",
+        alias = "pfxPassword"
+    )]
+    certificate_password: Option<String>,
+    #[serde(default, alias = "totp_secret")]
+    totp_secret: Option<String>,
+    #[serde(
+        default,
+        alias = "otpauthUri",
+        alias = "otpauth_uri",
+        alias = "totp_uri"
+    )]
+    totp_uri: Option<String>,
+    #[serde(
+        default,
+        alias = "qr_payload",
+        alias = "totpQrPayload",
+        alias = "totp_qr_payload"
+    )]
+    qr_payload: Option<String>,
+    #[serde(default, alias = "totp_code", alias = "verificationCode")]
+    totp_code: Option<String>,
+    #[serde(default)]
+    metadata: Option<atrium_security::CertificateMetadata>,
+    #[serde(default, alias = "qr_account_index")]
+    qr_account_index: Option<usize>,
+}
+
+impl UpsertCredentialHttpRequest {
+    fn into_parts(mut self) -> (UpsertCredentialInput, Option<usize>) {
+        let input = UpsertCredentialInput {
+            id: self.id.take(),
+            label: std::mem::take(&mut self.label),
+            portal: std::mem::take(&mut self.portal),
+            oab: std::mem::take(&mut self.oab),
+            oab_uf: std::mem::take(&mut self.oab_uf),
+            holder_name: self.holder_name.take(),
+            pfx_base64: self.pfx_base64.take(),
+            pfx_file_name: self.pfx_file_name.take(),
+            certificate_password: self.certificate_password.take(),
+            totp_secret: self.totp_secret.take(),
+            totp_uri: self.totp_uri.take(),
+            qr_payload: self.qr_payload.take(),
+            totp_code: self.totp_code.take(),
+            metadata: self.metadata.take(),
+        };
+        let qr_account_index = self.qr_account_index.take();
+        (input, qr_account_index)
+    }
+}
+
+impl std::fmt::Debug for UpsertCredentialHttpRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redact = |value: &Option<String>| {
+            value
+                .as_deref()
+                .filter(|text| !text.trim().is_empty())
+                .map(|_| "<redigido>")
+        };
+        f.debug_struct("UpsertCredentialHttpRequest")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .field("portal", &self.portal)
+            .field("oab_present", &!self.oab.trim().is_empty())
+            .field("oab_uf", &self.oab_uf)
+            .field("holder_name_present", &self.holder_name.is_some())
+            .field("pfx_base64", &redact(&self.pfx_base64))
+            .field("pfx_file_name_present", &self.pfx_file_name.is_some())
+            .field("certificate_password", &redact(&self.certificate_password))
+            .field("totp_secret", &redact(&self.totp_secret))
+            .field("totp_uri", &redact(&self.totp_uri))
+            .field("qr_payload", &redact(&self.qr_payload))
+            .field("totp_code", &redact(&self.totp_code))
+            .field("metadata", &self.metadata)
+            .field("qr_account_index", &self.qr_account_index)
+            .finish()
+    }
+}
+
+impl Drop for UpsertCredentialHttpRequest {
+    fn drop(&mut self) {
+        scrub_opt_string(&mut self.pfx_base64);
+        scrub_opt_string(&mut self.certificate_password);
+        scrub_opt_string(&mut self.totp_secret);
+        scrub_opt_string(&mut self.totp_uri);
+        scrub_opt_string(&mut self.qr_payload);
+        scrub_opt_string(&mut self.totp_code);
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InspectQrHttpRequest {
+    #[serde(default, alias = "qr_payload")]
+    qr_payload: String,
+}
+
+impl std::fmt::Debug for InspectQrHttpRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InspectQrHttpRequest")
+            .field("qr_payload", &"<redigido>")
+            .finish()
+    }
+}
+
+impl Drop for InspectQrHttpRequest {
+    fn drop(&mut self) {
+        scrub_string(&mut self.qr_payload);
+    }
+}
+
+fn decode_percent_query_strict(raw: &str) -> Result<String, ApiError> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0usize;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' => {
+                let (Some(&h1), Some(&h2)) = (bytes.get(index + 1), bytes.get(index + 2)) else {
+                    return Err(ApiError::bad_request("Parâmetro de consulta inválido.")
+                        .with_code("INVALID_AUDIT_QUERY"));
+                };
+                let hex = |byte: u8| match byte {
+                    b'0'..=b'9' => Some(byte - b'0'),
+                    b'a'..=b'f' => Some(byte - b'a' + 10),
+                    b'A'..=b'F' => Some(byte - b'A' + 10),
+                    _ => None,
+                };
+                let (Some(hi), Some(lo)) = (hex(h1), hex(h2)) else {
+                    return Err(ApiError::bad_request("Parâmetro de consulta inválido.")
+                        .with_code("INVALID_AUDIT_QUERY"));
+                };
+                out.push((hi << 4) | lo);
+                index += 3;
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(out).map_err(|_| {
+        ApiError::bad_request("Parâmetro de consulta com codificação UTF-8 inválida.")
+            .with_code("INVALID_AUDIT_QUERY")
+    })
+}
+
+fn validate_audit_filter_value(
+    raw: String,
+    max_chars: usize,
+    label: &str,
+) -> Result<Option<String>, ApiError> {
+    if raw.chars().any(char::is_control) {
+        return Err(ApiError::bad_request(format!(
+            "Parâmetro {label} inválido na consulta de auditoria."
+        ))
+        .with_code("INVALID_AUDIT_QUERY"));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.contains(['/', '\\']) || trimmed.contains("..") {
+        return Err(ApiError::bad_request(format!(
+            "Parâmetro {label} inválido na consulta de auditoria."
+        ))
+        .with_code("INVALID_AUDIT_QUERY"));
+    }
+    if trimmed.chars().count() > max_chars {
+        return Err(ApiError::bad_request(format!(
+            "Parâmetro {label} excede o limite de {max_chars} caracteres."
+        ))
+        .with_code("INVALID_AUDIT_QUERY"));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn parse_audit_query_params(
+    raw_query: Option<&str>,
+) -> Result<(usize, Option<String>, Option<String>), ApiError> {
+    let mut limit: Option<usize> = None;
+    let mut seen_limit = false;
+    let mut credential_id: Option<String> = None;
+    let mut seen_credential_id = false;
+    let mut action: Option<String> = None;
+    let mut seen_action = false;
+    if let Some(query) = raw_query {
+        for pair in query.split('&') {
+            if pair.is_empty() {
+                continue;
+            }
+            let (raw_key, raw_value) = pair.split_once('=').unwrap_or((pair, ""));
+            let key = decode_percent_query_strict(raw_key)?;
+            let value = decode_percent_query_strict(raw_value)?;
+            match key.as_str() {
+                "limit" => {
+                    if seen_limit {
+                        return Err(ApiError::bad_request(
+                            "Parâmetro limit duplicado na consulta de auditoria.",
+                        )
+                        .with_code("INVALID_AUDIT_QUERY"));
+                    }
+                    seen_limit = true;
+                    if value.chars().any(char::is_control) {
+                        return Err(ApiError::bad_request(
+                            "Parâmetro limit inválido; informe um inteiro entre 1 e 200.",
+                        )
+                        .with_code("INVALID_AUDIT_QUERY"));
+                    }
+                    let trimmed = value.trim();
+                    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(ApiError::bad_request(
+                            "Parâmetro limit inválido; informe um inteiro entre 1 e 200.",
+                        )
+                        .with_code("INVALID_AUDIT_QUERY"));
+                    }
+                    let parsed = trimmed.parse::<usize>().map_err(|_| {
+                        ApiError::bad_request(
+                            "Parâmetro limit inválido; informe um inteiro entre 1 e 200.",
+                        )
+                        .with_code("INVALID_AUDIT_QUERY")
+                    })?;
+                    if !(1..=MAX_AUDIT_LIMIT).contains(&parsed) {
+                        return Err(ApiError::bad_request(
+                            "Parâmetro limit fora da faixa permitida (1..=200).",
+                        )
+                        .with_code("INVALID_AUDIT_QUERY"));
+                    }
+                    limit = Some(parsed);
+                }
+                "credentialId" | "credential_id" => {
+                    if seen_credential_id {
+                        return Err(ApiError::bad_request(
+                            "Parâmetro credentialId duplicado na consulta de auditoria.",
+                        )
+                        .with_code("INVALID_AUDIT_QUERY"));
+                    }
+                    seen_credential_id = true;
+                    credential_id = validate_audit_filter_value(
+                        value,
+                        atrium_security::MAX_CREDENTIAL_ID_CHARS,
+                        "credentialId",
+                    )?;
+                }
+                "action" => {
+                    if seen_action {
+                        return Err(ApiError::bad_request(
+                            "Parâmetro action duplicado na consulta de auditoria.",
+                        )
+                        .with_code("INVALID_AUDIT_QUERY"));
+                    }
+                    seen_action = true;
+                    action = validate_audit_filter_value(value, 120, "action")?;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok((limit.unwrap_or(DEFAULT_AUDIT_LIMIT), credential_id, action))
 }
 
 pub(crate) fn session_workspace(session: &SessionInfo) -> String {
@@ -2584,28 +2912,91 @@ async fn upsert_judicial_credential(
     require_judicial_admin(&state, &session)?;
     let vault = require_vault(&state)?;
 
-    let bytes = read_body_limited(request, CREDENTIALS_BODY_LIMIT).await?;
-    let input: UpsertCredentialInput = parse_json_body(&bytes, "JSON de credencial inválido.")?;
+    let bytes = read_body_limited(request, CREDENTIALS_BODY_LIMIT)
+        .await
+        .map_err(|err| err.with_code("PAYLOAD_TOO_LARGE"))?;
+    let http_req: UpsertCredentialHttpRequest =
+        parse_zeroized_json_body(bytes, "JSON de credencial inválido.")?;
+    let (mut input, qr_account_index) = http_req.into_parts();
     let workspace_id = session_workspace(&session);
     let actor = session.user.username.clone();
-    let (credential, created) =
-        tokio::task::spawn_blocking(move || vault.upsert(&workspace_id, input, &actor))
-            .await
-            .map_err(|_| ApiError::internal())?
-            .map_err(map_vault_error)?;
+    let (credential, created) = tokio::task::spawn_blocking(move || {
+        resolve_qr_account_index(&mut input, qr_account_index)?;
+        vault.upsert(&workspace_id, input, &actor)
+    })
+    .await
+    .map_err(|_| ApiError::internal())?
+    .map_err(map_vault_error)?;
     let status = if created {
         StatusCode::CREATED
     } else {
         StatusCode::OK
     };
-    Ok((
+    Ok(no_store_json(
         status,
-        Json(json!({
+        json!({
             "ok": true,
             "credential": credential,
-        })),
-    )
-        .into_response())
+        }),
+    ))
+}
+
+async fn inspect_judicial_credential_qr(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    ensure_json_content_type(&headers)?;
+    let csrf = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok());
+    let (_, session) = require_mutation_session_async(&state, ctx, csrf).await?;
+    require_judicial_admin(&state, &session)?;
+
+    let bytes = read_body_limited(request, INSPECT_QR_BODY_LIMIT)
+        .await
+        .map_err(|err| err.with_code("PAYLOAD_TOO_LARGE"))?;
+    let mut body: InspectQrHttpRequest =
+        parse_zeroized_json_body(bytes, "JSON de inspeção QR inválido.")?;
+    let qr_secret = atrium_security::SecretString::new(std::mem::take(&mut body.qr_payload));
+    drop(body);
+
+    let inspected =
+        tokio::task::spawn_blocking(move || inspect_qr_payload(qr_secret.expose_secret()))
+            .await
+            .map_err(|_| ApiError::internal())?
+            .map_err(map_vault_error)?;
+    let value = serde_json::to_value(inspected).map_err(|_| ApiError::internal())?;
+    Ok(no_store_json(StatusCode::OK, value))
+}
+
+async fn get_judicial_credential_audit(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let ctx = context_from_request(&request);
+    let raw_query = request.uri().query().map(str::to_string);
+    let (_, session) = require_session_async(&state, ctx).await?;
+    require_judicial_admin(&state, &session)?;
+    let vault = require_vault(&state)?;
+
+    let (limit, credential_id, action) = parse_audit_query_params(raw_query.as_deref())?;
+    let workspace_id = session_workspace(&session);
+    let result = tokio::task::spawn_blocking(move || {
+        vault.read_audit_filtered(
+            &workspace_id,
+            limit,
+            credential_id.as_deref(),
+            action.as_deref(),
+        )
+    })
+    .await
+    .map_err(|_| ApiError::internal())?
+    .map_err(map_vault_error)?;
+    let value = serde_json::to_value(result).map_err(|_| ApiError::internal())?;
+    Ok(no_store_json(StatusCode::OK, value))
 }
 
 async fn delete_judicial_credential(
@@ -2851,5 +3242,48 @@ mod tests {
         assert!(has_dot_path_segment("/api/%252e%252e/state"));
         assert!(!has_dot_path_segment("/api/state"));
         assert!(!has_dot_path_segment("/api/system/api-metadata"));
+    }
+
+    #[test]
+    fn upsert_credential_http_request_plano_redige_debug_e_preserva_aliases() {
+        let raw = serde_json::json!({
+            "label": "TJRS UI",
+            "portal": "tjrs",
+            "oabNumber": "123456",
+            "oab_uf": "RS",
+            "password": "senha-ultra-secreta-ui",
+            "otpauthUri": "otpauth-migration://offline?data=SEGREDO_MIGRACAO",
+            "qrAccountIndex": 1
+        });
+        let req: UpsertCredentialHttpRequest =
+            serde_json::from_value(raw).expect("desserializa dto plano");
+        let debug = format!("{req:?}");
+        assert!(!debug.contains("senha-ultra-secreta-ui"));
+        assert!(!debug.contains("SEGREDO_MIGRACAO"));
+        assert!(debug.contains("<redigido>"));
+        let (input, idx) = req.into_parts();
+        assert_eq!(input.oab, "123456");
+        assert_eq!(input.oab_uf, "RS");
+        assert_eq!(
+            input.certificate_password.as_deref(),
+            Some("senha-ultra-secreta-ui")
+        );
+        assert_eq!(
+            input.totp_uri.as_deref(),
+            Some("otpauth-migration://offline?data=SEGREDO_MIGRACAO")
+        );
+        assert_eq!(idx, Some(1));
+
+        let alias_raw = serde_json::json!({
+            "label": "TJRS QR Alias",
+            "portal": "tjrs",
+            "totpQrPayload": "otpauth://totp/Eproc:x?secret=JBSWY3DPEHPK3PXP",
+            "qr_account_index": 0
+        });
+        let alias_req: UpsertCredentialHttpRequest =
+            serde_json::from_value(alias_raw).expect("desserializa aliases");
+        let (alias_input, alias_idx) = alias_req.into_parts();
+        assert!(alias_input.qr_payload.is_some());
+        assert_eq!(alias_idx, Some(0));
     }
 }

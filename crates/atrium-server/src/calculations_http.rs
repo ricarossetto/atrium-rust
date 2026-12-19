@@ -5,30 +5,48 @@
 //!   -> `200 { ok: true, source, links: [...], warnings: [...] }`
 //! - `POST /api/calculations/run`: `{ kind, payload }`
 //!   -> `200 { ok: true, kind, result }`
+//! - `POST /api/calculations/memorial`: `{ kind, titulo?, numeroProcesso?, interessado?, payload }`
+//!   -> `200 { ok: true, kind, filename, contentType, sha256, memorial, html }`
 //!
-//! Toda decodificação e cálculo roda em `tokio::task::spawn_blocking`, usando
-//! exclusivamente `atrium-calculos` (preservando o fator previdenciário com
-//! alfa `0,31` masculino / `0,26` feminino sem acréscimo de 5 anos e o motor
-//! LC 142 34/34). O teto de 10 MiB decodificados do CNIS é aplicado apenas na
-//! rota de importação, sem ampliar o teto global das demais rotas.
+//! Toda decodificação, cálculo e geração de memorial roda em
+//! `tokio::task::spawn_blocking`, usando exclusivamente `atrium-calculos`
+//! (preservando o fator previdenciário com alfa `0,31` masculino / `0,26`
+//! feminino sem acréscimo de 5 anos e o motor LC 142 34/34). O teto de 10 MiB
+//! decodificados do CNIS é aplicado apenas na rota de importação, sem ampliar
+//! o teto global das demais rotas.
 
 use std::collections::BTreeSet;
 use std::fmt;
 
-use atrium_calculos::civel::{build_civel_calculation, CivelInput, SemDependencias};
+use atrium_calculos::civel::{build_civel_calculation, CivelInput, CivelResult, SemDependencias};
 use atrium_calculos::cnis::parse_cnis_text;
 use atrium_calculos::cnis_extrato::{parse_cnis_extrato, CnisExtrato};
 use atrium_calculos::cnis_pdf::{analisar_pdf_cnis_base64_com_opcoes, OpcoesExtracaoPdf};
 use atrium_calculos::cnis_planilha::{
     parse_cnis_planilha, parse_cnis_xlsx_base64, CnisPlanilhaInput,
 };
+use atrium_calculos::conferencia_indices::{
+    conferir_indices_civel, ConferenciaOpcoes, ConferenciaResultado,
+};
 use atrium_calculos::lc142::calculate_case as calculate_lc142_case;
-use atrium_calculos::previdenciario::{build_previdenciario_calculation, PrevidenciarioInput};
-use atrium_calculos::retorno::fator_previdenciario;
+use atrium_calculos::lc142_persistence::json_ordenado;
+use atrium_calculos::memorial::{
+    gerar_memorial_civel, gerar_memorial_lc142, gerar_memorial_previdenciario,
+    gerar_memorial_trabalhista, renderizar_memorial_html, ContextoProcesso, MemorialCalculo,
+    MemorialLimites, MemorialOpcoes, DEFAULT_MAX_CARACTERES_TEXTO, DEFAULT_MAX_LINHAS_TABELA,
+};
+use atrium_calculos::previdenciario::{
+    build_previdenciario_calculation, PrevidenciarioInput, PrevidenciarioResult,
+};
+use atrium_calculos::retorno::{fator_previdenciario, FatorPrevidenciarioResult};
 use atrium_calculos::tempo_contribuicao::{calcular_tempo_contribuicao, TempoInput};
-use atrium_calculos::trabalhista::{build_trabalhista_calculation, TrabalhistaInput};
-use atrium_security::SecretString;
+use atrium_calculos::trabalhista::{
+    build_trabalhista_calculation, TrabalhistaInput, TrabalhistaResult,
+};
+use atrium_security::{sha256_hex, SecretString};
 use axum::extract::{Request, State};
+use axum::http::{header, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -41,6 +59,7 @@ use crate::app::{
     require_mutation_session_async, scrub_opt_string, scrub_string, AppState,
 };
 use crate::error::ApiError;
+use crate::timefmt::format_iso8601_utc;
 
 /// Limite máximo decodificado do arquivo/texto CNIS (10 MiB).
 pub const MAX_CNIS_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
@@ -48,6 +67,16 @@ pub const MAX_CNIS_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 pub const CNIS_IMPORT_BODY_LIMIT: usize = 15 * 1024 * 1024;
 /// Limite do corpo JSON da rota de execução de cálculos (1 MiB).
 pub const CALCULATION_RUN_BODY_LIMIT: usize = 1024 * 1024;
+/// Limite do corpo JSON da rota de geração de memorial (2 MiB).
+pub const CALCULATION_MEMORIAL_BODY_LIMIT: usize = 2 * 1024 * 1024;
+/// Teto máximo do HTML gerado pelo memorial (1 MiB).
+pub const MEMORIAL_MAX_BYTES_HTML: usize = 1_048_576;
+/// Limite máximo de caracteres do título opcional do memorial.
+pub const MEMORIAL_MAX_TITULO_CHARS: usize = 160;
+/// Limite máximo de caracteres do número do processo opcional do memorial.
+pub const MEMORIAL_MAX_PROCESSO_CHARS: usize = 64;
+/// Limite máximo de caracteres do interessado opcional do memorial.
+pub const MEMORIAL_MAX_INTERESSADO_CHARS: usize = 160;
 /// Tipos de cálculo aceitos por `POST /api/calculations/run`.
 pub const CALCULATION_KINDS: &[&str] = &[
     "cnis",
@@ -56,6 +85,8 @@ pub const CALCULATION_KINDS: &[&str] = &[
     "civel",
     "trabalhista",
 ];
+/// Tipos de cálculo aceitos por `POST /api/calculations/memorial`.
+pub const MEMORIAL_KINDS: &[&str] = &["previdenciario", "lc142", "civel", "trabalhista"];
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -104,6 +135,144 @@ impl fmt::Debug for CalculationRunRequest {
             .field("payload", &"<redigido>")
             .finish()
     }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CalculationMemorialRequest {
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    titulo: Option<String>,
+    #[serde(default, alias = "numero_processo")]
+    numero_processo: Option<String>,
+    #[serde(default)]
+    interessado: Option<String>,
+    #[serde(default)]
+    payload: Value,
+}
+
+impl fmt::Debug for CalculationMemorialRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CalculationMemorialRequest")
+            .field("kind", &self.kind)
+            .field("titulo", &self.titulo.as_ref().map(|_| "<redigido>"))
+            .field(
+                "numero_processo",
+                &self.numero_processo.as_ref().map(|_| "<redigido>"),
+            )
+            .field(
+                "interessado",
+                &self.interessado.as_ref().map(|_| "<redigido>"),
+            )
+            .field("payload", &"<redigido>")
+            .finish()
+    }
+}
+
+impl Drop for CalculationMemorialRequest {
+    fn drop(&mut self) {
+        scrub_string(&mut self.kind);
+        scrub_opt_string(&mut self.titulo);
+        scrub_opt_string(&mut self.numero_processo);
+        scrub_opt_string(&mut self.interessado);
+    }
+}
+
+fn validate_memorial_meta_field(
+    raw: Option<String>,
+    max_chars: usize,
+    label: &str,
+) -> Result<Option<String>, ApiError> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    if value.chars().any(char::is_control) {
+        return Err(ApiError::bad_request(format!(
+            "O campo {label} contém caracteres de controle inválidos."
+        ))
+        .with_code("INVALID_CALCULATION_PAYLOAD"));
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > max_chars {
+        return Err(ApiError::bad_request(format!(
+            "O campo {label} excede o limite de {max_chars} caracteres."
+        ))
+        .with_code("INVALID_CALCULATION_PAYLOAD"));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn sanitize_memorial_filename(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_dot = false;
+    for ch in raw.chars() {
+        let lower = ch.to_ascii_lowercase();
+        let allowed = lower.is_ascii_lowercase()
+            || lower.is_ascii_digit()
+            || lower == '-'
+            || lower == '_'
+            || lower == '.';
+        if !allowed {
+            continue;
+        }
+        if lower == '.' && prev_dot {
+            continue;
+        }
+        prev_dot = lower == '.';
+        out.push(lower);
+    }
+    let trimmed = out.trim_matches('.');
+    if trimmed.is_empty() {
+        "memorial.html".to_string()
+    } else if trimmed.ends_with(".html") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.html")
+    }
+}
+
+fn build_memorial_filename(kind: &str, gerado_em: &str) -> String {
+    let date_digits: String = gerado_em
+        .chars()
+        .take(10)
+        .filter(|ch| ch.is_ascii_digit())
+        .collect();
+    let date_suffix = if date_digits.len() == 8 {
+        date_digits
+    } else {
+        "00000000".to_string()
+    };
+    sanitize_memorial_filename(&format!("memorial-{kind}-{date_suffix}.html"))
+}
+
+fn apply_custom_memorial_title(
+    memorial: &mut MemorialCalculo,
+    titulo: Option<&str>,
+) -> Result<(), ApiError> {
+    let Some(custom) = titulo else {
+        return Ok(());
+    };
+    memorial.titulo = custom.to_string();
+    memorial.sha256.clear();
+    memorial.codigo_verificacao.clear();
+    let value = serde_json::to_value(&*memorial).map_err(|_| ApiError::internal())?;
+    let hash = sha256_hex(json_ordenado(&value).as_bytes());
+    let short_id: String = hash.chars().take(12).collect::<String>().to_uppercase();
+    memorial.codigo_verificacao = format!("ATR-{short_id}");
+    memorial.sha256 = hash;
+    Ok(())
+}
+
+fn no_store_json_response(status: StatusCode, value: Value) -> Response {
+    let mut response = (status, Json(value)).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 fn ensure_calculations_allowed(
@@ -551,6 +720,92 @@ fn extract_fator_request(payload: &Map<String, Value>) -> Result<Option<FatorPar
     Ok(Some((sexo, idade, meses, Some(expectativa))))
 }
 
+fn run_lc142_payload(lc142_payload: &Value) -> Result<Value, ApiError> {
+    calculate_lc142_case(lc142_payload).map_err(|err| {
+        ApiError::bad_request(err.to_string()).with_code("INVALID_CALCULATION_PAYLOAD")
+    })
+}
+
+fn run_previdenciario_and_fator(
+    object: &Map<String, Value>,
+    payload: &Value,
+) -> Result<(PrevidenciarioResult, Option<FatorPrevidenciarioResult>), ApiError> {
+    let fator_req = extract_fator_request(object)?;
+    let input: PrevidenciarioInput = serde_json::from_value(payload.clone()).map_err(|_| {
+        ApiError::bad_request("Parâmetros do cálculo previdenciário inválidos.")
+            .with_code("INVALID_CALCULATION_PAYLOAD")
+    })?;
+    let result = build_previdenciario_calculation(&input).map_err(|err| {
+        ApiError::bad_request(err.to_string()).with_code("INVALID_CALCULATION_PAYLOAD")
+    })?;
+    let fator = match fator_req {
+        Some((sexo, idade, meses, expectativa)) => Some(
+            fator_previdenciario(&sexo, idade, meses, expectativa.as_deref()).map_err(|err| {
+                ApiError::bad_request(err.to_string()).with_code("INVALID_CALCULATION_PAYLOAD")
+            })?,
+        ),
+        None => None,
+    };
+    Ok((result, fator))
+}
+
+fn run_civel_payload(payload: Value) -> Result<CivelResult, ApiError> {
+    let input: CivelInput = serde_json::from_value(payload).map_err(|_| {
+        ApiError::bad_request("Parâmetros do cálculo cível inválidos.")
+            .with_code("INVALID_CALCULATION_PAYLOAD")
+    })?;
+    build_civel_calculation(&input, &SemDependencias).map_err(|err| {
+        ApiError::bad_request(err.to_string()).with_code("INVALID_CALCULATION_PAYLOAD")
+    })
+}
+
+fn run_trabalhista_payload(payload: Value) -> Result<TrabalhistaResult, ApiError> {
+    let input: TrabalhistaInput = serde_json::from_value(payload).map_err(|_| {
+        ApiError::bad_request("Parâmetros do cálculo trabalhista inválidos.")
+            .with_code("INVALID_CALCULATION_PAYLOAD")
+    })?;
+    build_trabalhista_calculation(&input).map_err(|err| {
+        ApiError::bad_request(err.to_string()).with_code("INVALID_CALCULATION_PAYLOAD")
+    })
+}
+
+fn parse_optional_civel_conferencia(
+    object: &Map<String, Value>,
+    civel_result: &CivelResult,
+    gerado_em: &str,
+) -> Result<Option<ConferenciaResultado>, ApiError> {
+    let conf_value = object.get("conferencia").filter(|value| !value.is_null());
+    let tabela_value = object
+        .get("tabelaOficial")
+        .or_else(|| object.get("tabela_oficial"))
+        .filter(|value| !value.is_null());
+    if conf_value.is_some() && tabela_value.is_some() {
+        return Err(ApiError::bad_request(
+            "Informe apenas conferencia ou tabelaOficial no cálculo cível, não ambos.",
+        )
+        .with_code("INVALID_CALCULATION_PAYLOAD"));
+    }
+    if let Some(raw_conf) = conf_value {
+        let parsed: ConferenciaResultado =
+            serde_json::from_value(raw_conf.clone()).map_err(|_| {
+                ApiError::bad_request("Parâmetro conferencia inválido para o memorial cível.")
+                    .with_code("INVALID_CALCULATION_PAYLOAD")
+            })?;
+        return Ok(Some(parsed));
+    }
+    if let Some(tabela) = tabela_value {
+        let opcoes = ConferenciaOpcoes {
+            tolerancia: None,
+            agora: Some(gerado_em.to_string()),
+        };
+        let parsed = conferir_indices_civel(civel_result, tabela, &opcoes).map_err(|err| {
+            ApiError::bad_request(err.to_string()).with_code("INVALID_CALCULATION_PAYLOAD")
+        })?;
+        return Ok(Some(parsed));
+    }
+    Ok(None)
+}
+
 fn run_calculation(kind: &str, payload: Value) -> Result<Value, ApiError> {
     let Some(object) = payload.as_object() else {
         return Err(
@@ -591,41 +846,20 @@ fn run_calculation(kind: &str, payload: Value) -> Result<Value, ApiError> {
         }
         "previdenciario" => {
             if let Some(lc142_payload) = object.get("lc142") {
-                let result = calculate_lc142_case(lc142_payload).map_err(|err| {
-                    ApiError::bad_request(err.to_string()).with_code("INVALID_CALCULATION_PAYLOAD")
-                })?;
-                return Ok(result);
+                return run_lc142_payload(lc142_payload);
             }
             if object.get("modo").and_then(Value::as_str) == Some("lc142") {
-                let result = calculate_lc142_case(&payload).map_err(|err| {
-                    ApiError::bad_request(err.to_string()).with_code("INVALID_CALCULATION_PAYLOAD")
-                })?;
-                return Ok(result);
+                return run_lc142_payload(&payload);
             }
-            let fator_req = extract_fator_request(object)?;
             let has_competencias = object
                 .get("competencias")
                 .and_then(Value::as_array)
                 .is_some();
             if has_competencias {
-                let input: PrevidenciarioInput =
-                    serde_json::from_value(payload.clone()).map_err(|_| {
-                        ApiError::bad_request("Parâmetros do cálculo previdenciário inválidos.")
-                            .with_code("INVALID_CALCULATION_PAYLOAD")
-                    })?;
-                let result = build_previdenciario_calculation(&input).map_err(|err| {
-                    ApiError::bad_request(err.to_string()).with_code("INVALID_CALCULATION_PAYLOAD")
-                })?;
+                let (result, fator) = run_previdenciario_and_fator(object, &payload)?;
                 let mut result_json =
                     serde_json::to_value(result).map_err(|_| ApiError::internal())?;
-                if let Some((sexo, idade, meses, expectativa)) = fator_req {
-                    let fator =
-                        fator_previdenciario(&sexo, idade, meses, expectativa.as_deref()).map_err(
-                            |err| {
-                                ApiError::bad_request(err.to_string())
-                                    .with_code("INVALID_CALCULATION_PAYLOAD")
-                            },
-                        )?;
+                if let Some(fator) = fator {
                     if let Some(map) = result_json.as_object_mut() {
                         map.insert(
                             "fatorPrevidenciario".to_string(),
@@ -635,7 +869,7 @@ fn run_calculation(kind: &str, payload: Value) -> Result<Value, ApiError> {
                 }
                 return Ok(result_json);
             }
-            if let Some((sexo, idade, meses, expectativa)) = fator_req {
+            if let Some((sexo, idade, meses, expectativa)) = extract_fator_request(object)? {
                 let fator = fator_previdenciario(&sexo, idade, meses, expectativa.as_deref())
                     .map_err(|err| {
                         ApiError::bad_request(err.to_string())
@@ -659,23 +893,11 @@ fn run_calculation(kind: &str, payload: Value) -> Result<Value, ApiError> {
             serde_json::to_value(result).map_err(|_| ApiError::internal())
         }
         "civel" => {
-            let input: CivelInput = serde_json::from_value(payload).map_err(|_| {
-                ApiError::bad_request("Parâmetros do cálculo cível inválidos.")
-                    .with_code("INVALID_CALCULATION_PAYLOAD")
-            })?;
-            let result = build_civel_calculation(&input, &SemDependencias).map_err(|err| {
-                ApiError::bad_request(err.to_string()).with_code("INVALID_CALCULATION_PAYLOAD")
-            })?;
+            let result = run_civel_payload(payload)?;
             serde_json::to_value(result).map_err(|_| ApiError::internal())
         }
         "trabalhista" => {
-            let input: TrabalhistaInput = serde_json::from_value(payload).map_err(|_| {
-                ApiError::bad_request("Parâmetros do cálculo trabalhista inválidos.")
-                    .with_code("INVALID_CALCULATION_PAYLOAD")
-            })?;
-            let result = build_trabalhista_calculation(&input).map_err(|err| {
-                ApiError::bad_request(err.to_string()).with_code("INVALID_CALCULATION_PAYLOAD")
-            })?;
+            let result = run_trabalhista_payload(payload)?;
             serde_json::to_value(result).map_err(|_| ApiError::internal())
         }
         _ => Err(ApiError::bad_request(
@@ -683,6 +905,147 @@ fn run_calculation(kind: &str, payload: Value) -> Result<Value, ApiError> {
         )
         .with_code("INVALID_CALCULATION_KIND")),
     }
+}
+
+fn generate_memorial_bundle(
+    requested_kind: &str,
+    titulo: Option<String>,
+    numero_processo: Option<String>,
+    interessado: Option<String>,
+    payload: Value,
+    gerado_em: String,
+) -> Result<Value, ApiError> {
+    let Some(object) = payload.as_object() else {
+        return Err(
+            ApiError::bad_request("O payload do cálculo deve ser um objeto JSON.")
+                .with_code("INVALID_CALCULATION_PAYLOAD"),
+        );
+    };
+
+    let opcoes = MemorialOpcoes {
+        processo: ContextoProcesso {
+            numero: numero_processo.unwrap_or_default(),
+            autor: interessado.unwrap_or_default(),
+            ..ContextoProcesso::default()
+        },
+        gerado_em: Some(gerado_em.clone()),
+        limites: MemorialLimites {
+            max_linhas_tabela: DEFAULT_MAX_LINHAS_TABELA,
+            max_caracteres_texto: DEFAULT_MAX_CARACTERES_TEXTO,
+            max_bytes_html: MEMORIAL_MAX_BYTES_HTML,
+        },
+        ..MemorialOpcoes::default()
+    };
+
+    let (effective_kind, mut memorial) = match requested_kind {
+        "lc142" => {
+            let lc142_input = object
+                .get("lc142")
+                .filter(|value| !value.is_null())
+                .unwrap_or(&payload);
+            let lc142_result = run_lc142_payload(lc142_input)?;
+            if lc142_result.get("status").and_then(Value::as_str) == Some("blocked") {
+                return Err(ApiError::unprocessable(
+                    "Memorial LC 142 indisponível: o cálculo está bloqueado.",
+                )
+                .with_code("LC142_BLOCKED"));
+            }
+            let memorial = gerar_memorial_lc142(&lc142_result, &opcoes).map_err(|err| {
+                ApiError::unprocessable(err.to_string()).with_code("LC142_MEMORIAL_UNAVAILABLE")
+            })?;
+            ("lc142", memorial)
+        }
+        "previdenciario" => {
+            if let Some(lc142_input) = object.get("lc142").filter(|value| !value.is_null()) {
+                let lc142_result = run_lc142_payload(lc142_input)?;
+                if lc142_result.get("status").and_then(Value::as_str) == Some("blocked") {
+                    return Err(ApiError::unprocessable(
+                        "Memorial LC 142 indisponível: o cálculo está bloqueado.",
+                    )
+                    .with_code("LC142_BLOCKED"));
+                }
+                let memorial = gerar_memorial_lc142(&lc142_result, &opcoes).map_err(|err| {
+                    ApiError::unprocessable(err.to_string()).with_code("LC142_MEMORIAL_UNAVAILABLE")
+                })?;
+                ("lc142", memorial)
+            } else if object.get("modo").and_then(Value::as_str) == Some("lc142") {
+                let lc142_result = run_lc142_payload(&payload)?;
+                if lc142_result.get("status").and_then(Value::as_str) == Some("blocked") {
+                    return Err(ApiError::unprocessable(
+                        "Memorial LC 142 indisponível: o cálculo está bloqueado.",
+                    )
+                    .with_code("LC142_BLOCKED"));
+                }
+                let memorial = gerar_memorial_lc142(&lc142_result, &opcoes).map_err(|err| {
+                    ApiError::unprocessable(err.to_string()).with_code("LC142_MEMORIAL_UNAVAILABLE")
+                })?;
+                ("lc142", memorial)
+            } else {
+                let has_competencias = object
+                    .get("competencias")
+                    .and_then(Value::as_array)
+                    .is_some();
+                if !has_competencias {
+                    return Err(ApiError::bad_request(
+                        "O memorial previdenciário exige competencias (e opcionalmente fatorPrevidenciario).",
+                    )
+                    .with_code("INVALID_CALCULATION_PAYLOAD"));
+                }
+                let (result, fator) = run_previdenciario_and_fator(object, &payload)?;
+                let memorial = gerar_memorial_previdenciario(&result, fator.as_ref(), &opcoes)
+                    .map_err(|err| {
+                        ApiError::bad_request(err.to_string())
+                            .with_code("INVALID_CALCULATION_PAYLOAD")
+                    })?;
+                ("previdenciario", memorial)
+            }
+        }
+        "civel" => {
+            let result = run_civel_payload(payload.clone())?;
+            let conferencia = parse_optional_civel_conferencia(object, &result, &gerado_em)?;
+            let memorial =
+                gerar_memorial_civel(&result, conferencia.as_ref(), &opcoes).map_err(|err| {
+                    ApiError::bad_request(err.to_string()).with_code("INVALID_CALCULATION_PAYLOAD")
+                })?;
+            ("civel", memorial)
+        }
+        "trabalhista" => {
+            let result = run_trabalhista_payload(payload)?;
+            let memorial = gerar_memorial_trabalhista(&result, &opcoes).map_err(|err| {
+                ApiError::bad_request(err.to_string()).with_code("INVALID_CALCULATION_PAYLOAD")
+            })?;
+            ("trabalhista", memorial)
+        }
+        _ => {
+            return Err(ApiError::bad_request(
+                "Tipo de memorial inválido. Use previdenciario, lc142, civel ou trabalhista.",
+            )
+            .with_code("INVALID_CALCULATION_KIND"));
+        }
+    };
+
+    apply_custom_memorial_title(&mut memorial, titulo.as_deref())?;
+    let html = renderizar_memorial_html(&memorial, &opcoes).map_err(|err| {
+        ApiError::payload_too_large(err.to_string()).with_code("MEMORIAL_TOO_LARGE")
+    })?;
+    if html.len() > MEMORIAL_MAX_BYTES_HTML {
+        return Err(ApiError::payload_too_large(
+            "O HTML do memorial excedeu o limite seguro de 1 MiB.",
+        )
+        .with_code("MEMORIAL_TOO_LARGE"));
+    }
+    let html_sha256 = sha256_hex(html.as_bytes());
+    let filename = build_memorial_filename(effective_kind, &gerado_em);
+
+    Ok(json!({
+        "ok": true,
+        "kind": effective_kind,
+        "filename": filename,
+        "contentType": "text/html; charset=utf-8",
+        "sha256": html_sha256,
+        "memorial": memorial,
+        "html": html,
+    }))
 }
 
 /// `POST /api/calculations/cnis/import`
@@ -761,6 +1124,69 @@ pub(crate) async fn run_calculation_handler(
     })))
 }
 
+/// `POST /api/calculations/memorial`
+pub(crate) async fn memorial_handler(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    ensure_json_content_type(&headers)?;
+    let csrf = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok());
+    let (_, session) = require_mutation_session_async(&state, ctx, csrf).await?;
+    ensure_calculations_allowed(&state, &session)?;
+
+    let bytes = read_body_limited(request, CALCULATION_MEMORIAL_BODY_LIMIT)
+        .await
+        .map_err(|err| err.with_code("PAYLOAD_TOO_LARGE"))?;
+    let mut body: CalculationMemorialRequest =
+        parse_json_body(&bytes, "JSON de memorial de cálculo inválido.")?;
+    let kind = body.kind.trim().to_ascii_lowercase();
+    if !MEMORIAL_KINDS.contains(&kind.as_str()) {
+        return Err(ApiError::bad_request(
+            "Tipo de memorial inválido. Use previdenciario, lc142, civel ou trabalhista.",
+        )
+        .with_code("INVALID_CALCULATION_KIND"));
+    }
+    if !body.payload.is_object() {
+        return Err(
+            ApiError::bad_request("O payload do cálculo deve ser um objeto JSON.")
+                .with_code("INVALID_CALCULATION_PAYLOAD"),
+        );
+    }
+    let titulo =
+        validate_memorial_meta_field(body.titulo.take(), MEMORIAL_MAX_TITULO_CHARS, "titulo")?;
+    let numero_processo = validate_memorial_meta_field(
+        body.numero_processo.take(),
+        MEMORIAL_MAX_PROCESSO_CHARS,
+        "numeroProcesso",
+    )?;
+    let interessado = validate_memorial_meta_field(
+        body.interessado.take(),
+        MEMORIAL_MAX_INTERESSADO_CHARS,
+        "interessado",
+    )?;
+    let payload = std::mem::take(&mut body.payload);
+    let gerado_em = format_iso8601_utc(state.inner.clock.now_unix());
+
+    let result = tokio::task::spawn_blocking(move || {
+        generate_memorial_bundle(
+            &kind,
+            titulo,
+            numero_processo,
+            interessado,
+            payload,
+            gerado_em,
+        )
+    })
+    .await
+    .map_err(|_| ApiError::internal())??;
+    Ok(no_store_json_response(StatusCode::OK, result))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -784,5 +1210,60 @@ mod tests {
         let calc_rendered = format!("{calc:?}");
         assert!(!calc_rendered.contains("12345678901"));
         assert!(calc_rendered.contains("<redigido>"));
+
+        let mem = CalculationMemorialRequest {
+            kind: "previdenciario".to_string(),
+            titulo: Some("Título Secreto".to_string()),
+            numero_processo: Some("5000001-79.2026.8.21.0016".to_string()),
+            interessado: Some("Fulano de Tal".to_string()),
+            payload: json!({ "cpf": "99988877766" }),
+        };
+        let mem_rendered = format!("{mem:?}");
+        assert!(!mem_rendered.contains("Título Secreto"));
+        assert!(!mem_rendered.contains("5000001"));
+        assert!(!mem_rendered.contains("Fulano"));
+        assert!(!mem_rendered.contains("99988877766"));
+        assert!(mem_rendered.contains("<redigido>"));
+    }
+
+    #[test]
+    fn sanitiza_nome_arquivo_e_valida_metadados_memorial() {
+        assert_eq!(
+            build_memorial_filename("previdenciario", "2026-12-19T06:00:00Z"),
+            "memorial-previdenciario-20261219.html"
+        );
+        assert_eq!(
+            sanitize_memorial_filename("../MEMORIAL/..\\x\0y.html"),
+            "memorial.xy.html"
+        );
+        assert_eq!(sanitize_memorial_filename(".../\\"), "memorial.html");
+        assert_eq!(
+            sanitize_memorial_filename("sem-extensao"),
+            "sem-extensao.html"
+        );
+        assert!(validate_memorial_meta_field(
+            Some("a".repeat(MEMORIAL_MAX_TITULO_CHARS + 1)),
+            MEMORIAL_MAX_TITULO_CHARS,
+            "titulo"
+        )
+        .is_err());
+        assert!(validate_memorial_meta_field(
+            Some("linha1\nlinha2".to_string()),
+            MEMORIAL_MAX_TITULO_CHARS,
+            "titulo"
+        )
+        .is_err());
+        assert!(validate_memorial_meta_field(
+            Some("X\n".to_string()),
+            MEMORIAL_MAX_TITULO_CHARS,
+            "titulo"
+        )
+        .is_err());
+        assert!(validate_memorial_meta_field(
+            Some("\tX".to_string()),
+            MEMORIAL_MAX_TITULO_CHARS,
+            "titulo"
+        )
+        .is_err());
     }
 }
