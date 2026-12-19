@@ -34,7 +34,7 @@ use atrium_core::projection::{
 };
 use atrium_security::{
     clear_trusted_device_cookie_header, etag_matches, principal_tag, state_etag,
-    trusted_device_cookie_header, SecurityError, TRUSTED_DEVICE_COOKIE_NAME,
+    trusted_device_cookie_header, SecretString, SecurityError, TRUSTED_DEVICE_COOKIE_NAME,
 };
 use atrium_storage::{StorageLimits, WorkspaceLock, MAX_BACKUP_RESTORE_BYTES};
 
@@ -48,9 +48,12 @@ use crate::judicial_vault::{
     MAX_ENVELOPE_BYTES,
 };
 use crate::ports::{
-    AuthContext, AuthError, AuthService, Clock, LoginInput, LoginOutcome, SessionInfo,
-    SetupBeginOutcome, SetupInput, SetupVerifyInput, StateRepository, StateRepositoryError,
-    StateValidator, StoreHealthInfo, SystemClock, SCHEMA_VERSION,
+    AcceptInviteDtoInput, AuthContext, AuthError, AuthService, ChangeUserRoleDtoInput, Clock,
+    CreateInviteDtoInput, LoginInput, LoginOutcome, MfaDisableInput, MfaRotateAction,
+    MfaRotateInput, MfaRotateOutcome, MfaVerifyInput, PasswordChangeDtoInput,
+    PasswordForgotDtoInput, PasswordResetDtoInput, SessionInfo, SetupBeginOutcome, SetupInput,
+    SetupVerifyInput, StateRepository, StateRepositoryError, StateValidator, StepUpIssueInput,
+    StoreHealthInfo, SystemClock, SCHEMA_VERSION,
 };
 use crate::security_adapter::SecurityAuthService;
 use crate::static_files::{
@@ -268,6 +271,30 @@ pub fn build_router_with_ports_and_judicial(
         .route(
             "/api/auth/trusted-device/revoke",
             post(auth_trusted_device_revoke),
+        )
+        .route("/api/auth/mfa/enroll", post(auth_mfa_enroll))
+        .route("/api/auth/mfa/verify", post(auth_mfa_verify))
+        .route("/api/auth/mfa/disable", post(auth_mfa_disable))
+        .route("/api/auth/mfa/rotate", post(auth_mfa_rotate))
+        .route("/api/auth/step-up", post(auth_step_up))
+        .route("/api/auth/password/change", post(auth_password_change))
+        .route("/api/auth/password/forgot", post(auth_password_forgot))
+        .route("/api/auth/password/reset", post(auth_password_reset))
+        .route("/api/auth/invite/accept", post(auth_invite_accept))
+        .route("/api/admin/users", get(admin_list_users))
+        .route(
+            "/api/admin/invites",
+            get(admin_list_invites).post(admin_create_invite),
+        )
+        .route("/api/admin/invites/{id}", delete(admin_delete_invite))
+        .route(
+            "/api/admin/users/{id}/status",
+            post(admin_change_user_status),
+        )
+        .route("/api/admin/users/{id}/role", post(admin_change_user_role))
+        .route(
+            "/api/admin/ownership/transfer",
+            post(admin_transfer_ownership),
         )
         .route("/api/state", get(get_state).post(post_state))
         .route("/api/system/api-metadata", get(api_metadata))
@@ -508,22 +535,44 @@ fn normalized_peer_ip(ip: IpAddr) -> IpAddr {
     }
 }
 
-fn resolve_session(state: &AppState, ctx: &AuthContext) -> Option<(String, SessionInfo)> {
-    state.inner.auth.resolve_with_context(ctx)
+fn scrub_string(value: &mut String) {
+    let mut bytes = std::mem::take(value).into_bytes();
+    bytes.fill(0);
+    std::hint::black_box(&bytes);
 }
 
-fn require_session(state: &AppState, ctx: &AuthContext) -> Result<(String, SessionInfo), ApiError> {
-    resolve_session(state, ctx).ok_or_else(|| {
+fn scrub_opt_string(value: &mut Option<String>) {
+    if let Some(text) = value.as_mut() {
+        scrub_string(text);
+    }
+    *value = None;
+}
+
+async fn resolve_session_async(
+    state: &AppState,
+    ctx: AuthContext,
+) -> Result<Option<(String, SessionInfo)>, ApiError> {
+    let auth = state.inner.auth.clone();
+    tokio::task::spawn_blocking(move || auth.resolve_with_context(&ctx))
+        .await
+        .map_err(|_| ApiError::internal())
+}
+
+async fn require_session_async(
+    state: &AppState,
+    ctx: AuthContext,
+) -> Result<(String, SessionInfo), ApiError> {
+    resolve_session_async(state, ctx).await?.ok_or_else(|| {
         ApiError::unauthorized("Faça login para acessar a Central.").with_code("NOT_AUTHENTICATED")
     })
 }
 
-fn require_mutation_session(
+async fn require_mutation_session_async(
     state: &AppState,
-    ctx: &AuthContext,
+    ctx: AuthContext,
     csrf: Option<&str>,
 ) -> Result<(String, SessionInfo), ApiError> {
-    let (token, session) = require_session(state, ctx)?;
+    let (token, session) = require_session_async(state, ctx).await?;
     if !state.inner.auth.validate_csrf(&session, csrf) {
         return Err(
             ApiError::forbidden("Validação de segurança da sessão ausente ou inválida.")
@@ -1026,13 +1075,18 @@ async fn auth_status(
     request: Request,
 ) -> Result<Json<Value>, ApiError> {
     let ctx = context_from_request(&request);
-    let first = ctx.session_tokens.first().cloned();
-    let status = state.inner.auth.status_with_context(first.as_deref(), &ctx);
+    let auth = state.inner.auth.clone();
+    let status = tokio::task::spawn_blocking(move || {
+        let first = ctx.session_tokens.first().cloned();
+        auth.status_with_context(first.as_deref(), &ctx)
+    })
+    .await
+    .map_err(|_| ApiError::internal())?;
     let value = serde_json::to_value(status).map_err(|_| ApiError::internal())?;
     Ok(Json(value))
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 struct SetupRequest {
     #[serde(default)]
     username: String,
@@ -1056,13 +1110,41 @@ struct SetupRequest {
     bootstrap_token: Option<String>,
 }
 
+impl std::fmt::Debug for SetupRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetupRequest")
+            .field("username", &self.username)
+            .field("display_name", &self.display_name)
+            .field("email", &self.email)
+            .field("password", &"<redigido>")
+            .field(
+                "confirm_password",
+                &self.confirm_password.as_ref().map(|_| "<redigido>"),
+            )
+            .field("enable_monitoring", &self.enable_monitoring)
+            .field(
+                "bootstrap_token",
+                &self.bootstrap_token.as_ref().map(|_| "<redigido>"),
+            )
+            .finish()
+    }
+}
+
+impl Drop for SetupRequest {
+    fn drop(&mut self) {
+        scrub_string(&mut self.password);
+        scrub_opt_string(&mut self.confirm_password);
+        scrub_opt_string(&mut self.bootstrap_token);
+    }
+}
+
 async fn auth_setup(State(state): State<AppState>, request: Request) -> Result<Response, ApiError> {
     let ctx = context_from_request(&request);
     let headers = request.headers().clone();
     ensure_allowed_origin(&headers)?;
     ensure_json_content_type(&headers)?;
     let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
-    let body: SetupRequest = parse_json_body(&bytes, "JSON inválido.")?;
+    let mut body: SetupRequest = parse_json_body(&bytes, "JSON inválido.")?;
     validate_setup_bootstrap(&state.inner.config, &ctx, body.bootstrap_token.as_deref())?;
     if let Some(confirm) = &body.confirm_password {
         if *confirm != body.password {
@@ -1080,15 +1162,15 @@ async fn auth_setup(State(state): State<AppState>, request: Request) -> Result<R
     let outcome = auth_setup_begin_blocking(
         state.inner.auth.clone(),
         SetupInput {
-            username: body.username,
-            display_name: body.display_name,
-            email: body.email,
-            password: body.password,
-            oab: body.oab,
-            oab_uf: body.oab_uf,
+            username: std::mem::take(&mut body.username),
+            display_name: std::mem::take(&mut body.display_name),
+            email: std::mem::take(&mut body.email),
+            password: std::mem::take(&mut body.password),
+            oab: body.oab.take(),
+            oab_uf: body.oab_uf.take(),
             enable_monitoring: body.enable_monitoring,
-            workspace_name: body.workspace_name,
-            bootstrap_token: body.bootstrap_token,
+            workspace_name: body.workspace_name.take(),
+            bootstrap_token: body.bootstrap_token.take(),
         },
         ctx,
     )
@@ -1109,7 +1191,7 @@ async fn auth_setup(State(state): State<AppState>, request: Request) -> Result<R
     }
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 struct SetupVerifyRequest {
     #[serde(default, alias = "setupToken", alias = "setup_token")]
     setup_token: String,
@@ -1117,6 +1199,23 @@ struct SetupVerifyRequest {
     code: Option<String>,
     #[serde(default, alias = "skipMfa", alias = "skip_mfa")]
     skip_mfa: bool,
+}
+
+impl std::fmt::Debug for SetupVerifyRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetupVerifyRequest")
+            .field("setup_token", &"<redigido>")
+            .field("code", &self.code.as_ref().map(|_| "<redigido>"))
+            .field("skip_mfa", &self.skip_mfa)
+            .finish()
+    }
+}
+
+impl Drop for SetupVerifyRequest {
+    fn drop(&mut self) {
+        scrub_string(&mut self.setup_token);
+        scrub_opt_string(&mut self.code);
+    }
 }
 
 async fn auth_setup_verify(
@@ -1128,12 +1227,12 @@ async fn auth_setup_verify(
     ensure_allowed_origin(&headers)?;
     ensure_json_content_type(&headers)?;
     let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
-    let body: SetupVerifyRequest = parse_json_body(&bytes, "JSON inválido.")?;
+    let mut body: SetupVerifyRequest = parse_json_body(&bytes, "JSON inválido.")?;
     let outcome = auth_setup_verify_blocking(
         state.inner.auth.clone(),
         SetupVerifyInput {
-            setup_token: body.setup_token,
-            code: body.code,
+            setup_token: std::mem::take(&mut body.setup_token),
+            code: body.code.take(),
             skip_mfa: body.skip_mfa,
         },
         ctx,
@@ -1142,7 +1241,7 @@ async fn auth_setup_verify(
     Ok(login_response(&state, &outcome))
 }
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 struct LoginRequest {
     #[serde(default)]
     username: String,
@@ -1156,20 +1255,43 @@ struct LoginRequest {
     trust_browser: bool,
 }
 
+impl std::fmt::Debug for LoginRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoginRequest")
+            .field("username", &self.username)
+            .field("password", &"<redigido>")
+            .field("code", &self.code.as_ref().map(|_| "<redigido>"))
+            .field(
+                "recovery_code",
+                &self.recovery_code.as_ref().map(|_| "<redigido>"),
+            )
+            .field("trust_browser", &self.trust_browser)
+            .finish()
+    }
+}
+
+impl Drop for LoginRequest {
+    fn drop(&mut self) {
+        scrub_string(&mut self.password);
+        scrub_opt_string(&mut self.code);
+        scrub_opt_string(&mut self.recovery_code);
+    }
+}
+
 async fn auth_login(State(state): State<AppState>, request: Request) -> Result<Response, ApiError> {
     let ctx = context_from_request(&request);
     let headers = request.headers().clone();
     ensure_allowed_origin(&headers)?;
     ensure_json_content_type(&headers)?;
     let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
-    let body: LoginRequest = parse_json_body(&bytes, "JSON inválido.")?;
+    let mut body: LoginRequest = parse_json_body(&bytes, "JSON inválido.")?;
     let outcome = auth_login_blocking(
         state.inner.auth.clone(),
         LoginInput {
-            username: body.username,
-            password: body.password,
-            code: body.code,
-            recovery_code: body.recovery_code,
+            username: std::mem::take(&mut body.username),
+            password: std::mem::take(&mut body.password),
+            code: body.code.take(),
+            recovery_code: body.recovery_code.take(),
             trust_browser: body.trust_browser,
         },
         ctx,
@@ -1188,13 +1310,21 @@ async fn auth_logout(
     let csrf = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
-    let (token, session) = require_mutation_session(&state, &ctx, csrf)?;
-    state.inner.auth.try_logout_with_context(&token, &ctx)?;
-    for extra in &ctx.session_tokens {
-        if extra != &token {
-            state.inner.auth.logout(extra);
+    let (token, session) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
+    let auth = state.inner.auth.clone();
+    let token_for_task = token.clone();
+    let ctx_for_task = ctx.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), AuthError> {
+        auth.try_logout_with_context(&token_for_task, &ctx_for_task)?;
+        for extra in &ctx_for_task.session_tokens {
+            if extra != &token_for_task {
+                auth.logout(extra);
+            }
         }
-    }
+        Ok(())
+    })
+    .await
+    .map_err(|_| ApiError::internal())??;
     let secure = state.inner.config.secure_cookie;
     let mut response = Json(json!({ "ok": true, "user": session.user.username })).into_response();
     for name in [SESSION_COOKIE_NAME, LEGACY_SESSION_COOKIE_NAME] {
@@ -1214,10 +1344,785 @@ async fn auth_trusted_device_revoke(
     let csrf = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
-    require_mutation_session(&state, &ctx, csrf)?;
-    let revoked = state.inner.auth.try_revoke_trusted_device(&ctx)?;
+    require_mutation_session_async(&state, ctx.clone(), csrf).await?;
+    let auth = state.inner.auth.clone();
+    let revoked = tokio::task::spawn_blocking(move || auth.try_revoke_trusted_device(&ctx))
+        .await
+        .map_err(|_| ApiError::internal())??;
     let secure = state.inner.config.secure_cookie;
     let mut response = Json(json!({ "ok": true, "revoked": revoked })).into_response();
+    append_set_cookie(&mut response, &clear_trusted_device_cookie_header(secure));
+    Ok(response)
+}
+
+// ---------------------------------------------------------------------------
+// Conta, MFA, step-up, senha, convites, papéis e titularidade
+// ---------------------------------------------------------------------------
+
+fn step_up_header_required(headers: &HeaderMap) -> Result<String, ApiError> {
+    headers
+        .get("x-step-up-token")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| AuthError::StepUpRequired.into())
+}
+
+fn non_empty_secret(value: Option<String>) -> Option<SecretString> {
+    value
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty())
+        .map(SecretString::new)
+}
+
+async fn auth_mfa_enroll(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Json<Value>, ApiError> {
+    let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    ensure_json_content_type(&headers)?;
+    let csrf = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok());
+    let (token, _) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
+    let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
+    if !bytes.is_empty() {
+        let _: Value = parse_json_body(&bytes, "JSON inválido.")?;
+    }
+    let auth = state.inner.auth.clone();
+    let challenge = tokio::task::spawn_blocking(move || auth.mfa_enroll(&token, &ctx))
+        .await
+        .map_err(|_| ApiError::internal())??;
+    Ok(Json(json!({
+        "enrollToken": challenge.enroll_token.expose_secret(),
+        "manualSecret": challenge.manual_secret.expose_secret(),
+        "otpauthUrl": challenge.otpauth_url.expose_secret(),
+        "expiresAt": challenge.expires_at_ms,
+    })))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MfaVerifyRequest {
+    #[serde(default, alias = "enroll_token")]
+    enroll_token: String,
+    #[serde(default, alias = "totpCode", alias = "totp_code")]
+    code: String,
+}
+
+impl std::fmt::Debug for MfaVerifyRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MfaVerifyRequest")
+            .field("enroll_token", &"<redigido>")
+            .field("code", &"<redigido>")
+            .finish()
+    }
+}
+
+impl Drop for MfaVerifyRequest {
+    fn drop(&mut self) {
+        scrub_string(&mut self.enroll_token);
+        scrub_string(&mut self.code);
+    }
+}
+
+async fn auth_mfa_verify(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    ensure_json_content_type(&headers)?;
+    let csrf = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok());
+    let (token, _) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
+    let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
+    let mut body: MfaVerifyRequest = parse_json_body(&bytes, "JSON inválido.")?;
+    let input = MfaVerifyInput {
+        enroll_token: SecretString::new(std::mem::take(&mut body.enroll_token)),
+        code: SecretString::new(std::mem::take(&mut body.code)),
+    };
+    let auth = state.inner.auth.clone();
+    let outcome = tokio::task::spawn_blocking(move || auth.mfa_verify(&token, input, &ctx))
+        .await
+        .map_err(|_| ApiError::internal())??;
+    let codes: Vec<&str> = outcome
+        .recovery_codes
+        .iter()
+        .map(SecretString::expose_secret)
+        .collect();
+    let secure = state.inner.config.secure_cookie;
+    let mut response = Json(json!({
+        "ok": true,
+        "mfaEnabled": outcome.mfa_enabled,
+        "recoveryCodes": codes,
+    }))
+    .into_response();
+    append_set_cookie(&mut response, &clear_trusted_device_cookie_header(secure));
+    Ok(response)
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MfaDisableRequest {
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default, alias = "recovery_code")]
+    recovery_code: Option<String>,
+}
+
+impl std::fmt::Debug for MfaDisableRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MfaDisableRequest")
+            .field("password", &"<redigido>")
+            .field("code", &self.code.as_ref().map(|_| "<redigido>"))
+            .field(
+                "recovery_code",
+                &self.recovery_code.as_ref().map(|_| "<redigido>"),
+            )
+            .finish()
+    }
+}
+
+impl Drop for MfaDisableRequest {
+    fn drop(&mut self) {
+        scrub_string(&mut self.password);
+        scrub_opt_string(&mut self.code);
+        scrub_opt_string(&mut self.recovery_code);
+    }
+}
+
+async fn auth_mfa_disable(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Json<Value>, ApiError> {
+    let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    ensure_json_content_type(&headers)?;
+    let csrf = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok());
+    let (token, _) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
+    let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
+    let mut body: MfaDisableRequest = parse_json_body(&bytes, "JSON inválido.")?;
+    let input = MfaDisableInput {
+        password: SecretString::new(std::mem::take(&mut body.password)),
+        code: non_empty_secret(body.code.take()),
+        recovery_code: non_empty_secret(body.recovery_code.take()),
+    };
+    let auth = state.inner.auth.clone();
+    tokio::task::spawn_blocking(move || auth.mfa_disable(&token, input, &ctx))
+        .await
+        .map_err(|_| ApiError::internal())??;
+    Ok(Json(json!({
+        "ok": true,
+        "mfaEnabled": false,
+    })))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MfaRotateRequest {
+    #[serde(default)]
+    action: String,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default, alias = "recovery_code")]
+    recovery_code: Option<String>,
+    #[serde(default, alias = "enroll_token")]
+    enroll_token: Option<String>,
+}
+
+impl std::fmt::Debug for MfaRotateRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MfaRotateRequest")
+            .field("action", &self.action)
+            .field("code", &self.code.as_ref().map(|_| "<redigido>"))
+            .field(
+                "recovery_code",
+                &self.recovery_code.as_ref().map(|_| "<redigido>"),
+            )
+            .field(
+                "enroll_token",
+                &self.enroll_token.as_ref().map(|_| "<redigido>"),
+            )
+            .finish()
+    }
+}
+
+impl Drop for MfaRotateRequest {
+    fn drop(&mut self) {
+        scrub_opt_string(&mut self.code);
+        scrub_opt_string(&mut self.recovery_code);
+        scrub_opt_string(&mut self.enroll_token);
+    }
+}
+
+async fn auth_mfa_rotate(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    ensure_json_content_type(&headers)?;
+    let csrf = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok());
+    let (token, _) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
+    let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
+    let mut body: MfaRotateRequest = parse_json_body(&bytes, "JSON inválido.")?;
+    let (action, step_up_token) = match body.action.trim() {
+        "recovery_codes" | "regenerate_recovery_codes" => (
+            MfaRotateAction::RecoveryCodes,
+            step_up_header_required(&headers)?,
+        ),
+        "totp" | "rotate" => (MfaRotateAction::Totp, step_up_header_required(&headers)?),
+        "confirm" => (MfaRotateAction::Confirm, String::new()),
+        _ => {
+            return Err(ApiError::bad_request(
+                "Ação de rotação inválida. Use recovery_codes, regenerate_recovery_codes, totp, rotate ou confirm.",
+            ));
+        }
+    };
+    let input = MfaRotateInput {
+        action,
+        code: non_empty_secret(body.code.take()),
+        recovery_code: non_empty_secret(body.recovery_code.take()),
+        enroll_token: non_empty_secret(body.enroll_token.take()),
+    };
+    let auth = state.inner.auth.clone();
+    let outcome =
+        tokio::task::spawn_blocking(move || auth.mfa_rotate(&token, &step_up_token, input, &ctx))
+            .await
+            .map_err(|_| ApiError::internal())??;
+    match outcome {
+        MfaRotateOutcome::RecoveryCodes(codes) => {
+            let list: Vec<&str> = codes.iter().map(SecretString::expose_secret).collect();
+            Ok(Json(json!({
+                "ok": true,
+                "recoveryCodes": list,
+            }))
+            .into_response())
+        }
+        MfaRotateOutcome::TotpChallenge(challenge) => Ok(Json(json!({
+            "ok": true,
+            "enrollToken": challenge.enroll_token.expose_secret(),
+            "manualSecret": challenge.manual_secret.expose_secret(),
+            "otpauthUrl": challenge.otpauth_url.expose_secret(),
+            "expiresAt": challenge.expires_at_ms,
+        }))
+        .into_response()),
+        MfaRotateOutcome::TotpConfirmed(confirmed) => {
+            let list: Vec<&str> = confirmed
+                .recovery_codes
+                .iter()
+                .map(SecretString::expose_secret)
+                .collect();
+            let secure = state.inner.config.secure_cookie;
+            let mut response = Json(json!({
+                "ok": true,
+                "mfaEnabled": confirmed.mfa_enabled,
+                "recoveryCodes": list,
+            }))
+            .into_response();
+            append_set_cookie(&mut response, &clear_trusted_device_cookie_header(secure));
+            Ok(response)
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StepUpRequest {
+    #[serde(default)]
+    scope: String,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default, alias = "recovery_code")]
+    recovery_code: Option<String>,
+}
+
+impl std::fmt::Debug for StepUpRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StepUpRequest")
+            .field("scope", &self.scope)
+            .field("password", &self.password.as_ref().map(|_| "<redigido>"))
+            .field("code", &self.code.as_ref().map(|_| "<redigido>"))
+            .field(
+                "recovery_code",
+                &self.recovery_code.as_ref().map(|_| "<redigido>"),
+            )
+            .finish()
+    }
+}
+
+impl Drop for StepUpRequest {
+    fn drop(&mut self) {
+        scrub_opt_string(&mut self.password);
+        scrub_opt_string(&mut self.code);
+        scrub_opt_string(&mut self.recovery_code);
+    }
+}
+
+async fn auth_step_up(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Json<Value>, ApiError> {
+    let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    ensure_json_content_type(&headers)?;
+    let csrf = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok());
+    let (token, _) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
+    let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
+    let mut body: StepUpRequest = parse_json_body(&bytes, "JSON inválido.")?;
+    let input = StepUpIssueInput {
+        scope: std::mem::take(&mut body.scope),
+        password: body.password.take().map(SecretString::new),
+        code: non_empty_secret(body.code.take()),
+        recovery_code: non_empty_secret(body.recovery_code.take()),
+    };
+    let auth = state.inner.auth.clone();
+    let issued = tokio::task::spawn_blocking(move || auth.issue_step_up(&token, input, &ctx))
+        .await
+        .map_err(|_| ApiError::internal())??;
+    Ok(Json(json!({
+        "stepUpToken": issued.step_up_token.expose_secret(),
+        "scope": issued.scope,
+        "expiresAt": issued.expires_at_ms,
+    })))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PasswordChangeRequest {
+    #[serde(default, alias = "current_password")]
+    current_password: String,
+    #[serde(default, alias = "new_password")]
+    new_password: String,
+}
+
+impl std::fmt::Debug for PasswordChangeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasswordChangeRequest")
+            .field("current_password", &"<redigido>")
+            .field("new_password", &"<redigido>")
+            .finish()
+    }
+}
+
+impl Drop for PasswordChangeRequest {
+    fn drop(&mut self) {
+        scrub_string(&mut self.current_password);
+        scrub_string(&mut self.new_password);
+    }
+}
+
+async fn auth_password_change(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    ensure_json_content_type(&headers)?;
+    let csrf = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok());
+    let (token, _) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
+    let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
+    let mut body: PasswordChangeRequest = parse_json_body(&bytes, "JSON inválido.")?;
+    let input = PasswordChangeDtoInput {
+        current_password: SecretString::new(std::mem::take(&mut body.current_password)),
+        new_password: SecretString::new(std::mem::take(&mut body.new_password)),
+    };
+    let auth = state.inner.auth.clone();
+    let outcome = tokio::task::spawn_blocking(move || auth.change_password(&token, input, &ctx))
+        .await
+        .map_err(|_| ApiError::internal())??;
+    let secure = state.inner.config.secure_cookie;
+    let mut response = Json(json!({
+        "ok": true,
+        "sessionsRevoked": outcome.sessions_revoked,
+    }))
+    .into_response();
+    append_set_cookie(&mut response, &clear_trusted_device_cookie_header(secure));
+    Ok(response)
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PasswordForgotRequest {
+    #[serde(default, alias = "email")]
+    identifier: String,
+}
+
+async fn auth_password_forgot(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Json<Value>, ApiError> {
+    let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    ensure_json_content_type(&headers)?;
+    let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
+    let body: PasswordForgotRequest = parse_json_body(&bytes, "JSON inválido.")?;
+    let input = PasswordForgotDtoInput {
+        identifier: body.identifier,
+    };
+    let auth = state.inner.auth.clone();
+    let message = tokio::task::spawn_blocking(move || auth.forgot_password(input, &ctx))
+        .await
+        .map_err(|_| ApiError::internal())??;
+    Ok(Json(json!({
+        "ok": true,
+        "message": message,
+    })))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PasswordResetRequest {
+    #[serde(default)]
+    token: String,
+    #[serde(default, alias = "new_password", alias = "password")]
+    new_password: String,
+}
+
+impl std::fmt::Debug for PasswordResetRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasswordResetRequest")
+            .field("token", &"<redigido>")
+            .field("new_password", &"<redigido>")
+            .finish()
+    }
+}
+
+impl Drop for PasswordResetRequest {
+    fn drop(&mut self) {
+        scrub_string(&mut self.token);
+        scrub_string(&mut self.new_password);
+    }
+}
+
+async fn auth_password_reset(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Json<Value>, ApiError> {
+    let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    ensure_json_content_type(&headers)?;
+    let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
+    let mut body: PasswordResetRequest = parse_json_body(&bytes, "JSON inválido.")?;
+    let input = PasswordResetDtoInput {
+        token: SecretString::new(std::mem::take(&mut body.token)),
+        new_password: SecretString::new(std::mem::take(&mut body.new_password)),
+    };
+    let auth = state.inner.auth.clone();
+    tokio::task::spawn_blocking(move || auth.reset_password(input, &ctx))
+        .await
+        .map_err(|_| ApiError::internal())??;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn admin_list_users(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Json<Value>, ApiError> {
+    let ctx = context_from_request(&request);
+    let (token, _) = require_session_async(&state, ctx.clone()).await?;
+    let auth = state.inner.auth.clone();
+    let users = tokio::task::spawn_blocking(move || auth.list_users(&token, &ctx))
+        .await
+        .map_err(|_| ApiError::internal())??;
+    Ok(Json(json!({ "users": users })))
+}
+
+async fn admin_list_invites(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Json<Value>, ApiError> {
+    let ctx = context_from_request(&request);
+    let (token, _) = require_session_async(&state, ctx.clone()).await?;
+    let auth = state.inner.auth.clone();
+    let invites = tokio::task::spawn_blocking(move || auth.list_invites(&token, &ctx))
+        .await
+        .map_err(|_| ApiError::internal())??;
+    Ok(Json(json!({ "invites": invites })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateInviteRequest {
+    #[serde(default)]
+    email: String,
+    #[serde(default)]
+    role: String,
+    #[serde(default, alias = "office_role_id")]
+    office_role_id: Option<String>,
+    #[serde(default, alias = "member_kind")]
+    member_kind: Option<String>,
+    #[serde(default, alias = "permission_overrides")]
+    permission_overrides: Vec<String>,
+    #[serde(default, alias = "requires_approval")]
+    requires_approval: bool,
+    #[serde(default, alias = "ttl_ms")]
+    ttl_ms: Option<u64>,
+}
+
+async fn admin_create_invite(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    ensure_json_content_type(&headers)?;
+    let csrf = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok());
+    let (token, _) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
+    let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
+    let body: CreateInviteRequest = parse_json_body(&bytes, "JSON inválido.")?;
+    let input = CreateInviteDtoInput {
+        email: body.email,
+        role: body.role,
+        office_role_id: body.office_role_id,
+        member_kind: body.member_kind,
+        permission_overrides: body.permission_overrides,
+        requires_approval: body.requires_approval,
+        ttl_ms: body.ttl_ms,
+    };
+    let auth = state.inner.auth.clone();
+    let created = tokio::task::spawn_blocking(move || auth.create_invite(&token, input, &ctx))
+        .await
+        .map_err(|_| ApiError::internal())??;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "invite": created.invite,
+            "inviteToken": created.invite_token.expose_secret(),
+        })),
+    )
+        .into_response())
+}
+
+async fn admin_delete_invite(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    request: Request,
+) -> Result<Json<Value>, ApiError> {
+    let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    let csrf = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok());
+    let (token, _) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
+    let content_type_present = headers.contains_key(header::CONTENT_TYPE);
+    let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
+    if !bytes.is_empty() || content_type_present {
+        ensure_json_content_type(&headers)?;
+    }
+    let auth = state.inner.auth.clone();
+    tokio::task::spawn_blocking(move || auth.revoke_invite(&token, &id, &ctx))
+        .await
+        .map_err(|_| ApiError::internal())??;
+    Ok(Json(json!({ "ok": true, "revoked": true })))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct InviteAcceptRequest {
+    #[serde(default, alias = "invite_token")]
+    invite_token: String,
+    #[serde(default)]
+    username: String,
+    #[serde(default, alias = "display_name")]
+    display_name: String,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    email: Option<String>,
+}
+
+impl std::fmt::Debug for InviteAcceptRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InviteAcceptRequest")
+            .field("invite_token", &"<redigido>")
+            .field("username", &self.username)
+            .field("display_name", &self.display_name)
+            .field("password", &"<redigido>")
+            .field("email", &self.email)
+            .finish()
+    }
+}
+
+impl Drop for InviteAcceptRequest {
+    fn drop(&mut self) {
+        scrub_string(&mut self.invite_token);
+        scrub_string(&mut self.password);
+    }
+}
+
+async fn auth_invite_accept(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    ensure_json_content_type(&headers)?;
+    let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
+    let mut body: InviteAcceptRequest = parse_json_body(&bytes, "JSON inválido.")?;
+    let input = AcceptInviteDtoInput {
+        invite_token: SecretString::new(std::mem::take(&mut body.invite_token)),
+        username: std::mem::take(&mut body.username),
+        display_name: std::mem::take(&mut body.display_name),
+        password: SecretString::new(std::mem::take(&mut body.password)),
+        email: body.email.take(),
+    };
+    let auth = state.inner.auth.clone();
+    let user = tokio::task::spawn_blocking(move || auth.accept_invite(input, &ctx))
+        .await
+        .map_err(|_| ApiError::internal())??;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "ok": true,
+            "user": user,
+        })),
+    )
+        .into_response())
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UserStatusRequest {
+    #[serde(default)]
+    status: String,
+}
+
+async fn admin_change_user_status(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    request: Request,
+) -> Result<Json<Value>, ApiError> {
+    let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    ensure_json_content_type(&headers)?;
+    let csrf = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok());
+    let (token, _) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
+    let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
+    let body: UserStatusRequest = parse_json_body(&bytes, "JSON inválido.")?;
+    let auth = state.inner.auth.clone();
+    let user = tokio::task::spawn_blocking(move || {
+        auth.change_user_status(&token, &id, &body.status, &ctx)
+    })
+    .await
+    .map_err(|_| ApiError::internal())??;
+    Ok(Json(json!({
+        "ok": true,
+        "user": user,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UserRoleRequest {
+    #[serde(default)]
+    role: String,
+    #[serde(default, alias = "office_role_id")]
+    office_role_id: Option<String>,
+    #[serde(default, alias = "member_kind")]
+    member_kind: Option<String>,
+    #[serde(default, alias = "permission_overrides")]
+    permission_overrides: Option<Vec<String>>,
+}
+
+async fn admin_change_user_role(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    request: Request,
+) -> Result<Json<Value>, ApiError> {
+    let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    ensure_json_content_type(&headers)?;
+    let csrf = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok());
+    let (token, _) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
+    let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
+    let body: UserRoleRequest = parse_json_body(&bytes, "JSON inválido.")?;
+    let input = ChangeUserRoleDtoInput {
+        role: body.role,
+        office_role_id: body.office_role_id,
+        member_kind: body.member_kind,
+        permission_overrides: body.permission_overrides,
+    };
+    let auth = state.inner.auth.clone();
+    let user = tokio::task::spawn_blocking(move || auth.change_user_role(&token, &id, input, &ctx))
+        .await
+        .map_err(|_| ApiError::internal())??;
+    Ok(Json(json!({
+        "ok": true,
+        "user": user,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OwnershipTransferRequest {
+    #[serde(default, alias = "target_user_id")]
+    target_user_id: String,
+}
+
+async fn admin_transfer_ownership(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    ensure_json_content_type(&headers)?;
+    let csrf = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok());
+    let (token, _) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
+    let step_up_token = step_up_header_required(&headers)?;
+    let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
+    let body: OwnershipTransferRequest = parse_json_body(&bytes, "JSON inválido.")?;
+    let auth = state.inner.auth.clone();
+    let transferred = tokio::task::spawn_blocking(move || {
+        auth.transfer_ownership(&token, &step_up_token, &body.target_user_id, &ctx)
+    })
+    .await
+    .map_err(|_| ApiError::internal())??;
+    let secure = state.inner.config.secure_cookie;
+    let mut response = Json(json!({
+        "ok": true,
+        "previousOwnerId": transferred.previous_owner_id,
+        "newOwnerId": transferred.new_owner_id,
+    }))
+    .into_response();
     append_set_cookie(&mut response, &clear_trusted_device_cookie_header(secure));
     Ok(response)
 }
@@ -1225,7 +2130,7 @@ async fn auth_trusted_device_revoke(
 async fn get_state(State(state): State<AppState>, request: Request) -> Result<Response, ApiError> {
     let ctx = context_from_request(&request);
     let headers = request.headers().clone();
-    let (_, session) = require_session(&state, &ctx)?;
+    let (_, session) = require_session_async(&state, ctx).await?;
     let health = repo_health(state.inner.states.clone()).await?;
     if health.is_blocked() {
         let public_details = public_recovery_details(health.recovery_details.as_ref());
@@ -1333,7 +2238,7 @@ async fn post_state(State(state): State<AppState>, request: Request) -> Result<R
     let csrf = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
-    let (_, session) = require_mutation_session(&state, &ctx, csrf)?;
+    let (_, session) = require_mutation_session_async(&state, ctx, csrf).await?;
 
     let bytes = read_body_limited(request, state.inner.config.max_state_bytes).await?;
     let body: Value = parse_json_body(&bytes, "JSON inválido.")?;
@@ -1518,7 +2423,7 @@ async fn api_metadata(
     request: Request,
 ) -> Result<Json<Value>, ApiError> {
     let ctx = context_from_request(&request);
-    require_session(&state, &ctx)?;
+    require_session_async(&state, ctx).await?;
     Ok(Json(json!({
         "product": "ATRIUM",
         "applicationVersion": state.inner.config.version,
@@ -1598,7 +2503,7 @@ async fn list_judicial_credentials(
     request: Request,
 ) -> Result<Json<Value>, ApiError> {
     let ctx = context_from_request(&request);
-    let (_, session) = require_session(&state, &ctx)?;
+    let (_, session) = require_session_async(&state, ctx).await?;
     require_judicial_admin(&state, &session)?;
     let vault = require_vault(&state)?;
     let workspace_id = session_workspace(&session);
@@ -1623,7 +2528,7 @@ async fn upsert_judicial_credential(
     let csrf = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
-    let (_, session) = require_mutation_session(&state, &ctx, csrf)?;
+    let (_, session) = require_mutation_session_async(&state, ctx, csrf).await?;
     require_judicial_admin(&state, &session)?;
     let vault = require_vault(&state)?;
 
@@ -1662,7 +2567,7 @@ async fn delete_judicial_credential(
     let csrf = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
-    let (_, session) = require_mutation_session(&state, &ctx, csrf)?;
+    let (_, session) = require_mutation_session_async(&state, ctx, csrf).await?;
     require_judicial_admin(&state, &session)?;
     let vault = require_vault(&state)?;
 
@@ -1709,7 +2614,7 @@ impl std::fmt::Debug for VerifyTotpRequest {
 
 impl Drop for VerifyTotpRequest {
     fn drop(&mut self) {
-        self.code.clear();
+        scrub_string(&mut self.code);
     }
 }
 
@@ -1725,15 +2630,15 @@ async fn verify_judicial_credential_totp(
     let csrf = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
-    let (_, session) = require_mutation_session(&state, &ctx, csrf)?;
+    let (_, session) = require_mutation_session_async(&state, ctx, csrf).await?;
     require_judicial_admin(&state, &session)?;
     let vault = require_vault(&state)?;
 
     let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
-    let body: VerifyTotpRequest = parse_json_body(&bytes, "JSON inválido.")?;
+    let mut body: VerifyTotpRequest = parse_json_body(&bytes, "JSON inválido.")?;
     let workspace_id = session_workspace(&session);
     let actor = session.user.username.clone();
-    let code = body.code.clone();
+    let code = std::mem::take(&mut body.code);
     let valid =
         tokio::task::spawn_blocking(move || vault.verify_totp(&workspace_id, &id, &code, &actor))
             .await
@@ -1753,7 +2658,7 @@ async fn diagnose_judicial_collector(
     let csrf = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
-    let (_, session) = require_mutation_session(&state, &ctx, csrf)?;
+    let (_, session) = require_mutation_session_async(&state, ctx, csrf).await?;
     require_judicial_admin(&state, &session)?;
 
     let bytes = read_body_limited(request, DIAGNOSE_BODY_LIMIT).await?;
@@ -1824,7 +2729,7 @@ async fn static_or_unknown_api(
         if is_versioned_api_path(&decoded_path) {
             // Falha fechada, como na spec de evolução da API do Senda.
             let ctx = context_from_request(&request);
-            require_session(&state, &ctx)?;
+            require_session_async(&state, ctx).await?;
             return Err(ApiError::not_found("Versão de API não suportada.")
                 .with_code("UNSUPPORTED_API_VERSION"));
         }

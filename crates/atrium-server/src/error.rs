@@ -140,12 +140,40 @@ impl From<crate::ports::AuthError> for ApiError {
             }
             crate::ports::AuthError::Validation(message) => ApiError::bad_request(message),
             crate::ports::AuthError::Unauthorized(message) => ApiError::unauthorized(message),
+            crate::ports::AuthError::UnauthorizedWithCode { message, code } => {
+                ApiError::unauthorized(message).with_code(code)
+            }
             crate::ports::AuthError::Forbidden(message) => ApiError::forbidden(message),
+            crate::ports::AuthError::StepUpRequired => ApiError::forbidden(
+                "Confirme sua identidade novamente para concluir esta ação sensível.",
+            )
+            .with_code("STEP_UP_REQUIRED"),
+            crate::ports::AuthError::WorkspaceMismatch => ApiError::forbidden(
+                "O conteúdo pertence a outro escritório e não pode ser acessado neste workspace.",
+            )
+            .with_code("WORKSPACE_MISMATCH"),
+            crate::ports::AuthError::NotFound { message, code } => {
+                let error = ApiError::not_found(message);
+                match code {
+                    Some(code) => error.with_code(code),
+                    None => error,
+                }
+            }
+            crate::ports::AuthError::Conflict { message, code } => {
+                let error = ApiError::conflict(message);
+                match code {
+                    Some(code) => error.with_code(code),
+                    None => error,
+                }
+            }
             crate::ports::AuthError::Throttled {
                 message,
                 retry_after_secs,
             } => ApiError::too_many_requests(message, retry_after_secs)
                 .with_code("TOO_MANY_ATTEMPTS"),
+            crate::ports::AuthError::NotImplemented(message) => {
+                ApiError::new(StatusCode::NOT_IMPLEMENTED, message).with_code("NOT_IMPLEMENTED")
+            }
             crate::ports::AuthError::Internal => ApiError::internal(),
         }
     }

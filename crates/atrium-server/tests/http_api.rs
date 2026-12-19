@@ -1013,14 +1013,29 @@ async fn auth_e_estado_persistem_entre_reinicios() {
         .to_string();
     drop(router1);
 
-    let router2 = build_router(config).expect("router 2");
+    let router2 = build_router(config.clone()).expect("router 2");
     let status = get(&router2, "/api/auth/status", None).await.json();
     assert_eq!(status["configured"], true);
     assert_eq!(status["authenticated"], false);
+    // Com snapshot cifrado persistente (`sessions.enc.json`), a sessão ativa
+    // sobrevive ao reinício com a mesma chave e diretório de dados.
     let old_session = get(&router2, "/api/auth/status", Some(&session.cookie))
         .await
         .json();
-    assert_eq!(old_session["authenticated"], false);
+    assert_eq!(old_session["authenticated"], true);
+    let logout = post_json(
+        &router2,
+        "/api/auth/logout",
+        Some(&session.cookie),
+        Some(&session.csrf),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(logout.status, StatusCode::OK);
+    let after_logout = get(&router2, "/api/auth/status", Some(&session.cookie))
+        .await
+        .json();
+    assert_eq!(after_logout["authenticated"], false);
 
     let login = post_json(
         &router2,
