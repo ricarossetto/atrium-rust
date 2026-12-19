@@ -9,17 +9,17 @@
 //! HTML: o formulário os lê do DOM no envio e os limpa em seguida.
 
 use crate::api::{
-    invite_status_label, role_display_label, step_up_scope_label, summarize_cnis_link,
-    user_status_label, StateSummary, ADMIN_ASSIGNABLE_ROLES, ADMIN_USER_STATUSES,
-    CALCULATION_KINDS, CREDENTIAL_PORTALS, DIAGNOSE_PORTALS, STEP_UP_SCOPES,
+    format_file_size, invite_status_label, role_display_label, step_up_scope_label,
+    summarize_cnis_link, user_status_label, StateSummary, ADMIN_ASSIGNABLE_ROLES,
+    ADMIN_USER_STATUSES, CALCULATION_KINDS, CREDENTIAL_PORTALS, DIAGNOSE_PORTALS, STEP_UP_SCOPES,
 };
 use crate::model::{
     format_brl, format_date_br, month_name_pt, ContactRole, Priority, TaskStatus, Treatment,
 };
 use crate::state::{
     AccountTab, AdminGate, App, AuthMode, CalcRunState, CnisImportState, CredentialsState,
-    DataSource, DiagnoseState, LoadState, PublicationFilter, RemoteListState, Screen, TaskViewMode,
-    Theme,
+    DataSource, DiagnoseState, GlobalSearchState, IntegrationsTab, LoadState, ProcessesTab,
+    PublicationFilter, PublicationsTab, RemoteListState, Screen, TaskViewMode, Theme,
 };
 
 pub use crate::model::{parse_calc_form, parse_percent_hundredths, parse_reais_to_cents};
@@ -226,6 +226,27 @@ fn topbar(app: &App) -> String {
             icon = icon("login"),
         ),
     };
+    let workspace_chip = if app.is_authenticated() {
+        match app.active_workspace() {
+            Some(ws) => format!(
+                "<span id=\"workspace-chip\" class=\"workspace-chip\" title=\"Workspace ativo\">{name}</span>",
+                name = escape_html(&ws.label()),
+            ),
+            None => String::new(),
+        }
+    } else {
+        String::new()
+    };
+    let search_bar = format!(
+        "<form class=\"topbar-search\" data-form=\"global-search\" role=\"search\" novalidate>\
+         <label for=\"global-search-input\" class=\"sr-only\">Busca global no escritório</label>\
+         <input id=\"global-search-input\" name=\"q\" type=\"search\" \
+         data-input=\"global-search-query\" value=\"{query}\" \
+         placeholder=\"Buscar no escritório…\" autocomplete=\"off\" spellcheck=\"false\">\
+         <button type=\"submit\" id=\"global-search-submit\" class=\"button button-secondary button-small\" \
+         data-action=\"global-search-submit\">Buscar</button></form>",
+        query = escape_html(&app.global_search_query),
+    );
     format!(
         "<header class=\"topbar\">\
         <button type=\"button\" id=\"menuToggle\" class=\"icon-button topbar-menu\" \
@@ -233,7 +254,9 @@ fn topbar(app: &App) -> String {
           aria-expanded=\"{expanded}\" aria-controls=\"sidebar\">{menu}</button>\
         <p class=\"topbar-title\">{title}</p>\
         {density_chip}\
+        {search_bar}\
         <span class=\"topbar-spacer\"></span>\
+        {workspace_chip}\
         <span class=\"source-badge\" role=\"status\">{source}</span>\
         {session_control}\
         <button type=\"button\" id=\"theme-toggle\" class=\"icon-button\" data-action=\"toggle-theme\" \
@@ -248,6 +271,8 @@ fn topbar(app: &App) -> String {
         menu = icon("menu"),
         title = escape_html(app.screen.label()),
         density_chip = density_chip,
+        search_bar = search_bar,
+        workspace_chip = workspace_chip,
         source = escape_html(app.source.label()),
         session_control = session_control,
         theme_label = theme_label,
@@ -687,14 +712,206 @@ fn dashboard(app: &App) -> String {
     html
 }
 
+fn processes_tabs_bar(app: &App) -> String {
+    let tab_btn = |tab: ProcessesTab, label: &str| {
+        let active = app.processes_tab == tab;
+        format!(
+            "<button type=\"button\" id=\"processes-tab-{key}\" class=\"segmented-button{cls}\" \
+             data-action=\"open-processes-tab\" data-value=\"{key}\" aria-pressed=\"{active}\">\
+             {label}</button>",
+            key = tab.key(),
+            cls = if active { " is-active" } else { "" },
+            label = escape_html(label),
+        )
+    };
+    format!(
+        "<div class=\"toolbar\"><div class=\"segmented\" role=\"group\" \
+         aria-label=\"Seções de processos\">{a}{b}</div></div>",
+        a = tab_btn(ProcessesTab::Processes, "Processos"),
+        b = tab_btn(ProcessesTab::Documents, "Documentos cifrados"),
+    )
+}
+
+fn documents_panel(app: &App) -> String {
+    let demo_banner = if !app.is_authenticated() {
+        "<p class=\"banner is-warning\" role=\"status\"><strong>Sem sessão autenticada.</strong> \
+         Entre em Acesso para listar, enviar ou remover documentos cifrados.</p>"
+    } else {
+        ""
+    };
+    let error_html = match &app.document_error {
+        Some(err) => format!(
+            "<p class=\"banner is-error\" role=\"alert\">{}</p>",
+            escape_html(err)
+        ),
+        None => String::new(),
+    };
+    let notice_html = match &app.document_notice {
+        Some(note) => format!(
+            "<p class=\"banner is-notice\" role=\"status\">{}</p>",
+            escape_html(note)
+        ),
+        None => String::new(),
+    };
+    let file_hint = match &app.document_upload_name {
+        Some(name) => format!(
+            "Arquivo carregado em memória: {} ({})",
+            escape_html(name),
+            escape_html(if app.document_upload_mime.is_empty() {
+                "application/octet-stream"
+            } else {
+                &app.document_upload_mime
+            })
+        ),
+        None => {
+            "Máximo de 5 MiB. O conteúdo fica apenas em memória e é limpo após o envio.".to_string()
+        }
+    };
+    let mut process_options = String::from("<option value=\"\">Sem vínculo</option>");
+    for proc_item in &app.data.processes {
+        let selected = if app.document_upload_process_id == proc_item.id {
+            " selected"
+        } else {
+            ""
+        };
+        process_options.push_str(&format!(
+            "<option value=\"{id}\"{selected}>{label}</option>",
+            id = escape_html(&proc_item.id),
+            label = escape_html(&proc_item.display_number()),
+        ));
+    }
+    let disabled = if app.document_busy || !app.is_authenticated() {
+        " disabled"
+    } else {
+        ""
+    };
+    let list_html = match &app.documents {
+        RemoteListState::NotLoaded => empty_state(
+            "Documentos ainda não carregados",
+            "Clique em \"Atualizar documentos\" para consultar GET /api/documents?limit=50.",
+        ),
+        RemoteListState::Loading => {
+            "<p class=\"muted\" role=\"status\" aria-busy=\"true\">Carregando documentos cifrados…</p>"
+                .to_string()
+        }
+        RemoteListState::Unavailable(msg) => format!(
+            "<p class=\"banner is-warning\" role=\"status\">{}</p>",
+            escape_html(msg)
+        ),
+        RemoteListState::Forbidden(msg) => format!(
+            "<p class=\"banner is-error\" role=\"alert\">{}</p>",
+            escape_html(msg)
+        ),
+        RemoteListState::Error(msg) => format!(
+            "<p class=\"banner is-error\" role=\"alert\">{}</p>",
+            escape_html(msg)
+        ),
+        RemoteListState::Loaded(items) if items.is_empty() => empty_state(
+            "Nenhum documento armazenado",
+            "Envie um documento acima para armazená-lo no cofre de documentos do workspace.",
+        ),
+        RemoteListState::Loaded(items) => {
+            let rows: String = items
+                .iter()
+                .map(|doc| {
+                    let enc_badge = match doc.encrypted {
+                        Some(true) => "<span class=\"badge is-success\">Cifrado</span>",
+                        Some(false) => "<span class=\"badge is-warning\">Não cifrado</span>",
+                        None => "<span class=\"badge is-neutral\">Armazenado</span>",
+                    };
+                    let process_text = doc
+                        .process_id
+                        .as_deref()
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or("—");
+                    let pending_del =
+                        app.document_pending_delete.as_deref() == Some(doc.id.as_str());
+                    let actions = if pending_del {
+                        format!(
+                            "<span class=\"button-row\">\
+                             <button type=\"button\" class=\"button button-danger button-small\" \
+                             data-action=\"document-delete\" data-id=\"{id}\"{disabled}>Confirmar remoção</button>\
+                             <button type=\"button\" class=\"button button-ghost button-small\" \
+                             data-action=\"document-cancel-delete\">Cancelar</button></span>",
+                            id = escape_html(&doc.id),
+                        )
+                    } else {
+                        format!(
+                            "<button type=\"button\" class=\"button button-ghost button-small\" \
+                             data-action=\"document-request-delete\" data-id=\"{id}\"{disabled}>Remover</button>",
+                            id = escape_html(&doc.id),
+                        )
+                    };
+                    format!(
+                        "<tr><td><strong>{name}</strong><br><span class=\"muted\">{id}</span></td>\
+                         <td>{mime}</td><td class=\"tabular\">{size}</td><td>{proc_id}</td>\
+                         <td>{enc_badge}</td><td class=\"tabular\">{created}</td>\
+                         <td>{actions}</td></tr>",
+                        name = escape_html(&doc.name),
+                        id = escape_html(&doc.id),
+                        mime = escape_html(if doc.mime_type.is_empty() {
+                            "application/octet-stream"
+                        } else {
+                            &doc.mime_type
+                        }),
+                        size = escape_html(&format_file_size(doc.size_bytes)),
+                        proc_id = escape_html(process_text),
+                        created = escape_html(if doc.created_at.is_empty() {
+                            "—"
+                        } else {
+                            &doc.created_at
+                        }),
+                    )
+                })
+                .collect();
+            format!(
+                "<div class=\"table-wrap\" role=\"region\" aria-label=\"Lista de documentos cifrados\" tabindex=\"0\">\
+                 <table class=\"data-table\"><thead><tr>\
+                 <th scope=\"col\">Documento</th><th scope=\"col\">Tipo</th>\
+                 <th scope=\"col\">Tamanho</th><th scope=\"col\">Processo</th>\
+                 <th scope=\"col\">Estado</th><th scope=\"col\">Enviado em</th>\
+                 <th scope=\"col\">Ações</th></tr></thead><tbody>{rows}</tbody></table></div>"
+            )
+        }
+    };
+    format!(
+        "<section id=\"documents-panel\" class=\"card\" aria-labelledby=\"documents-title\">\
+         <div class=\"toolbar\"><h2 id=\"documents-title\">Documentos cifrados</h2>\
+         <button type=\"button\" id=\"documents-refresh\" class=\"button button-secondary button-small\" \
+         data-action=\"documents-refresh\">{refresh_icon} Atualizar documentos</button></div>\
+         <p class=\"muted\">Envia <code>POST /api/documents</code> com <code>X-CSRF-Token</code>. \
+         Nenhum conteúdo base64 é persistido em <code>localStorage</code> ou <code>sessionStorage</code>.</p>\
+         {demo_banner}{notice_html}{error_html}\
+         <form class=\"auth-form\" data-form=\"document-upload\" novalidate>\
+         <div class=\"form-grid\">\
+           <div class=\"field\"><label for=\"document-file\">Arquivo (máx. 5 MiB)</label>\
+             <input id=\"document-file\" name=\"document-file\" type=\"file\" data-file=\"document-upload\">\
+             <p id=\"document-file-status\" class=\"field-hint\" role=\"status\">{file_hint}</p></div>\
+           <div class=\"field\"><label for=\"document-process-id\">Processo vinculado (opcional)</label>\
+             <select id=\"document-process-id\" name=\"process-id\" data-change=\"document-process-id\">\
+             {process_options}</select></div>\
+         </div>\
+         <div class=\"button-row\">\
+           <button type=\"submit\" id=\"document-upload-submit\" class=\"button button-primary\" \
+           data-action=\"document-upload-submit\"{disabled}>Enviar documento</button>\
+         </div></form>{list_html}</section>",
+        refresh_icon = icon("refresh"),
+    )
+}
+
 fn processes(app: &App) -> String {
-    let filtered = app.filtered_processes();
     let mut html = page_head(
         app,
         "Trabalho",
         "Processos",
         "Tabela de autos com detalhe ao selecionar. Segredo de justiça mascara nomes.",
     );
+    html.push_str(&processes_tabs_bar(app));
+    if app.processes_tab == ProcessesTab::Documents {
+        html.push_str(&documents_panel(app));
+        return html;
+    }
+    let filtered = app.filtered_processes();
     html.push_str(&format!(
         "<div class=\"toolbar\">{search}</div>",
         search = search_field(
@@ -782,14 +999,139 @@ fn processes(app: &App) -> String {
     html
 }
 
+fn publications_tabs_bar(app: &App) -> String {
+    let tab_btn = |tab: PublicationsTab, label: &str| {
+        let active = app.publications_tab == tab;
+        format!(
+            "<button type=\"button\" id=\"publications-tab-{key}\" class=\"segmented-button{cls}\" \
+             data-action=\"open-publications-tab\" data-value=\"{key}\" aria-pressed=\"{active}\">\
+             {label}</button>",
+            key = tab.key(),
+            cls = if active { " is-active" } else { "" },
+            label = escape_html(label),
+        )
+    };
+    format!(
+        "<div class=\"toolbar\"><div class=\"segmented\" role=\"group\" \
+         aria-label=\"Seções de publicações\">{a}{b}</div></div>",
+        a = tab_btn(PublicationsTab::Publications, "Publicações"),
+        b = tab_btn(PublicationsTab::Communications, "Comunicações capturadas"),
+    )
+}
+
+fn communications_panel(app: &App) -> String {
+    let demo_banner = if !app.is_authenticated() {
+        "<p class=\"banner is-warning\" role=\"status\"><strong>Sem sessão autenticada.</strong> \
+         Entre em Acesso para consultar comunicações capturadas no servidor.</p>"
+    } else {
+        ""
+    };
+    let list_html = match &app.communications {
+        RemoteListState::NotLoaded => empty_state(
+            "Comunicações ainda não carregadas",
+            "Clique em \"Atualizar comunicações\" para consultar GET /api/communications?limit=50.",
+        ),
+        RemoteListState::Loading => {
+            "<p class=\"muted\" role=\"status\" aria-busy=\"true\">Carregando comunicações capturadas…</p>"
+                .to_string()
+        }
+        RemoteListState::Unavailable(msg) => format!(
+            "<p class=\"banner is-warning\" role=\"status\">{}</p>",
+            escape_html(msg)
+        ),
+        RemoteListState::Forbidden(msg) => format!(
+            "<p class=\"banner is-error\" role=\"alert\">{}</p>",
+            escape_html(msg)
+        ),
+        RemoteListState::Error(msg) => format!(
+            "<p class=\"banner is-error\" role=\"alert\">{}</p>",
+            escape_html(msg)
+        ),
+        RemoteListState::Loaded(items) if items.is_empty() => empty_state(
+            "Nenhuma comunicação capturada",
+            "O backend ainda não registrou comunicações para este workspace.",
+        ),
+        RemoteListState::Loaded(items) => {
+            let rows: String = items
+                .iter()
+                .map(|comm| {
+                    format!(
+                        "<tr><td><strong>{summary}</strong><br><span class=\"muted\">{id}</span></td>\
+                         <td class=\"tabular\">{cnj}</td><td>{court}</td><td>{kind}</td>\
+                         <td>{recipient}</td><td class=\"tabular\">{date}</td><td>{status}</td></tr>",
+                        summary = escape_html(if comm.summary.is_empty() {
+                            "Sem resumo"
+                        } else {
+                            &comm.summary
+                        }),
+                        id = escape_html(&comm.id),
+                        cnj = escape_html(if comm.process_cnj.is_empty() {
+                            "—"
+                        } else {
+                            &comm.process_cnj
+                        }),
+                        court = escape_html(if comm.court.is_empty() {
+                            "—"
+                        } else {
+                            &comm.court
+                        }),
+                        kind = escape_html(if comm.kind.is_empty() {
+                            "—"
+                        } else {
+                            &comm.kind
+                        }),
+                        recipient = escape_html(if comm.recipient.is_empty() {
+                            "—"
+                        } else {
+                            &comm.recipient
+                        }),
+                        date = escape_html(if comm.published_at.is_empty() {
+                            "—"
+                        } else {
+                            &comm.published_at
+                        }),
+                        status = escape_html(if comm.status.is_empty() {
+                            "—"
+                        } else {
+                            &comm.status
+                        }),
+                    )
+                })
+                .collect();
+            format!(
+                "<div class=\"table-wrap\" role=\"region\" aria-label=\"Comunicações capturadas\" tabindex=\"0\">\
+                 <table class=\"data-table\"><thead><tr>\
+                 <th scope=\"col\">Comunicação</th><th scope=\"col\">Processo</th>\
+                 <th scope=\"col\">Órgão</th><th scope=\"col\">Tipo</th>\
+                 <th scope=\"col\">Destinatário</th><th scope=\"col\">Data</th>\
+                 <th scope=\"col\">Status</th></tr></thead><tbody>{rows}</tbody></table></div>"
+            )
+        }
+    };
+    format!(
+        "<section id=\"communications-panel\" class=\"card\" aria-labelledby=\"communications-title\">\
+         <div class=\"toolbar\"><h2 id=\"communications-title\">Comunicações capturadas</h2>\
+         <button type=\"button\" id=\"communications-refresh\" class=\"button button-secondary button-small\" \
+         data-action=\"communications-refresh\">{refresh_icon} Atualizar comunicações</button></div>\
+         <p class=\"muted\">Consulta somente leitura em <code>GET /api/communications?limit=50</code>.</p>\
+         {demo_banner}{list_html}</section>",
+        refresh_icon = icon("refresh"),
+    )
+}
+
 fn publications(app: &App) -> String {
-    let filtered = app.filtered_publications();
     let mut html = page_head(
         app,
         "Trabalho",
         "Publicações",
         "Leitura e tratamento são estados distintos. Tratar no ATRIUM não é ciência judicial.",
     );
+    html.push_str(&publications_tabs_bar(app));
+    if app.publications_tab == PublicationsTab::Communications {
+        html.push_str(&communications_panel(app));
+        return html;
+    }
+    let filtered = app.filtered_publications();
     let filters = [
         PublicationFilter::All,
         PublicationFilter::Untreated,
@@ -1681,6 +2023,207 @@ fn calc_run_panel(app: &App) -> String {
     )
 }
 
+fn integrations_tabs_bar(app: &App) -> String {
+    let tab_btn = |tab: IntegrationsTab, label: &str| {
+        let active = app.integrations_tab == tab;
+        format!(
+            "<button type=\"button\" id=\"integrations-tab-{key}\" class=\"segmented-button{cls}\" \
+             data-action=\"open-integrations-tab\" data-value=\"{key}\" aria-pressed=\"{active}\">\
+             {label}</button>",
+            key = tab.key(),
+            cls = if active { " is-active" } else { "" },
+            label = escape_html(label),
+        )
+    };
+    format!(
+        "<div class=\"toolbar\"><div class=\"segmented\" role=\"group\" \
+         aria-label=\"Seções de integrações e operação\">{a}{b}</div></div>",
+        a = tab_btn(IntegrationsTab::Sources, "Fontes e API"),
+        b = tab_btn(IntegrationsTab::Jobs, "Fila de coleta"),
+    )
+}
+
+fn judicial_jobs_panel(app: &App) -> String {
+    let demo_banner = if !app.is_authenticated() {
+        "<p class=\"banner is-warning\" role=\"status\"><strong>Sem sessão autenticada.</strong> \
+         Entre em Acesso para consultar, agendar ou disparar jobs de coleta.</p>"
+    } else {
+        ""
+    };
+    let error_html = match &app.judicial_job_error {
+        Some(err) => format!(
+            "<p class=\"banner is-error\" role=\"alert\">{}</p>",
+            escape_html(err)
+        ),
+        None => String::new(),
+    };
+    let notice_html = match &app.judicial_job_notice {
+        Some(note) => format!(
+            "<p class=\"banner is-notice\" role=\"status\">{}</p>",
+            escape_html(note)
+        ),
+        None => String::new(),
+    };
+    let portal_options: String = DIAGNOSE_PORTALS
+        .iter()
+        .map(|portal| {
+            let selected = if app.judicial_job_draft.portal == *portal {
+                " selected"
+            } else {
+                ""
+            };
+            format!(
+                "<option value=\"{p}\"{selected}>{label}</option>",
+                p = escape_html(portal),
+                label = escape_html(&portal.to_ascii_uppercase()),
+            )
+        })
+        .collect();
+    let disabled = if app.judicial_job_busy || !app.is_authenticated() {
+        " disabled"
+    } else {
+        ""
+    };
+    let list_html = match &app.judicial_jobs {
+        RemoteListState::NotLoaded => empty_state(
+            "Fila ainda não carregada",
+            "Clique em \"Atualizar fila\" para consultar GET /api/judicial/jobs.",
+        ),
+        RemoteListState::Loading => {
+            "<p class=\"muted\" role=\"status\" aria-busy=\"true\">Carregando fila de coleta…</p>"
+                .to_string()
+        }
+        RemoteListState::Unavailable(msg) => format!(
+            "<p class=\"banner is-warning\" role=\"status\">{}</p>",
+            escape_html(msg)
+        ),
+        RemoteListState::Forbidden(msg) => format!(
+            "<p class=\"banner is-error\" role=\"alert\">{}</p>",
+            escape_html(msg)
+        ),
+        RemoteListState::Error(msg) => format!(
+            "<p class=\"banner is-error\" role=\"alert\">{}</p>",
+            escape_html(msg)
+        ),
+        RemoteListState::Loaded(jobs) if jobs.is_empty() => empty_state(
+            "Nenhum job na fila",
+            "Agende uma coleta somente leitura (dry-run) ou ao vivo no formulário acima.",
+        ),
+        RemoteListState::Loaded(jobs) => {
+            let rows: String = jobs
+                .iter()
+                .map(|job| {
+                    let badge_cls = match job.status.trim().to_ascii_lowercase().as_str() {
+                        "succeeded" | "completed" | "done" | "ok" | "concluido" => "is-success",
+                        "failed" | "error" | "falhou" => "is-danger",
+                        "running" | "in_progress" | "executando" => "is-info",
+                        _ => "is-warning",
+                    };
+                    let running_this =
+                        app.judicial_job_running_id.as_deref() == Some(job.id.as_str());
+                    let run_disabled = if running_this
+                        || job.is_running()
+                        || !app.is_authenticated()
+                    {
+                        " disabled"
+                    } else {
+                        ""
+                    };
+                    let run_label = if running_this {
+                        "Executando…"
+                    } else {
+                        "Executar agora"
+                    };
+                    let error_cell = if job.last_error.is_empty() {
+                        "—".to_string()
+                    } else {
+                        format!(
+                            "<span class=\"muted\">{}</span>",
+                            escape_html(&job.last_error)
+                        )
+                    };
+                    format!(
+                        "<tr><td><strong>{id}</strong><br><span class=\"muted\">{kind}</span></td>\
+                         <td>{portal}</td><td>{mode}</td>\
+                         <td><span class=\"badge {badge_cls}\">{status}</span></td>\
+                         <td class=\"tabular\">{attempts}</td><td>{error_cell}</td>\
+                         <td class=\"tabular\">{updated}</td>\
+                         <td><button type=\"button\" class=\"button button-secondary button-small\" \
+                         data-action=\"judicial-job-run\" data-id=\"{id}\"{run_disabled}>\
+                         {run_label}</button></td></tr>",
+                        id = escape_html(&job.id),
+                        kind = escape_html(if job.kind.is_empty() {
+                            "collect"
+                        } else {
+                            &job.kind
+                        }),
+                        portal = escape_html(&job.portal.to_ascii_uppercase()),
+                        mode = escape_html(job.mode_label()),
+                        status = escape_html(&job.status_label()),
+                        attempts = escape_html(&job.attempts_label()),
+                        updated = escape_html(if !job.updated_at.is_empty() {
+                            &job.updated_at
+                        } else if !job.created_at.is_empty() {
+                            &job.created_at
+                        } else {
+                            "—"
+                        }),
+                    )
+                })
+                .collect();
+            format!(
+                "<div class=\"table-wrap\" role=\"region\" aria-label=\"Fila de jobs de coleta\" tabindex=\"0\">\
+                 <table class=\"data-table\"><thead><tr>\
+                 <th scope=\"col\">Job</th><th scope=\"col\">Portal</th>\
+                 <th scope=\"col\">Modo</th><th scope=\"col\">Status</th>\
+                 <th scope=\"col\">Tentativas</th><th scope=\"col\">Erro (redigido)</th>\
+                 <th scope=\"col\">Atualizado</th><th scope=\"col\">Ação</th>\
+                 </tr></thead><tbody>{rows}</tbody></table></div>"
+            )
+        }
+    };
+    format!(
+        "<section id=\"judicial-jobs-panel\" class=\"card\" aria-labelledby=\"judicial-jobs-title\">\
+         <div class=\"toolbar\"><h2 id=\"judicial-jobs-title\">Fila de coleta judicial</h2>\
+         <button type=\"button\" id=\"judicial-jobs-refresh\" class=\"button button-secondary button-small\" \
+         data-action=\"judicial-jobs-refresh\">{refresh_icon} Atualizar fila</button></div>\
+         <p class=\"muted\">Usa <code>GET|POST /api/judicial/jobs</code> e \
+         <code>POST /api/judicial/jobs/{{id}}/run</code> com <code>X-CSRF-Token</code>.</p>\
+         {demo_banner}{notice_html}{error_html}\
+         <form class=\"auth-form\" data-form=\"judicial-job-create\" novalidate>\
+         <div class=\"form-grid\">\
+           <div class=\"field\"><label for=\"job-portal\">Portal / fonte</label>\
+             <select id=\"job-portal\" name=\"portal\" data-change=\"job-portal\">\
+             {portal_options}</select></div>\
+           <div class=\"field\"><label for=\"job-oab-number\">OAB (opcional)</label>\
+             <input id=\"job-oab-number\" name=\"oab-number\" type=\"text\" \
+             data-input=\"job-oab-number\" value=\"{oab}\" autocomplete=\"off\"></div>\
+           <div class=\"field\"><label for=\"job-oab-uf\">UF (opcional)</label>\
+             <input id=\"job-oab-uf\" name=\"oab-uf\" type=\"text\" maxlength=\"2\" \
+             data-input=\"job-oab-uf\" value=\"{uf}\" autocomplete=\"off\"></div>\
+           <div class=\"field\"><label for=\"job-cnj\">CNJ (opcional)</label>\
+             <input id=\"job-cnj\" name=\"cnj\" type=\"text\" \
+             data-input=\"job-cnj\" value=\"{cnj}\" autocomplete=\"off\"></div>\
+         </div>\
+         <label class=\"field-check\"><input type=\"checkbox\" id=\"job-dry-run\" \
+         name=\"dry-run\" data-input=\"job-dry-run\"{dry_checked}> \
+         Executar em modo somente leitura (<code>dryRun: true</code>)</label>\
+         <div class=\"button-row\">\
+           <button type=\"submit\" id=\"job-create-submit\" class=\"button button-primary\" \
+           data-action=\"job-create-submit\"{disabled}>Agendar coleta</button>\
+         </div></form>{list_html}</section>",
+        refresh_icon = icon("refresh"),
+        oab = escape_html(&app.judicial_job_draft.oab_number),
+        uf = escape_html(&app.judicial_job_draft.oab_uf),
+        cnj = escape_html(&app.judicial_job_draft.cnj),
+        dry_checked = if app.judicial_job_draft.dry_run {
+            " checked"
+        } else {
+            ""
+        },
+    )
+}
+
 fn integrations(app: &App) -> String {
     let mut html = page_head(
         app,
@@ -1688,6 +2231,11 @@ fn integrations(app: &App) -> String {
         "Integrações e fontes",
         "Fontes somente leitura. Nenhuma escrita, ciência ou peticionamento é feito pela interface.",
     );
+    html.push_str(&integrations_tabs_bar(app));
+    if app.integrations_tab == IntegrationsTab::Jobs {
+        html.push_str(&judicial_jobs_panel(app));
+        return html;
+    }
     let api_status = match &app.load {
         LoadState::CheckingApi => "Verificando /api/health…".to_string(),
         LoadState::DemoReady => app.api.detail.clone().unwrap_or_else(|| {
@@ -1863,6 +2411,32 @@ fn field_secret(
     )
 }
 
+fn auth_mode_tabs(app: &App) -> String {
+    let tab = |mode: AuthMode, label: &str| {
+        let active = app.auth_mode == mode;
+        format!(
+            "<button type=\"button\" id=\"auth-tab-{key}\" class=\"segmented-button{cls}\" \
+             data-action=\"auth-mode\" data-value=\"{key}\" aria-pressed=\"{active}\">\
+             {label}</button>",
+            key = mode.key(),
+            cls = if active { " is-active" } else { "" },
+            label = escape_html(label),
+        )
+    };
+    let mut buttons = String::new();
+    buttons.push_str(&tab(AuthMode::Login, "Entrar"));
+    buttons.push_str(&tab(AuthMode::InviteAccept, "Aceitar convite"));
+    buttons.push_str(&tab(AuthMode::Forgot, "Esqueci a senha"));
+    buttons.push_str(&tab(AuthMode::Reset, "Redefinir senha"));
+    if app.auth_configured != Some(true) {
+        buttons.push_str(&tab(AuthMode::Setup, "Primeiro acesso"));
+    }
+    format!(
+        "<div class=\"segmented auth-tabs\" role=\"group\" aria-label=\"Modos de acesso\">\
+         {buttons}</div>"
+    )
+}
+
 fn auth_links(app: &App) -> String {
     let mut links = String::new();
     let link = |value: &str, label: &str| {
@@ -1875,6 +2449,7 @@ fn auth_links(app: &App) -> String {
     match app.auth_mode {
         AuthMode::Login => {
             links.push_str(&link("forgot", "Esqueci a senha"));
+            links.push_str(&link("invite-accept", "Aceitar convite"));
             if app.auth_configured != Some(true) {
                 links.push_str(&link("setup", "Criar o primeiro acesso"));
             }
@@ -1899,6 +2474,7 @@ fn auth_links(app: &App) -> String {
             links.push_str(&link("reset", "Já tenho um token de redefinição"));
         }
         AuthMode::Reset => links.push_str(&link("login", "Voltar ao login")),
+        AuthMode::InviteAccept => links.push_str(&link("login", "Voltar ao login")),
     }
     format!("<div class=\"button-row auth-links\">{links}</div>")
 }
@@ -2069,6 +2645,53 @@ fn auth_form(app: &App) -> String {
                 Some("10 a 128 caracteres, com ao menos três grupos de caracteres."),
             ));
         }
+        AuthMode::InviteAccept => {
+            fields.push_str(&field_secret(
+                "auth-invite-token",
+                "Token de convite",
+                "password",
+                "off",
+                Some("Token recebido do administrador; fica apenas em memória e é limpo após o envio."),
+            ));
+            fields.push_str(&field_text(
+                "auth-display-name",
+                "Nome completo",
+                "text",
+                &app.auth_form.display_name,
+                "name",
+                None,
+            ));
+            fields.push_str(&field_text(
+                "auth-username",
+                "Usuário",
+                "text",
+                &app.auth_form.username,
+                "username",
+                Some("3 a 32 caracteres: letras, números, ponto, hífen ou sublinhado."),
+            ));
+            fields.push_str(&field_text(
+                "auth-email",
+                "E-mail (opcional)",
+                "email",
+                &app.auth_form.email,
+                "email",
+                Some("Se informado, deve coincidir com o e-mail do convite."),
+            ));
+            fields.push_str(&field_secret(
+                "auth-password",
+                "Senha",
+                "password",
+                "new-password",
+                Some("10 a 128 caracteres, com ao menos três grupos de caracteres."),
+            ));
+            fields.push_str(&field_secret(
+                "auth-confirm-password",
+                "Confirmar senha",
+                "password",
+                "new-password",
+                None,
+            ));
+        }
     }
     let submit_label = match mode {
         AuthMode::Login => "Entrar",
@@ -2077,6 +2700,7 @@ fn auth_form(app: &App) -> String {
         AuthMode::Totp => "Confirmar código",
         AuthMode::Forgot => "Solicitar redefinição",
         AuthMode::Reset => "Definir senha",
+        AuthMode::InviteAccept => "Aceitar convite",
     };
     let secondary_action = if mode == AuthMode::SetupVerify {
         "<button type=\"button\" class=\"button button-secondary\" \
@@ -2256,15 +2880,33 @@ fn session_card(app: &App) -> String {
     } else {
         ""
     };
+    let workspace_dd = match &app.workspaces {
+        RemoteListState::Loaded(_) => match app.active_workspace() {
+            Some(ws) => format!(
+                "{} <span class=\"muted\">({})</span>",
+                escape_html(&ws.label()),
+                escape_html(&ws.id)
+            ),
+            None => "nenhum workspace ativo retornado".to_string(),
+        },
+        RemoteListState::Loading => "carregando…".to_string(),
+        RemoteListState::Unavailable(_) => "indisponível neste servidor".to_string(),
+        RemoteListState::Forbidden(_) => "acesso negado".to_string(),
+        RemoteListState::Error(msg) => escape_html(msg),
+        RemoteListState::NotLoaded => "não carregado".to_string(),
+    };
     format!(
         "<section class=\"card session-card\" aria-labelledby=\"session-title\">\
          <h2 id=\"session-title\">Sessão ativa</h2>\
          <dl><dt>Nome</dt><dd>{name}</dd><dt>Usuário</dt><dd>{username}</dd>\
          <dt>Papel</dt><dd>{role}</dd><dt>E-mail</dt><dd>{email}</dd>{oab}\
+         <dt>Workspace ativo</dt><dd id=\"active-workspace-value\">{workspace_dd}</dd>\
          <dt>Segundo fator</dt><dd>{mfa_badge}</dd>{trusted_row}{step_up_row}</dl>\
          <p class=\"muted\">O token CSRF, o stepUpToken e a sessão ficam apenas em memória; o \
          cookie de sessão é <code>HttpOnly</code> e pertence ao servidor.</p>\
          <div class=\"button-row\">\
+         <button type=\"button\" id=\"workspaces-refresh\" class=\"button button-ghost button-small\" \
+         data-action=\"workspaces-refresh\">Atualizar workspace</button>\
          <button type=\"button\" id=\"open-step-up\" class=\"button button-secondary\" \
          data-action=\"open-step-up\" data-value=\"account:mfa\">Reautenticar (step-up)</button>\
          {clear_step_up}\
@@ -2595,8 +3237,10 @@ fn access(app: &App) -> String {
     };
     html.push_str(&format!(
         "<section class=\"card auth-card\" aria-labelledby=\"auth-form-title\">\
+         {tabs}\
          <h2 id=\"auth-form-title\">{title}</h2>\
          <p class=\"record-meta\">{status}</p>{notice}{error}{challenge}{form}{links}{recovery}</section>",
+        tabs = auth_mode_tabs(app),
         title = escape_html(app.auth_mode_label()),
         status = escape_html(&status),
         notice = match &app.auth_notice {
@@ -3721,6 +4365,82 @@ fn screen_content(app: &App) -> String {
     }
 }
 
+fn global_search_panel(app: &App) -> String {
+    if !app.global_search_open {
+        return String::new();
+    }
+    let body = match &app.global_search_state {
+        GlobalSearchState::Idle => String::new(),
+        GlobalSearchState::Loading => format!(
+            "<p class=\"muted\" role=\"status\" aria-busy=\"true\">Buscando por &ldquo;{}&rdquo;…</p>",
+            escape_html(&app.global_search_query)
+        ),
+        GlobalSearchState::Unavailable(msg) => format!(
+            "<p class=\"banner is-warning\" role=\"status\">{}</p>",
+            escape_html(msg)
+        ),
+        GlobalSearchState::Error(msg) => format!(
+            "<p class=\"banner is-error\" role=\"alert\">{}</p>",
+            escape_html(msg)
+        ),
+        GlobalSearchState::Loaded(resp) if resp.items.is_empty() => format!(
+            "<p class=\"muted\" role=\"status\">Nenhum resultado encontrado para &ldquo;{}&rdquo;.</p>",
+            escape_html(if resp.query.is_empty() {
+                &app.global_search_query
+            } else {
+                &resp.query
+            })
+        ),
+        GlobalSearchState::Loaded(resp) => {
+            let items: String = resp
+                .items
+                .iter()
+                .map(|item| {
+                    let meta_parts = [
+                        item.subtitle.as_str(),
+                        item.matched_field.as_str(),
+                        item.updated_at.as_str(),
+                    ];
+                    let meta = meta_parts
+                        .into_iter()
+                        .filter(|s| !s.trim().is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    format!(
+                        "<li><button type=\"button\" class=\"record-card\" \
+                         data-action=\"open-search-result\" data-value=\"{kind}\" data-id=\"{id}\">\
+                         <span class=\"record-badges\"><span class=\"badge is-info\">{kind_label}</span></span>\
+                         <span class=\"record-title\">{title}</span>\
+                         <span class=\"record-meta\">{meta}</span></button></li>",
+                        kind = escape_html(&item.kind),
+                        id = escape_html(&item.id),
+                        kind_label = escape_html(item.kind_label()),
+                        title = escape_html(&item.title),
+                        meta = escape_html(&meta),
+                    )
+                })
+                .collect();
+            format!(
+                "<p class=\"record-meta\" role=\"status\">{total} resultado(s) para &ldquo;{query}&rdquo;.</p>\
+                 <ul class=\"record-list\">{items}</ul>",
+                total = resp.total,
+                query = escape_html(if resp.query.is_empty() {
+                    &app.global_search_query
+                } else {
+                    &resp.query
+                }),
+            )
+        }
+    };
+    format!(
+        "<section id=\"global-search-panel\" class=\"card search-results-panel\" \
+         aria-labelledby=\"global-search-title\">\
+         <div class=\"toolbar\"><h2 id=\"global-search-title\">Resultados da busca global</h2>\
+         <button type=\"button\" id=\"global-search-close\" class=\"button button-ghost button-small\" \
+         data-action=\"global-search-close\">Fechar busca</button></div>{body}</section>"
+    )
+}
+
 /// Renderiza o documento completo da aplicação (shell + tela ativa).
 pub fn render_app(app: &App) -> String {
     let scrim = if app.sidebar_open {
@@ -3745,7 +4465,7 @@ pub fn render_app(app: &App) -> String {
         "<div class=\"atrium-app theme-{theme}\" data-theme=\"{theme_str}\" data-density=\"{density}\">\
         <a class=\"skip-link\" href=\"#appMain\">Pular para o conteúdo principal</a>\
         <div class=\"app-shell\"{shell_inert}>{sidebar}{scrim}\
-        <div class=\"shell-main\"{main_inert}>{topbar}{banners}\
+        <div class=\"shell-main\"{main_inert}>{topbar}{banners}{search_panel}\
         <main id=\"appMain\" class=\"app-main\" tabindex=\"-1\">{content}</main>\
         </div></div>{mobile_nav}{step_up_modal}<div id=\"announcer\" class=\"sr-only\" \
         aria-live=\"polite\" role=\"status\"></div></div>",
@@ -3758,6 +4478,7 @@ pub fn render_app(app: &App) -> String {
         main_inert = main_inert,
         topbar = topbar(app),
         banners = banners(app),
+        search_panel = global_search_panel(app),
         content = screen_content(app),
         mobile_nav = mobile_nav_html,
         step_up_modal = step_up_modal(app),
@@ -3844,6 +4565,7 @@ pub fn parse_auth_mode(value: &str) -> Option<AuthMode> {
         "totp" => Some(AuthMode::Totp),
         "forgot" => Some(AuthMode::Forgot),
         "reset" => Some(AuthMode::Reset),
+        "invite-accept" | "invite" => Some(AuthMode::InviteAccept),
         _ => None,
     }
 }

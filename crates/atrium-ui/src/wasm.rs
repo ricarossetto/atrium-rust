@@ -32,31 +32,38 @@ use web_sys::{
 use crate::api::{
     admin_invite_delete_path, admin_user_role_path, admin_user_status_path,
     build_credential_payload, build_diagnose_request, classify_cnis_file_name,
-    credential_delete_path, credential_totp_verify_path, encode_base64, error_code,
-    extract_totp_from_qr_payload, is_session_expired_401, is_supported_qr_image,
-    login_requires_mfa, map_state_mutation_error, map_status_with_retry_after,
-    normalize_pfx_file_name, parse_admin_invite_revoke_response, parse_admin_invites,
-    parse_admin_user_mutation_response, parse_admin_users, parse_auth_session, parse_auth_status,
-    parse_backup_create_response, parse_backup_restore_response, parse_backups_list,
-    parse_calculation_run_response, parse_cnis_import_response, parse_collector_diagnose_response,
-    parse_create_invite_response, parse_credential_saved, parse_credentials, parse_health,
+    communications_list_path, credential_delete_path, credential_totp_verify_path,
+    document_delete_path, documents_list_path, encode_base64, error_code,
+    extract_totp_from_qr_payload, global_search_path, is_session_expired_401,
+    is_supported_qr_image, judicial_job_run_path, login_requires_mfa, map_state_mutation_error,
+    map_status_with_retry_after, normalize_pfx_file_name, parse_admin_invite_revoke_response,
+    parse_admin_invites, parse_admin_user_mutation_response, parse_admin_users, parse_auth_session,
+    parse_auth_status, parse_backup_create_response, parse_backup_restore_response,
+    parse_backups_list, parse_calculation_run_response, parse_cnis_import_response,
+    parse_collector_diagnose_response, parse_communications, parse_create_invite_response,
+    parse_credential_saved, parse_credentials, parse_document_delete_response,
+    parse_document_saved, parse_documents, parse_global_search_response, parse_health,
+    parse_invite_accept_response, parse_judicial_job_response, parse_judicial_jobs,
     parse_mfa_disable_response, parse_mfa_enroll_response, parse_mfa_rotate_response,
     parse_mfa_verify_response, parse_ownership_transfer_response, parse_password_change_response,
     parse_revoke_trusted_device, parse_setup_response, parse_state, parse_state_save_response,
-    parse_step_up_response, parse_totp_verify_response, AdminUserRoleRequest,
-    AdminUserStatusRequest, ApiError, AuthSessionResponse, BackupRestoreRequest,
-    CalculationRunRequest, CnisImportRequest, CreateInviteRequest, CredentialPayload,
-    CredentialSecrets, DiagnoseRequest, DiagnoseSecrets, ForgotPasswordRequest, LoginRequest,
-    MfaDisableRequest, MfaRotateRequest, MfaVerifyRequest, OwnershipTransferRequest,
-    PasswordChangeRequest, ResetPasswordRequest, SetupRequest, SetupResponse, SetupVerifyRequest,
-    StepUpRequest, TotpVerifyRequest, ADMIN_INVITES_PATH, ADMIN_OWNERSHIP_TRANSFER_PATH,
-    ADMIN_USERS_PATH, AUTH_FORGOT_PATH, AUTH_LOGIN_PATH, AUTH_LOGOUT_PATH, AUTH_MFA_DISABLE_PATH,
-    AUTH_MFA_ENROLL_PATH, AUTH_MFA_ROTATE_PATH, AUTH_MFA_VERIFY_PATH, AUTH_PASSWORD_CHANGE_PATH,
-    AUTH_RESET_PATH, AUTH_SETUP_PATH, AUTH_SETUP_VERIFY_PATH, AUTH_STATUS_PATH, AUTH_STEP_UP_PATH,
-    AUTH_TRUSTED_DEVICE_REVOKE_PATH, CALCULATIONS_CNIS_IMPORT_PATH, CALCULATIONS_RUN_PATH,
-    JUDICIAL_COLLECTORS_DIAGNOSE_PATH, JUDICIAL_CREDENTIALS_PATH, MAX_CNIS_UPLOAD_BYTES,
+    parse_step_up_response, parse_totp_verify_response, parse_workspaces, scrub_string,
+    AcceptInviteRequest, AdminUserRoleRequest, AdminUserStatusRequest, ApiError,
+    AuthSessionResponse, BackupRestoreRequest, CalculationRunRequest, CnisImportRequest,
+    CreateInviteRequest, CreateJudicialJobRequest, CredentialPayload, CredentialSecrets,
+    DiagnoseRequest, DiagnoseSecrets, ForgotPasswordRequest, LoginRequest, MfaDisableRequest,
+    MfaRotateRequest, MfaVerifyRequest, OwnershipTransferRequest, PasswordChangeRequest,
+    ResetPasswordRequest, SetupRequest, SetupResponse, SetupVerifyRequest, StepUpRequest,
+    TotpVerifyRequest, UploadDocumentRequest, ADMIN_INVITES_PATH, ADMIN_OWNERSHIP_TRANSFER_PATH,
+    ADMIN_USERS_PATH, AUTH_FORGOT_PATH, AUTH_INVITE_ACCEPT_PATH, AUTH_LOGIN_PATH, AUTH_LOGOUT_PATH,
+    AUTH_MFA_DISABLE_PATH, AUTH_MFA_ENROLL_PATH, AUTH_MFA_ROTATE_PATH, AUTH_MFA_VERIFY_PATH,
+    AUTH_PASSWORD_CHANGE_PATH, AUTH_RESET_PATH, AUTH_SETUP_PATH, AUTH_SETUP_VERIFY_PATH,
+    AUTH_STATUS_PATH, AUTH_STEP_UP_PATH, AUTH_TRUSTED_DEVICE_REVOKE_PATH,
+    CALCULATIONS_CNIS_IMPORT_PATH, CALCULATIONS_RUN_PATH, COMMUNICATIONS_LIMIT, DOCUMENTS_LIMIT,
+    DOCUMENTS_PATH, GLOBAL_SEARCH_LIMIT, JUDICIAL_COLLECTORS_DIAGNOSE_PATH,
+    JUDICIAL_CREDENTIALS_PATH, JUDICIAL_JOBS_PATH, MAX_CNIS_UPLOAD_BYTES, MAX_DOCUMENT_BYTES,
     MAX_PFX_BYTES, MAX_QR_IMAGE_BYTES, STATE_PATH, SYSTEM_BACKUPS_PATH,
-    SYSTEM_BACKUPS_RESTORE_PATH,
+    SYSTEM_BACKUPS_RESTORE_PATH, WORKSPACES_PATH,
 };
 use crate::model::{Priority, Treatment};
 use crate::render::{
@@ -64,8 +71,9 @@ use crate::render::{
     parse_screen_key, parse_task_mode, parse_task_status, parse_treatment, render_app,
 };
 use crate::state::{
-    AccountTab, AdminGate, App, AuthMode, CredentialsState, DataSource, RemoteListState, Screen,
-    StateSaveRequestPlan, TaskViewMode, Theme,
+    AccountTab, AdminGate, App, AuthMode, CredentialsState, DataSource, IntegrationsTab,
+    ProcessesTab, PublicationsTab, RemoteListState, Screen, StateSaveRequestPlan, TaskViewMode,
+    Theme,
 };
 
 type EventListener = Closure<dyn FnMut(Event)>;
@@ -80,6 +88,8 @@ thread_local! {
     static PENDING_CNIS_FILE: RefCell<Option<(String, String, String)>> = const { RefCell::new(None) };
     /// Segredo/URI TOTP decodificado localmente via BarcodeDetector. Apenas memória.
     static PENDING_QR_TOTP: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Documento selecionado para envio cifrado: (nome, mime, base64). Apenas memória.
+    static PENDING_DOCUMENT: RefCell<Option<(String, String, String)>> = const { RefCell::new(None) };
 }
 
 const THEME_KEY: &str = "atrium_theme";
@@ -384,7 +394,7 @@ async fn http_request(
 fn clear_pending_pfx() {
     PENDING_PFX.with(|cell| {
         if let Some((_, mut encoded)) = cell.borrow_mut().take() {
-            encoded.clear();
+            scrub_string(&mut encoded);
         }
     });
 }
@@ -393,12 +403,13 @@ fn clear_all_pending_secrets() {
     clear_pending_pfx();
     clear_pending_cnis();
     clear_pending_qr_totp();
+    clear_pending_document();
 }
 
 fn clear_pending_cnis() {
     PENDING_CNIS_FILE.with(|cell| {
         if let Some((_, _, mut encoded)) = cell.borrow_mut().take() {
-            encoded.clear();
+            scrub_string(&mut encoded);
         }
     });
 }
@@ -406,7 +417,15 @@ fn clear_pending_cnis() {
 fn clear_pending_qr_totp() {
     PENDING_QR_TOTP.with(|cell| {
         if let Some(mut secret) = cell.borrow_mut().take() {
-            secret.clear();
+            scrub_string(&mut secret);
+        }
+    });
+}
+
+fn clear_pending_document() {
+    PENDING_DOCUMENT.with(|cell| {
+        if let Some((_, _, mut encoded)) = cell.borrow_mut().take() {
+            scrub_string(&mut encoded);
         }
     });
 }
@@ -648,6 +667,7 @@ async fn run_login(username: String, password: String, code: Option<String>, tru
                     Ok(session) => {
                         if apply_session_success(session) {
                             load_state().await;
+                            load_workspaces().await;
                         }
                     }
                     Err(error) => with_app(|app| app.auth_failed(error.message())),
@@ -681,6 +701,7 @@ async fn run_setup(payload: SetupRequest) {
                 Ok(SetupResponse::Session(session)) => {
                     if apply_session_success(session) {
                         load_state().await;
+                        load_workspaces().await;
                     }
                 }
                 Err(error) => with_app(|app| app.auth_failed(error.message())),
@@ -726,6 +747,7 @@ async fn run_setup_verify(setup_token: String, code: Option<String>, skip_mfa: b
                 Ok(session) => {
                     if apply_session_success(session) {
                         load_state().await;
+                        load_workspaces().await;
                     }
                 }
                 Err(error) => with_app(|app| app.auth_failed(error.message())),
@@ -1442,9 +1464,53 @@ fn submit_auth(form: &Element) {
         "reset" => {
             let token = input_value(form, "input[name=\"reset-token\"]");
             let new_password = input_value(form, "input[name=\"new-password\"]");
+            clear_input_value(form, "input[name=\"reset-token\"]");
+            clear_input_value(form, "input[name=\"new-password\"]");
             with_app(|app| app.begin_auth_submit());
             render_now();
             spawn_reset(token, new_password);
+        }
+        "invite-accept" => {
+            let mut invite_token = input_value(form, "input[name=\"invite-token\"]");
+            let display_name = input_value(form, "input[name=\"display-name\"]");
+            let email = input_value(form, "input[name=\"email\"]");
+            let mut confirm_password = input_value(form, "input[name=\"confirm-password\"]");
+            let mut password = password;
+            clear_input_value(form, "input[name=\"invite-token\"]");
+            clear_input_value(form, "input[name=\"password\"]");
+            clear_input_value(form, "input[name=\"confirm-password\"]");
+            let req = AcceptInviteRequest::new(
+                &invite_token,
+                &username,
+                &display_name,
+                &password,
+                &confirm_password,
+                &email,
+            );
+            scrub_string(&mut invite_token);
+            scrub_string(&mut password);
+            scrub_string(&mut confirm_password);
+            match req {
+                Ok(payload) => {
+                    with_app(|app| {
+                        app.auth_form.display_name = display_name;
+                        app.auth_form.username = username;
+                        app.auth_form.email = email;
+                        app.begin_auth_submit();
+                    });
+                    render_now();
+                    spawn_invite_accept(payload);
+                }
+                Err(msg) => {
+                    with_app(|app| {
+                        app.auth_form.display_name = display_name;
+                        app.auth_form.username = username;
+                        app.auth_form.email = email;
+                        app.auth_failed(msg);
+                    });
+                    render_now();
+                }
+            }
         }
         _ => {}
     }
@@ -2112,6 +2178,108 @@ fn handle_action(element: &Element, action: &str) {
             };
             spawn_backup_restore(name, step_up);
         }
+        "open-processes-tab" => {
+            let Some(tab) = ProcessesTab::from_key(&value) else {
+                return;
+            };
+            with_app(|app| app.open_processes_tab(tab));
+            render_now();
+            focus_page_title();
+            if tab == ProcessesTab::Documents
+                && with_app(|app| {
+                    app.is_authenticated() && matches!(app.documents, RemoteListState::NotLoaded)
+                })
+            {
+                spawn_documents_load();
+            }
+        }
+        "open-publications-tab" => {
+            let Some(tab) = PublicationsTab::from_key(&value) else {
+                return;
+            };
+            with_app(|app| app.open_publications_tab(tab));
+            render_now();
+            focus_page_title();
+            if tab == PublicationsTab::Communications
+                && with_app(|app| {
+                    app.is_authenticated()
+                        && matches!(app.communications, RemoteListState::NotLoaded)
+                })
+            {
+                spawn_communications_load();
+            }
+        }
+        "open-integrations-tab" => {
+            let Some(tab) = IntegrationsTab::from_key(&value) else {
+                return;
+            };
+            with_app(|app| app.open_integrations_tab(tab));
+            render_now();
+            focus_page_title();
+            if tab == IntegrationsTab::Jobs
+                && with_app(|app| {
+                    app.is_authenticated()
+                        && matches!(app.judicial_jobs, RemoteListState::NotLoaded)
+                })
+            {
+                spawn_judicial_jobs_load();
+            }
+        }
+        "global-search-close" => {
+            with_app(|app| app.close_global_search());
+            render_preserving_focus();
+        }
+        "open-search-result" => {
+            let kind = value.clone();
+            with_app(|app| app.open_global_search_item(&kind, &id));
+            render_now();
+            focus_page_title();
+            match kind.trim().to_ascii_lowercase().as_str() {
+                "document"
+                    if with_app(|app| {
+                        app.is_authenticated()
+                            && matches!(app.documents, RemoteListState::NotLoaded)
+                    }) =>
+                {
+                    spawn_documents_load();
+                }
+                "communication"
+                    if with_app(|app| {
+                        app.is_authenticated()
+                            && matches!(app.communications, RemoteListState::NotLoaded)
+                    }) =>
+                {
+                    spawn_communications_load();
+                }
+                _ => {}
+            }
+        }
+        "judicial-jobs-refresh" => {
+            spawn_judicial_jobs_load();
+        }
+        "judicial-job-run" => {
+            spawn_judicial_job_run(id);
+        }
+        "communications-refresh" => {
+            spawn_communications_load();
+        }
+        "documents-refresh" => {
+            spawn_documents_load();
+        }
+        "document-request-delete" => {
+            with_app(|app| app.request_document_delete(&id));
+            render_preserving_focus();
+        }
+        "document-cancel-delete" => {
+            with_app(|app| app.cancel_document_delete());
+            render_preserving_focus();
+        }
+        "document-delete" => {
+            spawn_document_delete(id);
+        }
+        "workspaces-refresh" => {
+            spawn_workspaces_load();
+        }
         // O clique no botão de submit é tratado pelo evento `submit` do formulário.
         "calculate"
         | "auth-submit"
@@ -2125,7 +2293,10 @@ fn handle_action(element: &Element, action: &str) {
         | "password-change-submit"
         | "invite-create-submit"
         | "cnis-import-submit"
-        | "calc-run-submit" => {}
+        | "calc-run-submit"
+        | "global-search-submit"
+        | "job-create-submit"
+        | "document-upload-submit" => {}
         _ => {}
     }
 }
@@ -2260,6 +2431,30 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
                 app.auth_form.trust_browser = checked;
                 false
             }
+            "auth-invite-token" => {
+                app.auth_form.invite_token = value;
+                false
+            }
+            "global-search-query" => {
+                app.global_search_query = value;
+                false
+            }
+            "job-oab-number" => {
+                app.judicial_job_draft.oab_number = value;
+                false
+            }
+            "job-oab-uf" => {
+                app.judicial_job_draft.oab_uf = value;
+                false
+            }
+            "job-cnj" => {
+                app.judicial_job_draft.cnj = value;
+                false
+            }
+            "job-dry-run" => {
+                app.judicial_job_draft.dry_run = checked;
+                false
+            }
             "task-new-title" => {
                 app.task_draft.title = value;
                 false
@@ -2349,6 +2544,25 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
         if let Ok(Some(file_field)) = target.closest("[data-file=\"cnis-upload\"]") {
             if let Ok(input) = file_field.dyn_into::<HtmlInputElement>() {
                 handle_cnis_file(&input);
+            }
+            return;
+        }
+        // Documento cifrado: lido em memória até 5 MiB (zero localStorage).
+        if let Ok(Some(file_field)) = target.closest("[data-file=\"document-upload\"]") {
+            if let Ok(input) = file_field.dyn_into::<HtmlInputElement>() {
+                handle_document_file(&input);
+            }
+            return;
+        }
+        if let Ok(Some(select)) = target.closest("[data-change=\"document-process-id\"]") {
+            if let Ok(select) = select.dyn_into::<HtmlSelectElement>() {
+                with_app(|app| app.document_upload_process_id = select.value());
+            }
+            return;
+        }
+        if let Ok(Some(select)) = target.closest("[data-change=\"job-portal\"]") {
+            if let Ok(select) = select.dyn_into::<HtmlSelectElement>() {
+                with_app(|app| app.judicial_job_draft.portal = select.value());
             }
             return;
         }
@@ -2516,6 +2730,18 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
             Some("calc-run") => {
                 event.prevent_default();
                 submit_calc_run(&form);
+            }
+            Some("global-search") => {
+                event.prevent_default();
+                submit_global_search(&form);
+            }
+            Some("judicial-job-create") => {
+                event.prevent_default();
+                submit_judicial_job_create(&form);
+            }
+            Some("document-upload") => {
+                event.prevent_default();
+                submit_document_upload(&form);
             }
             _ => {}
         }
@@ -2733,6 +2959,8 @@ async fn probe_api() {
 
     // 3. /api/state (somente leitura; projeção autorizada pelo servidor)
     load_state().await;
+    // 4. /api/workspaces (falha 404/501 degradada silenciosamente na aba Conta)
+    load_workspaces().await;
 }
 
 fn spawn_api_probe() {
@@ -4134,4 +4362,585 @@ pub fn start() -> Result<(), JsValue> {
     install_listeners(doc)?;
     spawn_api_probe();
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Onda 3B-3: aceite de convite, busca global, fila, comunicações, documentos e workspaces
+// ---------------------------------------------------------------------------
+
+fn spawn_invite_accept(payload: AcceptInviteRequest) {
+    wasm_bindgen_futures::spawn_local(async move {
+        let Some(mut body) = json_body(&payload) else {
+            drop(payload);
+            with_app(|app| {
+                app.auth_failed("Não foi possível preparar o aceite de convite.".to_string())
+            });
+            finish_async();
+            return;
+        };
+        drop(payload);
+        let result = http_request(
+            "POST",
+            AUTH_INVITE_ACCEPT_PATH,
+            Some(std::mem::take(&mut body)),
+            None,
+        )
+        .await;
+        scrub_string(&mut body);
+        match result {
+            Ok(outcome) if (200..300).contains(&outcome.status) => {
+                match parse_invite_accept_response(&outcome.body) {
+                    Ok(resp) => {
+                        with_app(|app| app.invite_accepted(&resp.user.username, &resp.user.status));
+                        announce("Convite aceito. Redirecionado para o login.");
+                    }
+                    Err(err) => with_app(|app| app.auth_failed(err.message())),
+                }
+            }
+            Ok(outcome) => {
+                let err = http_error(&outcome);
+                let message = if outcome.status == 404 {
+                    format!(
+                        "Aceite de convite indisponível neste servidor (404). {}",
+                        err.message()
+                    )
+                } else {
+                    err.message()
+                };
+                with_app(|app| app.auth_failed(message));
+            }
+            Err(detail) => with_app(|app| {
+                app.auth_failed(format!(
+                    "Não foi possível alcançar o backend: {detail}. Nada foi enviado ao servidor."
+                ))
+            }),
+        }
+        finish_async();
+    });
+}
+
+fn submit_global_search(form: &Element) {
+    let query = input_value(form, "input[name=\"q\"]");
+    let trimmed = query.trim();
+    if !with_app(|app| app.is_authenticated()) {
+        with_app(|app| {
+            app.global_search_query = trimmed.to_string();
+            app.global_search_validation_error("Entre em Acesso para pesquisar no servidor.");
+        });
+        render_preserving_focus();
+        return;
+    }
+    if trimmed.is_empty() {
+        with_app(|app| {
+            app.global_search_query.clear();
+            app.global_search_validation_error("Digite um termo para pesquisar.");
+        });
+        render_preserving_focus();
+        return;
+    }
+    let query_owned = trimmed.to_string();
+    let seq = with_app(|app| app.begin_global_search(&query_owned));
+    render_preserving_focus();
+    wasm_bindgen_futures::spawn_local(async move {
+        let path = global_search_path(&query_owned, GLOBAL_SEARCH_LIMIT);
+        match http_request("GET", &path, None, None).await {
+            Ok(outcome) if (200..300).contains(&outcome.status) => {
+                match parse_global_search_response(&outcome.body) {
+                    Ok(resp) => with_app(|app| app.global_search_loaded(seq, resp)),
+                    Err(err) => with_app(|app| app.global_search_failed(seq, &err)),
+                }
+            }
+            Ok(outcome) => {
+                let err = http_error(&outcome);
+                if is_session_expired_401(outcome.status, &outcome.body, false) {
+                    handle_session_401("A sessão expirou durante a busca global.");
+                }
+                with_app(|app| app.global_search_failed(seq, &err));
+            }
+            Err(detail) => {
+                with_app(|app| app.global_search_failed(seq, &ApiError::Unavailable(detail)))
+            }
+        }
+        finish_async();
+    });
+}
+
+fn spawn_judicial_jobs_load() {
+    if !with_app(|app| app.is_authenticated()) {
+        with_app(|app| {
+            app.judicial_jobs_load_failed(&ApiError::Unauthorized {
+                detail: Some("Entre em Acesso para consultar a fila de coleta.".to_string()),
+            })
+        });
+        render_preserving_focus();
+        return;
+    }
+    with_app(|app| app.judicial_jobs_loading());
+    render_preserving_focus();
+    wasm_bindgen_futures::spawn_local(async move {
+        match http_request("GET", JUDICIAL_JOBS_PATH, None, None).await {
+            Ok(outcome) if (200..300).contains(&outcome.status) => {
+                match parse_judicial_jobs(&outcome.body) {
+                    Ok(jobs) => with_app(|app| app.judicial_jobs_loaded(jobs)),
+                    Err(err) => with_app(|app| app.judicial_jobs_load_failed(&err)),
+                }
+            }
+            Ok(outcome) => {
+                let err = http_error(&outcome);
+                if is_session_expired_401(outcome.status, &outcome.body, false) {
+                    handle_session_401("A sessão expirou ao carregar a fila de coleta.");
+                }
+                with_app(|app| app.judicial_jobs_load_failed(&err));
+            }
+            Err(detail) => {
+                with_app(|app| app.judicial_jobs_load_failed(&ApiError::Unavailable(detail)))
+            }
+        }
+        finish_async();
+    });
+}
+
+fn submit_judicial_job_create(form: &Element) {
+    if !with_app(|app| app.is_authenticated()) {
+        with_app(|app| {
+            app.judicial_job_mutation_failed(&ApiError::Unauthorized {
+                detail: Some("Entre em Acesso antes de agendar um job de coleta.".to_string()),
+            })
+        });
+        render_preserving_focus();
+        return;
+    }
+    let portal = form
+        .query_selector("select[name=\"portal\"]")
+        .ok()
+        .flatten()
+        .and_then(|el| el.dyn_into::<HtmlSelectElement>().ok())
+        .map(|s| s.value())
+        .unwrap_or_default();
+    let oab_number = input_value(form, "input[name=\"oab-number\"]");
+    let oab_uf = input_value(form, "input[name=\"oab-uf\"]");
+    let cnj = input_value(form, "input[name=\"cnj\"]");
+    let dry_run = input_checked(form, "#job-dry-run");
+    let req = match CreateJudicialJobRequest::new(
+        &portal,
+        dry_run,
+        "collect",
+        "",
+        &oab_number,
+        &oab_uf,
+        &cnj,
+    ) {
+        Ok(req) => req,
+        Err(msg) => {
+            with_app(|app| {
+                app.judicial_job_mutation_failed(&ApiError::Validation(msg.to_string()))
+            });
+            render_preserving_focus();
+            return;
+        }
+    };
+    let csrf = with_app(|app| {
+        app.judicial_job_draft.portal = portal;
+        app.judicial_job_draft.dry_run = dry_run;
+        app.judicial_job_draft.oab_number = oab_number;
+        app.judicial_job_draft.oab_uf = oab_uf;
+        app.judicial_job_draft.cnj = cnj;
+        app.begin_judicial_job_create();
+        app.csrf_token.clone()
+    });
+    render_preserving_focus();
+    wasm_bindgen_futures::spawn_local(async move {
+        let Some(body) = json_body(&req) else {
+            with_app(|app| {
+                app.judicial_job_mutation_failed(&ApiError::Unavailable(
+                    "Não foi possível serializar o job.".to_string(),
+                ))
+            });
+            finish_async();
+            return;
+        };
+        match http_request("POST", JUDICIAL_JOBS_PATH, Some(body), csrf.as_deref()).await {
+            Ok(outcome) if (200..300).contains(&outcome.status) => {
+                match parse_judicial_job_response(&outcome.body) {
+                    Ok(job) => with_app(|app| app.judicial_job_created(job)),
+                    Err(err) => with_app(|app| app.judicial_job_mutation_failed(&err)),
+                }
+            }
+            Ok(outcome) => {
+                let err = http_error(&outcome);
+                if is_session_expired_401(outcome.status, &outcome.body, false) {
+                    handle_session_401("A sessão expirou ao agendar o job.");
+                }
+                with_app(|app| app.judicial_job_mutation_failed(&err));
+            }
+            Err(detail) => {
+                with_app(|app| app.judicial_job_mutation_failed(&ApiError::Unavailable(detail)))
+            }
+        }
+        finish_async();
+    });
+}
+
+fn spawn_judicial_job_run(id: String) {
+    if !with_app(|app| app.is_authenticated()) {
+        with_app(|app| {
+            app.judicial_job_mutation_failed(&ApiError::Unauthorized {
+                detail: Some("Entre em Acesso antes de executar um job.".to_string()),
+            })
+        });
+        render_preserving_focus();
+        return;
+    }
+    let csrf = with_app(|app| {
+        app.begin_judicial_job_run(&id);
+        app.csrf_token.clone()
+    });
+    render_preserving_focus();
+    wasm_bindgen_futures::spawn_local(async move {
+        let path = judicial_job_run_path(&id);
+        match http_request("POST", &path, Some("{}".to_string()), csrf.as_deref()).await {
+            Ok(outcome) if (200..300).contains(&outcome.status) => {
+                match parse_judicial_job_response(&outcome.body) {
+                    Ok(job) => with_app(|app| app.judicial_job_ran(job)),
+                    Err(err) => with_app(|app| app.judicial_job_mutation_failed(&err)),
+                }
+            }
+            Ok(outcome) => {
+                let err = http_error(&outcome);
+                if is_session_expired_401(outcome.status, &outcome.body, false) {
+                    handle_session_401("A sessão expirou ao executar o job.");
+                }
+                with_app(|app| app.judicial_job_mutation_failed(&err));
+            }
+            Err(detail) => {
+                with_app(|app| app.judicial_job_mutation_failed(&ApiError::Unavailable(detail)))
+            }
+        }
+        finish_async();
+    });
+}
+
+fn spawn_communications_load() {
+    if !with_app(|app| app.is_authenticated()) {
+        with_app(|app| {
+            app.communications_load_failed(&ApiError::Unauthorized {
+                detail: Some("Entre em Acesso para consultar comunicações.".to_string()),
+            })
+        });
+        render_preserving_focus();
+        return;
+    }
+    with_app(|app| app.communications_loading());
+    render_preserving_focus();
+    wasm_bindgen_futures::spawn_local(async move {
+        let path = communications_list_path(COMMUNICATIONS_LIMIT);
+        match http_request("GET", &path, None, None).await {
+            Ok(outcome) if (200..300).contains(&outcome.status) => {
+                match parse_communications(&outcome.body) {
+                    Ok(items) => with_app(|app| app.communications_loaded(items)),
+                    Err(err) => with_app(|app| app.communications_load_failed(&err)),
+                }
+            }
+            Ok(outcome) => {
+                let err = http_error(&outcome);
+                if is_session_expired_401(outcome.status, &outcome.body, false) {
+                    handle_session_401("A sessão expirou ao carregar comunicações.");
+                }
+                with_app(|app| app.communications_load_failed(&err));
+            }
+            Err(detail) => {
+                with_app(|app| app.communications_load_failed(&ApiError::Unavailable(detail)))
+            }
+        }
+        finish_async();
+    });
+}
+
+fn spawn_documents_load() {
+    if !with_app(|app| app.is_authenticated()) {
+        with_app(|app| {
+            app.documents_load_failed(&ApiError::Unauthorized {
+                detail: Some("Entre em Acesso para consultar documentos cifrados.".to_string()),
+            })
+        });
+        render_preserving_focus();
+        return;
+    }
+    with_app(|app| app.documents_loading());
+    render_preserving_focus();
+    wasm_bindgen_futures::spawn_local(async move {
+        let path = documents_list_path(DOCUMENTS_LIMIT);
+        match http_request("GET", &path, None, None).await {
+            Ok(outcome) if (200..300).contains(&outcome.status) => {
+                match parse_documents(&outcome.body) {
+                    Ok(items) => with_app(|app| app.documents_loaded(items)),
+                    Err(err) => with_app(|app| app.documents_load_failed(&err)),
+                }
+            }
+            Ok(outcome) => {
+                let err = http_error(&outcome);
+                if is_session_expired_401(outcome.status, &outcome.body, false) {
+                    handle_session_401("A sessão expirou ao carregar documentos.");
+                }
+                with_app(|app| app.documents_load_failed(&err));
+            }
+            Err(detail) => {
+                with_app(|app| app.documents_load_failed(&ApiError::Unavailable(detail)))
+            }
+        }
+        finish_async();
+    });
+}
+
+fn handle_document_file(input: &HtmlInputElement) {
+    if !with_app(|app| app.is_authenticated()) {
+        clear_pending_document();
+        input.set_value("");
+        with_app(|app| {
+            app.document_mutation_failed(&ApiError::Unauthorized {
+                detail: Some("Entre em Acesso antes de selecionar um documento.".to_string()),
+            })
+        });
+        render_preserving_focus();
+        return;
+    }
+    let Some(files) = input.files() else { return };
+    let Some(file) = files.get(0) else { return };
+    let file_name = file.name();
+    let mime_type = {
+        let raw = file.type_();
+        if raw.trim().is_empty() {
+            "application/octet-stream".to_string()
+        } else {
+            raw
+        }
+    };
+    if file.size() > MAX_DOCUMENT_BYTES as f64 {
+        clear_pending_document();
+        input.set_value("");
+        with_app(|app| {
+            app.document_mutation_failed(&ApiError::Validation(
+                "O documento excede o limite de 5 MiB.".to_string(),
+            ))
+        });
+        render_preserving_focus();
+        return;
+    }
+    let promise = web_sys::Blob::array_buffer(file.unchecked_ref::<web_sys::Blob>());
+    wasm_bindgen_futures::spawn_local(async move {
+        match JsFuture::from(promise).await {
+            Ok(buffer) => {
+                let mut bytes = js_sys::Uint8Array::new(&buffer).to_vec();
+                if bytes.is_empty() {
+                    clear_pending_document();
+                    with_app(|app| {
+                        app.document_mutation_failed(&ApiError::Validation(
+                            "O arquivo selecionado está vazio.".to_string(),
+                        ))
+                    });
+                    render_preserving_focus();
+                    return;
+                }
+                if bytes.len() > MAX_DOCUMENT_BYTES {
+                    bytes.fill(0);
+                    clear_pending_document();
+                    with_app(|app| {
+                        app.document_mutation_failed(&ApiError::Validation(
+                            "O documento excede o limite de 5 MiB.".to_string(),
+                        ))
+                    });
+                    render_preserving_focus();
+                    return;
+                }
+                let encoded = encode_base64(&bytes);
+                bytes.fill(0);
+                std::hint::black_box(&bytes);
+                PENDING_DOCUMENT.with(|cell| {
+                    if let Some((_, _, mut old)) =
+                        cell.borrow_mut()
+                            .replace((file_name.clone(), mime_type.clone(), encoded))
+                    {
+                        scrub_string(&mut old);
+                    }
+                });
+                with_app(|app| {
+                    app.document_upload_name = Some(file_name);
+                    app.document_upload_mime = mime_type;
+                    app.document_error = None;
+                });
+                render_preserving_focus();
+                announce("Documento carregado em memória.");
+            }
+            Err(detail) => {
+                clear_pending_document();
+                with_app(|app| {
+                    app.document_mutation_failed(&ApiError::Validation(format!(
+                        "Não foi possível ler o arquivo: {}.",
+                        js_error_text(detail)
+                    )))
+                });
+                render_preserving_focus();
+            }
+        }
+    });
+}
+
+fn submit_document_upload(form: &Element) {
+    clear_input_value(form, "input[name=\"document-file\"]");
+    let pending = PENDING_DOCUMENT.with(|cell| cell.borrow_mut().take());
+    if !with_app(|app| app.is_authenticated()) {
+        if let Some((_, _, mut encoded)) = pending {
+            scrub_string(&mut encoded);
+        }
+        with_app(|app| {
+            app.document_mutation_failed(&ApiError::Unauthorized {
+                detail: Some("Entre em Acesso antes de enviar documentos.".to_string()),
+            })
+        });
+        render_preserving_focus();
+        return;
+    }
+    let Some((name, mime, mut encoded)) = pending else {
+        with_app(|app| {
+            app.document_mutation_failed(&ApiError::Validation(
+                "Selecione um arquivo antes de enviar.".to_string(),
+            ))
+        });
+        render_preserving_focus();
+        return;
+    };
+    let process_id = form
+        .query_selector("select[name=\"process-id\"]")
+        .ok()
+        .flatten()
+        .and_then(|el| el.dyn_into::<HtmlSelectElement>().ok())
+        .map(|s| s.value())
+        .unwrap_or_default();
+    let req_result = UploadDocumentRequest::new(&name, &mime, &encoded, &process_id);
+    scrub_string(&mut encoded);
+    let req = match req_result {
+        Ok(req) => req,
+        Err(msg) => {
+            with_app(|app| app.document_mutation_failed(&ApiError::Validation(msg.to_string())));
+            render_preserving_focus();
+            return;
+        }
+    };
+    let csrf = with_app(|app| {
+        app.document_upload_process_id = process_id;
+        app.begin_document_upload();
+        app.csrf_token.clone()
+    });
+    render_preserving_focus();
+    wasm_bindgen_futures::spawn_local(async move {
+        let Some(mut body) = json_body(&req) else {
+            drop(req);
+            with_app(|app| {
+                app.document_mutation_failed(&ApiError::Unavailable(
+                    "Não foi possível preparar o envio do documento.".to_string(),
+                ))
+            });
+            finish_async();
+            return;
+        };
+        drop(req);
+        let result = http_request(
+            "POST",
+            DOCUMENTS_PATH,
+            Some(std::mem::take(&mut body)),
+            csrf.as_deref(),
+        )
+        .await;
+        scrub_string(&mut body);
+        match result {
+            Ok(outcome) if (200..300).contains(&outcome.status) => {
+                match parse_document_saved(&outcome.body) {
+                    Ok(doc) => with_app(|app| app.document_uploaded(doc)),
+                    Err(err) => with_app(|app| app.document_mutation_failed(&err)),
+                }
+            }
+            Ok(outcome) => {
+                let err = http_error(&outcome);
+                if is_session_expired_401(outcome.status, &outcome.body, false) {
+                    handle_session_401("A sessão expirou ao enviar o documento.");
+                }
+                with_app(|app| app.document_mutation_failed(&err));
+            }
+            Err(detail) => {
+                with_app(|app| app.document_mutation_failed(&ApiError::Unavailable(detail)))
+            }
+        }
+        finish_async();
+    });
+}
+
+fn spawn_document_delete(id: String) {
+    if !with_app(|app| app.is_authenticated()) {
+        with_app(|app| {
+            app.document_mutation_failed(&ApiError::Unauthorized {
+                detail: Some("Entre em Acesso antes de remover documentos.".to_string()),
+            })
+        });
+        render_preserving_focus();
+        return;
+    }
+    let csrf = with_app(|app| {
+        app.document_busy = true;
+        app.csrf_token.clone()
+    });
+    render_preserving_focus();
+    wasm_bindgen_futures::spawn_local(async move {
+        let path = document_delete_path(&id);
+        match http_request("DELETE", &path, None, csrf.as_deref()).await {
+            Ok(outcome) if (200..300).contains(&outcome.status) => {
+                match parse_document_delete_response(&outcome.body) {
+                    Ok(_) => with_app(|app| app.document_deleted(&id)),
+                    Err(err) => with_app(|app| app.document_mutation_failed(&err)),
+                }
+            }
+            Ok(outcome) => {
+                let err = http_error(&outcome);
+                if is_session_expired_401(outcome.status, &outcome.body, false) {
+                    handle_session_401("A sessão expirou ao remover o documento.");
+                }
+                with_app(|app| app.document_mutation_failed(&err));
+            }
+            Err(detail) => {
+                with_app(|app| app.document_mutation_failed(&ApiError::Unavailable(detail)))
+            }
+        }
+        finish_async();
+    });
+}
+
+async fn load_workspaces() {
+    with_app(|app| app.workspaces_loading());
+    match http_request("GET", WORKSPACES_PATH, None, None).await {
+        Ok(outcome) if (200..300).contains(&outcome.status) => {
+            match parse_workspaces(&outcome.body) {
+                Ok(resp) => with_app(|app| app.workspaces_loaded(resp)),
+                Err(err) => with_app(|app| app.workspaces_load_failed(&err)),
+            }
+        }
+        Ok(outcome) => {
+            let err = http_error(&outcome);
+            if is_session_expired_401(outcome.status, &outcome.body, false) {
+                handle_session_401("A sessão expirou ao carregar workspaces.");
+                return;
+            }
+            with_app(|app| app.workspaces_load_failed(&err));
+        }
+        Err(detail) => with_app(|app| app.workspaces_load_failed(&ApiError::Unavailable(detail))),
+    }
+}
+
+fn spawn_workspaces_load() {
+    if !with_app(|app| app.is_authenticated()) {
+        return;
+    }
+    render_preserving_focus();
+    wasm_bindgen_futures::spawn_local(async move {
+        load_workspaces().await;
+        finish_async();
+    });
 }

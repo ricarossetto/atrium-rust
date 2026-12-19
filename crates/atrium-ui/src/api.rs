@@ -19,10 +19,16 @@
 //!   são aceitas;
 //! - administração de contas e convites (`GET /api/admin/users`,
 //!   `GET|POST /api/admin/invites`, `DELETE /api/admin/invites/{id}`,
+//!   `POST /api/auth/invite/accept`,
 //!   `POST /api/admin/users/{id}/status|role`,
 //!   `POST /api/admin/ownership/transfer`), backups (`GET|POST /api/system/backups`,
 //!   `POST /api/system/backups/restore`) e cálculos CNIS/servidor
 //!   (`POST /api/calculations/cnis/import`, `POST /api/calculations/run`);
+//! - busca global (`GET /api/search?q=...&limit=25`), fila de coleta judicial
+//!   (`GET|POST /api/judicial/jobs`, `POST /api/judicial/jobs/{id}/run`),
+//!   comunicações (`GET /api/communications?limit=50`), documentos cifrados
+//!   (`GET|POST /api/documents`, `DELETE /api/documents/{id}`) e workspaces
+//!   (`GET /api/workspaces`);
 //! - `GET|POST /api/state` (envelope `{revision, state}` ou estado direto,
 //!   schema 12, concorrência otimista por `If-Match`/ETag + `expectedRevision`
 //!   + `X-CSRF-Token`);
@@ -80,6 +86,26 @@ pub const AUTH_PASSWORD_CHANGE_PATH: &str = "/api/auth/password/change";
 pub const ADMIN_USERS_PATH: &str = "/api/admin/users";
 /// Listagem e emissão administrativa de convites.
 pub const ADMIN_INVITES_PATH: &str = "/api/admin/invites";
+/// Aceite público de convite (`POST /api/auth/invite/accept`).
+pub const AUTH_INVITE_ACCEPT_PATH: &str = "/api/auth/invite/accept";
+/// Busca global no servidor (`GET /api/search?q=<termo>&limit=25`).
+pub const SEARCH_PATH: &str = "/api/search";
+/// Limite padrão de resultados da busca global.
+pub const GLOBAL_SEARCH_LIMIT: usize = 25;
+/// Fila de coleta judicial (`GET|POST /api/judicial/jobs`).
+pub const JUDICIAL_JOBS_PATH: &str = "/api/judicial/jobs";
+/// Comunicações capturadas (`GET /api/communications?limit=50`).
+pub const COMMUNICATIONS_PATH: &str = "/api/communications";
+/// Limite padrão da listagem de comunicações capturadas.
+pub const COMMUNICATIONS_LIMIT: usize = 50;
+/// Documentos cifrados (`GET|POST /api/documents`, `DELETE /api/documents/{id}`).
+pub const DOCUMENTS_PATH: &str = "/api/documents";
+/// Limite padrão da listagem de documentos cifrados.
+pub const DOCUMENTS_LIMIT: usize = 50;
+/// Limite máximo de tamanho de documento enviado em memória (5 MiB).
+pub const MAX_DOCUMENT_BYTES: usize = 5 * 1024 * 1024;
+/// Workspaces disponíveis na sessão (`GET /api/workspaces`).
+pub const WORKSPACES_PATH: &str = "/api/workspaces";
 /// Transferência de titularidade do escritório (exige `X-Step-Up-Token`).
 pub const ADMIN_OWNERSHIP_TRANSFER_PATH: &str = "/api/admin/ownership/transfer";
 /// Listagem e criação de backups do sistema (admin).
@@ -105,6 +131,8 @@ pub const STEP_UP_SCOPES: &[&str] = &[
 /// Status aceitos para atualização administrativa de usuários.
 pub const ADMIN_USER_STATUSES: &[&str] = &["active", "suspended", "inactive"];
 /// Papéis atribuíveis via convite ou alteração de papel (titularidade usa rota própria).
+/// Espelha os 8 papéis atribuíveis de fábrica de `RoleCatalog::factory_roles()` mais os
+/// dois alias legados aceitos pelo `atrium-server` (`admin` e `collaborator`).
 pub const ADMIN_ASSIGNABLE_ROLES: &[&str] = &[
     "admin",
     "office_manager",
@@ -115,7 +143,6 @@ pub const ADMIN_ASSIGNABLE_ROLES: &[&str] = &[
     "intern",
     "finance",
     "operations",
-    "secretary",
     "collaborator",
 ];
 /// Tipos de cálculo aceitos pelo formulário de execução no servidor.
@@ -283,10 +310,15 @@ impl AuthUser {
             })
     }
 
-    /// Rótulo em português do papel declarado (o valor bruto continua no
-    /// estado; isto é apenas apresentação).
+    /// Rótulo em português do papel declarado (prefere `officeRoleId` quando
+    /// preenchido; o valor bruto continua no estado).
     pub fn role_label(&self) -> String {
-        let label = match self.role.trim().to_ascii_lowercase().as_str() {
+        let effective = if !self.office_role_id.trim().is_empty() {
+            self.office_role_id.trim()
+        } else {
+            self.role.trim()
+        };
+        let label = match effective.to_ascii_lowercase().as_str() {
             "master_admin" => "Administrador principal",
             "admin" => "Administrador",
             "office_principal" => "Titular do escritório",
@@ -298,14 +330,15 @@ impl AuthUser {
             "intern" => "Estagiário(a)",
             "finance" => "Financeiro",
             "operations" => "Operações",
-            "secretary" => "Secretaria",
+            "collaborator" => "Colaborador(a)",
+            "secretary" => "Secretaria (legado)",
             _ => "",
         };
         if label.is_empty() {
-            if self.role.trim().is_empty() {
+            if effective.is_empty() {
                 "sessão autenticada".to_string()
             } else {
-                self.role.trim().to_string()
+                effective.to_string()
             }
         } else {
             label.to_string()
@@ -3253,7 +3286,7 @@ pub fn role_display_label(role: &str) -> String {
         "intern" => "Estagiário(a)",
         "finance" => "Financeiro",
         "operations" => "Operações",
-        "secretary" => "Secretaria",
+        "secretary" => "Secretaria (legado)",
         "collaborator" => "Colaborador(a)",
         _ => "",
     };
@@ -4734,6 +4767,925 @@ pub fn extract_totp_from_qr_payload(raw: &str) -> Result<TotpQrPayload, &'static
         return Ok(TotpQrPayload::Base32Secret(cleaned));
     }
     Err("O QR code não contém uma URI otpauth:// nem um segredo base32 válido. Cole o valor manualmente.")
+}
+
+// ----- Onda 3B-3: utilitários, convite, busca global, fila, comunicações, documentos e workspaces -----
+
+/// Sobrescreve os bytes do buffer de uma `String` com zeros (sem `unsafe`).
+pub fn scrub_string(value: &mut String) {
+    let mut bytes = std::mem::take(value).into_bytes();
+    bytes.fill(0);
+    std::hint::black_box(&bytes);
+}
+
+/// Indica rota ausente/ainda não implementada no servidor (`404` ou `501`).
+pub fn is_route_unavailable(err: &ApiError) -> bool {
+    matches!(err, ApiError::NotFound(_) | ApiError::Server(501, _))
+}
+
+fn validate_strong_password(password: &str) -> Result<(), &'static str> {
+    let len = password.chars().count();
+    if !(10..=128).contains(&len) {
+        return Err("A senha deve ter entre 10 e 128 caracteres.");
+    }
+    let has_upper = password.chars().any(|ch| ch.is_ascii_uppercase());
+    let has_lower = password.chars().any(|ch| ch.is_ascii_lowercase());
+    let has_digit = password.chars().any(|ch| ch.is_ascii_digit());
+    let has_symbol = password
+        .chars()
+        .any(|ch| !ch.is_ascii_alphanumeric() && !ch.is_control());
+    let groups =
+        u8::from(has_upper) + u8::from(has_lower) + u8::from(has_digit) + u8::from(has_symbol);
+    if groups < 3 {
+        return Err(
+            "A senha deve combinar ao menos três grupos: maiúsculas, minúsculas, números ou símbolos.",
+        );
+    }
+    Ok(())
+}
+
+/// Corpo de `POST /api/auth/invite/accept` (`Debug` redige token e senha; `Drop` limpa buffers).
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcceptInviteRequest {
+    pub invite_token: String,
+    pub username: String,
+    pub display_name: String,
+    pub password: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+}
+
+impl AcceptInviteRequest {
+    pub fn new(
+        invite_token: &str,
+        username: &str,
+        display_name: &str,
+        password: &str,
+        confirm_password: &str,
+        email: &str,
+    ) -> Result<Self, &'static str> {
+        let invite_token = invite_token.trim();
+        if invite_token.is_empty() || invite_token.chars().any(char::is_control) {
+            return Err("Informe um token de convite válido.");
+        }
+        let username = username.trim().to_ascii_lowercase();
+        if !(3..=32).contains(&username.len())
+            || !username
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        {
+            return Err(
+                "O usuário deve ter entre 3 e 32 caracteres (letras, números, ponto, hífen ou sublinhado).",
+            );
+        }
+        let display_name = display_name.trim();
+        if display_name.is_empty() || display_name.chars().any(char::is_control) {
+            return Err("Informe seu nome completo.");
+        }
+        validate_strong_password(password)?;
+        if password != confirm_password {
+            return Err("A confirmação de senha não coincide com a senha informada.");
+        }
+        let email_trimmed = email.trim();
+        let email = if email_trimmed.is_empty() {
+            None
+        } else if !email_trimmed.contains('@')
+            || email_trimmed
+                .chars()
+                .any(|ch| ch.is_control() || ch.is_whitespace())
+        {
+            return Err("Informe um e-mail válido ou deixe o campo em branco.");
+        } else {
+            Some(email_trimmed.to_string())
+        };
+        Ok(Self {
+            invite_token: invite_token.to_string(),
+            username,
+            display_name: display_name.to_string(),
+            password: password.to_string(),
+            email,
+        })
+    }
+}
+
+impl std::fmt::Debug for AcceptInviteRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AcceptInviteRequest")
+            .field("invite_token", &"[redigido]")
+            .field("username", &self.username)
+            .field("display_name", &self.display_name)
+            .field("password", &"[redigida]")
+            .field("email", &self.email)
+            .finish()
+    }
+}
+
+impl Drop for AcceptInviteRequest {
+    fn drop(&mut self) {
+        scrub_string(&mut self.invite_token);
+        scrub_string(&mut self.password);
+    }
+}
+
+/// Resposta `201` de `POST /api/auth/invite/accept`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AcceptInviteResponse {
+    pub ok: bool,
+    pub user: AdminUserItem,
+}
+
+pub fn parse_invite_accept_response(body: &str) -> Result<AcceptInviteResponse, ApiError> {
+    let value: Value = serde_json::from_str(body).map_err(|err| {
+        ApiError::Unavailable(format!("Resposta de aceite de convite ilegível: {err}"))
+    })?;
+    let object = parse_json_object(&value, "Resposta de aceite de convite")?;
+    ensure_ok_flag(object, "O backend não confirmou o aceite do convite.")?;
+    let user = object
+        .get("user")
+        .and_then(parse_admin_user_value)
+        .ok_or_else(|| {
+            ApiError::Unavailable(
+                "Resposta de aceite de convite sem objeto user válido.".to_string(),
+            )
+        })?;
+    Ok(AcceptInviteResponse {
+        ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
+        user,
+    })
+}
+
+// ----- Busca global -----
+
+/// Monta o caminho `GET /api/search?q=<termo>&limit=<n>`.
+pub fn global_search_path(query: &str, limit: usize) -> String {
+    let effective_limit = limit.clamp(1, 100);
+    format!(
+        "{SEARCH_PATH}?q={}&limit={effective_limit}",
+        encode_path_segment(query.trim())
+    )
+}
+
+/// Item devolvido por `GET /api/search`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GlobalSearchItem {
+    pub kind: String,
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub matched_field: String,
+    pub updated_at: String,
+}
+
+impl GlobalSearchItem {
+    pub fn kind_label(&self) -> &'static str {
+        match self.kind.trim().to_ascii_lowercase().as_str() {
+            "process" => "Processo",
+            "contact" => "Contato",
+            "task" => "Tarefa",
+            "publication" => "Publicação",
+            "calculation" => "Cálculo",
+            "document" => "Documento",
+            "communication" => "Comunicação",
+            _ => "Registro",
+        }
+    }
+
+    pub fn target_screen_key(&self) -> Option<&'static str> {
+        match self.kind.trim().to_ascii_lowercase().as_str() {
+            "process" | "document" => Some("processos"),
+            "contact" => Some("contatos"),
+            "task" => Some("tarefas"),
+            "publication" | "communication" => Some("publicacoes"),
+            "calculation" => Some("calculos"),
+            _ => None,
+        }
+    }
+}
+
+/// Resposta de `GET /api/search`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GlobalSearchResponse {
+    pub ok: bool,
+    pub query: String,
+    pub total: usize,
+    pub items: Vec<GlobalSearchItem>,
+}
+
+fn parse_search_item_value(value: &Value) -> Option<GlobalSearchItem> {
+    let obj = value.as_object()?;
+    let id = first_json_string(obj, &["id"]).unwrap_or_default();
+    let title = first_json_string(obj, &["title", "name", "label"]).unwrap_or_default();
+    if id.is_empty() || title.is_empty() {
+        return None;
+    }
+    Some(GlobalSearchItem {
+        kind: first_json_string(obj, &["kind", "type"]).unwrap_or_default(),
+        id,
+        title,
+        subtitle: first_json_string(obj, &["subtitle", "summary", "description"])
+            .unwrap_or_default(),
+        matched_field: first_json_string(obj, &["matchedField", "matched_field"])
+            .unwrap_or_default(),
+        updated_at: format_json_datetime(obj.get("updatedAt").or_else(|| obj.get("updated_at"))),
+    })
+}
+
+pub fn parse_global_search_response(body: &str) -> Result<GlobalSearchResponse, ApiError> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|err| ApiError::Unavailable(format!("Resposta de busca ilegível: {err}")))?;
+    let object = parse_json_object(&value, "Resposta de busca")?;
+    ensure_ok_flag(object, "O backend não concluiu a busca global.")?;
+    let raw_items = object
+        .get("items")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            ApiError::Unavailable("Resposta de busca sem lista items válida.".to_string())
+        })?;
+    let items: Vec<GlobalSearchItem> = raw_items
+        .iter()
+        .filter_map(parse_search_item_value)
+        .collect();
+    let total = object
+        .get("total")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(items.len());
+    Ok(GlobalSearchResponse {
+        ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
+        query: first_json_string(object, &["query", "q"]).unwrap_or_default(),
+        total,
+        items,
+    })
+}
+
+// ----- Fila de coleta judicial -----
+
+/// Caminho de execução manual de um job (`POST /api/judicial/jobs/{id}/run`).
+pub fn judicial_job_run_path(id: &str) -> String {
+    format!(
+        "{JUDICIAL_JOBS_PATH}/{}/run",
+        encode_path_segment(id.trim())
+    )
+}
+
+/// Job da fila de coleta judicial.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JudicialJobItem {
+    pub id: String,
+    pub portal: String,
+    pub kind: String,
+    pub status: String,
+    pub dry_run: bool,
+    pub attempts: u64,
+    pub max_attempts: Option<u64>,
+    pub last_error: String,
+    pub credential_id: Option<String>,
+    pub oab_number: Option<String>,
+    pub oab_uf: Option<String>,
+    pub cnj: Option<String>,
+    pub summary: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub next_run_at: String,
+}
+
+impl JudicialJobItem {
+    pub fn status_label(&self) -> String {
+        match self.status.trim().to_ascii_lowercase().as_str() {
+            "pending" | "queued" | "pendente" => "Na fila".to_string(),
+            "running" | "in_progress" | "executando" => "Executando".to_string(),
+            "succeeded" | "completed" | "done" | "ok" | "concluido" => "Concluído".to_string(),
+            "failed" | "error" | "falhou" => "Falhou".to_string(),
+            "cancelled" | "canceled" | "cancelado" => "Cancelado".to_string(),
+            "retry" | "retrying" => "Aguardando nova tentativa".to_string(),
+            "" => "Desconhecido".to_string(),
+            other => other.to_string(),
+        }
+    }
+
+    pub fn mode_label(&self) -> &'static str {
+        if self.dry_run {
+            "Somente leitura (dry-run)"
+        } else {
+            "Coleta ao vivo"
+        }
+    }
+
+    pub fn attempts_label(&self) -> String {
+        match self.max_attempts {
+            Some(max) if max > 0 => format!("{}/{max}", self.attempts),
+            _ => self.attempts.to_string(),
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        matches!(
+            self.status.trim().to_ascii_lowercase().as_str(),
+            "running" | "in_progress" | "executando"
+        )
+    }
+}
+
+/// Corpo de `POST /api/judicial/jobs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateJudicialJobRequest {
+    pub portal: String,
+    pub dry_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oab_number: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oab_uf: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cnj: Option<String>,
+}
+
+impl CreateJudicialJobRequest {
+    pub fn new(
+        portal: &str,
+        dry_run: bool,
+        kind: &str,
+        credential_id: &str,
+        oab_number: &str,
+        oab_uf: &str,
+        cnj: &str,
+    ) -> Result<Self, &'static str> {
+        let portal = portal.trim().to_ascii_lowercase();
+        if !DIAGNOSE_PORTALS.contains(&portal.as_str()) {
+            return Err("Selecione um portal/fonte válido para agendar a coleta.");
+        }
+        let clean_opt = |raw: &str| -> Result<Option<String>, &'static str> {
+            let trimmed = raw.trim();
+            if trimmed.chars().any(char::is_control) {
+                return Err("Remova caracteres de controle dos campos do job.");
+            }
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+        };
+        let oab_uf = clean_opt(oab_uf)?.map(|uf| uf.to_ascii_uppercase());
+        if let Some(uf) = &oab_uf {
+            if uf.len() != 2 || !uf.bytes().all(|b| b.is_ascii_alphabetic()) {
+                return Err("Informe a UF da OAB com duas letras (ex.: RS).");
+            }
+        }
+        Ok(Self {
+            portal,
+            dry_run,
+            kind: clean_opt(kind)?,
+            credential_id: clean_opt(credential_id)?,
+            oab_number: clean_opt(oab_number)?,
+            oab_uf,
+            cnj: clean_opt(cnj)?,
+        })
+    }
+}
+
+fn parse_judicial_job_value(value: &Value) -> Option<JudicialJobItem> {
+    let obj = value.as_object()?;
+    let id = first_json_string(obj, &["id", "jobId", "job_id"]).unwrap_or_default();
+    if id.is_empty() {
+        return None;
+    }
+    let dry_run = obj
+        .get("dryRun")
+        .or_else(|| obj.get("dry_run"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let attempts = obj
+        .get("attempts")
+        .or_else(|| obj.get("attemptCount"))
+        .or_else(|| obj.get("attempt_count"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let max_attempts = obj
+        .get("maxAttempts")
+        .or_else(|| obj.get("max_attempts"))
+        .and_then(Value::as_u64);
+    let raw_error = first_json_string(
+        obj,
+        &[
+            "lastError",
+            "last_error",
+            "errorRedacted",
+            "error_redacted",
+            "error",
+            "errorMessage",
+        ],
+    )
+    .unwrap_or_default();
+    let last_error = truncate_chars(&raw_error, 400);
+    let raw_summary =
+        first_json_string(obj, &["summary", "message", "resultSummary"]).unwrap_or_default();
+    Some(JudicialJobItem {
+        id,
+        portal: first_json_string(obj, &["portal", "source", "collector"]).unwrap_or_default(),
+        kind: first_json_string(obj, &["kind", "type", "jobType"]).unwrap_or_default(),
+        status: first_json_string(obj, &["status", "state"]).unwrap_or_default(),
+        dry_run,
+        attempts,
+        max_attempts,
+        last_error,
+        credential_id: first_json_string(obj, &["credentialId", "credential_id"]),
+        oab_number: first_json_string(obj, &["oabNumber", "oab_number", "oab"]),
+        oab_uf: first_json_string(obj, &["oabUf", "oab_uf"]),
+        cnj: first_json_string(obj, &["cnj", "processNumber"]),
+        summary: truncate_chars(&raw_summary, 300),
+        created_at: format_json_datetime(obj.get("createdAt").or_else(|| obj.get("created_at"))),
+        updated_at: format_json_datetime(obj.get("updatedAt").or_else(|| obj.get("updated_at"))),
+        next_run_at: format_json_datetime(
+            obj.get("nextRunAt")
+                .or_else(|| obj.get("next_run_at"))
+                .or_else(|| obj.get("scheduledAt")),
+        ),
+    })
+}
+
+pub fn parse_judicial_jobs(body: &str) -> Result<Vec<JudicialJobItem>, ApiError> {
+    let value: Value = serde_json::from_str(body).map_err(|err| {
+        ApiError::Unavailable(format!("Resposta de fila de coleta ilegível: {err}"))
+    })?;
+    if let Some(arr) = value.as_array() {
+        return Ok(arr.iter().filter_map(parse_judicial_job_value).collect());
+    }
+    let object = parse_json_object(&value, "Resposta de fila de coleta")?;
+    ensure_ok_flag(object, "O backend não retornou a fila de coleta.")?;
+    let items = object
+        .get("jobs")
+        .or_else(|| object.get("items"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            ApiError::Unavailable("Resposta de fila de coleta sem lista jobs válida.".to_string())
+        })?;
+    Ok(items.iter().filter_map(parse_judicial_job_value).collect())
+}
+
+pub fn parse_judicial_job_response(body: &str) -> Result<JudicialJobItem, ApiError> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|err| ApiError::Unavailable(format!("Resposta do job ilegível: {err}")))?;
+    let object = parse_json_object(&value, "Resposta do job")?;
+    ensure_ok_flag(object, "O backend não confirmou a operação no job.")?;
+    let job_value = object.get("job").unwrap_or(&value);
+    parse_judicial_job_value(job_value).ok_or_else(|| {
+        ApiError::Unavailable("Resposta do job sem identificador válido.".to_string())
+    })
+}
+
+// ----- Comunicações capturadas -----
+
+/// Monta o caminho `GET /api/communications?limit=<n>`.
+pub fn communications_list_path(limit: usize) -> String {
+    format!("{COMMUNICATIONS_PATH}?limit={}", limit.clamp(1, 200))
+}
+
+/// Comunicação judicial capturada (exibição somente leitura).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommunicationItem {
+    pub id: String,
+    pub process_cnj: String,
+    pub court: String,
+    pub kind: String,
+    pub summary: String,
+    pub recipient: String,
+    pub published_at: String,
+    pub status: String,
+}
+
+fn parse_communication_value(value: &Value) -> Option<CommunicationItem> {
+    let obj = value.as_object()?;
+    let id = first_json_string(obj, &["id"]).unwrap_or_default();
+    if id.is_empty() {
+        return None;
+    }
+    let raw_summary = first_json_string(
+        obj,
+        &[
+            "summary",
+            "subject",
+            "title",
+            "content",
+            "texto",
+            "body",
+            "description",
+        ],
+    )
+    .unwrap_or_default();
+    Some(CommunicationItem {
+        id,
+        process_cnj: first_json_string(
+            obj,
+            &[
+                "processCnj",
+                "process_cnj",
+                "cnj",
+                "processNumber",
+                "numeroProcesso",
+                "processId",
+            ],
+        )
+        .unwrap_or_default(),
+        court: first_json_string(obj, &["court", "tribunal", "orgao", "source"])
+            .unwrap_or_default(),
+        kind: first_json_string(obj, &["kind", "tipo", "type", "channel"]).unwrap_or_default(),
+        summary: truncate_chars(&raw_summary, SUMMARY_MAX_CHARS),
+        recipient: first_json_string(obj, &["recipient", "destinatario", "party"])
+            .unwrap_or_default(),
+        published_at: format_json_datetime(
+            obj.get("publishedAt")
+                .or_else(|| obj.get("published_at"))
+                .or_else(|| obj.get("receivedAt"))
+                .or_else(|| obj.get("sentAt"))
+                .or_else(|| obj.get("date"))
+                .or_else(|| obj.get("dataDisponibilizacao"))
+                .or_else(|| obj.get("createdAt")),
+        ),
+        status: first_json_string(obj, &["status", "state"]).unwrap_or_default(),
+    })
+}
+
+pub fn parse_communications(body: &str) -> Result<Vec<CommunicationItem>, ApiError> {
+    let value: Value = serde_json::from_str(body).map_err(|err| {
+        ApiError::Unavailable(format!("Resposta de comunicações ilegível: {err}"))
+    })?;
+    if let Some(arr) = value.as_array() {
+        return Ok(arr.iter().filter_map(parse_communication_value).collect());
+    }
+    let object = parse_json_object(&value, "Resposta de comunicações")?;
+    ensure_ok_flag(object, "O backend não retornou as comunicações.")?;
+    let items = object
+        .get("communications")
+        .or_else(|| object.get("items"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            ApiError::Unavailable(
+                "Resposta de comunicações sem lista communications válida.".to_string(),
+            )
+        })?;
+    Ok(items.iter().filter_map(parse_communication_value).collect())
+}
+
+// ----- Documentos cifrados -----
+
+/// Monta o caminho `GET /api/documents?limit=<n>`.
+pub fn documents_list_path(limit: usize) -> String {
+    format!("{DOCUMENTS_PATH}?limit={}", limit.clamp(1, 200))
+}
+
+/// Monta o caminho `DELETE /api/documents/{id}`.
+pub fn document_delete_path(id: &str) -> String {
+    format!("{DOCUMENTS_PATH}/{}", encode_path_segment(id.trim()))
+}
+
+/// Formata tamanho de arquivo em B, KiB ou MiB.
+pub fn format_file_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= MIB {
+        let tenths = bytes.saturating_mul(10) / MIB;
+        format!("{},{} MiB", tenths / 10, tenths % 10)
+    } else if bytes >= KIB {
+        let tenths = bytes.saturating_mul(10) / KIB;
+        format!("{},{} KiB", tenths / 10, tenths % 10)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Sanitiza o nome do arquivo enviado (remove prefixo de pasta e recusa caracteres de controle).
+pub fn sanitize_document_name(raw: &str) -> Result<String, &'static str> {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    if base.is_empty() || base == "." || base == ".." {
+        return Err("Informe um nome de arquivo válido.");
+    }
+    if base.chars().any(char::is_control) {
+        return Err("O nome do arquivo contém caracteres inválidos.");
+    }
+    if base.chars().count() > 180 {
+        return Err("O nome do arquivo excede 180 caracteres.");
+    }
+    Ok(base.to_string())
+}
+
+/// Valida alfabeto base64 e tamanho decodificado máximo.
+pub fn validate_base64_size_limit(encoded: &str, max_bytes: usize) -> Result<usize, &'static str> {
+    let cleaned: String = encoded.chars().filter(|ch| !ch.is_whitespace()).collect();
+    if cleaned.is_empty() {
+        return Err("Selecione um arquivo antes de enviar.");
+    }
+    if !cleaned.len().is_multiple_of(4) {
+        return Err("Conteúdo do arquivo em base64 inválido.");
+    }
+    let bytes = cleaned.as_bytes();
+    let pad = if bytes.ends_with(b"==") {
+        2
+    } else if bytes.ends_with(b"=") {
+        1
+    } else {
+        0
+    };
+    let body_end = bytes.len() - pad;
+    if !bytes[..body_end]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+    {
+        return Err("Conteúdo do arquivo em base64 inválido.");
+    }
+    let decoded = (bytes.len() / 4) * 3 - pad;
+    if decoded == 0 {
+        return Err("O arquivo selecionado está vazio.");
+    }
+    if decoded > max_bytes {
+        return Err("O documento excede o limite de 5 MiB.");
+    }
+    Ok(decoded)
+}
+
+/// Metadado de documento cifrado retornado por `/api/documents`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DocumentItem {
+    pub id: String,
+    pub name: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub process_id: Option<String>,
+    pub sha256: Option<String>,
+    pub encrypted: Option<bool>,
+    pub created_at: String,
+}
+
+/// Corpo de `POST /api/documents` (`Debug` redige `content_base64`; `Drop` limpa buffer).
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UploadDocumentRequest {
+    pub name: String,
+    pub mime_type: String,
+    pub content_base64: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub process_id: Option<String>,
+}
+
+impl UploadDocumentRequest {
+    pub fn new(
+        name: &str,
+        mime_type: &str,
+        content_base64: &str,
+        process_id: &str,
+    ) -> Result<Self, &'static str> {
+        let name = sanitize_document_name(name)?;
+        let mime_trimmed = mime_type.trim();
+        let mime_type = if mime_trimmed.is_empty() {
+            "application/octet-stream".to_string()
+        } else if mime_trimmed.chars().any(char::is_control)
+            || !mime_trimmed.contains('/')
+            || mime_trimmed.chars().count() > 120
+        {
+            return Err("Tipo MIME do documento inválido.");
+        } else {
+            mime_trimmed.to_string()
+        };
+        let cleaned_b64: String = content_base64
+            .chars()
+            .filter(|ch| !ch.is_whitespace())
+            .collect();
+        validate_base64_size_limit(&cleaned_b64, MAX_DOCUMENT_BYTES)?;
+        let proc_trimmed = process_id.trim();
+        let process_id = if proc_trimmed.is_empty() {
+            None
+        } else if proc_trimmed.chars().any(char::is_control) {
+            return Err("Identificador de processo inválido.");
+        } else {
+            Some(proc_trimmed.to_string())
+        };
+        Ok(Self {
+            name,
+            mime_type,
+            content_base64: cleaned_b64,
+            process_id,
+        })
+    }
+}
+
+impl std::fmt::Debug for UploadDocumentRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UploadDocumentRequest")
+            .field("name", &self.name)
+            .field("mime_type", &self.mime_type)
+            .field("content_base64", &"[redigido]")
+            .field("process_id", &self.process_id)
+            .finish()
+    }
+}
+
+impl Drop for UploadDocumentRequest {
+    fn drop(&mut self) {
+        scrub_string(&mut self.content_base64);
+    }
+}
+
+/// Resposta de `DELETE /api/documents/{id}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DocumentDeleteResponse {
+    pub ok: bool,
+    pub deleted: bool,
+}
+
+fn parse_document_value(value: &Value) -> Option<DocumentItem> {
+    let obj = value.as_object()?;
+    let id = first_json_string(obj, &["id", "documentId", "document_id"]).unwrap_or_default();
+    if id.is_empty() {
+        return None;
+    }
+    let size_bytes = obj
+        .get("sizeBytes")
+        .or_else(|| obj.get("size_bytes"))
+        .or_else(|| obj.get("size"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let encrypted = obj
+        .get("encrypted")
+        .or_else(|| obj.get("isEncrypted"))
+        .and_then(Value::as_bool);
+    Some(DocumentItem {
+        id,
+        name: first_json_string(obj, &["name", "fileName", "filename", "title"])
+            .unwrap_or_default(),
+        mime_type: first_json_string(obj, &["mimeType", "mime_type", "contentType"])
+            .unwrap_or_default(),
+        size_bytes,
+        process_id: first_json_string(obj, &["processId", "process_id"]),
+        sha256: first_json_string(obj, &["sha256", "digest", "checksum"]),
+        encrypted,
+        created_at: format_json_datetime(
+            obj.get("createdAt")
+                .or_else(|| obj.get("created_at"))
+                .or_else(|| obj.get("uploadedAt")),
+        ),
+    })
+}
+
+pub fn parse_documents(body: &str) -> Result<Vec<DocumentItem>, ApiError> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|err| ApiError::Unavailable(format!("Resposta de documentos ilegível: {err}")))?;
+    if let Some(arr) = value.as_array() {
+        return Ok(arr.iter().filter_map(parse_document_value).collect());
+    }
+    let object = parse_json_object(&value, "Resposta de documentos")?;
+    ensure_ok_flag(object, "O backend não retornou a lista de documentos.")?;
+    let items = object
+        .get("documents")
+        .or_else(|| object.get("items"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            ApiError::Unavailable("Resposta de documentos sem lista documents válida.".to_string())
+        })?;
+    Ok(items.iter().filter_map(parse_document_value).collect())
+}
+
+pub fn parse_document_saved(body: &str) -> Result<DocumentItem, ApiError> {
+    let value: Value = serde_json::from_str(body).map_err(|err| {
+        ApiError::Unavailable(format!("Resposta de envio de documento ilegível: {err}"))
+    })?;
+    let object = parse_json_object(&value, "Resposta de envio de documento")?;
+    ensure_ok_flag(object, "O backend não confirmou o envio do documento.")?;
+    let doc_value = object.get("document").unwrap_or(&value);
+    parse_document_value(doc_value).ok_or_else(|| {
+        ApiError::Unavailable(
+            "Resposta de envio de documento sem identificador válido.".to_string(),
+        )
+    })
+}
+
+pub fn parse_document_delete_response(body: &str) -> Result<DocumentDeleteResponse, ApiError> {
+    let value: Value = serde_json::from_str(body).map_err(|err| {
+        ApiError::Unavailable(format!("Resposta de remoção de documento ilegível: {err}"))
+    })?;
+    let object = parse_json_object(&value, "Resposta de remoção de documento")?;
+    ensure_ok_flag(object, "O backend não confirmou a remoção do documento.")?;
+    Ok(DocumentDeleteResponse {
+        ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
+        deleted: object
+            .get("deleted")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+    })
+}
+
+// ----- Workspaces -----
+
+/// Workspace retornado por `GET /api/workspaces`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspaceItem {
+    pub id: String,
+    pub name: String,
+    pub slug: Option<String>,
+    pub active: bool,
+    pub role: Option<String>,
+}
+
+impl WorkspaceItem {
+    pub fn label(&self) -> String {
+        first_non_empty([
+            self.name.as_str(),
+            self.slug.as_deref().unwrap_or(""),
+            self.id.as_str(),
+        ])
+    }
+}
+
+/// Resposta de `GET /api/workspaces`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkspacesResponse {
+    pub ok: bool,
+    pub active_workspace_id: Option<String>,
+    pub items: Vec<WorkspaceItem>,
+}
+
+impl WorkspacesResponse {
+    pub fn active_workspace(&self) -> Option<&WorkspaceItem> {
+        if let Some(id) = self.active_workspace_id.as_deref() {
+            if let Some(found) = self.items.iter().find(|item| item.id == id) {
+                return Some(found);
+            }
+        }
+        self.items.iter().find(|item| item.active).or_else(|| {
+            if self.items.len() == 1 {
+                self.items.first()
+            } else {
+                None
+            }
+        })
+    }
+}
+
+fn parse_workspace_value(value: &Value) -> Option<WorkspaceItem> {
+    let obj = value.as_object()?;
+    let id = first_json_string(obj, &["id", "workspaceId", "workspace_id"]).unwrap_or_default();
+    if id.is_empty() {
+        return None;
+    }
+    let active = obj
+        .get("active")
+        .or_else(|| obj.get("isActive"))
+        .or_else(|| obj.get("isCurrent"))
+        .or_else(|| obj.get("current"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(WorkspaceItem {
+        id,
+        name: first_json_string(obj, &["name", "label", "title"]).unwrap_or_default(),
+        slug: first_json_string(obj, &["slug"]),
+        active,
+        role: first_json_string(obj, &["role", "officeRoleId", "office_role_id"]),
+    })
+}
+
+pub fn parse_workspaces(body: &str) -> Result<WorkspacesResponse, ApiError> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|err| ApiError::Unavailable(format!("Resposta de workspaces ilegível: {err}")))?;
+    if let Some(arr) = value.as_array() {
+        let items: Vec<WorkspaceItem> = arr.iter().filter_map(parse_workspace_value).collect();
+        let active_workspace_id = items.iter().find(|w| w.active).map(|w| w.id.clone());
+        return Ok(WorkspacesResponse {
+            ok: true,
+            active_workspace_id,
+            items,
+        });
+    }
+    let object = parse_json_object(&value, "Resposta de workspaces")?;
+    ensure_ok_flag(object, "O backend não retornou os workspaces.")?;
+    let items: Vec<WorkspaceItem> = object
+        .get("workspaces")
+        .or_else(|| object.get("items"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            ApiError::Unavailable("Resposta de workspaces sem lista workspaces válida.".to_string())
+        })?
+        .iter()
+        .filter_map(parse_workspace_value)
+        .collect();
+    let active_workspace_id = first_json_string(
+        object,
+        &[
+            "activeWorkspaceId",
+            "active_workspace_id",
+            "currentWorkspaceId",
+        ],
+    )
+    .or_else(|| {
+        object
+            .get("activeWorkspace")
+            .and_then(Value::as_object)
+            .and_then(|obj| first_json_string(obj, &["id", "workspaceId"]))
+    })
+    .or_else(|| items.iter().find(|w| w.active).map(|w| w.id.clone()));
+    Ok(WorkspacesResponse {
+        ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
+        active_workspace_id,
+        items,
+    })
 }
 
 #[cfg(test)]

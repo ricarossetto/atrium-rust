@@ -14,11 +14,13 @@
 
 use crate::api::{
     append_task_to_json, apply_publication_read_to_json, apply_publication_treatment_to_json,
-    apply_task_status_to_json, ensure_state_object, if_match_header_value, AdminInviteItem,
-    AdminUserItem, ApiError, ApiInfo, AuthStatus, AuthUser, BackupEntry, CalculationRunResponse,
-    CnisImportResponse, CollectorDiagnoseResponse, CredentialDraft, CredentialMetadata,
-    DiagnoseDraft, LoadedState, MfaEnrollChallenge, QrTotpKind, SetupChallenge, StateSaveRequest,
-    StateSaveResponse, StateSummary, StepUpResponse, ADMIN_ASSIGNABLE_ROLES, CALCULATION_KINDS,
+    apply_task_status_to_json, ensure_state_object, if_match_header_value, is_route_unavailable,
+    scrub_string, AdminInviteItem, AdminUserItem, ApiError, ApiInfo, AuthStatus, AuthUser,
+    BackupEntry, CalculationRunResponse, CnisImportResponse, CollectorDiagnoseResponse,
+    CommunicationItem, CredentialDraft, CredentialMetadata, DiagnoseDraft, DocumentItem,
+    GlobalSearchResponse, JudicialJobItem, LoadedState, MfaEnrollChallenge, QrTotpKind,
+    SetupChallenge, StateSaveRequest, StateSaveResponse, StateSummary, StepUpResponse,
+    WorkspaceItem, WorkspacesResponse, ADMIN_ASSIGNABLE_ROLES, CALCULATION_KINDS, DIAGNOSE_PORTALS,
     STATE_SCHEMA_VERSION, STEP_UP_SCOPES,
 };
 use crate::model::{
@@ -137,6 +139,81 @@ impl AccountTab {
             "account" | "conta" => Some(AccountTab::Account),
             "admin" | "administracao" => Some(AccountTab::Admin),
             "backups" => Some(AccountTab::Backups),
+            _ => None,
+        }
+    }
+}
+
+/// Aba interna da tela `Processos` (preserva as 10 variantes de `Screen`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProcessesTab {
+    #[default]
+    Processes,
+    Documents,
+}
+
+impl ProcessesTab {
+    pub fn key(self) -> &'static str {
+        match self {
+            ProcessesTab::Processes => "processes",
+            ProcessesTab::Documents => "documents",
+        }
+    }
+
+    pub fn from_key(value: &str) -> Option<Self> {
+        match value.trim() {
+            "processes" | "processos" => Some(ProcessesTab::Processes),
+            "documents" | "documentos" => Some(ProcessesTab::Documents),
+            _ => None,
+        }
+    }
+}
+
+/// Aba interna da tela `Publicações` (preserva as 10 variantes de `Screen`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PublicationsTab {
+    #[default]
+    Publications,
+    Communications,
+}
+
+impl PublicationsTab {
+    pub fn key(self) -> &'static str {
+        match self {
+            PublicationsTab::Publications => "publications",
+            PublicationsTab::Communications => "communications",
+        }
+    }
+
+    pub fn from_key(value: &str) -> Option<Self> {
+        match value.trim() {
+            "publications" | "publicacoes" => Some(PublicationsTab::Publications),
+            "communications" | "comunicacoes" => Some(PublicationsTab::Communications),
+            _ => None,
+        }
+    }
+}
+
+/// Aba interna da tela `Integrações e fontes` (preserva as 10 variantes de `Screen`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum IntegrationsTab {
+    #[default]
+    Sources,
+    Jobs,
+}
+
+impl IntegrationsTab {
+    pub fn key(self) -> &'static str {
+        match self {
+            IntegrationsTab::Sources => "sources",
+            IntegrationsTab::Jobs => "jobs",
+        }
+    }
+
+    pub fn from_key(value: &str) -> Option<Self> {
+        match value.trim() {
+            "sources" | "fontes" => Some(IntegrationsTab::Sources),
+            "jobs" | "fila" => Some(IntegrationsTab::Jobs),
             _ => None,
         }
     }
@@ -305,6 +382,8 @@ pub enum AuthMode {
     Forgot,
     /// Definição da nova senha a partir do token recebido.
     Reset,
+    /// Aceite de convite para criação de conta (`POST /api/auth/invite/accept`).
+    InviteAccept,
 }
 
 impl AuthMode {
@@ -316,6 +395,7 @@ impl AuthMode {
             AuthMode::Totp => "Confirmar código TOTP",
             AuthMode::Forgot => "Recuperar senha",
             AuthMode::Reset => "Definir nova senha",
+            AuthMode::InviteAccept => "Aceitar convite",
         }
     }
 
@@ -328,6 +408,7 @@ impl AuthMode {
             AuthMode::Totp => "totp",
             AuthMode::Forgot => "forgot",
             AuthMode::Reset => "reset",
+            AuthMode::InviteAccept => "invite-accept",
         }
     }
 }
@@ -359,6 +440,8 @@ pub struct AuthForm {
     pub skip_mfa: bool,
     /// Confiar neste navegador no login (`trustBrowser: true`).
     pub trust_browser: bool,
+    /// Token de convite para aceite (`POST /api/auth/invite/accept`; memória apenas).
+    pub invite_token: String,
 }
 
 impl std::fmt::Debug for AuthForm {
@@ -401,20 +484,22 @@ impl std::fmt::Debug for AuthForm {
             )
             .field("skip_mfa", &self.skip_mfa)
             .field("trust_browser", &self.trust_browser)
+            .field("invite_token", &"[redigido]")
             .finish()
     }
 }
 
 impl AuthForm {
-    /// Limpa os campos sensíveis (o HTML nunca os reexibe).
+    /// Sobrescreve e limpa os campos sensíveis (o HTML nunca os reexibe).
     pub fn clear_secrets(&mut self) {
-        self.password.clear();
-        self.confirm_password.clear();
-        self.totp_code.clear();
-        self.new_password.clear();
-        self.reset_token.clear();
-        self.bootstrap_token.clear();
-        self.setup_code.clear();
+        scrub_string(&mut self.password);
+        scrub_string(&mut self.confirm_password);
+        scrub_string(&mut self.totp_code);
+        scrub_string(&mut self.new_password);
+        scrub_string(&mut self.reset_token);
+        scrub_string(&mut self.bootstrap_token);
+        scrub_string(&mut self.setup_code);
+        scrub_string(&mut self.invite_token);
     }
 }
 
@@ -604,6 +689,49 @@ pub enum CalcRunState {
     Error(String),
 }
 
+/// Estado da busca global (`GET /api/search`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum GlobalSearchState {
+    #[default]
+    Idle,
+    Loading,
+    Loaded(GlobalSearchResponse),
+    Unavailable(String),
+    Error(String),
+}
+
+/// Rascunho para agendamento de job de coleta judicial (`POST /api/judicial/jobs`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JudicialJobDraft {
+    pub portal: String,
+    pub dry_run: bool,
+    pub kind: String,
+    pub credential_id: String,
+    pub oab_number: String,
+    pub oab_uf: String,
+    pub cnj: String,
+}
+
+impl JudicialJobDraft {
+    pub fn with_defaults() -> Self {
+        Self {
+            portal: DIAGNOSE_PORTALS[0].to_string(),
+            dry_run: true,
+            kind: "collect".to_string(),
+            credential_id: String::new(),
+            oab_number: String::new(),
+            oab_uf: String::new(),
+            cnj: String::new(),
+        }
+    }
+}
+
+impl Default for JudicialJobDraft {
+    fn default() -> Self {
+        Self::with_defaults()
+    }
+}
+
 /// Estado completo da aplicação (único store da UI).
 ///
 /// `Debug` é redigido para os segredos de sessão (CSRF, códigos de recuperação
@@ -750,6 +878,32 @@ pub struct App {
     pub calc_run_kind: String,
     pub calc_run_payload: String,
     pub calc_run_state: CalcRunState,
+
+    // ----- Onda 3B-3: abas internas, busca global, fila, comunicações, documentos e workspaces -----
+    pub processes_tab: ProcessesTab,
+    pub publications_tab: PublicationsTab,
+    pub integrations_tab: IntegrationsTab,
+    pub global_search_query: String,
+    pub global_search_open: bool,
+    pub global_search_state: GlobalSearchState,
+    pub global_search_seq: u64,
+    pub judicial_jobs: RemoteListState<JudicialJobItem>,
+    pub judicial_job_draft: JudicialJobDraft,
+    pub judicial_job_busy: bool,
+    pub judicial_job_running_id: Option<String>,
+    pub judicial_job_error: Option<String>,
+    pub judicial_job_notice: Option<String>,
+    pub communications: RemoteListState<CommunicationItem>,
+    pub documents: RemoteListState<DocumentItem>,
+    pub document_upload_name: Option<String>,
+    pub document_upload_mime: String,
+    pub document_upload_process_id: String,
+    pub document_busy: bool,
+    pub document_error: Option<String>,
+    pub document_notice: Option<String>,
+    pub document_pending_delete: Option<String>,
+    pub workspaces: RemoteListState<WorkspaceItem>,
+    pub active_workspace_id: Option<String>,
 }
 
 impl Default for App {
@@ -853,6 +1007,30 @@ impl Default for App {
             calc_run_kind: CALCULATION_KINDS[0].to_string(),
             calc_run_payload: "{}".to_string(),
             calc_run_state: CalcRunState::default(),
+            processes_tab: ProcessesTab::Processes,
+            publications_tab: PublicationsTab::Publications,
+            integrations_tab: IntegrationsTab::Sources,
+            global_search_query: String::new(),
+            global_search_open: false,
+            global_search_state: GlobalSearchState::default(),
+            global_search_seq: 0,
+            judicial_jobs: RemoteListState::default(),
+            judicial_job_draft: JudicialJobDraft::with_defaults(),
+            judicial_job_busy: false,
+            judicial_job_running_id: None,
+            judicial_job_error: None,
+            judicial_job_notice: None,
+            communications: RemoteListState::default(),
+            documents: RemoteListState::default(),
+            document_upload_name: None,
+            document_upload_mime: String::new(),
+            document_upload_process_id: String::new(),
+            document_busy: false,
+            document_error: None,
+            document_notice: None,
+            document_pending_delete: None,
+            workspaces: RemoteListState::default(),
+            active_workspace_id: None,
         }
     }
 }
@@ -902,6 +1080,13 @@ impl std::fmt::Debug for App {
             .field("cnis_state", &self.cnis_state)
             .field("calc_run_kind", &self.calc_run_kind)
             .field("calc_run_state", &self.calc_run_state)
+            .field("global_search_open", &self.global_search_open)
+            .field("global_search_state", &self.global_search_state)
+            .field("judicial_jobs", &self.judicial_jobs)
+            .field("communications", &self.communications)
+            .field("documents", &self.documents)
+            .field("workspaces", &self.workspaces)
+            .field("active_workspace_id", &self.active_workspace_id)
             .finish_non_exhaustive()
     }
 }
@@ -1019,7 +1204,10 @@ impl App {
                 self.auth_trusted_device = status.trusted_device.unwrap_or(false);
                 self.auth_error = None;
                 self.setup_challenge = None;
-                if self.auth_mode != AuthMode::Forgot && self.auth_mode != AuthMode::Reset {
+                if !matches!(
+                    self.auth_mode,
+                    AuthMode::Forgot | AuthMode::Reset | AuthMode::InviteAccept
+                ) {
                     self.auth_mode = AuthMode::Login;
                 }
             } else {
@@ -1041,7 +1229,11 @@ impl App {
             self.auth_revoke_busy = false;
             if !matches!(
                 self.auth_mode,
-                AuthMode::Totp | AuthMode::SetupVerify | AuthMode::Forgot | AuthMode::Reset
+                AuthMode::Totp
+                    | AuthMode::SetupVerify
+                    | AuthMode::Forgot
+                    | AuthMode::Reset
+                    | AuthMode::InviteAccept
             ) {
                 self.auth_mode = if status.configured == Some(false) {
                     AuthMode::Setup
@@ -1179,6 +1371,30 @@ impl App {
         self.cnis_state = CnisImportState::Idle;
         self.calc_run_payload = "{}".to_string();
         self.calc_run_state = CalcRunState::Idle;
+        self.processes_tab = ProcessesTab::Processes;
+        self.publications_tab = PublicationsTab::Publications;
+        self.integrations_tab = IntegrationsTab::Sources;
+        self.global_search_query.clear();
+        self.global_search_open = false;
+        self.global_search_state = GlobalSearchState::Idle;
+        self.global_search_seq = self.global_search_seq.wrapping_add(1);
+        self.judicial_jobs = RemoteListState::NotLoaded;
+        self.judicial_job_draft = JudicialJobDraft::with_defaults();
+        self.judicial_job_busy = false;
+        self.judicial_job_running_id = None;
+        self.judicial_job_error = None;
+        self.judicial_job_notice = None;
+        self.communications = RemoteListState::NotLoaded;
+        self.documents = RemoteListState::NotLoaded;
+        self.document_upload_name = None;
+        self.document_upload_mime.clear();
+        self.document_upload_process_id.clear();
+        self.document_busy = false;
+        self.document_error = None;
+        self.document_notice = None;
+        self.document_pending_delete = None;
+        self.workspaces = RemoteListState::NotLoaded;
+        self.active_workspace_id = None;
         self.raw_state = None;
         self.state_etag = None;
         self.state_save_busy = false;
@@ -2827,6 +3043,338 @@ fn build_task_from_draft(id: String, draft: &TaskDraft) -> Result<Task, &'static
         status: TaskStatus::Pending,
         fatal: draft.fatal,
     })
+}
+
+impl App {
+    // ----- Onda 3B-3: aceite de convite, busca global, fila, comunicações, documentos e workspaces -----
+
+    /// Conclui o aceite de convite limpando todos os segredos e redirecionando ao login.
+    pub fn invite_accepted(&mut self, username: &str, status: &str) {
+        self.auth_busy = false;
+        self.auth_error = None;
+        self.auth_form.clear_secrets();
+        self.auth_form.display_name.clear();
+        self.auth_form.email.clear();
+        self.auth_form.username = username.trim().to_string();
+        self.auth_mode = AuthMode::Login;
+        let pending = status.trim().eq_ignore_ascii_case("pending_approval");
+        self.auth_notice = Some(if pending {
+            "Convite aceito. A conta aguarda aprovação de um administrador antes do primeiro acesso."
+                .to_string()
+        } else {
+            "Convite aceito com sucesso. Entre com seu usuário e senha.".to_string()
+        });
+    }
+
+    pub fn open_processes_tab(&mut self, tab: ProcessesTab) {
+        self.screen = Screen::Processos;
+        self.processes_tab = tab;
+        self.sidebar_open = false;
+    }
+
+    pub fn open_publications_tab(&mut self, tab: PublicationsTab) {
+        self.screen = Screen::Publicacoes;
+        self.publications_tab = tab;
+        self.sidebar_open = false;
+    }
+
+    pub fn open_integrations_tab(&mut self, tab: IntegrationsTab) {
+        self.screen = Screen::Integracoes;
+        self.integrations_tab = tab;
+        self.sidebar_open = false;
+    }
+
+    // ----- Busca global -----
+
+    pub fn begin_global_search(&mut self, query: &str) -> u64 {
+        self.global_search_seq = self.global_search_seq.wrapping_add(1);
+        self.global_search_query = query.trim().to_string();
+        self.global_search_open = true;
+        self.global_search_state = GlobalSearchState::Loading;
+        self.global_search_seq
+    }
+
+    pub fn global_search_loaded(&mut self, seq: u64, response: GlobalSearchResponse) {
+        if seq != self.global_search_seq {
+            return;
+        }
+        self.global_search_state = GlobalSearchState::Loaded(response);
+    }
+
+    pub fn global_search_failed(&mut self, seq: u64, err: &ApiError) {
+        if seq != self.global_search_seq {
+            return;
+        }
+        self.global_search_open = true;
+        self.global_search_state = if is_route_unavailable(err) {
+            GlobalSearchState::Unavailable(format!(
+                "Busca global ainda não está disponível neste servidor. {}",
+                err.message()
+            ))
+        } else {
+            GlobalSearchState::Error(err.message())
+        };
+    }
+
+    pub fn global_search_validation_error(&mut self, message: impl Into<String>) {
+        self.global_search_open = true;
+        self.global_search_state = GlobalSearchState::Error(message.into());
+    }
+
+    pub fn close_global_search(&mut self) {
+        self.global_search_open = false;
+    }
+
+    pub fn open_global_search_item(&mut self, kind: &str, id: &str) {
+        let normalized = kind.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "process" => {
+                self.open_processes_tab(ProcessesTab::Processes);
+                if self.data.processes.iter().any(|p| p.id == id) {
+                    self.selected_process = Some(id.to_string());
+                }
+            }
+            "document" => {
+                self.open_processes_tab(ProcessesTab::Documents);
+            }
+            "publication" => {
+                self.open_publications_tab(PublicationsTab::Publications);
+                if self.data.publications.iter().any(|p| p.id == id) {
+                    self.selected_publication = Some(id.to_string());
+                }
+            }
+            "communication" => {
+                self.open_publications_tab(PublicationsTab::Communications);
+            }
+            "task" => {
+                self.navigate(Screen::Tarefas);
+            }
+            "contact" => {
+                self.navigate(Screen::Contatos);
+            }
+            "calculation" => {
+                self.navigate(Screen::Calculos);
+            }
+            _ => {}
+        }
+        self.global_search_open = false;
+    }
+
+    // ----- Fila de coleta judicial -----
+
+    pub fn judicial_jobs_loading(&mut self) {
+        self.judicial_jobs = RemoteListState::Loading;
+        self.judicial_job_error = None;
+    }
+
+    pub fn judicial_jobs_loaded(&mut self, jobs: Vec<JudicialJobItem>) {
+        self.judicial_jobs = RemoteListState::Loaded(jobs);
+    }
+
+    pub fn judicial_jobs_load_failed(&mut self, err: &ApiError) {
+        self.judicial_jobs = map_remote_list_failure("Fila de coleta", err);
+    }
+
+    pub fn begin_judicial_job_create(&mut self) {
+        self.judicial_job_busy = true;
+        self.judicial_job_error = None;
+        self.judicial_job_notice = None;
+    }
+
+    pub fn judicial_job_created(&mut self, job: JudicialJobItem) {
+        self.judicial_job_busy = false;
+        self.judicial_job_error = None;
+        self.judicial_job_notice = Some(format!(
+            "Job {} agendado ({}, {}).",
+            job.id,
+            job.portal,
+            job.mode_label()
+        ));
+        upsert_job(&mut self.judicial_jobs, job);
+    }
+
+    pub fn begin_judicial_job_run(&mut self, id: &str) {
+        self.judicial_job_running_id = Some(id.to_string());
+        self.judicial_job_error = None;
+        self.judicial_job_notice = None;
+    }
+
+    pub fn judicial_job_ran(&mut self, job: JudicialJobItem) {
+        self.judicial_job_running_id = None;
+        self.judicial_job_error = None;
+        self.judicial_job_notice = Some(format!(
+            "Execução solicitada para {} (status: {}).",
+            job.id,
+            job.status_label()
+        ));
+        upsert_job(&mut self.judicial_jobs, job);
+    }
+
+    pub fn judicial_job_mutation_failed(&mut self, err: &ApiError) {
+        self.judicial_job_busy = false;
+        self.judicial_job_running_id = None;
+        self.judicial_job_error = Some(if is_route_unavailable(err) {
+            format!(
+                "Fila de coleta ainda não está disponível neste servidor. {}",
+                err.message()
+            )
+        } else {
+            err.message()
+        });
+    }
+
+    // ----- Comunicações capturadas -----
+
+    pub fn communications_loading(&mut self) {
+        self.communications = RemoteListState::Loading;
+    }
+
+    pub fn communications_loaded(&mut self, items: Vec<CommunicationItem>) {
+        self.communications = RemoteListState::Loaded(items);
+    }
+
+    pub fn communications_load_failed(&mut self, err: &ApiError) {
+        self.communications = map_remote_list_failure("Comunicações", err);
+    }
+
+    // ----- Documentos cifrados -----
+
+    pub fn documents_loading(&mut self) {
+        self.documents = RemoteListState::Loading;
+        self.document_error = None;
+    }
+
+    pub fn documents_loaded(&mut self, items: Vec<DocumentItem>) {
+        self.documents = RemoteListState::Loaded(items);
+    }
+
+    pub fn documents_load_failed(&mut self, err: &ApiError) {
+        self.documents = map_remote_list_failure("Documentos", err);
+    }
+
+    pub fn begin_document_upload(&mut self) {
+        self.document_busy = true;
+        self.document_error = None;
+        self.document_notice = None;
+    }
+
+    pub fn document_uploaded(&mut self, doc: DocumentItem) {
+        self.document_busy = false;
+        self.document_error = None;
+        self.document_upload_name = None;
+        self.document_upload_mime.clear();
+        self.document_upload_process_id.clear();
+        self.document_notice = Some(format!(
+            "Documento \"{}\" armazenado com sucesso.",
+            doc.name
+        ));
+        match &mut self.documents {
+            RemoteListState::Loaded(items) => {
+                items.retain(|existing| existing.id != doc.id);
+                items.insert(0, doc);
+            }
+            _ => {
+                self.documents = RemoteListState::Loaded(vec![doc]);
+            }
+        }
+    }
+
+    pub fn document_mutation_failed(&mut self, err: &ApiError) {
+        self.document_busy = false;
+        self.document_pending_delete = None;
+        self.document_upload_name = None;
+        self.document_upload_mime.clear();
+        self.document_error = Some(if is_route_unavailable(err) {
+            format!(
+                "Documentos cifrados ainda não estão disponíveis neste servidor. {}",
+                err.message()
+            )
+        } else {
+            err.message()
+        });
+    }
+
+    pub fn request_document_delete(&mut self, id: &str) {
+        self.document_pending_delete = Some(id.to_string());
+        self.document_error = None;
+    }
+
+    pub fn cancel_document_delete(&mut self) {
+        self.document_pending_delete = None;
+    }
+
+    pub fn document_deleted(&mut self, id: &str) {
+        self.document_busy = false;
+        self.document_pending_delete = None;
+        self.document_error = None;
+        self.document_notice = Some("Documento removido com sucesso.".to_string());
+        if let RemoteListState::Loaded(items) = &mut self.documents {
+            items.retain(|item| item.id != id);
+        }
+    }
+
+    // ----- Workspaces -----
+
+    pub fn workspaces_loading(&mut self) {
+        self.workspaces = RemoteListState::Loading;
+    }
+
+    pub fn workspaces_loaded(&mut self, response: WorkspacesResponse) {
+        self.active_workspace_id = response
+            .active_workspace()
+            .map(|ws| ws.id.clone())
+            .or(response.active_workspace_id);
+        self.workspaces = RemoteListState::Loaded(response.items);
+    }
+
+    pub fn workspaces_load_failed(&mut self, err: &ApiError) {
+        self.active_workspace_id = None;
+        self.workspaces = map_remote_list_failure("Workspaces", err);
+    }
+
+    pub fn active_workspace(&self) -> Option<&WorkspaceItem> {
+        let items = self.workspaces.items();
+        if let Some(id) = self.active_workspace_id.as_deref() {
+            if let Some(found) = items.iter().find(|item| item.id == id) {
+                return Some(found);
+            }
+        }
+        items.iter().find(|item| item.active).or_else(|| {
+            if items.len() == 1 {
+                items.first()
+            } else {
+                None
+            }
+        })
+    }
+}
+
+fn map_remote_list_failure<T>(label: &str, err: &ApiError) -> RemoteListState<T> {
+    if is_route_unavailable(err) {
+        RemoteListState::Unavailable(format!(
+            "{label} ainda não está disponível neste servidor. {}",
+            err.message()
+        ))
+    } else if matches!(err, ApiError::Forbidden { .. }) {
+        RemoteListState::Forbidden(err.message())
+    } else {
+        RemoteListState::Error(err.message())
+    }
+}
+
+fn upsert_job(state: &mut RemoteListState<JudicialJobItem>, job: JudicialJobItem) {
+    match state {
+        RemoteListState::Loaded(items) => {
+            if let Some(pos) = items.iter().position(|existing| existing.id == job.id) {
+                items[pos] = job;
+            } else {
+                items.insert(0, job);
+            }
+        }
+        _ => {
+            *state = RemoteListState::Loaded(vec![job]);
+        }
+    }
 }
 
 #[cfg(test)]
