@@ -6,13 +6,15 @@ use std::process::ExitCode;
 
 use atrium_server::{default_data_dir, DEFAULT_WORKSPACE_ID};
 use atrium_storage::{
-    format_iso8601_ms, CollectorErrorKind, CollectorJob, CollectorJobStatus, CollectorPortal,
-    CollectorQueueStore, EnqueueJobRequest,
+    format_iso8601_ms, validate_registry_workspace_id, CollectorErrorKind, CollectorJob,
+    CollectorJobStatus, CollectorPortal, CollectorQueueStore, EnqueueJobRequest,
 };
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 
-use crate::common::{acquire_lock_creating, now_unix_ms, print_json, require_key};
+use crate::common::{
+    acquire_lock_creating, now_unix_ms, print_json, reject_data_dir_symlink, require_key,
+};
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum QueueCommands {
@@ -123,6 +125,9 @@ fn job_to_json(job: &CollectorJob) -> Value {
 
 fn run_list(args: QueueListArgs) -> ExitCode {
     let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    if let Err(code) = reject_data_dir_symlink(&data_dir) {
+        return code;
+    }
     let key = match require_key("listar a fila durável de coletores") {
         Ok(key) => key,
         Err(code) => return code,
@@ -186,6 +191,13 @@ fn run_enqueue(args: QueueEnqueueArgs) -> ExitCode {
         }
     };
     let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    if let Err(code) = reject_data_dir_symlink(&data_dir) {
+        return code;
+    }
+    if let Err(error) = validate_registry_workspace_id(&args.workspace) {
+        eprintln!("[falha] Workspace inválido: {error}");
+        return ExitCode::from(1);
+    }
     let key = match require_key("enfileirar job na fila de coletores") {
         Ok(key) => key,
         Err(code) => return code,

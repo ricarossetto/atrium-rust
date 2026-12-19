@@ -1,11 +1,15 @@
 //! Subcomando `atrium key rotate` — rotação atômica segura da
-//! `ATRIUM_ENCRYPTION_KEY` sob [`WorkspaceLock`], com verificação prévia
-//! (`--dry-run`), backup de segurança do estado (`StateStore::create_backup`) e
-//! rollback automático se qualquer escrita falhar.
+//! `ATRIUM_ENCRYPTION_KEY` sob [`WorkspaceLock`], cobrindo integralmente todos
+//! os workspaces presentes no `data_dir` em uma única transação (impedindo
+//! estado *split-key*), com verificação prévia (`--dry-run`), proteção estrita
+//! anti-symlink (inclusive `data_dir`, `workspaces/`, `documents/` e `backups/`),
+//! backup de segurança do estado (`StateStore::create_backup`) e rollback
+//! automático em falha parcial de gravação.
 //!
 //! Nenhum byte de chave é aceito em argumentos posicionais ou ecoado em
 //! stdout/stderr/logs.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -20,15 +24,16 @@ use atrium_security::{
 };
 use atrium_server::{default_data_dir, vault_file_path, APP_STATE_FILE_NAME, DEFAULT_WORKSPACE_ID};
 use atrium_storage::atomic::{
-    atomic_write_bytes, check_dir_not_symlink_if_exists, read_bytes_limited_no_symlink,
+    atomic_write_bytes, check_dir_not_symlink_if_exists, check_file_not_symlink_if_exists,
+    read_bytes_limited_no_symlink,
 };
 use atrium_storage::{
-    validate_workspace_id, StateStore, WorkspacePaths, COLLECTOR_QUEUE_SCHEMA,
+    validate_workspace_id, StateStore, WorkspacePaths, WorkspaceRegistry, COLLECTOR_QUEUE_SCHEMA,
     COMMUNICATIONS_SCHEMA, DOCUMENTS_INDEX_SCHEMA, DOCUMENT_BLOB_SCHEMA, DOCUMENT_FILE_SUFFIX,
     MAX_COMMUNICATIONS_ENVELOPE_BYTES, MAX_COMMUNICATIONS_PLAINTEXT_BYTES,
     MAX_DOCUMENTS_INDEX_ENVELOPE_BYTES, MAX_DOCUMENTS_INDEX_PLAINTEXT_BYTES, MAX_DOCUMENT_BYTES,
     MAX_DOCUMENT_ENVELOPE_BYTES, MAX_QUEUE_ENVELOPE_BYTES, MAX_QUEUE_PLAINTEXT_BYTES,
-    WORKSPACES_DIR_NAME,
+    WORKSPACES_DIR_NAME, WORKSPACES_REGISTRY_FILE_NAME,
 };
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
@@ -45,10 +50,12 @@ const MAX_BLOB_HEADER_BYTES: usize = 1024;
 const MAX_DOCUMENT_BLOB_PLAINTEXT_BYTES: usize = MAX_DOCUMENT_BYTES + 4 + MAX_BLOB_HEADER_BYTES;
 const ROTATE_REMINDER: &str =
     "Atualize ATRIUM_ENCRYPTION_KEY no ambiente ou runtime.env com a nova chave antes de iniciar o servidor.";
+const BACKUP_KEY_NOTE: &str =
+    "Os backups .atrium-backup pré-rotação permanecem cifrados com a chave anterior.";
 
 #[derive(Debug, Subcommand)]
 pub(crate) enum KeyCommands {
-    #[command(about = "Rotaciona atomicamente a chave AES-256-GCM dos dados persistidos")]
+    #[command(about = "Rotaciona atomicamente a chave AES-256-GCM de todos os dados persistidos")]
     Rotate(KeyRotateArgs),
 }
 
@@ -64,7 +71,7 @@ pub(crate) struct KeyRotateArgs {
         long,
         value_name = "WORKSPACE",
         default_value = DEFAULT_WORKSPACE_ID,
-        help = "Identificador do workspace cujos stores dedicados serão rotacionados"
+        help = "Workspace confirmado na varredura completa (todos os workspaces presentes no diretório são rotacionados atomicamente)"
     )]
     workspace: String,
     #[arg(
@@ -98,6 +105,7 @@ pub(crate) struct KeyRotateArgs {
 
 struct PlannedArtifact {
     kind: &'static str,
+    workspace_id: Option<String>,
     path: PathBuf,
     fields: Option<usize>,
     original_bytes: Vec<u8>,
@@ -171,7 +179,149 @@ fn read_new_key_bytes(args: &KeyRotateArgs) -> Result<Option<SecretBytes>, Strin
         .map_err(|msg| msg.to_string())
 }
 
+fn resolve_workspace_paths_any(data_dir: &Path, ws_id: &str) -> Result<WorkspacePaths, String> {
+    if let Ok(paths) = WorkspacePaths::for_workspace(data_dir, ws_id) {
+        return Ok(paths);
+    }
+    if validate_workspace_id(ws_id).is_ok() {
+        let paths = WorkspacePaths::resolve(data_dir, ws_id)
+            .map_err(|error| format!("Workspace inválido '{ws_id}': {error}"))?;
+        paths
+            .verify_workspace_dirs_no_symlink()
+            .map_err(|error| format!("Diretório do workspace '{ws_id}' inválido: {error}"))?;
+        return Ok(paths);
+    }
+    Err(format!("Identificador de workspace inválido: '{ws_id}'."))
+}
+
+fn verify_dirs_no_symlink(dirs: &[PathBuf]) -> Result<(), String> {
+    let mut seen = BTreeSet::new();
+    for dir in dirs {
+        if !seen.insert(dir.clone()) {
+            continue;
+        }
+        check_dir_not_symlink_if_exists(dir, "diretório recusado por segurança").map_err(|_| {
+            format!(
+                "Diretório inválido ou link simbólico recusado: {}",
+                dir.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn discover_workspaces(
+    data_dir: &Path,
+    requested_ws: &str,
+) -> Result<BTreeMap<String, WorkspacePaths>, String> {
+    let mut map: BTreeMap<String, WorkspacePaths> = BTreeMap::new();
+    let default_paths = WorkspacePaths::default_workspace(data_dir)
+        .map_err(|error| format!("Diretório de dados inválido: {error}"))?;
+    map.insert(DEFAULT_WORKSPACE_ID.to_string(), default_paths);
+
+    let requested_paths = resolve_workspace_paths_any(data_dir, requested_ws)?;
+    map.insert(requested_paths.workspace_id().to_string(), requested_paths);
+
+    let registry_path = data_dir.join(WORKSPACES_REGISTRY_FILE_NAME);
+    if check_file_not_symlink_if_exists(&registry_path).map_err(|_| {
+        format!(
+            "Arquivo de registro inválido ou link simbólico recusado: {}",
+            registry_path.display()
+        )
+    })? {
+        let registry = WorkspaceRegistry::new(data_dir);
+        let records = registry.list(true).map_err(|error| {
+            format!("Não foi possível ler {}: {error}", registry_path.display())
+        })?;
+        for record in records {
+            let paths = resolve_workspace_paths_any(data_dir, &record.workspace_id)?;
+            map.insert(paths.workspace_id().to_string(), paths);
+        }
+    }
+
+    let workspaces_root = data_dir.join(WORKSPACES_DIR_NAME);
+    check_dir_not_symlink_if_exists(&workspaces_root, WORKSPACES_DIR_NAME).map_err(|_| {
+        format!(
+            "Diretório workspaces inválido ou link simbólico recusado: {}",
+            workspaces_root.display()
+        )
+    })?;
+    match fs::read_dir(&workspaces_root) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry.map_err(|_| {
+                    format!(
+                        "Não foi possível listar entradas em {}.",
+                        workspaces_root.display()
+                    )
+                })?;
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                let meta = fs::symlink_metadata(&path)
+                    .map_err(|_| format!("Não foi possível inspecionar {}.", path.display()))?;
+                if meta.file_type().is_symlink() {
+                    return Err(format!("Link simbólico recusado em {}.", path.display()));
+                }
+                if !meta.is_dir() {
+                    return Err(format!(
+                        "Entrada inesperada (não-diretório) em {}.",
+                        path.display()
+                    ));
+                }
+                let paths = resolve_workspace_paths_any(data_dir, &name)?;
+                map.insert(paths.workspace_id().to_string(), paths);
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            return Err(format!(
+                "Não foi possível listar o diretório {}.",
+                workspaces_root.display()
+            ));
+        }
+    }
+
+    // Valida contra symlink todos os diretórios relevantes (incluindo backups/ e documents/).
+    let mut dirs_to_check = vec![data_dir.to_path_buf(), workspaces_root.clone()];
+    for (ws_id, ws_paths) in &map {
+        dirs_to_check.push(ws_paths.workspace_directory().to_path_buf());
+        dirs_to_check.push(workspaces_root.join(ws_id));
+        dirs_to_check.push(ws_paths.documents_dir());
+        dirs_to_check.push(ws_paths.backups_dir());
+    }
+    verify_dirs_no_symlink(&dirs_to_check)?;
+
+    // Garante que workspaces/ws-default não contenha cópias fora da raiz que ficariam split-key.
+    let default_ws_subdir = workspaces_root.join(DEFAULT_WORKSPACE_ID);
+    for stray in [
+        APP_STATE_FILE_NAME,
+        "collector-queue.enc.json",
+        "communications.enc.json",
+        "documents",
+    ] {
+        let candidate = default_ws_subdir.join(stray);
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => {
+                return Err(format!(
+                    "Artefato inesperado de ws-default encontrado fora da raiz ({}); resolva antes de rotacionar.",
+                    candidate.display()
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err(format!(
+                    "Não foi possível inspecionar {}.",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+
+    Ok(map)
+}
+
 fn plan_app_state(
+    workspace_id: &str,
     path: &Path,
     old_key: &EncryptionKey,
     new_key: Option<&EncryptionKey>,
@@ -185,10 +335,20 @@ fn plan_app_state(
         .map_err(|_| format!("Arquivo {} não está em UTF-8 válido.", path.display()))?;
     let value: Value = serde_json::from_str(text)
         .map_err(|_| format!("Envelope inválido em {}.", path.display()))?;
+    let Some(obj) = value.as_object() else {
+        return Err(format!(
+            "Envelope em {} deve ser um objeto JSON.",
+            path.display()
+        ));
+    };
 
-    let rotated_bytes = if let Ok(mut envelope) =
-        serde_json::from_value::<StateEnvelope>(value.clone())
-    {
+    let is_modern = obj.contains_key("schemaVersion")
+        || obj.contains_key("algorithm")
+        || obj.contains_key("appVersion");
+
+    let rotated_bytes = if is_modern {
+        let mut envelope: StateEnvelope = serde_json::from_value(value)
+            .map_err(|_| format!("Envelope moderno inválido em {}.", path.display()))?;
         let plaintext = SecretBytes::new(envelope.decrypt(old_key).map_err(|_| {
             format!(
                 "Não foi possível abrir {} com a chave atual.",
@@ -211,7 +371,20 @@ fn plan_app_state(
         } else {
             None
         }
-    } else if let Ok(mut legacy) = serde_json::from_value::<LegacyTenantStateEnvelope>(value) {
+    } else {
+        for key_name in obj.keys() {
+            if !matches!(
+                key_name.as_str(),
+                "version" | "encrypted" | "updatedAt" | "revision"
+            ) {
+                return Err(format!(
+                    "Envelope legado em {} possui campo inesperado.",
+                    path.display()
+                ));
+            }
+        }
+        let mut legacy: LegacyTenantStateEnvelope = serde_json::from_value(value)
+            .map_err(|_| format!("Envelope legado inválido em {}.", path.display()))?;
         let plaintext = SecretBytes::new(legacy.decrypt(old_key).map_err(|_| {
             format!(
                 "Não foi possível abrir envelope legado {} com a chave atual.",
@@ -234,15 +407,11 @@ fn plan_app_state(
         } else {
             None
         }
-    } else {
-        return Err(format!(
-            "Formato de envelope inválido em {}.",
-            path.display()
-        ));
     };
 
     Ok(Some(PlannedArtifact {
         kind: "app_state",
+        workspace_id: Some(workspace_id.to_string()),
         path: path.to_path_buf(),
         fields: None,
         original_bytes,
@@ -302,32 +471,48 @@ fn plan_security_json(
             rotated_fields = rotated_fields.saturating_add(1);
         }
     }
-    if let Some(pending) = root.get_mut("pending").and_then(Value::as_object_mut) {
-        if let Some(slot) = pending.get_mut("encryptedTotp") {
-            if rotate_totp_field(slot, "pending.encryptedTotp", old_key, new_key)? {
-                rotated_fields = rotated_fields.saturating_add(1);
-            }
-        }
-    }
-    if let Some(users) = root.get_mut("users").and_then(Value::as_array_mut) {
-        for (idx, user) in users.iter_mut().enumerate() {
-            let Some(user_obj) = user.as_object_mut() else {
-                continue;
+    if let Some(pending_value) = root.get_mut("pending") {
+        if !pending_value.is_null() {
+            let Some(pending) = pending_value.as_object_mut() else {
+                return Err("Campo pending em security.json deve ser um objeto JSON.".to_string());
             };
-            if let Some(slot) = user_obj.get_mut("encryptedTotp") {
-                let label = format!("users[{idx}].encryptedTotp");
-                if rotate_totp_field(slot, &label, old_key, new_key)? {
+            if let Some(slot) = pending.get_mut("encryptedTotp") {
+                if rotate_totp_field(slot, "pending.encryptedTotp", old_key, new_key)? {
                     rotated_fields = rotated_fields.saturating_add(1);
                 }
             }
-            if let Some(enroll) = user_obj
-                .get_mut("pendingMfaEnroll")
-                .and_then(Value::as_object_mut)
-            {
-                if let Some(slot) = enroll.get_mut("encryptedTotp") {
-                    let label = format!("users[{idx}].pendingMfaEnroll.encryptedTotp");
+        }
+    }
+    if let Some(users_value) = root.get_mut("users") {
+        if !users_value.is_null() {
+            let Some(users) = users_value.as_array_mut() else {
+                return Err("Campo users em security.json deve ser um array JSON.".to_string());
+            };
+            for (idx, user) in users.iter_mut().enumerate() {
+                let Some(user_obj) = user.as_object_mut() else {
+                    return Err(format!(
+                        "Registro users[{idx}] em security.json deve ser um objeto JSON."
+                    ));
+                };
+                if let Some(slot) = user_obj.get_mut("encryptedTotp") {
+                    let label = format!("users[{idx}].encryptedTotp");
                     if rotate_totp_field(slot, &label, old_key, new_key)? {
                         rotated_fields = rotated_fields.saturating_add(1);
+                    }
+                }
+                if let Some(enroll_value) = user_obj.get_mut("pendingMfaEnroll") {
+                    if !enroll_value.is_null() {
+                        let Some(enroll) = enroll_value.as_object_mut() else {
+                            return Err(format!(
+                                "Campo users[{idx}].pendingMfaEnroll em security.json deve ser um objeto JSON."
+                            ));
+                        };
+                        if let Some(slot) = enroll.get_mut("encryptedTotp") {
+                            let label = format!("users[{idx}].pendingMfaEnroll.encryptedTotp");
+                            if rotate_totp_field(slot, &label, old_key, new_key)? {
+                                rotated_fields = rotated_fields.saturating_add(1);
+                            }
+                        }
                     }
                 }
             }
@@ -344,6 +529,7 @@ fn plan_security_json(
 
     Ok(Some(PlannedArtifact {
         kind: "security_totp",
+        workspace_id: None,
         path: path.to_path_buf(),
         fields: Some(rotated_fields),
         original_bytes,
@@ -435,6 +621,7 @@ fn plan_sessions_snapshot(
 
     Ok(Some(PlannedArtifact {
         kind: "sessions_snapshot",
+        workspace_id: None,
         path: path.to_path_buf(),
         fields: None,
         original_bytes,
@@ -509,6 +696,7 @@ fn plan_judicial_vault(
 
     Ok(Some(PlannedArtifact {
         kind: "judicial_vault",
+        workspace_id: Some(workspace_id.to_string()),
         path: path.to_path_buf(),
         fields: None,
         original_bytes,
@@ -517,26 +705,35 @@ fn plan_judicial_vault(
     }))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn plan_workspace_envelope(
+struct WorkspaceEnvelopeSpec<'a> {
     kind: &'static str,
-    path: &Path,
-    expected_workspace_id: &str,
-    expected_schema: &str,
+    expected_workspace_id: &'a str,
+    expected_schema: &'a str,
     max_plaintext_bytes: usize,
     max_envelope_bytes: usize,
     is_doc_blob: bool,
-    old_key: &EncryptionKey,
-    new_key: Option<&EncryptionKey>,
-) -> Result<Option<PlannedArtifact>, String> {
-    let Some(original_bytes) = read_bytes_limited_no_symlink(path, max_envelope_bytes)
-        .map_err(|error| format!("Não foi possível ler {}: {error}", path.display()))?
-    else {
-        return Ok(None);
-    };
-    let mut envelope_value: Value = serde_json::from_slice(&original_bytes)
+}
+
+fn validate_and_open_workspace_envelope(
+    encoded: &[u8],
+    path: &Path,
+    spec: &WorkspaceEnvelopeSpec<'_>,
+    key: &EncryptionKey,
+) -> Result<(Value, SecretBytes), String> {
+    let expected_workspace_id = spec.expected_workspace_id;
+    let expected_schema = spec.expected_schema;
+    let max_plaintext_bytes = spec.max_plaintext_bytes;
+    let max_envelope_bytes = spec.max_envelope_bytes;
+    let is_doc_blob = spec.is_doc_blob;
+    if encoded.len() > max_envelope_bytes {
+        return Err(format!(
+            "Envelope em {} excedeu o limite seguro.",
+            path.display()
+        ));
+    }
+    let envelope_value: Value = serde_json::from_slice(encoded)
         .map_err(|_| format!("Envelope inválido em {}.", path.display()))?;
-    let Some(obj) = envelope_value.as_object_mut() else {
+    let Some(obj) = envelope_value.as_object() else {
         return Err(format!(
             "Envelope em {} deve ser um objeto.",
             path.display()
@@ -597,7 +794,7 @@ fn plan_workspace_envelope(
         .ok_or_else(|| format!("Envelope em {} sem payload cifrado.", path.display()))?;
     let payload: AesGcmPayload = serde_json::from_value(encrypted_value)
         .map_err(|_| format!("Payload cifrado inválido em {}.", path.display()))?;
-    let plaintext = SecretBytes::new(decrypt_bytes(old_key, &payload).map_err(|_| {
+    let plaintext = SecretBytes::new(decrypt_bytes(key, &payload).map_err(|_| {
         format!(
             "Não foi possível abrir {} com a chave atual.",
             path.display()
@@ -629,31 +826,47 @@ fn plan_workspace_envelope(
             }
         }
     }
+    Ok((envelope_value, plaintext))
+}
+
+fn plan_workspace_envelope(
+    path: &Path,
+    spec: &WorkspaceEnvelopeSpec<'_>,
+    old_key: &EncryptionKey,
+    new_key: Option<&EncryptionKey>,
+) -> Result<Option<PlannedArtifact>, String> {
+    let Some(original_bytes) = read_bytes_limited_no_symlink(path, spec.max_envelope_bytes)
+        .map_err(|error| format!("Não foi possível ler {}: {error}", path.display()))?
+    else {
+        return Ok(None);
+    };
+    let (mut envelope_value, plaintext) =
+        validate_and_open_workspace_envelope(&original_bytes, path, spec, old_key)?;
 
     let rotated_bytes = if let Some(nk) = new_key {
         let reencrypted = encrypt_bytes(nk, plaintext.expose_secret())
             .map_err(|_| format!("Falha ao recifrar {} com a nova chave.", path.display()))?;
         let reencrypted_value = serde_json::to_value(&reencrypted)
             .map_err(|_| format!("Falha ao serializar {}.", path.display()))?;
+        let Some(obj) = envelope_value.as_object_mut() else {
+            return Err(format!(
+                "Envelope em {} deve ser um objeto.",
+                path.display()
+            ));
+        };
         obj.insert("encrypted".to_string(), reencrypted_value);
         let encoded = serde_json::to_vec(&envelope_value)
             .map_err(|_| format!("Falha ao serializar {}.", path.display()))?;
-        if encoded.len() > max_envelope_bytes {
-            return Err(format!(
-                "Envelope rotacionado de {} excedeu o limite seguro.",
-                path.display()
-            ));
-        }
-        let check = decrypt_bytes(nk, &reencrypted)
+        let (_, _) = validate_and_open_workspace_envelope(&encoded, path, spec, nk)
             .map_err(|_| format!("Autoverificação falhou para {}.", path.display()))?;
-        let _ = SecretBytes::new(check);
         Some(encoded)
     } else {
         None
     };
 
     Ok(Some(PlannedArtifact {
-        kind,
+        kind: spec.kind,
+        workspace_id: Some(spec.expected_workspace_id.to_string()),
         path: path.to_path_buf(),
         fields: None,
         original_bytes,
@@ -693,47 +906,6 @@ fn validate_document_blob_workspace(
     Ok(())
 }
 
-fn detect_other_workspaces(data_dir: &Path, selected_ws: &str) -> Vec<String> {
-    let mut warnings = Vec::new();
-    let workspaces_root = data_dir.join(WORKSPACES_DIR_NAME);
-    if check_dir_not_symlink_if_exists(&workspaces_root, WORKSPACES_DIR_NAME).is_err() {
-        return warnings;
-    }
-    let Ok(entries) = fs::read_dir(&workspaces_root) else {
-        return warnings;
-    };
-    let mut others = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name == selected_ws {
-            continue;
-        }
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let has_encrypted = [
-            APP_STATE_FILE_NAME,
-            "judicial-credentials.json",
-            "collector-queue.enc.json",
-            "communications.enc.json",
-            "documents",
-        ]
-        .iter()
-        .any(|item| dir.join(item).exists());
-        if has_encrypted {
-            others.push(name);
-        }
-    }
-    others.sort();
-    for other in others {
-        warnings.push(format!(
-            "Outro workspace '{other}' possui arquivos cifrados e não foi incluído nesta rotação (--workspace {selected_ws})."
-        ));
-    }
-    warnings
-}
-
 fn collect_document_blob_paths(documents_dir: &Path) -> Result<Vec<PathBuf>, String> {
     check_dir_not_symlink_if_exists(documents_dir, "documents")
         .map_err(|error| format!("Diretório documents inválido: {error}"))?;
@@ -764,11 +936,18 @@ fn collect_document_blob_paths(documents_dir: &Path) -> Result<Vec<PathBuf>, Str
     Ok(files.into_iter().map(|(_, path)| path).collect())
 }
 
-fn rollback_written(plans: &[PlannedArtifact], written_indices: &[usize]) -> Vec<String> {
+fn rollback_written_with_writer<F>(
+    plans: &[PlannedArtifact],
+    written_indices: &[usize],
+    writer: &mut F,
+) -> Vec<String>
+where
+    F: FnMut(&Path, &[u8]) -> Result<(), String>,
+{
     let mut rollback_errors = Vec::new();
     for &idx in written_indices.iter().rev() {
         let plan = &plans[idx];
-        if let Err(error) = atomic_write_bytes(&plan.path, &plan.original_bytes) {
+        if let Err(error) = writer(&plan.path, &plan.original_bytes) {
             rollback_errors.push(format!(
                 "Falha no rollback de {}: {error}",
                 plan.path.display()
@@ -776,6 +955,190 @@ fn rollback_written(plans: &[PlannedArtifact], written_indices: &[usize]) -> Vec
         }
     }
     rollback_errors
+}
+
+fn commit_plans_with_writer<F>(
+    plans: &[PlannedArtifact],
+    mut writer: F,
+) -> Result<Vec<usize>, (PathBuf, String, Vec<String>)>
+where
+    F: FnMut(&Path, &[u8]) -> Result<(), String>,
+{
+    let mut written_indices: Vec<usize> = Vec::new();
+    for (idx, plan) in plans.iter().enumerate() {
+        if !plan.needs_write {
+            continue;
+        }
+        let Some(ref next_bytes) = plan.rotated_bytes else {
+            continue;
+        };
+        if let Err(error) = writer(&plan.path, next_bytes) {
+            let rollback_errors =
+                rollback_written_with_writer(plans, &written_indices, &mut writer);
+            return Err((plan.path.clone(), error, rollback_errors));
+        }
+        written_indices.push(idx);
+    }
+    Ok(written_indices)
+}
+
+fn format_commit_failure_header(failed_path: &Path, error: &str, rollback_ok: bool) -> String {
+    if rollback_ok {
+        format!(
+            "[falha] Erro ao gravar {}: {error}. Rollback concluído; estado anterior restaurado.",
+            failed_path.display()
+        )
+    } else {
+        format!(
+            "[falha] Erro ao gravar {}: {error}. ATENÇÃO: rollback parcial falhou; revise os arquivos abaixo.",
+            failed_path.display()
+        )
+    }
+}
+
+struct RotationPlanState<'a> {
+    data_dir: &'a Path,
+    old_key: &'a EncryptionKey,
+    new_key: Option<&'a EncryptionKey>,
+    now_iso: &'a str,
+    plans: Vec<PlannedArtifact>,
+    backup_targets: Vec<BackupTarget>,
+}
+
+fn plan_workspace_artifacts(
+    ctx: &mut RotationPlanState<'_>,
+    workspace_id: &str,
+    ws_paths: &WorkspacePaths,
+) -> Result<(), String> {
+    let data_dir = ctx.data_dir;
+    let old_key = ctx.old_key;
+    let new_key = ctx.new_key;
+    let now_iso = ctx.now_iso;
+    let state_path = ws_paths.app_state_file();
+    if let Some(plan) = plan_app_state(workspace_id, &state_path, old_key, new_key)? {
+        ctx.plans.push(plan);
+        ctx.backup_targets.push(BackupTarget {
+            workspace_id: workspace_id.to_string(),
+            paths: ws_paths.clone(),
+        });
+    }
+
+    let workspaces_root = data_dir.join(WORKSPACES_DIR_NAME);
+    if validate_workspace_id(workspace_id).is_ok() {
+        check_dir_not_symlink_if_exists(&workspaces_root, WORKSPACES_DIR_NAME)
+            .map_err(|error| format!("Diretório workspaces inválido: {error}"))?;
+        check_dir_not_symlink_if_exists(&workspaces_root.join(workspace_id), workspace_id)
+            .map_err(|error| format!("Diretório do workspace inválido: {error}"))?;
+        let vault_path = vault_file_path(data_dir, workspace_id)
+            .map_err(|error| format!("Caminho do cofre judicial inválido: {error}"))?;
+        if let Some(plan) =
+            plan_judicial_vault(&vault_path, workspace_id, old_key, new_key, now_iso)?
+        {
+            ctx.plans.push(plan);
+        }
+    } else {
+        check_dir_not_symlink_if_exists(&workspaces_root, WORKSPACES_DIR_NAME)
+            .map_err(|error| format!("Diretório workspaces inválido: {error}"))?;
+        check_dir_not_symlink_if_exists(&workspaces_root.join(workspace_id), workspace_id)
+            .map_err(|error| format!("Diretório do workspace inválido: {error}"))?;
+        let fallback_vault = workspaces_root
+            .join(workspace_id)
+            .join(atrium_server::VAULT_FILE_NAME);
+        if check_file_not_symlink_if_exists(&fallback_vault).map_err(|_| {
+            format!(
+                "Cofre judicial inválido ou link simbólico recusado: {}",
+                fallback_vault.display()
+            )
+        })? {
+            return Err(format!(
+                "Cofre judicial encontrado em {} para workspace fora do padrão de identificador.",
+                fallback_vault.display()
+            ));
+        }
+    }
+
+    let queue_spec = WorkspaceEnvelopeSpec {
+        kind: "collector_queue",
+        expected_workspace_id: workspace_id,
+        expected_schema: COLLECTOR_QUEUE_SCHEMA,
+        max_plaintext_bytes: MAX_QUEUE_PLAINTEXT_BYTES,
+        max_envelope_bytes: MAX_QUEUE_ENVELOPE_BYTES,
+        is_doc_blob: false,
+    };
+    if let Some(plan) = plan_workspace_envelope(
+        &ws_paths.collector_queue_file(),
+        &queue_spec,
+        old_key,
+        new_key,
+    )? {
+        ctx.plans.push(plan);
+    }
+    let comm_spec = WorkspaceEnvelopeSpec {
+        kind: "communications",
+        expected_workspace_id: workspace_id,
+        expected_schema: COMMUNICATIONS_SCHEMA,
+        max_plaintext_bytes: MAX_COMMUNICATIONS_PLAINTEXT_BYTES,
+        max_envelope_bytes: MAX_COMMUNICATIONS_ENVELOPE_BYTES,
+        is_doc_blob: false,
+    };
+    if let Some(plan) = plan_workspace_envelope(
+        &ws_paths.communications_file(),
+        &comm_spec,
+        old_key,
+        new_key,
+    )? {
+        ctx.plans.push(plan);
+    }
+
+    let documents_dir = ws_paths.documents_dir();
+    let blob_paths = collect_document_blob_paths(&documents_dir)?;
+    let idx_spec = WorkspaceEnvelopeSpec {
+        kind: "documents_index",
+        expected_workspace_id: workspace_id,
+        expected_schema: DOCUMENTS_INDEX_SCHEMA,
+        max_plaintext_bytes: MAX_DOCUMENTS_INDEX_PLAINTEXT_BYTES,
+        max_envelope_bytes: MAX_DOCUMENTS_INDEX_ENVELOPE_BYTES,
+        is_doc_blob: false,
+    };
+    if let Some(plan) = plan_workspace_envelope(
+        &ws_paths.documents_index_file(),
+        &idx_spec,
+        old_key,
+        new_key,
+    )? {
+        ctx.plans.push(plan);
+    }
+    let blob_spec = WorkspaceEnvelopeSpec {
+        kind: "document_blob",
+        expected_workspace_id: workspace_id,
+        expected_schema: DOCUMENT_BLOB_SCHEMA,
+        max_plaintext_bytes: MAX_DOCUMENT_BLOB_PLAINTEXT_BYTES,
+        max_envelope_bytes: MAX_DOCUMENT_ENVELOPE_BYTES,
+        is_doc_blob: true,
+    };
+    for blob_path in blob_paths {
+        if let Some(plan) = plan_workspace_envelope(&blob_path, &blob_spec, old_key, new_key)? {
+            ctx.plans.push(plan);
+        }
+    }
+    Ok(())
+}
+
+fn artifact_to_json(plan: &PlannedArtifact, status: &str) -> Value {
+    let mut item = json!({
+        "kind": plan.kind,
+        "path": plan.path.display().to_string(),
+        "status": status,
+    });
+    if let Some(map) = item.as_object_mut() {
+        if let Some(ref ws_id) = plan.workspace_id {
+            map.insert("workspace".to_string(), json!(ws_id));
+        }
+        if let Some(fields) = plan.fields {
+            map.insert("fields".to_string(), json!(fields));
+        }
+    }
+    item
 }
 
 fn run_rotate(args: KeyRotateArgs) -> ExitCode {
@@ -815,154 +1178,52 @@ fn run_rotate(args: KeyRotateArgs) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let ws_paths = match WorkspacePaths::for_workspace(&data_dir, &args.workspace) {
-        Ok(paths) => paths,
-        Err(error) => {
-            eprintln!("[falha] Workspace inválido: {error}");
-            return ExitCode::from(1);
-        }
-    };
-    let workspace_id = ws_paths.workspace_id().to_string();
 
+    // Adquire WorkspaceLock antes de inspecionar subdiretórios (fecha janela pré-lock).
     let _lock = match acquire_lock_existing(&data_dir) {
         Ok(lock) => lock,
         Err(code) => return code,
     };
 
-    let now_iso = now_iso8601_ms();
-    let mut plans: Vec<PlannedArtifact> = Vec::new();
-    let mut backup_targets: Vec<BackupTarget> = Vec::new();
-
-    let default_paths = match WorkspacePaths::default_workspace(&data_dir) {
-        Ok(paths) => paths,
-        Err(error) => {
-            eprintln!("[falha] Diretório de dados inválido: {error}");
+    let workspaces = match discover_workspaces(&data_dir, &args.workspace) {
+        Ok(found) => found,
+        Err(message) => {
+            eprintln!("[falha] {message}");
             return ExitCode::from(1);
         }
     };
+    let workspace_ids: Vec<String> = workspaces.keys().cloned().collect();
+    let requested_ws = args.workspace.trim().to_string();
+
+    let now_iso = now_iso8601_ms();
+    let mut plan_state = RotationPlanState {
+        data_dir: &data_dir,
+        old_key: &old_key,
+        new_key: new_key.as_ref(),
+        now_iso: &now_iso,
+        plans: Vec::new(),
+        backup_targets: Vec::new(),
+    };
 
     if let Err(message) = (|| -> Result<(), String> {
-        let root_state_path = default_paths.app_state_file();
-        if let Some(plan) = plan_app_state(&root_state_path, &old_key, new_key.as_ref())? {
-            plans.push(plan);
-            backup_targets.push(BackupTarget {
-                workspace_id: DEFAULT_WORKSPACE_ID.to_string(),
-                paths: default_paths.clone(),
-            });
-        }
-        if !ws_paths.is_default() {
-            let ws_state_path = ws_paths.app_state_file();
-            if let Some(plan) = plan_app_state(&ws_state_path, &old_key, new_key.as_ref())? {
-                plans.push(plan);
-                backup_targets.push(BackupTarget {
-                    workspace_id: workspace_id.clone(),
-                    paths: ws_paths.clone(),
-                });
-            }
-        }
         let security_path = data_dir.join("security.json");
         if let Some(plan) = plan_security_json(&security_path, &old_key, new_key.as_ref())? {
-            plans.push(plan);
+            plan_state.plans.push(plan);
         }
         let sessions_path = data_dir.join(atrium_server::SESSIONS_SNAPSHOT_FILE_NAME);
         if let Some(plan) = plan_sessions_snapshot(&sessions_path, &old_key, new_key.as_ref())? {
-            plans.push(plan);
+            plan_state.plans.push(plan);
         }
-        if validate_workspace_id(&workspace_id).is_ok() {
-            let workspaces_root = data_dir.join(WORKSPACES_DIR_NAME);
-            check_dir_not_symlink_if_exists(&workspaces_root, WORKSPACES_DIR_NAME)
-                .map_err(|error| format!("Diretório workspaces inválido: {error}"))?;
-            check_dir_not_symlink_if_exists(&workspaces_root.join(&workspace_id), &workspace_id)
-                .map_err(|error| format!("Diretório do workspace inválido: {error}"))?;
-            let vault_path = vault_file_path(&data_dir, &workspace_id)
-                .map_err(|error| format!("Caminho do cofre judicial inválido: {error}"))?;
-            if let Some(plan) = plan_judicial_vault(
-                &vault_path,
-                &workspace_id,
-                &old_key,
-                new_key.as_ref(),
-                &now_iso,
-            )? {
-                plans.push(plan);
-            }
-        } else {
-            let fallback_vault = data_dir
-                .join(WORKSPACES_DIR_NAME)
-                .join(&workspace_id)
-                .join(atrium_server::VAULT_FILE_NAME);
-            if fallback_vault.exists() {
-                return Err(format!(
-                    "Cofre judicial encontrado em {} para workspace fora do padrão de identificador.",
-                    fallback_vault.display()
-                ));
-            }
-        }
-        if let Some(plan) = plan_workspace_envelope(
-            "collector_queue",
-            &ws_paths.collector_queue_file(),
-            &workspace_id,
-            COLLECTOR_QUEUE_SCHEMA,
-            MAX_QUEUE_PLAINTEXT_BYTES,
-            MAX_QUEUE_ENVELOPE_BYTES,
-            false,
-            &old_key,
-            new_key.as_ref(),
-        )? {
-            plans.push(plan);
-        }
-        if let Some(plan) = plan_workspace_envelope(
-            "communications",
-            &ws_paths.communications_file(),
-            &workspace_id,
-            COMMUNICATIONS_SCHEMA,
-            MAX_COMMUNICATIONS_PLAINTEXT_BYTES,
-            MAX_COMMUNICATIONS_ENVELOPE_BYTES,
-            false,
-            &old_key,
-            new_key.as_ref(),
-        )? {
-            plans.push(plan);
-        }
-        let documents_dir = ws_paths.documents_dir();
-        let blob_paths = collect_document_blob_paths(&documents_dir)?;
-        if let Some(plan) = plan_workspace_envelope(
-            "documents_index",
-            &ws_paths.documents_index_file(),
-            &workspace_id,
-            DOCUMENTS_INDEX_SCHEMA,
-            MAX_DOCUMENTS_INDEX_PLAINTEXT_BYTES,
-            MAX_DOCUMENTS_INDEX_ENVELOPE_BYTES,
-            false,
-            &old_key,
-            new_key.as_ref(),
-        )? {
-            plans.push(plan);
-        }
-        for blob_path in blob_paths {
-            if let Some(plan) = plan_workspace_envelope(
-                "document_blob",
-                &blob_path,
-                &workspace_id,
-                DOCUMENT_BLOB_SCHEMA,
-                MAX_DOCUMENT_BLOB_PLAINTEXT_BYTES,
-                MAX_DOCUMENT_ENVELOPE_BYTES,
-                true,
-                &old_key,
-                new_key.as_ref(),
-            )? {
-                plans.push(plan);
-            }
+        for (ws_id, ws_paths) in &workspaces {
+            plan_workspace_artifacts(&mut plan_state, ws_id, ws_paths)?;
         }
         Ok(())
     })() {
         eprintln!("[falha] {message}");
         return ExitCode::from(1);
     }
-
-    let warnings = detect_other_workspaces(&data_dir, &workspace_id);
-    for warning in &warnings {
-        eprintln!("[aviso] {warning}");
-    }
+    let plans = plan_state.plans;
+    let backup_targets = plan_state.backup_targets;
 
     if args.dry_run {
         let artifacts: Vec<Value> = plans
@@ -973,31 +1234,22 @@ fn run_rotate(args: KeyRotateArgs) -> ExitCode {
                 } else {
                     "would_rotate"
                 };
-                let mut item = json!({
-                    "kind": plan.kind,
-                    "path": plan.path.display().to_string(),
-                    "status": status,
-                });
-                if let Some(fields) = plan.fields {
-                    if let Some(map) = item.as_object_mut() {
-                        map.insert("fields".to_string(), json!(fields));
-                    }
-                }
-                item
+                artifact_to_json(plan, status)
             })
             .collect();
         if args.json {
             print_json(&json!({
                 "ok": true,
                 "dryRun": true,
-                "workspace": workspace_id,
+                "workspace": requested_ws,
+                "workspaces": workspace_ids,
                 "backups": [],
                 "artifacts": artifacts,
-                "warnings": warnings,
+                "warnings": [],
             }));
         } else {
             println!("Simulação de rotação concluída (nenhum arquivo alterado).");
-            println!("Workspace: {workspace_id}");
+            println!("Workspaces verificados: {}", workspace_ids.join(", "));
             if plans.is_empty() {
                 println!("Nenhum artefato cifrado encontrado.");
             } else {
@@ -1016,6 +1268,17 @@ fn run_rotate(args: KeyRotateArgs) -> ExitCode {
             }
         }
         return ExitCode::SUCCESS;
+    }
+
+    // Revalida diretórios críticos (incluindo backups/) antes de criar backups.
+    let mut pre_backup_dirs = vec![data_dir.clone(), data_dir.join(WORKSPACES_DIR_NAME)];
+    for target in &backup_targets {
+        pre_backup_dirs.push(target.paths.workspace_directory().to_path_buf());
+        pre_backup_dirs.push(target.paths.backups_dir());
+    }
+    if let Err(message) = verify_dirs_no_symlink(&pre_backup_dirs) {
+        eprintln!("[falha] {message}");
+        return ExitCode::from(1);
     }
 
     let mut created_backups = Vec::new();
@@ -1050,27 +1313,37 @@ fn run_rotate(args: KeyRotateArgs) -> ExitCode {
         }
     }
 
-    let mut written_indices: Vec<usize> = Vec::new();
-    for (idx, plan) in plans.iter().enumerate() {
-        if !plan.needs_write {
-            continue;
+    // Revalida todos os diretórios pais contra symlink imediatamente antes do loop de escrita.
+    let mut parent_dirs = vec![data_dir.clone(), data_dir.join(WORKSPACES_DIR_NAME)];
+    for ws_paths in workspaces.values() {
+        parent_dirs.push(ws_paths.workspace_directory().to_path_buf());
+        parent_dirs.push(ws_paths.documents_dir());
+    }
+    for plan in &plans {
+        if let Some(parent) = plan.path.parent() {
+            parent_dirs.push(parent.to_path_buf());
         }
-        let Some(ref next_bytes) = plan.rotated_bytes else {
-            continue;
-        };
-        if let Err(error) = atomic_write_bytes(&plan.path, next_bytes) {
-            let rollback_errors = rollback_written(&plans, &written_indices);
+    }
+    if let Err(message) = verify_dirs_no_symlink(&parent_dirs) {
+        eprintln!("[falha] {message}");
+        return ExitCode::from(1);
+    }
+
+    let written_indices = match commit_plans_with_writer(&plans, |path, bytes| {
+        atomic_write_bytes(path, bytes).map_err(|error| error.to_string())
+    }) {
+        Ok(indices) => indices,
+        Err((failed_path, error, rollback_errors)) => {
             eprintln!(
-                "[falha] Erro ao gravar {}: {error}. Rollback executado.",
-                plan.path.display()
+                "{}",
+                format_commit_failure_header(&failed_path, &error, rollback_errors.is_empty())
             );
             for rollback_error in rollback_errors {
                 eprintln!("[falha] {rollback_error}");
             }
             return ExitCode::from(1);
         }
-        written_indices.push(idx);
-    }
+    };
 
     let artifacts: Vec<Value> = plans
         .iter()
@@ -1080,17 +1353,7 @@ fn run_rotate(args: KeyRotateArgs) -> ExitCode {
             } else {
                 "unchanged"
             };
-            let mut item = json!({
-                "kind": plan.kind,
-                "path": plan.path.display().to_string(),
-                "status": status,
-            });
-            if let Some(fields) = plan.fields {
-                if let Some(map) = item.as_object_mut() {
-                    map.insert("fields".to_string(), json!(fields));
-                }
-            }
-            item
+            artifact_to_json(plan, status)
         })
         .collect();
 
@@ -1098,20 +1361,23 @@ fn run_rotate(args: KeyRotateArgs) -> ExitCode {
         print_json(&json!({
             "ok": true,
             "dryRun": false,
-            "workspace": workspace_id,
+            "workspace": requested_ws,
+            "workspaces": workspace_ids,
             "backups": created_backups,
+            "backupNote": BACKUP_KEY_NOTE,
             "artifacts": artifacts,
-            "warnings": warnings,
+            "warnings": [],
             "reminder": ROTATE_REMINDER,
         }));
     } else {
         println!("Rotação de chave concluída com sucesso.");
-        println!("Workspace: {workspace_id}");
+        println!("Workspaces rotacionados: {}", workspace_ids.join(", "));
         if !created_backups.is_empty() {
             println!(
                 "Backup(s) de segurança prévio(s): {}",
                 created_backups.join(", ")
             );
+            println!("Nota: {BACKUP_KEY_NOTE}");
         }
         let rotated_count = written_indices.len();
         println!("Artefato(s) rotacionado(s): {rotated_count}");
@@ -1131,4 +1397,213 @@ fn run_rotate(args: KeyRotateArgs) -> ExitCode {
         println!("Lembrete: {ROTATE_REMINDER}");
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_plan(path: PathBuf, kind: &'static str, orig: &[u8], next: &[u8]) -> PlannedArtifact {
+        PlannedArtifact {
+            kind,
+            workspace_id: Some(DEFAULT_WORKSPACE_ID.to_string()),
+            path,
+            fields: None,
+            original_bytes: orig.to_vec(),
+            rotated_bytes: Some(next.to_vec()),
+            needs_write: true,
+        }
+    }
+
+    #[test]
+    fn rollback_parcial_restaura_tres_primeiros_arquivos_em_falha_no_quarto() -> Result<(), String>
+    {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let old_key = EncryptionKey::from_bytes([0x11; 32]);
+        let new_key = EncryptionKey::from_bytes([0x22; 32]);
+        let now_u64 = 1_760_000_000_000u64;
+        let now_i64 = now_u64 as i64;
+
+        let p1 = dir.path().join("app-state.json");
+        let p2 = dir.path().join("security.json");
+        let p3 = dir.path().join("sessions.enc.json");
+        let p4 = dir.path().join("collector-queue.enc.json");
+
+        let state_env = StateEnvelope::encrypt(
+            &old_key,
+            br#"{"schemaVersion":12,"marker":"antes-rollback"}"#,
+            12,
+            "0.1.0",
+            atrium_security::Revision::generate(),
+            "2026-01-01T00:00:00.000Z",
+        )
+        .map_err(|error| error.to_string())?;
+        atomic_write_bytes(
+            &p1,
+            &serde_json::to_vec_pretty(&state_env).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+
+        let enc_totp =
+            atrium_security::encrypt_text(&old_key, "ROLLBACKSECRET").map_err(|e| e.to_string())?;
+        let security_json = json!({
+            "configured": true,
+            "users": [{ "id": "u1", "username": "alice", "encryptedTotp": enc_totp }]
+        });
+        atomic_write_bytes(
+            &p2,
+            &serde_json::to_vec_pretty(&security_json).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())?;
+
+        let sessions = atrium_security::SessionStore::new();
+        let sessions_bytes = atrium_security::seal_sessions_snapshot_bytes(
+            &old_key,
+            DEFAULT_WORKSPACE_ID,
+            &sessions,
+            &[],
+            now_u64,
+        )
+        .map_err(|error| error.to_string())?;
+        atomic_write_bytes(&p3, &sessions_bytes).map_err(|error| error.to_string())?;
+
+        let queue_store = atrium_storage::CollectorQueueStore::for_workspace(
+            dir.path(),
+            DEFAULT_WORKSPACE_ID,
+            EncryptionKey::from_bytes([0x11; 32]),
+        )
+        .map_err(|error| error.to_string())?;
+        queue_store
+            .enqueue_job(
+                &atrium_storage::EnqueueJobRequest::for_portal(
+                    atrium_storage::CollectorPortal::Djen,
+                ),
+                now_i64,
+            )
+            .map_err(|error| error.to_string())?;
+
+        let orig1 = fs::read(&p1).map_err(|error| error.to_string())?;
+        let orig2 = fs::read(&p2).map_err(|error| error.to_string())?;
+        let orig3 = fs::read(&p3).map_err(|error| error.to_string())?;
+        let orig4 = fs::read(&p4).map_err(|error| error.to_string())?;
+
+        let plans = vec![
+            plan_app_state(DEFAULT_WORKSPACE_ID, &p1, &old_key, Some(&new_key))?
+                .ok_or_else(|| "plano app-state ausente".to_string())?,
+            plan_security_json(&p2, &old_key, Some(&new_key))?
+                .ok_or_else(|| "plano security ausente".to_string())?,
+            plan_sessions_snapshot(&p3, &old_key, Some(&new_key))?
+                .ok_or_else(|| "plano sessions ausente".to_string())?,
+            plan_workspace_envelope(
+                &p4,
+                &WorkspaceEnvelopeSpec {
+                    kind: "collector_queue",
+                    expected_workspace_id: DEFAULT_WORKSPACE_ID,
+                    expected_schema: COLLECTOR_QUEUE_SCHEMA,
+                    max_plaintext_bytes: MAX_QUEUE_PLAINTEXT_BYTES,
+                    max_envelope_bytes: MAX_QUEUE_ENVELOPE_BYTES,
+                    is_doc_blob: false,
+                },
+                &old_key,
+                Some(&new_key),
+            )?
+            .ok_or_else(|| "plano queue ausente".to_string())?,
+        ];
+
+        let mut writes = 0usize;
+        let outcome = commit_plans_with_writer(&plans, |path, bytes| {
+            writes += 1;
+            if writes == 4 {
+                return Err("falha simulada de E/S no quarto arquivo".to_string());
+            }
+            atomic_write_bytes(path, bytes).map_err(|error| error.to_string())
+        });
+
+        let Err((failed_path, _err, rollback_errors)) = outcome else {
+            return Err("esperava falha na quarta escrita".to_string());
+        };
+        assert_eq!(failed_path, p4);
+        assert!(rollback_errors.is_empty());
+        assert!(format_commit_failure_header(&failed_path, "E/S", true)
+            .contains("Rollback concluído; estado anterior restaurado."));
+
+        for (path, expected) in [(&p1, &orig1), (&p2, &orig2), (&p3, &orig3), (&p4, &orig4)] {
+            let actual = fs::read(path).map_err(|error| error.to_string())?;
+            assert_eq!(&actual, expected);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(path)
+                    .map_err(|error| error.to_string())?
+                    .permissions()
+                    .mode()
+                    & 0o777;
+                assert_eq!(mode, 0o600);
+            }
+        }
+
+        // Confirma reabertura de todos os 4 artefatos com OLD_KEY após o rollback.
+        let reopened_state: StateEnvelope =
+            serde_json::from_slice(&orig1).map_err(|error| error.to_string())?;
+        assert!(reopened_state.decrypt(&old_key).is_ok());
+        assert!(reopened_state.decrypt(&new_key).is_err());
+
+        let reopened_sec: Value =
+            serde_json::from_slice(&orig2).map_err(|error| error.to_string())?;
+        let sec_payload: AesGcmPayload =
+            serde_json::from_value(reopened_sec["users"][0]["encryptedTotp"].clone())
+                .map_err(|error| error.to_string())?;
+        assert_eq!(
+            decrypt_bytes(&old_key, &sec_payload).map_err(|e| e.to_string())?,
+            b"ROLLBACKSECRET"
+        );
+        assert!(decrypt_bytes(&new_key, &sec_payload).is_err());
+
+        assert!(atrium_security::open_sessions_snapshot_bytes(
+            &orig3,
+            &old_key,
+            DEFAULT_WORKSPACE_ID,
+            now_u64
+        )
+        .is_ok());
+        assert!(atrium_security::open_sessions_snapshot_bytes(
+            &orig3,
+            &new_key,
+            DEFAULT_WORKSPACE_ID,
+            now_u64
+        )
+        .is_err());
+
+        assert!(queue_store.list_jobs(None, None).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn mensagem_de_falha_distingue_rollback_incompleto() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let p1 = dir.path().join("a.json");
+        let p2 = dir.path().join("b.json");
+        let plans = vec![
+            mk_plan(p1.clone(), "app_state", b"orig-a", b"novo-a"),
+            mk_plan(p2.clone(), "security_totp", b"orig-b", b"novo-b"),
+        ];
+        let mut calls = 0usize;
+        let outcome = commit_plans_with_writer(&plans, |_path, _bytes| {
+            calls += 1;
+            if calls == 1 {
+                Ok(())
+            } else {
+                Err("erro simulado".to_string())
+            }
+        });
+        let Err((failed_path, error, rollback_errors)) = outcome else {
+            return Err("esperava erro de escrita e rollback".to_string());
+        };
+        assert_eq!(failed_path, p2);
+        assert_eq!(rollback_errors.len(), 1);
+        let header = format_commit_failure_header(&failed_path, &error, rollback_errors.is_empty());
+        assert!(header.contains("ATENÇÃO: rollback parcial falhou"));
+        assert!(!header.contains("Rollback concluído"));
+        Ok(())
+    }
 }

@@ -1025,12 +1025,91 @@ fn key_rotate_dry_run_real_rollback_validacoes_e_lock() {
 }
 
 #[test]
-fn key_rotate_workspace_adicional_aviso_e_falha_fechada_sem_alterar_disco() {
+fn key_rotate_multi_workspace_rotaciona_todos_atomicamente_e_falha_fechada() {
     let dir = tempfile::tempdir().expect("tempdir");
     let data_dir = dir.path().join("dados");
     let _ = seed_full_data_dir(&data_dir, EXTRA_WS_ID, OLD_KEY_B64);
 
-    // Outro workspace também com artefato cifrado para gerar aviso.
+    // Popula também os stores dedicados de ws-default na raiz e cofre em workspaces/ws-default/.
+    let root_queue =
+        CollectorQueueStore::for_workspace(&data_dir, DEFAULT_WORKSPACE_ID, make_key(OLD_KEY_B64))
+            .expect("root queue");
+    root_queue
+        .enqueue_job(
+            &EnqueueJobRequest::for_portal(CollectorPortal::Datajud),
+            now_ms_i64(),
+        )
+        .expect("enfileira root queue");
+    let root_comm =
+        CommunicationsStore::for_workspace(&data_dir, DEFAULT_WORKSPACE_ID, make_key(OLD_KEY_B64))
+            .expect("root comm");
+    root_comm
+        .upsert_batch(
+            &[NewCommunication {
+                source: CommunicationSource::Djen,
+                external_id: Some("root-ext-1".to_string()),
+                process_number: Some("5009999-11.2026.8.21.0001".to_string()),
+                organ: Some("2a Vara".to_string()),
+                published_at: Some("2026-01-02T10:00:00.000Z".to_string()),
+                summary: "Intimacao raiz".to_string(),
+                body: Some("Corpo raiz".to_string()),
+                deadline_ref: None,
+            }],
+            now_ms_i64(),
+        )
+        .expect("grava comm raiz");
+    let root_docs =
+        DocumentsStore::for_workspace(&data_dir, DEFAULT_WORKSPACE_ID, make_key(OLD_KEY_B64))
+            .expect("root docs");
+    root_docs
+        .put(
+            PutDocumentInput {
+                id: "doc-raiz-1",
+                process_id: Some("proc-raiz"),
+                title: "Doc Raiz",
+                mime_type: "application/pdf",
+                visibility_scope: VisibilityScope::Workspace,
+                owner_user_id: Some("usr-alice"),
+                bytes: b"%PDF-1.4 raiz",
+            },
+            now_ms_i64(),
+        )
+        .expect("grava doc raiz");
+    let root_vault =
+        JudicialVaultService::new(&data_dir, make_key(OLD_KEY_B64), Arc::new(SystemClock));
+    root_vault
+        .upsert(
+            DEFAULT_WORKSPACE_ID,
+            UpsertCredentialInput {
+                id: Some("cred-root-1".to_string()),
+                label: "TJRS Raiz".to_string(),
+                portal: "tjrs".to_string(),
+                oab: String::new(),
+                oab_uf: String::new(),
+                holder_name: None,
+                pfx_base64: None,
+                pfx_file_name: None,
+                certificate_password: None,
+                totp_secret: Some(base32_encode(SYNTH_SECRET_1)),
+                totp_uri: None,
+                qr_payload: None,
+                totp_code: None,
+                metadata: None,
+            },
+            "test-setup",
+        )
+        .expect("salva cofre raiz");
+
+    // Outro workspace adicional (com fila e estado) + registro em workspaces-registry.json.
+    let other_paths = WorkspacePaths::for_workspace(&data_dir, OTHER_WS_ID).expect("other paths");
+    let other_state =
+        StateStore::new(other_paths, make_key(OLD_KEY_B64), "0.1.0").expect("other state");
+    other_state
+        .save(
+            &json!({"schemaVersion": 12, "marker": "estado-other-sintetico"}),
+            None,
+        )
+        .expect("salva estado other");
     let other_queue =
         CollectorQueueStore::for_workspace(&data_dir, OTHER_WS_ID, make_key(OLD_KEY_B64))
             .expect("other queue");
@@ -1040,6 +1119,14 @@ fn key_rotate_workspace_adicional_aviso_e_falha_fechada_sem_alterar_disco() {
             now_ms_i64(),
         )
         .expect("enfileira em outro ws");
+    let registry = atrium_storage::WorkspaceRegistry::new(&data_dir);
+    let _ = registry.ensure_initialized(now_ms_i64()).expect("init reg");
+    let _ = registry
+        .register(EXTRA_WS_ID, "Filial Extra", now_ms_i64())
+        .expect("reg extra");
+    let _ = registry
+        .register(OTHER_WS_ID, "Filial Outra", now_ms_i64())
+        .expect("reg other");
 
     // 1. Falha fechada se um arquivo estiver corrompido (zero alterações nos demais)
     let bad_file = data_dir
@@ -1052,7 +1139,7 @@ fn key_rotate_workspace_adicional_aviso_e_falha_fechada_sem_alterar_disco() {
 
     let fail_rotate = clean_command()
         .env("ATRIUM_ENCRYPTION_KEY", OLD_KEY_B64)
-        .env("NEXT_KEY_STDIN", NEW_KEY_B64)
+        .env("NEXT_KEY_ENV", NEW_KEY_B64)
         .args([
             "key",
             "rotate",
@@ -1061,7 +1148,7 @@ fn key_rotate_workspace_adicional_aviso_e_falha_fechada_sem_alterar_disco() {
             "--workspace",
             EXTRA_WS_ID,
             "--new-key-env",
-            "NEXT_KEY_STDIN",
+            "NEXT_KEY_ENV",
         ])
         .output()
         .expect("rotate com falha");
@@ -1072,7 +1159,7 @@ fn key_rotate_workspace_adicional_aviso_e_falha_fechada_sem_alterar_disco() {
     );
     fs::write(&bad_file, orig_comm).expect("restaura comm");
 
-    // 2. Rotação via --new-key-stdin no workspace adicional
+    // 2. Rotação única via --new-key-stdin rotaciona TODOS os workspaces atomicamente
     let mut child = clean_command()
         .env("ATRIUM_ENCRYPTION_KEY", OLD_KEY_B64)
         .args([
@@ -1099,16 +1186,87 @@ fn key_rotate_workspace_adicional_aviso_e_falha_fechada_sem_alterar_disco() {
     let ok_rotate = child.wait_with_output().expect("espera rotate");
     assert!(
         ok_rotate.status.success(),
-        "rotate extra falhou: {}",
+        "rotate multi-ws falhou: {}",
         combined(&ok_rotate)
     );
     let parsed: Value = serde_json::from_slice(&ok_rotate.stdout).expect("json");
     assert_eq!(parsed["workspace"], EXTRA_WS_ID);
-    assert!(parsed["warnings"]
+    assert_eq!(parsed["warnings"], json!([]));
+    assert!(parsed["backupNote"]
+        .as_str()
+        .unwrap_or("")
+        .contains("chave anterior"));
+    let rotated_ws: Vec<&str> = parsed["workspaces"]
         .as_array()
-        .expect("warnings")
+        .expect("workspaces array")
         .iter()
-        .any(|w| w.as_str().unwrap_or("").contains(OTHER_WS_ID)));
+        .filter_map(Value::as_str)
+        .collect();
+    for expected in [DEFAULT_WORKSPACE_ID, EXTRA_WS_ID, OTHER_WS_ID] {
+        assert!(
+            rotated_ws.contains(&expected),
+            "workspace {expected} ausente em {rotated_ws:?}"
+        );
+    }
+
+    // 3. OLD_KEY falha e NEW_KEY abre TODOS os workspaces (ws-default + EXTRA_WS + OTHER_WS)
+    assert!(CollectorQueueStore::for_workspace(
+        &data_dir,
+        DEFAULT_WORKSPACE_ID,
+        make_key(OLD_KEY_B64)
+    )
+    .expect("q")
+    .list_jobs(None, None)
+    .is_err());
+    assert_eq!(
+        CollectorQueueStore::for_workspace(&data_dir, DEFAULT_WORKSPACE_ID, make_key(NEW_KEY_B64))
+            .expect("q")
+            .list_jobs(None, None)
+            .expect("jobs raiz")
+            .len(),
+        1
+    );
+    assert!(CommunicationsStore::for_workspace(
+        &data_dir,
+        DEFAULT_WORKSPACE_ID,
+        make_key(OLD_KEY_B64)
+    )
+    .expect("c")
+    .count()
+    .is_err());
+    assert_eq!(
+        CommunicationsStore::for_workspace(&data_dir, DEFAULT_WORKSPACE_ID, make_key(NEW_KEY_B64))
+            .expect("c")
+            .count()
+            .expect("count raiz"),
+        1
+    );
+    assert!(
+        DocumentsStore::for_workspace(&data_dir, DEFAULT_WORKSPACE_ID, make_key(OLD_KEY_B64))
+            .expect("d")
+            .get("doc-raiz-1")
+            .is_err()
+    );
+    assert_eq!(
+        DocumentsStore::for_workspace(&data_dir, DEFAULT_WORKSPACE_ID, make_key(NEW_KEY_B64))
+            .expect("d")
+            .get("doc-raiz-1")
+            .expect("doc raiz")
+            .expect("presente")
+            .bytes,
+        b"%PDF-1.4 raiz"
+    );
+    assert!(
+        JudicialVaultService::new(&data_dir, make_key(OLD_KEY_B64), Arc::new(SystemClock))
+            .list(DEFAULT_WORKSPACE_ID)
+            .is_err()
+    );
+    assert!(
+        JudicialVaultService::new(&data_dir, make_key(NEW_KEY_B64), Arc::new(SystemClock))
+            .get_credential(DEFAULT_WORKSPACE_ID, "cred-root-1")
+            .expect("cofre raiz")
+            .is_some()
+    );
 
     let extra_store = StateStore::new(
         WorkspacePaths::for_workspace(&data_dir, EXTRA_WS_ID).expect("ws paths"),
@@ -1120,9 +1278,56 @@ fn key_rotate_workspace_adicional_aviso_e_falha_fechada_sem_alterar_disco() {
         extra_store.load().expect("load").expect("present").state["marker"],
         "estado-extra-sintetico"
     );
-    let extra_docs = DocumentsStore::for_workspace(&data_dir, EXTRA_WS_ID, make_key(NEW_KEY_B64))
-        .expect("extra docs");
-    assert_eq!(extra_docs.list(None).expect("list").len(), 1);
+    assert!(
+        DocumentsStore::for_workspace(&data_dir, EXTRA_WS_ID, make_key(OLD_KEY_B64))
+            .expect("d")
+            .list(None)
+            .is_err()
+    );
+    assert_eq!(
+        DocumentsStore::for_workspace(&data_dir, EXTRA_WS_ID, make_key(NEW_KEY_B64))
+            .expect("extra docs")
+            .list(None)
+            .expect("list")
+            .len(),
+        1
+    );
+
+    let other_store_old = StateStore::new(
+        WorkspacePaths::for_workspace(&data_dir, OTHER_WS_ID).expect("other paths"),
+        make_key(OLD_KEY_B64),
+        "0.1.0",
+    )
+    .expect("other old");
+    assert!(other_store_old.load().is_err());
+    let other_store_new = StateStore::new(
+        WorkspacePaths::for_workspace(&data_dir, OTHER_WS_ID).expect("other paths"),
+        make_key(NEW_KEY_B64),
+        "0.1.0",
+    )
+    .expect("other new");
+    assert_eq!(
+        other_store_new
+            .load()
+            .expect("load")
+            .expect("present")
+            .state["marker"],
+        "estado-other-sintetico"
+    );
+    assert!(
+        CollectorQueueStore::for_workspace(&data_dir, OTHER_WS_ID, make_key(OLD_KEY_B64))
+            .expect("q")
+            .list_jobs(None, None)
+            .is_err()
+    );
+    assert_eq!(
+        CollectorQueueStore::for_workspace(&data_dir, OTHER_WS_ID, make_key(NEW_KEY_B64))
+            .expect("q")
+            .list_jobs(None, None)
+            .expect("jobs other")
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -1512,4 +1717,381 @@ fn judicial_queue_enqueue_dedup_list_e_permissao_0600() {
             0o600
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinks_recusados_em_data_dir_backups_e_cofre_slug() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let real_dir = dir.path().join("real");
+    let link_dir = dir.path().join("link-dados");
+    let outside = dir.path().join("externo");
+    fs::create_dir_all(&outside).expect("mkdir externo");
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+    let _ = seed_full_data_dir(&real_dir, DEFAULT_WORKSPACE_ID, OLD_KEY_B64);
+    symlink(&real_dir, &link_dir).expect("cria symlink data_dir");
+
+    // 1. --data-dir symlink é recusado com lock ativo no diretório real em todos os comandos
+    let _lock = WorkspaceLock::acquire(&real_dir).expect("segura lock real");
+    for args in [
+        vec![
+            "user",
+            "list",
+            "--data-dir",
+            link_dir.to_str().expect("utf8"),
+        ],
+        vec![
+            "user",
+            "unlock",
+            "--username",
+            "bob",
+            "--data-dir",
+            link_dir.to_str().expect("utf8"),
+        ],
+        vec![
+            "user",
+            "reset-mfa",
+            "--username",
+            "alice",
+            "--confirm",
+            "--data-dir",
+            link_dir.to_str().expect("utf8"),
+        ],
+        vec![
+            "judicial",
+            "queue",
+            "list",
+            "--data-dir",
+            link_dir.to_str().expect("utf8"),
+        ],
+        vec![
+            "judicial",
+            "queue",
+            "enqueue",
+            "--portal",
+            "djen",
+            "--data-dir",
+            link_dir.to_str().expect("utf8"),
+        ],
+        vec![
+            "judicial",
+            "credentials",
+            "list",
+            "--data-dir",
+            link_dir.to_str().expect("utf8"),
+        ],
+        vec![
+            "key",
+            "rotate",
+            "--data-dir",
+            link_dir.to_str().expect("utf8"),
+            "--new-key-env",
+            "NEXT_KEY_ENV",
+        ],
+    ] {
+        let out = clean_command()
+            .env("ATRIUM_ENCRYPTION_KEY", OLD_KEY_B64)
+            .env("NEXT_KEY_ENV", NEW_KEY_B64)
+            .args(&args)
+            .output()
+            .expect("executa com symlink data_dir");
+        assert!(
+            !out.status.success(),
+            "comando {args:?} aceitou --data-dir symlink!"
+        );
+    }
+    drop(_lock);
+
+    // 2. backups/ symlink impede escape e não altera diretório externo
+    let backups_path = real_dir.join("backups");
+    let _ = fs::remove_dir_all(&backups_path);
+    symlink(&outside, &backups_path).expect("cria symlink backups");
+    let rot_backups = clean_command()
+        .env("ATRIUM_ENCRYPTION_KEY", OLD_KEY_B64)
+        .env("NEXT_KEY_ENV", NEW_KEY_B64)
+        .args([
+            "key",
+            "rotate",
+            "--data-dir",
+            real_dir.to_str().expect("utf8"),
+            "--new-key-env",
+            "NEXT_KEY_ENV",
+        ])
+        .output()
+        .expect("rotate com backups symlink");
+    assert!(!rot_backups.status.success());
+    assert!(
+        fs::read_dir(&outside)
+            .expect("lista externo")
+            .next()
+            .is_none(),
+        "backup foi gravado fora de data_dir"
+    );
+    assert_eq!(
+        fs::metadata(&outside).expect("stat").permissions().mode() & 0o777,
+        0o755,
+        "permissão do diretório externo foi alterada"
+    );
+    fs::remove_file(&backups_path).expect("remove symlink backups");
+
+    // 3. Slug workspace com symlink quebrado e symlink ativo em judicial-credentials.json são recusados
+    let slug_ws = real_dir.join("workspaces").join("ws-filial-sul");
+    fs::create_dir_all(&slug_ws).expect("mkdir slug");
+    symlink(
+        outside.join("inexistente.json"),
+        slug_ws.join("judicial-credentials.json"),
+    )
+    .expect("symlink quebrado cofre");
+    let rot_slug = clean_command()
+        .env("ATRIUM_ENCRYPTION_KEY", OLD_KEY_B64)
+        .env("NEXT_KEY_ENV", NEW_KEY_B64)
+        .args([
+            "key",
+            "rotate",
+            "--data-dir",
+            real_dir.to_str().expect("utf8"),
+            "--workspace",
+            "ws-filial-sul",
+            "--new-key-env",
+            "NEXT_KEY_ENV",
+        ])
+        .output()
+        .expect("rotate com cofre symlink quebrado");
+    assert!(!rot_slug.status.success());
+    fs::remove_file(slug_ws.join("judicial-credentials.json")).expect("remove symlink quebrado");
+
+    let target_vault = outside.join("vault-externo.json");
+    fs::write(&target_vault, b"{}").expect("cria arquivo externo");
+    symlink(&target_vault, slug_ws.join("judicial-credentials.json")).expect("symlink ativo cofre");
+    let rot_slug_active = clean_command()
+        .env("ATRIUM_ENCRYPTION_KEY", OLD_KEY_B64)
+        .env("NEXT_KEY_ENV", NEW_KEY_B64)
+        .args([
+            "key",
+            "rotate",
+            "--data-dir",
+            real_dir.to_str().expect("utf8"),
+            "--workspace",
+            "ws-filial-sul",
+            "--new-key-env",
+            "NEXT_KEY_ENV",
+        ])
+        .output()
+        .expect("rotate com cofre symlink ativo");
+    assert!(!rot_slug_active.status.success());
+    fs::remove_file(slug_ws.join("judicial-credentials.json")).expect("remove symlink ativo");
+
+    // 4. Diretório symlink dentro de workspaces/ é recusado
+    symlink(&outside, real_dir.join("workspaces").join("ws-evil-link")).expect("symlink ws");
+    let rot_ws_link = clean_command()
+        .env("ATRIUM_ENCRYPTION_KEY", OLD_KEY_B64)
+        .env("NEXT_KEY_ENV", NEW_KEY_B64)
+        .args([
+            "key",
+            "rotate",
+            "--data-dir",
+            real_dir.to_str().expect("utf8"),
+            "--new-key-env",
+            "NEXT_KEY_ENV",
+        ])
+        .output()
+        .expect("rotate com ws symlink");
+    assert!(!rot_ws_link.status.success());
+}
+
+#[test]
+fn key_rotate_rejeita_state_envelope_moderno_malformado_e_security_invalido() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("dados");
+    let _ = seed_full_data_dir(&data_dir, DEFAULT_WORKSPACE_ID, OLD_KEY_B64);
+
+    // I-2: StateEnvelope moderno com algorithm inválido e appVersion ausente (não pode sofrer downgrade)
+    let state_path = data_dir.join("app-state.json");
+    let orig_state: Value =
+        serde_json::from_slice(&fs::read(&state_path).expect("le state")).expect("json");
+    let corrupted_modern = json!({
+        "version": 1,
+        "schemaVersion": 12,
+        "algorithm": "chacha20-invalido",
+        "encrypted": orig_state["encrypted"],
+        "updatedAt": orig_state["updatedAt"],
+    });
+    fs::write(
+        &state_path,
+        serde_json::to_vec_pretty(&corrupted_modern).expect("ser"),
+    )
+    .expect("grava state corrompido");
+    let dry_modern = clean_command()
+        .env("ATRIUM_ENCRYPTION_KEY", OLD_KEY_B64)
+        .args([
+            "key",
+            "rotate",
+            "--data-dir",
+            data_dir.to_str().expect("utf8"),
+            "--dry-run",
+        ])
+        .output()
+        .expect("dry-run moderno malformado");
+    assert!(
+        !dry_modern.status.success(),
+        "StateEnvelope moderno malformado deveria ser recusado"
+    );
+
+    // Envelope legado com campo desconhecido também deve ser recusado
+    let corrupted_legacy = json!({
+        "version": 12,
+        "encrypted": orig_state["encrypted"],
+        "updatedAt": orig_state["updatedAt"],
+        "campoDesconhecido": true,
+    });
+    fs::write(
+        &state_path,
+        serde_json::to_vec_pretty(&corrupted_legacy).expect("ser"),
+    )
+    .expect("grava legado invalido");
+    let dry_legacy = clean_command()
+        .env("ATRIUM_ENCRYPTION_KEY", OLD_KEY_B64)
+        .args([
+            "key",
+            "rotate",
+            "--data-dir",
+            data_dir.to_str().expect("utf8"),
+            "--dry-run",
+        ])
+        .output()
+        .expect("dry-run legado malformado");
+    assert!(!dry_legacy.status.success());
+
+    // Restaura app-state.json e testa S-3 (tipos inesperados em security.json)
+    fs::write(
+        &state_path,
+        serde_json::to_vec_pretty(&orig_state).expect("ser"),
+    )
+    .expect("restaura state");
+    let sec_path = data_dir.join("security.json");
+    let mut bad_sec: Value =
+        serde_json::from_slice(&fs::read(&sec_path).expect("le sec")).expect("json");
+    bad_sec["pending"] = json!("nao-eh-objeto");
+    fs::write(&sec_path, serde_json::to_vec_pretty(&bad_sec).expect("ser")).expect("grava bad sec");
+    let dry_bad_sec = clean_command()
+        .env("ATRIUM_ENCRYPTION_KEY", OLD_KEY_B64)
+        .args([
+            "key",
+            "rotate",
+            "--data-dir",
+            data_dir.to_str().expect("utf8"),
+            "--dry-run",
+        ])
+        .output()
+        .expect("dry-run bad sec");
+    assert!(!dry_bad_sec.status.success());
+}
+
+#[test]
+fn user_reset_mfa_limpa_root_pending_e_unlock_case_insensitive() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data_dir = dir.path().join("dados");
+    let _ = seed_full_data_dir(&data_dir, DEFAULT_WORKSPACE_ID, OLD_KEY_B64);
+
+    let sec_path = data_dir.join("security.json");
+    let mut sec: Value =
+        serde_json::from_slice(&fs::read(&sec_path).expect("le sec")).expect("json");
+    sec["pending"]["username"] = json!("ALICE");
+    sec["users"][1]["status"] = json!("SUSPENDED");
+    fs::write(&sec_path, serde_json::to_vec_pretty(&sec).expect("ser")).expect("grava sec");
+
+    // I-3a: unlock --reactivate aceita "SUSPENDED" em caixa alta
+    let unlock = clean_command()
+        .args([
+            "user",
+            "unlock",
+            "--username",
+            "bob",
+            "--reactivate",
+            "--data-dir",
+            data_dir.to_str().expect("utf8"),
+            "--json",
+        ])
+        .output()
+        .expect("unlock SUSPENDED");
+    assert!(
+        unlock.status.success(),
+        "unlock falhou: {}",
+        combined(&unlock)
+    );
+    let u_json: Value = serde_json::from_slice(&unlock.stdout).expect("json");
+    assert_eq!(u_json["reactivated"], true);
+    assert_eq!(u_json["status"], "active");
+
+    // I-3b: reset-mfa remove root["pending"] quando username coincide (case-insensitive)
+    let reset = clean_command()
+        .env("ATRIUM_ENCRYPTION_KEY", OLD_KEY_B64)
+        .args([
+            "user",
+            "reset-mfa",
+            "--username",
+            "alice",
+            "--confirm",
+            "--data-dir",
+            data_dir.to_str().expect("utf8"),
+            "--json",
+        ])
+        .output()
+        .expect("reset alice");
+    assert!(reset.status.success(), "reset falhou: {}", combined(&reset));
+    let r_json: Value = serde_json::from_slice(&reset.stdout).expect("json");
+    assert_eq!(r_json["pendingSetupCleared"], true);
+
+    let sec_after: Value =
+        serde_json::from_slice(&fs::read(&sec_path).expect("le sec after")).expect("json");
+    assert!(sec_after.get("pending").is_none());
+    assert_eq!(sec_after["users"][1]["status"], "active");
+}
+
+#[test]
+fn queue_valida_workspace_antes_de_mkdir_e_env_vazia_nao_faz_fallback() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // S-1: workspace inválido não cria data_dir
+    let nonexistent = dir.path().join("nao-deve-ser-criado");
+    let bad_ws = clean_command()
+        .env("ATRIUM_ENCRYPTION_KEY", OLD_KEY_B64)
+        .args([
+            "judicial",
+            "queue",
+            "enqueue",
+            "--portal",
+            "djen",
+            "--workspace",
+            "../evil",
+            "--data-dir",
+            nonexistent.to_str().expect("utf8"),
+        ])
+        .output()
+        .expect("enqueue ws invalido");
+    assert!(!bad_ws.status.success());
+    assert!(
+        !nonexistent.exists(),
+        "data_dir não deveria ter sido criado para workspace inválido"
+    );
+
+    // S-5: ATRIUM_ENCRYPTION_KEY="" não faz fallback para AUTH_ENCRYPTION_KEY
+    let data_dir = dir.path().join("dados");
+    let _ = seed_full_data_dir(&data_dir, DEFAULT_WORKSPACE_ID, OLD_KEY_B64);
+    let empty_env = clean_command()
+        .env("ATRIUM_ENCRYPTION_KEY", "")
+        .env("AUTH_ENCRYPTION_KEY", OLD_KEY_B64)
+        .args([
+            "key",
+            "rotate",
+            "--data-dir",
+            data_dir.to_str().expect("utf8"),
+            "--dry-run",
+        ])
+        .output()
+        .expect("dry-run com ATRIUM_ENCRYPTION_KEY vazia");
+    assert!(!empty_env.status.success());
+    assert!(combined(&empty_env).contains("ATRIUM_ENCRYPTION_KEY ausente"));
 }

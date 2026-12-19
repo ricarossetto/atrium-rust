@@ -15,7 +15,8 @@ use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 
 use crate::common::{
-    acquire_lock_existing, now_iso8601_ms, now_unix_ms_u64, print_json, require_key,
+    acquire_lock_existing, now_iso8601_ms, now_unix_ms_u64, print_json, reject_data_dir_symlink,
+    require_key,
 };
 
 const SECURITY_FILE_NAME: &str = "security.json";
@@ -269,6 +270,9 @@ fn default_workspace_id_from_security(root: &serde_json::Map<String, Value>) -> 
 
 fn run_list(args: UserListArgs) -> ExitCode {
     let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    if let Err(code) = reject_data_dir_symlink(&data_dir) {
+        return code;
+    }
     let security_path = data_dir.join(SECURITY_FILE_NAME);
     let users = match read_security_json(&security_path) {
         Ok(Some((_, value))) => match value.as_object() {
@@ -386,28 +390,28 @@ fn run_unlock(args: UserUnlockArgs) -> ExitCode {
                 .and_then(Value::as_str)
                 .unwrap_or(&target_norm)
                 .to_string();
-            let current_status = user_obj
+            let current_status_raw = user_obj
                 .get("status")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or("active")
-                .to_string();
+                .unwrap_or("active");
+            let current_status_norm = current_status_raw.trim().to_ascii_lowercase();
             if args.reactivate {
-                if current_status == "suspended" {
+                if current_status_norm == "suspended" {
                     user_obj.insert("status".to_string(), json!("active"));
                     user_obj.insert("updatedAt".to_string(), json!(now_iso));
                     reactivated = true;
                     final_status = "active".to_string();
-                } else if current_status == "active" {
-                    final_status = current_status;
+                } else if current_status_norm == "active" {
+                    final_status = "active".to_string();
                 } else {
                     eprintln!(
-                        "[falha] Não é possível reativar automaticamente conta com status '{current_status}' (apenas 'suspended' -> 'active')."
+                        "[falha] Não é possível reativar automaticamente conta com status '{current_status_raw}' (apenas 'suspended' -> 'active')."
                     );
                     return ExitCode::from(1);
                 }
             } else {
-                final_status = current_status;
+                final_status = current_status_raw.trim().to_string();
             }
         } else if users_empty && legacy_match {
             resolved_username = root
@@ -508,7 +512,7 @@ fn run_reset_mfa(args: UserResetMfaArgs) -> ExitCode {
     };
 
     let security_path = data_dir.join(SECURITY_FILE_NAME);
-    let Some((previous_security, mut value)) = (match read_security_json(&security_path) {
+    let Some((_, mut value)) = (match read_security_json(&security_path) {
         Ok(loaded) => loaded,
         Err(message) => {
             eprintln!("[falha] {message}");
@@ -594,6 +598,7 @@ fn run_reset_mfa(args: UserResetMfaArgs) -> ExitCode {
     let mut revoked_sessions = 0usize;
     let mut revoked_devices_snapshot = 0usize;
     let mut next_sessions_bytes: Option<Vec<u8>> = None;
+    let previous_sessions_bytes = sessions_bytes_opt.clone();
 
     if let Some(sessions_bytes) = sessions_bytes_opt {
         let key =
@@ -658,6 +663,15 @@ fn run_reset_mfa(args: UserResetMfaArgs) -> ExitCode {
     if is_master_legacy {
         clear_mfa_fields(root_mut);
     }
+    let remove_pending = root_mut
+        .get("pending")
+        .and_then(Value::as_object)
+        .and_then(|pending| pending.get("username"))
+        .and_then(Value::as_str)
+        .is_some_and(|name| normalized_username(name) == target_norm);
+    if remove_pending {
+        root_mut.remove("pending");
+    }
     let mut revoked_devices_security = 0usize;
     if let Some(devices) = root_mut
         .get_mut("trustedDevices")
@@ -681,27 +695,31 @@ fn run_reset_mfa(args: UserResetMfaArgs) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    if let Err(error) = atomic_write_bytes(&security_path, &security_bytes) {
-        eprintln!("[falha] Não foi possível gravar security.json: {error}");
-        return ExitCode::from(1);
-    }
     let sessions_updated = if let Some(ref encoded_sessions) = next_sessions_bytes {
         if let Err(error) = atomic_write_bytes(&sessions_path, encoded_sessions) {
-            if let Err(rollback_error) = atomic_write_bytes(&security_path, &previous_security) {
-                eprintln!(
-                    "[falha] Não foi possível gravar sessions.enc.json ({error}) e o rollback de security.json falhou ({rollback_error})."
-                );
-            } else {
-                eprintln!(
-                    "[falha] Não foi possível gravar sessions.enc.json ({error}); security.json restaurado."
-                );
-            }
+            eprintln!("[falha] Não foi possível gravar sessions.enc.json: {error}");
             return ExitCode::from(1);
         }
         true
     } else {
         false
     };
+    if let Err(error) = atomic_write_bytes(&security_path, &security_bytes) {
+        if let Some(ref prev_sessions) = previous_sessions_bytes {
+            if let Err(rollback_error) = atomic_write_bytes(&sessions_path, prev_sessions) {
+                eprintln!(
+                    "[falha] Não foi possível gravar security.json ({error}) e o rollback de sessions.enc.json falhou ({rollback_error})."
+                );
+            } else {
+                eprintln!(
+                    "[falha] Não foi possível gravar security.json ({error}); sessions.enc.json restaurado."
+                );
+            }
+        } else {
+            eprintln!("[falha] Não foi possível gravar security.json: {error}");
+        }
+        return ExitCode::from(1);
+    }
 
     let total_revoked_devices = revoked_devices_security.max(revoked_devices_snapshot);
     if args.json {
@@ -709,6 +727,7 @@ fn run_reset_mfa(args: UserResetMfaArgs) -> ExitCode {
             "ok": true,
             "username": target_username,
             "mfaDisabled": true,
+            "pendingSetupCleared": remove_pending,
             "revokedSessions": revoked_sessions,
             "revokedTrustedDevices": total_revoked_devices,
             "sessionsSnapshotUpdated": sessions_updated,

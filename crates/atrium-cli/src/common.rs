@@ -1,6 +1,6 @@
 //! Utilitários compartilhados da CLI `atrium` (chaves, leitura segura de segredos,
-//! trava de instância e formatação JSON/tempo). Nenhum segredo é aceito em
-//! argumentos posicionais ou ecoado em stdout/stderr/logs.
+//! trava de instância, validação anti-symlink e formatação JSON/tempo). Nenhum
+//! segredo é aceito em argumentos posicionais ou ecoado em stdout/stderr/logs.
 
 use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read, Write};
@@ -12,54 +12,42 @@ use atrium_security::{
     base64_decode, base64url_decode, constant_time_eq, EncryptionKey, SecretBytes, SecretString,
     SecurityError,
 };
-use atrium_server::encryption_key_from_env;
+use atrium_storage::atomic::check_dir_not_symlink_if_exists;
 use atrium_storage::WorkspaceLock;
 
 pub(crate) const MAX_SECRET_FILE_BYTES: u64 = 8 * 1024;
 pub(crate) const MAX_QR_INPUT_BYTES: u64 = 16 * 1024;
 
 pub(crate) fn require_key(operation: &str) -> Result<EncryptionKey, ExitCode> {
-    match encryption_key_from_env() {
-        Ok(Some(key)) => Ok(key),
-        Ok(None) => {
-            eprintln!(
-                "[falha] ATRIUM_ENCRYPTION_KEY ausente; defina uma chave de 32 bytes em \
-                 base64/base64url/hexadecimal para {operation}."
-            );
-            Err(ExitCode::from(1))
-        }
-        Err(error) => {
-            eprintln!("[falha] {error}");
-            Err(ExitCode::from(1))
-        }
-    }
+    let bytes = require_key_bytes_from_env(operation)?;
+    encryption_key_from_secret(&bytes).map_err(|message| {
+        eprintln!("[falha] {message}");
+        ExitCode::from(1)
+    })
 }
 
 /// Lê a chave atual do ambiente (`ATRIUM_ENCRYPTION_KEY` ou `AUTH_ENCRYPTION_KEY`)
-/// devolvendo os 32 bytes em [`SecretBytes`] (zeroizados no `Drop`) para permitir
-/// comparação em tempo constante com a nova chave e reconstrução controlada de
-/// [`EncryptionKey`] durante a rotação.
+/// alinhado ao comportamento de `atrium_server::encryption_key_from_env`: se
+/// `ATRIUM_ENCRYPTION_KEY` estiver definida (mesmo vazia), não faz fallback para
+/// `AUTH_ENCRYPTION_KEY`. Os bytes são devolvidos em [`SecretBytes`] (zeroizados
+/// no `Drop`).
 pub(crate) fn require_key_bytes_from_env(operation: &str) -> Result<SecretBytes, ExitCode> {
-    let raw = match std::env::var("ATRIUM_ENCRYPTION_KEY")
-        .ok()
-        .map(|value| SecretString::new(value.trim().to_string()))
-        .filter(|value| !value.is_empty())
-        .or_else(|| {
-            std::env::var("AUTH_ENCRYPTION_KEY")
-                .ok()
-                .map(|value| SecretString::new(value.trim().to_string()))
-                .filter(|value| !value.is_empty())
-        }) {
-        Some(value) => value,
-        None => {
-            eprintln!(
-                "[falha] ATRIUM_ENCRYPTION_KEY ausente; defina uma chave de 32 bytes em \
-                 base64/base64url/hexadecimal para {operation}."
-            );
-            return Err(ExitCode::from(1));
-        }
+    let raw = ["ATRIUM_ENCRYPTION_KEY", "AUTH_ENCRYPTION_KEY"]
+        .iter()
+        .find_map(|name| std::env::var(name).ok())
+        .map(SecretString::new)
+        .and_then(|value| {
+            let trimmed = value.expose_secret().trim();
+            (!trimmed.is_empty()).then(|| SecretString::new(trimmed.to_string()))
+        });
+    let Some(secret) = raw else {
+        eprintln!(
+            "[falha] ATRIUM_ENCRYPTION_KEY ausente; defina uma chave de 32 bytes em \
+             base64/base64url/hexadecimal para {operation}."
+        );
+        return Err(ExitCode::from(1));
     };
-    parse_encryption_key_bytes(raw.expose_secret()).map_err(|message| {
+    parse_encryption_key_bytes(secret.expose_secret()).map_err(|message| {
         eprintln!("[falha] {message}");
         ExitCode::from(1)
     })
@@ -110,11 +98,26 @@ pub(crate) fn secret_bytes_equal(left: &SecretBytes, right: &SecretBytes) -> boo
     constant_time_eq(left.expose_secret(), right.expose_secret())
 }
 
+/// Recusa fail-closed quando `data_dir` existir como link simbólico ou objeto
+/// não-diretório, impedindo bypass de `WorkspaceLock` por hash lexical e
+/// redirecionamento de leituras/gravações.
+pub(crate) fn reject_data_dir_symlink(data_dir: &Path) -> Result<(), ExitCode> {
+    check_dir_not_symlink_if_exists(data_dir, "data_dir").map_err(|_| {
+        eprintln!(
+            "[falha] Diretório de dados inválido (link simbólico ou não-diretório recusado): {}",
+            data_dir.display()
+        );
+        ExitCode::from(1)
+    })
+}
+
 pub(crate) fn acquire_lock_creating(data_dir: &Path) -> Result<WorkspaceLock, ExitCode> {
+    reject_data_dir_symlink(data_dir)?;
     if let Err(error) = fs::create_dir_all(data_dir) {
         eprintln!("[falha] Não foi possível criar o diretório de dados: {error}");
         return Err(ExitCode::from(1));
     }
+    reject_data_dir_symlink(data_dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -129,19 +132,30 @@ pub(crate) fn acquire_lock_creating(data_dir: &Path) -> Result<WorkspaceLock, Ex
 }
 
 pub(crate) fn acquire_lock_existing(data_dir: &Path) -> Result<WorkspaceLock, ExitCode> {
-    if !data_dir.exists() {
-        eprintln!(
-            "[falha] Diretório de dados não encontrado: {}",
-            data_dir.display()
-        );
-        return Err(ExitCode::from(1));
-    }
-    if !data_dir.is_dir() {
-        eprintln!(
-            "[falha] O caminho informado não é um diretório: {}",
-            data_dir.display()
-        );
-        return Err(ExitCode::from(1));
+    reject_data_dir_symlink(data_dir)?;
+    match fs::symlink_metadata(data_dir) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            eprintln!(
+                "[falha] Diretório de dados inválido (link simbólico ou não-diretório recusado): {}",
+                data_dir.display()
+            );
+            return Err(ExitCode::from(1));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            eprintln!(
+                "[falha] Diretório de dados não encontrado: {}",
+                data_dir.display()
+            );
+            return Err(ExitCode::from(1));
+        }
+        Err(_) => {
+            eprintln!(
+                "[falha] Não foi possível inspecionar o diretório de dados: {}",
+                data_dir.display()
+            );
+            return Err(ExitCode::from(1));
+        }
     }
     acquire_workspace_lock(data_dir)
 }
@@ -164,21 +178,38 @@ fn acquire_workspace_lock(data_dir: &Path) -> Result<WorkspaceLock, ExitCode> {
     }
 }
 
-pub(crate) fn warn_if_loose_permissions(path: &Path) {
+pub(crate) fn warn_if_loose_permissions_meta(path: &Path, meta: &fs::Metadata) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::metadata(path) {
-            if (meta.permissions().mode() & 0o077) != 0 {
-                eprintln!(
-                    "[aviso] O arquivo '{}' permite acesso a grupo/outros; recomende chmod 600.",
-                    path.display()
-                );
-            }
+        if (meta.permissions().mode() & 0o077) != 0 {
+            eprintln!(
+                "[aviso] O arquivo '{}' permite acesso a grupo/outros; recomende chmod 600.",
+                path.display()
+            );
         }
     }
     #[cfg(not(unix))]
-    let _ = path;
+    let _ = (path, meta);
+}
+
+fn bytes_to_trimmed_secret_string(mut raw: Vec<u8>, field: &str) -> Result<SecretString, String> {
+    while raw
+        .last()
+        .is_some_and(|byte| matches!(*byte, b'\r' | b'\n'))
+    {
+        if let Some(last) = raw.last_mut() {
+            *last = 0;
+        }
+        raw.pop();
+    }
+    match String::from_utf8(raw) {
+        Ok(text) => Ok(SecretString::new(text)),
+        Err(error) => {
+            let _wipe = SecretBytes::new(error.into_bytes());
+            Err(format!("Conteúdo de {field} não está em UTF-8 válido."))
+        }
+    }
 }
 
 pub(crate) fn read_secret_file_limited(
@@ -199,16 +230,21 @@ pub(crate) fn read_secret_file_limited(
     if meta.len() > max_bytes {
         return Err(format!("O arquivo de {field} excede o limite de tamanho."));
     }
-    warn_if_loose_permissions(path);
-    let mut content = String::new();
-    file.take(max_bytes.saturating_add(1))
-        .read_to_string(&mut content)
-        .map_err(|_| format!("Não foi possível ler o arquivo de {field}."))?;
-    if content.len() as u64 > max_bytes {
+    warn_if_loose_permissions_meta(path, &meta);
+    let mut raw = Vec::new();
+    if file
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut raw)
+        .is_err()
+    {
+        let _wipe = SecretBytes::new(raw);
+        return Err(format!("Não foi possível ler o arquivo de {field}."));
+    }
+    if raw.len() as u64 > max_bytes {
+        let _wipe = SecretBytes::new(raw);
         return Err(format!("O arquivo de {field} excede o limite de tamanho."));
     }
-    let trimmed = content.trim_end_matches(['\r', '\n']).to_string();
-    Ok(SecretString::new(trimmed))
+    bytes_to_trimmed_secret_string(raw, field)
 }
 
 pub(crate) fn read_secret_env(var_name: &str, field: &str) -> Result<SecretString, String> {
@@ -251,30 +287,44 @@ pub(crate) fn read_secret_stdin_limited(
 ) -> Result<SecretString, String> {
     let stdin = io::stdin();
     let is_tty = stdin.is_terminal();
-    let mut line = String::new();
     if is_tty {
         let mut stderr = io::stderr();
         let _ = write!(stderr, "{prompt}");
         let _ = stderr.flush();
         #[cfg(unix)]
         let _guard = EchoGuard::disable_echo();
+        let mut line = String::new();
         let read_result = stdin.read_line(&mut line);
         let _ = writeln!(stderr);
+        let wrapped = SecretString::new(line);
         read_result.map_err(|_| "Falha ao ler segredo da entrada padrão.".to_string())?;
-        if line.len() as u64 > max_bytes {
+        if wrapped.expose_secret().len() as u64 > max_bytes {
             return Err("Conteúdo recebido pela entrada padrão excede o limite.".to_string());
         }
+        let mut raw = wrapped.expose_secret().as_bytes().to_vec();
+        while raw
+            .last()
+            .is_some_and(|byte| matches!(*byte, b'\r' | b'\n'))
+        {
+            if let Some(last) = raw.last_mut() {
+                *last = 0;
+            }
+            raw.pop();
+        }
+        bytes_to_trimmed_secret_string(raw, "entrada padrão")
     } else {
+        let mut raw = Vec::new();
         let mut limited = stdin.take(max_bytes.saturating_add(1));
-        limited
-            .read_to_string(&mut line)
-            .map_err(|_| "Falha ao ler segredo da entrada padrão.".to_string())?;
-        if line.len() as u64 > max_bytes {
+        if limited.read_to_end(&mut raw).is_err() {
+            let _wipe = SecretBytes::new(raw);
+            return Err("Falha ao ler segredo da entrada padrão.".to_string());
+        }
+        if raw.len() as u64 > max_bytes {
+            let _wipe = SecretBytes::new(raw);
             return Err("Conteúdo recebido pela entrada padrão excede o limite.".to_string());
         }
+        bytes_to_trimmed_secret_string(raw, "entrada padrão")
     }
-    let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
-    Ok(SecretString::new(trimmed))
 }
 
 pub(crate) fn resolve_optional_secret(

@@ -8,8 +8,8 @@
 //! `ATRIUM_ENCRYPTION_KEY` quando necessário. Nenhum segredo é aceito em
 //! argumentos da linha de comando nem impresso em stdout/stderr.
 
-use std::fs;
-use std::io::{self, IsTerminal};
+use std::fs::File;
+use std::io::{self, IsTerminal, Read};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -27,8 +27,9 @@ use clap::{Args, Subcommand};
 use serde_json::{json, Value};
 
 use crate::common::{
-    acquire_lock_creating, print_json, read_secret_stdin_limited, require_key,
-    resolve_optional_secret, warn_if_loose_permissions, MAX_QR_INPUT_BYTES, MAX_SECRET_FILE_BYTES,
+    acquire_lock_creating, print_json, read_secret_stdin_limited, reject_data_dir_symlink,
+    require_key, resolve_optional_secret, warn_if_loose_permissions_meta, MAX_QR_INPUT_BYTES,
+    MAX_SECRET_FILE_BYTES,
 };
 use crate::queue;
 
@@ -533,8 +534,11 @@ fn encode_base64(bytes: &[u8]) -> String {
 }
 
 fn read_pfx_base64(path: &Path) -> Result<String, String> {
-    let meta =
-        fs::metadata(path).map_err(|_| "Não foi possível acessar o arquivo PFX.".to_string())?;
+    let file =
+        File::open(path).map_err(|_| "Não foi possível acessar o arquivo PFX.".to_string())?;
+    let meta = file
+        .metadata()
+        .map_err(|_| "Não foi possível inspecionar o arquivo PFX.".to_string())?;
     if !meta.is_file() {
         return Err("O caminho informado para --pfx-file não é um arquivo.".to_string());
     }
@@ -544,8 +548,14 @@ fn read_pfx_base64(path: &Path) -> Result<String, String> {
     if meta.len() > MAX_PFX_FILE_BYTES {
         return Err("O arquivo PFX excede o limite de 1 MiB.".to_string());
     }
-    warn_if_loose_permissions(path);
-    let bytes = fs::read(path).map_err(|_| "Não foi possível ler o arquivo PFX.".to_string())?;
+    warn_if_loose_permissions_meta(path, &meta);
+    let mut bytes = Vec::new();
+    file.take(MAX_PFX_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|_| "Não foi possível ler o arquivo PFX.".to_string())?;
+    if bytes.len() as u64 > MAX_PFX_FILE_BYTES {
+        return Err("O arquivo PFX excede o limite de 1 MiB.".to_string());
+    }
     Ok(encode_base64(&bytes))
 }
 
@@ -555,6 +565,9 @@ fn print_vault_error(prefix: &str, error: &VaultError) {
 
 fn run_list(args: CredentialsListArgs) -> ExitCode {
     let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    if let Err(code) = reject_data_dir_symlink(&data_dir) {
+        return code;
+    }
     let key = match require_key("listar credenciais judiciais") {
         Ok(key) => key,
         Err(code) => return code,
