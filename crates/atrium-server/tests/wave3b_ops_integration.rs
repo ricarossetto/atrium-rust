@@ -2111,3 +2111,473 @@ async fn calculos_lc142_tempo_trabalhista_fator_malformado_e_limites_corpo() {
     .await;
     assert_eq!(restore_413.status, StatusCode::PAYLOAD_TOO_LARGE);
 }
+
+#[tokio::test]
+async fn jobs_dry_run_nao_bloqueia_job_live_do_mesmo_portal() {
+    let (_temp, data_dir, router) = build_real_env();
+    let admin = setup_admin(&router).await;
+
+    // 1. Agenda dryRun: true em DJEN e executa; verifica scheduledAt == createdAt (nunca i64::MAX).
+    let enq_djen_dry = post_json(
+        &router,
+        "/api/judicial/jobs",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({
+            "portal": "djen",
+            "oabNumber": "111222",
+            "oabUf": "RS",
+            "dryRun": true,
+        }),
+    )
+    .await;
+    assert_eq!(
+        enq_djen_dry.status,
+        StatusCode::CREATED,
+        "{}",
+        enq_djen_dry.text()
+    );
+    let djen_dry_job = &enq_djen_dry.json()["job"];
+    let djen_dry_id = djen_dry_job["id"]
+        .as_str()
+        .expect("djen_dry_id")
+        .to_string();
+    assert_eq!(djen_dry_job["scheduledAt"], djen_dry_job["createdAt"]);
+    assert_eq!(djen_dry_job["dryRun"], true);
+
+    let run_djen_dry = post_json(
+        &router,
+        &format!("/api/judicial/jobs/{djen_dry_id}/run"),
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(
+        run_djen_dry.status,
+        StatusCode::OK,
+        "{}",
+        run_djen_dry.text()
+    );
+    assert_eq!(run_djen_dry.json()["job"]["status"], "pending");
+    assert_eq!(run_djen_dry.json()["job"]["attempts"], 0);
+    assert_eq!(run_djen_dry.json()["report"]["queueMutated"], false);
+
+    // Fail-closed: tentar forçar dryRun: false em job criado como dryRun retorna 409.
+    let force_live = post_json(
+        &router,
+        &format!("/api/judicial/jobs/{djen_dry_id}/run"),
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({ "dryRun": false }),
+    )
+    .await;
+    assert_eq!(force_live.status, StatusCode::CONFLICT);
+    assert_eq!(force_live.json()["code"], "JOB_NOT_CLAIMABLE");
+
+    // 2. Agenda job live (sem termos -> zero rede) no mesmo portal DJEN e executa com `{}`.
+    let enq_djen_live = post_json(
+        &router,
+        "/api/judicial/jobs",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({
+            "portal": "djen",
+            "dryRun": false,
+        }),
+    )
+    .await;
+    assert_eq!(enq_djen_live.status, StatusCode::CREATED);
+    let djen_live_id = enq_djen_live.json()["job"]["id"]
+        .as_str()
+        .expect("djen_live_id")
+        .to_string();
+
+    let run_djen_live = post_json(
+        &router,
+        &format!("/api/judicial/jobs/{djen_live_id}/run"),
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(
+        run_djen_live.status,
+        StatusCode::OK,
+        "job dryRun não pode travar job live em DJEN: {}",
+        run_djen_live.text()
+    );
+    assert_eq!(run_djen_live.json()["job"]["status"], "completed");
+    assert_eq!(run_djen_live.json()["job"]["attempts"], 1);
+    assert_eq!(run_djen_live.json()["report"]["queueMutated"], true);
+
+    // 3. Mesmo cenário entre `tjrs` (dryRun: true) e `eproc` (live), que compartilham CollectorPortal::Eproc.
+    let enq_tjrs_dry = post_json(
+        &router,
+        "/api/judicial/jobs",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({
+            "portal": "tjrs",
+            "oabNumber": "333444",
+            "oabUf": "RS",
+            "dryRun": true,
+        }),
+    )
+    .await;
+    assert_eq!(enq_tjrs_dry.status, StatusCode::CREATED);
+    let tjrs_dry_id = enq_tjrs_dry.json()["job"]["id"]
+        .as_str()
+        .expect("tjrs_dry_id")
+        .to_string();
+    assert_eq!(
+        enq_tjrs_dry.json()["job"]["scheduledAt"],
+        enq_tjrs_dry.json()["job"]["createdAt"]
+    );
+    let run_tjrs_dry = post_json(
+        &router,
+        &format!("/api/judicial/jobs/{tjrs_dry_id}/run"),
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(run_tjrs_dry.status, StatusCode::OK);
+
+    let enq_eproc_live = post_json(
+        &router,
+        "/api/judicial/jobs",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({
+            "portal": "eproc",
+            "dryRun": false,
+        }),
+    )
+    .await;
+    assert_eq!(enq_eproc_live.status, StatusCode::CREATED);
+    let eproc_live_id = enq_eproc_live.json()["job"]["id"]
+        .as_str()
+        .expect("eproc_live_id")
+        .to_string();
+
+    let run_eproc_live = post_json(
+        &router,
+        &format!("/api/judicial/jobs/{eproc_live_id}/run"),
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(
+        run_eproc_live.status,
+        StatusCode::OK,
+        "job dryRun em tjrs não pode travar job live em eproc: {}",
+        run_eproc_live.text()
+    );
+    assert_eq!(run_eproc_live.json()["job"]["attempts"], 1);
+    assert_eq!(run_eproc_live.json()["job"]["lastError"], "auth_required");
+
+    // 4. Jobs dryRun permanecem intactos e listagem mantém ordem coerente por createdAt.
+    let key = EncryptionKey::from_base64(TEST_ENCRYPTION_KEY).expect("key");
+    let queue_store = CollectorQueueStore::for_workspace(&data_dir, "ws-default", key).expect("q");
+    for dry_id in [&djen_dry_id, &tjrs_dry_id] {
+        let dry = queue_store
+            .list_jobs(None, None)
+            .expect("list")
+            .into_iter()
+            .find(|j| &j.job_id == dry_id)
+            .expect("dry job");
+        assert_eq!(dry.attempts, 0);
+        assert_eq!(dry.next_attempt_at_ms, i64::MAX);
+    }
+
+    let list_resp = get(&router, "/api/judicial/jobs", Some(&admin.cookie)).await;
+    assert_eq!(list_resp.status, StatusCode::OK);
+    let jobs = list_resp.json()["jobs"].as_array().expect("jobs").clone();
+    assert_eq!(jobs.len(), 4);
+    for pair in jobs.windows(2) {
+        let left = pair[0]["createdAt"].as_str().unwrap_or("");
+        let right = pair[1]["createdAt"].as_str().unwrap_or("");
+        assert!(
+            left >= right,
+            "ordem fora de createdAt DESC: {left} < {right}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn privacidade_cascata_cobre_termos_monitorados_privados_e_cross_workspace() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    fs::create_dir_all(&data_dir).expect("data_dir");
+    let static_dir = temp.path().join("ui");
+    let router = build_router(test_config(&data_dir, &static_dir)).expect("build_router");
+
+    let admin = setup_admin(&router).await;
+    let _ = invite_and_login_user_with_office_role(
+        &router,
+        &admin,
+        "mgr2@example.test",
+        "mgr2",
+        "admin",
+        Some("office_manager"),
+    )
+    .await;
+    let (collab_id, _) = invite_and_login_user(
+        &router,
+        &admin,
+        "termowner@example.test",
+        "termowner",
+        "collaborator",
+    )
+    .await;
+
+    let key = EncryptionKey::from_base64(TEST_ENCRYPTION_KEY).expect("key");
+    let repo = StorageStateRepository::new(
+        &data_dir,
+        key,
+        test_config(&data_dir, &static_dir).version,
+        Default::default(),
+    )
+    .expect("repo");
+    repo.save(
+        None,
+        json!({
+            "schemaVersion": 12,
+            "dataVersion": 12,
+            "terms": [
+                {
+                    "id": "term-priv-collab",
+                    "name": "Termo Particular",
+                    "scope": "private",
+                    "privateOwnerUserId": collab_id,
+                    "ownerUserId": collab_id
+                },
+                {
+                    "id": "term-sup",
+                    "name": "Termo Suprimido",
+                    "scope": "office",
+                    "captureSuppressed": true
+                }
+            ],
+            "processes": [
+                {
+                    "id": "proc-term-priv",
+                    "title": "Processo Vinculado a Termo Privado",
+                    "number": "5004444-44.2024.4.04.7100",
+                    "scope": "office",
+                    "responsibleUserIds": [collab_id],
+                    "monitoredTermIds": ["term-priv-collab"]
+                },
+                {
+                    "id": "proc-cross-ws",
+                    "title": "Processo de Outro Workspace",
+                    "number": "5003333-33.2024.4.04.7100",
+                    "scope": "office",
+                    "workspaceId": "ws-outro"
+                }
+            ],
+            "publications": [
+                {
+                    "id": "pub-term-priv",
+                    "title": "PubTermoPrivadoUnica",
+                    "processId": "proc-term-priv",
+                    "monitoredTermIds": ["term-priv-collab"]
+                },
+                {
+                    "id": "pub-term-priv-only",
+                    "title": "PubTermoPrivadoIsolado",
+                    "monitoredTermIds": ["term-priv-collab"]
+                },
+                {
+                    "id": "pub-term-sup",
+                    "title": "PubTermoSuprimidoUnica",
+                    "monitoredTermIds": ["term-sup"]
+                }
+            ],
+            "contacts": [],
+            "tasks": [],
+            "intimations": [],
+            "agenda": [],
+            "calculations": []
+        }),
+    )
+    .expect("save state");
+
+    // Seed de comunicações para proc-term-priv e proc-cross-ws.
+    let comms_store = CommunicationsStore::for_workspace(
+        &data_dir,
+        "ws-default",
+        EncryptionKey::from_base64(TEST_ENCRYPTION_KEY).expect("key"),
+    )
+    .expect("comms");
+    comms_store
+        .upsert_batch(
+            &[
+                NewCommunication {
+                    source: CommunicationSource::Djen,
+                    external_id: Some("ext-term-priv".to_string()),
+                    process_number: Some("5004444-44.2024.4.04.7100".to_string()),
+                    organ: Some("TRF4".to_string()),
+                    published_at: Some("2024-12-01T10:00:00Z".to_string()),
+                    summary: "ComunicacaoTermoPrivado".to_string(),
+                    body: None,
+                    deadline_ref: None,
+                },
+                NewCommunication {
+                    source: CommunicationSource::Djen,
+                    external_id: Some("ext-cross-ws".to_string()),
+                    process_number: Some("5003333-33.2024.4.04.7100".to_string()),
+                    organ: Some("TJRS".to_string()),
+                    published_at: Some("2024-12-01T11:00:00Z".to_string()),
+                    summary: "ComunicacaoCrossWorkspace".to_string(),
+                    body: None,
+                    deadline_ref: None,
+                },
+            ],
+            1_767_225_600_000,
+        )
+        .expect("upsert comms");
+
+    // Seed de documento vinculado a proc-cross-ws diretamente no DocumentsStore.
+    let docs_store = atrium_storage::DocumentsStore::for_workspace(
+        &data_dir,
+        "ws-default",
+        EncryptionKey::from_base64(TEST_ENCRYPTION_KEY).expect("key"),
+    )
+    .expect("docs");
+    docs_store
+        .put(
+            atrium_storage::PutDocumentInput {
+                id: "doc-cross-ws-0001",
+                process_id: Some("proc-cross-ws"),
+                title: "doc-cross-ws.pdf",
+                mime_type: "application/pdf",
+                visibility_scope: atrium_storage::VisibilityScope::Workspace,
+                owner_user_id: Some(&collab_id),
+                bytes: b"cross-ws",
+            },
+            1_767_225_600_000,
+        )
+        .expect("put cross-ws doc");
+
+    let router = enable_enforced_and_set_roles(&data_dir, &static_dir, &[]);
+    let admin = login_user(&router, USERNAME, PASSWORD).await;
+    let manager = login_user(&router, "mgr2", COLLAB_PASSWORD).await;
+    let collab = login_user(&router, "termowner", COLLAB_PASSWORD).await;
+
+    // Owner sobe doc ligado ao processo com termo privado próprio.
+    let term_doc = post_json(
+        &router,
+        "/api/documents",
+        Some(&collab.cookie),
+        Some(&collab.csrf),
+        &json!({
+            "name": "doc-termo-priv.pdf",
+            "mimeType": "application/pdf",
+            "contentBase64": STANDARD.encode(b"termo-priv"),
+            "processId": "proc-term-priv",
+        }),
+    )
+    .await;
+    assert_eq!(term_doc.status, StatusCode::CREATED, "{}", term_doc.text());
+    let term_doc_id = term_doc.json()["document"]["id"]
+        .as_str()
+        .expect("term_doc_id")
+        .to_string();
+
+    // Nem admin nem office_manager veem publications/docs/comms ocultos por termo privado ou cross-ws.
+    for (label, session) in [("admin", &admin), ("manager", &manager)] {
+        assert_eq!(
+            get(
+                &router,
+                "/api/search?q=PubTermoPrivadoUnica",
+                Some(&session.cookie)
+            )
+            .await
+            .json()["total"],
+            0,
+            "{label} viu publication legada de termo privado"
+        );
+        assert_eq!(
+            get(
+                &router,
+                "/api/search?q=PubTermoPrivadoIsolado",
+                Some(&session.cookie)
+            )
+            .await
+            .json()["total"],
+            0,
+            "{label} viu publication legada isolada de termo privado"
+        );
+        assert_eq!(
+            get(
+                &router,
+                "/api/search?q=PubTermoSuprimidoUnica",
+                Some(&session.cookie)
+            )
+            .await
+            .json()["total"],
+            0,
+            "{label} viu publication legada de termo suprimido"
+        );
+        let docs_text = get(&router, "/api/documents?limit=20", Some(&session.cookie))
+            .await
+            .text();
+        assert!(
+            !docs_text.contains(&term_doc_id),
+            "{label} viu doc vinculado a processo de termo privado"
+        );
+        assert!(
+            !docs_text.contains("doc-cross-ws-0001"),
+            "{label} viu doc vinculado a processo cross-workspace"
+        );
+        let comms_text = get(
+            &router,
+            "/api/communications?limit=20",
+            Some(&session.cookie),
+        )
+        .await
+        .text();
+        assert!(
+            !comms_text.contains("ComunicacaoTermoPrivado"),
+            "{label} viu comunicação de processo com termo privado"
+        );
+        assert!(
+            !comms_text.contains("ComunicacaoCrossWorkspace"),
+            "{label} viu comunicação de processo cross-workspace"
+        );
+    }
+
+    // Dono do termo privado vê sua publication e sua comunicação, mas não vê termo suprimido nem cross-ws.
+    assert_eq!(
+        get(
+            &router,
+            "/api/search?q=PubTermoPrivadoUnica",
+            Some(&collab.cookie)
+        )
+        .await
+        .json()["total"],
+        1
+    );
+    assert_eq!(
+        get(
+            &router,
+            "/api/search?q=PubTermoSuprimidoUnica",
+            Some(&collab.cookie)
+        )
+        .await
+        .json()["total"],
+        0
+    );
+    let collab_comms = get(
+        &router,
+        "/api/communications?limit=20",
+        Some(&collab.cookie),
+    )
+    .await
+    .text();
+    assert!(collab_comms.contains("ComunicacaoTermoPrivado"));
+    assert!(!collab_comms.contains("ComunicacaoCrossWorkspace"));
+}

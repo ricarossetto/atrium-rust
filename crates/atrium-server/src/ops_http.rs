@@ -82,6 +82,10 @@ const MAX_BACKUP_NAME_LEN: usize = 255;
 const MAX_DOCUMENT_NAME_CHARS: usize = 240;
 /// Comprimento máximo do identificador de job de coleta.
 const MAX_JOB_ID_CHARS: usize = 128;
+/// Sentinela de agendamento para jobs `dryRun: true`: mantém
+/// `next_attempt_at_ms > now_ms` para evitar head-of-line deadlock sobre jobs
+/// live do mesmo portal e impedir disparo ao vivo por override acidental.
+const DRY_RUN_DEFERRED_MS: i64 = i64::MAX;
 /// Escopo de step-up exigido para restaurar backups.
 pub const BACKUP_RESTORE_STEP_UP_SCOPE: &str = "backup:restore";
 
@@ -377,6 +381,77 @@ fn process_is_hidden_private_for(process: &Value, principal: &PrincipalContext) 
     }
 }
 
+fn build_terms_index(raw_state: Option<&Value>) -> HashMap<String, &Value> {
+    let mut index = HashMap::new();
+    let Some(terms) = raw_state
+        .and_then(|s| s.get("terms"))
+        .and_then(Value::as_array)
+    else {
+        return index;
+    };
+    for term in terms {
+        for key in ["id", "externalId"] {
+            if let Some(id) = term
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                index.insert(id.to_ascii_lowercase(), term);
+            }
+        }
+    }
+    index
+}
+
+fn process_is_hidden_by_terms(
+    process: &Value,
+    principal: &PrincipalContext,
+    terms_by_id: &HashMap<String, &Value>,
+) -> bool {
+    let Some(ids) = process.get("monitoredTermIds").and_then(Value::as_array) else {
+        return false;
+    };
+    let mut saw_office = false;
+    let mut saw_suppressed = false;
+    let mut saw_cross_ws = false;
+    let mut saw_private_other = false;
+    let mut saw_private_self = false;
+
+    for raw in ids {
+        let Some(id) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(term) = terms_by_id.get(&id.to_ascii_lowercase()).copied() else {
+            continue;
+        };
+        if is_suppressed_value(term) {
+            saw_suppressed = true;
+            continue;
+        }
+        if !principal.workspace_allows(term) {
+            saw_cross_ws = true;
+            continue;
+        }
+        let scope = term.get("scope").and_then(Value::as_str);
+        let private_owner = term.get("privateOwnerUserId").and_then(Value::as_str);
+        let owner = term.get("ownerUserId").and_then(Value::as_str);
+        if is_private_scope(scope, private_owner, owner) {
+            if process_is_hidden_private_for(term, principal) {
+                saw_private_other = true;
+            } else {
+                saw_private_self = true;
+            }
+        } else {
+            saw_office = true;
+        }
+    }
+    if saw_office {
+        return false;
+    }
+    saw_suppressed || saw_cross_ws || (saw_private_other && !saw_private_self)
+}
+
 fn collect_process_access_sets(
     raw_state: Option<&Value>,
     projected_state: &Value,
@@ -388,12 +463,17 @@ fn collect_process_access_sets(
             record_process_identifiers(process, &mut sets.visible_ids, &mut sets.visible_digits);
         }
     }
+    let terms_by_id = build_terms_index(raw_state);
     if let Some(raw_processes) = raw_state
         .and_then(|s| s.get("processes"))
         .and_then(Value::as_array)
     {
         for process in raw_processes {
-            if is_suppressed_value(process) || process_is_hidden_private_for(process, principal) {
+            if is_suppressed_value(process)
+                || !principal.workspace_allows(process)
+                || process_is_hidden_private_for(process, principal)
+                || process_is_hidden_by_terms(process, principal, &terms_by_id)
+            {
                 record_process_identifiers(
                     process,
                     &mut sets.hidden_private_ids,
@@ -781,7 +861,7 @@ fn project_legacy_publications(
     }
     let mut synthetic = serde_json::Map::new();
     synthetic.insert("intimations".to_string(), Value::Array(legacy_pubs.clone()));
-    for ctx_key in ["processes", "contacts", "monitoredTerms"] {
+    for ctx_key in ["processes", "contacts", "terms", "monitoredTerms"] {
         if let Some(val) = raw_obj.get(ctx_key) {
             synthetic.insert(ctx_key.to_string(), val.clone());
         }
@@ -1235,9 +1315,14 @@ fn job_to_json(job: &CollectorJob) -> Value {
     obj.insert("workspaceId".to_string(), json!(job.workspace_id));
     obj.insert("attempts".to_string(), json!(job.attempts));
     obj.insert("maxAttempts".to_string(), json!(job.max_attempts));
+    let scheduled_at_ms = if parsed.dry_run {
+        job.created_at_ms
+    } else {
+        job.next_attempt_at_ms
+    };
     obj.insert(
         "scheduledAt".to_string(),
-        json!(format_iso8601_ms(job.next_attempt_at_ms)),
+        json!(format_iso8601_ms(scheduled_at_ms)),
     );
     obj.insert(
         "createdAt".to_string(),
@@ -1381,9 +1466,15 @@ pub(crate) async fn list_judicial_jobs(
     let jobs = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, ApiError> {
         let store = CollectorQueueStore::for_workspace(&data_dir, &workspace_id, key)
             .map_err(|err| map_store_error(err, "INVALID_QUEUE"))?;
-        let items = store
+        let mut items = store
             .list_jobs(None, None)
             .map_err(|err| map_store_error(err, "INVALID_QUEUE"))?;
+        items.sort_by(|left, right| {
+            right
+                .created_at_ms
+                .cmp(&left.created_at_ms)
+                .then_with(|| right.job_id.cmp(&left.job_id))
+        });
         Ok(items.iter().map(job_to_json).collect())
     })
     .await
@@ -1437,6 +1528,9 @@ pub(crate) async fn enqueue_judicial_job(
             .map_err(|err| map_store_error(err, "INVALID_QUEUE"))?;
         let mut req = EnqueueJobRequest::for_portal(portal);
         req.term_id = term_id;
+        if dry_run {
+            req.run_at_ms = Some(DRY_RUN_DEFERRED_MS);
+        }
         let job = store
             .enqueue_job(&req, now_ms)
             .map_err(|err| map_store_error(err, "INVALID_JOB"))?;

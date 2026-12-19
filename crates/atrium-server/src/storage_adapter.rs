@@ -143,7 +143,9 @@ impl StateRepository for StorageStateRepository {
 
     fn list_backups(&self) -> Result<Vec<BackupEntryDto>, BackupError> {
         const MAX_LISTED_BACKUPS: usize = 500;
-        let files = self.store.list_backups().map_err(map_backup_error)?;
+        let mut files = self.store.list_backups().map_err(map_backup_error)?;
+        // Ordena decrescente por nome antes de truncar para preservar os mais recentes (I-R2-02).
+        files.sort_by(|left, right| right.file_name.cmp(&left.file_name));
         let backups_dir = self.store.paths().backups_dir();
         let mut entries: Vec<BackupEntryDto> = files
             .into_iter()
@@ -230,12 +232,9 @@ fn map_backup_error(error: StorageError) -> BackupError {
 fn extract_backup_created_at(path: &Path, file_name: &str) -> String {
     const HEAD_LIMIT_BYTES: u64 = 512;
     if let Ok(file) = File::open(path) {
-        let mut head = String::new();
-        if file
-            .take(HEAD_LIMIT_BYTES)
-            .read_to_string(&mut head)
-            .is_ok()
-        {
+        let mut buf = Vec::with_capacity(HEAD_LIMIT_BYTES as usize);
+        if file.take(HEAD_LIMIT_BYTES).read_to_end(&mut buf).is_ok() {
+            let head = String::from_utf8_lossy(&buf);
             if let Some(ts) = parse_json_string_field(&head, "createdAt") {
                 return ts;
             }
@@ -288,4 +287,68 @@ fn parse_backup_slug_timestamp(file_name: &str) -> Option<String> {
         return None;
     }
     Some(format!("{date}T{hh}:{mm}:{ss}.{ms}Z"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_backup_created_at_tolera_corte_utf8_multibyte() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_name = "atrium-backup-2026-01-01T00-00-00-000Z.atrium-backup";
+        let path = dir.path().join(file_name);
+        let prefix = r#"{"createdAt":"2026-12-19T05:00:00.123Z","createdBy":""#;
+        let pad_len = 511 - prefix.len();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(prefix.as_bytes());
+        raw.extend(std::iter::repeat_n(b'a', pad_len));
+        // Caractere UTF-8 de 2 bytes ("é") cruzando exatamente o byte 512.
+        raw.extend_from_slice("é".as_bytes());
+        raw.extend_from_slice(br#"","payload":"..."}"#);
+        fs::write(&path, &raw).expect("write backup fixture");
+
+        assert_eq!(
+            extract_backup_created_at(&path, file_name),
+            "2026-12-19T05:00:00.123Z"
+        );
+    }
+
+    #[test]
+    fn list_backups_ordena_decrescente_antes_de_truncar_em_500() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let key = atrium_security::EncryptionKey::from_bytes([7u8; 32]);
+        let repo = StorageStateRepository::new(
+            dir.path(),
+            key,
+            "0.1.0-test".to_string(),
+            StorageLimits::default(),
+        )
+        .expect("repo");
+        repo.init().expect("init");
+        let backups_dir = repo.store.paths().backups_dir();
+        fs::create_dir_all(&backups_dir).expect("create backups_dir");
+
+        for i in 0..505usize {
+            let day = 1 + (i % 28);
+            let hh = (i / 28) % 24;
+            let name = format!("atrium-backup-2026-01-{day:02}T{hh:02}-00-{i:03}Z.atrium-backup");
+            let file_name = format!("atrium-backup-seq-{i:04}.atrium-backup");
+            let created_at = format!("2026-01-{day:02}T{hh:02}:00:{:02}.000Z", i % 60);
+            let body = format!(r#"{{"createdAt":"{created_at}","tag":"{name}"}}"#);
+            fs::write(backups_dir.join(file_name), body).expect("write backup");
+        }
+
+        let listed = repo.list_backups().expect("list_backups");
+        assert_eq!(listed.len(), 500);
+        assert!(listed
+            .iter()
+            .any(|b| b.name == "atrium-backup-seq-0504.atrium-backup"));
+        assert!(!listed
+            .iter()
+            .any(|b| b.name == "atrium-backup-seq-0000.atrium-backup"));
+        assert!(!listed
+            .iter()
+            .any(|b| b.name == "atrium-backup-seq-0004.atrium-backup"));
+    }
 }
