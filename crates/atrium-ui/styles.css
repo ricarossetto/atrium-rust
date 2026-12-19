@@ -1952,6 +1952,70 @@ h3 {
   border-radius: var(--v2-radius-md);
 }
 
+.section-divider {
+  margin: var(--v2-space-4) 0;
+  border: 0;
+  border-top: 1px solid var(--v2-color-border-subtle);
+}
+
+.inline-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--v2-space-2);
+  align-items: center;
+}
+
+.inline-controls select {
+  min-height: 34px;
+  padding: 4px 8px;
+  color: var(--v2-color-foreground);
+  background: var(--v2-color-surface);
+  border: 1px solid var(--v2-color-border);
+  border-radius: var(--v2-radius-sm);
+}
+
+.qr-paste-zone {
+  margin-top: var(--v2-space-2);
+  padding: var(--v2-space-3);
+  color: var(--v2-color-foreground-secondary);
+  background: var(--v2-color-surface-secondary);
+  border: 1px dashed var(--v2-color-border-strong);
+  border-radius: var(--v2-radius-md);
+  font-size: 12px;
+  line-height: 1.45;
+  cursor: text;
+}
+
+.qr-paste-zone:focus-visible {
+  outline: 2px solid var(--v2-color-focus);
+  outline-offset: 2px;
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: var(--v2-z-overlay);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--v2-space-4);
+  background: var(--v2-color-scrim);
+}
+
+.modal-dialog {
+  width: min(640px, 100%);
+  max-height: calc(100vh - 32px);
+  overflow-y: auto;
+  background: var(--v2-color-surface-elevated);
+  border: 1px solid var(--v2-color-border-strong);
+  box-shadow: var(--v2-shadow-elevated);
+}
+
+.cnis-form .form-grid,
+.calc-run-form .form-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
 .saved-calc-list {
   display: grid;
   gap: var(--v2-space-2);
@@ -2305,8 +2369,15 @@ h3 {
 
   .credential-form .form-grid,
   .diagnose-form .form-grid,
-  .diagnose-result dl {
+  .diagnose-result dl,
+  .cnis-form .form-grid,
+  .calc-run-form .form-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  .inline-controls select {
+    min-height: 44px;
+    width: 100%;
   }
 
   .banner {

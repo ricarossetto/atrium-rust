@@ -8,7 +8,8 @@
 //! Contratos cobertos:
 //! - `GET /api/health` (saúde operacional);
 //! - `GET /api/auth/status`, `POST /api/auth/setup|setup/verify|login|logout`,
-//!   `POST /api/auth/trusted-device/revoke` e
+//!   `POST /api/auth/trusted-device/revoke`, `POST /api/auth/mfa/enroll|verify|disable|rotate`,
+//!   `POST /api/auth/step-up`, `POST /api/auth/password/change` e
 //!   `POST /api/auth/password/forgot|reset` (contrato documentado no README;
 //!   rota ausente no servidor é exibida como 404 honesto). O setup real do
 //!   `atrium-server` é em duas etapas: `/api/auth/setup` devolve o desafio
@@ -16,6 +17,12 @@
 //!   `/api/auth/setup/verify` conclui com `{setupToken, code}` ou
 //!   `{setupToken, skipMfa:true}`; respostas legadas já autenticadas também
 //!   são aceitas;
+//! - administração de contas e convites (`GET /api/admin/users`,
+//!   `GET|POST /api/admin/invites`, `DELETE /api/admin/invites/{id}`,
+//!   `POST /api/admin/users/{id}/status|role`,
+//!   `POST /api/admin/ownership/transfer`), backups (`GET|POST /api/system/backups`,
+//!   `POST /api/system/backups/restore`) e cálculos CNIS/servidor
+//!   (`POST /api/calculations/cnis/import`, `POST /api/calculations/run`);
 //! - `GET|POST /api/state` (envelope `{revision, state}` ou estado direto,
 //!   schema 12, concorrência otimista por `If-Match`/ETag + `expectedRevision`
 //!   + `X-CSRF-Token`);
@@ -57,6 +64,68 @@ pub const AUTH_TRUSTED_DEVICE_REVOKE_PATH: &str = "/api/auth/trusted-device/revo
 pub const AUTH_FORGOT_PATH: &str = "/api/auth/password/forgot";
 /// Conclusão da redefinição de senha (quando o servidor oferecer).
 pub const AUTH_RESET_PATH: &str = "/api/auth/password/reset";
+/// Início da ativação de MFA da conta autenticada.
+pub const AUTH_MFA_ENROLL_PATH: &str = "/api/auth/mfa/enroll";
+/// Confirmação da ativação de MFA da conta autenticada.
+pub const AUTH_MFA_VERIFY_PATH: &str = "/api/auth/mfa/verify";
+/// Desativação do MFA da conta autenticada.
+pub const AUTH_MFA_DISABLE_PATH: &str = "/api/auth/mfa/disable";
+/// Rotação do MFA / regeneração de códigos de recuperação (exige `X-Step-Up-Token`).
+pub const AUTH_MFA_ROTATE_PATH: &str = "/api/auth/mfa/rotate";
+/// Reautenticação pontual (`step-up`) por escopo.
+pub const AUTH_STEP_UP_PATH: &str = "/api/auth/step-up";
+/// Troca autenticada de senha.
+pub const AUTH_PASSWORD_CHANGE_PATH: &str = "/api/auth/password/change";
+/// Listagem administrativa de usuários.
+pub const ADMIN_USERS_PATH: &str = "/api/admin/users";
+/// Listagem e emissão administrativa de convites.
+pub const ADMIN_INVITES_PATH: &str = "/api/admin/invites";
+/// Transferência de titularidade do escritório (exige `X-Step-Up-Token`).
+pub const ADMIN_OWNERSHIP_TRANSFER_PATH: &str = "/api/admin/ownership/transfer";
+/// Listagem e criação de backups do sistema (admin).
+pub const SYSTEM_BACKUPS_PATH: &str = "/api/system/backups";
+/// Restauração de backup (admin + `X-Step-Up-Token`).
+pub const SYSTEM_BACKUPS_RESTORE_PATH: &str = "/api/system/backups/restore";
+/// Importação de extrato CNIS (XLSX/PDF/CSV/texto) no backend.
+pub const CALCULATIONS_CNIS_IMPORT_PATH: &str = "/api/calculations/cnis/import";
+/// Execução de cálculo estruturado no backend.
+pub const CALCULATIONS_RUN_PATH: &str = "/api/calculations/run";
+/// Limite de tamanho do arquivo CNIS enviado em memória (10 MiB).
+pub const MAX_CNIS_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
+/// Limite de tamanho da imagem de QR code TOTP lida localmente (5 MiB).
+pub const MAX_QR_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+/// Escopos aceitos pelo contrato de step-up (`atrium-security::StepUpScope`).
+pub const STEP_UP_SCOPES: &[&str] = &[
+    "vault:write",
+    "account:mfa",
+    "account:password",
+    "office:ownership",
+    "backup:restore",
+];
+/// Status aceitos para atualização administrativa de usuários.
+pub const ADMIN_USER_STATUSES: &[&str] = &["active", "suspended", "inactive"];
+/// Papéis atribuíveis via convite ou alteração de papel (titularidade usa rota própria).
+pub const ADMIN_ASSIGNABLE_ROLES: &[&str] = &[
+    "admin",
+    "office_manager",
+    "partner",
+    "associate",
+    "contractor",
+    "paralegal",
+    "intern",
+    "finance",
+    "operations",
+    "secretary",
+    "collaborator",
+];
+/// Tipos de cálculo aceitos pelo formulário de execução no servidor.
+pub const CALCULATION_KINDS: &[&str] = &[
+    "cnis",
+    "previdenciario",
+    "tempo_contribuicao",
+    "civel",
+    "trabalhista",
+];
 /// Cofre de credenciais judiciais.
 pub const JUDICIAL_CREDENTIALS_PATH: &str = "/api/judicial/credentials";
 /// Diagnóstico somente leitura dos coletores judiciais.
@@ -169,6 +238,8 @@ pub struct AuthUser {
     pub is_principal: bool,
     #[serde(default, deserialize_with = "de_lenient_vec")]
     pub permissions: Vec<String>,
+    #[serde(default, deserialize_with = "de_opt_bool")]
+    pub mfa_enabled: Option<bool>,
 }
 
 impl AuthUser {
@@ -3148,6 +3219,1412 @@ pub fn sanitize_qr_data_url(value: &str) -> Option<String> {
         return None;
     }
     Some(trimmed.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Conta, MFA, Step-Up, Troca de Senha, Admin, Backups, CNIS e QR TOTP
+// ---------------------------------------------------------------------------
+
+/// Rótulo em português para um escopo de step-up.
+pub fn step_up_scope_label(scope: &str) -> &'static str {
+    match scope.trim() {
+        "vault:write" => "Cofre judicial (vault:write)",
+        "account:mfa" => "MFA da conta (account:mfa)",
+        "account:password" => "Senha da conta (account:password)",
+        "office:ownership" => "Transferência de titularidade (office:ownership)",
+        "backup:restore" => "Restauração de backup (backup:restore)",
+        _ => "Escopo personalizado",
+    }
+}
+
+/// Rótulo em português para um papel administrativo/de escritório.
+pub fn role_display_label(role: &str) -> String {
+    let label = match role.trim().to_ascii_lowercase().as_str() {
+        "master_admin" => "Administrador principal",
+        "admin" => "Administrador",
+        "office_principal" => "Titular do escritório",
+        "office_manager" => "Gestor do escritório",
+        "partner" => "Sócio(a)",
+        "associate" => "Advogado(a)",
+        "contractor" => "Contratado(a)",
+        "paralegal" => "Paralegal",
+        "intern" => "Estagiário(a)",
+        "finance" => "Financeiro",
+        "operations" => "Operações",
+        "secretary" => "Secretaria",
+        "collaborator" => "Colaborador(a)",
+        _ => "",
+    };
+    if label.is_empty() {
+        let trimmed = role.trim();
+        if trimmed.is_empty() {
+            "não informado".to_string()
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        label.to_string()
+    }
+}
+
+/// Rótulo em português para o status de usuário administrativo.
+pub fn user_status_label(status: &str) -> String {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "active" | "ativo" => "Ativo".to_string(),
+        "suspended" | "suspenso" => "Suspenso".to_string(),
+        "inactive" | "inativo" => "Inativo".to_string(),
+        "disabled" | "desativado" => "Desativado".to_string(),
+        "pending_approval" | "pendente" => "Pendente de aprovação".to_string(),
+        "" => "Desconhecido".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Rótulo em português para o status de convite.
+pub fn invite_status_label(status: &str) -> String {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "pending" | "pendente" => "Pendente".to_string(),
+        "accepted" | "aceito" => "Aceito".to_string(),
+        "revoked" | "revogado" => "Revogado".to_string(),
+        "expired" | "expirado" => "Expirado".to_string(),
+        "" => "Pendente".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Converte campo de data/hora JSON (ISO string ou ms Unix) em texto seguro.
+fn format_json_datetime(value: Option<&Value>) -> String {
+    match value {
+        Some(Value::String(text)) => text.trim().to_string(),
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .or_else(|| number.as_f64().filter(|n| *n >= 0.0).map(|n| n as u64))
+            .map(format_timestamp_ms_utc)
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+fn redacted_opt(value: &Option<String>) -> &'static str {
+    match value {
+        Some(text) if !text.is_empty() => "[redigido]",
+        Some(_) => "[vazio]",
+        None => "None",
+    }
+}
+
+fn redacted_str(value: &str) -> &'static str {
+    if value.is_empty() {
+        "[vazio]"
+    } else {
+        "[redigido]"
+    }
+}
+
+fn parse_json_object<'a>(
+    value: &'a Value,
+    context: &str,
+) -> Result<&'a serde_json::Map<String, Value>, ApiError> {
+    value
+        .as_object()
+        .ok_or_else(|| ApiError::Unavailable(format!("{context} não é um objeto JSON.")))
+}
+
+fn ensure_ok_flag(object: &serde_json::Map<String, Value>, fallback: &str) -> Result<(), ApiError> {
+    if object.get("ok").and_then(Value::as_bool) == Some(false) {
+        let message = first_json_string(object, &["message", "error", "detail"])
+            .unwrap_or_else(|| fallback.to_string());
+        return Err(ApiError::Server(200, message));
+    }
+    Ok(())
+}
+
+// ----- MFA da conta -----
+
+/// Desafio devolvido por `POST /api/auth/mfa/enroll` (ou início de rotação).
+/// `Debug` redige `enroll_token`, `manual_secret`, `otpauth_url` e `qr_data_url`.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct MfaEnrollChallenge {
+    pub enroll_token: String,
+    pub manual_secret: String,
+    pub otpauth_url: String,
+    pub expires_at_ms: Option<u64>,
+    pub qr_data_url: Option<String>,
+    pub is_rotation: bool,
+}
+
+impl MfaEnrollChallenge {
+    pub fn is_expired(&self, now_ms: u64) -> bool {
+        self.expires_at_ms
+            .is_some_and(|expires_at_ms| now_ms >= expires_at_ms)
+    }
+
+    pub fn expires_label(&self) -> Option<String> {
+        self.expires_at_ms.map(|ms| {
+            format!(
+                "Validade do desafio: {} (UTC).",
+                format_timestamp_ms_utc(ms)
+            )
+        })
+    }
+}
+
+impl std::fmt::Debug for MfaEnrollChallenge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MfaEnrollChallenge")
+            .field("enroll_token", &redacted_str(&self.enroll_token))
+            .field("manual_secret", &redacted_str(&self.manual_secret))
+            .field("otpauth_url", &redacted_str(&self.otpauth_url))
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("qr_data_url", &redacted_opt(&self.qr_data_url))
+            .field("is_rotation", &self.is_rotation)
+            .finish()
+    }
+}
+
+/// Interpreta `POST /api/auth/mfa/enroll` sem aceitar `qrDataUrl` não raster.
+pub fn parse_mfa_enroll_response(body: &str) -> Result<MfaEnrollChallenge, ApiError> {
+    let value: Value = serde_json::from_str(body).map_err(|err| {
+        ApiError::Unavailable(format!("Resposta de ativação MFA ilegível: {err}"))
+    })?;
+    let object = parse_json_object(&value, "Resposta de ativação MFA")?;
+    ensure_ok_flag(object, "O backend não iniciou a ativação do MFA.")?;
+    let enroll_token =
+        first_json_string(object, &["enrollToken", "enroll_token"]).ok_or_else(|| {
+            ApiError::Unavailable(
+                "Resposta de ativação MFA sem enrollToken utilizável.".to_string(),
+            )
+        })?;
+    let manual_secret =
+        first_json_string(object, &["manualSecret", "manual_secret"]).unwrap_or_default();
+    let otpauth_url = first_json_string(object, &["otpauthUrl", "otpauth_url"])
+        .filter(|uri| uri.to_ascii_lowercase().starts_with("otpauth://"))
+        .unwrap_or_default();
+    let expires_at_ms = timestamp_ms(object.get("expiresAt").or_else(|| object.get("expires_at")));
+    let qr_data_url = ["qrDataUrl", "qr_data_url", "qrCode"]
+        .iter()
+        .find_map(|key| object.get(*key).and_then(Value::as_str))
+        .and_then(sanitize_qr_data_url);
+    Ok(MfaEnrollChallenge {
+        enroll_token,
+        manual_secret,
+        otpauth_url,
+        expires_at_ms,
+        qr_data_url,
+        is_rotation: false,
+    })
+}
+
+/// Corpo de `POST /api/auth/mfa/verify` (`Debug` redige token e código).
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MfaVerifyRequest {
+    pub enroll_token: String,
+    pub code: String,
+}
+
+impl MfaVerifyRequest {
+    pub fn new(enroll_token: &str, code: &str) -> Result<Self, &'static str> {
+        let token = enroll_token.trim();
+        if token.is_empty() {
+            return Err("Desafio de ativação MFA ausente; inicie novamente.");
+        }
+        let digits: String = code.chars().filter(|ch| !ch.is_whitespace()).collect();
+        if digits.len() != 6 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err("Informe um código TOTP de 6 dígitos.");
+        }
+        Ok(Self {
+            enroll_token: token.to_string(),
+            code: digits,
+        })
+    }
+}
+
+impl std::fmt::Debug for MfaVerifyRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MfaVerifyRequest")
+            .field("enroll_token", &redacted_str(&self.enroll_token))
+            .field("code", &redacted_str(&self.code))
+            .finish()
+    }
+}
+
+/// Resposta de `POST /api/auth/mfa/verify` (`Debug` redige `recovery_codes`).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct MfaVerifyResponse {
+    pub ok: bool,
+    pub mfa_enabled: bool,
+    pub recovery_codes: Vec<String>,
+}
+
+impl std::fmt::Debug for MfaVerifyResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MfaVerifyResponse")
+            .field("ok", &self.ok)
+            .field("mfa_enabled", &self.mfa_enabled)
+            .field(
+                "recovery_codes",
+                &format!("[{} código(s) redigido(s)]", self.recovery_codes.len()),
+            )
+            .finish()
+    }
+}
+
+fn parse_string_list(value: Option<&Value>) -> Vec<String> {
+    match value {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+pub fn parse_mfa_verify_response(body: &str) -> Result<MfaVerifyResponse, ApiError> {
+    let value: Value = serde_json::from_str(body).map_err(|err| {
+        ApiError::Unavailable(format!("Resposta de confirmação MFA ilegível: {err}"))
+    })?;
+    let object = parse_json_object(&value, "Resposta de confirmação MFA")?;
+    ensure_ok_flag(object, "O backend não confirmou a ativação do MFA.")?;
+    let mfa_enabled = object
+        .get("mfaEnabled")
+        .or_else(|| object.get("mfa_enabled"))
+        .and_then(Value::as_bool)
+        .ok_or_else(|| {
+            ApiError::Unavailable(
+                "Resposta de confirmação MFA sem mfaEnabled booleano.".to_string(),
+            )
+        })?;
+    Ok(MfaVerifyResponse {
+        ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
+        mfa_enabled,
+        recovery_codes: parse_string_list(
+            object
+                .get("recoveryCodes")
+                .or_else(|| object.get("recovery_codes")),
+        ),
+    })
+}
+
+/// Corpo de `POST /api/auth/mfa/disable` (`Debug` redige senha, código e recuperação).
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MfaDisableRequest {
+    pub password: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_code: Option<String>,
+}
+
+impl MfaDisableRequest {
+    pub fn new(password: &str, code: &str, recovery_code: &str) -> Result<Self, &'static str> {
+        if password.is_empty() {
+            return Err("Informe sua senha atual para desativar o MFA.");
+        }
+        let code = opt_trimmed(code);
+        let recovery_code = opt_trimmed(recovery_code);
+        if code.is_none() && recovery_code.is_none() {
+            return Err("Informe o código TOTP ou um código de recuperação para desativar o MFA.");
+        }
+        Ok(Self {
+            password: password.to_string(),
+            code,
+            recovery_code,
+        })
+    }
+}
+
+impl std::fmt::Debug for MfaDisableRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MfaDisableRequest")
+            .field("password", &redacted_str(&self.password))
+            .field("code", &redacted_opt(&self.code))
+            .field("recovery_code", &redacted_opt(&self.recovery_code))
+            .finish()
+    }
+}
+
+/// Resposta de `POST /api/auth/mfa/disable`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MfaDisableResponse {
+    pub ok: bool,
+    pub mfa_enabled: bool,
+}
+
+pub fn parse_mfa_disable_response(body: &str) -> Result<MfaDisableResponse, ApiError> {
+    let value: Value = serde_json::from_str(body).map_err(|err| {
+        ApiError::Unavailable(format!("Resposta de desativação MFA ilegível: {err}"))
+    })?;
+    let object = parse_json_object(&value, "Resposta de desativação MFA")?;
+    ensure_ok_flag(object, "O backend não confirmou a desativação do MFA.")?;
+    let mfa_enabled = object
+        .get("mfaEnabled")
+        .or_else(|| object.get("mfa_enabled"))
+        .and_then(Value::as_bool)
+        .ok_or_else(|| {
+            ApiError::Unavailable(
+                "Resposta de desativação MFA sem mfaEnabled booleano.".to_string(),
+            )
+        })?;
+    Ok(MfaDisableResponse {
+        ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
+        mfa_enabled,
+    })
+}
+
+/// Corpo de `POST /api/auth/mfa/rotate` (`Debug` redige código e `enroll_token`).
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MfaRotateRequest {
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enroll_token: Option<String>,
+}
+
+impl MfaRotateRequest {
+    pub fn start_rotate() -> Self {
+        Self {
+            action: "rotate".to_string(),
+            code: None,
+            enroll_token: None,
+        }
+    }
+
+    pub fn confirm_rotate(enroll_token: &str, code: &str) -> Result<Self, &'static str> {
+        let token = enroll_token.trim();
+        if token.is_empty() {
+            return Err("Desafio de rotação MFA ausente; inicie novamente.");
+        }
+        let digits: String = code.chars().filter(|ch| !ch.is_whitespace()).collect();
+        if digits.len() != 6 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err("Informe um código TOTP de 6 dígitos.");
+        }
+        Ok(Self {
+            action: "confirm".to_string(),
+            code: Some(digits),
+            enroll_token: Some(token.to_string()),
+        })
+    }
+
+    pub fn regenerate_recovery_codes() -> Self {
+        Self {
+            action: "regenerate_recovery_codes".to_string(),
+            code: None,
+            enroll_token: None,
+        }
+    }
+}
+
+impl std::fmt::Debug for MfaRotateRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MfaRotateRequest")
+            .field("action", &self.action)
+            .field("code", &redacted_opt(&self.code))
+            .field("enroll_token", &redacted_opt(&self.enroll_token))
+            .finish()
+    }
+}
+
+/// Resposta de `POST /api/auth/mfa/rotate` (`Debug` redige segredos).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct MfaRotateResponse {
+    pub ok: bool,
+    pub recovery_codes: Vec<String>,
+    pub enroll_token: Option<String>,
+    pub manual_secret: Option<String>,
+    pub otpauth_url: Option<String>,
+    pub expires_at_ms: Option<u64>,
+    pub qr_data_url: Option<String>,
+}
+
+impl MfaRotateResponse {
+    pub fn into_challenge(self) -> Option<MfaEnrollChallenge> {
+        let enroll_token = self.enroll_token?;
+        Some(MfaEnrollChallenge {
+            enroll_token,
+            manual_secret: self.manual_secret.unwrap_or_default(),
+            otpauth_url: self.otpauth_url.unwrap_or_default(),
+            expires_at_ms: self.expires_at_ms,
+            qr_data_url: self.qr_data_url,
+            is_rotation: true,
+        })
+    }
+}
+
+impl std::fmt::Debug for MfaRotateResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MfaRotateResponse")
+            .field("ok", &self.ok)
+            .field(
+                "recovery_codes",
+                &format!("[{} código(s) redigido(s)]", self.recovery_codes.len()),
+            )
+            .field("enroll_token", &redacted_opt(&self.enroll_token))
+            .field("manual_secret", &redacted_opt(&self.manual_secret))
+            .field("otpauth_url", &redacted_opt(&self.otpauth_url))
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("qr_data_url", &redacted_opt(&self.qr_data_url))
+            .finish()
+    }
+}
+
+pub fn parse_mfa_rotate_response(body: &str) -> Result<MfaRotateResponse, ApiError> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|err| ApiError::Unavailable(format!("Resposta de rotação MFA ilegível: {err}")))?;
+    let object = parse_json_object(&value, "Resposta de rotação MFA")?;
+    ensure_ok_flag(object, "O backend não confirmou a rotação do MFA.")?;
+    let otpauth_url = first_json_string(object, &["otpauthUrl", "otpauth_url"])
+        .filter(|uri| uri.to_ascii_lowercase().starts_with("otpauth://"));
+    let qr_data_url = ["qrDataUrl", "qr_data_url", "qrCode"]
+        .iter()
+        .find_map(|key| object.get(*key).and_then(Value::as_str))
+        .and_then(sanitize_qr_data_url);
+    Ok(MfaRotateResponse {
+        ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
+        recovery_codes: parse_string_list(
+            object
+                .get("recoveryCodes")
+                .or_else(|| object.get("recovery_codes")),
+        ),
+        enroll_token: first_json_string(object, &["enrollToken", "enroll_token"]),
+        manual_secret: first_json_string(object, &["manualSecret", "manual_secret"]),
+        otpauth_url,
+        expires_at_ms: timestamp_ms(object.get("expiresAt").or_else(|| object.get("expires_at"))),
+        qr_data_url,
+    })
+}
+
+// ----- Step-up (reautenticação por escopo) -----
+
+/// Corpo de `POST /api/auth/step-up` (`Debug` redige senha, código e recuperação).
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StepUpRequest {
+    pub scope: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_code: Option<String>,
+}
+
+impl StepUpRequest {
+    pub fn new(
+        scope: &str,
+        password: &str,
+        code: &str,
+        recovery_code: &str,
+    ) -> Result<Self, &'static str> {
+        let scope = scope.trim();
+        if !STEP_UP_SCOPES.contains(&scope) {
+            return Err("Escopo de reautenticação inválido.");
+        }
+        let password = (!password.is_empty()).then(|| password.to_string());
+        let code = opt_trimmed(code);
+        let recovery_code = opt_trimmed(recovery_code);
+        if password.is_none() && code.is_none() && recovery_code.is_none() {
+            return Err("Informe senha, código TOTP ou código de recuperação para confirmar.");
+        }
+        Ok(Self {
+            scope: scope.to_string(),
+            password,
+            code,
+            recovery_code,
+        })
+    }
+}
+
+impl std::fmt::Debug for StepUpRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StepUpRequest")
+            .field("scope", &self.scope)
+            .field("password", &redacted_opt(&self.password))
+            .field("code", &redacted_opt(&self.code))
+            .field("recovery_code", &redacted_opt(&self.recovery_code))
+            .finish()
+    }
+}
+
+/// Resposta de `POST /api/auth/step-up` (`Debug` redige `step_up_token`).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct StepUpResponse {
+    pub step_up_token: String,
+    pub scope: String,
+    pub expires_at_ms: Option<u64>,
+}
+
+impl StepUpResponse {
+    pub fn is_expired(&self, now_ms: u64) -> bool {
+        self.expires_at_ms
+            .is_some_and(|expires_at_ms| now_ms >= expires_at_ms)
+    }
+
+    pub fn expires_label(&self) -> Option<String> {
+        self.expires_at_ms
+            .map(|ms| format!("{} (UTC)", format_timestamp_ms_utc(ms)))
+    }
+}
+
+impl std::fmt::Debug for StepUpResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StepUpResponse")
+            .field("step_up_token", &redacted_str(&self.step_up_token))
+            .field("scope", &self.scope)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
+}
+
+pub fn parse_step_up_response(body: &str) -> Result<StepUpResponse, ApiError> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|err| ApiError::Unavailable(format!("Resposta de step-up ilegível: {err}")))?;
+    let object = parse_json_object(&value, "Resposta de step-up")?;
+    ensure_ok_flag(object, "O backend não confirmou a reautenticação.")?;
+    let step_up_token =
+        first_json_string(object, &["stepUpToken", "step_up_token"]).ok_or_else(|| {
+            ApiError::Unavailable("Resposta de step-up sem stepUpToken utilizável.".to_string())
+        })?;
+    let scope = first_json_string(object, &["scope"]).unwrap_or_default();
+    let expires_at_ms = timestamp_ms(object.get("expiresAt").or_else(|| object.get("expires_at")));
+    Ok(StepUpResponse {
+        step_up_token,
+        scope,
+        expires_at_ms,
+    })
+}
+
+// ----- Troca de senha autenticada -----
+
+/// Corpo de `POST /api/auth/password/change` (`Debug` redige ambas as senhas).
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasswordChangeRequest {
+    pub current_password: String,
+    pub new_password: String,
+}
+
+impl PasswordChangeRequest {
+    pub fn new(current_password: &str, new_password: &str) -> Result<Self, &'static str> {
+        if current_password.is_empty() {
+            return Err("Informe sua senha atual.");
+        }
+        if new_password.is_empty() {
+            return Err("Informe a nova senha.");
+        }
+        if new_password == current_password {
+            return Err("A nova senha deve ser diferente da senha atual.");
+        }
+        Ok(Self {
+            current_password: current_password.to_string(),
+            new_password: new_password.to_string(),
+        })
+    }
+}
+
+impl std::fmt::Debug for PasswordChangeRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasswordChangeRequest")
+            .field("current_password", &redacted_str(&self.current_password))
+            .field("new_password", &redacted_str(&self.new_password))
+            .finish()
+    }
+}
+
+/// Resposta de `POST /api/auth/password/change`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PasswordChangeResponse {
+    pub ok: bool,
+    pub sessions_revoked: u64,
+}
+
+pub fn parse_password_change_response(body: &str) -> Result<PasswordChangeResponse, ApiError> {
+    let value: Value = serde_json::from_str(body).map_err(|err| {
+        ApiError::Unavailable(format!("Resposta de troca de senha ilegível: {err}"))
+    })?;
+    let object = parse_json_object(&value, "Resposta de troca de senha")?;
+    ensure_ok_flag(object, "O backend não confirmou a troca de senha.")?;
+    let sessions_revoked = object
+        .get("sessionsRevoked")
+        .or_else(|| object.get("sessions_revoked"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    Ok(PasswordChangeResponse {
+        ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
+        sessions_revoked,
+    })
+}
+
+// ----- Administração de usuários, convites e titularidade -----
+
+/// Usuário público retornado em `/api/admin/users`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AdminUserItem {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+    pub email: String,
+    pub role: String,
+    pub status: String,
+    pub mfa_enabled: bool,
+    pub created_at: String,
+}
+
+impl AdminUserItem {
+    pub fn label(&self) -> String {
+        first_non_empty([
+            self.display_name.as_str(),
+            self.username.as_str(),
+            self.email.as_str(),
+            self.id.as_str(),
+        ])
+    }
+
+    pub fn is_principal_or_master(&self) -> bool {
+        matches!(
+            self.role.trim().to_ascii_lowercase().as_str(),
+            "office_principal" | "master_admin"
+        )
+    }
+}
+
+fn parse_admin_user_value(value: &Value) -> Option<AdminUserItem> {
+    let obj = value.as_object()?;
+    let id = first_json_string(obj, &["id"]).unwrap_or_default();
+    if id.is_empty() {
+        return None;
+    }
+    let mfa_enabled = obj
+        .get("mfaEnabled")
+        .or_else(|| obj.get("mfa_enabled"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(AdminUserItem {
+        id,
+        username: first_json_string(obj, &["username"]).unwrap_or_default(),
+        display_name: first_json_string(obj, &["displayName", "display_name"]).unwrap_or_default(),
+        email: first_json_string(obj, &["email"]).unwrap_or_default(),
+        role: first_json_string(obj, &["role"]).unwrap_or_default(),
+        status: first_json_string(obj, &["status"]).unwrap_or_default(),
+        mfa_enabled,
+        created_at: format_json_datetime(obj.get("createdAt").or_else(|| obj.get("created_at"))),
+    })
+}
+
+pub fn parse_admin_users(body: &str) -> Result<Vec<AdminUserItem>, ApiError> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|err| ApiError::Unavailable(format!("Resposta de usuários ilegível: {err}")))?;
+    let object = parse_json_object(&value, "Resposta de usuários")?;
+    ensure_ok_flag(object, "O backend não retornou a lista de usuários.")?;
+    let Some(items) = object.get("users").and_then(Value::as_array) else {
+        return Err(ApiError::Unavailable(
+            "Resposta de usuários sem lista users válida.".to_string(),
+        ));
+    };
+    Ok(items.iter().filter_map(parse_admin_user_value).collect())
+}
+
+/// Convite público retornado em `/api/admin/invites` (sem token).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AdminInviteItem {
+    pub id: String,
+    pub email: String,
+    pub role: String,
+    pub status: String,
+    pub expires_at: String,
+    pub created_at: String,
+}
+
+fn parse_admin_invite_value(value: &Value) -> Option<AdminInviteItem> {
+    let obj = value.as_object()?;
+    let id = first_json_string(obj, &["id"]).unwrap_or_default();
+    if id.is_empty() {
+        return None;
+    }
+    Some(AdminInviteItem {
+        id,
+        email: first_json_string(obj, &["email"]).unwrap_or_default(),
+        role: first_json_string(obj, &["role"]).unwrap_or_default(),
+        status: first_json_string(obj, &["status"]).unwrap_or_default(),
+        expires_at: format_json_datetime(obj.get("expiresAt").or_else(|| obj.get("expires_at"))),
+        created_at: format_json_datetime(obj.get("createdAt").or_else(|| obj.get("created_at"))),
+    })
+}
+
+pub fn parse_admin_invites(body: &str) -> Result<Vec<AdminInviteItem>, ApiError> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|err| ApiError::Unavailable(format!("Resposta de convites ilegível: {err}")))?;
+    let object = parse_json_object(&value, "Resposta de convites")?;
+    ensure_ok_flag(object, "O backend não retornou a lista de convites.")?;
+    let Some(items) = object.get("invites").and_then(Value::as_array) else {
+        return Err(ApiError::Unavailable(
+            "Resposta de convites sem lista invites válida.".to_string(),
+        ));
+    };
+    Ok(items.iter().filter_map(parse_admin_invite_value).collect())
+}
+
+/// Corpo de `POST /api/admin/invites`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CreateInviteRequest {
+    pub email: String,
+    pub role: String,
+}
+
+impl CreateInviteRequest {
+    pub fn new(email: &str, role: &str) -> Result<Self, &'static str> {
+        let email = email.trim();
+        if email.is_empty() || !email.contains('@') || email.chars().any(char::is_control) {
+            return Err("Informe um e-mail válido para o convite.");
+        }
+        let role = role.trim();
+        if role.is_empty() || role.chars().any(char::is_control) {
+            return Err("Selecione um papel válido para o convite.");
+        }
+        Ok(Self {
+            email: email.to_string(),
+            role: role.to_string(),
+        })
+    }
+}
+
+/// Resposta `201` de `POST /api/admin/invites` (`Debug` redige `invite_token`).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct CreateInviteResponse {
+    pub invite: AdminInviteItem,
+    pub invite_token: String,
+}
+
+impl std::fmt::Debug for CreateInviteResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateInviteResponse")
+            .field("invite", &self.invite)
+            .field("invite_token", &redacted_str(&self.invite_token))
+            .finish()
+    }
+}
+
+pub fn parse_create_invite_response(body: &str) -> Result<CreateInviteResponse, ApiError> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|err| ApiError::Unavailable(format!("Resposta de convite ilegível: {err}")))?;
+    let object = parse_json_object(&value, "Resposta de convite")?;
+    ensure_ok_flag(object, "O backend não confirmou a criação do convite.")?;
+    let invite = object
+        .get("invite")
+        .and_then(parse_admin_invite_value)
+        .ok_or_else(|| {
+            ApiError::Unavailable(
+                "Resposta de criação de convite sem objeto invite válido.".to_string(),
+            )
+        })?;
+    let invite_token =
+        first_json_string(object, &["inviteToken", "invite_token"]).unwrap_or_default();
+    Ok(CreateInviteResponse {
+        invite,
+        invite_token,
+    })
+}
+
+/// Resposta de `DELETE /api/admin/invites/{id}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AdminInviteRevokeResponse {
+    pub ok: bool,
+    pub revoked: bool,
+}
+
+pub fn parse_admin_invite_revoke_response(
+    body: &str,
+) -> Result<AdminInviteRevokeResponse, ApiError> {
+    let value: Value = serde_json::from_str(body).map_err(|err| {
+        ApiError::Unavailable(format!("Resposta de revogação de convite ilegível: {err}"))
+    })?;
+    let object = parse_json_object(&value, "Resposta de revogação de convite")?;
+    ensure_ok_flag(object, "O backend não confirmou a revogação do convite.")?;
+    Ok(AdminInviteRevokeResponse {
+        ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
+        revoked: object
+            .get("revoked")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+    })
+}
+
+pub fn admin_invite_delete_path(id: &str) -> String {
+    format!("{ADMIN_INVITES_PATH}/{}", encode_path_segment(id.trim()))
+}
+
+pub fn admin_user_status_path(id: &str) -> String {
+    format!(
+        "{ADMIN_USERS_PATH}/{}/status",
+        encode_path_segment(id.trim())
+    )
+}
+
+pub fn admin_user_role_path(id: &str) -> String {
+    format!("{ADMIN_USERS_PATH}/{}/role", encode_path_segment(id.trim()))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AdminUserStatusRequest {
+    pub status: String,
+}
+
+impl AdminUserStatusRequest {
+    pub fn new(status: &str) -> Result<Self, &'static str> {
+        let status = status.trim().to_ascii_lowercase();
+        if !ADMIN_USER_STATUSES.contains(&status.as_str()) {
+            return Err("Status de usuário inválido (use active, suspended ou inactive).");
+        }
+        Ok(Self { status })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AdminUserRoleRequest {
+    pub role: String,
+}
+
+impl AdminUserRoleRequest {
+    pub fn new(role: &str) -> Result<Self, &'static str> {
+        let role = role.trim();
+        if role.is_empty() || role.chars().any(char::is_control) {
+            return Err("Selecione um papel válido.");
+        }
+        Ok(Self {
+            role: role.to_string(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AdminUserMutationResponse {
+    pub ok: bool,
+    pub user: Option<AdminUserItem>,
+}
+
+pub fn parse_admin_user_mutation_response(
+    body: &str,
+) -> Result<AdminUserMutationResponse, ApiError> {
+    let value: Value = serde_json::from_str(body).map_err(|err| {
+        ApiError::Unavailable(format!("Resposta de alteração de usuário ilegível: {err}"))
+    })?;
+    let object = parse_json_object(&value, "Resposta de alteração de usuário")?;
+    ensure_ok_flag(object, "O backend não confirmou a alteração do usuário.")?;
+    let user = object.get("user").and_then(parse_admin_user_value);
+    Ok(AdminUserMutationResponse {
+        ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
+        user,
+    })
+}
+
+/// Corpo de `POST /api/admin/ownership/transfer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnershipTransferRequest {
+    pub target_user_id: String,
+}
+
+impl OwnershipTransferRequest {
+    pub fn new(target_user_id: &str) -> Result<Self, &'static str> {
+        let id = target_user_id.trim();
+        if id.is_empty() || id.chars().any(char::is_control) {
+            return Err("Selecione o usuário que receberá a titularidade.");
+        }
+        Ok(Self {
+            target_user_id: id.to_string(),
+        })
+    }
+}
+
+/// Resposta de `POST /api/admin/ownership/transfer`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OwnershipTransferResponse {
+    pub ok: bool,
+    pub previous_owner_id: String,
+    pub new_owner_id: String,
+}
+
+pub fn parse_ownership_transfer_response(
+    body: &str,
+) -> Result<OwnershipTransferResponse, ApiError> {
+    let value: Value = serde_json::from_str(body).map_err(|err| {
+        ApiError::Unavailable(format!(
+            "Resposta de transferência de titularidade ilegível: {err}"
+        ))
+    })?;
+    let object = parse_json_object(&value, "Resposta de transferência de titularidade")?;
+    ensure_ok_flag(
+        object,
+        "O backend não confirmou a transferência de titularidade.",
+    )?;
+    Ok(OwnershipTransferResponse {
+        ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
+        previous_owner_id: first_json_string(object, &["previousOwnerId", "previous_owner_id"])
+            .unwrap_or_default(),
+        new_owner_id: first_json_string(object, &["newOwnerId", "new_owner_id"])
+            .unwrap_or_default(),
+    })
+}
+
+// ----- Backups e restauração -----
+
+/// Metadado de backup retornado por `GET /api/system/backups`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackupEntry {
+    pub name: String,
+    pub size_bytes: u64,
+    pub created_at: String,
+}
+
+impl BackupEntry {
+    pub fn size_label(&self) -> String {
+        if self.size_bytes >= 1024 * 1024 {
+            let whole = self.size_bytes / (1024 * 1024);
+            let frac = ((self.size_bytes % (1024 * 1024)) * 10) / (1024 * 1024);
+            format!("{whole},{frac} MiB")
+        } else if self.size_bytes >= 1024 {
+            let whole = self.size_bytes / 1024;
+            format!("{whole} KiB")
+        } else {
+            format!("{} B", self.size_bytes)
+        }
+    }
+}
+
+fn parse_backup_entry(value: &Value) -> Option<BackupEntry> {
+    let obj = value.as_object()?;
+    let name = first_json_string(obj, &["name"])?;
+    let size_bytes = obj
+        .get("sizeBytes")
+        .or_else(|| obj.get("size_bytes"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    Some(BackupEntry {
+        name,
+        size_bytes,
+        created_at: format_json_datetime(obj.get("createdAt").or_else(|| obj.get("created_at"))),
+    })
+}
+
+pub fn parse_backups_list(body: &str) -> Result<Vec<BackupEntry>, ApiError> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|err| ApiError::Unavailable(format!("Resposta de backups ilegível: {err}")))?;
+    let object = parse_json_object(&value, "Resposta de backups")?;
+    ensure_ok_flag(object, "O backend não retornou a lista de backups.")?;
+    let Some(items) = object.get("backups").and_then(Value::as_array) else {
+        return Err(ApiError::Unavailable(
+            "Resposta de backups sem lista backups válida.".to_string(),
+        ));
+    };
+    Ok(items.iter().filter_map(parse_backup_entry).collect())
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackupCreateResponse {
+    pub ok: bool,
+    pub backup: Option<BackupEntry>,
+}
+
+pub fn parse_backup_create_response(body: &str) -> Result<BackupCreateResponse, ApiError> {
+    let value: Value = serde_json::from_str(body).map_err(|err| {
+        ApiError::Unavailable(format!("Resposta de criação de backup ilegível: {err}"))
+    })?;
+    let object = parse_json_object(&value, "Resposta de criação de backup")?;
+    ensure_ok_flag(object, "O backend não confirmou a criação do backup.")?;
+    Ok(BackupCreateResponse {
+        ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
+        backup: object.get("backup").and_then(parse_backup_entry),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BackupRestoreRequest {
+    pub name: String,
+}
+
+impl BackupRestoreRequest {
+    pub fn new(name: &str) -> Result<Self, &'static str> {
+        let name = name.trim();
+        if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+            return Err("Nome de backup inválido.");
+        }
+        Ok(Self {
+            name: name.to_string(),
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackupRestoreResponse {
+    pub ok: bool,
+    pub restored_from: String,
+    pub revision: String,
+}
+
+pub fn parse_backup_restore_response(body: &str) -> Result<BackupRestoreResponse, ApiError> {
+    let value: Value = serde_json::from_str(body).map_err(|err| {
+        ApiError::Unavailable(format!("Resposta de restauração de backup ilegível: {err}"))
+    })?;
+    let object = parse_json_object(&value, "Resposta de restauração de backup")?;
+    ensure_ok_flag(object, "O backend não confirmou a restauração do backup.")?;
+    Ok(BackupRestoreResponse {
+        ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
+        restored_from: first_json_string(object, &["restoredFrom", "restored_from"])
+            .unwrap_or_default(),
+        revision: first_json_string(object, &["revision"]).unwrap_or_default(),
+    })
+}
+
+// ----- Importação CNIS e execução de cálculos no servidor -----
+
+/// Classifica o arquivo CNIS pelo nome e devolve `(nome_base, formato)`.
+pub fn classify_cnis_file_name(value: &str) -> Option<(String, &'static str)> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed).trim();
+    let lower = base.to_ascii_lowercase();
+    let format = if lower.ends_with(".xlsx") {
+        "xlsx"
+    } else if lower.ends_with(".pdf") {
+        "pdf"
+    } else if lower.ends_with(".csv") {
+        "csv"
+    } else if lower.ends_with(".txt") {
+        "text"
+    } else {
+        return None;
+    };
+    Some((base.to_string(), format))
+}
+
+/// Corpo de `POST /api/calculations/cnis/import` (`Debug` redige `content_base64` e `text`).
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CnisImportRequest {
+    pub format: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_base64: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+impl CnisImportRequest {
+    pub fn from_file(format: &str, content_base64: &str) -> Result<Self, &'static str> {
+        let format = format.trim().to_ascii_lowercase();
+        if !matches!(format.as_str(), "xlsx" | "pdf" | "csv" | "text") {
+            return Err("Formato CNIS inválido (use .xlsx, .pdf, .csv ou .txt).");
+        }
+        let encoded = normalize_base64(content_base64);
+        if encoded.is_empty() || !is_base64_text(&encoded) {
+            return Err("Conteúdo base64 do arquivo CNIS inválido.");
+        }
+        Ok(Self {
+            format,
+            content_base64: Some(encoded),
+            text: None,
+        })
+    }
+
+    pub fn from_text(text: &str) -> Result<Self, &'static str> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err("Anexe um arquivo CNIS (.xlsx, .pdf, .csv) ou cole o texto do extrato.");
+        }
+        if trimmed.len() > MAX_CNIS_UPLOAD_BYTES {
+            return Err("O texto CNIS excede o limite de 10 MiB.");
+        }
+        Ok(Self {
+            format: "text".to_string(),
+            content_base64: None,
+            text: Some(trimmed.to_string()),
+        })
+    }
+}
+
+impl std::fmt::Debug for CnisImportRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CnisImportRequest")
+            .field("format", &self.format)
+            .field("content_base64", &redacted_opt(&self.content_base64))
+            .field("text", &redacted_opt(&self.text))
+            .finish()
+    }
+}
+
+/// Resumo apresentacional de um vínculo CNIS devolvido pelo backend.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CnisLinkSummary {
+    pub employer: String,
+    pub cnpj: String,
+    pub period: String,
+    pub competencies: String,
+    pub indicators: String,
+}
+
+/// Extrai campos legíveis de um item arbitrário de `links[]` para exibição escapada.
+pub fn summarize_cnis_link(value: &Value) -> CnisLinkSummary {
+    let Some(obj) = value.as_object() else {
+        return CnisLinkSummary {
+            employer: truncate_chars(&value_text(value), 240),
+            ..CnisLinkSummary::default()
+        };
+    };
+    let employer = first_json_string(
+        obj,
+        &[
+            "employer",
+            "empregador",
+            "origem",
+            "company",
+            "name",
+            "titulo",
+            "vinculo",
+            "label",
+        ],
+    )
+    .unwrap_or_else(|| truncate_chars(&value.to_string(), 160));
+    let cnpj = first_json_string(obj, &["cnpj", "documento", "nit"]).unwrap_or_default();
+    let start = first_json_string(obj, &["startDate", "start", "inicio", "dataInicio"]);
+    let end = first_json_string(obj, &["endDate", "end", "fim", "dataFim"]);
+    let period = match (start, end) {
+        (Some(s), Some(e)) => format!("{s} a {e}"),
+        (Some(s), None) => format!("desde {s}"),
+        (None, Some(e)) => format!("até {e}"),
+        (None, None) => first_json_string(obj, &["period", "periodo"]).unwrap_or_default(),
+    };
+    let competencies = obj
+        .get("remuneracoes")
+        .or_else(|| obj.get("competencias"))
+        .or_else(|| obj.get("remunerations"))
+        .or_else(|| obj.get("entries"))
+        .and_then(Value::as_array)
+        .map(|items| format!("{} competência(s)", items.len()))
+        .or_else(|| first_json_string(obj, &["competenciesCount", "competenciasCount"]))
+        .unwrap_or_default();
+    let indicators = match obj.get("indicadores").or_else(|| obj.get("indicators")) {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", "),
+        Some(Value::String(text)) => text.trim().to_string(),
+        _ => String::new(),
+    };
+    CnisLinkSummary {
+        employer,
+        cnpj,
+        period,
+        competencies,
+        indicators,
+    }
+}
+
+/// Resposta de `POST /api/calculations/cnis/import`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CnisImportResponse {
+    pub ok: bool,
+    pub source: String,
+    pub links: Vec<Value>,
+    pub warnings: Vec<String>,
+}
+
+pub fn parse_cnis_import_response(body: &str) -> Result<CnisImportResponse, ApiError> {
+    let value: Value = serde_json::from_str(body).map_err(|err| {
+        ApiError::Unavailable(format!("Resposta de importação CNIS ilegível: {err}"))
+    })?;
+    let object = parse_json_object(&value, "Resposta de importação CNIS")?;
+    ensure_ok_flag(object, "O backend não confirmou a importação do CNIS.")?;
+    let links = object
+        .get("links")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let warnings = parse_string_list(object.get("warnings"));
+    Ok(CnisImportResponse {
+        ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
+        source: first_json_string(object, &["source"]).unwrap_or_default(),
+        links,
+        warnings,
+    })
+}
+
+/// Corpo de `POST /api/calculations/run` (`Debug` redige `payload` por conter dados do caso).
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct CalculationRunRequest {
+    pub kind: String,
+    pub payload: Value,
+}
+
+impl CalculationRunRequest {
+    pub fn new(kind: &str, raw_payload_json: &str) -> Result<Self, &'static str> {
+        let kind = kind.trim();
+        if kind.is_empty() || kind.chars().any(char::is_control) {
+            return Err("Informe o tipo (kind) do cálculo.");
+        }
+        let payload: Value = serde_json::from_str(raw_payload_json.trim())
+            .map_err(|_| "O payload do cálculo deve ser um JSON válido.")?;
+        if !payload.is_object() {
+            return Err("O payload do cálculo deve ser um objeto JSON ({...}).");
+        }
+        Ok(Self {
+            kind: kind.to_string(),
+            payload,
+        })
+    }
+}
+
+impl std::fmt::Debug for CalculationRunRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CalculationRunRequest")
+            .field("kind", &self.kind)
+            .field("payload", &"[payload redigido]")
+            .finish()
+    }
+}
+
+/// Resposta de `POST /api/calculations/run` (`Debug` resume sem despejar valores).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct CalculationRunResponse {
+    pub ok: bool,
+    pub kind: String,
+    pub result: Value,
+}
+
+impl CalculationRunResponse {
+    /// JSON formatado para exibição escapada via `escape_html`.
+    pub fn pretty_result(&self) -> String {
+        serde_json::to_string_pretty(&self.result).unwrap_or_else(|_| self.result.to_string())
+    }
+}
+
+impl std::fmt::Debug for CalculationRunResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CalculationRunResponse")
+            .field("ok", &self.ok)
+            .field("kind", &self.kind)
+            .field("result", &"[resultado redigido]")
+            .finish()
+    }
+}
+
+pub fn parse_calculation_run_response(body: &str) -> Result<CalculationRunResponse, ApiError> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|err| ApiError::Unavailable(format!("Resposta de cálculo ilegível: {err}")))?;
+    let object = parse_json_object(&value, "Resposta de cálculo")?;
+    ensure_ok_flag(object, "O backend não confirmou a execução do cálculo.")?;
+    Ok(CalculationRunResponse {
+        ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
+        kind: first_json_string(object, &["kind"]).unwrap_or_default(),
+        result: object.get("result").cloned().unwrap_or(Value::Null),
+    })
+}
+
+// ----- Validação de payload extraído de imagem QR TOTP -----
+
+/// Tipo público (não sensível) do payload QR TOTP carregado em memória.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QrTotpKind {
+    OtpAuthUri,
+    Base32Secret,
+}
+
+impl QrTotpKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            QrTotpKind::OtpAuthUri => "URI otpauth:// carregada em memória",
+            QrTotpKind::Base32Secret => "Segredo base32 carregado em memória",
+        }
+    }
+}
+
+/// Segredo extraído localmente de um QR code via `BarcodeDetector` (`Debug` redige).
+#[derive(Clone, PartialEq, Eq)]
+pub enum TotpQrPayload {
+    OtpAuthUri(String),
+    Base32Secret(String),
+}
+
+impl TotpQrPayload {
+    pub fn kind(&self) -> QrTotpKind {
+        match self {
+            TotpQrPayload::OtpAuthUri(_) => QrTotpKind::OtpAuthUri,
+            TotpQrPayload::Base32Secret(_) => QrTotpKind::Base32Secret,
+        }
+    }
+
+    pub fn into_inner(self) -> String {
+        match self {
+            TotpQrPayload::OtpAuthUri(value) | TotpQrPayload::Base32Secret(value) => value,
+        }
+    }
+}
+
+impl std::fmt::Debug for TotpQrPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TotpQrPayload::OtpAuthUri(_) => {
+                f.debug_tuple("OtpAuthUri").field(&"[redigido]").finish()
+            }
+            TotpQrPayload::Base32Secret(_) => {
+                f.debug_tuple("Base32Secret").field(&"[redigido]").finish()
+            }
+        }
+    }
+}
+
+/// Valida imagem permitida para leitura local de QR code (`png`/`jpeg`/`webp`).
+pub fn is_supported_qr_image(mime: &str, file_name: &str) -> bool {
+    let mime_lower = mime.trim().to_ascii_lowercase();
+    if matches!(
+        mime_lower.as_str(),
+        "image/png" | "image/jpeg" | "image/jpg" | "image/webp"
+    ) {
+        return true;
+    }
+    let name_lower = file_name.trim().to_ascii_lowercase();
+    name_lower.ends_with(".png")
+        || name_lower.ends_with(".jpg")
+        || name_lower.ends_with(".jpeg")
+        || name_lower.ends_with(".webp")
+}
+
+/// Extrai e valida payload `otpauth://` ou segredo base32 lido de um QR code.
+/// Rejeita URLs comuns, texto arbitrário e caracteres de controle.
+pub fn extract_totp_from_qr_payload(raw: &str) -> Result<TotpQrPayload, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("O QR code lido está vazio.");
+    }
+    if trimmed.len() > 2048 || trimmed.chars().any(char::is_control) {
+        return Err("Conteúdo do QR code inválido.");
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("otpauth://totp/") || lower.starts_with("otpauth://hotp/") {
+        return Ok(TotpQrPayload::OtpAuthUri(trimmed.to_string()));
+    }
+    let cleaned: String = trimmed
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && *ch != '-')
+        .map(|ch| ch.to_ascii_uppercase())
+        .collect();
+    let unpadded = cleaned.trim_end_matches('=');
+    let valid_chars = cleaned
+        .bytes()
+        .all(|b| matches!(b, b'A'..=b'Z' | b'2'..=b'7' | b'='));
+    if valid_chars && (16..=128).contains(&unpadded.len()) {
+        return Ok(TotpQrPayload::Base32Secret(cleaned));
+    }
+    Err("O QR code não contém uma URI otpauth:// nem um segredo base32 válido. Cole o valor manualmente.")
 }
 
 #[cfg(test)]

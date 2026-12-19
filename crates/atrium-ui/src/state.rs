@@ -14,10 +14,12 @@
 
 use crate::api::{
     append_task_to_json, apply_publication_read_to_json, apply_publication_treatment_to_json,
-    apply_task_status_to_json, ensure_state_object, if_match_header_value, ApiError, ApiInfo,
-    AuthStatus, AuthUser, CollectorDiagnoseResponse, CredentialDraft, CredentialMetadata,
-    DiagnoseDraft, LoadedState, SetupChallenge, StateSaveRequest, StateSaveResponse, StateSummary,
-    STATE_SCHEMA_VERSION,
+    apply_task_status_to_json, ensure_state_object, if_match_header_value, AdminInviteItem,
+    AdminUserItem, ApiError, ApiInfo, AuthStatus, AuthUser, BackupEntry, CalculationRunResponse,
+    CnisImportResponse, CollectorDiagnoseResponse, CredentialDraft, CredentialMetadata,
+    DiagnoseDraft, LoadedState, MfaEnrollChallenge, QrTotpKind, SetupChallenge, StateSaveRequest,
+    StateSaveResponse, StateSummary, StepUpResponse, ADMIN_ASSIGNABLE_ROLES, CALCULATION_KINDS,
+    STATE_SCHEMA_VERSION, STEP_UP_SCOPES,
 };
 use crate::model::{
     calculate, demo_data, format_brl, format_percent_hundredths, parse_calc_form, AgendaEvent,
@@ -37,7 +39,7 @@ pub enum Screen {
     Contatos,
     Calculos,
     Integracoes,
-    /// Entrada, cadastro do primeiro acesso e recuperação (fora do escopo Basic).
+    /// Entrada, cadastro do primeiro acesso, conta/MFA e recuperação (fora do escopo Basic).
     Acesso,
     /// Cofre de credenciais judiciais (administrativo).
     Credenciais,
@@ -108,6 +110,35 @@ impl Screen {
     /// Telas administrativas/de sessão, fora do escopo Basic.
     pub fn extras() -> [Screen; 2] {
         [Screen::Acesso, Screen::Credenciais]
+    }
+}
+
+/// Aba interna da tela `Acesso` (mantém `Screen` compatível com o contrato
+/// público e com `atrium-qa`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AccountTab {
+    #[default]
+    Account,
+    Admin,
+    Backups,
+}
+
+impl AccountTab {
+    pub fn key(self) -> &'static str {
+        match self {
+            AccountTab::Account => "account",
+            AccountTab::Admin => "admin",
+            AccountTab::Backups => "backups",
+        }
+    }
+
+    pub fn from_key(value: &str) -> Option<Self> {
+        match value.trim() {
+            "account" | "conta" => Some(AccountTab::Account),
+            "admin" | "administracao" => Some(AccountTab::Admin),
+            "backups" => Some(AccountTab::Backups),
+            _ => None,
+        }
     }
 }
 
@@ -483,6 +514,96 @@ pub enum AdminGate {
     Denied,
 }
 
+/// Token de step-up mantido exclusivamente em memória (uso único; `Debug` redige).
+#[derive(Clone, PartialEq, Eq)]
+pub struct StepUpGrant {
+    pub token: String,
+    pub scope: String,
+    pub expires_at_ms: Option<u64>,
+}
+
+impl StepUpGrant {
+    pub fn from_response(resp: StepUpResponse, requested_scope: &str) -> Self {
+        let scope = if resp.scope.trim().is_empty() {
+            requested_scope.trim().to_string()
+        } else {
+            resp.scope.trim().to_string()
+        };
+        Self {
+            token: resp.step_up_token,
+            scope,
+            expires_at_ms: resp.expires_at_ms,
+        }
+    }
+
+    pub fn is_expired(&self, now_ms: u64) -> bool {
+        self.expires_at_ms
+            .is_some_and(|expires_at_ms| now_ms >= expires_at_ms)
+    }
+
+    pub fn matches_scope(&self, scope: &str) -> bool {
+        self.scope == scope.trim()
+    }
+
+    pub fn expires_label(&self) -> Option<String> {
+        self.expires_at_ms
+            .map(|ms| format!("{} (UTC)", crate::api::format_timestamp_ms_utc(ms)))
+    }
+}
+
+impl std::fmt::Debug for StepUpGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StepUpGrant")
+            .field("token", &"[redigido]")
+            .field("scope", &self.scope)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
+}
+
+/// Estado genérico de coleção remota administrativa (404 honesto separado).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum RemoteListState<T> {
+    #[default]
+    NotLoaded,
+    Loading,
+    Loaded(Vec<T>),
+    Unavailable(String),
+    Forbidden(String),
+    Error(String),
+}
+
+impl<T> RemoteListState<T> {
+    pub fn items(&self) -> &[T] {
+        match self {
+            RemoteListState::Loaded(items) => items,
+            _ => &[],
+        }
+    }
+}
+
+/// Estado da importação de extrato CNIS no servidor.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum CnisImportState {
+    #[default]
+    Idle,
+    Loading,
+    Loaded(CnisImportResponse),
+    Unavailable(String),
+    Error(String),
+}
+
+/// Estado da execução de cálculo estruturado no servidor.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum CalcRunState {
+    #[default]
+    Idle,
+    Running,
+    Ready(CalculationRunResponse),
+    Unavailable(String),
+    Error(String),
+}
+
 /// Estado completo da aplicação (único store da UI).
 ///
 /// `Debug` é redigido para os segredos de sessão (CSRF, códigos de recuperação
@@ -575,6 +696,60 @@ pub struct App {
     // ----- Diagnóstico somente leitura dos coletores -----
     pub diagnose_draft: DiagnoseDraft,
     pub diagnose_state: DiagnoseState,
+
+    // ----- QR local na tela de credenciais (segredo fica em RefCell no wasm) -----
+    pub credential_qr_loaded_kind: Option<QrTotpKind>,
+    pub credential_qr_status: Option<String>,
+    pub credential_qr_error: Option<String>,
+
+    // ----- Gestão de Conta, MFA, Step-Up e Troca de Senha -----
+    pub account_tab: AccountTab,
+    pub mfa_enroll_challenge: Option<MfaEnrollChallenge>,
+    pub mfa_busy: bool,
+    pub mfa_error: Option<String>,
+    pub mfa_notice: Option<String>,
+    pub step_up_grant: Option<StepUpGrant>,
+    pub step_up_modal_open: bool,
+    pub step_up_modal_scope: String,
+    pub step_up_busy: bool,
+    pub step_up_error: Option<String>,
+    pub step_up_notice: Option<String>,
+    pub password_change_busy: bool,
+    pub password_change_error: Option<String>,
+    pub password_change_notice: Option<String>,
+
+    // ----- Administração de usuários, convites e titularidade -----
+    pub admin_users: RemoteListState<AdminUserItem>,
+    pub admin_invites: RemoteListState<AdminInviteItem>,
+    pub admin_busy: bool,
+    pub admin_error: Option<String>,
+    pub admin_notice: Option<String>,
+    pub invite_draft_email: String,
+    pub invite_draft_role: String,
+    /// Token exibido uma única vez ao criar convite; redigido em `Debug`.
+    pub pending_invite_token: Option<String>,
+    pub pending_invite_email: Option<String>,
+    /// Confirmação explícita pendente para transferência de titularidade.
+    pub pending_ownership_target: Option<String>,
+    pub ownership_target_select: String,
+
+    // ----- Painel de backup e restauração -----
+    pub backups: RemoteListState<BackupEntry>,
+    pub backups_busy: bool,
+    pub backups_error: Option<String>,
+    pub backups_notice: Option<String>,
+    /// Restauração em confirmação dupla: primeiro seleciona `backup_pending_restore`,
+    /// depois marca `backup_restore_confirmed`.
+    pub backup_pending_restore: Option<String>,
+    pub backup_restore_confirmed: bool,
+
+    // ----- Importação CNIS e execução de cálculo no servidor -----
+    pub cnis_file_name: Option<String>,
+    pub cnis_file_format: Option<String>,
+    pub cnis_state: CnisImportState,
+    pub calc_run_kind: String,
+    pub calc_run_payload: String,
+    pub calc_run_state: CalcRunState,
 }
 
 impl Default for App {
@@ -638,6 +813,46 @@ impl Default for App {
             credential_otpauth: None,
             diagnose_draft: DiagnoseDraft::with_defaults(),
             diagnose_state: DiagnoseState::default(),
+            credential_qr_loaded_kind: None,
+            credential_qr_status: None,
+            credential_qr_error: None,
+            account_tab: AccountTab::Account,
+            mfa_enroll_challenge: None,
+            mfa_busy: false,
+            mfa_error: None,
+            mfa_notice: None,
+            step_up_grant: None,
+            step_up_modal_open: false,
+            step_up_modal_scope: STEP_UP_SCOPES[1].to_string(),
+            step_up_busy: false,
+            step_up_error: None,
+            step_up_notice: None,
+            password_change_busy: false,
+            password_change_error: None,
+            password_change_notice: None,
+            admin_users: RemoteListState::default(),
+            admin_invites: RemoteListState::default(),
+            admin_busy: false,
+            admin_error: None,
+            admin_notice: None,
+            invite_draft_email: String::new(),
+            invite_draft_role: ADMIN_ASSIGNABLE_ROLES[3].to_string(),
+            pending_invite_token: None,
+            pending_invite_email: None,
+            pending_ownership_target: None,
+            ownership_target_select: String::new(),
+            backups: RemoteListState::default(),
+            backups_busy: false,
+            backups_error: None,
+            backups_notice: None,
+            backup_pending_restore: None,
+            backup_restore_confirmed: false,
+            cnis_file_name: None,
+            cnis_file_format: None,
+            cnis_state: CnisImportState::default(),
+            calc_run_kind: CALCULATION_KINDS[0].to_string(),
+            calc_run_payload: "{}".to_string(),
+            calc_run_state: CalcRunState::default(),
         }
     }
 }
@@ -667,11 +882,26 @@ impl std::fmt::Debug for App {
                 &format!("[{} código(s) redigido(s)]", self.recovery_codes.len()),
             )
             .field("setup_challenge", &self.setup_challenge)
+            .field("mfa_enroll_challenge", &self.mfa_enroll_challenge)
+            .field("step_up_grant", &self.step_up_grant)
+            .field("step_up_modal_open", &self.step_up_modal_open)
+            .field("step_up_modal_scope", &self.step_up_modal_scope)
             .field("auth_trusted_device", &self.auth_trusted_device)
             .field("auth_revoke_busy", &self.auth_revoke_busy)
             .field("state_save_busy", &self.state_save_busy)
             .field("credentials", &self.credentials)
+            .field("credential_qr_loaded_kind", &self.credential_qr_loaded_kind)
             .field("diagnose_state", &self.diagnose_state)
+            .field("admin_users", &self.admin_users)
+            .field("admin_invites", &self.admin_invites)
+            .field(
+                "pending_invite_token",
+                &self.pending_invite_token.as_ref().map(|_| "[redigido]"),
+            )
+            .field("backups", &self.backups)
+            .field("cnis_state", &self.cnis_state)
+            .field("calc_run_kind", &self.calc_run_kind)
+            .field("calc_run_state", &self.calc_run_state)
             .finish_non_exhaustive()
     }
 }
@@ -693,6 +923,16 @@ impl App {
     /// Fecha a navegação móvel quando estava aberta.
     pub fn navigate(&mut self, screen: Screen) {
         self.screen = screen;
+        if screen == Screen::Acesso {
+            self.account_tab = AccountTab::Account;
+        }
+        self.sidebar_open = false;
+    }
+
+    /// Abre a tela `Acesso` na aba desejada (Conta/MFA, Administração ou Backups).
+    pub fn open_account_tab(&mut self, tab: AccountTab) {
+        self.screen = Screen::Acesso;
+        self.account_tab = tab;
         self.sidebar_open = false;
     }
 
@@ -900,8 +1140,45 @@ impl App {
         self.credential_totp_error = None;
         self.credential_qr = None;
         self.credential_otpauth = None;
+        self.credential_qr_loaded_kind = None;
+        self.credential_qr_status = None;
+        self.credential_qr_error = None;
         self.diagnose_draft = DiagnoseDraft::with_defaults();
         self.diagnose_state = DiagnoseState::NotRun;
+        self.account_tab = AccountTab::Account;
+        self.mfa_enroll_challenge = None;
+        self.mfa_busy = false;
+        self.mfa_error = None;
+        self.mfa_notice = None;
+        self.step_up_grant = None;
+        self.step_up_modal_open = false;
+        self.step_up_busy = false;
+        self.step_up_error = None;
+        self.step_up_notice = None;
+        self.password_change_busy = false;
+        self.password_change_error = None;
+        self.password_change_notice = None;
+        self.admin_users = RemoteListState::NotLoaded;
+        self.admin_invites = RemoteListState::NotLoaded;
+        self.admin_busy = false;
+        self.admin_error = None;
+        self.admin_notice = None;
+        self.invite_draft_email.clear();
+        self.pending_invite_token = None;
+        self.pending_invite_email = None;
+        self.pending_ownership_target = None;
+        self.ownership_target_select.clear();
+        self.backups = RemoteListState::NotLoaded;
+        self.backups_busy = false;
+        self.backups_error = None;
+        self.backups_notice = None;
+        self.backup_pending_restore = None;
+        self.backup_restore_confirmed = false;
+        self.cnis_file_name = None;
+        self.cnis_file_format = None;
+        self.cnis_state = CnisImportState::Idle;
+        self.calc_run_payload = "{}".to_string();
+        self.calc_run_state = CalcRunState::Idle;
         self.raw_state = None;
         self.state_etag = None;
         self.state_save_busy = false;
@@ -1972,6 +2249,499 @@ impl App {
                     .to_string(),
             ),
             _ => DiagnoseState::Error(error.message()),
+        };
+    }
+
+    // ----- QR local na tela de credenciais -----
+
+    pub fn set_qr_totp_loaded(&mut self, kind: QrTotpKind) {
+        self.credential_qr_loaded_kind = Some(kind);
+        self.credential_qr_status = Some(format!(
+            "{}. O conteúdo não foi gravado no navegador nem exibido no DOM; será enviado e \
+             limpo ao salvar.",
+            kind.label()
+        ));
+        self.credential_qr_error = None;
+    }
+
+    pub fn clear_qr_totp_loaded(&mut self) {
+        self.credential_qr_loaded_kind = None;
+        self.credential_qr_status = None;
+        self.credential_qr_error = None;
+    }
+
+    pub fn set_qr_totp_error(&mut self, message: impl Into<String>) {
+        self.credential_qr_loaded_kind = None;
+        self.credential_qr_status = None;
+        self.credential_qr_error = Some(message.into());
+    }
+
+    // ----- Gestão de Conta: Step-up -----
+
+    pub fn open_step_up_modal(&mut self, scope: &str) {
+        if STEP_UP_SCOPES.contains(&scope.trim()) {
+            self.step_up_modal_scope = scope.trim().to_string();
+        }
+        self.step_up_modal_open = true;
+        self.step_up_error = None;
+        self.step_up_notice = None;
+    }
+
+    pub fn close_step_up_modal(&mut self) {
+        self.step_up_modal_open = false;
+        self.step_up_busy = false;
+        self.step_up_error = None;
+    }
+
+    pub fn begin_step_up(&mut self) {
+        self.step_up_busy = true;
+        self.step_up_error = None;
+        self.step_up_notice = None;
+    }
+
+    pub fn step_up_succeeded(&mut self, response: StepUpResponse, requested_scope: &str) {
+        let grant = StepUpGrant::from_response(response, requested_scope);
+        let scope_label = crate::api::step_up_scope_label(&grant.scope);
+        let expires = grant
+            .expires_label()
+            .map(|e| format!(" Válido até {e}."))
+            .unwrap_or_default();
+        self.step_up_grant = Some(grant);
+        self.step_up_busy = false;
+        self.step_up_error = None;
+        self.step_up_modal_open = false;
+        self.step_up_notice = Some(format!(
+            "Reautenticação confirmada em memória para {scope_label}.{expires} O token será limpo \
+             após o uso ou logout."
+        ));
+    }
+
+    pub fn step_up_failed(&mut self, error: &ApiError) {
+        self.step_up_busy = false;
+        self.step_up_error = Some(match error {
+            ApiError::NotFound(_) => {
+                "Rota de reautenticação (POST /api/auth/step-up) ainda não habilitada neste \
+                 servidor (404)."
+                    .to_string()
+            }
+            _ => error.message(),
+        });
+    }
+
+    /// Consome e limpa o `stepUpToken` em memória para o escopo exigido.
+    /// Se estiver expirado ou com escopo divergente, limpa e devolve `None`.
+    pub fn take_step_up_token(&mut self, scope: &str, now_ms: u64) -> Option<String> {
+        let grant = self.step_up_grant.take()?;
+        if grant.is_expired(now_ms) || !grant.matches_scope(scope) {
+            self.step_up_notice = None;
+            return None;
+        }
+        self.step_up_notice = None;
+        Some(grant.token)
+    }
+
+    pub fn clear_step_up_token(&mut self) {
+        self.step_up_grant = None;
+        self.step_up_notice = None;
+    }
+
+    pub fn has_valid_step_up(&self, scope: &str, now_ms: u64) -> bool {
+        self.step_up_grant
+            .as_ref()
+            .is_some_and(|grant| !grant.is_expired(now_ms) && grant.matches_scope(scope))
+    }
+
+    // ----- Gestão de Conta: MFA -----
+
+    pub fn begin_mfa_action(&mut self) {
+        self.mfa_busy = true;
+        self.mfa_error = None;
+        self.mfa_notice = None;
+    }
+
+    pub fn mfa_enroll_started(&mut self, challenge: MfaEnrollChallenge) {
+        self.mfa_busy = false;
+        self.mfa_error = None;
+        self.mfa_notice = Some(if challenge.is_rotation {
+            "Rotação de MFA iniciada. Adicione o novo segredo/QR ao autenticador e confirme com \
+             o código de 6 dígitos."
+                .to_string()
+        } else {
+            "Ativação de MFA iniciada. Adicione o segredo/QR ao autenticador e confirme com o \
+             código de 6 dígitos."
+                .to_string()
+        });
+        self.mfa_enroll_challenge = Some(challenge);
+    }
+
+    pub fn mfa_enroll_verified(&mut self, mfa_enabled: bool, recovery_codes: Vec<String>) {
+        self.mfa_busy = false;
+        self.mfa_error = None;
+        self.mfa_enroll_challenge = None;
+        if let Some(user) = &mut self.auth_user {
+            user.mfa_enabled = Some(mfa_enabled);
+        }
+        if !recovery_codes.is_empty() {
+            self.set_recovery_codes(recovery_codes);
+        }
+        self.mfa_notice = Some(if mfa_enabled {
+            "Segundo fator (MFA) confirmado e ativo. Guarde os códigos de recuperação agora."
+                .to_string()
+        } else {
+            "Operação MFA concluída sem ativação confirmada pelo servidor.".to_string()
+        });
+    }
+
+    pub fn mfa_disabled(&mut self, mfa_enabled: bool) {
+        self.mfa_busy = false;
+        self.mfa_error = None;
+        self.mfa_enroll_challenge = None;
+        if let Some(user) = &mut self.auth_user {
+            user.mfa_enabled = Some(mfa_enabled);
+        }
+        self.mfa_notice = Some(if !mfa_enabled {
+            "Segundo fator (MFA) desativado na conta.".to_string()
+        } else {
+            "O servidor informou que o MFA permanece ativo.".to_string()
+        });
+    }
+
+    pub fn mfa_recovery_codes_rotated(&mut self, codes: Vec<String>) {
+        self.mfa_busy = false;
+        self.mfa_error = None;
+        self.mfa_enroll_challenge = None;
+        if !codes.is_empty() {
+            self.set_recovery_codes(codes);
+            self.mfa_notice = Some(
+                "Códigos de recuperação rotacionados. Guarde-os agora; os anteriores foram \
+                 invalidados."
+                    .to_string(),
+            );
+        } else {
+            self.mfa_notice =
+                Some("Rotação confirmada pelo servidor, sem novos códigos devolvidos.".to_string());
+        }
+    }
+
+    pub fn mfa_action_failed(&mut self, endpoint: &str, error: &ApiError) {
+        self.mfa_busy = false;
+        self.mfa_notice = None;
+        self.mfa_error = Some(match error {
+            ApiError::NotFound(_) => {
+                format!("Rota ainda não habilitada neste servidor ({endpoint} respondeu 404).")
+            }
+            _ => error.message(),
+        });
+    }
+
+    pub fn cancel_mfa_challenge(&mut self) {
+        self.mfa_enroll_challenge = None;
+        self.mfa_notice = None;
+        self.mfa_error = None;
+    }
+
+    // ----- Gestão de Conta: Troca de senha -----
+
+    pub fn begin_password_change(&mut self) {
+        self.password_change_busy = true;
+        self.password_change_error = None;
+        self.password_change_notice = None;
+    }
+
+    pub fn password_changed(&mut self, sessions_revoked: u64) {
+        self.password_change_busy = false;
+        self.password_change_error = None;
+        self.password_change_notice = Some(format!(
+            "Senha alterada com sucesso. Sessões revogadas pelo servidor: {sessions_revoked}."
+        ));
+    }
+
+    pub fn password_change_failed(&mut self, error: &ApiError) {
+        self.password_change_busy = false;
+        self.password_change_notice = None;
+        self.password_change_error = Some(match error {
+            ApiError::NotFound(_) => {
+                "Rota de troca de senha (POST /api/auth/password/change) ainda não habilitada \
+                 neste servidor (404)."
+                    .to_string()
+            }
+            _ => error.message(),
+        });
+    }
+
+    // ----- Administração de usuários, convites e titularidade -----
+
+    pub fn admin_users_loading(&mut self) {
+        self.admin_users = RemoteListState::Loading;
+    }
+
+    pub fn admin_users_loaded(&mut self, users: Vec<AdminUserItem>) {
+        self.admin_users = RemoteListState::Loaded(users);
+    }
+
+    pub fn admin_users_failed(&mut self, error: &ApiError) {
+        self.admin_users = match error {
+            ApiError::NotFound(_) => RemoteListState::Unavailable(
+                "Rota GET /api/admin/users ainda não habilitada neste servidor (404).".to_string(),
+            ),
+            ApiError::Forbidden { .. } | ApiError::Unauthorized { .. } => {
+                RemoteListState::Forbidden(error.message())
+            }
+            _ => RemoteListState::Error(error.message()),
+        };
+    }
+
+    pub fn admin_invites_loading(&mut self) {
+        self.admin_invites = RemoteListState::Loading;
+    }
+
+    pub fn admin_invites_loaded(&mut self, invites: Vec<AdminInviteItem>) {
+        self.admin_invites = RemoteListState::Loaded(invites);
+    }
+
+    pub fn admin_invites_failed(&mut self, error: &ApiError) {
+        self.admin_invites = match error {
+            ApiError::NotFound(_) => RemoteListState::Unavailable(
+                "Rota GET /api/admin/invites ainda não habilitada neste servidor (404)."
+                    .to_string(),
+            ),
+            ApiError::Forbidden { .. } | ApiError::Unauthorized { .. } => {
+                RemoteListState::Forbidden(error.message())
+            }
+            _ => RemoteListState::Error(error.message()),
+        };
+    }
+
+    pub fn begin_admin_mutation(&mut self) {
+        self.admin_busy = true;
+        self.admin_error = None;
+        self.admin_notice = None;
+    }
+
+    pub fn invite_created(&mut self, invite: AdminInviteItem, invite_token: String) {
+        self.admin_busy = false;
+        self.admin_error = None;
+        let email = invite.email.clone();
+        if let RemoteListState::Loaded(items) = &mut self.admin_invites {
+            items.retain(|existing| existing.id != invite.id);
+            items.insert(0, invite);
+        } else {
+            self.admin_invites = RemoteListState::Loaded(vec![invite]);
+        }
+        self.invite_draft_email.clear();
+        if invite_token.is_empty() {
+            self.pending_invite_token = None;
+            self.pending_invite_email = None;
+            self.admin_notice = Some(format!(
+                "Convite criado para {email} (o servidor não retornou inviteToken)."
+            ));
+        } else {
+            self.pending_invite_token = Some(invite_token);
+            self.pending_invite_email = Some(email.clone());
+            self.admin_notice = Some(format!(
+                "Convite criado para {email}. Copie o inviteToken agora: ele é exibido uma única vez."
+            ));
+        }
+    }
+
+    pub fn dismiss_invite_token(&mut self) {
+        self.pending_invite_token = None;
+        self.pending_invite_email = None;
+    }
+
+    pub fn invite_revoked(&mut self, id: &str) {
+        self.admin_busy = false;
+        self.admin_error = None;
+        if let RemoteListState::Loaded(items) = &mut self.admin_invites {
+            items.retain(|item| item.id != id);
+        }
+        self.admin_notice = Some("Convite revogado no servidor.".to_string());
+    }
+
+    pub fn admin_user_updated(&mut self, user: AdminUserItem, message: impl Into<String>) {
+        self.admin_busy = false;
+        self.admin_error = None;
+        if let RemoteListState::Loaded(items) = &mut self.admin_users {
+            if let Some(existing) = items.iter_mut().find(|item| item.id == user.id) {
+                *existing = user;
+            } else {
+                items.push(user);
+            }
+        }
+        self.admin_notice = Some(message.into());
+    }
+
+    pub fn request_ownership_transfer(&mut self, target_user_id: &str) {
+        let trimmed = target_user_id.trim();
+        if trimmed.is_empty() {
+            self.admin_error =
+                Some("Selecione o usuário destinatário antes de transferir a titularidade.".into());
+            return;
+        }
+        self.pending_ownership_target = Some(trimmed.to_string());
+        self.admin_error = None;
+    }
+
+    pub fn cancel_ownership_transfer(&mut self) {
+        self.pending_ownership_target = None;
+    }
+
+    pub fn ownership_transferred(&mut self, previous_owner_id: &str, new_owner_id: &str) {
+        self.admin_busy = false;
+        self.admin_error = None;
+        self.pending_ownership_target = None;
+        self.admin_notice = Some(format!(
+            "Titularidade transferida de {previous_owner_id} para {new_owner_id}. Recarregue a \
+             lista de usuários para conferir os papéis atualizados."
+        ));
+    }
+
+    pub fn admin_mutation_failed(&mut self, endpoint: &str, error: &ApiError) {
+        self.admin_busy = false;
+        self.admin_notice = None;
+        self.admin_error = Some(match error {
+            ApiError::NotFound(_) => {
+                format!("Rota ainda não habilitada neste servidor ({endpoint} respondeu 404).")
+            }
+            _ => error.message(),
+        });
+    }
+
+    // ----- Backups e restauração -----
+
+    pub fn backups_loading(&mut self) {
+        self.backups = RemoteListState::Loading;
+    }
+
+    pub fn backups_loaded(&mut self, items: Vec<BackupEntry>) {
+        self.backups = RemoteListState::Loaded(items);
+    }
+
+    pub fn backups_failed(&mut self, error: &ApiError) {
+        self.backups = match error {
+            ApiError::NotFound(_) => RemoteListState::Unavailable(
+                "Rota GET /api/system/backups ainda não habilitada neste servidor (404)."
+                    .to_string(),
+            ),
+            ApiError::Forbidden { .. } | ApiError::Unauthorized { .. } => {
+                RemoteListState::Forbidden(error.message())
+            }
+            _ => RemoteListState::Error(error.message()),
+        };
+    }
+
+    pub fn begin_backup_mutation(&mut self) {
+        self.backups_busy = true;
+        self.backups_error = None;
+        self.backups_notice = None;
+    }
+
+    pub fn backup_created(&mut self, backup: Option<BackupEntry>) {
+        self.backups_busy = false;
+        self.backups_error = None;
+        if let Some(entry) = backup {
+            let name = entry.name.clone();
+            if let RemoteListState::Loaded(items) = &mut self.backups {
+                items.retain(|existing| existing.name != entry.name);
+                items.insert(0, entry);
+            } else {
+                self.backups = RemoteListState::Loaded(vec![entry]);
+            }
+            self.backups_notice = Some(format!("Backup criado no servidor: {name}."));
+        } else {
+            self.backups_notice = Some("Backup criado no servidor.".to_string());
+        }
+    }
+
+    pub fn request_backup_restore(&mut self, name: &str) {
+        self.backup_pending_restore = Some(name.trim().to_string());
+        self.backup_restore_confirmed = false;
+        self.backups_error = None;
+    }
+
+    pub fn cancel_backup_restore(&mut self) {
+        self.backup_pending_restore = None;
+        self.backup_restore_confirmed = false;
+    }
+
+    pub fn set_backup_restore_confirmed(&mut self, confirmed: bool) {
+        self.backup_restore_confirmed = confirmed;
+    }
+
+    pub fn backup_restored(&mut self, restored_from: &str, revision: &str) {
+        self.backups_busy = false;
+        self.backups_error = None;
+        self.backup_pending_restore = None;
+        self.backup_restore_confirmed = false;
+        let rev = if revision.trim().is_empty() {
+            "atualizada"
+        } else {
+            revision.trim()
+        };
+        self.backups_notice = Some(format!(
+            "Backup restaurado a partir de {restored_from} (revisão {rev}). Recarregue o estado \
+             em /api/state."
+        ));
+    }
+
+    pub fn backup_mutation_failed(&mut self, endpoint: &str, error: &ApiError) {
+        self.backups_busy = false;
+        self.backups_notice = None;
+        self.backups_error = Some(match error {
+            ApiError::NotFound(_) => {
+                format!("Rota ainda não habilitada neste servidor ({endpoint} respondeu 404).")
+            }
+            _ => error.message(),
+        });
+    }
+
+    // ----- Importação CNIS e execução de cálculo no servidor -----
+
+    pub fn begin_cnis_import(&mut self) {
+        self.cnis_state = CnisImportState::Loading;
+    }
+
+    pub fn cnis_import_completed(&mut self, response: CnisImportResponse) {
+        if !response.links.is_empty() {
+            if let Ok(json) = serde_json::to_string_pretty(&serde_json::json!({
+                "source": response.source,
+                "links": response.links,
+            })) {
+                self.calc_run_payload = json;
+            }
+        }
+        self.cnis_file_name = None;
+        self.cnis_file_format = None;
+        self.cnis_state = CnisImportState::Loaded(response);
+    }
+
+    pub fn cnis_import_failed(&mut self, error: &ApiError) {
+        self.cnis_state = match error {
+            ApiError::NotFound(_) => CnisImportState::Unavailable(
+                "Rota de importação CNIS ainda não habilitada neste servidor \
+                 (POST /api/calculations/cnis/import respondeu 404)."
+                    .to_string(),
+            ),
+            _ => CnisImportState::Error(error.message()),
+        };
+    }
+
+    pub fn begin_calc_run(&mut self) {
+        self.calc_run_state = CalcRunState::Running;
+    }
+
+    pub fn calc_run_completed(&mut self, response: CalculationRunResponse) {
+        self.calc_run_state = CalcRunState::Ready(response);
+    }
+
+    pub fn calc_run_failed(&mut self, error: &ApiError) {
+        self.calc_run_state = match error {
+            ApiError::NotFound(_) => CalcRunState::Unavailable(
+                "Rota de execução de cálculo ainda não habilitada neste servidor \
+                 (POST /api/calculations/run respondeu 404)."
+                    .to_string(),
+            ),
+            _ => CalcRunState::Error(error.message()),
         };
     }
 
