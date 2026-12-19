@@ -16,81 +16,80 @@ const INITIAL_STATE: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
 ];
 
-fn read_be_u32(slice: &[u8]) -> u32 {
-    let b0 = u32::from(slice.first().copied().unwrap_or(0));
-    let b1 = u32::from(slice.get(1).copied().unwrap_or(0));
-    let b2 = u32::from(slice.get(2).copied().unwrap_or(0));
-    let b3 = u32::from(slice.get(3).copied().unwrap_or(0));
-    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+fn compress_block(h: &mut [u32; 8], chunk: &[u8; 64], w: &mut [u32; 64]) {
+    for (slot, word_bytes) in w.iter_mut().zip(chunk.as_chunks::<4>().0.iter()) {
+        *slot = u32::from_be_bytes(*word_bytes);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+
+    let mut a = h[0];
+    let mut b = h[1];
+    let mut c = h[2];
+    let mut d = h[3];
+    let mut e = h[4];
+    let mut f = h[5];
+    let mut g = h[6];
+    let mut hh = h[7];
+
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let temp1 = hh
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0.wrapping_add(maj);
+
+        hh = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+    }
+
+    h[0] = h[0].wrapping_add(a);
+    h[1] = h[1].wrapping_add(b);
+    h[2] = h[2].wrapping_add(c);
+    h[3] = h[3].wrapping_add(d);
+    h[4] = h[4].wrapping_add(e);
+    h[5] = h[5].wrapping_add(f);
+    h[6] = h[6].wrapping_add(g);
+    h[7] = h[7].wrapping_add(hh);
 }
 
-/// Calcula o resumo SHA-256 em 32 bytes.
+/// Calcula o resumo SHA-256 em 32 bytes sem clonar a entrada (streaming por blocos de 64 B).
 pub(crate) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(data.len() + 72);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
     let mut h = INITIAL_STATE;
     let mut w = [0u32; 64];
 
-    for chunk in padded.as_chunks::<64>().0 {
-        for (i, slot) in w.iter_mut().take(16).enumerate() {
-            let offset = i * 4;
-            *slot = read_be_u32(&chunk[offset..offset + 4]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
+    let (full_chunks, remainder) = data.as_chunks::<64>();
+    for chunk in full_chunks {
+        compress_block(&mut h, chunk, &mut w);
+    }
 
-        let mut a = h[0];
-        let mut b = h[1];
-        let mut c = h[2];
-        let mut d = h[3];
-        let mut e = h[4];
-        let mut f = h[5];
-        let mut g = h[6];
-        let mut hh = h[7];
-
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
+    let mut tail = [0u8; 128];
+    let rem_len = remainder.len();
+    tail[..rem_len].copy_from_slice(remainder);
+    tail[rem_len] = 0x80;
+    let total_tail = if rem_len < 56 { 64 } else { 128 };
+    tail[total_tail - 8..total_tail].copy_from_slice(&bit_len.to_be_bytes());
+    let (tail_chunks, _) = tail[..total_tail].as_chunks::<64>();
+    for chunk in tail_chunks {
+        compress_block(&mut h, chunk, &mut w);
     }
 
     let mut out = [0u8; 32];
@@ -112,4 +111,45 @@ pub(crate) fn sha256_hex(data: &[u8]) -> String {
         out.push(HEX[(byte & 0x0f) as usize] as char);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sha256_hex;
+
+    #[test]
+    fn sha256_fronteiras_bloco_e_vetores_nist() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        // 55 B: limite máximo para caber padding + comprimento em 1 bloco (64 B).
+        assert_eq!(
+            sha256_hex(&[b'a'; 55]),
+            "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318"
+        );
+        // 56 B NIST FIPS 180-4: exige 2 blocos (128 B).
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        // Múltiplos exatos de bloco: 64 B e 128 B.
+        assert_eq!(
+            sha256_hex(&[b'a'; 64]),
+            "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb"
+        );
+        assert_eq!(
+            sha256_hex(&[b'a'; 128]),
+            "6836cf13bac400e9105071cd6af47084dfacad4e5e302c94bfed24e013afb73e"
+        );
+        // Entrada > 64 KiB (streaming multi-bloco sem cópia integral).
+        assert_eq!(
+            sha256_hex(&vec![b'a'; 65_537]),
+            "008ffc88d3c96a9f307524eb361e47c5222a887fc45fa0c1fb8d429c5c23b430"
+        );
+    }
 }

@@ -379,9 +379,13 @@ pub fn preparar_envio_documento(
         ));
     }
     let nome_base = filename
-        .map(str::trim)
+        .map(|raw| {
+            raw.chars()
+                .filter(|c| !matches!(c, '\r' | '\n' | '"' | '/' | '\\') && !c.is_control())
+                .collect::<String>()
+        })
+        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
         .unwrap_or_else(|| format!("{tipo}.{ext}"));
     let safe_filename: String = nome_base.chars().take(120).collect();
     let opcoes_filtro_json = match opcoes_filtro {

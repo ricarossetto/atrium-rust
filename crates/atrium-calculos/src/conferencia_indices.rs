@@ -245,10 +245,18 @@ fn intervalo_de_competencias(fontes: &[Value]) -> Option<IntervaloCompetencias> 
     let mut de: Option<String> = None;
     let mut ate: Option<String> = None;
     for fonte in fontes {
-        let Some(f_de) = fonte.get("de").and_then(Value::as_str) else {
+        let Some(f_de) = fonte
+            .get("de")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && is_period_key(s))
+        else {
             continue;
         };
-        let Some(f_ate) = fonte.get("ate").and_then(Value::as_str) else {
+        let Some(f_ate) = fonte
+            .get("ate")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && is_period_key(s))
+        else {
             continue;
         };
         if de.as_deref().is_none_or(|cur| f_de < cur) {
@@ -348,6 +356,9 @@ pub fn detectar_lacunas_competencia(
             .is_some();
         if !presente {
             lacunas.push(cursor.clone());
+        }
+        if cursor == ate {
+            break;
         }
         cursor = month_after(&cursor).map_err(|e| ConferenciaError::new(e.to_string()))?;
     }
@@ -501,6 +512,9 @@ pub fn conferir_indices_oficiais(
                 .and_then(valor_raw_para_texto);
             let Some(texto) = raw_text else {
                 lacunas.push(cursor.clone());
+                if cursor == ate {
+                    break;
+                }
                 cursor = month_after(&cursor).map_err(|e| ConferenciaError::new(e.to_string()))?;
                 continue;
             };
@@ -522,6 +536,9 @@ pub fn conferir_indices_oficiais(
                         break;
                     }
                 }
+            }
+            if cursor == ate {
+                break;
             }
             cursor = month_after(&cursor).map_err(|e| ConferenciaError::new(e.to_string()))?;
         }

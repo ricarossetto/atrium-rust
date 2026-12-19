@@ -342,8 +342,11 @@ pub fn format_br_decimal_str(raw: &str, fixed_decimals: Option<u32>) -> String {
             .format_br(casas, RoundingMode::HalfUp)
             .unwrap_or_else(|_| trimmed.to_string()),
         None => {
-            let neg = normalizado.starts_with('-');
-            let unsigned = normalizado.strip_prefix('-').unwrap_or(&normalizado);
+            let neg = normalizado.starts_with('-') && !parsed.is_zero();
+            let unsigned = normalizado
+                .strip_prefix('-')
+                .or_else(|| normalizado.strip_prefix('+'))
+                .unwrap_or(&normalizado);
             let (int_part, frac_part) = unsigned.split_once('.').unwrap_or((unsigned, ""));
             let mut grouped = String::with_capacity(int_part.len() + int_part.len() / 3);
             let len = int_part.len();
@@ -694,16 +697,22 @@ pub fn gerar_memorial_previdenciario(
 
     let destaque = DestaqueMemorial {
         eyebrow: "RENDA MENSAL INICIAL (RMI) ESTIMADA".to_string(),
-        valor_principal: format_brl_from_str(&r.rmi),
-        subtitulo: format!(
-            "{sexo_rotulo} · {} competências ({} a {})",
-            r.competencias,
-            format_competence_br(&resultado.primeira_competencia),
-            format_competence_br(&resultado.ultima_competencia)
+        valor_principal: limpar_texto(&format_brl_from_str(&r.rmi), max_c),
+        subtitulo: limpar_texto(
+            &format!(
+                "{sexo_rotulo} · {} competências ({} a {})",
+                r.competencias,
+                format_competence_br(&resultado.primeira_competencia),
+                format_competence_br(&resultado.ultima_competencia)
+            ),
+            max_c,
         ),
         secundario_rotulo: "SALÁRIO DE BENEFÍCIO".to_string(),
-        secundario_valor: format_brl_from_str(&r.salario_beneficio),
-        terciario: format!("Coeficiente {}", format_br_pct_str(&r.coeficiente, 2)),
+        secundario_valor: limpar_texto(&format_brl_from_str(&r.salario_beneficio), max_c),
+        terciario: limpar_texto(
+            &format!("Coeficiente {}", format_br_pct_str(&r.coeficiente, 2)),
+            max_c,
+        ),
     };
 
     let mut kpis = vec![
@@ -964,7 +973,7 @@ pub fn gerar_memorial_previdenciario(
         motor: MotorMemorial::Previdenciario,
         badge: "PREVIDENCIÁRIO · RMI".to_string(),
         titulo: "Demonstrativo de Salário de Benefício e RMI".to_string(),
-        subtitulo: format!("{sexo_rotulo} · {}", esc.nome_escritorio),
+        subtitulo: limpar_texto(&format!("{sexo_rotulo} · {}", esc.nome_escritorio), max_c),
         codigo_verificacao: String::new(),
         sha256: String::new(),
         gerado_em: opcoes
@@ -1083,13 +1092,17 @@ pub fn gerar_memorial_lc142(
         } else {
             "RMI NÃO APURADA NO CENÁRIO (LC 142)".to_string()
         },
-        valor_principal: rmi_texto,
-        subtitulo: format!(
-            "Grau {grau} · {anos_exigidos} anos exigidos · Carência {carencia} meses"
+        valor_principal: limpar_texto(&rmi_texto, max_c),
+        subtitulo: limpar_texto(
+            &format!("Grau {grau} · {anos_exigidos} anos exigidos · Carência {carencia} meses"),
+            max_c,
         ),
         secundario_rotulo: "MÉDIA / SALÁRIO DE BENEFÍCIO".to_string(),
-        secundario_valor: format_brl_from_str(sb_raw),
-        terciario: format!("Coeficiente {}", format_br_pct_str(coef_raw, 2)),
+        secundario_valor: limpar_texto(&format_brl_from_str(sb_raw), max_c),
+        terciario: limpar_texto(
+            &format!("Coeficiente {}", format_br_pct_str(coef_raw, 2)),
+            max_c,
+        ),
     };
 
     let kpis = vec![
@@ -1352,9 +1365,12 @@ pub fn gerar_memorial_lc142(
         motor: MotorMemorial::Lc142,
         badge: "LC 142 · GRAU CONSTANTE".to_string(),
         titulo: "Memorial de Cenário Previdenciário LC 142/2013".to_string(),
-        subtitulo: format!(
-            "Grau {grau} · {anos_exigidos} anos exigidos · {}",
-            esc.nome_escritorio
+        subtitulo: limpar_texto(
+            &format!(
+                "Grau {grau} · {anos_exigidos} anos exigidos · {}",
+                esc.nome_escritorio
+            ),
+            max_c,
         ),
         codigo_verificacao: String::new(),
         sha256: String::new(),
@@ -1404,16 +1420,19 @@ pub fn gerar_memorial_civel(
 
     let destaque = DestaqueMemorial {
         eyebrow: "TOTAL GERAL APURADO".to_string(),
-        valor_principal: format_brl_from_str(&r.total),
-        subtitulo: format!(
-            "Atualização até {} · {} {}",
-            format_iso_date_br(&resultado.atualizacao_ate),
-            resultado.itens.len(),
-            plural(resultado.itens.len() as i64, "lançamento", "lançamentos")
+        valor_principal: limpar_texto(&format_brl_from_str(&r.total), max_c),
+        subtitulo: limpar_texto(
+            &format!(
+                "Atualização até {} · {} {}",
+                format_iso_date_br(&resultado.atualizacao_ate),
+                resultado.itens.len(),
+                plural(resultado.itens.len() as i64, "lançamento", "lançamentos")
+            ),
+            max_c,
         ),
         secundario_rotulo: "PRINCIPAL ORIGINAL".to_string(),
-        secundario_valor: format_brl_from_str(&principal_original_str),
-        terciario: corr_label.clone(),
+        secundario_valor: limpar_texto(&format_brl_from_str(&principal_original_str), max_c),
+        terciario: limpar_texto(&corr_label, max_c),
     };
 
     let mut kpis = vec![
@@ -1706,10 +1725,13 @@ pub fn gerar_memorial_civel(
         motor: MotorMemorial::Civel,
         badge: "PLANILHA JUDICIAL CÍVEL".to_string(),
         titulo: "Memorial de Atualização Judicial".to_string(),
-        subtitulo: format!(
-            "Atualização até {} · {}",
-            format_iso_date_br(&resultado.atualizacao_ate),
-            esc.nome_escritorio
+        subtitulo: limpar_texto(
+            &format!(
+                "Atualização até {} · {}",
+                format_iso_date_br(&resultado.atualizacao_ate),
+                esc.nome_escritorio
+            ),
+            max_c,
         ),
         codigo_verificacao: String::new(),
         sha256: String::new(),
@@ -1747,16 +1769,22 @@ pub fn gerar_memorial_trabalhista(
 
     let destaque = DestaqueMemorial {
         eyebrow: "LÍQUIDO RESCISÓRIO A PAGAR".to_string(),
-        valor_principal: format_brl_from_str(&r.liquido),
-        subtitulo: format!(
-            "{} · {} a {}",
-            desligamento_label(&resultado.tipo_desligamento),
-            format_iso_date_br(&resultado.admissao),
-            format_iso_date_br(&resultado.desligamento)
+        valor_principal: limpar_texto(&format_brl_from_str(&r.liquido), max_c),
+        subtitulo: limpar_texto(
+            &format!(
+                "{} · {} a {}",
+                desligamento_label(&resultado.tipo_desligamento),
+                format_iso_date_br(&resultado.admissao),
+                format_iso_date_br(&resultado.desligamento)
+            ),
+            max_c,
         ),
         secundario_rotulo: "TOTAL DE PROVENTOS".to_string(),
-        secundario_valor: format_brl_from_str(&r.proventos),
-        terciario: format!("Descontos: {}", format_brl_from_str(&r.descontos)),
+        secundario_valor: limpar_texto(&format_brl_from_str(&r.proventos), max_c),
+        terciario: limpar_texto(
+            &format!("Descontos: {}", format_brl_from_str(&r.descontos)),
+            max_c,
+        ),
     };
 
     let kpis = vec![
@@ -1907,13 +1935,19 @@ pub fn gerar_memorial_trabalhista(
         );
         let mut notas = nota.into_iter().collect::<Vec<_>>();
         if !trib.fontes.is_empty() {
-            notas.push(format!("Fontes: {}", trib.fontes.join("; ")));
+            notas.push(limpar_texto(
+                &format!("Fontes: {}", trib.fontes.join("; ")),
+                max_c,
+            ));
         }
         secoes.push(SecaoMemorial {
             numero: sec_num,
-            titulo: format!(
-                "Tributação ({} · {} dependentes · {})",
-                trib.ano, trib.dependentes, trib.metodo_saldo
+            titulo: limpar_texto(
+                &format!(
+                    "Tributação ({} · {} dependentes · {})",
+                    trib.ano, trib.dependentes, trib.metodo_saldo
+                ),
+                max_c,
             ),
             pares: Vec::new(),
             tabela: Some(tabela),
@@ -1932,10 +1966,13 @@ pub fn gerar_memorial_trabalhista(
         motor: MotorMemorial::Trabalhista,
         badge: "RESCISÃO TRABALHISTA".to_string(),
         titulo: "Memorial de Verbas Rescisórias".to_string(),
-        subtitulo: format!(
-            "{} · {}",
-            desligamento_label(&resultado.tipo_desligamento),
-            esc.nome_escritorio
+        subtitulo: limpar_texto(
+            &format!(
+                "{} · {}",
+                desligamento_label(&resultado.tipo_desligamento),
+                esc.nome_escritorio
+            ),
+            max_c,
         ),
         codigo_verificacao: String::new(),
         sha256: String::new(),
@@ -1996,6 +2033,15 @@ tfoot td { font-weight: 700; background: #EEE6D5; border-top: 1px solid #806226;
 footer { margin-top: 18px; padding-top: 8px; border-top: 1px solid #C4C4C4; font-family: Arial, Helvetica, sans-serif; font-size: 10px; color: #5E5E5E; display: flex; justify-content: space-between; gap: 12px; }
 @media print { body { background: #FFFFFF; padding: 0; } .doc { border: none; padding: 0; } }
 "#;
+
+fn check_html_limit(html: &str, max_bytes: usize) -> Result<(), MemorialError> {
+    if html.len() > max_bytes {
+        return Err(MemorialError::new(format!(
+            "HTML do memorial excedeu o limite seguro de {max_bytes} bytes."
+        )));
+    }
+    Ok(())
+}
 
 /// Renderiza um `MemorialCalculo` em documento HTML completo, imprimível (PDF via
 /// navegador/Tauri), 100% escapado e protegido por CSP (`script-src 'none'`).
@@ -2080,6 +2126,7 @@ pub fn renderizar_memorial_html(
         e(&memorial.destaque.secundario_valor),
         e(&memorial.destaque.terciario)
     );
+    check_html_limit(&html, max_bytes)?;
 
     if !memorial.kpis.is_empty() {
         html.push_str("<div class=\"kpis\">");
@@ -2095,6 +2142,7 @@ pub fn renderizar_memorial_html(
                 e(&kpi.rotulo),
                 e(&kpi.valor)
             );
+            check_html_limit(&html, max_bytes)?;
         }
         html.push_str("</div>");
     }
@@ -2106,6 +2154,7 @@ pub fn renderizar_memorial_html(
             secao.numero,
             e(&secao.titulo)
         );
+        check_html_limit(&html, max_bytes)?;
         if !secao.pares.is_empty() {
             html.push_str("<div class=\"kv\">");
             for (k, v) in &secao.pares {
@@ -2115,6 +2164,7 @@ pub fn renderizar_memorial_html(
                     e(k),
                     e(v)
                 );
+                check_html_limit(&html, max_bytes)?;
             }
             html.push_str("</div>");
         }
@@ -2126,6 +2176,7 @@ pub fn renderizar_memorial_html(
                     AlinhamentoColuna::Esquerda => "",
                 };
                 let _ = write!(html, "<th{cls}>{}</th>", e(&col.rotulo));
+                check_html_limit(&html, max_bytes)?;
             }
             html.push_str("</tr></thead><tbody>");
             for linha in &tabela.linhas {
@@ -2141,8 +2192,10 @@ pub fn renderizar_memorial_html(
                         AlinhamentoColuna::Esquerda => "",
                     };
                     let _ = write!(html, "<td{cls}>{}</td>", e(celula));
+                    check_html_limit(&html, max_bytes)?;
                 }
                 html.push_str("</tr>");
+                check_html_limit(&html, max_bytes)?;
             }
             html.push_str("</tbody>");
             if let Some(rodape) = &tabela.rodape {
@@ -2158,6 +2211,7 @@ pub fn renderizar_memorial_html(
                         AlinhamentoColuna::Esquerda => "",
                     };
                     let _ = write!(html, "<td{cls}>{}</td>", e(celula));
+                    check_html_limit(&html, max_bytes)?;
                 }
                 html.push_str("</tr></tfoot>");
             }
@@ -2165,19 +2219,17 @@ pub fn renderizar_memorial_html(
         }
         for nota in &secao.notas {
             let _ = write!(html, "<div class=\"nota\">{}</div>", e(nota));
+            check_html_limit(&html, max_bytes)?;
         }
         html.push_str("</section>");
-        if html.len() > max_bytes {
-            return Err(MemorialError::new(format!(
-                "HTML do memorial excedeu o limite seguro de {max_bytes} bytes."
-            )));
-        }
+        check_html_limit(&html, max_bytes)?;
     }
 
     if !memorial.avisos.is_empty() {
         html.push_str("<section><h2>Avisos e Premissas</h2>");
         for aviso in &memorial.avisos {
             let _ = write!(html, "<div class=\"aviso\">{}</div>", e(aviso));
+            check_html_limit(&html, max_bytes)?;
         }
         html.push_str("</section>");
     }
@@ -2188,14 +2240,29 @@ pub fn renderizar_memorial_html(
         e(&memorial.disclaimer)
     );
 
-    if !memorial.escritorio.cidade.is_empty() || !memorial.escritorio.advogado.is_empty() {
+    let mut sig_parts: Vec<String> = Vec::new();
+    if !memorial.escritorio.advogado.is_empty() {
+        sig_parts.push(format!(
+            "<strong>{}</strong>",
+            e(&memorial.escritorio.advogado)
+        ));
+    }
+    if !memorial.escritorio.oab.is_empty() {
+        sig_parts.push(e(&memorial.escritorio.oab));
+    }
+    if !memorial.escritorio.cidade.is_empty() {
+        sig_parts.push(e(&memorial.escritorio.cidade));
+    }
+    if !memorial.escritorio.endereco.is_empty() {
+        sig_parts.push(e(&memorial.escritorio.endereco));
+    }
+    if !sig_parts.is_empty() {
         let _ = write!(
             html,
-            "<div style=\"margin-top:16px;font-size:11px\"><strong>{}</strong> · {} · {}</div>",
-            e(&memorial.escritorio.advogado),
-            e(&memorial.escritorio.oab),
-            e(&memorial.escritorio.cidade)
+            "<div style=\"margin-top:16px;font-size:11px\">{}</div>",
+            sig_parts.join(" · ")
         );
+        check_html_limit(&html, max_bytes)?;
     }
 
     let _ = write!(
@@ -2206,10 +2273,6 @@ pub fn renderizar_memorial_html(
     );
     html.push_str("</main></body></html>");
 
-    if html.len() > max_bytes {
-        return Err(MemorialError::new(format!(
-            "HTML do memorial excedeu o limite seguro de {max_bytes} bytes."
-        )));
-    }
+    check_html_limit(&html, max_bytes)?;
     Ok(html)
 }

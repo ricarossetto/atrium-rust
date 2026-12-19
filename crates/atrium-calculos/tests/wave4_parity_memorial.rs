@@ -43,9 +43,11 @@ use atrium_calculos::memorial::{
     escape_html, format_br_decimal_str, format_br_pct_str, format_brl_from_str,
     format_competence_br, format_iso_date_br, gerar_memorial_civel, gerar_memorial_lc142,
     gerar_memorial_previdenciario, gerar_memorial_trabalhista, memorial_para_json,
-    renderizar_memorial_html, ContextoEscritorio, ContextoProcesso, MemorialLimites,
-    MemorialOpcoes, MotorMemorial, LC142_MANDATORY_WARNING,
+    renderizar_memorial_html, AlinhamentoColuna, ColunaTabela, ContextoEscritorio,
+    ContextoProcesso, KpiMemorial, MemorialLimites, MemorialOpcoes, MotorMemorial, SecaoMemorial,
+    TabelaMemorial, TomKpi, LC142_MANDATORY_WARNING,
 };
+use atrium_calculos::persistence::validate_calculation_record;
 use atrium_calculos::previdenciario::{
     build_previdenciario_calculation, CompetenciaInput, PrevidenciarioInput,
 };
@@ -1001,4 +1003,368 @@ fn memorial_civel_trabalhista_xss_e_limites() {
     // Mantém tipo Decimal importado usado em assertiva explícita de zero float
     let soma = Decimal::from_i64(0);
     assert!(soma.is_zero());
+}
+
+/* --------------------- 6. regressões REV-CALCULOS-WAVE4 (I-1..I-5, S-3..S-4) --------------------- */
+
+#[test]
+fn regressao_i1_created_by_omitido_e_truncado_valida_no_store() {
+    let (calc, res) = find_lc142_case_experimental(Some(true));
+    let ator_longo = "a".repeat(200);
+    let casos: [(&str, Option<&str>, Option<usize>); 4] = [
+        ("none", None, None),
+        ("vazio", Some("   "), None),
+        ("longo", Some(ator_longo.as_str()), Some(120)),
+        ("normal", Some("advogado"), Some(8)),
+    ];
+
+    for (sufixo, ator, len_esperado) in casos {
+        let id = format!("i1-{sufixo}");
+        let registro = preparar_registro_lc142(&PrepararRegistroLc142Input {
+            id: Some(&id),
+            titulo: Some("Teste I-1"),
+            calculation: &calc,
+            resultado: &res,
+            ator,
+            criado_em: Some("2026-12-19T05:00:00.000Z"),
+            snapshot_referencia: None,
+        })
+        .unwrap();
+
+        assert!(
+            validate_calculation_record(&registro).unwrap(),
+            "registro com ator={ator:?} deveria passar em validate_calculation_record"
+        );
+        let resumo = resumir_registro_lc142(&registro);
+        match len_esperado {
+            None => {
+                assert!(
+                    registro.get("createdBy").is_none(),
+                    "createdBy deve ser omitido quando ator={ator:?}"
+                );
+                assert!(resumo["createdBy"].is_null());
+            }
+            Some(expected_len) => {
+                let saved = registro["createdBy"].as_str().unwrap();
+                assert_eq!(saved.chars().count(), expected_len);
+                assert_eq!(resumo["createdBy"].as_str(), Some(saved));
+            }
+        }
+    }
+}
+
+#[test]
+fn regressao_i2_renderizar_memorial_aborta_dentro_dos_loops() {
+    let opcoes_base = MemorialOpcoes {
+        gerado_em: Some("2026-12-19T05:00:00Z".to_string()),
+        limites: MemorialLimites {
+            max_linhas_tabela: 480,
+            max_caracteres_texto: 4000,
+            max_bytes_html: 8_192,
+        },
+        ..MemorialOpcoes::default()
+    };
+    let civel = civel_result_sintetico();
+    let base = gerar_memorial_civel(&civel, None, &opcoes_base).unwrap();
+
+    // Baseline compacto cabe em 8 KiB, provando que os erros abaixo ocorrem nos loops.
+    let mut pequeno = base.clone();
+    pequeno.secoes.truncate(1);
+    assert!(renderizar_memorial_html(&pequeno, &opcoes_base).is_ok());
+
+    let bloco_escape = "\"".repeat(1_000);
+
+    // Loop de tabela.linhas (500 linhas × 6 KiB escapadas = ~3 MiB se não abortar).
+    let mut com_tabela_grande = pequeno.clone();
+    com_tabela_grande.secoes.push(SecaoMemorial {
+        numero: 2,
+        titulo: "Tabela extensa".to_string(),
+        pares: Vec::new(),
+        tabela: Some(TabelaMemorial {
+            colunas: vec![ColunaTabela {
+                rotulo: "Col".to_string(),
+                alinhamento: AlinhamentoColuna::Esquerda,
+            }],
+            linhas: vec![vec![bloco_escape.clone()]; 500],
+            rodape: None,
+            truncada: false,
+            total_linhas_originais: 500,
+        }),
+        notas: Vec::new(),
+    });
+    let err = renderizar_memorial_html(&com_tabela_grande, &opcoes_base).unwrap_err();
+    assert!(err.0.contains("8192 bytes"));
+
+    // Loop de kpis.
+    let mut com_kpis_grandes = pequeno.clone();
+    com_kpis_grandes.kpis = vec![
+        KpiMemorial {
+            rotulo: "K".to_string(),
+            valor: bloco_escape.clone(),
+            tom: TomKpi::Neutro,
+        };
+        200
+    ];
+    let err = renderizar_memorial_html(&com_kpis_grandes, &opcoes_base).unwrap_err();
+    assert!(err.0.contains("8192 bytes"));
+
+    // Loop de secao.pares.
+    let mut com_pares_grandes = pequeno.clone();
+    com_pares_grandes.secoes.push(SecaoMemorial {
+        numero: 2,
+        titulo: "Pares extensos".to_string(),
+        pares: vec![("K".to_string(), bloco_escape.clone()); 200],
+        tabela: None,
+        notas: Vec::new(),
+    });
+    let err = renderizar_memorial_html(&com_pares_grandes, &opcoes_base).unwrap_err();
+    assert!(err.0.contains("8192 bytes"));
+
+    // Loop de secao.notas.
+    let mut com_notas_grandes = pequeno.clone();
+    com_notas_grandes.secoes.push(SecaoMemorial {
+        numero: 2,
+        titulo: "Notas extensas".to_string(),
+        pares: Vec::new(),
+        tabela: None,
+        notas: vec![bloco_escape.clone(); 200],
+    });
+    let err = renderizar_memorial_html(&com_notas_grandes, &opcoes_base).unwrap_err();
+    assert!(err.0.contains("8192 bytes"));
+
+    // Loop de memorial.avisos.
+    let mut com_avisos_grandes = pequeno;
+    com_avisos_grandes.avisos = vec![bloco_escape; 200];
+    let err = renderizar_memorial_html(&com_avisos_grandes, &opcoes_base).unwrap_err();
+    assert!(err.0.contains("8192 bytes"));
+}
+
+#[test]
+fn regressao_i3_format_br_decimal_str_sinal_mais_e_zero_negativo() {
+    assert_eq!(format_br_decimal_str("+100", None), "100");
+    assert_eq!(format_br_decimal_str("+100000", None), "100.000");
+    assert_eq!(format_br_decimal_str("+1000.25", None), "1.000,25");
+    assert_eq!(format_br_decimal_str("-0.00", None), "0,00");
+    assert_eq!(format_br_decimal_str("-0,00", None), "0,00");
+    assert_eq!(format_br_decimal_str("-0", None), "0");
+    assert_eq!(format_br_decimal_str("+0.00", None), "0,00");
+    assert_eq!(format_br_decimal_str("-0.00", Some(2)), "0,00");
+    assert_eq!(format_br_decimal_str("-100000.5", None), "-100.000,5");
+}
+
+#[test]
+fn regressao_i4_conferencia_fronteira_9999_12() {
+    let tabela_cheia = json!({
+        "9999-12": { "ipca": "0.0050" }
+    });
+    let tabela_vazia = json!({});
+
+    let lacunas_cheia =
+        detectar_lacunas_competencia(&tabela_cheia, "9999-12", "9999-12", "ipca").unwrap();
+    assert!(lacunas_cheia.is_empty());
+
+    let lacunas_vazia =
+        detectar_lacunas_competencia(&tabela_vazia, "9999-12", "9999-12", "ipca").unwrap();
+    assert_eq!(lacunas_vazia, vec!["9999-12"]);
+
+    let calculo = json!({
+        "fontes": [{ "serie": "IPCA", "de": "9999-12", "ate": "9999-12" }],
+        "memoria": [{
+            "tipo": "correcao",
+            "segmentos": [{ "serie": "IPCA", "de": "9999-12", "ate": "9999-12", "fator": "1.0050" }]
+        }]
+    });
+    let opcoes = ConferenciaOpcoes {
+        tolerancia: None,
+        agora: Some("2026-12-19T05:00:00Z".to_string()),
+    };
+
+    let res_ok = conferir_indices_oficiais(&calculo, &tabela_cheia, &opcoes).unwrap();
+    assert_eq!(res_ok.fontes[0].status, "confere");
+    assert_eq!(res_ok.resumo.conferem, 1);
+
+    let res_falta = conferir_indices_oficiais(&calculo, &tabela_vazia, &opcoes).unwrap();
+    assert_eq!(res_falta.fontes[0].status, "sem-dado");
+    assert_eq!(res_falta.fontes[0].faltante.as_deref(), Some("9999-12"));
+    assert_eq!(res_falta.fontes[0].lacunas, vec!["9999-12"]);
+}
+
+#[test]
+fn regressao_i5_reconstruir_cenario_snapshot_null() {
+    let (calc, res) = find_lc142_case_experimental(Some(true));
+    let mut registro = preparar_registro_lc142(&PrepararRegistroLc142Input {
+        id: Some("i5-null"),
+        titulo: Some("Teste I-5"),
+        calculation: &calc,
+        resultado: &res,
+        ator: Some("advogado"),
+        criado_em: Some("2026-12-19T05:00:00.000Z"),
+        snapshot_referencia: None,
+    })
+    .unwrap();
+    let snap_original = registro["entrada"]["politica"]["snapshot"].clone();
+    assert!(!snap_original.is_null());
+
+    // Caso 1: options.rule_policy contém {"lc142": {"snapshot": null}} -> deve restaurar snapshot.
+    let mut rp: Value = serde_json::from_str(
+        registro["entrada"]["cenario"]["options"]["rule_policy"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    rp["lc142"]["snapshot"] = Value::Null;
+    registro["entrada"]["cenario"]["options"]["rule_policy"] =
+        Value::String(serde_json::to_string(&rp).unwrap());
+
+    let rec = reconstruir_cenario(&registro).unwrap();
+    let rp_restaurado: Value =
+        serde_json::from_str(rec.calculation["options"]["rule_policy"].as_str().unwrap()).unwrap();
+    assert_eq!(rp_restaurado["lc142"]["snapshot"], snap_original);
+
+    // Caso 2: politica.snapshot == null e lc142 sem snapshot -> não insere snapshot null.
+    let mut reg_pol_null = registro.clone();
+    reg_pol_null["entrada"]["politica"]["snapshot"] = Value::Null;
+    let mut rp_sem: Value = serde_json::from_str(
+        reg_pol_null["entrada"]["cenario"]["options"]["rule_policy"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    rp_sem["lc142"].as_object_mut().unwrap().remove("snapshot");
+    reg_pol_null["entrada"]["cenario"]["options"]["rule_policy"] =
+        Value::String(serde_json::to_string(&rp_sem).unwrap());
+
+    let rec_pol_null = reconstruir_cenario(&reg_pol_null).unwrap();
+    let rp_final: Value = serde_json::from_str(
+        rec_pol_null.calculation["options"]["rule_policy"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(rp_final["lc142"].get("snapshot").is_none());
+}
+
+#[test]
+fn regressao_s3_s4_sanitizacao_filename_assinatura_e_intervalo() {
+    // S-3: sanitiza CR, LF, aspas, separadores de caminho e controles em filename.
+    let spec = preparar_envio_documento(
+        "cnis",
+        Some("../pasta\\cnis\r\n\"\0oficial.pdf"),
+        Some(512),
+        None,
+        None,
+    )
+    .unwrap();
+    for proibido in ['\r', '\n', '"', '/', '\\', '\0'] {
+        assert!(!spec.filename.contains(proibido));
+    }
+    assert_eq!(spec.filename, "..pastacnisoficial.pdf");
+
+    let fallback =
+        preparar_envio_documento("cnis", Some(" \r\n\"/\\ "), Some(512), None, None).unwrap();
+    assert_eq!(fallback.filename, "cnis.pdf");
+
+    // S-4 (memorial.rs): assinatura sem separadores vazios + inclusão de endereço.
+    let civel = civel_result_sintetico();
+    let opcoes_so_adv = MemorialOpcoes {
+        escritorio: ContextoEscritorio {
+            advogado: "Dra. Sintética".to_string(),
+            ..ContextoEscritorio::default()
+        },
+        gerado_em: Some("2026-12-19T05:00:00Z".to_string()),
+        ..MemorialOpcoes::default()
+    };
+    let mem_adv = gerar_memorial_civel(&civel, None, &opcoes_so_adv).unwrap();
+    let html_adv = renderizar_memorial_html(&mem_adv, &opcoes_so_adv).unwrap();
+    assert!(html_adv.contains("<strong>Dra. Sintética</strong></div>"));
+    assert!(!html_adv.contains(" ·  · "));
+
+    let opcoes_completo = MemorialOpcoes {
+        escritorio: ContextoEscritorio {
+            advogado: "Dra. Sintética".to_string(),
+            oab: "SP 000000".to_string(),
+            cidade: "São Paulo".to_string(),
+            endereco: "Av. Exemplo, 100".to_string(),
+            ..ContextoEscritorio::default()
+        },
+        gerado_em: Some("2026-12-19T05:00:00Z".to_string()),
+        ..MemorialOpcoes::default()
+    };
+    let mem_comp = gerar_memorial_civel(&civel, None, &opcoes_completo).unwrap();
+    let html_comp = renderizar_memorial_html(&mem_comp, &opcoes_completo).unwrap();
+    assert!(html_comp
+        .contains("<strong>Dra. Sintética</strong> · SP 000000 · São Paulo · Av. Exemplo, 100"));
+
+    // S-4 (memorial.rs): limpar_texto em campos derivados (trib.fontes / secao.titulo / subtitulo).
+    let mut trab = build_trabalhista_calculation(&TrabalhistaInput {
+        salario: "4500.00".to_string(),
+        admissao: "2022-01-10".to_string(),
+        desligamento: "2026-06-15".to_string(),
+        tipo_desligamento: "sem_justa_causa".to_string(),
+        dias_trabalhados: Some(15),
+        aviso: Some("indenizado".to_string()),
+        ferias_vencidas: Some(0),
+        saldo_fgts: Some("10000.00".to_string()),
+        descontos: None,
+        tributacao: Some(TributacaoInput {
+            ano: Some(2026),
+            dependentes: Some(0),
+            pensao: None,
+            outras_deducoes: None,
+        }),
+    })
+    .unwrap();
+    if let Some(trib) = trab.tributacao.as_mut() {
+        trib.metodo_saldo = format!("progressivo\0{}", "x".repeat(80));
+        trib.fontes = vec![format!("Lei\u{0007} {}", "y".repeat(80))];
+    }
+    let opcoes_curto = MemorialOpcoes {
+        gerado_em: Some("2026-12-19T05:00:00Z".to_string()),
+        limites: MemorialLimites {
+            max_linhas_tabela: 50,
+            max_caracteres_texto: 32,
+            max_bytes_html: 64 * 1024,
+        },
+        ..MemorialOpcoes::default()
+    };
+    let mem_trab = gerar_memorial_trabalhista(&trab, &opcoes_curto).unwrap();
+    let sec_trib = mem_trab
+        .secoes
+        .iter()
+        .find(|s| s.titulo.starts_with("Tributação"))
+        .unwrap();
+    assert!(!sec_trib.titulo.contains('\0'));
+    assert!(sec_trib.titulo.chars().count() <= 33);
+    assert!(sec_trib
+        .notas
+        .iter()
+        .all(|n| !n.contains('\u{0007}') && n.chars().count() <= 33));
+
+    // S-4 (conferencia_indices.rs): intervalo_de_competencias ignora de/ate vazios ou inválidos.
+    let tabela = tabela_oficial_sintetica();
+    let opcoes_conf = ConferenciaOpcoes {
+        tolerancia: None,
+        agora: Some("2026-12-19T05:00:00Z".to_string()),
+    };
+    let calc_invalidos = json!({
+        "fontes": [
+            { "serie": "IPCA", "de": "", "ate": "2024-03" },
+            { "serie": "IPCA", "de": "invalido", "ate": "2024-02" },
+            { "serie": "IPCA", "de": "2024-01-01", "ate": "2024-13" }
+        ]
+    });
+    let res_invalidos = conferir_indices_oficiais(&calc_invalidos, &tabela, &opcoes_conf).unwrap();
+    assert!(res_invalidos.competencias.is_none());
+
+    let calc_misto = json!({
+        "fontes": [
+            { "serie": "IPCA", "de": "", "ate": "2099-12" },
+            { "serie": "IPCA", "de": "1900-01-01", "ate": "2024-03" },
+            { "serie": "IPCA", "de": "2024-02", "ate": "2024-03" }
+        ]
+    });
+    let res_misto = conferir_indices_oficiais(&calc_misto, &tabela, &opcoes_conf).unwrap();
+    let intervalo = res_misto.competencias.unwrap();
+    assert_eq!(intervalo.de, "2024-02");
+    assert_eq!(intervalo.ate, "2024-03");
 }
