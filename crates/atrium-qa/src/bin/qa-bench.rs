@@ -9,12 +9,19 @@
 //! Mede primitivas de `atrium-security`, `atrium-server`, `atrium-core`,
 //! `atrium-storage`, `atrium-calculos`, `atrium-judicial` e `atrium-ui`,
 //! incluindo projeção/mesclagem em estado grande, cofre judicial (seal/open/
-//! rotação), extração sintética de PDF/XLSX, previdenciário/LC 142 e parsers
-//! de contrato da UI. Sem rede e sem dados reais.
+//! rotação), snapshot cifrado de sessões (`sessions.enc.json`), BER PKCS#12
+//! (`inspect_a1_pfx`), fila/documentos cifrados, sidecar read-only + redação,
+//! extração sintética de PDF/XLSX, previdenciário/LC 142 e parsers de contrato
+//! da UI. Sem rede externa e sem dados reais.
 
 #![forbid(unsafe_code)]
 
 use std::hint::black_box;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use atrium_calculos::calendar as calc_calendar;
@@ -34,23 +41,34 @@ use atrium_core::search::{search_state, SearchOptions};
 use atrium_core::state::{
     find_dangerous_key, sanitize_state, sanitize_value, validate_state, AppState,
 };
+use atrium_judicial::a1::inspect_a1_pfx;
 use atrium_judicial::datajud::parse_datajud_record;
 use atrium_judicial::djen::parse_djen_item;
-use atrium_qa::{wave2_fixtures, StaticFixture};
+use atrium_judicial::http::{HttpClient, HttpRequest, HttpResponse, TransportError};
+use atrium_judicial::sidecar::{
+    collect_domicilio_via_sidecar_read_only, validate_pje_sidecar_read_only_request,
+    DomicilioSidecarCollectOptions, LoopbackSidecarClient, SidecarConfig,
+};
+use atrium_qa::{wave2_fixtures, wave3_fixtures, StaticFixture};
 use atrium_security::judicial_credentials::{
     reencrypt_credential_envelope, JudicialCredentialVault,
 };
 use atrium_security::{
     consume_recovery_code, create_encrypted_backup, decrypt_bytes, decrypt_encrypted_backup,
     encrypt_bytes, etag_matches, generate_recovery_codes, generate_totp, generate_totp_secret,
-    hash_recovery_code, principal_tag, random_token_base64url, sha256_hex, state_etag,
-    totp_counter_at, verify_totp, BackupMetadata, EncryptedBackup, EncryptionKey, LoginAttempts,
-    Revision,
+    hash_recovery_code, open_sessions_snapshot_bytes, principal_tag, random_token_base64url,
+    seal_sessions_snapshot_bytes, sha256_hex, state_etag, totp_counter_at, verify_totp,
+    BackupMetadata, EncryptedBackup, EncryptionKey, LoginAttempts, NewSession, Revision,
+    SessionStore,
 };
 use atrium_server::ports::{SchemaVersionValidator, StateValidationError, StateValidator};
 use atrium_server::static_files::{resolve_static_file, StaticResolution};
 use atrium_storage::migrations::run_state_migrations;
 use atrium_storage::workspace::WorkspacePaths;
+use atrium_storage::{
+    CollectorPortal, CollectorQueueStore, DocumentsStore, EnqueueJobRequest, PutDocumentInput,
+    RunMetrics, VisibilityScope,
+};
 use atrium_ui::api::{parse_collector_diagnose_response, parse_credentials, parse_state};
 use atrium_ui::render::render_app;
 use atrium_ui::state::{App, Screen};
@@ -395,46 +413,80 @@ fn run() -> Result<(), String> {
 
     // Fixtures novas validadas antes de medir: um benchmark nunca deve
     // cronometrar um caminho de erro silencioso.
-    assert!(
+    ensure(
         find_dangerous_key(&sanitize_value(&messy_state), "").is_none(),
-        "sanitize_value precisa remover as chaves perigosas da fixture"
-    );
-    assert!(
+        "sanitize_value precisa remover as chaves perigosas da fixture",
+    )?;
+    ensure(
         find_dangerous_key(&sanitize_state(&messy_state), "").is_none(),
-        "sanitize_state precisa remover as chaves perigosas da fixture"
-    );
-    assert_eq!(
-        sanitize_state(&sanitize_state(&messy_state)),
-        sanitize_state(&messy_state),
-        "sanitize_state precisa ser idempotente na fixture"
-    );
-    assert_eq!(
-        pending_publications_for(&privacy_state, &ana, &[], 0),
-        1,
-        "ana só enxerga a própria publicação particular"
-    );
-    assert!(can_access_publication(
-        &ana,
-        &privacy_publication,
-        &[],
-        &[],
-        0
-    ));
-    assert!(!search_state(&searchable_state, "cliente", &search_options).is_empty());
-    assert!(core_cnj::describe(cnj_text).is_some());
-    assert_eq!(core_cnj::format_cnj(cnj_text), cnj_text);
-    assert!(calc_calendar::add_days("2026-01-30", 45).is_ok());
-    assert!(calc_calendar::derive_publication_date("2026-01-02")
-        .published_at
-        .is_some());
-    assert!(fator_previdenciario("feminino", 60.0, 360, Some("24")).is_ok());
-    assert!(WorkspacePaths::resolve(&workspace_dir, "ws-default").is_ok());
-    assert!(run_state_migrations(&valid_state, "3.5.1", "2026-01-01T00:00:00.000Z").is_ok());
-    assert!(decrypt_encrypted_backup(&key, &backup, Some("ws-default")).is_ok());
-    assert!(EncryptedBackup::parse_json(&backup_json).is_ok());
-    assert!(parse_djen_item(&djen_item).is_ok());
-    assert!(parse_datajud_record(&datajud_record, None).is_ok());
-    assert!(render_app(&ui_app).contains("Dashboard"));
+        "sanitize_state precisa remover as chaves perigosas da fixture",
+    )?;
+    ensure(
+        sanitize_state(&sanitize_state(&messy_state)) == sanitize_state(&messy_state),
+        "sanitize_state precisa ser idempotente na fixture",
+    )?;
+    ensure(
+        pending_publications_for(&privacy_state, &ana, &[], 0) == 1,
+        "ana só enxerga a própria publicação particular",
+    )?;
+    ensure(
+        can_access_publication(&ana, &privacy_publication, &[], &[], 0),
+        "ana deve acessar própria publicação particular",
+    )?;
+    ensure(
+        !search_state(&searchable_state, "cliente", &search_options).is_empty(),
+        "busca precisa encontrar o cliente sintético",
+    )?;
+    ensure(
+        core_cnj::describe(cnj_text).is_some(),
+        "CNJ da fixture precisa descrever",
+    )?;
+    ensure(
+        core_cnj::format_cnj(cnj_text) == cnj_text,
+        "format_cnj deve preservar CNJ formatado",
+    )?;
+    ensure(
+        calc_calendar::add_days("2026-01-30", 45).is_ok(),
+        "add_days da fixture falhou",
+    )?;
+    ensure(
+        calc_calendar::derive_publication_date("2026-01-02")
+            .published_at
+            .is_some(),
+        "derive_publication_date da fixture falhou",
+    )?;
+    ensure(
+        fator_previdenciario("feminino", 60.0, 360, Some("24")).is_ok(),
+        "fator_previdenciario da fixture falhou",
+    )?;
+    ensure(
+        WorkspacePaths::resolve(&workspace_dir, "ws-default").is_ok(),
+        "WorkspacePaths::resolve falhou",
+    )?;
+    ensure(
+        run_state_migrations(&valid_state, "3.5.1", "2026-01-01T00:00:00.000Z").is_ok(),
+        "run_state_migrations falhou",
+    )?;
+    ensure(
+        decrypt_encrypted_backup(&key, &backup, Some("ws-default")).is_ok(),
+        "decrypt_encrypted_backup falhou",
+    )?;
+    ensure(
+        EncryptedBackup::parse_json(&backup_json).is_ok(),
+        "EncryptedBackup::parse_json falhou",
+    )?;
+    ensure(
+        parse_djen_item(&djen_item).is_ok(),
+        "parse_djen_item falhou",
+    )?;
+    ensure(
+        parse_datajud_record(&datajud_record, None).is_ok(),
+        "parse_datajud_record falhou",
+    )?;
+    ensure(
+        render_app(&ui_app).contains("Dashboard"),
+        "render_app precisa conter Dashboard",
+    )?;
 
     results.push(measure(iterations, warmup, "core_sanitize_value", || {
         sanitize_value(&messy_state)
@@ -447,7 +499,7 @@ fn run() -> Result<(), String> {
         warmup,
         "core_validate_state_ok",
         || validate_state(&valid_state, Some(12)),
-    ));
+    )?);
     results.push(measure_true(
         iterations,
         warmup,
@@ -458,36 +510,31 @@ fn run() -> Result<(), String> {
                 Err(atrium_core::CoreError::FutureSchema { .. })
             )
         },
-    ));
-    results.push(measure(
+    )?);
+    results.push(measure_true(
         iterations,
         warmup,
         "core_privacy_pending_count",
-        || {
-            let count = pending_publications_for(&privacy_state, &ana, &[], 0);
-            assert_eq!(count, 1, "contagem de pendências particulares");
-            count
-        },
-    ));
+        || pending_publications_for(&privacy_state, &ana, &[], 0) == 1,
+    )?);
     results.push(measure_true(
         iterations,
         warmup,
         "core_privacy_can_access_private",
         || can_access_publication(&ana, &privacy_publication, &[], &[], 0),
-    ));
-    results.push(measure(iterations, warmup, "core_search_state", || {
-        let found = search_state(&searchable_state, "cliente", &search_options);
-        assert!(
-            !found.is_empty(),
-            "busca precisa encontrar o cliente sintético"
-        );
-        found
-    }));
-    results.push(measure(iterations, warmup, "core_cnj_describe", || {
-        let described = core_cnj::describe(cnj_text);
-        assert!(described.is_some(), "CNJ da fixture precisa descrever");
-        described
-    }));
+    )?);
+    results.push(measure_true(
+        iterations,
+        warmup,
+        "core_search_state",
+        || !search_state(&searchable_state, "cliente", &search_options).is_empty(),
+    )?);
+    results.push(measure_true(
+        iterations,
+        warmup,
+        "core_cnj_describe",
+        || core_cnj::describe(cnj_text).is_some(),
+    )?);
     results.push(measure(iterations, warmup, "core_cnj_format", || {
         core_cnj::format_cnj(cnj_text)
     }));
@@ -496,59 +543,59 @@ fn run() -> Result<(), String> {
         warmup,
         "calc_calendar_add_days",
         || calc_calendar::add_days("2026-01-30", 45),
-    ));
-    results.push(measure(
+    )?);
+    results.push(measure_true(
         iterations,
         warmup,
         "calc_publication_derive",
         || {
-            let derivation = calc_calendar::derive_publication_date("2026-01-02");
-            assert!(derivation.published_at.is_some());
-            derivation
+            calc_calendar::derive_publication_date("2026-01-02")
+                .published_at
+                .is_some()
         },
-    ));
+    )?);
     results.push(measure_ok(
         iterations,
         warmup,
         "calc_fator_previdenciario",
         || fator_previdenciario("feminino", 60.0, 360, Some("24")),
-    ));
+    )?);
     results.push(measure_ok(
         iterations,
         warmup,
         "storage_workspace_resolve",
         || WorkspacePaths::resolve(&workspace_dir, "ws-default"),
-    ));
+    )?);
     results.push(measure_ok(
         iterations,
         warmup,
         "storage_migration_noop",
         || run_state_migrations(&valid_state, "3.5.1", "2026-01-01T00:00:00.000Z"),
-    ));
+    )?);
     results.push(measure_ok(
         iterations,
         warmup,
         "storage_backup_decrypt_1kib",
         || decrypt_encrypted_backup(&key, &backup, Some("ws-default")),
-    ));
+    )?);
     results.push(measure_ok(
         iterations,
         warmup,
         "storage_backup_parse_json",
         || EncryptedBackup::parse_json(&backup_json),
-    ));
+    )?);
     results.push(measure_ok(
         iterations,
         warmup,
         "judicial_djen_parse_item",
         || parse_djen_item(&djen_item),
-    ));
+    )?);
     results.push(measure_ok(
         iterations,
         warmup,
         "judicial_datajud_parse_record",
         || parse_datajud_record(&datajud_record, None),
-    ));
+    )?);
     results.push(measure(iterations, warmup, "ui_render_dashboard", || {
         render_app(&ui_app)
     }));
@@ -588,24 +635,50 @@ fn run() -> Result<(), String> {
     })
     .to_string();
 
+    // Pré-validação semântica das fixtures Wave 2 (REV-QA-WAVE2 S-1).
+    ensure(
+        parse_credentials(&creds_json)
+            .map(|list| list.len() == 6)
+            .unwrap_or(false),
+        "creds_json deve desserializar 6 credenciais",
+    )?;
+    ensure(
+        extrair_texto_pdf_base64(&pdf_b64)
+            .map(|doc| !doc.texto.is_empty())
+            .unwrap_or(false),
+        "pdf_b64 deve extrair texto não vazio",
+    )?;
+    ensure(
+        parse_cnis_xlsx_base64(&xlsx_b64)
+            .map(|plan| plan.resumo.competencias == 3)
+            .unwrap_or(false),
+        "xlsx_b64 deve extrair 3 competências",
+    )?;
+    ensure(
+        parse_state(&state_large_json)
+            .map(|st| st.summary.processes == 81)
+            .unwrap_or(false),
+        "state_large_json deve conter 81 processos",
+    )?;
+
     results.push(measure_ok(
         iterations,
         warmup,
         "core_projection_large",
         || project_state_for_principal(&proj_large, &proj_bob),
-    ));
+    )?);
     results.push(measure_ok(
         iterations,
         warmup,
         "core_projection_merge_large",
         || merge_projected_write(&proj_large, &proj_view.state, &proj_bob, &proj_policy),
-    ));
+    )?);
     results.push(measure_ok(iterations, warmup, "vault_seal_bytes", || {
         vault.seal_bytes(&key, wave2_fixtures::SYNTHETIC_NOW_ISO)
-    }));
+    })?);
     results.push(measure_ok(iterations, warmup, "vault_open_bytes", || {
         JudicialCredentialVault::open_bytes(&vault_bytes, &key, "ws-alpha")
-    }));
+    })?);
     results.push(measure_ok(iterations, warmup, "vault_reencrypt", || {
         reencrypt_credential_envelope(
             &vault_env,
@@ -614,43 +687,292 @@ fn run() -> Result<(), String> {
             "ws-alpha",
             "2026-02-01T12:00:00.000Z",
         )
-    }));
+    })?);
     results.push(measure_ok(
         iterations,
         warmup,
         "calc_pdf_extract_synthetic",
         || extrair_texto_pdf_base64(&pdf_b64),
-    ));
+    )?);
     results.push(measure_ok(
         iterations,
         warmup,
         "calc_xlsx_parse_synthetic",
         || parse_cnis_xlsx_base64(&xlsx_b64),
-    ));
+    )?);
     results.push(measure_ok(
         iterations,
         warmup,
         "calc_previdenciario_build",
         || build_previdenciario_calculation(&prev_input),
-    ));
+    )?);
     results.push(measure_ok(iterations, warmup, "calc_lc142_case", || {
         calculate_case(&lc142_case)
-    }));
+    })?);
     results.push(measure_ok(
         iterations,
         warmup,
         "ui_parse_credentials",
         || parse_credentials(&creds_json),
-    ));
+    )?);
     results.push(measure_ok(iterations, warmup, "ui_parse_diagnose", || {
         parse_collector_diagnose_response(&diag_json)
-    }));
+    })?);
     results.push(measure_ok(
         iterations,
         warmup,
         "ui_parse_state_large",
         || parse_state(&state_large_json),
-    ));
+    )?);
+
+    // --- Frente QA Wave 3: BER PKCS#12, fila/docs cifrados, sidecar+redação e sessions.enc.json ---
+    let der_nomac =
+        wave3_fixtures::generate_synthetic_der_pfx(wave3_fixtures::SYNTHETIC_PFX_PASSWORD, true)?;
+    let ber_pfx = wave3_fixtures::reencode_pfx_der_to_ber(&der_nomac, 32, true)?;
+    ensure(
+        ber_pfx.windows(3).any(|w| w == [0x24, 0x80, 0x04]),
+        "ber_pfx sintético precisa conter OCTET STRING construído chunked (0x24 0x80 0x04)",
+    )?;
+    ensure(
+        ber_pfx.windows(3).any(|w| w == [0xa0, 0x80, 0x04]),
+        "ber_pfx sintético precisa conter [0] implícito construído chunked (0xa0 0x80 0x04)",
+    )?;
+    ensure(
+        inspect_a1_pfx(
+            &ber_pfx,
+            wave3_fixtures::SYNTHETIC_PFX_PASSWORD,
+            wave3_fixtures::WAVE3_NOW_SECS,
+        )
+        .is_ok(),
+        "ber_pfx sintético (0x24/0xa0) deve validar em inspect_a1_pfx",
+    )?;
+
+    let w3_dir = std::env::temp_dir().join(format!("atrium-qa-bench-w3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&w3_dir);
+    let bench_res = (|| -> Result<(), String> {
+        let queue = CollectorQueueStore::for_workspace(
+            &w3_dir,
+            "ws-bench",
+            EncryptionKey::from_bytes([7u8; 32]),
+        )
+        .map_err(|e| format!("queue bench init falhou: {e}"))?;
+        let docs = DocumentsStore::for_workspace(
+            &w3_dir,
+            "ws-bench",
+            EncryptionKey::from_bytes([7u8; 32]),
+        )
+        .map_err(|e| format!("docs bench init falhou: {e}"))?;
+        let doc_bytes = vec![0x5Au8; 4096];
+
+        let sidecar_tok = "tok-bench-sidecar-secret-11";
+        let bearer_tok = "bearer-bench-secret-22";
+        let tenant_tok = "tenant-bench-secret-33";
+        let session_body = json!({
+            "accessToken": bearer_tok,
+            "tenantId": tenant_tok,
+            "expiresIn": 900
+        })
+        .to_string();
+        let mock_sidecar = BenchMockSidecar::start(session_body)?;
+        let sidecar_cfg = SidecarConfig::new(&mock_sidecar.origin, sidecar_tok)
+            .map_err(|e| format!("sidecar cfg bench falhou: {e}"))?;
+        let sidecar_client = LoopbackSidecarClient::new(sidecar_cfg)
+            .map_err(|e| format!("sidecar client bench falhou: {e}"))?;
+        let mock_dom_api = BenchMockHttpClient {
+            body: wave3_fixtures::synthetic_domicilio_items_with_secrets(&[
+                sidecar_tok,
+                bearer_tok,
+                tenant_tok,
+            ])
+            .to_string(),
+        };
+
+        let mut sessions = SessionStore::new();
+        let created = sessions
+            .create(
+                NewSession {
+                    user_id: "u-bench-1".to_string(),
+                    username: "bench_user".to_string(),
+                    role: "owner".to_string(),
+                    office_role_id: "owner".to_string(),
+                    workspace_id: "ws-bench".to_string(),
+                    permissions: vec!["state.read".to_string(), "state.write".to_string()],
+                    is_principal: true,
+                    team_ids: Vec::new(),
+                    mfa_verified: true,
+                    trusted_device: false,
+                },
+                wave3_fixtures::WAVE3_NOW_MS as u64,
+            )
+            .map_err(|e| format!("sessão inicial bench falhou: {e}"))?;
+        let _ = created;
+        let snap_bytes = seal_sessions_snapshot_bytes(
+            &key,
+            "ws-bench",
+            &sessions,
+            &[],
+            wave3_fixtures::WAVE3_NOW_MS as u64,
+        )
+        .map_err(|e| format!("seal snapshot inicial bench falhou: {e}"))?;
+        ensure(
+            open_sessions_snapshot_bytes(
+                &snap_bytes,
+                &key,
+                "ws-bench",
+                wave3_fixtures::WAVE3_NOW_MS as u64,
+            )
+            .is_ok(),
+            "snapshot inicial bench precisa abrir",
+        )?;
+
+        results.push(measure_ok(
+            iterations,
+            warmup,
+            "judicial_inspect_a1_pfx_ber",
+            || {
+                inspect_a1_pfx(
+                    &ber_pfx,
+                    wave3_fixtures::SYNTHETIC_PFX_PASSWORD,
+                    wave3_fixtures::WAVE3_NOW_SECS,
+                )
+            },
+        )?);
+
+        let mut q_seq = 0i64;
+        results.push(measure_ok(
+            iterations,
+            warmup,
+            "storage_queue_cycle",
+            || {
+                let now = wave3_fixtures::WAVE3_NOW_MS + q_seq * 10;
+                q_seq += 1;
+                let mut req = EnqueueJobRequest::for_portal(CollectorPortal::Djen);
+                req.term_id = Some("bench-term".to_string());
+                let job = queue.enqueue_job(&req, now)?;
+                let claimed = queue
+                    .claim_next_due_job("bench-w", Some(CollectorPortal::Djen), Some(30_000), now)?
+                    .ok_or_else(|| "claim retornou None".to_string())
+                    .map_err(atrium_storage::StorageError::InvalidState)?;
+                queue.complete_job(
+                    &job.job_id,
+                    claimed.lease_token(),
+                    RunMetrics {
+                        items_fetched: 5,
+                        items_ingested: 5,
+                        http_status: Some(200),
+                        advance_watermark_to_ms: Some(now),
+                    },
+                    now + 1,
+                )?;
+                queue.prune_completed(now + 2, now + 2)
+            },
+        )?);
+
+        results.push(measure_ok(
+            iterations,
+            warmup,
+            "storage_docs_put_get_enc",
+            || {
+                docs.put(
+                    PutDocumentInput {
+                        id: "doc-bench-01",
+                        process_id: Some("proc-bench"),
+                        title: "Documento Sintético Bench",
+                        mime_type: "application/pdf",
+                        visibility_scope: VisibilityScope::Workspace,
+                        owner_user_id: None,
+                        bytes: &doc_bytes,
+                    },
+                    wave3_fixtures::WAVE3_NOW_MS,
+                )?;
+                docs.get("doc-bench-01")?
+                    .ok_or_else(|| "doc-bench-01 ausente após put".to_string())
+                    .map_err(atrium_storage::StorageError::InvalidState)
+            },
+        )?);
+
+        let allowed_dom_origins = vec!["http://127.0.0.1:9999".to_string()];
+        // Pré-validação semântica (REV-QA-WAVE3 S-2): confirma que o sidecar retorna e normaliza itens.
+        let dom_warmup = collect_domicilio_via_sidecar_read_only(
+            &sidecar_client,
+            &mock_dom_api,
+            &DomicilioSidecarCollectOptions {
+                session_path: None,
+                api_base_url: "http://127.0.0.1:9999/api/v1/comunicacao",
+                allowed_origins: &allowed_dom_origins,
+                allow_loopback_http_for_tests: true,
+                uf_oab: "RS",
+                numero_oab: "000001",
+                data_inicio: "2026-01-25",
+                data_fim: "2026-01-31",
+                max_pages: 1,
+                collected_at: "2026-01-31T12:00:00.000Z",
+                now_unix: wave3_fixtures::WAVE3_NOW_SECS as u64,
+                max_session_ttl_secs: Some(900),
+            },
+        )
+        .map_err(|e| format!("pré-validação Domicílio falhou: {e}"))?;
+        ensure(
+            !dom_warmup.items.is_empty() && !dom_warmup.normalized.intimations.is_empty(),
+            "pré-validação Domicílio precisa retornar itens e intimações normalizadas",
+        )?;
+        results.push(measure_ok(
+            iterations,
+            warmup,
+            "judicial_sidecar_guard_redact",
+            || {
+                let _ = validate_pje_sidecar_read_only_request(
+                    "pje-trt4-1g",
+                    "expedientes",
+                    "GET",
+                    Some("pagina=1"),
+                    "",
+                )?;
+                collect_domicilio_via_sidecar_read_only(
+                    &sidecar_client,
+                    &mock_dom_api,
+                    &DomicilioSidecarCollectOptions {
+                        session_path: None,
+                        api_base_url: "http://127.0.0.1:9999/api/v1/comunicacao",
+                        allowed_origins: &allowed_dom_origins,
+                        allow_loopback_http_for_tests: true,
+                        uf_oab: "RS",
+                        numero_oab: "000001",
+                        data_inicio: "2026-01-25",
+                        data_fim: "2026-01-31",
+                        max_pages: 1,
+                        collected_at: "2026-01-31T12:00:00.000Z",
+                        now_unix: wave3_fixtures::WAVE3_NOW_SECS as u64,
+                        max_session_ttl_secs: Some(900),
+                    },
+                )
+            },
+        )?);
+
+        results.push(measure_ok(
+            iterations,
+            warmup,
+            "security_sessions_seal_open",
+            || {
+                let sealed = seal_sessions_snapshot_bytes(
+                    &key,
+                    "ws-bench",
+                    &sessions,
+                    &[],
+                    wave3_fixtures::WAVE3_NOW_MS as u64,
+                )?;
+                open_sessions_snapshot_bytes(
+                    &sealed,
+                    &key,
+                    "ws-bench",
+                    wave3_fixtures::WAVE3_NOW_MS as u64,
+                )
+            },
+        )?);
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(&w3_dir);
+    bench_res?;
 
     if args.json {
         print_json(&args, &results);
@@ -678,60 +1000,154 @@ where
     }
 }
 
-/// Como [`measure`], mas falha com diagnóstico se a operação devolver `Err`
-/// (nenhum benchmark pode cronometrar um caminho de erro mascarado).
+fn ensure(condition: bool, message: &str) -> Result<(), String> {
+    if condition {
+        Ok(())
+    } else {
+        Err(message.to_string())
+    }
+}
+
+struct BenchMockSidecar {
+    origin: String,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl BenchMockSidecar {
+    fn start(session_body: String) -> Result<Self, String> {
+        let listener =
+            TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind loopback bench: {e}"))?;
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("nonblocking bench: {e}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("local_addr bench: {e}"))?;
+        let origin = format!("http://{addr}");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        if stream.read(&mut buf).unwrap_or(0) == 0 {
+                            continue;
+                        }
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{session_body}",
+                            session_body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Ok(Self {
+            origin,
+            stop,
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for BenchMockSidecar {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct BenchMockHttpClient {
+    body: String,
+}
+
+impl HttpClient for BenchMockHttpClient {
+    fn execute(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        Ok(HttpResponse {
+            status: 200,
+            headers: vec![("content-type".to_string(), "application/json".to_string())],
+            body: self.body.clone(),
+            final_url: Some(request.url.clone()),
+            hops: 0,
+        })
+    }
+
+    fn execute_no_redirect(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+        self.execute(request)
+    }
+
+    fn transport_id(&self) -> &str {
+        "qa-bench-mock"
+    }
+}
+
+/// Como [`measure`], mas propaga erro se a operação devolver `Err` (zero `panic!`,
+/// e nenhum benchmark pode cronometrar um caminho de erro mascarado).
 fn measure_ok<T, E, F>(
     iterations: u64,
     warmup: u64,
     name: &'static str,
     mut operation: F,
-) -> BenchResult
+) -> Result<BenchResult, String>
 where
     F: FnMut() -> Result<T, E>,
     E: std::fmt::Debug,
 {
-    fn check<T, E: std::fmt::Debug>(name: &str, result: Result<T, E>) -> T {
-        match result {
-            Ok(value) => value,
-            Err(error) => panic!("qa-bench: {name} devolveu erro: {error:?}"),
-        }
-    }
     for _ in 0..warmup {
-        black_box(check(name, operation()));
+        let value =
+            operation().map_err(|error| format!("{name} devolveu erro no warmup: {error:?}"))?;
+        black_box(value);
     }
     let started = Instant::now();
     for _ in 0..iterations {
-        black_box(check(name, operation()));
+        let value =
+            operation().map_err(|error| format!("{name} devolveu erro na medição: {error:?}"))?;
+        black_box(value);
     }
-    BenchResult {
+    Ok(BenchResult {
         name,
         iterations,
         total: started.elapsed(),
-    }
+    })
 }
 
-/// Como [`measure`], mas falha se a operação devolver `false`.
+/// Como [`measure`], mas propaga erro se a operação devolver `false`.
 fn measure_true<F>(
     iterations: u64,
     warmup: u64,
     name: &'static str,
     mut operation: F,
-) -> BenchResult
+) -> Result<BenchResult, String>
 where
     F: FnMut() -> bool,
 {
     for _ in 0..warmup {
-        assert!(operation(), "qa-bench: {name} devolveu false");
+        if !operation() {
+            return Err(format!("{name} devolveu false no warmup"));
+        }
     }
     let started = Instant::now();
     for _ in 0..iterations {
-        assert!(operation(), "qa-bench: {name} devolveu false");
+        if !operation() {
+            return Err(format!("{name} devolveu false na medição"));
+        }
     }
-    BenchResult {
+    Ok(BenchResult {
         name,
         iterations,
         total: started.elapsed(),
-    }
+    })
 }
 
 fn ns_per_op(result: &BenchResult) -> f64 {

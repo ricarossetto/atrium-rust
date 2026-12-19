@@ -220,7 +220,7 @@ proptest! {
         totp_code in "[0-9]{6}",
     ) {
         let ui_secrets = CredentialSecrets {
-            pfx_base64: secret_a.clone(),
+            pfx_base64: base64_encode(secret_a.as_bytes()),
             password: secret_b.clone(),
             totp_secret: format!("TOTP-{secret_a}"),
             otpauth_uri: format!("otpauth://totp/QA?secret={secret_b}"),
@@ -234,11 +234,27 @@ proptest! {
             portal: "eproc".to_string(),
             ..CredentialDraft::default()
         };
-        if let Ok(payload) = build_credential_payload(&draft, &ui_secrets) {
-            let p_dbg = format!("{payload:?}");
-            prop_assert!(!p_dbg.contains(&secret_a));
-            prop_assert!(!p_dbg.contains(&secret_b));
-        }
+        let payload = build_credential_payload(&draft, &ui_secrets)
+            .map_err(|msg| TestCaseError::fail(format!("build_credential_payload (totp_secret) falhou: {msg}")))?;
+        let p_dbg = format!("{payload:?}");
+        prop_assert!(!p_dbg.contains(&secret_a));
+        prop_assert!(!p_dbg.contains(&secret_b));
+        prop_assert!(!p_dbg.contains(&ui_secrets.pfx_base64));
+
+        // REV-QA-WAVE2 I-2: exercita explicitamente `otpauth_uri` preenchido em `CredentialPayload`.
+        let ui_secrets_uri = CredentialSecrets {
+            pfx_base64: base64_encode(secret_a.as_bytes()),
+            password: secret_b.clone(),
+            totp_secret: String::new(),
+            otpauth_uri: format!("otpauth://totp/QA?secret={secret_b}&issuer=ATRIUM"),
+        };
+        let payload_uri = build_credential_payload(&draft, &ui_secrets_uri)
+            .map_err(|msg| TestCaseError::fail(format!("build_credential_payload (otpauth_uri) falhou: {msg}")))?;
+        prop_assert!(payload_uri.otpauth_uri.is_some());
+        let pu_dbg = format!("{payload_uri:?}");
+        prop_assert!(!pu_dbg.contains(&secret_a));
+        prop_assert!(!pu_dbg.contains(&secret_b));
+        prop_assert!(!pu_dbg.contains(&ui_secrets_uri.pfx_base64));
 
         let diag_secrets = DiagnoseSecrets {
             access_key: secret_a.clone(),
@@ -268,6 +284,8 @@ proptest! {
         srv_upsert.pfx_base64 = Some(secret_a.clone());
         srv_upsert.certificate_password = Some(secret_b.clone());
         srv_upsert.totp_secret = Some(format!("TOTP-{secret_a}"));
+        srv_upsert.totp_uri = Some(format!("otpauth://totp/QA?secret={secret_b}&issuer=ATRIUM"));
+        srv_upsert.qr_payload = Some(format!("QR-PAYLOAD-{secret_b}"));
         srv_upsert.totp_code = Some(totp_code.clone());
         let su_dbg = format!("{srv_upsert:?}");
         prop_assert!(!su_dbg.contains(&secret_a));

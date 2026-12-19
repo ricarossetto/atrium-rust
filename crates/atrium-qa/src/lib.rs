@@ -16,6 +16,7 @@ pub mod corpus;
 pub mod rng;
 pub mod static_fixture;
 pub mod wave2_fixtures;
+pub mod wave3_fixtures;
 
 pub use rng::DeterministicRng;
 pub use static_fixture::StaticFixture;
