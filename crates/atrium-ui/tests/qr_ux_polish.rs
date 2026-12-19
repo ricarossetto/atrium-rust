@@ -24,8 +24,9 @@ use atrium_ui::qr::{
 };
 use atrium_ui::render::render_app;
 use atrium_ui::state::{
-    format_deep_link_query, format_deep_link_query_full, parse_deep_link, AccountTab, App,
-    CredentialsTab, DeepLink, Screen,
+    format_deep_link_query, format_deep_link_query_full, parse_deep_link,
+    should_preserve_qr_on_credential_error, AccountTab, App, CredentialsTab, DeepLink, Screen,
+    SetupVerifyAction,
 };
 
 const SAMPLE_OTPAUTH: &str =
@@ -381,4 +382,152 @@ fn diagnostico_diferencia_simulacao_local_de_ao_vivo_somente_leitura() {
     assert!(html_live.contains("Executar diagnóstico ao vivo (somente leitura)"));
     assert!(html_live.contains("Somente leitura ao vivo"));
     assert!(html_live.contains("sem ciência ou peticionamento"));
+}
+
+#[test]
+fn regressao_b1_setup_verify_impede_downgrade_silencioso_de_2fa() {
+    let mut app = App::default();
+    app.navigate(Screen::Acesso);
+    app.auth_setup_challenge(atrium_ui::api::SetupChallenge {
+        setup_token: "tok-b1".to_string(),
+        manual_secret: "JBSWY3DPEHPK3PXP".to_string(),
+        otpauth_url: SAMPLE_OTPAUTH.to_string(),
+        expires_at_ms: Some(2_000_000_000_000),
+        qr_data_url: None,
+        demo_preview: false,
+    });
+
+    // 1. Clique explícito em "Continuar sem 2FA" retorna skip_mfa=true sem grudar no estado.
+    let skip_action = app.resolve_setup_verify_submit("", true, 1_700_000_000_000);
+    assert_eq!(
+        skip_action,
+        SetupVerifyAction::Send {
+            setup_token: "tok-b1".to_string(),
+            code: None,
+            skip_mfa: true,
+        }
+    );
+    assert!(!app.auth_form.skip_mfa);
+
+    // 2. Falha subsequente zera skip_mfa mesmo se forçado manualmente.
+    app.auth_form.skip_mfa = true;
+    app.auth_failed("Erro transitório no servidor");
+    assert!(!app.auth_form.skip_mfa);
+
+    // 3. Mesmo com skip_mfa=true residual, enviar código TOTP sempre força skip_mfa=false.
+    app.auth_form.skip_mfa = true;
+    let totp_action = app.resolve_setup_verify_submit("123456", false, 1_700_000_000_000);
+    assert_eq!(
+        totp_action,
+        SetupVerifyAction::Send {
+            setup_token: "tok-b1".to_string(),
+            code: Some("123456".to_string()),
+            skip_mfa: false,
+        }
+    );
+    assert!(!app.auth_form.skip_mfa);
+
+    // 4. Código vazio sem clique explícito cita o botão "Continuar sem 2FA".
+    let empty_action = app.resolve_setup_verify_submit("   ", false, 1_700_000_000_000);
+    match empty_action {
+        SetupVerifyAction::Failed(msg) => {
+            assert!(msg.contains("Continuar sem 2FA"));
+            assert!(!msg.contains("marque a opção"));
+        }
+        other => panic!("esperado Failed, obtido {other:?}"),
+    }
+    assert!(!app.auth_form.skip_mfa);
+
+    // 5. auth_signed_in e auth_signed_out também limpam skip_mfa.
+    app.auth_form.skip_mfa = true;
+    app.auth_signed_in(
+        AuthUser {
+            username: "admin.sintetico".to_string(),
+            role: "master_admin".to_string(),
+            ..AuthUser::default()
+        },
+        None,
+    );
+    assert!(!app.auth_form.skip_mfa);
+    app.auth_form.skip_mfa = true;
+    app.auth_signed_out(None);
+    assert!(!app.auth_form.skip_mfa);
+}
+
+#[test]
+fn regressao_i1_i2_i3_i4_e_s1_s2_s3() {
+    // I-2: contagem exata de pacotes [[package]] em Cargo.lock confere com NOTICE.md.
+    let cargo_lock = include_str!("../../../Cargo.lock");
+    let pkg_count = cargo_lock
+        .lines()
+        .filter(|line| *line == "[[package]]")
+        .count();
+    let notice = include_str!("../../../NOTICE.md");
+    assert!(
+        notice.contains(&format!("({pkg_count} pacotes)")),
+        "NOTICE.md deve refletir exatamente {pkg_count} pacotes em Cargo.lock"
+    );
+
+    // I-3: preservação de QR/inspeção em erro de validação de outro campo.
+    assert!(should_preserve_qr_on_credential_error("credential-label"));
+    assert!(should_preserve_qr_on_credential_error("credential-oab-uf"));
+    assert!(should_preserve_qr_on_credential_error(
+        "credential-password"
+    ));
+    assert!(should_preserve_qr_on_credential_error("credential-portal"));
+    assert!(should_preserve_qr_on_credential_error(
+        "credential-holder-name"
+    ));
+    assert!(!should_preserve_qr_on_credential_error("credential-totp"));
+
+    // S-2: clear_missing_factor_pfx_invalid só limpa erro de ausência de fator, nunca base64 inválido.
+    let mut app = admin_app();
+    app.navigate(Screen::Credenciais);
+    app.credential_failed_on_field(
+        "credential-pfx",
+        "Anexe o certificado A1 ou informe o segredo TOTP/URI otpauth.",
+    );
+    assert!(app.clear_missing_factor_pfx_invalid());
+    assert_eq!(app.credential_invalid_field, None);
+
+    app.credential_failed_on_field(
+        "credential-pfx",
+        "O certificado A1 deve estar em base64 (PFX/P12).",
+    );
+    assert!(!app.clear_missing_factor_pfx_invalid());
+    assert_eq!(app.credential_invalid_field, Some("credential-pfx"));
+
+    // S-3: mfa_enroll_panel reutiliza QR SVG pure-Rust inline em Screen::Acesso.
+    app.open_account_tab(AccountTab::Account);
+    app.mfa_enroll_challenge = Some(atrium_ui::api::MfaEnrollChallenge {
+        enroll_token: "ENROLL-TOK-OCULTO".to_string(),
+        manual_secret: "JBSWY3DPEHPK3PXP".to_string(),
+        otpauth_url: SAMPLE_OTPAUTH.to_string(),
+        expires_at_ms: Some(2_000_000_000_000),
+        qr_data_url: None,
+        is_rotation: false,
+    });
+    let mfa_html = render_app(&app);
+    assert!(mfa_html.contains("id=\"mfa-qr-svg-wrap\""));
+    assert!(mfa_html.contains("class=\"qr-svg\""));
+    assert!(!mfa_html.contains("ENROLL-TOK-OCULTO"));
+    assert!(!mfa_html.contains("<script"));
+
+    // Contratos estáticos de wasm.rs (B-1, I-1, I-4, S-1, S-3).
+    let wasm_src = include_str!("../src/wasm.rs");
+    let wasm_compact: String = wasm_src.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(!wasm_src.contains("\"auth-skip-mfa\""));
+    assert!(!wasm_src.contains("#auth-skip-mfa"));
+    assert!(!wasm_src.contains("app.auth_form.skip_mfa"));
+    assert!(!wasm_src.contains("\"diagnose-dry-run\""));
+    assert!(wasm_src.contains("resolve_setup_verify_submit"));
+    assert!(wasm_compact.contains(
+        "replace_deep_link( Screen::Credenciais, AccountTab::Account, CredentialsTab::Vault, )"
+    ));
+    assert!(wasm_src.contains("async fn decode_qr_image_blob(blob: web_sys::Blob) -> bool"));
+    assert!(wasm_src.contains("if decode_qr_image_blob(blob).await"));
+    assert!(wasm_src.contains("bytes.fill(0);"));
+    assert!(wasm_compact.contains(
+        "if let Some((_, mut prev)) = cell.borrow_mut().replace((name.clone(), encoded))"
+    ));
 }

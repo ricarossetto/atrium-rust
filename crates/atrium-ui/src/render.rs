@@ -3167,17 +3167,32 @@ fn mfa_management_card(app: &App) -> String {
                 escape_html(&challenge.otpauth_url)
             )
         };
-        let qr = match challenge
-            .qr_data_url
-            .as_deref()
-            .and_then(crate::api::sanitize_qr_data_url)
-        {
-            Some(qr) => format!(
-                "<div class=\"credential-qr\"><img src=\"{}\" \
-                 alt=\"QR do autenticador para ativação de MFA\" width=\"220\" height=\"220\"></div>",
-                escape_html(&qr)
-            ),
-            None => String::new(),
+        let otpauth_trimmed = challenge.otpauth_url.trim();
+        let qr_svg = if otpauth_trimmed.is_empty() {
+            None
+        } else {
+            render_qr_svg(otpauth_trimmed).ok()
+        };
+        let qr = if let Some(svg) = qr_svg {
+            format!(
+                "<div class=\"credential-qr setup-qr-box\" id=\"mfa-qr-svg-wrap\">\
+                 {svg}\
+                 <p class=\"field-hint\">Escaneie este QR Code com seu aplicativo autenticador.</p>\
+                 </div>"
+            )
+        } else {
+            match challenge
+                .qr_data_url
+                .as_deref()
+                .and_then(crate::api::sanitize_qr_data_url)
+            {
+                Some(qr) => format!(
+                    "<div class=\"credential-qr setup-qr-box\"><img src=\"{}\" \
+                     alt=\"QR do autenticador para ativação de MFA\" width=\"220\" height=\"220\"></div>",
+                    escape_html(&qr)
+                ),
+                None => String::new(),
+            }
         };
         let expiry = challenge
             .expires_label()

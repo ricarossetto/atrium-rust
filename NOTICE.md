@@ -136,7 +136,7 @@ sem crate `image`, sem `rayon` e sem dependências C):
 Na árvore normal Linux (`cargo tree --workspace --locked -e normal --target
 x86_64-unknown-linux-gnu`), não há presença ativa de `cc`, `ring`,
 `aws-lc-sys`, `openssl-sys`, `rayon`, `rayon-core`, `crossbeam-deque`,
-`crossbeam-epoch` ou `either`. No `Cargo.lock` completo (347 pacotes),
+`crossbeam-epoch` ou `either`. No `Cargo.lock` completo (354 pacotes),
 `aws-lc-sys`, `openssl-sys`, `rayon`, `rayon-core`, `crossbeam-deque`,
 `crossbeam-epoch` e `either` estão ausentes; `cc` (`1.2.8`) e `ring` (`0.17.14`)
 constam apenas como entradas opcionais/de alvo inativas (`iana-time-zone-haiku`

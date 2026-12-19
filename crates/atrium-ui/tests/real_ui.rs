@@ -600,7 +600,6 @@ fn trusted_device_conflito_recarregar_tarefas_e_diagnostico_renderizam_com_segur
     assert!(tasks_html.contains("data-action=\"task-toggle\""));
 
     app.open_credentials_tab(atrium_ui::state::CredentialsTab::Vault);
-    app.open_credentials_tab(atrium_ui::state::CredentialsTab::Vault);
     app.credentials_loaded(vec![CredentialMetadata {
         id: "cred-tjrs".to_string(),
         label: "TJRS Principal".to_string(),

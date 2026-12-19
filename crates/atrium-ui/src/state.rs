@@ -572,6 +572,26 @@ impl AuthMode {
 /// Campos do formulário de acesso.
 ///
 /// `password`, `confirm_password`, `totp_code`, `new_password` e `reset_token`
+/// Decisão pura e testável para o envio da etapa `SetupVerify`.
+///
+/// Mantém `skip_mfa = true` restrito ao clique explícito no botão
+/// "Continuar sem 2FA", impedindo downgrade silencioso ao enviar código TOTP.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetupVerifyAction {
+    Send {
+        setup_token: String,
+        code: Option<String>,
+        skip_mfa: bool,
+    },
+    Expired(&'static str),
+    Failed(&'static str),
+}
+
+/// Preserva `PENDING_QR_TOTP` e a inspeção QR quando o erro de validação está em outro campo.
+pub fn should_preserve_qr_on_credential_error(invalid_field: &str) -> bool {
+    invalid_field != "credential-totp"
+}
+
 /// são sensíveis: nunca são re-renderizados no HTML, são limpos após o envio e
 /// o `Debug` os redige.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -1511,6 +1531,7 @@ impl App {
         self.auth_revoke_busy = false;
         self.setup_challenge = None;
         self.auth_form.clear_secrets();
+        self.auth_form.skip_mfa = false;
         self.auth_form.trust_browser = false;
         self.auth_mode = AuthMode::Login;
     }
@@ -1558,6 +1579,7 @@ impl App {
         self.auth_busy = false;
         self.auth_mode = AuthMode::Login;
         self.auth_form.clear_secrets();
+        self.auth_form.skip_mfa = false;
         self.auth_form.trust_browser = false;
         self.credentials_tab = CredentialsTab::Vault;
         self.credentials = CredentialsState::NotLoaded;
@@ -1735,11 +1757,68 @@ impl App {
         self.auth_error = None;
     }
 
+    /// Resolve o envio da segunda etapa do setup inicial (`SetupVerify`).
+    ///
+    /// Sempre limpa `self.auth_form.skip_mfa = false` para que uma falha anterior
+    /// em "Continuar sem 2FA" nunca contamine um envio subsequente com código TOTP.
+    pub fn resolve_setup_verify_submit(
+        &mut self,
+        setup_code: &str,
+        explicit_skip_mfa: bool,
+        now_ms: u64,
+    ) -> SetupVerifyAction {
+        let demo = self.is_setup_demo_preview();
+        let expired = self.setup_challenge_expired(now_ms);
+        let setup_token = self
+            .setup_challenge
+            .as_ref()
+            .map(|challenge| challenge.setup_token.clone())
+            .unwrap_or_default();
+        self.auth_form.setup_code = if explicit_skip_mfa {
+            String::new()
+        } else {
+            setup_code.to_string()
+        };
+        self.auth_form.skip_mfa = false;
+        self.begin_auth_submit();
+        if demo {
+            let msg = "Pré-visualização (demonstração): nenhum cadastro foi enviado ao servidor.";
+            self.auth_failed(msg);
+            return SetupVerifyAction::Failed(msg);
+        }
+        if expired {
+            let msg = "O desafio de configuração expirou. Recomece o cadastro para gerar um novo.";
+            self.auth_setup_expired(msg);
+            return SetupVerifyAction::Expired(msg);
+        }
+        if setup_token.trim().is_empty() {
+            let msg = "Desafio sem setupToken; recomece o cadastro.";
+            self.auth_failed(msg);
+            return SetupVerifyAction::Failed(msg);
+        }
+        if !explicit_skip_mfa && setup_code.trim().is_empty() {
+            let msg =
+                "Informe o código do autenticador (6 dígitos) ou clique em “Continuar sem 2FA”.";
+            self.auth_failed(msg);
+            return SetupVerifyAction::Failed(msg);
+        }
+        SetupVerifyAction::Send {
+            setup_token,
+            code: if explicit_skip_mfa {
+                None
+            } else {
+                Some(setup_code.to_string())
+            },
+            skip_mfa: explicit_skip_mfa,
+        }
+    }
+
     /// Falha do envio de acesso: limpa os segredos e mantém erro durável.
     pub fn auth_failed(&mut self, message: impl Into<String>) {
         self.auth_busy = false;
         self.auth_error = Some(message.into());
         self.auth_form.clear_secrets();
+        self.auth_form.skip_mfa = false;
     }
 
     /// Troca a etapa do formulário limpando segredos da etapa anterior.
@@ -1749,6 +1828,7 @@ impl App {
         }
         if mode != AuthMode::SetupVerify {
             self.setup_challenge = None;
+            self.auth_form.skip_mfa = false;
         }
         if !matches!(mode, AuthMode::Login | AuthMode::Totp) {
             self.auth_form.trust_browser = false;
@@ -2562,6 +2642,20 @@ impl App {
 
     pub fn clear_credential_invalid_field(&mut self, field: &str) -> bool {
         if self.credential_invalid_field == Some(field) {
+            self.credential_invalid_field = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Limpa o destaque em `credential-pfx` quando o erro pendente era apenas
+    /// ausência de A1 ou TOTP e o usuário acabou de fornecer um TOTP/QR.
+    pub fn clear_missing_factor_pfx_invalid(&mut self) -> bool {
+        if self.credential_invalid_field == Some("credential-pfx")
+            && self.credential_error.as_deref()
+                == Some("Anexe o certificado A1 ou informe o segredo TOTP/URI otpauth.")
+        {
             self.credential_invalid_field = None;
             true
         } else {

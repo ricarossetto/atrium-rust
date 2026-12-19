@@ -76,10 +76,11 @@ use crate::render::{
     parse_screen_key, parse_task_mode, parse_task_status, parse_treatment, render_app,
 };
 use crate::state::{
-    format_deep_link_query_full, parse_deep_link, AccountTab, AdminGate, App, AuthMode,
-    CalcMemorialState, CredentialAuditState, CredentialsState, CredentialsTab, DataSource,
-    IntegrationsTab, ProcessesTab, PublicationsTab, QrInspectState, RemoteListState, Screen,
-    StateSaveRequestPlan, TaskViewMode, Theme,
+    format_deep_link_query_full, parse_deep_link, should_preserve_qr_on_credential_error,
+    AccountTab, AdminGate, App, AuthMode, CalcMemorialState, CredentialAuditState,
+    CredentialsState, CredentialsTab, DataSource, IntegrationsTab, ProcessesTab, PublicationsTab,
+    QrInspectState, RemoteListState, Screen, SetupVerifyAction, StateSaveRequestPlan, TaskViewMode,
+    Theme,
 };
 
 type EventListener = Closure<dyn Fn(Event)>;
@@ -1300,6 +1301,13 @@ async fn run_save_credential(payload: CredentialPayload, csrf: Option<String>) {
         }
     }
     if saved_ok {
+        if with_app(|app| app.is_authenticated() && app.screen == Screen::Credenciais) {
+            replace_deep_link(
+                Screen::Credenciais,
+                AccountTab::Account,
+                CredentialsTab::Vault,
+            );
+        }
         load_credentials().await;
     } else {
         finish_async();
@@ -1472,8 +1480,16 @@ fn handle_pfx_file(input: &HtmlInputElement) {
     wasm_bindgen_futures::spawn_local(async move {
         match JsFuture::from(promise).await {
             Ok(buffer) => {
-                let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
+                let mut bytes = js_sys::Uint8Array::new(&buffer).to_vec();
+                if with_app(|app| app.admin_gate()) != AdminGate::Allowed {
+                    bytes.fill(0);
+                    std::hint::black_box(&bytes);
+                    clear_pending_pfx();
+                    return;
+                }
                 if bytes.len() > MAX_PFX_BYTES {
+                    bytes.fill(0);
+                    std::hint::black_box(&bytes);
                     clear_pending_pfx();
                     with_app(|app| {
                         app.credential_failed("Certificado A1/PFX excede o limite de 1 MiB.")
@@ -1483,12 +1499,23 @@ fn handle_pfx_file(input: &HtmlInputElement) {
                 }
                 let size_bytes = bytes.len();
                 let encoded = encode_base64(&bytes);
-                PENDING_PFX.with(|cell| *cell.borrow_mut() = Some((name.clone(), encoded)));
+                bytes.fill(0);
+                std::hint::black_box(&bytes);
+                PENDING_PFX.with(|cell| {
+                    if let Some((_, mut prev)) = cell.borrow_mut().replace((name.clone(), encoded))
+                    {
+                        scrub_string(&mut prev);
+                    }
+                });
                 with_app(|app| app.set_credential_pfx_loaded(name, size_bytes));
                 render_preserving_focus();
                 announce("Certificado A1 carregado em memória.");
             }
             Err(detail) => {
+                if with_app(|app| app.admin_gate()) != AdminGate::Allowed {
+                    clear_pending_pfx();
+                    return;
+                }
                 with_app(|app| {
                     app.credential_failed(format!(
                         "Não foi possível ler o arquivo: {}.",
@@ -1596,60 +1623,24 @@ fn submit_auth(form: &Element) {
             );
         }
         "setup-verify" => {
-            let setup_code = input_value(form, "input[name=\"setup-code\"]");
-            let skip_mfa =
-                input_checked(form, "#auth-skip-mfa") || with_app(|app| app.auth_form.skip_mfa);
-            let (setup_token, demo_preview, expired) = with_app(|app| {
-                let demo = app.is_setup_demo_preview();
-                let expired = app.setup_challenge_expired(now_ms());
-                let token = app
-                    .setup_challenge
-                    .as_ref()
-                    .map(|challenge| challenge.setup_token.clone())
-                    .unwrap_or_default();
-                app.auth_form.setup_code = setup_code.clone();
-                app.auth_form.skip_mfa = skip_mfa;
-                app.begin_auth_submit();
-                (token, demo, expired)
-            });
-            if demo_preview {
-                with_app(|app| {
-                    app.auth_failed(
-                        "Pré-visualização (demonstração): nenhum cadastro foi enviado ao servidor.",
-                    )
-                });
-                render_now();
-                return;
+            let mut setup_code = input_value(form, "input[name=\"setup-code\"]");
+            clear_input_value(form, "input[name=\"setup-code\"]");
+            let action =
+                with_app(|app| app.resolve_setup_verify_submit(&setup_code, false, now_ms()));
+            scrub_string(&mut setup_code);
+            match action {
+                SetupVerifyAction::Send {
+                    setup_token,
+                    code,
+                    skip_mfa,
+                } => {
+                    render_now();
+                    spawn_setup_verify(setup_token, code, skip_mfa);
+                }
+                SetupVerifyAction::Expired(_) | SetupVerifyAction::Failed(_) => {
+                    render_now();
+                }
             }
-            if expired {
-                with_app(|app| {
-                    app.auth_setup_expired(
-                        "O desafio de configuração expirou. Recomece o cadastro para gerar um novo.",
-                    )
-                });
-                render_now();
-                return;
-            }
-            if setup_token.trim().is_empty() {
-                with_app(|app| app.auth_failed("Desafio sem setupToken; recomece o cadastro."));
-                render_now();
-                return;
-            }
-            if !skip_mfa && setup_code.trim().is_empty() {
-                with_app(|app| {
-                    app.auth_failed(
-                        "Informe o código do autenticador ou marque a opção de concluir sem MFA.",
-                    )
-                });
-                render_now();
-                return;
-            }
-            render_now();
-            spawn_setup_verify(
-                setup_token,
-                if skip_mfa { None } else { Some(setup_code) },
-                skip_mfa,
-            );
         }
         "forgot" => {
             let identifier = input_value(form, "input[name=\"identifier\"]");
@@ -1828,6 +1819,18 @@ fn submit_credential(form: &Element) {
         otpauth_uri,
     };
     let result = build_credential_payload_detailed(&draft, &secrets);
+    let mut restored_qr = match &result {
+        Err(err) if should_preserve_qr_on_credential_error(err.field) => {
+            if !secrets.otpauth_uri.is_empty() {
+                Some(std::mem::take(&mut secrets.otpauth_uri))
+            } else if !secrets.totp_secret.is_empty() {
+                Some(std::mem::take(&mut secrets.totp_secret))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
     secrets.scrub();
     match result {
         Ok(payload) => {
@@ -1843,10 +1846,29 @@ fn submit_credential(form: &Element) {
         Err(err) => {
             let field = err.field;
             let message = err.message;
-            with_app(|app| {
-                app.clear_qr_totp_loaded();
-                app.credential_failed_on_field(field, message);
-            });
+            if let Some(qr_value) = restored_qr.take() {
+                let detected_kind = extract_totp_from_qr_payload(&qr_value)
+                    .ok()
+                    .map(|p| p.kind());
+                PENDING_QR_TOTP.with(|cell| {
+                    if let Some(mut prev) = cell.borrow_mut().replace(qr_value) {
+                        scrub_string(&mut prev);
+                    }
+                });
+                with_app(|app| {
+                    if app.credential_qr_loaded_kind.is_none() {
+                        if let Some(kind) = detected_kind {
+                            app.set_qr_totp_loaded(kind);
+                        }
+                    }
+                    app.credential_failed_on_field(field, message);
+                });
+            } else {
+                with_app(|app| {
+                    app.clear_qr_totp_loaded();
+                    app.credential_failed_on_field(field, message);
+                });
+            }
             render_now();
             focus_and_scroll_invalid_field(Some(field));
         }
@@ -2255,43 +2277,20 @@ fn handle_action(element: &Element, action: &str) {
             }
         }
         "setup-skip-mfa" => {
-            let (token, demo_preview, expired) = with_app(|app| {
-                let demo = app.is_setup_demo_preview();
-                let expired = app.setup_challenge_expired(now_ms());
-                let token = app
-                    .setup_challenge
-                    .as_ref()
-                    .map(|challenge| challenge.setup_token.clone())
-                    .unwrap_or_default();
-                app.auth_form.skip_mfa = true;
-                app.begin_auth_submit();
-                (token, demo, expired)
-            });
-            if demo_preview {
-                with_app(|app| {
-                    app.auth_failed(
-                        "Pré-visualização (demonstração): nenhum cadastro foi enviado ao servidor.",
-                    )
-                });
-                render_now();
-                return;
+            let action = with_app(|app| app.resolve_setup_verify_submit("", true, now_ms()));
+            match action {
+                SetupVerifyAction::Send {
+                    setup_token,
+                    code,
+                    skip_mfa,
+                } => {
+                    render_now();
+                    spawn_setup_verify(setup_token, code, skip_mfa);
+                }
+                SetupVerifyAction::Expired(_) | SetupVerifyAction::Failed(_) => {
+                    render_now();
+                }
             }
-            if expired {
-                with_app(|app| {
-                    app.auth_setup_expired(
-                        "O desafio de configuração expirou. Recomece o cadastro para gerar um novo.",
-                    )
-                });
-                render_now();
-                return;
-            }
-            if token.trim().is_empty() {
-                with_app(|app| app.auth_failed("Desafio sem setupToken; recomece o cadastro."));
-                render_now();
-                return;
-            }
-            render_now();
-            spawn_setup_verify(token, None, true);
         }
         "dismiss-recovery" => {
             with_app(|app| app.dismiss_recovery_codes());
@@ -2683,11 +2682,15 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
                 }
                 "credential-totp" => {
                     clear_pending_qr_totp();
-                    with_app(|app| {
+                    let cleared_missing_pfx = with_app(|app| {
                         app.clear_qr_totp_loaded();
                         let _ = app.clear_credential_invalid_field("credential-totp");
+                        app.clear_missing_factor_pfx_invalid()
                     });
                     clear_credential_invalid_dom("credential-totp");
+                    if cleared_missing_pfx {
+                        clear_credential_invalid_dom("credential-pfx");
+                    }
                     if let Some(doc) = document() {
                         if let Some(container) =
                             doc.get_element_by_id("credential-qr-inspect-result")
@@ -2801,10 +2804,6 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
                 app.auth_form.bootstrap_token = value;
                 false
             }
-            "auth-skip-mfa" => {
-                app.auth_form.skip_mfa = checked;
-                false
-            }
             "auth-trust-browser" => {
                 app.auth_form.trust_browser = checked;
                 false
@@ -2893,10 +2892,6 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
                 app.diagnose_draft.cnj = value;
                 false
             }
-            "diagnose-dry-run" => {
-                app.diagnose_draft.dry_run = checked;
-                false
-            }
             "invite-email" => {
                 app.invite_draft_email = value;
                 false
@@ -2958,7 +2953,13 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
         if let Ok(Some(radio)) = target.closest("[data-change=\"credential-qr-select\"]") {
             if let Ok(input) = radio.dyn_into::<HtmlInputElement>() {
                 if let Ok(index) = input.value().trim().parse::<usize>() {
-                    if with_app(|app| app.select_qr_account(index)) {
+                    if with_app(|app| {
+                        let ok = app.select_qr_account(index);
+                        if ok {
+                            let _ = app.clear_credential_invalid_field("credential-totp");
+                        }
+                        ok
+                    }) {
                         render_preserving_focus();
                         announce(&format!("Conta #{index} selecionada."));
                     }
@@ -4637,8 +4638,9 @@ fn handle_qr_image_file(input: &HtmlInputElement) {
     }
     let blob: web_sys::Blob = file.unchecked_into();
     wasm_bindgen_futures::spawn_local(async move {
-        decode_qr_image_blob(blob).await;
-        render_preserving_focus();
+        if decode_qr_image_blob(blob).await {
+            render_preserving_focus();
+        }
     });
 }
 
@@ -4679,8 +4681,9 @@ fn handle_qr_paste_event(event: &Event) {
     }
     let blob: web_sys::Blob = file.unchecked_into();
     wasm_bindgen_futures::spawn_local(async move {
-        decode_qr_image_blob(blob).await;
-        render_preserving_focus();
+        if decode_qr_image_blob(blob).await {
+            render_preserving_focus();
+        }
     });
 }
 
@@ -4859,11 +4862,14 @@ async fn extract_qr_rgba_from_blob(
     Ok((image_data.data().0, draw_w, draw_h))
 }
 
-async fn decode_qr_image_blob(blob: web_sys::Blob) {
+async fn decode_qr_image_blob(blob: web_sys::Blob) -> bool {
     let Some(doc) = document() else {
         clear_pending_qr_totp();
-        with_app(|app| app.set_qr_totp_error("Documento do navegador indisponível."));
-        return;
+        if with_app(|app| app.admin_gate()) == AdminGate::Allowed {
+            with_app(|app| app.set_qr_totp_error("Documento do navegador indisponível."));
+            return true;
+        }
+        return false;
     };
     let (mut rgba, draw_w, draw_h) = match extract_qr_rgba_from_blob(&doc, &blob).await {
         Ok(pixels) => pixels,
@@ -4871,15 +4877,16 @@ async fn decode_qr_image_blob(blob: web_sys::Blob) {
             clear_pending_qr_totp();
             if with_app(|app| app.admin_gate()) == AdminGate::Allowed {
                 with_app(|app| app.set_qr_totp_error(msg));
+                return true;
             }
-            return;
+            return false;
         }
     };
     if with_app(|app| app.admin_gate()) != AdminGate::Allowed {
         rgba.fill(0);
         std::hint::black_box(&rgba);
         clear_pending_qr_totp();
-        return;
+        return false;
     }
     let decoded = decode_qr_from_rgba_scrubbing(&mut rgba, draw_w, draw_h);
     if with_app(|app| app.admin_gate()) != AdminGate::Allowed {
@@ -4887,14 +4894,14 @@ async fn decode_qr_image_blob(blob: web_sys::Blob) {
             scrub_string(&mut secret_text);
         }
         clear_pending_qr_totp();
-        return;
+        return false;
     }
     let mut raw_text = match decoded {
         Ok(text) => text,
         Err(msg) => {
             clear_pending_qr_totp();
             with_app(|app| app.set_qr_totp_error(msg));
-            return;
+            return true;
         }
     };
     let extracted = extract_totp_from_qr_payload(&raw_text);
@@ -4905,7 +4912,7 @@ async fn decode_qr_image_blob(blob: web_sys::Blob) {
                 let mut inner = payload.into_inner();
                 scrub_string(&mut inner);
                 clear_pending_qr_totp();
-                return;
+                return false;
             }
             let kind = payload.kind();
             let inner = payload.into_inner();
@@ -4921,6 +4928,7 @@ async fn decode_qr_image_blob(blob: web_sys::Blob) {
             });
             with_app(|app| {
                 let _ = app.clear_credential_invalid_field("credential-totp");
+                let _ = app.clear_missing_factor_pfx_invalid();
                 app.set_qr_totp_loaded(kind);
             });
             if let Some(req) = auto_req {
@@ -4929,10 +4937,12 @@ async fn decode_qr_image_blob(blob: web_sys::Blob) {
             } else {
                 announce("QR TOTP carregado em memória.");
             }
+            true
         }
         Err(msg) => {
             clear_pending_qr_totp();
             with_app(|app| app.set_qr_totp_error(msg));
+            true
         }
     }
 }

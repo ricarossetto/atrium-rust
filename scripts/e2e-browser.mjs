@@ -813,6 +813,16 @@ async function main() {
       }
       assert(leaksAfterWasmQr.length === 0, "Vazamento de segredo após decodificar PNG QR via rqrr WASM.");
 
+      // I-3: falha de validação em outro campo (Rótulo vazio) preserva o QR já lido em memória.
+      await page.click('button[data-action="credential-submit"]');
+      await page.waitForSelector("#credential-label-error", { timeout: 10000 });
+      const qrPreserved = await page.evaluate(() =>
+        (document.querySelector("#credential-qr-status")?.textContent || "").includes(
+          "URI otpauth:// carregada em memória",
+        ),
+      );
+      assert(qrPreserved, "I-3: QR carregado em memória foi descartado após erro em #credential-label.");
+
       // Limpa o QR lido da imagem antes de testar otpauth-migration:// multi-conta.
       await page.click("#credential-qr-clear-btn");
       await page.waitForFunction(
@@ -882,9 +892,10 @@ async function main() {
       assert(sentBody.qrAccountIndex === 1, `Esperado qrAccountIndex=1 no POST, enviado ${sentBody.qrAccountIndex}.`);
       assert(credResp.ok(), `POST /api/judicial/credentials retornou HTTP ${credResp.status()}`);
 
-      // Após salvar, a UI retorna automaticamente à aba Cofre com a credencial listada.
+      // Após salvar, a UI retorna automaticamente à aba Cofre e sincroniza a URL deep-link.
       await page.waitForFunction(
         () =>
+          window.location.search === "?screen=credenciais" &&
           document.querySelector("#credentials-tab-vault.is-active") !== null &&
           document.body.innerText.includes("Eproc TJRS E2E"),
         { timeout: 10000 },
