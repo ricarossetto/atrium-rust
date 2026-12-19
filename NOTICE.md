@@ -87,12 +87,12 @@ SOFTWARE.
   `startup.rs`) adaptados da casca do Senda para o binário `atrium-server`, sem
   Node e sem dados reais. Detalhes: `desktop/NOTICE.md`.
 
-## Dependências adicionais de pacotes Rust (Ondas 1 e 2)
+## Dependências adicionais de pacotes Rust (Ondas 1 a 5)
 
 As entregas das Ondas 1 e 2 adicionaram apenas pacotes Rust públicos do
 registro crates.io (todos sob licenças permissivas MIT ou Apache-2.0, sem
-código-fonte de terceiros copiado para o repositório e conferidos via
-`cargo metadata --offline`):
+código-fonte de terceiros copiado para o repositório e conferidos contra
+`Cargo.lock`):
 
 - `crates/atrium-calculos`: `base64` (`0.23.1`, MIT OR Apache-2.0), `calamine`
   (`0.24.0`, MIT), `chrono` (`0.4.46`, MIT OR Apache-2.0), `flate2` (`1.1.11`,
@@ -109,6 +109,24 @@ código-fonte de terceiros copiado para o repositório e conferidos via
   MIT/Apache-2.0), `p256` (`0.14.0`, Apache-2.0 OR MIT), `pkcs8` (`0.11.0`,
   Apache-2.0 OR MIT), `spki` (`0.8.1`, Apache-2.0 OR MIT) e `getrandom`
   (`0.4.4`, MIT OR Apache-2.0).
+
+As entregas das **Ondas 3 a 5** (`main` `a7d0ac1`) **não adicionaram novas
+dependências de terceiros** ao `Cargo.lock`: apenas arestas internas do
+workspace (`atrium-calculos` em `atrium-server`; `atrium-security` e
+`atrium-storage` em `atrium-cli`). As implementações de SHA-256 FIPS 180-4
+(`crates/atrium-calculos/src/sha256.rs`), decodificador protobuf
+`otpauth-migration://` (`crates/atrium-security/src/otpauth_migration.rs`) e
+suporte BER PKCS#12 RFC 7292 (`crates/atrium-judicial/src/a1.rs`) são próprias
+em pure Rust.
+
+Na árvore normal Linux (`cargo tree --workspace --locked -e normal --target
+x86_64-unknown-linux-gnu`), não há presença ativa de `cc`, `ring`,
+`aws-lc-sys`, `openssl-sys`, `rayon`, `rayon-core`, `crossbeam-deque`,
+`crossbeam-epoch` ou `either`. No `Cargo.lock` completo (347 pacotes),
+`aws-lc-sys`, `openssl-sys`, `rayon`, `rayon-core`, `crossbeam-deque`,
+`crossbeam-epoch` e `either` estão ausentes; `cc` (`1.2.8`) e `ring` (`0.17.14`)
+constam apenas como entradas opcionais/de alvo inativas (`iana-time-zone-haiku`
+e a feature opcional `ring` de `rustls-webpki`).
 
 ## Licença do produto
 
