@@ -19,20 +19,19 @@
 //! - Todos os métodos aceitam `now_ms: i64` explícito para execução e testes
 //!   totalmente determinísticos.
 
-use crate::atomic::{atomic_write_bytes, read_bytes_limited_no_symlink};
+use crate::atomic::{atomic_write_bytes, read_bytes_limited_no_symlink, with_shared_path_lock};
 use crate::envelope::{
     open_workspace_json_envelope, seal_workspace_envelope, workspace_mismatch_error,
 };
 use crate::error::{Result, StorageError};
 use crate::time::format_iso8601_ms;
 use crate::workspace::WorkspacePaths;
-use atrium_security::{constant_time_eq_str, random_token_base64url, EncryptionKey};
+use atrium_security::{constant_time_eq_str, random_token_base64url, sha256_hex, EncryptionKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 /// Schema gravado no envelope cifrado da fila de coletores.
 pub const COLLECTOR_QUEUE_SCHEMA: &str = "atrium-collector-queue-v1";
@@ -762,7 +761,6 @@ pub struct CollectorQueueStore {
     paths: WorkspacePaths,
     key: EncryptionKey,
     limits: CollectorQueueLimits,
-    mutex: Mutex<()>,
 }
 
 impl fmt::Debug for CollectorQueueStore {
@@ -783,7 +781,6 @@ impl CollectorQueueStore {
             paths,
             key,
             limits: CollectorQueueLimits::default(),
-            mutex: Mutex::new(()),
         }
     }
 
@@ -815,6 +812,7 @@ impl CollectorQueueStore {
     }
 
     fn load_locked(&self) -> Result<QueuePayload> {
+        self.paths.verify_workspace_dirs_no_symlink()?;
         let path = self.file_path();
         let Some(bytes) = read_bytes_limited_no_symlink(&path, self.limits.max_envelope_bytes)?
         else {
@@ -863,20 +861,23 @@ impl CollectorQueueStore {
         portal: CollectorPortal,
         now_ms: i64,
     ) -> Result<CaptureWindow> {
-        let _guard = self.mutex.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let payload = self.load_locked()?;
-        Ok(payload.portal_state(portal).compute_window(now_ms, None))
+        with_shared_path_lock(&self.file_path(), || {
+            let payload = self.load_locked()?;
+            Ok(payload.portal_state(portal).compute_window(now_ms, None))
+        })
     }
 
     /// Consulta o estado atual da janela/lease de um portal neste workspace.
     pub fn portal_state(&self, portal: CollectorPortal) -> Result<PortalWindowState> {
-        let _guard = self.mutex.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let payload = self.load_locked()?;
-        Ok(payload.portal_state(portal))
+        with_shared_path_lock(&self.file_path(), || {
+            let payload = self.load_locked()?;
+            Ok(payload.portal_state(portal))
+        })
     }
 
     /// Enfileira um job durável (idempotente por `portal + dedup_key` enquanto
-    /// houver job `Pending` ou `Running` correspondente).
+    /// houver job `Pending` ou `Running` correspondente). Recupera leases
+    /// expirados antes da deduplicação para evitar devolver job morto como `Running`.
     pub fn enqueue_job(&self, request: &EnqueueJobRequest, now_ms: i64) -> Result<CollectorJob> {
         let term_id = match request.term_id.as_deref() {
             Some(raw) => Some(validate_safe_identifier(raw, MAX_TERM_ID_CHARS, "term_id")?),
@@ -884,11 +885,16 @@ impl CollectorQueueStore {
         };
         let dedup_key = match request.dedup_key.as_deref() {
             Some(raw) => validate_safe_identifier(raw, MAX_JOB_KEY_CHARS, "dedup_key")?,
-            None => format!(
-                "{}:{}",
-                request.portal.as_str(),
-                term_id.as_deref().unwrap_or("all")
-            ),
+            None => {
+                let raw_term = term_id.as_deref().unwrap_or("all");
+                let candidate = format!("{}:{}", request.portal.as_str(), raw_term);
+                if candidate.len() <= MAX_JOB_KEY_CHARS {
+                    candidate
+                } else {
+                    let digest = sha256_hex(raw_term.as_bytes());
+                    format!("{}:sha256:{}", request.portal.as_str(), &digest[..32])
+                }
+            }
         };
         let max_attempts = request.max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS);
         if max_attempts == 0 || max_attempts > MAX_ALLOWED_ATTEMPTS {
@@ -898,50 +904,57 @@ impl CollectorQueueStore {
         }
         let next_attempt_at_ms = request.run_at_ms.unwrap_or(now_ms);
 
-        let _guard = self.mutex.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let mut payload = self.load_locked()?;
-        if let Some(existing) = payload.jobs.iter().find(|job| {
-            job.portal == request.portal
-                && job.dedup_key == dedup_key
-                && matches!(
-                    job.status,
-                    CollectorJobStatus::Pending | CollectorJobStatus::Running
-                )
-        }) {
-            return Ok(existing.clone());
-        }
-        if payload.jobs.len() >= self.limits.max_jobs {
-            return Err(StorageError::InvalidState(format!(
-                "Fila de coleta atingiu o limite máximo de {} jobs.",
-                self.limits.max_jobs
-            )));
-        }
-        let window = payload
-            .portal_state(request.portal)
-            .compute_window(now_ms, request.mode_override);
-        let job = CollectorJob {
-            job_id: generate_opaque_id("job")?,
-            workspace_id: self.paths.workspace_id().to_string(),
-            portal: request.portal,
-            term_id,
-            dedup_key,
-            mode: window.mode,
-            window_from_ms: window.from_ms,
-            window_to_ms: window.to_ms,
-            status: CollectorJobStatus::Pending,
-            attempts: 0,
-            max_attempts,
-            created_at_ms: now_ms,
-            updated_at_ms: now_ms,
-            next_attempt_at_ms,
-            last_error_kind: None,
-            last_retry_after_ms: None,
-            completed_at_ms: None,
-            last_started_at_ms: None,
-        };
-        payload.jobs.push(job.clone());
-        self.save_locked(&payload, now_ms)?;
-        Ok(job)
+        with_shared_path_lock(&self.file_path(), || {
+            let mut payload = self.load_locked()?;
+            let reclaimed =
+                reclaim_expired_leases(&mut payload, now_ms, self.limits.max_run_history);
+            if let Some(existing) = payload.jobs.iter().find(|job| {
+                job.portal == request.portal
+                    && job.dedup_key == dedup_key
+                    && matches!(
+                        job.status,
+                        CollectorJobStatus::Pending | CollectorJobStatus::Running
+                    )
+            }) {
+                let found = existing.clone();
+                if reclaimed {
+                    self.save_locked(&payload, now_ms)?;
+                }
+                return Ok(found);
+            }
+            if payload.jobs.len() >= self.limits.max_jobs {
+                return Err(StorageError::InvalidState(format!(
+                    "Fila de coleta atingiu o limite máximo de {} jobs.",
+                    self.limits.max_jobs
+                )));
+            }
+            let window = payload
+                .portal_state(request.portal)
+                .compute_window(now_ms, request.mode_override);
+            let job = CollectorJob {
+                job_id: generate_opaque_id("job")?,
+                workspace_id: self.paths.workspace_id().to_string(),
+                portal: request.portal,
+                term_id,
+                dedup_key,
+                mode: window.mode,
+                window_from_ms: window.from_ms,
+                window_to_ms: window.to_ms,
+                status: CollectorJobStatus::Pending,
+                attempts: 0,
+                max_attempts,
+                created_at_ms: now_ms,
+                updated_at_ms: now_ms,
+                next_attempt_at_ms,
+                last_error_kind: None,
+                last_retry_after_ms: None,
+                completed_at_ms: None,
+                last_started_at_ms: None,
+            };
+            payload.jobs.push(job.clone());
+            self.save_locked(&payload, now_ms)?;
+            Ok(job)
+        })
     }
 
     /// Reserva o próximo job vencido cujo `(workspace, portal)` não possua
@@ -961,76 +974,78 @@ impl CollectorQueueStore {
             )));
         }
 
-        let _guard = self.mutex.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let mut payload = self.load_locked()?;
-        let reclaimed = reclaim_expired_leases(&mut payload, now_ms, self.limits.max_run_history);
+        with_shared_path_lock(&self.file_path(), || {
+            let mut payload = self.load_locked()?;
+            let reclaimed =
+                reclaim_expired_leases(&mut payload, now_ms, self.limits.max_run_history);
 
-        let mut candidates: Vec<(i64, i64, String, usize)> = payload
-            .jobs
-            .iter()
-            .enumerate()
-            .filter(|(_, job)| {
-                job.status == CollectorJobStatus::Pending
-                    && job.next_attempt_at_ms <= now_ms
-                    && portal_filter.is_none_or(|filter| filter == job.portal)
-                    && payload
-                        .portal_states
-                        .get(job.portal.as_str())
-                        .and_then(|state| state.active_lease.as_ref())
-                        .is_none_or(|lease| !lease.is_active_at(now_ms))
-            })
-            .map(|(index, job)| {
-                (
-                    job.next_attempt_at_ms,
-                    job.created_at_ms,
-                    job.job_id.clone(),
-                    index,
-                )
-            })
-            .collect();
-        candidates.sort_by(|left, right| {
-            left.0
-                .cmp(&right.0)
-                .then_with(|| left.1.cmp(&right.1))
-                .then_with(|| left.2.cmp(&right.2))
-        });
+            let mut candidates: Vec<(i64, i64, String, usize)> = payload
+                .jobs
+                .iter()
+                .enumerate()
+                .filter(|(_, job)| {
+                    job.status == CollectorJobStatus::Pending
+                        && job.next_attempt_at_ms <= now_ms
+                        && portal_filter.is_none_or(|filter| filter == job.portal)
+                        && payload
+                            .portal_states
+                            .get(job.portal.as_str())
+                            .and_then(|state| state.active_lease.as_ref())
+                            .is_none_or(|lease| !lease.is_active_at(now_ms))
+                })
+                .map(|(index, job)| {
+                    (
+                        job.next_attempt_at_ms,
+                        job.created_at_ms,
+                        job.job_id.clone(),
+                        index,
+                    )
+                })
+                .collect();
+            candidates.sort_by(|left, right| {
+                left.0
+                    .cmp(&right.0)
+                    .then_with(|| left.1.cmp(&right.1))
+                    .then_with(|| left.2.cmp(&right.2))
+            });
 
-        let Some((_, _, _, chosen_index)) = candidates.first() else {
-            if reclaimed {
-                self.save_locked(&payload, now_ms)?;
-            }
-            return Ok(None);
-        };
-        let chosen_index = *chosen_index;
+            let Some((_, _, _, chosen_index)) = candidates.first() else {
+                if reclaimed {
+                    self.save_locked(&payload, now_ms)?;
+                }
+                return Ok(None);
+            };
+            let chosen_index = *chosen_index;
 
-        let lease_token = random_token_base64url(LEASE_TOKEN_RANDOM_BYTES)?;
-        let lease_expires_at_ms = now_ms.saturating_add(lease_ms);
-        let Some(job) = payload.jobs.get_mut(chosen_index) else {
-            return Ok(None);
-        };
-        job.status = CollectorJobStatus::Running;
-        job.attempts = job.attempts.saturating_add(1);
-        job.updated_at_ms = now_ms;
-        job.last_started_at_ms = Some(now_ms);
-        let claimed_job = job.clone();
-        let portal = claimed_job.portal;
-        let job_id = claimed_job.job_id.clone();
+            let lease_token = random_token_base64url(LEASE_TOKEN_RANDOM_BYTES)?;
+            let lease_expires_at_ms = now_ms.saturating_add(lease_ms);
+            let Some(job) = payload.jobs.get_mut(chosen_index) else {
+                return Ok(None);
+            };
+            job.status = CollectorJobStatus::Running;
+            job.attempts = job.attempts.saturating_add(1);
+            job.updated_at_ms = now_ms;
+            job.last_started_at_ms = Some(now_ms);
+            let claimed_job = job.clone();
+            let portal = claimed_job.portal;
+            let job_id = claimed_job.job_id.clone();
 
-        let state = payload.portal_state_mut(portal);
-        state.active_lease = Some(PortalLease {
-            job_id,
-            worker_id,
-            acquired_at_ms: now_ms,
-            expires_at_ms: lease_expires_at_ms,
-            lease_token: lease_token.clone(),
-        });
+            let state = payload.portal_state_mut(portal);
+            state.active_lease = Some(PortalLease {
+                job_id,
+                worker_id,
+                acquired_at_ms: now_ms,
+                expires_at_ms: lease_expires_at_ms,
+                lease_token: lease_token.clone(),
+            });
 
-        self.save_locked(&payload, now_ms)?;
-        Ok(Some(ClaimedJob {
-            job: claimed_job,
-            lease_expires_at_ms,
-            lease_token,
-        }))
+            self.save_locked(&payload, now_ms)?;
+            Ok(Some(ClaimedJob {
+                job: claimed_job,
+                lease_expires_at_ms,
+                lease_token,
+            }))
+        })
     }
 
     fn verify_active_lease(
@@ -1080,58 +1095,59 @@ impl CollectorQueueStore {
         metrics: RunMetrics,
         now_ms: i64,
     ) -> Result<CollectorJob> {
-        let _guard = self.mutex.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let mut payload = self.load_locked()?;
-        let index = Self::verify_active_lease(&payload, job_id, lease_token, now_ms)?;
-        let Some(job) = payload.jobs.get_mut(index) else {
-            return Err(StorageError::InvalidState(
-                "Job de coleta não encontrado.".to_string(),
-            ));
-        };
-        let started_at_ms = job.last_started_at_ms.unwrap_or(job.updated_at_ms);
-        job.status = CollectorJobStatus::Completed;
-        job.updated_at_ms = now_ms;
-        job.completed_at_ms = Some(now_ms);
-        job.last_error_kind = None;
-        job.last_retry_after_ms = None;
-        let finished_job = job.clone();
+        with_shared_path_lock(&self.file_path(), || {
+            let mut payload = self.load_locked()?;
+            let index = Self::verify_active_lease(&payload, job_id, lease_token, now_ms)?;
+            let Some(job) = payload.jobs.get_mut(index) else {
+                return Err(StorageError::InvalidState(
+                    "Job de coleta não encontrado.".to_string(),
+                ));
+            };
+            let started_at_ms = job.last_started_at_ms.unwrap_or(job.updated_at_ms);
+            job.status = CollectorJobStatus::Completed;
+            job.updated_at_ms = now_ms;
+            job.completed_at_ms = Some(now_ms);
+            job.last_error_kind = None;
+            job.last_retry_after_ms = None;
+            let finished_job = job.clone();
 
-        let target_watermark = metrics
-            .advance_watermark_to_ms
-            .unwrap_or(finished_job.window_to_ms);
-        let state = payload.portal_state_mut(finished_job.portal);
-        state.active_lease = None;
-        state.first_capture_completed = true;
-        state.last_success_at_ms = Some(now_ms);
-        state.watermark_ms = Some(
-            state
-                .watermark_ms
-                .map_or(target_watermark, |current| current.max(target_watermark)),
-        );
-        state.consecutive_failures = 0;
-        state.last_error_kind = None;
+            let target_watermark = metrics
+                .advance_watermark_to_ms
+                .unwrap_or(finished_job.window_to_ms);
+            let state = payload.portal_state_mut(finished_job.portal);
+            state.active_lease = None;
+            state.first_capture_completed = true;
+            state.last_success_at_ms = Some(now_ms);
+            state.watermark_ms = Some(
+                state
+                    .watermark_ms
+                    .map_or(target_watermark, |current| current.max(target_watermark)),
+            );
+            state.consecutive_failures = 0;
+            state.last_error_kind = None;
 
-        push_run_record(
-            &mut payload,
-            CollectorRunRecord {
-                run_id: generate_opaque_id("run")?,
-                workspace_id: self.paths.workspace_id().to_string(),
-                portal: finished_job.portal,
-                job_id: finished_job.job_id.clone(),
-                outcome: CollectorRunOutcome::Succeeded,
-                started_at_ms,
-                finished_at_ms: now_ms,
-                items_fetched: metrics.items_fetched,
-                items_ingested: metrics.items_ingested,
-                http_status: metrics.http_status,
-                error_kind: None,
-                retry_after_ms: None,
-            },
-            self.limits.max_run_history,
-        );
+            push_run_record(
+                &mut payload,
+                CollectorRunRecord {
+                    run_id: generate_opaque_id("run")?,
+                    workspace_id: self.paths.workspace_id().to_string(),
+                    portal: finished_job.portal,
+                    job_id: finished_job.job_id.clone(),
+                    outcome: CollectorRunOutcome::Succeeded,
+                    started_at_ms,
+                    finished_at_ms: now_ms,
+                    items_fetched: metrics.items_fetched,
+                    items_ingested: metrics.items_ingested,
+                    http_status: metrics.http_status,
+                    error_kind: None,
+                    retry_after_ms: None,
+                },
+                self.limits.max_run_history,
+            );
 
-        self.save_locked(&payload, now_ms)?;
-        Ok(finished_job)
+            self.save_locked(&payload, now_ms)?;
+            Ok(finished_job)
+        })
     }
 
     /// Registra falha tipada em um job reservado, libera o lease e aplica
@@ -1145,64 +1161,65 @@ impl CollectorQueueStore {
         http_status: Option<u16>,
         now_ms: i64,
     ) -> Result<CollectorJob> {
-        let _guard = self.mutex.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let mut payload = self.load_locked()?;
-        let index = Self::verify_active_lease(&payload, job_id, lease_token, now_ms)?;
-        let Some(job) = payload.jobs.get_mut(index) else {
-            return Err(StorageError::InvalidState(
-                "Job de coleta não encontrado.".to_string(),
-            ));
-        };
-        let started_at_ms = job.last_started_at_ms.unwrap_or(job.updated_at_ms);
-        let applied_delay = compute_backoff_ms(
-            job.attempts,
-            retry_after_ms,
-            self.limits.base_backoff_ms,
-            self.limits.max_backoff_ms,
-        );
-        let sanitized_retry_after =
-            retry_after_ms.map(|value| value.max(0).min(self.limits.max_backoff_ms.max(0)));
+        with_shared_path_lock(&self.file_path(), || {
+            let mut payload = self.load_locked()?;
+            let index = Self::verify_active_lease(&payload, job_id, lease_token, now_ms)?;
+            let Some(job) = payload.jobs.get_mut(index) else {
+                return Err(StorageError::InvalidState(
+                    "Job de coleta não encontrado.".to_string(),
+                ));
+            };
+            let started_at_ms = job.last_started_at_ms.unwrap_or(job.updated_at_ms);
+            let applied_delay = compute_backoff_ms(
+                job.attempts,
+                retry_after_ms,
+                self.limits.base_backoff_ms,
+                self.limits.max_backoff_ms,
+            );
+            let sanitized_retry_after =
+                retry_after_ms.map(|value| value.max(0).min(self.limits.max_backoff_ms.max(0)));
 
-        job.updated_at_ms = now_ms;
-        job.last_error_kind = Some(error_kind);
-        job.last_retry_after_ms = sanitized_retry_after;
-        let outcome = if job.attempts >= job.max_attempts {
-            job.status = CollectorJobStatus::FailedPermanent;
-            job.completed_at_ms = Some(now_ms);
-            CollectorRunOutcome::FailedPermanent
-        } else {
-            job.status = CollectorJobStatus::Pending;
-            job.next_attempt_at_ms = now_ms.saturating_add(applied_delay);
-            CollectorRunOutcome::Retried
-        };
-        let updated_job = job.clone();
+            job.updated_at_ms = now_ms;
+            job.last_error_kind = Some(error_kind);
+            job.last_retry_after_ms = sanitized_retry_after;
+            let outcome = if job.attempts >= job.max_attempts {
+                job.status = CollectorJobStatus::FailedPermanent;
+                job.completed_at_ms = Some(now_ms);
+                CollectorRunOutcome::FailedPermanent
+            } else {
+                job.status = CollectorJobStatus::Pending;
+                job.next_attempt_at_ms = now_ms.saturating_add(applied_delay);
+                CollectorRunOutcome::Retried
+            };
+            let updated_job = job.clone();
 
-        let state = payload.portal_state_mut(updated_job.portal);
-        state.active_lease = None;
-        state.consecutive_failures = state.consecutive_failures.saturating_add(1);
-        state.last_error_kind = Some(error_kind);
+            let state = payload.portal_state_mut(updated_job.portal);
+            state.active_lease = None;
+            state.consecutive_failures = state.consecutive_failures.saturating_add(1);
+            state.last_error_kind = Some(error_kind);
 
-        push_run_record(
-            &mut payload,
-            CollectorRunRecord {
-                run_id: generate_opaque_id("run")?,
-                workspace_id: self.paths.workspace_id().to_string(),
-                portal: updated_job.portal,
-                job_id: updated_job.job_id.clone(),
-                outcome,
-                started_at_ms,
-                finished_at_ms: now_ms,
-                items_fetched: 0,
-                items_ingested: 0,
-                http_status,
-                error_kind: Some(error_kind),
-                retry_after_ms: sanitized_retry_after,
-            },
-            self.limits.max_run_history,
-        );
+            push_run_record(
+                &mut payload,
+                CollectorRunRecord {
+                    run_id: generate_opaque_id("run")?,
+                    workspace_id: self.paths.workspace_id().to_string(),
+                    portal: updated_job.portal,
+                    job_id: updated_job.job_id.clone(),
+                    outcome,
+                    started_at_ms,
+                    finished_at_ms: now_ms,
+                    items_fetched: 0,
+                    items_ingested: 0,
+                    http_status,
+                    error_kind: Some(error_kind),
+                    retry_after_ms: sanitized_retry_after,
+                },
+                self.limits.max_run_history,
+            );
 
-        self.save_locked(&payload, now_ms)?;
-        Ok(updated_job)
+            self.save_locked(&payload, now_ms)?;
+            Ok(updated_job)
+        })
     }
 
     /// Lista jobs filtrados opcionalmente por status e portal, ordenados por
@@ -1212,23 +1229,24 @@ impl CollectorQueueStore {
         status_filter: Option<CollectorJobStatus>,
         portal_filter: Option<CollectorPortal>,
     ) -> Result<Vec<CollectorJob>> {
-        let _guard = self.mutex.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let payload = self.load_locked()?;
-        let mut jobs: Vec<CollectorJob> = payload
-            .jobs
-            .into_iter()
-            .filter(|job| {
-                status_filter.is_none_or(|status| job.status == status)
-                    && portal_filter.is_none_or(|portal| job.portal == portal)
-            })
-            .collect();
-        jobs.sort_by(|left, right| {
-            left.next_attempt_at_ms
-                .cmp(&right.next_attempt_at_ms)
-                .then_with(|| left.created_at_ms.cmp(&right.created_at_ms))
-                .then_with(|| left.job_id.cmp(&right.job_id))
-        });
-        Ok(jobs)
+        with_shared_path_lock(&self.file_path(), || {
+            let payload = self.load_locked()?;
+            let mut jobs: Vec<CollectorJob> = payload
+                .jobs
+                .into_iter()
+                .filter(|job| {
+                    status_filter.is_none_or(|status| job.status == status)
+                        && portal_filter.is_none_or(|portal| job.portal == portal)
+                })
+                .collect();
+            jobs.sort_by(|left, right| {
+                left.next_attempt_at_ms
+                    .cmp(&right.next_attempt_at_ms)
+                    .then_with(|| left.created_at_ms.cmp(&right.created_at_ms))
+                    .then_with(|| left.job_id.cmp(&right.job_id))
+            });
+            Ok(jobs)
+        })
     }
 
     /// Lista registros do histórico sanitizado do mais recente para o mais antigo.
@@ -1237,43 +1255,45 @@ impl CollectorQueueStore {
         portal_filter: Option<CollectorPortal>,
         limit: usize,
     ) -> Result<Vec<CollectorRunRecord>> {
-        let _guard = self.mutex.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let payload = self.load_locked()?;
-        let effective_limit = if limit == 0 {
-            self.limits.max_run_history
-        } else {
-            limit
-        };
-        Ok(payload
-            .run_history
-            .into_iter()
-            .rev()
-            .filter(|record| portal_filter.is_none_or(|portal| record.portal == portal))
-            .take(effective_limit)
-            .collect())
+        with_shared_path_lock(&self.file_path(), || {
+            let payload = self.load_locked()?;
+            let effective_limit = if limit == 0 {
+                self.limits.max_run_history
+            } else {
+                limit
+            };
+            Ok(payload
+                .run_history
+                .into_iter()
+                .rev()
+                .filter(|record| portal_filter.is_none_or(|portal| record.portal == portal))
+                .take(effective_limit)
+                .collect())
+        })
     }
 
     /// Remove jobs finalizados (`Completed` ou `FailedPermanent`) concluídos em
     /// ou antes de `older_than_ms`. Nunca remove jobs `Pending` ou `Running`.
     pub fn prune_completed(&self, older_than_ms: i64, now_ms: i64) -> Result<usize> {
-        let _guard = self.mutex.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let mut payload = self.load_locked()?;
-        let before = payload.jobs.len();
-        payload.jobs.retain(|job| {
-            let terminal = matches!(
-                job.status,
-                CollectorJobStatus::Completed | CollectorJobStatus::FailedPermanent
-            );
-            if !terminal {
-                return true;
+        with_shared_path_lock(&self.file_path(), || {
+            let mut payload = self.load_locked()?;
+            let before = payload.jobs.len();
+            payload.jobs.retain(|job| {
+                let terminal = matches!(
+                    job.status,
+                    CollectorJobStatus::Completed | CollectorJobStatus::FailedPermanent
+                );
+                if !terminal {
+                    return true;
+                }
+                let finished = job.completed_at_ms.unwrap_or(job.updated_at_ms);
+                finished > older_than_ms
+            });
+            let removed = before.saturating_sub(payload.jobs.len());
+            if removed > 0 {
+                self.save_locked(&payload, now_ms)?;
             }
-            let finished = job.completed_at_ms.unwrap_or(job.updated_at_ms);
-            finished > older_than_ms
-        });
-        let removed = before.saturating_sub(payload.jobs.len());
-        if removed > 0 {
-            self.save_locked(&payload, now_ms)?;
-        }
-        Ok(removed)
+            Ok(removed)
+        })
     }
 }

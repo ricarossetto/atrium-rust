@@ -156,6 +156,12 @@ fn validacao_estrita_de_workspace_id_e_display_name() {
         "-ws-abc",
         "_ws-abc",
         "ws:abc",
+        "con",
+        "nul",
+        "aux",
+        "prn",
+        "com1",
+        "lpt9",
         too_long.as_str(),
     ];
     for bad in invalid_ids {
@@ -287,6 +293,69 @@ fn registro_corrompido_ou_acima_do_limite_falha_fechado() {
     )
     .expect("write dup");
     assert!(registry.list(true).is_err());
+
+    // S-4: status=active com archivedAt presente ou status=archived sem archivedAt -> corrompido.
+    let active_with_archived_at = serde_json::json!({
+        "version": 1,
+        "updatedAt": "2026-01-01T00:00:00.000Z",
+        "workspaces": [{
+            "workspaceId": "ws-inconsistente",
+            "displayName": "Inconsistente",
+            "status": "active",
+            "isDefault": false,
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "updatedAt": "2026-01-01T00:00:00.000Z",
+            "archivedAt": "2026-01-02T00:00:00.000Z"
+        }]
+    });
+    fs::write(
+        registry.registry_path(),
+        serde_json::to_vec(&active_with_archived_at).expect("json"),
+    )
+    .expect("write");
+    assert!(registry.list(true).is_err());
+
+    let archived_without_ts = serde_json::json!({
+        "version": 1,
+        "updatedAt": "2026-01-01T00:00:00.000Z",
+        "workspaces": [{
+            "workspaceId": "ws-inconsistente",
+            "displayName": "Inconsistente",
+            "status": "archived",
+            "isDefault": false,
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+        }]
+    });
+    fs::write(
+        registry.registry_path(),
+        serde_json::to_vec(&archived_without_ts).expect("json"),
+    )
+    .expect("write");
+    assert!(registry.list(true).is_err());
+
+    // ensure_initialized persiste reparo quando ws-default estiver ausente no arquivo.
+    let missing_default = serde_json::json!({
+        "version": 1,
+        "updatedAt": "2026-01-01T00:00:00.000Z",
+        "workspaces": [{
+            "workspaceId": "ws-somente-extra",
+            "displayName": "Extra",
+            "status": "active",
+            "isDefault": false,
+            "createdAt": "2026-01-01T00:00:00.000Z",
+            "updatedAt": "2026-01-01T00:00:00.000Z"
+        }]
+    });
+    fs::write(
+        registry.registry_path(),
+        serde_json::to_vec(&missing_default).expect("json"),
+    )
+    .expect("write");
+    let repaired = registry.ensure_initialized(T0 + 100).expect("repaired");
+    assert_eq!(repaired.len(), 2);
+    let raw_after = fs::read_to_string(registry.registry_path()).expect("raw");
+    assert!(raw_after.contains("\"ws-default\""));
 }
 
 #[test]
@@ -306,4 +375,41 @@ fn cadastro_concorrente_serializado() {
     }
     // ws-default + 8 threads = 9.
     assert_eq!(registry.list(true).expect("list").len(), 9);
+}
+
+#[test]
+fn cadastro_concorrente_com_instancias_distintas_e_data_dir_privado() {
+    let dir = TempDir::new().expect("tempdir");
+    let data_dir = dir.path().join("novo-data-dir");
+    let mut handles = Vec::new();
+    for idx in 0..8 {
+        let path = data_dir.clone();
+        handles.push(std::thread::spawn(move || {
+            // Cada thread instancia um WorkspaceRegistry independente (B-3).
+            let reg = WorkspaceRegistry::new(&path);
+            reg.register(&format!("ws-handle-{idx}"), "Handle Distinto", T0 + idx)
+                .expect("register handle");
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("join");
+    }
+    let reg = WorkspaceRegistry::new(&data_dir);
+    assert_eq!(reg.list(true).expect("list").len(), 9);
+
+    // I-4: data_directory recém-criado por ensure_workspace_dir recebe 0700.
+    let ws_paths = WorkspacePaths::for_workspace(&data_dir, "ws-handle-0").expect("paths");
+    ws_paths.ensure_workspace_dir().expect("ensure");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&data_dir)
+                .expect("stat data_dir")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
 }

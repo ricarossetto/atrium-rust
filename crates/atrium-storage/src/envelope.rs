@@ -94,11 +94,45 @@ pub(crate) fn seal_workspace_envelope(
     Ok(encoded)
 }
 
+fn estimated_base64_decoded_len(encoded: &str) -> Result<usize> {
+    let mut non_ws_len = 0usize;
+    let mut last_two = [0u8; 2];
+    for byte in encoded.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        non_ws_len = non_ws_len
+            .checked_add(1)
+            .ok_or(StorageError::Security(SecurityError::DecryptionFailed))?;
+        last_two[0] = last_two[1];
+        last_two[1] = byte;
+    }
+    if non_ws_len == 0 {
+        return Ok(0);
+    }
+    if !non_ws_len.is_multiple_of(4) {
+        // Retorna limite inferior conservador quando não é múltiplo de 4;
+        // se já estiver acima do teto, falhamos com 413 antes de decifrar.
+        return Ok((non_ws_len / 4).saturating_mul(3));
+    }
+    let padding = match last_two {
+        [b'=', b'='] => 2,
+        [_, b'='] => 1,
+        _ => 0,
+    };
+    (non_ws_len / 4)
+        .checked_mul(3)
+        .and_then(|value| value.checked_sub(padding))
+        .ok_or(StorageError::Security(SecurityError::DecryptionFailed))
+}
+
 /// Abre um envelope cifrado aplicando:
 /// 1. `encoded.len() <= max_envelope_bytes` antes de parsear ou decifrar;
 /// 2. `WorkspaceMismatch` no cabeçalho antes de versão/schema/algoritmo/formato;
-/// 3. decifragem AES-256-GCM;
-/// 4. `plaintext.len() <= max_plaintext_bytes` antes de devolver ao chamador.
+/// 3. validação do tamanho estimado do ciphertext contra `max_plaintext_bytes`
+///    antes de decodificar base64 ou executar AES-256-GCM;
+/// 4. decifragem AES-256-GCM;
+/// 5. `plaintext.len() <= max_plaintext_bytes` antes de devolver ao chamador.
 pub(crate) fn open_workspace_envelope(
     encoded: &[u8],
     key: &EncryptionKey,
@@ -151,6 +185,12 @@ pub(crate) fn open_workspace_envelope(
         return Err(StorageError::corrupted(
             "Envelope cifrado sem timestamp de atualização.",
         ));
+    }
+    let estimated_plaintext_len = estimated_base64_decoded_len(&envelope.encrypted.ciphertext)?;
+    if estimated_plaintext_len > max_plaintext_bytes {
+        return Err(StorageError::PayloadTooLarge {
+            limit_bytes: max_plaintext_bytes,
+        });
     }
     let plaintext = decrypt_bytes(key, &envelope.encrypted)?;
     if plaintext.len() > max_plaintext_bytes {

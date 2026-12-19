@@ -87,7 +87,8 @@ fn documentos_ciclo_completo_cifragem_em_disco_e_permissoes() {
 
     // Zero vazamento de plaintext nos arquivos em disco e permissões 0700/0600.
     let idx_raw = fs::read_to_string(store.index_file_path()).expect("idx");
-    let blob_path = store.documents_dir().join("doc-001.doc.enc.json");
+    let blob_name = meta.blob_file_name.clone().expect("blob_file_name");
+    let blob_path = store.documents_dir().join(&blob_name);
     let blob_raw = fs::read_to_string(&blob_path).expect("blob");
     for secret in [
         "TITULO-CONFIDENCIAL-88",
@@ -156,13 +157,19 @@ fn documentos_integridade_sha256_traversal_e_tetos() {
         "doc.pdf",
         "-flag",
         "_bad",
+        "Doc-1",
+        "ABC",
+        "con",
+        "nul",
+        "com1",
+        "lpt1",
     ] {
         assert!(validate_document_id(bad).is_err(), "aceitou id: {bad:?}");
         assert!(store.get(bad).is_err(), "get aceitou id: {bad:?}");
         assert!(store.delete(bad, T0).is_err(), "delete aceitou id: {bad:?}");
     }
 
-    store
+    let meta_a = store
         .put(
             PutDocumentInput {
                 id: "doc-a",
@@ -176,7 +183,7 @@ fn documentos_integridade_sha256_traversal_e_tetos() {
             T0,
         )
         .expect("put a");
-    store
+    let meta_b = store
         .put(
             PutDocumentInput {
                 id: "doc-b",
@@ -192,8 +199,12 @@ fn documentos_integridade_sha256_traversal_e_tetos() {
         .expect("put b");
 
     // Trocar blobs válidos entre doc-a e doc-b deve ser detectado!
-    let blob_a = store.documents_dir().join("doc-a.doc.enc.json");
-    let blob_b = store.documents_dir().join("doc-b.doc.enc.json");
+    let blob_a = store
+        .documents_dir()
+        .join(meta_a.blob_file_name.as_deref().expect("blob_a"));
+    let blob_b = store
+        .documents_dir()
+        .join(meta_b.blob_file_name.as_deref().expect("blob_b"));
     let saved_a = fs::read(&blob_a).expect("read a");
     let saved_b = fs::read(&blob_b).expect("read b");
     fs::write(&blob_a, &saved_b).expect("swap");
@@ -219,7 +230,8 @@ fn documentos_integridade_sha256_traversal_e_tetos() {
             "sha256": "0".repeat(64),
             "createdAt": meta_a.created_at,
             "visibilityScope": "workspace",
-            "ownerUserId": null
+            "ownerUserId": null,
+            "blobFileName": meta_a.blob_file_name
         }]
     });
     let saved_idx = fs::read(store.index_file_path()).expect("saved idx");
@@ -270,10 +282,17 @@ fn documentos_integridade_sha256_traversal_e_tetos() {
             .status_code(),
         413
     );
-    assert!(!idx_tiny
-        .documents_dir()
-        .join("orphan-check.doc.enc.json")
-        .exists());
+    let orphan_entries: Vec<String> = fs::read_dir(idx_tiny.documents_dir())
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        orphan_entries.is_empty(),
+        "nenhum blob órfão esperado: {orphan_entries:?}"
+    );
 
     // Teto por documento, teto total por workspace e substituição sem dupla contagem.
     let limited = DocumentsStore::for_workspace(dir.path(), "ws-lim", key1())
@@ -351,7 +370,16 @@ fn documentos_integridade_sha256_traversal_e_tetos() {
             .status_code(),
         413
     );
-    assert!(!limited.documents_dir().join("two.doc.enc.json").exists());
+    let two_blobs: Vec<String> = fs::read_dir(limited.documents_dir())
+        .expect("readdir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with("two."))
+        .collect();
+    assert!(
+        two_blobs.is_empty(),
+        "nenhum blob de two esperado: {two_blobs:?}"
+    );
 
     // Chave errada falha na leitura.
     let wrong = DocumentsStore::for_workspace(dir.path(), "ws-int", key2()).expect("wrong");
@@ -409,20 +437,23 @@ fn documentos_workspace_mismatch_e_symlink() {
 
     // Blob com precedência estrita de WorkspaceMismatch (pré e pós-decifragem).
     let _ = fs::remove_file(beta.index_file_path());
-    beta.put(
-        PutDocumentInput {
-            id: "doc-mm",
-            process_id: None,
-            title: "Mismatch",
-            mime_type: "text/plain",
-            visibility_scope: VisibilityScope::Workspace,
-            owner_user_id: None,
-            bytes: b"ok",
-        },
-        T0,
-    )
-    .expect("put mm");
-    let mm_blob = beta.documents_dir().join("doc-mm.doc.enc.json");
+    let mm_meta = beta
+        .put(
+            PutDocumentInput {
+                id: "doc-mm",
+                process_id: None,
+                title: "Mismatch",
+                mime_type: "text/plain",
+                visibility_scope: VisibilityScope::Workspace,
+                owner_user_id: None,
+                bytes: b"ok",
+            },
+            T0,
+        )
+        .expect("put mm");
+    let mm_blob = beta
+        .documents_dir()
+        .join(mm_meta.blob_file_name.as_deref().expect("mm blob"));
     // Pré-decifragem: header inválido + workspaceId divergente.
     fs::write(
         &mm_blob,
@@ -842,4 +873,154 @@ fn comunicacoes_tetos_fatal_deadline_rejeitado_e_workspace_mismatch() {
         std::os::unix::fs::symlink(&fake, other.file_path()).expect("sym");
         assert!(other.count().is_err());
     }
+}
+
+#[test]
+fn regressao_b2_b3_b4_s5_documentos_e_comunicacoes() {
+    // S-5: Debug de CommunicationsQuery redige process_number.
+    let q_dbg = format!(
+        "{:?}",
+        CommunicationsQuery {
+            process_number: Some("0000123-45.2026.8.21.0001".to_string()),
+            ..CommunicationsQuery::default()
+        }
+    );
+    assert!(!q_dbg.contains("0000123-45.2026.8.21.0001"));
+    assert!(q_dbg.contains("[REDACTED]"));
+
+    // B-2: symlinks em workspaces/ e workspaces/<id>/ recusados nas leituras após construção.
+    #[cfg(unix)]
+    {
+        let dir = TempDir::new().expect("tempdir");
+        let outside = TempDir::new().expect("outside");
+        let docs_before =
+            DocumentsStore::for_workspace(dir.path(), "ws-docs-anc", key1()).expect("docs");
+        let comms_before =
+            CommunicationsStore::for_workspace(dir.path(), "ws-comm-anc", key1()).expect("comms");
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("workspaces")).expect("sym ws");
+        assert!(matches!(
+            docs_before.list(None),
+            Err(StorageError::InvalidWorkspacePath(_))
+        ));
+        assert!(matches!(
+            docs_before.get("doc-1"),
+            Err(StorageError::InvalidWorkspacePath(_))
+        ));
+        assert!(matches!(
+            docs_before.total_bytes(),
+            Err(StorageError::InvalidWorkspacePath(_))
+        ));
+        assert!(matches!(
+            comms_before.count(),
+            Err(StorageError::InvalidWorkspacePath(_))
+        ));
+        assert!(matches!(
+            comms_before.list_page(&CommunicationsQuery::default()),
+            Err(StorageError::InvalidWorkspacePath(_))
+        ));
+
+        // Filho workspaces/<id> virando symlink após WorkspacePaths::resolve + ::new.
+        let dir2 = TempDir::new().expect("tempdir2");
+        fs::create_dir_all(dir2.path().join("workspaces")).expect("mkdir");
+        let uuid_ws = "ws-abcdef12-1234-1234-1234-123456789012";
+        let resolved =
+            atrium_storage::WorkspacePaths::resolve(dir2.path(), uuid_ws).expect("resolve");
+        let docs_res = DocumentsStore::new(resolved.clone(), key1());
+        let comms_res = CommunicationsStore::new(resolved, key1());
+        std::os::unix::fs::symlink(outside.path(), dir2.path().join("workspaces").join(uuid_ws))
+            .expect("sym child");
+        assert!(matches!(
+            docs_res.list(None),
+            Err(StorageError::InvalidWorkspacePath(_))
+        ));
+        assert!(matches!(
+            comms_res.count(),
+            Err(StorageError::InvalidWorkspacePath(_))
+        ));
+
+        // B-4: delete com symlink no blob falha com InvalidWorkspacePath sem mutar o índice.
+        let dir3 = TempDir::new().expect("tempdir3");
+        let ds = DocumentsStore::for_workspace(dir3.path(), "ws-del-sym", key1()).expect("ds");
+        let meta = ds
+            .put(
+                PutDocumentInput {
+                    id: "doc-sym",
+                    process_id: None,
+                    title: "Alvo",
+                    mime_type: "text/plain",
+                    visibility_scope: VisibilityScope::Workspace,
+                    owner_user_id: None,
+                    bytes: b"seguro",
+                },
+                T0,
+            )
+            .expect("put");
+        let blob_path = ds
+            .documents_dir()
+            .join(meta.blob_file_name.as_deref().expect("blob_file_name"));
+        let external = outside.path().join("externo.bin");
+        fs::write(&external, b"nao-apagar").expect("ext");
+        fs::remove_file(&blob_path).expect("rm real");
+        std::os::unix::fs::symlink(&external, &blob_path).expect("sym blob");
+        assert!(matches!(
+            ds.delete("doc-sym", T0 + 1),
+            Err(StorageError::InvalidWorkspacePath(_))
+        ));
+        assert!(ds.get_metadata("doc-sym").expect("meta").is_some());
+        assert_eq!(fs::read(&external).expect("ext intact"), b"nao-apagar");
+    }
+
+    // B-3: múltiplos handles independentes de DocumentsStore e CommunicationsStore sem lost updates.
+    let dir = TempDir::new().expect("tempdir");
+    let mut doc_threads = Vec::new();
+    for idx in 0..6 {
+        let p = dir.path().to_path_buf();
+        doc_threads.push(std::thread::spawn(move || {
+            let ds = DocumentsStore::for_workspace(&p, "ws-conc", key1()).expect("ds");
+            ds.put(
+                PutDocumentInput {
+                    id: &format!("doc-{idx}"),
+                    process_id: None,
+                    title: "Concorrente",
+                    mime_type: "text/plain",
+                    visibility_scope: VisibilityScope::Workspace,
+                    owner_user_id: None,
+                    bytes: b"abcd",
+                },
+                T0 + idx,
+            )
+            .expect("put conc");
+        }));
+    }
+    for t in doc_threads {
+        t.join().expect("join doc");
+    }
+    let check_ds = DocumentsStore::for_workspace(dir.path(), "ws-conc", key1()).expect("check ds");
+    assert_eq!(check_ds.list(None).expect("list").len(), 6);
+    assert_eq!(check_ds.total_bytes().expect("bytes"), 24);
+
+    let mut comm_threads = Vec::new();
+    for idx in 0..6 {
+        let p = dir.path().to_path_buf();
+        comm_threads.push(std::thread::spawn(move || {
+            let cs = CommunicationsStore::for_workspace(&p, "ws-conc", key1()).expect("cs");
+            cs.upsert_batch(
+                &[sample_comm(
+                    CommunicationSource::Djen,
+                    Some(&format!("EXT-CONC-{idx}")),
+                    None,
+                    Some("2026-01-01"),
+                    "Item concorrente",
+                )],
+                T0 + idx,
+            )
+            .expect("upsert conc");
+        }));
+    }
+    for t in comm_threads {
+        t.join().expect("join comm");
+    }
+    let check_cs =
+        CommunicationsStore::for_workspace(dir.path(), "ws-conc", key1()).expect("check cs");
+    assert_eq!(check_cs.count().expect("count"), 6);
 }

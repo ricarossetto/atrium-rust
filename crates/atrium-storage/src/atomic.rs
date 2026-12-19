@@ -7,11 +7,74 @@
 //! (25/50/100/200/400 ms). Temporários são sempre removidos em caso de erro.
 
 use crate::error::{Result, StorageError};
-use atrium_security::random_bytes;
+use atrium_security::{lexical_absolute_path, random_bytes};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
+
+fn shared_path_locks_registry() -> &'static Mutex<HashMap<PathBuf, Weak<Mutex<()>>>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Retorna um mutex compartilhado entre todas as instâncias no mesmo processo
+/// que operem sobre o mesmo caminho absoluto lexical (com poda de `Weak` mortos).
+pub(crate) fn shared_path_lock(path: &Path) -> Result<Arc<Mutex<()>>> {
+    let key = lexical_absolute_path(path);
+    let mut registry = shared_path_locks_registry()
+        .lock()
+        .map_err(|_| StorageError::LockPoisoned)?;
+    if let Some(existing) = registry.get(&key).and_then(Weak::upgrade) {
+        return Ok(existing);
+    }
+    registry.retain(|_, weak| weak.strong_count() > 0);
+    let lock = Arc::new(Mutex::new(()));
+    registry.insert(key, Arc::downgrade(&lock));
+    Ok(lock)
+}
+
+/// Executa `operation` segurando a trava compartilhada por caminho absoluto lexical.
+pub(crate) fn with_shared_path_lock<T>(
+    path: &Path,
+    operation: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let lock = shared_path_lock(path)?;
+    let _guard = lock.lock().map_err(|_| StorageError::LockPoisoned)?;
+    operation()
+}
+
+/// `true` para nomes reservados de dispositivos do Windows (sem extensão),
+/// comparando em ASCII minúsculo.
+pub(crate) fn is_windows_reserved_name(name: &str) -> bool {
+    matches!(
+        name,
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
 
 /// Atrasos entre tentativas de renomeação (mesmos valores de `atomic-rename.mjs`).
 pub const RENAME_RETRY_DELAYS_MS: [u64; 5] = [25, 50, 100, 200, 400];
@@ -98,8 +161,173 @@ fn fsync_parent_best_effort(target: &Path) {
     let _ = target;
 }
 
+#[cfg(unix)]
+fn unix_open_nofollow_nonblock_flags() -> i32 {
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "x86",
+            target_arch = "arm",
+            target_arch = "riscv32",
+            target_arch = "riscv64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    ))]
+    {
+        // Linux (exceto aarch64/powerpc/mips/sparc): O_NOFOLLOW = 0x20000, O_NONBLOCK = 0x800.
+        0x20000 | 0x800
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "aarch64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    {
+        // Linux aarch64/ppc: O_NOFOLLOW = 0x10000, O_NONBLOCK = 0x800.
+        0x10000 | 0x800
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips64")))]
+    {
+        // Linux mips: O_NOFOLLOW = 0x0080, O_NONBLOCK = 0x0080 -> 0x0080 | 0x0080 (fallback dev/ino).
+        0x0080
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "sparc", target_arch = "sparc64")
+    ))]
+    {
+        // Linux sparc: O_NOFOLLOW = 0x8000, O_NONBLOCK = 0x4000.
+        0x8000 | 0x4000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        // BSD/Darwin: O_NOFOLLOW = 0x0100, O_NONBLOCK = 0x0004.
+        0x0100 | 0x0004
+    }
+    #[cfg(not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "arm",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "loongarch64",
+                target_arch = "aarch64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            )
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        0
+    }
+}
+
+#[cfg(unix)]
+fn is_eloop_error(error: &std::io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        error.raw_os_error() == Some(40)
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    {
+        error.raw_os_error() == Some(62)
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+fn open_regular_read_no_symlink(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = unix_open_nofollow_nonblock_flags();
+        if flags != 0 {
+            options.custom_flags(flags);
+        }
+    }
+    options.open(path)
+}
+
+/// Garante que, se `path` existir, ele é um diretório real (não link simbólico).
+/// Propaga erros de E/S diferentes de `NotFound`.
+pub fn check_dir_not_symlink_if_exists(path: &Path, message: &str) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            Err(StorageError::InvalidWorkspacePath(message.to_string()))
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(StorageError::io("inspecionar diretório", error)),
+    }
+}
+
+/// Garante que, se `path` existir, ele é um arquivo regular (não link simbólico
+/// nem diretório/FIFO/device). Retorna `Ok(true)` se existe, `Ok(false)` se ausente.
+pub fn check_file_not_symlink_if_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            Err(StorageError::InvalidWorkspacePath(
+                "Link simbólico recusado por segurança.".to_string(),
+            ))
+        }
+        Ok(metadata) if !metadata.is_file() => Err(StorageError::InvalidWorkspacePath(
+            "Caminho esperado deve ser arquivo regular.".to_string(),
+        )),
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(StorageError::io("inspecionar arquivo", error)),
+    }
+}
+
 /// Lê os bytes de um arquivo regular limitado a `max_bytes`, recusando
-/// symlinks e evitando crescimento por TOCTOU durante a leitura.
+/// symlinks (`O_NOFOLLOW` + `O_NONBLOCK` em Unix), validando `(dev, ino)`
+/// contra TOCTOU e evitando crescimento concorrente durante a leitura.
 pub fn read_bytes_limited_no_symlink(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>> {
     use std::io::Read as _;
 
@@ -123,9 +351,15 @@ pub fn read_bytes_limited_no_symlink(path: &Path, max_bytes: usize) -> Result<Op
             limit_bytes: max_bytes,
         });
     }
-    let file = match File::open(path) {
+    let file = match open_regular_read_no_symlink(path) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(error) if is_eloop_error(&error) => {
+            return Err(StorageError::InvalidWorkspacePath(
+                "Link simbólico recusado por segurança.".to_string(),
+            ));
+        }
         Err(error) => return Err(StorageError::io("abrir arquivo", error)),
     };
     let open_metadata = file
@@ -135,6 +369,15 @@ pub fn read_bytes_limited_no_symlink(path: &Path, max_bytes: usize) -> Result<Op
         return Err(StorageError::InvalidWorkspacePath(
             "Caminho esperado deve ser arquivo regular.".to_string(),
         ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if open_metadata.dev() != metadata.dev() || open_metadata.ino() != metadata.ino() {
+            return Err(StorageError::InvalidWorkspacePath(
+                "Arquivo alterado concorrentemente durante a abertura.".to_string(),
+            ));
+        }
     }
     if open_metadata.len() > max_bytes as u64 {
         return Err(StorageError::PayloadTooLarge {
@@ -198,9 +441,10 @@ pub fn remove_file_no_symlink(path: &Path) -> Result<bool> {
     }
 }
 
-/// Escreve bytes de forma atômica: temporário 0600 no mesmo diretório,
-/// `sync_all`, rename com tentativas curtas e `fsync` do diretório (Unix,
-/// best-effort). Em qualquer falha o temporário é removido.
+/// Escreve bytes de forma atômica: temporário 0600 (`fchmod` no descritor) no
+/// mesmo diretório, `sync_all`, rename com tentativas curtas e `fsync` do
+/// diretório (Unix, best-effort). Recusa substituir link simbólico ou objeto
+/// não regular no destino. Em qualquer falha o temporário é removido.
 pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<()> {
     let Some(parent) = target.parent() else {
         return Err(StorageError::InvalidState(format!(
@@ -209,18 +453,19 @@ pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<()> {
         )));
     };
     ensure_private_dir(parent)?;
+    let _ = check_file_not_symlink_if_exists(target)?;
     let tmp = temp_path_for(target);
     let result = (|| -> std::io::Result<()> {
         let mut file = create_private_temp(&tmp)?;
         file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        rename_with_retry(&tmp, target)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(target, fs::Permissions::from_mode(0o600));
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
+        file.sync_all()?;
+        drop(file);
+        rename_with_retry(&tmp, target)?;
         fsync_parent_best_effort(target);
         Ok(())
     })();
@@ -357,5 +602,61 @@ mod tests {
                 .expect("ausente")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn leitura_e_escrita_recusam_symlinks_e_diretorio() {
+        let dir = tempdir().expect("tempdir");
+        let outside = tempdir().expect("outside");
+        let secret = outside.path().join("externo.bin");
+        fs::write(&secret, b"segredo-externo").expect("write");
+
+        // Diretório no caminho do arquivo é recusado.
+        let sub = dir.path().join("subdir");
+        fs::create_dir(&sub).expect("mkdir");
+        assert!(matches!(
+            read_bytes_limited_no_symlink(&sub, 1024),
+            Err(StorageError::InvalidWorkspacePath(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let link = dir.path().join("link.bin");
+            std::os::unix::fs::symlink(&secret, &link).expect("symlink");
+            assert!(matches!(
+                read_bytes_limited_no_symlink(&link, 1024),
+                Err(StorageError::InvalidWorkspacePath(_))
+            ));
+            // Escrita atômica também recusa substituir symlink.
+            assert!(matches!(
+                atomic_write_bytes(&link, b"novo"),
+                Err(StorageError::InvalidWorkspacePath(_))
+            ));
+            // Arquivo externo não foi modificado.
+            assert_eq!(fs::read(&secret).expect("read"), b"segredo-externo");
+
+            // Arquivo regular dentro do limite é lido normalmente.
+            let regular = dir.path().join("ok.bin");
+            atomic_write_bytes(&regular, b"conteudo-ok").expect("write");
+            let mode = fs::metadata(&regular).expect("stat").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            assert_eq!(
+                read_bytes_limited_no_symlink(&regular, 64)
+                    .expect("read ok")
+                    .as_deref(),
+                Some(&b"conteudo-ok"[..])
+            );
+
+            // Symlink quebrado também é recusado com InvalidWorkspacePath.
+            let dangling = dir.path().join("dangling.bin");
+            std::os::unix::fs::symlink(outside.path().join("inexistente"), &dangling)
+                .expect("dangling");
+            assert!(matches!(
+                read_bytes_limited_no_symlink(&dangling, 64),
+                Err(StorageError::InvalidWorkspacePath(_))
+            ));
+        }
     }
 }

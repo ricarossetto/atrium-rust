@@ -21,7 +21,11 @@
 //!   [`StorageError::Security(SecurityError::WorkspaceMismatch)`] com
 //!   precedência estrita pré e pós-decifragem.
 
-use crate::atomic::{atomic_write_bytes, read_bytes_limited_no_symlink, remove_file_no_symlink};
+use crate::atomic::{
+    atomic_write_bytes, check_dir_not_symlink_if_exists, check_file_not_symlink_if_exists,
+    is_windows_reserved_name, read_bytes_limited_no_symlink, remove_file_no_symlink,
+    with_shared_path_lock,
+};
 use crate::envelope::{
     check_json_workspace_id_precedence, open_workspace_envelope, open_workspace_json_envelope,
     seal_workspace_envelope, workspace_mismatch_error,
@@ -29,14 +33,13 @@ use crate::envelope::{
 use crate::error::{Result, StorageError};
 use crate::time::format_iso8601_ms;
 use crate::workspace::{resolve_child_file, WorkspacePaths};
-use atrium_security::{constant_time_eq_str, sha256_hex, EncryptionKey};
+use atrium_security::{constant_time_eq_str, random_bytes, sha256_hex, EncryptionKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
 
 /// Schema do índice cifrado de documentos.
 pub const DOCUMENTS_INDEX_SCHEMA: &str = "atrium-documents-index-v1";
@@ -101,6 +104,11 @@ pub struct DocumentMetadata {
     pub visibility_scope: VisibilityScope,
     /// Usuário proprietário (obrigatório quando `visibility_scope == Private`).
     pub owner_user_id: Option<String>,
+    /// Nome versionado do arquivo de blob cifrado dentro de `documents/`
+    /// (`<id>.<rev>.doc.enc.json`). Quando ausente (formato anterior),
+    /// resolve para `<id>.doc.enc.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_file_name: Option<String>,
 }
 
 impl fmt::Debug for DocumentMetadata {
@@ -233,9 +241,10 @@ struct DocumentBlobHeader {
     sha256: String,
 }
 
-/// Valida `document_id` estritamente contra travessia de diretório:
-/// somente ASCII `[A-Za-z0-9_-]`, iniciando em `[A-Za-z0-9]`, tamanho
-/// `1..=MAX_DOCUMENT_ID_CHARS`.
+/// Valida `document_id` estritamente contra travessia de diretório e colisões
+/// case-insensitive em macOS/Windows: somente ASCII minúsculo `[a-z0-9_-]`,
+/// iniciando em `[a-z0-9]`, tamanho `1..=MAX_DOCUMENT_ID_CHARS`, recusando nomes
+/// reservados de dispositivos do Windows.
 pub fn validate_document_id(document_id: &str) -> Result<String> {
     let bytes = document_id.as_bytes();
     if bytes.is_empty() || bytes.len() > MAX_DOCUMENT_ID_CHARS {
@@ -244,16 +253,63 @@ pub fn validate_document_id(document_id: &str) -> Result<String> {
     let Some(&first) = bytes.first() else {
         return Err(StorageError::InvalidFileName(document_id.to_string()));
     };
-    if !first.is_ascii_alphanumeric() {
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
         return Err(StorageError::InvalidFileName(document_id.to_string()));
     }
-    if !bytes
-        .iter()
-        .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-' || *byte == b'_')
-    {
+    if !bytes.iter().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-' || *byte == b'_'
+    }) {
+        return Err(StorageError::InvalidFileName(document_id.to_string()));
+    }
+    if is_windows_reserved_name(document_id) {
         return Err(StorageError::InvalidFileName(document_id.to_string()));
     }
     Ok(document_id.to_string())
+}
+
+fn generate_blob_file_name(document_id: &str) -> String {
+    let mut rev = String::with_capacity(24);
+    for byte in random_bytes(12) {
+        use std::fmt::Write as _;
+        let _ = write!(&mut rev, "{byte:02x}");
+    }
+    format!("{document_id}.{rev}{DOCUMENT_FILE_SUFFIX}")
+}
+
+fn validate_blob_file_name(document_id: &str, file_name: &str) -> Result<()> {
+    let legacy = format!("{document_id}{DOCUMENT_FILE_SUFFIX}");
+    if file_name == legacy {
+        return Ok(());
+    }
+    let prefix = format!("{document_id}.");
+    let Some(rest) = file_name
+        .strip_prefix(&prefix)
+        .and_then(|s| s.strip_suffix(DOCUMENT_FILE_SUFFIX))
+    else {
+        return Err(StorageError::corrupted(
+            "Nome de blob cifrado inválido no índice.",
+        ));
+    };
+    if !(16..=32).contains(&rest.len())
+        || !rest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return Err(StorageError::corrupted(
+            "Revisão de blob cifrado inválida no índice.",
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_blob_file_name(metadata: &DocumentMetadata) -> Result<String> {
+    match metadata.blob_file_name.as_deref() {
+        Some(name) => {
+            validate_blob_file_name(&metadata.id, name)?;
+            Ok(name.to_string())
+        }
+        None => Ok(format!("{}{DOCUMENT_FILE_SUFFIX}", metadata.id)),
+    }
 }
 
 fn sanitize_title(raw: &str) -> Result<String> {
@@ -447,14 +503,17 @@ fn validate_index(
             "Quantidade de documentos no índice excede o limite configurado.",
         ));
     }
-    let mut seen = HashSet::with_capacity(index.documents.len());
+    let mut seen_lower = HashSet::with_capacity(index.documents.len());
     for doc in &index.documents {
         validate_document_id(&doc.id)
             .map_err(|_| StorageError::corrupted("Índice contém document_id inválido."))?;
-        if !seen.insert(doc.id.as_str()) {
+        if !seen_lower.insert(doc.id.to_ascii_lowercase()) {
             return Err(StorageError::corrupted(
                 "Índice de documentos contém identificador duplicado.",
             ));
+        }
+        if let Some(name) = doc.blob_file_name.as_deref() {
+            validate_blob_file_name(&doc.id, name)?;
         }
         if doc.visibility_scope == VisibilityScope::Private
             && doc
@@ -480,7 +539,6 @@ pub struct DocumentsStore {
     paths: WorkspacePaths,
     key: EncryptionKey,
     limits: DocumentsLimits,
-    mutex: Mutex<()>,
 }
 
 impl fmt::Debug for DocumentsStore {
@@ -501,7 +559,6 @@ impl DocumentsStore {
             paths,
             key,
             limits: DocumentsLimits::default(),
-            mutex: Mutex::new(()),
         }
     }
 
@@ -536,25 +593,25 @@ impl DocumentsStore {
         self.paths.workspace_id()
     }
 
-    fn blob_path_for(&self, document_id: &str) -> Result<PathBuf> {
-        let id = validate_document_id(document_id)?;
+    fn verify_docs_dirs_no_symlink(&self) -> Result<()> {
+        self.paths.verify_workspace_dirs_no_symlink()?;
+        check_dir_not_symlink_if_exists(
+            &self.paths.documents_dir(),
+            "Diretório de documentos simbólico ou inválido recusado.",
+        )
+    }
+
+    fn blob_path_for_file_name(&self, document_id: &str, file_name: &str) -> Result<PathBuf> {
+        self.verify_docs_dirs_no_symlink()?;
         let dir = self.paths.documents_dir();
-        if let Ok(meta) = std::fs::symlink_metadata(&dir) {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(StorageError::InvalidWorkspacePath(
-                    "Diretório de documentos simbólico ou inválido recusado.".to_string(),
-                ));
-            }
-        }
-        let file_name = format!("{id}{DOCUMENT_FILE_SUFFIX}");
-        let candidate = resolve_child_file(&dir, &file_name)?;
+        let candidate = resolve_child_file(&dir, file_name)?;
         let boundary_ok = candidate
             .strip_prefix(&dir)
             .map(|relative| {
                 let mut components = relative.components();
                 matches!(
                     components.next(),
-                    Some(Component::Normal(name)) if name == OsStr::new(&file_name)
+                    Some(Component::Normal(name)) if name == OsStr::new(file_name)
                 ) && components.next().is_none()
             })
             .unwrap_or(false);
@@ -565,14 +622,7 @@ impl DocumentsStore {
     }
 
     fn load_index_locked(&self) -> Result<DocumentsIndexPayload> {
-        let docs_dir = self.paths.documents_dir();
-        if let Ok(meta) = std::fs::symlink_metadata(&docs_dir) {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(StorageError::InvalidWorkspacePath(
-                    "Diretório de documentos simbólico ou inválido recusado.".to_string(),
-                ));
-            }
-        }
+        self.verify_docs_dirs_no_symlink()?;
         let Some(bytes) = read_bytes_limited_no_symlink(
             &self.index_file_path(),
             self.limits.max_index_envelope_bytes,
@@ -614,7 +664,26 @@ impl DocumentsStore {
 
     /// Grava (ou substitui) um documento cifrado e atualiza o índice cifrado,
     /// ambos atomicamente em modo `0600`.
+    ///
+    /// Cada gravação utiliza um nome de blob versionado único para que uma
+    /// substituição nunca sobrescreva nem corrompa o blob anterior caso a
+    /// persistência do índice falhe; o blob anterior só é removido após o
+    /// commit atômico do novo índice.
     pub fn put(&self, input: PutDocumentInput<'_>, now_ms: i64) -> Result<DocumentMetadata> {
+        self.put_with_writers(input, now_ms, atomic_write_bytes, atomic_write_bytes)
+    }
+
+    fn put_with_writers<WB, WI>(
+        &self,
+        input: PutDocumentInput<'_>,
+        now_ms: i64,
+        write_blob: WB,
+        write_index: WI,
+    ) -> Result<DocumentMetadata>
+    where
+        WB: FnOnce(&Path, &[u8]) -> Result<()>,
+        WI: FnOnce(&Path, &[u8]) -> Result<()>,
+    {
         let id = validate_document_id(input.id)?;
         let title = sanitize_title(input.title)?;
         let mime_type = validate_mime_type(input.mime_type)?;
@@ -630,197 +699,315 @@ impl DocumentsStore {
                 limit_bytes: self.limits.max_document_bytes,
             });
         }
-        let blob_path = self.blob_path_for(&id)?;
         let new_size = input.bytes.len() as u64;
         let sha256 = sha256_hex(input.bytes);
         let now_iso = format_iso8601_ms(now_ms);
 
-        let _guard = self.mutex.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let mut index = self.load_index_locked()?;
-        let existing_pos = index.documents.iter().position(|doc| doc.id == id);
-        let existing_size = existing_pos
-            .and_then(|pos| index.documents.get(pos))
-            .map_or(0, |doc| doc.size_bytes);
-        if existing_pos.is_none() && index.documents.len() >= self.limits.max_documents_count {
-            return Err(StorageError::InvalidState(format!(
-                "Workspace atingiu o limite máximo de {} documentos.",
-                self.limits.max_documents_count
-            )));
-        }
-        let current_total = index
-            .documents
-            .iter()
-            .fold(0u64, |acc, doc| acc.saturating_add(doc.size_bytes));
-        let projected_total = current_total
-            .saturating_sub(existing_size)
-            .checked_add(new_size);
-        match projected_total {
-            Some(total) if total <= self.limits.max_workspace_total_bytes => {}
-            _ => {
-                return Err(StorageError::PayloadTooLarge {
-                    limit_bytes: usize::try_from(self.limits.max_workspace_total_bytes)
-                        .unwrap_or(usize::MAX),
-                });
+        with_shared_path_lock(&self.index_file_path(), || {
+            let mut index = self.load_index_locked()?;
+            let existing_pos = index.documents.iter().position(|doc| doc.id == id);
+            let (existing_size, old_blob_path) =
+                match existing_pos.and_then(|pos| index.documents.get(pos)) {
+                    Some(existing) => {
+                        let old_name = resolve_blob_file_name(existing)?;
+                        let old_path = self.blob_path_for_file_name(&existing.id, &old_name)?;
+                        let _ = check_file_not_symlink_if_exists(&old_path)?;
+                        (existing.size_bytes, Some(old_path))
+                    }
+                    None => (0, None),
+                };
+            if existing_pos.is_none() && index.documents.len() >= self.limits.max_documents_count {
+                return Err(StorageError::InvalidState(format!(
+                    "Workspace atingiu o limite máximo de {} documentos.",
+                    self.limits.max_documents_count
+                )));
             }
-        }
-
-        let metadata = DocumentMetadata {
-            id: id.clone(),
-            workspace_id: self.paths.workspace_id().to_string(),
-            process_id,
-            title,
-            mime_type,
-            size_bytes: new_size,
-            sha256: sha256.clone(),
-            created_at: now_iso.clone(),
-            visibility_scope: input.visibility_scope,
-            owner_user_id,
-        };
-        let blob_plaintext =
-            encode_blob_plaintext(self.paths.workspace_id(), &id, &sha256, input.bytes)?;
-        let max_blob_plaintext = self
-            .limits
-            .max_document_bytes
-            .saturating_add(MAX_BLOB_HEADER_BYTES)
-            .saturating_add(4);
-        let blob_encoded = seal_workspace_envelope(
-            &self.key,
-            self.paths.workspace_id(),
-            DOCUMENT_BLOB_SCHEMA,
-            &now_iso,
-            &blob_plaintext,
-            max_blob_plaintext,
-            self.limits.max_document_envelope_bytes,
-        )?;
-
-        if let Some(pos) = existing_pos {
-            if let Some(slot) = index.documents.get_mut(pos) {
-                *slot = metadata.clone();
+            let current_total = index
+                .documents
+                .iter()
+                .fold(0u64, |acc, doc| acc.saturating_add(doc.size_bytes));
+            let projected_total = current_total
+                .saturating_sub(existing_size)
+                .checked_add(new_size);
+            match projected_total {
+                Some(total) if total <= self.limits.max_workspace_total_bytes => {}
+                _ => {
+                    return Err(StorageError::PayloadTooLarge {
+                        limit_bytes: usize::try_from(self.limits.max_workspace_total_bytes)
+                            .unwrap_or(usize::MAX),
+                    });
+                }
             }
-        } else {
-            index.documents.push(metadata.clone());
-        }
-        let index_encoded = self.seal_index(&index, &now_iso)?;
 
-        self.paths.ensure_documents_dir()?;
-        atomic_write_bytes(&blob_path, &blob_encoded)?;
-        if let Err(error) = atomic_write_bytes(&self.index_file_path(), &index_encoded) {
-            if existing_pos.is_none() {
-                let _ = remove_file_no_symlink(&blob_path);
+            let new_blob_name = generate_blob_file_name(&id);
+            let new_blob_path = self.blob_path_for_file_name(&id, &new_blob_name)?;
+            let metadata = DocumentMetadata {
+                id: id.clone(),
+                workspace_id: self.paths.workspace_id().to_string(),
+                process_id,
+                title,
+                mime_type,
+                size_bytes: new_size,
+                sha256: sha256.clone(),
+                created_at: now_iso.clone(),
+                visibility_scope: input.visibility_scope,
+                owner_user_id,
+                blob_file_name: Some(new_blob_name),
+            };
+            let blob_plaintext =
+                encode_blob_plaintext(self.paths.workspace_id(), &id, &sha256, input.bytes)?;
+            let max_blob_plaintext = self
+                .limits
+                .max_document_bytes
+                .saturating_add(MAX_BLOB_HEADER_BYTES)
+                .saturating_add(4);
+            let blob_encoded = seal_workspace_envelope(
+                &self.key,
+                self.paths.workspace_id(),
+                DOCUMENT_BLOB_SCHEMA,
+                &now_iso,
+                &blob_plaintext,
+                max_blob_plaintext,
+                self.limits.max_document_envelope_bytes,
+            )?;
+
+            if let Some(pos) = existing_pos {
+                if let Some(slot) = index.documents.get_mut(pos) {
+                    *slot = metadata.clone();
+                }
+            } else {
+                index.documents.push(metadata.clone());
             }
-            return Err(error);
-        }
-        Ok(metadata)
+            let index_encoded = self.seal_index(&index, &now_iso)?;
+
+            self.paths.ensure_documents_dir()?;
+            write_blob(&new_blob_path, &blob_encoded)?;
+            if let Err(error) = write_index(&self.index_file_path(), &index_encoded) {
+                let _ = remove_file_no_symlink(&new_blob_path);
+                return Err(error);
+            }
+            if let Some(old_path) = old_blob_path {
+                if old_path != new_blob_path {
+                    let _ = remove_file_no_symlink(&old_path);
+                }
+            }
+            Ok(metadata)
+        })
     }
 
     /// Lê e decifra um documento conferindo `workspaceId`, `documentId`, tamanho
     /// e integridade SHA-256. Retorna `Ok(None)` quando inexistente no índice.
     pub fn get(&self, document_id: &str) -> Result<Option<LoadedDocument>> {
         let id = validate_document_id(document_id)?;
-        let blob_path = self.blob_path_for(&id)?;
-        let _guard = self.mutex.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let index = self.load_index_locked()?;
-        let Some(metadata) = index.documents.into_iter().find(|doc| doc.id == id) else {
-            return Ok(None);
-        };
-        let Some(blob_bytes) =
-            read_bytes_limited_no_symlink(&blob_path, self.limits.max_document_envelope_bytes)?
-        else {
-            return Err(StorageError::corrupted(
-                "Arquivo cifrado do documento não encontrado no disco.",
-            ));
-        };
-        let max_blob_plaintext = self
-            .limits
-            .max_document_bytes
-            .saturating_add(MAX_BLOB_HEADER_BYTES)
-            .saturating_add(4);
-        let plaintext = open_workspace_envelope(
-            &blob_bytes,
-            &self.key,
-            self.paths.workspace_id(),
-            DOCUMENT_BLOB_SCHEMA,
-            max_blob_plaintext,
-            self.limits.max_document_envelope_bytes,
-        )?;
-        let (header, content) = decode_blob_plaintext(
-            &plaintext,
-            self.paths.workspace_id(),
-            &metadata.id,
-            self.limits.max_document_bytes,
-        )?;
-        if content.len() as u64 != metadata.size_bytes {
-            return Err(StorageError::corrupted(
-                "Tamanho do documento decifrado diverge do índice.",
-            ));
-        }
-        let actual_sha256 = sha256_hex(&content);
-        if !constant_time_eq_str(&actual_sha256, &metadata.sha256)
-            || !constant_time_eq_str(&actual_sha256, &header.sha256)
-        {
-            return Err(StorageError::corrupted(
-                "Integridade SHA-256 do documento inválida.",
-            ));
-        }
-        Ok(Some(LoadedDocument {
-            metadata,
-            bytes: content,
-        }))
+        with_shared_path_lock(&self.index_file_path(), || {
+            let index = self.load_index_locked()?;
+            let Some(metadata) = index.documents.into_iter().find(|doc| doc.id == id) else {
+                return Ok(None);
+            };
+            let file_name = resolve_blob_file_name(&metadata)?;
+            let blob_path = self.blob_path_for_file_name(&metadata.id, &file_name)?;
+            let Some(blob_bytes) =
+                read_bytes_limited_no_symlink(&blob_path, self.limits.max_document_envelope_bytes)?
+            else {
+                return Err(StorageError::corrupted(
+                    "Arquivo cifrado do documento não encontrado no disco.",
+                ));
+            };
+            let max_blob_plaintext = self
+                .limits
+                .max_document_bytes
+                .saturating_add(MAX_BLOB_HEADER_BYTES)
+                .saturating_add(4);
+            let plaintext = open_workspace_envelope(
+                &blob_bytes,
+                &self.key,
+                self.paths.workspace_id(),
+                DOCUMENT_BLOB_SCHEMA,
+                max_blob_plaintext,
+                self.limits.max_document_envelope_bytes,
+            )?;
+            let (header, content) = decode_blob_plaintext(
+                &plaintext,
+                self.paths.workspace_id(),
+                &metadata.id,
+                self.limits.max_document_bytes,
+            )?;
+            if content.len() as u64 != metadata.size_bytes {
+                return Err(StorageError::corrupted(
+                    "Tamanho do documento decifrado diverge do índice.",
+                ));
+            }
+            let actual_sha256 = sha256_hex(&content);
+            if !constant_time_eq_str(&actual_sha256, &metadata.sha256)
+                || !constant_time_eq_str(&actual_sha256, &header.sha256)
+            {
+                return Err(StorageError::corrupted(
+                    "Integridade SHA-256 do documento inválida.",
+                ));
+            }
+            Ok(Some(LoadedDocument {
+                metadata,
+                bytes: content,
+            }))
+        })
     }
 
     /// Consulta somente os metadados cifrados de um documento.
     pub fn get_metadata(&self, document_id: &str) -> Result<Option<DocumentMetadata>> {
         let id = validate_document_id(document_id)?;
-        let _guard = self.mutex.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let index = self.load_index_locked()?;
-        Ok(index.documents.into_iter().find(|doc| doc.id == id))
+        with_shared_path_lock(&self.index_file_path(), || {
+            let index = self.load_index_locked()?;
+            Ok(index.documents.into_iter().find(|doc| doc.id == id))
+        })
     }
 
     /// Lista metadados de documentos ordenados por `(created_at, id)`.
     pub fn list(&self, process_id_filter: Option<&str>) -> Result<Vec<DocumentMetadata>> {
-        let _guard = self.mutex.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let index = self.load_index_locked()?;
-        let mut docs: Vec<DocumentMetadata> = index
-            .documents
-            .into_iter()
-            .filter(|doc| {
-                process_id_filter.is_none_or(|filter| doc.process_id.as_deref() == Some(filter))
-            })
-            .collect();
-        docs.sort_by(|left, right| {
-            left.created_at
-                .cmp(&right.created_at)
-                .then_with(|| left.id.cmp(&right.id))
-        });
-        Ok(docs)
+        with_shared_path_lock(&self.index_file_path(), || {
+            let index = self.load_index_locked()?;
+            let mut docs: Vec<DocumentMetadata> = index
+                .documents
+                .into_iter()
+                .filter(|doc| {
+                    process_id_filter.is_none_or(|filter| doc.process_id.as_deref() == Some(filter))
+                })
+                .collect();
+            docs.sort_by(|left, right| {
+                left.created_at
+                    .cmp(&right.created_at)
+                    .then_with(|| left.id.cmp(&right.id))
+            });
+            Ok(docs)
+        })
     }
 
     /// Remove um documento do índice cifrado (atomicamente) e apaga seu blob.
+    /// Valida symlink/contenção do blob **antes** de mutar o índice.
     pub fn delete(&self, document_id: &str, now_ms: i64) -> Result<bool> {
         let id = validate_document_id(document_id)?;
-        let blob_path = self.blob_path_for(&id)?;
-        let _guard = self.mutex.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let mut index = self.load_index_locked()?;
-        let before = index.documents.len();
-        index.documents.retain(|doc| doc.id != id);
-        if index.documents.len() == before {
-            return Ok(false);
-        }
-        let now_iso = format_iso8601_ms(now_ms);
-        let index_encoded = self.seal_index(&index, &now_iso)?;
-        self.paths.ensure_documents_dir()?;
-        atomic_write_bytes(&self.index_file_path(), &index_encoded)?;
-        let _ = remove_file_no_symlink(&blob_path)?;
-        Ok(true)
+        with_shared_path_lock(&self.index_file_path(), || {
+            let mut index = self.load_index_locked()?;
+            let Some(pos) = index.documents.iter().position(|doc| doc.id == id) else {
+                return Ok(false);
+            };
+            let Some(removed) = index.documents.get(pos) else {
+                return Ok(false);
+            };
+            let file_name = resolve_blob_file_name(removed)?;
+            let blob_path = self.blob_path_for_file_name(&removed.id, &file_name)?;
+            // Verifica symlink/tipo regular ANTES de persistir a remoção no índice.
+            let _ = check_file_not_symlink_if_exists(&blob_path)?;
+
+            index.documents.remove(pos);
+            let now_iso = format_iso8601_ms(now_ms);
+            let index_encoded = self.seal_index(&index, &now_iso)?;
+            self.paths.ensure_documents_dir()?;
+            atomic_write_bytes(&self.index_file_path(), &index_encoded)?;
+            let _ = remove_file_no_symlink(&blob_path)?;
+            Ok(true)
+        })
     }
 
     /// Total de bytes crus atualmente contabilizados no índice do workspace.
     pub fn total_bytes(&self) -> Result<u64> {
-        let _guard = self.mutex.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let index = self.load_index_locked()?;
-        Ok(index
-            .documents
-            .iter()
-            .fold(0u64, |acc, doc| acc.saturating_add(doc.size_bytes)))
+        with_shared_path_lock(&self.index_file_path(), || {
+            let index = self.load_index_locked()?;
+            Ok(index
+                .documents
+                .iter()
+                .fold(0u64, |acc, doc| acc.saturating_add(doc.size_bytes)))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn substituicao_com_falha_no_indice_preserva_versao_anterior_integra() {
+        let dir = TempDir::new().expect("tempdir");
+        let key = EncryptionKey::from_base64("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=")
+            .expect("key");
+        let store = DocumentsStore::for_workspace(dir.path(), "ws-b4", key).expect("store");
+
+        let v1_meta = store
+            .put(
+                PutDocumentInput {
+                    id: "doc-swap",
+                    process_id: Some("proc-1"),
+                    title: "Versão 1",
+                    mime_type: "text/plain",
+                    visibility_scope: VisibilityScope::Workspace,
+                    owner_user_id: None,
+                    bytes: b"conteudo-v1-integro",
+                },
+                1_767_225_600_000,
+            )
+            .expect("put v1");
+        let v1_blob_name = v1_meta.blob_file_name.clone().expect("blob_file_name v1");
+        let v1_blob_path = store.documents_dir().join(&v1_blob_name);
+        assert!(v1_blob_path.exists());
+
+        // Simula falha de gravação do índice após o novo blob já ter sido escrito.
+        let err = store
+            .put_with_writers(
+                PutDocumentInput {
+                    id: "doc-swap",
+                    process_id: Some("proc-1"),
+                    title: "Versão 2",
+                    mime_type: "text/plain",
+                    visibility_scope: VisibilityScope::Workspace,
+                    owner_user_id: None,
+                    bytes: b"conteudo-v2-falho",
+                },
+                1_767_225_601_000,
+                atomic_write_bytes,
+                |_path, _bytes| Err(StorageError::io("gravar índice simulado", "ENOSPC")),
+            )
+            .expect_err("deve propagar erro de índice");
+        assert_eq!(err.status_code(), 500);
+
+        // v1 continua íntegro e acessível, e o blob v2 estagiado foi limpo.
+        let loaded = store.get("doc-swap").expect("get v1").expect("doc v1");
+        assert_eq!(loaded.bytes, b"conteudo-v1-integro");
+        assert_eq!(loaded.metadata.sha256, v1_meta.sha256);
+        let files: Vec<String> = std::fs::read_dir(store.documents_dir())
+            .expect("readdir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(files.len(), 2);
+        assert!(files.contains(&v1_blob_name));
+        assert!(files.contains(&"documents-index.enc.json".to_string()));
+
+        // Substituição bem-sucedida remove blob v1 antigo após commit do índice v2.
+        let v2_meta = store
+            .put(
+                PutDocumentInput {
+                    id: "doc-swap",
+                    process_id: Some("proc-1"),
+                    title: "Versão 2",
+                    mime_type: "text/plain",
+                    visibility_scope: VisibilityScope::Workspace,
+                    owner_user_id: None,
+                    bytes: b"conteudo-v2-ok",
+                },
+                1_767_225_602_000,
+            )
+            .expect("put v2");
+        let v2_blob_name = v2_meta.blob_file_name.clone().expect("blob_file_name v2");
+        assert_ne!(v1_blob_name, v2_blob_name);
+        assert!(!v1_blob_path.exists());
+        assert!(store.documents_dir().join(&v2_blob_name).exists());
+        assert_eq!(
+            store
+                .get("doc-swap")
+                .expect("get v2")
+                .expect("doc v2")
+                .bytes,
+            b"conteudo-v2-ok"
+        );
     }
 }

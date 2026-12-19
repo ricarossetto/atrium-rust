@@ -244,10 +244,26 @@ impl WorkspacePaths {
         self.workspace_directory.join("feedback")
     }
 
+    /// Verifica de forma fail-closed que `workspaces/` e
+    /// `workspaces/<workspace_id>/` (para workspaces adicionais) não são links
+    /// simbólicos nem objetos não-diretório, propagando erros != `NotFound`.
+    pub fn verify_workspace_dirs_no_symlink(&self) -> Result<()> {
+        if !self.is_default() {
+            ensure_not_symlink_dir_if_exists(
+                &self.data_directory.join(WORKSPACES_DIR_NAME),
+                &self.workspace_id,
+            )?;
+            ensure_not_symlink_dir_if_exists(&self.workspace_directory, &self.workspace_id)?;
+        }
+        Ok(())
+    }
+
     /// Garante o diretório do workspace com permissão privada (0700 no Unix),
-    /// recusando links simbólicos em workspaces adicionais.
+    /// garantindo `0700` também em `data_directory` quando criado e recusando
+    /// links simbólicos em workspaces adicionais.
     pub fn ensure_workspace_dir(&self) -> Result<()> {
         if !self.is_default() {
+            crate::atomic::ensure_private_dir(&self.data_directory)?;
             crate::atomic::ensure_private_dir_no_symlink(
                 &self.data_directory.join(WORKSPACES_DIR_NAME),
             )?;
@@ -294,17 +310,7 @@ impl WorkspacePaths {
 
 /// Valida um nome simples de arquivo (sem separadores nem travessia).
 fn ensure_not_symlink_dir_if_exists(path: &Path, workspace_id: &str) -> Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-            Err(StorageError::InvalidWorkspacePath(workspace_id.to_string()))
-        }
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(StorageError::io(
-            "inspecionar diretório do workspace",
-            error,
-        )),
-    }
+    crate::atomic::check_dir_not_symlink_if_exists(path, workspace_id)
 }
 
 /// Valida um nome simples de arquivo (sem separadores nem travessia).

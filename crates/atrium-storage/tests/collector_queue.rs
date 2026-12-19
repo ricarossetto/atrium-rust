@@ -636,3 +636,187 @@ fn precedencia_estrita_workspace_mismatch_e_tetos_de_tamanho() {
         assert!(beta.list_jobs(None, None).is_err());
     }
 }
+
+#[test]
+fn regressao_b2_symlinks_em_diretorios_ancestrais_nas_leituras() {
+    #[cfg(unix)]
+    {
+        let dir = TempDir::new().expect("tempdir");
+        let outside = TempDir::new().expect("outside");
+
+        // Caso 1: store construído antes de workspaces/ existir; depois workspaces/ vira symlink.
+        let before_ws =
+            CollectorQueueStore::for_workspace(dir.path(), "ws-anc-1", key1()).expect("store");
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("workspaces"))
+            .expect("symlink workspaces");
+        assert!(matches!(
+            before_ws.list_jobs(None, None),
+            Err(StorageError::InvalidWorkspacePath(_))
+        ));
+        assert!(matches!(
+            before_ws.plan_capture_window(CollectorPortal::Djen, T0),
+            Err(StorageError::InvalidWorkspacePath(_))
+        ));
+        assert!(matches!(
+            before_ws.portal_state(CollectorPortal::Djen),
+            Err(StorageError::InvalidWorkspacePath(_))
+        ));
+        assert!(matches!(
+            before_ws.enqueue_job(&EnqueueJobRequest::for_portal(CollectorPortal::Djen), T0),
+            Err(StorageError::InvalidWorkspacePath(_))
+        ));
+
+        // Caso 2: workspaces/<id> vira symlink após construção (e via WorkspacePaths::resolve + new).
+        let dir2 = TempDir::new().expect("tempdir2");
+        let ws_root = dir2.path().join("workspaces");
+        fs::create_dir_all(&ws_root).expect("mkdir workspaces");
+        let uuid_ws = "ws-12345678-1234-1234-1234-123456789012";
+        let resolved =
+            atrium_storage::WorkspacePaths::resolve(dir2.path(), uuid_ws).expect("resolve");
+        let store_via_resolve = CollectorQueueStore::new(resolved, key1());
+        let before_child =
+            CollectorQueueStore::for_workspace(dir2.path(), "ws-anc-2", key1()).expect("child");
+        std::os::unix::fs::symlink(outside.path(), ws_root.join("ws-anc-2")).expect("sym child");
+        std::os::unix::fs::symlink(outside.path(), ws_root.join(uuid_ws)).expect("sym uuid");
+        assert!(matches!(
+            before_child.list_jobs(None, None),
+            Err(StorageError::InvalidWorkspacePath(_))
+        ));
+        assert!(matches!(
+            store_via_resolve.list_jobs(None, None),
+            Err(StorageError::InvalidWorkspacePath(_))
+        ));
+        assert!(matches!(
+            store_via_resolve.list_run_history(None, 10),
+            Err(StorageError::InvalidWorkspacePath(_))
+        ));
+    }
+}
+
+#[test]
+fn regressao_b3_dois_handles_distintos_mantem_exclusividade_de_lease() {
+    let dir = TempDir::new().expect("tempdir");
+    let seed =
+        CollectorQueueStore::for_workspace(dir.path(), "ws-two-handles", key1()).expect("seed");
+    seed.enqueue_job(&EnqueueJobRequest::for_portal(CollectorPortal::Djen), T0)
+        .expect("enqueue");
+
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let path = dir.path().to_path_buf();
+    let b1 = Arc::clone(&barrier);
+    let b2 = Arc::clone(&barrier);
+    let p1 = path.clone();
+    let p2 = path;
+
+    let t1 = std::thread::spawn(move || {
+        let s1 =
+            CollectorQueueStore::for_workspace(&p1, "ws-two-handles", key1()).expect("handle 1");
+        b1.wait();
+        s1.claim_next_due_job("worker-h1", Some(CollectorPortal::Djen), Some(60_000), T0)
+            .expect("claim 1")
+    });
+    let t2 = std::thread::spawn(move || {
+        let s2 =
+            CollectorQueueStore::for_workspace(&p2, "ws-two-handles", key1()).expect("handle 2");
+        b2.wait();
+        s2.claim_next_due_job("worker-h2", Some(CollectorPortal::Djen), Some(60_000), T0)
+            .expect("claim 2")
+    });
+    let r1 = t1.join().expect("join 1");
+    let r2 = t2.join().expect("join 2");
+    assert_eq!(usize::from(r1.is_some()) + usize::from(r2.is_some()), 1);
+}
+
+#[test]
+fn regressao_i2_i3_s1_enqueue_recupera_lease_teto_pre_decrypt_e_term_longo() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = CollectorQueueStore::for_workspace(dir.path(), "ws-i2", key1()).expect("store");
+
+    // S-1: term_id de 128 chars com dedup_key automático cabe dentro de MAX_JOB_KEY_CHARS.
+    let long_term = "t".repeat(atrium_storage::MAX_TERM_ID_CHARS);
+    let mut long_req = EnqueueJobRequest::for_portal(CollectorPortal::Domicilio);
+    long_req.term_id = Some(long_term);
+    let long_job = store.enqueue_job(&long_req, T0).expect("long term");
+    assert!(long_job.dedup_key.len() <= atrium_storage::MAX_JOB_KEY_CHARS);
+    let long_dup = store.enqueue_job(&long_req, T0 + 1).expect("long dup");
+    assert_eq!(long_job.job_id, long_dup.job_id);
+
+    // I-2 (caso max_attempts == 1): lease expirado transiciona para FailedPermanent e permite novo job.
+    let mut req = EnqueueJobRequest::for_portal(CollectorPortal::Djen);
+    req.term_id = Some("term-exp-1".to_string());
+    req.max_attempts = Some(1);
+    let dead_job = store.enqueue_job(&req, T0).expect("dead job");
+    let _claimed = store
+        .claim_next_due_job("w-crash", Some(CollectorPortal::Djen), Some(10_000), T0)
+        .expect("claim")
+        .expect("job");
+    let fresh_job = store.enqueue_job(&req, T0 + 15_000).expect("fresh job");
+    assert_ne!(fresh_job.job_id, dead_job.job_id);
+    assert_eq!(fresh_job.status, CollectorJobStatus::Pending);
+    let failed_jobs = store
+        .list_jobs(
+            Some(CollectorJobStatus::FailedPermanent),
+            Some(CollectorPortal::Djen),
+        )
+        .expect("failed");
+    assert_eq!(failed_jobs.len(), 1);
+    assert_eq!(failed_jobs[0].job_id, dead_job.job_id);
+
+    // I-2 (caso attempts < max_attempts): enqueue_job recupera Running -> Pending e persiste.
+    let mut req2 = EnqueueJobRequest::for_portal(CollectorPortal::Pje);
+    req2.term_id = Some("term-exp-2".to_string());
+    req2.max_attempts = Some(3);
+    let retriable = store.enqueue_job(&req2, T0).expect("retriable");
+    let _c2 = store
+        .claim_next_due_job("w-crash", Some(CollectorPortal::Pje), Some(10_000), T0)
+        .expect("c2")
+        .expect("job2");
+    let recovered = store.enqueue_job(&req2, T0 + 15_000).expect("recovered");
+    assert_eq!(recovered.job_id, retriable.job_id);
+    assert_eq!(recovered.status, CollectorJobStatus::Pending);
+    assert_eq!(recovered.last_error_kind, Some(CollectorErrorKind::Timeout));
+    let persisted = store
+        .list_jobs(
+            Some(CollectorJobStatus::Pending),
+            Some(CollectorPortal::Pje),
+        )
+        .expect("persisted");
+    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted[0].job_id, retriable.job_id);
+
+    // I-3: envelope dentro de max_envelope_bytes, mas ciphertext decodificado > max_plaintext_bytes
+    // falha com 413 antes de chamar decrypt_bytes (mesmo com tag inválida).
+    let limited = CollectorQueueStore::for_workspace(dir.path(), "ws-i3", key1())
+        .expect("i3")
+        .with_limits(CollectorQueueLimits {
+            max_plaintext_bytes: 64,
+            max_envelope_bytes: 4096,
+            ..CollectorQueueLimits::default()
+        });
+    fs::create_dir_all(limited.file_path().parent().expect("parent")).expect("mkdir");
+    let fake_large_ct = "QUFB".repeat(32); // 128 chars base64 = 96 bytes > 64 bytes max_plaintext
+    let fake_env = json!({
+        "version": 1,
+        "schema": "atrium-collector-queue-v1",
+        "algorithm": "aes-256-gcm",
+        "workspaceId": "ws-i3",
+        "updatedAt": "2026-01-01T00:00:00.000Z",
+        "encrypted": {
+            "iv": "AAAAAAAAAAAAAAAA",
+            "tag": "AAAAAAAAAAAAAAAAAAAAAA==",
+            "ciphertext": fake_large_ct
+        }
+    });
+    fs::write(
+        limited.file_path(),
+        serde_json::to_vec(&fake_env).expect("json"),
+    )
+    .expect("write");
+    assert_eq!(
+        limited
+            .list_jobs(None, None)
+            .expect_err("413 pre-decrypt")
+            .status_code(),
+        413
+    );
+}

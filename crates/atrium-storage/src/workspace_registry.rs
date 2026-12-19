@@ -14,7 +14,10 @@
 //! [`WorkspacePaths::resolve`] permanecem intactas para compatibilidade com o
 //! Senda.
 
-use crate::atomic::{atomic_write_bytes, read_bytes_limited_no_symlink};
+use crate::atomic::{
+    atomic_write_bytes, is_windows_reserved_name, read_bytes_limited_no_symlink,
+    with_shared_path_lock,
+};
 use crate::error::{Result, StorageError};
 use crate::time::format_iso8601_ms;
 use crate::workspace::{WorkspacePaths, DEFAULT_WORKSPACE_ID};
@@ -22,7 +25,6 @@ use atrium_security::lexical_absolute_path;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 /// Nome do arquivo de registro na raiz do diretório de dados.
 pub const WORKSPACES_REGISTRY_FILE_NAME: &str = "workspaces-registry.json";
@@ -98,6 +100,9 @@ pub fn validate_registry_workspace_id(workspace_id: &str) -> Result<String> {
     if !bytes.iter().all(|byte| {
         byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-' || *byte == b'_'
     }) {
+        return Err(StorageError::InvalidWorkspaceId(workspace_id.to_string()));
+    }
+    if is_windows_reserved_name(workspace_id) {
         return Err(StorageError::InvalidWorkspaceId(workspace_id.to_string()));
     }
     Ok(workspace_id.to_string())
@@ -182,6 +187,14 @@ fn validate_registry_file(file: &RegistryFile) -> Result<()> {
             return Err(StorageError::corrupted(
                 "Somente ws-default pode ser marcado como workspace padrão.",
             ));
+        } else if record.status == WorkspaceStatus::Active && record.archived_at.is_some() {
+            return Err(StorageError::corrupted(
+                "Workspace ativo no registro não pode possuir archivedAt.",
+            ));
+        } else if record.status == WorkspaceStatus::Archived && record.archived_at.is_none() {
+            return Err(StorageError::corrupted(
+                "Workspace arquivado no registro exige archivedAt.",
+            ));
         }
         sanitize_display_name(&record.display_name)
             .map_err(|_| StorageError::corrupted("Registro contém nome de workspace inválido."))?;
@@ -193,7 +206,6 @@ fn validate_registry_file(file: &RegistryFile) -> Result<()> {
 pub struct WorkspaceRegistry {
     data_directory: PathBuf,
     registry_path: PathBuf,
-    mutex: Mutex<()>,
 }
 
 impl std::fmt::Debug for WorkspaceRegistry {
@@ -214,7 +226,6 @@ impl WorkspaceRegistry {
         Self {
             data_directory: root,
             registry_path,
-            mutex: Mutex::new(()),
         }
     }
 
@@ -228,11 +239,11 @@ impl WorkspaceRegistry {
         &self.registry_path
     }
 
-    fn load_locked(&self, fallback_iso: &str) -> Result<Vec<WorkspaceRecord>> {
+    fn load_locked(&self, fallback_iso: &str) -> Result<(Vec<WorkspaceRecord>, bool)> {
         let Some(bytes) =
             read_bytes_limited_no_symlink(&self.registry_path, MAX_REGISTRY_FILE_BYTES)?
         else {
-            return Ok(vec![default_record(fallback_iso)]);
+            return Ok((vec![default_record(fallback_iso)], true));
         };
         if bytes.is_empty() {
             return Err(StorageError::corrupted(
@@ -243,6 +254,7 @@ impl WorkspaceRegistry {
             .map_err(|_| StorageError::corrupted("Arquivo workspaces-registry.json inválido."))?;
         validate_registry_file(&file)?;
         let mut records = file.workspaces;
+        let mut repaired = false;
         if !records
             .iter()
             .any(|record| record.workspace_id == DEFAULT_WORKSPACE_ID)
@@ -253,9 +265,10 @@ impl WorkspaceRegistry {
                 ));
             }
             records.push(default_record(&file.updated_at));
+            repaired = true;
         }
         sort_records(&mut records);
-        Ok(records)
+        Ok((records, repaired))
     }
 
     fn save_locked(&self, records: &mut [WorkspaceRecord], now_iso: &str) -> Result<()> {
@@ -287,13 +300,14 @@ impl WorkspaceRegistry {
     /// Garante a existência de `workspaces-registry.json` com `ws-default`
     /// ativo e retorna os registros atuais.
     pub fn ensure_initialized(&self, now_ms: i64) -> Result<Vec<WorkspaceRecord>> {
-        let _guard = self.mutex.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let now_iso = format_iso8601_ms(now_ms);
-        let mut records = self.load_locked(&now_iso)?;
-        if !self.registry_path.exists() {
-            self.save_locked(&mut records, &now_iso)?;
-        }
-        Ok(records)
+        with_shared_path_lock(&self.registry_path, || {
+            let now_iso = format_iso8601_ms(now_ms);
+            let (mut records, needs_save) = self.load_locked(&now_iso)?;
+            if needs_save {
+                self.save_locked(&mut records, &now_iso)?;
+            }
+            Ok(records)
+        })
     }
 
     /// Cadastra um novo workspace adicional ativo no registro e verifica seu
@@ -312,52 +326,55 @@ impl WorkspaceRegistry {
             ));
         }
         let clean_name = sanitize_display_name(display_name)?;
-        let _paths = WorkspacePaths::for_workspace(&self.data_directory, &id)?;
 
-        let _guard = self.mutex.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let now_iso = format_iso8601_ms(now_ms);
-        let mut records = self.load_locked(&now_iso)?;
-        if records.iter().any(|record| record.workspace_id == id) {
-            return Err(StorageError::InvalidState(
-                "Já existe um workspace cadastrado com este identificador.".to_string(),
-            ));
-        }
-        if records.len() >= MAX_WORKSPACES {
-            return Err(StorageError::InvalidState(format!(
-                "Limite máximo de {MAX_WORKSPACES} workspaces atingido."
-            )));
-        }
-        let record = WorkspaceRecord {
-            workspace_id: id,
-            display_name: clean_name,
-            status: WorkspaceStatus::Active,
-            is_default: false,
-            created_at: now_iso.clone(),
-            updated_at: now_iso.clone(),
-            archived_at: None,
-        };
-        records.push(record.clone());
-        self.save_locked(&mut records, &now_iso)?;
-        Ok(record)
+        with_shared_path_lock(&self.registry_path, || {
+            let _paths = WorkspacePaths::for_workspace(&self.data_directory, &id)?;
+            let now_iso = format_iso8601_ms(now_ms);
+            let (mut records, _) = self.load_locked(&now_iso)?;
+            if records.iter().any(|record| record.workspace_id == id) {
+                return Err(StorageError::InvalidState(
+                    "Já existe um workspace cadastrado com este identificador.".to_string(),
+                ));
+            }
+            if records.len() >= MAX_WORKSPACES {
+                return Err(StorageError::InvalidState(format!(
+                    "Limite máximo de {MAX_WORKSPACES} workspaces atingido."
+                )));
+            }
+            let record = WorkspaceRecord {
+                workspace_id: id,
+                display_name: clean_name,
+                status: WorkspaceStatus::Active,
+                is_default: false,
+                created_at: now_iso.clone(),
+                updated_at: now_iso.clone(),
+                archived_at: None,
+            };
+            records.push(record.clone());
+            self.save_locked(&mut records, &now_iso)?;
+            Ok(record)
+        })
     }
 
     /// Consulta um workspace pelo identificador estrito.
     pub fn get(&self, workspace_id: &str) -> Result<Option<WorkspaceRecord>> {
         let id = validate_registry_workspace_id(workspace_id)?;
-        let _guard = self.mutex.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let records = self.load_locked("1970-01-01T00:00:00.000Z")?;
-        Ok(records.into_iter().find(|record| record.workspace_id == id))
+        with_shared_path_lock(&self.registry_path, || {
+            let (records, _) = self.load_locked("1970-01-01T00:00:00.000Z")?;
+            Ok(records.into_iter().find(|record| record.workspace_id == id))
+        })
     }
 
     /// Lista workspaces do registro (`ws-default` sempre em primeiro lugar,
     /// seguidos pelos demais em ordem alfabética).
     pub fn list(&self, include_archived: bool) -> Result<Vec<WorkspaceRecord>> {
-        let _guard = self.mutex.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let records = self.load_locked("1970-01-01T00:00:00.000Z")?;
-        Ok(records
-            .into_iter()
-            .filter(|record| include_archived || record.status == WorkspaceStatus::Active)
-            .collect())
+        with_shared_path_lock(&self.registry_path, || {
+            let (records, _) = self.load_locked("1970-01-01T00:00:00.000Z")?;
+            Ok(records
+                .into_iter()
+                .filter(|record| include_archived || record.status == WorkspaceStatus::Active)
+                .collect())
+        })
     }
 
     /// Arquiva (desativa logicamente) um workspace adicional. `ws-default`
@@ -369,51 +386,53 @@ impl WorkspaceRegistry {
                 "O workspace padrão (ws-default) não pode ser arquivado ou desativado.".to_string(),
             ));
         }
-        let _guard = self.mutex.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let now_iso = format_iso8601_ms(now_ms);
-        let mut records = self.load_locked(&now_iso)?;
-        let Some(index) = records.iter().position(|record| record.workspace_id == id) else {
-            return Err(StorageError::InvalidState(
-                "Workspace não encontrado no registro.".to_string(),
-            ));
-        };
-        let Some(entry) = records.get_mut(index) else {
-            return Err(StorageError::InvalidState(
-                "Workspace não encontrado no registro.".to_string(),
-            ));
-        };
-        entry.status = WorkspaceStatus::Archived;
-        entry.archived_at = Some(now_iso.clone());
-        entry.updated_at = now_iso.clone();
-        let updated = entry.clone();
-        self.save_locked(&mut records, &now_iso)?;
-        Ok(updated)
+        with_shared_path_lock(&self.registry_path, || {
+            let now_iso = format_iso8601_ms(now_ms);
+            let (mut records, _) = self.load_locked(&now_iso)?;
+            let Some(index) = records.iter().position(|record| record.workspace_id == id) else {
+                return Err(StorageError::InvalidState(
+                    "Workspace não encontrado no registro.".to_string(),
+                ));
+            };
+            let Some(entry) = records.get_mut(index) else {
+                return Err(StorageError::InvalidState(
+                    "Workspace não encontrado no registro.".to_string(),
+                ));
+            };
+            entry.status = WorkspaceStatus::Archived;
+            entry.archived_at = Some(now_iso.clone());
+            entry.updated_at = now_iso.clone();
+            let updated = entry.clone();
+            self.save_locked(&mut records, &now_iso)?;
+            Ok(updated)
+        })
     }
 
     /// Ativa ou reativa um workspace cadastrado (`ws-default` permanece ativo).
     pub fn activate(&self, workspace_id: &str, now_ms: i64) -> Result<WorkspaceRecord> {
         let id = validate_registry_workspace_id(workspace_id)?;
-        let _guard = self.mutex.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let now_iso = format_iso8601_ms(now_ms);
-        let mut records = self.load_locked(&now_iso)?;
-        let Some(index) = records.iter().position(|record| record.workspace_id == id) else {
-            return Err(StorageError::InvalidState(
-                "Workspace não encontrado no registro.".to_string(),
-            ));
-        };
-        let Some(entry) = records.get_mut(index) else {
-            return Err(StorageError::InvalidState(
-                "Workspace não encontrado no registro.".to_string(),
-            ));
-        };
-        if id != DEFAULT_WORKSPACE_ID {
-            entry.status = WorkspaceStatus::Active;
-            entry.archived_at = None;
-            entry.updated_at = now_iso.clone();
-        }
-        let updated = entry.clone();
-        self.save_locked(&mut records, &now_iso)?;
-        Ok(updated)
+        with_shared_path_lock(&self.registry_path, || {
+            let now_iso = format_iso8601_ms(now_ms);
+            let (mut records, _) = self.load_locked(&now_iso)?;
+            let Some(index) = records.iter().position(|record| record.workspace_id == id) else {
+                return Err(StorageError::InvalidState(
+                    "Workspace não encontrado no registro.".to_string(),
+                ));
+            };
+            let Some(entry) = records.get_mut(index) else {
+                return Err(StorageError::InvalidState(
+                    "Workspace não encontrado no registro.".to_string(),
+                ));
+            };
+            if id != DEFAULT_WORKSPACE_ID {
+                entry.status = WorkspaceStatus::Active;
+                entry.archived_at = None;
+                entry.updated_at = now_iso.clone();
+            }
+            let updated = entry.clone();
+            self.save_locked(&mut records, &now_iso)?;
+            Ok(updated)
+        })
     }
 
     /// Remove a entrada de metadados de um workspace adicional do registro sem
@@ -425,16 +444,17 @@ impl WorkspaceRegistry {
                 "O workspace padrão (ws-default) não pode ser removido.".to_string(),
             ));
         }
-        let _guard = self.mutex.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let now_iso = format_iso8601_ms(now_ms);
-        let mut records = self.load_locked(&now_iso)?;
-        let before = records.len();
-        records.retain(|record| record.workspace_id != id);
-        if records.len() == before {
-            return Ok(false);
-        }
-        self.save_locked(&mut records, &now_iso)?;
-        Ok(true)
+        with_shared_path_lock(&self.registry_path, || {
+            let now_iso = format_iso8601_ms(now_ms);
+            let (mut records, _) = self.load_locked(&now_iso)?;
+            let before = records.len();
+            records.retain(|record| record.workspace_id != id);
+            if records.len() == before {
+                return Ok(false);
+            }
+            self.save_locked(&mut records, &now_iso)?;
+            Ok(true)
+        })
     }
 
     /// Resolve os caminhos de um workspace registrado aplicando validação
@@ -446,18 +466,19 @@ impl WorkspaceRegistry {
         require_active: bool,
     ) -> Result<WorkspacePaths> {
         let id = validate_registry_workspace_id(workspace_id)?;
-        let _guard = self.mutex.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let records = self.load_locked("1970-01-01T00:00:00.000Z")?;
-        let Some(record) = records.iter().find(|record| record.workspace_id == id) else {
-            return Err(StorageError::InvalidState(
-                "Workspace não encontrado no registro.".to_string(),
-            ));
-        };
-        if require_active && record.status != WorkspaceStatus::Active {
-            return Err(StorageError::InvalidState(
-                "Workspace arquivado não pode ser usado nesta operação.".to_string(),
-            ));
-        }
-        WorkspacePaths::for_workspace(&self.data_directory, &record.workspace_id)
+        with_shared_path_lock(&self.registry_path, || {
+            let (records, _) = self.load_locked("1970-01-01T00:00:00.000Z")?;
+            let Some(record) = records.iter().find(|record| record.workspace_id == id) else {
+                return Err(StorageError::InvalidState(
+                    "Workspace não encontrado no registro.".to_string(),
+                ));
+            };
+            if require_active && record.status != WorkspaceStatus::Active {
+                return Err(StorageError::InvalidState(
+                    "Workspace arquivado não pode ser usado nesta operação.".to_string(),
+                ));
+            }
+            WorkspacePaths::for_workspace(&self.data_directory, &record.workspace_id)
+        })
     }
 }

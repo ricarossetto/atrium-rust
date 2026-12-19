@@ -18,7 +18,7 @@
 //!   [`StorageError::Security(SecurityError::WorkspaceMismatch)`] com
 //!   precedência estrita pré e pós-decifragem.
 
-use crate::atomic::{atomic_write_bytes, read_bytes_limited_no_symlink};
+use crate::atomic::{atomic_write_bytes, read_bytes_limited_no_symlink, with_shared_path_lock};
 use crate::envelope::{
     open_workspace_json_envelope, seal_workspace_envelope, workspace_mismatch_error,
 };
@@ -32,7 +32,6 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 /// Schema do envelope cifrado de comunicações judiciais.
 pub const COMMUNICATIONS_SCHEMA: &str = "atrium-communications-v1";
@@ -227,7 +226,7 @@ impl fmt::Debug for NewCommunication {
 }
 
 /// Filtros e parâmetros de paginação para [`CommunicationsStore::list_page`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct CommunicationsQuery {
     /// Filtra pela fonte judicial.
     pub source: Option<CommunicationSource>,
@@ -235,12 +234,29 @@ pub struct CommunicationsQuery {
     pub read: Option<bool>,
     /// Filtra por status de triagem/tratamento.
     pub treatment_status: Option<TreatmentStatus>,
-    /// Filtra por número de processo (normalizado por dígitos ou texto).
+    /// Filtra por número de processo (normalizado por dígitos ou texto; redigido em `Debug`).
     pub process_number: Option<String>,
     /// Deslocamento inicial (0-based).
     pub offset: usize,
     /// Limite de itens por página (`0` assume [`DEFAULT_PAGE_LIMIT`], teto [`MAX_PAGE_LIMIT`]).
     pub limit: usize,
+}
+
+impl fmt::Debug for CommunicationsQuery {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CommunicationsQuery")
+            .field("source", &self.source)
+            .field("read", &self.read)
+            .field("treatment_status", &self.treatment_status)
+            .field(
+                "process_number",
+                &self.process_number.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("offset", &self.offset)
+            .field("limit", &self.limit)
+            .finish()
+    }
 }
 
 /// Página retornada por [`CommunicationsStore::list_page`].
@@ -545,7 +561,6 @@ pub struct CommunicationsStore {
     paths: WorkspacePaths,
     key: EncryptionKey,
     limits: CommunicationsLimits,
-    mutex: Mutex<()>,
 }
 
 impl fmt::Debug for CommunicationsStore {
@@ -566,7 +581,6 @@ impl CommunicationsStore {
             paths,
             key,
             limits: CommunicationsLimits::default(),
-            mutex: Mutex::new(()),
         }
     }
 
@@ -597,6 +611,7 @@ impl CommunicationsStore {
     }
 
     fn load_locked(&self) -> Result<CommunicationsPayload> {
+        self.paths.verify_workspace_dirs_no_symlink()?;
         let Some(bytes) =
             read_bytes_limited_no_symlink(&self.file_path(), self.limits.max_envelope_bytes)?
         else {
@@ -646,115 +661,118 @@ impl CommunicationsStore {
         now_ms: i64,
     ) -> Result<UpsertCommunicationsOutcome> {
         let now_iso = format_iso8601_ms(now_ms);
-        let _guard = self.mutex.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let mut payload = self.load_locked()?;
-        let mut index_by_key: HashMap<String, usize> = payload
-            .items
-            .iter()
-            .enumerate()
-            .map(|(index, item)| (item.dedup_key.clone(), index))
-            .collect();
+        with_shared_path_lock(&self.file_path(), || {
+            let mut payload = self.load_locked()?;
+            let mut index_by_key: HashMap<String, usize> = payload
+                .items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| (item.dedup_key.clone(), index))
+                .collect();
 
-        let mut inserted = 0usize;
-        let mut deduplicated = 0usize;
-        let mut records = Vec::with_capacity(incoming.len());
+            let mut inserted = 0usize;
+            let mut deduplicated = 0usize;
+            let mut records = Vec::with_capacity(incoming.len());
 
-        for item in incoming {
-            let external_id = sanitize_single_line_opt(
-                item.external_id.as_deref(),
-                MAX_COMMUNICATION_REF_CHARS,
-                "external_id",
-            )?;
-            let process_number = sanitize_single_line_opt(
-                item.process_number.as_deref(),
-                MAX_COMMUNICATION_REF_CHARS,
-                "process_number",
-            )?;
-            let organ = sanitize_single_line_opt(
-                item.organ.as_deref(),
-                MAX_COMMUNICATION_REF_CHARS,
-                "organ",
-            )?;
-            let published_at = sanitize_single_line_opt(
-                item.published_at.as_deref(),
-                MAX_COMMUNICATION_REF_CHARS,
-                "published_at",
-            )?;
-            let summary = sanitize_summary(&item.summary)?;
-            let body = sanitize_body_opt(item.body.as_deref())?;
-            let deadline_ref = sanitize_deadline_ref(item.deadline_ref.as_ref())?;
-            let dedup_key = compute_communication_dedup_key(
-                item.source,
-                external_id.as_deref(),
-                process_number.as_deref(),
-                published_at.as_deref(),
-                &summary,
-            );
+            for item in incoming {
+                let external_id = sanitize_single_line_opt(
+                    item.external_id.as_deref(),
+                    MAX_COMMUNICATION_REF_CHARS,
+                    "external_id",
+                )?;
+                let process_number = sanitize_single_line_opt(
+                    item.process_number.as_deref(),
+                    MAX_COMMUNICATION_REF_CHARS,
+                    "process_number",
+                )?;
+                let organ = sanitize_single_line_opt(
+                    item.organ.as_deref(),
+                    MAX_COMMUNICATION_REF_CHARS,
+                    "organ",
+                )?;
+                let published_at = sanitize_single_line_opt(
+                    item.published_at.as_deref(),
+                    MAX_COMMUNICATION_REF_CHARS,
+                    "published_at",
+                )?;
+                let summary = sanitize_summary(&item.summary)?;
+                let body = sanitize_body_opt(item.body.as_deref())?;
+                let deadline_ref = sanitize_deadline_ref(item.deadline_ref.as_ref())?;
+                let dedup_key = compute_communication_dedup_key(
+                    item.source,
+                    external_id.as_deref(),
+                    process_number.as_deref(),
+                    published_at.as_deref(),
+                    &summary,
+                );
 
-            if let Some(&existing_index) = index_by_key.get(&dedup_key) {
-                if let Some(existing) = payload.items.get(existing_index) {
-                    deduplicated = deduplicated.saturating_add(1);
-                    records.push(existing.clone());
-                    continue;
+                if let Some(&existing_index) = index_by_key.get(&dedup_key) {
+                    if let Some(existing) = payload.items.get(existing_index) {
+                        deduplicated = deduplicated.saturating_add(1);
+                        records.push(existing.clone());
+                        continue;
+                    }
                 }
+                if payload.items.len() >= self.limits.max_items {
+                    return Err(StorageError::InvalidState(format!(
+                        "Store de comunicações atingiu o limite máximo de {} itens.",
+                        self.limits.max_items
+                    )));
+                }
+                let record = CommunicationRecord {
+                    id: generate_comm_id()?,
+                    workspace_id: self.paths.workspace_id().to_string(),
+                    source: item.source,
+                    external_id,
+                    process_number,
+                    organ,
+                    published_at,
+                    summary,
+                    body,
+                    dedup_key: dedup_key.clone(),
+                    deadline_ref,
+                    read: false,
+                    read_at: None,
+                    read_by_user_id: None,
+                    treatment_status: TreatmentStatus::Untreated,
+                    treated_at: None,
+                    treated_by_user_id: None,
+                    ingested_at: now_iso.clone(),
+                    updated_at: now_iso.clone(),
+                };
+                let new_index = payload.items.len();
+                payload.items.push(record.clone());
+                index_by_key.insert(dedup_key, new_index);
+                inserted = inserted.saturating_add(1);
+                records.push(record);
             }
-            if payload.items.len() >= self.limits.max_items {
-                return Err(StorageError::InvalidState(format!(
-                    "Store de comunicações atingiu o limite máximo de {} itens.",
-                    self.limits.max_items
-                )));
-            }
-            let record = CommunicationRecord {
-                id: generate_comm_id()?,
-                workspace_id: self.paths.workspace_id().to_string(),
-                source: item.source,
-                external_id,
-                process_number,
-                organ,
-                published_at,
-                summary,
-                body,
-                dedup_key: dedup_key.clone(),
-                deadline_ref,
-                read: false,
-                read_at: None,
-                read_by_user_id: None,
-                treatment_status: TreatmentStatus::Untreated,
-                treated_at: None,
-                treated_by_user_id: None,
-                ingested_at: now_iso.clone(),
-                updated_at: now_iso.clone(),
-            };
-            let new_index = payload.items.len();
-            payload.items.push(record.clone());
-            index_by_key.insert(dedup_key, new_index);
-            inserted = inserted.saturating_add(1);
-            records.push(record);
-        }
 
-        if inserted > 0 {
-            self.save_locked(&payload, now_ms)?;
-        }
-        Ok(UpsertCommunicationsOutcome {
-            inserted,
-            deduplicated,
-            total: payload.items.len(),
-            records,
+            if inserted > 0 {
+                self.save_locked(&payload, now_ms)?;
+            }
+            Ok(UpsertCommunicationsOutcome {
+                inserted,
+                deduplicated,
+                total: payload.items.len(),
+                records,
+            })
         })
     }
 
     /// Consulta uma comunicação pelo identificador local.
     pub fn get(&self, id: &str) -> Result<Option<CommunicationRecord>> {
-        let _guard = self.mutex.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let payload = self.load_locked()?;
-        Ok(payload.items.into_iter().find(|item| item.id == id))
+        with_shared_path_lock(&self.file_path(), || {
+            let payload = self.load_locked()?;
+            Ok(payload.items.into_iter().find(|item| item.id == id))
+        })
     }
 
     /// Quantidade total de comunicações armazenadas neste workspace.
     pub fn count(&self) -> Result<usize> {
-        let _guard = self.mutex.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let payload = self.load_locked()?;
-        Ok(payload.items.len())
+        with_shared_path_lock(&self.file_path(), || {
+            let payload = self.load_locked()?;
+            Ok(payload.items.len())
+        })
     }
 
     /// Lista comunicações filtradas e paginadas (mais recentes primeiro).
@@ -770,45 +788,46 @@ impl CommunicationsStore {
             .map(normalize_process_key)
             .filter(|value| !value.is_empty());
 
-        let _guard = self.mutex.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let payload = self.load_locked()?;
-        let mut filtered: Vec<CommunicationRecord> = payload
-            .items
-            .into_iter()
-            .filter(|item| {
-                query.source.is_none_or(|source| item.source == source)
-                    && query.read.is_none_or(|read| item.read == read)
-                    && query
-                        .treatment_status
-                        .is_none_or(|status| item.treatment_status == status)
-                    && process_filter.as_deref().is_none_or(|filter| {
-                        item.process_number
-                            .as_deref()
-                            .is_some_and(|num| normalize_process_key(num) == filter)
-                    })
-            })
-            .collect();
-        filtered.sort_by(|left, right| {
-            right
-                .published_at
-                .as_deref()
-                .unwrap_or("")
-                .cmp(left.published_at.as_deref().unwrap_or(""))
-                .then_with(|| right.ingested_at.cmp(&left.ingested_at))
-                .then_with(|| left.id.cmp(&right.id))
-        });
+        with_shared_path_lock(&self.file_path(), || {
+            let payload = self.load_locked()?;
+            let mut filtered: Vec<CommunicationRecord> = payload
+                .items
+                .into_iter()
+                .filter(|item| {
+                    query.source.is_none_or(|source| item.source == source)
+                        && query.read.is_none_or(|read| item.read == read)
+                        && query
+                            .treatment_status
+                            .is_none_or(|status| item.treatment_status == status)
+                        && process_filter.as_deref().is_none_or(|filter| {
+                            item.process_number
+                                .as_deref()
+                                .is_some_and(|num| normalize_process_key(num) == filter)
+                        })
+                })
+                .collect();
+            filtered.sort_by(|left, right| {
+                right
+                    .published_at
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(left.published_at.as_deref().unwrap_or(""))
+                    .then_with(|| right.ingested_at.cmp(&left.ingested_at))
+                    .then_with(|| left.id.cmp(&right.id))
+            });
 
-        let total = filtered.len();
-        let offset = query.offset.min(total);
-        let items: Vec<CommunicationRecord> =
-            filtered.into_iter().skip(offset).take(limit).collect();
-        let has_more = offset.saturating_add(items.len()) < total;
-        Ok(CommunicationsPage {
-            items,
-            total,
-            offset,
-            limit,
-            has_more,
+            let total = filtered.len();
+            let offset = query.offset.min(total);
+            let items: Vec<CommunicationRecord> =
+                filtered.into_iter().skip(offset).take(limit).collect();
+            let has_more = offset.saturating_add(items.len()) < total;
+            Ok(CommunicationsPage {
+                items,
+                total,
+                offset,
+                limit,
+                has_more,
+            })
         })
     }
 
@@ -823,26 +842,27 @@ impl CommunicationsStore {
         let actor =
             sanitize_single_line_opt(actor_user_id, MAX_COMMUNICATION_REF_CHARS, "actor_user_id")?;
         let now_iso = format_iso8601_ms(now_ms);
-        let _guard = self.mutex.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let mut payload = self.load_locked()?;
-        let Some(index) = payload.items.iter().position(|item| item.id == id) else {
-            return Ok(None);
-        };
-        let Some(entry) = payload.items.get_mut(index) else {
-            return Ok(None);
-        };
-        entry.read = read;
-        if read {
-            entry.read_at = Some(now_iso.clone());
-            entry.read_by_user_id = actor;
-        } else {
-            entry.read_at = None;
-            entry.read_by_user_id = None;
-        }
-        entry.updated_at = now_iso;
-        let updated = entry.clone();
-        self.save_locked(&payload, now_ms)?;
-        Ok(Some(updated))
+        with_shared_path_lock(&self.file_path(), || {
+            let mut payload = self.load_locked()?;
+            let Some(index) = payload.items.iter().position(|item| item.id == id) else {
+                return Ok(None);
+            };
+            let Some(entry) = payload.items.get_mut(index) else {
+                return Ok(None);
+            };
+            entry.read = read;
+            if read {
+                entry.read_at = Some(now_iso.clone());
+                entry.read_by_user_id = actor;
+            } else {
+                entry.read_at = None;
+                entry.read_by_user_id = None;
+            }
+            entry.updated_at = now_iso;
+            let updated = entry.clone();
+            self.save_locked(&payload, now_ms)?;
+            Ok(Some(updated))
+        })
     }
 
     /// Atualiza apenas a triagem/tratamento interno (separado de leitura e de
@@ -857,25 +877,26 @@ impl CommunicationsStore {
         let actor =
             sanitize_single_line_opt(actor_user_id, MAX_COMMUNICATION_REF_CHARS, "actor_user_id")?;
         let now_iso = format_iso8601_ms(now_ms);
-        let _guard = self.mutex.lock().map_err(|_| StorageError::LockPoisoned)?;
-        let mut payload = self.load_locked()?;
-        let Some(index) = payload.items.iter().position(|item| item.id == id) else {
-            return Ok(None);
-        };
-        let Some(entry) = payload.items.get_mut(index) else {
-            return Ok(None);
-        };
-        entry.treatment_status = status;
-        if status == TreatmentStatus::Untreated {
-            entry.treated_at = None;
-            entry.treated_by_user_id = None;
-        } else {
-            entry.treated_at = Some(now_iso.clone());
-            entry.treated_by_user_id = actor;
-        }
-        entry.updated_at = now_iso;
-        let updated = entry.clone();
-        self.save_locked(&payload, now_ms)?;
-        Ok(Some(updated))
+        with_shared_path_lock(&self.file_path(), || {
+            let mut payload = self.load_locked()?;
+            let Some(index) = payload.items.iter().position(|item| item.id == id) else {
+                return Ok(None);
+            };
+            let Some(entry) = payload.items.get_mut(index) else {
+                return Ok(None);
+            };
+            entry.treatment_status = status;
+            if status == TreatmentStatus::Untreated {
+                entry.treated_at = None;
+                entry.treated_by_user_id = None;
+            } else {
+                entry.treated_at = Some(now_iso.clone());
+                entry.treated_by_user_id = actor;
+            }
+            entry.updated_at = now_iso;
+            let updated = entry.clone();
+            self.save_locked(&payload, now_ms)?;
+            Ok(Some(updated))
+        })
     }
 }
