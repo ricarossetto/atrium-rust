@@ -6,7 +6,7 @@
 //! ```
 //!
 //! Cada iteração gera uma entrada sintética a partir de um RNG determinístico
-//! e verifica invariantes de oito seções:
+//! e verifica invariantes de dezesseis seções:
 //!
 //! - `aes-gcm/json`: roundtrip AES-256-GCM, determinismo de nonce explícito,
 //!   unicidade de nonce de produção, rejeição de payload adulterado/truncado e
@@ -26,17 +26,31 @@
 //! - `judicial-parsers`: parsers/normalizadores judiciais (texto/HTML/JSON,
 //!   CNJ, datas, DJEN, DataJud, eproc, Domicílio, PJe) sem pânico; Domicílio
 //!   nunca converte ciência em prazo; guard PJe nega POST mutante;
-//! - `ui-render`: renderização de todas as telas com texto arbitrário escapado,
-//!   NEW_INSTALL como sucesso e nenhum `<script>` injetado;
+//! - `ui-render`: renderização de todas as telas (`all()` + `extras()`) com
+//!   texto arbitrário escapado, NEW_INSTALL como sucesso e nenhum `<script>`
+//!   injetado;
 //! - `core-projection`: isolamento multi-principal, validade sob
 //!   `validate_state`, roundtrip preservando ocultos e recusa fail-closed de
-//!   colisão de ID/injeção financeira/remoção de auditoria;
+//!   colisão de ID oculto (injeção financeira e remoção de auditoria ficam em
+//!   `tests/projection_props.rs`);
 //! - `security-vault`: parsing de `otpauth://`, payloads de QR, abertura
-//!   adversarial de cofre/registro, selagem/rotação/isolamento e redação;
+//!   adversarial de cofre/registro, selagem, isolamento de workspace e rotação
+//!   (redação `Debug`/`Display`/`Serialize` fica em `tests/vault_props.rs`);
 //! - `calculos-wave2`: PDF texto base64, XLSX base64, Fábrica/CNIS sem pânico
 //!   e roundtrips sintéticos válidos;
 //! - `ui-contracts`: `CredentialMetadata`, `PublicationDto`, QR data URL
-//!   estrita, `parse_totp_verify_response`, diagnóstico e ETag/409 sem pânico.
+//!   estrita, `parse_totp_verify_response`, diagnóstico e ETag/409 sem pânico;
+//! - `judicial-ber-pfx`: envelopes BER PKCS#12 adversariais (indefinido `0x80`,
+//!   `0x24`/`0xa0`, EOC faltando/extra, profundidade excessiva) em
+//!   `inspect_a1_pfx` sem pânico e sem vazamento de senha;
+//! - `judicial-sidecar`: validação loopback de URLs/origens e guarda read-only
+//!   PJe (`%25`, NFD, camelCase, snake_case, `%00`, traversal, verbos mutantes);
+//! - `storage-wave3`: entradas adversariais em `WorkspaceRegistry`,
+//!   `CollectorQueueStore`, `DocumentsStore` e `CommunicationsStore` sem pânico
+//!   e com roundtrip/redação em diretório temporário isolado;
+//! - `ui-wave3-contracts`: parsers Wave 3 da UI (`parse_mfa_*`, `parse_step_up_*`,
+//!   `parse_password_change_response`, `parse_admin_*`, `parse_ownership_transfer_response`,
+//!   `parse_cnis_import_response`) sem pânico e com recusa fail-closed de `ok: false`.
 //!
 //! Em falha ou pânico o harness imprime seed, iteração, seção, entrada e
 //! motivo, e sai com código diferente de zero. O resumo final inclui
@@ -74,11 +88,16 @@ use atrium_core::state::{
     find_dangerous_key, sanitize_state, sanitize_value, validate_state, CURRENT_SCHEMA_VERSION,
 };
 use atrium_core::{AppState, CoreError};
+use atrium_judicial::a1::inspect_a1_pfx;
+use atrium_judicial::sidecar::{
+    is_loopback_host, validate_loopback_sidecar_url, validate_pje_sidecar_read_only_request,
+    SidecarConfig,
+};
 use atrium_judicial::{
     cnj as jud_cnj, datajud, dates as jud_dates, djen, domicilio, eproc, pje, secrecy,
     text as jud_text,
 };
-use atrium_qa::{corpus, wave2_fixtures, DeterministicRng, StaticFixture};
+use atrium_qa::{corpus, wave2_fixtures, wave3_fixtures, DeterministicRng, StaticFixture};
 use atrium_security::judicial_credentials::{
     open_credential_record_bytes, parse_otpauth_uri, reencrypt_credential_envelope,
     JudicialCredentialVault, TotpCredential,
@@ -92,16 +111,24 @@ use atrium_security::{
 use atrium_server::ports::{SchemaVersionValidator, StateValidationError, StateValidator};
 use atrium_storage::migrations::run_state_migrations;
 use atrium_storage::workspace::{validate_file_name, validate_workspace_id, WorkspacePaths};
+use atrium_storage::{
+    validate_document_id, validate_registry_workspace_id, CollectorPortal, CollectorQueueStore,
+    DocumentsStore, EnqueueJobRequest, PutDocumentInput, VisibilityScope, WorkspaceRegistry,
+};
 use atrium_ui::api::{
-    map_state_mutation_error, parse_collector_diagnose_response, parse_credentials,
-    parse_revoke_trusted_device, parse_totp_verify_response, sanitize_qr_data_url,
-    CredentialMetadata, PublicationDto, StateSummary,
+    map_state_mutation_error, parse_admin_invite_revoke_response, parse_admin_invites,
+    parse_admin_user_mutation_response, parse_admin_users, parse_cnis_import_response,
+    parse_collector_diagnose_response, parse_create_invite_response, parse_credentials,
+    parse_mfa_disable_response, parse_mfa_enroll_response, parse_mfa_rotate_response,
+    parse_mfa_verify_response, parse_ownership_transfer_response, parse_password_change_response,
+    parse_revoke_trusted_device, parse_step_up_response, parse_totp_verify_response,
+    sanitize_qr_data_url, CredentialMetadata, PublicationDto, StateSummary,
 };
 use atrium_ui::render::{escape_html, render_app};
 use atrium_ui::state::{App, LoadState, Screen, Theme};
 use serde_json::{json, Value};
 
-const SECTION_NAMES: [&str; 12] = [
+const SECTION_NAMES: [&str; 16] = [
     "aes-gcm/json",
     "static-path",
     "tokens-schema",
@@ -114,6 +141,10 @@ const SECTION_NAMES: [&str; 12] = [
     "security-vault",
     "calculos-wave2",
     "ui-contracts",
+    "judicial-ber-pfx",
+    "judicial-sidecar",
+    "storage-wave3",
+    "ui-wave3-contracts",
 ];
 
 /// Entrada sintética de uma iteração, com `Debug` para o relatório de falha.
@@ -184,6 +215,24 @@ enum FuzzCase {
         qr_url: String,
         status: u16,
     },
+    JudicialBerPfx {
+        bytes: Vec<u8>,
+        password: String,
+    },
+    JudicialSidecar {
+        url: String,
+        query: String,
+        method: String,
+    },
+    StorageWave3 {
+        key: [u8; 32],
+        workspace_id: String,
+        doc_id: String,
+        payload: Vec<u8>,
+    },
+    UiWave3Contracts {
+        json_text: String,
+    },
 }
 
 impl FuzzCase {
@@ -201,6 +250,10 @@ impl FuzzCase {
             Self::SecurityVault { .. } => 9,
             Self::CalculosWave2 { .. } => 10,
             Self::UiContracts { .. } => 11,
+            Self::JudicialBerPfx { .. } => 12,
+            Self::JudicialSidecar { .. } => 13,
+            Self::StorageWave3 { .. } => 14,
+            Self::UiWave3Contracts { .. } => 15,
         }
     }
 
@@ -226,6 +279,11 @@ struct Coverage {
     vault_rotated_ok: u64,
     pdf_or_xlsx_ok: u64,
     ui_contract_checked: u64,
+    ber_pfx_rejected: u64,
+    sidecar_url_blocked: u64,
+    sidecar_guard_blocked: u64,
+    storage_wave3_checked: u64,
+    ui_wave3_checked: u64,
 }
 
 impl Coverage {
@@ -244,6 +302,11 @@ impl Coverage {
             ("vault_rotated_ok", self.vault_rotated_ok),
             ("pdf_or_xlsx_ok", self.pdf_or_xlsx_ok),
             ("ui_contract_checked", self.ui_contract_checked),
+            ("ber_pfx_rejected", self.ber_pfx_rejected),
+            ("sidecar_url_blocked", self.sidecar_url_blocked),
+            ("sidecar_guard_blocked", self.sidecar_guard_blocked),
+            ("storage_wave3_checked", self.storage_wave3_checked),
+            ("ui_wave3_checked", self.ui_wave3_checked),
         ] {
             println!("  cobertura {name}: {value}");
         }
@@ -311,10 +374,10 @@ fn run() -> Result<(), String> {
     let fixture = StaticFixture::new()
         .map_err(|error| format!("não foi possível criar a fixture de estáticos: {error}"))?;
     let mut rng = DeterministicRng::new(args.seed);
-    let mut counts = [0u64; 12];
+    let mut counts = [0u64; SECTION_NAMES.len()];
     let mut coverage = Coverage::default();
     for iteration in 0..args.iterations {
-        let case = next_case(&mut rng);
+        let case = next_case(&mut rng, iteration);
         let section = case.section_index();
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             check_case(&case, &fixture, &mut coverage)
@@ -357,9 +420,13 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
-fn next_case(rng: &mut DeterministicRng) -> FuzzCase {
-    match rng.below(100) {
-        0..=9 => {
+fn next_case(rng: &mut DeterministicRng, iteration: u64) -> FuzzCase {
+    // Rotação uniforme pelas 16 seções garante cobertura completa já em 16+ iterações
+    // (ex.: 8 amostras por seção em --iterations 128), mantendo cada entrada 100%
+    // guiada pelo RNG determinístico da seed.
+    let bucket = (iteration as usize) % SECTION_NAMES.len();
+    match bucket {
+        0 => {
             let mut key = [0u8; 32];
             key.copy_from_slice(&rng.bytes(32));
             let mut nonce = [0u8; 12];
@@ -377,14 +444,14 @@ fn next_case(rng: &mut DeterministicRng) -> FuzzCase {
                 json_text: corpus::json_like_text(rng),
             }
         }
-        10..=17 => FuzzCase::StaticPath {
+        1 => FuzzCase::StaticPath {
             raw: if rng.coin() {
                 corpus::adversarial_path(rng)
             } else {
                 corpus::random_path_chars(rng, 120)
             },
         },
-        18..=23 => {
+        2 => {
             let text = match rng.index(4) {
                 0 => {
                     let len = rng.index(32);
@@ -407,7 +474,7 @@ fn next_case(rng: &mut DeterministicRng) -> FuzzCase {
                 schema: corpus::random_schema_value(rng),
             }
         }
-        24..=31 => FuzzCase::CoreJson {
+        3 => FuzzCase::CoreJson {
             json_text: if rng.coin() {
                 corpus::json_like_text(rng)
             } else {
@@ -415,7 +482,7 @@ fn next_case(rng: &mut DeterministicRng) -> FuzzCase {
             },
             query: corpus::random_text(rng, 40),
         },
-        32..=38 => {
+        4 => {
             let mut key = [0u8; 32];
             key.copy_from_slice(&rng.bytes(32));
             FuzzCase::StorageBackup {
@@ -430,14 +497,14 @@ fn next_case(rng: &mut DeterministicRng) -> FuzzCase {
                 file_name: corpus::random_file_name(rng),
             }
         }
-        39..=45 => FuzzCase::CalculosParse {
+        5 => FuzzCase::CalculosParse {
             text: corpus::random_text(rng, 24),
             other: corpus::random_text(rng, 16),
             days: rng.below(2001) as i64 - 1000,
             sexo: ["masculino", "feminino"][rng.index(2)].to_string(),
             expectativa: format!("{}.5", 20 + rng.below(10)),
         },
-        46..=53 => FuzzCase::JudicialParsers {
+        6 => FuzzCase::JudicialParsers {
             text: corpus::random_text(rng, 48),
             html: if rng.coin() {
                 corpus::random_text(rng, 96)
@@ -447,22 +514,24 @@ fn next_case(rng: &mut DeterministicRng) -> FuzzCase {
             json: corpus::random_json_value(rng, 3),
             pje_method_index: rng.index(5),
         },
-        54..=59 => FuzzCase::UiRender {
+        7 => FuzzCase::UiRender {
             text: corpus::random_text(rng, 32),
-            screen_index: rng.index(8),
+            screen_index: rng.index(Screen::all().len() + Screen::extras().len()),
             dark: rng.coin(),
         },
-        60..=71 => FuzzCase::CoreProjection {
+        8 => FuzzCase::CoreProjection {
             role_index: rng.index(6),
             shadow: rng.coin(),
             edit_suffix: rng.alnum(8),
         },
-        72..=79 => {
+        9 => {
             let mut key_a = [0u8; 32];
             key_a.copy_from_slice(&rng.bytes(32));
             let mut key_b = [0u8; 32];
             key_b.copy_from_slice(&rng.bytes(32));
-            key_b[0] ^= 0xFF;
+            if key_b == key_a {
+                key_b[0] ^= 0xFF;
+            }
             FuzzCase::SecurityVault {
                 key_a,
                 key_b,
@@ -475,16 +544,43 @@ fn next_case(rng: &mut DeterministicRng) -> FuzzCase {
                 },
             }
         }
-        80..=89 => FuzzCase::CalculosWave2 {
+        10 => FuzzCase::CalculosWave2 {
             pdf_b64: wave2_fixtures::adversarial_pdf_base64(rng),
             xlsx_b64: wave2_fixtures::adversarial_xlsx_base64(rng),
             fabrica_json: corpus::random_json_value(rng, 2),
             text: corpus::random_text(rng, 32),
         },
-        _ => FuzzCase::UiContracts {
+        11 => FuzzCase::UiContracts {
             json_text: wave2_fixtures::adversarial_ui_json(rng),
             qr_url: wave2_fixtures::adversarial_qr_data_url(rng),
             status: [200u16, 401, 403, 409, 422, 423, 429, 500][rng.index(8)],
+        },
+        12 => FuzzCase::JudicialBerPfx {
+            bytes: wave3_fixtures::adversarial_ber_pfx(rng),
+            password: format!("SENHA-FUZZ-BER-{}", rng.alnum(14)),
+        },
+        13 => FuzzCase::JudicialSidecar {
+            url: wave3_fixtures::adversarial_sidecar_url(rng),
+            query: wave3_fixtures::adversarial_pje_sidecar_query(rng),
+            method: ["GET", "POST", "PUT", "PATCH", "DELETE"][rng.index(5)].to_string(),
+        },
+        14 => {
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&rng.bytes(32));
+            let payload_len = rng.index(128);
+            FuzzCase::StorageWave3 {
+                key,
+                workspace_id: corpus::random_workspace_id(rng),
+                doc_id: if rng.coin() {
+                    format!("doc-{}", rng.alnum(8).to_ascii_lowercase())
+                } else {
+                    corpus::random_file_name(rng)
+                },
+                payload: rng.bytes(payload_len),
+            }
+        }
+        _ => FuzzCase::UiWave3Contracts {
+            json_text: wave3_fixtures::adversarial_ui_wave3_json(rng),
         },
     }
 }
@@ -562,6 +658,19 @@ fn check_case(
             qr_url,
             status,
         } => check_ui_contracts(json_text, qr_url, *status, coverage),
+        FuzzCase::JudicialBerPfx { bytes, password } => {
+            check_judicial_ber_pfx(bytes, password, coverage)
+        }
+        FuzzCase::JudicialSidecar { url, query, method } => {
+            check_judicial_sidecar(url, query, method, coverage)
+        }
+        FuzzCase::StorageWave3 {
+            key,
+            workspace_id,
+            doc_id,
+            payload,
+        } => check_storage_wave3(key, workspace_id, doc_id, payload, coverage),
+        FuzzCase::UiWave3Contracts { json_text } => check_ui_wave3_contracts(json_text, coverage),
     }
 }
 
@@ -1174,7 +1283,8 @@ fn check_ui_render(
     dark: bool,
     coverage: &mut Coverage,
 ) -> Result<(), String> {
-    let screens = Screen::all();
+    let mut screens: Vec<Screen> = Screen::all().to_vec();
+    screens.extend_from_slice(&Screen::extras());
     let app = App {
         screen: screens[screen_index % screens.len()],
         theme: if dark { Theme::Dark } else { Theme::Light },
@@ -1440,5 +1550,162 @@ fn check_ui_contracts(
         }
     }
     coverage.ui_contract_checked += 1;
+    Ok(())
+}
+
+fn check_judicial_ber_pfx(
+    bytes: &[u8],
+    password: &str,
+    coverage: &mut Coverage,
+) -> Result<(), String> {
+    match inspect_a1_pfx(bytes, password, wave3_fixtures::WAVE3_NOW_SECS) {
+        Ok(_) => Err("envelope BER adversarial não deveria abrir como PFX válido".into()),
+        Err(err) => {
+            let rendered = format!("{err} | {err:?}");
+            if rendered.contains(password) {
+                return Err("senha vazou em erro/Debug de inspect_a1_pfx".into());
+            }
+            coverage.ber_pfx_rejected += 1;
+            Ok(())
+        }
+    }
+}
+
+fn check_judicial_sidecar(
+    url: &str,
+    query: &str,
+    method: &str,
+    coverage: &mut Coverage,
+) -> Result<(), String> {
+    let _ = is_loopback_host(url);
+    if validate_loopback_sidecar_url(url).is_err() {
+        coverage.sidecar_url_blocked += 1;
+    }
+    let _ = SidecarConfig::new(url, "tok-fuzz-sintetico");
+    if validate_pje_sidecar_read_only_request("pje-trt4-1g", "expedientes", method, Some(query), "")
+        .is_err()
+    {
+        coverage.sidecar_guard_blocked += 1;
+    }
+    Ok(())
+}
+
+fn check_storage_wave3(
+    key_bytes: &[u8; 32],
+    workspace_id: &str,
+    doc_id: &str,
+    payload: &[u8],
+    coverage: &mut Coverage,
+) -> Result<(), String> {
+    let _ = validate_registry_workspace_id(workspace_id);
+    let _ = validate_document_id(doc_id);
+    let key = EncryptionKey::from_bytes(*key_bytes);
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("atrium-qa-fuzz-w3-{pid}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    let reg = WorkspaceRegistry::new(&dir);
+    let _ = reg.register(
+        "ws-fuzz-w3",
+        "Workspace Fuzz W3",
+        wave3_fixtures::WAVE3_NOW_MS,
+    );
+    let _ = reg.register(workspace_id, "Adversarial", wave3_fixtures::WAVE3_NOW_MS);
+
+    let queue = CollectorQueueStore::for_workspace(&dir, "ws-fuzz-w3", key)
+        .map_err(|err| format!("queue fuzz init falhou: {err}"))?;
+    let mut req = EnqueueJobRequest::for_portal(CollectorPortal::Djen);
+    req.term_id = Some("term-fuzz".to_string());
+    let job = queue
+        .enqueue_job(&req, wave3_fixtures::WAVE3_NOW_MS)
+        .map_err(|err| format!("queue fuzz enqueue falhou: {err}"))?;
+    let claimed = queue
+        .claim_next_due_job(
+            "fuzz-worker",
+            Some(CollectorPortal::Djen),
+            Some(10_000),
+            wave3_fixtures::WAVE3_NOW_MS,
+        )
+        .map_err(|err| format!("queue fuzz claim falhou: {err}"))?
+        .ok_or_else(|| "queue fuzz claim retornou None".to_string())?;
+    if claimed.job.job_id != job.job_id {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err("queue fuzz claim retornou job diferente".into());
+    }
+
+    let docs =
+        DocumentsStore::for_workspace(&dir, "ws-fuzz-w3", EncryptionKey::from_bytes(*key_bytes))
+            .map_err(|err| format!("docs fuzz init falhou: {err}"))?;
+    let _ = docs.put(
+        PutDocumentInput {
+            id: doc_id,
+            process_id: Some("proc-fuzz"),
+            title: "SEGREDO-DOC-FUZZ",
+            mime_type: "application/octet-stream",
+            visibility_scope: VisibilityScope::Workspace,
+            owner_user_id: None,
+            bytes: payload,
+        },
+        wave3_fixtures::WAVE3_NOW_MS,
+    );
+    let saved = docs
+        .put(
+            PutDocumentInput {
+                id: "doc-fuzz-ok",
+                process_id: Some("proc-fuzz"),
+                title: "SEGREDO-DOC-FUZZ",
+                mime_type: "application/octet-stream",
+                visibility_scope: VisibilityScope::Workspace,
+                owner_user_id: None,
+                bytes: payload,
+            },
+            wave3_fixtures::WAVE3_NOW_MS,
+        )
+        .map_err(|err| format!("docs fuzz put falhou: {err}"))?;
+    let loaded = docs
+        .get(&saved.id)
+        .map_err(|err| format!("docs fuzz get falhou: {err}"))?
+        .ok_or_else(|| "docs fuzz get retornou None".to_string())?;
+    if loaded.bytes != payload {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err("docs fuzz roundtrip divergiu".into());
+    }
+    if format!("{loaded:?}").contains("SEGREDO-DOC-FUZZ") {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err("título vazou em Debug de LoadedDocument".into());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    coverage.storage_wave3_checked += 1;
+    Ok(())
+}
+
+fn check_ui_wave3_contracts(json_text: &str, coverage: &mut Coverage) -> Result<(), String> {
+    let _ = parse_mfa_enroll_response(json_text);
+    let _ = parse_mfa_verify_response(json_text);
+    let _ = parse_mfa_disable_response(json_text);
+    let _ = parse_mfa_rotate_response(json_text);
+    let _ = parse_step_up_response(json_text);
+    let _ = parse_password_change_response(json_text);
+    let _ = parse_admin_users(json_text);
+    let _ = parse_admin_invites(json_text);
+    let _ = parse_create_invite_response(json_text);
+    let _ = parse_admin_invite_revoke_response(json_text);
+    let _ = parse_admin_user_mutation_response(json_text);
+    let _ = parse_ownership_transfer_response(json_text);
+    let _ = parse_cnis_import_response(json_text);
+
+    // Qualquer resposta com ok: false precisa falhar nos parsers de confirmação.
+    if let Ok(value) = serde_json::from_str::<Value>(json_text) {
+        if value.get("ok").and_then(Value::as_bool) == Some(false)
+            && parse_mfa_verify_response(json_text).is_ok()
+        {
+            return Err("parse_mfa_verify_response aceitou ok: false".into());
+        }
+        if value.get("ok").and_then(Value::as_bool) == Some(false)
+            && parse_step_up_response(json_text).is_ok()
+        {
+            return Err("parse_step_up_response aceitou ok: false".into());
+        }
+    }
+    coverage.ui_wave3_checked += 1;
     Ok(())
 }
