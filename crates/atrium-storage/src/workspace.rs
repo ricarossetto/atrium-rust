@@ -282,28 +282,28 @@ impl WorkspacePaths {
         Ok(dir)
     }
 
-    /// Garante `backups/` com permissão privada.
+    /// Garante `backups/` com permissão privada, recusando links simbólicos.
     pub fn ensure_backups_dir(&self) -> Result<PathBuf> {
         self.ensure_workspace_dir()?;
         let dir = self.backups_dir();
-        crate::atomic::ensure_private_dir(&dir)?;
+        crate::atomic::ensure_private_dir_no_symlink(&dir)?;
         Ok(dir)
     }
 
-    /// Garante `migrations/pre-migration/` com permissão privada.
+    /// Garante `migrations/pre-migration/` com permissão privada, recusando links simbólicos.
     pub fn ensure_pre_migration_dir(&self) -> Result<PathBuf> {
         self.ensure_workspace_dir()?;
-        crate::atomic::ensure_private_dir(&self.migrations_root_dir())?;
+        crate::atomic::ensure_private_dir_no_symlink(&self.migrations_root_dir())?;
         let dir = self.pre_migration_dir();
-        crate::atomic::ensure_private_dir(&dir)?;
+        crate::atomic::ensure_private_dir_no_symlink(&dir)?;
         Ok(dir)
     }
 
-    /// Garante `recovery/` com permissão privada.
+    /// Garante `recovery/` com permissão privada, recusando links simbólicos.
     pub fn ensure_recovery_dir(&self) -> Result<PathBuf> {
         self.ensure_workspace_dir()?;
         let dir = self.recovery_dir();
-        crate::atomic::ensure_private_dir(&dir)?;
+        crate::atomic::ensure_private_dir_no_symlink(&dir)?;
         Ok(dir)
     }
 }

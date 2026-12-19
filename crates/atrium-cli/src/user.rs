@@ -241,10 +241,10 @@ fn is_throttle_key_for_user(key: &str, target_norm: &str) -> bool {
     if let Some(account) = key.strip_prefix("account:") {
         return normalized_username(account) == target_norm;
     }
-    if key.starts_with("attempt:") && key.to_ascii_lowercase().ends_with(&suffix) {
+    if key.starts_with("attempt:") && key.to_lowercase().ends_with(&suffix) {
         return true;
     }
-    if key.starts_with("reauth:") && key.to_ascii_lowercase().ends_with(&suffix) {
+    if key.starts_with("reauth:") && key.to_lowercase().ends_with(&suffix) {
         return true;
     }
     for prefix in ["mfa:", "factoryReset:", "passwordChange:"] {

@@ -36,10 +36,10 @@
 use crate::crypto::{
     decrypt_bytes, encrypt_bytes, AesGcmPayload, EncryptionKey, ENVELOPE_ALGORITHM,
 };
-use crate::encoding::{base32_decode, base64_decode, base64_encode, hex_lower};
+use crate::encoding::{base32_decode, base64_decode, base64_encode};
 use crate::error::{Result, SecurityError};
 use crate::otpauth_migration::{parse_single_migration_totp_credential, MAX_MIGRATION_URI_BYTES};
-use crate::tokens::{constant_time_eq, constant_time_eq_str, random_bytes, random_token_base64url};
+use crate::tokens::{constant_time_eq, constant_time_eq_str, random_token_base64url};
 use crate::totp::{generate_totp, totp_counter_at, TotpReplayGuard, TOTP_DIGITS, TOTP_STEP_SECS};
 use qrcode::render::svg;
 use qrcode::{EcLevel, QrCode};
@@ -47,8 +47,6 @@ use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize, Serializer};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
 use std::path::Path;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -619,8 +617,8 @@ impl CertificateCredential {
     /// PFX sem senha; a validação criptográfica do PFX fica no sandbox A1.
     pub fn new(pfx: impl Into<Vec<u8>>, password: impl Into<String>) -> Result<Self> {
         let pfx = Zeroizing::new(pfx.into());
-        validate_pfx(&pfx)?;
         let password = Zeroizing::new(password.into());
+        validate_pfx(&pfx)?;
         validate_certificate_password(&password)?;
         Ok(Self {
             pfx: SecretBytes(pfx),
@@ -1633,12 +1631,15 @@ impl JudicialCredentialVault {
     }
 
     /// Abre o cofre a partir dos bytes JSON de um envelope selado.
+    ///
+    /// Valida `expected_workspace_id` antes da validação detalhada de cabeçalho
+    /// para manter precedência estrita de [`SecurityError::CredentialWorkspaceMismatch`].
     pub fn open_bytes(
         bytes: &[u8],
         key: &EncryptionKey,
         expected_workspace_id: &str,
     ) -> Result<Self> {
-        let envelope = JudicialCredentialEnvelope::from_json_bytes(bytes)?;
+        let envelope = JudicialCredentialEnvelope::parse_raw_json_bytes(bytes)?;
         Self::open(&envelope, key, expected_workspace_id)
     }
 
@@ -1770,8 +1771,7 @@ impl JudicialCredentialEnvelope {
             .map_err(|_| invalid("Envelope de credenciais não pôde ser serializado."))
     }
 
-    /// Lê o envelope de bytes JSON, aplicando o limite e o cabeçalho.
-    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
+    fn parse_raw_json_bytes(bytes: &[u8]) -> Result<Self> {
         if bytes.is_empty() {
             return Err(invalid("Envelope de credenciais judiciais vazio."));
         }
@@ -1780,8 +1780,13 @@ impl JudicialCredentialEnvelope {
                 "Envelope de credenciais excede o limite de tamanho.",
             ));
         }
-        let envelope: Self = serde_json::from_slice(bytes)
-            .map_err(|_| invalid("Envelope de credenciais judiciais inválido."))?;
+        serde_json::from_slice(bytes)
+            .map_err(|_| invalid("Envelope de credenciais judiciais inválido."))
+    }
+
+    /// Lê o envelope de bytes JSON, aplicando o limite e o cabeçalho.
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self> {
+        let envelope = Self::parse_raw_json_bytes(bytes)?;
         envelope.validate_header()?;
         Ok(envelope)
     }
@@ -1972,11 +1977,11 @@ fn ensure_envelope_workspace(
     envelope: &JudicialCredentialEnvelope,
     expected_workspace_id: &str,
 ) -> Result<String> {
-    envelope.validate_header()?;
     let expected = normalize_workspace_id(expected_workspace_id)?;
     if envelope.workspace_id != expected {
         return Err(SecurityError::CredentialWorkspaceMismatch);
     }
+    envelope.validate_header()?;
     Ok(expected)
 }
 
@@ -2146,59 +2151,21 @@ pub fn save_credential_envelope_file(
 }
 
 /// Lê e valida o cabeçalho de um envelope gravado por
-/// [`save_credential_envelope_file`]. A abertura/descriptografia é feita
-/// depois com [`JudicialCredentialVault::open`] ou
-/// [`open_credential_record`].
+/// [`save_credential_envelope_file`] sem seguir symlinks/FIFOs e com limite
+/// estrito de bytes. A abertura/descriptografia é feita depois com
+/// [`JudicialCredentialVault::open`] ou [`open_credential_record`].
 pub fn load_credential_envelope_file(path: &Path) -> Result<JudicialCredentialEnvelope> {
-    let metadata =
-        fs::metadata(path).map_err(|error| SecurityError::SecurityIo(error.to_string()))?;
-    if metadata.len() > MAX_ENVELOPE_BYTES as u64 {
-        return Err(invalid(
-            "Envelope de credenciais excede o limite de tamanho.",
-        ));
-    }
-    let bytes = fs::read(path).map_err(|error| SecurityError::SecurityIo(error.to_string()))?;
+    let bytes = crate::fs_hardening::read_bytes_limited_no_symlink(path, MAX_ENVELOPE_BYTES)
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::InvalidData {
+                invalid("Envelope de credenciais excede o limite de tamanho.")
+            } else {
+                SecurityError::SecurityIo(error.to_string())
+            }
+        })?;
     JudicialCredentialEnvelope::from_json_bytes(&bytes)
 }
 
 fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|error| SecurityError::SecurityIo(error.to_string()))?;
-        }
-    }
-    let suffix = hex_lower(&random_bytes(6));
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| SecurityError::SecurityIo("Caminho de arquivo inválido.".into()))?;
-    let temporary = path.with_file_name(format!("{file_name}.tmp-{suffix}"));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let result = (|| -> std::io::Result<()> {
-        let mut file = options.open(&temporary)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, path)
-    })();
-    if let Err(error) = result {
-        let _ = fs::remove_file(&temporary);
-        return Err(SecurityError::SecurityIo(error.to_string()));
-    }
-    #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            if let Ok(directory) = OpenOptions::new().read(true).open(parent) {
-                let _ = directory.sync_all();
-            }
-        }
-    }
-    Ok(())
+    crate::fs_hardening::write_private_atomic(path, bytes)
 }

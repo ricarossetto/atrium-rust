@@ -118,8 +118,19 @@ fn is_retryable_rename_error(error: &std::io::Error) -> bool {
         if error.kind() == ErrorKind::AlreadyExists {
             return true;
         }
+        // Win32: ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32),
+        // ERROR_LOCK_VIOLATION (33), ERROR_ALREADY_EXISTS (183).
+        matches!(error.raw_os_error(), Some(5 | 32 | 33 | 183))
     }
-    matches!(error.raw_os_error(), Some(1 | 13 | 16))
+    #[cfg(unix)]
+    {
+        // POSIX: EPERM (1), EACCES (13), EBUSY (16).
+        matches!(error.raw_os_error(), Some(1 | 13 | 16))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
 }
 
 fn rename_with_retry(source: &Path, target: &Path) -> std::io::Result<()> {
@@ -193,8 +204,8 @@ fn unix_open_nofollow_nonblock_flags() -> i32 {
     }
     #[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips64")))]
     {
-        // Linux mips: O_NOFOLLOW = 0x0080, O_NONBLOCK = 0x0080 -> 0x0080 | 0x0080 (fallback dev/ino).
-        0x0080
+        // Linux mips: O_NOFOLLOW = 0x20000, O_NONBLOCK = 0x0080.
+        0x20000 | 0x0080
     }
     #[cfg(all(
         target_os = "linux",
@@ -294,10 +305,29 @@ fn open_regular_read_no_symlink(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
+/// Remove separadores e `.` finais para evitar bypass de `lstat` em Unix
+/// (`lstat("link/")` ou `lstat("link/.")` resolvem o link simbólico).
+fn normalize_path_for_lstat(path: &Path) -> std::path::PathBuf {
+    let mut normalized = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        std::path::PathBuf::from(".")
+    } else {
+        normalized
+    }
+}
+
 /// Garante que, se `path` existir, ele é um diretório real (não link simbólico).
-/// Propaga erros de E/S diferentes de `NotFound`.
+/// Normaliza barras finais (`/` e `/.`) antes de `symlink_metadata` para evitar
+/// bypass de `lstat` em Unix. Propaga erros de E/S diferentes de `NotFound`.
 pub fn check_dir_not_symlink_if_exists(path: &Path, message: &str) -> Result<()> {
-    match fs::symlink_metadata(path) {
+    let clean = normalize_path_for_lstat(path);
+    match fs::symlink_metadata(&clean) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
             Err(StorageError::InvalidWorkspacePath(message.to_string()))
         }
@@ -310,7 +340,8 @@ pub fn check_dir_not_symlink_if_exists(path: &Path, message: &str) -> Result<()>
 /// Garante que, se `path` existir, ele é um arquivo regular (não link simbólico
 /// nem diretório/FIFO/device). Retorna `Ok(true)` se existe, `Ok(false)` se ausente.
 pub fn check_file_not_symlink_if_exists(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
+    let clean = normalize_path_for_lstat(path);
+    match fs::symlink_metadata(&clean) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             Err(StorageError::InvalidWorkspacePath(
                 "Link simbólico recusado por segurança.".to_string(),
@@ -331,7 +362,8 @@ pub fn check_file_not_symlink_if_exists(path: &Path) -> Result<bool> {
 pub fn read_bytes_limited_no_symlink(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>> {
     use std::io::Read as _;
 
-    let metadata = match fs::symlink_metadata(path) {
+    let clean = normalize_path_for_lstat(path);
+    let metadata = match fs::symlink_metadata(&clean) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(StorageError::io("inspecionar arquivo", error)),
@@ -351,7 +383,7 @@ pub fn read_bytes_limited_no_symlink(path: &Path, max_bytes: usize) -> Result<Op
             limit_bytes: max_bytes,
         });
     }
-    let file = match open_regular_read_no_symlink(path) {
+    let file = match open_regular_read_no_symlink(&clean) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         #[cfg(unix)]
@@ -399,9 +431,11 @@ pub fn read_bytes_limited_no_symlink(path: &Path, max_bytes: usize) -> Result<Op
 }
 
 /// Cria/garante um diretório com permissão privada (0700 no Unix), recusando
-/// caso o caminho final já exista como link simbólico.
+/// caso o caminho final já exista como link simbólico (inclusive com `/` ou
+/// `/.` final).
 pub fn ensure_private_dir_no_symlink(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
+    let clean = normalize_path_for_lstat(path);
+    match fs::symlink_metadata(&clean) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err(StorageError::InvalidWorkspacePath(
                 "Diretório simbólico recusado por segurança.".to_string(),
@@ -416,7 +450,7 @@ pub fn ensure_private_dir_no_symlink(path: &Path) -> Result<()> {
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(StorageError::io("inspecionar diretório", error)),
     }
-    ensure_private_dir(path)
+    ensure_private_dir(&clean)
 }
 
 /// Remove um arquivo regular recusando links simbólicos. Retorna `true` se
@@ -452,7 +486,7 @@ pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<()> {
             target.display()
         )));
     };
-    ensure_private_dir(parent)?;
+    ensure_private_dir_no_symlink(parent)?;
     let _ = check_file_not_symlink_if_exists(target)?;
     let tmp = temp_path_for(target);
     let result = (|| -> std::io::Result<()> {
@@ -485,28 +519,12 @@ pub fn atomic_write_json_pretty(target: &Path, value: &serde_json::Value) -> Res
     atomic_write_bytes(target, &bytes)
 }
 
-/// Lê um arquivo de texto UTF-8 limitado a `max_bytes` (limite de transporte).
+/// Lê um arquivo de texto UTF-8 regular limitado a `max_bytes`, recusando
+/// symlinks/FIFOs (`O_NOFOLLOW | O_NONBLOCK`) e crescimento concorrente.
 pub fn read_to_string_limited(path: &Path, max_bytes: usize) -> Result<Option<String>> {
-    let metadata = match fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(StorageError::io("inspecionar arquivo", error)),
+    let Some(bytes) = read_bytes_limited_no_symlink(path, max_bytes)? else {
+        return Ok(None);
     };
-    if metadata.len() > max_bytes as u64 {
-        return Err(StorageError::PayloadTooLarge {
-            limit_bytes: max_bytes,
-        });
-    }
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(StorageError::io("ler arquivo", error)),
-    };
-    if bytes.len() > max_bytes {
-        return Err(StorageError::PayloadTooLarge {
-            limit_bytes: max_bytes,
-        });
-    }
     String::from_utf8(bytes)
         .map(Some)
         .map_err(|_| StorageError::corrupted("Arquivo não está em UTF-8 válido."))

@@ -13,6 +13,7 @@ use crate::tokens::{constant_time_eq_str, random_bytes};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
+use zeroize::Zeroizing;
 
 /// Passo do TOTP em segundos (RFC 6238).
 pub const TOTP_STEP_SECS: u64 = 30;
@@ -69,10 +70,11 @@ pub fn totp_counter_at(now_ms: u64) -> u64 {
     now_ms / (TOTP_STEP_SECS * 1000)
 }
 
-/// Decodifica o segredo base32; segredo vazio é erro (o Senda decodificaria
-/// para chave vazia — aqui recusamos para não emitir código previsível).
-fn decode_secret(secret_base32: &str) -> Result<Vec<u8>> {
-    let decoded = base32_decode(secret_base32);
+/// Decodifica o segredo base32 em buffer zeroizável; segredo vazio é erro
+/// (o Senda decodificaria para chave vazia — aqui recusamos para não emitir
+/// código previsível).
+fn decode_secret(secret_base32: &str) -> Result<Zeroizing<Vec<u8>>> {
+    let decoded = Zeroizing::new(base32_decode(secret_base32));
     if decoded.is_empty() {
         return Err(SecurityError::InvalidInput("Segredo TOTP inválido.".into()));
     }

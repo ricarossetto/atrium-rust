@@ -17,20 +17,20 @@ use std::process::ExitCode;
 
 use atrium_security::{
     constant_time_eq_str, decrypt_bytes, encrypt_bytes, lexical_absolute_path,
-    open_credential_record, reencrypt_credential_envelope, AesGcmPayload, EncryptionKey,
-    JudicialCredentialEnvelope, JudicialCredentialVault, LegacyTenantStateEnvelope, SecretBytes,
-    SessionsSnapshotEnvelope, StateEnvelope, ENVELOPE_ALGORITHM, MAX_ENVELOPE_BYTES,
+    open_credential_record, reencrypt_credential_envelope, sha256_hex, AesGcmPayload,
+    EncryptionKey, JudicialCredentialEnvelope, JudicialCredentialVault, LegacyTenantStateEnvelope,
+    SecretBytes, SessionsSnapshotEnvelope, StateEnvelope, ENVELOPE_ALGORITHM, MAX_ENVELOPE_BYTES,
     MAX_SNAPSHOT_BYTES, SESSIONS_SNAPSHOT_SCHEMA,
 };
 use atrium_server::{default_data_dir, vault_file_path, APP_STATE_FILE_NAME, DEFAULT_WORKSPACE_ID};
 use atrium_storage::atomic::{
     atomic_write_bytes, check_dir_not_symlink_if_exists, check_file_not_symlink_if_exists,
-    read_bytes_limited_no_symlink,
+    ensure_private_dir_no_symlink, read_bytes_limited_no_symlink,
 };
 use atrium_storage::{
-    validate_workspace_id, StateStore, WorkspacePaths, WorkspaceRegistry, COLLECTOR_QUEUE_SCHEMA,
-    COMMUNICATIONS_SCHEMA, DOCUMENTS_INDEX_SCHEMA, DOCUMENT_BLOB_SCHEMA, DOCUMENT_FILE_SUFFIX,
-    MAX_COMMUNICATIONS_ENVELOPE_BYTES, MAX_COMMUNICATIONS_PLAINTEXT_BYTES,
+    validate_workspace_id, StateStore, StorageError, WorkspacePaths, WorkspaceRegistry,
+    COLLECTOR_QUEUE_SCHEMA, COMMUNICATIONS_SCHEMA, DOCUMENTS_INDEX_SCHEMA, DOCUMENT_BLOB_SCHEMA,
+    DOCUMENT_FILE_SUFFIX, MAX_COMMUNICATIONS_ENVELOPE_BYTES, MAX_COMMUNICATIONS_PLAINTEXT_BYTES,
     MAX_DOCUMENTS_INDEX_ENVELOPE_BYTES, MAX_DOCUMENTS_INDEX_PLAINTEXT_BYTES, MAX_DOCUMENT_BYTES,
     MAX_DOCUMENT_ENVELOPE_BYTES, MAX_QUEUE_ENVELOPE_BYTES, MAX_QUEUE_PLAINTEXT_BYTES,
     WORKSPACES_DIR_NAME, WORKSPACES_REGISTRY_FILE_NAME,
@@ -44,6 +44,9 @@ use crate::common::{
     MAX_SECRET_FILE_BYTES,
 };
 
+pub(crate) const KEY_ROTATE_JOURNAL_DIR_NAME: &str = "key-rotate-journal";
+const LEGACY_SENDA_FILE_NAMES: &[&str] = &["runtime.json", "ai-secrets.json"];
+const LEGACY_SENDA_DIR_NAME: &str = "feedback";
 const MAX_APP_STATE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SECURITY_FILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BLOB_HEADER_BYTES: usize = 1024;
@@ -99,6 +102,11 @@ pub(crate) struct KeyRotateArgs {
         help = "Apenas verifica se todos os artefatos abrem com a chave atual sem alterar disco"
     )]
     dry_run: bool,
+    #[arg(
+        long,
+        help = "Permite prosseguir mesmo quando artefatos legados cifrados do Senda (runtime.json, ai-secrets.json, feedback/) estiverem presentes"
+    )]
+    ignore_legacy_artifacts: bool,
     #[arg(long, help = "Emite o resumo em JSON (zero bytes de chave)")]
     json: bool,
 }
@@ -1128,6 +1136,131 @@ fn plan_workspace_artifacts(
     Ok(())
 }
 
+fn detect_legacy_senda_artifacts(
+    data_dir: &Path,
+    workspaces: &BTreeMap<String, WorkspacePaths>,
+) -> Result<Vec<PathBuf>, String> {
+    let mut roots: BTreeSet<PathBuf> = BTreeSet::new();
+    roots.insert(data_dir.to_path_buf());
+    for ws in workspaces.values() {
+        roots.insert(ws.workspace_directory().to_path_buf());
+    }
+    let mut found = Vec::new();
+    for root in roots {
+        for name in LEGACY_SENDA_FILE_NAMES {
+            let candidate = root.join(name);
+            if candidate.exists() || fs::symlink_metadata(&candidate).is_ok() {
+                found.push(candidate);
+            }
+        }
+        let feedback_dir = root.join(LEGACY_SENDA_DIR_NAME);
+        if let Ok(meta) = fs::symlink_metadata(&feedback_dir) {
+            if meta.file_type().is_symlink() {
+                found.push(feedback_dir);
+            } else if meta.is_dir() {
+                let has_entries = fs::read_dir(&feedback_dir)
+                    .map_err(|_| {
+                        format!(
+                            "Não foi possível inspecionar diretório legado {}.",
+                            feedback_dir.display()
+                        )
+                    })?
+                    .next()
+                    .is_some();
+                if has_entries {
+                    found.push(feedback_dir);
+                }
+            }
+        }
+    }
+    found.sort();
+    Ok(found)
+}
+
+fn rollback_journal_dir(data_dir: &Path) -> PathBuf {
+    data_dir.join("recovery").join(KEY_ROTATE_JOURNAL_DIR_NAME)
+}
+
+fn write_rollback_journal(
+    data_dir: &Path,
+    plans: &[PlannedArtifact],
+    now_iso: &str,
+) -> Result<PathBuf, String> {
+    let recovery_dir = data_dir.join("recovery");
+    ensure_private_dir_no_symlink(&recovery_dir)
+        .map_err(|error| format!("Não foi possível preparar diretório de recuperação: {error}"))?;
+    let journal_dir = rollback_journal_dir(data_dir);
+    if fs::symlink_metadata(&journal_dir).is_ok() {
+        return Err(format!(
+            "Journal de rotação anterior detectado em {}; conclua a recuperação antes de tentar nova rotação.",
+            journal_dir.display()
+        ));
+    }
+    ensure_private_dir_no_symlink(&journal_dir)
+        .map_err(|error| format!("Não foi possível criar journal de rotação: {error}"))?;
+
+    let mut entries = Vec::new();
+    for (idx, plan) in plans.iter().enumerate() {
+        if !plan.needs_write {
+            continue;
+        }
+        let backup_name = format!("{idx:04}.orig");
+        let backup_path = journal_dir.join(&backup_name);
+        atomic_write_bytes(&backup_path, &plan.original_bytes)
+            .map_err(|error| format!("Falha ao gravar cópia no journal de rotação: {error}"))?;
+        entries.push(json!({
+            "index": idx,
+            "kind": plan.kind,
+            "workspace": plan.workspace_id,
+            "targetPath": plan.path.display().to_string(),
+            "backupFile": backup_name,
+            "originalSha256": sha256_hex(&plan.original_bytes),
+        }));
+    }
+    let manifest = json!({
+        "version": 1,
+        "startedAt": now_iso,
+        "status": "in_progress",
+        "entries": entries,
+    });
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|_| "Falha ao serializar manifesto do journal de rotação.".to_string())?;
+    atomic_write_bytes(&journal_dir.join("manifest.json"), &manifest_bytes)
+        .map_err(|error| format!("Falha ao gravar manifesto do journal de rotação: {error}"))?;
+    Ok(journal_dir)
+}
+
+fn remove_rollback_journal(journal_dir: &Path) {
+    if let Ok(entries) = fs::read_dir(journal_dir) {
+        for entry in entries.flatten() {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
+    let _ = fs::remove_dir(journal_dir);
+}
+
+fn create_raw_pre_rotation_backup(target: &BackupTarget, now_iso: &str) -> Result<String, String> {
+    let app_state_path = target.paths.app_state_file();
+    let raw = read_bytes_limited_no_symlink(&app_state_path, MAX_APP_STATE_BYTES)
+        .map_err(|error| {
+            format!("Não foi possível ler estado original para backup bruto: {error}")
+        })?
+        .ok_or_else(|| "Arquivo app-state.json ausente durante backup bruto.".to_string())?;
+    let backups_dir = target
+        .paths
+        .ensure_backups_dir()
+        .map_err(|error| format!("Não foi possível preparar diretório backups/: {error}"))?;
+    let stamp: String = now_iso
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+        .collect();
+    let file_name = format!("pre-rotate-raw-{}-{stamp}.json", target.workspace_id);
+    let dest = backups_dir.join(&file_name);
+    atomic_write_bytes(&dest, &raw)
+        .map_err(|error| format!("Não foi possível gravar backup bruto pré-rotação: {error}"))?;
+    Ok(file_name)
+}
+
 fn artifact_to_json(plan: &PlannedArtifact, status: &str) -> Value {
     let mut item = json!({
         "kind": plan.kind,
@@ -1189,6 +1322,16 @@ fn run_rotate(args: KeyRotateArgs) -> ExitCode {
         Err(code) => return code,
     };
 
+    let existing_journal = rollback_journal_dir(&data_dir);
+    if fs::symlink_metadata(&existing_journal).is_ok() {
+        eprintln!(
+            "[falha] Rotação de chave anterior foi interrompida abruptamente (journal presente em {}). \
+             Restaure ou remova o journal após validar os arquivos antes de executar nova rotação.",
+            existing_journal.display()
+        );
+        return ExitCode::from(1);
+    }
+
     let workspaces = match discover_workspaces(&data_dir, &args.workspace) {
         Ok(found) => found,
         Err(message) => {
@@ -1198,6 +1341,37 @@ fn run_rotate(args: KeyRotateArgs) -> ExitCode {
     };
     let workspace_ids: Vec<String> = workspaces.keys().cloned().collect();
     let requested_ws = args.workspace.trim().to_string();
+
+    let mut warnings: Vec<String> = Vec::new();
+    let legacy_artifacts = match detect_legacy_senda_artifacts(&data_dir, &workspaces) {
+        Ok(found) => found,
+        Err(message) => {
+            eprintln!("[falha] {message}");
+            return ExitCode::from(1);
+        }
+    };
+    if !legacy_artifacts.is_empty() {
+        let listed: Vec<String> = legacy_artifacts
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        if !args.ignore_legacy_artifacts {
+            eprintln!(
+                "[falha] Artefato(s) legado(s) cifrado(s) do Senda detectado(s) e não rotacionados por esta ferramenta: {}. \
+                 Migre/remova esses artefatos antes da rotação ou informe --ignore-legacy-artifacts para prosseguir ciente.",
+                listed.join(", ")
+            );
+            return ExitCode::from(1);
+        }
+        let warn_msg = format!(
+            "Artefato(s) legado(s) do Senda ignorado(s) (--ignore-legacy-artifacts) permanecem na chave anterior: {}",
+            listed.join(", ")
+        );
+        if !args.json {
+            eprintln!("[aviso] {warn_msg}");
+        }
+        warnings.push(warn_msg);
+    }
 
     let now_iso = now_iso8601_ms();
     let mut plan_state = RotationPlanState {
@@ -1249,7 +1423,7 @@ fn run_rotate(args: KeyRotateArgs) -> ExitCode {
                 "workspaces": workspace_ids,
                 "backups": [],
                 "artifacts": artifacts,
-                "warnings": [],
+                "warnings": warnings,
             }));
         } else {
             println!("Simulação de rotação concluída (nenhum arquivo alterado).");
@@ -1307,6 +1481,35 @@ fn run_rotate(args: KeyRotateArgs) -> ExitCode {
             };
         match store.create_backup("atrium-cli-key-rotate") {
             Ok(record) => created_backups.push(record.file_name),
+            Err(
+                StorageError::BackupInvalid(_)
+                | StorageError::Security(atrium_security::SecurityError::InvalidInput(_)),
+            ) => {
+                // Fallback controlado: se o estado atual for válido em Rust mas
+                // contiver números fora do subconjunto estrito do Senda (ex.: 1.0,
+                // 1e-7 ou inteiros > 2^53-1), preserva um snapshot bruto do
+                // envelope cifrado original em backups/ sem bloquear a rotação.
+                match create_raw_pre_rotation_backup(target, &now_iso) {
+                    Ok(file_name) => {
+                        let warn_msg = format!(
+                            "Backup padrão Senda incompatível em {}; snapshot bruto pré-rotação gravado em backups/{file_name}.",
+                            target.workspace_id
+                        );
+                        if !args.json {
+                            eprintln!("[aviso] {warn_msg}");
+                        }
+                        warnings.push(warn_msg);
+                        created_backups.push(file_name);
+                    }
+                    Err(message) => {
+                        eprintln!(
+                            "[falha] Não foi possível criar backup de segurança prévio ({}): {message}",
+                            target.workspace_id
+                        );
+                        return ExitCode::from(1);
+                    }
+                }
+            }
             Err(error) => {
                 eprintln!(
                     "[falha] Não foi possível criar backup de segurança prévio ({}): {error}",
@@ -1333,15 +1536,35 @@ fn run_rotate(args: KeyRotateArgs) -> ExitCode {
         return ExitCode::from(1);
     }
 
+    let journal_dir = match write_rollback_journal(&data_dir, &plans, &now_iso) {
+        Ok(dir) => dir,
+        Err(message) => {
+            eprintln!("[falha] {message}");
+            return ExitCode::from(1);
+        }
+    };
+
     let written_indices = match commit_plans_with_writer(&plans, |path, bytes| {
         atomic_write_bytes(path, bytes).map_err(|error| error.to_string())
     }) {
-        Ok(indices) => indices,
+        Ok(indices) => {
+            remove_rollback_journal(&journal_dir);
+            indices
+        }
         Err((failed_path, error, rollback_errors)) => {
+            if rollback_errors.is_empty() {
+                remove_rollback_journal(&journal_dir);
+            }
             eprintln!(
                 "{}",
                 format_commit_failure_header(&failed_path, &error, rollback_errors.is_empty())
             );
+            if !rollback_errors.is_empty() {
+                eprintln!(
+                    "[falha] Journal de recuperação preservado em {}.",
+                    journal_dir.display()
+                );
+            }
             for rollback_error in rollback_errors {
                 eprintln!("[falha] {rollback_error}");
             }
@@ -1370,7 +1593,7 @@ fn run_rotate(args: KeyRotateArgs) -> ExitCode {
             "backups": created_backups,
             "backupNote": BACKUP_KEY_NOTE,
             "artifacts": artifacts,
-            "warnings": [],
+            "warnings": warnings,
             "reminder": ROTATE_REMINDER,
         }));
     } else {

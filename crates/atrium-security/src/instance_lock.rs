@@ -40,13 +40,18 @@
 //!   aparecer como inexistente; o arquivo 0600 normalmente impede a leitura e
 //!   o caminho vira `InstanceLockUnverifiable` (fail-closed).
 
+use crate::encoding::hex_lower;
 use crate::error::{Result, SecurityError};
-use crate::tokens::{constant_time_eq_str, random_token_base64url, sha256_hex};
+use crate::fs_hardening::read_bytes_limited_no_symlink;
+use crate::tokens::{constant_time_eq_str, random_bytes, random_token_base64url, sha256_hex};
 use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
+
+/// Teto seguro de leitura do arquivo de lock (apenas um PID decimal).
+const MAX_INSTANCE_LOCK_BYTES: usize = 64;
 
 /// Prefixo do arquivo de lock no diretório temporário.
 pub const INSTANCE_LOCK_PREFIX: &str = "atrium-instance-";
@@ -94,6 +99,9 @@ pub fn lexical_absolute_path(path: &Path) -> PathBuf {
 pub fn instance_lock_hash(data_directory: &Path) -> String {
     let absolute = lexical_absolute_path(data_directory);
     let path_text = absolute.to_string_lossy();
+    #[cfg(windows)]
+    let digest = sha256_hex(path_text.to_lowercase().as_bytes());
+    #[cfg(not(windows))]
     let digest = sha256_hex(path_text.as_bytes());
     digest[..16].to_owned()
 }
@@ -247,7 +255,64 @@ fn parse_pid(content: &str) -> Option<i64> {
     }
 }
 
+fn read_lock_content_limited(lock_path: &Path) -> std::io::Result<String> {
+    let bytes = read_bytes_limited_no_symlink(lock_path, MAX_INSTANCE_LOCK_BYTES)?;
+    String::from_utf8(bytes)
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidData, "lock com UTF-8 inválido"))
+}
+
+fn read_lock_content_with_retry(lock_path: &Path) -> std::io::Result<String> {
+    for attempt in 0..3 {
+        let content = read_lock_content_limited(lock_path)?;
+        if !content.trim().is_empty() || attempt == 2 {
+            return Ok(content);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(String::new())
+}
+
 fn try_create_lock(lock_path: &Path, pid: i64) -> std::io::Result<()> {
+    let pid_text = pid.to_string();
+    // Grava o PID em arquivo temporário 0600 e vincula atomicamente via
+    // `hard_link` para eliminar a micro-janela de arquivo com 0 bytes.
+    let suffix = hex_lower(&random_bytes(6));
+    if let Some(file_name) = lock_path.file_name().and_then(|name| name.to_str()) {
+        let temporary = lock_path.with_file_name(format!("{file_name}.tmp-{suffix}"));
+        let mut temp_opts = OpenOptions::new();
+        temp_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            temp_opts.mode(0o600);
+        }
+        if let Ok(mut file) = temp_opts.open(&temporary) {
+            let write_res = file
+                .write_all(pid_text.as_bytes())
+                .and_then(|_| file.sync_all());
+            drop(file);
+            if let Err(error) = write_res {
+                let _ = fs::remove_file(&temporary);
+                return Err(error);
+            }
+            let link_res = fs::hard_link(&temporary, lock_path);
+            let _ = fs::remove_file(&temporary);
+            match link_res {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => return Err(error),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::Unsupported | ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    // Fallback abaixo para filesystems sem suporte a hard_link.
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -257,7 +322,7 @@ fn try_create_lock(lock_path: &Path, pid: i64) -> std::io::Result<()> {
     }
     let mut file = options.open(lock_path)?;
     let result = file
-        .write_all(pid.to_string().as_bytes())
+        .write_all(pid_text.as_bytes())
         .and_then(|_| file.sync_all());
     drop(file);
     if let Err(error) = result {
@@ -292,7 +357,17 @@ pub fn process_is_alive(pid: i64) -> bool {
     #[cfg(all(unix, not(target_os = "linux")))]
     {
         use std::process::Command;
-        match Command::new("kill").arg("-0").arg(pid.to_string()).output() {
+        let kill_bin = if Path::new("/bin/kill").is_file() {
+            "/bin/kill"
+        } else {
+            "kill"
+        };
+        match Command::new(kill_bin)
+            .env("LC_ALL", "C")
+            .arg("-0")
+            .arg(pid.to_string())
+            .output()
+        {
             Ok(output) if output.status.success() => true,
             Ok(output) => {
                 let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
@@ -342,8 +417,8 @@ impl InstanceLock {
         // além das tentativas, falha fechada (como o EEXIST do Senda).
         let _takeover = TakeoverGuard::acquire(&takeover_path, options)?;
 
-        // Senda trata erro de leitura como PID 0 => recusa recuperação.
-        let content = fs::read_to_string(&lock_path).unwrap_or_default();
+        // Senda trata erro de leitura (ou symlink/FIFO/excesso) como PID 0 => recusa recuperação.
+        let content = read_lock_content_with_retry(&lock_path).unwrap_or_default();
         let holder_pid = parse_pid(&content).ok_or(SecurityError::InstanceLockUnverifiable)?;
         if process_is_alive(holder_pid) {
             return Err(SecurityError::InstanceLocked { holder_pid });
@@ -363,7 +438,7 @@ impl InstanceLock {
                 active: true,
             }),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                let content = fs::read_to_string(&lock_path).unwrap_or_default();
+                let content = read_lock_content_with_retry(&lock_path).unwrap_or_default();
                 match parse_pid(&content) {
                     Some(holder_pid) if process_is_alive(holder_pid) => {
                         Err(SecurityError::InstanceLocked { holder_pid })
@@ -428,7 +503,7 @@ impl InstanceLock {
                 return Ok(false);
             }
         }
-        let content = match fs::read_to_string(&self.lock_path) {
+        let content = match read_lock_content_limited(&self.lock_path) {
             Ok(content) => content,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 self.active = false;

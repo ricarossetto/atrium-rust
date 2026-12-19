@@ -310,8 +310,15 @@ fn print_check(label: &str, check: Check) -> bool {
 }
 
 fn check_data_directory(path: &Path) -> Check {
-    match std::fs::metadata(path) {
+    let normalized = atrium_security::lexical_absolute_path(path);
+    match std::fs::symlink_metadata(&normalized) {
         Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Check::Fail(
+                    "é um link simbólico (recusado por segurança para evitar bypass de trava)"
+                        .to_string(),
+                );
+            }
             if !metadata.is_dir() {
                 return Check::Fail("existe, mas não é um diretório".to_string());
             }
@@ -319,12 +326,15 @@ fn check_data_directory(path: &Path) -> Check {
                 .duration_since(UNIX_EPOCH)
                 .map(|duration| duration.as_nanos())
                 .unwrap_or(0);
-            let probe = path.join(format!(".atrium-doctor-{}-{nonce}", std::process::id()));
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&probe)
+            let probe = normalized.join(format!(".atrium-doctor-{}-{nonce}", std::process::id()));
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
             {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            match options.open(&probe) {
                 Ok(_) => {
                     let _ = std::fs::remove_file(&probe);
                     Check::Ok("existe e é gravável".to_string())
@@ -333,7 +343,7 @@ fn check_data_directory(path: &Path) -> Check {
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(parent) = path.parent() {
+            if let Some(parent) = normalized.parent() {
                 if !parent.as_os_str().is_empty() && parent.exists() && !parent.is_dir() {
                     return Check::Fail(
                         "caminho pai não é um diretório; não será possível criá-lo".to_string(),
@@ -398,6 +408,17 @@ fn run_doctor() -> ExitCode {
     );
     println!("[ok] Schema de estado: {SCHEMA_VERSION}");
     let mut failures = 0usize;
+    let journal_dir = config
+        .data_dir
+        .join("recovery")
+        .join(key::KEY_ROTATE_JOURNAL_DIR_NAME);
+    if journal_dir.exists() {
+        println!(
+            "[falha] Rotação de chave interrompida detectada em {}: conclua a recuperação antes de iniciar o servidor.",
+            journal_dir.display()
+        );
+        failures += 1;
+    }
     match config.encryption_key() {
         Ok(key) => {
             println!("[ok] Chave de criptografia: configurada (32 bytes)");
@@ -508,6 +529,9 @@ fn run_state_inspect(args: StateInspectArgs) -> ExitCode {
     let data_dir = args
         .data_dir
         .unwrap_or_else(atrium_server::default_data_dir);
+    if let Err(code) = common::reject_data_dir_symlink(&data_dir) {
+        return code;
+    }
     let key = match encryption_key_from_env() {
         Ok(key) => key,
         Err(error) => {
@@ -597,6 +621,9 @@ fn run_state_migrate(args: StateMigrateArgs) -> ExitCode {
     let data_dir = args
         .data_dir
         .unwrap_or_else(atrium_server::default_data_dir);
+    if let Err(code) = common::reject_data_dir_symlink(&data_dir) {
+        return code;
+    }
     let key = match load_encryption_key("executar o boot/migração do estado") {
         Ok(key) => key,
         Err(code) => return code,
@@ -653,6 +680,9 @@ fn run_backup_create(args: BackupCreateArgs) -> ExitCode {
     let data_dir = args
         .data_dir
         .unwrap_or_else(atrium_server::default_data_dir);
+    if let Err(code) = common::reject_data_dir_symlink(&data_dir) {
+        return code;
+    }
     let key = match load_encryption_key("criar backup") {
         Ok(key) => key,
         Err(code) => return code,
@@ -686,6 +716,9 @@ fn run_backup_list(args: BackupListArgs) -> ExitCode {
     let data_dir = args
         .data_dir
         .unwrap_or_else(atrium_server::default_data_dir);
+    if let Err(code) = common::reject_data_dir_symlink(&data_dir) {
+        return code;
+    }
     match ops::list_backup_files(&data_dir) {
         Ok(backups) => {
             println!("Diretório de dados: {}", data_dir.display());
@@ -709,6 +742,9 @@ fn run_backup_restore(args: BackupRestoreArgs) -> ExitCode {
     let data_dir = args
         .data_dir
         .unwrap_or_else(atrium_server::default_data_dir);
+    if let Err(code) = common::reject_data_dir_symlink(&data_dir) {
+        return code;
+    }
     let key = match load_encryption_key("restaurar backup") {
         Ok(key) => key,
         Err(code) => return code,
@@ -770,6 +806,9 @@ async fn run_serve(args: ServeArgs) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Err(code) = common::reject_data_dir_symlink(&config.data_dir) {
+        return code;
+    }
     match atrium_server::serve(config).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) if error.is_addr_in_use() => {

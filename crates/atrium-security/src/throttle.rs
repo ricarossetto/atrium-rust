@@ -16,15 +16,17 @@
 //! `{ count, resetAt, blockedUntil, strikes }` por chave, e o bloqueio
 //! sobrevive ao reinício (a hidratação ocorre antes do primeiro save).
 
-use crate::encoding::hex_lower;
 use crate::error::{Result, SecurityError};
-use crate::tokens::random_bytes;
+use crate::fs_hardening::{read_bytes_limited_no_symlink, write_private_atomic};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
+use std::net::IpAddr;
 use std::path::Path;
+
+/// Teto máximo de tamanho para leitura/gravação de `security.json` (4 MiB).
+const MAX_SECURITY_FILE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Janela de contagem das tentativas: 15 minutos.
 pub const LOGIN_WINDOW_MS: u64 = 15 * 60 * 1000;
@@ -186,6 +188,11 @@ impl LoginAttempts {
             }
             attempts.records.insert(key.clone(), record);
         }
+        let before_prune = attempts.records.len();
+        attempts.prune(now_ms);
+        if attempts.records.len() != before_prune {
+            changed = true;
+        }
         (attempts, changed)
     }
 
@@ -209,6 +216,11 @@ impl LoginAttempts {
             }
             attempts.records.insert(key.clone(), record);
         }
+        let before_prune = attempts.records.len();
+        attempts.prune(now_ms);
+        if attempts.records.len() != before_prune {
+            changed = true;
+        }
         (attempts, changed)
     }
 
@@ -225,22 +237,27 @@ impl LoginAttempts {
         Ok(())
     }
 
-    /// Remove entradas vencidas e aplica o teto sem evictar entradas ainda
-    /// bloqueadas ou dentro da janela (como `pruneLoginAttempts`).
+    /// Remove entradas vencidas e aplica o teto [`LOGIN_ATTEMPT_MAX_ENTRIES`]
+    /// sem nunca evictar entradas com bloqueio ativo (`blocked_until > now_ms`).
+    /// Entre entradas não bloqueadas, evicta primeiro baldes não-`address:` e
+    /// com menor `reset_at` (mais próximos de expirar).
     pub fn prune(&mut self, now_ms: u64) {
         self.records
             .retain(|_, attempt| !(now_ms >= attempt.reset_at && attempt.blocked_until <= now_ms));
         if self.records.len() > LOGIN_ATTEMPT_MAX_ENTRIES {
-            let removable: Vec<String> = self
+            let excess = self.records.len() - LOGIN_ATTEMPT_MAX_ENTRIES;
+            let mut candidates: Vec<(bool, u64, String)> = self
                 .records
                 .iter()
-                .filter(|(_, attempt)| {
-                    attempt.blocked_until <= now_ms && attempt.reset_at <= now_ms
-                })
-                .map(|(key, _)| key.clone())
-                .take(self.records.len() - LOGIN_ATTEMPT_MAX_ENTRIES)
+                .filter(|(_, attempt)| attempt.blocked_until <= now_ms)
+                .map(|(key, attempt)| (key.starts_with("address:"), attempt.reset_at, key.clone()))
                 .collect();
-            for key in removable {
+            candidates.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            for (_, _, key) in candidates.into_iter().take(excess) {
                 self.records.remove(&key);
             }
         }
@@ -284,29 +301,38 @@ impl LoginAttempts {
 
     /// Registra uma falha na chave, com bloqueio progressivo e contagem do
     /// balde conforme o prefixo (`registerLoginAttempt`).
+    ///
+    /// Invariantes:
+    /// - Nunca limpa `blocked_until` enquanto o bloqueio estiver ativo.
+    /// - Ao ativar bloqueio, estende `reset_at = blocked_until + window_ms` para
+    ///   que `strikes` sobreviva por uma janela pós-desbloqueio, garantindo o
+    ///   escalonamento progressivo (`15m → 30m → 60m`) em reincidência.
     pub fn register_login_attempt(&mut self, key: &str, now_ms: u64) {
         let spec = login_bucket_spec(key);
         let current = self.records.get(key).copied();
-        let within_window = current
-            .is_some_and(|attempt| now_ms < attempt.reset_at && attempt.blocked_until <= now_ms);
-        let previous_strikes = current.map(|attempt| attempt.strikes).unwrap_or(0);
-        let mut attempt = if within_window {
-            current.unwrap_or_default()
-        } else {
-            LimitRecord {
+        let mut attempt = match current {
+            // Bloqueio ainda ativo: preserva `blocked_until` e `strikes` intactos
+            // (nunca sobrescreve `blocked_until` com 0).
+            Some(existing) if existing.blocked_until > now_ms => existing,
+            // Dentro da janela ativa (inclusive janela pós-desbloqueio preservando strikes).
+            Some(existing) if now_ms < existing.reset_at => existing,
+            // Janela expirada ou primeira falha: reinicia contagem mantendo strikes se ainda
+            // houver registro recente.
+            _ => LimitRecord {
                 count: 0,
                 reset_at: now_ms.saturating_add(spec.window_ms),
                 blocked_until: 0,
-                strikes: previous_strikes,
-            }
+                strikes: 0,
+            },
         };
         attempt.count = attempt.count.saturating_add(1);
         if attempt.count >= spec.max_failures {
             let max_factor = (spec.max_block_ms / spec.base_block_ms).max(1);
             let exponent = attempt.strikes.min(8) as u32;
             let factor = (1u64 << exponent).min(max_factor);
-            attempt.blocked_until =
-                now_ms.saturating_add(spec.base_block_ms.saturating_mul(factor));
+            let candidate_block = now_ms.saturating_add(spec.base_block_ms.saturating_mul(factor));
+            attempt.blocked_until = attempt.blocked_until.max(candidate_block);
+            attempt.reset_at = attempt.blocked_until.saturating_add(spec.window_ms);
             attempt.strikes = attempt.strikes.saturating_add(1);
             attempt.count = 0;
         }
@@ -376,15 +402,24 @@ pub fn normalized_username(username: &str) -> String {
     username.trim().to_lowercase()
 }
 
-/// Chave de endereço de origem: vazio/nulo vira `unknown`.
+/// Chave de endereço de origem: vazio/nulo vira `unknown`; endereços IPv4/IPv6
+/// válidos são normalizados via `std::net::IpAddr` em minúsculas (evitando
+/// fragmentação de baldes por caixa/zeros em IPv6).
 ///
 /// O valor esperado é sempre o endereço do socket (`peer_addr`), nunca um
 /// cabeçalho HTTP de proxy.
 pub fn remote_address_key(remote_address: Option<&str>) -> String {
-    match remote_address {
-        Some(address) if !address.is_empty() => address.to_owned(),
-        _ => "unknown".to_owned(),
+    let Some(raw) = remote_address else {
+        return "unknown".to_owned();
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "unknown".to_owned();
     }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return ip.to_string().to_lowercase();
+    }
+    trimmed.to_lowercase()
 }
 
 /// Chaves das três barreiras do login (`attempt`, `account`, `address`).
@@ -414,7 +449,7 @@ pub fn login_keys(remote_address: Option<&str>, username: &str) -> LoginKeys {
 pub fn reauth_key(remote_address: Option<&str>, username: &str) -> String {
     format!(
         "reauth:{}:{}",
-        remote_address_key(remote_address).to_lowercase(),
+        remote_address_key(remote_address),
         normalized_username(username)
     )
 }
@@ -424,31 +459,35 @@ pub fn setup_key(remote_address: Option<&str>) -> String {
     format!("setup:{}", remote_address_key(remote_address))
 }
 
-/// Chave de MFA (`mfa:<usuário>:<endereço minúsculo>`).
+/// Chave de MFA (`mfa:<usuário normalizado>:<endereço normalizado>`).
 pub fn mfa_key(username: &str, remote_address: Option<&str>) -> String {
     format!(
-        "mfa:{username}:{}",
-        remote_address_key(remote_address).to_lowercase()
+        "mfa:{}:{}",
+        normalized_username(username),
+        remote_address_key(remote_address)
     )
 }
 
-/// Chave de factory reset (`factoryReset:<usuário>:<endereço minúsculo>`).
+/// Chave de factory reset (`factoryReset:<usuário normalizado>:<endereço normalizado>`).
 pub fn factory_reset_key(username: &str, remote_address: Option<&str>) -> String {
     format!(
-        "factoryReset:{username}:{}",
-        remote_address_key(remote_address).to_lowercase()
+        "factoryReset:{}:{}",
+        normalized_username(username),
+        remote_address_key(remote_address)
     )
 }
 
-/// Chave de troca de senha (`passwordChange:<usuário>:<endereço minúsculo>`).
+/// Chave de troca de senha (`passwordChange:<usuário normalizado>:<endereço normalizado>`).
 pub fn password_change_key(username: &str, remote_address: Option<&str>) -> String {
     format!(
-        "passwordChange:{username}:{}",
-        remote_address_key(remote_address).to_lowercase()
+        "passwordChange:{}:{}",
+        normalized_username(username),
+        remote_address_key(remote_address)
     )
 }
 
-/// Lê `security.json`, hidrata `loginAttempts` e poda entradas vencidas.
+/// Lê `security.json` sem seguir symlinks/FIFOs e com teto de tamanho, hidrata
+/// `loginAttempts` e poda entradas vencidas.
 ///
 /// Arquivo ausente devolve mapa vazio; JSON inválido vira erro tipado para não
 /// sobrescrever silenciosamente um arquivo corrompido.
@@ -456,14 +495,16 @@ pub fn load_login_attempts_from_security_file(
     path: &Path,
     now_ms: u64,
 ) -> Result<(LoginAttempts, bool)> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
+    let bytes = match read_bytes_limited_no_symlink(path, MAX_SECURITY_FILE_BYTES) {
+        Ok(bytes) => bytes,
         Err(error) if error.kind() == ErrorKind::NotFound => {
             return Ok((LoginAttempts::new(), false))
         }
         Err(error) => return Err(SecurityError::SecurityIo(error.to_string())),
     };
-    let state: Value = serde_json::from_str(&text)
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| SecurityError::InvalidInput("Arquivo security.json inválido.".into()))?;
+    let state: Value = serde_json::from_str(text)
         .map_err(|_| SecurityError::InvalidInput("Arquivo security.json inválido.".into()))?;
     if !state.is_object() {
         return Err(SecurityError::InvalidInput(
@@ -474,17 +515,10 @@ pub fn load_login_attempts_from_security_file(
 }
 
 /// Atualiza apenas `loginAttempts` em `security.json` de forma atômica
-/// (temporário 0600 no mesmo diretório + rename, preservando semanticamente
-/// os demais campos).
-///
-/// Limitações explícitas: o objeto inteiro é re-serializado em JSON indentado
-/// (`serde_json::to_vec_pretty`), então ordem de chaves/formatação pode mudar
-/// em relação ao arquivo original; o `fsync` do arquivo é feito e, no Unix, o
-/// `fsync` do diretório é best-effort; escritas concorrentes de outros campos
-/// processos não são serializadas aqui — o servidor/`atrium-storage` deve
-/// manter uma fila/lock de arquivo em volta da leitura-modificação-gravação.
+/// (temporário 0600 no mesmo diretório + rename com retry, preservando
+/// semanticamente os demais campos).
 pub fn save_login_attempts_to_security_file(path: &Path, attempts: &LoginAttempts) -> Result<()> {
-    let mut state = match fs::read(path) {
+    let mut state = match read_bytes_limited_no_symlink(path, MAX_SECURITY_FILE_BYTES) {
         Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
             .map_err(|_| SecurityError::InvalidInput("Arquivo security.json inválido.".into()))?,
         Err(error) if error.kind() == ErrorKind::NotFound => Value::Object(Default::default()),
@@ -498,56 +532,18 @@ pub fn save_login_attempts_to_security_file(path: &Path, attempts: &LoginAttempt
     attempts.write_to_security_state(&mut state)?;
     let bytes = serde_json::to_vec_pretty(&state)
         .map_err(|_| SecurityError::InvalidInput("Estado não pôde ser serializado.".into()))?;
+    if bytes.len() > MAX_SECURITY_FILE_BYTES {
+        return Err(SecurityError::InvalidInput(
+            "Arquivo security.json excede o limite máximo de tamanho.".into(),
+        ));
+    }
     write_private_atomic(path, &bytes)
-}
-
-fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .map_err(|error| SecurityError::SecurityIo(error.to_string()))?;
-        }
-    }
-    let suffix = hex_lower(&random_bytes(6));
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| SecurityError::SecurityIo("Caminho de arquivo inválido.".into()))?;
-    let temporary = path.with_file_name(format!("{file_name}.tmp-{suffix}"));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let result = (|| -> std::io::Result<()> {
-        let mut file = options.open(&temporary)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temporary, path)
-    })();
-    if let Err(error) = result {
-        let _ = fs::remove_file(&temporary);
-        return Err(SecurityError::SecurityIo(error.to_string()));
-    }
-    // Durabilidade do rename (best-effort; alguns sistemas de arquivos não
-    // permitem fsync no diretório).
-    #[cfg(unix)]
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            if let Ok(directory) = OpenOptions::new().read(true).open(parent) {
-                let _ = directory.sync_all();
-            }
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use tempfile::tempdir;
 
     #[test]
@@ -628,9 +624,15 @@ mod tests {
             Some(1)
         );
         assert!(attempts.is_blocked(key, now + 4000 + 900_000 - 1));
-        // Fim exato do bloqueio: liberado e a entrada vencida é podada.
+        // Fim exato do bloqueio: liberado para novas tentativas, mantendo strikes
+        // vivos por uma janela pós-desbloqueio; só após `blocked_until + window_ms`
+        // a entrada vencida é podada.
         assert!(attempts
             .assert_allowed_keys(&[key], now + 4000 + 900_000)
+            .is_ok());
+        assert_eq!(attempts.get(key).unwrap().strikes, 1);
+        assert!(attempts
+            .assert_allowed_keys(&[key], now + 4000 + 900_000 + LOGIN_WINDOW_MS)
             .is_ok());
         assert!(attempts.is_empty());
     }
@@ -839,9 +841,11 @@ mod tests {
             .collect();
         assert_eq!(names, vec!["security.json".to_owned()]);
 
-        // Depois de expirar totalmente, a hidratação descarta e sinaliza mudança.
+        // Depois de expirar totalmente (bloqueio + janela pós-desbloqueio), a
+        // hidratação descarta e sinaliza mudança.
         let (expired, changed) =
-            load_login_attempts_from_security_file(&file, now + 900_000 + 1).unwrap();
+            load_login_attempts_from_security_file(&file, now + 900_000 + LOGIN_WINDOW_MS + 1)
+                .unwrap();
         assert!(expired.is_empty());
         assert!(changed);
         // Arquivo ausente => mapa vazio; arquivo inválido => erro tipado.

@@ -937,6 +937,9 @@ fn run_verify_totp(args: CredentialsVerifyTotpArgs) -> ExitCode {
 
 fn run_diagnose(args: DiagnoseArgs) -> ExitCode {
     let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    if let Err(code) = reject_data_dir_symlink(&data_dir) {
+        return code;
+    }
     let key = match encryption_key_from_env() {
         Ok(key) => key,
         Err(error) => {

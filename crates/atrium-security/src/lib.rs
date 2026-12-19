@@ -46,6 +46,7 @@ pub mod crypto;
 mod domain_token;
 pub mod encoding;
 pub mod error;
+mod fs_hardening;
 pub mod instance_lock;
 pub mod judicial_credentials;
 pub mod mfa;
@@ -74,12 +75,14 @@ pub use account::{
 };
 
 pub use crypto::{
-    create_encrypted_backup, decrypt_bytes, decrypt_document_bytes, decrypt_encrypted_backup,
-    decrypt_json, decrypt_text, encrypt_bytes, encrypt_document_bytes, encrypt_json, encrypt_text,
-    encrypt_with_nonce, is_legacy_tenant_revision, validate_senda_compatible_json, AesGcmPayload,
-    BackupMetadata, EncryptedBackup, EncryptionKey, LegacyTenantStateEnvelope, StateEnvelope,
-    VersionedEnvelope, ENCRYPTED_BACKUP_FORMAT, ENVELOPE_ALGORITHM, LEGACY_TENANT_REVISION_BYTES,
-    MAX_SAFE_JS_INTEGER,
+    create_encrypted_backup, decrypt_bytes, decrypt_bytes_with_aad, decrypt_bytes_zeroizing,
+    decrypt_document_bytes, decrypt_encrypted_backup, decrypt_json, decrypt_text,
+    decrypt_text_zeroizing, encrypt_bytes, encrypt_bytes_with_aad, encrypt_document_bytes,
+    encrypt_json, encrypt_text, encrypt_with_nonce, encrypt_with_nonce_and_aad,
+    is_legacy_tenant_revision, validate_senda_compatible_json, AesGcmPayload, BackupMetadata,
+    EncryptedBackup, EncryptionKey, LegacyTenantStateEnvelope, StateEnvelope, VersionedEnvelope,
+    ENCRYPTED_BACKUP_FORMAT, ENCRYPTED_BACKUP_FORMAT_V1, ENCRYPTED_BACKUP_FORMAT_V2,
+    ENVELOPE_ALGORITHM, LEGACY_TENANT_REVISION_BYTES, MAX_SAFE_JS_INTEGER,
 };
 pub use encoding::{
     base32_decode, base32_encode, base64_decode, base64_encode, base64url_decode, base64url_encode,
@@ -143,8 +146,9 @@ pub use session::{
     normalize_user_agent, retain_trusted_devices, session_cookie_header, sign_setup_token,
     sign_setup_token_with_env_secret, trusted_device_cookie_header, verify_setup_token,
     CreatedSession, NewSession, Session, SessionStore, SetupTokenPayload, TrustedDevice,
-    LEGACY_SESSION_COOKIE_NAME, SESSION_COOKIE_NAME, SESSION_IDLE_MS, SESSION_MAX_AGE_MS,
-    STEP_UP_TTL_MS, TRUSTED_DEVICES_MAX, TRUSTED_DEVICE_COOKIE_NAME, TRUSTED_DEVICE_MAX_AGE_MS,
+    LEGACY_SESSION_COOKIE_NAME, MAX_SETUP_TOKEN_BYTES, SESSION_COOKIE_NAME, SESSION_IDLE_MS,
+    SESSION_MAX_AGE_MS, STEP_UP_TTL_MS, TRUSTED_DEVICES_MAX, TRUSTED_DEVICE_COOKIE_NAME,
+    TRUSTED_DEVICE_MAX_AGE_MS,
 };
 pub use session_snapshot::{
     open_sessions_snapshot, open_sessions_snapshot_bytes, seal_sessions_snapshot,

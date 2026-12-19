@@ -40,7 +40,8 @@ use crate::workspace::{
 use atrium_core::state::validate_state;
 use atrium_core::CoreError;
 use atrium_security::{
-    create_encrypted_backup, random_bytes, BackupMetadata, EncryptedBackup, ENCRYPTED_BACKUP_FORMAT,
+    create_encrypted_backup, random_bytes, BackupMetadata, EncryptedBackup,
+    ENCRYPTED_BACKUP_FORMAT, ENCRYPTED_BACKUP_FORMAT_V1,
 };
 use serde_json::Value;
 use std::fs;
@@ -374,7 +375,7 @@ impl StateStore {
         let value: Value = serde_json::from_str(&text)
             .map_err(|_| StorageError::backup("Formato de arquivo de backup inválido."))?;
         if let Some(format) = value.get("format").and_then(Value::as_str) {
-            if format == ENCRYPTED_BACKUP_FORMAT {
+            if format == ENCRYPTED_BACKUP_FORMAT || format == ENCRYPTED_BACKUP_FORMAT_V1 {
                 let payload = EncryptedBackup::parse_json(&text)
                     .map_err(StorageError::from_backup_security)?;
                 return self.restore_backup_payload(&payload, actor);

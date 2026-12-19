@@ -3,7 +3,7 @@
 //! segredo é aceito em argumentos posicionais ou ecoado em stdout/stderr/logs.
 
 use std::fs::{self, File};
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::Path;
 #[cfg(unix)]
 use std::process::Command;
@@ -265,14 +265,21 @@ pub(crate) fn read_secret_env(var_name: &str, field: &str) -> Result<SecretStrin
 #[cfg(unix)]
 struct EchoGuard {
     active: bool,
+    stty_bin: &'static str,
 }
 
 #[cfg(unix)]
 impl EchoGuard {
     fn disable_echo() -> Self {
-        let status = Command::new("stty").arg("-echo").status();
+        let stty_bin = if Path::new("/bin/stty").is_file() {
+            "/bin/stty"
+        } else {
+            "stty"
+        };
+        let status = Command::new(stty_bin).arg("-echo").status();
         Self {
             active: status.is_ok_and(|exit| exit.success()),
+            stty_bin,
         }
     }
 }
@@ -281,7 +288,7 @@ impl EchoGuard {
 impl Drop for EchoGuard {
     fn drop(&mut self) {
         if self.active {
-            let _ = Command::new("stty").arg("echo").status();
+            let _ = Command::new(self.stty_bin).arg("echo").status();
         }
     }
 }
@@ -293,30 +300,35 @@ pub(crate) fn read_secret_stdin_limited(
     let stdin = io::stdin();
     let is_tty = stdin.is_terminal();
     if is_tty {
-        let mut stderr = io::stderr();
-        let _ = write!(stderr, "{prompt}");
-        let _ = stderr.flush();
-        #[cfg(unix)]
-        let _guard = EchoGuard::disable_echo();
-        let mut line = String::new();
-        let read_result = stdin.read_line(&mut line);
-        let _ = writeln!(stderr);
-        let wrapped = SecretString::new(line);
-        read_result.map_err(|_| "Falha ao ler segredo da entrada padrão.".to_string())?;
-        if wrapped.expose_secret().len() as u64 > max_bytes {
-            return Err("Conteúdo recebido pela entrada padrão excede o limite.".to_string());
-        }
-        let mut raw = wrapped.expose_secret().as_bytes().to_vec();
-        while raw
-            .last()
-            .is_some_and(|byte| matches!(*byte, b'\r' | b'\n'))
+        #[cfg(not(unix))]
         {
-            if let Some(last) = raw.last_mut() {
-                *last = 0;
-            }
-            raw.pop();
+            let _ = (prompt, max_bytes);
+            return Err(
+                "Leitura interativa de segredo em TTY no Windows não oculta eco com segurança; \
+                 use --*-file, --*-env ou redirecione via stdin (pipe)."
+                    .to_string(),
+            );
         }
-        bytes_to_trimmed_secret_string(raw, "entrada padrão")
+        #[cfg(unix)]
+        {
+            let mut stderr = io::stderr();
+            let _ = write!(stderr, "{prompt}");
+            let _ = stderr.flush();
+            let _guard = EchoGuard::disable_echo();
+            let mut raw = Vec::new();
+            let mut locked = stdin.lock().take(max_bytes.saturating_add(1));
+            let read_result = locked.read_until(b'\n', &mut raw);
+            let _ = writeln!(stderr);
+            if read_result.is_err() {
+                let _wipe = SecretBytes::new(raw);
+                return Err("Falha ao ler segredo da entrada padrão.".to_string());
+            }
+            if raw.len() as u64 > max_bytes {
+                let _wipe = SecretBytes::new(raw);
+                return Err("Conteúdo recebido pela entrada padrão excede o limite.".to_string());
+            }
+            bytes_to_trimmed_secret_string(raw, "entrada padrão")
+        }
     } else {
         let mut raw = Vec::new();
         let mut limited = stdin.take(max_bytes.saturating_add(1));
