@@ -111,12 +111,23 @@ fn find_free_port() -> Option<u16> {
 const OUTPUT_TAIL_LINES: usize = 40;
 type OutputTail = Arc<Mutex<VecDeque<String>>>;
 
+#[derive(Debug)]
+enum LogOpenError {
+    /// Caminho é link simbólico, arquivo não regular ou foi trocado na abertura.
+    UnsafeTarget,
+    /// Erro transitório de E/S ou corrida de criação.
+    Io,
+}
+
 fn rotate_log_if_needed(paths: &DesktopPaths) {
     let path = paths.server_log_path();
-    let too_big = fs::metadata(&path)
-        .map(|metadata| metadata.len() > MAX_LOG_BYTES)
-        .unwrap_or(false);
-    if !too_big {
+    let Ok(metadata) = fs::symlink_metadata(&path) else {
+        return;
+    };
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+        return;
+    }
+    if metadata.len() <= MAX_LOG_BYTES {
         return;
     }
     let rotated = paths.logs_dir.join("server.log.1");
@@ -124,34 +135,75 @@ fn rotate_log_if_needed(paths: &DesktopPaths) {
     let _ = fs::rename(&path, &rotated);
 }
 
-fn try_open_log(paths: &DesktopPaths) -> Option<fs::File> {
-    let _ = runtime_env::ensure_private_dir(&paths.logs_dir);
-    rotate_log_if_needed(paths);
-    let log_path = paths.server_log_path();
+fn open_private_append_log(log_path: &Path) -> Result<fs::File, LogOpenError> {
+    let pre_meta = match fs::symlink_metadata(log_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(LogOpenError::UnsafeTarget);
+            }
+            Some(meta)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return Err(LogOpenError::Io),
+    };
     let mut options = OpenOptions::new();
-    options.create(true).append(true);
+    if pre_meta.is_none() {
+        options.write(true).create_new(true);
+    } else {
+        options.append(true);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
+        #[cfg(all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+        ))]
+        options.custom_flags(0o400_000);
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        options.custom_flags(0o100_000);
+        #[cfg(target_os = "macos")]
+        options.custom_flags(0x0100);
     }
-    let file = options.open(&log_path).ok()?;
+    let file = options.open(log_path).map_err(|_| LogOpenError::Io)?;
+    let opened_meta = file.metadata().map_err(|_| LogOpenError::Io)?;
+    if !opened_meta.file_type().is_file() {
+        return Err(LogOpenError::UnsafeTarget);
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&log_path, fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if let Some(meta) = pre_meta {
+            if meta.dev() != opened_meta.dev() || meta.ino() != opened_meta.ino() {
+                return Err(LogOpenError::UnsafeTarget);
+            }
+        }
+        let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
     }
-    Some(file)
+    #[cfg(not(unix))]
+    let _ = pre_meta;
+    Ok(file)
+}
+
+fn try_open_log(paths: &DesktopPaths) -> Option<fs::File> {
+    let _ = runtime_env::ensure_private_dir(&paths.logs_dir);
+    rotate_log_if_needed(paths);
+    open_private_append_log(&paths.server_log_path()).ok()
 }
 
 /// Abre o `server.log` com novas tentativas curtas (arquivo preso por antivírus
-/// ou por outro processo no Windows).
+/// ou por outro processo no Windows). Rejeição por symlink/arquivo não regular
+/// interrompe imediatamente.
 fn open_log_with_retry(paths: &DesktopPaths) -> Option<fs::File> {
     for attempt in 0..5u64 {
-        if let Some(file) = try_open_log(paths) {
-            return Some(file);
+        let _ = runtime_env::ensure_private_dir(&paths.logs_dir);
+        rotate_log_if_needed(paths);
+        match open_private_append_log(&paths.server_log_path()) {
+            Ok(file) => return Some(file),
+            Err(LogOpenError::UnsafeTarget) => return None,
+            Err(LogOpenError::Io) => thread::sleep(Duration::from_millis(50 * (attempt + 1))),
         }
-        thread::sleep(Duration::from_millis(50 * (attempt + 1)));
     }
     None
 }
@@ -206,12 +258,10 @@ fn http_health_ok(port: u16, token: &str) -> bool {
 fn append_log_line(
     paths: &DesktopPaths,
     label: &str,
-    line: &str,
+    safe_line: &str,
     tail: &OutputTail,
-    redactor: &SecretRedactor,
     file: &mut Option<fs::File>,
 ) {
-    let safe_line = redactor.redact(line);
     if file.is_none() {
         *file = try_open_log(paths);
     }
@@ -237,75 +287,101 @@ fn append_log_line(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn flush_log_buffer(
     paths: &DesktopPaths,
     pending: &mut Vec<u8>,
     truncated: bool,
+    max_line_bytes: usize,
     label: &'static str,
     tail: &OutputTail,
     redactor: &SecretRedactor,
     file: &mut Option<fs::File>,
 ) {
     let text = String::from_utf8_lossy(pending);
-    let mut line = text.trim_end_matches('\r').to_string();
-    if truncated {
-        line.push_str("…[linha truncada]");
-    }
-    append_log_line(paths, label, &line, tail, redactor, file);
+    let line = if truncated {
+        let mut safe = redactor.redact_prefix(&text, max_line_bytes);
+        safe.push_str("…[linha truncada]");
+        safe
+    } else {
+        redactor.redact(text.trim_end_matches('\r'))
+    };
+    append_log_line(paths, label, &line, tail, file);
     pending.clear();
 }
 
+fn drain_reader_to_log<R: Read>(
+    paths: &DesktopPaths,
+    mut reader: R,
+    label: &'static str,
+    tail: &OutputTail,
+    redactor: &SecretRedactor,
+    max_line_bytes: usize,
+) {
+    let mut file = open_log_with_retry(paths);
+    let overlap = redactor
+        .max_secret_len()
+        .saturating_sub(1)
+        .min(max_line_bytes);
+    let capture_limit = max_line_bytes.saturating_add(overlap);
+    let mut chunk = [0u8; 2048];
+    let mut pending: Vec<u8> = Vec::with_capacity(512);
+    let mut truncated = false;
+    loop {
+        let read = match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => read,
+        };
+        for &byte in &chunk[..read] {
+            if byte == b'\n' {
+                flush_log_buffer(
+                    paths,
+                    &mut pending,
+                    truncated,
+                    max_line_bytes,
+                    label,
+                    tail,
+                    redactor,
+                    &mut file,
+                );
+                truncated = false;
+            } else if pending.len() < max_line_bytes {
+                pending.push(byte);
+            } else {
+                truncated = true;
+                if pending.len() < capture_limit {
+                    pending.push(byte);
+                }
+            }
+        }
+    }
+    if !pending.is_empty() || truncated {
+        flush_log_buffer(
+            paths,
+            &mut pending,
+            truncated,
+            max_line_bytes,
+            label,
+            tail,
+            redactor,
+            &mut file,
+        );
+    }
+}
+
 /// Copia a saída do servidor para o `server.log` e guarda as últimas linhas para
-/// a tela de erro, aplicando redação defensiva de chaves/tokens. A leitura é
-/// limitada por linha (`MAX_LOG_LINE_BYTES`) e nunca para por falta de arquivo:
-/// pipe cheio travaria o servidor.
+/// a tela de erro, aplicando redação defensiva de chaves/tokens com janela de
+/// sobreposição na fronteira de `MAX_LOG_LINE_BYTES`. A leitura nunca para por
+/// falta de arquivo: pipe cheio travaria o servidor.
 fn drain_to_log<R: Read + Send + 'static>(
     paths: DesktopPaths,
-    mut reader: R,
+    reader: R,
     label: &'static str,
     tail: OutputTail,
     redactor: Arc<SecretRedactor>,
 ) {
     thread::spawn(move || {
-        let mut file = open_log_with_retry(&paths);
-        let mut chunk = [0u8; 2048];
-        let mut pending: Vec<u8> = Vec::with_capacity(512);
-        let mut truncated = false;
-        loop {
-            let read = match reader.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(read) => read,
-            };
-            for &byte in &chunk[..read] {
-                if byte == b'\n' {
-                    flush_log_buffer(
-                        &paths,
-                        &mut pending,
-                        truncated,
-                        label,
-                        &tail,
-                        &redactor,
-                        &mut file,
-                    );
-                    truncated = false;
-                } else if pending.len() < MAX_LOG_LINE_BYTES {
-                    pending.push(byte);
-                } else {
-                    truncated = true;
-                }
-            }
-        }
-        if !pending.is_empty() || truncated {
-            flush_log_buffer(
-                &paths,
-                &mut pending,
-                truncated,
-                label,
-                &tail,
-                &redactor,
-                &mut file,
-            );
-        }
+        drain_reader_to_log(&paths, reader, label, &tail, &redactor, MAX_LOG_LINE_BYTES);
     });
 }
 
@@ -541,10 +617,22 @@ fn run_boot(app: &tauri::AppHandle, generation: u64) {
         Ok(env) => env,
         Err(error) => return finish_failed(app, generation, Failure::Spawn(error.to_string())),
     };
+    let file_note = if runtime_env.created_file {
+        format!("novo arquivo {}; ", runtime_env.runtime_env_path.display())
+    } else if runtime_env.encryption_key_source == runtime_env::SecretSource::RuntimeFile
+        || runtime_env.session_secret_source == runtime_env::SecretSource::RuntimeFile
+    {
+        format!("arquivo {}; ", runtime_env.runtime_env_path.display())
+    } else {
+        format!(
+            "sem leitura/gravação de {}; ",
+            runtime_env.runtime_env_path.display()
+        )
+    };
     shell_log(
         &paths,
         &format!(
-            "Ambiente de chaves pronto (ATRIUM_ENCRYPTION_KEY: {}; ATRIUM_SESSION_SECRET: {}).",
+            "Ambiente de chaves pronto ({file_note}ATRIUM_ENCRYPTION_KEY: {}; ATRIUM_SESSION_SECRET: {}).",
             runtime_env.encryption_key_source.label(),
             runtime_env.session_secret_source.label()
         ),
@@ -934,5 +1022,202 @@ pub fn run() {
             eprintln!("Falha ao montar o aplicativo ATRIUM: {error}");
             std::process::exit(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl TempDirGuard {
+        fn new(label: &str) -> Self {
+            let seq = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "atrium-desktop-lib-test-{}-{}-{seq}",
+                std::process::id(),
+                label
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).expect("cria diretório temporário");
+            Self { path }
+        }
+
+        fn paths(&self) -> DesktopPaths {
+            DesktopPaths {
+                config_root: self.path.clone(),
+                data_dir: self.path.join("data"),
+                logs_dir: self.path.join("logs"),
+                server_record_path: self.path.join("server.pid"),
+                runtime_env_path: self.path.join("data").join("runtime.env"),
+            }
+        }
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn open_private_append_log_rejects_symlinks_and_tightens_mode() {
+        let temp = TempDirGuard::new("log-symlink");
+        let paths = temp.paths();
+        runtime_env::ensure_private_dir(&paths.logs_dir).unwrap();
+        let log_path = paths.server_log_path();
+
+        // Cria arquivo regular novo com 0600 e aperta permissão frouxa via fchmod.
+        {
+            let mut file = open_private_append_log(&log_path).expect("cria server.log");
+            writeln!(file, "ok").unwrap();
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let initial_mode = fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(initial_mode, 0o600);
+            fs::set_permissions(&log_path, fs::Permissions::from_mode(0o644)).unwrap();
+            let _file = open_private_append_log(&log_path).expect("reabre server.log");
+            let tightened_mode = fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(tightened_mode, 0o600);
+        }
+
+        // Diretório no lugar de server.log é rejeitado.
+        let _ = fs::remove_file(&log_path);
+        fs::create_dir(&log_path).unwrap();
+        assert!(matches!(
+            open_private_append_log(&log_path),
+            Err(LogOpenError::UnsafeTarget)
+        ));
+        fs::remove_dir(&log_path).unwrap();
+
+        #[cfg(unix)]
+        {
+            let target = temp.path.join("alvo.log");
+            fs::write(&target, b"conteudo-protegido").unwrap();
+            std::os::unix::fs::symlink(&target, &log_path).unwrap();
+            assert!(matches!(
+                open_private_append_log(&log_path),
+                Err(LogOpenError::UnsafeTarget)
+            ));
+            assert!(open_log_with_retry(&paths).is_none());
+            assert_eq!(fs::read(&target).unwrap(), b"conteudo-protegido");
+
+            // Symlink quebrado também é rejeitado sem criar o destino.
+            let _ = fs::remove_file(&log_path);
+            let dangling = temp.path.join("nao-deve-nascer.log");
+            std::os::unix::fs::symlink(&dangling, &log_path).unwrap();
+            assert!(matches!(
+                open_private_append_log(&log_path),
+                Err(LogOpenError::UnsafeTarget)
+            ));
+            assert!(!dangling.exists());
+
+            // rotate_log_if_needed ignora symlink mesmo se o alvo exceder MAX_LOG_BYTES.
+            let _ = fs::remove_file(&log_path);
+            let big_target = temp.path.join("grande.log");
+            let big_file = fs::File::create(&big_target).unwrap();
+            big_file.set_len(MAX_LOG_BYTES + 16).unwrap();
+            std::os::unix::fs::symlink(&big_target, &log_path).unwrap();
+            rotate_log_if_needed(&paths);
+            assert!(fs::symlink_metadata(&log_path)
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert!(!paths.logs_dir.join("server.log.1").exists());
+        }
+    }
+
+    #[test]
+    fn drain_reader_to_log_redacts_secrets_across_max_line_boundary() {
+        let temp = TempDirGuard::new("drain-overlap");
+        let paths = temp.paths();
+        let key =
+            runtime_env::validate_encryption_key("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8")
+                .unwrap();
+        let session = runtime_env::validate_session_secret(&runtime_env::base64url_encode_no_pad(
+            &[0x5au8; runtime_env::SESSION_SECRET_GENERATED_BYTES],
+        ))
+        .unwrap();
+        let boot_token = runtime_env::generate_boot_token().unwrap();
+        let redactor = SecretRedactor::new(&[&key, &session, &boot_token]);
+
+        let line1 = format!("{}{}resto-da-linha", "a".repeat(4080), key.expose());
+        let line2 = format!("{}{}final", "b".repeat(4095), session.expose());
+        let line3 = format!(
+            "{}{}{}",
+            "c".repeat(4070),
+            key.expose(),
+            boot_token.expose()
+        );
+        let exact_line = "d".repeat(MAX_LOG_LINE_BYTES);
+        let input = format!("{line1}\n{line2}\n{line3}\n{exact_line}\n");
+
+        let tail: OutputTail = Arc::default();
+        drain_reader_to_log(
+            &paths,
+            Cursor::new(input.into_bytes()),
+            "out",
+            &tail,
+            &redactor,
+            MAX_LOG_LINE_BYTES,
+        );
+
+        let log_text = fs::read_to_string(paths.server_log_path()).expect("lê server.log");
+        let tail_lines = snapshot(&tail);
+        assert_eq!(tail_lines.len(), 4);
+
+        for secret in [key.expose(), session.expose(), boot_token.expose()] {
+            let prefix = &secret[..8];
+            assert!(!log_text.contains(secret), "segredo vazou em server.log");
+            assert!(!log_text.contains(prefix), "prefixo vazou em server.log");
+            for line in &tail_lines {
+                assert!(!line.contains(secret), "segredo vazou em output_tail");
+                assert!(!line.contains(prefix), "prefixo vazou em output_tail");
+            }
+        }
+        assert!(tail_lines[0].contains("[redigido]"));
+        assert!(tail_lines[0].ends_with("…[linha truncada]"));
+        assert!(tail_lines[1].contains("[redigido]"));
+        assert!(tail_lines[1].ends_with("…[linha truncada]"));
+        assert!(tail_lines[2].contains("[redigido]"));
+        assert!(tail_lines[2].ends_with("…[linha truncada]"));
+        assert_eq!(tail_lines[3], format!("[out] {exact_line}"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drain_reader_to_log_keeps_tail_without_writing_to_symlink_target() {
+        let temp = TempDirGuard::new("drain-symlink");
+        let paths = temp.paths();
+        runtime_env::ensure_private_dir(&paths.logs_dir).unwrap();
+        let target = temp.path.join("externo.log");
+        fs::write(&target, b"original").unwrap();
+        std::os::unix::fs::symlink(&target, paths.server_log_path()).unwrap();
+
+        let token = runtime_env::generate_boot_token().unwrap();
+        let redactor = SecretRedactor::new(&[&token]);
+        let tail: OutputTail = Arc::default();
+        let input = format!("linha com {}\n", token.expose());
+        drain_reader_to_log(
+            &paths,
+            Cursor::new(input.into_bytes()),
+            "err",
+            &tail,
+            &redactor,
+            MAX_LOG_LINE_BYTES,
+        );
+
+        assert_eq!(fs::read(&target).unwrap(), b"original");
+        let lines = snapshot(&tail);
+        assert_eq!(lines, vec!["[err] linha com [redigido]".to_string()]);
     }
 }

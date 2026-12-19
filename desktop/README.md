@@ -93,19 +93,24 @@ Antes de subir o `atrium-server`, `runtime_env::bootstrap_runtime_env` resolve:
 
 Comportamento de segurança (fail-closed):
 
-- Quando ausentes no ambiente e sem `runtime.env` existente, o shell grava
-  `<data_dir>/runtime.env` de forma atômica (temporário exclusivo `0600` no
-  mesmo diretório → `write_all` → `sync_all` → `rename` → `fsync` do diretório
-  pai; remove o temporário em qualquer erro).
-- Se já existirem `app-state.json` ou `security.json` em `<data_dir>` sem
-  `runtime.env` e sem `ATRIUM_ENCRYPTION_KEY` no ambiente, o shell **recusa**
-  gerar uma nova chave para não perder acesso nem colocar o estado em
+- Quando ausentes no ambiente e sem `runtime.env` existente, o shell cria
+  `<data_dir>/runtime.env` de forma atômica e exclusiva (temporário `0600` no
+  mesmo diretório → `write_all` → `sync_all` → `hard_link` exclusivo, com
+  fallback `create_new` em sistemas de arquivos sem hard link → `fsync` do
+  diretório pai; remove o temporário em qualquer erro). Se outro processo
+  criar `runtime.env` em paralelo entre a checagem e a gravação, o shell não
+  sobrescreve o arquivo e o relê com as mesmas validações fail-closed.
+- Se já existirem `app-state.json`, `security.json`, `runtime.json`,
+  `sessions.enc.json`, `workspaces/`, `backups/` ou `documents/` em `<data_dir>`
+  sem `runtime.env` e sem `ATRIUM_ENCRYPTION_KEY` no ambiente, o shell
+  **recusa** gerar uma nova chave para não perder acesso nem colocar o estado em
   quarentena.
 - Releituras seguintes reutilizam `runtime.env` de forma idempotente,
   recusando links simbólicos, arquivos não regulares, tamanho acima de 64 KiB,
   linhas malformadas, chaves duplicadas, entradas desconhecidas, valores
   curtos/corrompidos ou `ATRIUM_BOOT_TOKEN` salvo em arquivo. Permissões
-  frouxas em Unix são restringidas para `0600`.
+  frouxas em Unix são restringidas para `0600` diretamente no descritor aberto
+  (`file.set_permissions`).
 - Overrides explícitos válidos no ambiente do processo pai têm precedência e
   não são gravados em disco; overrides inválidos falham fechado sem ecoar o
   valor.
@@ -189,7 +194,8 @@ sincronizar para `desktop/ui-dist/`:
 
 ```bash
 rustup target add wasm32-unknown-unknown
-desktop/scripts/build-ui.sh
+desktop/scripts/build-ui.sh              # recompila via build-wasm.sh (se trunk/wasm-bindgen no PATH) e sincroniza
+desktop/scripts/build-ui.sh --sync-only  # apenas sincroniza crates/atrium-ui/dist já gerado
 ```
 
 Em desenvolvimento, o shell desktop detecta `desktop/ui-dist` (ou
@@ -198,6 +204,7 @@ Em desenvolvimento, o shell desktop detecta `desktop/ui-dist` (ou
 mantendo `desktop/www` em `frontendDist`:
 
 ```bash
+cd desktop/src-tauri
 cargo tauri build --config '{"bundle":{"resources":{"../resources/bin":"bin","../ui-dist":"ui-dist"}}}'
 ```
 
@@ -287,9 +294,12 @@ por identidade `dev`+`ino`).
 - **Dados/logs**: `config_root`, `logs/` e `data/` em `0700` no Unix;
   `runtime.env`, `server.log`, `server.pid` e `startup-error.log` em `0600`
   (gravação atômica para `runtime.env`, `server.pid` e `startup-error.log`).
-  `server.log` rotaciona para `server.log.1` ao passar de 2 MiB; linhas
-  truncadas em 4096 bytes e redigidas pelo `SecretRedactor`. Resposta de
-  `/api/health` limitada a 4096 bytes.
+  `server.log` rejeita links simbólicos e arquivos não regulares (com
+  `O_NOFOLLOW` onde aplicável, checagem `dev`+`ino` e `file.set_permissions` no
+  descritor aberto), rotaciona para `server.log.1` ao passar de 2 MiB; linhas
+  truncadas em 4096 bytes e redigidas pelo `SecretRedactor` com janela de
+  sobreposição para não vazar prefixos de segredo cortados na fronteira.
+  Resposta de `/api/health` limitada a 4096 bytes.
 
 ## Diferenças em relação ao desktop do Atrium-Senda
 
@@ -319,7 +329,10 @@ bash -n desktop/scripts/*.sh
 cargo metadata --manifest-path desktop/src-tauri/Cargo.toml --no-deps --offline
 bash scripts/check-hygiene.sh
 
-# Módulo puro sem dependências externas (executa testes reais):
+# Módulos puros sem dependências externas (executa testes reais):
+# Observação: o atalho isolado de `runtime_env.rs` abaixo aplica-se a hosts
+# Unix sem GTK. No Windows, `runtime_env.rs` usa `crate::process_guard::fill_os_random`
+# e precisa ser testado via `cargo test --manifest-path desktop/src-tauri/Cargo.toml`.
 rustc --edition 2021 --test desktop/src-tauri/src/runtime_env.rs -o /tmp/test_runtime_env && /tmp/test_runtime_env
 rustc --edition 2021 --test desktop/src-tauri/src/process_guard.rs -o /tmp/test_process_guard && /tmp/test_process_guard
 ```
@@ -356,4 +369,4 @@ cargo test --manifest-path desktop/src-tauri/Cargo.toml
   `runtime.env`, `secrets.env`, chaves, certificados, PFX ou dados reais.
 - Ícones e tela local foram herdados do `Atrium-Senda` (mesmo projeto ATRIUM,
   FSL-1.1-ALv2); ver `desktop/NOTICE.md`.
-- Sem push automático; commits locais na branch `feat/desktop-keys`.
+- Sem push automático; trabalho em branch local.
