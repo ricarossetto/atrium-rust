@@ -98,6 +98,106 @@ fn fsync_parent_best_effort(target: &Path) {
     let _ = target;
 }
 
+/// Lê os bytes de um arquivo regular limitado a `max_bytes`, recusando
+/// symlinks e evitando crescimento por TOCTOU durante a leitura.
+pub fn read_bytes_limited_no_symlink(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>> {
+    use std::io::Read as _;
+
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(StorageError::io("inspecionar arquivo", error)),
+    };
+    if metadata.file_type().is_symlink() {
+        return Err(StorageError::InvalidWorkspacePath(
+            "Link simbólico recusado por segurança.".to_string(),
+        ));
+    }
+    if !metadata.is_file() {
+        return Err(StorageError::InvalidWorkspacePath(
+            "Caminho esperado deve ser arquivo regular.".to_string(),
+        ));
+    }
+    if metadata.len() > max_bytes as u64 {
+        return Err(StorageError::PayloadTooLarge {
+            limit_bytes: max_bytes,
+        });
+    }
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(StorageError::io("abrir arquivo", error)),
+    };
+    let open_metadata = file
+        .metadata()
+        .map_err(|error| StorageError::io("inspecionar descritor de arquivo", error))?;
+    if !open_metadata.is_file() {
+        return Err(StorageError::InvalidWorkspacePath(
+            "Caminho esperado deve ser arquivo regular.".to_string(),
+        ));
+    }
+    if open_metadata.len() > max_bytes as u64 {
+        return Err(StorageError::PayloadTooLarge {
+            limit_bytes: max_bytes,
+        });
+    }
+    let limit_u64 = max_bytes as u64;
+    let initial_cap = usize::try_from(open_metadata.len()).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(initial_cap.min(max_bytes).min(64 * 1024));
+    file.take(limit_u64.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| StorageError::io("ler arquivo", error))?;
+    if bytes.len() > max_bytes {
+        return Err(StorageError::PayloadTooLarge {
+            limit_bytes: max_bytes,
+        });
+    }
+    Ok(Some(bytes))
+}
+
+/// Cria/garante um diretório com permissão privada (0700 no Unix), recusando
+/// caso o caminho final já exista como link simbólico.
+pub fn ensure_private_dir_no_symlink(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(StorageError::InvalidWorkspacePath(
+                "Diretório simbólico recusado por segurança.".to_string(),
+            ));
+        }
+        Ok(metadata) if !metadata.is_dir() => {
+            return Err(StorageError::InvalidWorkspacePath(
+                "Caminho esperado deve ser diretório.".to_string(),
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(StorageError::io("inspecionar diretório", error)),
+    }
+    ensure_private_dir(path)
+}
+
+/// Remove um arquivo regular recusando links simbólicos. Retorna `true` se
+/// existia e foi removido.
+pub fn remove_file_no_symlink(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            Err(StorageError::InvalidWorkspacePath(
+                "Link simbólico recusado por segurança.".to_string(),
+            ))
+        }
+        Ok(metadata) if !metadata.is_file() => Err(StorageError::InvalidWorkspacePath(
+            "Caminho esperado deve ser arquivo regular.".to_string(),
+        )),
+        Ok(_) => match fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(StorageError::io("remover arquivo", error)),
+        },
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(StorageError::io("inspecionar arquivo", error)),
+    }
+}
+
 /// Escreve bytes de forma atômica: temporário 0600 no mesmo diretório,
 /// `sync_all`, rename com tentativas curtas e `fsync` do diretório (Unix,
 /// best-effort). Em qualquer falha o temporário é removido.

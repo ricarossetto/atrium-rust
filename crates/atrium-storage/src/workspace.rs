@@ -44,6 +44,14 @@ pub const MIGRATIONS_DIR_NAME: &str = "migrations";
 pub const PRE_MIGRATION_DIR_NAME: &str = "pre-migration";
 /// Subdiretório de arquivos preservados em quarentena.
 pub const RECOVERY_DIR_NAME: &str = "recovery";
+/// Nome do arquivo da fila durável de coletores judiciais cifrada.
+pub const COLLECTOR_QUEUE_FILE_NAME: &str = "collector-queue.enc.json";
+/// Nome do arquivo de comunicações judiciais cifradas.
+pub const COMMUNICATIONS_FILE_NAME: &str = "communications.enc.json";
+/// Nome do diretório de documentos cifrados fora do estado.
+pub const DOCUMENTS_DIR_NAME: &str = "documents";
+/// Nome do índice cifrado de metadados de documentos.
+pub const DOCUMENTS_INDEX_FILE_NAME: &str = "documents-index.enc.json";
 /// Subdiretório de workspaces adicionais.
 pub const WORKSPACES_DIR_NAME: &str = "workspaces";
 
@@ -117,6 +125,45 @@ impl WorkspacePaths {
         })
     }
 
+    /// Resolve o diretório de um workspace registrado (incluindo slugs
+    /// `ws-<slug>` e `ws-default`), aplicando validação estrita ASCII
+    /// `[a-z0-9_-]` e confinamento lexical e anti-symlink dentro de
+    /// `<data_directory>/workspaces/<workspace_id>` (exceto `ws-default`, que
+    /// permanece na raiz `<data_directory>`).
+    pub fn for_workspace(data_directory: impl AsRef<Path>, workspace_id: &str) -> Result<Self> {
+        let root = lexical_absolute_path(data_directory.as_ref());
+        let id = crate::workspace_registry::validate_registry_workspace_id(workspace_id)?;
+        if id == DEFAULT_WORKSPACE_ID {
+            return Ok(Self {
+                data_directory: root.clone(),
+                workspace_id: id,
+                workspace_directory: root,
+            });
+        }
+        let workspaces_root = root.join(WORKSPACES_DIR_NAME);
+        let target = workspaces_root.join(&id);
+        let boundary_ok = target
+            .strip_prefix(&workspaces_root)
+            .map(|relative| {
+                let mut components = relative.components();
+                matches!(
+                    components.next(),
+                    Some(std::path::Component::Normal(name)) if name == std::ffi::OsStr::new(&id)
+                ) && components.next().is_none()
+            })
+            .unwrap_or(false);
+        if !boundary_ok {
+            return Err(StorageError::InvalidWorkspacePath(id));
+        }
+        ensure_not_symlink_dir_if_exists(&workspaces_root, &id)?;
+        ensure_not_symlink_dir_if_exists(&target, &id)?;
+        Ok(Self {
+            data_directory: root,
+            workspace_id: id,
+            workspace_directory: target,
+        })
+    }
+
     /// Conveniência para o workspace padrão (`ws-default`).
     pub fn default_workspace(data_directory: impl AsRef<Path>) -> Result<Self> {
         Self::resolve(data_directory, DEFAULT_WORKSPACE_ID)
@@ -174,7 +221,22 @@ impl WorkspacePaths {
 
     /// Diretório `documents/` (documentos cifrados fora do estado).
     pub fn documents_dir(&self) -> PathBuf {
-        self.workspace_directory.join("documents")
+        self.workspace_directory.join(DOCUMENTS_DIR_NAME)
+    }
+
+    /// Arquivo `documents/documents-index.enc.json` (índice cifrado de metadados).
+    pub fn documents_index_file(&self) -> PathBuf {
+        self.documents_dir().join(DOCUMENTS_INDEX_FILE_NAME)
+    }
+
+    /// Arquivo `collector-queue.enc.json` (fila e janelas de coleta cifradas).
+    pub fn collector_queue_file(&self) -> PathBuf {
+        self.workspace_directory.join(COLLECTOR_QUEUE_FILE_NAME)
+    }
+
+    /// Arquivo `communications.enc.json` (comunicações judiciais cifradas).
+    pub fn communications_file(&self) -> PathBuf {
+        self.workspace_directory.join(COMMUNICATIONS_FILE_NAME)
     }
 
     /// Diretório `feedback/` (feedback beta cifrado).
@@ -182,12 +244,26 @@ impl WorkspacePaths {
         self.workspace_directory.join("feedback")
     }
 
-    /// Garante o diretório do workspace com permissão privada (0700 no Unix).
+    /// Garante o diretório do workspace com permissão privada (0700 no Unix),
+    /// recusando links simbólicos em workspaces adicionais.
     pub fn ensure_workspace_dir(&self) -> Result<()> {
         if !self.is_default() {
-            crate::atomic::ensure_private_dir(&self.data_directory.join(WORKSPACES_DIR_NAME))?;
+            crate::atomic::ensure_private_dir_no_symlink(
+                &self.data_directory.join(WORKSPACES_DIR_NAME),
+            )?;
+            crate::atomic::ensure_private_dir_no_symlink(&self.workspace_directory)?;
+            return Ok(());
         }
         crate::atomic::ensure_private_dir(&self.workspace_directory)
+    }
+
+    /// Garante `documents/` com permissão privada (0700 no Unix), recusando
+    /// links simbólicos.
+    pub fn ensure_documents_dir(&self) -> Result<PathBuf> {
+        self.ensure_workspace_dir()?;
+        let dir = self.documents_dir();
+        crate::atomic::ensure_private_dir_no_symlink(&dir)?;
+        Ok(dir)
     }
 
     /// Garante `backups/` com permissão privada.
@@ -213,6 +289,21 @@ impl WorkspacePaths {
         let dir = self.recovery_dir();
         crate::atomic::ensure_private_dir(&dir)?;
         Ok(dir)
+    }
+}
+
+/// Valida um nome simples de arquivo (sem separadores nem travessia).
+fn ensure_not_symlink_dir_if_exists(path: &Path, workspace_id: &str) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            Err(StorageError::InvalidWorkspacePath(workspace_id.to_string()))
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(StorageError::io(
+            "inspecionar diretório do workspace",
+            error,
+        )),
     }
 }
 
