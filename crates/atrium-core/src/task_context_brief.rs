@@ -7,10 +7,13 @@
 //!
 //! Defesa em profundidade para segredo de justiça: se **qualquer** dos três
 //! registros recebidos (`publication`, `process` ou `task`) sinalizar segredo
-//! de justiça via [`extra_is_secret`], os três são copiados e mascarados com
-//! [`mask_secret_value`] antes da formatação, garantindo que partes, títulos,
-//! assuntos, andamentos, vara e histórico nunca sejam expostos sem máscara
-//! (substituídos por [`SEGREDO_PLACEHOLDER`]).
+//! de justiça via [`extra_is_secret`] ou `nivelSigilo > 0` na raiz do objeto,
+//! os três são copiados e mascarados com [`mask_secret_value`] **e** recebem
+//! mascaramento explícito na própria camada de formatação (sem depender de
+//! `is_safe_metadata_key` nem do tipo JSON). Assim, partes, títulos, eventos,
+//! assuntos, vara/`court`, andamentos, datas de andamento e histórico nunca
+//! são expostos sem máscara (substituídos por [`SEGREDO_PLACEHOLDER`] ou
+//! omitidos).
 //!
 //! Os chamadores devem fornecer apenas registros já autorizados/projetados
 //! para o principal solicitante.
@@ -61,9 +64,13 @@ fn truncate_chars(value: &str, max_chars: usize) -> String {
 }
 
 fn is_secret_value(value: Option<&Value>) -> bool {
-    value
-        .and_then(Value::as_object)
-        .is_some_and(extra_is_secret)
+    value.and_then(Value::as_object).is_some_and(|map| {
+        extra_is_secret(map)
+            || map
+                .get("nivelSigilo")
+                .and_then(Value::as_f64)
+                .is_some_and(|n| n > 0.0)
+    })
 }
 
 fn mask_if_needed(value: Option<&Value>, is_secret: bool) -> Option<Value> {
@@ -136,7 +143,11 @@ pub fn build_task_context_lines(
         };
         let quando_raw = first_text(publicacao, &["publishedAt", "disponibilizadoEm"]);
         let quando = format_date_br(&quando_raw);
-        let titulo = truncate_chars(&titulo_publicacao, TASK_CONTEXT_TITLE_LIMIT);
+        let titulo = if is_case_secret {
+            SEGREDO_PLACEHOLDER.to_string()
+        } else {
+            truncate_chars(&titulo_publicacao, TASK_CONTEXT_TITLE_LIMIT)
+        };
         if !quando.is_empty() {
             linhas.push(format!("Publicação: {titulo} · {origem}, {quando}"));
         } else {
@@ -163,15 +174,13 @@ pub fn build_task_context_lines(
         };
         let cliente = if cliente_raw.is_empty() {
             "cliente não vinculado"
+        } else if is_case_secret {
+            SEGREDO_PLACEHOLDER
         } else {
             cliente_raw.as_str()
         };
         let vara_raw = first_text(processo, &["courtUnit", "court"]);
-        let show_vara = !vara_raw.is_empty()
-            && !(is_case_secret
-                && vara_raw == SEGREDO_PLACEHOLDER
-                && cliente == SEGREDO_PLACEHOLDER);
-        if show_vara {
+        if !is_case_secret && !vara_raw.is_empty() {
             linhas.push(format!("Processo: {numero} · {cliente} · {vara_raw}"));
         } else {
             linhas.push(format!("Processo: {numero} · {cliente}"));
@@ -214,22 +223,24 @@ pub fn build_task_context_lines(
         }
     };
     if !andamento.is_empty() {
-        let quando_raw = {
-            let from_proc = first_text(processo, &["lastMovementAt"]);
-            if from_proc.is_empty() {
-                first_text(first_movement, &["date"])
-            } else {
-                from_proc
-            }
-        };
-        let quando_andamento = format_date_br(&quando_raw);
-        let resumo = truncate_chars(&andamento, TASK_CONTEXT_MOVEMENT_LIMIT);
-        let show_quando = !quando_andamento.is_empty()
-            && !(is_case_secret && quando_andamento == SEGREDO_PLACEHOLDER);
-        if show_quando {
-            linhas.push(format!("Andamento: {resumo} · {quando_andamento}"));
+        if is_case_secret {
+            linhas.push(format!("Andamento: {SEGREDO_PLACEHOLDER}"));
         } else {
-            linhas.push(format!("Andamento: {resumo}"));
+            let quando_raw = {
+                let from_proc = first_text(processo, &["lastMovementAt"]);
+                if from_proc.is_empty() {
+                    first_text(first_movement, &["date"])
+                } else {
+                    from_proc
+                }
+            };
+            let quando_andamento = format_date_br(&quando_raw);
+            let resumo = truncate_chars(&andamento, TASK_CONTEXT_MOVEMENT_LIMIT);
+            if !quando_andamento.is_empty() {
+                linhas.push(format!("Andamento: {resumo} · {quando_andamento}"));
+            } else {
+                linhas.push(format!("Andamento: {resumo}"));
+            }
         }
     }
 
@@ -239,13 +250,16 @@ pub fn build_task_context_lines(
         .and_then(|items| items.last());
     let action = first_text(ultimo_ato, &["action"]);
     if !action.is_empty() {
-        let actor = first_text(ultimo_ato, &["actor"]);
-        let acao = truncate_chars(&action, TASK_CONTEXT_HISTORY_LIMIT);
-        let show_actor = !actor.is_empty() && !(is_case_secret && actor == SEGREDO_PLACEHOLDER);
-        if show_actor {
-            linhas.push(format!("Histórico: {acao} · {actor}"));
+        if is_case_secret {
+            linhas.push(format!("Histórico: {SEGREDO_PLACEHOLDER}"));
         } else {
-            linhas.push(format!("Histórico: {acao}"));
+            let actor = first_text(ultimo_ato, &["actor"]);
+            let acao = truncate_chars(&action, TASK_CONTEXT_HISTORY_LIMIT);
+            if !actor.is_empty() {
+                linhas.push(format!("Histórico: {acao} · {actor}"));
+            } else {
+                linhas.push(format!("Histórico: {acao}"));
+            }
         }
     }
 

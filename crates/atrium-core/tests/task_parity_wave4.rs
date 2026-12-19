@@ -1283,3 +1283,589 @@ fn projection_hardens_legacy_publications_read_and_write() {
         Err(ProjectionError::InvalidState(_))
     ));
 }
+
+// ---------------------------------------------------------------------------
+// 5. Regressões REV-CORE-WAVE4 (B-1, B-2, I-1, I-2, I-3, S-1, S-2, S-3)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rev_b1_task_context_brief_masks_event_court_movement_date_root_nivel_sigilo_and_numbers() {
+    // Fallback em `event` com `title` vazio/espacos sob `segredoJustica: true`.
+    let pub_event = json!({
+        "title": "   ",
+        "event": "Audiencia Violencia Domestica — Maria Secreta",
+        "source": "eproc",
+        "publishedAt": "2026-10-10",
+        "segredoJustica": true
+    });
+    let proc_court = json!({
+        "number": CNJ,
+        "client": "Maria Secreta",
+        "court": "2a Vara de Familia e Violencia Domestica",
+        "movements": [{
+            "text": "Andamento sensível",
+            "date": "11/10/2026 — Audiencia Maria Secreta"
+        }]
+    });
+    let task_hist = json!({
+        "history": [{ "action": 555666, "actor": 777888 }]
+    });
+    let lines = build_task_context_lines(Some(&pub_event), Some(&proc_court), Some(&task_hist), 5);
+    assert_eq!(
+        lines[0],
+        format!("Publicação: {SEGREDO_PLACEHOLDER} · eproc, 10/10/2026")
+    );
+    assert_eq!(lines[1], format!("Processo: {CNJ} · {SEGREDO_PLACEHOLDER}"));
+    assert_eq!(lines[2], format!("Andamento: {SEGREDO_PLACEHOLDER}"));
+    assert_eq!(lines[3], format!("Histórico: {SEGREDO_PLACEHOLDER}"));
+    let joined = lines.join("\n");
+    for leaked in [
+        "Maria Secreta",
+        "Audiencia Violencia Domestica",
+        "2a Vara de Familia",
+        "11/10/2026",
+        "Andamento sensível",
+        "555666",
+        "777888",
+    ] {
+        assert!(!joined.contains(leaked), "vazou '{leaked}': {joined}");
+    }
+
+    // `nivelSigilo > 0` na raiz dispara mascaramento completo.
+    let proc_top_nivel = json!({
+        "number": CNJ,
+        "client": "Maria Secreta TopNivel",
+        "courtUnit": "Vara Sigilosa TopNivel",
+        "lastMovement": "Segredo TopNivel",
+        "lastMovementAt": "2026-10-12",
+        "nivelSigilo": 1
+    });
+    let lines_nivel = build_task_context_lines(None, Some(&proc_top_nivel), None, 5);
+    assert_eq!(
+        lines_nivel,
+        vec![
+            format!("Processo: {CNJ} · {SEGREDO_PLACEHOLDER}"),
+            format!("Andamento: {SEGREDO_PLACEHOLDER}"),
+        ]
+    );
+
+    // Campos sensíveis numéricos (`Value::Number`) sob sigilo não vazam dígitos.
+    let pub_num = json!({ "title": 987654321, "source": "eproc", "segredoJustica": true });
+    let proc_num = json!({ "number": CNJ, "client": 12345678900i64, "court": "Vara Secreta" });
+    let lines_num = build_task_context_lines(Some(&pub_num), Some(&proc_num), None, 5);
+    assert_eq!(
+        lines_num,
+        vec![
+            format!("Publicação: {SEGREDO_PLACEHOLDER} · eproc"),
+            format!("Processo: {CNJ} · {SEGREDO_PLACEHOLDER}"),
+        ]
+    );
+}
+
+#[test]
+fn rev_b2_duplicate_review_strict_scope_process_terms_and_audit_stamp() {
+    // (a) Tarefa `office` vinculada a publicação `private` falha fechado no ramo (false, true).
+    let mut office_linked = source_task(
+        "t-office-linked",
+        "Ato X",
+        "2026-10-15",
+        "2026-09-25T10:00:00Z",
+        "pub-priv-alice",
+    );
+    office_linked.scope = Some("office".into());
+    let mut priv_alice = source_task(
+        "t-priv-alice",
+        "Ato X",
+        "2026-10-15",
+        "2026-09-20T10:00:00Z",
+        "pub-priv-alice-2",
+    );
+    priv_alice.scope = Some("private".into());
+    priv_alice.private_owner_user_id = Some("alice".into());
+    let pub_priv_alice: Publicacao = serde_json::from_value(json!({
+        "id": "pub-priv-alice",
+        "externalId": "pub-priv-alice",
+        "scope": "private",
+        "privateOwnerUserId": "alice"
+    }))
+    .expect("pub priv");
+    let map_pub = BTreeMap::from([("t-office-linked", &pub_priv_alice)]);
+    let resolver = |t: &Tarefa| map_pub.get(t.id.as_str()).copied();
+
+    assert!(!tasks_share_isolated_scope(
+        &office_linked,
+        Some(&pub_priv_alice),
+        &priv_alice,
+        None
+    ));
+    let conflict_tasks = [office_linked.clone(), priv_alice.clone()];
+    let pairs = plan_task_duplicate_candidate_pairs(&conflict_tasks, Some(&resolver), None, 12);
+    assert!(pairs.pairs.is_empty());
+    let auto = plan_task_auto_absorptions(
+        &conflict_tasks,
+        &[TaskDuplicateVerdict {
+            key: "t-office-linked|t-priv-alice".into(),
+            a_id: "t-office-linked".into(),
+            b_id: "t-priv-alice".into(),
+            verdict: "mesma".into(),
+            confidence: 0.99,
+            reason: "mesmo ato".into(),
+        }],
+        0.9,
+        10,
+        Some(&resolver),
+    );
+    assert!(auto.absorptions.is_empty());
+    assert_eq!(auto.kept[0].motivo, "escopo-incompativel");
+
+    let mut conflict_state: AppState = serde_json::from_value(json!({
+        "schemaVersion": CURRENT_SCHEMA_VERSION,
+        "tasks": [office_linked, priv_alice],
+        "intimations": [pub_priv_alice]
+    }))
+    .expect("state");
+    let conflict_out = apply_task_group_consolidation(
+        &mut conflict_state,
+        "t-office-linked",
+        &["t-priv-alice".into()],
+        "Atrium IA",
+        "2026-09-30T03:00:00Z",
+        ABSORB_REASON_AUTONOMOUS,
+        "automatica",
+    );
+    assert!(!conflict_out.changed);
+    assert_eq!(conflict_out.reason.as_deref(), Some("keeper-indisponivel"));
+
+    // (b) Processo privado e termo monitorado privado em state.processes/state.terms.
+    let mut t_off_proc = source_task(
+        "t-off-proc",
+        "Ato",
+        "2026-10-15",
+        "2026-09-25T10:00:00Z",
+        "p1",
+    );
+    t_off_proc.scope = Some("office".into());
+    t_off_proc.process_id = Some("proc-office".into());
+
+    let mut t_priv_proc = source_task(
+        "t-priv-proc",
+        "Ato",
+        "2026-10-15",
+        "2026-09-20T10:00:00Z",
+        "p2",
+    );
+    t_priv_proc.scope = Some("office".into());
+    t_priv_proc.process_id = Some("proc-priv-alice".into());
+
+    let mut t_priv_term = source_task(
+        "t-priv-term",
+        "Ato",
+        "2026-10-15",
+        "2026-09-20T10:00:00Z",
+        "p3",
+    );
+    t_priv_term.scope = Some("office".into());
+    t_priv_term
+        .extra
+        .insert("monitoredTermIds".into(), json!(["term-priv-alice"]));
+
+    let mut t_supp_term = source_task(
+        "t-supp-term",
+        "Ato",
+        "2026-10-15",
+        "2026-09-20T10:00:00Z",
+        "p4",
+    );
+    t_supp_term.scope = Some("office".into());
+    t_supp_term
+        .extra
+        .insert("monitoredTermIds".into(), json!(["term-supp"]));
+
+    let mut proc_state: AppState = serde_json::from_value(json!({
+        "schemaVersion": CURRENT_SCHEMA_VERSION,
+        "tasks": [t_off_proc, t_priv_proc, t_priv_term, t_supp_term],
+        "processes": [
+            { "id": "proc-office", "number": CNJ, "scope": "office" },
+            { "id": "proc-priv-alice", "number": CNJ_B, "scope": "private", "privateOwnerUserId": "alice" }
+        ],
+        "terms": [
+            { "id": "term-priv-alice", "scope": "private", "privateOwnerUserId": "alice" },
+            { "id": "term-supp", "scope": "office", "captureSuppressed": true }
+        ]
+    }))
+    .expect("state proc/terms");
+    let blocked_out = apply_task_group_consolidation(
+        &mut proc_state,
+        "t-off-proc",
+        &[
+            "t-priv-proc".into(),
+            "t-priv-term".into(),
+            "t-supp-term".into(),
+        ],
+        "Atrium IA",
+        "2026-09-30T03:00:00Z",
+        ABSORB_REASON_AUTONOMOUS,
+        "automatica",
+    );
+    assert!(!blocked_out.changed);
+    assert!(blocked_out.absorbed.is_empty());
+
+    // (c) Auditoria de consolidação privada carimba workspaceId/scope/privateOwnerUserId
+    //     e não vaza para OfficeManager de outro workspace nem do mesmo workspace.
+    let mut a1 = source_task(
+        "t-secret-alice-1",
+        "Ato",
+        "2026-10-15",
+        "2026-09-25T10:00:00Z",
+        "pa1",
+    );
+    a1.scope = Some("private".into());
+    a1.private_owner_user_id = Some("alice".into());
+    a1.extra.insert("workspaceId".into(), json!("ws-alpha"));
+    let mut a2 = source_task(
+        "t-secret-alice-2",
+        "Ato",
+        "2026-10-15",
+        "2026-09-20T10:00:00Z",
+        "pa2",
+    );
+    a2.scope = Some("private".into());
+    a2.private_owner_user_id = Some("alice".into());
+    a2.extra.insert("workspaceId".into(), json!("ws-alpha"));
+
+    let mut priv_state: AppState = serde_json::from_value(json!({
+        "schemaVersion": CURRENT_SCHEMA_VERSION,
+        "tasks": [a1, a2]
+    }))
+    .expect("priv state");
+    let priv_out = apply_task_group_consolidation(
+        &mut priv_state,
+        "t-secret-alice-1",
+        &["t-secret-alice-2".into()],
+        "Alice",
+        "2026-09-30T03:00:00Z",
+        ABSORB_REASON_AUTONOMOUS,
+        "humana",
+    );
+    assert!(priv_out.changed);
+    let audit_entry = &priv_out.audit_entries[0];
+    assert_eq!(audit_entry["workspaceId"], json!("ws-alpha"));
+    assert_eq!(audit_entry["scope"], json!("private"));
+    assert_eq!(audit_entry["privateOwnerUserId"], json!("alice"));
+
+    let mut proj_input = base_state_with_publications(None);
+    proj_input["audit"] = json!(priv_out.audit_entries);
+    let mgr_beta =
+        PrincipalContext::from_role("mgr-beta", "mgr-beta", PrincipalRole::OfficeManager)
+            .with_workspace("ws-beta");
+    let mgr_alpha =
+        PrincipalContext::from_role("mgr-alpha", "mgr-alpha", PrincipalRole::OfficeManager)
+            .with_workspace("ws-alpha");
+    assert_eq!(
+        project_state_for_principal(&proj_input, &mgr_beta)
+            .expect("proj beta")
+            .state["audit"],
+        json!([])
+    );
+    assert_eq!(
+        project_state_for_principal(&proj_input, &mgr_alpha)
+            .expect("proj alpha")
+            .state["audit"],
+        json!([])
+    );
+}
+
+#[test]
+fn rev_i1_i2_s1_duplicate_review_absorbed_non_string_cnj_secret_and_edge_cases() {
+    // I-1: absorbedInto truthy não-string bloqueia autonomia e absorção.
+    let mut abs_bool = source_task("t-abs-b", "Ato", "2026-10-15", "2026-09-25T10:00:00Z", "p1");
+    abs_bool.extra.insert("absorbedInto".into(), json!(true));
+    assert_eq!(task_autonomy_blocker(&abs_bool, None), "sem-prazo-da-fonte");
+
+    let mut abs_num = source_task("t-abs-n", "Ato", "2026-10-15", "2026-09-20T10:00:00Z", "p2");
+    abs_num.extra.insert("absorbedInto".into(), json!(1));
+    assert_eq!(task_autonomy_blocker(&abs_num, None), "sem-prazo-da-fonte");
+
+    let plain = source_task("t-plain", "Ato", "2026-10-15", "2026-09-20T10:00:00Z", "p3");
+    let abs_plan = plan_task_auto_absorptions(
+        &[abs_bool, plain.clone()],
+        &[TaskDuplicateVerdict {
+            key: "t-abs-b|t-plain".into(),
+            a_id: "t-abs-b".into(),
+            b_id: "t-plain".into(),
+            verdict: "mesma".into(),
+            confidence: 0.99,
+            reason: "mesmo".into(),
+        }],
+        0.9,
+        10,
+        None,
+    );
+    assert!(abs_plan.absorptions.is_empty());
+    assert_eq!(abs_plan.kept[0].motivo, "dono-com-curadoria");
+
+    // I-1: processos com CNJ distinto são recusados em plan_task_auto_absorptions.
+    let mut other_cnj = source_task(
+        "t-other-cnj",
+        "Ato",
+        "2026-10-15",
+        "2026-09-25T10:00:00Z",
+        "p4",
+    );
+    other_cnj.process = CNJ_B.into();
+    let diff_cnj_plan = plan_task_auto_absorptions(
+        &[plain.clone(), other_cnj],
+        &[TaskDuplicateVerdict {
+            key: "t-other-cnj|t-plain".into(),
+            a_id: "t-other-cnj".into(),
+            b_id: "t-plain".into(),
+            verdict: "mesma".into(),
+            confidence: 0.99,
+            reason: "alucinação".into(),
+        }],
+        0.9,
+        10,
+        None,
+    );
+    assert!(diff_cnj_plan.absorptions.is_empty());
+    assert_eq!(diff_cnj_plan.kept[0].motivo, "processo-distinto");
+
+    // I-2: sigilo unilateral propaga para todo o par, oculta event e bloqueia SHA-256.
+    let long_secret_text = "Fundamentos reservados da decisão judicial envolvendo menor e guarda compartilhada sigilosa. ".repeat(2);
+    let secret_pub: Publicacao = serde_json::from_value(json!({
+        "id": "sp1",
+        "event": "Guarda de Menor — Maria Secreta",
+        "fullText": long_secret_text,
+        "segredoJustica": true
+    }))
+    .expect("secret pub");
+    assert_eq!(complete_publication_text_key(Some(&secret_pub)), "");
+
+    let root_nivel_pub: Publicacao = serde_json::from_value(json!({
+        "id": "sp2",
+        "fullText": long_secret_text,
+        "nivelSigilo": 2
+    }))
+    .expect("root nivel pub");
+    assert_eq!(complete_publication_text_key(Some(&root_nivel_pub)), "");
+
+    let side_secret = source_task(
+        "sec-1",
+        "Contestação Maria Secreta",
+        "2026-10-15",
+        "2026-09-25T10:00:00Z",
+        "sp1",
+    );
+    let mut side_plain = source_task(
+        "sec-2",
+        "Defesa Maria Secreta",
+        "2026-10-15",
+        "2026-09-20T10:00:00Z",
+        "sp-plain",
+    );
+    side_plain.description = "Detalhe Maria Secreta do outro lado".into();
+    let plain_pub: Publicacao = serde_json::from_value(json!({
+        "id": "sp-plain",
+        "fullText": long_secret_text
+    }))
+    .expect("plain pub");
+    let resolver = |t: &Tarefa| match t.id.as_str() {
+        "sec-1" => Some(&secret_pub),
+        "sec-2" => Some(&plain_pub),
+        _ => None,
+    };
+    let sec_plan =
+        plan_task_duplicate_candidate_pairs(&[side_secret, side_plain], Some(&resolver), None, 12);
+    assert_eq!(sec_plan.pairs.len(), 1);
+    let pair = &sec_plan.pairs[0];
+    assert_eq!(pair.a_title, SEGREDO_PLACEHOLDER);
+    assert_eq!(pair.b_title, SEGREDO_PLACEHOLDER);
+    assert_eq!(pair.a_act_label, SEGREDO_PLACEHOLDER);
+    assert_eq!(pair.b_act_label, SEGREDO_PLACEHOLDER);
+    assert_eq!(pair.publication_fingerprint, "|");
+    assert!(!pair.text.contains("Maria Secreta"));
+    assert!(!pair.text.contains("Guarda de Menor"));
+    assert!(!pair.text.contains("Detalhe Maria Secreta"));
+
+    // S-1: IDs duplicados na entrada não emitem par reflexivo; undo recusa absorbed_id vazio.
+    let dup_a = source_task(
+        "dup-id",
+        "Ato A",
+        "2026-10-15",
+        "2026-09-25T10:00:00Z",
+        "da",
+    );
+    let dup_b = source_task(
+        "dup-id",
+        "Ato B",
+        "2026-10-15",
+        "2026-09-20T10:00:00Z",
+        "db",
+    );
+    let dup_plan = plan_task_duplicate_candidate_pairs(&[dup_a, dup_b], None, None, 12);
+    assert!(dup_plan.pairs.is_empty());
+
+    let mut empty_id_task: Tarefa = serde_json::from_value(json!({
+        "id": "",
+        "absorbedInto": "t-keeper",
+        "active": false
+    }))
+    .expect("empty id task");
+    empty_id_task.id = String::new();
+    let mut empty_state: AppState = serde_json::from_value(json!({
+        "schemaVersion": CURRENT_SCHEMA_VERSION,
+        "tasks": [empty_id_task]
+    }))
+    .expect("state");
+    assert!(
+        !undo_task_group_consolidation(&mut empty_state, "", "Ana", "2026-09-30T04:00:00Z").changed
+    );
+    assert!(
+        !undo_task_group_consolidation(&mut empty_state, "   ", "Ana", "2026-09-30T04:00:00Z")
+            .changed
+    );
+}
+
+#[test]
+fn rev_i3_task_assignees_falsy_non_string_coercion() {
+    let members = vec![
+        json!({ "id": "u-1", "displayName": false, "username": 0, "status": "active" }),
+        json!({ "id": "false", "displayName": "Falso Literal", "status": "active" }),
+        json!({ "id": "0", "displayName": "Zero Literal", "status": "active" }),
+        json!({ "id": "u-ana", "displayName": "Ana Ção", "username": "ana", "status": "active" }),
+    ];
+    assert!(match_member_by_name(&members, "false").is_none());
+    assert!(match_member_by_name(&members, "0").is_none());
+    assert!(resolve_member_id_list(&json!([false, 0]), &members, 10).is_empty());
+
+    let ana = &members[3];
+    assert!(item_visible_to_member_values(
+        Some(ana),
+        Some(&json!([false, 0])),
+        Some(&json!("Ana Ção"))
+    ));
+    assert!(resolve_task_assignees(
+        &json!({ "assigneeUserId": "u-ana", "followerUserIds": [false, 0] }),
+        &members
+    )
+    .follower_user_ids
+    .is_empty());
+}
+
+#[test]
+fn rev_s2_s3_publications_unknown_absent_and_extended_cascades() {
+    // S-2: PrincipalRole::Unknown enviando "publications": [] quando ausente é recusado (403).
+    let absent = base_state_with_publications(None);
+    let unknown = PrincipalContext::from_role("unk", "unk", PrincipalRole::Unknown);
+    let mut unk_in = absent.clone();
+    unk_in["publications"] = json!([]);
+    assert!(matches!(
+        merge_projected_write(&absent, &unk_in, &unknown, &WriteMergePolicy::default()),
+        Err(ProjectionError::UnauthorizedMutation { ref target, .. }) if target == "publications"
+    ));
+
+    // S-3: cascata em contacts, 2-hop em documents, calculations.entrada.publicationId,
+    //      monitoredTermIds privado, captureSuppressed: 1 e colisão case-insensitive em externalId.
+    let mut persisted = base_state_with_publications(Some(json!([
+        {
+            "id": "pub-priv-alice",
+            "externalId": "EXT-PRIV-001",
+            "title": "Privada Alice",
+            "scope": "private",
+            "privateOwnerUserId": "alice"
+        },
+        {
+            "id": "pub-priv-term",
+            "title": "Via termo privado",
+            "scope": "office",
+            "monitoredTermIds": ["term-priv-alice"]
+        },
+        {
+            "id": "pub-supp-num",
+            "title": "Suprimida numérica",
+            "scope": "office",
+            "captureSuppressed": 1
+        }
+    ])));
+    persisted["terms"] = json!([
+        { "id": "term-priv-alice", "scope": "private", "privateOwnerUserId": "alice" }
+    ]);
+    persisted["contacts"] = json!([
+        { "id": "c-priv-pub", "name": "Contato Priv", "publicationId": "pub-priv-alice" },
+        { "id": "c-office", "name": "Contato Office" }
+    ]);
+    persisted["documents"] = json!([
+        { "id": "d-2hop", "title": "Doc via contato oculto", "contactId": "c-priv-pub" },
+        { "id": "d-office", "title": "Doc office", "contactId": "c-office" }
+    ]);
+    persisted["calculations"] = json!([
+        {
+            "id": "calc-priv-pub",
+            "tipo": "civel",
+            "entrada": { "publicationId": "pub-priv-alice" },
+            "resultado": { "total": 100 }
+        },
+        {
+            "id": "calc-office",
+            "tipo": "civel",
+            "entrada": {},
+            "resultado": { "total": 50 }
+        }
+    ]);
+
+    let bob = principal(
+        "bob",
+        PrincipalRole::Associate,
+        &[
+            "clients.read_all",
+            "documents.read_all",
+            "processes.read_all",
+            "publications.read_all",
+        ],
+        &[],
+    );
+    let bob_proj = project_state_for_principal(&persisted, &bob).expect("bob proj");
+    let ids = |state: &Value, col: &str| -> Vec<String> {
+        state[col]
+            .as_array()
+            .expect("arr")
+            .iter()
+            .filter_map(|i| i.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect()
+    };
+    assert!(ids(&bob_proj.state, "publications").is_empty());
+    assert_eq!(ids(&bob_proj.state, "contacts"), vec!["c-office"]);
+    assert_eq!(ids(&bob_proj.state, "documents"), vec!["d-office"]);
+    assert_eq!(ids(&bob_proj.state, "calculations"), vec!["calc-office"]);
+
+    // Colisão case-insensitive em externalId -> 409 HiddenRecordCollision.
+    let mut bob_ext_collide = bob_proj.state.clone();
+    bob_ext_collide["publications"] = json!([
+        { "id": "novo-id", "externalId": "ext-priv-001", "title": "Colisão ext" }
+    ]);
+    assert!(matches!(
+        merge_projected_write(&persisted, &bob_ext_collide, &bob, &WriteMergePolicy::default()),
+        Err(ProjectionError::HiddenRecordCollision { ref collection, .. }) if collection == "publications"
+    ));
+
+    // Novo cálculo tentando vincular em `entrada.publicationId` oculto -> 403.
+    let mut bob_calc_link = bob_proj.state.clone();
+    bob_calc_link["calculations"] = json!([
+        { "id": "calc-office", "tipo": "civel", "entrada": {}, "resultado": { "total": 50 } },
+        {
+            "id": "calc-new",
+            "tipo": "civel",
+            "entrada": { "publicationId": "pub-priv-alice" },
+            "resultado": { "total": 10 }
+        }
+    ]);
+    assert!(matches!(
+        merge_projected_write(
+            &persisted,
+            &bob_calc_link,
+            &bob,
+            &WriteMergePolicy::default()
+        ),
+        Err(ProjectionError::UnauthorizedMutation { .. })
+    ));
+}

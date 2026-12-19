@@ -23,7 +23,8 @@
 use crate::calendar::parse_iso_timestamp_ms;
 use crate::entities::{Publicacao, Tarefa};
 use crate::privacy::{
-    extra_is_secret, is_private_scope, private_owner_of, publication_is_secret, SEGREDO_PLACEHOLDER,
+    extra_is_secret, is_private_scope, private_owner_of, process_for_record, publication_is_secret,
+    SEGREDO_PLACEHOLDER,
 };
 use crate::state::AppState;
 use crate::tasks::{
@@ -294,7 +295,8 @@ fn effective_scope_key(
     match (task_priv, int_priv) {
         (false, false) => Some(EffectiveScopeKey::Office(ws)),
         (true, false) => task_owner.map(|owner| EffectiveScopeKey::Private(ws, owner)),
-        (false, true) => int_owner.map(|owner| EffectiveScopeKey::Private(ws, owner)),
+        // Tarefa office vinculada a publicação privada é conflito de escopo: falha fechado.
+        (false, true) => None,
         (true, true) => match (task_owner, int_owner) {
             (Some(t_owner), Some(i_owner)) if t_owner == i_owner => {
                 Some(EffectiveScopeKey::Private(ws, t_owner))
@@ -302,6 +304,138 @@ fn effective_scope_key(
             _ => None,
         },
     }
+}
+
+fn js_truthy_opt(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
+        Some(Value::String(s)) => !s.is_empty(),
+        Some(Value::Array(_)) | Some(Value::Object(_)) => true,
+    }
+}
+
+fn scope_workspace(scope: &EffectiveScopeKey) -> &str {
+    match scope {
+        EffectiveScopeKey::Office(ws) | EffectiveScopeKey::Private(ws, _) => ws.as_str(),
+    }
+}
+
+fn with_scope_workspace(scope: EffectiveScopeKey, next_ws: String) -> EffectiveScopeKey {
+    match scope {
+        EffectiveScopeKey::Office(_) => EffectiveScopeKey::Office(next_ws),
+        EffectiveScopeKey::Private(_, owner) => EffectiveScopeKey::Private(next_ws, owner),
+    }
+}
+
+fn merge_scope_with_workspace(
+    scope: EffectiveScopeKey,
+    other_ws: &str,
+) -> Option<EffectiveScopeKey> {
+    let cur_ws = scope_workspace(&scope);
+    if !cur_ws.is_empty() && !other_ws.is_empty() && cur_ws != other_ws {
+        return None;
+    }
+    if cur_ws.is_empty() && !other_ws.is_empty() {
+        Some(with_scope_workspace(scope, other_ws.to_string()))
+    } else {
+        Some(scope)
+    }
+}
+
+fn check_monitored_terms_scope(
+    extra: &Map<String, Value>,
+    terms_by_id: &BTreeMap<String, &Map<String, Value>>,
+    mut scope: EffectiveScopeKey,
+) -> Option<EffectiveScopeKey> {
+    let Some(raw_ids) = extra.get("monitoredTermIds") else {
+        return Some(scope);
+    };
+    if raw_ids.is_null() {
+        return Some(scope);
+    }
+    let ids = raw_ids.as_array()?;
+    for raw in ids {
+        let Some(id) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(term) = terms_by_id.get(&id.to_ascii_lowercase()).copied() else {
+            continue;
+        };
+        if js_truthy_opt(term.get("captureSuppressed")) || has_malformed_scope_extra(term) {
+            return None;
+        }
+        let term_ws = extra_str(term, "workspaceId");
+        scope = merge_scope_with_workspace(scope, term_ws)?;
+        let term_scope = term.get("scope").and_then(Value::as_str);
+        let term_priv_owner = term.get("privateOwnerUserId").and_then(Value::as_str);
+        let term_owner_field = term.get("ownerUserId").and_then(Value::as_str);
+        if is_private_scope(term_scope, term_priv_owner, term_owner_field) {
+            let term_owner = private_owner_of(term_priv_owner, term_owner_field).or_else(|| {
+                let creator = extra_str(term, "createdByUserId");
+                (!creator.is_empty()).then(|| creator.to_string())
+            })?;
+            match &scope {
+                EffectiveScopeKey::Private(_, owner) if *owner == term_owner => {}
+                _ => return None,
+            }
+        }
+    }
+    Some(scope)
+}
+
+fn effective_task_scope_in_state(
+    task: &Tarefa,
+    state: &AppState,
+    terms_by_id: &BTreeMap<String, &Map<String, Value>>,
+) -> Option<EffectiveScopeKey> {
+    let intimation = find_linked_publication(task, &state.intimations);
+    let mut scope = effective_scope_key(task, intimation)?;
+
+    let process_number = if !task.process.trim().is_empty() {
+        task.process.as_str()
+    } else {
+        extra_str(&task.extra, "processNumber")
+    };
+    if let Some(proc_item) =
+        process_for_record(&state.processes, task.process_id.as_deref(), process_number)
+    {
+        if proc_item.capture_suppressed || has_malformed_scope_extra(&proc_item.extra) {
+            return None;
+        }
+        let proc_ws = proc_item
+            .workspace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| extra_str(&proc_item.extra, "workspaceId"));
+        scope = merge_scope_with_workspace(scope, proc_ws)?;
+        if is_private_scope(
+            proc_item.scope.as_deref(),
+            proc_item.private_owner_user_id.as_deref(),
+            proc_item.owner_user_id.as_deref(),
+        ) {
+            let proc_owner = private_owner_of(
+                proc_item.private_owner_user_id.as_deref(),
+                proc_item.owner_user_id.as_deref(),
+            )
+            .or_else(|| {
+                let creator = extra_str(&proc_item.extra, "createdByUserId");
+                (!creator.is_empty()).then(|| creator.to_string())
+            })?;
+            match &scope {
+                EffectiveScopeKey::Private(_, owner) if *owner == proc_owner => {}
+                _ => return None,
+            }
+        }
+    }
+
+    scope = check_monitored_terms_scope(&task.extra, terms_by_id, scope)?;
+    if let Some(pub_item) = intimation {
+        scope = check_monitored_terms_scope(&pub_item.extra, terms_by_id, scope)?;
+    }
+    Some(scope)
 }
 
 fn publication_scope_key(publication: &Publicacao) -> Option<EffectiveScopeKey> {
@@ -409,20 +543,22 @@ fn pair_key(id_a: &str, id_b: &str) -> String {
     }
 }
 
-fn side_is_secret(task: &Tarefa, intimation: Option<&Publicacao>) -> bool {
-    extra_is_secret(&task.extra) || intimation.is_some_and(publication_is_secret)
+fn value_map_has_secret(extra: &Map<String, Value>) -> bool {
+    extra_is_secret(extra)
+        || extra
+            .get("nivelSigilo")
+            .and_then(Value::as_f64)
+            .is_some_and(|n| n > 0.0)
 }
 
-fn safe_act_label(task: &Tarefa, intimation: Option<&Publicacao>, secret: bool) -> String {
+fn side_is_secret(task: &Tarefa, intimation: Option<&Publicacao>) -> bool {
+    value_map_has_secret(&task.extra)
+        || intimation.is_some_and(|p| publication_is_secret(p) || value_map_has_secret(&p.extra))
+}
+
+fn safe_act_label(task: &Tarefa, secret: bool) -> String {
     if secret {
-        let event_only = intimation.map(|p| p.event.trim()).filter(|s| !s.is_empty());
-        return match event_only {
-            Some(ev) => strip_accents_lowercase(ev)
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" "),
-            None => SEGREDO_PLACEHOLDER.to_string(),
-        };
+        return SEGREDO_PLACEHOLDER.to_string();
     }
     source_act_label(None, Some(task))
 }
@@ -508,6 +644,9 @@ pub fn complete_publication_text_key(intimation: Option<&Publicacao>) -> String 
     let Some(pub_item) = intimation else {
         return String::new();
     };
+    if publication_is_secret(pub_item) || value_map_has_secret(&pub_item.extra) {
+        return String::new();
+    }
     let value = extra_str(&pub_item.extra, "fullText");
     let char_len = value.chars().count();
     if !(80..200_000).contains(&char_len) || value.ends_with("...") || value.ends_with('…') {
@@ -529,6 +668,9 @@ pub fn complete_publication_text_key(intimation: Option<&Publicacao>) -> String 
 /// Motivo pelo qual uma tarefa nunca pode ser absorvida sozinha.
 /// Retorna string vazia (`""`) quando elegível.
 pub fn task_autonomy_blocker(task: &Tarefa, intimation: Option<&Publicacao>) -> &'static str {
+    if task_is_absorbed(task) {
+        return "sem-prazo-da-fonte";
+    }
     if !is_source_deadline_task(task, intimation) {
         return "sem-prazo-da-fonte";
     }
@@ -564,8 +706,11 @@ pub fn task_pair_keeper<'a>(
 /// ausentes), em ordem determinística.
 ///
 /// Tarefas privadas de donos distintos, privadas vs. escritório, sem dono,
-/// suprimidas ou de workspaces distintos nunca são pareadas nem interferem
-/// no limite/truncamento umas das outras.
+/// suprimidas ou de workspaces distintos nunca são pareadas. O particionamento
+/// por `(process_key, scope_key)` isola o limite [`TASKS_PER_PROCESS`] (100)
+/// por balde, mas os tetos globais de pares (`MAX_CANDIDATE_PAIRS`, `limit` e
+/// o indicador `truncated`) abrangem toda a lista recebida caso o chamador
+/// forneça tarefas não projetadas de múltiplos escopos.
 #[allow(clippy::type_complexity)]
 pub fn plan_task_duplicate_candidate_pairs<'a>(
     tasks: &'a [Tarefa],
@@ -602,6 +747,10 @@ pub fn plan_task_duplicate_candidate_pairs<'a>(
     let mut truncated = false;
 
     for ((process_key, _scope_key), mut indices) in buckets {
+        // Propaga segredo de justiça para todo o balde antes do corte de TASKS_PER_PROCESS.
+        let bucket_secret = indices
+            .iter()
+            .any(|&idx| side_is_secret(&tasks[idx], intimations_cache[idx]));
         if indices.len() > TASKS_PER_PROCESS {
             truncated = true;
         }
@@ -618,6 +767,9 @@ pub fn plan_task_duplicate_candidate_pairs<'a>(
                 let idx_b = indices[j];
                 let a = &tasks[idx_a];
                 let b = &tasks[idx_b];
+                if a.id == b.id {
+                    continue;
+                }
                 let pub_a = publication_key_of(a);
                 let pub_b = publication_key_of(b);
                 if !pub_a.is_empty() && pub_a == pub_b {
@@ -627,22 +779,29 @@ pub fn plan_task_duplicate_candidate_pairs<'a>(
                     truncated = true;
                     break;
                 }
-                let a_key = &text_keys_cache[idx_a];
-                let b_key = &text_keys_cache[idx_b];
+                let a_key = if bucket_secret {
+                    ""
+                } else {
+                    text_keys_cache[idx_a].as_str()
+                };
+                let b_key = if bucket_secret {
+                    ""
+                } else {
+                    text_keys_cache[idx_b].as_str()
+                };
                 let same_document = !a_key.is_empty() && a_key == b_key;
                 let a_deadline = opt_trimmed(a.deadline.as_deref());
                 let b_deadline = opt_trimmed(b.deadline.as_deref());
                 let same_deadline = !a_deadline.is_empty() && a_deadline == b_deadline;
                 let a_title_raw = a.title.trim();
                 let b_title_raw = b.title.trim();
-                let secret_a = side_is_secret(a, intimations_cache[idx_a]);
-                let secret_b = side_is_secret(b, intimations_cache[idx_b]);
-                let same_title = !secret_a
-                    && !secret_b
+                let secret_a = bucket_secret;
+                let secret_b = bucket_secret;
+                let same_title = !bucket_secret
                     && !a_title_raw.is_empty()
                     && a_title_raw.to_lowercase() == b_title_raw.to_lowercase();
-                let a_act_label = safe_act_label(a, intimations_cache[idx_a], secret_a);
-                let b_act_label = safe_act_label(b, intimations_cache[idx_b], secret_b);
+                let a_act_label = safe_act_label(a, secret_a);
+                let b_act_label = safe_act_label(b, secret_b);
                 let a_title = if secret_a && !a_title_raw.is_empty() {
                     SEGREDO_PLACEHOLDER.to_string()
                 } else {
@@ -804,6 +963,18 @@ pub fn plan_task_auto_absorptions<'a>(
                 a_id: Some(a_id.to_string()),
                 b_id: Some(b_id.to_string()),
                 motivo: "escopo-incompativel".to_string(),
+                confidence: Some(confidence),
+            });
+            continue;
+        }
+        let pa = process_digits_of(a);
+        let pb = process_digits_of(b);
+        if pa.len() != 20 || pa != pb {
+            kept.push(TaskAutoAbsorptionKept {
+                key,
+                a_id: Some(a_id.to_string()),
+                b_id: Some(b_id.to_string()),
+                motivo: "processo-distinto".to_string(),
                 confidence: Some(confidence),
             });
             continue;
@@ -970,11 +1141,18 @@ pub fn apply_task_group_consolidation(
         };
     }
 
-    let keeper_scope = {
-        let keeper = &state.tasks[keeper_index];
-        let keeper_int = find_linked_publication(keeper, &state.intimations);
-        effective_scope_key(keeper, keeper_int)
-    };
+    let terms_by_id: BTreeMap<String, &Map<String, Value>> = state
+        .terms
+        .iter()
+        .filter_map(Value::as_object)
+        .filter_map(|map| {
+            let id = extra_str(map, "id");
+            (!id.is_empty()).then(|| (id.to_ascii_lowercase(), map))
+        })
+        .collect();
+
+    let keeper_scope =
+        effective_task_scope_in_state(&state.tasks[keeper_index], state, &terms_by_id);
     let Some(keeper_scope) = keeper_scope else {
         return TaskGroupConsolidationOutcome {
             changed: false,
@@ -1009,11 +1187,8 @@ pub fn apply_task_group_consolidation(
         {
             continue;
         }
-        let loser_scope = {
-            let loser = &state.tasks[loser_index];
-            let loser_int = find_linked_publication(loser, &state.intimations);
-            effective_scope_key(loser, loser_int)
-        };
+        let loser_scope =
+            effective_task_scope_in_state(&state.tasks[loser_index], state, &terms_by_id);
         if loser_scope.as_ref() != Some(&keeper_scope) {
             continue;
         }
@@ -1133,6 +1308,20 @@ pub fn apply_task_group_consolidation(
     entry.insert("action".into(), Value::String(action.to_string()));
     entry.insert("detail".into(), Value::String(detail));
     entry.insert("actor".into(), Value::String(ator));
+    match &keeper_scope {
+        EffectiveScopeKey::Office(ws) => {
+            if !ws.is_empty() {
+                entry.insert("workspaceId".into(), Value::String(ws.clone()));
+            }
+        }
+        EffectiveScopeKey::Private(ws, owner) => {
+            if !ws.is_empty() {
+                entry.insert("workspaceId".into(), Value::String(ws.clone()));
+            }
+            entry.insert("scope".into(), Value::String("private".to_string()));
+            entry.insert("privateOwnerUserId".into(), Value::String(owner.clone()));
+        }
+    }
 
     let undo = absorbed
         .iter()
@@ -1156,6 +1345,13 @@ pub fn undo_task_group_consolidation(
     actor: &str,
     now_iso: &str,
 ) -> TaskGroupUndoOutcome {
+    if absorbed_id.trim().is_empty() {
+        return TaskGroupUndoOutcome {
+            changed: false,
+            id: None,
+            keeper_id: None,
+        };
+    }
     let Some(alvo) = state.tasks.iter_mut().find(|task| task.id == absorbed_id) else {
         return TaskGroupUndoOutcome {
             changed: false,

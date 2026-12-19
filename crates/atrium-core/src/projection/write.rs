@@ -1577,6 +1577,13 @@ pub fn merge_projected_write(
         domain_names.insert(name);
     }
     for name in &domain_names {
+        // Papel desconhecido não pode criar nem materializar coleção ausente em persisted (S-2).
+        if !persisted_obj.contains_key(name) && principal.is_unknown() {
+            return Err(ProjectionError::unauthorized(
+                name,
+                "papel desconhecido não pode criar coleções no estado.",
+            ));
+        }
         let p_items = persisted_obj
             .get(name)
             .and_then(Value::as_array)

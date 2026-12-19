@@ -110,6 +110,14 @@ fn value_to_str(value: &Value) -> String {
     }
 }
 
+fn js_truthy_str(value: &Value) -> String {
+    if js_truthy(Some(value)) {
+        value_to_str(value)
+    } else {
+        String::new()
+    }
+}
+
 fn js_or_string(first: Option<&Value>, second: Option<&Value>) -> String {
     if js_truthy(first) {
         first.map(value_to_str).unwrap_or_default()
@@ -134,7 +142,7 @@ pub fn split_member_names(raw: &str) -> Vec<String> {
 
 fn names_from_value(value: Option<&Value>) -> Vec<String> {
     match value {
-        Some(Value::Array(items)) => items.iter().map(value_to_str).collect(),
+        Some(Value::Array(items)) => items.iter().map(js_truthy_str).collect(),
         Some(other) if js_truthy(Some(other)) => split_member_names(&value_to_str(other)),
         _ => Vec::new(),
     }
@@ -146,7 +154,7 @@ fn member_candidates(member: &Value) -> Vec<String> {
     };
     ["displayName", "username", "email"]
         .into_iter()
-        .filter_map(|field| map.get(field).map(value_to_str))
+        .filter_map(|field| map.get(field).map(js_truthy_str))
         .map(|raw| normalize_member_key(&raw))
         .filter(|key| !key.is_empty())
         .collect()
@@ -281,7 +289,7 @@ pub fn item_visible_to_member_values(
     names: Option<&Value>,
 ) -> bool {
     let parsed_ids: Vec<String> = match ids {
-        Some(Value::Array(items)) => items.iter().map(value_to_str).collect(),
+        Some(Value::Array(items)) => items.iter().map(js_truthy_str).collect(),
         _ => Vec::new(),
     };
     let parsed_names = names_from_value(names);
@@ -381,7 +389,7 @@ pub fn resolve_task_assignees(task: &Value, members: &[Value]) -> ResolvedTaskAs
         .filter(|v| js_truthy(Some(v)))
         .map(value_to_str);
     let follower_ids: Vec<String> = match map.get("followerUserIds") {
-        Some(Value::Array(items)) => items.iter().map(value_to_str).collect(),
+        Some(Value::Array(items)) => items.iter().map(js_truthy_str).collect(),
         _ => Vec::new(),
     };
     let responsible_names = names_from_value(map.get("responsibles"));
