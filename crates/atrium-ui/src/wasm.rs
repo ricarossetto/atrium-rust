@@ -81,7 +81,7 @@ use crate::state::{
     Theme,
 };
 
-type EventListener = Closure<dyn FnMut(Event)>;
+type EventListener = Closure<dyn Fn(Event)>;
 
 thread_local! {
     static APP: RefCell<App> = RefCell::new(App::default());
@@ -288,7 +288,7 @@ fn focus_sidebar_or_menu() {
 fn listen(
     document: &Document,
     event: &str,
-    closure: Closure<dyn FnMut(Event)>,
+    closure: Closure<dyn Fn(Event)>,
 ) -> Result<(), JsValue> {
     document.add_event_listener_with_callback(event, closure.as_ref().unchecked_ref())?;
     LISTENERS.with(|listeners| listeners.borrow_mut().push(closure));
@@ -298,7 +298,7 @@ fn listen(
 fn listen_window(
     win: &Window,
     event: &str,
-    closure: Closure<dyn FnMut(Event)>,
+    closure: Closure<dyn Fn(Event)>,
 ) -> Result<(), JsValue> {
     win.add_event_listener_with_callback(event, closure.as_ref().unchecked_ref())?;
     LISTENERS.with(|listeners| listeners.borrow_mut().push(closure));
@@ -2521,7 +2521,7 @@ fn handle_action(element: &Element, action: &str) {
 }
 
 fn install_listeners(doc: Document) -> Result<(), JsValue> {
-    let click = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
+    let click = Closure::<dyn Fn(Event)>::new(move |event: Event| {
         let Some(target) = event
             .target()
             .and_then(|target| target.dyn_into::<Element>().ok())
@@ -2538,7 +2538,7 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
     });
     listen(&doc, "click", click)?;
 
-    let input = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
+    let input = Closure::<dyn Fn(Event)>::new(move |event: Event| {
         let Some(target) = event
             .target()
             .and_then(|target| target.dyn_into::<Element>().ok())
@@ -2785,7 +2785,7 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
     });
     listen(&doc, "input", input)?;
 
-    let change = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
+    let change = Closure::<dyn Fn(Event)>::new(move |event: Event| {
         let Some(target) = event
             .target()
             .and_then(|target| target.dyn_into::<Element>().ok())
@@ -2923,7 +2923,7 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
     });
     listen(&doc, "change", change)?;
 
-    let submit = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
+    let submit = Closure::<dyn Fn(Event)>::new(move |event: Event| {
         let Some(form) = event
             .target()
             .and_then(|target| target.dyn_into::<Element>().ok())
@@ -3026,7 +3026,7 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
     });
     listen(&doc, "submit", submit)?;
 
-    let paste = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
+    let paste = Closure::<dyn Fn(Event)>::new(move |event: Event| {
         let Some(target) = event
             .target()
             .and_then(|target| target.dyn_into::<Element>().ok())
@@ -3049,7 +3049,7 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
     listen(&doc, "paste", paste)?;
 
     if let Some(win) = window() {
-        let popstate = Closure::<dyn FnMut(Event)>::new(move |_event: Event| {
+        let popstate = Closure::<dyn Fn(Event)>::new(move |_event: Event| {
             let search = read_location_search().unwrap_or_default();
             let parsed = parse_deep_link(&search);
             let is_auth = with_app(|app| app.is_authenticated());
@@ -3077,7 +3077,7 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
         listen_window(&win, "popstate", popstate)?;
     }
 
-    let keydown = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
+    let keydown = Closure::<dyn Fn(Event)>::new(move |event: Event| {
         let Some(key_event) = event.dyn_ref::<web_sys::KeyboardEvent>() else {
             return;
         };

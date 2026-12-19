@@ -1,0 +1,1074 @@
+#!/usr/bin/env node
+// Suíte E2E full-stack real em Chromium headless (atrium-server + atrium-ui WASM sob CSP real).
+// ZERO HTTP mocks: todas as chamadas batem diretamente no servidor real em 127.0.0.1.
+// Todos os dados, certificados e segredos são 100% sintéticos e efêmeros; nenhum segredo é logado.
+
+import crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+
+const require = createRequire(import.meta.url);
+
+function parseArgs(argv) {
+  const args = { baseUrl: "", outPath: "" };
+  for (let i = 0; i < argv.length; i += 1) {
+    const token = argv[i];
+    if (token === "--base-url") {
+      args.baseUrl = argv[++i] || "";
+    } else if (token === "--out") {
+      args.outPath = argv[++i] || "";
+    } else if (token === "-h" || token === "--help") {
+      console.log("Uso: node scripts/e2e-browser.mjs --base-url http://127.0.0.1:<porta> [--out <json>]");
+      process.exit(0);
+    } else {
+      throw new Error(`Argumento desconhecido: ${token}`);
+    }
+  }
+  if (!args.baseUrl) {
+    throw new Error("--base-url é obrigatório.");
+  }
+  const parsed = new URL(args.baseUrl);
+  if (parsed.protocol !== "http:" || parsed.hostname !== "127.0.0.1") {
+    throw new Error(`Apenas loopback http://127.0.0.1:<porta> é permitido (recebido: ${parsed.origin}).`);
+  }
+  args.baseUrl = parsed.origin;
+  return args;
+}
+
+function loadPlaywright() {
+  const candidates = [];
+  if (process.env.PLAYWRIGHT_MODULE) {
+    candidates.push(process.env.PLAYWRIGHT_MODULE);
+  }
+  const scriptDir = path.dirname(new URL(import.meta.url).pathname);
+  const repoRoot = path.resolve(scriptDir, "..");
+  candidates.push(
+    path.join(repoRoot, "node_modules", "playwright"),
+    "playwright",
+    path.join(os.homedir(), "projetos", "atrium-pro", "node_modules", "playwright"),
+    path.join(os.homedir(), "bateria", "base-6185-3", "node_modules", "playwright"),
+  );
+  for (const candidate of candidates) {
+    try {
+      const mod = require(candidate);
+      if (mod && mod.chromium) {
+        return { chromium: mod.chromium, source: candidate };
+      }
+    } catch {
+      // tenta o próximo caminho local já instalado
+    }
+  }
+  throw new Error("Playwright não encontrado localmente. Defina PLAYWRIGHT_MODULE (sem downloads).");
+}
+
+function assert(cond, message) {
+  if (!cond) {
+    throw new Error(message);
+  }
+}
+
+function sanitizeText(text, sensitiveStrings) {
+  let out = String(text ?? "");
+  for (const secret of sensitiveStrings) {
+    if (secret && secret.length >= 6) {
+      out = out.split(secret).join("[REDACTED]");
+    }
+  }
+  return out;
+}
+
+// RFC 4648 Base32 (sem padding) para TOTP e validação de vazamento.
+const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+function base32Encode(buf) {
+  let bits = 0;
+  let value = 0;
+  let out = "";
+  for (const byte of buf) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      out += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) {
+    out += BASE32_ALPHABET[(value << (5 - bits)) & 31];
+  }
+  return out;
+}
+
+function base32Decode(input) {
+  const clean = String(input || "").toUpperCase().replace(/[^A-Z2-7]/g, "");
+  let bits = 0;
+  let value = 0;
+  const out = [];
+  for (const ch of clean) {
+    const idx = BASE32_ALPHABET.indexOf(ch);
+    if (idx === -1) {
+      throw new Error("Caractere inválido em segredo Base32.");
+    }
+    value = (value << 5) | idx;
+    bits += 5;
+    if (bits >= 8) {
+      out.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  return Buffer.from(out);
+}
+
+// RFC 6238 TOTP (HMAC-SHA1, 6 dígitos, passo 30s) em JS puro + node:crypto.
+function computeTotp(secretBase32, unixMs = Date.now()) {
+  const key = base32Decode(secretBase32);
+  const step = Math.floor(unixMs / 1000 / 30);
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(step));
+  const hmac = crypto.createHmac("sha1", key).update(counter).digest();
+  const offset = hmac[hmac.length - 1] & 0x0f;
+  const code =
+    ((hmac[offset] & 0x7f) << 24) |
+    ((hmac[offset + 1] & 0xff) << 16) |
+    ((hmac[offset + 2] & 0xff) << 8) |
+    (hmac[offset + 3] & 0xff);
+  return String(code % 1_000_000).padStart(6, "0");
+}
+
+async function computeFreshTotp(secretBase32) {
+  const remMs = 30_000 - (Date.now() % 30_000);
+  if (remMs < 2500) {
+    await new Promise((resolve) => setTimeout(resolve, remMs + 250));
+  }
+  return computeTotp(secretBase32, Date.now());
+}
+
+// Encoder protobuf mínimo para MigrationPayload (otpauth-migration://offline?data=...).
+function pushVarint(arr, value) {
+  let v = BigInt(value);
+  while (true) {
+    let byte = Number(v & 0x7fn);
+    v >>= 7n;
+    if (v !== 0n) {
+      byte |= 0x80;
+    }
+    arr.push(byte);
+    if (v === 0n) {
+      break;
+    }
+  }
+}
+
+function pushLenDelim(arr, fieldNumber, buf) {
+  pushVarint(arr, (fieldNumber << 3) | 2);
+  pushVarint(arr, buf.length);
+  for (const b of buf) {
+    arr.push(b);
+  }
+}
+
+function pushVarintField(arr, fieldNumber, value) {
+  pushVarint(arr, fieldNumber << 3);
+  pushVarint(arr, value);
+}
+
+function buildOtpEntry({ secret, name, issuer, algorithm, digits, otpType }) {
+  const entry = [];
+  pushLenDelim(entry, 1, secret);
+  pushLenDelim(entry, 2, Buffer.from(name, "utf8"));
+  pushLenDelim(entry, 3, Buffer.from(issuer, "utf8"));
+  pushVarintField(entry, 4, algorithm);
+  pushVarintField(entry, 5, digits);
+  pushVarintField(entry, 6, otpType);
+  return Buffer.from(entry);
+}
+
+function buildMigrationUri(entries) {
+  const payload = [];
+  for (const entry of entries) {
+    pushLenDelim(payload, 1, entry);
+  }
+  pushVarintField(payload, 2, 1); // version
+  pushVarintField(payload, 3, 1); // batch_size
+  pushVarintField(payload, 4, 0); // batch_index
+  const b64 = Buffer.from(payload).toString("base64");
+  return `otpauth-migration://offline?data=${encodeURIComponent(b64)}`;
+}
+
+// Gera um certificado A1/PFX sintético efêmero em tmpDir via openssl (sem rede e sem arquivos no repo).
+function generateSyntheticPfx(tmpDir, password) {
+  const keyPath = path.join(tmpDir, "client.key");
+  const certPath = path.join(tmpDir, "client.crt");
+  const pfxPath = path.join(tmpDir, "cert-sintetico-e2e.pfx");
+  const env = { ...process.env, E2E_PFX_PASS: password };
+
+  execFileSync(
+    "openssl",
+    ["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-out", keyPath],
+    { stdio: "pipe", env },
+  );
+  execFileSync(
+    "openssl",
+    [
+      "req",
+      "-new",
+      "-x509",
+      "-key",
+      keyPath,
+      "-sha256",
+      "-days",
+      "30",
+      "-subj",
+      "/CN=ADVOGADA SINTETICA E2E:12345678901/O=ATRIUM Testes/C=BR",
+      "-addext",
+      "basicConstraints=CA:FALSE",
+      "-addext",
+      "keyUsage=digitalSignature",
+      "-addext",
+      "extendedKeyUsage=clientAuth",
+      "-out",
+      certPath,
+    ],
+    { stdio: "pipe", env },
+  );
+  execFileSync(
+    "openssl",
+    [
+      "pkcs12",
+      "-export",
+      "-inkey",
+      keyPath,
+      "-in",
+      certPath,
+      "-out",
+      pfxPath,
+      "-passout",
+      "env:E2E_PFX_PASS",
+    ],
+    { stdio: "pipe", env },
+  );
+
+  const pfxBytes = fs.readFileSync(pfxPath);
+  const pfxBase64Prefix = pfxBytes.toString("base64").slice(0, 32);
+  return { pfxPath, pfxBase64Prefix };
+}
+
+async function checkStorageHygiene(page, allowThemeOnly = true) {
+  const snapshot = await page.evaluate(() => ({
+    localKeys: Object.keys(window.localStorage),
+    sessionKeys: Object.keys(window.sessionStorage),
+  }));
+  const badLocal = snapshot.localKeys.filter((k) => (allowThemeOnly ? k !== "atrium_theme" : true));
+  const badSession = snapshot.sessionKeys;
+  return {
+    ok: badLocal.length === 0 && badSession.length === 0,
+    badLocal,
+    badSession,
+  };
+}
+
+async function checkNoSecretInDomAndStorage(page, sensitiveStrings) {
+  const checkList = sensitiveStrings.filter((s) => s && s.length >= 8);
+  const found = await page.evaluate((needles) => {
+    const html = document.documentElement ? document.documentElement.innerHTML : "";
+    const localVals = Object.entries(window.localStorage).map(([k, v]) => `${k}=${v}`).join("\n");
+    const sessionVals = Object.entries(window.sessionStorage).map(([k, v]) => `${k}=${v}`).join("\n");
+    const hits = [];
+    for (let i = 0; i < needles.length; i += 1) {
+      const n = needles[i];
+      if (html.includes(n)) {
+        hits.push(`dom:#${i}`);
+      }
+      if (localVals.includes(n)) {
+        hits.push(`localStorage:#${i}`);
+      }
+      if (sessionVals.includes(n)) {
+        hits.push(`sessionStorage:#${i}`);
+      }
+    }
+    return hits;
+  }, checkList);
+  return found;
+}
+
+async function waitForResponseMatching(page, method, pathPrefix, timeoutMs = 15000) {
+  return page.waitForResponse(
+    (resp) => {
+      if (resp.request().method() !== method) {
+        return false;
+      }
+      const u = new URL(resp.url());
+      return u.pathname === pathPrefix || u.pathname.startsWith(pathPrefix);
+    },
+    { timeout: timeoutMs },
+  );
+}
+
+async function checkXssClean(page) {
+  return page.evaluate(() => {
+    const badImgs = document.querySelectorAll("img[onerror]").length;
+    const inlineScripts = Array.from(document.scripts).filter((s) => {
+      if (s.src) {
+        return false;
+      }
+      return true;
+    }).length;
+    const xssGlobal = typeof window.__e2eXssTriggered !== "undefined";
+    return badImgs + inlineScripts + (xssGlobal ? 1 : 0);
+  });
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  const { chromium } = loadPlaywright();
+  const runStartMs = Date.now();
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "atrium-e2e-assets-"));
+  fs.chmodSync(tmpDir, 0o700);
+
+  // Segredos sintéticos mantidos exclusivamente em memória; nunca gravados no relatório ou logs.
+  const sensitiveStrings = [];
+  const adminPassword = `Atrium-E2E-${crypto.randomBytes(6).toString("hex")}!9`;
+  const pfxPassword = `Pfx-E2E-${crypto.randomBytes(6).toString("hex")}!7`;
+  const qrSecret0 = crypto.randomBytes(20);
+  const qrSecret1 = crypto.randomBytes(20);
+  const qrSecret0B32 = base32Encode(qrSecret0);
+  const qrSecret1B32 = base32Encode(qrSecret1);
+  sensitiveStrings.push(adminPassword, pfxPassword, qrSecret0B32, qrSecret1B32);
+
+  const report = {
+    ok: false,
+    mode: "full-stack-real-zero-mocks",
+    baseUrl: args.baseUrl,
+    startedAt: new Date(runStartMs).toISOString(),
+    durationMs: 0,
+    csp: {
+      present: false,
+      hasScriptSelfWasmUnsafeEval: false,
+      hasFrameAncestorsNone: false,
+      header: "",
+    },
+    counts: {
+      pageErrors: 0,
+      cspViolations: 0,
+      consoleErrors: 0,
+      http5xx: 0,
+      externalRequests: 0,
+      storageLeaks: 0,
+      xssDetected: 0,
+      secretLeaks: 0,
+    },
+    diagnostics: {
+      pageErrors: [],
+      cspViolations: [],
+      consoleErrors: [],
+      http5xx: [],
+      externalRequests: [],
+      storageLeaks: [],
+      secretLeaks: [],
+    },
+    steps: [],
+  };
+
+  let browser;
+  let currentStep = "init";
+  const step = async (name, fn) => {
+    currentStep = name;
+    const t0 = Date.now();
+    const details = (await fn()) || {};
+    const elapsedMs = Date.now() - t0;
+    report.steps.push({ name, ok: true, durationMs: elapsedMs, details });
+    console.log(`[e2e] OK ${name} (${elapsedMs}ms)`);
+  };
+
+  try {
+    browser = await chromium.launch({
+      headless: true,
+      args: ["--no-sandbox", "--disable-dev-shm-usage"],
+    });
+    const context = await browser.newContext({
+      acceptDownloads: true,
+      viewport: { width: 1440, height: 900 },
+    });
+    const page = await context.newPage();
+
+    // Monitoramento contínuo desde o frame 0 (sem mockar nenhuma rota HTTP).
+    await page.addInitScript(() => {
+      window.__e2eCspViolations = [];
+      document.addEventListener("securitypolicyviolation", (ev) => {
+        window.__e2eCspViolations.push({
+          violatedDirective: ev.violatedDirective || "",
+          effectiveDirective: ev.effectiveDirective || "",
+          blockedURI: ev.blockedURI || "",
+          sourceFile: ev.sourceFile || "",
+          lineNumber: ev.lineNumber || 0,
+        });
+      });
+    });
+
+    page.on("pageerror", (err) => {
+      report.diagnostics.pageErrors.push({
+        step: currentStep,
+        message: sanitizeText(err?.message || String(err), sensitiveStrings),
+      });
+    });
+
+    page.on("console", (msg) => {
+      if (msg.type() === "error") {
+        report.diagnostics.consoleErrors.push({
+          step: currentStep,
+          text: sanitizeText(msg.text(), sensitiveStrings),
+        });
+      }
+    });
+
+    page.on("request", (req) => {
+      const url = req.url();
+      if (
+        !url.startsWith(args.baseUrl) &&
+        !url.startsWith("data:") &&
+        !url.startsWith("blob:")
+      ) {
+        report.diagnostics.externalRequests.push(url.slice(0, 200));
+      }
+    });
+
+    page.on("response", (resp) => {
+      const status = resp.status();
+      if (status >= 500) {
+        const u = new URL(resp.url());
+        report.diagnostics.http5xx.push({
+          method: resp.request().method(),
+          path: u.pathname,
+          status,
+        });
+      }
+      if (resp.request().method() === "GET") {
+        const u = new URL(resp.url());
+        if (u.origin === args.baseUrl && u.pathname === "/" && !report.csp.present) {
+          const csp = resp.headers()["content-security-policy"] || "";
+          if (csp) {
+            report.csp.present = true;
+            report.csp.header = csp;
+            report.csp.hasScriptSelfWasmUnsafeEval = csp.includes("script-src 'self' 'wasm-unsafe-eval'");
+            report.csp.hasFrameAncestorsNone = csp.includes("frame-ancestors 'none'");
+          }
+        }
+      }
+    });
+
+    // 1. Deep-link pré-login (/?screen=calculos) + Setup inicial real em 2 etapas com TOTP RFC 6238
+    await step("setup_deeplink_and_mfa_totp", async () => {
+      const rootResp = await page.goto(`${args.baseUrl}/?screen=calculos`, {
+        waitUntil: "networkidle",
+      });
+      assert(rootResp && rootResp.ok(), `GET /?screen=calculos falhou: ${rootResp?.status()}`);
+      assert(report.csp.present, "Header Content-Security-Policy ausente em GET /.");
+      assert(
+        report.csp.hasScriptSelfWasmUnsafeEval,
+        "CSP sem script-src 'self' 'wasm-unsafe-eval'.",
+      );
+      assert(report.csp.hasFrameAncestorsNone, "CSP sem frame-ancestors 'none'.");
+
+      await page.waitForSelector("#go-access", { timeout: 15000 });
+      assert((await page.locator("#cnis-import-submit").count()) === 0, "Conteúdo de Cálculos exposto antes do setup.");
+      assert((await page.locator("#credential-audit-panel").count()) === 0, "Painel de auditoria exposto antes do setup.");
+      assert((await page.locator("#backups-title").count()) === 0, "Backups expostos antes do setup.");
+
+      const preStorage = await checkStorageHygiene(page);
+      if (!preStorage.ok) {
+        report.diagnostics.storageLeaks.push({ phase: "pre-setup", ...preStorage });
+      }
+
+      // Em DemoPreview, abrir Acesso não sobrescreve o deep-link pendente ?screen=calculos.
+      await page.click("#go-access");
+      await page.waitForSelector('form[data-form="auth"][data-mode="setup"]', { timeout: 15000 });
+      assert(
+        (await page.evaluate(() => window.location.search)) === "?screen=calculos",
+        "Deep-link ?screen=calculos foi perdido ao abrir a tela de setup.",
+      );
+
+      await page.fill("#auth-display-name", "Advogada Sintetica E2E");
+      await page.fill("#auth-username", "admin.e2e");
+      await page.fill("#auth-email", "admin.e2e@example.test");
+      await page.fill("#auth-oab", "123456");
+      await page.fill("#auth-oab-uf", "RS");
+      await page.fill("#auth-password", adminPassword);
+      await page.fill("#auth-confirm-password", adminPassword);
+
+      const [setupResp] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/auth/setup"),
+        page.click('button[data-action="auth-submit"]'),
+      ]);
+      assert(setupResp.ok(), `POST /api/auth/setup retornou HTTP ${setupResp.status()}`);
+
+      await page.waitForSelector('form[data-form="auth"][data-mode="setup-verify"]', {
+        timeout: 15000,
+      });
+      await page.waitForSelector("#setup-manual-secret", { timeout: 10000 });
+      const manualSecret = (await page.locator("#setup-manual-secret").textContent())?.trim() || "";
+      assert(manualSecret.length >= 16, "Segredo TOTP manual ausente ou curto no setup.");
+      sensitiveStrings.push(manualSecret);
+
+      const totpCode = await computeFreshTotp(manualSecret);
+      sensitiveStrings.push(totpCode);
+      await page.fill("#auth-setup-code", totpCode);
+
+      const [verifyResp] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/auth/setup/verify"),
+        page.click('button[data-action="auth-submit"]'),
+      ]);
+      assert(verifyResp.ok(), `POST /api/auth/setup/verify retornou HTTP ${verifyResp.status()}`);
+
+      await page.waitForFunction(
+        () =>
+          window.location.search === "?screen=calculos" &&
+          document.querySelector("#page-title")?.textContent?.trim() === "Cálculos",
+        { timeout: 15000 },
+      );
+      await page.waitForSelector("#cnis-import-submit", { timeout: 10000 });
+      await page.waitForSelector("#calc-run-submit", { timeout: 10000 });
+
+      const postSetupStorage = await checkStorageHygiene(page);
+      if (!postSetupStorage.ok) {
+        report.diagnostics.storageLeaks.push({ phase: "post-setup", ...postSetupStorage });
+      }
+      const leaks = await checkNoSecretInDomAndStorage(page, sensitiveStrings);
+      if (leaks.length > 0) {
+        report.diagnostics.secretLeaks.push({ phase: "post-setup", hits: leaks });
+      }
+
+      return {
+        mfaMode: "totp-rfc6238",
+        urlAfterLogin: await page.evaluate(() => window.location.search),
+        titleAfterLogin: (await page.locator("#page-title").textContent())?.trim() || "",
+      };
+    });
+
+    // 2. Cálculos + Importação CNIS + Fator Previdenciário (0.31 / 0.26) + Memorial HTML real (anti-XSS + sha256)
+    await step("calculations_cnis_fator_and_memorial_html", async () => {
+      await page.fill("#cnis-text", "01/2024 2.500,00\n02/2024 2.700,00\n");
+      const [cnisResp] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/calculations/cnis/import"),
+        page.click("#cnis-import-submit"),
+      ]);
+      assert(cnisResp.ok(), `POST /api/calculations/cnis/import retornou HTTP ${cnisResp.status()}`);
+      const cnisJson = await cnisResp.json();
+      assert(cnisJson.ok === true && Array.isArray(cnisJson.links) && cnisJson.links.length > 0, "CNIS sem vínculos.");
+      await page.waitForSelector("#cnis-import-result", { timeout: 10000 });
+
+      await page.selectOption("#calc-run-kind", "previdenciario");
+
+      // Masculino: alfa 0.31 sem +5 anos.
+      const payloadMasc = {
+        sexo: "masculino",
+        competencias: [
+          { competencia: "2024-01", salario: "3000.00" },
+          { competencia: "2024-02", salario: "3200.00" },
+        ],
+        fatorPrevidenciario: {
+          idadeAnos: 60,
+          tempoContribuicaoMeses: 420,
+          expectativaSobrevidaAnos: "22",
+        },
+      };
+      await page.fill("#calc-run-payload", JSON.stringify(payloadMasc));
+      const [runMascResp] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/calculations/run"),
+        page.click("#calc-run-submit"),
+      ]);
+      assert(runMascResp.ok(), `POST /api/calculations/run (masc) retornou HTTP ${runMascResp.status()}`);
+      const runMascJson = await runMascResp.json();
+      assert(
+        String(runMascJson?.result?.fatorPrevidenciario?.alfa) === "0.31",
+        `Esperado alfa 0.31 (masculino), recebido: ${runMascJson?.result?.fatorPrevidenciario?.alfa}`,
+      );
+      assert(
+        Number(runMascJson?.result?.fatorPrevidenciario?.acrescimoMulherAnos) === 0,
+        "Esperado acrescimoMulherAnos 0.",
+      );
+      await page.waitForSelector("#calc-run-result", { timeout: 10000 });
+
+      // Feminino: alfa 0.26 sem +5 anos.
+      const payloadFem = {
+        sexo: "feminino",
+        competencias: [
+          { competencia: "2024-01", salario: "3000.00" },
+          { competencia: "2024-02", salario: "3200.00" },
+        ],
+        fatorPrevidenciario: {
+          idadeAnos: 60,
+          tempoContribuicaoMeses: 360,
+          expectativaSobrevidaAnos: "24",
+        },
+      };
+      await page.fill("#calc-run-payload", JSON.stringify(payloadFem));
+      const [runFemResp] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/calculations/run"),
+        page.click("#calc-run-submit"),
+      ]);
+      assert(runFemResp.ok(), `POST /api/calculations/run (fem) retornou HTTP ${runFemResp.status()}`);
+      const runFemJson = await runFemResp.json();
+      assert(
+        String(runFemJson?.result?.fatorPrevidenciario?.alfa) === "0.26",
+        `Esperado alfa 0.26 (feminino), recebido: ${runFemJson?.result?.fatorPrevidenciario?.alfa}`,
+      );
+      assert(
+        Number(runFemJson?.result?.fatorPrevidenciario?.acrescimoMulherAnos) === 0,
+        "Esperado acrescimoMulherAnos 0 para feminino (sem +5 anos).",
+      );
+
+      // Memorial HTML real com metadados hostis (anti-XSS).
+      const hostileTitle = "Memorial <img src=x onerror=alert(1)> E2E";
+      const hostileParty = "Segurada <img src=x onerror=alert(2)> Teste";
+      await page.fill("#memorial-titulo", hostileTitle);
+      await page.fill("#memorial-processo", "5000001-79.2026.8.21.0016");
+      await page.fill("#memorial-interessado", hostileParty);
+
+      const [memResp] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/calculations/memorial"),
+        page.click("#calc-memorial-generate"),
+      ]);
+      assert(memResp.ok(), `POST /api/calculations/memorial retornou HTTP ${memResp.status()}`);
+      const memJson = await memResp.json();
+      assert(memJson.ok === true && typeof memJson.sha256 === "string" && memJson.sha256.length === 64, "Resposta de memorial inválida.");
+
+      await page.waitForSelector("#calc-memorial-result", { timeout: 10000 });
+      const kpiRows = await page.locator("#calc-memorial-result table.data-table tbody tr").count();
+      assert(kpiRows > 0, "Tabela de resumo/KPIs do memorial não foi renderizada.");
+
+      const domXss = await checkXssClean(page);
+      report.counts.xssDetected += domXss;
+      assert(domXss === 0, `XSS ou script inline detectado no DOM após memorial (${domXss}).`);
+
+      const [download] = await Promise.all([
+        page.waitForEvent("download", { timeout: 10000 }),
+        page.click("#calc-memorial-download"),
+      ]);
+      const suggested = download.suggestedFilename();
+      assert(/^[A-Za-z0-9._-]+\.html$/.test(suggested), `Nome de arquivo inseguro no download: ${suggested}`);
+      assert(!suggested.includes(".."), `Path traversal no filename do download: ${suggested}`);
+
+      const dlPath = await download.path();
+      assert(dlPath, "Download do memorial não produziu arquivo local.");
+      const dlBytes = fs.readFileSync(dlPath);
+      const dlHtml = dlBytes.toString("utf8");
+      const dlSha = crypto.createHash("sha256").update(dlBytes).digest("hex");
+
+      assert(/<!doctype html>/i.test(dlHtml), "Memorial baixado sem <!doctype html>.");
+      assert(dlHtml.includes("script-src 'none'"), "Memorial baixado sem CSP script-src 'none'.");
+      assert(!dlHtml.includes("<img src=x onerror="), "Payload XSS não foi escapado no memorial baixado.");
+      assert(dlHtml.includes("&lt;img"), "Payload hostil esperado escapado como &lt;img não encontrado.");
+      assert(dlSha === memJson.sha256, `SHA-256 divergente no download (esperado ${memJson.sha256}, obtido ${dlSha}).`);
+
+      return {
+        cnisLinks: cnisJson.links.length,
+        fatorAlfaMasc: runMascJson.result.fatorPrevidenciario.alfa,
+        fatorAlfaFem: runFemJson.result.fatorPrevidenciario.alfa,
+        memorialKpiRows: kpiRows,
+        downloadFilename: suggested,
+        downloadBytes: dlBytes.length,
+        sha256Verified: true,
+      };
+    });
+
+    // 3. Cofre Judicial: PFX sintético + otpauth-migration:// multi-conta + Auditoria
+    await step("judicial_vault_pfx_migration_qr_and_audit", async () => {
+      const { pfxPath, pfxBase64Prefix } = generateSyntheticPfx(tmpDir, pfxPassword);
+      sensitiveStrings.push(pfxBase64Prefix);
+
+      // Índice 0: incompatível (TOTP SHA256); índice 1: compatível (TOTP SHA1/6 Eproc TJRS).
+      const entry0 = buildOtpEntry({
+        secret: qrSecret0,
+        name: "incompat.e2e@tjrs.jus.br",
+        issuer: "Banco Teste",
+        algorithm: 2, // SHA256 -> incompatível
+        digits: 1, // 6
+        otpType: 2, // TOTP
+      });
+      const entry1 = buildOtpEntry({
+        secret: qrSecret1,
+        name: "advogada.e2e@tjrs.jus.br",
+        issuer: "Eproc TJRS",
+        algorithm: 1, // SHA1 -> compatível
+        digits: 1, // 6 -> compatível
+        otpType: 2, // TOTP -> compatível
+      });
+      const migrationUri = buildMigrationUri([entry0, entry1]);
+      sensitiveStrings.push(migrationUri);
+
+      await page.click("#nav-credenciais");
+      await page.waitForFunction(
+        () =>
+          window.location.search === "?screen=credenciais" &&
+          document.querySelector("#credential-totp") !== null,
+        { timeout: 10000 },
+      );
+
+      await page.fill("#credential-totp", migrationUri);
+      const [inspectResp] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/judicial/credentials/inspect-qr"),
+        page.click("#credential-qr-inspect"),
+      ]);
+      assert(inspectResp.ok(), `POST /api/judicial/credentials/inspect-qr retornou HTTP ${inspectResp.status()}`);
+      const inspectJson = await inspectResp.json();
+      assert(inspectJson.count === 2, `Esperadas 2 contas no QR inspecionado, obtidas ${inspectJson.count}.`);
+
+      await page.waitForSelector("#qr-account-0", { timeout: 10000 });
+      await page.waitForSelector("#qr-account-1", { timeout: 10000 });
+      const acct0Disabled = await page.locator("#qr-account-0").isDisabled();
+      const acct1Disabled = await page.locator("#qr-account-1").isDisabled();
+      assert(acct0Disabled === true, "Radio da conta incompatível (#qr-account-0) deveria estar disabled.");
+      assert(acct1Disabled === false, "Radio da conta compatível (#qr-account-1) deveria estar habilitado.");
+
+      const leaksAfterInspect = await checkNoSecretInDomAndStorage(page, sensitiveStrings);
+      if (leaksAfterInspect.length > 0) {
+        report.diagnostics.secretLeaks.push({ phase: "qr-inspect", hits: leaksAfterInspect });
+      }
+      assert(leaksAfterInspect.length === 0, "Vazamento de segredo/Base32 após inspect-qr.");
+
+      await page.locator("#qr-account-1").check();
+      await page.fill("#credential-label", "Eproc TJRS E2E");
+      await page.selectOption("#credential-portal", "eproc");
+      await page.fill("#credential-holder-name", "Advogada Sintetica E2E");
+      await page.fill("#credential-oab", "123456");
+      await page.fill("#credential-oab-uf", "RS");
+
+      await page.setInputFiles("#credential-pfx-file", pfxPath);
+      await page.waitForFunction(
+        () => (document.querySelector("#credential-pfx-status")?.textContent || "").includes("Arquivo lido localmente"),
+        { timeout: 10000 },
+      );
+      await page.fill("#credential-password", pfxPassword);
+
+      const postReqPromise = page.waitForRequest(
+        (req) => req.method() === "POST" && new URL(req.url()).pathname === "/api/judicial/credentials",
+        { timeout: 15000 },
+      );
+      const postRespPromise = waitForResponseMatching(page, "POST", "/api/judicial/credentials");
+      await page.click('button[data-action="credential-submit"]');
+      const [credReq, credResp] = await Promise.all([postReqPromise, postRespPromise]);
+
+      const sentBody = JSON.parse(credReq.postData() || "{}");
+      assert(sentBody.qrAccountIndex === 1, `Esperado qrAccountIndex=1 no POST, enviado ${sentBody.qrAccountIndex}.`);
+      assert(credResp.ok(), `POST /api/judicial/credentials retornou HTTP ${credResp.status()}`);
+
+      await page.waitForFunction(
+        () => document.body.innerText.includes("Eproc TJRS E2E"),
+        { timeout: 10000 },
+      );
+
+      const leaksAfterSave = await checkNoSecretInDomAndStorage(page, sensitiveStrings);
+      if (leaksAfterSave.length > 0) {
+        report.diagnostics.secretLeaks.push({ phase: "credential-save", hits: leaksAfterSave });
+      }
+      assert(leaksAfterSave.length === 0, "Vazamento de segredo/senha/PFX após salvar credencial.");
+
+      const [auditResp] = await Promise.all([
+        waitForResponseMatching(page, "GET", "/api/judicial/credentials/audit"),
+        page.click("#credential-audit-refresh"),
+      ]);
+      assert(auditResp.ok(), `GET /api/judicial/credentials/audit retornou HTTP ${auditResp.status()}`);
+      const auditJson = await auditResp.json();
+      assert(
+        Array.isArray(auditJson.entries) && auditJson.entries.length > 0,
+        "Trilha de auditoria vazia após criação da credencial.",
+      );
+      const hasCreationEntry = auditJson.entries.some(
+        (entry) =>
+          String(entry?.portal || "").toLowerCase() === "eproc" ||
+          /create|upsert|cred/i.test(String(entry?.action || "")),
+      );
+      assert(hasCreationEntry, "Entrada de criação da credencial eproc não encontrada na auditoria.");
+
+      await page.waitForSelector("#credential-audit-panel table tbody tr", { timeout: 10000 });
+      const auditRows = await page.locator("#credential-audit-panel table tbody tr").count();
+      assert(auditRows > 0, "Nenhuma linha renderizada na tabela de auditoria.");
+
+      const leaksAfterAudit = await checkNoSecretInDomAndStorage(page, sensitiveStrings);
+      if (leaksAfterAudit.length > 0) {
+        report.diagnostics.secretLeaks.push({ phase: "credential-audit", hits: leaksAfterAudit });
+      }
+      assert(leaksAfterAudit.length === 0, "Vazamento de segredo na trilha de auditoria.");
+
+      return {
+        inspectedAccounts: inspectJson.count,
+        incompatibleDisabled: acct0Disabled,
+        selectedQrAccountIndex: sentBody.qrAccountIndex,
+        auditRows,
+      };
+    });
+
+    // 4. Fila de coleta (dryRun) + Documentos cifrados + Busca global
+    await step("judicial_job_dryrun_documents_and_search", async () => {
+      // Job dryRun
+      await page.click("#nav-integracoes");
+      await page.waitForSelector("#integrations-tab-jobs", { timeout: 10000 });
+      await page.click("#integrations-tab-jobs");
+      await page.waitForSelector("#job-create-submit", { timeout: 10000 });
+
+      await page.selectOption("#job-portal", "djen");
+      await page.fill("#job-oab-number", "123456");
+      await page.fill("#job-oab-uf", "RS");
+      await page.locator("#job-dry-run").check();
+
+      const [enqueueResp] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/judicial/jobs"),
+        page.click("#job-create-submit"),
+      ]);
+      assert(enqueueResp.ok(), `POST /api/judicial/jobs retornou HTTP ${enqueueResp.status()}`);
+      const enqueueJson = await enqueueResp.json();
+      const jobId = enqueueJson?.job?.jobId || enqueueJson?.job?.id || enqueueJson?.jobId || enqueueJson?.id || "";
+      assert(jobId, "ID do job não retornado por POST /api/judicial/jobs.");
+
+      const runBtn = page.locator(`button[data-action="judicial-job-run"][data-id="${jobId}"]`);
+      await runBtn.waitFor({ state: "visible", timeout: 10000 });
+
+      const [runJobResp] = await Promise.all([
+        waitForResponseMatching(page, "POST", `/api/judicial/jobs/${jobId}/run`),
+        runBtn.click(),
+      ]);
+      assert(runJobResp.ok(), `POST /api/judicial/jobs/${jobId}/run retornou HTTP ${runJobResp.status()}`);
+      const runJobJson = await runJobResp.json();
+      assert(runJobJson.ok === true, "Execução dryRun do job não retornou ok: true.");
+
+      // Upload + exclusão de documento sintético
+      const docName = "e2e-doc-sintetico.txt";
+      const docPath = path.join(tmpDir, docName);
+      fs.writeFileSync(docPath, "Documento sintetico E2E ATRIUM\n", "utf8");
+
+      await page.click("#nav-processos");
+      await page.waitForSelector("#processes-tab-documents", { timeout: 10000 });
+      await page.click("#processes-tab-documents");
+      await page.waitForSelector("#document-upload-submit", { timeout: 10000 });
+
+      await page.setInputFiles("#document-file", docPath);
+      await page.waitForFunction(
+        (name) => (document.querySelector("#document-file-status")?.textContent || "").includes(name),
+        docName,
+        { timeout: 10000 },
+      );
+
+      const [uploadResp] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/documents"),
+        page.click("#document-upload-submit"),
+      ]);
+      assert(uploadResp.ok(), `POST /api/documents retornou HTTP ${uploadResp.status()}`);
+      const uploadJson = await uploadResp.json();
+      const docId = uploadJson?.document?.id || uploadJson?.id || "";
+      assert(docId, "ID do documento não retornado por POST /api/documents.");
+
+      await page.waitForFunction(
+        (name) => (document.querySelector("#documents-panel")?.textContent || "").includes(name),
+        docName,
+        { timeout: 10000 },
+      );
+
+      await page.click(`button[data-action="document-request-delete"][data-id="${docId}"]`);
+      const confirmDeleteBtn = page.locator(`button[data-action="document-delete"][data-id="${docId}"]`);
+      await confirmDeleteBtn.waitFor({ state: "visible", timeout: 10000 });
+      const [deleteResp] = await Promise.all([
+        waitForResponseMatching(page, "DELETE", `/api/documents/${docId}`),
+        confirmDeleteBtn.click(),
+      ]);
+      assert(deleteResp.ok(), `DELETE /api/documents/${docId} retornou HTTP ${deleteResp.status()}`);
+
+      await page.waitForFunction(
+        (name) => !(document.querySelector("#documents-panel table tbody")?.textContent || "").includes(name),
+        docName,
+        { timeout: 10000 },
+      );
+
+      // Busca global
+      await page.fill("#global-search-input", "ATRIUM");
+      const [searchResp] = await Promise.all([
+        waitForResponseMatching(page, "GET", "/api/search"),
+        page.click("#global-search-submit"),
+      ]);
+      assert(searchResp.ok(), `GET /api/search retornou HTTP ${searchResp.status()}`);
+      await page.waitForSelector("#global-search-panel", { timeout: 10000 });
+      await page.click("#global-search-close");
+
+      return {
+        jobDryRunCompleted: true,
+        documentUploadedAndDeleted: true,
+        globalSearchOk: true,
+      };
+    });
+
+    // 5. Backups cifrados (Screen::Acesso -> aba backups)
+    await step("encrypted_backup_create_and_list", async () => {
+      await page.click("#nav-backups");
+      await page.waitForFunction(
+        () =>
+          window.location.search === "?screen=acesso&tab=backups" &&
+          document.querySelector("#backup-create") !== null,
+        { timeout: 10000 },
+      );
+
+      const [backupResp] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/system/backups"),
+        page.click("#backup-create"),
+      ]);
+      assert(backupResp.ok(), `POST /api/system/backups retornou HTTP ${backupResp.status()}`);
+      const backupJson = await backupResp.json();
+      const backupName = backupJson?.backup?.name || backupJson?.backup?.file || backupJson?.name || backupJson?.file || "";
+      assert(backupName, "Nome do backup não retornado por POST /api/system/backups.");
+
+      await page.waitForFunction(
+        (name) => document.body.innerText.includes(name),
+        backupName,
+        { timeout: 10000 },
+      );
+
+      return {
+        backupListed: true,
+        backupHasExpectedExtension: backupName.endsWith(".atrium-backup"),
+      };
+    });
+
+    // 6. Deep-link SPA (pushState / popstate)
+    await step("spa_deeplink_pushstate_popstate", async () => {
+      await page.click("#nav-calculos");
+      await page.waitForFunction(
+        () =>
+          window.location.search === "?screen=calculos" &&
+          document.querySelector("#page-title")?.textContent?.trim() === "Cálculos",
+        { timeout: 10000 },
+      );
+
+      await page.click("#nav-credenciais");
+      await page.waitForFunction(
+        () =>
+          window.location.search === "?screen=credenciais" &&
+          document.querySelector("#page-title")?.textContent?.trim() === "Credenciais judiciais",
+        { timeout: 10000 },
+      );
+
+      await page.goBack();
+      await page.waitForFunction(
+        () =>
+          window.location.search === "?screen=calculos" &&
+          document.querySelector("#page-title")?.textContent?.trim() === "Cálculos",
+        { timeout: 10000 },
+      );
+
+      await page.goBack();
+      await page.waitForFunction(
+        () => window.location.search === "?screen=acesso&tab=backups",
+        { timeout: 10000 },
+      );
+
+      return {
+        backToCalculos: true,
+        backToBackups: true,
+      };
+    });
+
+    // 7. Logout + Higiene pós-sessão
+    await step("logout_and_post_session_hygiene", async () => {
+      const [logoutResp] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/auth/logout"),
+        page.click("#logout"),
+      ]);
+      assert(logoutResp.ok(), `POST /api/auth/logout retornou HTTP ${logoutResp.status()}`);
+
+      await page.waitForSelector('form[data-form="auth"][data-mode="login"]', { timeout: 10000 });
+      assert((await page.locator("#calc-memorial-result").count()) === 0, "Memorial permaneceu no DOM após logout.");
+      assert((await page.locator("#credential-audit-panel").count()) === 0, "Trilha de auditoria permaneceu no DOM após logout.");
+      assert((await page.locator("#credential-qr-inspect-result").count()) === 0, "Resultado de inspeção QR permaneceu no DOM após logout.");
+
+      const postStorage = await checkStorageHygiene(page);
+      if (!postStorage.ok) {
+        report.diagnostics.storageLeaks.push({ phase: "post-logout", ...postStorage });
+      }
+      assert(postStorage.ok, "Chaves indevidas em localStorage/sessionStorage após logout.");
+
+      const postLeaks = await checkNoSecretInDomAndStorage(page, sensitiveStrings);
+      if (postLeaks.length > 0) {
+        report.diagnostics.secretLeaks.push({ phase: "post-logout", hits: postLeaks });
+      }
+      assert(postLeaks.length === 0, "Vazamento de segredo no DOM/storage após logout.");
+
+      await page.waitForTimeout(250);
+      return {
+        returnedToLogin: true,
+        memorialCleared: true,
+        auditCleared: true,
+        qrCleared: true,
+        localStorageClean: postStorage.ok,
+      };
+    });
+
+    const cspViolations = await page.evaluate(() => window.__e2eCspViolations || []);
+    report.diagnostics.cspViolations = cspViolations;
+  } catch (err) {
+    report.error = sanitizeText(err?.message || String(err), sensitiveStrings);
+    console.error(`[e2e] FALHA: ${report.error}`);
+  } finally {
+    if (browser) {
+      await browser.close().catch(() => {});
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  report.counts.pageErrors = report.diagnostics.pageErrors.length;
+  report.counts.cspViolations = report.diagnostics.cspViolations.length;
+  report.counts.consoleErrors = report.diagnostics.consoleErrors.length;
+  report.counts.http5xx = report.diagnostics.http5xx.length;
+  report.counts.externalRequests = report.diagnostics.externalRequests.length;
+  report.counts.storageLeaks = report.diagnostics.storageLeaks.length;
+  report.counts.secretLeaks = report.diagnostics.secretLeaks.length;
+  report.durationMs = Date.now() - runStartMs;
+
+  const allZero =
+    !report.error &&
+    report.counts.pageErrors === 0 &&
+    report.counts.cspViolations === 0 &&
+    report.counts.consoleErrors === 0 &&
+    report.counts.http5xx === 0 &&
+    report.counts.externalRequests === 0 &&
+    report.counts.storageLeaks === 0 &&
+    report.counts.xssDetected === 0 &&
+    report.counts.secretLeaks === 0 &&
+    report.csp.hasScriptSelfWasmUnsafeEval &&
+    report.csp.hasFrameAncestorsNone;
+
+  report.ok = Boolean(allZero);
+
+  if (args.outPath) {
+    fs.mkdirSync(path.dirname(path.resolve(args.outPath)), { recursive: true });
+    fs.writeFileSync(args.outPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
+    console.log(`[e2e] Relatório JSON sanitizado gravado em ${args.outPath}`);
+  }
+
+  if (!report.ok) {
+    console.error("[e2e] Resumo de falhas:", JSON.stringify(report.counts));
+    if (report.diagnostics.pageErrors.length) {
+      console.error("[e2e] pageErrors:", report.diagnostics.pageErrors);
+    }
+    if (report.diagnostics.cspViolations.length) {
+      console.error("[e2e] cspViolations:", report.diagnostics.cspViolations);
+    }
+    if (report.diagnostics.consoleErrors.length) {
+      console.error("[e2e] consoleErrors:", report.diagnostics.consoleErrors);
+    }
+    if (report.diagnostics.http5xx.length) {
+      console.error("[e2e] http5xx:", report.diagnostics.http5xx);
+    }
+    if (report.diagnostics.externalRequests.length) {
+      console.error("[e2e] externalRequests:", report.diagnostics.externalRequests);
+    }
+    process.exit(1);
+  }
+
+  console.log(
+    `[e2e] PASS em ${report.durationMs}ms (pageErrors=0, cspViolations=0, consoleErrors=0, http5xx=0, externalRequests=0, storageLeaks=0, xssDetected=0, secretLeaks=0).`,
+  );
+}
+
+main().catch((err) => {
+  console.error(`[e2e] Erro fatal: ${err?.message || String(err)}`);
+  process.exit(1);
+});
