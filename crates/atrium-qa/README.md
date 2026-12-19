@@ -64,6 +64,7 @@ bash scripts/ci.sh --fast
 | Política de senha | espelho das regras do Senda (10–128 unidades UTF-16, ao menos 3 grupos) |
 | Lock de instância | hash de caminho determinístico, normalização lexical e caminhos `lock`/`takeover` coerentes |
 | Cofre judicial (`judicial_credentials`) | selagem/abertura de cofre e registro único (`open_credential_record_for`), isolamento de `workspaceId`, adulteração de ciphertext/cabeçalho, rotação `reencrypt_credential_envelope`, redação de `Debug`/`Display`/`Serialize`, roundtrip e recusa estrita de `otpauth://` / `otpauth-migration://` (`vault_props.rs`) |
+| Migração `otpauth-migration://` (`otpauth_migration`) | round-trip protobuf multi-conta com segredo/TOTP idênticos ao `otpauth://`, sigilo absoluto em `Debug`/`Display`/`Serialize` e erros (sem segredo base32, `data=` ou nome bruto), fuzz estrutural (varints 11+, wire types 3/4/6/7, campo 0, payloads `> MAX_MIGRATION_PAYLOAD_BYTES`, entradas `> MAX_MIGRATION_ENTRIES`, whitespace/controles em `data=`) e recusa estrita de HOTP/MD5/SHA256/8 dígitos (`security_migration_props.rs`) |
 
 ### `atrium-server`
 
@@ -87,6 +88,7 @@ bash scripts/ci.sh --fast
 | Merge | `dedupe_publications` é idempotente e nunca funde particulares de donos diferentes |
 | Busca | determinística; particular de outro dono não aparece; nome sob segredo não vaza (consulta completa nem parcial); material de credencial (`api_key`, `token`) não é indexado pelo fluxo real de `search_state` |
 | Projeção multi-principal | `project_state_for_principal` gera saída sempre válida sob `validate_state`, determinística, sem vazamento de privado alheio/outra equipe/`captureSuppressed`/outro `workspaceId`/financeiro/segredos residuais (`projection_props.rs`); `merge_projected_write` preserva 100% dos registros ocultos (inclusive cálculos no teto `MAX_CALCULATIONS` e recusa fail-closed acima dele) e rejeita colisão de ID/CNJ (409), injeção financeira (403) e remoção de `audit` (403) |
+| Tarefas e chave legada Wave 4 | `task_context_brief` mascara campos sensíveis sob `segredoJustica`/`nivelSigilo > 0` (`B-1`); `task_duplicate_review` isola tarefas privadas/workspaces, recusa fusão cruzada e mantém `scope`/`privateOwnerUserId`/`workspaceId` coerentes em `audit_entries` (`B-2`); `task_assignees` normaliza/deduplica sem pânico sob Unicode arbitrário; projeção da chave legada `"publications"` bloqueia `secretary`, privados alheios, outra equipe (`enforced`), cascata de processo/termo privado e formato malformado (`core_wave4_props.rs`) |
 
 ### `atrium-storage`
 
@@ -108,6 +110,7 @@ bash scripts/ci.sh --fast
 | Fator previdenciário | alfa 0,31 homem / 0,26 mulher; mulher 60a/360m/Es24 => `0.5454`; tempo efetivo igual ao tempo (sem +5 anos); combinações inválidas são erro |
 | Cível/LC142 | smoke de não pânico e determinismo com casos sintéticos (válidos e inválidos); `build_previdenciario_calculation` e `calculate_case` (LC 142) determinísticos e sempre com `legal_validation_performed = false`; `coeficiente_progressivo` monotônico |
 | PDF/XLSX/Fábrica/CNIS | `extrair_texto_pdf_base64*`, `analisar_pdf_cnis_base64*`, `avaliar_qualidade_texto`, `matriz_de_base64`, `parse_cnis_xlsx_base64` (ZIP STORED sintético em Rust puro), `read_fabrica_envelope`, `describe_fabrica_error`, `validar_indice`/`validar_tipo_documento`, `map_fabrica_cnis_result` e `parse_cnis_extrato` sem pânico sob entradas malformadas/adversariais (`calculos_wave2_props.rs`) |
+| Wave 4 + Polish (`memorial`, `conferencia_indices`, `lc142_persistence`) | escaping XSS e CSP `script-src 'none'` no HTML, determinismo byte-a-byte, aborto em `max_bytes_html` dentro de loops (`I-2`), `format_br_decimal_str` sem `+.` nem `-0` espúrio, fator previdenciário no memorial com alfa `0,31`/`0,26` e `acrescimo_mulher_anos == 0.0`, fronteira `9999-12..=9999-12` + lacunas determinísticas + fator ATRIUM zero sem divisão por zero, `preparar_registro_lc142` aceito por `validate_calculation_record` (`I-1`), `reconstruir_cenario` restaurando snapshot quando `null` (`I-5`) e invariância de `hash_ordenado` à permutação de chaves JSON (`calculos_wave4_props.rs`) |
 
 ### `atrium-judicial`
 
@@ -129,6 +132,7 @@ bash scripts/ci.sh --fast
 | Segredo | busca de Processos não casa nome bruto nem parcial sob segredo; número/área continuam pesquisáveis |
 | Contratos Wave 2 | `CredentialMetadata` (aliases sem `duplicate field`), `PublicationDto` legado/mutado, `sanitize_qr_data_url` (aceita apenas `png`/`jpeg`/`gif`/`webp` em base64 estrito), `parse_totp_verify_response` fail-closed, `parse_collector_diagnose_response` (recusa HTML bruto), `parse_revoke_trusted_device`, `map_state_mutation_error`/ETag e redação de `Debug` em segredos (incluindo `otpauth_uri`/`totp_uri`/`qr_payload`) (`server_ui_wave2_props.rs`) |
 | Conta/MFA/admin Wave 3 | contrato HTTP ponta a ponta em memória (`atrium-server` + DTOs reais de `atrium-ui`): setup → login (`mfaEnabled`) → `mfa/enroll` → `mfa/verify` → `step-up` → `mfa/rotate` (sem avançar 30s) → `password/change` → `password/forgot` (anti-enumeração + throttle por IP) → `password/reset` (`newPassword` e alias `password`) → convites/revogação/`invite/accept` → troca `lawyer` ↔ `staff` → `ownership/transfer` (revogando `keller_trusted`); persistência `sessions.enc.json` fail-closed e parsers/redação Wave 3 (`server_account_wave3_props.rs`) |
+| Deep-link/memorial/auditoria Wave 5 | round-trip determinístico de `format_deep_link_query`/`parse_deep_link` para as 10 telas e `AccountTab`, rejeição fail-closed sem pânico, sanitização idempotente de `sanitize_memorial_filename` (`[a-zA-Z0-9._-]`, `.html`, sem traversal/controles), redação em `Debug` de `CredentialAuditEntry`, `QrInspectRequest`, `QrAccountInfo`, `CalculationMemorialRequest` e `CalculationMemorialResponse`, e rejeição de `ok: false` nos parsers Wave 5 (`ui_wave5_props.rs`; os 8 testes de `ui_props.rs` permanecem intactos) |
 
 ### `atrium-storage` (Wave 3)
 
@@ -148,7 +152,7 @@ bash scripts/ci.sh --fast
 ## Fuzz determinístico (`qa-fuzz`)
 
 Sem `libfuzzer`/AFL: um RNG SplitMix64 reproduzível gera as entradas e as
-mutações. As iterações rotacionam uniformemente pelas **dezesseis seções**:
+mutações. As iterações rotacionam uniformemente pelas **vinte seções**:
 
 1. **aes-gcm/json** — roundtrip, determinismo de nonce explícito,
    unicidade de nonce de produção, mutação de um byte em `iv`/`tag`/`ciphertext`,
@@ -194,22 +198,36 @@ mutações. As iterações rotacionam uniformemente pelas **dezesseis seções**
 16. **ui-wave3-contracts** — parsers Wave 3 da UI (`parse_mfa_*`,
     `parse_step_up_response`, `parse_password_change_response`, `parse_admin_*`,
     `parse_create_invite_response`, `parse_ownership_transfer_response`,
-    `parse_cnis_import_response`) sem pânico e com recusa fail-closed de `ok: false`.
+    `parse_cnis_import_response`) sem pânico e com recusa fail-closed de `ok: false`;
+17. **otpauth-migration** — URIs `otpauth-migration://offline?data=...` válidas
+    (round-trip multi-conta e sigilo em `Debug`/`Display`/`Serialize`) e
+    malformadas/adversariais (varint 11+, wire types 3/4/6/7, campo 0, limites,
+    HOTP/MD5/SHA256/8 dígitos, controles em `data=`);
+18. **calculos-memorial-xss** — memoriais HTML CSP-safe sob XSS e `max_bytes_html`,
+    `format_br_decimal_str` (sem `+.` nem `-0` espúrio) e `conferencia_indices`
+    (fronteira `9999-12`, lacunas e fator zero);
+19. **core-tasks-wave4** — `task_assignees`, `task_context_brief` (sigilo),
+    `task_duplicate_review` (isolamento privado/workspace + auditoria) e projeção
+    da chave legada `"publications"`;
+20. **ui-wave5-deeplink** — parsers de deep-link SPA, sanitização de `filename`
+    e parsers JSON Wave 5 (`memorial`, `inspect-qr`, `audit`).
 
 Em falha (ou pânico) o harness imprime seed, iteração, seção, entrada e motivo,
 e sai com código diferente de zero. O resumo final traz a contagem por seção e
-**contadores de cobertura** (`fator_previdenciario_ok`, `mask_secret_checked`,
+**contadores de cobertura** (24 no total: `fator_previdenciario_ok`, `mask_secret_checked`,
 `workspace_path_rejected`, `file_name_rejected`, `backup_tamper_rejected`,
 `pje_get_allowed`, `pje_blocked_mutation`, `ui_rendered`,
 `projection_roundtrip_ok`, `projection_attack_blocked`, `vault_rotated_ok`,
 `pdf_or_xlsx_ok`, `ui_contract_checked`, `ber_pfx_rejected`,
 `sidecar_url_blocked`, `sidecar_guard_blocked`, `storage_wave3_checked`,
-`ui_wave3_checked`) que provam que os blocos de invariantes foram efetivamente
-alcançados.
+`ui_wave3_checked`, `migration_roundtrip_ok`, `migration_rejected`,
+`memorial_xss_checked`, `conferencia_checked`, `core_wave4_checked`,
+`ui_wave5_checked`) que provam que os blocos de invariantes foram efetivamente
+alcançados (todos `> 0` em `--seed 1` e `--seed 42`).
 
 ## Benchmarks (`qa-bench`)
 
-Microbenchmarks (54 no total) com aquecimento e iterações configuráveis, sem
+Microbenchmarks (59 no total) com aquecimento e iterações configuráveis, sem
 rede externa e sem `panic!` (`measure_ok`/`measure_true` propagam `Result`):
 AES-256-GCM 1 KiB/64 KiB (encrypt/decrypt), SHA-256, token base64url,
 `Revision` (gerar/parse), ETag, TOTP verify, hash/consumo de código de
@@ -228,16 +246,19 @@ parsers de contrato da UI (`ui_parse_credentials`, `ui_parse_diagnose`,
 `ui_parse_state_large`); e na Wave 3: BER PKCS#12 chunked `0x24`/`0xa0`
 (`judicial_inspect_a1_pfx_ber`), ciclo da fila (`storage_queue_cycle`),
 put/get cifrado de documentos (`storage_docs_put_get_enc`), guarda read-only +
-redação `DomicilioIntimation` via loopback (`judicial_sidecar_guard_redact`) e
-seal/open de `sessions.enc.json` (`security_sessions_seal_open`).
+redação `DomicilioIntimation` via loopback (`judicial_sidecar_guard_redact`),
+seal/open de `sessions.enc.json` (`security_sessions_seal_open`); e na Wave 4:
+`security_parse_otpauth_migration_multi`, `calculos_memorial_previdenciario_html`,
+`calculos_conferencia_indices_60m`, `core_task_duplicate_review_batch` e
+`ui_wave5_deeplink_and_filename_sanitize`.
 
 Saída em tabela legível ou `--json`; `--small` = 100 iterações e 5 de
 aquecimento. Todas as fixtures novas são pré-validadas semanticamente antes da
 medição e qualquer `Err`/`false` retorna erro limpo (zero `panic!`). Números do
 perfil `dev` (debug, sem otimização) não representam a produção — use
 `--release` para criptografia. Os resultados observados são registrados no
-relatório da frente (`<workspace>/entregas/atrium-rust/QA-WAVE3-RELATORIO.md`,
-além do histórico em `QA-WAVE2-RELATORIO.md` e `QA2-RELATORIO.md`).
+relatório da frente (`<workspace>/entregas/atrium-rust/QA-WAVE4-RELATORIO.md`,
+além do histórico em `QA-WAVE3-RELATORIO.md`, `QA-WAVE2-RELATORIO.md` e `QA2-RELATORIO.md`).
 
 ## Estrutura
 
@@ -252,11 +273,13 @@ crates/atrium-qa/
 │   ├── static_fixture.rs           # árvore de estáticos + invariantes de resolução
 │   ├── wave2_fixtures.rs           # fixtures sintéticas da Wave 2 (ZIP STORED/PDF/cofre/projeção)
 │   ├── wave3_fixtures.rs           # fixtures sintéticas da Wave 3 (BER PKCS#12/sidecar/UI/Domicílio)
+│   ├── wave4_fixtures.rs           # fixtures sintéticas da Wave 4 (protobuf migration/memorial/conferência/core/UI W5)
 │   └── bin/
 │       ├── qa-fuzz.rs
 │       └── qa-bench.rs
 └── tests/
     ├── security_props.rs           # proptest/invariantes de atrium-security
+    ├── security_migration_props.rs # proptest/sigilo/fuzz estrutural de otpauth-migration
     ├── vault_props.rs              # cofre judicial (seal/open/rotação/redação/otpauth)
     ├── server_props.rs             # proptest/invariantes de atrium-server
     ├── server_config.rs            # parsing de ambiente (processo isolado)
@@ -264,14 +287,17 @@ crates/atrium-qa/
     ├── server_ui_wave2_props.rs    # cofre/diagnóstico HTTP + contratos/redação de atrium-ui
     ├── server_account_wave3_props.rs # fluxo completo conta/MFA/step-up/admin/sessions.enc.json + UI
     ├── core_props.rs               # estado/CNJ/privacidade/merge/busca do atrium-core
+    ├── core_wave4_props.rs         # task_context_brief/task_duplicate_review/task_assignees/publications
     ├── projection_props.rs         # projeção multi-principal e guarda de escrita
     ├── storage_props.rs            # store/backup/quarentena do atrium-storage
     ├── storage_wave3_props.rs      # WorkspaceRegistry/CollectorQueueStore/DocumentsStore/CommunicationsStore
     ├── calculos_props.rs           # decimal/calendário/fator previdenciário
     ├── calculos_wave2_props.rs     # PDF/XLSX/Fábrica/CNIS/previdenciário/LC 142
+    ├── calculos_wave4_props.rs     # memorial HTML/format_br_decimal_str/fator/conferência/lc142_persistence
     ├── judicial_props.rs           # parsers judiciais e guarda PJe
     ├── judicial_wave3_props.rs     # BER PKCS#12 + sidecar + collector_runner
-    └── ui_props.rs                 # escaping/render/estados da UI no host
+    ├── ui_props.rs                 # escaping/render/estados da UI no host
+    └── ui_wave5_props.rs           # deep-link SPA/filename/redação e parsers Wave 5
 ```
 
 ## Limites e lacunas
