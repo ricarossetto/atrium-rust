@@ -17,20 +17,27 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use atrium_core::search::contains_secret_material;
 use atrium_judicial::a1::{load_a1_identity, A1CertificateMetadata};
 use atrium_judicial::redact_secrets;
 pub use atrium_security::MAX_ENVELOPE_BYTES;
 use atrium_security::{
-    constant_time_eq_str, generate_credential_id, CertificateCredential, CertificateMetadata,
+    constant_time_eq_str, generate_credential_id, parse_otpauth_migration_payload,
+    parse_otpauth_migration_uri, parse_otpauth_uri, parse_totp_qr_payload,
+    select_migration_entry_by_index, CertificateCredential, CertificateMetadata,
     CredentialMetadata, EncryptionKey, JudicialCredential, JudicialCredentialEnvelope,
     JudicialCredentialVault, NewJudicialCredential, SecretString, SecurityError, TotpCredential,
     TotpReplayGuard, MAX_METADATA_FIELD_CHARS,
 };
-use atrium_storage::atomic::{atomic_write_bytes, ensure_private_dir, read_to_string_limited};
-use atrium_storage::{validate_workspace_id, DEFAULT_WORKSPACE_ID};
+use atrium_storage::atomic::{
+    atomic_write_bytes, check_dir_not_symlink_if_exists, ensure_private_dir,
+    read_bytes_limited_no_symlink, read_to_string_limited,
+};
+use atrium_storage::{validate_workspace_id, StorageError, DEFAULT_WORKSPACE_ID};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::app::scrub_opt_string;
 use crate::ports::Clock;
 use crate::timefmt::format_iso8601_utc;
 
@@ -45,6 +52,12 @@ pub const WORKSPACES_DIR_NAME: &str = "workspaces";
 /// Limite do corpo JSON de `POST /api/judicial/credentials` (2 MiB, comporta
 /// certificado A1/PFX de até 1 MiB em base64 + metadados).
 pub const CREDENTIALS_BODY_LIMIT: usize = 2 * 1024 * 1024;
+/// Limite do corpo JSON de `POST /api/judicial/credentials/inspect-qr` (16 KiB).
+pub const INSPECT_QR_BODY_LIMIT: usize = 16 * 1024;
+/// Quantidade padrão de eventos retornados por `GET /api/judicial/credentials/audit`.
+pub const DEFAULT_AUDIT_LIMIT: usize = 50;
+/// Quantidade máxima de eventos retornados por `GET /api/judicial/credentials/audit`.
+pub const MAX_AUDIT_LIMIT: usize = 200;
 /// Teto padrão seguro do envelope cifrado do cofre (10 MiB, alinhado a
 /// `ServerConfig::DEFAULT_MAX_STATE_BYTES` e estritamente abaixo de
 /// [`MAX_ENVELOPE_BYTES`]).
@@ -54,6 +67,7 @@ pub const MAX_AUDIT_ENTRIES: usize = 1000;
 const MAX_AUDIT_FILE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TOTP_STATE_BYTES: usize = 512 * 1024;
 const MAX_AUDIT_FIELD_CHARS: usize = 120;
+const MAX_QR_DISPLAY_CHARS: usize = 120;
 
 /// Erro tipado do cofre judicial (mensagens públicas seguras, sem segredos).
 #[derive(Debug, Error)]
@@ -61,6 +75,12 @@ pub enum VaultError {
     /// Entrada recusada pela validação (HTTP 400).
     #[error("{0}")]
     InvalidInput(String),
+    /// Payload QR inválido ou incompatível (HTTP 400 `INVALID_QR_PAYLOAD`).
+    #[error("{0}")]
+    InvalidQrPayload(String),
+    /// Índice de conta QR inválido, ausente ou incompatível (HTTP 400 `INVALID_QR_ACCOUNT_INDEX`).
+    #[error("{0}")]
+    InvalidQrAccountIndex(String),
     /// Credencial não encontrada (HTTP 404).
     #[error("Credencial judicial não encontrada.")]
     NotFound,
@@ -70,7 +90,10 @@ pub enum VaultError {
     /// Envelope pertence a outro workspace (HTTP 403).
     #[error("Cofre de credenciais incompatível com o workspace da sessão.")]
     WorkspaceMismatch,
-    /// Envelope do cofre excedeu o teto seguro configurado (HTTP 413).
+    /// Caminho do cofre recusado por verificação anti-symlink/tipo (HTTP 403).
+    #[error("{0}")]
+    UnsafePath(String),
+    /// Envelope ou auditoria do cofre excedeu o teto seguro configurado (HTTP 413).
     #[error("O cofre de credenciais excedeu o limite seguro de tamanho.")]
     VaultTooLarge,
     /// Falha interna de E/S ou trava (HTTP 500).
@@ -220,25 +243,73 @@ impl std::fmt::Debug for UpsertCredentialInput {
 
 impl Drop for UpsertCredentialInput {
     fn drop(&mut self) {
-        if let Some(secret) = self.pfx_base64.as_mut() {
-            secret.clear();
-        }
-        if let Some(secret) = self.certificate_password.as_mut() {
-            secret.clear();
-        }
-        if let Some(secret) = self.totp_secret.as_mut() {
-            secret.clear();
-        }
-        if let Some(secret) = self.totp_uri.as_mut() {
-            secret.clear();
-        }
-        if let Some(secret) = self.qr_payload.as_mut() {
-            secret.clear();
-        }
-        if let Some(secret) = self.totp_code.as_mut() {
-            secret.clear();
-        }
+        scrub_opt_string(&mut self.pfx_base64);
+        scrub_opt_string(&mut self.certificate_password);
+        scrub_opt_string(&mut self.totp_secret);
+        scrub_opt_string(&mut self.totp_uri);
+        scrub_opt_string(&mut self.qr_payload);
+        scrub_opt_string(&mut self.totp_code);
     }
+}
+
+/// Conta mascarada retornada por `POST /api/judicial/credentials/inspect-qr`
+/// (zero segredo, zero Base32, zero URI e zero nome bruto).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectedQrAccount {
+    pub index: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    pub account_masked: String,
+    pub label_masked: String,
+    pub algorithm: &'static str,
+    pub digits: u32,
+    pub otp_type: &'static str,
+    pub totp_compatible: bool,
+}
+
+/// Resposta pública e mascarada de inspeção de payload QR TOTP.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InspectQrResponse {
+    pub ok: bool,
+    pub format: &'static str,
+    pub count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_size: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub batch_index: Option<i32>,
+    pub accounts: Vec<InspectedQrAccount>,
+}
+
+/// Evento público e sanitizado da trilha de auditoria retornado por
+/// `GET /api/judicial/credentials/audit`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditEntryDto {
+    pub timestamp: String,
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
+    pub portal: String,
+    pub actor: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Resultado filtrado e ordenado (mais recente primeiro) da consulta de auditoria.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditQueryResult {
+    pub ok: bool,
+    pub workspace_id: String,
+    pub total: usize,
+    pub truncated: bool,
+    pub entries: Vec<AuditEntryDto>,
 }
 
 /// Evento da trilha de auditoria do cofre (zero segredos).
@@ -257,13 +328,312 @@ pub struct VaultAuditEntry {
     pub timestamp: String,
 }
 
+fn contains_sensitive_text(text: &str) -> bool {
+    if contains_secret_material(text) {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    lower.contains("otpauth-migration:")
+        || lower.contains("otpauth://")
+        || lower.contains("data:application/x-pkcs12")
+        || lower.contains(";base64,")
+        || lower.contains("data=")
+}
+
 fn sanitize_audit_field(raw: &str) -> String {
-    raw.chars()
+    let cleaned = raw
+        .chars()
         .filter(|character| !character.is_control())
         .take(MAX_AUDIT_FIELD_CHARS)
         .collect::<String>()
         .trim()
-        .to_string()
+        .to_string();
+    if contains_sensitive_text(&cleaned) {
+        "[redigido]".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn mask_account_display(account: &str) -> String {
+    let trimmed = account.trim();
+    if trimmed.is_empty() || contains_sensitive_text(trimmed) {
+        return "***".to_string();
+    }
+    let masked = if let Some((local, domain)) = trimmed.split_once('@') {
+        if !domain.is_empty() && !domain.contains('@') {
+            let local_chars: Vec<char> = local.chars().collect();
+            match local_chars.len() {
+                0..=2 => format!("***@{domain}"),
+                3..=5 => format!("{}***@{domain}", local_chars[0]),
+                _ => format!("{}{}***@{domain}", local_chars[0], local_chars[1]),
+            }
+        } else {
+            mask_plain_account(trimmed)
+        }
+    } else {
+        mask_plain_account(trimmed)
+    };
+    let cleaned: String = masked
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(MAX_QR_DISPLAY_CHARS)
+        .collect();
+    if cleaned.is_empty() || contains_sensitive_text(&cleaned) {
+        "***".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn mask_plain_account(trimmed: &str) -> String {
+    let chars: Vec<char> = trimmed.chars().collect();
+    match chars.len() {
+        0..=4 => "***".to_string(),
+        5..=8 => format!("{}***", chars[0]),
+        _ => format!("{}{}***", chars[0], chars[1]),
+    }
+}
+
+fn sanitize_qr_issuer(raw: Option<&str>) -> Option<String> {
+    let value = raw?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let cleaned: String = value
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(MAX_QR_DISPLAY_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if cleaned.is_empty() || contains_sensitive_text(&cleaned) {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn sanitize_qr_masked_value(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(MAX_QR_DISPLAY_CHARS)
+        .collect::<String>()
+        .trim()
+        .to_string();
+    if cleaned.is_empty() || contains_sensitive_text(&cleaned) {
+        "***".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn safe_qr_error(error: &SecurityError, raw_input: &str, fallback: &str) -> String {
+    if let SecurityError::InvalidCredential(message) | SecurityError::InvalidInput(message) = error
+    {
+        let trimmed = message.trim();
+        if !trimmed.is_empty()
+            && !trimmed.chars().any(char::is_control)
+            && !contains_sensitive_text(trimmed)
+            && (raw_input.len() < 4 || !trimmed.contains(raw_input))
+        {
+            return trimmed.to_string();
+        }
+    }
+    fallback.to_string()
+}
+
+/// Inspeciona um payload QR TOTP (`otpauth-migration://` ou `otpauth://totp/...`)
+/// e devolve exclusivamente metadados mascarados, sem segredo, Base32, URI ou
+/// nome completo de conta.
+pub fn inspect_qr_payload(raw_qr: &str) -> Result<InspectQrResponse, VaultError> {
+    let trimmed = raw_qr.trim();
+    if trimmed.is_empty() {
+        return Err(VaultError::InvalidQrPayload(
+            "Payload de QR Code ausente ou vazio.".to_string(),
+        ));
+    }
+    if trimmed.len() > INSPECT_QR_BODY_LIMIT {
+        return Err(VaultError::InvalidQrPayload(
+            "Payload de QR Code excede o limite de tamanho.".to_string(),
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(VaultError::InvalidQrPayload(
+            "Payload de QR Code contém caracteres de controle inválidos.".to_string(),
+        ));
+    }
+
+    if starts_with_ignore_ascii_case(trimmed, "otpauth-migration://") {
+        let payload = parse_otpauth_migration_payload(trimmed).map_err(|err| {
+            VaultError::InvalidQrPayload(safe_qr_error(
+                &err,
+                trimmed,
+                "Payload de migração otpauth-migration inválido ou incompatível.",
+            ))
+        })?;
+        let accounts: Vec<InspectedQrAccount> = payload
+            .entries()
+            .iter()
+            .map(|entry| {
+                let issuer = sanitize_qr_issuer(entry.resolved_issuer());
+                let account_masked = sanitize_qr_masked_value(&entry.masked_name());
+                let label_masked = match &issuer {
+                    Some(iss) => sanitize_qr_masked_value(&format!("{iss}:{account_masked}")),
+                    None => account_masked.clone(),
+                };
+                InspectedQrAccount {
+                    index: entry.index(),
+                    issuer,
+                    account_masked,
+                    label_masked,
+                    algorithm: entry.algorithm().as_str(),
+                    digits: entry.digits().as_u32(),
+                    otp_type: entry.otp_type().as_str(),
+                    totp_compatible: entry.is_totp_compatible(),
+                }
+            })
+            .collect();
+        return Ok(InspectQrResponse {
+            ok: true,
+            format: "otpauth-migration",
+            count: accounts.len(),
+            version: Some(payload.version()),
+            batch_size: Some(payload.batch_size()),
+            batch_index: Some(payload.batch_index()),
+            accounts,
+        });
+    }
+
+    if starts_with_ignore_ascii_case(trimmed, "otpauth://") {
+        let _validated = parse_totp_qr_payload(trimmed).map_err(|err| {
+            VaultError::InvalidQrPayload(safe_qr_error(&err, trimmed, "URI otpauth TOTP inválida."))
+        })?;
+        let parsed = parse_otpauth_uri(trimmed).map_err(|err| {
+            VaultError::InvalidQrPayload(safe_qr_error(&err, trimmed, "URI otpauth TOTP inválida."))
+        })?;
+        let issuer = sanitize_qr_issuer(parsed.issuer());
+        let account_masked = mask_account_display(parsed.account());
+        let label_masked = match &issuer {
+            Some(iss) => sanitize_qr_masked_value(&format!("{iss}:{account_masked}")),
+            None => account_masked.clone(),
+        };
+        return Ok(InspectQrResponse {
+            ok: true,
+            format: "otpauth",
+            count: 1,
+            version: None,
+            batch_size: None,
+            batch_index: None,
+            accounts: vec![InspectedQrAccount {
+                index: 0,
+                issuer,
+                account_masked,
+                label_masked,
+                algorithm: "SHA1",
+                digits: 6,
+                otp_type: "TOTP",
+                totp_compatible: true,
+            }],
+        });
+    }
+
+    Err(VaultError::InvalidQrPayload(
+        "Formato de QR Code inválido. Envie uma URI otpauth-migration:// ou otpauth://totp/."
+            .to_string(),
+    ))
+}
+
+/// Resolve a seleção explícita `qrAccountIndex` em `input.qr_payload` antes de
+/// invocar [`JudicialVaultService::upsert`], mantendo zeroização em sucesso e
+/// erro. Quando `qr_account_index` é `None`, preserva integralmente o
+/// comportamento existente.
+pub fn resolve_qr_account_index(
+    input: &mut UpsertCredentialInput,
+    qr_account_index: Option<usize>,
+) -> Result<(), VaultError> {
+    let Some(idx) = qr_account_index else {
+        return Ok(());
+    };
+    let Some(raw_owned) = input.qr_payload.take() else {
+        return Err(VaultError::InvalidQrAccountIndex(
+            "O campo qrAccountIndex exige o envio de qrPayload.".to_string(),
+        ));
+    };
+    let raw_secret = SecretString::new(raw_owned);
+    let trimmed = raw_secret.expose_secret().trim();
+    if trimmed.is_empty() {
+        return Err(VaultError::InvalidQrAccountIndex(
+            "O campo qrAccountIndex exige o envio de qrPayload não vazio.".to_string(),
+        ));
+    }
+
+    if starts_with_ignore_ascii_case(trimmed, "otpauth-migration://") {
+        let entries = parse_otpauth_migration_uri(trimmed).map_err(|err| {
+            VaultError::InvalidQrPayload(safe_qr_error(
+                &err,
+                trimmed,
+                "Payload de migração otpauth-migration inválido.",
+            ))
+        })?;
+        let entry = select_migration_entry_by_index(&entries, idx).map_err(|_| {
+            VaultError::InvalidQrAccountIndex(
+                "Índice de conta fora da faixa para o QR Code de migração.".to_string(),
+            )
+        })?;
+        let selected = entry.to_totp_credential().map_err(|err| {
+            VaultError::InvalidQrAccountIndex(safe_qr_error(
+                &err,
+                trimmed,
+                "A conta selecionada no QR Code não é compatível com TOTP (exige TOTP, SHA1 e 6 dígitos).",
+            ))
+        })?;
+        let normalized_uri = selected
+            .otpauth_uri()
+            .map(|uri| uri.expose_secret().to_string())
+            .ok_or_else(|| {
+                VaultError::InvalidQrPayload(
+                    "Não foi possível converter a conta selecionada do QR Code.".to_string(),
+                )
+            })?;
+        input.qr_payload = Some(normalized_uri);
+        return Ok(());
+    }
+
+    if starts_with_ignore_ascii_case(trimmed, "otpauth://") {
+        if idx != 0 {
+            return Err(VaultError::InvalidQrAccountIndex(
+                "Índice de conta inválido para URI otpauth simples; apenas o índice 0 é aceito."
+                    .to_string(),
+            ));
+        }
+        let selected = parse_totp_qr_payload(trimmed).map_err(|err| {
+            VaultError::InvalidQrPayload(safe_qr_error(&err, trimmed, "URI otpauth TOTP inválida."))
+        })?;
+        let normalized_uri = selected
+            .otpauth_uri()
+            .map(|uri| uri.expose_secret().to_string())
+            .ok_or_else(|| {
+                VaultError::InvalidQrPayload("URI otpauth TOTP inválida.".to_string())
+            })?;
+        input.qr_payload = Some(normalized_uri);
+        return Ok(());
+    }
+
+    if idx != 0 {
+        return Err(VaultError::InvalidQrAccountIndex(
+            "Índice de conta inválido para o payload QR informado.".to_string(),
+        ));
+    }
+    Err(VaultError::InvalidQrPayload(
+        "O campo qrAccountIndex exige uma URI otpauth-migration:// ou otpauth://totp/.".to_string(),
+    ))
 }
 
 fn normalize_workspace(workspace_id: &str) -> Result<String, VaultError> {
@@ -589,15 +959,56 @@ impl JudicialVaultService {
         atomic_write_bytes(&path, &bytes).map_err(|_| VaultError::Io)
     }
 
+    fn read_audit_text_no_symlink(&self, valid_ws: &str) -> Result<Option<String>, VaultError> {
+        let map_dir_err = |error: StorageError| match error {
+            StorageError::InvalidWorkspacePath(_) => {
+                VaultError::UnsafePath("Caminho de auditoria recusado por segurança.".to_string())
+            }
+            _ => VaultError::Io,
+        };
+        check_dir_not_symlink_if_exists(&self.data_dir, "data_dir").map_err(map_dir_err)?;
+        let workspaces_root = self.data_dir.join(WORKSPACES_DIR_NAME);
+        check_dir_not_symlink_if_exists(&workspaces_root, WORKSPACES_DIR_NAME)
+            .map_err(map_dir_err)?;
+        let ws_dir = workspace_vault_dir(&self.data_dir, valid_ws)?;
+        check_dir_not_symlink_if_exists(&ws_dir, valid_ws).map_err(map_dir_err)?;
+        let path = ws_dir.join(VAULT_AUDIT_FILE_NAME);
+        if path.parent() != Some(ws_dir.as_path())
+            || path.file_name() != Some(std::ffi::OsStr::new(VAULT_AUDIT_FILE_NAME))
+        {
+            return Err(VaultError::UnsafePath(
+                "Caminho de auditoria recusado por segurança.".to_string(),
+            ));
+        }
+        let bytes_opt = match read_bytes_limited_no_symlink(&path, MAX_AUDIT_FILE_BYTES) {
+            Ok(Some(bytes)) => Some(bytes),
+            Ok(None) => None,
+            Err(StorageError::InvalidWorkspacePath(_)) => {
+                return Err(VaultError::UnsafePath(
+                    "Caminho de auditoria recusado por segurança.".to_string(),
+                ));
+            }
+            Err(StorageError::PayloadTooLarge { .. }) => {
+                return Err(VaultError::VaultTooLarge);
+            }
+            Err(_) => return Err(VaultError::Io),
+        };
+        match bytes_opt {
+            None => Ok(None),
+            Some(bytes) => String::from_utf8(bytes)
+                .map(Some)
+                .map_err(|_| VaultError::Io),
+        }
+    }
+
     fn append_audit_locked(
         &self,
         workspace_id: &str,
         entry: VaultAuditEntry,
     ) -> Result<(), VaultError> {
+        let existing = self.read_audit_text_no_symlink(workspace_id)?;
         let dir = ensure_vault_dirs(&self.data_dir, workspace_id)?;
         let path = dir.join(VAULT_AUDIT_FILE_NAME);
-        let existing =
-            read_to_string_limited(&path, MAX_AUDIT_FILE_BYTES).map_err(|_| VaultError::Io)?;
         let mut lines: Vec<String> = existing
             .map(|text| {
                 text.lines()
@@ -938,14 +1349,13 @@ impl JudicialVaultService {
         );
     }
 
-    /// Lê os registros de auditoria sem segredos do cofre.
+    /// Lê os registros de auditoria sem segredos do cofre com proteção
+    /// anti-symlink (`O_NOFOLLOW` + `symlink_metadata`) e teto de 2 MiB.
+    /// Linhas JSON corrompidas são ignoradas sem pânico.
     pub fn read_audit(&self, workspace_id: &str) -> Result<Vec<VaultAuditEntry>, VaultError> {
         let valid_ws = normalize_workspace(workspace_id)?;
         let _guard = self.lock.lock().map_err(|_| VaultError::Io)?;
-        let path = vault_audit_path(&self.data_dir, &valid_ws)?;
-        let Some(text) =
-            read_to_string_limited(&path, MAX_AUDIT_FILE_BYTES).map_err(|_| VaultError::Io)?
-        else {
+        let Some(text) = self.read_audit_text_no_symlink(&valid_ws)? else {
             return Ok(Vec::new());
         };
         let mut entries = Vec::new();
@@ -958,6 +1368,68 @@ impl JudicialVaultService {
             }
         }
         Ok(entries)
+    }
+
+    /// Consulta a trilha de auditoria do workspace ordenada do evento mais
+    /// recente para o mais antigo (estável para mesmo timestamp), com filtros
+    /// opcionais por `credential_id` e `action`, limite `1..=200` e sanitização
+    /// defensiva extra contra vazamento de segredos em todos os campos.
+    pub fn read_audit_filtered(
+        &self,
+        workspace_id: &str,
+        limit: usize,
+        credential_id: Option<&str>,
+        action: Option<&str>,
+    ) -> Result<AuditQueryResult, VaultError> {
+        let valid_ws = normalize_workspace(workspace_id)?;
+        let safe_limit = limit.clamp(1, MAX_AUDIT_LIMIT);
+        let mut raw_entries = self.read_audit(&valid_ws)?;
+        raw_entries.reverse();
+        raw_entries.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+
+        let filtered: Vec<VaultAuditEntry> = raw_entries
+            .into_iter()
+            .filter(|entry| {
+                credential_id.is_none_or(|target| entry.credential_id.as_deref() == Some(target))
+                    && action.is_none_or(|target| entry.action == target)
+            })
+            .collect();
+
+        let total = filtered.len();
+        let truncated = total > safe_limit;
+        let entries = filtered
+            .into_iter()
+            .take(safe_limit)
+            .map(|entry| AuditEntryDto {
+                timestamp: sanitize_audit_field(&entry.timestamp),
+                action: sanitize_audit_field(&entry.action),
+                credential_id: entry
+                    .credential_id
+                    .as_deref()
+                    .map(sanitize_audit_field)
+                    .filter(|s| !s.is_empty()),
+                portal: sanitize_audit_field(&entry.portal),
+                actor: sanitize_audit_field(&entry.actor),
+                outcome: entry
+                    .outcome
+                    .as_deref()
+                    .map(sanitize_audit_field)
+                    .filter(|s| !s.is_empty()),
+                detail: entry
+                    .label
+                    .as_deref()
+                    .map(sanitize_audit_field)
+                    .filter(|s| !s.is_empty()),
+            })
+            .collect();
+
+        Ok(AuditQueryResult {
+            ok: true,
+            workspace_id: valid_ws,
+            total,
+            truncated,
+            entries,
+        })
     }
 }
 
