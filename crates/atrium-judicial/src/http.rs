@@ -136,7 +136,25 @@ impl HttpRequest {
 }
 
 fn campo_sensivel(nome: &str) -> bool {
-    let minusculo = nome.to_ascii_lowercase();
+    let minusculo = nome.trim().to_ascii_lowercase();
+    if matches!(
+        minusculo.as_str(),
+        "code"
+            | "state"
+            | "execution"
+            | "tab_id"
+            | "otp"
+            | "nonce"
+            | "session_state"
+            | "session_code"
+            | "id_token"
+            | "access_token"
+            | "refresh_token"
+            | "code_verifier"
+            | "code_challenge"
+    ) {
+        return true;
+    }
     [
         "authorization",
         "cookie",
@@ -171,7 +189,14 @@ fn query_debug_segura(query: &str) -> String {
         .split('&')
         .map(|par| match par.split_once('=') {
             Some((nome, _)) if campo_sensivel(nome) => format!("{nome}=***"),
-            Some(_) => par.to_string(),
+            Some((nome, _)) => {
+                let decoded_nome = crate::eproc::decode_percent_repeated(nome);
+                if campo_sensivel(&decoded_nome) {
+                    format!("{nome}=***")
+                } else {
+                    par.to_string()
+                }
+            }
             None if campo_sensivel(par) => "***".to_string(),
             None => par.to_string(),
         })
@@ -450,6 +475,15 @@ pub trait HttpClient {
     /// Informa se o transporte apresenta certificado cliente mTLS (A1).
     fn has_client_identity(&self) -> bool {
         false
+    }
+
+    /// Indica se o transporte autoriza envio de mTLS (certificado cliente A1)
+    /// para uma origem exata (`esquema://host[:porta]`).
+    ///
+    /// Retorna `None` quando o cliente não impõe uma lista explícita por
+    /// origem (cabendo ao chamador aplicar a política do portal).
+    fn allows_mtls_origin(&self, _origin: &str) -> Option<bool> {
+        None
     }
 
     /// Identificador curto do transporte para proveniência (padrão: `injected`).
@@ -1022,6 +1056,10 @@ pub struct ConcreteHttpConfig {
     pub user_agent: String,
     /// Identidade cliente A1 opcional (mTLS) mantida somente em memória.
     pub a1_identity: Option<Arc<A1Identity>>,
+    /// Origens HTTPS exatas (`esquema://host[:porta]`) explicitamente autorizadas
+    /// a receber o certificado cliente A1 (mTLS). Quando vazia, mantém o
+    /// comportamento padrão fail-closed (bloqueia redirect cross-origin com mTLS).
+    pub mtls_allowed_origins: Vec<String>,
     /// Âncoras CA raiz explícitas apenas para testes locais em `127.0.0.1`.
     test_root_certs_der: Vec<Vec<u8>>,
 }
@@ -1049,6 +1087,7 @@ impl PartialEq for ConcreteHttpConfig {
             && self.automatic_cookies == other.automatic_cookies
             && self.user_agent == other.user_agent
             && same_identity
+            && self.mtls_allowed_origins == other.mtls_allowed_origins
             && self.test_root_certs_der == other.test_root_certs_der
     }
 }
@@ -1074,6 +1113,7 @@ impl Default for ConcreteHttpConfig {
             automatic_cookies: true,
             user_agent: DEFAULT_HTTP_USER_AGENT.to_string(),
             a1_identity: None,
+            mtls_allowed_origins: Vec::new(),
             test_root_certs_der: Vec::new(),
         }
     }
@@ -1101,6 +1141,7 @@ impl fmt::Debug for ConcreteHttpConfig {
                 "a1_identity",
                 &self.a1_identity.as_ref().map(|id| id.metadata()),
             )
+            .field("mtls_allowed_origins", &self.mtls_allowed_origins)
             .field("test_root_certs_count", &self.test_root_certs_der.len())
             .finish()
     }
@@ -1123,6 +1164,20 @@ impl ConcreteHttpConfig {
     /// certificado cliente.
     pub fn with_a1_identity(mut self, identity: Arc<A1Identity>) -> Self {
         self.a1_identity = Some(identity);
+        self
+    }
+
+    /// Restringe o envio do certificado cliente A1 (mTLS) a origens HTTPS exatas
+    /// (`esquema://host[:porta]`), sem curingas nem correspondência de subdomínio.
+    /// Quando configurada, permite redirecionamento cross-origin controlado apenas
+    /// entre origens presentes nesta lista (preservando isolamento de cookies e
+    /// remoção de cabeçalhos sensíveis).
+    pub fn with_mtls_allowed_origins<I, S>(mut self, origins: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.mtls_allowed_origins = origins.into_iter().map(Into::into).collect();
         self
     }
 
@@ -1153,7 +1208,56 @@ pub struct ConcreteHttpClient {
     init_error: Option<TransportError>,
     config: ConcreteHttpConfig,
     allowlist: BTreeSet<String>,
+    mtls_allowed_origins: BTreeSet<String>,
     cookies: Mutex<CookieJar>,
+}
+
+fn normalize_mtls_origins(origins: &[String]) -> Result<BTreeSet<String>, TransportError> {
+    let mut normalized = BTreeSet::new();
+    for raw in origins {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(erro_estatico(
+                TransportErrorCode::InvalidUrl,
+                "Origem mTLS vazia não é permitida.",
+            ));
+        }
+        if trimmed.contains('*') {
+            return Err(erro_estatico(
+                TransportErrorCode::InvalidUrl,
+                "Curinga não é permitido na allowlist de origens mTLS.",
+            ));
+        }
+        let parts = parse_url(trimmed).ok_or_else(|| {
+            erro_estatico(
+                TransportErrorCode::InvalidUrl,
+                "Origem mTLS inválida na configuração do cliente HTTP.",
+            )
+        })?;
+        if !parts.is_https() {
+            return Err(erro_estatico(
+                TransportErrorCode::InsecureTransport,
+                "Origens mTLS exigem HTTPS.",
+            ));
+        }
+        if parts.username.is_some() || parts.password.is_some() {
+            return Err(erro_estatico(
+                TransportErrorCode::InvalidUrl,
+                "Origem mTLS com credenciais embutidas foi bloqueada.",
+            ));
+        }
+        if parts.path != "/" && !parts.path.is_empty()
+            || parts.query.is_some()
+            || parts.fragment.is_some()
+        {
+            return Err(erro_estatico(
+                TransportErrorCode::InvalidUrl,
+                "Origem mTLS deve conter apenas esquema, host e porta opcional.",
+            ));
+        }
+        normalized.insert(parts.origin());
+    }
+    Ok(normalized)
 }
 
 impl fmt::Debug for ConcreteHttpClient {
@@ -1451,12 +1555,14 @@ impl ConcreteHttpClient {
     /// Cria o cliente concreto com TLS verificado, mTLS opcional e allowlist fail-closed.
     pub fn try_new(config: ConcreteHttpConfig) -> Result<Self, TransportError> {
         let allowlist = normalize_allowlist(&config.allowlist);
+        let mtls_allowed_origins = normalize_mtls_origins(&config.mtls_allowed_origins)?;
         let agent = build_agent(&config)?;
         Ok(Self {
             agent: Some(agent),
             init_error: None,
             config,
             allowlist,
+            mtls_allowed_origins,
             cookies: Mutex::new(CookieJar::new()),
         })
     }
@@ -1468,15 +1574,25 @@ impl ConcreteHttpClient {
     /// Prefira [`Self::try_new`] quando usar identidade A1.
     pub fn new(config: ConcreteHttpConfig) -> Self {
         let allowlist = normalize_allowlist(&config.allowlist);
-        let (agent, init_error) = match build_agent(&config) {
-            Ok(agent) => (Some(agent), None),
-            Err(err) => (None, Some(err)),
+        let (mtls_allowed_origins, origin_err) =
+            match normalize_mtls_origins(&config.mtls_allowed_origins) {
+                Ok(origins) => (origins, None),
+                Err(err) => (BTreeSet::new(), Some(err)),
+            };
+        let (agent, init_error) = if let Some(err) = origin_err {
+            (None, Some(err))
+        } else {
+            match build_agent(&config) {
+                Ok(agent) => (Some(agent), None),
+                Err(err) => (None, Some(err)),
+            }
         };
         Self {
             agent,
             init_error,
             config,
             allowlist,
+            mtls_allowed_origins,
             cookies: Mutex::new(CookieJar::new()),
         }
     }
@@ -1530,6 +1646,15 @@ impl ConcreteHttpClient {
                     "Host {} não pertence à allowlist do portal e foi bloqueado.",
                     partes.host
                 ),
+            ));
+        }
+        if self.config.a1_identity.is_some()
+            && !self.mtls_allowed_origins.is_empty()
+            && !self.mtls_allowed_origins.contains(&partes.origin())
+        {
+            return Err(erro_estatico(
+                TransportErrorCode::HostNotAllowed,
+                "Origem fora da allowlist explícita de mTLS (certificado cliente A1).",
             ));
         }
         Ok(partes)
@@ -1753,7 +1878,9 @@ impl ConcreteHttpClient {
                     }
                     let destino_cross_origin = origem_atual != proxima_partes.origin();
                     if destino_cross_origin {
-                        if self.config.a1_identity.is_some() {
+                        if self.config.a1_identity.is_some()
+                            && !self.mtls_allowed_origins.contains(&proxima_partes.origin())
+                        {
                             return Err(redigir_erro_transporte(
                                 erro_estatico(
                                     TransportErrorCode::RedirectBlocked,
@@ -1897,6 +2024,15 @@ impl HttpClient for ConcreteHttpClient {
 
     fn has_client_identity(&self) -> bool {
         self.config.a1_identity.is_some()
+    }
+
+    fn allows_mtls_origin(&self, origin: &str) -> Option<bool> {
+        if self.mtls_allowed_origins.is_empty() {
+            None
+        } else {
+            let normalized = parse_url(origin).map(|p| p.origin()).unwrap_or_default();
+            Some(self.mtls_allowed_origins.contains(&normalized))
+        }
     }
 
     fn transport_id(&self) -> &str {
