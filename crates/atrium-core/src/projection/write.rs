@@ -748,9 +748,10 @@ fn merge_domain_collection(
         check_collection_collision(collection, item, &hidden_ids, is_process_col)?;
     }
 
-    // Política de servidor autoritativo para documents/communications.
+    // Política de servidor autoritativo para documents/communications (inclui chave legada "publications").
     let server_authoritative = (collection == "documents" && policy.server_authoritative_documents)
-        || (collection == "communications" && policy.server_authoritative_communications);
+        || ((collection == "communications" || collection == "publications")
+            && policy.server_authoritative_communications);
     if server_authoritative {
         if stable_item_map(inc_items) != stable_item_map(&visible_persisted_clean) {
             return Err(ProjectionError::unauthorized(
@@ -763,10 +764,11 @@ fn merge_domain_collection(
         return Ok(Value::Array(out));
     }
 
-    // Coleções restritas para secretaria e papel desconhecido.
+    // Coleções restritas para secretaria (inclui chave legada "publications") e papel desconhecido.
     let restricted_for_role = ctx.principal.is_unknown()
         || (ctx.principal.is_secretary_restricted()
-            && SECRETARY_RESTRICTED_COLLECTIONS.contains(&collection));
+            && (SECRETARY_RESTRICTED_COLLECTIONS.contains(&collection)
+                || collection == "publications"));
     if restricted_for_role {
         if !inc_items.is_empty() {
             return Err(ProjectionError::unauthorized(

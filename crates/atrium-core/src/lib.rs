@@ -98,6 +98,9 @@ pub mod roles;
 pub mod search;
 pub mod source_status;
 pub mod state;
+pub mod task_assignees;
+pub mod task_context_brief;
+pub mod task_duplicate_review;
 pub mod task_insights;
 pub mod task_playbook;
 pub mod task_risk_suggestions;
@@ -230,6 +233,26 @@ pub use state::{
     CURRENT_DATA_VERSION, CURRENT_RUNTIME_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION,
     CURRENT_UI_SCHEMA_VERSION, DANGEROUS_KEYS, MAX_COLLECTION_ITEMS, MAX_IMPORT_RULES,
     MAX_RECURRING_EXPENSES, MAX_SANITIZE_ARRAY_ITEMS, MAX_SUSPENSIONS,
+};
+pub use task_assignees::{
+    build_member_index, item_visible_to_member, item_visible_to_member_values,
+    match_member_by_name, member_id_of, member_keys, normalize_member_key, resolve_member_id_list,
+    resolve_task_assignees, resolve_task_assignees_for_task, split_member_names, MemberIndex,
+    ResolvedTaskAssignees, DEFAULT_MEMBER_ID_LIST_CAP, MAX_TASK_FOLLOWERS,
+};
+pub use task_context_brief::{
+    build_task_context_block, build_task_context_lines, format_date_br, DEFAULT_TASK_CONTEXT_LIMIT,
+    TASK_CONTEXT_HISTORY_LIMIT, TASK_CONTEXT_MOVEMENT_LIMIT, TASK_CONTEXT_TITLE_LIMIT,
+};
+pub use task_duplicate_review::{
+    apply_task_group_consolidation, complete_publication_text_key, plan_task_auto_absorptions,
+    plan_task_duplicate_candidate_pairs, task_autonomy_blocker, task_pair_keeper,
+    tasks_share_isolated_scope, undo_task_group_consolidation, TaskAutoAbsorption,
+    TaskAutoAbsorptionKept, TaskAutoAbsorptionPlan, TaskDuplicateCandidatePair,
+    TaskDuplicateCandidatePlan, TaskDuplicateVerdict, TaskGroupConsolidationOutcome,
+    TaskGroupUndoOutcome, ABSORB_REASON_AUTONOMOUS, MAX_CANDIDATE_PAIRS, SIDE_TEXT_LIMIT,
+    TASKS_PER_PROCESS, TASK_DUPLICATE_AUTO_ABSORB_CONFIDENCE, TASK_DUPLICATE_AUTO_ABSORB_LIMIT,
+    TASK_DUPLICATE_CANDIDATE_LIMIT, TASK_DUPLICATE_REVIEW_PAIR_LIMIT,
 };
 pub use task_insights::{
     build_portfolio_brief, plan_task_consistency, suggest_task_assignments, PortfolioBrief,
