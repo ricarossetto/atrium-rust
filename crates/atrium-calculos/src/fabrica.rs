@@ -18,6 +18,12 @@ pub const FABRICA_BASE_URL: &str = "https://fabrica-de-calculos.app.trf3.jus.br"
 pub const FABRICA_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 pub const FABRICA_ACCEPT_LANGUAGE: &str = "pt-BR,pt;q=0.9,en;q=0.8";
 
+/// Par de cabeçalhos de identificação equivalentes a `FABRICA_BROWSER_HEADERS` do Senda.
+pub const FABRICA_BROWSER_HEADERS: &[(&str, &str)] = &[
+    ("user-agent", FABRICA_USER_AGENT),
+    ("accept-language", FABRICA_ACCEPT_LANGUAGE),
+];
+
 /// Limites públicos da Fábrica.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -301,6 +307,132 @@ pub fn build_query(params: &[(String, String)]) -> String {
     format!("?{}", partes.join("&"))
 }
 
+/// Junção de query string com múltiplos valores por chave (espelha o suporte
+/// a arrays de `buildQuery` em `fabrica.mjs`).
+pub fn build_query_multi(params: &[(String, Vec<String>)]) -> String {
+    let mut partes: Vec<String> = Vec::new();
+    for (k, valores) in params {
+        for v in valores {
+            if v.is_empty() {
+                continue;
+            }
+            partes.push(format!("{}={}", url_encode_query(k), url_encode_query(v)));
+        }
+    }
+    if partes.is_empty() {
+        return String::new();
+    }
+    format!("?{}", partes.join("&"))
+}
+
+/// Especificação pura e validada de envio documental (`lerDocumento`), sem
+/// depender de biblioteca externa HTTP/multipart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DocumentoUploadSpec {
+    /// Tipo validado (`cnis`, `carta`, `rdctc`, `pap`, `prevjud`).
+    pub tipo: String,
+    /// Caminho da operação na Fábrica.
+    pub path: String,
+    /// Nome de arquivo limitado a 120 caracteres.
+    pub filename: String,
+    /// Tipo MIME (`application/pdf` ou `text/plain`).
+    pub content_type: String,
+    /// Tamanho declarado em bytes.
+    pub byte_len: usize,
+    /// Filtro JSON opcional (limitado a 4.000 caracteres).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opcoes_filtro_json: Option<String>,
+}
+
+/// Valida os parâmetros de `lerDocumento` (espelha o contrato puro de
+/// `fabrica.mjs` sem montar transporte multipart).
+pub fn preparar_envio_documento(
+    tipo: &str,
+    filename: Option<&str>,
+    pdf_len: Option<usize>,
+    text_len: Option<usize>,
+    opcoes_filtro: Option<&serde_json::Value>,
+) -> Result<DocumentoUploadSpec, FabricaError> {
+    validar_tipo_documento(tipo)?;
+    let (content_type, byte_len, ext) = match (pdf_len, text_len) {
+        (Some(len), _) if len > 0 => ("application/pdf", len, "pdf"),
+        (_, Some(len)) if len > 0 => ("text/plain", len, "txt"),
+        _ => {
+            return Err(FabricaError::new(
+                "Envie o documento (PDF ou texto) para a leitura oficial.".to_string(),
+                400,
+                "FABRICA_DOCUMENT_MISSING",
+                None,
+                Vec::new(),
+            ));
+        }
+    };
+    let limite = FABRICA_LIMITS.default_upload_bytes as usize;
+    if byte_len > limite {
+        return Err(FabricaError::new(
+            "Documento acima do limite padrão aceito pela Fábrica de Cálculos.".to_string(),
+            413,
+            "FABRICA_PAYLOAD_TOO_LARGE",
+            None,
+            Vec::new(),
+        ));
+    }
+    let nome_base = filename
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{tipo}.{ext}"));
+    let safe_filename: String = nome_base.chars().take(120).collect();
+    let opcoes_filtro_json = match opcoes_filtro {
+        Some(v) if !v.is_null() => Some(
+            serde_json::to_string(v)
+                .map_err(|e| {
+                    FabricaError::new(
+                        format!("opcoesFiltro inválido: {e}."),
+                        400,
+                        "FABRICA_INVALID_FILTER",
+                        None,
+                        Vec::new(),
+                    )
+                })?
+                .chars()
+                .take(4_000)
+                .collect::<String>(),
+        ),
+        _ => None,
+    };
+    Ok(DocumentoUploadSpec {
+        tipo: tipo.to_string(),
+        path: format!("/rgps/api/v1/documentos/{tipo}/ler"),
+        filename: safe_filename,
+        content_type: content_type.to_string(),
+        byte_len,
+        opcoes_filtro_json,
+    })
+}
+
+/// Envelope acompanhado do texto bruto exato recebido do provedor (útil para
+/// provar proveniência via SHA-256 sem alterar `FabricaEnvelope`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FabricaEnvelopeBruto {
+    /// Envelope interpretado.
+    #[serde(flatten)]
+    pub envelope: FabricaEnvelope,
+    /// Corpo textual exato recebido do provedor.
+    pub raw: String,
+}
+
+/// Lê o envelope preservando o corpo textual exato recebido.
+pub fn read_fabrica_envelope_bruto(raw: &str) -> FabricaEnvelopeBruto {
+    let payload: serde_json::Value = serde_json::from_str(raw).unwrap_or(serde_json::Value::Null);
+    FabricaEnvelopeBruto {
+        envelope: read_fabrica_envelope(&payload),
+        raw: raw.to_string(),
+    }
+}
+
 /// `encodeURIComponent` do JS: preserva alfanuméricos e `- _ . ! ~ * ' ( )`,
 /// codifica espaço como `%20`.
 fn url_encode_path(valor: &str) -> String {
@@ -489,6 +621,62 @@ impl FabricaClient {
     /// Indica se há chave de API configurada.
     pub fn key_present(&self) -> bool {
         self.configured()
+    }
+
+    /// URL base configurada no cliente.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    fn base_headers(&self, with_json_body: bool) -> Vec<(String, String)> {
+        let mut headers = vec![
+            ("user-agent".to_string(), FABRICA_USER_AGENT.to_string()),
+            (
+                "accept-language".to_string(),
+                FABRICA_ACCEPT_LANGUAGE.to_string(),
+            ),
+            ("x-api-key".to_string(), self.api_key.clone()),
+            ("accept".to_string(), "application/json".to_string()),
+        ];
+        if with_json_body {
+            headers.push(("content-type".to_string(), "application/json".to_string()));
+        }
+        headers
+    }
+
+    fn get_path(
+        &mut self,
+        path: &str,
+        query: Option<&[(String, String)]>,
+        allow_statusless: bool,
+        allow_in_progress: bool,
+    ) -> Result<FabricaEnvelope, FabricaError> {
+        let base = join_url(&self.base_url, path);
+        let url = format!("{base}{}", build_query(query.unwrap_or(&[])));
+        let requisicao = RequisicaoFabrica {
+            metodo: "GET".to_string(),
+            url,
+            headers: self.base_headers(false),
+            corpo: None,
+        };
+        self.requisitar(requisicao, allow_statusless, allow_in_progress)
+    }
+
+    fn post_path(
+        &mut self,
+        path: &str,
+        body: serde_json::Value,
+        query: Option<&[(String, String)]>,
+    ) -> Result<FabricaEnvelope, FabricaError> {
+        let base = join_url(&self.base_url, path);
+        let url = format!("{base}{}", build_query(query.unwrap_or(&[])));
+        let requisicao = RequisicaoFabrica {
+            metodo: "POST".to_string(),
+            url,
+            headers: self.base_headers(true),
+            corpo: Some(body),
+        };
+        self.requisitar(requisicao, false, false)
     }
 
     fn sleep(&self, millis: u64) {
@@ -800,6 +988,84 @@ impl FabricaClient {
             corpo: Some(body),
         };
         self.requisitar(requisicao, false, true)
+    }
+
+    /// Consulta a tabela oficial para uma competência específica (`tabelaCompetencia`).
+    pub fn tabela_competencia(
+        &mut self,
+        competencia: &str,
+    ) -> Result<FabricaEnvelope, FabricaError> {
+        let path = format!("/indices/api/v1/tabela/{}", url_encode_path(competencia));
+        self.get_path(&path, None, false, false)
+    }
+
+    /// Calcula tempo de contribuição (`POST /rgps/api/v1/calculos-tempo`).
+    pub fn calcular_tempo(
+        &mut self,
+        body: serde_json::Value,
+        query: Option<&[(String, String)]>,
+    ) -> Result<FabricaEnvelope, FabricaError> {
+        self.post_path("/rgps/api/v1/calculos-tempo", body, query)
+    }
+
+    /// Calcula tempo por grupos (`POST /rgps/api/v1/calculos-tempo/por-grupos`).
+    pub fn calcular_tempo_por_grupos(
+        &mut self,
+        body: serde_json::Value,
+        query: Option<&[(String, String)]>,
+    ) -> Result<FabricaEnvelope, FabricaError> {
+        self.post_path("/rgps/api/v1/calculos-tempo/por-grupos", body, query)
+    }
+
+    /// Calcula tempo no formato PrevJud (`POST /rgps/api/v1/calculos-tempo/prevjud/calcular`).
+    pub fn calcular_tempo_prevjud(
+        &mut self,
+        body: serde_json::Value,
+        query: Option<&[(String, String)]>,
+    ) -> Result<FabricaEnvelope, FabricaError> {
+        self.post_path("/rgps/api/v1/calculos-tempo/prevjud/calcular", body, query)
+    }
+
+    /// Calcula atrasados (`POST /rgps/api/v1/calculos-atrasados`).
+    pub fn calcular_atrasados(
+        &mut self,
+        body: serde_json::Value,
+        query: Option<&[(String, String)]>,
+    ) -> Result<FabricaEnvelope, FabricaError> {
+        self.post_path("/rgps/api/v1/calculos-atrasados", body, query)
+    }
+
+    /// Calcula RMI por fundamento (`POST /rgps/api/v1/calculos-rmi/por-fundamento`).
+    pub fn calcular_rmi_por_fundamento(
+        &mut self,
+        body: serde_json::Value,
+        query: Option<&[(String, String)]>,
+    ) -> Result<FabricaEnvelope, FabricaError> {
+        self.post_path("/rgps/api/v1/calculos-rmi/por-fundamento", body, query)
+    }
+
+    /// Calcula RMI desvinculada (`POST /rgps/api/v1/calculos-rmi/desvinculada`).
+    pub fn calcular_rmi_desvinculada(
+        &mut self,
+        body: serde_json::Value,
+        query: Option<&[(String, String)]>,
+    ) -> Result<FabricaEnvelope, FabricaError> {
+        self.post_path("/rgps/api/v1/calculos-rmi/desvinculada", body, query)
+    }
+
+    /// Consulta status de job assíncrono de RMI (`GET /rgps/api/v1/calculos-rmi/jobs/{jobId}`).
+    pub fn job_rmi(&mut self, job_id: &str) -> Result<FabricaEnvelope, FabricaError> {
+        let path = format!("/rgps/api/v1/calculos-rmi/jobs/{}", url_encode_path(job_id));
+        self.get_path(&path, None, false, true)
+    }
+
+    /// Obtém o resultado final de job assíncrono de RMI.
+    pub fn resultado_job_rmi(&mut self, job_id: &str) -> Result<FabricaEnvelope, FabricaError> {
+        let path = format!(
+            "/rgps/api/v1/calculos-rmi/jobs/{}/resultado",
+            url_encode_path(job_id)
+        );
+        self.get_path(&path, None, false, false)
     }
 }
 
