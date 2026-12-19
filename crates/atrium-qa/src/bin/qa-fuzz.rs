@@ -6,7 +6,7 @@
 //! ```
 //!
 //! Cada iteração gera uma entrada sintética a partir de um RNG determinístico
-//! e verifica invariantes de dezesseis seções:
+//! e verifica invariantes de vinte seções:
 //!
 //! - `aes-gcm/json`: roundtrip AES-256-GCM, determinismo de nonce explícito,
 //!   unicidade de nonce de produção, rejeição de payload adulterado/truncado e
@@ -50,7 +50,21 @@
 //!   e com roundtrip/redação em diretório temporário isolado;
 //! - `ui-wave3-contracts`: parsers Wave 3 da UI (`parse_mfa_*`, `parse_step_up_*`,
 //!   `parse_password_change_response`, `parse_admin_*`, `parse_ownership_transfer_response`,
-//!   `parse_cnis_import_response`) sem pânico e com recusa fail-closed de `ok: false`.
+//!   `parse_cnis_import_response`) sem pânico e com recusa fail-closed de `ok: false`;
+//! - `otpauth-migration`: URIs `otpauth-migration://offline?data=...` válidas
+//!   (round-trip multi-conta com segredo idêntico) e adversariais/malformadas
+//!   (varint 11+, wire types 3/4/6/7, campo 0, limites, HOTP/MD5/SHA256/8 dígitos,
+//!   controles em `data=`), validando zero pânico e ausência de vazamento de segredo;
+//! - `calculos-memorial-xss`: memoriais HTML CSP-safe (`script-src 'none'`, tags
+//!   seguras, determinismo e limite `max_bytes_html`), `format_br_decimal_str` (sem
+//!   `+.` nem `-0` espúrio) e `conferencia_indices` (lacunas e fator zero);
+//! - `core-tasks-wave4`: `task_assignees` (normalização/dedup sem pânico),
+//!   `task_context_brief` (sigilo sob `segredoJustica`/`nivelSigilo`),
+//!   `task_duplicate_review` (isolamento privado/workspace + coerência de auditoria)
+//!   e projeção da chave legada `"publications"`;
+//! - `ui-wave5-deeplink`: `parse_deep_link`/`format_deep_link_query` fail-closed,
+//!   `sanitize_memorial_filename` (`[a-zA-Z0-9._-]`, `.html`, sem traversal) e
+//!   parsers JSON Wave 5 (`memorial`, `inspect-qr`, `audit`) recusando `ok: false`.
 //!
 //! Em falha ou pânico o harness imprime seed, iteração, seção, entrada e
 //! motivo, e sai com código diferente de zero. O resumo final inclui
@@ -73,8 +87,14 @@ use atrium_calculos::cnis_planilha::{
     competencia_de_celula, parse_cnis_xlsx_base64, valor_de_celula,
 };
 use atrium_calculos::cnis_xlsx::matriz_de_base64;
+use atrium_calculos::conferencia_indices::{
+    conferir_indices_oficiais, detectar_lacunas_competencia, ConferenciaOpcoes,
+};
 use atrium_calculos::decimal as calc_decimal;
 use atrium_calculos::fabrica::{describe_fabrica_error, read_fabrica_envelope};
+use atrium_calculos::memorial::{
+    format_br_decimal_str, gerar_memorial_previdenciario, renderizar_memorial_html,
+};
 use atrium_calculos::retorno::fator_previdenciario;
 use atrium_core::cnj as core_cnj;
 use atrium_core::privacy::{mask_secret_value, SEGREDO_PLACEHOLDER};
@@ -87,6 +107,13 @@ use atrium_core::search::{search_state, SearchOptions};
 use atrium_core::state::{
     find_dangerous_key, sanitize_state, sanitize_value, validate_state, CURRENT_SCHEMA_VERSION,
 };
+use atrium_core::task_assignees::{
+    build_member_index, normalize_member_key, resolve_task_assignees, MAX_TASK_FOLLOWERS,
+};
+use atrium_core::task_context_brief::{build_task_context_block, build_task_context_lines};
+use atrium_core::task_duplicate_review::{
+    apply_task_group_consolidation, plan_task_duplicate_candidate_pairs, tasks_share_isolated_scope,
+};
 use atrium_core::{AppState, CoreError};
 use atrium_judicial::a1::inspect_a1_pfx;
 use atrium_judicial::sidecar::{
@@ -97,16 +124,22 @@ use atrium_judicial::{
     cnj as jud_cnj, datajud, dates as jud_dates, djen, domicilio, eproc, pje, secrecy,
     text as jud_text,
 };
-use atrium_qa::{corpus, wave2_fixtures, wave3_fixtures, DeterministicRng, StaticFixture};
+use atrium_qa::{
+    corpus, wave2_fixtures, wave3_fixtures, wave4_fixtures, DeterministicRng, StaticFixture,
+};
 use atrium_security::judicial_credentials::{
     open_credential_record_bytes, parse_otpauth_uri, reencrypt_credential_envelope,
     JudicialCredentialVault, TotpCredential,
 };
+use atrium_security::otpauth_migration::{
+    parse_otpauth_migration_payload, select_migration_entry_by_index,
+};
 use atrium_security::{
-    base64_decode, base64_encode, base64url_decode, base64url_encode, create_encrypted_backup,
-    decrypt_bytes, decrypt_encrypted_backup, encrypt_bytes, encrypt_with_nonce, etag_matches,
-    principal_tag, state_etag, AesGcmPayload, BackupMetadata, EncryptedBackup, EncryptionKey,
-    LegacyTenantStateEnvelope, Revision, SecurityError, StateEnvelope, VersionedEnvelope,
+    base32_encode, base64_decode, base64_encode, base64url_decode, base64url_encode,
+    create_encrypted_backup, decrypt_bytes, decrypt_encrypted_backup, encrypt_bytes,
+    encrypt_with_nonce, etag_matches, principal_tag, state_etag, AesGcmPayload, BackupMetadata,
+    EncryptedBackup, EncryptionKey, LegacyTenantStateEnvelope, Revision, SecurityError,
+    StateEnvelope, VersionedEnvelope,
 };
 use atrium_server::ports::{SchemaVersionValidator, StateValidationError, StateValidator};
 use atrium_storage::migrations::run_state_migrations;
@@ -118,18 +151,22 @@ use atrium_storage::{
 };
 use atrium_ui::api::{
     map_state_mutation_error, parse_admin_invite_revoke_response, parse_admin_invites,
-    parse_admin_user_mutation_response, parse_admin_users, parse_cnis_import_response,
-    parse_collector_diagnose_response, parse_create_invite_response, parse_credentials,
-    parse_mfa_disable_response, parse_mfa_enroll_response, parse_mfa_rotate_response,
-    parse_mfa_verify_response, parse_ownership_transfer_response, parse_password_change_response,
+    parse_admin_user_mutation_response, parse_admin_users, parse_calculation_memorial_response,
+    parse_cnis_import_response, parse_collector_diagnose_response, parse_create_invite_response,
+    parse_credential_audit_response, parse_credentials, parse_mfa_disable_response,
+    parse_mfa_enroll_response, parse_mfa_rotate_response, parse_mfa_verify_response,
+    parse_ownership_transfer_response, parse_password_change_response, parse_qr_inspect_response,
     parse_revoke_trusted_device, parse_step_up_response, parse_totp_verify_response,
-    sanitize_qr_data_url, CredentialMetadata, PublicationDto, StateSummary,
+    sanitize_memorial_filename, sanitize_qr_data_url, CredentialMetadata, PublicationDto,
+    StateSummary,
 };
 use atrium_ui::render::{escape_html, render_app};
-use atrium_ui::state::{App, LoadState, Screen, Theme};
+use atrium_ui::state::{
+    format_deep_link_query, parse_deep_link, AccountTab, App, LoadState, Screen, Theme,
+};
 use serde_json::{json, Value};
 
-const SECTION_NAMES: [&str; 16] = [
+const SECTION_NAMES: [&str; 20] = [
     "aes-gcm/json",
     "static-path",
     "tokens-schema",
@@ -146,6 +183,10 @@ const SECTION_NAMES: [&str; 16] = [
     "judicial-sidecar",
     "storage-wave3",
     "ui-wave3-contracts",
+    "otpauth-migration",
+    "calculos-memorial-xss",
+    "core-tasks-wave4",
+    "ui-wave5-deeplink",
 ];
 
 /// Entrada sintética de uma iteração, com `Debug` para o relatório de falha.
@@ -234,6 +275,35 @@ enum FuzzCase {
     UiWave3Contracts {
         json_text: String,
     },
+    OtpauthMigration {
+        valid_entries: Vec<wave4_fixtures::MigrationEntrySpec>,
+        url_safe: bool,
+        percent_encode: bool,
+        adversarial_uri: String,
+        selected_index: usize,
+    },
+    CalculosMemorialXss {
+        xss_text: String,
+        decimal_text: String,
+        sexo: String,
+        max_bytes: usize,
+        zero_factor: bool,
+    },
+    CoreTasksWave4 {
+        marker: String,
+        text: String,
+        flag_on: u8,
+        use_nivel: bool,
+        owner_a_is_alice: bool,
+        malformed_legacy_pubs: bool,
+    },
+    UiWave5Deeplink {
+        query: String,
+        filename: String,
+        json_text: String,
+        screen_index: usize,
+        tab_index: usize,
+    },
 }
 
 impl FuzzCase {
@@ -255,6 +325,10 @@ impl FuzzCase {
             Self::JudicialSidecar { .. } => 13,
             Self::StorageWave3 { .. } => 14,
             Self::UiWave3Contracts { .. } => 15,
+            Self::OtpauthMigration { .. } => 16,
+            Self::CalculosMemorialXss { .. } => 17,
+            Self::CoreTasksWave4 { .. } => 18,
+            Self::UiWave5Deeplink { .. } => 19,
         }
     }
 
@@ -285,6 +359,12 @@ struct Coverage {
     sidecar_guard_blocked: u64,
     storage_wave3_checked: u64,
     ui_wave3_checked: u64,
+    migration_roundtrip_ok: u64,
+    migration_rejected: u64,
+    memorial_xss_checked: u64,
+    conferencia_checked: u64,
+    core_wave4_checked: u64,
+    ui_wave5_checked: u64,
 }
 
 impl Coverage {
@@ -308,6 +388,12 @@ impl Coverage {
             ("sidecar_guard_blocked", self.sidecar_guard_blocked),
             ("storage_wave3_checked", self.storage_wave3_checked),
             ("ui_wave3_checked", self.ui_wave3_checked),
+            ("migration_roundtrip_ok", self.migration_roundtrip_ok),
+            ("migration_rejected", self.migration_rejected),
+            ("memorial_xss_checked", self.memorial_xss_checked),
+            ("conferencia_checked", self.conferencia_checked),
+            ("core_wave4_checked", self.core_wave4_checked),
+            ("ui_wave5_checked", self.ui_wave5_checked),
         ] {
             println!("  cobertura {name}: {value}");
         }
@@ -422,10 +508,10 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
 }
 
 fn next_case(rng: &mut DeterministicRng, iteration: u64) -> FuzzCase {
-    // Rotação uniforme pelas 16 seções garante cobertura completa já em 16+ iterações
-    // (ex.: 8 amostras por seção em --iterations 128), mantendo cada entrada 100%
-    // guiada pelo RNG determinístico da seed.
+    // Rotação uniforme pelas 20 seções garante cobertura completa já em 20+ iterações,
+    // mantendo cada entrada 100% guiada pelo RNG determinístico da seed.
     let bucket = (iteration as usize) % SECTION_NAMES.len();
+    let round = (iteration as usize) / SECTION_NAMES.len();
     match bucket {
         0 => {
             let mut key = [0u8; 32];
@@ -513,7 +599,7 @@ fn next_case(rng: &mut DeterministicRng, iteration: u64) -> FuzzCase {
                 "<html><body><p>texto</p><script>x</script></body></html>".to_string()
             },
             json: corpus::random_json_value(rng, 3),
-            pje_method_index: rng.index(5),
+            pje_method_index: if round == 0 { 0 } else { rng.index(5) },
         },
         7 => FuzzCase::UiRender {
             text: corpus::random_text(rng, 32),
@@ -545,12 +631,32 @@ fn next_case(rng: &mut DeterministicRng, iteration: u64) -> FuzzCase {
                 },
             }
         }
-        10 => FuzzCase::CalculosWave2 {
-            pdf_b64: wave2_fixtures::adversarial_pdf_base64(rng),
-            xlsx_b64: wave2_fixtures::adversarial_xlsx_base64(rng),
-            fabrica_json: corpus::random_json_value(rng, 2),
-            text: corpus::random_text(rng, 32),
-        },
+        10 => {
+            // Na primeira rodada garante ao menos uma entrada PDF/XLSX sintética válida
+            // para comprovar alcance do caminho positivo em qualquer seed.
+            let (pdf_b64, xlsx_b64) = if round == 0 {
+                (
+                    wave2_fixtures::build_synthetic_pdf_base64(&[
+                        "Extrato Previdenciario CNIS sintetico",
+                        "Empresa Exemplo Alfa Ltda 01/2024 1.234,56 PEXT",
+                    ]),
+                    wave2_fixtures::build_synthetic_xlsx_base64(
+                        &wave2_fixtures::default_cnis_xlsx_rows(),
+                    ),
+                )
+            } else {
+                (
+                    wave2_fixtures::adversarial_pdf_base64(rng),
+                    wave2_fixtures::adversarial_xlsx_base64(rng),
+                )
+            };
+            FuzzCase::CalculosWave2 {
+                pdf_b64,
+                xlsx_b64,
+                fabrica_json: corpus::random_json_value(rng, 2),
+                text: corpus::random_text(rng, 32),
+            }
+        }
         11 => FuzzCase::UiContracts {
             json_text: wave2_fixtures::adversarial_ui_json(rng),
             qr_url: wave2_fixtures::adversarial_qr_data_url(rng),
@@ -580,8 +686,40 @@ fn next_case(rng: &mut DeterministicRng, iteration: u64) -> FuzzCase {
                 payload: rng.bytes(payload_len),
             }
         }
-        _ => FuzzCase::UiWave3Contracts {
+        15 => FuzzCase::UiWave3Contracts {
             json_text: wave3_fixtures::adversarial_ui_wave3_json(rng),
+        },
+        16 => {
+            let count = 1 + rng.index(4);
+            FuzzCase::OtpauthMigration {
+                valid_entries: wave4_fixtures::synthetic_migration_entries(rng, count),
+                url_safe: rng.coin(),
+                percent_encode: rng.coin(),
+                adversarial_uri: wave4_fixtures::adversarial_otpauth_migration_uri(rng),
+                selected_index: rng.index(count),
+            }
+        }
+        17 => FuzzCase::CalculosMemorialXss {
+            xss_text: wave4_fixtures::adversarial_memorial_xss(rng),
+            decimal_text: wave4_fixtures::adversarial_decimal_str(rng),
+            sexo: ["masculino", "feminino"][rng.index(2)].to_string(),
+            max_bytes: if round == 0 { 4_096 } else { 256_000 },
+            zero_factor: round == 0 || rng.coin(),
+        },
+        18 => FuzzCase::CoreTasksWave4 {
+            marker: format!("SIGILO-FUZZ-{}", rng.alnum(10)),
+            text: corpus::random_text(rng, 32),
+            flag_on: rng.index(3) as u8,
+            use_nivel: rng.coin(),
+            owner_a_is_alice: rng.coin(),
+            malformed_legacy_pubs: round == 0 || rng.coin(),
+        },
+        _ => FuzzCase::UiWave5Deeplink {
+            query: wave4_fixtures::adversarial_deep_link(rng),
+            filename: wave4_fixtures::adversarial_memorial_filename(rng),
+            json_text: wave4_fixtures::adversarial_ui_wave5_json(rng),
+            screen_index: rng.index(Screen::all().len() + Screen::extras().len()),
+            tab_index: rng.index(3),
         },
     }
 }
@@ -672,6 +810,64 @@ fn check_case(
             payload,
         } => check_storage_wave3(key, workspace_id, doc_id, payload, coverage),
         FuzzCase::UiWave3Contracts { json_text } => check_ui_wave3_contracts(json_text, coverage),
+        FuzzCase::OtpauthMigration {
+            valid_entries,
+            url_safe,
+            percent_encode,
+            adversarial_uri,
+            selected_index,
+        } => check_otpauth_migration(
+            valid_entries,
+            *url_safe,
+            *percent_encode,
+            adversarial_uri,
+            *selected_index,
+            coverage,
+        ),
+        FuzzCase::CalculosMemorialXss {
+            xss_text,
+            decimal_text,
+            sexo,
+            max_bytes,
+            zero_factor,
+        } => check_calculos_memorial_xss(
+            xss_text,
+            decimal_text,
+            sexo,
+            *max_bytes,
+            *zero_factor,
+            coverage,
+        ),
+        FuzzCase::CoreTasksWave4 {
+            marker,
+            text,
+            flag_on,
+            use_nivel,
+            owner_a_is_alice,
+            malformed_legacy_pubs,
+        } => check_core_tasks_wave4(
+            marker,
+            text,
+            *flag_on,
+            *use_nivel,
+            *owner_a_is_alice,
+            *malformed_legacy_pubs,
+            coverage,
+        ),
+        FuzzCase::UiWave5Deeplink {
+            query,
+            filename,
+            json_text,
+            screen_index,
+            tab_index,
+        } => check_ui_wave5_deeplink(
+            query,
+            filename,
+            json_text,
+            *screen_index,
+            *tab_index,
+            coverage,
+        ),
     }
 }
 
@@ -1829,5 +2025,445 @@ fn check_ui_wave3_contracts(json_text: &str, coverage: &mut Coverage) -> Result<
         }
     }
     coverage.ui_wave3_checked += 1;
+    Ok(())
+}
+
+fn check_otpauth_migration(
+    valid_entries: &[wave4_fixtures::MigrationEntrySpec],
+    url_safe: bool,
+    percent_encode: bool,
+    adversarial_uri: &str,
+    selected_index: usize,
+    coverage: &mut Coverage,
+) -> Result<(), String> {
+    // 1. Round-trip multi-conta válido + sigilo em Debug/Display/Serialize.
+    let raw = wave4_fixtures::encode_migration_payload(valid_entries, 1, 1, 0, 17);
+    let uri = wave4_fixtures::encode_migration_uri(&raw, url_safe, percent_encode);
+    let payload = parse_otpauth_migration_payload(&uri)
+        .map_err(|err| format!("migration válida rejeitada: {err}"))?;
+    if payload.entries().len() != valid_entries.len() {
+        return Err("quantidade de contas decodificadas divergiu".into());
+    }
+    let idx = selected_index % valid_entries.len();
+    let entry = select_migration_entry_by_index(payload.entries(), idx)
+        .map_err(|err| format!("seleção por índice falhou: {err}"))?;
+    let expected_b32 = base32_encode(&valid_entries[idx].secret);
+    if entry.secret_base32() != expected_b32 {
+        return Err("segredo base32 divergiu no round-trip".into());
+    }
+    let cred = entry
+        .to_totp_credential()
+        .map_err(|err| format!("conversão para TotpCredential falhou: {err}"))?;
+    if cred.secret_base32() != expected_b32 {
+        return Err("segredo de TotpCredential divergiu".into());
+    }
+    let dbg_payload = format!("{payload:?}");
+    let dbg_entry = format!("{entry:?}");
+    let disp_entry = format!("{entry}");
+    let json_payload = serde_json::to_string(&payload)
+        .map_err(|err| format!("serialize MigrationPayload falhou: {err}"))?;
+    for (ctx, text) in [
+        ("Debug(payload)", dbg_payload.as_str()),
+        ("Debug(entry)", dbg_entry.as_str()),
+        ("Display(entry)", disp_entry.as_str()),
+        ("Serialize(payload)", json_payload.as_str()),
+    ] {
+        if text.contains(&expected_b32) || text.contains("data=") {
+            return Err(format!("{ctx} vazou segredo ou data="));
+        }
+        if text.contains(&valid_entries[idx].name) {
+            return Err(format!("{ctx} vazou nome bruto completo"));
+        }
+    }
+    coverage.migration_roundtrip_ok += 1;
+
+    // 2. Entrada adversarial/malformada: zero pânico, erro sanitizado.
+    match parse_otpauth_migration_payload(adversarial_uri) {
+        Ok(adv_payload) => {
+            // Caso SHA256/8 dígitos (aceito no parse): deve falhar em to_totp_credential.
+            for item in adv_payload.entries() {
+                if !item.is_totp_compatible() {
+                    if let Err(err) = item.to_totp_credential() {
+                        if err.to_string().contains("data=")
+                            || err.to_string().contains(item.secret_base32())
+                        {
+                            return Err("erro de incompatibilidade vazou segredo ou data=".into());
+                        }
+                        coverage.migration_rejected += 1;
+                    } else {
+                        return Err("entrada incompatível converteu para TotpCredential".into());
+                    }
+                }
+            }
+        }
+        Err(err) => {
+            if err.to_string().contains("data=") {
+                return Err("erro de migration adversarial vazou data=".into());
+            }
+            coverage.migration_rejected += 1;
+        }
+    }
+    Ok(())
+}
+
+fn check_calculos_memorial_xss(
+    xss_text: &str,
+    decimal_text: &str,
+    sexo: &str,
+    max_bytes: usize,
+    zero_factor: bool,
+    coverage: &mut Coverage,
+) -> Result<(), String> {
+    // 1. Memorial HTML com payload hostil + verificação de CSP, tags reais e limite.
+    let (prev, fator) = wave4_fixtures::synthetic_prev_and_fator(24, sexo)?;
+    let expected_alfa = if sexo == "feminino" { "0,26" } else { "0,31" };
+    if fator.acrescimo_mulher_anos != 0.0 {
+        return Err("acrescimo_mulher_anos precisa ser 0.0".into());
+    }
+    let opcoes = wave4_fixtures::synthetic_memorial_opcoes(xss_text, max_bytes);
+    let mem = gerar_memorial_previdenciario(&prev, Some(&fator), &opcoes)
+        .map_err(|err| format!("memorial estruturado falhou: {err}"))?;
+    if let Some(fm) = &mem.fator_previdenciario {
+        if fm.alfa != expected_alfa || fm.acrescimo_mulher_anos != "0,00" {
+            return Err(format!(
+                "invariante de fator previdenciário no memorial violada: alfa={} acrescimo={}",
+                fm.alfa, fm.acrescimo_mulher_anos
+            ));
+        }
+    } else {
+        return Err("fator_previdenciario ausente no memorial".into());
+    }
+    let html_res = renderizar_memorial_html(&mem, &opcoes);
+    let html_res_2 = renderizar_memorial_html(&mem, &opcoes);
+    if html_res != html_res_2 {
+        return Err("renderizar_memorial_html não é determinístico".into());
+    }
+    match html_res {
+        Ok(html) => {
+            if html.len() > max_bytes.clamp(4_096, 4 * 1024 * 1024) {
+                return Err("HTML excedeu max_bytes_html".into());
+            }
+            let lower = html.to_ascii_lowercase();
+            if !lower.contains("script-src 'none'") {
+                return Err("CSP script-src 'none' ausente no HTML".into());
+            }
+            for tag in ["<script", "<img", "<svg", "<iframe"] {
+                if lower.contains(tag) {
+                    return Err(format!("tag proibida {tag} presente no HTML"));
+                }
+            }
+            if html
+                .chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\t')
+            {
+                return Err("caractere de controle cru presente no HTML".into());
+            }
+            let mut cursor = html.as_str();
+            while let Some(start) = cursor.find('<') {
+                let rest = &cursor[start + 1..];
+                let Some(end) = rest.find('>') else {
+                    return Err("tag HTML não fechada no memorial".into());
+                };
+                let tag_body = rest[..end].to_ascii_lowercase();
+                for bad in ["onerror=", "onload=", "onclick=", "javascript:"] {
+                    if tag_body.contains(bad) {
+                        return Err(format!("atributo/URI perigoso {bad} dentro de tag real"));
+                    }
+                }
+                cursor = &rest[end + 1..];
+            }
+        }
+        Err(_) => {
+            if max_bytes > 64_000 {
+                return Err("memorial de 24m abortou com limite folgado".into());
+            }
+        }
+    }
+
+    // 2. format_br_decimal_str nunca emite `+.` nem `-0` espúrio para zero.
+    let fmt_none = format_br_decimal_str(decimal_text, None);
+    let fmt_two = format_br_decimal_str(decimal_text, Some(2));
+    if fmt_none.contains("+.") || fmt_two.contains("+.") {
+        return Err(format!(
+            "format_br_decimal_str emitiu +. para {decimal_text:?}"
+        ));
+    }
+    let trimmed = decimal_text.trim();
+    if matches!(trimmed, "-0" | "-0.0" | "-0.00" | "-0,00")
+        && (fmt_none.starts_with('-') || fmt_two.starts_with('-'))
+    {
+        return Err(format!(
+            "format_br_decimal_str emitiu -0 espúrio para {decimal_text:?}"
+        ));
+    }
+    coverage.memorial_xss_checked += 1;
+
+    // 3. conferência de índices (fronteira 9999-12, lacunas e fator zero sem divisão por zero).
+    let tabela = json!({
+        "9999-12": { "ipca": "0.0000" },
+        "2025-01": { "ipca": "0.0050" },
+        "2025-03": { "ipca": "0.0040" }
+    });
+    let lacunas_9999 = detectar_lacunas_competencia(&tabela, "9999-12", "9999-12", "ipca")
+        .map_err(|err| format!("detectar_lacunas 9999-12 falhou: {err}"))?;
+    if !lacunas_9999.is_empty() {
+        return Err("fronteira 9999-12 retornou lacuna inesperada".into());
+    }
+    let (de, ate, fator) = if zero_factor {
+        ("9999-12", "9999-12", "0")
+    } else {
+        ("2025-01", "2025-03", "1.009020000000")
+    };
+    let calculo = json!({
+        "fontes": [{ "serie": "IPCA", "de": de, "ate": ate }],
+        "memoria": [{
+            "tipo": "correcao",
+            "segmentos": [{ "serie": "IPCA", "de": de, "ate": ate, "fator": fator }]
+        }]
+    });
+    let conf = conferir_indices_oficiais(
+        &calculo,
+        &tabela,
+        &ConferenciaOpcoes {
+            tolerancia: Some("0.001".to_string()),
+            agora: Some(wave2_fixtures::SYNTHETIC_NOW_ISO.to_string()),
+        },
+    )
+    .map_err(|err| format!("conferir_indices_oficiais falhou: {err}"))?;
+    if zero_factor {
+        if conf.fontes[0].status != "divergente" || conf.fontes[0].diferenca_percentual.is_some() {
+            return Err("fator zero não falhou fechado sem divisão por zero".into());
+        }
+    } else if conf.fontes[0].lacunas != vec!["2025-02".to_string()] {
+        return Err("lacuna 2025-02 não foi detectada corretamente".into());
+    }
+    coverage.conferencia_checked += 1;
+    Ok(())
+}
+
+fn check_core_tasks_wave4(
+    marker: &str,
+    text: &str,
+    flag_on: u8,
+    use_nivel: bool,
+    owner_a_is_alice: bool,
+    malformed_legacy_pubs: bool,
+    coverage: &mut Coverage,
+) -> Result<(), String> {
+    // 1. task_assignees: normalização, ambiguidade e deduplicação.
+    let members = wave4_fixtures::synthetic_members();
+    let idx = build_member_index(&members);
+    if idx.get_by_name("João Silva").is_some() {
+        return Err("nome ambíguo resolveu membro".into());
+    }
+    let _ = normalize_member_key(text);
+    let task_assign = json!({
+        "assigneeUserId": text,
+        "responsible": "Alice Martins",
+        "followerUserIds": ["u-alice", "u-bob", "u-bob", "u-inactive"],
+        "responsibles": ["Alice Martins", "João Silva", text]
+    });
+    let resolved = resolve_task_assignees(&task_assign, &members);
+    if resolved.follower_user_ids.len() > MAX_TASK_FOLLOWERS {
+        return Err("followers excederam MAX_TASK_FOLLOWERS".into());
+    }
+    let unique_followers: HashSet<&String> = resolved.follower_user_ids.iter().collect();
+    if unique_followers.len() != resolved.follower_user_ids.len() {
+        return Err("follower_user_ids contém duplicatas".into());
+    }
+    if let Some(ref primary) = resolved.assignee_user_id {
+        if resolved.follower_user_ids.contains(primary) {
+            return Err("responsável principal duplicado em follower_user_ids".into());
+        }
+    }
+
+    // 2. task_context_brief: sigilo em qualquer uma das três entradas (B-1).
+    let cnj = wave2_fixtures::synthetic_cnj(444);
+    let mut pub_obj =
+        json!({ "title": format!("Pub {marker}"), "source": "djen", "publishedAt": "2026-01-10" });
+    let mut proc_obj = json!({ "number": cnj, "client": format!("Cli {marker}"), "court": format!("Vara {marker}"), "lastMovement": format!("Mov {marker}") });
+    let mut task_obj = json!({ "process": cnj, "client": format!("CliT {marker}"), "history": [{ "action": format!("Ato {marker}"), "actor": format!("Ator {marker}") }] });
+    let target = match flag_on % 3 {
+        0 => &mut pub_obj,
+        1 => &mut proc_obj,
+        _ => &mut task_obj,
+    };
+    if use_nivel {
+        target["nivelSigilo"] = json!(2);
+    } else {
+        target["segredoJustica"] = json!(true);
+    }
+    let lines = build_task_context_lines(Some(&pub_obj), Some(&proc_obj), Some(&task_obj), 5);
+    let block = build_task_context_block(Some(&pub_obj), Some(&proc_obj), Some(&task_obj));
+    if lines.iter().any(|l| l.contains(marker)) || block.contains(marker) {
+        return Err("B-1 regressão: marcador sigiloso vazou no task_context_brief".into());
+    }
+    if !block.contains(SEGREDO_PLACEHOLDER) {
+        return Err("task_context_brief sob sigilo omitiu SEGREDO_PLACEHOLDER".into());
+    }
+
+    // 3. task_duplicate_review: isolamento privado/workspace + coerência de auditoria (B-2).
+    let owner_a = if owner_a_is_alice { "u-alice" } else { "u-bob" };
+    let owner_b = if owner_a_is_alice { "u-bob" } else { "u-alice" };
+    let t_a1 = wave4_fixtures::make_synthetic_task(
+        "fa-1",
+        &cnj,
+        "fp-1",
+        "2026-03-01",
+        "private",
+        Some(owner_a),
+        "ws-alpha",
+        "2026-01-10T10:00:00.000Z",
+    );
+    let t_a2 = wave4_fixtures::make_synthetic_task(
+        "fa-2",
+        &cnj,
+        "fp-2",
+        "2026-03-01",
+        "private",
+        Some(owner_a),
+        "ws-alpha",
+        "2026-01-11T10:00:00.000Z",
+    );
+    let t_b1 = wave4_fixtures::make_synthetic_task(
+        "fb-1",
+        &cnj,
+        "fp-3",
+        "2026-03-01",
+        "private",
+        Some(owner_b),
+        "ws-beta",
+        "2026-01-10T10:00:00.000Z",
+    );
+    if tasks_share_isolated_scope(&t_a1, None, &t_b1, None) {
+        return Err("tarefas de donos/workspaces diferentes compartilharam escopo".into());
+    }
+    let tasks = vec![t_a1, t_a2, t_b1];
+    let plan = plan_task_duplicate_candidate_pairs(&tasks, None, None, 10);
+    if plan.pairs.len() != 1 {
+        return Err(format!(
+            "esperava 1 par isolado, obteve {}",
+            plan.pairs.len()
+        ));
+    }
+    let mut state = AppState {
+        schema_version: 12,
+        data_version: Some(12),
+        app_version: Some("3.5.1".to_string()),
+        tasks,
+        ..AppState::default()
+    };
+    let outcome = apply_task_group_consolidation(
+        &mut state,
+        "fa-2",
+        &["fa-1".to_string(), "fb-1".to_string()],
+        "QA",
+        wave2_fixtures::SYNTHETIC_NOW_ISO,
+        "dup",
+        "humana",
+    );
+    if outcome.absorbed != vec!["fa-1".to_string()] || outcome.audit_entries.len() != 1 {
+        return Err("consolidação não isolou fa-1/fb-1 corretamente".into());
+    }
+    let audit = &outcome.audit_entries[0];
+    if audit.get("scope").and_then(Value::as_str) != Some("private")
+        || audit.get("privateOwnerUserId").and_then(Value::as_str) != Some(owner_a)
+        || audit.get("workspaceId").and_then(Value::as_str) != Some("ws-alpha")
+    {
+        return Err("audit_entries sem scope/owner/workspaceId coerentes".into());
+    }
+
+    // 4. projection chave legada "publications".
+    let leg_state = wave4_fixtures::synthetic_legacy_publications_state(malformed_legacy_pubs);
+    let secretary = PrincipalContext::from_role("u-sec", "u-sec", PrincipalRole::Secretary)
+        .with_workspace("ws-alpha")
+        .with_access_mode(AccessMode::Enforced);
+    let proj = project_state_for_principal(&leg_state, &secretary)
+        .map_err(|err| format!("projeção publications secretária falhou: {err}"))?;
+    let pub_count = proj.state["publications"]
+        .as_array()
+        .map(Vec::len)
+        .unwrap_or(usize::MAX);
+    if pub_count != 0 {
+        return Err("secretária recebeu itens da chave legada publications".into());
+    }
+    coverage.core_wave4_checked += 1;
+    Ok(())
+}
+
+fn check_ui_wave5_deeplink(
+    query: &str,
+    filename: &str,
+    json_text: &str,
+    screen_index: usize,
+    tab_index: usize,
+    coverage: &mut Coverage,
+) -> Result<(), String> {
+    // 1. Round-trip determinístico de deep-link para tela/aba selecionada.
+    let screens: Vec<Screen> = Screen::all().into_iter().chain(Screen::extras()).collect();
+    let screen = screens[screen_index % screens.len()];
+    let tab = [AccountTab::Account, AccountTab::Admin, AccountTab::Backups][tab_index % 3];
+    let formatted = format_deep_link_query(screen, tab);
+    let parsed_roundtrip = parse_deep_link(&formatted)
+        .ok_or_else(|| format!("roundtrip deep-link falhou para {formatted}"))?;
+    if parsed_roundtrip.screen != screen {
+        return Err("screen divergiu no roundtrip de deep-link".into());
+    }
+    if screen == Screen::Acesso && parsed_roundtrip.account_tab != Some(tab) {
+        return Err("account_tab divergiu no roundtrip de deep-link".into());
+    }
+
+    // Query adversarial: sem pânico, e se aceitar nunca pode combinar `tab` com tela != Acesso.
+    if let Some(link) = parse_deep_link(query) {
+        if link.screen != Screen::Acesso && link.account_tab.is_some() {
+            return Err("parse_deep_link aceitou tab em tela diferente de Acesso".into());
+        }
+    }
+
+    // 2. Sanitização de filename do memorial.
+    let safe = sanitize_memorial_filename(filename);
+    if !safe.ends_with(".html") || safe.contains('/') || safe.contains('\\') || safe.contains("..")
+    {
+        return Err(format!("filename sanitizado inválido: {safe:?}"));
+    }
+    if !safe
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    {
+        return Err(format!(
+            "filename sanitizado contém caractere inválido: {safe:?}"
+        ));
+    }
+    if sanitize_memorial_filename(&safe) != safe {
+        return Err("sanitize_memorial_filename não é idempotente".into());
+    }
+
+    // 3. Parsers Wave 5 sem pânico e rejeitando `ok: false`.
+    let _ = parse_calculation_memorial_response(json_text);
+    let _ = parse_qr_inspect_response(json_text);
+    let _ = parse_credential_audit_response(json_text);
+    if let Ok(value) = serde_json::from_str::<Value>(json_text) {
+        if value.get("ok").and_then(Value::as_bool) == Some(false) {
+            for (name, rejected) in [
+                (
+                    "parse_calculation_memorial_response",
+                    parse_calculation_memorial_response(json_text).is_err(),
+                ),
+                (
+                    "parse_qr_inspect_response",
+                    parse_qr_inspect_response(json_text).is_err(),
+                ),
+                (
+                    "parse_credential_audit_response",
+                    parse_credential_audit_response(json_text).is_err(),
+                ),
+            ] {
+                if !rejected {
+                    return Err(format!("{name} aceitou ok: false"));
+                }
+            }
+        }
+    }
+    coverage.ui_wave5_checked += 1;
     Ok(())
 }

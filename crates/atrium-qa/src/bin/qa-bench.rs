@@ -11,8 +11,11 @@
 //! incluindo projeção/mesclagem em estado grande, cofre judicial (seal/open/
 //! rotação), snapshot cifrado de sessões (`sessions.enc.json`), BER PKCS#12
 //! (`inspect_a1_pfx`), fila/documentos cifrados, sidecar read-only + redação,
-//! extração sintética de PDF/XLSX, previdenciário/LC 142 e parsers de contrato
-//! da UI. Sem rede externa e sem dados reais.
+//! extração sintética de PDF/XLSX, previdenciário/LC 142, parsers de contrato
+//! da UI e, na Wave 4, `otpauth-migration` multi-conta, memorial previdenciário
+//! HTML CSP-safe, conferência oficial de índices (60 competências), revisão de
+//! duplicatas com isolamento privado/workspace e deep-link/sanitização de
+//! filename da UI. Sem rede externa e sem dados reais.
 
 #![forbid(unsafe_code)]
 
@@ -27,7 +30,9 @@ use std::time::{Duration, Instant};
 use atrium_calculos::calendar as calc_calendar;
 use atrium_calculos::cnis_pdf::extrair_texto_pdf_base64;
 use atrium_calculos::cnis_planilha::parse_cnis_xlsx_base64;
+use atrium_calculos::conferencia_indices::conferir_indices_oficiais;
 use atrium_calculos::lc142::calculate_case;
+use atrium_calculos::memorial::{gerar_memorial_previdenciario, renderizar_memorial_html};
 use atrium_calculos::previdenciario::build_previdenciario_calculation;
 use atrium_calculos::retorno::fator_previdenciario;
 use atrium_core::cnj as core_cnj;
@@ -41,6 +46,7 @@ use atrium_core::search::{search_state, SearchOptions};
 use atrium_core::state::{
     find_dangerous_key, sanitize_state, sanitize_value, validate_state, AppState,
 };
+use atrium_core::task_duplicate_review::plan_task_duplicate_candidate_pairs;
 use atrium_judicial::a1::inspect_a1_pfx;
 use atrium_judicial::datajud::parse_datajud_record;
 use atrium_judicial::djen::parse_djen_item;
@@ -49,9 +55,12 @@ use atrium_judicial::sidecar::{
     collect_domicilio_via_sidecar_read_only, validate_pje_sidecar_read_only_request,
     DomicilioSidecarCollectOptions, LoopbackSidecarClient, SidecarConfig,
 };
-use atrium_qa::{wave2_fixtures, wave3_fixtures, StaticFixture};
+use atrium_qa::{wave2_fixtures, wave3_fixtures, wave4_fixtures, DeterministicRng, StaticFixture};
 use atrium_security::judicial_credentials::{
     reencrypt_credential_envelope, JudicialCredentialVault,
+};
+use atrium_security::otpauth_migration::{
+    parse_otpauth_migration_payload, select_migration_entry_by_index,
 };
 use atrium_security::{
     consume_recovery_code, create_encrypted_backup, decrypt_bytes, decrypt_encrypted_backup,
@@ -69,9 +78,11 @@ use atrium_storage::{
     CollectorPortal, CollectorQueueStore, DocumentsStore, EnqueueJobRequest, PutDocumentInput,
     RunMetrics, VisibilityScope,
 };
-use atrium_ui::api::{parse_collector_diagnose_response, parse_credentials, parse_state};
+use atrium_ui::api::{
+    parse_collector_diagnose_response, parse_credentials, parse_state, sanitize_memorial_filename,
+};
 use atrium_ui::render::render_app;
-use atrium_ui::state::{App, Screen};
+use atrium_ui::state::{parse_deep_link, App, Screen};
 use serde_json::json;
 
 struct Args {
@@ -973,6 +984,96 @@ fn run() -> Result<(), String> {
     })();
     let _ = std::fs::remove_dir_all(&w3_dir);
     bench_res?;
+
+    // --- Frente QA Wave 4: otpauth-migration, memorial HTML, conferência 60m, duplicatas e UI Wave 5 ---
+    let mut mig_rng = DeterministicRng::new(2026);
+    let mig_entries = wave4_fixtures::synthetic_migration_entries(&mut mig_rng, 8);
+    let mig_raw = wave4_fixtures::encode_migration_payload(&mig_entries, 1, 1, 0, 42);
+    let mig_uri = wave4_fixtures::encode_migration_uri(&mig_raw, false, true);
+    let mig_pre = parse_otpauth_migration_payload(&mig_uri)
+        .map_err(|e| format!("pré-validação otpauth-migration falhou: {e}"))?;
+    ensure(
+        mig_pre.entries().len() == 8,
+        "pré-validação otpauth-migration precisa retornar 8 contas",
+    )?;
+    results.push(measure_ok(
+        iterations,
+        warmup,
+        "security_parse_otpauth_migration_multi",
+        || {
+            let parsed = parse_otpauth_migration_payload(&mig_uri)?;
+            let selected = select_migration_entry_by_index(parsed.entries(), 5)?;
+            Ok::<usize, atrium_security::SecurityError>(selected.secret_base32().len())
+        },
+    )?);
+
+    let (mem_prev, mem_fator) = wave4_fixtures::synthetic_prev_and_fator(36, "feminino")?;
+    let mem_opcoes = wave4_fixtures::synthetic_memorial_opcoes("Bench Sintético", 512_000);
+    let mem_pre = gerar_memorial_previdenciario(&mem_prev, Some(&mem_fator), &mem_opcoes)
+        .map_err(|e| format!("pré-validação memorial falhou: {e}"))?;
+    let mem_html_pre = renderizar_memorial_html(&mem_pre, &mem_opcoes)
+        .map_err(|e| format!("pré-validação HTML do memorial falhou: {e}"))?;
+    ensure(
+        mem_html_pre.contains("script-src 'none'"),
+        "pré-validação HTML do memorial precisa conter CSP script-src 'none'",
+    )?;
+    results.push(measure_ok(
+        iterations,
+        warmup,
+        "calculos_memorial_previdenciario_html",
+        || {
+            let memorial = gerar_memorial_previdenciario(&mem_prev, Some(&mem_fator), &mem_opcoes)?;
+            renderizar_memorial_html(&memorial, &mem_opcoes)
+        },
+    )?);
+
+    let (conf_calc, conf_table, conf_opts) = wave4_fixtures::synthetic_conferencia_series(60)?;
+    let conf_pre = conferir_indices_oficiais(&conf_calc, &conf_table, &conf_opts)
+        .map_err(|e| format!("pré-validação conferência 60m falhou: {e}"))?;
+    ensure(
+        conf_pre.fontes.len() == 1 && conf_pre.fontes[0].status == "confere",
+        "pré-validação conferência 60m precisa confirmar status 'confere'",
+    )?;
+    results.push(measure_ok(
+        iterations,
+        warmup,
+        "calculos_conferencia_indices_60m",
+        || conferir_indices_oficiais(&conf_calc, &conf_table, &conf_opts),
+    )?);
+
+    let (dup_state, _dup_pubs) = wave4_fixtures::synthetic_duplicate_review_batch(4);
+    let dup_pre = plan_task_duplicate_candidate_pairs(&dup_state.tasks, None, None, 100);
+    ensure(
+        dup_pre.pairs.len() >= 4,
+        "pré-validação duplicate_review precisa retornar pares isolados",
+    )?;
+    results.push(measure_true(
+        iterations,
+        warmup,
+        "core_task_duplicate_review_batch",
+        || {
+            let plan = plan_task_duplicate_candidate_pairs(&dup_state.tasks, None, None, 100);
+            !plan.pairs.is_empty()
+        },
+    )?);
+
+    let bench_query = "?screen=acesso&tab=admin";
+    let bench_filename = "../../relatorio_final <x>..memorial.htm";
+    ensure(
+        parse_deep_link(bench_query).is_some()
+            && sanitize_memorial_filename(bench_filename).ends_with(".html"),
+        "pré-validação UI Wave 5 deep-link/filename falhou",
+    )?;
+    results.push(measure_true(
+        iterations,
+        warmup,
+        "ui_wave5_deeplink_and_filename_sanitize",
+        || {
+            let parsed = parse_deep_link(bench_query);
+            let safe = sanitize_memorial_filename(bench_filename);
+            parsed.is_some() && safe.ends_with(".html")
+        },
+    )?);
 
     if args.json {
         print_json(&args, &results);
