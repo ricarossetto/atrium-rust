@@ -16,11 +16,12 @@ use crate::api::{
     append_task_to_json, apply_publication_read_to_json, apply_publication_treatment_to_json,
     apply_task_status_to_json, ensure_state_object, if_match_header_value, is_route_unavailable,
     scrub_string, AdminInviteItem, AdminUserItem, ApiError, ApiInfo, AuthStatus, AuthUser,
-    BackupEntry, CalculationRunResponse, CnisImportResponse, CollectorDiagnoseResponse,
-    CommunicationItem, CredentialDraft, CredentialMetadata, DiagnoseDraft, DocumentItem,
-    GlobalSearchResponse, JudicialJobItem, LoadedState, MfaEnrollChallenge, QrTotpKind,
-    SetupChallenge, StateSaveRequest, StateSaveResponse, StateSummary, StepUpResponse,
-    WorkspaceItem, WorkspacesResponse, ADMIN_ASSIGNABLE_ROLES, CALCULATION_KINDS, DIAGNOSE_PORTALS,
+    BackupEntry, CalculationMemorialResponse, CalculationRunResponse, CnisImportResponse,
+    CollectorDiagnoseResponse, CommunicationItem, CredentialAuditResponse, CredentialDraft,
+    CredentialMetadata, DiagnoseDraft, DocumentItem, GlobalSearchResponse, JudicialJobItem,
+    LoadedState, MfaEnrollChallenge, QrInspectResponse, QrTotpKind, SetupChallenge,
+    StateSaveRequest, StateSaveResponse, StateSummary, StepUpResponse, WorkspaceItem,
+    WorkspacesResponse, ADMIN_ASSIGNABLE_ROLES, CALCULATION_KINDS, DIAGNOSE_PORTALS,
     STATE_SCHEMA_VERSION, STEP_UP_SCOPES,
 };
 use crate::model::{
@@ -113,6 +114,91 @@ impl Screen {
     pub fn extras() -> [Screen; 2] {
         [Screen::Acesso, Screen::Credenciais]
     }
+
+    /// Slug estável usado em `data-screen` e nos deep-links `?screen=<slug>`.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Screen::Dashboard => "dashboard",
+            Screen::Processos => "processos",
+            Screen::Publicacoes => "publicacoes",
+            Screen::Tarefas => "tarefas",
+            Screen::Agenda => "agenda",
+            Screen::Contatos => "contatos",
+            Screen::Calculos => "calculos",
+            Screen::Integracoes => "integracoes",
+            Screen::Acesso => "acesso",
+            Screen::Credenciais => "credenciais",
+        }
+    }
+
+    /// Converte um slug exato em `Screen` (fail-closed: desconhecido retorna `None`).
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        Self::all()
+            .into_iter()
+            .chain(Self::extras())
+            .find(|screen| screen.slug() == slug)
+    }
+}
+
+/// Deep-link SPA tipado para query string (`?screen=<slug>[&tab=<account|admin|backups>]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeepLink {
+    pub screen: Screen,
+    pub account_tab: Option<AccountTab>,
+}
+
+/// Serializa uma tela (e aba de `Acesso`) em query string segura para `history.pushState`.
+pub fn format_deep_link_query(screen: Screen, account_tab: AccountTab) -> String {
+    if screen == Screen::Acesso {
+        format!("?screen=acesso&tab={}", account_tab.key())
+    } else {
+        format!("?screen={}", screen.slug())
+    }
+}
+
+/// Parse estritamente fail-closed de `window.location.search`.
+/// Aceita apenas `?screen=<slug>` e opcionalmente `&tab=<account|admin|backups>`
+/// quando `screen=acesso`. Valores desconhecidos, parâmetros extras, duplicatas
+/// ou caracteres de controle retornam `None`.
+pub fn parse_deep_link(search: &str) -> Option<DeepLink> {
+    let raw = search.strip_prefix('?').unwrap_or(search);
+    if raw.is_empty() || raw.len() > 512 || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let mut screen: Option<Screen> = None;
+    let mut tab: Option<AccountTab> = None;
+    for pair in raw.split('&') {
+        let (key, value) = pair.split_once('=')?;
+        match key {
+            "screen" => {
+                if screen.is_some() {
+                    return None;
+                }
+                screen = Some(Screen::from_slug(value)?);
+            }
+            "tab" => {
+                if tab.is_some() {
+                    return None;
+                }
+                let parsed = match value {
+                    "account" => AccountTab::Account,
+                    "admin" => AccountTab::Admin,
+                    "backups" => AccountTab::Backups,
+                    _ => return None,
+                };
+                tab = Some(parsed);
+            }
+            _ => return None,
+        }
+    }
+    let screen = screen?;
+    if screen != Screen::Acesso && tab.is_some() {
+        return None;
+    }
+    Some(DeepLink {
+        screen,
+        account_tab: if screen == Screen::Acesso { tab } else { None },
+    })
 }
 
 /// Aba interna da tela `Acesso` (mantém `Screen` compatível com o contrato
@@ -689,6 +775,40 @@ pub enum CalcRunState {
     Error(String),
 }
 
+/// Estado da geração de memorial HTML (`POST /api/calculations/memorial`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum CalcMemorialState {
+    #[default]
+    Idle,
+    Generating,
+    Ready(CalculationMemorialResponse),
+    Unavailable(String),
+    Error(String),
+}
+
+/// Estado da inspeção de QR code `otpauth-migration://` / `otpauth://`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum QrInspectState {
+    #[default]
+    Idle,
+    Inspecting,
+    Ready(QrInspectResponse),
+    Unavailable(String),
+    Error(String),
+}
+
+/// Estado da trilha de auditoria do cofre judicial (`GET /api/judicial/credentials/audit`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum CredentialAuditState {
+    #[default]
+    NotLoaded,
+    Loading,
+    Loaded(CredentialAuditResponse),
+    Forbidden(String),
+    Unavailable(String),
+    Error(String),
+}
+
 /// Estado da busca global (`GET /api/search`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum GlobalSearchState {
@@ -904,6 +1024,18 @@ pub struct App {
     pub document_pending_delete: Option<String>,
     pub workspaces: RemoteListState<WorkspaceItem>,
     pub active_workspace_id: Option<String>,
+
+    // ----- Onda 5: Memorial HTML, seletor QR multi-conta, auditoria do cofre e deep-link -----
+    pub calc_memorial_titulo: String,
+    pub calc_memorial_processo: String,
+    pub calc_memorial_interessado: String,
+    pub calc_memorial_state: CalcMemorialState,
+    pub qr_inspect_state: QrInspectState,
+    pub selected_qr_account_index: Option<usize>,
+    pub credential_audit: CredentialAuditState,
+    pub credential_audit_filter_action: String,
+    pub credential_audit_filter_credential_id: String,
+    pub pending_deep_link: Option<DeepLink>,
 }
 
 impl Default for App {
@@ -1031,6 +1163,16 @@ impl Default for App {
             document_pending_delete: None,
             workspaces: RemoteListState::default(),
             active_workspace_id: None,
+            calc_memorial_titulo: String::new(),
+            calc_memorial_processo: String::new(),
+            calc_memorial_interessado: String::new(),
+            calc_memorial_state: CalcMemorialState::default(),
+            qr_inspect_state: QrInspectState::default(),
+            selected_qr_account_index: None,
+            credential_audit: CredentialAuditState::default(),
+            credential_audit_filter_action: String::new(),
+            credential_audit_filter_credential_id: String::new(),
+            pending_deep_link: None,
         }
     }
 }
@@ -1087,6 +1229,11 @@ impl std::fmt::Debug for App {
             .field("documents", &self.documents)
             .field("workspaces", &self.workspaces)
             .field("active_workspace_id", &self.active_workspace_id)
+            .field("calc_memorial_state", &self.calc_memorial_state)
+            .field("qr_inspect_state", &self.qr_inspect_state)
+            .field("selected_qr_account_index", &self.selected_qr_account_index)
+            .field("credential_audit", &self.credential_audit)
+            .field("pending_deep_link", &self.pending_deep_link)
             .finish_non_exhaustive()
     }
 }
@@ -1393,6 +1540,16 @@ impl App {
         self.document_error = None;
         self.document_notice = None;
         self.document_pending_delete = None;
+        self.calc_memorial_titulo.clear();
+        self.calc_memorial_processo.clear();
+        self.calc_memorial_interessado.clear();
+        self.calc_memorial_state = CalcMemorialState::Idle;
+        self.qr_inspect_state = QrInspectState::Idle;
+        self.selected_qr_account_index = None;
+        self.credential_audit = CredentialAuditState::NotLoaded;
+        self.credential_audit_filter_action.clear();
+        self.credential_audit_filter_credential_id.clear();
+        self.pending_deep_link = None;
         self.workspaces = RemoteListState::NotLoaded;
         self.active_workspace_id = None;
         self.raw_state = None;
@@ -2311,6 +2468,7 @@ impl App {
     ) {
         self.credential_busy = false;
         self.credential_draft.reset();
+        self.clear_qr_inspection();
         self.credential_qr = qr_data_url;
         self.credential_otpauth = otpauth_uri;
         let label = metadata
@@ -2484,6 +2642,7 @@ impl App {
         self.credential_qr_loaded_kind = None;
         self.credential_qr_status = None;
         self.credential_qr_error = None;
+        self.clear_qr_inspection();
     }
 
     pub fn set_qr_totp_error(&mut self, message: impl Into<String>) {
@@ -2965,6 +3124,145 @@ impl App {
             ),
             _ => CalcRunState::Error(error.message()),
         };
+    }
+
+    // ----- Onda 5: Memorial HTML -----
+
+    pub fn begin_calc_memorial(&mut self) {
+        self.calc_memorial_state = CalcMemorialState::Generating;
+    }
+
+    pub fn calc_memorial_completed(&mut self, response: CalculationMemorialResponse) {
+        self.calc_memorial_state = CalcMemorialState::Ready(response);
+    }
+
+    pub fn calc_memorial_failed(&mut self, error: &ApiError) {
+        self.calc_memorial_state = if is_route_unavailable(error) {
+            CalcMemorialState::Unavailable(
+                "Rota de memorial de cálculo ainda não habilitada neste servidor \
+                 (POST /api/calculations/memorial)."
+                    .to_string(),
+            )
+        } else if let ApiError::Server(413, detail) = error {
+            let suffix = if detail.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" {}", detail.trim())
+            };
+            CalcMemorialState::Error(format!(
+                "O payload ou memorial excedeu o limite permitido pelo servidor (413).{suffix}"
+            ))
+        } else {
+            CalcMemorialState::Error(error.message())
+        };
+    }
+
+    pub fn clear_calc_memorial(&mut self) {
+        self.calc_memorial_titulo.clear();
+        self.calc_memorial_processo.clear();
+        self.calc_memorial_interessado.clear();
+        self.calc_memorial_state = CalcMemorialState::Idle;
+    }
+
+    // ----- Onda 5: Inspeção multi-conta otpauth-migration -----
+
+    pub fn begin_qr_inspect(&mut self) {
+        self.qr_inspect_state = QrInspectState::Inspecting;
+        self.selected_qr_account_index = None;
+        self.credential_draft.qr_account_index = None;
+    }
+
+    pub fn qr_inspect_completed(&mut self, response: QrInspectResponse) {
+        let auto = response.auto_selected_index();
+        self.selected_qr_account_index = auto;
+        self.credential_draft.qr_account_index = auto;
+        self.qr_inspect_state = QrInspectState::Ready(response);
+    }
+
+    pub fn qr_inspect_failed(&mut self, error: &ApiError) {
+        self.selected_qr_account_index = None;
+        self.credential_draft.qr_account_index = None;
+        self.qr_inspect_state = if is_route_unavailable(error) {
+            QrInspectState::Unavailable(
+                "Rota de inspeção de QR ainda não habilitada neste servidor \
+                 (POST /api/judicial/credentials/inspect-qr)."
+                    .to_string(),
+            )
+        } else {
+            QrInspectState::Error(error.message())
+        };
+    }
+
+    /// Seleciona apenas um índice compatível presente na última inspeção.
+    pub fn select_qr_account(&mut self, index: usize) -> bool {
+        let allowed = matches!(
+            &self.qr_inspect_state,
+            QrInspectState::Ready(resp)
+                if resp
+                    .accounts
+                    .iter()
+                    .any(|acc| acc.index == index && acc.totp_compatible)
+        );
+        if !allowed {
+            return false;
+        }
+        self.selected_qr_account_index = Some(index);
+        self.credential_draft.qr_account_index = Some(index);
+        true
+    }
+
+    /// Limpa inspeção e índice selecionado. Retorna `true` se havia estado ativo.
+    pub fn clear_qr_inspection(&mut self) -> bool {
+        let had_state = !matches!(self.qr_inspect_state, QrInspectState::Idle)
+            || self.selected_qr_account_index.is_some()
+            || self.credential_draft.qr_account_index.is_some();
+        self.qr_inspect_state = QrInspectState::Idle;
+        self.selected_qr_account_index = None;
+        self.credential_draft.qr_account_index = None;
+        had_state
+    }
+
+    // ----- Onda 5: Trilha de auditoria do cofre judicial -----
+
+    pub fn begin_credential_audit_load(&mut self) {
+        self.credential_audit = CredentialAuditState::Loading;
+    }
+
+    pub fn credential_audit_loaded(&mut self, response: CredentialAuditResponse) {
+        self.credential_audit = CredentialAuditState::Loaded(response);
+    }
+
+    pub fn credential_audit_failed(&mut self, error: &ApiError) {
+        self.credential_audit = match error {
+            ApiError::Forbidden { .. } => CredentialAuditState::Forbidden(
+                "Acesso restrito a administradores do escritório.".to_string(),
+            ),
+            _ if is_route_unavailable(error) => CredentialAuditState::Unavailable(
+                "Trilha de auditoria do cofre ainda não está habilitada neste servidor \
+                 (GET /api/judicial/credentials/audit)."
+                    .to_string(),
+            ),
+            _ => CredentialAuditState::Error(error.message()),
+        };
+    }
+
+    // ----- Onda 5: Deep-link SPA -----
+
+    pub fn set_pending_deep_link(&mut self, link: Option<DeepLink>) {
+        self.pending_deep_link = link;
+    }
+
+    pub fn take_pending_deep_link(&mut self) -> Option<DeepLink> {
+        self.pending_deep_link.take()
+    }
+
+    pub fn apply_deep_link(&mut self, link: DeepLink) {
+        match link.screen {
+            Screen::Acesso => {
+                self.open_account_tab(link.account_tab.unwrap_or(AccountTab::Account));
+            }
+            screen => self.navigate(screen),
+        }
     }
 
     // ----- Contadores do Dashboard -----

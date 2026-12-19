@@ -116,6 +116,16 @@ pub const SYSTEM_BACKUPS_RESTORE_PATH: &str = "/api/system/backups/restore";
 pub const CALCULATIONS_CNIS_IMPORT_PATH: &str = "/api/calculations/cnis/import";
 /// Execução de cálculo estruturado no backend.
 pub const CALCULATIONS_RUN_PATH: &str = "/api/calculations/run";
+/// Geração de memorial de cálculo em HTML no backend (Onda 5).
+pub const CALCULATIONS_MEMORIAL_PATH: &str = "/api/calculations/memorial";
+/// Inspeção de payload QR `otpauth-migration://` ou `otpauth://` (Onda 5).
+pub const JUDICIAL_CREDENTIALS_INSPECT_QR_PATH: &str = "/api/judicial/credentials/inspect-qr";
+/// Trilha de auditoria do cofre judicial (Onda 5).
+pub const JUDICIAL_CREDENTIALS_AUDIT_PATH: &str = "/api/judicial/credentials/audit";
+/// Limite padrão da listagem da trilha de auditoria do cofre.
+pub const CREDENTIALS_AUDIT_LIMIT: usize = 50;
+/// Limite de tamanho do payload de QR code enviado para inspeção (8 KiB).
+pub const MAX_QR_PAYLOAD_BYTES: usize = 8192;
 /// Limite de tamanho do arquivo CNIS enviado em memória (10 MiB).
 pub const MAX_CNIS_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
 /// Limite de tamanho da imagem de QR code TOTP lida localmente (5 MiB).
@@ -149,10 +159,14 @@ pub const ADMIN_ASSIGNABLE_ROLES: &[&str] = &[
 pub const CALCULATION_KINDS: &[&str] = &[
     "cnis",
     "previdenciario",
+    "lc142",
     "tempo_contribuicao",
     "civel",
     "trabalhista",
 ];
+/// Tipos de cálculo aceitos na geração de memorial HTML (`POST /api/calculations/memorial`).
+pub const MEMORIAL_CALCULATION_KINDS: &[&str] =
+    &["previdenciario", "lc142", "civel", "trabalhista"];
 /// Cofre de credenciais judiciais.
 pub const JUDICIAL_CREDENTIALS_PATH: &str = "/api/judicial/credentials";
 /// Diagnóstico somente leitura dos coletores judiciais.
@@ -2488,6 +2502,8 @@ pub struct CredentialDraft {
     pub oab_uf: String,
     pub holder_name: String,
     pub pfx_file_name: String,
+    /// Índice da conta escolhida na inspeção de `otpauth-migration://`.
+    pub qr_account_index: Option<usize>,
 }
 
 impl CredentialDraft {
@@ -2537,6 +2553,16 @@ impl std::fmt::Debug for CredentialSecrets {
     }
 }
 
+impl CredentialSecrets {
+    /// Sobrescreve todos os campos sensíveis em memória com zeros.
+    pub fn scrub(&mut self) {
+        scrub_string(&mut self.pfx_base64);
+        scrub_string(&mut self.password);
+        scrub_string(&mut self.totp_secret);
+        scrub_string(&mut self.otpauth_uri);
+    }
+}
+
 /// Corpo de `POST /api/judicial/credentials`. `Debug` redige segredos e a
 /// serialização omite campos vazios.
 #[derive(Clone, Default, PartialEq, Eq, Serialize)]
@@ -2560,6 +2586,8 @@ pub struct CredentialPayload {
     pub totp_secret: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub otpauth_uri: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub qr_account_index: Option<usize>,
 }
 
 impl std::fmt::Debug for CredentialPayload {
@@ -2584,6 +2612,7 @@ impl std::fmt::Debug for CredentialPayload {
                 "otpauth_uri",
                 &self.otpauth_uri.as_ref().map(|_| "[redigido]"),
             )
+            .field("qr_account_index", &self.qr_account_index)
             .finish()
     }
 }
@@ -2675,6 +2704,7 @@ pub fn build_credential_payload(
         } else {
             Some(otpauth_uri)
         },
+        qr_account_index: draft.qr_account_index,
     })
 }
 
@@ -4675,6 +4705,7 @@ pub fn parse_calculation_run_response(body: &str) -> Result<CalculationRunRespon
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QrTotpKind {
     OtpAuthUri,
+    OtpAuthMigration,
     Base32Secret,
 }
 
@@ -4682,6 +4713,7 @@ impl QrTotpKind {
     pub fn label(self) -> &'static str {
         match self {
             QrTotpKind::OtpAuthUri => "URI otpauth:// carregada em memória",
+            QrTotpKind::OtpAuthMigration => "URI otpauth-migration:// carregada em memória",
             QrTotpKind::Base32Secret => "Segredo base32 carregado em memória",
         }
     }
@@ -4691,6 +4723,7 @@ impl QrTotpKind {
 #[derive(Clone, PartialEq, Eq)]
 pub enum TotpQrPayload {
     OtpAuthUri(String),
+    OtpAuthMigration(String),
     Base32Secret(String),
 }
 
@@ -4698,13 +4731,16 @@ impl TotpQrPayload {
     pub fn kind(&self) -> QrTotpKind {
         match self {
             TotpQrPayload::OtpAuthUri(_) => QrTotpKind::OtpAuthUri,
+            TotpQrPayload::OtpAuthMigration(_) => QrTotpKind::OtpAuthMigration,
             TotpQrPayload::Base32Secret(_) => QrTotpKind::Base32Secret,
         }
     }
 
     pub fn into_inner(self) -> String {
         match self {
-            TotpQrPayload::OtpAuthUri(value) | TotpQrPayload::Base32Secret(value) => value,
+            TotpQrPayload::OtpAuthUri(value)
+            | TotpQrPayload::OtpAuthMigration(value)
+            | TotpQrPayload::Base32Secret(value) => value,
         }
     }
 }
@@ -4715,6 +4751,10 @@ impl std::fmt::Debug for TotpQrPayload {
             TotpQrPayload::OtpAuthUri(_) => {
                 f.debug_tuple("OtpAuthUri").field(&"[redigido]").finish()
             }
+            TotpQrPayload::OtpAuthMigration(_) => f
+                .debug_tuple("OtpAuthMigration")
+                .field(&"[redigido]")
+                .finish(),
             TotpQrPayload::Base32Secret(_) => {
                 f.debug_tuple("Base32Secret").field(&"[redigido]").finish()
             }
@@ -4740,17 +4780,27 @@ pub fn is_supported_qr_image(mime: &str, file_name: &str) -> bool {
         || name_lower.ends_with(".webp")
 }
 
-/// Extrai e valida payload `otpauth://` ou segredo base32 lido de um QR code.
-/// Rejeita URLs comuns, texto arbitrário e caracteres de controle.
+/// Extrai e valida payload `otpauth://`, `otpauth-migration://` ou segredo
+/// base32 lido de um QR code. Rejeita URLs comuns, texto arbitrário e caracteres
+/// de controle.
 pub fn extract_totp_from_qr_payload(raw: &str) -> Result<TotpQrPayload, &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("O QR code lido está vazio.");
     }
-    if trimmed.len() > 2048 || trimmed.chars().any(char::is_control) {
+    if trimmed.chars().any(char::is_control) {
         return Err("Conteúdo do QR code inválido.");
     }
     let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("otpauth-migration://") {
+        if trimmed.len() > MAX_QR_PAYLOAD_BYTES {
+            return Err("O QR de migração excede o tamanho máximo suportado.");
+        }
+        return Ok(TotpQrPayload::OtpAuthMigration(trimmed.to_string()));
+    }
+    if trimmed.len() > 2048 {
+        return Err("Conteúdo do QR code inválido.");
+    }
     if lower.starts_with("otpauth://totp/") || lower.starts_with("otpauth://hotp/") {
         return Ok(TotpQrPayload::OtpAuthUri(trimmed.to_string()));
     }
@@ -5860,6 +5910,584 @@ pub fn parse_workspaces(body: &str) -> Result<WorkspacesResponse, ApiError> {
     })
 }
 
+// ----- Onda 5: Memorial HTML, inspeção QR `otpauth-migration` e auditoria do cofre -----
+
+/// Indica se o texto começa com `otpauth-migration://` (sem diferenciar maiúsculas).
+pub fn is_otpauth_migration_uri(raw: &str) -> bool {
+    raw.trim()
+        .to_ascii_lowercase()
+        .starts_with("otpauth-migration://")
+}
+
+/// Sanitiza o nome de arquivo de memorial para `[a-zA-Z0-9._-]` terminando em `.html`.
+/// Remove diretórios, caracteres de controle, espaços e sequências `..`.
+pub fn sanitize_memorial_filename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw).trim();
+    let mut cleaned = String::with_capacity(base.len().min(128));
+    let mut prev_dot = false;
+    for ch in base.chars() {
+        let mapped = if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+            Some(ch)
+        } else if ch.is_whitespace() {
+            Some('-')
+        } else {
+            None
+        };
+        if let Some(c) = mapped {
+            if c == '.' && prev_dot {
+                continue;
+            }
+            prev_dot = c == '.';
+            cleaned.push(c);
+        }
+    }
+    let trimmed = cleaned.trim_matches(['.', '-']);
+    let mut stem =
+        if trimmed.len() >= 5 && trimmed[trimmed.len() - 5..].eq_ignore_ascii_case(".html") {
+            trimmed[..trimmed.len() - 5].to_string()
+        } else if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".htm") {
+            trimmed[..trimmed.len() - 4].to_string()
+        } else {
+            trimmed.to_string()
+        };
+    while stem.ends_with(['.', '-']) {
+        stem.pop();
+    }
+    if stem.len() > 120 {
+        stem.truncate(120);
+        while stem.ends_with(['.', '-']) {
+            stem.pop();
+        }
+    }
+    if stem.is_empty() {
+        "memorial-calculo.html".to_string()
+    } else {
+        format!("{stem}.html")
+    }
+}
+
+fn clean_memorial_meta(raw: &str, label: &'static str) -> Result<Option<String>, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(label);
+    }
+    if trimmed.chars().count() > 200 {
+        return Err("Os metadados do memorial não podem exceder 200 caracteres.");
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Corpo de `POST /api/calculations/memorial` (`Debug` redige metadados e payload).
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CalculationMemorialRequest {
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub titulo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub numero_processo: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interessado: Option<String>,
+    pub payload: Value,
+}
+
+impl CalculationMemorialRequest {
+    pub fn new(
+        kind: &str,
+        titulo: &str,
+        numero_processo: &str,
+        interessado: &str,
+        raw_payload_json: &str,
+    ) -> Result<Self, &'static str> {
+        let normalized_kind = kind.trim().to_ascii_lowercase();
+        if !MEMORIAL_CALCULATION_KINDS.contains(&normalized_kind.as_str()) {
+            return Err(
+                "Selecione um tipo compatível com memorial: previdenciario, lc142, civel ou trabalhista.",
+            );
+        }
+        let payload: Value = serde_json::from_str(raw_payload_json.trim())
+            .map_err(|_| "O payload do cálculo deve ser um JSON válido.")?;
+        if !payload.is_object() {
+            return Err("O payload do cálculo deve ser um objeto JSON ({...}).");
+        }
+        Ok(Self {
+            kind: normalized_kind,
+            titulo: clean_memorial_meta(
+                titulo,
+                "O título do memorial contém caracteres de controle.",
+            )?,
+            numero_processo: clean_memorial_meta(
+                numero_processo,
+                "O número do processo contém caracteres de controle.",
+            )?,
+            interessado: clean_memorial_meta(
+                interessado,
+                "O nome do interessado contém caracteres de controle.",
+            )?,
+            payload,
+        })
+    }
+}
+
+impl std::fmt::Debug for CalculationMemorialRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CalculationMemorialRequest")
+            .field("kind", &self.kind)
+            .field("titulo", &self.titulo.as_ref().map(|_| "[redigido]"))
+            .field(
+                "numero_processo",
+                &self.numero_processo.as_ref().map(|_| "[redigido]"),
+            )
+            .field(
+                "interessado",
+                &self.interessado.as_ref().map(|_| "[redigido]"),
+            )
+            .field("payload", &"[payload redigido]")
+            .finish()
+    }
+}
+
+/// Resposta de `POST /api/calculations/memorial` (`Debug` redige HTML e dados do memorial).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct CalculationMemorialResponse {
+    pub ok: bool,
+    pub kind: String,
+    pub filename: String,
+    pub content_type: String,
+    pub sha256: String,
+    pub memorial: Value,
+    pub html: String,
+}
+
+impl CalculationMemorialResponse {
+    /// Nome do arquivo sanitizado para `[a-zA-Z0-9._-]` terminando em `.html`.
+    pub fn safe_filename(&self) -> String {
+        sanitize_memorial_filename(&self.filename)
+    }
+
+    /// Prefixo curto (16 caracteres) do digest SHA-256 para exibição segura.
+    pub fn short_sha256(&self) -> String {
+        let trimmed = self.sha256.trim();
+        let out: String = trimmed
+            .chars()
+            .filter(char::is_ascii_hexdigit)
+            .take(16)
+            .collect();
+        if !out.is_empty() && out.len() == trimmed.len().min(16) {
+            out
+        } else {
+            trimmed.chars().take(16).collect()
+        }
+    }
+
+    /// Avisos textuais extraídos de `memorial.warnings` ou `memorial.avisos`.
+    pub fn warnings(&self) -> Vec<String> {
+        let Some(obj) = self.memorial.as_object() else {
+            return Vec::new();
+        };
+        obj.get("warnings")
+            .or_else(|| obj.get("avisos"))
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Pares rótulo/valor resumidos de `memorial.totais`, `memorial.totals` ou campos escalares conhecidos.
+    pub fn totals(&self) -> Vec<(String, String)> {
+        let Some(obj) = self.memorial.as_object() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        if let Some(totals_obj) = obj
+            .get("totais")
+            .or_else(|| obj.get("totals"))
+            .and_then(Value::as_object)
+        {
+            for (k, v) in totals_obj {
+                if let Some(text) = json_scalar_display(v) {
+                    out.push((k.clone(), text));
+                }
+            }
+            return out;
+        }
+        for key in [
+            "total",
+            "totalBrl",
+            "valorTotal",
+            "rmi",
+            "rmiBrl",
+            "beneficio",
+            "tempoTotal",
+            "status",
+            "elegivel",
+            "eligible",
+            "resumo",
+        ] {
+            if let Some(text) = obj.get(key).and_then(json_scalar_display) {
+                out.push((key.to_string(), text));
+            }
+        }
+        out
+    }
+}
+
+fn json_scalar_display(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(if *b { "sim" } else { "não" }.to_string()),
+        _ => None,
+    }
+}
+
+impl std::fmt::Debug for CalculationMemorialResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CalculationMemorialResponse")
+            .field("ok", &self.ok)
+            .field("kind", &self.kind)
+            .field("filename", &self.safe_filename())
+            .field("content_type", &self.content_type)
+            .field("sha256", &self.short_sha256())
+            .field("memorial", &"[memorial redigido]")
+            .field("html", &format!("[{} bytes redigido]", self.html.len()))
+            .finish()
+    }
+}
+
+pub fn parse_calculation_memorial_response(
+    body: &str,
+) -> Result<CalculationMemorialResponse, ApiError> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|err| ApiError::Unavailable(format!("Resposta de memorial ilegível: {err}")))?;
+    let object = parse_json_object(&value, "Resposta de memorial")?;
+    ensure_ok_flag(object, "O backend não confirmou a geração do memorial.")?;
+    let html = object
+        .get("html")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            ApiError::Unavailable("Resposta de memorial sem conteúdo HTML.".to_string())
+        })?;
+    let raw_filename = first_json_string(object, &["filename", "fileName"]).unwrap_or_default();
+    Ok(CalculationMemorialResponse {
+        ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
+        kind: first_json_string(object, &["kind"]).unwrap_or_default(),
+        filename: sanitize_memorial_filename(&raw_filename),
+        content_type: first_json_string(object, &["contentType", "content_type"])
+            .unwrap_or_else(|| "text/html; charset=utf-8".to_string()),
+        sha256: first_json_string(object, &["sha256"]).unwrap_or_default(),
+        memorial: object.get("memorial").cloned().unwrap_or(Value::Null),
+        html: html.to_string(),
+    })
+}
+
+/// Corpo de `POST /api/judicial/credentials/inspect-qr` (`Debug` redige payload; `Drop` zeroiza).
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrInspectRequest {
+    pub qr_payload: String,
+}
+
+impl QrInspectRequest {
+    pub fn new(raw: &str) -> Result<Self, &'static str> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(
+                "Cole ou leia uma URI otpauth-migration:// ou otpauth:// para inspecionar.",
+            );
+        }
+        if trimmed.len() > MAX_QR_PAYLOAD_BYTES {
+            return Err("O payload QR excede o tamanho máximo suportado (8 KiB).");
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err("O payload QR contém caracteres de controle inválidos.");
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if !lower.starts_with("otpauth-migration://")
+            && !lower.starts_with("otpauth://totp/")
+            && !lower.starts_with("otpauth://hotp/")
+        {
+            return Err("Informe uma URI otpauth-migration:// ou otpauth:// para inspeção.");
+        }
+        Ok(Self {
+            qr_payload: trimmed.to_string(),
+        })
+    }
+}
+
+impl Drop for QrInspectRequest {
+    fn drop(&mut self) {
+        scrub_string(&mut self.qr_payload);
+    }
+}
+
+impl std::fmt::Debug for QrInspectRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QrInspectRequest")
+            .field("qr_payload", &"[redigido]")
+            .finish()
+    }
+}
+
+/// Metadado mascarado de uma conta retornada por `inspect-qr` (`Debug` redige rótulos).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct QrAccountInfo {
+    pub index: usize,
+    pub issuer: String,
+    pub account_masked: String,
+    pub label_masked: String,
+    pub algorithm: String,
+    pub digits: u32,
+    pub otp_type: String,
+    pub totp_compatible: bool,
+}
+
+impl std::fmt::Debug for QrAccountInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("QrAccountInfo")
+            .field("index", &self.index)
+            .field("issuer", &self.issuer)
+            .field("account_masked", &"[mascarado redigido]")
+            .field("label_masked", &"[mascarado redigido]")
+            .field("algorithm", &self.algorithm)
+            .field("digits", &self.digits)
+            .field("otp_type", &self.otp_type)
+            .field("totp_compatible", &self.totp_compatible)
+            .finish()
+    }
+}
+
+/// Resposta de `POST /api/judicial/credentials/inspect-qr`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QrInspectResponse {
+    pub ok: bool,
+    pub format: String,
+    pub count: usize,
+    pub version: Option<u32>,
+    pub batch_size: Option<u32>,
+    pub batch_index: Option<u32>,
+    pub accounts: Vec<QrAccountInfo>,
+}
+
+impl QrInspectResponse {
+    /// Quando há exatamente uma conta compatível com TOTP, retorna seu índice para pré-seleção.
+    pub fn auto_selected_index(&self) -> Option<usize> {
+        let mut iter = self.accounts.iter().filter(|acc| acc.totp_compatible);
+        let first = iter.next()?;
+        if iter.next().is_none() {
+            Some(first.index)
+        } else {
+            None
+        }
+    }
+}
+
+fn parse_qr_account_value(fallback_index: usize, value: &Value) -> Option<QrAccountInfo> {
+    let obj = value.as_object()?;
+    let index = obj
+        .get("index")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(fallback_index);
+    let issuer = first_json_string(obj, &["issuer"]).unwrap_or_default();
+    let account_masked =
+        first_json_string(obj, &["accountMasked", "account_masked"]).unwrap_or_default();
+    let label_masked = first_json_string(obj, &["labelMasked", "label_masked"]).unwrap_or_default();
+    let algorithm = first_json_string(obj, &["algorithm"]).unwrap_or_else(|| "SHA1".to_string());
+    let digits = obj
+        .get("digits")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(6);
+    let otp_type =
+        first_json_string(obj, &["otpType", "otp_type"]).unwrap_or_else(|| "TOTP".to_string());
+    let totp_compatible = obj
+        .get("totpCompatible")
+        .or_else(|| obj.get("totp_compatible"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Some(QrAccountInfo {
+        index,
+        issuer,
+        account_masked,
+        label_masked,
+        algorithm,
+        digits,
+        otp_type,
+        totp_compatible,
+    })
+}
+
+pub fn parse_qr_inspect_response(body: &str) -> Result<QrInspectResponse, ApiError> {
+    let value: Value = serde_json::from_str(body)
+        .map_err(|err| ApiError::Unavailable(format!("Resposta de inspeção QR ilegível: {err}")))?;
+    let object = parse_json_object(&value, "Resposta de inspeção QR")?;
+    ensure_ok_flag(object, "O backend não confirmou a inspeção do QR code.")?;
+    let accounts: Vec<QrAccountInfo> = object
+        .get("accounts")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .filter_map(|(idx, item)| parse_qr_account_value(idx, item))
+                .collect()
+        })
+        .unwrap_or_default();
+    let count = object
+        .get("count")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(accounts.len());
+    let parse_opt_u32 = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| object.get(*k))
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+    };
+    Ok(QrInspectResponse {
+        ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
+        format: first_json_string(object, &["format"]).unwrap_or_default(),
+        count,
+        version: parse_opt_u32(&["version"]),
+        batch_size: parse_opt_u32(&["batchSize", "batch_size"]),
+        batch_index: parse_opt_u32(&["batchIndex", "batch_index"]),
+        accounts,
+    })
+}
+
+/// Monta o caminho `GET /api/judicial/credentials/audit?limit=<n>[&action=...][&credentialId=...]`.
+pub fn credentials_audit_path(limit: usize, action: &str, credential_id: &str) -> String {
+    let effective_limit = limit.clamp(1, 200);
+    let mut path = format!("{JUDICIAL_CREDENTIALS_AUDIT_PATH}?limit={effective_limit}");
+    let action_trimmed = action.trim();
+    if !action_trimmed.is_empty() {
+        path.push_str("&action=");
+        path.push_str(&encode_path_segment(action_trimmed));
+    }
+    let cred_trimmed = credential_id.trim();
+    if !cred_trimmed.is_empty() {
+        path.push_str("&credentialId=");
+        path.push_str(&encode_path_segment(cred_trimmed));
+    }
+    path
+}
+
+/// Entrada da trilha de auditoria do cofre judicial (`Debug` redige campos sensíveis).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct CredentialAuditEntry {
+    pub timestamp: String,
+    pub action: String,
+    pub credential_id: String,
+    pub portal: String,
+    pub actor: String,
+    pub outcome: String,
+    pub detail: String,
+}
+
+impl CredentialAuditEntry {
+    /// Classe CSS de destaque (`is-ok`, `is-danger` ou `is-warn`) segundo o resultado.
+    pub fn outcome_badge_class(&self) -> &'static str {
+        match self.outcome.trim().to_ascii_lowercase().as_str() {
+            "ok" | "success" | "succeeded" | "allowed" | "sucesso" => "is-ok",
+            "error" | "err" | "fail" | "failed" | "denied" | "rejected" | "blocked" | "falha"
+            | "erro" => "is-danger",
+            _ => "is-warn",
+        }
+    }
+}
+
+impl std::fmt::Debug for CredentialAuditEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialAuditEntry")
+            .field("timestamp", &self.timestamp)
+            .field("action", &self.action)
+            .field("credential_id", &"[redigido]")
+            .field("portal", &self.portal)
+            .field("actor", &"[redigido]")
+            .field("outcome", &self.outcome)
+            .field("detail", &"[redigido]")
+            .finish()
+    }
+}
+
+/// Resposta de `GET /api/judicial/credentials/audit`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CredentialAuditResponse {
+    pub ok: bool,
+    pub workspace_id: String,
+    pub total: usize,
+    pub truncated: bool,
+    pub entries: Vec<CredentialAuditEntry>,
+}
+
+fn parse_credential_audit_entry(value: &Value) -> Option<CredentialAuditEntry> {
+    let obj = value.as_object()?;
+    Some(CredentialAuditEntry {
+        timestamp: first_json_datetime(obj, &["timestamp", "createdAt", "created_at", "at"]),
+        action: first_json_string(obj, &["action"]).unwrap_or_default(),
+        credential_id: first_json_string(obj, &["credentialId", "credential_id"])
+            .unwrap_or_default(),
+        portal: first_json_string(obj, &["portal"]).unwrap_or_default(),
+        actor: first_json_string(obj, &["actor", "user", "username"]).unwrap_or_default(),
+        outcome: first_json_string(obj, &["outcome", "status", "result"]).unwrap_or_default(),
+        detail: first_json_string(obj, &["detail", "message"]).unwrap_or_default(),
+    })
+}
+
+pub fn parse_credential_audit_response(body: &str) -> Result<CredentialAuditResponse, ApiError> {
+    let value: Value = serde_json::from_str(body).map_err(|err| {
+        ApiError::Unavailable(format!("Resposta de auditoria do cofre ilegível: {err}"))
+    })?;
+    let object = parse_json_object(&value, "Resposta de auditoria do cofre")?;
+    ensure_ok_flag(
+        object,
+        "O backend não confirmou a leitura da trilha de auditoria.",
+    )?;
+    let entries: Vec<CredentialAuditEntry> = object
+        .get("entries")
+        .or_else(|| object.get("items"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(parse_credential_audit_entry)
+                .collect()
+        })
+        .unwrap_or_default();
+    let total = object
+        .get("total")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .unwrap_or(entries.len());
+    let truncated = object
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok(CredentialAuditResponse {
+        ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
+        workspace_id: first_json_string(object, &["workspaceId", "workspace_id"])
+            .unwrap_or_default(),
+        total,
+        truncated,
+        entries,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6659,6 +7287,7 @@ mod tests {
             oab_uf: "rs".to_string(),
             holder_name: String::new(),
             pfx_file_name: "certificado.pfx".to_string(),
+            qr_account_index: None,
         };
         let secrets = CredentialSecrets {
             pfx_base64: "data:application/x-pkcs12;base64,QUJDRA==".to_string(),
@@ -6896,6 +7525,7 @@ mod tests {
             oab_uf: "RS".to_string(),
             holder_name: "Titular Teste".to_string(),
             pfx_file_name: String::new(),
+            qr_account_index: None,
         };
         let secrets = CredentialSecrets {
             totp_secret: "JBSWY3DPEHPK3PXP".to_string(),

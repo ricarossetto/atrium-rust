@@ -11,15 +11,17 @@
 use crate::api::{
     format_file_size, invite_status_label, role_display_label, step_up_scope_label,
     summarize_cnis_link, user_status_label, StateSummary, ADMIN_ASSIGNABLE_ROLES,
-    ADMIN_USER_STATUSES, CALCULATION_KINDS, CREDENTIAL_PORTALS, DIAGNOSE_PORTALS, STEP_UP_SCOPES,
+    ADMIN_USER_STATUSES, CALCULATION_KINDS, CREDENTIAL_PORTALS, DIAGNOSE_PORTALS,
+    MEMORIAL_CALCULATION_KINDS, STEP_UP_SCOPES,
 };
 use crate::model::{
     format_brl, format_date_br, month_name_pt, ContactRole, Priority, TaskStatus, Treatment,
 };
 use crate::state::{
-    AccountTab, AdminGate, App, AuthMode, CalcRunState, CnisImportState, CredentialsState,
-    DataSource, DiagnoseState, GlobalSearchState, IntegrationsTab, LoadState, ProcessesTab,
-    PublicationFilter, PublicationsTab, RemoteListState, Screen, TaskViewMode, Theme,
+    AccountTab, AdminGate, App, AuthMode, CalcMemorialState, CalcRunState, CnisImportState,
+    CredentialAuditState, CredentialsState, DataSource, DiagnoseState, GlobalSearchState,
+    IntegrationsTab, LoadState, ProcessesTab, PublicationFilter, PublicationsTab, QrInspectState,
+    RemoteListState, Screen, TaskViewMode, Theme,
 };
 
 pub use crate::model::{parse_calc_form, parse_percent_hundredths, parse_reais_to_cents};
@@ -48,25 +50,11 @@ fn icon(name: &str) -> String {
 }
 
 fn screen_key(screen: Screen) -> &'static str {
-    match screen {
-        Screen::Dashboard => "dashboard",
-        Screen::Processos => "processos",
-        Screen::Publicacoes => "publicacoes",
-        Screen::Tarefas => "tarefas",
-        Screen::Agenda => "agenda",
-        Screen::Contatos => "contatos",
-        Screen::Calculos => "calculos",
-        Screen::Integracoes => "integracoes",
-        Screen::Acesso => "acesso",
-        Screen::Credenciais => "credenciais",
-    }
+    screen.slug()
 }
 
 fn screen_from_key(key: &str) -> Option<Screen> {
-    Screen::all()
-        .into_iter()
-        .chain(Screen::extras())
-        .find(|screen| screen_key(*screen) == key)
+    Screen::from_slug(key)
 }
 
 /// Converte a chave usada em `data-screen` para a tela correspondente.
@@ -1983,6 +1971,8 @@ fn calc_run_panel(app: &App) -> String {
         .collect();
     let busy = matches!(app.calc_run_state, CalcRunState::Running);
     let disabled = if busy { " disabled" } else { "" };
+    let memorial_busy = matches!(app.calc_memorial_state, CalcMemorialState::Generating);
+    let memorial_disabled = if memorial_busy { " disabled" } else { "" };
     let result_html = match &app.calc_run_state {
         CalcRunState::Idle => String::new(),
         CalcRunState::Running => {
@@ -2009,6 +1999,8 @@ fn calc_run_panel(app: &App) -> String {
             json = escape_html(&resp.pretty_result()),
         ),
     };
+    let memorial_html = calc_memorial_result_panel(app);
+    let memorial_kinds_hint = MEMORIAL_CALCULATION_KINDS.join(", ");
     format!(
         "<section class=\"card calc-form\" aria-labelledby=\"calc-run-title\">\
          <h2 id=\"calc-run-title\">Executar cálculo no servidor</h2>\
@@ -2019,17 +2011,131 @@ fn calc_run_panel(app: &App) -> String {
          <div class=\"form-grid\">\
            <div class=\"field\"><label for=\"calc-run-kind\">Tipo (kind)</label>\
              <select id=\"calc-run-kind\" name=\"kind\" data-change=\"calc-run-kind\">\
-             {kind_options}</select></div>\
+             {kind_options}</select>\
+             <p class=\"field-hint\">Memorial HTML disponível para: {memorial_kinds_hint}.</p></div>\
            <div class=\"field\"><label for=\"calc-run-payload\">Payload JSON</label>\
-             <textarea id=\"calc-run-payload\" name=\"payload\" rows=\"5\" autocomplete=\"off\" \
+             <textarea id=\"calc-run-payload\" name=\"payload\" rows=\"5\" \
+             data-input=\"calc-run-payload\" autocomplete=\"off\" \
              spellcheck=\"false\">{payload}</textarea>\
              <p class=\"field-hint\">Objeto JSON enviado ao motor de cálculo do servidor.</p></div>\
+           <div class=\"field\"><label for=\"memorial-titulo\">Título do memorial (opcional)</label>\
+             <input id=\"memorial-titulo\" name=\"memorial-titulo\" type=\"text\" \
+             data-input=\"memorial-titulo\" value=\"{memorial_titulo}\" autocomplete=\"off\" \
+             spellcheck=\"false\"></div>\
+           <div class=\"field\"><label for=\"memorial-processo\">Número do processo (opcional)</label>\
+             <input id=\"memorial-processo\" name=\"memorial-processo\" type=\"text\" \
+             data-input=\"memorial-processo\" value=\"{memorial_processo}\" autocomplete=\"off\" \
+             spellcheck=\"false\"></div>\
+           <div class=\"field\"><label for=\"memorial-interessado\">Interessado (opcional)</label>\
+             <input id=\"memorial-interessado\" name=\"memorial-interessado\" type=\"text\" \
+             data-input=\"memorial-interessado\" value=\"{memorial_interessado}\" autocomplete=\"off\" \
+             spellcheck=\"false\">\
+             <p class=\"field-hint\">Metadados usados apenas na geração do memorial em memória; \
+             limpos no logout e em “Limpar memorial”.</p></div>\
          </div>\
-         <div class=\"button-row\"><button type=\"submit\" id=\"calc-run-submit\" \
-         class=\"button button-secondary\" data-action=\"calc-run-submit\"{disabled}>\
-         Executar cálculo</button></div></form>{result_html}</section>",
+         <div class=\"button-row\">\
+           <button type=\"submit\" id=\"calc-run-submit\" class=\"button button-secondary\" \
+             data-action=\"calc-run-submit\"{disabled}>Executar cálculo</button>\
+           <button type=\"button\" id=\"calc-memorial-generate\" class=\"button button-primary\" \
+             data-action=\"calc-memorial-generate\"{memorial_disabled}>Gerar Memorial (HTML)</button>\
+         </div></form>{result_html}{memorial_html}</section>",
         payload = escape_html(&app.calc_run_payload),
+        memorial_titulo = escape_html(&app.calc_memorial_titulo),
+        memorial_processo = escape_html(&app.calc_memorial_processo),
+        memorial_interessado = escape_html(&app.calc_memorial_interessado),
+        memorial_kinds_hint = escape_html(&memorial_kinds_hint),
     )
+}
+
+fn calc_memorial_result_panel(app: &App) -> String {
+    match &app.calc_memorial_state {
+        CalcMemorialState::Idle => String::new(),
+        CalcMemorialState::Generating => {
+            "<p class=\"muted\" role=\"status\" aria-busy=\"true\">Gerando memorial HTML no \
+             servidor…</p>"
+                .to_string()
+        }
+        CalcMemorialState::Unavailable(msg) => format!(
+            "<p class=\"banner is-warning\" role=\"status\"><strong>Memorial HTML \
+             indisponível.</strong> {}</p>",
+            escape_html(msg)
+        ),
+        CalcMemorialState::Error(msg) => format!(
+            "<p class=\"banner is-error\" role=\"alert\"><strong>Falha ao gerar memorial.</strong> \
+             {}</p>",
+            escape_html(msg)
+        ),
+        CalcMemorialState::Ready(resp) => {
+            let safe_name = resp.safe_filename();
+            let short_hash = resp.short_sha256();
+            let hash_label = if short_hash.is_empty() {
+                "não informado".to_string()
+            } else {
+                short_hash
+            };
+            let totals_html = {
+                let totals = resp.totals();
+                if totals.is_empty() {
+                    String::new()
+                } else {
+                    let rows: String = totals
+                        .iter()
+                        .map(|(k, v)| {
+                            format!(
+                                "<tr><td>{}</td><td class=\"tabular\">{}</td></tr>",
+                                escape_html(k),
+                                escape_html(v)
+                            )
+                        })
+                        .collect();
+                    format!(
+                        "<div class=\"table-wrap\"><table class=\"data-table\"><thead><tr>\
+                         <th scope=\"col\">Indicador</th><th scope=\"col\">Valor</th></tr></thead>\
+                         <tbody>{rows}</tbody></table></div>"
+                    )
+                }
+            };
+            let warnings_html = {
+                let warnings = resp.warnings();
+                if warnings.is_empty() {
+                    String::new()
+                } else {
+                    let items: String = warnings
+                        .iter()
+                        .map(|w| format!("<li>{}</li>", escape_html(w)))
+                        .collect();
+                    format!(
+                        "<div class=\"banner is-warning\" role=\"status\"><div><strong>Avisos do \
+                         memorial</strong><ul class=\"diagnose-list\">{items}</ul></div></div>"
+                    )
+                }
+            };
+            // O conteúdo `resp.html` nunca é injetado no DOM: fica em memória apenas para download.
+            format!(
+                "<section id=\"calc-memorial-result\" class=\"diagnose-result memorial-summary\" \
+                 role=\"status\" aria-labelledby=\"calc-memorial-result-title\">\
+                 <h3 id=\"calc-memorial-result-title\">Memorial de cálculo pronto</h3>\
+                 <p class=\"record-meta\">Tipo: <strong>{kind}</strong> · Arquivo: \
+                 <code>{filename}</code> · SHA-256: <code class=\"tabular\">{sha}</code> · \
+                 {bytes} bytes</p>\
+                 <p class=\"muted\">Por segurança, o HTML do memorial não é renderizado dentro da \
+                 aplicação; use o download seguro abaixo.</p>\
+                 {totals_html}{warnings_html}\
+                 <div class=\"button-row\">\
+                   <button type=\"button\" id=\"calc-memorial-download\" \
+                     class=\"button button-primary\" data-action=\"calc-memorial-download\">\
+                     Baixar Memorial (.html)</button>\
+                   <button type=\"button\" id=\"calc-memorial-clear\" \
+                     class=\"button button-ghost\" data-action=\"calc-memorial-clear\">\
+                     Limpar memorial</button>\
+                 </div></section>",
+                kind = escape_html(&resp.kind),
+                filename = escape_html(&safe_name),
+                sha = escape_html(&hash_label),
+                bytes = resp.html.len(),
+            )
+        }
+    }
 }
 
 fn integrations_tabs_bar(app: &App) -> String {
@@ -3382,8 +3488,15 @@ fn credential_form(app: &App) -> String {
          <div class=\"field\"><label for=\"credential-totp\">Segredo TOTP ou URI otpauth (cole o conteúdo do QR)</label>\
          <textarea id=\"credential-totp\" name=\"totp\" rows=\"3\" data-input=\"credential-totp\" \
          autocomplete=\"off\" spellcheck=\"false\" aria-describedby=\"credential-totp-hint\"></textarea>\
-         <p class=\"field-hint\" id=\"credential-totp-hint\">Ex.: otpauth://totp/TJRS?secret=... ou o \
-         segredo base32. O valor não é reexibido.</p></div>\
+         <p class=\"field-hint\" id=\"credential-totp-hint\">Ex.: otpauth://totp/TJRS?secret=..., \
+         otpauth-migration://offline?data=... ou o segredo base32. O valor não é reexibido.</p>\
+         <div class=\"button-row qr-action-row\">\
+           <button type=\"button\" id=\"credential-qr-inspect\" class=\"button button-secondary button-small\" \
+             data-action=\"credential-qr-inspect\"{inspect_disabled}>Inspecionar QR</button>\
+           <button type=\"button\" id=\"credential-qr-clear-btn\" class=\"button button-ghost button-small\" \
+             data-action=\"credential-qr-clear\">Limpar</button>\
+         </div>\
+         <div id=\"credential-qr-inspect-result\">{qr_inspect_html}</div></div>\
          <div class=\"field\"><label for=\"credential-qr-file\">Ler imagem QR TOTP (PNG/JPEG/WebP, local no navegador)</label>\
          <input id=\"credential-qr-file\" name=\"qr-image\" type=\"file\" \
          accept=\"image/png,image/jpeg,image/webp\" data-file=\"credential-qr-image\">\
@@ -3462,11 +3575,221 @@ fn credential_form(app: &App) -> String {
                 .to_string()
         },
         icon = icon("shield"),
+        inspect_disabled = if matches!(app.qr_inspect_state, QrInspectState::Inspecting) {
+            " disabled"
+        } else {
+            ""
+        },
+        qr_inspect_html = qr_inspect_panel(app),
         busy = if app.credential_busy {
             "<span class=\"muted\" role=\"status\" aria-busy=\"true\">Enviando ao cofre…</span>"
         } else {
             ""
         },
+    )
+}
+
+fn qr_inspect_panel(app: &App) -> String {
+    match &app.qr_inspect_state {
+        QrInspectState::Idle => String::new(),
+        QrInspectState::Inspecting => {
+            "<p class=\"muted\" role=\"status\" aria-busy=\"true\">Inspecionando QR no \
+             servidor…</p>"
+                .to_string()
+        }
+        QrInspectState::Unavailable(msg) => format!(
+            "<p class=\"banner is-warning\" role=\"status\"><strong>Inspeção QR \
+             indisponível.</strong> {}</p>",
+            escape_html(msg)
+        ),
+        QrInspectState::Error(msg) => format!(
+            "<p class=\"banner is-error\" role=\"alert\"><strong>Falha ao inspecionar QR.</strong> \
+             {}</p>",
+            escape_html(msg)
+        ),
+        QrInspectState::Ready(resp) => {
+            let mut meta = format!(
+                "Formato: <strong>{}</strong> · {} conta(s)",
+                escape_html(&resp.format),
+                resp.count
+            );
+            if let Some(version) = resp.version {
+                meta.push_str(&format!(" · v{version}"));
+            }
+            if let (Some(idx), Some(size)) = (resp.batch_index, resp.batch_size) {
+                meta.push_str(&format!(" · lote {}/{size}", idx.saturating_add(1)));
+            }
+            let body_html = if resp.accounts.is_empty() {
+                "<p class=\"muted\">Nenhuma conta foi retornada pelo QR code.</p>".to_string()
+            } else {
+                let items: String = resp
+                    .accounts
+                    .iter()
+                    .map(|acc| {
+                        let checked = if app.selected_qr_account_index == Some(acc.index) {
+                            " checked"
+                        } else {
+                            ""
+                        };
+                        let disabled = if acc.totp_compatible {
+                            ""
+                        } else {
+                            " disabled"
+                        };
+                        let badge = if acc.totp_compatible {
+                            "<span class=\"badge is-ok\">Compatível</span>"
+                        } else {
+                            "<span class=\"badge is-danger\">Incompatível</span>"
+                        };
+                        let account_label = if acc.account_masked.trim().is_empty() {
+                            acc.label_masked.as_str()
+                        } else {
+                            acc.account_masked.as_str()
+                        };
+                        format!(
+                            "<label class=\"qr-account-item{incompat}\" for=\"qr-account-{idx}\">\
+                             <input type=\"radio\" id=\"qr-account-{idx}\" name=\"qr-account-select\" \
+                               value=\"{idx}\" data-action=\"credential-qr-select\" \
+                               data-value=\"{idx}\"{checked}{disabled}>\
+                             <span class=\"qr-account-meta\">\
+                               <strong>#{idx} · {issuer}</strong> \
+                               <span class=\"muted\">{account}</span> \
+                               <span class=\"record-meta\">{alg} · {digits} dígitos · {otp_type}</span>\
+                             </span>{badge}</label>",
+                            idx = acc.index,
+                            incompat = if acc.totp_compatible {
+                                ""
+                            } else {
+                                " is-disabled"
+                            },
+                            issuer = escape_html(if acc.issuer.trim().is_empty() {
+                                "Sem emissor"
+                            } else {
+                                &acc.issuer
+                            }),
+                            account = escape_html(account_label),
+                            alg = escape_html(&acc.algorithm),
+                            digits = acc.digits,
+                            otp_type = escape_html(&acc.otp_type),
+                        )
+                    })
+                    .collect();
+                format!(
+                    "<fieldset class=\"qr-account-list\"><legend>Selecione a conta TOTP</legend>\
+                     {items}</fieldset>"
+                )
+            };
+            format!(
+                "<div class=\"diagnose-result qr-inspect-panel\" role=\"status\">\
+                 <p class=\"record-meta\">{meta}</p>{body_html}</div>"
+            )
+        }
+    }
+}
+
+fn credential_audit_panel(app: &App) -> String {
+    let preview_note = if app.admin_gate() == AdminGate::DemoPreview {
+        "<p class=\"banner is-warning\" role=\"status\">Pré-visualização sem sessão: entre como \
+         administrador para consultar a trilha de auditoria do cofre.</p>"
+    } else {
+        ""
+    };
+    let loading = matches!(app.credential_audit, CredentialAuditState::Loading);
+    let refresh_disabled = if loading { " disabled" } else { "" };
+    let body_html = match &app.credential_audit {
+        CredentialAuditState::NotLoaded => {
+            "<p class=\"muted\">Trilha ainda não carregada. Clique em “Atualizar trilha” para \
+             consultar os eventos recentes do cofre.</p>"
+                .to_string()
+        }
+        CredentialAuditState::Loading => {
+            "<p class=\"muted\" role=\"status\" aria-busy=\"true\">Consultando trilha de auditoria…</p>"
+                .to_string()
+        }
+        CredentialAuditState::Forbidden(msg) => format!(
+            "<p class=\"banner is-error\" role=\"alert\"><strong>Acesso negado.</strong> {}</p>",
+            escape_html(msg)
+        ),
+        CredentialAuditState::Unavailable(msg) => format!(
+            "<p class=\"banner is-warning\" role=\"status\"><strong>Auditoria indisponível.</strong> \
+             {}</p>",
+            escape_html(msg)
+        ),
+        CredentialAuditState::Error(msg) => format!(
+            "<p class=\"banner is-error\" role=\"alert\"><strong>Falha ao carregar trilha.</strong> \
+             {}</p>",
+            escape_html(msg)
+        ),
+        CredentialAuditState::Loaded(resp) if resp.entries.is_empty() => empty_state(
+            "Nenhum evento de auditoria",
+            "Não há registros para os filtros informados nesta área de trabalho.",
+        ),
+        CredentialAuditState::Loaded(resp) => {
+            let truncated = if resp.truncated {
+                " · exibição truncada"
+            } else {
+                ""
+            };
+            let workspace = if resp.workspace_id.trim().is_empty() {
+                "padrão".to_string()
+            } else {
+                resp.workspace_id.clone()
+            };
+            let rows: String = resp
+                .entries
+                .iter()
+                .map(|entry| {
+                    let badge_cls = entry.outcome_badge_class();
+                    format!(
+                        "<tr><td class=\"tabular\">{ts}</td><td>{action}</td><td>{portal}</td>\
+                         <td class=\"tabular\">{cred}</td><td>{actor}</td>\
+                         <td><span class=\"badge {badge_cls}\">{outcome}</span></td>\
+                         <td>{detail}</td></tr>",
+                        ts = escape_html(&entry.timestamp),
+                        action = escape_html(&entry.action),
+                        portal = escape_html(&entry.portal),
+                        cred = escape_html(&entry.credential_id),
+                        actor = escape_html(&entry.actor),
+                        outcome = escape_html(&entry.outcome),
+                        detail = escape_html(&entry.detail),
+                    )
+                })
+                .collect();
+            format!(
+                "<p class=\"record-meta\">Workspace: <strong>{workspace}</strong> · \
+                 {total} evento(s){truncated}</p>\
+                 <div class=\"table-wrap\" role=\"region\" aria-label=\"Eventos da trilha de auditoria do cofre\" tabindex=\"0\">\
+                 <table class=\"data-table\"><thead><tr>\
+                 <th scope=\"col\">Data/hora</th><th scope=\"col\">Ação</th>\
+                 <th scope=\"col\">Portal</th><th scope=\"col\">Credencial</th>\
+                 <th scope=\"col\">Ator</th><th scope=\"col\">Resultado</th>\
+                 <th scope=\"col\">Detalhe</th></tr></thead><tbody>{rows}</tbody></table></div>",
+                workspace = escape_html(&workspace),
+                total = resp.total,
+            )
+        }
+    };
+    format!(
+        "<section id=\"credential-audit-panel\" class=\"card\" aria-labelledby=\"credential-audit-title\">\
+         <h2 id=\"credential-audit-title\">Trilha de Auditoria do Cofre</h2>\
+         <p class=\"muted\">Eventos recentes registrados em <code>GET /api/judicial/credentials/audit</code>.</p>\
+         {preview_note}\
+         <div class=\"form-grid audit-filters\">\
+           <div class=\"field\"><label for=\"audit-filter-action\">Filtrar por ação (opcional)</label>\
+             <input id=\"audit-filter-action\" type=\"text\" data-input=\"audit-filter-action\" \
+               value=\"{action_val}\" autocomplete=\"off\" spellcheck=\"false\" \
+               placeholder=\"Ex.: credential_created\"></div>\
+           <div class=\"field\"><label for=\"audit-filter-credential-id\">Filtrar por ID de credencial (opcional)</label>\
+             <input id=\"audit-filter-credential-id\" type=\"text\" data-input=\"audit-filter-credential-id\" \
+               value=\"{cred_val}\" autocomplete=\"off\" spellcheck=\"false\" \
+               placeholder=\"Ex.: cred-123\"></div>\
+         </div>\
+         <div class=\"button-row\">\
+           <button type=\"button\" id=\"credential-audit-refresh\" class=\"button button-secondary\" \
+             data-action=\"credential-audit-refresh\"{refresh_disabled}>Atualizar trilha</button>\
+         </div>{body_html}</section>",
+        action_val = escape_html(&app.credential_audit_filter_action),
+        cred_val = escape_html(&app.credential_audit_filter_credential_id),
     )
 }
 
@@ -3865,15 +4188,19 @@ fn credentials(app: &App) -> String {
     html.push_str(&credential_form(app));
     html.push_str(&credential_list(app));
     html.push_str(&collector_diagnose_panel(app));
+    html.push_str(&credential_audit_panel(app));
     html.push_str(
         "<section class=\"card\"><h2>Contrato de API usado</h2>\
          <ul class=\"plain-list\">\
          <li><code>GET /api/judicial/credentials</code> → metadados sem segredos \
          (<code>{id,label,portal,oab|oabNumber,oabUf,holderName?,hasPfx|hasCertificate,hasTotp,createdAt,updatedAt}</code>).</li>\
+         <li><code>POST /api/judicial/credentials/inspect-qr</code> → inspeciona \
+         <code>otpauth-migration://</code> / <code>otpauth://</code> e retorna contas mascaradas.</li>\
          <li><code>POST /api/judicial/credentials</code> → JSON com \
-         <code>label, portal, oab, oabUf, holderName?, pfxBase64, pfxFileName, password, totpSecret|otpauthUri</code>.</li>\
+         <code>label, portal, oab, oabUf, holderName?, pfxBase64, pfxFileName, password, totpSecret|otpauthUri, qrAccountIndex?</code>.</li>\
          <li><code>POST /api/judicial/credentials/{id}/totp/verify</code> → testa código TOTP de 6 dígitos.</li>\
          <li><code>DELETE /api/judicial/credentials/{id}</code> → remove a credencial.</li>\
+         <li><code>GET /api/judicial/credentials/audit?limit=50</code> → trilha de auditoria administrativa do cofre.</li>\
          <li><code>POST /api/judicial/collectors/diagnose</code> → diagnóstico somente leitura \
          (<code>portal, credentialId?, oabNumber?, oabUf?, cnj?, accessKey?, totpCode?, dryRun</code>).</li>\
          <li>Toda mutação/diagnóstico exige <code>X-CSRF-Token</code> da sessão; 401/403/404/409/422/423/429 são \
