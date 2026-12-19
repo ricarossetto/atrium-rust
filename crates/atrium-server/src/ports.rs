@@ -16,8 +16,17 @@
 //! [`crate::reference`] permanecem apenas para testes unitários e para os
 //! testes de contrato do `atrium-qa` que injetam portas em memória.
 
+use atrium_security::SecretString;
 use serde_json::Value;
+use std::fmt;
 use thiserror::Error;
+
+/// Mensagem pública uniforme de `POST /api/auth/password/forgot`.
+pub const PASSWORD_RESET_PUBLIC_MESSAGE: &str =
+    "Se a conta existir e estiver ativa, enviaremos instruções de redefinição.";
+
+/// Nome do arquivo do snapshot cifrado de sessões no diretório de dados.
+pub const SESSIONS_SNAPSHOT_FILE_NAME: &str = "sessions.enc.json";
 
 /// Versão corrente do schema de estado, a mesma do Senda.
 pub const SCHEMA_VERSION: u32 = 12;
@@ -336,7 +345,8 @@ pub struct AuthStatus {
 }
 
 /// Dados do primeiro responsável (setup). Campos espelham o formulário do Senda.
-#[derive(Debug, Clone, PartialEq)]
+/// `Debug` redige senha e token de bootstrap.
+#[derive(Clone, PartialEq)]
 pub struct SetupInput {
     /// Nome de usuário.
     pub username: String,
@@ -359,8 +369,28 @@ pub struct SetupInput {
     pub bootstrap_token: Option<String>,
 }
 
+impl fmt::Debug for SetupInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SetupInput")
+            .field("username", &self.username)
+            .field("display_name", &self.display_name)
+            .field("email", &self.email)
+            .field("password", &"<redigido>")
+            .field("oab", &self.oab)
+            .field("oab_uf", &self.oab_uf)
+            .field("enable_monitoring", &self.enable_monitoring)
+            .field("workspace_name", &self.workspace_name)
+            .field(
+                "bootstrap_token",
+                &self.bootstrap_token.as_ref().map(|_| "<redigido>"),
+            )
+            .finish()
+    }
+}
+
 /// Entrada da verificação do setup em duas etapas (`POST /api/auth/setup/verify`).
-#[derive(Debug, Clone, PartialEq)]
+/// `Debug` redige token de setup e código TOTP.
+#[derive(Clone, PartialEq)]
 pub struct SetupVerifyInput {
     /// Token assinado devolvido pela primeira etapa.
     pub setup_token: String,
@@ -368,6 +398,16 @@ pub struct SetupVerifyInput {
     pub code: Option<String>,
     /// Conclui sem ativar MFA (compatível com `skipMfa` do Senda).
     pub skip_mfa: bool,
+}
+
+impl fmt::Debug for SetupVerifyInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SetupVerifyInput")
+            .field("setup_token", &"<redigido>")
+            .field("code", &self.code.as_ref().map(|_| "<redigido>"))
+            .field("skip_mfa", &self.skip_mfa)
+            .finish()
+    }
 }
 
 /// Resultado da primeira etapa de configuração.
@@ -389,8 +429,8 @@ pub enum SetupBeginOutcome {
     },
 }
 
-/// Entrada de login com segundo fator/trusted device.
-#[derive(Debug, Clone, PartialEq)]
+/// Entrada de login com segundo fator/trusted device. `Debug` redige segredos.
+#[derive(Clone, PartialEq)]
 pub struct LoginInput {
     /// Usuário ou e-mail.
     pub username: String,
@@ -402,6 +442,21 @@ pub struct LoginInput {
     pub recovery_code: Option<String>,
     /// Emite cookie `keller_trusted` após autenticação bem-sucedida.
     pub trust_browser: bool,
+}
+
+impl fmt::Debug for LoginInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoginInput")
+            .field("username", &self.username)
+            .field("password", &"<redigido>")
+            .field("code", &self.code.as_ref().map(|_| "<redigido>"))
+            .field(
+                "recovery_code",
+                &self.recovery_code.as_ref().map(|_| "<redigido>"),
+            )
+            .field("trust_browser", &self.trust_browser)
+            .finish()
+    }
 }
 
 /// Contexto da requisição HTTP (cookies/UA/endereço do socket) entregue às
@@ -417,6 +472,471 @@ pub struct AuthContext {
     pub user_agent: String,
     /// Endereço IP do socket (`peer_addr`), sem porta, quando disponível.
     pub remote_address: Option<String>,
+}
+
+/// Mensagem entregue fora-de-banda para redefinição de senha.
+///
+/// `Debug` e `Display` redigem o token e o e-mail para evitar vazamento em logs.
+#[derive(Clone)]
+pub struct PasswordResetMessage {
+    /// Identificador da conta alvo.
+    pub user_id: String,
+    /// Workspace da conta alvo.
+    pub workspace_id: String,
+    /// E-mail de destino.
+    pub email: String,
+    /// Token HMAC de uso único (nunca exposto na resposta HTTP).
+    pub token: SecretString,
+    /// Instante de expiração em milissegundos Unix.
+    pub expires_at_ms: u64,
+}
+
+impl fmt::Debug for PasswordResetMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasswordResetMessage")
+            .field("user_id", &self.user_id)
+            .field("workspace_id", &self.workspace_id)
+            .field("email", &"<redigido>")
+            .field("token", &"<redigido>")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
+}
+
+impl fmt::Display for PasswordResetMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "PasswordResetMessage(workspace_id={}, token=<redigido>)",
+            self.workspace_id
+        )
+    }
+}
+
+/// Porta injetável de entrega fora-de-banda de tokens de redefinição de senha.
+///
+/// Sem SMTP configurado, a implementação padrão apenas registra evento auditado
+/// sem o token; testes podem injetar um sink em memória.
+pub trait PasswordResetDelivery: Send + Sync {
+    /// Entrega (ou enfileira) a instrução de redefinição fora-de-banda.
+    fn deliver(&self, message: PasswordResetMessage);
+}
+
+/// Implementação padrão sem SMTP: registra evento auditado sem token, e-mail ou
+/// identificador do usuário.
+#[derive(Debug, Default)]
+pub struct NoopAuditPasswordResetDelivery;
+
+impl PasswordResetDelivery for NoopAuditPasswordResetDelivery {
+    fn deliver(&self, message: PasswordResetMessage) {
+        eprintln!(
+            "[ATRIUM_AUTH_EVENT] event=password_reset_delivery_skipped reason=smtp_not_configured workspace={}",
+            message.workspace_id
+        );
+    }
+}
+
+/// Desafio de ativação de MFA retornado em `POST /api/auth/mfa/enroll`.
+/// `Debug` redige todos os segredos.
+#[derive(Clone)]
+pub struct MfaEnrollChallengeDto {
+    /// Token HMAC de ativação (`confirm_mfa_enroll`).
+    pub enroll_token: SecretString,
+    /// Segredo TOTP base32 exibido uma única vez.
+    pub manual_secret: SecretString,
+    /// URI `otpauth://totp/...`.
+    pub otpauth_url: SecretString,
+    /// Expiração em ms Unix.
+    pub expires_at_ms: u64,
+}
+
+impl fmt::Debug for MfaEnrollChallengeDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MfaEnrollChallengeDto")
+            .field("enroll_token", &"<redigido>")
+            .field("manual_secret", &"<redigido>")
+            .field("otpauth_url", &"<redigido>")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
+}
+
+/// Entrada de `POST /api/auth/mfa/verify`. `Debug` redige token e código.
+#[derive(Clone)]
+pub struct MfaVerifyInput {
+    /// Token de desafio devolvido por `enroll` ou `rotate`.
+    pub enroll_token: SecretString,
+    /// Código TOTP de 6 dígitos.
+    pub code: SecretString,
+}
+
+impl fmt::Debug for MfaVerifyInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MfaVerifyInput")
+            .field("enroll_token", &"<redigido>")
+            .field("code", &"<redigido>")
+            .finish()
+    }
+}
+
+/// Resultado de confirmação de MFA com códigos de recuperação de exibição única.
+#[derive(Clone)]
+pub struct MfaVerifyOutcome {
+    /// Estado final de MFA (`true`).
+    pub mfa_enabled: bool,
+    /// 8 códigos de recuperação em claro (exibidos uma única vez).
+    pub recovery_codes: Vec<SecretString>,
+}
+
+impl fmt::Debug for MfaVerifyOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MfaVerifyOutcome")
+            .field("mfa_enabled", &self.mfa_enabled)
+            .field("recovery_codes", &"<redigido>")
+            .field("recovery_codes_count", &self.recovery_codes.len())
+            .finish()
+    }
+}
+
+/// Entrada de `POST /api/auth/mfa/disable`. `Debug` redige senha e segundo fator.
+#[derive(Clone)]
+pub struct MfaDisableInput {
+    /// Senha atual da conta.
+    pub password: SecretString,
+    /// Código TOTP opcional.
+    pub code: Option<SecretString>,
+    /// Código de recuperação opcional.
+    pub recovery_code: Option<SecretString>,
+}
+
+impl fmt::Debug for MfaDisableInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MfaDisableInput")
+            .field("password", &"<redigido>")
+            .field("code", &self.code.as_ref().map(|_| "<redigido>"))
+            .field(
+                "recovery_code",
+                &self.recovery_code.as_ref().map(|_| "<redigido>"),
+            )
+            .finish()
+    }
+}
+
+/// Ação solicitada em `POST /api/auth/mfa/rotate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MfaRotateAction {
+    /// Regenera códigos de recuperação invalidando os anteriores.
+    RecoveryCodes,
+    /// Inicia ou confirma rotação do segredo TOTP.
+    Totp,
+}
+
+/// Entrada de `POST /api/auth/mfa/rotate`. `Debug` redige códigos e tokens.
+#[derive(Clone)]
+pub struct MfaRotateInput {
+    /// Operação (`recovery_codes` ou `totp`).
+    pub action: MfaRotateAction,
+    /// Código TOTP (atual para iniciar ou novo para confirmar).
+    pub code: Option<SecretString>,
+    /// Código de recuperação alternativo para iniciar rotação.
+    pub recovery_code: Option<SecretString>,
+    /// Token de desafio para confirmar rotação TOTP já iniciada.
+    pub enroll_token: Option<SecretString>,
+}
+
+impl fmt::Debug for MfaRotateInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MfaRotateInput")
+            .field("action", &self.action)
+            .field("code", &self.code.as_ref().map(|_| "<redigido>"))
+            .field(
+                "recovery_code",
+                &self.recovery_code.as_ref().map(|_| "<redigido>"),
+            )
+            .field(
+                "enroll_token",
+                &self.enroll_token.as_ref().map(|_| "<redigido>"),
+            )
+            .finish()
+    }
+}
+
+/// Resultado de `POST /api/auth/mfa/rotate`. `Debug` redige segredos.
+#[derive(Clone)]
+pub enum MfaRotateOutcome {
+    /// Novos códigos de recuperação gerados (exibidos uma única vez).
+    RecoveryCodes(Vec<SecretString>),
+    /// Desafio de rotação TOTP pendente de confirmação.
+    TotpChallenge(MfaEnrollChallengeDto),
+    /// Rotação TOTP confirmada com novos códigos de recuperação.
+    TotpConfirmed(MfaVerifyOutcome),
+}
+
+impl fmt::Debug for MfaRotateOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RecoveryCodes(codes) => f
+                .debug_struct("RecoveryCodes")
+                .field("count", &codes.len())
+                .field("codes", &"<redigido>")
+                .finish(),
+            Self::TotpChallenge(challenge) => {
+                f.debug_tuple("TotpChallenge").field(challenge).finish()
+            }
+            Self::TotpConfirmed(outcome) => f.debug_tuple("TotpConfirmed").field(outcome).finish(),
+        }
+    }
+}
+
+/// Entrada de `POST /api/auth/step-up`. `Debug` redige senha e segundo fator.
+#[derive(Clone)]
+pub struct StepUpIssueInput {
+    /// Escopo da ação sensível (`account:mfa`, `office:ownership`, etc.).
+    pub scope: String,
+    /// Senha atual.
+    pub password: Option<SecretString>,
+    /// Código TOTP opcional.
+    pub code: Option<SecretString>,
+    /// Código de recuperação opcional.
+    pub recovery_code: Option<SecretString>,
+}
+
+impl fmt::Debug for StepUpIssueInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StepUpIssueInput")
+            .field("scope", &self.scope)
+            .field("password", &self.password.as_ref().map(|_| "<redigido>"))
+            .field("code", &self.code.as_ref().map(|_| "<redigido>"))
+            .field(
+                "recovery_code",
+                &self.recovery_code.as_ref().map(|_| "<redigido>"),
+            )
+            .finish()
+    }
+}
+
+/// Prova de step-up emitida. `Debug` redige o token assinado.
+#[derive(Clone)]
+pub struct StepUpIssuedDto {
+    /// Token assinado para o cabeçalho `X-Step-Up-Token`.
+    pub step_up_token: SecretString,
+    /// Escopo vinculado à prova.
+    pub scope: String,
+    /// Expiração em ms Unix.
+    pub expires_at_ms: u64,
+}
+
+impl fmt::Debug for StepUpIssuedDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StepUpIssuedDto")
+            .field("step_up_token", &"<redigido>")
+            .field("scope", &self.scope)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish()
+    }
+}
+
+/// Entrada de `POST /api/auth/password/change`. `Debug` redige ambas as senhas.
+#[derive(Clone)]
+pub struct PasswordChangeDtoInput {
+    /// Senha atual.
+    pub current_password: SecretString,
+    /// Nova senha desejada.
+    pub new_password: SecretString,
+}
+
+impl fmt::Debug for PasswordChangeDtoInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasswordChangeDtoInput")
+            .field("current_password", &"<redigido>")
+            .field("new_password", &"<redigido>")
+            .finish()
+    }
+}
+
+/// Resultado de `POST /api/auth/password/change`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasswordChangeOutcome {
+    /// Quantidade de outras sessões revogadas no workspace.
+    pub sessions_revoked: usize,
+}
+
+/// Entrada de `POST /api/auth/password/forgot`.
+#[derive(Debug, Clone)]
+pub struct PasswordForgotDtoInput {
+    /// Usuário ou e-mail informado.
+    pub identifier: String,
+}
+
+/// Entrada de `POST /api/auth/password/reset`. `Debug` redige token e senha.
+#[derive(Clone)]
+pub struct PasswordResetDtoInput {
+    /// Token HMAC recebido fora-de-banda.
+    pub token: SecretString,
+    /// Nova senha desejada.
+    pub new_password: SecretString,
+}
+
+impl fmt::Debug for PasswordResetDtoInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PasswordResetDtoInput")
+            .field("token", &"<redigido>")
+            .field("new_password", &"<redigido>")
+            .finish()
+    }
+}
+
+/// Visão pública administrativa de uma conta (jamais hashes/segredos).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminUserDto {
+    /// Identificador da conta.
+    pub id: String,
+    /// Nome de usuário.
+    pub username: String,
+    /// Nome completo.
+    pub display_name: String,
+    /// E-mail cadastrado.
+    pub email: String,
+    /// Papel legado (`master_admin`, `admin`, `collaborator`, etc.).
+    pub role: String,
+    /// Papel de escritório (`office_principal`, `office_manager`, ...).
+    pub office_role_id: String,
+    /// Status (`active`, `suspended`, `inactive`, `pending_approval`).
+    pub status: String,
+    /// MFA ativo?
+    pub mfa_enabled: bool,
+    /// Conta titular?
+    pub is_principal: bool,
+    /// Instante de criação ISO 8601 (ou vazio se legado).
+    pub created_at: String,
+}
+
+/// Visão pública de um convite (jamais token ou hash).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminInviteDto {
+    /// Identificador do convite.
+    pub id: String,
+    /// E-mail convidado.
+    pub email: String,
+    /// Papel legado do convite.
+    pub role: String,
+    /// Papel de escritório do convite.
+    pub office_role_id: String,
+    /// Status (`pending`, `accepted`, `revoked`).
+    pub status: String,
+    /// Expiração em ms Unix.
+    pub expires_at: u64,
+    /// Criação em ms Unix.
+    pub created_at: u64,
+}
+
+/// Entrada de `POST /api/admin/invites`.
+#[derive(Debug, Clone)]
+pub struct CreateInviteDtoInput {
+    /// E-mail convidado.
+    pub email: String,
+    /// Papel legado ou de escritório.
+    pub role: String,
+    /// Papel de escritório explícito opcional.
+    pub office_role_id: Option<String>,
+    /// Tipo de membro opcional (`lawyer` ou `staff`).
+    pub member_kind: Option<String>,
+    /// Concessões individuais de permissão.
+    pub permission_overrides: Vec<String>,
+    /// Exigir aprovação após aceite?
+    pub requires_approval: bool,
+    /// TTL em milissegundos opcional (padrão: 7 dias).
+    pub ttl_ms: Option<u64>,
+}
+
+/// Resultado de `POST /api/admin/invites` (token exibido uma única vez).
+#[derive(Clone)]
+pub struct CreatedInviteDto {
+    /// Metadados públicos do convite criado.
+    pub invite: AdminInviteDto,
+    /// Token de aceite (exibido uma única vez).
+    pub invite_token: SecretString,
+}
+
+impl fmt::Debug for CreatedInviteDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreatedInviteDto")
+            .field("invite", &self.invite)
+            .field("invite_token", &"<redigido>")
+            .finish()
+    }
+}
+
+/// Entrada de `POST /api/auth/invite/accept`. `Debug` redige token e senha.
+#[derive(Clone)]
+pub struct AcceptInviteDtoInput {
+    /// Token de convite recebido fora-de-banda.
+    pub invite_token: SecretString,
+    /// Nome de usuário escolhido.
+    pub username: String,
+    /// Nome completo.
+    pub display_name: String,
+    /// Senha inicial.
+    pub password: SecretString,
+    /// E-mail opcional (quando presente, precisa coincidir com o convite).
+    pub email: Option<String>,
+}
+
+impl fmt::Debug for AcceptInviteDtoInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AcceptInviteDtoInput")
+            .field("invite_token", &"<redigido>")
+            .field("username", &self.username)
+            .field("display_name", &self.display_name)
+            .field("password", &"<redigido>")
+            .field("email", &self.email)
+            .finish()
+    }
+}
+
+/// Conta recém-criada em `POST /api/auth/invite/accept`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcceptedInviteUserDto {
+    /// Identificador da nova conta.
+    pub id: String,
+    /// Nome de usuário normalizado.
+    pub username: String,
+    /// Nome completo.
+    pub display_name: String,
+    /// E-mail normalizado.
+    pub email: String,
+    /// Papel legado.
+    pub role: String,
+    /// Papel de escritório.
+    pub office_role_id: String,
+    /// Status inicial (`active` ou `pending_approval`).
+    pub status: String,
+}
+
+/// Entrada de `POST /api/admin/users/{id}/role`.
+#[derive(Debug, Clone)]
+pub struct ChangeUserRoleDtoInput {
+    /// Papel legado ou de escritório.
+    pub role: String,
+    /// Papel de escritório explícito opcional.
+    pub office_role_id: Option<String>,
+    /// Tipo de membro opcional.
+    pub member_kind: Option<String>,
+    /// Concessões individuais (quando ausente, mantém as atuais).
+    pub permission_overrides: Option<Vec<String>>,
+}
+
+/// Resultado de `POST /api/admin/ownership/transfer`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnershipTransferDto {
+    /// Antigo titular (agora `admin` / `office_manager`).
+    pub previous_owner_id: String,
+    /// Novo titular (agora `master_admin` / `office_principal`).
+    pub new_owner_id: String,
 }
 
 /// Falha de autenticação. As mensagens públicas são decididas na camada HTTP.
@@ -437,9 +957,39 @@ pub enum AuthError {
     /// Requisição não autenticada/rejeitada (ex.: setup expirado, TOTP inválido).
     #[error("{0}")]
     Unauthorized(String),
+    /// Requisição não autenticada/rejeitada com código estável.
+    #[error("{message}")]
+    UnauthorizedWithCode {
+        /// Mensagem pública em português.
+        message: String,
+        /// Código de contrato estável.
+        code: &'static str,
+    },
     /// Requisição autenticada sem permissão (conta suspensa/pendente).
     #[error("{0}")]
     Forbidden(String),
+    /// Ação sensível exige prova de step-up válida para o escopo.
+    #[error("step-up obrigatório")]
+    StepUpRequired,
+    /// Conteúdo incompatível com o workspace da sessão.
+    #[error("workspace divergente")]
+    WorkspaceMismatch,
+    /// Recurso de conta/convite não encontrado (HTTP 404).
+    #[error("{message}")]
+    NotFound {
+        /// Mensagem pública em português.
+        message: String,
+        /// Código de contrato opcional.
+        code: Option<&'static str>,
+    },
+    /// Conflito de estado, RBAC ou proteção de titularidade (HTTP 409).
+    #[error("{message}")]
+    Conflict {
+        /// Mensagem pública em português.
+        message: String,
+        /// Código de contrato opcional (`ROLE_ESCALATION`, etc.).
+        code: Option<&'static str>,
+    },
     /// Excesso de tentativas; `Retry-After` é derivado de `retry_after_secs`.
     #[error("{message}")]
     Throttled {
@@ -448,6 +998,9 @@ pub enum AuthError {
         /// Segundos até liberar; opcional quando o bloqueio é só de tentativas.
         retry_after_secs: Option<u64>,
     },
+    /// Operação não suportada por este provedor de autenticação (HTTP 501).
+    #[error("{0}")]
+    NotImplemented(String),
     /// Falha interna (disco etc.); o cliente recebe erro genérico.
     #[error("falha interna de autenticação")]
     Internal,
@@ -572,6 +1125,197 @@ pub trait AuthService: Send + Sync {
     /// RBAC básico: consulta se a sessão possui a permissão.
     fn has_permission(&self, session: &SessionInfo, permission: &str) -> bool {
         session.permissions.iter().any(|item| item == permission)
+    }
+
+    /// Inicia a ativação de MFA para a conta da sessão autenticada.
+    fn mfa_enroll(
+        &self,
+        _session_token: &str,
+        _ctx: &AuthContext,
+    ) -> Result<MfaEnrollChallengeDto, AuthError> {
+        Err(AuthError::NotImplemented(
+            "Gestão de MFA indisponível neste provedor de autenticação.".to_string(),
+        ))
+    }
+
+    /// Confirma a ativação ou rotação pendente de MFA.
+    fn mfa_verify(
+        &self,
+        _session_token: &str,
+        _input: MfaVerifyInput,
+        _ctx: &AuthContext,
+    ) -> Result<MfaVerifyOutcome, AuthError> {
+        Err(AuthError::NotImplemented(
+            "Gestão de MFA indisponível neste provedor de autenticação.".to_string(),
+        ))
+    }
+
+    /// Desativa MFA após verificar senha atual e segundo fator.
+    fn mfa_disable(
+        &self,
+        _session_token: &str,
+        _input: MfaDisableInput,
+        _ctx: &AuthContext,
+    ) -> Result<(), AuthError> {
+        Err(AuthError::NotImplemented(
+            "Gestão de MFA indisponível neste provedor de autenticação.".to_string(),
+        ))
+    }
+
+    /// Rotaciona códigos de recuperação ou segredo TOTP (exige step-up `account:mfa`).
+    fn mfa_rotate(
+        &self,
+        _session_token: &str,
+        _step_up_token: &str,
+        _input: MfaRotateInput,
+        _ctx: &AuthContext,
+    ) -> Result<MfaRotateOutcome, AuthError> {
+        Err(AuthError::NotImplemented(
+            "Gestão de MFA indisponível neste provedor de autenticação.".to_string(),
+        ))
+    }
+
+    /// Emite prova de step-up de uso único vinculada à sessão e ao escopo.
+    fn issue_step_up(
+        &self,
+        _session_token: &str,
+        _input: StepUpIssueInput,
+        _ctx: &AuthContext,
+    ) -> Result<StepUpIssuedDto, AuthError> {
+        Err(AuthError::NotImplemented(
+            "Step-up indisponível neste provedor de autenticação.".to_string(),
+        ))
+    }
+
+    /// Troca a senha da conta autenticada e revoga outras sessões no workspace.
+    fn change_password(
+        &self,
+        _session_token: &str,
+        _input: PasswordChangeDtoInput,
+        _ctx: &AuthContext,
+    ) -> Result<PasswordChangeOutcome, AuthError> {
+        Err(AuthError::NotImplemented(
+            "Troca de senha indisponível neste provedor de autenticação.".to_string(),
+        ))
+    }
+
+    /// Solicita redefinição de senha com resposta estritamente uniforme.
+    fn forgot_password(
+        &self,
+        _input: PasswordForgotDtoInput,
+        _ctx: &AuthContext,
+    ) -> Result<String, AuthError> {
+        Err(AuthError::NotImplemented(
+            "Redefinição de senha indisponível neste provedor de autenticação.".to_string(),
+        ))
+    }
+
+    /// Conclui redefinição de senha com token HMAC de uso único.
+    fn reset_password(
+        &self,
+        _input: PasswordResetDtoInput,
+        _ctx: &AuthContext,
+    ) -> Result<(), AuthError> {
+        Err(AuthError::NotImplemented(
+            "Redefinição de senha indisponível neste provedor de autenticação.".to_string(),
+        ))
+    }
+
+    /// Lista usuários do workspace (sem segredos/hashes).
+    fn list_users(
+        &self,
+        _session_token: &str,
+        _ctx: &AuthContext,
+    ) -> Result<Vec<AdminUserDto>, AuthError> {
+        Err(AuthError::NotImplemented(
+            "Gestão de usuários indisponível neste provedor de autenticação.".to_string(),
+        ))
+    }
+
+    /// Lista convites do workspace (sem tokens/hashes).
+    fn list_invites(
+        &self,
+        _session_token: &str,
+        _ctx: &AuthContext,
+    ) -> Result<Vec<AdminInviteDto>, AuthError> {
+        Err(AuthError::NotImplemented(
+            "Gestão de convites indisponível neste provedor de autenticação.".to_string(),
+        ))
+    }
+
+    /// Cria um convite de uso único (token retornado uma única vez).
+    fn create_invite(
+        &self,
+        _session_token: &str,
+        _input: CreateInviteDtoInput,
+        _ctx: &AuthContext,
+    ) -> Result<CreatedInviteDto, AuthError> {
+        Err(AuthError::NotImplemented(
+            "Gestão de convites indisponível neste provedor de autenticação.".to_string(),
+        ))
+    }
+
+    /// Revoga um convite pendente.
+    fn revoke_invite(
+        &self,
+        _session_token: &str,
+        _invite_id: &str,
+        _ctx: &AuthContext,
+    ) -> Result<(), AuthError> {
+        Err(AuthError::NotImplemented(
+            "Gestão de convites indisponível neste provedor de autenticação.".to_string(),
+        ))
+    }
+
+    /// Aceita um convite público e cria a nova conta.
+    fn accept_invite(
+        &self,
+        _input: AcceptInviteDtoInput,
+        _ctx: &AuthContext,
+    ) -> Result<AcceptedInviteUserDto, AuthError> {
+        Err(AuthError::NotImplemented(
+            "Aceite de convite indisponível neste provedor de autenticação.".to_string(),
+        ))
+    }
+
+    /// Altera o status (`active`, `suspended`, `inactive`) de uma conta.
+    fn change_user_status(
+        &self,
+        _session_token: &str,
+        _target_user_id: &str,
+        _status: &str,
+        _ctx: &AuthContext,
+    ) -> Result<AdminUserDto, AuthError> {
+        Err(AuthError::NotImplemented(
+            "Gestão de usuários indisponível neste provedor de autenticação.".to_string(),
+        ))
+    }
+
+    /// Altera papel/permissões de uma conta respeitando RBAC e titularidade.
+    fn change_user_role(
+        &self,
+        _session_token: &str,
+        _target_user_id: &str,
+        _input: ChangeUserRoleDtoInput,
+        _ctx: &AuthContext,
+    ) -> Result<AdminUserDto, AuthError> {
+        Err(AuthError::NotImplemented(
+            "Gestão de usuários indisponível neste provedor de autenticação.".to_string(),
+        ))
+    }
+
+    /// Transfere titularidade do escritório (exige titular + step-up `office:ownership`).
+    fn transfer_ownership(
+        &self,
+        _session_token: &str,
+        _step_up_token: &str,
+        _target_user_id: &str,
+        _ctx: &AuthContext,
+    ) -> Result<OwnershipTransferDto, AuthError> {
+        Err(AuthError::NotImplemented(
+            "Transferência de titularidade indisponível neste provedor de autenticação."
+                .to_string(),
+        ))
     }
 }
 
