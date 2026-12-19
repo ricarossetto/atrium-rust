@@ -506,9 +506,59 @@ async function main() {
       await page.waitForSelector('form[data-form="auth"][data-mode="setup-verify"]', {
         timeout: 15000,
       });
-      await page.waitForSelector("#setup-manual-secret", { timeout: 10000 });
+
+      // Verifica QR Code SVG pure-Rust inline (CSP estrita) e botão de 1 clique "Continuar sem 2FA".
+      await page.waitForSelector("#setup-qr-svg-wrap svg.qr-svg", { timeout: 10000 });
+      const qrSvgInfo = await page.evaluate(() => {
+        const svg = document.querySelector("#setup-qr-svg-wrap svg.qr-svg");
+        if (!svg) return null;
+        return {
+          outer: svg.outerHTML,
+          viewBox: svg.getAttribute("viewBox") || "",
+          hasPath: Boolean(svg.querySelector("path[d]")),
+          hasStyleAttr: /style=/i.test(svg.outerHTML),
+          hasScript: /<script|javascript:/i.test(svg.outerHTML),
+        };
+      });
+      assert(qrSvgInfo && qrSvgInfo.hasPath && qrSvgInfo.viewBox.startsWith("0 0 "), "QR SVG inválido no setup 2FA.");
+      assert(!qrSvgInfo.hasStyleAttr, "QR SVG não pode conter atributo style inline.");
+      assert(!qrSvgInfo.hasScript, "QR SVG não pode conter script ou javascript:.");
+      assert((await page.locator("#auth-skip-mfa").count()) === 0, "Checkbox redundante #auth-skip-mfa ainda presente.");
+      assert(
+        ((await page.locator("#setup-skip-mfa").textContent()) || "").includes("Continuar sem 2FA"),
+        "Botão de 1 clique 'Continuar sem 2FA' ausente no setup 2FA.",
+      );
+
+      // Exporta o QR SVG real gerado por qrcodegen para PNG real via data URL (respeitando img-src 'self' data:)
+      // para provar decodificação pure-Rust/WASM (rqrr) com window.BarcodeDetector = undefined.
+      const setupQrPngBase64 = await page.evaluate(async (svgMarkup) => {
+        const bytes = new TextEncoder().encode(svgMarkup);
+        let binary = "";
+        for (const b of bytes) binary += String.fromCharCode(b);
+        const dataUrlSvg = `data:image/svg+xml;base64,${btoa(binary)}`;
+        const img = new Image();
+        img.src = dataUrlSvg;
+        await img.decode();
+        const size = 360;
+        const canvas = document.createElement("canvas");
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext("2d");
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(0, 0, size, size);
+        ctx.drawImage(img, 0, 0, size, size);
+        const dataUrl = canvas.toDataURL("image/png");
+        return dataUrl.replace(/^data:image\/png;base64,/, "");
+      }, qrSvgInfo.outer);
+      const setupQrPngPath = path.join(tmpDir, "setup-qr-real.png");
+      fs.writeFileSync(setupQrPngPath, Buffer.from(setupQrPngBase64, "base64"));
+
+      // Abre o <details> manual para ler o segredo RFC 6238 e validar o fallback.
+      await page.click(".setup-manual-details summary");
+      await page.waitForSelector("#setup-manual-secret", { state: "visible", timeout: 10000 });
       const manualSecret = (await page.locator("#setup-manual-secret").textContent())?.trim() || "";
       assert(manualSecret.length >= 16, "Segredo TOTP manual ausente ou curto no setup.");
+      assert(!qrSvgInfo.outer.includes(manualSecret), "Segredo TOTP vazou no SVG do setup 2FA.");
       sensitiveStrings.push(manualSecret);
 
       const totpCode = await computeFreshTotp(manualSecret);
@@ -539,8 +589,13 @@ async function main() {
         report.diagnostics.secretLeaks.push({ phase: "post-setup", hits: leaks });
       }
 
+      // Guarda caminho do PNG QR para o passo 3.
+      globalThis.__e2eSetupQrPngPath = setupQrPngPath;
+
       return {
         mfaMode: "totp-rfc6238",
+        qrSvgRendered: true,
+        skipMfaOneClickButton: true,
         urlAfterLogin: await page.evaluate(() => window.location.search),
         titleAfterLogin: (await page.locator("#page-title").textContent())?.trim() || "",
       };
@@ -702,7 +757,79 @@ async function main() {
       await page.waitForFunction(
         () =>
           window.location.search === "?screen=credenciais" &&
+          document.querySelector("#credentials-tab-vault.is-active") !== null &&
+          document.querySelector("#credentials-go-create") !== null,
+        { timeout: 10000 },
+      );
+
+      // Abre a aba Novo Cadastro pelo botão rápido da aba Cofre.
+      await page.click("#credentials-go-create");
+      await page.waitForFunction(
+        () =>
+          window.location.search === "?screen=credenciais&tab=create" &&
           document.querySelector("#credential-totp") !== null,
+        { timeout: 10000 },
+      );
+
+      // Validação visível: enviar sem Rótulo deve destacar campo, exibir alerta perto do submit e focar.
+      await page.click('button[data-action="credential-submit"]');
+      await page.waitForSelector("#credential-label-error", { timeout: 10000 });
+      const invalidCheck = await page.evaluate(() => {
+        const input = document.querySelector("#credential-label");
+        return {
+          ariaInvalid: input?.getAttribute("aria-invalid"),
+          hasInvalidClass: Boolean(input?.classList.contains("is-invalid")),
+          activeId: document.activeElement?.id || "",
+          hasSubmitError: Boolean(document.querySelector("#credential-submit-error")),
+        };
+      });
+      assert(invalidCheck.ariaInvalid === "true", "Esperado aria-invalid='true' em #credential-label.");
+      assert(invalidCheck.hasInvalidClass, "Esperado classe is-invalid em #credential-label.");
+      assert(invalidCheck.activeId === "credential-label", `Esperado foco em #credential-label, obtido '${invalidCheck.activeId}'.`);
+      assert(invalidCheck.hasSubmitError, "Alerta #credential-submit-error ausente próximo ao botão.");
+
+      // Prova real de decodificação de imagem PNG QR via rqrr em WASM com window.BarcodeDetector = undefined.
+      const bdUndefined = await page.evaluate(() => {
+        Object.defineProperty(window, "BarcodeDetector", {
+          value: undefined,
+          configurable: true,
+          writable: true,
+        });
+        return typeof window.BarcodeDetector === "undefined";
+      });
+      assert(bdUndefined === true, "Não foi possível definir window.BarcodeDetector = undefined.");
+      assert(globalThis.__e2eSetupQrPngPath, "PNG QR real do setup não foi gerado.");
+      await page.setInputFiles("#credential-qr-file", globalThis.__e2eSetupQrPngPath);
+      await page.waitForFunction(
+        () =>
+          (document.querySelector("#credential-qr-status")?.textContent || "").includes(
+            "URI otpauth:// carregada em memória",
+          ),
+        { timeout: 15000 },
+      );
+      const leaksAfterWasmQr = await checkNoSecretInDomAndStorage(page, sensitiveStrings);
+      if (leaksAfterWasmQr.length > 0) {
+        report.diagnostics.secretLeaks.push({ phase: "qr-wasm-png", hits: leaksAfterWasmQr });
+      }
+      assert(leaksAfterWasmQr.length === 0, "Vazamento de segredo após decodificar PNG QR via rqrr WASM.");
+
+      // I-3: falha de validação em outro campo (Rótulo vazio) preserva o QR já lido em memória.
+      await page.click('button[data-action="credential-submit"]');
+      await page.waitForSelector("#credential-label-error", { timeout: 10000 });
+      const qrPreserved = await page.evaluate(() =>
+        (document.querySelector("#credential-qr-status")?.textContent || "").includes(
+          "URI otpauth:// carregada em memória",
+        ),
+      );
+      assert(qrPreserved, "I-3: QR carregado em memória foi descartado após erro em #credential-label.");
+
+      // Limpa o QR lido da imagem antes de testar otpauth-migration:// multi-conta.
+      await page.click("#credential-qr-clear-btn");
+      await page.waitForFunction(
+        () =>
+          (document.querySelector("#credential-qr-status")?.textContent || "").includes(
+            "Nenhuma imagem QR lida.",
+          ),
         { timeout: 10000 },
       );
 
@@ -730,6 +857,10 @@ async function main() {
 
       await page.locator("#qr-account-1").check();
       await page.fill("#credential-label", "Eproc TJRS E2E");
+      const labelCleared = await page.evaluate(
+        () => document.querySelector("#credential-label")?.getAttribute("aria-invalid") === null,
+      );
+      assert(labelCleared, "aria-invalid deveria ser limpo ao editar #credential-label.");
       await page.selectOption("#credential-portal", "eproc");
       await page.fill("#credential-holder-name", "Advogada Sintetica E2E");
       await page.fill("#credential-oab", "123456");
@@ -737,7 +868,14 @@ async function main() {
 
       await page.setInputFiles("#credential-pfx-file", pfxPath);
       await page.waitForFunction(
-        () => (document.querySelector("#credential-pfx-status")?.textContent || "").includes("Arquivo lido localmente"),
+        () => {
+          const text = document.querySelector("#credential-pfx-status")?.textContent || "";
+          return (
+            text.includes("Certificado A1 carregado em memória") &&
+            (text.includes("KiB") || text.includes(" B")) &&
+            Boolean(document.querySelector("#credential-pfx-clear"))
+          );
+        },
         { timeout: 10000 },
       );
       await page.fill("#credential-password", pfxPassword);
@@ -754,8 +892,12 @@ async function main() {
       assert(sentBody.qrAccountIndex === 1, `Esperado qrAccountIndex=1 no POST, enviado ${sentBody.qrAccountIndex}.`);
       assert(credResp.ok(), `POST /api/judicial/credentials retornou HTTP ${credResp.status()}`);
 
+      // Após salvar, a UI retorna automaticamente à aba Cofre e sincroniza a URL deep-link.
       await page.waitForFunction(
-        () => document.body.innerText.includes("Eproc TJRS E2E"),
+        () =>
+          window.location.search === "?screen=credenciais" &&
+          document.querySelector("#credentials-tab-vault.is-active") !== null &&
+          document.body.innerText.includes("Eproc TJRS E2E"),
         { timeout: 10000 },
       );
 
@@ -765,6 +907,23 @@ async function main() {
       }
       assert(leaksAfterSave.length === 0, "Vazamento de segredo/senha/PFX após salvar credencial.");
 
+      // Verifica toggle inequívoco Simulação local (dryRun) vs Ao vivo na aba Diagnóstico.
+      await page.click("#credentials-tab-diagnose");
+      await page.waitForSelector("#diagnose-mode-dry-run", { timeout: 10000 });
+      assert(await page.locator("#diagnose-mode-dry-run").isChecked(), "dryRun deveria iniciar selecionado.");
+      await page.locator("#diagnose-mode-live").check();
+      await page.waitForFunction(
+        () => (document.querySelector("#diagnose-submit")?.textContent || "").includes("ao vivo"),
+        { timeout: 10000 },
+      );
+
+      // Abre a aba Auditoria (carrega automaticamente) e confirma refresh.
+      const [auditAutoResp] = await Promise.all([
+        waitForResponseMatching(page, "GET", "/api/judicial/credentials/audit"),
+        page.click("#credentials-tab-audit"),
+      ]);
+      assert(auditAutoResp.ok(), `GET /api/judicial/credentials/audit (auto) retornou HTTP ${auditAutoResp.status()}`);
+      await page.waitForSelector("#credential-audit-refresh", { timeout: 10000 });
       const [auditResp] = await Promise.all([
         waitForResponseMatching(page, "GET", "/api/judicial/credentials/audit"),
         page.click("#credential-audit-refresh"),
@@ -793,6 +952,11 @@ async function main() {
       assert(leaksAfterAudit.length === 0, "Vazamento de segredo na trilha de auditoria.");
 
       return {
+        validationHighlightAndFocus: true,
+        barcodeDetectorUndefined: bdUndefined,
+        wasmQrPngDecoded: true,
+        pfxLoadedBadgeVerified: true,
+        diagnoseModeToggleVerified: true,
         inspectedAccounts: inspectJson.count,
         incompatibleDisabled: acct0Disabled,
         selectedQrAccountIndex: sentBody.qrAccountIndex,

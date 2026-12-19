@@ -11,11 +11,13 @@
 //! - [`state`]: store único (`App`) com fluxo unidirecional e transições;
 //! - [`render`]: função pura `App -> HTML` (shell + 8 telas);
 //! - [`api`]: DTOs e mapeamento de erros HTTP (401/403/409/5xx);
+//! - [`qr`]: geração SVG e decodificação pure-Rust de QR Code (host e `wasm32`);
 //! - `wasm`: entrada `wasm-bindgen`, fetch de `/api/...` e delegação de eventos
 //!   (somente em `target_arch = "wasm32"`).
 
 pub mod api;
 pub mod model;
+pub mod qr;
 pub mod render;
 pub mod state;
 

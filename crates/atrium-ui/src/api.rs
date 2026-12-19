@@ -2651,6 +2651,13 @@ fn is_base64_text(value: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/' | '=' | '-' | '_'))
 }
 
+/// Erro de validação do cadastro de credencial associado ao ID do campo na UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CredentialValidationError {
+    pub field: &'static str,
+    pub message: &'static str,
+}
+
 /// Monta o payload do cofre a partir do rascunho e dos campos sensíveis.
 ///
 /// O segredo nunca é ecoado: a mensagem de erro fala apenas do campo.
@@ -2658,13 +2665,28 @@ pub fn build_credential_payload(
     draft: &CredentialDraft,
     secrets: &CredentialSecrets,
 ) -> Result<CredentialPayload, &'static str> {
+    build_credential_payload_detailed(draft, secrets).map_err(|err| err.message)
+}
+
+/// Variante de [`build_credential_payload`] que também identifica o ID do campo
+/// inválido para destaque visual (`aria-invalid`), scroll e foco na UI.
+pub fn build_credential_payload_detailed(
+    draft: &CredentialDraft,
+    secrets: &CredentialSecrets,
+) -> Result<CredentialPayload, CredentialValidationError> {
     let label = draft.label.trim();
     if label.is_empty() {
-        return Err("Informe um rótulo para a credencial.");
+        return Err(CredentialValidationError {
+            field: "credential-label",
+            message: "Informe um rótulo para a credencial.",
+        });
     }
     let portal = draft.portal.trim().to_ascii_lowercase();
     if portal.is_empty() {
-        return Err("Selecione o portal judicial da credencial.");
+        return Err(CredentialValidationError {
+            field: "credential-portal",
+            message: "Selecione o portal judicial da credencial.",
+        });
     }
     let mut pfx = normalize_base64(&secrets.pfx_base64);
     let mut totp_secret = secrets.totp_secret.trim().to_string();
@@ -2673,16 +2695,25 @@ pub fn build_credential_payload(
         scrub_string(&mut pfx);
         scrub_string(&mut totp_secret);
         scrub_string(&mut otpauth_uri);
-        return Err("O certificado A1 deve estar em base64 (PFX/P12).");
+        return Err(CredentialValidationError {
+            field: "credential-pfx",
+            message: "O certificado A1 deve estar em base64 (PFX/P12).",
+        });
     }
     if !pfx.is_empty() && secrets.password.is_empty() {
         scrub_string(&mut pfx);
         scrub_string(&mut totp_secret);
         scrub_string(&mut otpauth_uri);
-        return Err("Informe a senha do certificado A1.");
+        return Err(CredentialValidationError {
+            field: "credential-password",
+            message: "Informe a senha do certificado A1.",
+        });
     }
     if pfx.is_empty() && totp_secret.is_empty() && otpauth_uri.is_empty() {
-        return Err("Anexe o certificado A1 ou informe o segredo TOTP/URI otpauth.");
+        return Err(CredentialValidationError {
+            field: "credential-pfx",
+            message: "Anexe o certificado A1 ou informe o segredo TOTP/URI otpauth.",
+        });
     }
     let has_totp_secret = !totp_secret.is_empty();
     let oab_uf = draft.oab_uf.trim().to_ascii_uppercase();
@@ -2692,14 +2723,20 @@ pub fn build_credential_payload(
         scrub_string(&mut pfx);
         scrub_string(&mut totp_secret);
         scrub_string(&mut otpauth_uri);
-        return Err("Informe a UF da OAB com duas letras (ex.: RS).");
+        return Err(CredentialValidationError {
+            field: "credential-oab-uf",
+            message: "Informe a UF da OAB com duas letras (ex.: RS).",
+        });
     }
     let holder_name = draft.holder_name.trim();
     if holder_name.chars().any(char::is_control) {
         scrub_string(&mut pfx);
         scrub_string(&mut totp_secret);
         scrub_string(&mut otpauth_uri);
-        return Err("Nome do titular contém caracteres de controle.");
+        return Err(CredentialValidationError {
+            field: "credential-holder-name",
+            message: "Nome do titular contém caracteres de controle.",
+        });
     }
     let pfx_file_name = draft.pfx_file_name.trim();
     let final_otpauth_uri = if has_totp_secret || otpauth_uri.is_empty() {

@@ -2529,3 +2529,190 @@ h3 {
 .memorial-summary .record-meta {
   word-break: break-word;
 }
+
+/* ----- Item 99: QR SVG no setup 2FA, abas/validação/PFX/modo em Credenciais ----- */
+
+.setup-qr-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: var(--v2-space-2);
+  margin: var(--v2-space-3) 0;
+  padding: var(--v2-space-3);
+  background: var(--v2-color-surface-secondary);
+  border: 1px solid var(--v2-color-border);
+  border-radius: var(--v2-radius-md);
+}
+
+.setup-qr-box .qr-svg {
+  display: block;
+  width: min(240px, 100%);
+  height: auto;
+  background: #fff;
+  border: 1px solid var(--v2-color-border);
+  border-radius: var(--v2-radius-md);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+}
+
+.setup-manual-details {
+  margin: var(--v2-space-3) 0;
+  padding: var(--v2-space-2) var(--v2-space-3);
+  background: var(--v2-color-surface-secondary);
+  border: 1px solid var(--v2-color-border);
+  border-radius: var(--v2-radius-md);
+}
+
+.setup-manual-details summary {
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--v2-color-foreground);
+}
+
+.setup-manual-body {
+  margin-top: var(--v2-space-2);
+}
+
+.cred-step {
+  margin: 0 0 var(--v2-space-4);
+  padding: var(--v2-space-3);
+  border: 1px solid var(--v2-color-border);
+  border-radius: var(--v2-radius-md);
+  background: var(--v2-color-surface);
+}
+
+.cred-step legend {
+  padding: 0 var(--v2-space-1-5);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--v2-color-foreground);
+}
+
+.field.is-invalid label {
+  color: var(--v2-color-danger);
+}
+
+.field.is-invalid input,
+.field.is-invalid select,
+.field.is-invalid textarea,
+input.is-invalid,
+select.is-invalid,
+textarea.is-invalid {
+  border-color: var(--v2-color-danger);
+  background: var(--v2-color-danger-soft);
+  box-shadow: 0 0 0 2px var(--v2-color-danger-soft);
+}
+
+.field.is-invalid input:focus-visible,
+.field.is-invalid select:focus-visible,
+.field.is-invalid textarea:focus-visible {
+  outline: 2px solid var(--v2-color-danger);
+  outline-offset: 2px;
+}
+
+.field-error {
+  margin: var(--v2-space-1) 0 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--v2-color-danger);
+}
+
+.credential-submit-error {
+  margin: var(--v2-space-3) 0;
+}
+
+.pfx-loaded-badge {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--v2-space-2);
+  margin-top: var(--v2-space-2);
+  padding: var(--v2-space-2) var(--v2-space-3);
+  background: var(--v2-color-success-soft);
+  border: 1px solid var(--v2-color-success);
+  border-radius: var(--v2-radius-md);
+}
+
+.pfx-file-meta {
+  font-size: 13px;
+  color: var(--v2-color-foreground);
+  overflow-wrap: anywhere;
+  flex: 1 1 auto;
+}
+
+.diagnose-mode-fieldset {
+  margin: 0 0 var(--v2-space-3);
+  padding: var(--v2-space-3);
+  border: 1px solid var(--v2-color-border);
+  border-radius: var(--v2-radius-md);
+}
+
+.diagnose-mode-fieldset legend {
+  padding: 0 var(--v2-space-1-5);
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--v2-color-foreground);
+}
+
+.diagnose-mode-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--v2-space-2);
+}
+
+.diagnose-mode-card {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--v2-space-2);
+  padding: var(--v2-space-3);
+  border: 1px solid var(--v2-color-border);
+  border-radius: var(--v2-radius-md);
+  background: var(--v2-color-surface-secondary);
+  cursor: pointer;
+}
+
+.diagnose-mode-card.is-selected {
+  border-color: var(--v2-color-primary);
+  background: var(--v2-color-primary-soft);
+}
+
+.diagnose-mode-card input[type="radio"] {
+  margin-top: 3px;
+}
+
+.diagnose-mode-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--v2-space-1);
+  min-width: 0;
+}
+
+.diagnose-mode-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--v2-space-2);
+  font-size: 13px;
+}
+
+.contract-details {
+  margin-top: var(--v2-space-4);
+}
+
+.contract-details summary {
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--v2-color-foreground);
+}
+
+.contract-details[open] summary {
+  margin-bottom: var(--v2-space-2);
+}
+
+@media (max-width: 720px) {
+  .diagnose-mode-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
