@@ -211,6 +211,13 @@ pub trait StateRepository: Send + Sync {
     /// Lê o envelope vigente, ou `Ok(None)` em instalação nova.
     fn load(&self) -> Result<Option<StateEnvelope>, StateRepositoryError>;
 
+    /// Devolve apenas a revisão vigente (`revision`), ou `Ok(None)` em
+    /// instalação nova. Permite responder `304 Not Modified` sem clonar nem
+    /// projetar o estado completo.
+    fn current_revision(&self) -> Result<Option<String>, StateRepositoryError> {
+        Ok(self.load()?.and_then(|envelope| envelope.revision))
+    }
+
     /// Grava `next_state` se a revisão vigente for `expected_revision` e devolve
     /// o novo envelope (com a nova revisão).
     fn save(

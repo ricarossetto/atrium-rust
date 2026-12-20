@@ -27,9 +27,9 @@ hmac = "0.13"
 sha1 = "0.11"
 sha2 = { version = "0.11", default-features = false }
 zeroize = { version = "1", features = ["derive"] }
+flate2 = "1"
 
 [dev-dependencies]
-flate2 = "1"
 p12-keystore = "0.4.3"
 x509-cert = { version = "0.3.2", default-features = false, features = ["std", "builder"] }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8"] }

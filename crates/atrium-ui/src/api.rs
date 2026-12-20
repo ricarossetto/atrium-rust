@@ -2410,7 +2410,7 @@ fn json_count(collection: &str, value: &Value) -> Option<usize> {
 /// Rejeita JSON que não tenha nenhuma coleção reconhecível, para nunca
 /// apresentar um corpo estranho como estado válido.
 pub fn parse_state(body: &str) -> Result<LoadedState, ApiError> {
-    let value: Value = serde_json::from_str(body).map_err(|err| {
+    let mut value: Value = serde_json::from_str(body).map_err(|err| {
         ApiError::Unavailable(format!("Resposta de estado (/api/state) ilegível: {err}"))
     })?;
     if !value.is_object() {
@@ -2535,16 +2535,20 @@ pub fn parse_state(body: &str) -> Result<LoadedState, ApiError> {
             _ => "Resposta de estado sem coleções reconhecíveis do ATRIUM.".to_string(),
         }));
     }
-    let state_object = value.get("state").filter(|state| state.is_object());
-    let raw_state = state_object.cloned().or_else(|| Some(value.clone()));
-    let dto: StateDto = match state_object {
-        Some(state) => serde_json::from_value(state.clone()).map_err(|err| {
-            ApiError::Unavailable(format!("Estado do ATRIUM em formato inválido: {err}"))
-        })?,
-        None => serde_json::from_value(value.clone()).map_err(|err| {
-            ApiError::Unavailable(format!("Estado do ATRIUM em formato inválido: {err}"))
-        })?,
+    let raw_state_val = match value.as_object_mut().and_then(|obj| {
+        if obj.get("state").is_some_and(Value::is_object) {
+            obj.remove("state")
+        } else {
+            None
+        }
+    }) {
+        Some(state) => state,
+        None => value,
     };
+    let dto = StateDto::deserialize(&raw_state_val).map_err(|err| {
+        ApiError::Unavailable(format!("Estado do ATRIUM em formato inválido: {err}"))
+    })?;
+    let raw_state = Some(raw_state_val);
     let summary = StateSummary {
         state_status,
         message,

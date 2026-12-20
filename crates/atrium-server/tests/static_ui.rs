@@ -30,7 +30,11 @@ async fn estaticos_publicos_painel_spa_head_e_headers() {
         root.header("content-type"),
         Some("text/html; charset=utf-8")
     );
-    assert_eq!(root.header("cache-control"), Some("no-store, private"));
+    assert_eq!(
+        root.header("cache-control"),
+        Some("no-cache, must-revalidate")
+    );
+    assert!(root.header("etag").is_some());
     assert_security_headers(&root);
     assert!(root
         .header("content-length")
@@ -54,29 +58,52 @@ async fn estaticos_publicos_painel_spa_head_e_headers() {
         assert_security_headers(&response);
     }
 
-    for (path, mime, expected) in [
+    for (path, mime, expected, expected_cache) in [
         (
             "/index.html",
             "text/html; charset=utf-8",
             "painel sintetico",
+            "no-cache, must-revalidate",
         ),
-        ("/robots.txt", "text/plain; charset=utf-8", "User-agent"),
-        ("/assets/app.css", "text/css; charset=utf-8", "color"),
-        ("/assets/fonts/inter-400.ttf", "font/ttf", "fonte-sintetica"),
-        ("/css/site.css", "text/css; charset=utf-8", "margin"),
+        (
+            "/robots.txt",
+            "text/plain; charset=utf-8",
+            "User-agent",
+            "public, max-age=0, must-revalidate",
+        ),
+        (
+            "/assets/app.css",
+            "text/css; charset=utf-8",
+            "color",
+            "public, max-age=0, must-revalidate",
+        ),
+        (
+            "/assets/fonts/inter-400.ttf",
+            "font/ttf",
+            "fonte-sintetica",
+            "public, max-age=604800",
+        ),
+        (
+            "/css/site.css",
+            "text/css; charset=utf-8",
+            "margin",
+            "public, max-age=0, must-revalidate",
+        ),
         (
             "/js/app.js",
             "text/javascript; charset=utf-8",
             "export const pronto",
+            "public, max-age=0, must-revalidate",
         ),
-        ("/favicon.ico", "image/x-icon", ""),
+        ("/favicon.ico", "image/x-icon", "", "public, max-age=604800"),
     ] {
         let response = get(&env.router, path, None).await;
         assert_eq!(response.status, StatusCode::OK, "caminho {path}");
         assert_eq!(response.header("content-type"), Some(mime), "mime {path}");
         assert!(response.text().contains(expected), "conteúdo {path}");
         assert_security_headers(&response);
-        assert_eq!(response.header("cache-control"), Some("no-store, private"));
+        assert_eq!(response.header("cache-control"), Some(expected_cache));
+        assert!(response.header("etag").is_some(), "etag ausente em {path}");
     }
 
     let with_query = get(&env.router, "/index.html?cache=1", None).await;

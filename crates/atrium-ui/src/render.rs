@@ -27,9 +27,19 @@ use crate::state::{
 
 pub use crate::model::{parse_calc_form, parse_percent_hundredths, parse_reais_to_cents};
 
-/// Escapa texto para conteúdo HTML e valores de atributo.
-pub fn escape_html(value: &str) -> String {
-    let mut out = String::with_capacity(value.len());
+use std::fmt::Write as _;
+
+/// Escapa texto diretamente em um buffer existente (zero alocação extra quando
+/// não há caracteres especiais de HTML).
+pub fn push_escaped(out: &mut String, value: &str) {
+    if !value
+        .bytes()
+        .any(|b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\''))
+    {
+        out.push_str(value);
+        return;
+    }
+    out.reserve(value.len() + 8);
     for ch in value.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
@@ -40,7 +50,33 @@ pub fn escape_html(value: &str) -> String {
             _ => out.push(ch),
         }
     }
+}
+
+/// Escapa texto para conteúdo HTML e valores de atributo.
+pub fn escape_html(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    push_escaped(&mut out, value);
     out
+}
+
+fn push_pagination_bar(out: &mut String, region: &str, shown: usize, total: usize) {
+    if total == 0 {
+        return;
+    }
+    let _ = write!(
+        out,
+        "<div class=\"list-pagination\" data-pagination-region=\"{region}\">\
+         <span class=\"muted list-pagination-count\">Exibindo {shown} de {total}</span>"
+    );
+    if shown < total {
+        let _ = write!(
+            out,
+            "<button type=\"button\" id=\"load-more-{region}\" \
+             class=\"button button-secondary button-small\" data-action=\"load-more\" \
+             data-value=\"{region}\">Carregar mais 50</button>"
+        );
+    }
+    out.push_str("</div>");
 }
 
 fn icon(name: &str) -> String {
@@ -68,6 +104,10 @@ pub fn screen_data_key(screen: Screen) -> &'static str {
     screen_key(screen)
 }
 
+fn is_booting(app: &App) -> bool {
+    matches!(app.load, LoadState::CheckingApi) && !app.auth_checked
+}
+
 fn nav_button(app: &App, screen: Screen, badge: Option<usize>) -> String {
     let active = if screen == Screen::Acesso {
         app.screen == Screen::Acesso && app.account_tab == AccountTab::Account
@@ -75,6 +115,7 @@ fn nav_button(app: &App, screen: Screen, badge: Option<usize>) -> String {
         app.screen == screen
     };
     let current = if active { " aria-current=\"page\"" } else { "" };
+    let disabled = if is_booting(app) { " disabled" } else { "" };
     let badge_html = match badge {
         Some(count) if count > 0 => {
             format!(
@@ -86,7 +127,7 @@ fn nav_button(app: &App, screen: Screen, badge: Option<usize>) -> String {
     };
     format!(
         "<button type=\"button\" id=\"nav-{key}\" class=\"nav-item{active}\" data-action=\"navigate\" \
-         data-screen=\"{key}\" {current}>{icon}<span>{label}</span>{badge_html}</button>",
+         data-screen=\"{key}\" {current}{disabled}>{icon}<span>{label}</span>{badge_html}</button>",
         active = if active { " is-active" } else { "" },
         key = screen_key(screen),
         icon = icon(screen.icon()),
@@ -151,6 +192,8 @@ fn sidebar(app: &App) -> String {
           <span class=\"brand-mark\" aria-hidden=\"true\">{emblem}</span>\
           <span class=\"brand-text\"><strong>ATRIUM</strong><small>escritório jurídico</small></span>\
           {density_chip}\
+          <button type=\"button\" id=\"sidebar-close\" class=\"icon-button sidebar-close\" \
+            data-action=\"menu\" aria-label=\"Fechar navegação\">{close_icon}</button>\
         </div>\
         <nav class=\"side-nav\" aria-label=\"Áreas do escritório\">\
           <p class=\"nav-group-title\">Visão geral</p>\
@@ -170,6 +213,7 @@ fn sidebar(app: &App) -> String {
         open_class = open_class,
         dialog_attrs = dialog_attrs,
         emblem = icon("emblem"),
+        close_icon = icon("close"),
         density_chip = density_chip,
         dashboard = nav_button(app, Screen::Dashboard, None),
         processes = nav_button(app, Screen::Processos, None),
@@ -226,25 +270,40 @@ fn topbar(app: &App) -> String {
     } else {
         String::new()
     };
+    let booting = is_booting(app);
+    let boot_disabled = if booting { " disabled" } else { "" };
+    let search_open_cls = if app.mobile_search_open {
+        " is-search-open"
+    } else {
+        ""
+    };
+    let search_toggle_label = if app.mobile_search_open {
+        "Fechar busca global"
+    } else {
+        "Abrir busca global"
+    };
     let search_bar = format!(
         "<form class=\"topbar-search\" data-form=\"global-search\" role=\"search\" novalidate>\
          <label for=\"global-search-input\" class=\"sr-only\">Busca global no escritório</label>\
          <input id=\"global-search-input\" name=\"q\" type=\"search\" \
          data-input=\"global-search-query\" value=\"{query}\" \
-         placeholder=\"Buscar no escritório…\" autocomplete=\"off\" spellcheck=\"false\">\
+         placeholder=\"Buscar no escritório…\" autocomplete=\"off\" spellcheck=\"false\"{boot_disabled}>\
          <button type=\"submit\" id=\"global-search-submit\" class=\"button button-secondary button-small\" \
-         data-action=\"global-search-submit\">Buscar</button></form>",
+         data-action=\"global-search-submit\"{boot_disabled}>Buscar</button></form>",
         query = escape_html(&app.global_search_query),
     );
     format!(
-        "<header class=\"topbar\">\
+        "<header class=\"topbar{search_open_cls}\">\
         <button type=\"button\" id=\"menuToggle\" class=\"icon-button topbar-menu\" \
           data-action=\"menu\" aria-label=\"{menu_label}\" \
-          aria-expanded=\"{expanded}\" aria-controls=\"sidebar\">{menu}</button>\
+          aria-expanded=\"{expanded}\" aria-controls=\"sidebar\"{boot_disabled}>{menu}</button>\
         <p class=\"topbar-title\">{title}</p>\
         {density_chip}\
         {search_bar}\
         <span class=\"topbar-spacer\"></span>\
+        <button type=\"button\" id=\"mobile-search-toggle\" class=\"icon-button topbar-search-toggle\" \
+          data-action=\"toggle-mobile-search\" aria-label=\"{search_toggle_label}\" \
+          aria-expanded=\"{search_expanded}\"{boot_disabled}>{search_icon}</button>\
         {workspace_chip}\
         <span class=\"source-badge\" role=\"status\">{source}</span>\
         {session_control}\
@@ -252,6 +311,8 @@ fn topbar(app: &App) -> String {
           aria-label=\"{theme_label}\" title=\"{theme_label}\">{icon}</button>\
         </header>",
         expanded = app.sidebar_open,
+        search_expanded = app.mobile_search_open,
+        search_icon = icon("search"),
         menu_label = if app.sidebar_open {
             "Fechar navegação"
         } else {
@@ -271,81 +332,71 @@ fn topbar(app: &App) -> String {
 
 fn banners(app: &App) -> String {
     let mut html = String::new();
+    if is_booting(app) {
+        return html;
+    }
     if app.source == DataSource::Demo {
         html.push_str(
             "<section class=\"banner is-demo\" role=\"status\"><span>\
-             <strong>Modo demonstração.</strong> Dados sintéticos de teste; nenhuma consulta \
-             externa ou gravação no servidor é feita pelas telas. Com o backend em execução, \
-             saúde, sessão e estado são sondados em <code>/api/health</code>, \
-             <code>/api/auth/status</code> e <code>/api/state</code>.</span></section>",
+             <strong>Modo demonstração.</strong> Dados sintéticos para avaliação local; nenhuma \
+             consulta externa ou gravação no servidor é realizada pelas telas.</span></section>",
         );
     }
     match &app.load {
         LoadState::CheckingApi => {
             html.push_str(
                 "<section class=\"banner is-info\" role=\"status\" aria-busy=\"true\"><span>\
-                 Verificando a API do backend em <code>/api/health</code>…</span></section>",
+                 Verificando conexão com o escritório…</span></section>",
             );
         }
         LoadState::ApiReady => {
-            let summary = match &app.api.state {
-                Some(state) => state_summary_label(state),
-                None => "estado ainda não resumido".to_string(),
-            };
-            let tail = if app.source == DataSource::Api {
-                "As telas exibem os dados recebidos de <code>/api/state</code>; alterações de \
-                 publicações e tarefas são enviadas com <code>If-Match</code>/ETag e \
-                 <code>X-CSRF-Token</code>."
-            } else {
-                "As telas operacionais desta entrega continuam exibindo dados sintéticos de \
-                 demonstração; nenhuma gravação é feita pela interface."
-            };
-            html.push_str(&format!(
-                "<section class=\"banner is-info\" role=\"status\"><span><strong>Backend conectado e \
-                 autenticado.</strong> <code>/api/health</code>, <code>/api/auth/status</code> e \
-                 <code>/api/state</code> responderam ({summary}). {tail}</span></section>",
-                summary = escape_html(&summary),
-            ));
+            // Indicador discreto na barra lateral já informa a conexão ativa;
+            // metadados técnicos ficam recolhidos em Integrações → Detalhes técnicos.
         }
         LoadState::Error(detail) => {
             let reload = if app.source == DataSource::Api {
                 "<div class=\"banner-actions\"><button type=\"button\" id=\"reload-state\" \
                  class=\"button button-secondary button-small\" data-action=\"reload-state\">\
-                 Recarregar estado atual</button></div>"
+                 Recarregar dados</button></div>"
             } else {
                 ""
             };
             html.push_str(&format!(
-                "<section class=\"banner is-error\" role=\"alert\"><span><strong>Não foi possível \
-                 carregar os dados do backend.</strong> {detail} Os dados atuais, se houver, \
-                 não foram alterados.</span>{reload}</section>",
+                "<section class=\"banner is-error\" role=\"alert\"><div><span><strong>Não foi \
+                 possível carregar os dados do escritório.</strong> Os registros atuais não foram \
+                 alterados.</span><details class=\"error-details\"><summary>Detalhes técnicos\
+                 </summary><p>{detail}</p></details></div>{reload}</section>",
                 detail = escape_html(detail),
             ));
         }
         LoadState::Conflict(detail) => {
             html.push_str(&format!(
-                "<section class=\"banner is-error\" role=\"alert\"><span><strong>Conflito de revisão \
-                 (409).</strong> {detail} Nada foi sobrescrito. Recarregue os dados do \
-                 backend antes de continuar; nenhuma confirmação foi presumida.</span>\
+                "<section class=\"banner is-error\" role=\"alert\"><div><span><strong>Conflito de \
+                 atualização.</strong> Outra alteração foi salva antes da sua; nada foi \
+                 sobrescrito. Recarregue os dados antes de continuar.</span>\
+                 <details class=\"error-details\"><summary>Detalhes técnicos</summary>\
+                 <p>{detail}</p></details></div>\
                  <div class=\"banner-actions\"><button type=\"button\" id=\"reload-state\" \
                  class=\"button button-secondary button-small\" data-action=\"reload-state\">\
-                 Recarregar estado atual</button></div></section>",
+                 Recarregar dados</button></div></section>",
                 detail = escape_html(detail),
             ));
         }
         LoadState::Unauthorized(detail) => {
             html.push_str(&format!(
-                "<section class=\"banner is-warning\" role=\"alert\"><span><strong>Sessão não \
-                 autenticada.</strong> {detail} A interface não tenta gravar nem contornar o \
-                 login; os dados sintéticos de demonstração permanecem visíveis.</span></section>",
+                "<section class=\"banner is-warning\" role=\"alert\"><div><span><strong>Sessão \
+                 não autenticada.</strong> Entre na sua conta para acessar e salvar os dados do \
+                 escritório.</span><details class=\"error-details\"><summary>Detalhes técnicos\
+                 </summary><p>{detail}</p></details></div></section>",
                 detail = escape_html(detail),
             ));
         }
         LoadState::Throttled(detail) => {
             html.push_str(&format!(
-                "<section class=\"banner is-error\" role=\"alert\"><span><strong>Limite de \
-                 tentativas (429).</strong> {detail} Aguarde antes de tentar novamente; nada foi \
-                 confirmado.</span></section>",
+                "<section class=\"banner is-error\" role=\"alert\"><div><span><strong>Muitas \
+                 tentativas em pouco tempo.</strong> Aguarde alguns instantes antes de tentar \
+                 novamente; nada foi confirmado.</span><details class=\"error-details\">\
+                 <summary>Detalhes técnicos</summary><p>{detail}</p></details></div></section>",
                 detail = escape_html(detail),
             ));
         }
@@ -387,6 +438,7 @@ fn banners(app: &App) -> String {
 }
 
 fn mobile_nav(app: &App) -> String {
+    let disabled = if is_booting(app) { " disabled" } else { "" };
     let item = |screen: Screen, label: &str| {
         let current = if app.screen == screen {
             " aria-current=\"page\""
@@ -400,7 +452,7 @@ fn mobile_nav(app: &App) -> String {
         };
         format!(
             "<button type=\"button\" id=\"mobile-nav-{key}\" class=\"mobile-nav-item{active_class}\" \
-             data-action=\"navigate\" data-screen=\"{key}\"{current}>{icon}<span>{label}</span></button>",
+             data-action=\"navigate\" data-screen=\"{key}\"{current}{disabled}>{icon}<span>{label}</span></button>",
             key = screen_key(screen),
             icon = icon(screen.icon()),
             label = escape_html(label),
@@ -432,7 +484,7 @@ fn mobile_nav(app: &App) -> String {
         inert = inert,
         today = item(Screen::Dashboard, "Hoje"),
         tasks = item(Screen::Tarefas, "Tarefas"),
-        publications = item(Screen::Publicacoes, "Publicações"),
+        publications = item(Screen::Publicacoes, "Diário"),
         agenda = item(Screen::Agenda, "Agenda"),
         more_class = more_class,
         expanded = app.sidebar_open,
@@ -628,7 +680,7 @@ fn dashboard(app: &App) -> String {
     let next_agenda = app
         .next_agenda_item()
         .map(|item| format_date_br(&item.date))
-        .unwrap_or_else(|| "Livre".to_string());
+        .unwrap_or_else(|| "Sem compromissos futuros".to_string());
     let total_tasks = app.data.tasks.len();
     let done_tasks = total_tasks.saturating_sub(open_tasks);
     let done_pct = (done_tasks * 100).checked_div(total_tasks).unwrap_or(0);
@@ -884,8 +936,8 @@ fn documents_panel(app: &App) -> String {
          <div class=\"toolbar\"><h2 id=\"documents-title\">Documentos cifrados</h2>\
          <button type=\"button\" id=\"documents-refresh\" class=\"button button-secondary button-small\" \
          data-action=\"documents-refresh\">{refresh_icon} Atualizar documentos</button></div>\
-         <p class=\"muted\">Envia <code>POST /api/documents</code> com <code>X-CSRF-Token</code>. \
-         Nenhum conteúdo base64 é persistido em <code>localStorage</code> ou <code>sessionStorage</code>.</p>\
+         <p class=\"muted\">Os documentos são enviados com criptografia ao servidor do escritório. \
+         Nenhum arquivo fica gravado no navegador.</p>\
          {demo_banner}{notice_html}{error_html}\
          <form class=\"auth-form\" data-form=\"document-upload\" novalidate>\
          <div class=\"form-grid\">\
@@ -905,65 +957,60 @@ fn documents_panel(app: &App) -> String {
     )
 }
 
-fn processes(app: &App) -> String {
-    let mut html = page_head(
-        app,
-        "Trabalho",
-        "Processos",
-        "Tabela de autos com detalhe ao selecionar. Segredo de justiça mascara nomes.",
-    );
-    html.push_str(&processes_tabs_bar(app));
-    if app.processes_tab == ProcessesTab::Documents {
-        html.push_str(&documents_panel(app));
-        return html;
-    }
+fn processes_list_region(app: &App) -> String {
     let filtered = app.filtered_processes();
-    html.push_str(&format!(
-        "<div class=\"toolbar\">{search}</div>",
-        search = search_field(
-            "process-query",
-            "Buscar em processos",
-            &app.process_query,
-            "Cliente, órgão, área ou número…",
-        ),
-    ));
     if filtered.is_empty() {
-        html.push_str(&empty_state(
+        return empty_state(
             "Nenhum processo neste filtro",
             &format!(
                 "A busca não encontrou autos {}. Limpe a busca para ver todos.",
                 origin_label(app)
             ),
-        ));
-        return html;
+        );
     }
-    html.push_str("<div class=\"split-layout\"><div class=\"table-wrap\" role=\"region\" aria-label=\"Tabela de processos\" tabindex=\"0\">");
-    html.push_str(&format!(
+    let total = filtered.len();
+    let shown = total.min(app.process_limit);
+    let mut html = String::with_capacity(shown * 240 + 1024);
+    html.push_str("<div class=\"split-layout\"><div class=\"list-column\"><div class=\"table-wrap\" role=\"region\" aria-label=\"Tabela de processos\" tabindex=\"0\">");
+    let caption = match app.source {
+        DataSource::Demo => "Processos de demonstração",
+        DataSource::Api => "Processos recebidos do backend",
+    };
+    let _ = write!(
+        html,
         "<table class=\"data-table\"><caption class=\"sr-only\">{caption}</caption>\
          <thead><tr><th scope=\"col\">Número</th><th scope=\"col\">Cliente</th><th scope=\"col\">Órgão</th>\
-         <th scope=\"col\">Área</th><th scope=\"col\">Último movimento</th></tr></thead><tbody>",
-        caption = match app.source {
-            DataSource::Demo => "Processos de demonstração",
-            DataSource::Api => "Processos recebidos do backend",
-        },
-    ));
-    for item in &filtered {
+         <th scope=\"col\">Área</th><th scope=\"col\">Último movimento</th></tr></thead><tbody>"
+    );
+    for item in &filtered[..shown] {
         let selected = app.selected_process.as_deref() == Some(item.id.as_str());
-        html.push_str(&format!(
-            "<tr{cls}><td><button type=\"button\" id=\"process-row-{id}\" class=\"table-link\" data-action=\"select-process\" \
-             data-id=\"{id}\" aria-pressed=\"{pressed}\">{number}</button></td>\
-             <td>{client}</td><td>{court}</td><td>{area}</td><td>{movement}</td></tr>",
-            cls = if selected { " class=\"is-selected\"" } else { "" },
-            id = escape_html(&item.id),
-            pressed = selected,
-            number = escape_html(&item.display_number()),
-            client = escape_html(&item.display_client()),
-            court = escape_html(&item.court),
-            area = escape_html(&item.area),
-            movement = escape_html(&item.last_movement),
-        ));
+        if selected {
+            html.push_str(
+                "<tr class=\"is-selected\"><td><button type=\"button\" id=\"process-row-",
+            );
+        } else {
+            html.push_str("<tr><td><button type=\"button\" id=\"process-row-");
+        }
+        push_escaped(&mut html, &item.id);
+        html.push_str("\" class=\"table-link\" data-action=\"select-process\" data-id=\"");
+        push_escaped(&mut html, &item.id);
+        html.push_str("\" aria-pressed=\"");
+        html.push_str(if selected { "true" } else { "false" });
+        html.push_str("\">");
+        push_escaped(&mut html, &item.display_number());
+        html.push_str("</button></td><td>");
+        push_escaped(&mut html, &item.display_client());
+        html.push_str("</td><td>");
+        push_escaped(&mut html, &item.court);
+        html.push_str("</td><td class=\"cell-nowrap\">");
+        push_escaped(&mut html, &item.area);
+        html.push_str("</td><td>");
+        push_escaped(&mut html, &item.last_movement);
+        html.push_str("</td></tr>");
     }
     html.push_str("</tbody></table></div>");
+    push_pagination_bar(&mut html, "processes", shown, total);
+    html.push_str("</div>");
     if let Some(selected) = app.selected_process_item() {
         let movements: String = selected
             .movements
@@ -975,7 +1022,8 @@ fn processes(app: &App) -> String {
         } else {
             format!("<ul class=\"movement-list\">{movements}</ul>")
         };
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<aside class=\"detail-panel\" aria-labelledby=\"process-detail-title\">\
             <h2 id=\"process-detail-title\" tabindex=\"-1\">Detalhe do processo</h2>\
             <div class=\"v2-facts-wrap\"><dl class=\"v2-facts-grid is-2col\">\
@@ -1003,9 +1051,36 @@ fn processes(app: &App) -> String {
             } else {
                 ""
             },
-        ));
+        );
     }
     html.push_str("</div>");
+    html
+}
+
+fn processes(app: &App) -> String {
+    let mut html = page_head(
+        app,
+        "Trabalho",
+        "Processos",
+        "Tabela de autos com detalhe ao selecionar. Segredo de justiça mascara nomes.",
+    );
+    html.push_str(&processes_tabs_bar(app));
+    if app.processes_tab == ProcessesTab::Documents {
+        html.push_str(&documents_panel(app));
+        return html;
+    }
+    let _ = write!(
+        html,
+        "<div class=\"toolbar\">{search}</div>\
+         <div id=\"list-region\" data-list-region=\"processes\">{region}</div>",
+        search = search_field(
+            "process-query",
+            "Buscar em processos",
+            &app.process_query,
+            "Cliente, órgão, área ou número…",
+        ),
+        region = processes_list_region(app),
+    );
     html
 }
 
@@ -1129,91 +1204,53 @@ fn communications_panel(app: &App) -> String {
     )
 }
 
-fn publications(app: &App) -> String {
-    let mut html = page_head(
-        app,
-        "Trabalho",
-        "Publicações",
-        "Leitura e tratamento são estados distintos. Tratar no ATRIUM não é ciência judicial.",
-    );
-    html.push_str(&publications_tabs_bar(app));
-    if app.publications_tab == PublicationsTab::Communications {
-        html.push_str(&communications_panel(app));
-        return html;
-    }
+fn publications_list_region(app: &App) -> String {
     let filtered = app.filtered_publications();
-    let filters = [
-        PublicationFilter::All,
-        PublicationFilter::Untreated,
-        PublicationFilter::InReview,
-        PublicationFilter::Treated,
-        PublicationFilter::Discarded,
-        PublicationFilter::Unread,
-    ];
-    let filter_buttons: String = filters
-        .iter()
-        .map(|filter| {
-            let active = app.publication_filter == *filter;
-            format!(
-                "<button type=\"button\" id=\"pub-filter-{value}\" class=\"chip{cls}\" data-action=\"pub-filter\" \
-                 data-value=\"{value}\" aria-pressed=\"{active}\">{label}</button>",
-                cls = if active { " is-active" } else { "" },
-                value = match filter {
-                    PublicationFilter::All => "all",
-                    PublicationFilter::Untreated => "untreated",
-                    PublicationFilter::InReview => "in-review",
-                    PublicationFilter::Treated => "treated",
-                    PublicationFilter::Discarded => "discarded",
-                    PublicationFilter::Unread => "unread",
-                },
-                label = escape_html(filter.label()),
-            )
-        })
-        .collect();
-    html.push_str(&format!(
-        "<div class=\"toolbar\">{search}<div class=\"chip-row\" role=\"group\" \
-         aria-label=\"Filtrar por tratamento ou leitura\">{filter_buttons}</div></div>",
-        filter_buttons = filter_buttons,
-        search = search_field(
-            "publication-query",
-            "Buscar em publicações",
-            &app.publication_query,
-            "Resumo, órgão ou cliente…",
-        ),
-    ));
     if filtered.is_empty() {
-        html.push_str(&empty_state(
+        return empty_state(
             "Nenhuma publicação neste recorte",
             &format!(
                 "Não há publicações visíveis com este filtro e busca {}.",
                 origin_label(app)
             ),
-        ));
-        return html;
+        );
     }
-    html.push_str("<div class=\"split-layout\"><div><ul class=\"record-list\">");
-    for item in &filtered {
+    let total = filtered.len();
+    let shown = total.min(app.publication_limit);
+    let mut html = String::with_capacity(shown * 420 + 1024);
+    html.push_str(
+        "<div class=\"split-layout\"><div class=\"list-column\"><ul class=\"record-list\">",
+    );
+    for item in &filtered[..shown] {
         let selected = app.selected_publication.as_deref() == Some(item.id.as_str());
-        html.push_str(&format!(
-            "<li><button type=\"button\" id=\"pub-record-{id}\" class=\"record-card{cls}\" data-action=\"select-publication\" \
-             data-id=\"{id}\" aria-pressed=\"{pressed}\">\
-             <span class=\"record-title\">{summary}</span>\
-             <span class=\"record-meta\">{court} · {date} · {client}</span>\
-             <span class=\"record-badges\">{read}{treatment}{privacy}{deadline}</span></button></li>",
-            cls = if selected { " is-selected" } else { "" },
-            id = escape_html(&item.id),
-            pressed = selected,
-            summary = escape_html(&item.summary),
-            court = escape_html(&item.court),
-            date = escape_html(&format_date_br(&item.published_on)),
-            client = escape_html(&item.display_client()),
-            read = read_badge(item.read),
-            treatment = treatment_badge(item.treatment),
-            privacy = privacy_badges(item.particular, item.secrecy),
-            deadline = deadline_badge(item.declared_deadline()),
-        ));
+        html.push_str("<li><button type=\"button\" id=\"pub-record-");
+        push_escaped(&mut html, &item.id);
+        html.push_str("\" class=\"record-card");
+        if selected {
+            html.push_str(" is-selected");
+        }
+        html.push_str("\" data-action=\"select-publication\" data-id=\"");
+        push_escaped(&mut html, &item.id);
+        html.push_str("\" aria-pressed=\"");
+        html.push_str(if selected { "true" } else { "false" });
+        html.push_str("\"><span class=\"record-title\">");
+        push_escaped(&mut html, &item.summary);
+        html.push_str("</span><span class=\"record-meta\">");
+        push_escaped(&mut html, &item.court);
+        html.push_str(" · ");
+        push_escaped(&mut html, &format_date_br(&item.published_on));
+        html.push_str(" · ");
+        push_escaped(&mut html, &item.display_client());
+        html.push_str("</span><span class=\"record-badges\">");
+        html.push_str(&read_badge(item.read));
+        html.push_str(&treatment_badge(item.treatment));
+        html.push_str(&privacy_badges(item.particular, item.secrecy));
+        html.push_str(&deadline_badge(item.declared_deadline()));
+        html.push_str("</span></button></li>");
     }
-    html.push_str("</ul></div>");
+    html.push_str("</ul>");
+    push_pagination_bar(&mut html, "publications", shown, total);
+    html.push_str("</div>");
     if let Some(selected) = app.selected_publication_item() {
         let disabled = if app.state_save_busy { " disabled" } else { "" };
         let read_action = if selected.read {
@@ -1261,7 +1298,8 @@ fn publications(app: &App) -> String {
             ),
             None => String::new(),
         };
-        html.push_str(&format!(
+        let _ = write!(
+            html,
             "<aside class=\"detail-panel\" aria-labelledby=\"pub-detail-title\">\
             <h2 id=\"pub-detail-title\" tabindex=\"-1\">Detalhe da publicação</h2>\
             <p>{summary}</p>\
@@ -1313,9 +1351,66 @@ fn publications(app: &App) -> String {
                 Treatment::Discarded,
                 "button-ghost"
             ),
-        ));
+        );
     }
     html.push_str("</div>");
+    html
+}
+
+fn publications(app: &App) -> String {
+    let mut html = page_head(
+        app,
+        "Trabalho",
+        "Publicações",
+        "Leitura e tratamento são estados distintos. Tratar no ATRIUM não é ciência judicial.",
+    );
+    html.push_str(&publications_tabs_bar(app));
+    if app.publications_tab == PublicationsTab::Communications {
+        html.push_str(&communications_panel(app));
+        return html;
+    }
+    let filters = [
+        PublicationFilter::All,
+        PublicationFilter::Untreated,
+        PublicationFilter::InReview,
+        PublicationFilter::Treated,
+        PublicationFilter::Discarded,
+        PublicationFilter::Unread,
+    ];
+    let filter_buttons: String = filters
+        .iter()
+        .map(|filter| {
+            let active = app.publication_filter == *filter;
+            format!(
+                "<button type=\"button\" id=\"pub-filter-{value}\" class=\"chip{cls}\" data-action=\"pub-filter\" \
+                 data-value=\"{value}\" aria-pressed=\"{active}\">{label}</button>",
+                cls = if active { " is-active" } else { "" },
+                value = match filter {
+                    PublicationFilter::All => "all",
+                    PublicationFilter::Untreated => "untreated",
+                    PublicationFilter::InReview => "in-review",
+                    PublicationFilter::Treated => "treated",
+                    PublicationFilter::Discarded => "discarded",
+                    PublicationFilter::Unread => "unread",
+                },
+                label = escape_html(filter.label()),
+            )
+        })
+        .collect();
+    let _ = write!(
+        html,
+        "<div class=\"toolbar\">{search}<div class=\"chip-row\" role=\"group\" \
+         aria-label=\"Filtrar por tratamento ou leitura\">{filter_buttons}</div></div>\
+         <div id=\"list-region\" data-list-region=\"publications\">{region}</div>",
+        filter_buttons = filter_buttons,
+        search = search_field(
+            "publication-query",
+            "Buscar em publicações",
+            &app.publication_query,
+            "Resumo, órgão ou cliente…",
+        ),
+        region = publications_list_region(app),
+    );
     html
 }
 
@@ -1450,7 +1545,7 @@ fn task_add_form(app: &App) -> String {
     };
     let mode_hint = match app.source {
         DataSource::Demo => "Modo demonstração: salva apenas em memória local.",
-        DataSource::Api => "Enviada via POST /api/state com If-Match/ETag e X-CSRF-Token.",
+        DataSource::Api => "Alterações salvas automaticamente no escritório.",
     };
     let priority_options: String = [Priority::Low, Priority::Normal, Priority::High]
         .iter()
@@ -1473,9 +1568,15 @@ fn task_add_form(app: &App) -> String {
     } else {
         ""
     };
+    let open_attr = if app.task_form_error.is_some() || !draft.title.trim().is_empty() {
+        " open"
+    } else {
+        ""
+    };
     format!(
-        "<form class=\"card task-add-form\" data-form=\"task-add\" novalidate>\
-         <h2>Nova tarefa rápida</h2>\
+        "<details class=\"card task-add-details\"{open_attr}>\
+         <summary class=\"task-add-summary\">+ Nova tarefa rápida</summary>\
+         <form class=\"task-add-form\" data-form=\"task-add\" novalidate>\
          <p class=\"muted\">{mode_hint}</p>{error}\
          <div class=\"form-grid\">\
            <div class=\"field\"><label for=\"task-new-title\">Título</label>\
@@ -1497,12 +1598,107 @@ fn task_add_form(app: &App) -> String {
          <div class=\"button-row\">\
            <button type=\"submit\" id=\"task-add-submit\" class=\"button button-primary\" \
            data-action=\"task-add-submit\"{disabled}>Adicionar tarefa</button>{busy}\
-         </div></form>",
+         </div></form></details>",
         title = escape_html(&draft.title),
         client = escape_html(&draft.client),
         due = escape_html(&draft.due_on),
         fatal_checked = if draft.fatal { " checked" } else { "" },
     )
+}
+
+fn tasks_list_region(app: &App) -> String {
+    let filtered = app.filtered_tasks();
+    if filtered.is_empty() {
+        return empty_state(
+            "Nenhuma tarefa neste filtro",
+            &format!("A busca não encontrou tarefas {}.", origin_label(app)),
+        );
+    }
+    let total = filtered.len();
+    match app.task_mode {
+        TaskViewMode::List => {
+            let shown = total.min(app.task_limit);
+            let mut html = String::with_capacity(shown * 520 + 256);
+            html.push_str("<div class=\"task-list task-list-grid\">");
+            for task in &filtered[..shown] {
+                html.push_str(&task_card(
+                    task,
+                    TaskViewMode::List,
+                    app.state_save_busy,
+                    app.task_urgency(task),
+                ));
+            }
+            html.push_str("</div>");
+            push_pagination_bar(&mut html, "tasks", shown, total);
+            html
+        }
+        TaskViewMode::Kanban => {
+            // Particiona em uma única passada O(N), preservando a ordenação de `filtered`.
+            let statuses = TaskStatus::all();
+            let mut columns: [Vec<&crate::model::Task>; 5] =
+                [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+            for task in &filtered {
+                let idx = match task.status {
+                    TaskStatus::Pending => 0,
+                    TaskStatus::InProgress => 1,
+                    TaskStatus::Review => 2,
+                    TaskStatus::Done => 3,
+                    TaskStatus::Archived => 4,
+                };
+                columns[idx].push(task);
+            }
+            let mut html = String::with_capacity(total.min(app.task_limit * 5) * 320 + 1024);
+            html.push_str(
+                "<div class=\"kanban\" role=\"region\" aria-label=\"Quadro Kanban de tarefas\" tabindex=\"0\">",
+            );
+            let mut any_truncated = false;
+            let mut total_shown = 0usize;
+            for (idx, status) in statuses.iter().copied().enumerate() {
+                let column_tasks = &columns[idx];
+                let col_total = column_tasks.len();
+                let col_shown = col_total.min(app.task_limit);
+                total_shown += col_shown;
+                if col_shown < col_total {
+                    any_truncated = true;
+                }
+                let _ = write!(
+                    html,
+                    "<section class=\"kanban-column\" aria-labelledby=\"col-{value}\">\
+                     <h2 id=\"col-{value}\">{label} <span class=\"count-chip\">{col_total}</span></h2>",
+                    value = task_status_value(status),
+                    label = escape_html(status.label()),
+                );
+                if column_tasks.is_empty() {
+                    html.push_str("<p class=\"muted\">Sem tarefas nesta coluna.</p>");
+                } else {
+                    for task in &column_tasks[..col_shown] {
+                        html.push_str(&task_card(
+                            task,
+                            TaskViewMode::Kanban,
+                            app.state_save_busy,
+                            app.task_urgency(task),
+                        ));
+                    }
+                    if col_shown < col_total {
+                        let _ = write!(
+                            html,
+                            "<div class=\"kanban-col-more\">\
+                             <span class=\"muted\">Exibindo {col_shown} de {col_total}</span>\
+                             <button type=\"button\" class=\"button button-secondary button-small\" \
+                             data-action=\"load-more\" data-value=\"tasks\">Carregar mais 50</button>\
+                             </div>"
+                        );
+                    }
+                }
+                html.push_str("</section>");
+            }
+            html.push_str("</div>");
+            if any_truncated || total > 0 {
+                push_pagination_bar(&mut html, "tasks", total_shown, total);
+            }
+            html
+        }
+    }
 }
 
 fn tasks(app: &App) -> String {
@@ -1514,14 +1710,16 @@ fn tasks(app: &App) -> String {
     );
     html.push_str(&task_add_form(app));
     let list_active = app.task_mode == TaskViewMode::List;
-    html.push_str(&format!(
+    let _ = write!(
+        html,
         "<div class=\"toolbar\">{search}\
          <div class=\"segmented\" role=\"group\" aria-label=\"Modo de exibição\">\
          <button type=\"button\" id=\"task-mode-list\" class=\"segmented-button{list_cls}\" data-action=\"task-mode\" \
           data-value=\"list\" aria-pressed=\"{list_pressed}\">{list_icon} Lista</button>\
          <button type=\"button\" id=\"task-mode-kanban\" class=\"segmented-button{kanban_cls}\" data-action=\"task-mode\" \
           data-value=\"kanban\" aria-pressed=\"{kanban_pressed}\">{kanban_icon} Kanban</button>\
-         </div></div>",
+         </div></div>\
+         <div id=\"list-region\" data-list-region=\"tasks\">{region}</div>",
         search = search_field(
             "task-query",
             "Buscar em tarefas",
@@ -1534,58 +1732,8 @@ fn tasks(app: &App) -> String {
         kanban_pressed = !list_active,
         list_icon = icon("list"),
         kanban_icon = icon("kanban"),
-    ));
-    let filtered = app.filtered_tasks();
-    if filtered.is_empty() {
-        html.push_str(&empty_state(
-            "Nenhuma tarefa neste filtro",
-            &format!("A busca não encontrou tarefas {}.", origin_label(app)),
-        ));
-        return html;
-    }
-    match app.task_mode {
-        TaskViewMode::List => {
-            html.push_str("<div class=\"task-list task-list-grid\">");
-            for task in &filtered {
-                html.push_str(&task_card(
-                    task,
-                    TaskViewMode::List,
-                    app.state_save_busy,
-                    app.task_urgency(task),
-                ));
-            }
-            html.push_str("</div>");
-        }
-        TaskViewMode::Kanban => {
-            html.push_str(
-                "<div class=\"kanban\" role=\"region\" aria-label=\"Quadro Kanban de tarefas\" tabindex=\"0\">",
-            );
-            for status in TaskStatus::all() {
-                let column_tasks = app.tasks_by_status(status);
-                html.push_str(&format!(
-                    "<section class=\"kanban-column\" aria-labelledby=\"col-{value}\">\
-                     <h2 id=\"col-{value}\">{label} <span class=\"count-chip\">{count}</span></h2>",
-                    value = task_status_value(status),
-                    label = escape_html(status.label()),
-                    count = column_tasks.len(),
-                ));
-                if column_tasks.is_empty() {
-                    html.push_str("<p class=\"muted\">Sem tarefas nesta coluna.</p>");
-                } else {
-                    for task in &column_tasks {
-                        html.push_str(&task_card(
-                            task,
-                            TaskViewMode::Kanban,
-                            app.state_save_busy,
-                            app.task_urgency(task),
-                        ));
-                    }
-                }
-                html.push_str("</section>");
-            }
-            html.push_str("</div>");
-        }
-    }
+        region = tasks_list_region(app),
+    );
     html
 }
 
@@ -1600,6 +1748,50 @@ fn agenda_date_parts(date: &str) -> (String, String) {
     ("—".to_string(), date.to_string())
 }
 
+fn agenda_list_region(app: &App) -> String {
+    let filtered = app.filtered_agenda();
+    if filtered.is_empty() {
+        return empty_state(
+            "Nenhum compromisso neste filtro",
+            &format!("A busca não encontrou compromissos {}.", origin_label(app)),
+        );
+    }
+    let total = filtered.len();
+    let shown = total.min(app.agenda_limit);
+    let mut html = String::with_capacity(shown * 240 + 256);
+    html.push_str("<ol class=\"agenda-list\">");
+    for item in &filtered[..shown] {
+        let (day, month_year) = agenda_date_parts(&item.date);
+        html.push_str(
+            "<li class=\"agenda-item\"><div class=\"agenda-date\" aria-hidden=\"true\"><strong>",
+        );
+        push_escaped(&mut html, &day);
+        html.push_str("</strong><span>");
+        push_escaped(&mut html, &month_year);
+        html.push_str("</span></div><div><h2>");
+        push_escaped(&mut html, &item.display_title());
+        html.push_str("</h2><p class=\"record-meta\">");
+        push_escaped(
+            &mut html,
+            if item.time.trim().is_empty() {
+                "horário não informado"
+            } else {
+                item.time.as_str()
+            },
+        );
+        html.push_str(" · ");
+        push_escaped(&mut html, &item.kind);
+        html.push_str(" · ");
+        push_escaped(&mut html, &format_date_br(&item.date));
+        html.push_str("</p><p>");
+        push_escaped(&mut html, &item.display_detail());
+        html.push_str("</p></div></li>");
+    }
+    html.push_str("</ol>");
+    push_pagination_bar(&mut html, "agenda", shown, total);
+    html
+}
+
 fn agenda(app: &App) -> String {
     let mut html = page_head(
         app,
@@ -1607,44 +1799,92 @@ fn agenda(app: &App) -> String {
         "Agenda",
         "Compromissos com data declarada. Nenhum prazo é inferido de publicação.",
     );
-    html.push_str(&format!(
-        "<div class=\"toolbar\">{search}</div>",
+    let _ = write!(
+        html,
+        "<div class=\"toolbar\">{search}</div>\
+         <div id=\"list-region\" data-list-region=\"agenda\">{region}</div>",
         search = search_field(
             "agenda-query",
             "Buscar na agenda",
             &app.agenda_query,
             "Título, tipo ou detalhe…",
         ),
-    ));
-    let filtered = app.filtered_agenda();
+        region = agenda_list_region(app),
+    );
+    html
+}
+
+fn contacts_list_region(app: &App) -> String {
+    let filtered = app.filtered_contacts();
     if filtered.is_empty() {
-        html.push_str(&empty_state(
-            "Nenhum compromisso neste filtro",
-            &format!("A busca não encontrou compromissos {}.", origin_label(app)),
-        ));
-        return html;
+        return empty_state(
+            "Nenhum contato neste recorte",
+            &format!(
+                "Ajuste o papel ou a busca. O acervo {} não foi apagado.",
+                origin_label(app)
+            ),
+        );
     }
-    html.push_str("<ol class=\"agenda-list\">");
-    for item in &filtered {
-        let (day, month_year) = agenda_date_parts(&item.date);
-        html.push_str(&format!(
-            "<li class=\"agenda-item\"><div class=\"agenda-date\" aria-hidden=\"true\"><strong>{day}</strong>\
-             <span>{month_year}</span></div><div><h2>{title}</h2>\
-             <p class=\"record-meta\">{time} · {kind} · {full_date}</p><p>{detail}</p></div></li>",
-            day = escape_html(&day),
-            month_year = escape_html(&month_year),
-            title = escape_html(&item.display_title()),
-            time = escape_html(if item.time.trim().is_empty() {
-                "horário não informado"
+    let total = filtered.len();
+    let shown = total.min(app.contact_limit);
+    let mut html = String::with_capacity(shown * 320 + 256);
+    html.push_str("<ul class=\"contact-grid\">");
+    for item in &filtered[..shown] {
+        let display_name = item.display_name();
+        let display_email = item.display_email();
+        let display_phone = item.display_phone();
+        let display_note = item.display_note();
+        let initials: String = display_name
+            .split_whitespace()
+            .filter_map(|w| w.chars().next())
+            .take(2)
+            .collect::<String>()
+            .to_uppercase();
+        let avatar_label = if initials.is_empty() {
+            "AT"
+        } else {
+            initials.as_str()
+        };
+        html.push_str("<li class=\"contact-card\"><span class=\"v2-avatar-stack\" aria-hidden=\"true\"><span class=\"v2-avatar\">");
+        push_escaped(&mut html, avatar_label);
+        html.push_str("</span></span><div><h2>");
+        push_escaped(&mut html, &display_name);
+        html.push_str("</h2><p><span class=\"badge is-info\">");
+        push_escaped(&mut html, item.role.label());
+        html.push_str("</span></p>");
+        if item.secrecy {
+            html.push_str("<p class=\"muted\">");
+            push_escaped(&mut html, crate::model::SECRET_LABEL);
+            html.push_str("</p><p class=\"muted\">");
+            push_escaped(&mut html, crate::model::SECRET_LABEL);
+            html.push_str("</p>");
+        } else {
+            if display_email.trim().is_empty() {
+                html.push_str("<p class=\"muted\">E-mail não informado.</p>");
             } else {
-                item.time.as_str()
-            }),
-            kind = escape_html(&item.kind),
-            full_date = escape_html(&format_date_br(&item.date)),
-            detail = escape_html(&item.display_detail()),
-        ));
+                html.push_str("<p><a href=\"mailto:");
+                push_escaped(&mut html, &display_email);
+                html.push_str("\">");
+                push_escaped(&mut html, &display_email);
+                html.push_str("</a></p>");
+            }
+            if display_phone.trim().is_empty() {
+                html.push_str("<p class=\"muted\">Telefone não informado.</p>");
+            } else {
+                let phone_href = display_phone.replace(' ', "");
+                html.push_str("<p><a href=\"tel:");
+                push_escaped(&mut html, &phone_href);
+                html.push_str("\">");
+                push_escaped(&mut html, &display_phone);
+                html.push_str("</a></p>");
+            }
+        }
+        html.push_str("<p class=\"muted\">");
+        push_escaped(&mut html, &display_note);
+        html.push_str("</p></div></li>");
     }
-    html.push_str("</ol>");
+    html.push_str("</ul>");
+    push_pagination_bar(&mut html, "contacts", shown, total);
     html
 }
 
@@ -1694,85 +1934,37 @@ fn contacts(app: &App) -> String {
             )
         })
         .collect();
-    html.push_str(&format!(
+    let _ = write!(
+        html,
         "<div class=\"toolbar\">{search}<div class=\"chip-row\" role=\"group\" \
-         aria-label=\"Filtrar contatos por papel\">{chips}</div></div>",
+         aria-label=\"Filtrar contatos por papel\">{chips}</div></div>\
+         <div id=\"list-region\" data-list-region=\"contacts\">{region}</div>",
         search = search_field(
             "contact-query",
             "Buscar em contatos",
             &app.contact_query,
             "Nome, e-mail ou telefone…",
         ),
-    ));
-    let filtered = app.filtered_contacts();
-    if filtered.is_empty() {
-        html.push_str(&empty_state(
-            "Nenhum contato neste recorte",
-            &format!(
-                "Ajuste o papel ou a busca. O acervo {} não foi apagado.",
-                origin_label(app)
-            ),
-        ));
-        return html;
-    }
-    html.push_str("<ul class=\"contact-grid\">");
-    for item in &filtered {
-        let display_name = item.display_name();
-        let display_email = item.display_email();
-        let display_phone = item.display_phone();
-        let display_note = item.display_note();
-        let email_link = if item.secrecy {
-            format!(
-                "<p class=\"muted\">{}</p>",
-                escape_html(crate::model::SECRET_LABEL)
-            )
-        } else if display_email.trim().is_empty() {
-            "<p class=\"muted\">E-mail não informado.</p>".to_string()
-        } else {
-            format!(
-                "<p><a href=\"mailto:{email}\">{email}</a></p>",
-                email = escape_html(&display_email)
-            )
-        };
-        let phone_link = if item.secrecy {
-            format!(
-                "<p class=\"muted\">{}</p>",
-                escape_html(crate::model::SECRET_LABEL)
-            )
-        } else if display_phone.trim().is_empty() {
-            "<p class=\"muted\">Telefone não informado.</p>".to_string()
-        } else {
-            format!(
-                "<p><a href=\"tel:{phone_link}\">{phone}</a></p>",
-                phone_link = escape_html(&display_phone.replace(' ', "")),
-                phone = escape_html(&display_phone),
-            )
-        };
-        let initials: String = display_name
-            .split_whitespace()
-            .filter_map(|w| w.chars().next())
-            .take(2)
-            .collect::<String>()
-            .to_uppercase();
-        let avatar_label = if initials.is_empty() {
-            "AT".to_string()
-        } else {
-            initials
-        };
-        html.push_str(&format!(
-            "<li class=\"contact-card\"><span class=\"v2-avatar-stack\" aria-hidden=\"true\">\
-             <span class=\"v2-avatar\">{avatar}</span></span><div><h2>{name}</h2>\
-             <p><span class=\"badge is-info\">{role_label}</span></p>\
-             {email_link}{phone_link}\
-             <p class=\"muted\">{note}</p></div></li>",
-            avatar = escape_html(&avatar_label),
-            name = escape_html(&display_name),
-            role_label = escape_html(item.role.label()),
-            note = escape_html(&display_note),
-        ));
-    }
-    html.push_str("</ul>");
+        region = contacts_list_region(app),
+    );
     html
+}
+
+/// Renderiza apenas o conteúdo interno da região `#list-region` da tela ativa,
+/// permitindo atualização parcial do DOM durante busca/paginação sem recriar o `<input>`.
+pub fn render_list_region(app: &App) -> Option<String> {
+    match app.screen {
+        Screen::Processos if app.processes_tab == ProcessesTab::Processes => {
+            Some(processes_list_region(app))
+        }
+        Screen::Publicacoes if app.publications_tab == PublicationsTab::Publications => {
+            Some(publications_list_region(app))
+        }
+        Screen::Tarefas => Some(tasks_list_region(app)),
+        Screen::Agenda => Some(agenda_list_region(app)),
+        Screen::Contatos => Some(contacts_list_region(app)),
+        _ => None,
+    }
 }
 
 fn calc_field(id: &str, label: &str, value: &str, hint: &str) -> String {
@@ -1818,8 +2010,8 @@ fn saved_calculations(app: &App) -> String {
         .collect();
     format!(
         "<section class=\"card\" aria-labelledby=\"saved-calculations-title\">\
-         <h2 id=\"saved-calculations-title\">Cálculos salvos no backend</h2>\
-         <p class=\"muted\">Somente leitura: os registros vêm de <code>/api/state</code> e não são \
+         <h2 id=\"saved-calculations-title\">Cálculos salvos no escritório</h2>\
+         <p class=\"muted\">Somente leitura: os registros salvos no servidor não são \
          recalculados nem alterados nesta interface.</p><ul class=\"saved-calc-list\">{items}</ul></section>"
     )
 }
@@ -2001,9 +2193,9 @@ fn cnis_import_panel(app: &App) -> String {
     format!(
         "<section class=\"card calc-form\" aria-labelledby=\"cnis-import-title\">\
          <h2 id=\"cnis-import-title\">Importação CNIS (XLSX, PDF, CSV ou texto)</h2>\
-         <p class=\"muted\">Lê o arquivo apenas em memória (máx. 10 MiB) e envia para \
-         <code>POST /api/calculations/cnis/import</code> com <code>X-CSRF-Token</code>. O arquivo \
-         e o texto são limpos após o envio e nunca são gravados no navegador.</p>{demo_banner}\
+         <p class=\"muted\">Lê o arquivo apenas em memória (máx. 10 MiB) e envia ao motor de \
+         cálculos do escritório. O arquivo e o texto são limpos após o envio e nunca ficam \
+         gravados no navegador.</p>{demo_banner}\
          <form class=\"cnis-form\" data-form=\"cnis-import\" novalidate>\
          <div class=\"form-grid\">\
            <div class=\"field\"><label for=\"cnis-file\">Arquivo CNIS (.xlsx, .pdf, .csv ou .txt)</label>\
@@ -2079,22 +2271,20 @@ fn calc_run_panel(app: &App) -> String {
     format!(
         "<section class=\"card calc-form\" aria-labelledby=\"calc-run-title\">\
          <h2 id=\"calc-run-title\">Executar cálculo no servidor</h2>\
-         <p class=\"muted\">Envia <code>{{ kind, payload }}</code> para \
-         <code>POST /api/calculations/run</code> com <code>X-CSRF-Token</code>. Quando um CNIS é \
-         importado, o campo abaixo é preenchido automaticamente com os vínculos.</p>{demo_banner}\
+         <p class=\"muted\">Envia os parâmetros abaixo ao motor de cálculo do escritório. Quando \
+         um CNIS é importado, o campo abaixo é preenchido automaticamente com os vínculos.</p>{demo_banner}\
          <form class=\"calc-run-form\" data-form=\"calc-run\" novalidate>\
          <div class=\"form-grid\">\
-           <div class=\"field\"><label for=\"calc-run-kind\">Tipo (kind)</label>\
+           <div class=\"field\"><label for=\"calc-run-kind\">Tipo de cálculo</label>\
              <select id=\"calc-run-kind\" name=\"kind\" data-change=\"calc-run-kind\">\
              {kind_options}</select>\
-             <p class=\"field-hint\"><code>/run</code> usa <code>previdenciario</code> \
-             (com <code>modo: &quot;lc142&quot;</code> para LC 142); <code>lc142</code> aplica-se \
-             diretamente ao memorial HTML ({memorial_kinds_hint}).</p></div>\
-           <div class=\"field\"><label for=\"calc-run-payload\">Payload JSON</label>\
+             <p class=\"field-hint\">Para LC 142, use previdenciário com modo LC 142 ou gere o \
+             memorial diretamente ({memorial_kinds_hint}).</p></div>\
+           <div class=\"field\"><label for=\"calc-run-payload\">Parâmetros do cálculo</label>\
              <textarea id=\"calc-run-payload\" name=\"payload\" rows=\"5\" \
              data-input=\"calc-run-payload\" autocomplete=\"off\" \
              spellcheck=\"false\">{payload}</textarea>\
-             <p class=\"field-hint\">Objeto JSON enviado ao motor de cálculo do servidor.</p></div>\
+             <p class=\"field-hint\">Dados estruturados enviados ao motor de cálculo do servidor.</p></div>\
            <div class=\"field\"><label for=\"memorial-titulo\">Título do memorial (opcional)</label>\
              <input id=\"memorial-titulo\" name=\"memorial-titulo\" type=\"text\" \
              data-input=\"memorial-titulo\" value=\"{memorial_titulo}\" autocomplete=\"off\" \
@@ -2379,8 +2569,8 @@ fn judicial_jobs_panel(app: &App) -> String {
          <div class=\"toolbar\"><h2 id=\"judicial-jobs-title\">Fila de coleta judicial</h2>\
          <button type=\"button\" id=\"judicial-jobs-refresh\" class=\"button button-secondary button-small\" \
          data-action=\"judicial-jobs-refresh\">{refresh_icon} Atualizar fila</button></div>\
-         <p class=\"muted\">Usa <code>GET|POST /api/judicial/jobs</code> e \
-         <code>POST /api/judicial/jobs/{{id}}/run</code> com <code>X-CSRF-Token</code>.</p>\
+         <p class=\"muted\">Agende e execute consultas somente leitura na fila de coleta do \
+         escritório.</p>\
          {demo_banner}{notice_html}{error_html}\
          <form class=\"auth-form\" data-form=\"judicial-job-create\" novalidate>\
          <div class=\"form-grid\">\
@@ -2399,7 +2589,7 @@ fn judicial_jobs_panel(app: &App) -> String {
          </div>\
          <label class=\"field-check\"><input type=\"checkbox\" id=\"job-dry-run\" \
          name=\"dry-run\" data-input=\"job-dry-run\"{dry_checked}> \
-         Executar em modo somente leitura (<code>dryRun: true</code>)</label>\
+         Executar como simulação local (sem consulta externa)</label>\
          <div class=\"button-row\">\
            <button type=\"submit\" id=\"job-create-submit\" class=\"button button-primary\" \
            data-action=\"job-create-submit\"{disabled}>Agendar coleta</button>\
@@ -2429,20 +2619,17 @@ fn integrations(app: &App) -> String {
         return html;
     }
     let api_status = match &app.load {
-        LoadState::CheckingApi => "Verificando /api/health…".to_string(),
+        LoadState::CheckingApi => "Verificando conexão com o servidor do escritório…".to_string(),
         LoadState::DemoReady => app.api.detail.clone().unwrap_or_else(|| {
-            "Modo demonstração: backend não verificado ou indisponível.".to_string()
+            "Modo demonstração: servidor não verificado ou indisponível.".to_string()
         }),
-        LoadState::ApiReady => {
-            "Backend conectado e autenticado em /api/health, /api/auth/status e /api/state."
-                .to_string()
-        }
-        LoadState::Error(detail) => format!("Falha ao consultar o backend: {detail}"),
-        LoadState::Conflict(detail) => format!("Conflito de revisão (409) pendente: {detail}"),
+        LoadState::ApiReady => "Conectado e autenticado no servidor do escritório.".to_string(),
+        LoadState::Error(detail) => format!("Falha ao consultar o servidor: {detail}"),
+        LoadState::Conflict(detail) => format!("Conflito de atualização pendente: {detail}"),
         LoadState::Unauthorized(detail) => {
-            format!("Backend ativo, porém sem sessão autenticada: {detail}")
+            format!("Servidor ativo, porém sem sessão autenticada: {detail}")
         }
-        LoadState::Throttled(detail) => format!("Limite de tentativas (429): {detail}"),
+        LoadState::Throttled(detail) => format!("Limite de tentativas atingido: {detail}"),
     };
     let health_label = health_status_label(app);
     let auth_label = match (&app.auth_user, app.api.authenticated) {
@@ -2477,19 +2664,19 @@ fn integrations(app: &App) -> String {
         ),
     };
     html.push_str(&format!(
-        "<section class=\"card api-card\"><h2>API do ATRIUM</h2><p id=\"api-status\">{api_status}</p>\
-         <dl class=\"api-facts\"><dt>Saúde (/api/health)</dt><dd>{health_label}</dd>\
-         <dt>Sessão (/api/auth/status)</dt><dd>{auth_label}</dd>\
-         <dt>Estado (/api/state)</dt><dd>{state_label}</dd>\
-         <dt>Origem das telas</dt><dd>{data_label}</dd></dl>\
-         <p class=\"muted\">O backend é a autoridade para sessão, papel, CSRF e revisão. \
-         Falhas são exibidas, nunca convertidas em sucesso; mutações de publicações e tarefas \
-         usam <code>If-Match</code>/ETag e <code>X-CSRF-Token</code>.</p>\
+        "<section class=\"card api-card\"><h2>Conexão com o escritório</h2><p id=\"api-status\">{api_status}</p>\
+         <p class=\"muted\">Alterações salvas automaticamente no escritório, com verificação de \
+         sessão e proteção contra sobrescrita simultânea.</p>\
+         <details class=\"contract-details\"><summary>Detalhes técnicos da conexão</summary>\
+         <dl class=\"api-facts\"><dt>Saúde do servidor</dt><dd>{health_label}</dd>\
+         <dt>Sessão</dt><dd>{auth_label}</dd>\
+         <dt>Estado sincronizado</dt><dd>{state_label}</dd>\
+         <dt>Origem das telas</dt><dd>{data_label}</dd></dl></details>\
          <div class=\"button-row\">\
          <button type=\"button\" id=\"refresh-api\" class=\"button button-secondary\" data-action=\"refresh-api\">\
-         {icon} Verificar API novamente</button>\
+         {icon} Verificar conexão</button>\
          <button type=\"button\" id=\"simulate-conflict\" class=\"button button-ghost\" data-action=\"simulate-conflict\">\
-         Pré-visualizar conflito 409 (demonstração)</button>\
+         Pré-visualizar conflito (demonstração)</button>\
          <button type=\"button\" class=\"button button-ghost\" data-action=\"navigate\" data-screen=\"acesso\">\
          Abrir acesso</button>\
          <button type=\"button\" class=\"button button-ghost\" data-action=\"navigate\" data-screen=\"credenciais\">\
@@ -3374,9 +3561,8 @@ fn password_change_card(app: &App) -> String {
     format!(
         "<section class=\"card auth-card\" aria-labelledby=\"password-change-title\">\
          <h2 id=\"password-change-title\">Trocar senha</h2>\
-         <p class=\"muted\">Envia <code>POST /api/auth/password/change</code> com \
-         <code>X-CSRF-Token</code>. Os campos de senha nascem vazios, nunca são re-renderizados \
-         e são limpos imediatamente no envio.</p>{notice}{error}\
+         <p class=\"muted\">Os campos de senha nascem vazios, nunca são re-renderizados \
+         e são limpos imediatamente após o envio seguro ao servidor.</p>{notice}{error}\
          <form class=\"auth-form\" data-form=\"password-change\" novalidate>\
          <div class=\"form-grid\">\
            <div class=\"field\"><label for=\"pwd-current\">Senha atual</label>\
@@ -3486,12 +3672,13 @@ fn access(app: &App) -> String {
         recovery = recovery_codes_panel(app),
     ));
     html.push_str(
-        "<section class=\"card\"><h2>O que este acesso faz</h2>\
+        "<section class=\"card\"><h2>Segurança da sessão</h2>\
          <ul class=\"plain-list\">\
-         <li>Envia cookies de sessão com <code>credentials: same-origin</code> e o cabeçalho \
-         <code>X-CSRF-Token</code> em toda mutação autenticada.</li>\
-         <li>Exibe 401, 403, 404, 409 e 429 como falha durável, nunca como sucesso.</li>\
-         <li>Não guarda senha, token CSRF ou código em <code>localStorage</code>, log ou console.</li>\
+         <li>A sessão usa cookies seguros do mesmo endereço e proteção contra envio indevido \
+         em toda alteração autenticada.</li>\
+         <li>Erros de acesso, permissão ou conflito são sempre exibidos de forma clara, nunca \
+         tratados como sucesso.</li>\
+         <li>Senhas, tokens e códigos nunca são gravados no navegador nem exibidos em registros.</li>\
          </ul></section>",
     );
     html
@@ -3517,7 +3704,7 @@ fn credentials_tabs_bar(app: &App) -> String {
         "<div class=\"toolbar\"><div class=\"segmented\" role=\"group\" \
          aria-label=\"Seções de credenciais judiciais\">{a}{b}{c}{d}</div></div>",
         a = tab_btn(CredentialsTab::Vault, "Cofre"),
-        b = tab_btn(CredentialsTab::Create, "Novo Cadastro"),
+        b = tab_btn(CredentialsTab::Create, "Cadastrar"),
         c = tab_btn(CredentialsTab::Diagnose, "Diagnóstico"),
         d = tab_btn(CredentialsTab::Audit, "Auditoria"),
     )
@@ -4355,15 +4542,31 @@ fn diagnose_result_panel(app: &App) -> String {
                     .collect();
                 format!("<ul class=\"diagnose-list\">{rows}</ul>")
             };
+            let geo_blocked = result.status.trim().eq_ignore_ascii_case("geo_blocked");
+            let status_badge = if geo_blocked {
+                "<span class=\"badge is-warning\">Bloqueio geográfico (GeoIP)</span>".to_string()
+            } else {
+                format!(
+                    "<span class=\"badge is-neutral\">status: {}</span>",
+                    escape_html(&result.status)
+                )
+            };
+            let geo_guidance = if geo_blocked {
+                "<p class=\"banner is-warning\" role=\"status\"><strong>Acesso bloqueado por região \
+                 (GeoIP).</strong> O portal do tribunal bloqueou o IP atual do servidor (HTTP 403 \
+                 CloudFront/WAF). Execute a consulta a partir de um IP brasileiro ou configure um \
+                 proxy de egresso BR.</p>"
+            } else {
+                ""
+            };
             format!(
                 "<section class=\"diagnose-result\" role=\"status\" \
                  aria-labelledby=\"diagnose-result-title\">\
                  <h3 id=\"diagnose-result-title\">Resultado do diagnóstico</h3>\
-                 <div class=\"record-badges\">{ok_badge}{ro_badge}\
-                 <span class=\"badge is-neutral\">status: {status}</span></div>\
+                 <div class=\"record-badges\">{ok_badge}{ro_badge}{status_badge}</div>\
+                 {geo_guidance}\
                  <dl><dt>Resumo</dt><dd>{summary}</dd>{checked}{items}{cred_summary}</dl>\
                  {diagnostics_html}</section>",
-                status = escape_html(&result.status),
             )
         }
     }
@@ -4413,7 +4616,7 @@ fn collector_diagnose_panel(app: &App) -> String {
     };
     let mode_summary = if draft.dry_run {
         "<p id=\"diagnose-mode-summary\" class=\"banner is-notice\" role=\"status\">\
-         <strong>Modo selecionado: Simulação local (<code>dryRun: true</code>).</strong> \
+         <strong>Modo selecionado: Simulação local (sem consulta externa).</strong> \
          Valida A1, TOTP e parâmetros localmente, sem conectar ao tribunal.</p>"
     } else {
         "<p id=\"diagnose-mode-summary\" class=\"banner is-warning\" role=\"status\">\
@@ -4423,10 +4626,9 @@ fn collector_diagnose_panel(app: &App) -> String {
     format!(
         "<section class=\"card diagnose-panel\" aria-labelledby=\"diagnose-title\">\
          <h2 id=\"diagnose-title\">Diagnóstico somente leitura dos coletores</h2>\
-         <p class=\"muted\">Testa parâmetros ou conectividade somente leitura via \
-         <code>POST /api/judicial/collectors/diagnose</code> com <code>X-CSRF-Token</code>. \
-         <code>accessKey</code> e <code>totpCode</code> ficam somente em memória e nunca são \
-         gravados no navegador.</p>{preview}\
+         <p class=\"muted\">Testa parâmetros ou conectividade somente leitura com os portais \
+         judiciais. Chave de acesso e código TOTP ficam apenas em memória e nunca são gravados \
+         no navegador.</p>{preview}\
          <form class=\"diagnose-form\" data-form=\"collector-diagnose\" novalidate>\
          <fieldset class=\"diagnose-mode-fieldset\">\
            <legend>Modo de execução</legend>\
@@ -4435,7 +4637,7 @@ fn collector_diagnose_panel(app: &App) -> String {
                <input type=\"radio\" id=\"diagnose-mode-dry-run\" name=\"diagnose-mode\" \
                  value=\"dry-run\" data-change=\"diagnose-mode\"{dry_checked}>\
                <span class=\"diagnose-mode-body\">\
-                 <span class=\"diagnose-mode-head\"><strong>Simulação local (<code>dryRun: true</code>)</strong>\
+                 <span class=\"diagnose-mode-head\"><strong>Simulação local (sem consulta externa)</strong>\
                  <span class=\"badge is-info\">Sem rede externa</span></span>\
                  <span class=\"field-hint\">Valida A1/TOTP/parâmetros localmente, sem conectar ao tribunal.</span>\
                </span>\
@@ -4991,7 +5193,7 @@ fn backups_sections(app: &App) -> String {
                  aria-labelledby=\"backup-restore-title\">\
                  <h3 id=\"backup-restore-title\">Confirmação dupla de restauração</h3>\
                  <p>Backup selecionado: <code>{name}</code>. Esta operação exige \
-                 <code>X-CSRF-Token</code> e <code>X-Step-Up-Token</code> (escopo \
+                 confirmação de sessão e reautenticação recente (escopo \
                  <code>backup:restore</code>).</p>\
                  <label class=\"field-check\"><input type=\"checkbox\" id=\"backup-restore-confirm\" \
                  data-input=\"backup-restore-confirm\"{checked}> Confirmo que desejo restaurar \
@@ -5143,14 +5345,22 @@ pub fn render_app(app: &App) -> String {
     } else {
         ""
     };
+    let content = if is_booting(app) {
+        "<section class=\"card boot-state-card\" role=\"status\" aria-busy=\"true\">\
+         <h1 id=\"page-title\" tabindex=\"-1\">Verificando conexão com o escritório…</h1>\
+         <p class=\"muted\">Aguarde enquanto confirmamos sua sessão e carregamos os dados.</p>\
+         </section>"
+            .to_string()
+    } else {
+        screen_content(app)
+    };
     format!(
         "<div class=\"atrium-app theme-{theme}\" data-theme=\"{theme_str}\" data-density=\"{density}\">\
         <a class=\"skip-link\" href=\"#appMain\">Pular para o conteúdo principal</a>\
         <div class=\"app-shell\"{shell_inert}>{sidebar}{scrim}\
         <div class=\"shell-main\"{main_inert}>{topbar}{banners}{search_panel}\
         <main id=\"appMain\" class=\"app-main{main_wide}\" data-screen=\"{screen_key}\" tabindex=\"-1\">{content}</main>\
-        </div></div>{mobile_nav}{step_up_modal}<div id=\"announcer\" class=\"sr-only\" \
-        aria-live=\"polite\" role=\"status\"></div></div>",
+        </div></div>{mobile_nav}{step_up_modal}</div>",
         theme = app.theme.as_str(),
         theme_str = app.theme.as_str(),
         density = if app.density_basic { "basic" } else { "pro" },
@@ -5162,7 +5372,7 @@ pub fn render_app(app: &App) -> String {
         topbar = topbar(app),
         banners = banners(app),
         search_panel = global_search_panel(app),
-        content = screen_content(app),
+        content = content,
         mobile_nav = mobile_nav_html,
         step_up_modal = step_up_modal(app),
     )
@@ -5311,7 +5521,7 @@ mod tests {
             (Screen::Agenda, "agenda-list"),
             (Screen::Contatos, "contact-grid"),
             (Screen::Calculos, "data-form=\"calculation\""),
-            (Screen::Integracoes, "API do ATRIUM"),
+            (Screen::Integracoes, "Conexão com o escritório"),
             (Screen::Acesso, "data-form=\"auth\""),
             (Screen::Credenciais, "credentials-tab-vault"),
         ];
@@ -5408,7 +5618,8 @@ mod tests {
         app.report_conflict("revisão esperada 3, servidor em 4");
         let html = render_app(&app);
         assert!(html.contains("role=\"alert\""));
-        assert!(html.contains("409"));
+        assert!(html.contains("Conflito de atualização"));
+        assert!(html.contains("error-details"));
         assert!(html.contains("revisão esperada 3"));
         let mut app = App::default();
         app.report_error("tempo esgotado");
@@ -5419,7 +5630,7 @@ mod tests {
         let mut app = App::default();
         app.report_throttled("aguarde 30 segundos");
         let html = render_app(&app);
-        assert!(html.contains("429"));
+        assert!(html.contains("Muitas tentativas"));
         assert!(html.contains("aguarde 30 segundos"));
     }
 
@@ -5444,11 +5655,15 @@ mod tests {
         let mut app = App::default();
         app.navigate(Screen::Integracoes);
         let html = render_app(&app);
-        assert!(html.contains("API do ATRIUM"));
-        assert!(html.contains("/api/health"));
-        assert!(html.contains("Verificar API novamente"));
+        assert!(html.contains("Conexão com o escritório"));
+        assert!(html.contains("Verificar conexão"));
         app.begin_api_check();
-        assert!(render_app(&app).contains("Verificando /api/health"));
+        let boot_html = render_app(&app);
+        assert!(boot_html.contains("Verificando conexão com o escritório"));
+        assert!(
+            !boot_html.contains("Modo demonstração"),
+            "boot em CheckingApi não pode piscar Modo demonstração"
+        );
         app.api_health_recorded(true);
         app.api_health_details(Some("READY".to_string()), Some("ok".to_string()));
         app.api_state_loaded(crate::api::StateSummary {
@@ -5463,12 +5678,14 @@ mod tests {
             ..crate::api::StateSummary::default()
         });
         let html = render_app(&app);
-        assert!(html.contains("Backend conectado e autenticado"));
+        assert!(html.contains("Conectado e autenticado"));
         assert!(html.contains("stateStatus=READY"));
         assert!(html.contains("revisão 9"));
         assert!(html.contains("2 processo(s)"));
         assert!(html.contains("storeStatus=READY"));
-        assert!(html.contains("dados sintéticos de demonstração"));
+        assert!(!html.contains("If-Match"));
+        assert!(!html.contains("X-CSRF-Token"));
+        assert!(!html.contains("/api/state"));
 
         let mut app = App::default();
         app.navigate(Screen::Integracoes);

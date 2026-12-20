@@ -6,9 +6,7 @@
 //! `LegacyTenantStateEnvelope`) com escrita atômica e serialização por
 //! workspace. Ver `docs/API.md` do crate para o contrato completo.
 
-use crate::atomic::{
-    atomic_write_bytes, atomic_write_json_pretty, list_files_with_suffix, read_to_string_limited,
-};
+use crate::atomic::{atomic_write_bytes, list_files_with_suffix, read_to_string_limited};
 use crate::error::{Result, StorageError};
 use crate::health::{reasons, RecoveryDetails, StoreHealth, StoreStatus};
 use crate::migrations::{
@@ -22,11 +20,13 @@ use atrium_security::{
     constant_time_eq_str, random_bytes, EncryptionKey, LegacyTenantStateEnvelope, Revision,
     SecurityError, StateEnvelope,
 };
+use serde::Deserialize;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, Weak};
+use std::time::SystemTime;
 
 /// Limite de transporte do flush de estado do Senda (`MAX_CLIENT_STATE_BYTES`).
 pub const MAX_STATE_PAYLOAD_BYTES: usize = 16_000_000;
@@ -191,11 +191,11 @@ pub(crate) fn parse_envelope_value(value: &Value) -> std::result::Result<StateEn
         || object.contains_key("algorithm")
         || object.contains_key("appVersion");
     if looks_modern {
-        if let Ok(envelope) = serde_json::from_value::<StateEnvelope>(value.clone()) {
+        if let Ok(envelope) = StateEnvelope::deserialize(value) {
             return Ok(StateEnvelopeKind::Current(envelope));
         }
     }
-    if let Ok(legacy) = serde_json::from_value::<LegacyTenantStateEnvelope>(value.clone()) {
+    if let Ok(legacy) = LegacyTenantStateEnvelope::deserialize(value) {
         if legacy.validate().is_ok() {
             return Ok(StateEnvelopeKind::Legacy(legacy));
         }
@@ -337,6 +337,91 @@ fn recovery_load_error(details: RecoveryDetails) -> StorageError {
     }
 }
 
+/// Metadados de frescor do arquivo `app-state.json` para validação do cache em
+/// memória contra modificações externas ao processo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+#[derive(Debug, Clone)]
+struct CachedState {
+    loaded: Arc<LoadedState>,
+    stamp: FileStamp,
+}
+
+enum CurrentStateRef {
+    Cached(Arc<LoadedState>),
+    Disk(CurrentEnvelopeData),
+}
+
+impl CurrentStateRef {
+    fn state(&self) -> &Value {
+        match self {
+            CurrentStateRef::Cached(loaded) => &loaded.state,
+            CurrentStateRef::Disk(data) => &data.state,
+        }
+    }
+
+    fn revision(&self) -> &str {
+        match self {
+            CurrentStateRef::Cached(loaded) => &loaded.revision,
+            CurrentStateRef::Disk(data) => &data.revision,
+        }
+    }
+}
+
+fn read_file_stamp(path: &Path) -> Result<Option<FileStamp>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(StorageError::InvalidWorkspacePath(
+                    "Link simbólico não permitido para arquivo de estado.".to_string(),
+                ));
+            }
+            if !meta.is_file() {
+                return Ok(None);
+            }
+            #[cfg(unix)]
+            let (dev, ino) = {
+                use std::os::unix::fs::MetadataExt;
+                (meta.dev(), meta.ino())
+            };
+            Ok(Some(FileStamp {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+                #[cfg(unix)]
+                dev,
+                #[cfg(unix)]
+                ino,
+            }))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(StorageError::io("inspecionar metadados do estado", error)),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum AuditKey {
+    Str(String),
+    Json(String),
+}
+
+fn audit_key(value: &Value) -> Option<AuditKey> {
+    if !is_truthy_json(value) {
+        return None;
+    }
+    match value {
+        Value::String(text) => Some(AuditKey::Str(text.clone())),
+        other => serde_json::to_string(other).ok().map(AuditKey::Json),
+    }
+}
+
 /// Store de estado de um workspace: leitura, migração de boot, gravação
 /// atômica com revisão otimista, quarentena e backups.
 pub struct StateStore {
@@ -347,6 +432,7 @@ pub struct StateStore {
     pub(crate) clock: Arc<dyn StorageClock>,
     mutation_lock: Arc<Mutex<()>>,
     health: Mutex<StoreHealth>,
+    cache: RwLock<Option<CachedState>>,
 }
 
 impl std::fmt::Debug for StateStore {
@@ -377,6 +463,7 @@ impl StateStore {
             clock: Arc::new(SystemClock),
             mutation_lock,
             health: Mutex::new(StoreHealth::default()),
+            cache: RwLock::new(None),
         })
     }
 
@@ -450,6 +537,7 @@ impl StateStore {
     }
 
     pub(crate) fn set_health_recovery(&self, details: RecoveryDetails) -> Result<()> {
+        self.invalidate_cache();
         self.update_health(|health| {
             health.status = StoreStatus::RecoveryRequired;
             health.recovery_details = Some(details);
@@ -457,6 +545,7 @@ impl StateStore {
     }
 
     pub(crate) fn set_health_future(&self, details: RecoveryDetails) -> Result<()> {
+        self.invalidate_cache();
         self.update_health(|health| {
             health.status = StoreStatus::FutureSchemaError;
             health.recovery_details = Some(details);
@@ -467,6 +556,54 @@ impl StateStore {
         self.mutation_lock
             .lock()
             .map_err(|_| StorageError::LockPoisoned)
+    }
+
+    pub(crate) fn invalidate_cache(&self) {
+        if let Ok(mut guard) = self.cache.write() {
+            *guard = None;
+        }
+    }
+
+    fn update_cache(&self, loaded: Arc<LoadedState>) {
+        let stamp = match read_file_stamp(&self.paths.app_state_file()) {
+            Ok(Some(stamp)) => stamp,
+            _ => {
+                self.invalidate_cache();
+                return;
+            }
+        };
+        if let Ok(mut guard) = self.cache.write() {
+            *guard = Some(CachedState { loaded, stamp });
+        }
+    }
+
+    /// Tenta obter o estado em cache sem adquirir `mutation_lock`, validando os
+    /// metadados do arquivo em disco para detectar qualquer alteração externa.
+    fn try_cached_loaded(&self) -> Result<Option<Arc<LoadedState>>> {
+        let health = self.health()?;
+        if health.status != StoreStatus::Ready {
+            return Ok(None);
+        }
+        let Some(stamp) = read_file_stamp(&self.paths.app_state_file())? else {
+            self.invalidate_cache();
+            return Ok(None);
+        };
+        let guard = self.cache.read().map_err(|_| StorageError::LockPoisoned)?;
+        if let Some(entry) = guard.as_ref() {
+            if entry.stamp == stamp {
+                return Ok(Some(Arc::clone(&entry.loaded)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Devolve apenas a revisão vigente (`revision`), aproveitando o cache em
+    /// memória validado contra o disco para respostas `304 Not Modified` rápidas.
+    pub fn current_revision(&self) -> Result<Option<String>> {
+        if let Some(cached) = self.try_cached_loaded()? {
+            return Ok(Some(cached.revision.clone()));
+        }
+        Ok(self.load()?.map(|loaded| loaded.revision))
     }
 
     /// Adquire o lock de instância única do diretório de dados (política em
@@ -541,6 +678,7 @@ impl StateStore {
         ) {
             Ok(Some(bytes)) => bytes,
             Ok(None) => {
+                self.invalidate_cache();
                 self.update_health(|health| {
                     health.status = StoreStatus::NewInstall;
                     health.recovery_details = None;
@@ -746,6 +884,12 @@ impl StateStore {
             self.set_health_ready()?;
             let revision = envelope.revision_or_updated_at().to_string();
             let updated_at = envelope.updated_at().to_string();
+            self.update_cache(Arc::new(LoadedState {
+                state: decrypted.clone(),
+                revision: revision.clone(),
+                updated_at: updated_at.clone(),
+                schema_version: CURRENT_SCHEMA_VERSION,
+            }));
             Ok(InitOutcome {
                 status: StoreStatus::Ready,
                 state: Some(decrypted),
@@ -765,7 +909,15 @@ impl StateStore {
     /// - Schema futuro ⇒ `Err(FutureSchema)` (422).
     /// - Arquivo corrompido após o boot ⇒ `Err(StateUnreadable)`.
     pub fn load(&self) -> Result<Option<LoadedState>> {
+        if let Some(cached) = self.try_cached_loaded()? {
+            return Ok(Some((*cached).clone()));
+        }
+
         let _guard = self.lock_mutation()?;
+        if let Some(cached) = self.try_cached_loaded()? {
+            return Ok(Some((*cached).clone()));
+        }
+
         let health = self.health()?;
         match health.status {
             StoreStatus::RecoveryRequired => {
@@ -787,6 +939,7 @@ impl StateStore {
             StoreStatus::NewInstall => {
                 let exists = self.paths.app_state_file().exists();
                 if !exists {
+                    self.invalidate_cache();
                     return Ok(None);
                 }
                 let outcome = self.init_locked()?;
@@ -796,6 +949,7 @@ impl StateStore {
         }
 
         let Some(current) = self.read_current_envelope_locked()? else {
+            self.invalidate_cache();
             self.update_health(|health| {
                 health.status = StoreStatus::NewInstall;
                 health.recovery_details = None;
@@ -806,12 +960,14 @@ impl StateStore {
             .map_err(StorageError::from_core)?;
         let schema_version =
             parse_state_schema_version(&current.state).map_err(StorageError::corrupted)?;
-        Ok(Some(LoadedState {
+        let loaded = LoadedState {
             state: current.state,
             revision: current.revision,
             updated_at: current.updated_at,
             schema_version,
-        }))
+        };
+        self.update_cache(Arc::new(loaded.clone()));
+        Ok(Some(loaded))
     }
 
     fn loaded_from_init(&self, outcome: InitOutcome) -> Result<Option<LoadedState>> {
@@ -919,20 +1075,7 @@ impl StateStore {
         }
         value = apply_safe_defaults(&value)?;
 
-        // Limite de transporte do Senda (413) precede conflito de revisão.
-        let mut plaintext = Some(serde_json::to_vec(&value).map_err(|error| {
-            StorageError::InvalidState(format!("Falha ao serializar o estado: {error}"))
-        })?);
-        if plaintext
-            .as_ref()
-            .is_some_and(|bytes| bytes.len() > self.limits.max_state_bytes)
-        {
-            return Err(StorageError::PayloadTooLarge {
-                limit_bytes: self.limits.max_state_bytes,
-            });
-        }
-
-        let current = if health.is_write_blocked() {
+        let current: Option<CurrentStateRef> = if health.is_write_blocked() {
             if allow_degraded {
                 None
             } else {
@@ -940,44 +1083,64 @@ impl StateStore {
                     health.recovery_details.unwrap_or_default(),
                 )));
             }
+        } else if let Some(cached) = self.try_cached_loaded()? {
+            Some(CurrentStateRef::Cached(cached))
         } else {
             self.read_current_envelope_locked()?
+                .map(CurrentStateRef::Disk)
         };
 
         if let Some(current_ref) = current.as_ref() {
-            if !current_ref.revision.is_empty() {
+            if !current_ref.revision().is_empty() {
                 let matches = expected_revision
-                    .is_some_and(|expected| constant_time_eq_str(expected, &current_ref.revision));
+                    .is_some_and(|expected| constant_time_eq_str(expected, current_ref.revision()));
                 if !matches {
+                    // Limite de transporte do Senda (413) precede conflito de revisão.
+                    let probe = serde_json::to_vec(&value).map_err(|error| {
+                        StorageError::InvalidState(format!("Falha ao serializar o estado: {error}"))
+                    })?;
+                    if probe.len() > self.limits.max_state_bytes {
+                        return Err(StorageError::PayloadTooLarge {
+                            limit_bytes: self.limits.max_state_bytes,
+                        });
+                    }
                     return Err(StorageError::RevisionConflict {
-                        current_revision: Some(current_ref.revision.clone()),
+                        current_revision: Some(current_ref.revision().to_string()),
                     });
                 }
             }
         }
 
         if let Some(current_ref) = current.as_ref() {
-            if let Some(current_audit) = current_ref.state.get("audit").and_then(Value::as_array) {
+            if let Some(current_audit) = current_ref.state().get("audit").and_then(Value::as_array)
+            {
                 let mut merged: Vec<Value> = value
                     .get("audit")
                     .and_then(Value::as_array)
                     .cloned()
                     .unwrap_or_default();
+                let mut seen_ids: HashSet<AuditKey> = HashSet::with_capacity(merged.len());
+                let mut seen_ats: HashSet<AuditKey> = HashSet::with_capacity(merged.len());
+                for existing in &merged {
+                    if let Some(id_key) = existing.get("id").and_then(audit_key) {
+                        seen_ids.insert(id_key);
+                    }
+                    if let Some(at_key) = existing.get("at").and_then(audit_key) {
+                        seen_ats.insert(at_key);
+                    }
+                }
                 for entry in current_audit {
-                    let duplicate = merged.iter().any(|existing| {
-                        let same_id = existing
-                            .get("id")
-                            .filter(|candidate| is_truthy_json(candidate))
-                            .zip(entry.get("id"))
-                            .is_some_and(|(left, right)| left == right);
-                        let same_at = existing
-                            .get("at")
-                            .filter(|candidate| is_truthy_json(candidate))
-                            .zip(entry.get("at"))
-                            .is_some_and(|(left, right)| left == right);
-                        same_id || same_at
-                    });
+                    let id_key = entry.get("id").and_then(audit_key);
+                    let at_key = entry.get("at").and_then(audit_key);
+                    let duplicate = id_key.as_ref().is_some_and(|key| seen_ids.contains(key))
+                        || at_key.as_ref().is_some_and(|key| seen_ats.contains(key));
                     if !duplicate {
+                        if let Some(key) = id_key {
+                            seen_ids.insert(key);
+                        }
+                        if let Some(key) = at_key {
+                            seen_ats.insert(key);
+                        }
                         merged.push(entry.clone());
                     }
                 }
@@ -998,24 +1161,17 @@ impl StateStore {
                 if let Some(object) = value.as_object_mut() {
                     object.insert("audit".to_string(), Value::Array(merged));
                 }
-                plaintext = None;
             }
         }
 
-        let plaintext = match plaintext {
-            Some(bytes) => bytes,
-            None => {
-                let bytes = serde_json::to_vec(&value).map_err(|error| {
-                    StorageError::InvalidState(format!("Falha ao serializar o estado: {error}"))
-                })?;
-                if bytes.len() > self.limits.max_state_bytes {
-                    return Err(StorageError::PayloadTooLarge {
-                        limit_bytes: self.limits.max_state_bytes,
-                    });
-                }
-                bytes
-            }
-        };
+        let plaintext = serde_json::to_vec(&value).map_err(|error| {
+            StorageError::InvalidState(format!("Falha ao serializar o estado: {error}"))
+        })?;
+        if plaintext.len() > self.limits.max_state_bytes {
+            return Err(StorageError::PayloadTooLarge {
+                limit_bytes: self.limits.max_state_bytes,
+            });
+        }
 
         let revision = Revision::generate();
         let updated_at = now_iso8601(self.clock.as_ref());
@@ -1029,14 +1185,21 @@ impl StateStore {
         )
         .map_err(StorageError::from)?;
         self.paths.ensure_workspace_dir()?;
-        let envelope_value = serde_json::to_value(&envelope).map_err(|error| {
+        let envelope_bytes = serde_json::to_vec(&envelope).map_err(|error| {
             StorageError::InvalidState(format!("Falha ao serializar o envelope: {error}"))
         })?;
-        atomic_write_json_pretty(&self.paths.app_state_file(), &envelope_value)?;
+        atomic_write_bytes(&self.paths.app_state_file(), &envelope_bytes)?;
         self.set_health_ready()?;
+        let saved_revision = envelope.revision;
+        self.update_cache(Arc::new(LoadedState {
+            state: value.clone(),
+            revision: saved_revision.clone(),
+            updated_at: updated_at.clone(),
+            schema_version: CURRENT_SCHEMA_VERSION,
+        }));
         Ok(PersistedState {
             outcome: SaveOutcome {
-                revision: envelope.revision.clone(),
+                revision: saved_revision,
                 updated_at,
                 schema_version: CURRENT_SCHEMA_VERSION,
                 data_version: CURRENT_DATA_VERSION,
@@ -1055,6 +1218,7 @@ impl StateStore {
         error: Option<String>,
         now_iso: &str,
     ) -> Result<InitOutcome> {
+        self.invalidate_cache();
         let mut fallback = RecoveryDetails::new(reason, now_iso);
         if let Some(message) = error.as_ref() {
             fallback = fallback.with_error(message.clone());
@@ -1334,5 +1498,66 @@ mod tests {
             registry.remove(&key_a);
             registry.remove(&key_b);
         }
+    }
+
+    #[test]
+    fn cache_estado_acerto_invalidacao_e_deteccao_externa() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let primary = store(directory.path());
+        assert!(primary.current_revision().expect("rev inicial").is_none());
+
+        let mut st1 = minimal_state();
+        st1["settings"] = serde_json::json!({"officeName": "Versão 1"});
+        st1["audit"] = serde_json::json!([
+            {"id": "a1", "at": "2026-01-01T00:00:01.000Z", "action": "create"}
+        ]);
+        let saved1 = primary.save(&st1, None).expect("save 1");
+        assert_eq!(
+            primary.current_revision().expect("rev 1").as_deref(),
+            Some(saved1.revision.as_str())
+        );
+        let loaded1 = primary.load().expect("load 1").expect("estado 1");
+        assert_eq!(loaded1.state["settings"]["officeName"], "Versão 1");
+
+        // Segunda escrita no mesmo store invalida/atualiza o cache e mescla audit O(N).
+        let mut st2 = minimal_state();
+        st2["settings"] = serde_json::json!({"officeName": "Versão 2"});
+        st2["audit"] = serde_json::json!([
+            {"id": "a2", "at": "2026-01-01T00:00:02.000Z", "action": "update"},
+            {"id": "a1", "at": "2026-01-01T00:00:01.000Z", "action": "dup"}
+        ]);
+        let saved2 = primary.save(&st2, Some(&saved1.revision)).expect("save 2");
+        assert_eq!(
+            primary.current_revision().expect("rev 2").as_deref(),
+            Some(saved2.revision.as_str())
+        );
+        let loaded2 = primary.load().expect("load 2").expect("estado 2");
+        assert_eq!(loaded2.state["settings"]["officeName"], "Versão 2");
+        assert_eq!(
+            loaded2.state["audit"].as_array().map(Vec::len),
+            Some(2),
+            "deduplicação O(N) de audit deve preservar entradas únicas sem duplicar"
+        );
+
+        // Alteração externa em disco por outro processo/instância é detectada
+        // via metadados do arquivo (dev/ino/len/mtime) sem servir dado obsoleto.
+        let external = store(directory.path());
+        let mut st3 = minimal_state();
+        st3["settings"] = serde_json::json!({"officeName": "Versão Externa"});
+        let saved3 = external
+            .save(&st3, Some(&saved2.revision))
+            .expect("save externo");
+        assert_eq!(
+            primary
+                .current_revision()
+                .expect("rev apos escrita externa")
+                .as_deref(),
+            Some(saved3.revision.as_str())
+        );
+        let loaded3 = primary
+            .load()
+            .expect("load apos escrita externa")
+            .expect("estado 3");
+        assert_eq!(loaded3.state["settings"]["officeName"], "Versão Externa");
     }
 }

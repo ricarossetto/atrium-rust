@@ -775,6 +775,83 @@ impl CommunicationsStore {
         })
     }
 
+    /// Retorna `true` quando não há nenhuma comunicação armazenada (evita
+    /// leitura/decifragem completa quando o arquivo ainda não existe).
+    pub fn is_empty(&self) -> Result<bool> {
+        let path = self.file_path();
+        match std::fs::symlink_metadata(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(StorageError::InvalidWorkspacePath(
+                    "Link simbólico não permitido para arquivo de comunicações.".to_string(),
+                ));
+            }
+            _ => {}
+        }
+        with_shared_path_lock(&path, || {
+            let payload = self.load_locked()?;
+            Ok(payload.items.is_empty())
+        })
+    }
+
+    /// Lista até `limit` comunicações filtradas por `query` e por um predicado
+    /// adicional (ex.: permissão de visualização por processo) em uma única
+    /// leitura/decifragem sob lock compartilhado, ordenadas das mais recentes
+    /// para as mais antigas.
+    pub fn list_filtered<F>(
+        &self,
+        query: &CommunicationsQuery,
+        limit: usize,
+        mut predicate: F,
+    ) -> Result<Vec<CommunicationRecord>>
+    where
+        F: FnMut(&CommunicationRecord) -> bool,
+    {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let process_filter = query
+            .process_number
+            .as_deref()
+            .map(normalize_process_key)
+            .filter(|value| !value.is_empty());
+
+        with_shared_path_lock(&self.file_path(), || {
+            let payload = self.load_locked()?;
+            if payload.items.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut filtered: Vec<CommunicationRecord> = payload
+                .items
+                .into_iter()
+                .filter(|item| {
+                    query.source.is_none_or(|source| item.source == source)
+                        && query.read.is_none_or(|read| item.read == read)
+                        && query
+                            .treatment_status
+                            .is_none_or(|status| item.treatment_status == status)
+                        && process_filter.as_deref().is_none_or(|filter| {
+                            item.process_number
+                                .as_deref()
+                                .is_some_and(|num| normalize_process_key(num) == filter)
+                        })
+                        && predicate(item)
+                })
+                .collect();
+            filtered.sort_by(|left, right| {
+                right
+                    .published_at
+                    .as_deref()
+                    .unwrap_or("")
+                    .cmp(left.published_at.as_deref().unwrap_or(""))
+                    .then_with(|| right.ingested_at.cmp(&left.ingested_at))
+                    .then_with(|| left.id.cmp(&right.id))
+            });
+            filtered.truncate(limit);
+            Ok(filtered)
+        })
+    }
+
     /// Lista comunicações filtradas e paginadas (mais recentes primeiro).
     pub fn list_page(&self, query: &CommunicationsQuery) -> Result<CommunicationsPage> {
         let limit = if query.limit == 0 {

@@ -7,10 +7,14 @@
 //! quando o alvo real (após resolver link simbólico) sai da raiz permitida.
 //! O fallback de SPA (`index.html`) vale apenas para as rotas do painel.
 
-use std::collections::VecDeque;
+use axum::body::Bytes;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::SystemTime;
 
 /// Rotas do painel (mesmas do Senda, `VIEW_PATHS`) que recebem o `index.html`.
 pub const PANEL_ROUTES: &[&str] = &[
@@ -27,11 +31,14 @@ pub const PANEL_ROUTES: &[&str] = &[
     "gestao/financeiro",
     "gestao/relatorios",
     "calculos",
+    "gestao/calculos",
     "gestao/documentos",
     "inteligencia/assistente",
     "inteligencia/prompts",
+    "acesso",
     "sistema/monitoramento",
     "sistema/integracoes",
+    "sistema/credenciais-judiciais",
     "sistema/configuracoes",
     "sistema/importador",
     "sistema/auditoria",
@@ -351,6 +358,156 @@ pub fn mime_type_for(path: &Path) -> &'static str {
         "mp4" => "video/mp4",
         "webm" => "video/webm",
         _ => "application/octet-stream",
+    }
+}
+
+/// Política de `Cache-Control` para arquivos estáticos públicos da UI.
+pub fn cache_control_for(path: &Path) -> &'static str {
+    let file_name = path
+        .file_name()
+        .map(|value| value.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if file_name == "index.html" {
+        return "no-cache, must-revalidate";
+    }
+    let extension = path
+        .extension()
+        .map(|value| value.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    match extension.as_str() {
+        "woff2" | "woff" | "ttf" | "ico" | "svg" | "png" | "jpg" | "jpeg" | "webp" | "gif" => {
+            "public, max-age=604800"
+        }
+        _ => "public, max-age=0, must-revalidate",
+    }
+}
+
+/// Indica se o `Content-Type` se beneficia de compressão HTTP `gzip`.
+pub fn is_compressible_mime(mime: &str) -> bool {
+    let media_type = mime
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        media_type.as_str(),
+        "application/wasm"
+            | "application/json"
+            | "text/css"
+            | "text/javascript"
+            | "application/javascript"
+            | "text/html"
+            | "image/svg+xml"
+    )
+}
+
+/// Tamanho mínimo de payload para aplicar compressão `gzip` (1 KiB).
+pub const GZIP_MIN_BYTES: usize = 1024;
+
+/// Metadados de frescor do arquivo estático no disco.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StaticFileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+/// Artefato estático cacheado em memória com `ETag` SHA-256 curto e variante
+/// `gzip` pré-comprimida.
+#[derive(Debug, Clone)]
+pub struct CachedStaticAsset {
+    stamp: StaticFileStamp,
+    pub mime: &'static str,
+    pub cache_control: &'static str,
+    pub etag: String,
+    pub raw: Bytes,
+    pub gzip: Option<Bytes>,
+}
+
+/// Cache em memória de arquivos estáticos validado por metadados do disco
+/// (`symlink_metadata` + `(dev, ino)` em Unix, preservando a validação
+/// anti-symlink de [`resolve_static_file`]).
+#[derive(Debug, Default)]
+pub struct StaticFileCache {
+    entries: RwLock<HashMap<PathBuf, Arc<CachedStaticAsset>>>,
+}
+
+impl StaticFileCache {
+    /// Cria um cache vazio.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Obtém o artefato do cache se o carimbo de metadados coincidir com o disco;
+    /// caso contrário, lê do disco, calcula `ETag` e pré-comprime `gzip`.
+    pub fn get_or_load(&self, path: &Path) -> io::Result<Arc<CachedStaticAsset>> {
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Link simbólico não permitido para arquivo estático.",
+            ));
+        }
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        let stamp = StaticFileStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev,
+            #[cfg(unix)]
+            ino,
+        };
+
+        if let Ok(guard) = self.entries.read() {
+            if let Some(existing) = guard.get(path) {
+                if existing.stamp == stamp {
+                    return Ok(Arc::clone(existing));
+                }
+            }
+        }
+
+        let bytes = std::fs::read(path)?;
+        let mime = mime_type_for(path);
+        let cache_control = cache_control_for(path);
+        let digest = Sha256::digest(&bytes);
+        let mut short_hex = String::with_capacity(16);
+        for byte in &digest[..8] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut short_hex, "{byte:02x}");
+        }
+        let etag = format!("\"{short_hex}\"");
+        let gzip = if is_compressible_mime(mime) && bytes.len() >= GZIP_MIN_BYTES {
+            atrium_judicial::gzip_compress_fast(&bytes)
+                .ok()
+                .filter(|compressed| compressed.len() < bytes.len())
+                .map(Bytes::from)
+        } else {
+            None
+        };
+        let asset = Arc::new(CachedStaticAsset {
+            stamp,
+            mime,
+            cache_control,
+            etag,
+            raw: Bytes::from(bytes),
+            gzip,
+        });
+        if let Ok(mut guard) = self.entries.write() {
+            // Limita cardinalidade defensivamente para evitar crescimento ilimitado.
+            if guard.len() >= 256 && !guard.contains_key(path) {
+                guard.clear();
+            }
+            guard.insert(path.to_path_buf(), Arc::clone(&asset));
+        }
+        Ok(asset)
     }
 }
 
