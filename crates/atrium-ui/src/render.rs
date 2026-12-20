@@ -22,7 +22,7 @@ use crate::state::{
     AccountTab, AdminGate, App, AuthMode, CalcMemorialState, CalcRunState, CnisImportState,
     CredentialAuditState, CredentialsState, CredentialsTab, DataSource, DiagnoseState,
     GlobalSearchState, IntegrationsTab, LoadState, ProcessesTab, PublicationFilter,
-    PublicationsTab, QrInspectState, RemoteListState, Screen, TaskViewMode, Theme,
+    PublicationsTab, QrInspectState, RemoteListState, Screen, TaskUrgency, TaskViewMode, Theme,
 };
 
 pub use crate::model::{parse_calc_form, parse_percent_hundredths, parse_reais_to_cents};
@@ -629,6 +629,9 @@ fn dashboard(app: &App) -> String {
         .next_agenda_item()
         .map(|item| format_date_br(&item.date))
         .unwrap_or_else(|| "Livre".to_string());
+    let total_tasks = app.data.tasks.len();
+    let done_tasks = total_tasks.saturating_sub(open_tasks);
+    let done_pct = (done_tasks * 100).checked_div(total_tasks).unwrap_or(0);
     let mut html = page_head(
         app,
         "Visão geral",
@@ -646,6 +649,8 @@ fn dashboard(app: &App) -> String {
         <p class=\"metric-hint\">Leitura é distinta de tratamento e de ciência judicial.</p></article>\
         <article class=\"metric-card\">{icon_tasks}<p class=\"metric-label\">Tarefas abertas</p>\
         <p class=\"metric-value\">{open_tasks}</p><p class=\"metric-hint\">{fatal} com prazo fatal declarado</p>\
+        <div class=\"v2-progress\" role=\"progressbar\" aria-label=\"Progresso das tarefas\" aria-valuenow=\"{done_pct}\" aria-valuemin=\"0\" aria-valuemax=\"100\">\
+        <span class=\"v2-progress-fill\" style=\"width:{done_pct}%\"></span></div>\
         <button type=\"button\" class=\"button button-secondary\" data-action=\"navigate\" \
          data-screen=\"tarefas\">Ver tarefas</button></article>\
         <article class=\"metric-card\">{icon_agenda}<p class=\"metric-label\">Próximo compromisso</p>\
@@ -695,7 +700,9 @@ fn dashboard(app: &App) -> String {
             "Nenhuma publicação não tratada nem prazo fatal declarado nos dados atuais.",
         ));
     } else {
-        html.push_str(&format!("<ul class=\"attention-list\">{items}</ul>"));
+        html.push_str(&format!(
+            "<ul class=\"attention-list v2-hairline-list\">{items}</ul>"
+        ));
     }
     html.push_str("</section>");
     html
@@ -970,9 +977,13 @@ fn processes(app: &App) -> String {
         html.push_str(&format!(
             "<aside class=\"detail-panel\" aria-labelledby=\"process-detail-title\">\
             <h2 id=\"process-detail-title\" tabindex=\"-1\">Detalhe do processo</h2>\
-            <dl><dt>Número</dt><dd class=\"tabular\">{number}</dd><dt>Cliente</dt><dd>{client}</dd>\
-            <dt>Parte contrária</dt><dd>{opposing}</dd><dt>Órgão</dt><dd>{court}</dd>\
-            <dt>Área</dt><dd>{area}</dd></dl>\
+            <div class=\"v2-facts-wrap\"><dl class=\"v2-facts-grid is-2col\">\
+            <div class=\"v2-fact\"><dt>Número</dt><dd class=\"tabular\">{number}</dd></div>\
+            <div class=\"v2-fact\"><dt>Cliente</dt><dd>{client}</dd></div>\
+            <div class=\"v2-fact\"><dt>Parte contrária</dt><dd>{opposing}</dd></div>\
+            <div class=\"v2-fact\"><dt>Órgão</dt><dd>{court}</dd></div>\
+            <div class=\"v2-fact\"><dt>Área</dt><dd>{area}</dd></div>\
+            </dl></div>\
             {secret_note}\
             <h3>Movimentos declarados</h3>{movements_html}</aside>",
             number = escape_html(&selected.display_number()),
@@ -1243,8 +1254,8 @@ fn publications(app: &App) -> String {
         };
         let deadline_row = match selected.declared_deadline() {
             Some(value) => format!(
-                "<dt>Prazo declarado</dt><dd>{} <span class=\"muted\">(declarado pela fonte ou por \
-                 pessoa; nunca inferido do texto)</span></dd>",
+                "<div class=\"v2-fact\"><dt>Prazo declarado</dt><dd>{} <span class=\"muted\">(declarado pela fonte ou por \
+                 pessoa; nunca inferido do texto)</span></dd></div>",
                 escape_html(&format_date_br(value))
             ),
             None => String::new(),
@@ -1253,11 +1264,14 @@ fn publications(app: &App) -> String {
             "<aside class=\"detail-panel\" aria-labelledby=\"pub-detail-title\">\
             <h2 id=\"pub-detail-title\" tabindex=\"-1\">Detalhe da publicação</h2>\
             <p>{summary}</p>\
-            <div class=\"record-badges\">{read}{treatment}{privacy}{deadline}</div>\
-            <dl><dt>Órgão</dt><dd>{court}</dd><dt>Processo</dt><dd class=\"tabular\">{process}</dd>\
-            <dt>Cliente</dt><dd>{client}</dd><dt>Disponibilizada em</dt><dd>{date}</dd>\
-            <dt>Leitura no ATRIUM</dt><dd>{read_label}</dd>\
-            <dt>Tratamento</dt><dd>{treatment_label}</dd>{deadline_row}</dl>\
+            <div class=\"record-badges v2-tag-group\">{read}{treatment}{privacy}{deadline}</div>\
+            <div class=\"v2-facts-wrap\"><dl class=\"v2-facts-grid is-2col\">\
+            <div class=\"v2-fact\"><dt>Órgão</dt><dd>{court}</dd></div>\
+            <div class=\"v2-fact\"><dt>Processo</dt><dd class=\"tabular\">{process}</dd></div>\
+            <div class=\"v2-fact\"><dt>Cliente</dt><dd>{client}</dd></div>\
+            <div class=\"v2-fact\"><dt>Disponibilizada em</dt><dd>{date}</dd></div>\
+            <div class=\"v2-fact\"><dt>Leitura no ATRIUM</dt><dd>{read_label}</dd></div>\
+            <div class=\"v2-fact\"><dt>Tratamento</dt><dd>{treatment_label}</dd></div>{deadline_row}</dl></div>\
             {privacy_note}\
             <p class=\"muted\">A data é a declarada pela fonte; nenhum prazo é inferido do texto. \
             Tratar aqui não equivale a ciência judicial.</p>\
@@ -1322,12 +1336,35 @@ fn priority_value(priority: Priority) -> &'static str {
     }
 }
 
-fn task_card(task: &crate::model::Task, mode: TaskViewMode, busy: bool) -> String {
+fn task_card(
+    task: &crate::model::Task,
+    mode: TaskViewMode,
+    busy: bool,
+    urgency: TaskUrgency,
+) -> String {
     let disabled = if busy { " disabled" } else { "" };
-    let fatal_badge = if task.fatal {
-        "<p class=\"task-badges\"><span class=\"badge is-danger\">Prazo fatal declarado</span></p>"
+    let mut tags = String::new();
+    match urgency {
+        TaskUrgency::Overdue => {
+            tags.push_str("<span class=\"badge is-danger\">Vencida</span>");
+        }
+        TaskUrgency::DueToday => {
+            tags.push_str("<span class=\"badge is-warning\">Vence hoje</span>");
+        }
+        _ => {}
+    }
+    if task.fatal {
+        tags.push_str("<span class=\"badge is-danger\">Prazo fatal declarado</span>");
+    }
+    let fatal_badge = if tags.is_empty() {
+        String::new()
     } else {
-        ""
+        format!("<div class=\"task-badges v2-tag-group\">{tags}</div>")
+    };
+    let card_urgency_cls = match urgency {
+        TaskUrgency::Overdue => " is-overdue",
+        TaskUrgency::DueToday => " is-due-today",
+        _ => "",
     };
     let toggle_button = if task.status == TaskStatus::Done {
         format!(
@@ -1389,7 +1426,7 @@ fn task_card(task: &crate::model::Task, mode: TaskViewMode, busy: bool) -> Strin
         format!("vence em {}", format_date_br(&task.due_on))
     };
     format!(
-        "<article class=\"task-card\"><h3>{title}</h3>\
+        "<article class=\"task-card{card_urgency_cls}\"><h3>{title}</h3>\
          <p class=\"record-meta\">{client} · {due} · prioridade {priority}</p>\
          {fatal}{moves}</article>",
         title = escape_html(&task.title),
@@ -1507,9 +1544,14 @@ fn tasks(app: &App) -> String {
     }
     match app.task_mode {
         TaskViewMode::List => {
-            html.push_str("<div class=\"task-list\">");
+            html.push_str("<div class=\"task-list task-list-grid\">");
             for task in &filtered {
-                html.push_str(&task_card(task, TaskViewMode::List, app.state_save_busy));
+                html.push_str(&task_card(
+                    task,
+                    TaskViewMode::List,
+                    app.state_save_busy,
+                    app.task_urgency(task),
+                ));
             }
             html.push_str("</div>");
         }
@@ -1530,7 +1572,12 @@ fn tasks(app: &App) -> String {
                     html.push_str("<p class=\"muted\">Sem tarefas nesta coluna.</p>");
                 } else {
                     for task in &column_tasks {
-                        html.push_str(&task_card(task, TaskViewMode::Kanban, app.state_save_busy));
+                        html.push_str(&task_card(
+                            task,
+                            TaskViewMode::Kanban,
+                            app.state_save_busy,
+                            app.task_urgency(task),
+                        ));
                     }
                 }
                 html.push_str("</section>");
@@ -1686,12 +1733,25 @@ fn contacts(app: &App) -> String {
                 phone = escape_html(&item.phone),
             )
         };
+        let initials: String = item
+            .name
+            .split_whitespace()
+            .filter_map(|w| w.chars().next())
+            .take(2)
+            .collect::<String>()
+            .to_uppercase();
+        let avatar_label = if initials.is_empty() {
+            "AT".to_string()
+        } else {
+            initials
+        };
         html.push_str(&format!(
-            "<li class=\"contact-card\">{icon}<div><h2>{name}</h2>\
+            "<li class=\"contact-card\"><span class=\"v2-avatar-stack\" aria-hidden=\"true\">\
+             <span class=\"v2-avatar\">{avatar}</span></span><div><h2>{name}</h2>\
              <p><span class=\"badge is-info\">{role_label}</span></p>\
              {email_link}{phone_link}\
              <p class=\"muted\">{note}</p></div></li>",
-            icon = icon("contacts"),
+            avatar = escape_html(&avatar_label),
             name = escape_html(&item.name),
             role_label = escape_html(item.role.label()),
             note = escape_html(&item.note),
@@ -2550,7 +2610,7 @@ fn auth_mode_tabs(app: &App) -> String {
         buttons.push_str(&tab(AuthMode::Setup, "Primeiro acesso"));
     }
     format!(
-        "<div class=\"segmented auth-tabs\" role=\"group\" aria-label=\"Modos de acesso\">\
+        "<div id=\"authTabs\" class=\"segmented auth-tabs\" role=\"group\" aria-label=\"Modos de acesso\">\
          {buttons}</div>"
     )
 }
@@ -3096,10 +3156,10 @@ fn step_up_modal(app: &App) -> String {
         "<div class=\"modal-backdrop\" role=\"presentation\">\
          <section id=\"step-up-modal\" class=\"card modal-dialog\" role=\"dialog\" \
          aria-modal=\"true\" aria-labelledby=\"step-up-modal-title\">\
-         <h2 id=\"step-up-modal-title\">Reautenticação (Step-up)</h2>\
+         <div class=\"v2-sheet-header\"><div><h2 id=\"step-up-modal-title\">Reautenticação (Step-up)</h2>\
          <p class=\"muted\">Confirme sua identidade via <code>POST /api/auth/step-up</code>. O \
          <code>stepUpToken</code> retornado fica apenas em memória, é redigido em diagnósticos \
-         e é limpo após o uso ou logout.</p>{error}\
+         e é limpo após o uso ou logout.</p></div></div>{error}\
          <form class=\"auth-form\" data-form=\"step-up\" novalidate>\
          <div class=\"form-grid\">\
            <div class=\"field\"><label for=\"step-up-scope\">Escopo</label>\
@@ -3116,11 +3176,11 @@ fn step_up_modal(app: &App) -> String {
              <input id=\"step-up-recovery\" name=\"recovery-code\" type=\"text\" value=\"\" \
              autocomplete=\"off\"></div>\
          </div>\
-         <div class=\"button-row\">\
-           <button type=\"submit\" id=\"step-up-submit\" class=\"button button-primary\" \
-           data-action=\"step-up-submit\"{disabled}>Confirmar identidade</button>\
+         <div class=\"button-row v2-sheet-footer\">\
            <button type=\"button\" id=\"step-up-cancel\" class=\"button button-ghost\" \
            data-action=\"close-step-up\">Cancelar</button>\
+           <button type=\"submit\" id=\"step-up-submit\" class=\"button button-primary\" \
+           data-action=\"step-up-submit\"{disabled}>Confirmar identidade</button>\
          </div></form></section></div>"
     )
 }
@@ -5061,17 +5121,26 @@ pub fn render_app(app: &App) -> String {
     } else {
         mobile_nav_raw
     };
+    let main_wide = if matches!(
+        app.screen,
+        Screen::Processos | Screen::Publicacoes | Screen::Tarefas | Screen::Contatos
+    ) {
+        " app-main-wide"
+    } else {
+        ""
+    };
     format!(
         "<div class=\"atrium-app theme-{theme}\" data-theme=\"{theme_str}\" data-density=\"{density}\">\
         <a class=\"skip-link\" href=\"#appMain\">Pular para o conteúdo principal</a>\
         <div class=\"app-shell\"{shell_inert}>{sidebar}{scrim}\
         <div class=\"shell-main\"{main_inert}>{topbar}{banners}{search_panel}\
-        <main id=\"appMain\" class=\"app-main\" tabindex=\"-1\">{content}</main>\
+        <main id=\"appMain\" class=\"app-main{main_wide}\" data-screen=\"{screen_key}\" tabindex=\"-1\">{content}</main>\
         </div></div>{mobile_nav}{step_up_modal}<div id=\"announcer\" class=\"sr-only\" \
         aria-live=\"polite\" role=\"status\"></div></div>",
         theme = app.theme.as_str(),
         theme_str = app.theme.as_str(),
         density = if app.density_basic { "basic" } else { "pro" },
+        screen_key = screen_key(app.screen),
         sidebar = sidebar(app),
         scrim = scrim,
         shell_inert = shell_inert,
