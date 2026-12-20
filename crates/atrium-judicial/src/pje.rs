@@ -3315,5 +3315,28 @@ mod test {
             unconfirmed.is_err(),
             "rota não confirmada deve continuar bloqueada em loopback"
         );
+
+        const MUTATING_QUERY_ROUTES: &[(&str, &str)] = &[(
+            "expedientes",
+            "https://pje.trt4.jus.br/pjekz/painel/usuario-externo/pendentes-manifestacao?acao=assinar",
+        )];
+        let mut portal_com_query_mutante = *portal;
+        portal_com_query_mutante.confirmed_routes = MUTATING_QUERY_ROUTES;
+        let blocked_query = fetch_pje_confirmed_route_with_target(
+            &client,
+            &portal_com_query_mutante,
+            "expedientes",
+            Some("http://127.0.0.1:9999"),
+            true,
+        );
+        let err =
+            blocked_query.expect_err("token de mutação na query em loopback deve ser bloqueado");
+        assert_eq!(err.code, "PJE-READ-ONLY-BLOCKED");
+        assert_eq!(err.blocked_reason.as_deref(), Some("blocked_mutation"));
+        assert!(
+            err.matched.iter().any(|token| token == "assinar"),
+            "deve registrar o token mutante 'assinar' em matched: {:?}",
+            err.matched
+        );
     }
 }

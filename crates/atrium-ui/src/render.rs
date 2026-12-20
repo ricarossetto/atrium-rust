@@ -1633,7 +1633,7 @@ fn agenda(app: &App) -> String {
              <p class=\"record-meta\">{time} · {kind} · {full_date}</p><p>{detail}</p></div></li>",
             day = escape_html(&day),
             month_year = escape_html(&month_year),
-            title = escape_html(&item.title),
+            title = escape_html(&item.display_title()),
             time = escape_html(if item.time.trim().is_empty() {
                 "horário não informado"
             } else {
@@ -1641,7 +1641,7 @@ fn agenda(app: &App) -> String {
             }),
             kind = escape_html(&item.kind),
             full_date = escape_html(&format_date_br(&item.date)),
-            detail = escape_html(&item.detail),
+            detail = escape_html(&item.display_detail()),
         ));
     }
     html.push_str("</ol>");
@@ -1717,25 +1717,38 @@ fn contacts(app: &App) -> String {
     }
     html.push_str("<ul class=\"contact-grid\">");
     for item in &filtered {
-        let email_link = if item.email.trim().is_empty() {
+        let display_name = item.display_name();
+        let display_email = item.display_email();
+        let display_phone = item.display_phone();
+        let display_note = item.display_note();
+        let email_link = if item.secrecy {
+            format!(
+                "<p class=\"muted\">{}</p>",
+                escape_html(crate::model::SECRET_LABEL)
+            )
+        } else if display_email.trim().is_empty() {
             "<p class=\"muted\">E-mail não informado.</p>".to_string()
         } else {
             format!(
                 "<p><a href=\"mailto:{email}\">{email}</a></p>",
-                email = escape_html(&item.email)
+                email = escape_html(&display_email)
             )
         };
-        let phone_link = if item.phone.trim().is_empty() {
+        let phone_link = if item.secrecy {
+            format!(
+                "<p class=\"muted\">{}</p>",
+                escape_html(crate::model::SECRET_LABEL)
+            )
+        } else if display_phone.trim().is_empty() {
             "<p class=\"muted\">Telefone não informado.</p>".to_string()
         } else {
             format!(
                 "<p><a href=\"tel:{phone_link}\">{phone}</a></p>",
-                phone_link = escape_html(&item.phone.replace(' ', "")),
-                phone = escape_html(&item.phone),
+                phone_link = escape_html(&display_phone.replace(' ', "")),
+                phone = escape_html(&display_phone),
             )
         };
-        let initials: String = item
-            .name
+        let initials: String = display_name
             .split_whitespace()
             .filter_map(|w| w.chars().next())
             .take(2)
@@ -1753,9 +1766,9 @@ fn contacts(app: &App) -> String {
              {email_link}{phone_link}\
              <p class=\"muted\">{note}</p></div></li>",
             avatar = escape_html(&avatar_label),
-            name = escape_html(&item.name),
+            name = escape_html(&display_name),
             role_label = escape_html(item.role.label()),
-            note = escape_html(&item.note),
+            note = escape_html(&display_note),
         ));
     }
     html.push_str("</ul>");
@@ -5946,5 +5959,180 @@ mod tests {
         assert!(app.filtered_publications().is_empty());
         app.task_query = "Cliente Direto Zeta".to_string();
         assert!(app.filtered_tasks().is_empty());
+    }
+
+    #[test]
+    fn r2_b1_sigilo_em_agenda_e_contatos_direto_e_propagado() {
+        let dto: crate::api::StateDto = serde_json::from_value(serde_json::json!({
+            "processes": [
+                {
+                    "id": "proc-ag-1",
+                    "number": "5001111-11.2025.8.21.0001",
+                    "client": "Cliente Agenda Propagado ID",
+                    "court": "TJRS",
+                    "segredoJustica": true
+                },
+                {
+                    "id": "proc-ag-2",
+                    "number": "5002222-22.2025.8.21.0001",
+                    "client": "Cliente Agenda Propagado CNJ",
+                    "court": "TJRS",
+                    "nivelSigilo": 2
+                }
+            ],
+            "agenda": [
+                {
+                    "id": "ag-direct-flag",
+                    "title": "Audiência com Cliente Direto Agenda",
+                    "date": "2026-12-21",
+                    "status": "Audiência",
+                    "client": "Cliente Direto Agenda",
+                    "segredoJustica": true
+                },
+                {
+                    "id": "ag-direct-nivel",
+                    "title": "Reunião Sigilo Nivel",
+                    "date": "2026-12-22",
+                    "status": "Reunião",
+                    "notes": "Detalhe Nivel Agenda",
+                    "nivelSigilo": 1
+                },
+                {
+                    "id": "ag-direct-domicilio",
+                    "title": "Atendimento Domicilio Agenda",
+                    "date": "2026-12-23",
+                    "status": "Atendimento",
+                    "client": "Cliente Domicilio Agenda",
+                    "domicilioMeta": { "segredoJustica": true }
+                },
+                {
+                    "id": "ag-prop-id",
+                    "title": "Despacho Processo ID",
+                    "date": "2026-12-24",
+                    "status": "Compromisso",
+                    "processId": "proc-ag-1",
+                    "client": "Cliente Agenda Propagado ID"
+                },
+                {
+                    "id": "ag-prop-cnj",
+                    "title": "Sustentação Processo CNJ",
+                    "date": "2026-12-25",
+                    "status": "Sustentação",
+                    "process": "50022222220258210001",
+                    "client": "Cliente Agenda Propagado CNJ"
+                }
+            ],
+            "contacts": [
+                {
+                    "id": "ct-direct-flag",
+                    "name": "Contato Sigiloso Direto",
+                    "email": "sigilo.direto@example.test",
+                    "phone": "(51) 98888-1111",
+                    "type": "cliente",
+                    "notes": "Nota Confidencial Direta",
+                    "segredoJustica": true
+                },
+                {
+                    "id": "ct-direct-nivel",
+                    "name": "Contato Nivel Sigilo",
+                    "email": "sigilo.nivel@example.test",
+                    "phone": "(51) 98888-2222",
+                    "type": "testemunha",
+                    "nivelSigilo": "3"
+                },
+                {
+                    "id": "ct-prop-cnj",
+                    "name": "Contato Propagado CNJ",
+                    "email": "sigilo.cnj@example.test",
+                    "phone": "(51) 98888-3333",
+                    "type": "cliente",
+                    "relatedProcessNumbers": ["5001111-11.2025.8.21.0001"]
+                }
+            ]
+        }))
+        .expect("StateDto");
+
+        let mut app = App {
+            data: dto.to_view_data(),
+            ..App::default()
+        };
+
+        assert!(app.data.agenda.iter().all(|a| a.secrecy));
+        assert!(app.data.contacts.iter().all(|c| c.secrecy));
+
+        let forbidden_agenda = [
+            "Cliente Direto Agenda",
+            "Detalhe Nivel Agenda",
+            "Cliente Domicilio Agenda",
+            "Cliente Agenda Propagado ID",
+            "Cliente Agenda Propagado CNJ",
+            "Audiência com Cliente Direto Agenda",
+            "Reunião Sigilo Nivel",
+            "Atendimento Domicilio Agenda",
+            "Despacho Processo ID",
+            "Sustentação Processo CNJ",
+        ];
+        for screen in [Screen::Dashboard, Screen::Agenda] {
+            app.navigate(screen);
+            let html = render_app(&app);
+            for secret in &forbidden_agenda {
+                assert!(
+                    !html.contains(secret),
+                    "dado sigiloso de agenda '{secret}' vazou na tela {screen:?}"
+                );
+            }
+            if screen == Screen::Agenda {
+                assert!(html.contains(crate::model::SECRET_LABEL));
+            }
+        }
+
+        let forbidden_contacts = [
+            "Contato Sigiloso Direto",
+            "sigilo.direto@example.test",
+            "98888-1111",
+            "Nota Confidencial Direta",
+            "Contato Nivel Sigilo",
+            "sigilo.nivel@example.test",
+            "98888-2222",
+            "Contato Propagado CNJ",
+            "sigilo.cnj@example.test",
+            "98888-3333",
+        ];
+        app.navigate(Screen::Contatos);
+        let contacts_html = render_app(&app);
+        for secret in &forbidden_contacts {
+            assert!(
+                !contacts_html.contains(secret),
+                "dado sigiloso de contato '{secret}' vazou na tela Contatos"
+            );
+        }
+        assert!(contacts_html.contains(crate::model::SECRET_LABEL));
+
+        // Busca client-side nunca casa texto real sob sigilo.
+        for q in [
+            "Cliente Direto Agenda",
+            "Detalhe Nivel Agenda",
+            "Cliente Agenda Propagado ID",
+            "Cliente Agenda Propagado CNJ",
+        ] {
+            app.agenda_query = q.to_string();
+            assert!(
+                app.filtered_agenda().is_empty(),
+                "filtered_agenda não deve casar '{q}'"
+            );
+        }
+        for q in [
+            "Contato Sigiloso Direto",
+            "sigilo.direto@example.test",
+            "98888-1111",
+            "Contato Nivel Sigilo",
+            "sigilo.cnj@example.test",
+        ] {
+            app.contact_query = q.to_string();
+            assert!(
+                app.filtered_contacts().is_empty(),
+                "filtered_contacts não deve casar '{q}'"
+            );
+        }
     }
 }

@@ -397,6 +397,50 @@ fn contrato_b2_sigilo_oficial_e_propagacao_em_html_e_busca() {
                 "process": "5002000-22.2025.8.21.0001",
                 "client": "Sigilo Nivel Numerico"
             }
+        ],
+        "agenda": [
+            {
+                "id": "ag-direct-segredo",
+                "title": "Audiência Secreta Direta",
+                "date": "2026-12-20",
+                "status": "Audiência",
+                "client": "Sigilo Agenda Direto",
+                "segredoJustica": true
+            },
+            {
+                "id": "ag-from-proc-id",
+                "title": "Reunião Processo ID",
+                "date": "2026-12-21",
+                "status": "Reunião",
+                "processId": "p-segredo",
+                "client": "Sigilo Nome Processo Um"
+            },
+            {
+                "id": "ag-from-proc-cnj",
+                "title": "Atendimento Processo CNJ",
+                "date": "2026-12-22",
+                "status": "Atendimento",
+                "process": "50020002220258210001",
+                "client": "Sigilo Nivel Numerico"
+            }
+        ],
+        "contacts": [
+            {
+                "id": "ct-direct-segredo",
+                "name": "Contato Sigilo Direto QA",
+                "email": "contato.sigilo@example.test",
+                "phone": "(51) 97777-0001",
+                "type": "cliente",
+                "segredoJustica": true
+            },
+            {
+                "id": "ct-from-proc-cnj",
+                "name": "Contato Sigilo Propagado QA",
+                "email": "contato.prop@example.test",
+                "phone": "(51) 97777-0002",
+                "type": "cliente",
+                "relatedProcessNumbers": ["5001000-11.2025.8.21.0001"]
+            }
         ]
     }))
     .expect("StateDto");
@@ -409,6 +453,8 @@ fn contrato_b2_sigilo_oficial_e_propagacao_em_html_e_busca() {
     assert!(app.data.processes.iter().all(|p| p.secrecy));
     assert!(app.data.publications.iter().all(|p| p.secrecy));
     assert!(app.data.tasks.iter().all(|t| t.secrecy));
+    assert!(app.data.agenda.iter().all(|a| a.secrecy));
+    assert!(app.data.contacts.iter().all(|c| c.secrecy));
 
     let forbidden = [
         "Sigilo Nome Processo Um",
@@ -420,9 +466,24 @@ fn contrato_b2_sigilo_oficial_e_propagacao_em_html_e_busca() {
         "Sigilo Domicilio Meta",
         "Adverso Domicilio Meta",
         "Sigilo Publicacao Domicilio",
+        "Sigilo Agenda Direto",
+        "Audiência Secreta Direta",
+        "Contato Sigilo Direto QA",
+        "contato.sigilo@example.test",
+        "97777-0001",
+        "Contato Sigilo Propagado QA",
+        "contato.prop@example.test",
+        "97777-0002",
     ];
 
-    for screen in [Screen::Processos, Screen::Publicacoes, Screen::Tarefas] {
+    for screen in [
+        Screen::Dashboard,
+        Screen::Processos,
+        Screen::Publicacoes,
+        Screen::Tarefas,
+        Screen::Agenda,
+        Screen::Contatos,
+    ] {
         app.navigate(screen);
         let html = render_app(&app);
         for secret_name in &forbidden {
@@ -439,4 +500,8 @@ fn contrato_b2_sigilo_oficial_e_propagacao_em_html_e_busca() {
     assert!(app.filtered_publications().is_empty());
     app.task_query = "Sigilo Nivel Numerico".to_string();
     assert!(app.filtered_tasks().is_empty());
+    app.agenda_query = "Sigilo Agenda Direto".to_string();
+    assert!(app.filtered_agenda().is_empty());
+    app.contact_query = "contato.sigilo@example.test".to_string();
+    assert!(app.filtered_contacts().is_empty());
 }

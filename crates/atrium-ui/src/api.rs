@@ -1566,8 +1566,11 @@ where
 
 fn nivel_sigilo_is_positive(value: Option<&Value>) -> bool {
     match value {
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v > 0.0),
-        Some(Value::String(s)) => s.trim().parse::<f64>().is_ok_and(|v| v > 0.0),
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v.is_finite() && v > 0.0),
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<f64>()
+            .is_ok_and(|v| v.is_finite() && v > 0.0),
         _ => false,
     }
 }
@@ -2023,8 +2026,21 @@ pub struct AgendaDto {
     pub notes: String,
     #[serde(default, deserialize_with = "de_string")]
     pub client: String,
-    #[serde(default, deserialize_with = "de_string")]
+    #[serde(
+        default,
+        alias = "processNumber",
+        alias = "numeroProcesso",
+        deserialize_with = "de_string"
+    )]
     pub process: String,
+    #[serde(default, alias = "process_id", deserialize_with = "de_string")]
+    pub process_id: String,
+    #[serde(default, deserialize_with = "de_bool")]
+    pub secrecy: bool,
+    #[serde(default, deserialize_with = "de_bool")]
+    pub restricted: bool,
+    #[serde(flatten)]
+    pub secrecy_flags: SecrecyFlagsDto,
 }
 
 impl AgendaDto {
@@ -2065,6 +2081,7 @@ impl AgendaDto {
             time,
             kind,
             detail,
+            secrecy: self.secrecy || self.restricted || self.secrecy_flags.is_secret(),
         }
     }
 }
@@ -2093,6 +2110,12 @@ pub struct ContactDto {
     pub related_process_numbers: Vec<String>,
     #[serde(default, alias = "notes", deserialize_with = "de_string")]
     pub note: String,
+    #[serde(default, deserialize_with = "de_bool")]
+    pub secrecy: bool,
+    #[serde(default, deserialize_with = "de_bool")]
+    pub restricted: bool,
+    #[serde(flatten)]
+    pub secrecy_flags: SecrecyFlagsDto,
 }
 
 impl ContactDto {
@@ -2114,6 +2137,7 @@ impl ContactDto {
             email: self.email.trim().to_string(),
             phone: self.phone.trim().to_string(),
             note: first_non_empty([self.note.as_str(), related.as_str()]),
+            secrecy: self.secrecy || self.restricted || self.secrecy_flags.is_secret(),
         }
     }
 }
@@ -2306,22 +2330,48 @@ impl StateDto {
                 view
             })
             .collect();
+        let agenda = self
+            .agenda
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let mut view = item.to_view(index);
+                if !view.secrecy {
+                    let by_id = !item.process_id.trim().is_empty()
+                        && secret_process_ids.contains(item.process_id.trim());
+                    let by_number = normalize_process_key(&item.process)
+                        .is_some_and(|key| secret_process_numbers.contains(&key));
+                    if by_id || by_number {
+                        view.secrecy = true;
+                    }
+                }
+                view
+            })
+            .collect();
+        let contacts = self
+            .contacts
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let mut view = item.to_view(index);
+                if !view.secrecy {
+                    let by_number = item.related_process_numbers.iter().any(|num| {
+                        normalize_process_key(num)
+                            .is_some_and(|key| secret_process_numbers.contains(&key))
+                    });
+                    if by_number {
+                        view.secrecy = true;
+                    }
+                }
+                view
+            })
+            .collect();
         DemoData {
             processes,
             publications,
             tasks,
-            agenda: self
-                .agenda
-                .iter()
-                .enumerate()
-                .map(|(index, item)| item.to_view(index))
-                .collect(),
-            contacts: self
-                .contacts
-                .iter()
-                .enumerate()
-                .map(|(index, item)| item.to_view(index))
-                .collect(),
+            agenda,
+            contacts,
             sources: self
                 .sources
                 .iter()
@@ -8133,15 +8183,50 @@ mod tests {
                 t.to_view(idx).secrecy,
                 "TaskDto caso {idx} deve ser sigiloso"
             );
+            let a: AgendaDto = serde_json::from_value(payload.clone()).expect("AgendaDto");
+            assert!(
+                a.to_view(idx).secrecy,
+                "AgendaDto caso {idx} deve ser sigiloso"
+            );
+            let c: ContactDto = serde_json::from_value(payload.clone()).expect("ContactDto");
+            assert!(
+                c.to_view(idx).secrecy,
+                "ContactDto caso {idx} deve ser sigiloso"
+            );
         }
 
-        // Valores neutros / zero não ativam sigilo.
-        let non_secret = serde_json::json!({
-            "segredoJustica": false,
-            "nivelSigilo": 0,
-            "domicilioMeta": {"segredoJustica": false, "nivelSigilo": "0"}
-        });
-        let p: ProcessDto = serde_json::from_value(non_secret).expect("ProcessDto");
-        assert!(!p.to_view(0).secrecy);
+        // Valores neutros, zero, negativos, inválidos ou não-finitos não ativam sigilo.
+        let non_secret_cases = [
+            serde_json::json!({
+                "segredoJustica": false,
+                "nivelSigilo": 0,
+                "domicilioMeta": {"segredoJustica": false, "nivelSigilo": "0"}
+            }),
+            serde_json::json!({"nivelSigilo": -1}),
+            serde_json::json!({"nivelSigilo": "-1"}),
+            serde_json::json!({"nivelSigilo": "abc"}),
+            serde_json::json!({"nivelSigilo": "Infinity"}),
+            serde_json::json!({"nivelSigilo": "NaN"}),
+            serde_json::json!({"domicilioMeta": {"nivelSigilo": "-2"}}),
+            serde_json::json!({"domicilioMeta": {"nivelSigilo": "Infinity"}}),
+            serde_json::json!({"domicilioMeta": {"nivelSigilo": "NaN"}}),
+        ];
+        for (idx, payload) in non_secret_cases.iter().enumerate() {
+            let p: ProcessDto = serde_json::from_value(payload.clone()).expect("ProcessDto");
+            assert!(
+                !p.to_view(idx).secrecy,
+                "ProcessDto caso negativo {idx} não deve ativar sigilo"
+            );
+            let a: AgendaDto = serde_json::from_value(payload.clone()).expect("AgendaDto");
+            assert!(
+                !a.to_view(idx).secrecy,
+                "AgendaDto caso negativo {idx} não deve ativar sigilo"
+            );
+            let c: ContactDto = serde_json::from_value(payload.clone()).expect("ContactDto");
+            assert!(
+                !c.to_view(idx).secrecy,
+                "ContactDto caso negativo {idx} não deve ativar sigilo"
+            );
+        }
     }
 }

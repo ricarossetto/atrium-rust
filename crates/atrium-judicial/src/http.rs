@@ -712,11 +712,23 @@ pub fn parse_url(entrada: &str) -> Option<UrlParts> {
     })
 }
 
+fn has_url_scheme(value: &str) -> bool {
+    let Some((scheme, _)) = value.split_once("://") else {
+        return false;
+    };
+    let mut chars = scheme.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
 /// Resolve `relativa` contra `base` conforme RFC 3986 §5.2.2 (suficiente para
 /// ações de formulário e links relativos de portais), removendo `#fragment` e
 /// normalizando segmentos `.` e `..`.
 pub fn resolve_url(base: &str, relativa: &str) -> Option<String> {
-    if relativa.contains("://") {
+    if has_url_scheme(relativa) {
         let sem_fragmento = relativa
             .split_once('#')
             .map_or(relativa, |(antes, _)| antes);
@@ -2449,6 +2461,19 @@ mod test {
         assert_eq!(
             resolve_url(base, "/painel?tab=2#secao").as_deref(),
             Some("https://host.jus.br/painel?tab=2")
+        );
+        // Relativa contendo "://" na query ou no fragmento continua relativa (OBS-1).
+        assert_eq!(
+            resolve_url(base, "/login?next=https://host.jus.br/painel").as_deref(),
+            Some("https://host.jus.br/login?next=https://host.jus.br/painel")
+        );
+        assert_eq!(
+            resolve_url(
+                base,
+                "?next=https://host.jus.br/painel#https://outro.jus.br"
+            )
+            .as_deref(),
+            Some("https://host.jus.br/dir/login?next=https://host.jus.br/painel")
         );
     }
 }

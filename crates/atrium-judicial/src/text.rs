@@ -91,10 +91,12 @@ pub fn normalize_identity_text(valor: &str) -> String {
     resultado.trim().to_string()
 }
 
-/// Versão de `valor` apenas com minúsculas e sem acentos, caractere a
-/// caractere (1:1), útil para buscar marcadores em português sem depender
-/// de expressões regulares. Os índices coincidem com os do original em
-/// quantidade de caracteres.
+/// Versão de `valor` em minúsculas Unicode e sem acentos latinos comuns, útil
+/// para buscar marcadores em português sem depender de expressões regulares.
+/// Note que `char::to_lowercase()` pode expandir determinados caracteres
+/// Unicode (ex.: `'İ'` → `'i'` + `'\u{307}'`), portanto o comprimento em
+/// `char`s pode diferir do original; não use índices do retorno para fatiar
+/// `valor` diretamente.
 pub fn folded_chars(valor: &str) -> Vec<char> {
     let mut resultado = Vec::with_capacity(valor.chars().count());
     for c in valor.chars() {

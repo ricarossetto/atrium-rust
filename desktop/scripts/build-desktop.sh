@@ -43,13 +43,18 @@ elif [[ "$(uname -s 2>/dev/null || echo unknown)" == "Darwin" ]]; then
   fi
 fi
 
+if [[ "${WITH_UI}" -eq 0 && ! -f "${DESKTOP_DIR}/ui-dist/index.html" ]]; then
+  echo "ERRO: ${DESKTOP_DIR}/ui-dist/index.html ausente com --skip-ui; remova --skip-ui ou execute desktop/scripts/build-ui.sh antes." >&2
+  exit 1
+fi
+
 bash "${SCRIPT_DIR}/build-server.sh"
 if [[ "${WITH_UI}" -eq 1 ]]; then
   bash "${SCRIPT_DIR}/build-ui.sh"
-  if [[ ! -f "${DESKTOP_DIR}/ui-dist/index.html" ]]; then
-    echo "ERRO: ${DESKTOP_DIR}/ui-dist/index.html ausente após build-ui.sh; o empacotamento release exige ui-dist." >&2
-    exit 1
-  fi
+fi
+if [[ ! -f "${DESKTOP_DIR}/ui-dist/index.html" ]]; then
+  echo "ERRO: ${DESKTOP_DIR}/ui-dist/index.html ausente após build-ui.sh; o empacotamento release exige ui-dist." >&2
+  exit 1
 fi
 
 echo "== cargo build --release --locked (desktop/src-tauri) =="
