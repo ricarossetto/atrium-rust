@@ -234,7 +234,27 @@ async fn regressao_audit2_b01_mascara_sigilo_em_search_communications_e_document
             "name": "DocEstadoSigiloHttpUnico.pdf",
             "processId": "proc-sigilo-http",
             "process": cnj_sigilo
-        }]
+        }],
+        "contacts": [
+            {
+                "id": "contact-sigilo-bool",
+                "name": "ContatoSigiloBoolUnico",
+                "email": "sigilo.bool@example.test",
+                "phone": "51999991111",
+                "cpf": "111.222.333-44",
+                "notes": "NotaContatoSigiloBoolUnica",
+                "segredoJustica": true
+            },
+            {
+                "id": "contact-sigilo-nivel",
+                "name": "ContatoSigiloNivelUnico",
+                "email": "sigilo.nivel@example.test",
+                "phone": "51999992222",
+                "cnpj": "12.345.678/0001-99",
+                "notes": "NotaContatoSigiloNivelUnica",
+                "nivelSigilo": 1
+            }
+        ]
     });
     let saved = save_state(&router, &admin, state, None).await;
     assert_eq!(saved.status, StatusCode::OK, "save_state: {}", saved.text());
@@ -284,6 +304,16 @@ async fn regressao_audit2_b01_mascara_sigilo_em_search_communications_e_document
         "DocEstadoSigiloHttpUnico",
         "PeticaoStoreSigiloHttpUnica",
         "ResumoCommSigiloHttpUnico",
+        "ContatoSigiloBoolUnico",
+        "sigilo.bool@example.test",
+        "51999991111",
+        "111.222.333-44",
+        "NotaContatoSigiloBoolUnica",
+        "ContatoSigiloNivelUnico",
+        "sigilo.nivel@example.test",
+        "51999992222",
+        "12.345.678/0001-99",
+        "NotaContatoSigiloNivelUnica",
     ] {
         let resp = get(
             &router,
@@ -954,4 +984,247 @@ fn regressao_audit2_s03_reference_repository_sobrescreve_arquivo_atomico() {
     assert_ne!(first.revision, second.revision);
     let loaded = repo.load().expect("load").expect("some");
     assert_eq!(loaded.revision, second.revision);
+}
+
+#[tokio::test]
+async fn regressao_audit2_r2_b2_mfa_disable_revoga_trusted_device_em_conta_legada_caixa_mista() {
+    let (_temp, data_dir, clock, router) = build_clock_env();
+    // Cria conta inicial "admin.teste" para que security.json e sessions.enc.json
+    // registrem trusted_device com "admin.teste".
+    let begin = post_json(
+        &router,
+        "/api/auth/setup",
+        None,
+        None,
+        &json!({
+            "username": "admin.teste",
+            "displayName": "Admin Legado",
+            "email": "admin.teste@example.test",
+            "password": PASSWORD,
+        }),
+    )
+    .await;
+    assert_eq!(
+        begin.status,
+        StatusCode::OK,
+        "setup begin: {}",
+        begin.text()
+    );
+    let setup_token = begin.json()["setupToken"]
+        .as_str()
+        .expect("setupToken")
+        .to_string();
+    let complete = post_json(
+        &router,
+        "/api/auth/setup/verify",
+        None,
+        None,
+        &json!({ "setupToken": setup_token, "skipMfa": true }),
+    )
+    .await;
+    assert_eq!(
+        complete.status,
+        StatusCode::OK,
+        "setup complete: {}",
+        complete.text()
+    );
+    let admin = Session {
+        cookie: complete.session_cookie(),
+        csrf: complete.json()["csrfToken"]
+            .as_str()
+            .expect("csrf")
+            .to_string(),
+    };
+
+    // Ativa MFA na conta original.
+    let enroll = post_json(
+        &router,
+        "/api/auth/mfa/enroll",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({}),
+    )
+    .await
+    .json();
+    let secret = enroll["manualSecret"].as_str().expect("secret").to_string();
+    let enroll_token = enroll["enrollToken"]
+        .as_str()
+        .expect("enrollToken")
+        .to_string();
+    let code1 = generate_totp(&secret, totp_counter_at(clock.now_unix_ms())).expect("totp");
+    assert_eq!(
+        post_json(
+            &router,
+            "/api/auth/mfa/verify",
+            Some(&admin.cookie),
+            Some(&admin.csrf),
+            &json!({ "enrollToken": enroll_token, "code": code1 }),
+        )
+        .await
+        .status,
+        StatusCode::OK
+    );
+
+    // Faz login com trustBrowser: true gerando trusted_device com username "admin.teste".
+    clock.advance_secs(30);
+    let code2 = generate_totp(&secret, totp_counter_at(clock.now_unix_ms())).expect("totp");
+    let ua = "AtriumLegacyCaseUA/1.0";
+    let login = send(
+        &router,
+        "POST",
+        "/api/auth/login",
+        &hdrs(&[("user-agent", ua), ("content-type", "application/json")]),
+        serde_json::to_vec(&json!({
+            "username": "admin.teste",
+            "password": PASSWORD,
+            "code": code2,
+            "trustBrowser": true,
+        }))
+        .expect("json"),
+    )
+    .await;
+    assert_eq!(login.status, StatusCode::OK, "login: {}", login.text());
+    let trusted_prefix = format!("{TRUSTED_DEVICE_COOKIE_NAME}=");
+    let trusted_cookie = login
+        .set_cookies()
+        .into_iter()
+        .find_map(|hdr| {
+            let first = hdr.split(';').next()?.trim().to_string();
+            first.starts_with(&trusted_prefix).then_some(first)
+        })
+        .expect("cookie trusted device emitido");
+
+    // Simula security.json legado com divergência de caixa:
+    // users[].username = "Admin.Teste" e trustedDevices[].username = "admin.teste".
+    let security_path = data_dir.join("security.json");
+    let raw = fs::read_to_string(&security_path).expect("read security.json");
+    let mut parsed: serde_json::Value = serde_json::from_str(&raw).expect("parse security.json");
+    parsed["username"] = json!("Admin.Teste");
+    let mut patched_users = 0usize;
+    if let Some(users) = parsed
+        .get_mut("users")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for user in users {
+            if user.get("username").and_then(serde_json::Value::as_str) == Some("admin.teste") {
+                user["username"] = json!("Admin.Teste");
+                patched_users += 1;
+            }
+        }
+    }
+    assert_eq!(patched_users, 1, "esperava 1 usuário legado para patch");
+    let device_count = parsed
+        .get("trustedDevices")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter(|d| {
+                    d.get("username").and_then(serde_json::Value::as_str) == Some("admin.teste")
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(
+        device_count, 1,
+        "esperava 1 trusted device com username em minúsculas"
+    );
+    fs::write(
+        &security_path,
+        serde_json::to_string_pretty(&parsed).expect("serialize security.json"),
+    )
+    .expect("write security.json");
+
+    // Reconstrói router com o mesmo clock lendo o security.json legado.
+    let static_dir = data_dir.parent().expect("parent").join("ui");
+    let config = test_config(&data_dir, &static_dir);
+    let key = config.encryption_key().expect("key");
+    let auth_key = config.encryption_key().expect("auth_key");
+    let repo = StorageStateRepository::new(
+        &data_dir,
+        key,
+        config.version.clone(),
+        atrium_storage::StorageLimits::default(),
+    )
+    .expect("repo");
+    let session_secret = config
+        .session_secret_bytes()
+        .map(<[u8]>::to_vec)
+        .unwrap_or_else(|| vec![0x77; 48]);
+    let auth =
+        SecurityAuthService::new(&data_dir, auth_key, session_secret, clock.clone()).expect("auth");
+    let router2 = build_router_with_ports(
+        config,
+        Arc::new(repo),
+        Arc::new(auth),
+        Arc::new(CoreStateValidator),
+        clock.clone(),
+    );
+
+    // Antes do mfa/disable, o trusted device legado autentica normalmente.
+    let pre_status = send(
+        &router2,
+        "GET",
+        "/api/auth/status",
+        &hdrs(&[("cookie", trusted_cookie.as_str()), ("user-agent", ua)]),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(pre_status.json()["authenticated"], true);
+
+    // Faz login interativo e desativa MFA.
+    clock.advance_secs(30);
+    let code3 = generate_totp(&secret, totp_counter_at(clock.now_unix_ms())).expect("totp");
+    let login2 = post_json(
+        &router2,
+        "/api/auth/login",
+        None,
+        None,
+        &json!({
+            "username": "admin.teste",
+            "password": PASSWORD,
+            "code": code3,
+        }),
+    )
+    .await;
+    assert_eq!(login2.status, StatusCode::OK, "login2: {}", login2.text());
+    let session2 = Session {
+        cookie: login2.session_cookie(),
+        csrf: login2.json()["csrfToken"]
+            .as_str()
+            .expect("csrf")
+            .to_string(),
+    };
+
+    clock.advance_secs(30);
+    let code4 = generate_totp(&secret, totp_counter_at(clock.now_unix_ms())).expect("totp");
+    let disable = post_json(
+        &router2,
+        "/api/auth/mfa/disable",
+        Some(&session2.cookie),
+        Some(&session2.csrf),
+        &json!({ "password": PASSWORD, "code": code4 }),
+    )
+    .await;
+    assert_eq!(
+        disable.status,
+        StatusCode::OK,
+        "mfa_disable em conta legada falhou: {}",
+        disable.text()
+    );
+
+    // Dispositivo confiável com caixa divergente ("admin.teste" vs "Admin.Teste") foi revogado!
+    let post_status = send(
+        &router2,
+        "GET",
+        "/api/auth/status",
+        &hdrs(&[("cookie", trusted_cookie.as_str()), ("user-agent", ua)]),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(
+        post_status.json()["authenticated"],
+        false,
+        "trusted device legado não pode auto-autenticar após mfa/disable: {}",
+        post_status.text()
+    );
 }

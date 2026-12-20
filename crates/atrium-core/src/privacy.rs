@@ -352,7 +352,7 @@ pub fn can_access_process(
 /// Bloqueio por processo oculto vinculado: se o processo existe e está
 /// suprimido da captura, pertence a outro workspace ou é particular de outro
 /// dono, o registro dependente fica inacessível.
-fn blocked_by_hidden_process(user: &UserAccess, process: Option<&Processo>) -> bool {
+pub(crate) fn blocked_by_hidden_process(user: &UserAccess, process: Option<&Processo>) -> bool {
     let Some(p) = process else {
         return false;
     };

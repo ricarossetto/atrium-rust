@@ -903,7 +903,7 @@ fn run_calculation(kind: &str, payload: Value) -> Result<Value, ApiError> {
             serde_json::to_value(result).map_err(|_| ApiError::internal())
         }
         _ => Err(ApiError::bad_request(
-            "Tipo de cálculo inválido. Use cnis, previdenciario, tempo_contribuicao, civel ou trabalhista.",
+            "Tipo de cálculo inválido. Use cnis, previdenciario, tempo_contribuicao, civel, trabalhista ou lc142.",
         )
         .with_code("INVALID_CALCULATION_KIND")),
     }

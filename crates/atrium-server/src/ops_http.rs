@@ -1067,7 +1067,7 @@ pub(crate) async fn global_search(
                     title_keys: &["name", "company"],
                     subtitle_keys: &["email", "phone", "document"],
                     extra_fields: &["cpf", "cnpj", "notes", "role", "city"],
-                    mask_secret: false,
+                    mask_secret: true,
                 },
                 SearchSpec {
                     collection: "tasks",

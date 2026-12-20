@@ -886,13 +886,17 @@ impl SecurityAuthService {
         let removed_hashes: Vec<String> = state
             .trusted_devices
             .iter()
-            .filter(|device| device.workspace_id == workspace_id && device.username == username)
+            .filter(|device| {
+                device.workspace_id == workspace_id
+                    && device.username.trim().eq_ignore_ascii_case(username.trim())
+            })
             .map(|device| device.token_hash.clone())
             .collect();
         let before = state.trusted_devices.len();
-        state
-            .trusted_devices
-            .retain(|device| !(device.workspace_id == workspace_id && device.username == username));
+        state.trusted_devices.retain(|device| {
+            !(device.workspace_id == workspace_id
+                && device.username.trim().eq_ignore_ascii_case(username.trim()))
+        });
         for hash in removed_hashes {
             trusted_sessions.remove(&hash);
         }

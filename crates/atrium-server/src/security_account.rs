@@ -670,7 +670,13 @@ pub(super) fn set_session_mfa_verified(
         .map(|(key, mut session)| {
             let matches = match target_key {
                 Some(expected) => key == expected,
-                None => session.workspace_id == workspace_id && session.username == username,
+                None => {
+                    session.workspace_id == workspace_id
+                        && session
+                            .username
+                            .trim()
+                            .eq_ignore_ascii_case(username.trim())
+                }
             };
             if matches {
                 session.mfa_verified = mfa_verified;
@@ -956,6 +962,37 @@ mod tests {
         assert!(
             !sec_path.exists(),
             "security.json recém-criado deve ser removido quando sessions.enc.json falha"
+        );
+    }
+
+    #[test]
+    fn set_session_mfa_verified_compara_username_case_insensitive() {
+        let now_ms = 1_780_000_000_000u64;
+        let mut store = SessionStore::new();
+        let _created = store
+            .create(
+                atrium_security::NewSession {
+                    user_id: "u-1".to_string(),
+                    username: "admin.teste".to_string(),
+                    role: "master_admin".to_string(),
+                    office_role_id: "office_principal".to_string(),
+                    workspace_id: "ws-default".to_string(),
+                    permissions: Vec::new(),
+                    is_principal: true,
+                    team_ids: Vec::new(),
+                    mfa_verified: true,
+                    trusted_device: false,
+                },
+                now_ms,
+            )
+            .expect("create session");
+        let updated =
+            set_session_mfa_verified(&store, None, "ws-default", "Admin.Teste", false, now_ms);
+        let snapshot = updated.snapshot();
+        assert_eq!(snapshot.len(), 1);
+        assert!(
+            !snapshot[0].1.mfa_verified,
+            "mfa_verified deve ser atualizado mesmo com divergência de caixa no username"
         );
     }
 }

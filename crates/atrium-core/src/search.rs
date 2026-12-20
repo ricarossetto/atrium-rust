@@ -17,8 +17,8 @@
 
 use crate::cnj::clean_cnj;
 use crate::privacy::{
-    can_access_agenda, can_access_contact, can_access_financial_entry, can_access_process,
-    can_access_publication, can_access_task, extra_is_secret, is_private_scope,
+    blocked_by_hidden_process, can_access_agenda, can_access_contact, can_access_financial_entry,
+    can_access_process, can_access_publication, can_access_task, extra_is_secret, is_private_scope,
     mask_process_secret, mask_secret_value, owner_matches, process_for_record, process_is_secret,
     publication_is_secret, SEGREDO_PLACEHOLDER,
 };
@@ -732,17 +732,14 @@ fn can_access_document_value(
         process_number,
     );
     for process in [explicit_process, linked_process].into_iter().flatten() {
-        if is_private_scope(
-            process.scope.as_deref(),
-            process.private_owner_user_id.as_deref(),
-            process.owner_user_id.as_deref(),
-        ) && !(owner_matches(process.private_owner_user_id.as_deref(), user)
-            || owner_matches(process.owner_user_id.as_deref(), user))
-        {
+        if blocked_by_hidden_process(user, Some(process)) {
             return false;
         }
     }
     if let Some(contact) = explicit_contact {
+        if contact.capture_suppressed {
+            return false;
+        }
         if is_private_scope(
             contact.scope.as_deref(),
             contact.private_owner_user_id.as_deref(),
@@ -798,6 +795,21 @@ fn can_access_lead_value(options: &SearchOptions<'_>, lead: &Value, state: &AppS
             .unwrap_or("");
         let process =
             process_for_record(&state.processes, obj_str(lead, "processId"), process_number);
+        if let Some(contact_id) =
+            obj_str(lead, "contactId").or_else(|| obj_str(lead, "clientContactId"))
+        {
+            if let Some(contact) = state.contacts.iter().find(|c| c.id.trim() == contact_id) {
+                if contact.capture_suppressed
+                    || is_private_scope(
+                        contact.scope.as_deref(),
+                        contact.private_owner_user_id.as_deref(),
+                        contact.owner_user_id.as_deref(),
+                    )
+                {
+                    return false;
+                }
+            }
+        }
         return process
             .map(|p| {
                 !p.capture_suppressed
@@ -819,15 +831,25 @@ fn can_access_lead_value(options: &SearchOptions<'_>, lead: &Value, state: &AppS
         .or_else(|| obj_str(lead, "processNumber"))
         .unwrap_or("");
     let process = process_for_record(&state.processes, obj_str(lead, "processId"), process_number);
-    if let Some(p) = process {
-        if is_private_scope(
-            p.scope.as_deref(),
-            p.private_owner_user_id.as_deref(),
-            p.owner_user_id.as_deref(),
-        ) && !(owner_matches(p.private_owner_user_id.as_deref(), user)
-            || owner_matches(p.owner_user_id.as_deref(), user))
-        {
-            return false;
+    if blocked_by_hidden_process(user, process) {
+        return false;
+    }
+    if let Some(contact_id) =
+        obj_str(lead, "contactId").or_else(|| obj_str(lead, "clientContactId"))
+    {
+        if let Some(contact) = state.contacts.iter().find(|c| c.id.trim() == contact_id) {
+            if contact.capture_suppressed {
+                return false;
+            }
+            if is_private_scope(
+                contact.scope.as_deref(),
+                contact.private_owner_user_id.as_deref(),
+                contact.owner_user_id.as_deref(),
+            ) && !(owner_matches(contact.private_owner_user_id.as_deref(), user)
+                || owner_matches(contact.owner_user_id.as_deref(), user))
+            {
+                return false;
+            }
         }
     }
     if owned_private {
@@ -1144,7 +1166,15 @@ pub fn build_search_entries(state: &AppState, options: &SearchOptions<'_>) -> Ve
                 } else {
                     id.clone()
                 };
-                let secret = value_is_secret(lead);
+                let process_number = obj_str(lead, "process")
+                    .or_else(|| obj_str(lead, "processNumber"))
+                    .unwrap_or("");
+                let process = process_for_record(
+                    &state.processes,
+                    obj_str(lead, "processId"),
+                    process_number,
+                );
+                let secret = value_is_secret(lead) || process.is_some_and(process_is_secret);
                 let redact = |value: String| -> String {
                     if secret && !value.trim().is_empty() {
                         SEGREDO_PLACEHOLDER.to_string()

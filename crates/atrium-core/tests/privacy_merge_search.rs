@@ -2451,3 +2451,212 @@ fn regressao_audit2_s04_merge_scoped_terms_limpa_owner_residual_oab() {
     assert!(merged[0].get("privateOwnerUserId").is_none());
     assert!(merged[0].get("ownerUserId").is_none());
 }
+
+#[test]
+fn regressao_audit2_r2_b1_search_state_bloqueia_cross_workspace_e_supressao_em_docs_e_leads() {
+    let mut state = AppState::default();
+    state.processes = vec![
+        Processo {
+            id: "proc-ws-b".into(),
+            number: "5008888-11.2025.8.21.0001".into(),
+            workspace_id: Some("ws-B".into()),
+            ..Processo::default()
+        },
+        Processo {
+            id: "proc-sup".into(),
+            number: "5008888-22.2025.8.21.0001".into(),
+            workspace_id: Some("ws-A".into()),
+            capture_suppressed: true,
+            ..Processo::default()
+        },
+    ];
+    state.contacts = vec![Contato {
+        id: "contact-sup".into(),
+        name: "Contato Suprimido".into(),
+        capture_suppressed: true,
+        ..Contato::default()
+    }];
+    state.documents = vec![
+        json!({
+            "id": "doc-ws-b-office",
+            "name": "DocWsBOfficeUnico.pdf",
+            "ownerType": "process",
+            "ownerId": "proc-ws-b"
+        }),
+        json!({
+            "id": "doc-ws-b-own",
+            "name": "DocWsBOwnPrivUnico.pdf",
+            "ownerType": "process",
+            "ownerId": "proc-ws-b",
+            "scope": "private",
+            "privateOwnerUserId": "u-alice"
+        }),
+        json!({
+            "id": "doc-sup-proc-office",
+            "name": "DocSupProcOfficeUnico.pdf",
+            "processId": "proc-sup"
+        }),
+        json!({
+            "id": "doc-sup-proc-own",
+            "name": "DocSupProcOwnPrivUnico.pdf",
+            "processId": "proc-sup",
+            "scope": "private",
+            "privateOwnerUserId": "u-alice"
+        }),
+        json!({
+            "id": "doc-sup-contact-office",
+            "name": "DocSupContactOfficeUnico.pdf",
+            "ownerType": "contact",
+            "ownerId": "contact-sup"
+        }),
+        json!({
+            "id": "doc-sup-contact-own",
+            "name": "DocSupContactOwnPrivUnico.pdf",
+            "ownerType": "contact",
+            "ownerId": "contact-sup",
+            "scope": "private",
+            "privateOwnerUserId": "u-alice"
+        }),
+    ];
+    state.extra.insert(
+        "leads".into(),
+        json!([
+            {
+                "id": "lead-ws-b-office",
+                "processId": "proc-ws-b",
+                "client": "LeadWsBOfficeUnico"
+            },
+            {
+                "id": "lead-ws-b-own",
+                "processId": "proc-ws-b",
+                "scope": "private",
+                "privateOwnerUserId": "u-alice",
+                "client": "LeadWsBOwnPrivUnico"
+            },
+            {
+                "id": "lead-sup-proc-office",
+                "processId": "proc-sup",
+                "client": "LeadSupProcOfficeUnico"
+            },
+            {
+                "id": "lead-sup-proc-own",
+                "processId": "proc-sup",
+                "scope": "private",
+                "privateOwnerUserId": "u-alice",
+                "client": "LeadSupProcOwnPrivUnico"
+            },
+            {
+                "id": "lead-sup-contact-office",
+                "contactId": "contact-sup",
+                "client": "LeadSupContactOfficeUnico"
+            },
+            {
+                "id": "lead-sup-contact-own",
+                "contactId": "contact-sup",
+                "scope": "private",
+                "privateOwnerUserId": "u-alice",
+                "client": "LeadSupContactOwnPrivUnico"
+            }
+        ]),
+    );
+
+    let mut mgr_ws_a = UserAccess::with_permissions(
+        "u-mgr",
+        "mgr.a",
+        [
+            "office.manage",
+            "documents.read_all",
+            "clients.read_all",
+            "crm.read_all",
+        ],
+    );
+    mgr_ws_a.workspace_id = Some("ws-A".into());
+
+    let mut owner_ws_a = UserAccess::with_permissions("u-alice", "alice.a", Vec::<String>::new());
+    owner_ws_a.workspace_id = Some("ws-A".into());
+
+    let teams: Vec<TeamRef> = Vec::new();
+    let now = 1_780_000_000_000i64;
+    let tokens = [
+        "DocWsBOfficeUnico",
+        "DocWsBOwnPrivUnico",
+        "DocSupProcOfficeUnico",
+        "DocSupProcOwnPrivUnico",
+        "DocSupContactOfficeUnico",
+        "DocSupContactOwnPrivUnico",
+        "LeadWsBOfficeUnico",
+        "LeadWsBOwnPrivUnico",
+        "LeadSupProcOfficeUnico",
+        "LeadSupProcOwnPrivUnico",
+        "LeadSupContactOfficeUnico",
+        "LeadSupContactOwnPrivUnico",
+    ];
+
+    for user in [&mgr_ws_a, &owner_ws_a] {
+        let options = options_for(user, &teams, now);
+        for token in tokens {
+            let hits = search_state(&state, token, &options);
+            assert!(
+                hits.is_empty(),
+                "search_state vazou '{token}' para {}: {hits:?}",
+                user.user_id
+            );
+        }
+    }
+}
+
+#[test]
+fn regressao_audit2_r2_b3_lead_vinculado_a_processo_sigiloso_mascara_busca() {
+    let cnj_sigilo = "5007777-44.2025.8.21.0001";
+    let mut proc_secret = Processo {
+        id: "proc-lead-sigilo".into(),
+        number: cnj_sigilo.into(),
+        client: "ClienteProcLeadSigiloUnico".into(),
+        court: "TJRS".into(),
+        ..Processo::default()
+    };
+    proc_secret.extra.insert("nivelSigilo".into(), json!(2));
+
+    let mut state = AppState::default();
+    state.processes = vec![proc_secret];
+    state.extra.insert(
+        "leads".into(),
+        json!([{
+            "id": "lead-sigilo-1",
+            "processId": "proc-lead-sigilo",
+            "process": cnj_sigilo,
+            "client": "InteressadoLeadSigiloUnico",
+            "responsible": "ResponsavelLeadSigiloUnico",
+            "serviceType": "previdenciario",
+            "status": "triagem",
+            "notes": "RelatoLeadSigiloUnico"
+        }]),
+    );
+
+    let mgr = manager();
+    let teams: Vec<TeamRef> = Vec::new();
+    let options = options_for(&mgr, &teams, 1_780_000_000_000);
+
+    for token in [
+        "InteressadoLeadSigiloUnico",
+        "ResponsavelLeadSigiloUnico",
+        "RelatoLeadSigiloUnico",
+    ] {
+        let hits = search_state(&state, token, &options);
+        assert!(
+            hits.is_empty(),
+            "lead vinculado a processo sigiloso não pode vazar '{token}': {hits:?}"
+        );
+    }
+
+    let entries = build_search_entries(&state, &options);
+    let lead_entry = entries
+        .iter()
+        .find(|entry| entry.entity_type == SearchEntityType::Lead && entry.id == "lead-sigilo-1")
+        .expect("lead entry presente");
+    let serialized = serde_json::to_string(lead_entry).expect("json");
+    assert!(!serialized.contains("InteressadoLeadSigiloUnico"));
+    assert!(!serialized.contains("ResponsavelLeadSigiloUnico"));
+    assert!(!serialized.contains("RelatoLeadSigiloUnico"));
+    assert!(serialized.contains(atrium_core::privacy::SEGREDO_PLACEHOLDER));
+}

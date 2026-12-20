@@ -687,7 +687,7 @@ impl AuthService for ReferenceAuthService {
         let Some(user) = inner
             .users
             .iter()
-            .find(|user| user.username == normalized)
+            .find(|user| user.username.trim().eq_ignore_ascii_case(&normalized))
             .cloned()
         else {
             // Custo equivalente ao de uma senha real, sem revelar se a conta existe.
