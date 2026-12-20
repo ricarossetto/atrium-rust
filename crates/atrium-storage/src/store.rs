@@ -25,7 +25,6 @@ use atrium_security::{
 use serde_json::Value;
 use std::collections::HashMap;
 use std::fs;
-use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
@@ -43,6 +42,17 @@ pub struct StorageLimits {
     pub max_state_bytes: usize,
     /// Teto do texto JSON de backup aceito na restauração (padrão 10.000.000).
     pub max_backup_bytes: usize,
+}
+
+impl StorageLimits {
+    /// Teto seguro em bytes para leitura do arquivo `app-state.json` cifrado em
+    /// disco (expansão base64 4/3 + folga de envelope/indentação).
+    pub(crate) fn max_state_envelope_bytes(&self) -> usize {
+        self.max_state_bytes
+            .div_ceil(3)
+            .saturating_mul(4)
+            .saturating_add(256 * 1024)
+    }
 }
 
 impl Default for StorageLimits {
@@ -304,6 +314,7 @@ fn workspace_mutation_lock(paths: &WorkspacePaths) -> Result<Arc<Mutex<()>>> {
     if let Some(existing) = registry.get(&key).and_then(Weak::upgrade) {
         return Ok(existing);
     }
+    registry.retain(|_, weak| weak.strong_count() > 0);
     registry.insert(key, Arc::downgrade(&lock));
     Ok(lock)
 }
@@ -369,14 +380,16 @@ impl StateStore {
         })
     }
 
-    /// Cria o store resolvendo o workspace a partir do diretório de dados.
+    /// Cria o store resolvendo o workspace a partir do diretório de dados
+    /// (aceita `ws-default`, UUIDs legados em minúsculas e slugs registrados
+    /// `ws-<slug>`).
     pub fn for_workspace(
         data_directory: impl AsRef<std::path::Path>,
         workspace_id: &str,
         key: EncryptionKey,
         app_version: impl Into<String>,
     ) -> Result<Self> {
-        let paths = WorkspacePaths::resolve(data_directory, workspace_id)?;
+        let paths = WorkspacePaths::for_workspace(data_directory, workspace_id)?;
         Self::new(paths, key, app_version)
     }
 
@@ -468,10 +481,12 @@ impl StateStore {
     /// JSON/envelope/decifragem inválidos. `Ok(None)` se o arquivo não existe.
     pub(crate) fn read_current_envelope_locked(&self) -> Result<Option<CurrentEnvelopeData>> {
         let path = self.paths.app_state_file();
-        let raw_bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(StorageError::io("ler estado", error)),
+        let Some(raw_bytes) = crate::atomic::read_bytes_limited_no_symlink(
+            &path,
+            self.limits.max_state_envelope_bytes(),
+        )?
+        else {
+            return Ok(None);
         };
         let raw = std::str::from_utf8(&raw_bytes).map_err(|_| StorageError::StateUnreadable)?;
         let value: Value = serde_json::from_str(raw).map_err(|_| StorageError::StateUnreadable)?;
@@ -520,9 +535,12 @@ impl StateStore {
         })?;
         let now_iso = now_iso8601(self.clock.as_ref());
         let path = self.paths.app_state_file();
-        let raw_bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
+        let raw_bytes = match crate::atomic::read_bytes_limited_no_symlink(
+            &path,
+            self.limits.max_state_envelope_bytes(),
+        ) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
                 self.update_health(|health| {
                     health.status = StoreStatus::NewInstall;
                     health.recovery_details = None;
@@ -536,11 +554,29 @@ impl StateStore {
                     migration: None,
                 });
             }
+            Err(error @ StorageError::InvalidWorkspacePath(_)) => {
+                let details = RecoveryDetails::new(reasons::JSON_PARSE_ERROR, &now_iso)
+                    .with_error(error.to_string());
+                self.set_health_recovery(details)?;
+                if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+                    return Err(StorageError::io(
+                        "ler estado",
+                        std::io::Error::other("app-state.json é um diretório"),
+                    ));
+                }
+                return Err(error);
+            }
+            Err(error @ StorageError::PayloadTooLarge { .. }) => {
+                let details = RecoveryDetails::new(reasons::JSON_PARSE_ERROR, &now_iso)
+                    .with_error(error.to_string());
+                self.set_health_recovery(details)?;
+                return Err(error);
+            }
             Err(error) => {
                 let details = RecoveryDetails::new(reasons::JSON_PARSE_ERROR, &now_iso)
                     .with_error(error.to_string());
                 self.set_health_recovery(details)?;
-                return Err(StorageError::io("ler estado", error));
+                return Err(error);
             }
         };
         let raw_text = match std::str::from_utf8(&raw_bytes) {
@@ -1267,5 +1303,36 @@ mod tests {
         assert_eq!(conflicts, 1);
         let loaded = store.load().expect("load").expect("estado");
         assert!(loaded.state["settings"]["marker"].as_i64().is_some());
+    }
+
+    #[test]
+    fn s4_workspace_mutation_lock_limpa_weak_expirados() {
+        let dir_a = tempfile::tempdir().expect("tempdir a");
+        let dir_b = tempfile::tempdir().expect("tempdir b");
+        let paths_a = WorkspacePaths::default_workspace(dir_a.path()).expect("paths a");
+        let paths_b = WorkspacePaths::default_workspace(dir_b.path()).expect("paths b");
+        let key_a = atrium_security::lexical_absolute_path(paths_a.workspace_directory());
+        let key_b = atrium_security::lexical_absolute_path(paths_b.workspace_directory());
+        assert_ne!(key_a, key_b);
+
+        {
+            let _guard_a = workspace_mutation_lock(&paths_a).expect("lock a");
+        }
+        let guard_b = workspace_mutation_lock(&paths_b).expect("lock b");
+        {
+            let registry = workspace_locks_registry().lock().expect("registry");
+            assert!(
+                !registry.contains_key(&key_a),
+                "Weak expirado de workspace A não foi removido"
+            );
+            let weak_b = registry.get(&key_b).expect("entrada viva de B");
+            assert_eq!(weak_b.strong_count(), 1);
+        }
+        drop(guard_b);
+        {
+            let mut registry = workspace_locks_registry().lock().expect("registry");
+            registry.remove(&key_a);
+            registry.remove(&key_b);
+        }
     }
 }

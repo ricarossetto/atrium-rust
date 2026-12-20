@@ -10,9 +10,12 @@
 //!   encrypted: <interno>, updatedAt }` (`server.mjs`, envelope de estado);
 //! - runtime/documentos/e-mail/segredos: `{ version: 1, algorithm, encrypted }`
 //!   (o cofre judicial usa `version: 2` e `updatedAt`);
-//! - backup (`.atrium-backup`): `{ format: "atrium-encrypted-backup-v1",
-//!   createdAt, createdBy, appVersion, workspaceId, purpose?, sourceRevision?,
-//!   encryptedState: <interno>, checksum: sha256hex(texto puro) }`;
+//! - backup (`.atrium-backup`): formato padrão `atrium-encrypted-backup-v2`
+//!   `{ format, createdAt, createdBy, appVersion, workspaceId, purpose?,
+//!   sourceRevision?, encryptedState: <interno>, checksum: sha256hex(texto puro) }`
+//!   com AAD AES-256-GCM vinculando `format`, `algorithm` e `workspaceId`; o
+//!   formato legado `atrium-encrypted-backup-v1` (sem AAD) permanece apenas
+//!   para leitura de backups do Senda, com aviso de auditoria na restauração;
 //! - documentos: o texto puro criptografado é o base64 do binário
 //!   (`encrypt(binary.toString('base64'))` em
 //!   `lib/documents/document-storage-provider.mjs`).
@@ -30,8 +33,12 @@ use zeroize::Zeroizing;
 
 /// Algoritmo gravado nos envelopes externos do Senda.
 pub const ENVELOPE_ALGORITHM: &str = "aes-256-gcm";
-/// Formato do arquivo de backup cifrado do Senda.
-pub const ENCRYPTED_BACKUP_FORMAT: &str = "atrium-encrypted-backup-v1";
+/// Formato legado v1 do arquivo de backup cifrado do Senda (sem AAD de `workspaceId`).
+pub const ENCRYPTED_BACKUP_FORMAT_V1: &str = "atrium-encrypted-backup-v1";
+/// Formato autenticado v2 do arquivo de backup cifrado (vincula `workspaceId` via AAD AES-256-GCM).
+pub const ENCRYPTED_BACKUP_FORMAT_V2: &str = "atrium-encrypted-backup-v2";
+/// Formato padrão emitido por [`create_encrypted_backup`] (`v2` com AAD de `workspaceId`).
+pub const ENCRYPTED_BACKUP_FORMAT: &str = ENCRYPTED_BACKUP_FORMAT_V2;
 /// Maior inteiro exato em IEEE-754 / JavaScript (`Number.MAX_SAFE_INTEGER`,
 /// 2^53 − 1). Inteiros fora desse intervalo perdem precisão em `JSON.parse`.
 pub const MAX_SAFE_JS_INTEGER: i64 = 9_007_199_254_740_991;
@@ -127,6 +134,11 @@ pub fn validate_senda_compatible_json(plaintext_json: &[u8]) -> Result<()> {
 }
 
 fn validate_json_number_token(token: &str) -> Result<()> {
+    if token == "-0" {
+        return Err(invalid_backup_json(
+            "zero negativo (-0) muda para 0 em JSON.stringify",
+        ));
+    }
     if token.contains(['e', 'E']) {
         return Err(invalid_backup_json(
             "notação exponencial (ex.: 1e2/1e-7) não é compatível; use inteiro seguro ou string decimal",
@@ -250,9 +262,19 @@ fn cipher(key: &EncryptionKey) -> Aes256Gcm {
 /// a cada chamada. Para vetores determinísticos (testes/interoperabilidade),
 /// use [`encrypt_with_nonce`].
 pub fn encrypt_bytes(key: &EncryptionKey, plaintext: &[u8]) -> Result<AesGcmPayload> {
+    encrypt_bytes_with_aad(key, plaintext, b"")
+}
+
+/// Criptografa com nonce aleatório novo (12 bytes de `OsRng`) e dados
+/// autenticados adicionais (AAD) vinculados à tag GCM.
+pub fn encrypt_bytes_with_aad(
+    key: &EncryptionKey,
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<AesGcmPayload> {
     let mut nonce = [0u8; 12];
     OsRng.fill_bytes(&mut nonce);
-    encrypt_with_nonce(key, &nonce, plaintext)
+    encrypt_with_nonce_and_aad(key, &nonce, plaintext, aad)
 }
 
 /// Criptografa com nonce explícito. Uso restrito a vetores de teste e
@@ -263,8 +285,24 @@ pub fn encrypt_with_nonce(
     nonce: &[u8; 12],
     plaintext: &[u8],
 ) -> Result<AesGcmPayload> {
+    encrypt_with_nonce_and_aad(key, nonce, plaintext, b"")
+}
+
+/// Criptografa com nonce explícito e dados autenticados adicionais (AAD).
+pub fn encrypt_with_nonce_and_aad(
+    key: &EncryptionKey,
+    nonce: &[u8; 12],
+    plaintext: &[u8],
+    aad: &[u8],
+) -> Result<AesGcmPayload> {
     let ciphertext = cipher(key)
-        .encrypt(Nonce::from_slice(nonce), Payload::from(plaintext))
+        .encrypt(
+            Nonce::from_slice(nonce),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
         .map_err(|_| SecurityError::EncryptionFailed)?;
     let Some(split) = ciphertext.len().checked_sub(16) else {
         return Err(SecurityError::EncryptionFailed);
@@ -281,6 +319,15 @@ pub fn encrypt_with_nonce(
 /// ciphertext adulterados, tamanhos inválidos — vira o mesmo
 /// [`SecurityError::DecryptionFailed`], sem vazar qual etapa falhou.
 pub fn decrypt_bytes(key: &EncryptionKey, payload: &AesGcmPayload) -> Result<Vec<u8>> {
+    decrypt_bytes_with_aad(key, payload, b"")
+}
+
+/// Descriptografa um payload interno validando dados autenticados adicionais (AAD).
+pub fn decrypt_bytes_with_aad(
+    key: &EncryptionKey,
+    payload: &AesGcmPayload,
+    aad: &[u8],
+) -> Result<Vec<u8>> {
     let iv = base64_decode(&payload.iv).map_err(|_| SecurityError::DecryptionFailed)?;
     let tag = base64_decode(&payload.tag).map_err(|_| SecurityError::DecryptionFailed)?;
     let ciphertext =
@@ -291,8 +338,22 @@ pub fn decrypt_bytes(key: &EncryptionKey, payload: &AesGcmPayload) -> Result<Vec
     let mut joined = ciphertext;
     joined.extend_from_slice(&tag);
     cipher(key)
-        .decrypt(Nonce::from_slice(&iv), Payload::from(joined.as_slice()))
+        .decrypt(
+            Nonce::from_slice(&iv),
+            Payload {
+                msg: joined.as_slice(),
+                aad,
+            },
+        )
         .map_err(|_| SecurityError::DecryptionFailed)
+}
+
+/// Descriptografa um payload interno retornando buffer zeroizável ao sair de escopo.
+pub fn decrypt_bytes_zeroizing(
+    key: &EncryptionKey,
+    payload: &AesGcmPayload,
+) -> Result<Zeroizing<Vec<u8>>> {
+    decrypt_bytes(key, payload).map(Zeroizing::new)
 }
 
 /// Criptografa texto UTF-8 (equivalente a `security.encrypt(string)`).
@@ -303,23 +364,37 @@ pub fn encrypt_text(key: &EncryptionKey, plaintext: &str) -> Result<AesGcmPayloa
 /// Descriptografa e interpreta como UTF-8 (equivalente a `security.decrypt`).
 pub fn decrypt_text(key: &EncryptionKey, payload: &AesGcmPayload) -> Result<String> {
     let bytes = decrypt_bytes(key, payload)?;
-    String::from_utf8(bytes).map_err(|_| SecurityError::DecryptionFailed)
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(text),
+        Err(error) => {
+            let _ = Zeroizing::new(error.into_bytes());
+            Err(SecurityError::DecryptionFailed)
+        }
+    }
+}
+
+/// Descriptografa texto UTF-8 retornando string zeroizável ao sair de escopo.
+pub fn decrypt_text_zeroizing(
+    key: &EncryptionKey,
+    payload: &AesGcmPayload,
+) -> Result<Zeroizing<String>> {
+    decrypt_text(key, payload).map(Zeroizing::new)
 }
 
 /// Criptografa um valor JSON serializável como texto (`encrypt(JSON.stringify(v))`).
 pub fn encrypt_json<T: Serialize>(key: &EncryptionKey, value: &T) -> Result<AesGcmPayload> {
-    let text = serde_json::to_string(value).map_err(|_| {
+    let text = Zeroizing::new(serde_json::to_string(value).map_err(|_| {
         SecurityError::InvalidInput("Valor não pôde ser serializado em JSON.".into())
-    })?;
+    })?);
     encrypt_text(key, &text)
 }
 
-/// Descriptografa e desserializa JSON.
+/// Descriptografa e desserializa JSON (zeroizando o texto intermediário).
 pub fn decrypt_json<T: serde::de::DeserializeOwned>(
     key: &EncryptionKey,
     payload: &AesGcmPayload,
 ) -> Result<T> {
-    let text = decrypt_text(key, payload)?;
+    let text = decrypt_text_zeroizing(key, payload)?;
     serde_json::from_str(&text).map_err(|_| {
         SecurityError::InvalidInput("Conteúdo descriptografado não é JSON válido.".into())
     })
@@ -327,12 +402,13 @@ pub fn decrypt_json<T: serde::de::DeserializeOwned>(
 
 /// Formato do provedor documental do Senda: o texto puro é o base64 do binário.
 pub fn encrypt_document_bytes(key: &EncryptionKey, binary: &[u8]) -> Result<AesGcmPayload> {
-    encrypt_text(key, &base64_encode(binary))
+    let encoded = Zeroizing::new(base64_encode(binary));
+    encrypt_text(key, &encoded)
 }
 
-/// Inverso de [`encrypt_document_bytes`].
+/// Inverso de [`encrypt_document_bytes`] (zeroizando o base64 intermediário).
 pub fn decrypt_document_bytes(key: &EncryptionKey, payload: &AesGcmPayload) -> Result<Vec<u8>> {
-    let text = decrypt_text(key, payload)?;
+    let text = decrypt_text_zeroizing(key, payload)?;
     base64_decode(&text).map_err(|_| SecurityError::DecryptionFailed)
 }
 
@@ -541,10 +617,13 @@ impl LegacyTenantStateEnvelope {
     }
 }
 
-/// Arquivo de backup cifrado `.atrium-backup` (`format: atrium-encrypted-backup-v1`).
+/// Arquivo de backup cifrado `.atrium-backup` (formato padrão
+/// `atrium-encrypted-backup-v2` com AAD de `workspaceId`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncryptedBackup {
-    /// Sempre `"atrium-encrypted-backup-v1"`.
+    /// Formato do arquivo: `"atrium-encrypted-backup-v2"` por padrão; backups
+    /// legados do Senda usam `"atrium-encrypted-backup-v1"` (aceito na leitura
+    /// com aviso de auditoria na restauração).
     #[serde(default)]
     pub format: String,
     /// Instante de criação em ISO 8601.
@@ -594,13 +673,22 @@ pub struct BackupMetadata {
     pub source_revision: Option<String>,
 }
 
-/// Cria o backup cifrando `plaintext_json` e calculando o checksum SHA-256
-/// hex sobre o texto puro, como `createEncryptedBackupPayload` no Senda.
+fn backup_v2_aad(format: &str, workspace_id: &str) -> Vec<u8> {
+    format!("{format}\n{ENVELOPE_ALGORITHM}\n{workspace_id}").into_bytes()
+}
+
+fn is_supported_backup_format(format: &str) -> bool {
+    format == ENCRYPTED_BACKUP_FORMAT_V2 || format == ENCRYPTED_BACKUP_FORMAT_V1
+}
+
+/// Cria o backup cifrando `plaintext_json` com AAD vinculando `workspaceId`
+/// (`atrium-encrypted-backup-v2`) e calculando o checksum SHA-256 hex sobre o
+/// texto puro.
 ///
 /// Valida o contrato Rust→Senda com [`validate_senda_compatible_json`] antes
 /// de cifrar/calcular o checksum (objeto compacto, inteiros seguros, sem
-/// `1.0`/expoente/fração). Normaliza metadados como o Senda: `createdBy` vazio
-/// vira `"system"` e `purpose`/`sourceRevision` vazios são omitidos.
+/// `1.0`/`-0`/expoente/fração). Normaliza metadados como o Senda: `createdBy`
+/// vazio vira `"system"` e `purpose`/`sourceRevision` vazios são omitidos.
 pub fn create_encrypted_backup(
     key: &EncryptionKey,
     plaintext_json: &[u8],
@@ -615,15 +703,16 @@ pub fn create_encrypted_backup(
     } else {
         metadata.created_by
     };
+    let aad = backup_v2_aad(ENCRYPTED_BACKUP_FORMAT_V2, &metadata.workspace_id);
     Ok(EncryptedBackup {
-        format: ENCRYPTED_BACKUP_FORMAT.to_owned(),
+        format: ENCRYPTED_BACKUP_FORMAT_V2.to_owned(),
         created_at: metadata.created_at,
         created_by,
         app_version: metadata.app_version,
         workspace_id: metadata.workspace_id,
         purpose: metadata.purpose.filter(|value| !value.is_empty()),
         source_revision: metadata.source_revision.filter(|value| !value.is_empty()),
-        encrypted_state: encrypt_bytes(key, plaintext_json)?,
+        encrypted_state: encrypt_bytes_with_aad(key, plaintext_json, &aad)?,
         checksum: Some(checksum),
     })
 }
@@ -648,7 +737,7 @@ impl EncryptedBackup {
             .as_object()
             .ok_or_else(|| invalid_backup("Formato de arquivo de backup inválido."))?;
         let format = object.get("format").and_then(Value::as_str).unwrap_or("");
-        if format != ENCRYPTED_BACKUP_FORMAT {
+        if !is_supported_backup_format(format) {
             return Err(invalid_backup(
                 "Formato ou versão do arquivo de backup não é suportado.",
             ));
@@ -731,7 +820,7 @@ impl EncryptedBackup {
         key: &EncryptionKey,
         expected_workspace_id: Option<&str>,
     ) -> Result<Vec<u8>> {
-        if self.format != ENCRYPTED_BACKUP_FORMAT {
+        if !is_supported_backup_format(&self.format) {
             return Err(invalid_backup(
                 "Formato ou versão do arquivo de backup não é suportado.",
             ));
@@ -758,7 +847,13 @@ impl EncryptedBackup {
                 ));
             }
         }
-        let plaintext = decrypt_bytes(key, &self.encrypted_state).map_err(|_| {
+        let plaintext = if self.format == ENCRYPTED_BACKUP_FORMAT_V2 {
+            let aad = backup_v2_aad(&self.format, &self.workspace_id);
+            decrypt_bytes_with_aad(key, &self.encrypted_state, &aad)
+        } else {
+            decrypt_bytes(key, &self.encrypted_state)
+        }
+        .map_err(|_| {
             invalid_backup(
                 "Falha ao descriptografar o backup. Verifique se a chave do escritório é a mesma.",
             )
@@ -987,7 +1082,7 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(backup.format, "atrium-encrypted-backup-v1");
+        assert_eq!(backup.format, "atrium-encrypted-backup-v2");
         assert_eq!(
             decrypt_encrypted_backup(&key, &backup, Some("ws-sintetico")).unwrap(),
             br#"{"schemaVersion":12}"#
@@ -1008,21 +1103,27 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("Falha ao descriptografar o backup"));
-        // Backup sem `workspaceId` mas com cifra válida: recusa só no vínculo.
-        let mut no_origin = backup.clone();
-        no_origin.workspace_id.clear();
+        // Backup v1 legado sem `workspaceId` mas com cifra válida: recusa só no vínculo.
+        let legacy_v1 = EncryptedBackup {
+            format: ENCRYPTED_BACKUP_FORMAT_V1.to_owned(),
+            created_at: "2026-01-01T00:00:00.000Z".into(),
+            created_by: "teste".into(),
+            app_version: "3.5.1".into(),
+            workspace_id: String::new(),
+            purpose: None,
+            source_revision: None,
+            encrypted_state: encrypt_bytes(&key, br#"{"schemaVersion":12}"#).unwrap(),
+            checksum: None,
+        };
         assert!(
-            decrypt_encrypted_backup(&key, &no_origin, Some("ws-sintetico"))
+            decrypt_encrypted_backup(&key, &legacy_v1, Some("ws-sintetico"))
                 .unwrap_err()
                 .to_string()
                 .contains("não declara o escritório")
         );
-        // Sem vínculo obrigatório e sem checksum (legado): aceita.
-        let mut legacy = backup.clone();
-        legacy.workspace_id.clear();
-        legacy.checksum = None;
+        // Sem vínculo obrigatório e sem checksum (legado v1): aceita.
         assert_eq!(
-            decrypt_encrypted_backup(&key, &legacy, None).unwrap(),
+            decrypt_encrypted_backup(&key, &legacy_v1, None).unwrap(),
             br#"{"schemaVersion":12}"#
         );
 
@@ -1035,7 +1136,7 @@ mod tests {
             .to_string()
             .contains("Formato de arquivo de backup inválido"));
         assert!(
-            EncryptedBackup::parse_json(r#"{"format":"atrium-encrypted-backup-v2"}"#)
+            EncryptedBackup::parse_json(r#"{"format":"atrium-encrypted-backup-v3"}"#)
                 .unwrap_err()
                 .to_string()
                 .contains("Formato ou versão")

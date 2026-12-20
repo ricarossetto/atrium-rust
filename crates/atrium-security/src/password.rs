@@ -67,10 +67,17 @@ impl ScryptParams {
 
 /// Limite de memória equivalente ao `maxmem: 64 MiB` do Node no Senda.
 const SCRYPT_MAX_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
+/// Limite superior de paralelismo `p` para evitar abuso de CPU em parâmetros customizados.
+const SCRYPT_MAX_PARALLELISM: u32 = 16;
 
 fn validate_params(params: &ScryptParams) -> Result<()> {
     let invalid = || SecurityError::InvalidInput("Parâmetros scrypt inválidos.".into());
-    if params.log_n == 0 || params.log_n > 32 || params.r == 0 || params.p == 0 {
+    if params.log_n == 0
+        || params.log_n > 32
+        || params.r == 0
+        || params.p == 0
+        || params.p > SCRYPT_MAX_PARALLELISM
+    {
         return Err(invalid());
     }
     if params.key_len == 0 || params.key_len > 1024 {
@@ -82,6 +89,7 @@ fn validate_params(params: &ScryptParams) -> Result<()> {
     let memory = 128u64
         .checked_mul(n)
         .and_then(|value| value.checked_mul(u64::from(params.r)))
+        .and_then(|value| value.checked_mul(u64::from(params.p)))
         .ok_or_else(invalid)?;
     if memory > SCRYPT_MAX_MEMORY_BYTES {
         return Err(invalid());

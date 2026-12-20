@@ -461,17 +461,13 @@ fn seal_sessions_snapshot_inner(
     let workspace_id = validate_workspace_id(workspace_id)?;
     validate_now_ms(now_ms)?;
 
-    // Checagem O(1) antes de clonar toda a loja de sessões.
-    if sessions.len() > MAX_SNAPSHOT_SESSIONS.saturating_mul(4) {
-        return Err(SecurityError::InvalidEnvelope);
-    }
     if trusted_devices.len() > MAX_SNAPSHOT_TRUSTED_DEVICES {
         return Err(SecurityError::InvalidEnvelope);
     }
 
-    let raw_sessions = sessions.snapshot();
-    // Precedência estrita de WorkspaceMismatch antes de erros de formato.
-    for (_, session) in &raw_sessions {
+    // Precedência estrita de WorkspaceMismatch antes de erros de formato,
+    // sem clonar sessões expiradas.
+    for (_, session) in sessions.iter() {
         if !constant_time_eq_str(&session.workspace_id, &workspace_id) {
             return Err(SecurityError::WorkspaceMismatch);
         }
@@ -482,22 +478,24 @@ fn seal_sessions_snapshot_inner(
         }
     }
 
+    // Filtra sessões expiradas/ociosas ANTES de impor o teto de snapshot.
     let mut wire_sessions = Vec::new();
     let mut seen_keys = HashSet::new();
-    for (key_hash, session) in raw_sessions {
-        validate_session_entry(&key_hash, &session, &workspace_id, now_ms)?;
+    for (key_hash, session) in sessions.iter() {
+        if !session.is_valid_at(now_ms) {
+            continue;
+        }
+        validate_session_entry(key_hash, session, &workspace_id, now_ms)?;
         if !seen_keys.insert(key_hash.clone()) {
             return Err(SecurityError::InvalidEnvelope);
         }
-        if session.is_valid_at(now_ms) {
-            if wire_sessions.len() >= MAX_SNAPSHOT_SESSIONS {
-                return Err(SecurityError::InvalidEnvelope);
-            }
-            wire_sessions.push(WireSessionEntry {
-                key_hash,
-                session: WireSession::from_session(&session),
-            });
+        if wire_sessions.len() >= MAX_SNAPSHOT_SESSIONS {
+            return Err(SecurityError::InvalidEnvelope);
         }
+        wire_sessions.push(WireSessionEntry {
+            key_hash: key_hash.clone(),
+            session: WireSession::from_session(session),
+        });
     }
 
     let mut active_devices = Vec::new();

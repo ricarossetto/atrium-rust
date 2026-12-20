@@ -109,17 +109,47 @@ fn temp_path_for(target: &Path) -> std::path::PathBuf {
     target.with_file_name(format!("{file_name}.tmp-{}", temp_suffix()))
 }
 
-fn is_retryable_rename_error(error: &std::io::Error) -> bool {
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RenamePlatform {
+    Unix,
+    Windows,
+    Other,
+}
+
+fn is_retryable_rename_error_with_platform(
+    error: &std::io::Error,
+    platform: RenamePlatform,
+) -> bool {
     if error.kind() == ErrorKind::PermissionDenied || error.kind() == ErrorKind::Interrupted {
         return true;
     }
+    match platform {
+        RenamePlatform::Windows => {
+            // Win32: ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32),
+            // ERROR_LOCK_VIOLATION (33), ERROR_ALREADY_EXISTS (183).
+            error.kind() == ErrorKind::AlreadyExists
+                || matches!(error.raw_os_error(), Some(5 | 32 | 33 | 183))
+        }
+        // POSIX: EPERM (1), EACCES (13), EBUSY (16).
+        RenamePlatform::Unix => matches!(error.raw_os_error(), Some(1 | 13 | 16)),
+        RenamePlatform::Other => false,
+    }
+}
+
+fn is_retryable_rename_error(error: &std::io::Error) -> bool {
     #[cfg(windows)]
     {
-        if error.kind() == ErrorKind::AlreadyExists {
-            return true;
-        }
+        is_retryable_rename_error_with_platform(error, RenamePlatform::Windows)
     }
-    matches!(error.raw_os_error(), Some(1 | 13 | 16))
+    #[cfg(unix)]
+    {
+        is_retryable_rename_error_with_platform(error, RenamePlatform::Unix)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        is_retryable_rename_error_with_platform(error, RenamePlatform::Other)
+    }
 }
 
 fn rename_with_retry(source: &Path, target: &Path) -> std::io::Result<()> {
@@ -162,90 +192,29 @@ fn fsync_parent_best_effort(target: &Path) {
 }
 
 #[cfg(unix)]
-fn unix_open_nofollow_nonblock_flags() -> i32 {
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "x86_64",
-            target_arch = "x86",
-            target_arch = "arm",
-            target_arch = "riscv32",
-            target_arch = "riscv64",
-            target_arch = "s390x",
-            target_arch = "loongarch64"
-        )
-    ))]
-    {
-        // Linux (exceto aarch64/powerpc/mips/sparc): O_NOFOLLOW = 0x20000, O_NONBLOCK = 0x800.
-        0x20000 | 0x800
-    }
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "aarch64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )
-    ))]
-    {
-        // Linux aarch64/ppc: O_NOFOLLOW = 0x10000, O_NONBLOCK = 0x800.
-        0x10000 | 0x800
-    }
-    #[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips64")))]
-    {
-        // Linux mips: O_NOFOLLOW = 0x0080, O_NONBLOCK = 0x0080 -> 0x0080 | 0x0080 (fallback dev/ino).
-        0x0080
-    }
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "sparc", target_arch = "sparc64")
-    ))]
-    {
-        // Linux sparc: O_NOFOLLOW = 0x8000, O_NONBLOCK = 0x4000.
-        0x8000 | 0x4000
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    {
+fn unix_open_flags_for(os: &str, arch: &str) -> i32 {
+    match os {
+        "linux" | "android" => match arch {
+            // libc 0.2.191: aarch64/arm/powerpc/powerpc64/m68k usam O_NOFOLLOW
+            // 0x8000 e O_NONBLOCK 0x800.
+            "aarch64" | "arm" | "powerpc" | "powerpc64" | "m68k" => 0x8000 | 0x800,
+            // Linux mips/mips64: O_NOFOLLOW = 0x20000, O_NONBLOCK = 0x0080.
+            "mips" | "mips64" => 0x20000 | 0x0080,
+            // Linux sparc/sparc64: O_NOFOLLOW = 0x20000, O_NONBLOCK = 0x4000.
+            "sparc" | "sparc64" => 0x20000 | 0x4000,
+            // Demais Linux (x86_64/x86/riscv/s390x/loongarch64/csky): O_NOFOLLOW
+            // = 0x20000, O_NONBLOCK = 0x800.
+            _ => 0x20000 | 0x800,
+        },
         // BSD/Darwin: O_NOFOLLOW = 0x0100, O_NONBLOCK = 0x0004.
-        0x0100 | 0x0004
+        "macos" | "ios" | "freebsd" | "openbsd" | "netbsd" | "dragonfly" => 0x0100 | 0x0004,
+        _ => 0,
     }
-    #[cfg(not(any(
-        all(
-            target_os = "linux",
-            any(
-                target_arch = "x86_64",
-                target_arch = "x86",
-                target_arch = "arm",
-                target_arch = "riscv32",
-                target_arch = "riscv64",
-                target_arch = "s390x",
-                target_arch = "loongarch64",
-                target_arch = "aarch64",
-                target_arch = "powerpc",
-                target_arch = "powerpc64",
-                target_arch = "mips",
-                target_arch = "mips64",
-                target_arch = "sparc",
-                target_arch = "sparc64"
-            )
-        ),
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )))]
-    {
-        0
-    }
+}
+
+#[cfg(unix)]
+fn unix_open_nofollow_nonblock_flags() -> i32 {
+    unix_open_flags_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
 #[cfg(unix)]
@@ -294,23 +263,114 @@ fn open_regular_read_no_symlink(path: &Path) -> std::io::Result<File> {
     options.open(path)
 }
 
-/// Garante que, se `path` existir, ele é um diretório real (não link simbólico).
-/// Propaga erros de E/S diferentes de `NotFound`.
-pub fn check_dir_not_symlink_if_exists(path: &Path, message: &str) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-            Err(StorageError::InvalidWorkspacePath(message.to_string()))
+/// Remove separadores e `.` finais para evitar bypass de `lstat` em Unix
+/// (`lstat("link/")` ou `lstat("link/.")` resolvem o link simbólico).
+fn normalize_path_for_lstat(path: &Path) -> std::path::PathBuf {
+    let mut normalized = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            other => normalized.push(other.as_os_str()),
         }
-        Ok(_) => Ok(()),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(StorageError::io("inspecionar diretório", error)),
     }
+    if normalized.as_os_str().is_empty() {
+        std::path::PathBuf::from(".")
+    } else {
+        normalized
+    }
+}
+
+/// Valida `path` na ordem real de travessia (prefixando `current_dir()` quando
+/// relativo, sem colapsar `..` antes de consultar `symlink_metadata`),
+/// garantindo que nenhum prefixo existente antes ou depois de `..` seja link
+/// simbólico ou não-diretório, e recusando `..` após segmento inexistente.
+/// Retorna o caminho absoluto normalizado (sem `.` nem `..`) equivalente à
+/// resolução do kernel.
+pub fn validate_and_normalize_dir_no_symlink(path: &Path, message: &str) -> Result<PathBuf> {
+    use std::path::Component;
+
+    let absolute_raw = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(current) => current.join(path),
+            Err(_) => path.to_path_buf(),
+        }
+    };
+    let clean = normalize_path_for_lstat(&absolute_raw);
+    let is_abs = absolute_raw.is_absolute();
+    let mut prefix = PathBuf::new();
+    let mut missing_seen = false;
+
+    for component in clean.components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => {
+                prefix.push(component.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if missing_seen {
+                    return Err(StorageError::InvalidWorkspacePath(message.to_string()));
+                }
+                if !prefix.pop() && !is_abs {
+                    prefix.push("..");
+                    match fs::symlink_metadata(&prefix) {
+                        Ok(metadata) => {
+                            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                                return Err(StorageError::InvalidWorkspacePath(
+                                    message.to_string(),
+                                ));
+                            }
+                        }
+                        Err(error) if error.kind() == ErrorKind::NotFound => {
+                            missing_seen = true;
+                        }
+                        Err(error) => return Err(StorageError::io("inspecionar diretório", error)),
+                    }
+                }
+            }
+            Component::Normal(part) => {
+                prefix.push(part);
+                if missing_seen {
+                    continue;
+                }
+                match fs::symlink_metadata(&prefix) {
+                    Ok(metadata) => {
+                        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                            return Err(StorageError::InvalidWorkspacePath(message.to_string()));
+                        }
+                    }
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        missing_seen = true;
+                    }
+                    Err(error) => return Err(StorageError::io("inspecionar diretório", error)),
+                }
+            }
+        }
+    }
+
+    if prefix.as_os_str().is_empty() {
+        Ok(PathBuf::from("."))
+    } else {
+        Ok(prefix)
+    }
+}
+
+/// Garante que, se `path` existir, ele e todos os componentes ancestrais
+/// existentes na ordem real de travessia são diretórios reais (não links
+/// simbólicos), sem colapsar `..` antes da inspeção com `symlink_metadata` e
+/// recusando `..` após segmento inexistente. Propaga erros de E/S diferentes
+/// de `NotFound`.
+pub fn check_dir_not_symlink_if_exists(path: &Path, message: &str) -> Result<()> {
+    let _ = validate_and_normalize_dir_no_symlink(path, message)?;
+    Ok(())
 }
 
 /// Garante que, se `path` existir, ele é um arquivo regular (não link simbólico
 /// nem diretório/FIFO/device). Retorna `Ok(true)` se existe, `Ok(false)` se ausente.
 pub fn check_file_not_symlink_if_exists(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
+    let clean = normalize_path_for_lstat(path);
+    match fs::symlink_metadata(&clean) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             Err(StorageError::InvalidWorkspacePath(
                 "Link simbólico recusado por segurança.".to_string(),
@@ -331,7 +391,8 @@ pub fn check_file_not_symlink_if_exists(path: &Path) -> Result<bool> {
 pub fn read_bytes_limited_no_symlink(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>> {
     use std::io::Read as _;
 
-    let metadata = match fs::symlink_metadata(path) {
+    let clean = normalize_path_for_lstat(path);
+    let metadata = match fs::symlink_metadata(&clean) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(StorageError::io("inspecionar arquivo", error)),
@@ -351,7 +412,7 @@ pub fn read_bytes_limited_no_symlink(path: &Path, max_bytes: usize) -> Result<Op
             limit_bytes: max_bytes,
         });
     }
-    let file = match open_regular_read_no_symlink(path) {
+    let file = match open_regular_read_no_symlink(&clean) {
         Ok(file) => file,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
         #[cfg(unix)]
@@ -399,24 +460,12 @@ pub fn read_bytes_limited_no_symlink(path: &Path, max_bytes: usize) -> Result<Op
 }
 
 /// Cria/garante um diretório com permissão privada (0700 no Unix), recusando
-/// caso o caminho final já exista como link simbólico.
+/// caso o caminho final já exista como link simbólico (inclusive com `/` ou
+/// `/.` final).
 pub fn ensure_private_dir_no_symlink(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(StorageError::InvalidWorkspacePath(
-                "Diretório simbólico recusado por segurança.".to_string(),
-            ));
-        }
-        Ok(metadata) if !metadata.is_dir() => {
-            return Err(StorageError::InvalidWorkspacePath(
-                "Caminho esperado deve ser diretório.".to_string(),
-            ));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(StorageError::io("inspecionar diretório", error)),
-    }
-    ensure_private_dir(path)
+    let normalized =
+        validate_and_normalize_dir_no_symlink(path, "Diretório simbólico recusado por segurança.")?;
+    ensure_private_dir(&normalized)
 }
 
 /// Remove um arquivo regular recusando links simbólicos. Retorna `true` se
@@ -452,7 +501,7 @@ pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<()> {
             target.display()
         )));
     };
-    ensure_private_dir(parent)?;
+    ensure_private_dir_no_symlink(parent)?;
     let _ = check_file_not_symlink_if_exists(target)?;
     let tmp = temp_path_for(target);
     let result = (|| -> std::io::Result<()> {
@@ -485,28 +534,12 @@ pub fn atomic_write_json_pretty(target: &Path, value: &serde_json::Value) -> Res
     atomic_write_bytes(target, &bytes)
 }
 
-/// Lê um arquivo de texto UTF-8 limitado a `max_bytes` (limite de transporte).
+/// Lê um arquivo de texto UTF-8 regular limitado a `max_bytes`, recusando
+/// symlinks/FIFOs (`O_NOFOLLOW | O_NONBLOCK`) e crescimento concorrente.
 pub fn read_to_string_limited(path: &Path, max_bytes: usize) -> Result<Option<String>> {
-    let metadata = match fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(StorageError::io("inspecionar arquivo", error)),
+    let Some(bytes) = read_bytes_limited_no_symlink(path, max_bytes)? else {
+        return Ok(None);
     };
-    if metadata.len() > max_bytes as u64 {
-        return Err(StorageError::PayloadTooLarge {
-            limit_bytes: max_bytes,
-        });
-    }
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(StorageError::io("ler arquivo", error)),
-    };
-    if bytes.len() > max_bytes {
-        return Err(StorageError::PayloadTooLarge {
-            limit_bytes: max_bytes,
-        });
-    }
     String::from_utf8(bytes)
         .map(Some)
         .map_err(|_| StorageError::corrupted("Arquivo não está em UTF-8 válido."))
@@ -658,5 +691,188 @@ mod tests {
                 Err(StorageError::InvalidWorkspacePath(_))
             ));
         }
+    }
+
+    #[test]
+    fn b4_politica_de_retry_de_rename_distingue_windows_e_unix() {
+        use std::io::Error;
+
+        let windows_error = |code: i32| Error::from_raw_os_error(code);
+        for code in [5, 32, 33, 183] {
+            assert!(
+                is_retryable_rename_error_with_platform(
+                    &windows_error(code),
+                    RenamePlatform::Windows
+                ),
+                "Windows deveria retentar código {code}"
+            );
+        }
+        for code in [1, 13, 16] {
+            assert!(
+                is_retryable_rename_error_with_platform(&windows_error(code), RenamePlatform::Unix),
+                "Unix deveria retentar código {code}"
+            );
+        }
+        // A política antiga (POSIX no Windows) não aceitava 5/32/33/183.
+        assert!(!is_retryable_rename_error_with_platform(
+            &windows_error(32),
+            RenamePlatform::Unix
+        ));
+        assert!(!is_retryable_rename_error_with_platform(
+            &windows_error(183),
+            RenamePlatform::Unix
+        ));
+        assert!(!is_retryable_rename_error_with_platform(
+            &windows_error(16),
+            RenamePlatform::Windows
+        ));
+        assert!(is_retryable_rename_error_with_platform(
+            &Error::new(ErrorKind::PermissionDenied, "negado"),
+            RenamePlatform::Unix
+        ));
+        assert!(is_retryable_rename_error_with_platform(
+            &Error::new(ErrorKind::Interrupted, "interrompido"),
+            RenamePlatform::Windows
+        ));
+        assert!(is_retryable_rename_error_with_platform(
+            &Error::new(ErrorKind::AlreadyExists, "existe"),
+            RenamePlatform::Windows
+        ));
+        assert!(!is_retryable_rename_error_with_platform(
+            &Error::new(ErrorKind::AlreadyExists, "existe"),
+            RenamePlatform::Unix
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s5_constantes_de_open_flags_conferem_com_libc_0191() {
+        let cases: [(&str, &str, i32); 19] = [
+            ("linux", "x86_64", 0x20000 | 0x800),
+            ("linux", "x86", 0x20000 | 0x800),
+            ("linux", "riscv64", 0x20000 | 0x800),
+            ("linux", "riscv32", 0x20000 | 0x800),
+            ("linux", "s390x", 0x20000 | 0x800),
+            ("linux", "loongarch64", 0x20000 | 0x800),
+            ("linux", "aarch64", 0x8000 | 0x800),
+            ("linux", "arm", 0x8000 | 0x800),
+            ("linux", "powerpc", 0x8000 | 0x800),
+            ("linux", "powerpc64", 0x8000 | 0x800),
+            ("linux", "m68k", 0x8000 | 0x800),
+            ("linux", "mips", 0x20000 | 0x0080),
+            ("linux", "mips64", 0x20000 | 0x0080),
+            ("linux", "sparc", 0x20000 | 0x4000),
+            ("linux", "sparc64", 0x20000 | 0x4000),
+            ("macos", "aarch64", 0x0100 | 0x0004),
+            ("freebsd", "x86_64", 0x0100 | 0x0004),
+            ("openbsd", "amd64", 0x0100 | 0x0004),
+            ("windows", "x86_64", 0),
+        ];
+        for (os, arch, expected) in cases {
+            assert_eq!(
+                unix_open_flags_for(os, arch),
+                expected,
+                "flags divergentes para {os}/{arch}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_dir_rejeita_symlink_em_componente_ancestral() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let real = dir.path().join("real");
+        let sub = real.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let alias = dir.path().join("alias");
+        symlink(&real, &alias).unwrap();
+
+        let alias_sub = alias.join("sub");
+        assert!(matches!(
+            check_dir_not_symlink_if_exists(&alias_sub, "data_dir"),
+            Err(StorageError::InvalidWorkspacePath(_))
+        ));
+        let trailing = std::path::PathBuf::from(format!("{}/", alias_sub.display()));
+        let with_dot = std::path::PathBuf::from(format!("{}/.", alias_sub.display()));
+        for candidate in [&trailing, &with_dot] {
+            assert!(matches!(
+                check_dir_not_symlink_if_exists(candidate, "data_dir"),
+                Err(StorageError::InvalidWorkspacePath(_))
+            ));
+        }
+        assert!(check_dir_not_symlink_if_exists(&sub, "data_dir").is_ok());
+        assert!(check_dir_not_symlink_if_exists(&real.join("novo"), "data_dir").is_ok());
+        assert!(matches!(
+            ensure_private_dir_no_symlink(&alias.join("novo")),
+            Err(StorageError::InvalidWorkspacePath(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r3b1_check_dir_rejeita_symlink_seguido_de_parent_dir_e_parent_apos_inexistente() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let other_deep = dir.path().join("other").join("deep");
+        let base_sub = dir.path().join("base").join("sub");
+        let base_real = dir.path().join("base").join("real_dir");
+        fs::create_dir_all(&other_deep).unwrap();
+        fs::create_dir_all(&base_sub).unwrap();
+        fs::create_dir_all(&base_real).unwrap();
+
+        let alias2 = dir.path().join("alias2");
+        symlink(&other_deep, &alias2).unwrap();
+
+        // Vetor exato do R3-B1: symlink seguido de `..` antes de `base/sub`.
+        let alias_parent_sub = alias2.join("..").join("base").join("sub");
+        assert!(matches!(
+            check_dir_not_symlink_if_exists(&alias_parent_sub, "data_dir"),
+            Err(StorageError::InvalidWorkspacePath(_))
+        ));
+        assert!(matches!(
+            ensure_private_dir_no_symlink(&alias_parent_sub),
+            Err(StorageError::InvalidWorkspacePath(_))
+        ));
+        assert!(
+            !dir.path().join("other").join("base").join("sub").exists(),
+            "não deve criar diretório via symlink"
+        );
+
+        // `..` após diretório real apontando depois para symlink também deve falhar.
+        let real_parent_alias = dir.path().join("base").join("..").join("alias2");
+        assert!(matches!(
+            check_dir_not_symlink_if_exists(&real_parent_alias, "data_dir"),
+            Err(StorageError::InvalidWorkspacePath(_))
+        ));
+
+        // `..` imediatamente após segmento inexistente diverge do kernel (ENOENT) e deve falhar.
+        let missing_parent_sub = dir
+            .path()
+            .join("nao_existe")
+            .join("..")
+            .join("base")
+            .join("sub");
+        assert!(matches!(
+            check_dir_not_symlink_if_exists(&missing_parent_sub, "data_dir"),
+            Err(StorageError::InvalidWorkspacePath(_))
+        ));
+
+        // Caminho legítimo com `..` sobre diretório real existente é aceito e normalizado.
+        let legit_parent = base_real.join("..").join("sub");
+        let normalized =
+            validate_and_normalize_dir_no_symlink(&legit_parent, "data_dir").expect("legítimo");
+        assert_eq!(normalized, lexical_absolute_path(&base_sub));
+
+        // Caminho legítimo com `..` sobre diretório real seguido de cauda nova sem `..`.
+        let legit_new = base_real.join("..").join("novo").join("filho");
+        let normalized_new =
+            validate_and_normalize_dir_no_symlink(&legit_new, "data_dir").expect("legítimo novo");
+        assert_eq!(
+            normalized_new,
+            lexical_absolute_path(&dir.path().join("base").join("novo").join("filho"))
+        );
     }
 }

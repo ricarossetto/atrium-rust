@@ -238,12 +238,14 @@ Detalhes do executor:
 
 ## 4. Backups `.atrium-backup`
 
-Formato `atrium-encrypted-backup-v1` do Senda, criado por
-`atrium_security::create_encrypted_backup`:
+Formato padrão `atrium-encrypted-backup-v2` (AAD de `workspaceId`), criado por
+`atrium_security::create_encrypted_backup`; backups legados do Senda no
+formato `atrium-encrypted-backup-v1` são aceitos na leitura com aviso de
+auditoria registrado em `RestoreOutcome::legacy_v1_warning`:
 
 ```json
 {
-  "format": "atrium-encrypted-backup-v1",
+  "format": "atrium-encrypted-backup-v2",
   "createdAt": "2026-01-01T00:00:00.000Z",
   "createdBy": "advogada.teste",
   "appVersion": "3.5.1",
@@ -435,7 +437,7 @@ Senda); rotas de processo podem usar `atrium_security::REVISION_CONFLICT_CODE`.
   hash (`aud-merge-conflict-<sha256[:24]>`).
 - **Backup pré-migração:** como no Senda, o arquivo
   `pre-migration-*.atrium-backup` contém o **envelope cifrado bruto** do
-  estado anterior (não o formato `atrium-encrypted-backup-v1`). A restauração
+  estado anterior (não o formato `.atrium-backup` v2). A restauração
   dedicada reconhece esse envelope e também um `.atrium-backup` padrão.
 - **Limite de restauração:** um backup criado de um estado grande pode
   exceder 10 MB no arquivo externo e ser recusado na restauração por limite de

@@ -240,12 +240,19 @@ impl SessionStore {
     }
 
     /// Cria a sessão com token (32 bytes) e CSRF (24 bytes) novos.
+    ///
+    /// Normaliza `username` (case-insensitive / trim) para consistência com a
+    /// revogação e executa limpeza oportunista quando a loja acumula muitas
+    /// sessões.
     pub fn create(&mut self, input: NewSession, now_ms: u64) -> Result<CreatedSession> {
+        if self.sessions.len() >= 1024 {
+            self.cleanup(now_ms);
+        }
         let token = random_token_base64url(SESSION_TOKEN_BYTES)?;
         let csrf_token = random_token_base64url(CSRF_TOKEN_BYTES)?;
         let session = Session {
             user_id: input.user_id,
-            username: input.username,
+            username: crate::throttle::normalized_username(&input.username),
             role: input.role,
             office_role_id: input.office_role_id,
             workspace_id: input.workspace_id,
@@ -325,28 +332,33 @@ impl SessionStore {
         self.sessions.remove(&Self::key_for_token(token)).is_some()
     }
 
-    /// Revoga todas as sessões do usuário (opcionalmente mantendo uma).
+    /// Revoga todas as sessões do usuário (case-insensitive, opcionalmente mantendo uma).
     pub fn revoke_all_for_user(&mut self, username: &str, except_token: Option<&str>) -> usize {
+        let target = crate::throttle::normalized_username(username);
         let keep = except_token.map(Self::key_for_token);
         let before = self.sessions.len();
-        self.sessions
-            .retain(|key, session| session.username != username || Some(key) == keep.as_ref());
+        self.sessions.retain(|key, session| {
+            crate::throttle::normalized_username(&session.username) != target
+                || Some(key) == keep.as_ref()
+        });
         before - self.sessions.len()
     }
 
-    /// Revoga todas as sessões do usuário dentro de um único `workspace_id`,
-    /// preservando sessões de outros workspaces (mesmo com o mesmo `username`).
+    /// Revoga todas as sessões do usuário (case-insensitive) dentro de um único
+    /// `workspace_id`, preservando sessões de outros workspaces (mesmo com o
+    /// mesmo `username`).
     pub fn revoke_all_for_user_in_workspace(
         &mut self,
         workspace_id: &str,
         username: &str,
         except_token: Option<&str>,
     ) -> usize {
+        let target = crate::throttle::normalized_username(username);
         let keep = except_token.map(Self::key_for_token);
         let before = self.sessions.len();
         self.sessions.retain(|key, session| {
             session.workspace_id != workspace_id
-                || session.username != username
+                || crate::throttle::normalized_username(&session.username) != target
                 || Some(key) == keep.as_ref()
         });
         before - self.sessions.len()
@@ -368,6 +380,11 @@ impl SessionStore {
     /// Sem sessões?
     pub fn is_empty(&self) -> bool {
         self.sessions.is_empty()
+    }
+
+    /// Iterador interno sem cópia para selagem de snapshot.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&String, &Session)> {
+        self.sessions.iter()
     }
 
     /// Pares chave→sessão para o snapshot cifrado ao encerrar o serviço
@@ -544,8 +561,19 @@ pub struct SetupTokenPayload {
     pub purpose: Option<String>,
 }
 
+/// Tamanho máximo aceito para um token de setup assinado (4 KiB).
+pub const MAX_SETUP_TOKEN_BYTES: usize = 4096;
+
 /// Assina no formato do Senda: `base64url(JSON) + "." + base64url(HMAC-SHA256(segredo, corpo))`.
+///
+/// Exige segredo HMAC com pelo menos 32 bytes e recusa `purpose` vazio (`Some("")`).
 pub fn sign_setup_token(session_secret: &[u8], payload: &SetupTokenPayload) -> Result<String> {
+    crate::domain_token::ensure_hmac_secret(session_secret)?;
+    if matches!(payload.purpose.as_deref(), Some("")) {
+        return Err(SecurityError::InvalidInput(
+            "Finalidade do token de setup não pode ser vazia.".into(),
+        ));
+    }
     let encoded = base64url_encode(
         serde_json::to_string(payload)
             .map_err(|_| SecurityError::InvalidInput("Carga do token de setup inválida.".into()))?
@@ -554,14 +582,21 @@ pub fn sign_setup_token(session_secret: &[u8], payload: &SetupTokenPayload) -> R
     let mut mac = Hmac::<Sha256>::new_from_slice(session_secret)
         .map_err(|_| SecurityError::InvalidSessionSecret)?;
     mac.update(encoded.as_bytes());
-    Ok(format!(
+    let token = format!(
         "{encoded}.{}",
         base64url_encode(&mac.finalize().into_bytes())
-    ))
+    );
+    if token.len() > MAX_SETUP_TOKEN_BYTES {
+        return Err(SecurityError::InvalidInput(
+            "Token de setup excede o tamanho máximo permitido.".into(),
+        ));
+    }
+    Ok(token)
 }
 
-/// Verifica assinatura (tempo constante), nonce, expiração e finalidade
-/// contra o registro pendente. Qualquer divergência é `false`.
+/// Verifica assinatura (tempo constante), tamanho, chave mínima, nonce,
+/// expiração e finalidade exata contra o registro pendente. Qualquer
+/// divergência é `false`.
 pub fn verify_setup_token(
     session_secret: &[u8],
     token: &str,
@@ -570,10 +605,19 @@ pub fn verify_setup_token(
     expected_purpose: Option<&str>,
     now_ms: u64,
 ) -> bool {
+    if session_secret.len() < crate::domain_token::MIN_HMAC_SECRET_BYTES {
+        return false;
+    }
+    if token.is_empty() || token.len() > MAX_SETUP_TOKEN_BYTES {
+        return false;
+    }
+    if matches!(expected_purpose, Some("")) {
+        return false;
+    }
     let Some((encoded, signature)) = token.split_once('.') else {
         return false;
     };
-    if encoded.is_empty() || signature.is_empty() {
+    if encoded.is_empty() || signature.is_empty() || signature.contains('.') {
         return false;
     }
     let Ok(mut mac) = Hmac::<Sha256>::new_from_slice(session_secret) else {
@@ -590,10 +634,10 @@ pub fn verify_setup_token(
     let Ok(payload) = serde_json::from_slice::<SetupTokenPayload>(&payload_bytes) else {
         return false;
     };
-    let purpose_matches = match expected_purpose {
-        None | Some("") => true,
-        Some(purpose) => payload.purpose.as_deref() == Some(purpose),
-    };
+    if matches!(payload.purpose.as_deref(), Some("")) {
+        return false;
+    }
+    let purpose_matches = payload.purpose.as_deref() == expected_purpose;
     constant_time_eq_str(&payload.nonce, expected_nonce)
         && payload.expires_at_ms == expected_expires_at_ms
         && purpose_matches
@@ -609,10 +653,18 @@ pub fn sign_setup_token_with_env_secret(
     sign_setup_token(secret.as_slice(), payload)
 }
 
+fn sanitize_cookie_component(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| !matches!(ch, '\r' | '\n' | ';' | '\0'))
+        .collect()
+}
+
 /// Cabeçalho `Set-Cookie` da sessão, idêntico ao `sessionCookie` do Senda.
 pub fn session_cookie_header(token: &str, secure: bool) -> String {
+    let safe_token = sanitize_cookie_component(token);
     format!(
-        "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{}",
+        "{SESSION_COOKIE_NAME}={safe_token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{}",
         SESSION_MAX_AGE_MS / 1000,
         if secure { "; Secure" } else { "" }
     )
@@ -620,8 +672,9 @@ pub fn session_cookie_header(token: &str, secure: bool) -> String {
 
 /// Cabeçalho `Set-Cookie` que limpa um cookie (sessão ou dispositivo).
 pub fn clear_cookie_header(name: &str, secure: bool) -> String {
+    let safe_name = sanitize_cookie_component(name);
     format!(
-        "{name}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{}",
+        "{safe_name}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0{}",
         if secure { "; Secure" } else { "" }
     )
 }
@@ -637,8 +690,9 @@ pub fn clear_session_cookie_headers(secure: bool) -> [String; 2] {
 /// Cabeçalho `Set-Cookie` do dispositivo confiável, como
 /// `trustedDeviceCookie` do Senda.
 pub fn trusted_device_cookie_header(token: &str, secure: bool) -> String {
+    let safe_token = sanitize_cookie_component(token);
     format!(
-        "{TRUSTED_DEVICE_COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{}",
+        "{TRUSTED_DEVICE_COOKIE_NAME}={safe_token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}{}",
         TRUSTED_DEVICE_MAX_AGE_MS / 1000,
         if secure { "; Secure" } else { "" }
     )
@@ -916,7 +970,8 @@ mod tests {
             Some("register"),
             now
         ));
-        assert!(verify_setup_token(
+        // Finalidade omitida (None) NÃO deve aceitar token emitido com purpose="register".
+        assert!(!verify_setup_token(
             &secret,
             &token,
             "nonce-sintetico",

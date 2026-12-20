@@ -40,13 +40,18 @@
 //!   aparecer como inexistente; o arquivo 0600 normalmente impede a leitura e
 //!   o caminho vira `InstanceLockUnverifiable` (fail-closed).
 
+use crate::encoding::hex_lower;
 use crate::error::{Result, SecurityError};
-use crate::tokens::{constant_time_eq_str, random_token_base64url, sha256_hex};
+use crate::fs_hardening::read_bytes_limited_no_symlink;
+use crate::tokens::{constant_time_eq_str, random_bytes, random_token_base64url, sha256_hex};
 use std::fmt;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
+
+/// Teto seguro de leitura do arquivo de lock (apenas um PID decimal).
+const MAX_INSTANCE_LOCK_BYTES: usize = 64;
 
 /// Prefixo do arquivo de lock no diretório temporário.
 pub const INSTANCE_LOCK_PREFIX: &str = "atrium-instance-";
@@ -90,12 +95,100 @@ pub fn lexical_absolute_path(path: &Path) -> PathBuf {
     normalized
 }
 
-/// Hash de 16 hex (primeiros 64 bits do SHA-256) do caminho absoluto do data dir.
-pub fn instance_lock_hash(data_directory: &Path) -> String {
-    let absolute = lexical_absolute_path(data_directory);
-    let path_text = absolute.to_string_lossy();
-    let digest = sha256_hex(path_text.as_bytes());
+enum LockPathPart {
+    Root,
+    Prefix(std::ffi::OsString),
+    Normal(std::ffi::OsString),
+    Parent,
+    Cur,
+}
+
+fn decompose_lock_path(path: &Path) -> Vec<LockPathPart> {
+    path.components()
+        .map(|component| match component {
+            Component::Prefix(prefix) => LockPathPart::Prefix(prefix.as_os_str().to_os_string()),
+            Component::RootDir => LockPathPart::Root,
+            Component::CurDir => LockPathPart::Cur,
+            Component::ParentDir => LockPathPart::Parent,
+            Component::Normal(name) => LockPathPart::Normal(name.to_os_string()),
+        })
+        .collect()
+}
+
+/// Resolve o caminho real do diretório (seguindo links de forma controlada,
+/// com limite de saltos) para que aliases por link simbólico convirjam para o
+/// mesmo hash de trava. Em erro/ausência mantém o caminho absoluto lexical.
+fn resolve_lock_hash_path(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(current) => current.join(path),
+            Err(_) => path.to_path_buf(),
+        }
+    };
+    let mut pending: std::collections::VecDeque<LockPathPart> =
+        decompose_lock_path(&absolute).into_iter().collect();
+    let mut resolved = PathBuf::new();
+    let mut symlink_hops = 0usize;
+    while let Some(part) = pending.pop_front() {
+        match part {
+            LockPathPart::Cur => {}
+            LockPathPart::Root => resolved.push(std::path::MAIN_SEPARATOR.to_string()),
+            LockPathPart::Prefix(prefix) => resolved.push(prefix),
+            LockPathPart::Parent => {
+                let _ = resolved.pop();
+            }
+            LockPathPart::Normal(name) => {
+                let candidate = resolved.join(&name);
+                match fs::symlink_metadata(&candidate) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        if symlink_hops >= 40 {
+                            return lexical_absolute_path(path);
+                        }
+                        symlink_hops += 1;
+                        let Ok(target) = fs::read_link(&candidate) else {
+                            return lexical_absolute_path(path);
+                        };
+                        if target.is_absolute() {
+                            resolved = PathBuf::new();
+                        }
+                        let target_parts = decompose_lock_path(&target);
+                        for part in target_parts.into_iter().rev() {
+                            pending.push_front(part);
+                        }
+                    }
+                    Ok(_) => resolved = candidate,
+                    Err(error) if error.kind() == ErrorKind::NotFound => resolved = candidate,
+                    Err(_) => return lexical_absolute_path(path),
+                }
+            }
+        }
+    }
+    if resolved.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        resolved
+    }
+}
+
+fn instance_lock_hash_text(path_text: &str, lowercase_path: bool) -> String {
+    let normalized = if lowercase_path {
+        path_text.to_lowercase()
+    } else {
+        path_text.to_owned()
+    };
+    let digest = sha256_hex(normalized.as_bytes());
     digest[..16].to_owned()
+}
+
+/// Hash de 16 hex (primeiros 64 bits do SHA-256) do caminho absoluto real do
+/// data dir. Aliases simbólicos existentes resolvem para o mesmo hash; no
+/// Windows a caixa do caminho é normalizada.
+pub fn instance_lock_hash(data_directory: &Path) -> String {
+    let resolved = resolve_lock_hash_path(data_directory);
+    let path_text = resolved.to_string_lossy();
+    instance_lock_hash_text(&path_text, cfg!(windows))
 }
 
 /// Caminho do arquivo de lock no diretório temporário do sistema.
@@ -247,7 +340,71 @@ fn parse_pid(content: &str) -> Option<i64> {
     }
 }
 
+fn read_lock_content_limited(lock_path: &Path) -> std::io::Result<String> {
+    let bytes = read_bytes_limited_no_symlink(lock_path, MAX_INSTANCE_LOCK_BYTES)?;
+    String::from_utf8(bytes)
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidData, "lock com UTF-8 inválido"))
+}
+
+fn read_lock_content_with_retry_impl<F>(mut read: F) -> std::io::Result<String>
+where
+    F: FnMut() -> std::io::Result<String>,
+{
+    for attempt in 0..3 {
+        let content = read()?;
+        if !content.trim().is_empty() || attempt == 2 {
+            return Ok(content);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    Ok(String::new())
+}
+
+fn read_lock_content_with_retry(lock_path: &Path) -> std::io::Result<String> {
+    read_lock_content_with_retry_impl(|| read_lock_content_limited(lock_path))
+}
+
 fn try_create_lock(lock_path: &Path, pid: i64) -> std::io::Result<()> {
+    let pid_text = pid.to_string();
+    // Grava o PID em arquivo temporário 0600 e vincula atomicamente via
+    // `hard_link` para eliminar a micro-janela de arquivo com 0 bytes.
+    let suffix = hex_lower(&random_bytes(6));
+    if let Some(file_name) = lock_path.file_name().and_then(|name| name.to_str()) {
+        let temporary = lock_path.with_file_name(format!("{file_name}.tmp-{suffix}"));
+        let mut temp_opts = OpenOptions::new();
+        temp_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            temp_opts.mode(0o600);
+        }
+        if let Ok(mut file) = temp_opts.open(&temporary) {
+            let write_res = file
+                .write_all(pid_text.as_bytes())
+                .and_then(|_| file.sync_all());
+            drop(file);
+            if let Err(error) = write_res {
+                let _ = fs::remove_file(&temporary);
+                return Err(error);
+            }
+            let link_res = fs::hard_link(&temporary, lock_path);
+            let _ = fs::remove_file(&temporary);
+            match link_res {
+                Ok(()) => return Ok(()),
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => return Err(error),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        ErrorKind::Unsupported | ErrorKind::PermissionDenied
+                    ) =>
+                {
+                    // Fallback abaixo para filesystems sem suporte a hard_link.
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -257,7 +414,7 @@ fn try_create_lock(lock_path: &Path, pid: i64) -> std::io::Result<()> {
     }
     let mut file = options.open(lock_path)?;
     let result = file
-        .write_all(pid.to_string().as_bytes())
+        .write_all(pid_text.as_bytes())
         .and_then(|_| file.sync_all());
     drop(file);
     if let Err(error) = result {
@@ -292,7 +449,17 @@ pub fn process_is_alive(pid: i64) -> bool {
     #[cfg(all(unix, not(target_os = "linux")))]
     {
         use std::process::Command;
-        match Command::new("kill").arg("-0").arg(pid.to_string()).output() {
+        let kill_bin = if Path::new("/bin/kill").is_file() {
+            "/bin/kill"
+        } else {
+            "kill"
+        };
+        match Command::new(kill_bin)
+            .env("LC_ALL", "C")
+            .arg("-0")
+            .arg(pid.to_string())
+            .output()
+        {
             Ok(output) if output.status.success() => true,
             Ok(output) => {
                 let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
@@ -342,8 +509,8 @@ impl InstanceLock {
         // além das tentativas, falha fechada (como o EEXIST do Senda).
         let _takeover = TakeoverGuard::acquire(&takeover_path, options)?;
 
-        // Senda trata erro de leitura como PID 0 => recusa recuperação.
-        let content = fs::read_to_string(&lock_path).unwrap_or_default();
+        // Senda trata erro de leitura (ou symlink/FIFO/excesso) como PID 0 => recusa recuperação.
+        let content = read_lock_content_with_retry(&lock_path).unwrap_or_default();
         let holder_pid = parse_pid(&content).ok_or(SecurityError::InstanceLockUnverifiable)?;
         if process_is_alive(holder_pid) {
             return Err(SecurityError::InstanceLocked { holder_pid });
@@ -363,7 +530,7 @@ impl InstanceLock {
                 active: true,
             }),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                let content = fs::read_to_string(&lock_path).unwrap_or_default();
+                let content = read_lock_content_with_retry(&lock_path).unwrap_or_default();
                 match parse_pid(&content) {
                     Some(holder_pid) if process_is_alive(holder_pid) => {
                         Err(SecurityError::InstanceLocked { holder_pid })
@@ -428,7 +595,7 @@ impl InstanceLock {
                 return Ok(false);
             }
         }
-        let content = match fs::read_to_string(&self.lock_path) {
+        let content = match read_lock_content_limited(&self.lock_path) {
             Ok(content) => content,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 self.active = false;
@@ -476,13 +643,13 @@ mod tests {
     fn caminho_e_hash_do_data_dir() {
         let directory = tempdir().unwrap();
         let normalized_path = lexical_absolute_path(directory.path());
+        let resolved_path = resolve_lock_hash_path(&normalized_path);
         let hash = instance_lock_hash(directory.path());
         assert_eq!(hash.len(), 16);
         assert!(hash.bytes().all(|byte| byte.is_ascii_hexdigit()));
-        let expected = format!(
-            "atrium-instance-{}.lock",
-            &sha256_hex(normalized_path.to_string_lossy().as_bytes())[..16]
-        );
+        let expected_hash =
+            instance_lock_hash_text(&resolved_path.to_string_lossy(), cfg!(windows));
+        let expected = format!("atrium-instance-{expected_hash}.lock");
         let lock = instance_lock_path(directory.path());
         assert_eq!(lock.parent(), Some(std::env::temp_dir().as_path()));
         assert_eq!(lock.file_name().unwrap().to_string_lossy(), expected);
@@ -699,5 +866,161 @@ mod tests {
         drop(results);
         assert!(!lock_path.exists());
         cleanup(&lock_path, &takeover_path);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hash_resolve_symlink_ancestral_e_final_para_o_mesmo_destino() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let real = dir.path().join("real");
+        let sub = real.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let alias = dir.path().join("alias");
+        symlink(&real, &alias).unwrap();
+        let alias_sub = alias.join("sub");
+        assert_eq!(instance_lock_hash(&sub), instance_lock_hash(&alias_sub));
+        let alias_sub_final = dir.path().join("alias-sub-final");
+        symlink(&sub, &alias_sub_final).unwrap();
+        assert_eq!(
+            instance_lock_hash(&sub),
+            instance_lock_hash(&alias_sub_final)
+        );
+    }
+
+    #[test]
+    fn r3b1_hash_coincide_para_caminho_legitimo_com_parent_dir_e_normalizado() {
+        let dir = tempdir().unwrap();
+        let base_sub = dir.path().join("base").join("sub");
+        let base_real = dir.path().join("base").join("real_dir");
+        fs::create_dir_all(&base_sub).unwrap();
+        fs::create_dir_all(&base_real).unwrap();
+
+        let via_parent = base_real.join("..").join("sub");
+        let normalized = lexical_absolute_path(&via_parent);
+        assert_eq!(normalized, lexical_absolute_path(&base_sub));
+        assert_eq!(
+            instance_lock_hash(&via_parent),
+            instance_lock_hash(&base_sub)
+        );
+        assert_eq!(
+            instance_lock_hash(&via_parent),
+            instance_lock_hash(&normalized)
+        );
+
+        let via_parent_new = base_real.join("..").join("novo");
+        let direct_new = dir.path().join("base").join("novo");
+        assert_eq!(
+            instance_lock_hash(&via_parent_new),
+            instance_lock_hash(&direct_new)
+        );
+    }
+
+    #[test]
+    fn s1_hash_windows_normaliza_caixa_do_caminho() {
+        assert_eq!(
+            instance_lock_hash_text("C:\\Data\\Atrium", true),
+            instance_lock_hash_text("c:\\data\\atrium", true)
+        );
+        assert_ne!(
+            instance_lock_hash_text("C:\\Data\\Atrium", false),
+            instance_lock_hash_text("c:\\data\\atrium", false)
+        );
+        let some_dir = tempdir().unwrap();
+        let expected = instance_lock_hash_text(
+            &resolve_lock_hash_path(some_dir.path()).to_string_lossy(),
+            cfg!(windows),
+        );
+        assert_eq!(instance_lock_hash(some_dir.path()), expected);
+    }
+
+    #[test]
+    fn s1_hard_link_atomico_concorrente_tem_um_vencedor_e_conteudo_integro() {
+        let directory = tempdir().unwrap();
+        let lock_path = instance_lock_path(directory.path());
+        let takeover_path = instance_takeover_path(directory.path());
+        cleanup(&lock_path, &takeover_path);
+        let threads = 8usize;
+        let barrier = Barrier::new(threads);
+        let pid = current_pid();
+        let results: Vec<std::io::Result<()>> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for _ in 0..threads {
+                let lock_path = lock_path.clone();
+                let barrier = &barrier;
+                handles.push(scope.spawn(move || {
+                    barrier.wait();
+                    try_create_lock(&lock_path, pid)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err(std::io::Error::other("panic na thread")))
+                })
+                .collect()
+        });
+        let winners = results.iter().filter(|result| result.is_ok()).count();
+        assert_eq!(winners, 1, "hard_link deve ter exatamente um vencedor");
+        for result in &results {
+            if let Err(error) = result {
+                assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+            }
+        }
+        let content = fs::read_to_string(&lock_path).unwrap();
+        assert_eq!(content.trim(), pid.to_string());
+        assert!(!content.is_empty());
+        let lock_name = lock_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let temp_prefix = format!("{lock_name}.tmp-");
+        let leftovers: Vec<String> = fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(&temp_prefix))
+            .collect();
+        assert!(leftovers.is_empty(), "temporários órfãos: {leftovers:?}");
+        cleanup(&lock_path, &takeover_path);
+    }
+
+    #[test]
+    fn s1_leitura_de_conteudo_vazio_faz_retry_ate_preencher() {
+        use std::cell::Cell;
+        use std::collections::VecDeque;
+
+        let mut sequence = VecDeque::from([Ok(String::new()), Ok("4242".to_string())]);
+        let calls = Cell::new(0usize);
+        let content = read_lock_content_with_retry_impl(|| {
+            calls.set(calls.get() + 1);
+            sequence.pop_front().unwrap_or_else(|| Ok(String::new()))
+        })
+        .unwrap();
+        assert_eq!(content, "4242");
+        assert_eq!(calls.get(), 2, "leitura vazia deve tentar novamente");
+
+        let mut empty = VecDeque::from([Ok(String::new()), Ok(String::new()), Ok(String::new())]);
+        let calls = Cell::new(0usize);
+        let content = read_lock_content_with_retry_impl(|| {
+            calls.set(calls.get() + 1);
+            empty.pop_front().unwrap_or_else(|| Ok(String::new()))
+        })
+        .unwrap();
+        assert!(content.is_empty());
+        assert_eq!(calls.get(), 3);
+
+        let calls = Cell::new(0usize);
+        let error = read_lock_content_with_retry_impl(|| {
+            calls.set(calls.get() + 1);
+            Err(std::io::Error::new(ErrorKind::InvalidInput, "symlink"))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+        assert_eq!(calls.get(), 1);
     }
 }

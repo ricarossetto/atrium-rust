@@ -809,7 +809,7 @@ fn backup_criado_listado_lido_e_restaurado_com_snapshot() {
     assert!(!text.contains(SECRET_MARKER));
     assert!(!text.contains("Cliente Teste"));
     let value: Value = serde_json::from_str(&text).expect("json backup");
-    assert_eq!(value["format"], "atrium-encrypted-backup-v1");
+    assert_eq!(value["format"], "atrium-encrypted-backup-v2");
     assert_eq!(value["createdAt"], NOW_ISO);
     assert_eq!(value["createdBy"], "advogada.teste");
     assert_eq!(value["appVersion"], APP_VERSION);
@@ -851,6 +851,7 @@ fn backup_criado_listado_lido_e_restaurado_com_snapshot() {
     assert_eq!(outcome.schema_version, 12);
     assert_eq!(outcome.data_version, 12);
     assert_eq!(outcome.migrated_from, None);
+    assert!(outcome.legacy_v1_warning.is_none());
     let safety_name = outcome.safety_snapshot.expect("snapshot");
     assert!(safety_name.starts_with("safety-snapshot-pre-restore-"));
     let safety_path = directory.path().join("backups").join(&safety_name);
@@ -961,7 +962,7 @@ fn backups_invalidos_adulterados_ou_de_outro_escritorio_nao_mutam_estado() {
     assert_unchanged("json inválido");
 
     let unknown_format =
-        valid_json.replace("atrium-encrypted-backup-v1", "atrium-encrypted-backup-v2");
+        valid_json.replace("atrium-encrypted-backup-v2", "atrium-encrypted-backup-v3");
     let error = store
         .restore_backup_text(&unknown_format, "x")
         .expect_err("formato desconhecido");
@@ -1008,12 +1009,33 @@ fn backups_invalidos_adulterados_ou_de_outro_escritorio_nao_mutam_estado() {
     assert!(error.to_string().contains("outro escritório"));
     assert_unchanged("outro workspace");
 
-    // Backup sem workspaceId declarado.
-    let mut no_workspace = valid.clone();
-    no_workspace.workspace_id.clear();
+    // Backup v2 com workspaceId apagado falha na autenticação AAD.
+    let mut no_workspace_v2 = valid.clone();
+    no_workspace_v2.workspace_id.clear();
     let error = store
-        .restore_backup_payload(&no_workspace, "x")
-        .expect_err("sem workspace");
+        .restore_backup_payload(&no_workspace_v2, "x")
+        .expect_err("sem workspace v2");
+    assert!(error
+        .to_string()
+        .contains("Falha ao descriptografar o backup"));
+    assert_unchanged("sem workspace v2");
+
+    // Backup legado v1 sem workspaceId declarado: recusa no vínculo de origem.
+    let legacy_plain = serde_json::to_vec(&synthetic_state("Legado sem origem")).expect("json");
+    let legacy_no_workspace = EncryptedBackup {
+        format: atrium_security::ENCRYPTED_BACKUP_FORMAT_V1.to_string(),
+        created_at: NOW_ISO.to_string(),
+        created_by: "senda".to_string(),
+        app_version: APP_VERSION.to_string(),
+        workspace_id: String::new(),
+        purpose: None,
+        source_revision: None,
+        encrypted_state: encrypt_bytes(&key(), &legacy_plain).expect("enc"),
+        checksum: None,
+    };
+    let error = store
+        .restore_backup_payload(&legacy_no_workspace, "x")
+        .expect_err("sem workspace v1");
     assert!(error.to_string().contains("não declara o escritório"));
     assert_unchanged("sem workspace");
 
@@ -1131,6 +1153,11 @@ fn fixture_sintetica_no_formato_do_senda_e_restaurada() {
         .expect("restaurar fixture do Senda");
     assert_eq!(outcome.schema_version, 12);
     assert_eq!(outcome.safety_snapshot, None);
+    let legacy_warning = outcome
+        .legacy_v1_warning
+        .as_deref()
+        .expect("fixture v1 deve registrar aviso de auditoria");
+    assert!(legacy_warning.contains("v1") && legacy_warning.contains("legado"));
     let loaded = store.load().expect("load").expect("estado");
     assert_eq!(loaded.state["terms"][0]["name"], "Advogada Teste");
     assert_eq!(loaded.state["terms"][0]["registration"], "OAB/RS 000000");
@@ -1581,10 +1608,18 @@ fn backup_sem_workspace_valida_schema_antes_de_recusar_origem() {
     let mut future_state = synthetic_state("Futuro sem origem");
     future_state["schemaVersion"] = json!(13);
     future_state["dataVersion"] = json!(13);
-    let mut future_backup = store
-        .build_backup_payload(&future_state, "ator", None, None)
-        .expect("payload futuro");
-    future_backup.workspace_id.clear();
+    let future_plain = serde_json::to_vec(&future_state).expect("json");
+    let future_backup = EncryptedBackup {
+        format: atrium_security::ENCRYPTED_BACKUP_FORMAT_V1.to_string(),
+        created_at: NOW_ISO.to_string(),
+        created_by: "ator".to_string(),
+        app_version: APP_VERSION.to_string(),
+        workspace_id: String::new(),
+        purpose: None,
+        source_revision: None,
+        encrypted_state: encrypt_bytes(&key(), &future_plain).expect("enc"),
+        checksum: None,
+    };
     let error = store
         .restore_backup_payload(&future_backup, "ator")
         .expect_err("futuro sem workspace");
@@ -1599,10 +1634,18 @@ fn backup_sem_workspace_valida_schema_antes_de_recusar_origem() {
 
     let mut invalid_state = synthetic_state("Inválido sem origem");
     invalid_state["contacts"] = json!({"inválido": true});
-    let mut invalid_backup = store
-        .build_backup_payload(&invalid_state, "ator", None, None)
-        .expect("payload inválido");
-    invalid_backup.workspace_id.clear();
+    let invalid_plain = serde_json::to_vec(&invalid_state).expect("json");
+    let invalid_backup = EncryptedBackup {
+        format: atrium_security::ENCRYPTED_BACKUP_FORMAT_V1.to_string(),
+        created_at: NOW_ISO.to_string(),
+        created_by: "ator".to_string(),
+        app_version: APP_VERSION.to_string(),
+        workspace_id: String::new(),
+        purpose: None,
+        source_revision: None,
+        encrypted_state: encrypt_bytes(&key(), &invalid_plain).expect("enc"),
+        checksum: None,
+    };
     let error = store
         .restore_backup_payload(&invalid_backup, "ator")
         .expect_err("inválido sem workspace");
@@ -1612,10 +1655,18 @@ fn backup_sem_workspace_valida_schema_antes_de_recusar_origem() {
     assert!(!error.to_string().contains("não declara"));
     assert_eq!(error.status_code(), 400);
 
-    let mut valid_backup = store
-        .build_backup_payload(&synthetic_state("Sem origem"), "ator", None, None)
-        .expect("payload válido");
-    valid_backup.workspace_id.clear();
+    let valid_plain = serde_json::to_vec(&synthetic_state("Sem origem")).expect("json");
+    let valid_backup = EncryptedBackup {
+        format: atrium_security::ENCRYPTED_BACKUP_FORMAT_V1.to_string(),
+        created_at: NOW_ISO.to_string(),
+        created_by: "ator".to_string(),
+        app_version: APP_VERSION.to_string(),
+        workspace_id: String::new(),
+        purpose: None,
+        source_revision: None,
+        encrypted_state: encrypt_bytes(&key(), &valid_plain).expect("enc"),
+        checksum: None,
+    };
     let error = store
         .restore_backup_payload(&valid_backup, "ator")
         .expect_err("válido sem workspace");

@@ -3,18 +3,20 @@
 //! segredo é aceito em argumentos posicionais ou ecoado em stdout/stderr/logs.
 
 use std::fs::{self, File};
-use std::io::{self, IsTerminal, Read, Write};
-use std::path::Path;
+use std::io::{self, IsTerminal, Read};
+#[cfg(unix)]
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Command;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use atrium_security::{
-    base64_decode, base64url_decode, constant_time_eq, lexical_absolute_path, EncryptionKey,
-    SecretBytes, SecretString, SecurityError,
+    base64_decode, base64url_decode, constant_time_eq, EncryptionKey, SecretBytes, SecretString,
+    SecurityError,
 };
-use atrium_storage::atomic::check_dir_not_symlink_if_exists;
+use atrium_storage::atomic::validate_and_normalize_dir_no_symlink;
 use atrium_storage::WorkspaceLock;
 
 pub(crate) const MAX_SECRET_FILE_BYTES: u64 = 8 * 1024;
@@ -100,12 +102,12 @@ pub(crate) fn secret_bytes_equal(left: &SecretBytes, right: &SecretBytes) -> boo
     constant_time_eq(left.expose_secret(), right.expose_secret())
 }
 
-/// Recusa fail-closed quando `data_dir` existir como link simbólico ou objeto
-/// não-diretório, impedindo bypass de `WorkspaceLock` por hash lexical e
-/// redirecionamento de leituras/gravações.
-pub(crate) fn reject_data_dir_symlink(data_dir: &Path) -> Result<(), ExitCode> {
-    let normalized = lexical_absolute_path(data_dir);
-    check_dir_not_symlink_if_exists(&normalized, "data_dir").map_err(|_| {
+/// Valida `data_dir` na ordem real de travessia antes de qualquer normalização
+/// lexical, recusando fail-closed qualquer link simbólico, não-diretório ou
+/// `..` sobre segmento inexistente, e devolve o caminho absoluto normalizado
+/// (sem `.` nem `..`) para uso unificado entre validação, trava e storage.
+pub(crate) fn reject_data_dir_symlink(data_dir: &Path) -> Result<PathBuf, ExitCode> {
+    validate_and_normalize_dir_no_symlink(data_dir, "data_dir").map_err(|_| {
         eprintln!(
             "[falha] Diretório de dados inválido (link simbólico ou não-diretório recusado): {}",
             data_dir.display()
@@ -115,13 +117,12 @@ pub(crate) fn reject_data_dir_symlink(data_dir: &Path) -> Result<(), ExitCode> {
 }
 
 pub(crate) fn acquire_lock_creating(data_dir: &Path) -> Result<WorkspaceLock, ExitCode> {
-    let normalized = lexical_absolute_path(data_dir);
-    reject_data_dir_symlink(&normalized)?;
+    let normalized = reject_data_dir_symlink(data_dir)?;
     if let Err(error) = fs::create_dir_all(&normalized) {
         eprintln!("[falha] Não foi possível criar o diretório de dados: {error}");
         return Err(ExitCode::from(1));
     }
-    reject_data_dir_symlink(&normalized)?;
+    let normalized = reject_data_dir_symlink(&normalized)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -136,8 +137,7 @@ pub(crate) fn acquire_lock_creating(data_dir: &Path) -> Result<WorkspaceLock, Ex
 }
 
 pub(crate) fn acquire_lock_existing(data_dir: &Path) -> Result<WorkspaceLock, ExitCode> {
-    let normalized = lexical_absolute_path(data_dir);
-    reject_data_dir_symlink(&normalized)?;
+    let normalized = reject_data_dir_symlink(data_dir)?;
     match fs::symlink_metadata(&normalized) {
         Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
             eprintln!(
@@ -265,14 +265,21 @@ pub(crate) fn read_secret_env(var_name: &str, field: &str) -> Result<SecretStrin
 #[cfg(unix)]
 struct EchoGuard {
     active: bool,
+    stty_bin: &'static str,
 }
 
 #[cfg(unix)]
 impl EchoGuard {
     fn disable_echo() -> Self {
-        let status = Command::new("stty").arg("-echo").status();
+        let stty_bin = if Path::new("/bin/stty").is_file() {
+            "/bin/stty"
+        } else {
+            "stty"
+        };
+        let status = Command::new(stty_bin).arg("-echo").status();
         Self {
             active: status.is_ok_and(|exit| exit.success()),
+            stty_bin,
         }
     }
 }
@@ -281,9 +288,37 @@ impl EchoGuard {
 impl Drop for EchoGuard {
     fn drop(&mut self) {
         if self.active {
-            let _ = Command::new("stty").arg("echo").status();
+            let _ = Command::new(self.stty_bin).arg("echo").status();
         }
     }
+}
+
+#[cfg(any(not(unix), test))]
+fn tty_secret_fail_closed() -> Result<SecretString, String> {
+    Err(
+        "Leitura interativa de segredo em TTY no Windows não oculta eco com segurança; \
+         use --*-file, --*-env ou redirecione via stdin (pipe)."
+            .to_string(),
+    )
+}
+
+#[cfg(unix)]
+fn read_secret_tty_line_limited<R: BufRead + ?Sized>(
+    reader: &mut R,
+    max_bytes: u64,
+) -> Result<SecretString, String> {
+    let mut raw = Vec::new();
+    let mut limited = reader.take(max_bytes.saturating_add(1));
+    let read_result = limited.read_until(b'\n', &mut raw);
+    if read_result.is_err() {
+        let _wipe = SecretBytes::new(raw);
+        return Err("Falha ao ler segredo da entrada padrão.".to_string());
+    }
+    if raw.len() as u64 > max_bytes {
+        let _wipe = SecretBytes::new(raw);
+        return Err("Conteúdo recebido pela entrada padrão excede o limite.".to_string());
+    }
+    bytes_to_trimmed_secret_string(raw, "entrada padrão")
 }
 
 pub(crate) fn read_secret_stdin_limited(
@@ -293,30 +328,22 @@ pub(crate) fn read_secret_stdin_limited(
     let stdin = io::stdin();
     let is_tty = stdin.is_terminal();
     if is_tty {
-        let mut stderr = io::stderr();
-        let _ = write!(stderr, "{prompt}");
-        let _ = stderr.flush();
-        #[cfg(unix)]
-        let _guard = EchoGuard::disable_echo();
-        let mut line = String::new();
-        let read_result = stdin.read_line(&mut line);
-        let _ = writeln!(stderr);
-        let wrapped = SecretString::new(line);
-        read_result.map_err(|_| "Falha ao ler segredo da entrada padrão.".to_string())?;
-        if wrapped.expose_secret().len() as u64 > max_bytes {
-            return Err("Conteúdo recebido pela entrada padrão excede o limite.".to_string());
-        }
-        let mut raw = wrapped.expose_secret().as_bytes().to_vec();
-        while raw
-            .last()
-            .is_some_and(|byte| matches!(*byte, b'\r' | b'\n'))
+        #[cfg(not(unix))]
         {
-            if let Some(last) = raw.last_mut() {
-                *last = 0;
-            }
-            raw.pop();
+            let _ = (prompt, max_bytes);
+            return tty_secret_fail_closed();
         }
-        bytes_to_trimmed_secret_string(raw, "entrada padrão")
+        #[cfg(unix)]
+        {
+            let mut stderr = io::stderr();
+            let _ = write!(stderr, "{prompt}");
+            let _ = stderr.flush();
+            let _guard = EchoGuard::disable_echo();
+            let mut stdin_locked = stdin.lock();
+            let result = read_secret_tty_line_limited(&mut stdin_locked, max_bytes);
+            let _ = writeln!(stderr);
+            result
+        }
     } else {
         let mut raw = Vec::new();
         let mut limited = stdin.take(max_bytes.saturating_add(1));
@@ -379,4 +406,36 @@ pub(crate) fn now_unix_ms_u64() -> u64 {
 
 pub(crate) fn now_iso8601_ms() -> String {
     atrium_storage::format_iso8601_ms(now_unix_ms())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    use std::io::Cursor;
+
+    #[test]
+    fn i3_tty_falha_fechada_instrui_alternativas() {
+        let message =
+            tty_secret_fail_closed().expect_err("TTY sem ocultação de eco deve falhar fechada");
+        assert!(message.contains("--*-file"));
+        assert!(message.contains("--*-env"));
+        assert!(message.contains("pipe"));
+        assert!(message.contains("TTY"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn i3_leitura_tty_limita_bytes_antes_de_alocar() {
+        let max = 16u64;
+        let mut exact = Cursor::new(vec![b'a'; max as usize]);
+        let text = read_secret_tty_line_limited(&mut exact, max).expect("no limite");
+        assert_eq!(text.expose_secret(), "aaaaaaaaaaaaaaaa");
+
+        let mut over = Cursor::new(vec![b'b'; max as usize + 1]);
+        assert!(read_secret_tty_line_limited(&mut over, max).is_err());
+
+        let mut over_with_newline = Cursor::new(b"12345678901234567\n".to_vec());
+        assert!(read_secret_tty_line_limited(&mut over_with_newline, max).is_err());
+    }
 }

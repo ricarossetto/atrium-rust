@@ -172,11 +172,14 @@ judiciais criptografadas.`, `O estado criptografado não pôde ser aberto.`).
 
 ### 5. Backup `.atrium-backup` (`EncryptedBackup`)
 
-Formato exato de `createEncryptedBackupPayload`/`decryptAndValidateBackup`:
+Formato padrão emitido (`atrium-encrypted-backup-v2`, com `workspaceId` e
+`format`/algoritmo autenticados via AAD AES-256-GCM); backups legados do
+Senda (`atrium-encrypted-backup-v1`, sem AAD) continuam aceitos na leitura
+com aviso de auditoria na restauração:
 
 ```json
 {
-  "format": "atrium-encrypted-backup-v1",
+  "format": "atrium-encrypted-backup-v2",
   "createdAt": "2026-01-01T00:00:00.000Z",
   "createdBy": "titular.sintetico",
   "appVersion": "3.5.1",
