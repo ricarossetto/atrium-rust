@@ -167,36 +167,83 @@ pub(crate) fn read_bytes_limited_no_symlink(path: &Path, max_bytes: usize) -> io
 }
 
 /// Garante que `clean` e qualquer ancestral existente são diretórios reais,
-/// sem seguir links simbólicos.
+/// Valida todos os componentes de `clean` na ordem real de travessia sem
+/// seguir links simbólicos e recusando `..` após segmento inexistente.
 fn check_dir_chain_no_symlink(clean: &Path) -> io::Result<()> {
+    let absolute_raw = if clean.is_absolute() {
+        clean.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(current) => current.join(clean),
+            Err(_) => clean.to_path_buf(),
+        }
+    };
+    let is_abs = absolute_raw.is_absolute();
     let mut prefix = PathBuf::new();
-    for component in clean.components() {
+    let mut missing_seen = false;
+    for component in absolute_raw.components() {
         match component {
+            Component::Prefix(_) | Component::RootDir => {
+                prefix.push(component.as_os_str());
+            }
             Component::CurDir => {}
-            Component::ParentDir => prefix.push(".."),
-            Component::Normal(part) => prefix.push(part),
-            Component::RootDir | Component::Prefix(_) => prefix.push(component.as_os_str()),
-        }
-        if prefix.as_os_str().is_empty() {
-            continue;
-        }
-        match fs::symlink_metadata(&prefix) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
+            Component::ParentDir => {
+                if missing_seen {
                     return Err(io::Error::new(
                         ErrorKind::InvalidInput,
-                        "Diretório de segurança não pode ser link simbólico.",
+                        "Caminho de diretório de segurança inválido (.. após segmento inexistente).",
                     ));
                 }
-                if !meta.file_type().is_dir() {
-                    return Err(io::Error::new(
-                        ErrorKind::InvalidInput,
-                        "Caminho de diretório de segurança não é um diretório.",
-                    ));
+                if !prefix.pop() && !is_abs {
+                    prefix.push("..");
+                    match fs::symlink_metadata(&prefix) {
+                        Ok(meta) => {
+                            if meta.file_type().is_symlink() {
+                                return Err(io::Error::new(
+                                    ErrorKind::InvalidInput,
+                                    "Diretório de segurança não pode ser link simbólico.",
+                                ));
+                            }
+                            if !meta.file_type().is_dir() {
+                                return Err(io::Error::new(
+                                    ErrorKind::InvalidInput,
+                                    "Caminho de diretório de segurança não é um diretório.",
+                                ));
+                            }
+                        }
+                        Err(error) if error.kind() == ErrorKind::NotFound => {
+                            missing_seen = true;
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
             }
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error),
+            Component::Normal(part) => {
+                prefix.push(part);
+                if missing_seen {
+                    continue;
+                }
+                match fs::symlink_metadata(&prefix) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(io::Error::new(
+                                ErrorKind::InvalidInput,
+                                "Diretório de segurança não pode ser link simbólico.",
+                            ));
+                        }
+                        if !meta.file_type().is_dir() {
+                            return Err(io::Error::new(
+                                ErrorKind::InvalidInput,
+                                "Caminho de diretório de segurança não é um diretório.",
+                            ));
+                        }
+                    }
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        missing_seen = true;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
         }
     }
     Ok(())
@@ -401,5 +448,36 @@ mod tests {
         assert!(ensure_private_dir_no_symlink(&nested).is_err());
         assert!(!real.join("sub").exists());
         assert!(ensure_private_dir_no_symlink(&real.join("sub")).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r3b1_ensure_private_dir_rejeita_symlink_parent_e_parent_apos_inexistente() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let other_deep = dir.path().join("other").join("deep");
+        let base_real = dir.path().join("base").join("real_dir");
+        fs::create_dir_all(&other_deep).unwrap();
+        fs::create_dir_all(&base_real).unwrap();
+
+        let alias2 = dir.path().join("alias2");
+        symlink(&other_deep, &alias2).unwrap();
+
+        let alias_parent_sub = alias2.join("..").join("base").join("sub");
+        assert!(ensure_private_dir_no_symlink(&alias_parent_sub).is_err());
+        assert!(!dir.path().join("other").join("base").join("sub").exists());
+
+        let missing_parent = dir
+            .path()
+            .join("nao_existe")
+            .join("..")
+            .join("base")
+            .join("sub");
+        assert!(ensure_private_dir_no_symlink(&missing_parent).is_err());
+
+        let legit = base_real.join("..").join("sub");
+        assert!(ensure_private_dir_no_symlink(&legit).is_ok());
+        assert!(dir.path().join("base").join("sub").is_dir());
     }
 }

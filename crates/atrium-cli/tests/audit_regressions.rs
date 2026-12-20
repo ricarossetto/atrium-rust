@@ -306,6 +306,258 @@ fn r2b1_cli_rejeita_symlink_ancestral_e_aceita_caminho_real() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn r3b1_cli_rejeita_symlink_seguido_de_parent_dir_e_unifica_workspace_lock() {
+    use atrium_security::{instance_lock_hash, instance_lock_path};
+    use std::os::unix::fs::symlink;
+    use std::process::Stdio;
+
+    let dir = tempdir().unwrap();
+    let other_deep = dir.path().join("other").join("deep");
+    let base_sub = dir.path().join("base").join("sub");
+    let base_real = dir.path().join("base").join("real_dir");
+    fs::create_dir_all(&other_deep).unwrap();
+    fs::create_dir_all(&base_sub).unwrap();
+    fs::create_dir_all(&base_real).unwrap();
+
+    let alias2 = dir.path().join("alias2");
+    symlink(&other_deep, &alias2).unwrap();
+
+    let key = key_b64(0x11);
+    let base_sub_str = base_sub.to_str().unwrap().to_string();
+
+    // Cria um backup real em `base/sub` para que `backup restore` seja exercitado de verdade.
+    let created = Command::new(cli_bin())
+        .args(["backup", "create", "--data-dir", &base_sub_str])
+        .env("ATRIUM_ENCRYPTION_KEY", &key)
+        .output()
+        .unwrap();
+    assert!(
+        created.status.success(),
+        "backup create em base/sub falhou: {}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let backup_path = fs::read_dir(base_sub.join("backups"))
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "atrium-backup"))
+        .expect("backup criado em base/sub");
+    let backup_path_str = backup_path.to_str().unwrap().to_string();
+
+    let other_base_sub = dir.path().join("other").join("base").join("sub");
+    let abs_attack = alias2
+        .join("..")
+        .join("base")
+        .join("sub")
+        .to_str()
+        .unwrap()
+        .to_string();
+    let rel_attack = "alias2/../base/sub".to_string();
+
+    let lock_other = instance_lock_path(&other_base_sub);
+    let lock_base = instance_lock_path(&base_sub);
+
+    for (label, attack_dir, cwd) in [
+        ("absoluto", abs_attack.as_str(), None),
+        ("relativo", rel_attack.as_str(), Some(dir.path())),
+    ] {
+        for args in [
+            vec!["state", "inspect", "--data-dir", attack_dir],
+            vec!["state", "migrate", "--data-dir", attack_dir],
+            vec!["backup", "create", "--data-dir", attack_dir],
+            vec!["backup", "list", "--data-dir", attack_dir],
+            vec![
+                "backup",
+                "restore",
+                "--data-dir",
+                attack_dir,
+                "--path",
+                &backup_path_str,
+            ],
+            vec![
+                "judicial",
+                "diagnose",
+                "--data-dir",
+                attack_dir,
+                "--cnj",
+                "0000001-23.2025.8.21.0001",
+                "--portal",
+                "eproc",
+                "--uf",
+                "RS",
+            ],
+        ] {
+            let mut cmd = Command::new(cli_bin());
+            if let Some(work_dir) = cwd {
+                cmd.current_dir(work_dir);
+            }
+            let out = cmd
+                .args(&args)
+                .env("ATRIUM_ENCRYPTION_KEY", &key)
+                .output()
+                .unwrap();
+            assert!(
+                !out.status.success(),
+                "[{label}] comando {:?} deveria recusar {attack_dir}",
+                args
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("link simbólico"),
+                "[{label}] comando {:?} deveria reportar link simbólico, veio: {stderr}",
+                args
+            );
+        }
+
+        // `doctor` também deve falhar com marcador "link simbólico".
+        let mut doc_cmd = Command::new(cli_bin());
+        if let Some(work_dir) = cwd {
+            doc_cmd.current_dir(work_dir);
+        }
+        let doc_out = doc_cmd
+            .arg("doctor")
+            .env("ATRIUM_DATA_DIR", attack_dir)
+            .env("ATRIUM_ENCRYPTION_KEY", &key)
+            .output()
+            .unwrap();
+        assert!(
+            !doc_out.status.success(),
+            "[{label}] doctor deveria falhar para {attack_dir}"
+        );
+        let doc_stdout = String::from_utf8_lossy(&doc_out.stdout);
+        assert!(
+            doc_stdout.contains("link simbólico"),
+            "[{label}] doctor deveria reportar link simbólico, veio: {doc_stdout}"
+        );
+
+        // `serve` deve recusar antes de criar `other/base/sub` ou adquirir lock.
+        let serve_out = run_with_timeout(
+            {
+                let mut cmd = Command::new(cli_bin());
+                if let Some(work_dir) = cwd {
+                    cmd.current_dir(work_dir);
+                }
+                cmd.args([
+                    "serve",
+                    "--data-dir",
+                    attack_dir,
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    "0",
+                ])
+                .env("ATRIUM_ENCRYPTION_KEY", &key);
+                cmd
+            },
+            Duration::from_secs(10),
+        );
+        assert!(
+            !serve_out.status.success(),
+            "[{label}] serve deveria recusar {attack_dir}"
+        );
+        assert!(
+            String::from_utf8_lossy(&serve_out.stderr).contains("link simbólico"),
+            "[{label}] serve deveria reportar link simbólico: {}",
+            String::from_utf8_lossy(&serve_out.stderr)
+        );
+        assert!(
+            !other_base_sub.exists(),
+            "[{label}] serve não deve criar other/base/sub via symlink"
+        );
+        assert!(
+            !lock_other.exists() && !lock_base.exists(),
+            "[{label}] nenhum lock deve ser adquirido em caminho rejeitado"
+        );
+    }
+
+    // Caminho legítimo com `..` sobre diretório real (`base/real_dir/../sub`) deve
+    // compartilhar o mesmo hash de lock que `base/sub` e respeitar exclusividade.
+    let legit_parent_sub = base_real.join("..").join("sub");
+    assert_eq!(
+        instance_lock_hash(&legit_parent_sub),
+        instance_lock_hash(&base_sub),
+        "hash de lock deve coincidir entre caminho com .. real e caminho direto"
+    );
+    let legit_str = legit_parent_sub.to_str().unwrap().to_string();
+
+    let mut serve_child = Command::new(cli_bin())
+        .args([
+            "serve",
+            "--data-dir",
+            &legit_str,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+        ])
+        .env("ATRIUM_ENCRYPTION_KEY", &key)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn serve legítimo");
+
+    // Aguarda o lock de `base/sub` aparecer (prova que `serve` usou o mesmo lock hash).
+    let started = Instant::now();
+    while !lock_base.exists() && started.elapsed() < Duration::from_secs(10) {
+        if let Some(status) = serve_child.try_wait().expect("try_wait serve") {
+            let output = serve_child.wait_with_output().expect("output serve");
+            panic!(
+                "serve legítimo encerrou prematuramente ({status}): stderr={}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        lock_base.exists(),
+        "serve com base/real_dir/../sub deveria ter adquirido o lock de base/sub"
+    );
+
+    // Enquanto `serve` está ativo, `backup create` em `base/sub` deve ser bloqueado pelo lock.
+    let backup_blocked = Command::new(cli_bin())
+        .args(["backup", "create", "--data-dir", &base_sub_str])
+        .env("ATRIUM_ENCRYPTION_KEY", &key)
+        .output()
+        .unwrap();
+    let backup_stderr = String::from_utf8_lossy(&backup_blocked.stderr);
+
+    // E um segundo `serve` em `base/sub` também deve falhar rápido com lock ocupado.
+    let second_serve = run_with_timeout(
+        {
+            let mut cmd = Command::new(cli_bin());
+            cmd.args([
+                "serve",
+                "--data-dir",
+                &base_sub_str,
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+            ])
+            .env("ATRIUM_ENCRYPTION_KEY", &key);
+            cmd
+        },
+        Duration::from_secs(10),
+    );
+    let second_stderr = String::from_utf8_lossy(&second_serve.stderr);
+
+    let _ = serve_child.kill();
+    let _ = serve_child.wait();
+    let _ = fs::remove_file(&lock_base);
+
+    assert!(
+        !backup_blocked.status.success() && backup_stderr.contains("[ATRIUM_INSTANCE_LOCKED]"),
+        "backup create deveria ser bloqueado pelo WorkspaceLock do serve: stderr={backup_stderr}"
+    );
+    assert!(
+        !second_serve.status.success() && second_stderr.contains("[ATRIUM_INSTANCE_LOCKED]"),
+        "segundo serve deveria ser bloqueado pelo WorkspaceLock: stderr={second_stderr}"
+    );
+}
+
 #[test]
 fn b3_restauracao_v1_legada_emite_aviso_de_auditoria() {
     let dir = tempdir().unwrap();

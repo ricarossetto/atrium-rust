@@ -564,10 +564,11 @@ fn print_vault_error(prefix: &str, error: &VaultError) {
 }
 
 fn run_list(args: CredentialsListArgs) -> ExitCode {
-    let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
-    if let Err(code) = reject_data_dir_symlink(&data_dir) {
-        return code;
-    }
+    let raw_data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    let data_dir = match reject_data_dir_symlink(&raw_data_dir) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
     let key = match require_key("listar credenciais judiciais") {
         Ok(key) => key,
         Err(code) => return code,
@@ -620,7 +621,11 @@ fn run_list(args: CredentialsListArgs) -> ExitCode {
 }
 
 fn run_add(args: CredentialsAddArgs) -> ExitCode {
-    let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    let raw_data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    let data_dir = match reject_data_dir_symlink(&raw_data_dir) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
     let key = match require_key("salvar credencial judicial") {
         Ok(key) => key,
         Err(code) => return code,
@@ -847,7 +852,11 @@ fn run_add(args: CredentialsAddArgs) -> ExitCode {
 }
 
 fn run_remove(args: CredentialsRemoveArgs) -> ExitCode {
-    let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    let raw_data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    let data_dir = match reject_data_dir_symlink(&raw_data_dir) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
     let key = match require_key("remover credencial judicial") {
         Ok(key) => key,
         Err(code) => return code,
@@ -878,7 +887,11 @@ fn run_remove(args: CredentialsRemoveArgs) -> ExitCode {
 }
 
 fn run_verify_totp(args: CredentialsVerifyTotpArgs) -> ExitCode {
-    let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    let raw_data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    let data_dir = match reject_data_dir_symlink(&raw_data_dir) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
     let key = match require_key("verificar código TOTP") {
         Ok(key) => key,
         Err(code) => return code,
@@ -936,10 +949,11 @@ fn run_verify_totp(args: CredentialsVerifyTotpArgs) -> ExitCode {
 }
 
 fn run_diagnose(args: DiagnoseArgs) -> ExitCode {
-    let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
-    if let Err(code) = reject_data_dir_symlink(&data_dir) {
-        return code;
-    }
+    let raw_data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    let data_dir = match reject_data_dir_symlink(&raw_data_dir) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
     let key = match encryption_key_from_env() {
         Ok(key) => key,
         Err(error) => {

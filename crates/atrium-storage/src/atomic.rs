@@ -280,35 +280,89 @@ fn normalize_path_for_lstat(path: &Path) -> std::path::PathBuf {
     }
 }
 
-/// Garante que, se `path` existir, ele e todos os componentes ancestrais
-/// existentes são diretórios reais (não links simbólicos). Normaliza barras
-/// finais (`/` e `/.`) e caminha os prefixos com `symlink_metadata` sem seguir
-/// links. Propaga erros de E/S diferentes de `NotFound`.
-pub fn check_dir_not_symlink_if_exists(path: &Path, message: &str) -> Result<()> {
-    let clean = normalize_path_for_lstat(path);
-    let mut prefix = std::path::PathBuf::new();
+/// Valida `path` na ordem real de travessia (prefixando `current_dir()` quando
+/// relativo, sem colapsar `..` antes de consultar `symlink_metadata`),
+/// garantindo que nenhum prefixo existente antes ou depois de `..` seja link
+/// simbólico ou não-diretório, e recusando `..` após segmento inexistente.
+/// Retorna o caminho absoluto normalizado (sem `.` nem `..`) equivalente à
+/// resolução do kernel.
+pub fn validate_and_normalize_dir_no_symlink(path: &Path, message: &str) -> Result<PathBuf> {
+    use std::path::Component;
+
+    let absolute_raw = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        match std::env::current_dir() {
+            Ok(current) => current.join(path),
+            Err(_) => path.to_path_buf(),
+        }
+    };
+    let clean = normalize_path_for_lstat(&absolute_raw);
+    let is_abs = absolute_raw.is_absolute();
+    let mut prefix = PathBuf::new();
+    let mut missing_seen = false;
+
     for component in clean.components() {
         match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => prefix.push(".."),
-            std::path::Component::Normal(part) => prefix.push(part),
-            std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+            Component::Prefix(_) | Component::RootDir => {
                 prefix.push(component.as_os_str());
             }
-        }
-        if prefix.as_os_str().is_empty() {
-            continue;
-        }
-        match fs::symlink_metadata(&prefix) {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if missing_seen {
                     return Err(StorageError::InvalidWorkspacePath(message.to_string()));
                 }
+                if !prefix.pop() && !is_abs {
+                    prefix.push("..");
+                    match fs::symlink_metadata(&prefix) {
+                        Ok(metadata) => {
+                            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                                return Err(StorageError::InvalidWorkspacePath(
+                                    message.to_string(),
+                                ));
+                            }
+                        }
+                        Err(error) if error.kind() == ErrorKind::NotFound => {
+                            missing_seen = true;
+                        }
+                        Err(error) => return Err(StorageError::io("inspecionar diretório", error)),
+                    }
+                }
             }
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(StorageError::io("inspecionar diretório", error)),
+            Component::Normal(part) => {
+                prefix.push(part);
+                if missing_seen {
+                    continue;
+                }
+                match fs::symlink_metadata(&prefix) {
+                    Ok(metadata) => {
+                        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                            return Err(StorageError::InvalidWorkspacePath(message.to_string()));
+                        }
+                    }
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        missing_seen = true;
+                    }
+                    Err(error) => return Err(StorageError::io("inspecionar diretório", error)),
+                }
+            }
         }
     }
+
+    if prefix.as_os_str().is_empty() {
+        Ok(PathBuf::from("."))
+    } else {
+        Ok(prefix)
+    }
+}
+
+/// Garante que, se `path` existir, ele e todos os componentes ancestrais
+/// existentes na ordem real de travessia são diretórios reais (não links
+/// simbólicos), sem colapsar `..` antes da inspeção com `symlink_metadata` e
+/// recusando `..` após segmento inexistente. Propaga erros de E/S diferentes
+/// de `NotFound`.
+pub fn check_dir_not_symlink_if_exists(path: &Path, message: &str) -> Result<()> {
+    let _ = validate_and_normalize_dir_no_symlink(path, message)?;
     Ok(())
 }
 
@@ -409,9 +463,9 @@ pub fn read_bytes_limited_no_symlink(path: &Path, max_bytes: usize) -> Result<Op
 /// caso o caminho final já exista como link simbólico (inclusive com `/` ou
 /// `/.` final).
 pub fn ensure_private_dir_no_symlink(path: &Path) -> Result<()> {
-    let clean = normalize_path_for_lstat(path);
-    check_dir_not_symlink_if_exists(&clean, "Diretório simbólico recusado por segurança.")?;
-    ensure_private_dir(&clean)
+    let normalized =
+        validate_and_normalize_dir_no_symlink(path, "Diretório simbólico recusado por segurança.")?;
+    ensure_private_dir(&normalized)
 }
 
 /// Remove um arquivo regular recusando links simbólicos. Retorna `true` se
@@ -754,5 +808,71 @@ mod tests {
             ensure_private_dir_no_symlink(&alias.join("novo")),
             Err(StorageError::InvalidWorkspacePath(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r3b1_check_dir_rejeita_symlink_seguido_de_parent_dir_e_parent_apos_inexistente() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let other_deep = dir.path().join("other").join("deep");
+        let base_sub = dir.path().join("base").join("sub");
+        let base_real = dir.path().join("base").join("real_dir");
+        fs::create_dir_all(&other_deep).unwrap();
+        fs::create_dir_all(&base_sub).unwrap();
+        fs::create_dir_all(&base_real).unwrap();
+
+        let alias2 = dir.path().join("alias2");
+        symlink(&other_deep, &alias2).unwrap();
+
+        // Vetor exato do R3-B1: symlink seguido de `..` antes de `base/sub`.
+        let alias_parent_sub = alias2.join("..").join("base").join("sub");
+        assert!(matches!(
+            check_dir_not_symlink_if_exists(&alias_parent_sub, "data_dir"),
+            Err(StorageError::InvalidWorkspacePath(_))
+        ));
+        assert!(matches!(
+            ensure_private_dir_no_symlink(&alias_parent_sub),
+            Err(StorageError::InvalidWorkspacePath(_))
+        ));
+        assert!(
+            !dir.path().join("other").join("base").join("sub").exists(),
+            "não deve criar diretório via symlink"
+        );
+
+        // `..` após diretório real apontando depois para symlink também deve falhar.
+        let real_parent_alias = dir.path().join("base").join("..").join("alias2");
+        assert!(matches!(
+            check_dir_not_symlink_if_exists(&real_parent_alias, "data_dir"),
+            Err(StorageError::InvalidWorkspacePath(_))
+        ));
+
+        // `..` imediatamente após segmento inexistente diverge do kernel (ENOENT) e deve falhar.
+        let missing_parent_sub = dir
+            .path()
+            .join("nao_existe")
+            .join("..")
+            .join("base")
+            .join("sub");
+        assert!(matches!(
+            check_dir_not_symlink_if_exists(&missing_parent_sub, "data_dir"),
+            Err(StorageError::InvalidWorkspacePath(_))
+        ));
+
+        // Caminho legítimo com `..` sobre diretório real existente é aceito e normalizado.
+        let legit_parent = base_real.join("..").join("sub");
+        let normalized =
+            validate_and_normalize_dir_no_symlink(&legit_parent, "data_dir").expect("legítimo");
+        assert_eq!(normalized, lexical_absolute_path(&base_sub));
+
+        // Caminho legítimo com `..` sobre diretório real seguido de cauda nova sem `..`.
+        let legit_new = base_real.join("..").join("novo").join("filho");
+        let normalized_new =
+            validate_and_normalize_dir_no_symlink(&legit_new, "data_dir").expect("legítimo novo");
+        assert_eq!(
+            normalized_new,
+            lexical_absolute_path(&dir.path().join("base").join("novo").join("filho"))
+        );
     }
 }

@@ -124,10 +124,11 @@ fn job_to_json(job: &CollectorJob) -> Value {
 }
 
 fn run_list(args: QueueListArgs) -> ExitCode {
-    let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
-    if let Err(code) = reject_data_dir_symlink(&data_dir) {
-        return code;
-    }
+    let raw_data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    let data_dir = match reject_data_dir_symlink(&raw_data_dir) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
     let key = match require_key("listar a fila durável de coletores") {
         Ok(key) => key,
         Err(code) => return code,
@@ -190,10 +191,11 @@ fn run_enqueue(args: QueueEnqueueArgs) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
-    if let Err(code) = reject_data_dir_symlink(&data_dir) {
-        return code;
-    }
+    let raw_data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    let data_dir = match reject_data_dir_symlink(&raw_data_dir) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
     if let Err(error) = validate_registry_workspace_id(&args.workspace) {
         eprintln!("[falha] Workspace inválido: {error}");
         return ExitCode::from(1);

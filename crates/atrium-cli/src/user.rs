@@ -269,10 +269,11 @@ fn default_workspace_id_from_security(root: &serde_json::Map<String, Value>) -> 
 }
 
 fn run_list(args: UserListArgs) -> ExitCode {
-    let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
-    if let Err(code) = reject_data_dir_symlink(&data_dir) {
-        return code;
-    }
+    let raw_data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    let data_dir = match reject_data_dir_symlink(&raw_data_dir) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
     let security_path = data_dir.join(SECURITY_FILE_NAME);
     let users = match read_security_json(&security_path) {
         Ok(Some((_, value))) => match value.as_object() {
@@ -336,7 +337,11 @@ fn run_unlock(args: UserUnlockArgs) -> ExitCode {
         eprintln!("[falha] Informe um nome de usuário válido em --username.");
         return ExitCode::from(1);
     }
-    let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    let raw_data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    let data_dir = match reject_data_dir_symlink(&raw_data_dir) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
     let _lock = match acquire_lock_existing(&data_dir) {
         Ok(lock) => lock,
         Err(code) => return code,
@@ -505,7 +510,11 @@ fn run_reset_mfa(args: UserResetMfaArgs) -> ExitCode {
         return ExitCode::from(1);
     }
 
-    let data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    let raw_data_dir = args.data_dir.unwrap_or_else(default_data_dir);
+    let data_dir = match reject_data_dir_symlink(&raw_data_dir) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
     let _lock = match acquire_lock_existing(&data_dir) {
         Ok(lock) => lock,
         Err(code) => return code,

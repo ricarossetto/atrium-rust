@@ -6,17 +6,17 @@ use std::fs::{self, File};
 use std::io::{self, IsTerminal, Read};
 #[cfg(unix)]
 use std::io::{BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Command;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use atrium_security::{
-    base64_decode, base64url_decode, constant_time_eq, lexical_absolute_path, EncryptionKey,
-    SecretBytes, SecretString, SecurityError,
+    base64_decode, base64url_decode, constant_time_eq, EncryptionKey, SecretBytes, SecretString,
+    SecurityError,
 };
-use atrium_storage::atomic::check_dir_not_symlink_if_exists;
+use atrium_storage::atomic::validate_and_normalize_dir_no_symlink;
 use atrium_storage::WorkspaceLock;
 
 pub(crate) const MAX_SECRET_FILE_BYTES: u64 = 8 * 1024;
@@ -102,12 +102,12 @@ pub(crate) fn secret_bytes_equal(left: &SecretBytes, right: &SecretBytes) -> boo
     constant_time_eq(left.expose_secret(), right.expose_secret())
 }
 
-/// Recusa fail-closed quando `data_dir` existir como link simbólico ou objeto
-/// não-diretório, impedindo bypass de `WorkspaceLock` por hash lexical e
-/// redirecionamento de leituras/gravações.
-pub(crate) fn reject_data_dir_symlink(data_dir: &Path) -> Result<(), ExitCode> {
-    let normalized = lexical_absolute_path(data_dir);
-    check_dir_not_symlink_if_exists(&normalized, "data_dir").map_err(|_| {
+/// Valida `data_dir` na ordem real de travessia antes de qualquer normalização
+/// lexical, recusando fail-closed qualquer link simbólico, não-diretório ou
+/// `..` sobre segmento inexistente, e devolve o caminho absoluto normalizado
+/// (sem `.` nem `..`) para uso unificado entre validação, trava e storage.
+pub(crate) fn reject_data_dir_symlink(data_dir: &Path) -> Result<PathBuf, ExitCode> {
+    validate_and_normalize_dir_no_symlink(data_dir, "data_dir").map_err(|_| {
         eprintln!(
             "[falha] Diretório de dados inválido (link simbólico ou não-diretório recusado): {}",
             data_dir.display()
@@ -117,13 +117,12 @@ pub(crate) fn reject_data_dir_symlink(data_dir: &Path) -> Result<(), ExitCode> {
 }
 
 pub(crate) fn acquire_lock_creating(data_dir: &Path) -> Result<WorkspaceLock, ExitCode> {
-    let normalized = lexical_absolute_path(data_dir);
-    reject_data_dir_symlink(&normalized)?;
+    let normalized = reject_data_dir_symlink(data_dir)?;
     if let Err(error) = fs::create_dir_all(&normalized) {
         eprintln!("[falha] Não foi possível criar o diretório de dados: {error}");
         return Err(ExitCode::from(1));
     }
-    reject_data_dir_symlink(&normalized)?;
+    let normalized = reject_data_dir_symlink(&normalized)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -138,8 +137,7 @@ pub(crate) fn acquire_lock_creating(data_dir: &Path) -> Result<WorkspaceLock, Ex
 }
 
 pub(crate) fn acquire_lock_existing(data_dir: &Path) -> Result<WorkspaceLock, ExitCode> {
-    let normalized = lexical_absolute_path(data_dir);
-    reject_data_dir_symlink(&normalized)?;
+    let normalized = reject_data_dir_symlink(data_dir)?;
     match fs::symlink_metadata(&normalized) {
         Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
             eprintln!(

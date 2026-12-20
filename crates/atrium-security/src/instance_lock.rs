@@ -890,6 +890,34 @@ mod tests {
     }
 
     #[test]
+    fn r3b1_hash_coincide_para_caminho_legitimo_com_parent_dir_e_normalizado() {
+        let dir = tempdir().unwrap();
+        let base_sub = dir.path().join("base").join("sub");
+        let base_real = dir.path().join("base").join("real_dir");
+        fs::create_dir_all(&base_sub).unwrap();
+        fs::create_dir_all(&base_real).unwrap();
+
+        let via_parent = base_real.join("..").join("sub");
+        let normalized = lexical_absolute_path(&via_parent);
+        assert_eq!(normalized, lexical_absolute_path(&base_sub));
+        assert_eq!(
+            instance_lock_hash(&via_parent),
+            instance_lock_hash(&base_sub)
+        );
+        assert_eq!(
+            instance_lock_hash(&via_parent),
+            instance_lock_hash(&normalized)
+        );
+
+        let via_parent_new = base_real.join("..").join("novo");
+        let direct_new = dir.path().join("base").join("novo");
+        assert_eq!(
+            instance_lock_hash(&via_parent_new),
+            instance_lock_hash(&direct_new)
+        );
+    }
+
+    #[test]
     fn s1_hash_windows_normaliza_caixa_do_caminho() {
         assert_eq!(
             instance_lock_hash_text("C:\\Data\\Atrium", true),

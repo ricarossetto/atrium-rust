@@ -16,16 +16,17 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use atrium_security::{
-    constant_time_eq_str, decrypt_bytes, encrypt_bytes, lexical_absolute_path,
-    open_credential_record, reencrypt_credential_envelope, sha256_hex, AesGcmPayload,
-    EncryptionKey, JudicialCredentialEnvelope, JudicialCredentialVault, LegacyTenantStateEnvelope,
-    SecretBytes, SessionsSnapshotEnvelope, StateEnvelope, ENVELOPE_ALGORITHM, MAX_ENVELOPE_BYTES,
+    constant_time_eq_str, decrypt_bytes, encrypt_bytes, open_credential_record,
+    reencrypt_credential_envelope, sha256_hex, AesGcmPayload, EncryptionKey,
+    JudicialCredentialEnvelope, JudicialCredentialVault, LegacyTenantStateEnvelope, SecretBytes,
+    SessionsSnapshotEnvelope, StateEnvelope, ENVELOPE_ALGORITHM, MAX_ENVELOPE_BYTES,
     MAX_SNAPSHOT_BYTES, SESSIONS_SNAPSHOT_SCHEMA,
 };
 use atrium_server::{default_data_dir, vault_file_path, APP_STATE_FILE_NAME, DEFAULT_WORKSPACE_ID};
 use atrium_storage::atomic::{
     atomic_write_bytes, check_dir_not_symlink_if_exists, check_file_not_symlink_if_exists,
     ensure_private_dir_no_symlink, read_bytes_limited_no_symlink,
+    validate_and_normalize_dir_no_symlink,
 };
 use atrium_storage::{
     validate_workspace_id, StateStore, StorageError, WorkspacePaths, WorkspaceRegistry,
@@ -40,8 +41,8 @@ use serde_json::{json, Value};
 
 use crate::common::{
     acquire_lock_existing, encryption_key_from_secret, now_iso8601_ms, parse_encryption_key_bytes,
-    print_json, require_key_bytes_from_env, resolve_optional_secret, secret_bytes_equal,
-    MAX_SECRET_FILE_BYTES,
+    print_json, reject_data_dir_symlink, require_key_bytes_from_env, resolve_optional_secret,
+    secret_bytes_equal, MAX_SECRET_FILE_BYTES,
 };
 
 pub(crate) const KEY_ROTATE_JOURNAL_DIR_NAME: &str = "key-rotate-journal";
@@ -205,18 +206,15 @@ fn resolve_workspace_paths_any(data_dir: &Path, ws_id: &str) -> Result<Workspace
 fn verify_dirs_no_symlink(dirs: &[PathBuf]) -> Result<(), String> {
     let mut seen = BTreeSet::new();
     for dir in dirs {
-        let normalized = lexical_absolute_path(dir);
-        if !seen.insert(normalized.clone()) {
-            continue;
-        }
-        check_dir_not_symlink_if_exists(&normalized, "diretório recusado por segurança").map_err(
-            |_| {
-                format!(
-                    "Diretório inválido ou link simbólico recusado: {}",
-                    dir.display()
-                )
-            },
-        )?;
+        let normalized =
+            validate_and_normalize_dir_no_symlink(dir, "diretório recusado por segurança")
+                .map_err(|_| {
+                    format!(
+                        "Diretório inválido ou link simbólico recusado: {}",
+                        dir.display()
+                    )
+                })?;
+        let _ = seen.insert(normalized);
     }
     Ok(())
 }
@@ -918,8 +916,7 @@ fn validate_document_blob_workspace(
 }
 
 fn collect_document_blob_paths(documents_dir: &Path) -> Result<Vec<PathBuf>, String> {
-    let normalized_dir = lexical_absolute_path(documents_dir);
-    check_dir_not_symlink_if_exists(&normalized_dir, "documents")
+    let normalized_dir = validate_and_normalize_dir_no_symlink(documents_dir, "documents")
         .map_err(|error| format!("Diretório documents inválido: {error}"))?;
     let entries = match fs::read_dir(&normalized_dir) {
         Ok(entries) => entries,
@@ -1324,7 +1321,11 @@ fn artifact_to_json(plan: &PlannedArtifact, status: &str) -> Value {
 }
 
 fn run_rotate(args: KeyRotateArgs) -> ExitCode {
-    let data_dir = lexical_absolute_path(args.data_dir.as_deref().unwrap_or(&default_data_dir()));
+    let raw_data_dir = args.data_dir.clone().unwrap_or_else(default_data_dir);
+    let data_dir = match reject_data_dir_symlink(&raw_data_dir) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
     let old_key_bytes = match require_key_bytes_from_env("rotacionar a chave de criptografia") {
         Ok(bytes) => bytes,
         Err(code) => return code,

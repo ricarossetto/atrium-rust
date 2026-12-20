@@ -310,12 +310,16 @@ fn print_check(label: &str, check: Check) -> bool {
 }
 
 fn check_data_directory(path: &Path) -> Check {
-    let normalized = atrium_security::lexical_absolute_path(path);
-    if atrium_storage::atomic::check_dir_not_symlink_if_exists(&normalized, "data_dir").is_err() {
-        return Check::Fail(
-            "caminho contém link simbólico ou componente que não é um diretório (recusado por segurança para evitar bypass de trava)".to_string(),
-        );
-    }
+    let normalized = match atrium_storage::atomic::validate_and_normalize_dir_no_symlink(
+        path, "data_dir",
+    ) {
+        Ok(normalized) => normalized,
+        Err(_) => {
+            return Check::Fail(
+                "caminho contém link simbólico ou componente que não é um diretório (recusado por segurança para evitar bypass de trava)".to_string(),
+            );
+        }
+    };
     match std::fs::symlink_metadata(&normalized) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() {
@@ -413,81 +417,87 @@ fn run_doctor() -> ExitCode {
     );
     println!("[ok] Schema de estado: {SCHEMA_VERSION}");
     let mut failures = 0usize;
-    let journal_dir = config
-        .data_dir
-        .join("recovery")
-        .join(key::KEY_ROTATE_JOURNAL_DIR_NAME);
-    match std::fs::symlink_metadata(&journal_dir) {
-        Ok(_) => {
-            println!(
-                "[falha] Rotação de chave interrompida detectada em {}: conclua a recuperação antes de iniciar o servidor.",
-                journal_dir.display()
-            );
-            failures += 1;
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => {
-            println!(
-                "[falha] Não foi possível inspecionar journal de rotação em {}.",
-                journal_dir.display()
-            );
-            failures += 1;
+    let validated_data_dir =
+        atrium_storage::atomic::validate_and_normalize_dir_no_symlink(&config.data_dir, "data_dir")
+            .ok();
+    if let Some(ref safe_data_dir) = validated_data_dir {
+        let journal_dir = safe_data_dir
+            .join("recovery")
+            .join(key::KEY_ROTATE_JOURNAL_DIR_NAME);
+        match std::fs::symlink_metadata(&journal_dir) {
+            Ok(_) => {
+                println!(
+                    "[falha] Rotação de chave interrompida detectada em {}: conclua a recuperação antes de iniciar o servidor.",
+                    journal_dir.display()
+                );
+                failures += 1;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                println!(
+                    "[falha] Não foi possível inspecionar journal de rotação em {}.",
+                    journal_dir.display()
+                );
+                failures += 1;
+            }
         }
     }
     match config.encryption_key() {
         Ok(key) => {
             println!("[ok] Chave de criptografia: configurada (32 bytes)");
-            match ops::inspect_state(&config.data_dir, Some(&key)) {
-                Ok(summary) if !summary.exists => {
-                    println!(
-                        "[ok] Estado persistido ({}): nenhum estado salvo (instalação nova)",
-                        summary.path.display()
-                    );
-                }
-                Ok(summary) if summary.decryptable == Some(true) => {
-                    let schema = summary.schema_version.unwrap_or(SCHEMA_VERSION);
-                    let path = summary.path.display();
-                    let revision = summary.revision.as_deref().unwrap_or("(ausente)");
-                    if schema > SCHEMA_VERSION {
+            if let Some(ref safe_data_dir) = validated_data_dir {
+                match ops::inspect_state(safe_data_dir, Some(&key)) {
+                    Ok(summary) if !summary.exists => {
                         println!(
-                            "[falha] Estado persistido ({path}): cifrado AES-256-GCM, \
-                             schema futuro {schema} > {SCHEMA_VERSION}; o servidor bloqueará \
-                             leitura/escrita até o ATRIUM ser atualizado"
-                        );
-                        failures += 1;
-                    } else if schema < SCHEMA_VERSION {
-                        println!(
-                            "[aviso] Estado persistido ({path}): cifrado AES-256-GCM, \
-                             schema {schema} < {SCHEMA_VERSION} será migrado no próximo boot \
-                             (backup pré-migração automático), revisão {revision}"
-                        );
-                    } else {
-                        println!(
-                            "[ok] Estado persistido ({path}): cifrado AES-256-GCM, \
-                             schema {schema}, revisão {revision}"
+                            "[ok] Estado persistido ({}): nenhum estado salvo (instalação nova)",
+                            summary.path.display()
                         );
                     }
-                }
-                Ok(summary) => {
-                    println!(
-                        "[falha] Estado persistido ({}): não foi possível abrir o conteúdo com a chave configurada",
-                        summary.path.display()
-                    );
-                    failures += 1;
-                }
-                Err(atrium_server::ports::StateRepositoryError::PayloadTooLarge { .. }) => {
-                    println!(
-                        "[falha] Estado persistido ({}): arquivo acima do limite de inspeção",
-                        config.data_dir.join(APP_STATE_FILE_NAME).display()
-                    );
-                    failures += 1;
-                }
-                Err(_) => {
-                    println!(
-                        "[falha] Estado persistido ({}): arquivo inválido ou corrompido",
-                        config.data_dir.join(APP_STATE_FILE_NAME).display()
-                    );
-                    failures += 1;
+                    Ok(summary) if summary.decryptable == Some(true) => {
+                        let schema = summary.schema_version.unwrap_or(SCHEMA_VERSION);
+                        let path = summary.path.display();
+                        let revision = summary.revision.as_deref().unwrap_or("(ausente)");
+                        if schema > SCHEMA_VERSION {
+                            println!(
+                                "[falha] Estado persistido ({path}): cifrado AES-256-GCM, \
+                                 schema futuro {schema} > {SCHEMA_VERSION}; o servidor bloqueará \
+                                 leitura/escrita até o ATRIUM ser atualizado"
+                            );
+                            failures += 1;
+                        } else if schema < SCHEMA_VERSION {
+                            println!(
+                                "[aviso] Estado persistido ({path}): cifrado AES-256-GCM, \
+                                 schema {schema} < {SCHEMA_VERSION} será migrado no próximo boot \
+                                 (backup pré-migração automático), revisão {revision}"
+                            );
+                        } else {
+                            println!(
+                                "[ok] Estado persistido ({path}): cifrado AES-256-GCM, \
+                                 schema {schema}, revisão {revision}"
+                            );
+                        }
+                    }
+                    Ok(summary) => {
+                        println!(
+                            "[falha] Estado persistido ({}): não foi possível abrir o conteúdo com a chave configurada",
+                            summary.path.display()
+                        );
+                        failures += 1;
+                    }
+                    Err(atrium_server::ports::StateRepositoryError::PayloadTooLarge { .. }) => {
+                        println!(
+                            "[falha] Estado persistido ({}): arquivo acima do limite de inspeção",
+                            safe_data_dir.join(APP_STATE_FILE_NAME).display()
+                        );
+                        failures += 1;
+                    }
+                    Err(_) => {
+                        println!(
+                            "[falha] Estado persistido ({}): arquivo inválido ou corrompido",
+                            safe_data_dir.join(APP_STATE_FILE_NAME).display()
+                        );
+                        failures += 1;
+                    }
                 }
             }
         }
@@ -541,12 +551,13 @@ fn load_encryption_key(operation: &str) -> Result<EncryptionKey, ExitCode> {
 }
 
 fn run_state_inspect(args: StateInspectArgs) -> ExitCode {
-    let data_dir = args
+    let raw_data_dir = args
         .data_dir
         .unwrap_or_else(atrium_server::default_data_dir);
-    if let Err(code) = common::reject_data_dir_symlink(&data_dir) {
-        return code;
-    }
+    let data_dir = match common::reject_data_dir_symlink(&raw_data_dir) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
     let key = match encryption_key_from_env() {
         Ok(key) => key,
         Err(error) => {
@@ -633,12 +644,13 @@ fn report_ops_error(prefix: &str, error: &ops::OpsError) {
 }
 
 fn run_state_migrate(args: StateMigrateArgs) -> ExitCode {
-    let data_dir = args
+    let raw_data_dir = args
         .data_dir
         .unwrap_or_else(atrium_server::default_data_dir);
-    if let Err(code) = common::reject_data_dir_symlink(&data_dir) {
-        return code;
-    }
+    let data_dir = match common::reject_data_dir_symlink(&raw_data_dir) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
     let key = match load_encryption_key("executar o boot/migração do estado") {
         Ok(key) => key,
         Err(code) => return code,
@@ -692,12 +704,13 @@ fn run_state_migrate(args: StateMigrateArgs) -> ExitCode {
 }
 
 fn run_backup_create(args: BackupCreateArgs) -> ExitCode {
-    let data_dir = args
+    let raw_data_dir = args
         .data_dir
         .unwrap_or_else(atrium_server::default_data_dir);
-    if let Err(code) = common::reject_data_dir_symlink(&data_dir) {
-        return code;
-    }
+    let data_dir = match common::reject_data_dir_symlink(&raw_data_dir) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
     let key = match load_encryption_key("criar backup") {
         Ok(key) => key,
         Err(code) => return code,
@@ -728,12 +741,13 @@ fn run_backup_create(args: BackupCreateArgs) -> ExitCode {
 }
 
 fn run_backup_list(args: BackupListArgs) -> ExitCode {
-    let data_dir = args
+    let raw_data_dir = args
         .data_dir
         .unwrap_or_else(atrium_server::default_data_dir);
-    if let Err(code) = common::reject_data_dir_symlink(&data_dir) {
-        return code;
-    }
+    let data_dir = match common::reject_data_dir_symlink(&raw_data_dir) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
     match ops::list_backup_files(&data_dir) {
         Ok(backups) => {
             println!("Diretório de dados: {}", data_dir.display());
@@ -754,12 +768,13 @@ fn run_backup_list(args: BackupListArgs) -> ExitCode {
 }
 
 fn run_backup_restore(args: BackupRestoreArgs) -> ExitCode {
-    let data_dir = args
+    let raw_data_dir = args
         .data_dir
         .unwrap_or_else(atrium_server::default_data_dir);
-    if let Err(code) = common::reject_data_dir_symlink(&data_dir) {
-        return code;
-    }
+    let data_dir = match common::reject_data_dir_symlink(&raw_data_dir) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
     let key = match load_encryption_key("restaurar backup") {
         Ok(key) => key,
         Err(code) => return code,
@@ -809,7 +824,7 @@ fn run_backup_restore(args: BackupRestoreArgs) -> ExitCode {
 }
 
 async fn run_serve(args: ServeArgs) -> ExitCode {
-    let config = match config_with_overrides(
+    let mut config = match config_with_overrides(
         args.host,
         args.port,
         args.data_dir.as_deref(),
@@ -821,9 +836,10 @@ async fn run_serve(args: ServeArgs) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if let Err(code) = common::reject_data_dir_symlink(&config.data_dir) {
-        return code;
-    }
+    config.data_dir = match common::reject_data_dir_symlink(&config.data_dir) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
     match atrium_server::serve(config).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) if error.is_addr_in_use() => {
