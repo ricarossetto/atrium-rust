@@ -2058,7 +2058,8 @@ pub fn open_credential_record_bytes(
     key: &EncryptionKey,
     expected_workspace_id: &str,
 ) -> Result<JudicialCredential> {
-    let envelope = JudicialCredentialEnvelope::from_json_bytes(bytes)?;
+    let envelope = JudicialCredentialEnvelope::parse_raw_json_bytes(bytes)?;
+    ensure_envelope_workspace(&envelope, expected_workspace_id)?;
     open_credential_record(&envelope, key, expected_workspace_id)
 }
 

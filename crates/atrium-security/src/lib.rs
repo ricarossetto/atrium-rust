@@ -169,7 +169,7 @@ pub use throttle::{
     save_login_attempts_to_security_file, setup_key, BucketSpec, LimitRecord, LoginAttempts,
     LoginKeys, LOGIN_ACCOUNT_MAX_FAILURES, LOGIN_ADDRESS_MAX_FAILURES, LOGIN_ATTEMPT_MAX_ENTRIES,
     LOGIN_BLOCK_MS, LOGIN_MAX_BLOCK_MS, LOGIN_MAX_FAILURES, LOGIN_WINDOW_MS,
-    SETUP_MAX_ATTEMPTS_PER_ADDRESS,
+    MAX_SECURITY_FILE_BYTES, SETUP_MAX_ATTEMPTS_PER_ADDRESS,
 };
 pub use tokens::{
     check_expected_revision, check_expected_revision_str, constant_time_eq, constant_time_eq_str,

@@ -26,7 +26,7 @@ use std::net::IpAddr;
 use std::path::Path;
 
 /// Teto máximo de tamanho para leitura/gravação de `security.json` (4 MiB).
-const MAX_SECURITY_FILE_BYTES: usize = 4 * 1024 * 1024;
+pub const MAX_SECURITY_FILE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Janela de contagem das tentativas: 15 minutos.
 pub const LOGIN_WINDOW_MS: u64 = 15 * 60 * 1000;

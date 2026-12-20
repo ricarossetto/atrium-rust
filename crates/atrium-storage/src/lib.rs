@@ -18,9 +18,10 @@
 //!   atômica 0600 em diretórios 0700.
 //! - [`migrations`]: passos 1→12 espelhando `lib/state-migrations.mjs`,
 //!   validação via [`atrium_core::validate_state`], schema futuro ⇒ 422.
-//! - [`backup`]: `.atrium-backup` no formato `atrium-encrypted-backup-v1`,
-//!   snapshot pré-restauração, restauração validada com migração e restauração
-//!   de backups pré-migração.
+//! - [`backup`]: `.atrium-backup` no formato padrão
+//!   `atrium-encrypted-backup-v2` (AAD de `workspaceId`; v1 legado aceito com
+//!   aviso), snapshot pré-restauração, restauração validada com migração e
+//!   restauração de backups pré-migração.
 //! - [`lock`]: integração com o lock de instância única de `atrium-security`.
 //!
 //! A documentação detalhada de API, matriz de migrações, limites e limitações

@@ -10,9 +10,12 @@
 //!   encrypted: <interno>, updatedAt }` (`server.mjs`, envelope de estado);
 //! - runtime/documentos/e-mail/segredos: `{ version: 1, algorithm, encrypted }`
 //!   (o cofre judicial usa `version: 2` e `updatedAt`);
-//! - backup (`.atrium-backup`): `{ format: "atrium-encrypted-backup-v1",
-//!   createdAt, createdBy, appVersion, workspaceId, purpose?, sourceRevision?,
-//!   encryptedState: <interno>, checksum: sha256hex(texto puro) }`;
+//! - backup (`.atrium-backup`): formato padrão `atrium-encrypted-backup-v2`
+//!   `{ format, createdAt, createdBy, appVersion, workspaceId, purpose?,
+//!   sourceRevision?, encryptedState: <interno>, checksum: sha256hex(texto puro) }`
+//!   com AAD AES-256-GCM vinculando `format`, `algorithm` e `workspaceId`; o
+//!   formato legado `atrium-encrypted-backup-v1` (sem AAD) permanece apenas
+//!   para leitura de backups do Senda, com aviso de auditoria na restauração;
 //! - documentos: o texto puro criptografado é o base64 do binário
 //!   (`encrypt(binary.toString('base64'))` em
 //!   `lib/documents/document-storage-provider.mjs`).
@@ -614,10 +617,13 @@ impl LegacyTenantStateEnvelope {
     }
 }
 
-/// Arquivo de backup cifrado `.atrium-backup` (`format: atrium-encrypted-backup-v1`).
+/// Arquivo de backup cifrado `.atrium-backup` (formato padrão
+/// `atrium-encrypted-backup-v2` com AAD de `workspaceId`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EncryptedBackup {
-    /// Sempre `"atrium-encrypted-backup-v1"`.
+    /// Formato do arquivo: `"atrium-encrypted-backup-v2"` por padrão; backups
+    /// legados do Senda usam `"atrium-encrypted-backup-v1"` (aceito na leitura
+    /// com aviso de auditoria na restauração).
     #[serde(default)]
     pub format: String,
     /// Instante de criação em ISO 8601.

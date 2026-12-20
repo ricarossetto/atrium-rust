@@ -311,6 +311,11 @@ fn print_check(label: &str, check: Check) -> bool {
 
 fn check_data_directory(path: &Path) -> Check {
     let normalized = atrium_security::lexical_absolute_path(path);
+    if atrium_storage::atomic::check_dir_not_symlink_if_exists(&normalized, "data_dir").is_err() {
+        return Check::Fail(
+            "caminho contém link simbólico ou componente que não é um diretório (recusado por segurança para evitar bypass de trava)".to_string(),
+        );
+    }
     match std::fs::symlink_metadata(&normalized) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() {
@@ -412,12 +417,22 @@ fn run_doctor() -> ExitCode {
         .data_dir
         .join("recovery")
         .join(key::KEY_ROTATE_JOURNAL_DIR_NAME);
-    if journal_dir.exists() {
-        println!(
-            "[falha] Rotação de chave interrompida detectada em {}: conclua a recuperação antes de iniciar o servidor.",
-            journal_dir.display()
-        );
-        failures += 1;
+    match std::fs::symlink_metadata(&journal_dir) {
+        Ok(_) => {
+            println!(
+                "[falha] Rotação de chave interrompida detectada em {}: conclua a recuperação antes de iniciar o servidor.",
+                journal_dir.display()
+            );
+            failures += 1;
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            println!(
+                "[falha] Não foi possível inspecionar journal de rotação em {}.",
+                journal_dir.display()
+            );
+            failures += 1;
+        }
     }
     match config.encryption_key() {
         Ok(key) => {

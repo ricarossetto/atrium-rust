@@ -1,11 +1,15 @@
-//! Backups `.atrium-backup` (formato `atrium-encrypted-backup-v1`), snapshot
-//! pré-restauração, restauração validada com migração e backups pré-migração.
+//! Backups `.atrium-backup` (formato padrão `atrium-encrypted-backup-v2` com
+//! AAD de `workspaceId`), snapshot pré-restauração, restauração validada com
+//! migração e backups pré-migração.
 //!
-//! O formato do arquivo é o do Senda (`server.mjs`/`lib/security.mjs`):
+//! O formato do arquivo é o do Senda (`server.mjs`/`lib/security.mjs`), com
+//! `workspaceId` autenticado via AAD no v2; backups legados do Senda no
+//! formato `atrium-encrypted-backup-v1` (sem AAD) continuam aceitos na leitura
+//! com aviso de auditoria registrado na restauração:
 //!
 //! ```json
 //! {
-//!   "format": "atrium-encrypted-backup-v1",
+//!   "format": "atrium-encrypted-backup-v2",
 //!   "createdAt": "2026-01-01T00:00:00.000Z",
 //!   "createdBy": "system",
 //!   "appVersion": "3.5.1",
@@ -97,6 +101,9 @@ pub struct RestoreOutcome {
     pub migrated_from: Option<u32>,
     /// Nome do snapshot de segurança criado antes da restauração.
     pub safety_snapshot: Option<String>,
+    /// Aviso de auditoria quando um backup legado `atrium-encrypted-backup-v1`
+    /// (sem AAD de `workspaceId`) foi restaurado.
+    pub legacy_v1_warning: Option<String>,
 }
 
 fn hex_suffix(bytes: usize) -> String {
@@ -347,7 +354,15 @@ impl StateStore {
                 "O arquivo de backup não declara o escritório de origem e não pode ser restaurado.",
             ));
         }
-        self.restore_validated_state(restored_state, migrated_from, actor)
+        let mut outcome = self.restore_validated_state(restored_state, migrated_from, actor)?;
+        if backup.format == ENCRYPTED_BACKUP_FORMAT_V1 {
+            let warning = format!(
+                "Backup legado atrium-encrypted-backup-v1 restaurado no workspace {expected_workspace} por {actor}; o formato v1 não autentica workspaceId via AAD — valide a origem e regrave em v2."
+            );
+            eprintln!("[aviso] {warning}");
+            outcome.legacy_v1_warning = Some(warning);
+        }
+        Ok(outcome)
     }
 
     /// Restaura um arquivo `.atrium-backup` de `backups/`.
@@ -501,6 +516,7 @@ impl StateStore {
             data_version: CURRENT_DATA_VERSION,
             migrated_from,
             safety_snapshot,
+            legacy_v1_warning: None,
         })
     }
 }

@@ -851,6 +851,7 @@ fn backup_criado_listado_lido_e_restaurado_com_snapshot() {
     assert_eq!(outcome.schema_version, 12);
     assert_eq!(outcome.data_version, 12);
     assert_eq!(outcome.migrated_from, None);
+    assert!(outcome.legacy_v1_warning.is_none());
     let safety_name = outcome.safety_snapshot.expect("snapshot");
     assert!(safety_name.starts_with("safety-snapshot-pre-restore-"));
     let safety_path = directory.path().join("backups").join(&safety_name);
@@ -1152,6 +1153,11 @@ fn fixture_sintetica_no_formato_do_senda_e_restaurada() {
         .expect("restaurar fixture do Senda");
     assert_eq!(outcome.schema_version, 12);
     assert_eq!(outcome.safety_snapshot, None);
+    let legacy_warning = outcome
+        .legacy_v1_warning
+        .as_deref()
+        .expect("fixture v1 deve registrar aviso de auditoria");
+    assert!(legacy_warning.contains("v1") && legacy_warning.contains("legado"));
     let loaded = store.load().expect("load").expect("estado");
     assert_eq!(loaded.state["terms"][0]["name"], "Advogada Teste");
     assert_eq!(loaded.state["terms"][0]["registration"], "OAB/RS 000000");

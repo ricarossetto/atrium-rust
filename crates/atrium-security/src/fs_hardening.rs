@@ -30,28 +30,46 @@ pub(crate) fn strip_trailing_separators(path: &Path) -> PathBuf {
     }
 }
 
-/// Verifica se um erro de `fs::rename` é transitório e merece nova tentativa.
-pub(crate) fn is_retryable_rename_error(error: &io::Error) -> bool {
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RenamePlatform {
+    Unix,
+    Windows,
+    Other,
+}
+
+/// Verifica se um erro de `fs::rename` é transitório e merece nova tentativa
+/// segundo a política explícita da plataforma.
+fn is_retryable_rename_error_with_platform(error: &io::Error, platform: RenamePlatform) -> bool {
     if error.kind() == ErrorKind::PermissionDenied || error.kind() == ErrorKind::Interrupted {
         return true;
     }
+    match platform {
+        RenamePlatform::Windows => {
+            // Win32: ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32),
+            // ERROR_LOCK_VIOLATION (33), ERROR_ALREADY_EXISTS (183).
+            error.kind() == ErrorKind::AlreadyExists
+                || matches!(error.raw_os_error(), Some(5 | 32 | 33 | 183))
+        }
+        // POSIX: EPERM (1), EACCES (13), EBUSY (16).
+        RenamePlatform::Unix => matches!(error.raw_os_error(), Some(1 | 13 | 16)),
+        RenamePlatform::Other => false,
+    }
+}
+
+/// Verifica se um erro de `fs::rename` é transitório e merece nova tentativa.
+pub(crate) fn is_retryable_rename_error(error: &io::Error) -> bool {
     #[cfg(windows)]
     {
-        if error.kind() == ErrorKind::AlreadyExists {
-            return true;
-        }
-        // Win32: ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32),
-        // ERROR_LOCK_VIOLATION (33), ERROR_ALREADY_EXISTS (183).
-        matches!(error.raw_os_error(), Some(5 | 32 | 33 | 183))
+        is_retryable_rename_error_with_platform(error, RenamePlatform::Windows)
     }
     #[cfg(unix)]
     {
-        // POSIX: EPERM (1), EACCES (13), EBUSY (16).
-        matches!(error.raw_os_error(), Some(1 | 13 | 16))
+        is_retryable_rename_error_with_platform(error, RenamePlatform::Unix)
     }
     #[cfg(not(any(unix, windows)))]
     {
-        false
+        is_retryable_rename_error_with_platform(error, RenamePlatform::Other)
     }
 }
 
@@ -75,111 +93,29 @@ pub(crate) fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
+fn unix_open_flags_for(os: &str, arch: &str) -> i32 {
+    match os {
+        "linux" | "android" => match arch {
+            // libc 0.2.191: aarch64/arm/powerpc/powerpc64/m68k usam O_NOFOLLOW
+            // 0x8000 e O_NONBLOCK 0x800.
+            "aarch64" | "arm" | "powerpc" | "powerpc64" | "m68k" => 0x8000 | 0x800,
+            // Linux mips/mips64: O_NOFOLLOW = 0x20000, O_NONBLOCK = 0x0080.
+            "mips" | "mips64" => 0x20000 | 0x0080,
+            // Linux sparc/sparc64: O_NOFOLLOW = 0x20000, O_NONBLOCK = 0x4000.
+            "sparc" | "sparc64" => 0x20000 | 0x4000,
+            // Demais Linux (x86_64/x86/riscv/s390x/loongarch64/csky): O_NOFOLLOW
+            // = 0x20000, O_NONBLOCK = 0x800.
+            _ => 0x20000 | 0x800,
+        },
+        // BSD/Darwin: O_NOFOLLOW = 0x0100, O_NONBLOCK = 0x0004.
+        "macos" | "ios" | "freebsd" | "openbsd" | "netbsd" | "dragonfly" => 0x0100 | 0x0004,
+        _ => 0,
+    }
+}
+
+#[cfg(unix)]
 fn unix_nofollow_nonblock_flags() -> i32 {
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
-    ))]
-    const O_NOFOLLOW: i32 = 0x20000;
-    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-    const O_NOFOLLOW: i32 = 0x10000;
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "powerpc", target_arch = "powerpc64")
-    ))]
-    const O_NOFOLLOW: i32 = 0x10000;
-    #[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips64")))]
-    const O_NOFOLLOW: i32 = 0x20000;
-    #[cfg(all(
-        target_os = "linux",
-        not(any(
-            target_arch = "x86_64",
-            target_arch = "x86",
-            target_arch = "riscv64",
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-            target_arch = "mips",
-            target_arch = "mips64",
-        ))
-    ))]
-    const O_NOFOLLOW: i32 = 0x20000;
-
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-    ))]
-    const O_NOFOLLOW: i32 = 0x0100;
-
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-    )))]
-    const O_NOFOLLOW: i32 = 0;
-
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "x86_64",
-            target_arch = "x86",
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "riscv64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-        )
-    ))]
-    const O_NONBLOCK: i32 = 0x0800;
-    #[cfg(all(target_os = "linux", any(target_arch = "mips", target_arch = "mips64")))]
-    const O_NONBLOCK: i32 = 0x0080;
-    #[cfg(all(
-        target_os = "linux",
-        not(any(
-            target_arch = "x86_64",
-            target_arch = "x86",
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "riscv64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-            target_arch = "mips",
-            target_arch = "mips64",
-        ))
-    ))]
-    const O_NONBLOCK: i32 = 0x0800;
-
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-    ))]
-    const O_NONBLOCK: i32 = 0x0004;
-
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-    )))]
-    const O_NONBLOCK: i32 = 0;
-
-    O_NOFOLLOW | O_NONBLOCK
+    unix_open_flags_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
 /// Lê no máximo `max_bytes` de um arquivo regular sem seguir symlink e sem
@@ -230,27 +166,52 @@ pub(crate) fn read_bytes_limited_no_symlink(path: &Path, max_bytes: usize) -> io
     Ok(buffer)
 }
 
-/// Garante que o diretório existe, não é symlink e tem permissão `0o700` no Unix.
+/// Garante que `clean` e qualquer ancestral existente são diretórios reais,
+/// sem seguir links simbólicos.
+fn check_dir_chain_no_symlink(clean: &Path) -> io::Result<()> {
+    let mut prefix = PathBuf::new();
+    for component in clean.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => prefix.push(".."),
+            Component::Normal(part) => prefix.push(part),
+            Component::RootDir | Component::Prefix(_) => prefix.push(component.as_os_str()),
+        }
+        if prefix.as_os_str().is_empty() {
+            continue;
+        }
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "Diretório de segurança não pode ser link simbólico.",
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "Caminho de diretório de segurança não é um diretório.",
+                    ));
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Garante que o diretório existe, não é symlink em nenhum componente e tem
+/// permissão `0o700` no Unix.
 pub(crate) fn ensure_private_dir_no_symlink(dir: &Path) -> io::Result<()> {
     let clean = strip_trailing_separators(dir);
     if clean.as_os_str().is_empty() || clean == Path::new(".") {
         return Ok(());
     }
+    check_dir_chain_no_symlink(&clean)?;
     match fs::symlink_metadata(&clean) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "Diretório de segurança não pode ser link simbólico.",
-                ));
-            }
-            if !meta.file_type().is_dir() {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidInput,
-                    "Caminho de diretório de segurança não é um diretório.",
-                ));
-            }
-        }
+        Ok(_) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => {
             let mut builder = DirBuilder::new();
             builder.recursive(true);
@@ -337,4 +298,108 @@ pub(crate) fn write_private_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    use tempfile::tempdir;
+
+    #[test]
+    fn b4_politica_de_retry_de_rename_distingue_windows_e_unix() {
+        let windows_error = |code: i32| io::Error::from_raw_os_error(code);
+        for code in [5, 32, 33, 183] {
+            assert!(
+                is_retryable_rename_error_with_platform(
+                    &windows_error(code),
+                    RenamePlatform::Windows
+                ),
+                "Windows deveria retentar código {code}"
+            );
+        }
+        for code in [1, 13, 16] {
+            assert!(
+                is_retryable_rename_error_with_platform(&windows_error(code), RenamePlatform::Unix),
+                "Unix deveria retentar código {code}"
+            );
+        }
+        assert!(!is_retryable_rename_error_with_platform(
+            &windows_error(32),
+            RenamePlatform::Unix
+        ));
+        assert!(!is_retryable_rename_error_with_platform(
+            &windows_error(183),
+            RenamePlatform::Unix
+        ));
+        assert!(!is_retryable_rename_error_with_platform(
+            &windows_error(16),
+            RenamePlatform::Windows
+        ));
+        assert!(is_retryable_rename_error_with_platform(
+            &io::Error::new(ErrorKind::PermissionDenied, "negado"),
+            RenamePlatform::Unix
+        ));
+        assert!(is_retryable_rename_error_with_platform(
+            &io::Error::new(ErrorKind::Interrupted, "interrompido"),
+            RenamePlatform::Windows
+        ));
+        assert!(is_retryable_rename_error_with_platform(
+            &io::Error::new(ErrorKind::AlreadyExists, "existe"),
+            RenamePlatform::Windows
+        ));
+        assert!(!is_retryable_rename_error_with_platform(
+            &io::Error::new(ErrorKind::AlreadyExists, "existe"),
+            RenamePlatform::Unix
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn s5_constantes_de_open_flags_conferem_com_libc_0191() {
+        let cases: [(&str, &str, i32); 19] = [
+            ("linux", "x86_64", 0x20000 | 0x800),
+            ("linux", "x86", 0x20000 | 0x800),
+            ("linux", "riscv64", 0x20000 | 0x800),
+            ("linux", "riscv32", 0x20000 | 0x800),
+            ("linux", "s390x", 0x20000 | 0x800),
+            ("linux", "loongarch64", 0x20000 | 0x800),
+            ("linux", "aarch64", 0x8000 | 0x800),
+            ("linux", "arm", 0x8000 | 0x800),
+            ("linux", "powerpc", 0x8000 | 0x800),
+            ("linux", "powerpc64", 0x8000 | 0x800),
+            ("linux", "m68k", 0x8000 | 0x800),
+            ("linux", "mips", 0x20000 | 0x0080),
+            ("linux", "mips64", 0x20000 | 0x0080),
+            ("linux", "sparc", 0x20000 | 0x4000),
+            ("linux", "sparc64", 0x20000 | 0x4000),
+            ("macos", "aarch64", 0x0100 | 0x0004),
+            ("freebsd", "x86_64", 0x0100 | 0x0004),
+            ("openbsd", "amd64", 0x0100 | 0x0004),
+            ("windows", "x86_64", 0),
+        ];
+        for (os, arch, expected) in cases {
+            assert_eq!(
+                unix_open_flags_for(os, arch),
+                expected,
+                "flags divergentes para {os}/{arch}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_dir_rejeita_symlink_ancestral() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir_all(&real).unwrap();
+        let alias = dir.path().join("alias");
+        symlink(&real, &alias).unwrap();
+        let nested = alias.join("sub");
+        assert!(ensure_private_dir_no_symlink(&nested).is_err());
+        assert!(!real.join("sub").exists());
+        assert!(ensure_private_dir_no_symlink(&real.join("sub")).is_ok());
+    }
 }

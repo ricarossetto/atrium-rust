@@ -1,19 +1,27 @@
 //! Testes de regressão sintéticos para os achados de auditoria em `atrium-security`
 //! (`B-1`, `B-2`, `B-3`, `B-4`, `I-1`, `I-5`, `I-6`, `I-8`, `S-2`, `S-3`, `S-7`, `S-8`).
 
+use std::fs;
+
 use atrium_security::{
     clear_cookie_header, create_encrypted_backup, decrypt_bytes_zeroizing,
     decrypt_encrypted_backup, decrypt_text_zeroizing, encrypt_bytes, encrypt_text,
-    factory_reset_key, instance_lock_path, load_credential_envelope_file,
-    load_login_attempts_from_security_file, login_keys, mfa_key, password_change_key,
-    save_credential_envelope_file, save_login_attempts_to_security_file, seal_sessions_snapshot,
-    session_cookie_header, setup_key, sign_setup_token, trusted_device_cookie_header,
+    factory_reset_key, load_login_attempts_from_security_file, login_keys, mfa_key,
+    open_credential_record_bytes, password_change_key, save_login_attempts_to_security_file,
+    seal_credential_record_bytes, seal_sessions_snapshot, session_cookie_header, setup_key,
+    sha256_base64url, sign_setup_token, trusted_device_cookie_header,
     validate_senda_compatible_json, verify_setup_token, BackupMetadata, CertificateCredential,
-    EncryptedBackup, EncryptionKey, InstanceLock, JudicialCredentialVault, LoginAttempts,
-    NewSession, ScryptParams, SecurityError, SessionStore, SetupTokenPayload,
+    CertificateMetadata, EncryptedBackup, EncryptionKey, JudicialCredential,
+    JudicialCredentialVault, LoginAttempts, NewJudicialCredential, NewSession, ScryptParams,
+    SecurityError, Session, SessionStore, SetupTokenPayload, TotpCredential,
     ENCRYPTED_BACKUP_FORMAT_V1, ENCRYPTED_BACKUP_FORMAT_V2, LOGIN_ATTEMPT_MAX_ENTRIES,
-    LOGIN_BLOCK_MS, LOGIN_MAX_BLOCK_MS, LOGIN_WINDOW_MS, MAX_SETUP_TOKEN_BYTES,
-    MAX_SNAPSHOT_SESSIONS,
+    LOGIN_BLOCK_MS, LOGIN_MAX_BLOCK_MS, LOGIN_WINDOW_MS, MAX_SECURITY_FILE_BYTES,
+    MAX_SETUP_TOKEN_BYTES, MAX_SNAPSHOT_SESSIONS, SESSION_MAX_AGE_MS,
+};
+#[cfg(unix)]
+use atrium_security::{
+    instance_lock_path, instance_takeover_path, load_credential_envelope_file,
+    save_credential_envelope_file, InstanceLock,
 };
 use tempfile::tempdir;
 
@@ -115,6 +123,37 @@ fn b2_prune_enforces_max_entries_without_evicting_active_blocks() {
             "chave bloqueada {key} foi evictada indevidamente"
         );
     }
+}
+
+#[test]
+fn b2_security_json_enforces_4mib_read_write_limit() {
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("security.json");
+    let limit = MAX_SECURITY_FILE_BYTES;
+    assert_eq!(limit, 4 * 1024 * 1024);
+    let now = 1_700_000_000_000u64;
+
+    fs::write(&file, vec![b'a'; limit + 1]).unwrap();
+    assert!(load_login_attempts_from_security_file(&file, now).is_err());
+    assert!(save_login_attempts_to_security_file(&file, &LoginAttempts::new()).is_err());
+
+    let mut exact = String::with_capacity(limit);
+    exact.push_str("{\"pad\":\"");
+    exact.push_str(&"a".repeat(limit - 10));
+    exact.push_str("\"}");
+    assert_eq!(exact.len(), limit);
+    fs::write(&file, &exact).unwrap();
+    let (attempts, changed) = load_login_attempts_from_security_file(&file, now).unwrap();
+    assert!(attempts.is_empty());
+    assert!(!changed);
+
+    let mut attempts = LoginAttempts::new();
+    attempts.record_failure("attempt:198.51.100.12:ana", now);
+    assert!(matches!(
+        save_login_attempts_to_security_file(&file, &attempts),
+        Err(SecurityError::InvalidInput(_))
+    ));
+    assert_eq!(fs::read(&file).unwrap().len(), limit);
 }
 
 #[test]
@@ -298,42 +337,67 @@ fn i8_session_revocation_case_insensitive_and_snapshot_prunes_expired() {
 
     // Acúmulo de sessões expiradas acima de 4 * MAX_SNAPSHOT_SESSIONS não pode
     // impedir `seal_sessions_snapshot` de selar as sessões ativas restantes.
+    // Injeta as sessões diretamente via `restore_snapshot` no instante antigo
+    // (sem `SessionStore::create`/`cleanup`), de modo que o filtro pré-teto de
+    // `seal_sessions_snapshot` seja o único responsável por descartá-las.
     let key = test_key();
     let mut large_store = SessionStore::new();
     let old_time = 1_600_000_000_000u64;
-    // Restaura diretamente sessões expiradas via `restore_snapshot` no tempo antigo
-    // para simular um processo de longa duração sem `cleanup()`.
+    let mut expired_entries = Vec::new();
     for i in 0..(MAX_SNAPSHOT_SESSIONS * 4 + 25) {
-        large_store
-            .create(
-                NewSession {
-                    user_id: format!("exp-{i}"),
-                    username: format!("user{i}"),
-                    role: "member".into(),
-                    office_role_id: "office_member".into(),
-                    workspace_id: "ws-default".into(),
-                    ..NewSession::default()
-                },
-                old_time,
-            )
-            .unwrap();
+        let session = Session {
+            user_id: format!("exp-{i}"),
+            username: format!("user{i}"),
+            role: "member".into(),
+            office_role_id: "office_member".into(),
+            workspace_id: "ws-default".into(),
+            permissions: Vec::new(),
+            is_principal: false,
+            team_ids: Vec::new(),
+            csrf_token: "csrf-token-sintetico".into(),
+            created_at_ms: old_time,
+            last_seen_at_ms: old_time,
+            expires_at_ms: old_time + SESSION_MAX_AGE_MS,
+            mfa_verified: false,
+            trusted_device: false,
+            step_up_at_ms: None,
+        };
+        expired_entries.push((
+            sha256_base64url(format!("token-exp-{i}").as_bytes()),
+            session,
+        ));
     }
-    // Cria 2 sessões ativas no tempo atual.
-    for i in 0..2 {
-        large_store
-            .create(
-                NewSession {
-                    user_id: format!("act-{i}"),
-                    username: format!("ativo{i}"),
-                    role: "member".into(),
-                    office_role_id: "office_member".into(),
-                    workspace_id: "ws-default".into(),
-                    ..NewSession::default()
-                },
-                now,
+    assert_eq!(
+        large_store.restore_snapshot(expired_entries, old_time),
+        MAX_SNAPSHOT_SESSIONS * 4 + 25
+    );
+    let active_entries = (0..2)
+        .map(|i| {
+            let session = Session {
+                user_id: format!("act-{i}"),
+                username: format!("ativo{i}"),
+                role: "member".into(),
+                office_role_id: "office_member".into(),
+                workspace_id: "ws-default".into(),
+                permissions: Vec::new(),
+                is_principal: false,
+                team_ids: Vec::new(),
+                csrf_token: "csrf-token-sintetico".into(),
+                created_at_ms: now,
+                last_seen_at_ms: now,
+                expires_at_ms: now + SESSION_MAX_AGE_MS,
+                mfa_verified: false,
+                trusted_device: false,
+                step_up_at_ms: None,
+            };
+            (
+                sha256_base64url(format!("token-act-{i}").as_bytes()),
+                session,
             )
-            .unwrap();
-    }
+        })
+        .collect();
+    assert_eq!(large_store.restore_snapshot(active_entries, now), 2);
+    assert!(large_store.len() > MAX_SNAPSHOT_SESSIONS * 4);
     let env = seal_sessions_snapshot(&key, "ws-default", &large_store, &[], now).unwrap();
     assert_eq!(env.session_count, 2);
 }
@@ -363,6 +427,39 @@ fn s3_credential_vault_workspace_mismatch_precedes_header_validation() {
     envelope.updated_at = "data-invalida".into();
     let bytes = serde_json::to_vec(&envelope).unwrap();
     let err = JudicialCredentialVault::open_bytes(&bytes, &key, "ws-destino").unwrap_err();
+    assert!(matches!(err, SecurityError::CredentialWorkspaceMismatch));
+
+    // Precedência também em `open_credential_record_bytes`: workspace divergente
+    // vence cabeçalho inválido (`updatedAt` corrompido).
+    let credential = JudicialCredential::create(NewJudicialCredential {
+        id: "cred-s3-sintetico".into(),
+        label: "Credencial S3".into(),
+        portal: "TJRS".into(),
+        oab_number: String::new(),
+        oab_uf: String::new(),
+        holder_name: None,
+        certificate: None,
+        totp: Some(TotpCredential::from_secret("JBSWY3DPEHPK3PXP").unwrap()),
+        metadata: CertificateMetadata {
+            algorithm: None,
+            not_before: None,
+            not_after: None,
+            holder_masked: None,
+            issuer: None,
+            fingerprint_sha256_masked: None,
+            has_private_key: None,
+        },
+        created_at: "2026-01-01T00:00:00.000Z".into(),
+        updated_at: "2026-01-01T00:00:00.000Z".into(),
+    })
+    .unwrap();
+    let record_bytes =
+        seal_credential_record_bytes(&key, "ws-origem", &credential, "2026-01-01T00:00:00.000Z")
+            .unwrap();
+    let mut record_value: serde_json::Value = serde_json::from_slice(&record_bytes).unwrap();
+    record_value["updatedAt"] = serde_json::json!("data-invalida");
+    let corrupt_record = serde_json::to_vec(&record_value).unwrap();
+    let err = open_credential_record_bytes(&corrupt_record, &key, "ws-destino").unwrap_err();
     assert!(matches!(err, SecurityError::CredentialWorkspaceMismatch));
 }
 
@@ -427,13 +524,29 @@ fn i1_security_files_reject_symlinks_and_set_private_permissions() {
     assert!(load_credential_envelope_file(&link_cred).is_err());
     assert!(save_credential_envelope_file(&link_cred, &env).is_err());
 
-    // InstanceLock recusa symlink no arquivo de trava em /tmp.
+    // InstanceLock recusa symlink no arquivo de trava em /tmp mesmo quando o
+    // alvo contém o PID vivo deste processo (baseline seguia o link e retornava
+    // InstanceLocked); a recusa deve vir da checagem anti-symlink sem tocar no
+    // link nem no alvo.
     let lock_data_dir = dir.path().join("lock-target");
     std::fs::create_dir_all(&lock_data_dir).unwrap();
     let lock_path = instance_lock_path(&lock_data_dir);
+    let takeover_path = instance_takeover_path(&lock_data_dir);
     let _ = std::fs::remove_file(&lock_path);
-    symlink(&real_file, &lock_path).unwrap();
+    let _ = std::fs::remove_dir(&takeover_path);
+    let pid_target = dir.path().join("real-lock-pid.txt");
+    let pid_text = format!("{}\n", std::process::id());
+    std::fs::write(&pid_target, &pid_text).unwrap();
+    symlink(&pid_target, &lock_path).unwrap();
     let res = InstanceLock::acquire(&lock_data_dir);
+    let metadata = std::fs::symlink_metadata(&lock_path).unwrap();
+    assert!(metadata.file_type().is_symlink());
+    assert_eq!(std::fs::read_link(&lock_path).unwrap(), pid_target);
+    assert_eq!(std::fs::read_to_string(&pid_target).unwrap(), pid_text);
+    assert!(!takeover_path.exists());
+    assert!(
+        matches!(&res, Err(SecurityError::InstanceLockUnverifiable)),
+        "esperava recusa anti-symlink (InstanceLockUnverifiable), veio: {res:?}"
+    );
     let _ = std::fs::remove_file(&lock_path);
-    assert!(matches!(res, Err(SecurityError::InstanceLockUnverifiable)));
 }

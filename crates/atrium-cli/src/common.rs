@@ -3,7 +3,9 @@
 //! segredo é aceito em argumentos posicionais ou ecoado em stdout/stderr/logs.
 
 use std::fs::{self, File};
-use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::io::{self, IsTerminal, Read};
+#[cfg(unix)]
+use std::io::{BufRead, Write};
 use std::path::Path;
 #[cfg(unix)]
 use std::process::Command;
@@ -293,6 +295,34 @@ impl Drop for EchoGuard {
     }
 }
 
+#[cfg(any(not(unix), test))]
+fn tty_secret_fail_closed() -> Result<SecretString, String> {
+    Err(
+        "Leitura interativa de segredo em TTY no Windows não oculta eco com segurança; \
+         use --*-file, --*-env ou redirecione via stdin (pipe)."
+            .to_string(),
+    )
+}
+
+#[cfg(unix)]
+fn read_secret_tty_line_limited<R: BufRead + ?Sized>(
+    reader: &mut R,
+    max_bytes: u64,
+) -> Result<SecretString, String> {
+    let mut raw = Vec::new();
+    let mut limited = reader.take(max_bytes.saturating_add(1));
+    let read_result = limited.read_until(b'\n', &mut raw);
+    if read_result.is_err() {
+        let _wipe = SecretBytes::new(raw);
+        return Err("Falha ao ler segredo da entrada padrão.".to_string());
+    }
+    if raw.len() as u64 > max_bytes {
+        let _wipe = SecretBytes::new(raw);
+        return Err("Conteúdo recebido pela entrada padrão excede o limite.".to_string());
+    }
+    bytes_to_trimmed_secret_string(raw, "entrada padrão")
+}
+
 pub(crate) fn read_secret_stdin_limited(
     prompt: &str,
     max_bytes: u64,
@@ -303,11 +333,7 @@ pub(crate) fn read_secret_stdin_limited(
         #[cfg(not(unix))]
         {
             let _ = (prompt, max_bytes);
-            return Err(
-                "Leitura interativa de segredo em TTY no Windows não oculta eco com segurança; \
-                 use --*-file, --*-env ou redirecione via stdin (pipe)."
-                    .to_string(),
-            );
+            return tty_secret_fail_closed();
         }
         #[cfg(unix)]
         {
@@ -315,19 +341,10 @@ pub(crate) fn read_secret_stdin_limited(
             let _ = write!(stderr, "{prompt}");
             let _ = stderr.flush();
             let _guard = EchoGuard::disable_echo();
-            let mut raw = Vec::new();
-            let mut locked = stdin.lock().take(max_bytes.saturating_add(1));
-            let read_result = locked.read_until(b'\n', &mut raw);
+            let mut stdin_locked = stdin.lock();
+            let result = read_secret_tty_line_limited(&mut stdin_locked, max_bytes);
             let _ = writeln!(stderr);
-            if read_result.is_err() {
-                let _wipe = SecretBytes::new(raw);
-                return Err("Falha ao ler segredo da entrada padrão.".to_string());
-            }
-            if raw.len() as u64 > max_bytes {
-                let _wipe = SecretBytes::new(raw);
-                return Err("Conteúdo recebido pela entrada padrão excede o limite.".to_string());
-            }
-            bytes_to_trimmed_secret_string(raw, "entrada padrão")
+            result
         }
     } else {
         let mut raw = Vec::new();
@@ -391,4 +408,36 @@ pub(crate) fn now_unix_ms_u64() -> u64 {
 
 pub(crate) fn now_iso8601_ms() -> String {
     atrium_storage::format_iso8601_ms(now_unix_ms())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    use std::io::Cursor;
+
+    #[test]
+    fn i3_tty_falha_fechada_instrui_alternativas() {
+        let message =
+            tty_secret_fail_closed().expect_err("TTY sem ocultação de eco deve falhar fechada");
+        assert!(message.contains("--*-file"));
+        assert!(message.contains("--*-env"));
+        assert!(message.contains("pipe"));
+        assert!(message.contains("TTY"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn i3_leitura_tty_limita_bytes_antes_de_alocar() {
+        let max = 16u64;
+        let mut exact = Cursor::new(vec![b'a'; max as usize]);
+        let text = read_secret_tty_line_limited(&mut exact, max).expect("no limite");
+        assert_eq!(text.expose_secret(), "aaaaaaaaaaaaaaaa");
+
+        let mut over = Cursor::new(vec![b'b'; max as usize + 1]);
+        assert!(read_secret_tty_line_limited(&mut over, max).is_err());
+
+        let mut over_with_newline = Cursor::new(b"12345678901234567\n".to_vec());
+        assert!(read_secret_tty_line_limited(&mut over_with_newline, max).is_err());
+    }
 }

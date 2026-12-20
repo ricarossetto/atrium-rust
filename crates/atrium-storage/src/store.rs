@@ -1304,4 +1304,35 @@ mod tests {
         let loaded = store.load().expect("load").expect("estado");
         assert!(loaded.state["settings"]["marker"].as_i64().is_some());
     }
+
+    #[test]
+    fn s4_workspace_mutation_lock_limpa_weak_expirados() {
+        let dir_a = tempfile::tempdir().expect("tempdir a");
+        let dir_b = tempfile::tempdir().expect("tempdir b");
+        let paths_a = WorkspacePaths::default_workspace(dir_a.path()).expect("paths a");
+        let paths_b = WorkspacePaths::default_workspace(dir_b.path()).expect("paths b");
+        let key_a = atrium_security::lexical_absolute_path(paths_a.workspace_directory());
+        let key_b = atrium_security::lexical_absolute_path(paths_b.workspace_directory());
+        assert_ne!(key_a, key_b);
+
+        {
+            let _guard_a = workspace_mutation_lock(&paths_a).expect("lock a");
+        }
+        let guard_b = workspace_mutation_lock(&paths_b).expect("lock b");
+        {
+            let registry = workspace_locks_registry().lock().expect("registry");
+            assert!(
+                !registry.contains_key(&key_a),
+                "Weak expirado de workspace A não foi removido"
+            );
+            let weak_b = registry.get(&key_b).expect("entrada viva de B");
+            assert_eq!(weak_b.strong_count(), 1);
+        }
+        drop(guard_b);
+        {
+            let mut registry = workspace_locks_registry().lock().expect("registry");
+            registry.remove(&key_a);
+            registry.remove(&key_b);
+        }
+    }
 }
