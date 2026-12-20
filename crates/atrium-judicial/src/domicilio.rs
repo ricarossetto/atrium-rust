@@ -3458,4 +3458,44 @@ mod test {
         assert_eq!(erro.status_code, 403);
         assert!(erro.message.contains("ATRIUM_JUDICIAL_EGRESS_PROXY"));
     }
+
+    #[test]
+    fn r2_b3_domicilio_403_json_com_cf_ray_ou_cloudfront_preserva_forbidden() {
+        let params = DomicilioListingParams::for_window("2026-04-01", "2026-04-05", 0);
+
+        let mut resp_cf =
+            crate::http::HttpResponse::new(403, r#"{"code":"FORBIDDEN","message":"Sem acesso"}"#);
+        resp_cf.headers.push((
+            "Content-Type".to_string(),
+            "application/json; charset=utf-8".to_string(),
+        ));
+        resp_cf
+            .headers
+            .push(("cf-ray".to_string(), "abc123-GRU".to_string()));
+        let cliente_cf = ClienteListagem {
+            respostas: vec![resp_cf],
+            chamadas: std::cell::RefCell::new(Vec::new()),
+        };
+        let erro_cf = list_domicilio_communications(&cliente_cf, "", &sessao(), &params, 1)
+            .expect_err("403 JSON com cf-ray deve preservar DOMICILIO_FORBIDDEN");
+        assert_eq!(erro_cf.code, "DOMICILIO_FORBIDDEN");
+        assert_eq!(erro_cf.status_code, 403);
+
+        let mut resp_aws =
+            crate::http::HttpResponse::new(403, r#"{"code":"FORBIDDEN","message":"Sem acesso"}"#);
+        resp_aws
+            .headers
+            .push(("Content-Type".to_string(), "application/json".to_string()));
+        resp_aws
+            .headers
+            .push(("x-cache".to_string(), "Error from cloudfront".to_string()));
+        let cliente_aws = ClienteListagem {
+            respostas: vec![resp_aws],
+            chamadas: std::cell::RefCell::new(Vec::new()),
+        };
+        let erro_aws = list_domicilio_communications(&cliente_aws, "", &sessao(), &params, 1)
+            .expect_err("403 JSON com x-cache cloudfront deve preservar DOMICILIO_FORBIDDEN");
+        assert_eq!(erro_aws.code, "DOMICILIO_FORBIDDEN");
+        assert_eq!(erro_aws.status_code, 403);
+    }
 }

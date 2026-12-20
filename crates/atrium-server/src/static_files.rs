@@ -405,12 +405,22 @@ pub fn is_compressible_mime(mime: &str) -> bool {
 /// Tamanho mínimo de payload para aplicar compressão `gzip` (1 KiB).
 pub const GZIP_MIN_BYTES: usize = 1024;
 
+/// Metadados de frescor do arquivo estático no disco.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StaticFileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
 /// Artefato estático cacheado em memória com `ETag` SHA-256 curto e variante
 /// `gzip` pré-comprimida.
 #[derive(Debug, Clone)]
 pub struct CachedStaticAsset {
-    len: u64,
-    modified: Option<SystemTime>,
+    stamp: StaticFileStamp,
     pub mime: &'static str,
     pub cache_control: &'static str,
     pub etag: String,
@@ -418,8 +428,9 @@ pub struct CachedStaticAsset {
     pub gzip: Option<Bytes>,
 }
 
-/// Cache em memória de arquivos estáticos validado por `(len, modified)` do
-/// disco (preservando a validação anti-symlink de [`resolve_static_file`]).
+/// Cache em memória de arquivos estáticos validado por metadados do disco
+/// (`symlink_metadata` + `(dev, ino)` em Unix, preservando a validação
+/// anti-symlink de [`resolve_static_file`]).
 #[derive(Debug, Default)]
 pub struct StaticFileCache {
     entries: RwLock<HashMap<PathBuf, Arc<CachedStaticAsset>>>,
@@ -431,16 +442,33 @@ impl StaticFileCache {
         Self::default()
     }
 
-    /// Obtém o artefato do cache se `(len, modified)` coincidir com o disco;
+    /// Obtém o artefato do cache se o carimbo de metadados coincidir com o disco;
     /// caso contrário, lê do disco, calcula `ETag` e pré-comprime `gzip`.
     pub fn get_or_load(&self, path: &Path) -> io::Result<Arc<CachedStaticAsset>> {
-        let meta = std::fs::metadata(path)?;
-        let len = meta.len();
-        let modified = meta.modified().ok();
+        let meta = std::fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Link simbólico não permitido para arquivo estático.",
+            ));
+        }
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        let stamp = StaticFileStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev,
+            #[cfg(unix)]
+            ino,
+        };
 
         if let Ok(guard) = self.entries.read() {
             if let Some(existing) = guard.get(path) {
-                if existing.len == len && existing.modified == modified {
+                if existing.stamp == stamp {
                     return Ok(Arc::clone(existing));
                 }
             }
@@ -465,8 +493,7 @@ impl StaticFileCache {
             None
         };
         let asset = Arc::new(CachedStaticAsset {
-            len,
-            modified,
+            stamp,
             mime,
             cache_control,
             etag,

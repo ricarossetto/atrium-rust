@@ -178,6 +178,7 @@ fn apply_document_chrome(doc: &Document) {
 }
 
 fn render_now() {
+    cancel_list_debounce();
     let (html, screen) = APP.with(|cell| {
         let app = cell.borrow();
         (render_app(&app), app.screen)
@@ -221,6 +222,19 @@ fn cancel_list_debounce() {
     });
 }
 
+fn screen_list_region_id(app: &App) -> Option<&'static str> {
+    match app.screen {
+        Screen::Processos if app.processes_tab == ProcessesTab::Processes => Some("processes"),
+        Screen::Publicacoes if app.publications_tab == PublicationsTab::Publications => {
+            Some("publications")
+        }
+        Screen::Tarefas => Some("tasks"),
+        Screen::Agenda => Some("agenda"),
+        Screen::Contatos => Some("contacts"),
+        _ => None,
+    }
+}
+
 fn render_list_region_now() {
     let region_html = APP.with(|cell| render_list_region(&cell.borrow()));
     let Some(html) = region_html else {
@@ -235,17 +249,45 @@ fn render_list_region_now() {
     }
 }
 
+fn render_list_region_if_matching(expected_screen: Screen, expected_region: &'static str) {
+    let region_html = APP.with(|cell| {
+        let app = cell.borrow();
+        if app.screen != expected_screen || screen_list_region_id(&app) != Some(expected_region) {
+            return None;
+        }
+        render_list_region(&app)
+    });
+    let Some(html) = region_html else {
+        return;
+    };
+    let Some(doc) = document() else { return };
+    let Some(region) = doc.get_element_by_id("list-region") else {
+        return;
+    };
+    if region.get_attribute("data-list-region").as_deref() != Some(expected_region) {
+        return;
+    }
+    region.set_inner_html(&html);
+}
+
 fn schedule_list_region_debounce() {
     cancel_list_debounce();
+    let expected = APP.with(|cell| {
+        let app = cell.borrow();
+        screen_list_region_id(&app).map(|region| (app.screen, region))
+    });
+    let Some((expected_screen, expected_region)) = expected else {
+        return;
+    };
     let Some(win) = window() else {
-        render_list_region_now();
+        render_list_region_if_matching(expected_screen, expected_region);
         return;
     };
     let callback = Closure::wrap(Box::new(move || {
         LIST_DEBOUNCE_TIMER.with(|cell| {
             let _ = cell.borrow_mut().take();
         });
-        render_list_region_now();
+        render_list_region_if_matching(expected_screen, expected_region);
     }) as Box<dyn FnMut()>);
     match win.set_timeout_with_callback_and_timeout_and_arguments_0(
         callback.as_ref().unchecked_ref(),
@@ -257,7 +299,7 @@ fn schedule_list_region_debounce() {
             });
         }
         Err(_) => {
-            render_list_region_now();
+            render_list_region_if_matching(expected_screen, expected_region);
         }
     }
 }
@@ -2285,6 +2327,7 @@ fn handle_action(element: &Element, action: &str) {
             }
         }
         "load-more" => {
+            cancel_list_debounce();
             let changed = with_app(|app| app.load_more(&value));
             if changed {
                 render_list_region_now();

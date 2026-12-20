@@ -2233,11 +2233,11 @@ impl App {
         }
         let due = task.due_on.trim();
         let today = self.today_iso.trim();
-        if due.len() < 10 || today.len() < 10 {
+        if !is_iso_date_prefix(due) || !is_iso_date_prefix(today) {
             return TaskUrgency::NoDueDate;
         }
-        let due_day = &due[..10];
-        let today_day = &today[..10];
+        let due_day = &due.as_bytes()[..10];
+        let today_day = &today.as_bytes()[..10];
         if due_day < today_day {
             TaskUrgency::Overdue
         } else if due_day == today_day {
@@ -2312,10 +2312,7 @@ impl App {
     /// datas ISO AAAA-MM-DD), independente do filtro de busca da tela Agenda.
     pub fn next_agenda_item(&self) -> Option<&AgendaEvent> {
         let today = self.today_iso.trim();
-        let today_iso_valid = today.len() >= 10
-            && today.as_bytes()[4] == b'-'
-            && today.as_bytes()[7] == b'-'
-            && today.as_bytes()[..4].iter().all(u8::is_ascii_digit);
+        let today_iso_valid = is_iso_date_prefix(today);
         self.data
             .agenda
             .iter()
@@ -2324,12 +2321,8 @@ impl App {
                 if date.is_empty() {
                     return false;
                 }
-                let item_iso_valid = date.len() >= 10
-                    && date.as_bytes()[4] == b'-'
-                    && date.as_bytes()[7] == b'-'
-                    && date.as_bytes()[..4].iter().all(u8::is_ascii_digit);
-                if today_iso_valid && item_iso_valid {
-                    date[..10] >= today[..10]
+                if today_iso_valid && is_iso_date_prefix(date) {
+                    date.as_bytes()[..10] >= today.as_bytes()[..10]
                 } else {
                     true
                 }
@@ -2692,7 +2685,6 @@ impl App {
             .as_ref()
             .and_then(|summary| summary.schema_version);
         let revision = response.revision.clone();
-        let revision_label = revision.as_deref().unwrap_or("atualizada");
         self.api.state = Some(StateSummary {
             state_status: Some("READY".to_string()),
             message: None,
@@ -2710,9 +2702,7 @@ impl App {
             sources: self.data.sources.len(),
         });
         self.load = LoadState::ApiReady;
-        self.notice = Some(format!(
-            "Alteração salva no servidor (revisão {revision_label})."
-        ));
+        self.notice = Some("Alteração salva no servidor.".to_string());
     }
 
     /// Falha em `POST /api/state`: reverte o estado otimista e exibe o erro
@@ -3758,6 +3748,16 @@ impl App {
             .filter(|item| item.fatal && item.is_open())
             .count()
     }
+}
+
+fn is_iso_date_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
 }
 
 fn is_valid_iso_date(value: &str) -> bool {
@@ -5000,6 +5000,7 @@ mod tests {
             app.api.state.as_ref().and_then(|s| s.revision.as_deref()),
             Some("rev-2")
         );
+        assert_eq!(app.notice.as_deref(), Some("Alteração salva no servidor."));
 
         // 409 reverte edição otimista.
         let plan_conflict = app
@@ -5157,5 +5158,137 @@ mod tests {
         assert!(app.task_draft.title.is_empty());
         app.state_mutation_failed(&ApiError::Conflict("conflito".to_string()), false);
         assert_eq!(app.task_draft.title, "Rascunho importante");
+    }
+
+    #[test]
+    fn r2_b1_multibyte_utf8_dates_do_not_panic_in_agenda_or_task_urgency() {
+        let mut app = App {
+            today_iso: "2026-12-20".to_string(),
+            ..Default::default()
+        };
+
+        // Datas livres com caracteres multibyte cruzando o byte 10.
+        let multibyte_dates = ["2026-12-1º", "2026-12-aé", "2026-12-0ç"];
+        for bad_date in multibyte_dates {
+            let task = Task {
+                id: format!("t-{bad_date}"),
+                title: "Tarefa teste".to_string(),
+                client: String::new(),
+                due_on: bad_date.to_string(),
+                priority: Priority::Normal,
+                status: TaskStatus::Pending,
+                fatal: false,
+                secrecy: false,
+            };
+            assert_eq!(app.task_urgency(&task), TaskUrgency::NoDueDate);
+        }
+
+        // today_iso malformado multibyte também não causa panic.
+        let app_bad_today = App {
+            today_iso: "2026-12-1º".to_string(),
+            ..Default::default()
+        };
+        let valid_task = Task {
+            id: "t-ok".to_string(),
+            title: "Tarefa ISO".to_string(),
+            client: String::new(),
+            due_on: "2026-12-22".to_string(),
+            priority: Priority::Normal,
+            status: TaskStatus::Pending,
+            fatal: false,
+            secrecy: false,
+        };
+        assert_eq!(
+            app_bad_today.task_urgency(&valid_task),
+            TaskUrgency::NoDueDate
+        );
+        assert_eq!(app.task_urgency(&valid_task), TaskUrgency::Upcoming);
+
+        // Agenda contendo passado ISO, datas livres multibyte e futuro ISO válido.
+        app.data.agenda = vec![
+            AgendaEvent {
+                id: "ev-past".to_string(),
+                date: "2026-12-10".to_string(),
+                time: "09:00".to_string(),
+                kind: "Audiência".to_string(),
+                title: "Passado".to_string(),
+                detail: String::new(),
+                secrecy: false,
+            },
+            AgendaEvent {
+                id: "ev-mb-1".to_string(),
+                date: "2026-12-1º".to_string(),
+                time: "10:00".to_string(),
+                kind: "Prazo".to_string(),
+                title: "Data livre 1".to_string(),
+                detail: String::new(),
+                secrecy: false,
+            },
+            AgendaEvent {
+                id: "ev-mb-2".to_string(),
+                date: "2026-12-aé".to_string(),
+                time: "11:00".to_string(),
+                kind: "Prazo".to_string(),
+                title: "Data livre 2".to_string(),
+                detail: String::new(),
+                secrecy: false,
+            },
+            AgendaEvent {
+                id: "ev-mb-3".to_string(),
+                date: "2026-12-0ç".to_string(),
+                time: "12:00".to_string(),
+                kind: "Prazo".to_string(),
+                title: "Data livre 3".to_string(),
+                detail: String::new(),
+                secrecy: false,
+            },
+            AgendaEvent {
+                id: "ev-future".to_string(),
+                date: "2026-12-22".to_string(),
+                time: "14:00".to_string(),
+                kind: "Audiência".to_string(),
+                title: "Futuro válido".to_string(),
+                detail: String::new(),
+                secrecy: false,
+            },
+        ];
+
+        // Sem panic; item ISO passado é filtrado e o próximo compromisso é retornado.
+        let next = app.next_agenda_item().expect("compromisso esperado");
+        assert_ne!(next.id, "ev-past");
+
+        // Quando só há ISO passado e ISO futuro + multibyte posterior lexicograficamente,
+        // seleciona corretamente o ISO futuro.
+        app.data.agenda = vec![
+            AgendaEvent {
+                id: "ev-past".to_string(),
+                date: "2026-12-10".to_string(),
+                time: "09:00".to_string(),
+                kind: "Audiência".to_string(),
+                title: "Passado".to_string(),
+                detail: String::new(),
+                secrecy: false,
+            },
+            AgendaEvent {
+                id: "ev-mb-late".to_string(),
+                date: "2026-12-aé".to_string(),
+                time: "11:00".to_string(),
+                kind: "Prazo".to_string(),
+                title: "Data livre".to_string(),
+                detail: String::new(),
+                secrecy: false,
+            },
+            AgendaEvent {
+                id: "ev-future".to_string(),
+                date: "2026-12-22".to_string(),
+                time: "14:00".to_string(),
+                kind: "Audiência".to_string(),
+                title: "Futuro válido".to_string(),
+                detail: String::new(),
+                secrecy: false,
+            },
+        ];
+        let next = app.next_agenda_item().expect("compromisso futuro esperado");
+        assert_eq!(next.id, "ev-future");
     }
 }

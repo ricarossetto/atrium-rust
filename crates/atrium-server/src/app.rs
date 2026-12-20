@@ -576,11 +576,13 @@ fn append_vary_accept_encoding(headers: &mut HeaderMap) {
     }
 }
 
+const GZIP_MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
+
 async fn gzip_compression_middleware(request: Request, next: Next) -> Response {
     let is_head = request.method() == Method::HEAD;
     let client_accepts_gzip = accepts_gzip(request.headers());
-    let response = next.run(request).await;
-    if is_head || !client_accepts_gzip || response.status() != StatusCode::OK {
+    let mut response = next.run(request).await;
+    if is_head || response.status() != StatusCode::OK {
         return response;
     }
     if response.headers().contains_key(header::CONTENT_ENCODING) {
@@ -594,11 +596,31 @@ async fn gzip_compression_middleware(request: Request, next: Next) -> Response {
     if !compressible {
         return response;
     }
+    if let Some(content_len) = response
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<usize>().ok())
+    {
+        if !(GZIP_MIN_BYTES..=GZIP_MAX_BODY_BYTES).contains(&content_len) {
+            return response;
+        }
+        if !client_accepts_gzip {
+            append_vary_accept_encoding(response.headers_mut());
+            return response;
+        }
+    }
     let (mut parts, body) = response.into_parts();
-    let Ok(bytes) = to_bytes(body, 32 * 1024 * 1024).await else {
-        return Response::from_parts(parts, Body::empty());
+    let Ok(bytes) = to_bytes(body, GZIP_MAX_BODY_BYTES).await else {
+        let mut error_response = Response::new(Body::empty());
+        *error_response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+        return error_response;
     };
     if bytes.len() < GZIP_MIN_BYTES {
+        return Response::from_parts(parts, Body::from(bytes));
+    }
+    if !client_accepts_gzip {
+        append_vary_accept_encoding(&mut parts.headers);
         return Response::from_parts(parts, Body::from(bytes));
     }
     let raw_for_compress = bytes.clone();
@@ -618,7 +640,10 @@ async fn gzip_compression_middleware(request: Request, next: Next) -> Response {
             }
             Response::from_parts(parts, Body::from(gz))
         }
-        _ => Response::from_parts(parts, Body::from(bytes)),
+        _ => {
+            append_vary_accept_encoding(&mut parts.headers);
+            Response::from_parts(parts, Body::from(bytes))
+        }
     }
 }
 
