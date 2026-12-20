@@ -8,9 +8,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{InstallerError, Result};
 
-/// Verifica que nenhum componente existente de `path` (e opcionalmente o próprio `path`)
-/// é um link simbólico.
+/// Verifica que nenhum componente de `path` é travessia `..` (`Component::ParentDir`)
+/// e que nenhum prefixo existente de `path` (inclusive o próprio `path`) é um link simbólico.
 pub fn reject_symlinks_in_path(path: &Path) -> Result<()> {
+    for component in path.components() {
+        if matches!(component, Component::ParentDir) {
+            return Err(InstallerError::UnsafePath {
+                path: path.display().to_string(),
+                reason: "travessia de diretório '..' não é permitida".to_string(),
+            });
+        }
+    }
+
     let mut current = PathBuf::new();
     for component in path.components() {
         current.push(component.as_os_str());
@@ -39,9 +48,26 @@ pub fn reject_symlinks_in_path(path: &Path) -> Result<()> {
 }
 
 /// Garante que um diretório exista sem atravessar symlinks e aplica modo Unix opcional.
+/// Em Unix, cria diretórios privados atomicamente com `DirBuilderExt::mode` para eliminar
+/// janelas transitórias de permissão.
 pub fn ensure_dir_no_symlink(dir: &Path, unix_mode: Option<u32>) -> Result<()> {
     reject_symlinks_in_path(dir)?;
-    fs::create_dir_all(dir).map_err(|e| InstallerError::io(dir, e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        if let Some(mode) = unix_mode {
+            builder.mode(mode);
+        }
+        builder
+            .create(dir)
+            .map_err(|e| InstallerError::io(dir, e))?;
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir).map_err(|e| InstallerError::io(dir, e))?;
+    }
     let meta = fs::symlink_metadata(dir).map_err(|e| InstallerError::io(dir, e))?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(InstallerError::UnsafePath {

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::Result;
+use crate::error::{InstallerError, Result};
 use crate::fs_safe::write_file_atomic;
 use crate::platform::{OsFamily, PlatformPaths, TargetPlatform};
 
@@ -48,17 +48,19 @@ pub struct IntegrationSpec {
 
 /// Gera a lista completa e determinística de arquivos de integração para qualquer um dos 6 alvos.
 /// Função pura (sem efeitos colaterais em disco), testável em qualquer host.
-pub fn render_os_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegrationFile> {
-    match spec.platform.os_family() {
+/// Rejeita caracteres de controle (`\r`, `\n`, `\0`, etc.) em qualquer caminho ou versão.
+pub fn render_os_integration(spec: &IntegrationSpec) -> Result<Vec<GeneratedIntegrationFile>> {
+    validate_integration_spec(spec)?;
+    Ok(match spec.platform.os_family() {
         OsFamily::Linux => render_linux_integration(spec),
         OsFamily::Macos => render_macos_integration(spec),
         OsFamily::Windows => render_windows_integration(spec),
-    }
+    })
 }
 
 /// Grava em disco todos os arquivos de integração gerados e devolve os caminhos gravados.
 pub fn apply_os_integration(spec: &IntegrationSpec) -> Result<Vec<PathBuf>> {
-    let files = render_os_integration(spec);
+    let files = render_os_integration(spec)?;
     let mut written = Vec::with_capacity(files.len());
     for file in files {
         write_file_atomic(&file.path, file.content.as_bytes(), Some(file.unix_mode))?;
@@ -67,18 +69,76 @@ pub fn apply_os_integration(spec: &IntegrationSpec) -> Result<Vec<PathBuf>> {
     Ok(written)
 }
 
+fn validate_no_control_chars(value: &str, label: &str) -> Result<()> {
+    if value.chars().any(|c| c.is_control()) {
+        return Err(InstallerError::UnsafePath {
+            path: value.to_string(),
+            reason: format!(
+                "caracteres de controle não são permitidos em {label} para integração do SO"
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn validate_integration_spec(spec: &IntegrationSpec) -> Result<()> {
+    validate_no_control_chars(&spec.version, "version")?;
+    validate_no_control_chars(&spec.paths.install_dir.display().to_string(), "install_dir")?;
+    validate_no_control_chars(&spec.paths.data_dir.display().to_string(), "data_dir")?;
+    validate_no_control_chars(&spec.paths.bin_dir.display().to_string(), "bin_dir")?;
+    validate_no_control_chars(
+        &spec.paths.applications_dir.display().to_string(),
+        "applications_dir",
+    )?;
+    validate_no_control_chars(&spec.paths.service_dir.display().to_string(), "service_dir")?;
+    Ok(())
+}
+
+/// Bloco POSIX `sh` seguro para carregar `KEY=VALUE` de `$DATA_DIR/atrium.env` sem `eval` e sem `.`.
+/// Suporta caminhos com espaços (ex.: `~/Library/Application Support/ATRIUM/data`), ignora linhas
+/// vazias e comentários `#`, valida nomes `[A-Za-z_][A-Za-z0-9_]*` e remove aspas externas opcionais.
+const POSIX_SAFE_ENV_LOADER: &str = "\
+if [ -f \"$DATA_DIR/atrium.env\" ]; then\n\
+  _atrium_cr=\"$(printf '\\r')\"\n\
+  while IFS= read -r _atrium_line || [ -n \"$_atrium_line\" ]; do\n\
+    _atrium_line=\"${_atrium_line%$_atrium_cr}\"\n\
+    case \"$_atrium_line\" in\n\
+      ''|'#'*) continue ;;\n\
+      *=*) ;;\n\
+      *) continue ;;\n\
+    esac\n\
+    _atrium_key=\"${_atrium_line%%=*}\"\n\
+    _atrium_val=\"${_atrium_line#*=}\"\n\
+    case \"$_atrium_key\" in\n\
+      ''|[0-9]*|*[!A-Za-z0-9_]*) continue ;;\n\
+    esac\n\
+    case \"$_atrium_val\" in\n\
+      \\\"*\\\")\n\
+        _atrium_val=\"${_atrium_val#\\\"}\"\n\
+        _atrium_val=\"${_atrium_val%\\\"}\"\n\
+        ;;\n\
+      \\'*\\')\n\
+        _atrium_val=\"${_atrium_val#\\'}\"\n\
+        _atrium_val=\"${_atrium_val%\\'}\"\n\
+        ;;\n\
+    esac\n\
+    export \"$_atrium_key=$_atrium_val\"\n\
+  done < \"$DATA_DIR/atrium.env\"\n\
+fi\n";
+
 fn render_linux_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegrationFile> {
     let mut out = Vec::new();
-    let install_dir = spec.paths.install_dir.display();
-    let data_dir = spec.paths.data_dir.display();
+    let install_dir_str = spec.paths.install_dir.display().to_string();
+    let data_dir_str = spec.paths.data_dir.display().to_string();
     let wrapper_path = spec.paths.bin_dir.join("atrium");
+    let wrapper_path_str = wrapper_path.display().to_string();
 
     let wrapper = format!(
         "#!/usr/bin/env sh\n\
          # Wrapper oficial ATRIUM ({platform})\n\
          set -eu\n\
-         INSTALL_DIR=\"{install_dir}\"\n\
-         DATA_DIR=\"{data_dir}\"\n\
+         INSTALL_DIR={install_dir_sh}\n\
+         DATA_DIR={data_dir_sh}\n\
          if [ ! -f \"$INSTALL_DIR/current-version.txt\" ]; then\n\
            echo \"ATRIUM: arquivo current-version.txt não encontrado em $INSTALL_DIR\" >&2\n\
            exit 1\n\
@@ -87,14 +147,12 @@ fn render_linux_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegrationF
          BIN=\"$INSTALL_DIR/releases/$ACTIVE_VER/bin/atrium\"\n\
          export ATRIUM_DATA_DIR=\"$DATA_DIR\"\n\
          export ATRIUM_STATIC_DIR=\"$INSTALL_DIR/releases/$ACTIVE_VER/ui-dist\"\n\
-         if [ -f \"$DATA_DIR/atrium.env\" ]; then\n\
-           set -a\n\
-           # shellcheck disable=SC1091\n\
-           . \"$DATA_DIR/atrium.env\"\n\
-           set +a\n\
-         fi\n\
+         {env_loader}\
          exec \"$BIN\" \"$@\"\n",
         platform = spec.platform.id(),
+        install_dir_sh = sh_single_quote(&install_dir_str),
+        data_dir_sh = sh_single_quote(&data_dir_str),
+        env_loader = POSIX_SAFE_ENV_LOADER,
     );
 
     out.push(GeneratedIntegrationFile {
@@ -118,7 +176,7 @@ fn render_linux_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegrationF
              StartupNotify=true\n",
             version = spec.version,
             platform = spec.platform.id(),
-            exec_path = wrapper_path.display(),
+            exec_path = xdg_desktop_exec_quote(&wrapper_path_str),
         );
         out.push(GeneratedIntegrationFile {
             path: spec.paths.applications_dir.join("atrium.desktop"),
@@ -129,6 +187,9 @@ fn render_linux_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegrationF
     }
 
     if spec.install_service {
+        let env_data_dir = systemd_quote(&format!("ATRIUM_DATA_DIR={data_dir_str}"));
+        let env_file = systemd_quote(&format!("{data_dir_str}/atrium.env"));
+        let exec_start = systemd_quote(&wrapper_path_str);
         let unit = format!(
             "[Unit]\n\
              Description=ATRIUM Servidor Local ({platform})\n\
@@ -137,16 +198,15 @@ fn render_linux_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegrationF
              [Service]\n\
              Type=simple\n\
              Environment=ATRIUM_HOST=127.0.0.1\n\
-             Environment=ATRIUM_DATA_DIR={data_dir}\n\
-             EnvironmentFile=-{data_dir}/atrium.env\n\
-             ExecStart={exec_path} serve\n\
+             Environment={env_data_dir}\n\
+             EnvironmentFile=-{env_file}\n\
+             ExecStart={exec_start} serve\n\
              Restart=on-failure\n\
              RestartSec=5\n\
              \n\
              [Install]\n\
              WantedBy=default.target\n",
             platform = spec.platform.id(),
-            exec_path = wrapper_path.display(),
         );
         out.push(GeneratedIntegrationFile {
             path: spec.paths.service_dir.join("atrium.service"),
@@ -161,32 +221,44 @@ fn render_linux_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegrationF
 
 fn render_macos_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegrationFile> {
     let mut out = Vec::new();
-    let install_dir = spec.paths.install_dir.display();
-    let data_dir = spec.paths.data_dir.display();
+    let install_dir_str = spec.paths.install_dir.display().to_string();
+    let data_dir_str = spec.paths.data_dir.display().to_string();
     let wrapper_path = spec.paths.bin_dir.join("atrium");
 
-    let launcher_script = format!(
+    let common_header = format!(
         "#!/usr/bin/env sh\n\
          # Launcher oficial ATRIUM ({platform})\n\
          set -eu\n\
-         INSTALL_DIR=\"{install_dir}\"\n\
-         DATA_DIR=\"{data_dir}\"\n\
+         INSTALL_DIR={install_dir_sh}\n\
+         DATA_DIR={data_dir_sh}\n\
+         if [ ! -f \"$INSTALL_DIR/current-version.txt\" ]; then\n\
+           echo \"ATRIUM: arquivo current-version.txt não encontrado em $INSTALL_DIR\" >&2\n\
+           exit 1\n\
+         fi\n\
          ACTIVE_VER=\"$(tr -d '\\r\\n' < \"$INSTALL_DIR/current-version.txt\")\"\n\
          BIN=\"$INSTALL_DIR/releases/$ACTIVE_VER/bin/atrium\"\n\
          export ATRIUM_DATA_DIR=\"$DATA_DIR\"\n\
          export ATRIUM_STATIC_DIR=\"$INSTALL_DIR/releases/$ACTIVE_VER/ui-dist\"\n\
-         if [ -f \"$DATA_DIR/atrium.env\" ]; then\n\
-           set -a\n\
-           . \"$DATA_DIR/atrium.env\"\n\
-           set +a\n\
-         fi\n\
-         exec \"$BIN\" \"$@\"\n",
+         {env_loader}",
         platform = spec.platform.id(),
+        install_dir_sh = sh_single_quote(&install_dir_str),
+        data_dir_sh = sh_single_quote(&data_dir_str),
+        env_loader = POSIX_SAFE_ENV_LOADER,
+    );
+
+    let cli_wrapper_script = format!("{common_header}exec \"$BIN\" \"$@\"\n");
+    let app_launcher_script = format!(
+        "{common_header}\
+         if [ \"$#\" -eq 0 ]; then\n\
+           exec \"$BIN\" serve\n\
+         else\n\
+           exec \"$BIN\" \"$@\"\n\
+         fi\n"
     );
 
     out.push(GeneratedIntegrationFile {
-        path: wrapper_path,
-        content: launcher_script.clone(),
+        path: wrapper_path.clone(),
+        content: cli_wrapper_script,
         unix_mode: 0o755,
         kind: IntegrationKind::CliWrapper,
     });
@@ -236,8 +308,8 @@ fn render_macos_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegrationF
             kind: IntegrationKind::AppBundle,
         });
         out.push(GeneratedIntegrationFile {
-            path: app_launcher_path.clone(),
-            content: launcher_script,
+            path: app_launcher_path,
+            content: app_launcher_script,
             unix_mode: 0o755,
             kind: IntegrationKind::AppBundle,
         });
@@ -278,8 +350,8 @@ fn render_macos_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegrationF
                </dict>\n\
              </dict>\n\
              </plist>\n",
-            launcher = xml_escape(&app_launcher_path.display().to_string()),
-            data_dir_xml = xml_escape(&spec.paths.data_dir.display().to_string()),
+            launcher = xml_escape(&wrapper_path.display().to_string()),
+            data_dir_xml = xml_escape(&data_dir_str),
         );
         out.push(GeneratedIntegrationFile {
             path: spec.paths.service_dir.join("br.adv.atrium.rust.plist"),
@@ -296,29 +368,33 @@ fn render_windows_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegratio
     let mut out = Vec::new();
     let install_dir = path_windows_display(&spec.paths.install_dir);
     let data_dir = path_windows_display(&spec.paths.data_dir);
+    let start_menu = path_windows_display(&spec.paths.applications_dir);
+    let startup = path_windows_display(&spec.paths.service_dir);
     let start_cmd_path = spec.paths.install_dir.join("atrium-start.cmd");
     let uninstall_cmd_path = spec.paths.install_dir.join("uninstall-atrium.cmd");
 
     let start_cmd = format!(
         "@echo off\r\n\
          REM Launcher oficial ATRIUM ({platform})\r\n\
-         setlocal enabledelayedexpansion\r\n\
-         set \"INSTALL_DIR={install_dir}\"\r\n\
-         set \"DATA_DIR={data_dir}\"\r\n\
+         setlocal\r\n\
+         set INSTALL_DIR={install_dir_cmd}\r\n\
+         set DATA_DIR={data_dir_cmd}\r\n\
          if not exist \"%INSTALL_DIR%\\current-version.txt\" (\r\n\
-           echo ATRIUM: current-version.txt nao encontrado em %INSTALL_DIR%\r\n\
+           echo ATRIUM: current-version.txt nao encontrado em \"%INSTALL_DIR%\"\r\n\
            exit /b 1\r\n\
          )\r\n\
          set /p ACTIVE_VER=<\"%INSTALL_DIR%\\current-version.txt\"\r\n\
          set \"ATRIUM_DATA_DIR=%DATA_DIR%\"\r\n\
          set \"ATRIUM_STATIC_DIR=%INSTALL_DIR%\\releases\\%ACTIVE_VER%\\ui-dist\"\r\n\
          if exist \"%DATA_DIR%\\atrium.env\" (\r\n\
-           for /f \"usebackq tokens=1,* delims==\" %%A in (\"%DATA_DIR%\\atrium.env\") do (\r\n\
-             if not \"%%A\"==\"\" if not \"%%A:~0,1%%\"==\"#\" set \"%%A=%%B\"\r\n\
+           for /f \"usebackq eol=# tokens=1,* delims==\" %%A in (\"%DATA_DIR%\\atrium.env\") do (\r\n\
+             if not \"%%A\"==\"\" set \"%%A=%%B\"\r\n\
            )\r\n\
          )\r\n\
          \"%INSTALL_DIR%\\releases\\%ACTIVE_VER%\\bin\\atrium.exe\" %*\r\n",
         platform = spec.platform.id(),
+        install_dir_cmd = cmd_escape(&install_dir),
+        data_dir_cmd = cmd_escape(&data_dir),
     );
 
     out.push(GeneratedIntegrationFile {
@@ -332,13 +408,17 @@ fn render_windows_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegratio
         "@echo off\r\n\
          REM Desinstalador per-user ATRIUM ({platform}) - preserva dados do usuario por padrao\r\n\
          setlocal\r\n\
+         set START_MENU={start_menu_cmd}\r\n\
+         set STARTUP={startup_cmd}\r\n\
+         set DATA_DIR={data_dir_cmd}\r\n\
          reg delete \"HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\ATRIUM\" /f >nul 2>&1\r\n\
-         if exist \"{start_menu}\\ATRIUM.lnk\" del /f /q \"{start_menu}\\ATRIUM.lnk\"\r\n\
-         if exist \"{startup}\\ATRIUM.lnk\" del /f /q \"{startup}\\ATRIUM.lnk\"\r\n\
-         echo ATRIUM removido. Seus dados do cofre em {data_dir} foram preservados.\r\n",
+         if exist \"%START_MENU%\\ATRIUM.lnk\" del /f /q \"%START_MENU%\\ATRIUM.lnk\"\r\n\
+         if exist \"%STARTUP%\\ATRIUM.lnk\" del /f /q \"%STARTUP%\\ATRIUM.lnk\"\r\n\
+         echo ATRIUM removido. Seus dados do cofre em {data_dir_cmd} foram preservados.\r\n",
         platform = spec.platform.id(),
-        start_menu = path_windows_display(&spec.paths.applications_dir),
-        startup = path_windows_display(&spec.paths.service_dir),
+        start_menu_cmd = cmd_escape(&start_menu),
+        startup_cmd = cmd_escape(&startup),
+        data_dir_cmd = cmd_escape(&data_dir),
     );
 
     out.push(GeneratedIntegrationFile {
@@ -349,6 +429,9 @@ fn render_windows_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegratio
     });
 
     if spec.create_shortcuts {
+        let uninstall_cmd_display = path_windows_display(&uninstall_cmd_path);
+        let uninstall_string_escaped =
+            ps_single_quote_escape(&uninstall_cmd_display.replace('"', "\\\""));
         let ps_register = format!(
             "# Registro per-user ATRIUM ({platform}) - sem privilegios de Administrador\r\n\
              $ErrorActionPreference = 'Stop'\r\n\
@@ -372,10 +455,10 @@ fn render_windows_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegratio
              Set-ItemProperty -Path $RegPath -Name 'NoRepair' -Value 1 -Type DWord\r\n",
             platform = spec.platform.id(),
             version = ps_single_quote_escape(&spec.version),
-            start_menu = ps_single_quote_escape(&path_windows_display(&spec.paths.applications_dir)),
+            start_menu = ps_single_quote_escape(&start_menu),
             start_cmd = ps_single_quote_escape(&path_windows_display(&start_cmd_path)),
             install_dir = ps_single_quote_escape(&install_dir),
-            uninstall_cmd = ps_single_quote_escape(&path_windows_display(&uninstall_cmd_path)),
+            uninstall_cmd = uninstall_string_escaped,
         );
 
         out.push(GeneratedIntegrationFile {
@@ -402,7 +485,7 @@ fn render_windows_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegratio
              $Shortcut.WorkingDirectory = '{install_dir}'\r\n\
              $Shortcut.Save()\r\n",
             platform = spec.platform.id(),
-            startup = ps_single_quote_escape(&path_windows_display(&spec.paths.service_dir)),
+            startup = ps_single_quote_escape(&startup),
             start_cmd = ps_single_quote_escape(&path_windows_display(&start_cmd_path)),
             install_dir = ps_single_quote_escape(&install_dir),
         );
@@ -418,6 +501,53 @@ fn render_windows_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegratio
         });
     }
 
+    out
+}
+
+fn sh_single_quote(input: &str) -> String {
+    format!("'{}'", input.replace('\'', "'\\''"))
+}
+
+fn xdg_desktop_exec_quote(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    out.push('"');
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\\\\\"),
+            '"' => out.push_str("\\\\\""),
+            '$' => out.push_str("\\\\$"),
+            '`' => out.push_str("\\\\`"),
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn systemd_quote(input: &str) -> String {
+    let escaped = input
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
+    format!("\"{escaped}\"")
+}
+
+fn cmd_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for ch in input.chars() {
+        match ch {
+            '^' => out.push_str("^^"),
+            '%' => out.push_str("%%"),
+            '&' => out.push_str("^&"),
+            '|' => out.push_str("^|"),
+            '<' => out.push_str("^<"),
+            '>' => out.push_str("^>"),
+            '!' => out.push_str("^!"),
+            '"' => out.push_str("^\""),
+            _ => out.push(ch),
+        }
+    }
     out
 }
 

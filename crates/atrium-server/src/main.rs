@@ -6,6 +6,10 @@ use atrium_server::{serve, ServerConfig};
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> ExitCode {
+    if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
+        println!("atrium-server {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     let config = match ServerConfig::from_env() {
         Ok(config) => config,
         Err(error) => {

@@ -6,9 +6,9 @@
 //! - Anti-Zip-Bomb (limites estritos de contagem de entradas e bytes descomprimidos reais);
 //! - Anti-symlink (rejeita entradas symlink no `.zip` e valida diretórios de destino).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{Cursor, Read, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -270,11 +270,18 @@ fn extract_bundle_inner(
 
     // Pré-validação completa de todas as entradas antes de gravar em disco (fail-closed).
     let mut declared_total: u64 = 0;
+    let mut seen_entries: BTreeSet<String> = BTreeSet::new();
     for idx in 0..archive.len() {
         let entry = archive
             .by_index(idx)
             .map_err(|e| InstallerError::Archive(format!("falha ao ler entrada #{idx}: {e}")))?;
         validate_zip_entry_header(&entry)?;
+        let normalized = entry.name().trim_end_matches('/');
+        if !normalized.is_empty() && !seen_entries.insert(normalized.to_string()) {
+            return Err(InstallerError::Archive(format!(
+                "entrada duplicada detectada no pacote .zip: '{normalized}'"
+            )));
+        }
         declared_total = declared_total.saturating_add(entry.size());
         if declared_total > max_extracted_bytes {
             return Err(InstallerError::Archive(format!(
@@ -312,32 +319,63 @@ fn extract_bundle_inner(
 
         let remaining = max_extracted_bytes.saturating_sub(extracted_bytes);
         let mut limited = (&mut entry).take(remaining.saturating_add(1));
-        let mut content = Vec::new();
-        limited.read_to_end(&mut content).map_err(|e| {
-            InstallerError::Archive(format!("falha ao descomprimir '{raw_name}': {e}"))
-        })?;
 
-        let written = content.len() as u64;
-        if written > remaining {
-            return Err(InstallerError::Archive(format!(
-                "zip-bomb bloqueada: bytes reais excederam o teto de {max_extracted_bytes} bytes"
-            )));
-        }
-        extracted_bytes = extracted_bytes.saturating_add(written);
-
-        if normalized_name == BUNDLE_META_FILE {
+        let written = if normalized_name == BUNDLE_META_FILE {
+            // `bundle-meta.json` é pequeno (teto de 64 KiB) e precisa ser validado antes de continuar.
+            let meta_cap = remaining.min(64 * 1024);
+            let mut meta_reader = limited.take(meta_cap.saturating_add(1));
+            let mut content = Vec::new();
+            meta_reader.read_to_end(&mut content).map_err(|e| {
+                InstallerError::Archive(format!("falha ao descomprimir '{raw_name}': {e}"))
+            })?;
+            let len = content.len() as u64;
+            if len > remaining {
+                return Err(InstallerError::Archive(format!(
+                    "zip-bomb bloqueada: bytes reais excederam o teto de {max_extracted_bytes} bytes"
+                )));
+            }
+            if len > 64 * 1024 {
+                return Err(InstallerError::Archive(
+                    "bundle-meta.json excede o tamanho máximo permitido de 64 KiB".to_string(),
+                ));
+            }
             let meta: BundleMetadata = serde_json::from_slice(&content)
                 .map_err(|e| InstallerError::json(BUNDLE_META_FILE, e))?;
+            validate_safe_rel_path(&meta.binary_rel_path)?;
+            validate_safe_rel_path(&meta.ui_dir_rel_path)?;
             parsed_meta = Some(meta);
-        }
 
-        let mut out_file = File::create(&out_path).map_err(|e| InstallerError::io(&out_path, e))?;
-        out_file
-            .write_all(&content)
-            .map_err(|e| InstallerError::io(&out_path, e))?;
-        out_file
-            .sync_all()
-            .map_err(|e| InstallerError::io(&out_path, e))?;
+            let mut out_file =
+                File::create(&out_path).map_err(|e| InstallerError::io(&out_path, e))?;
+            out_file
+                .write_all(&content)
+                .map_err(|e| InstallerError::io(&out_path, e))?;
+            out_file
+                .sync_all()
+                .map_err(|e| InstallerError::io(&out_path, e))?;
+            len
+        } else {
+            // Extração em streaming com buffer limitado (reduz pico de RAM).
+            let mut out_file =
+                File::create(&out_path).map_err(|e| InstallerError::io(&out_path, e))?;
+            let copied = io::copy(&mut limited, &mut out_file).map_err(|e| {
+                let _ = fs::remove_file(&out_path);
+                InstallerError::Archive(format!("falha ao descomprimir '{raw_name}': {e}"))
+            })?;
+            if copied > remaining {
+                drop(out_file);
+                let _ = fs::remove_file(&out_path);
+                return Err(InstallerError::Archive(format!(
+                    "zip-bomb bloqueada: bytes reais excederam o teto de {max_extracted_bytes} bytes"
+                )));
+            }
+            out_file
+                .sync_all()
+                .map_err(|e| InstallerError::io(&out_path, e))?;
+            copied
+        };
+
+        extracted_bytes = extracted_bytes.saturating_add(written);
 
         let is_executable = entry
             .unix_mode()

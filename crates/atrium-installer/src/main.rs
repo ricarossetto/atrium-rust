@@ -9,13 +9,15 @@ use std::process::ExitCode;
 use atrium_installer::{
     apply_update, build_install_plan, check_for_update, default_binary_health_probe,
     generate_release_keypair, install, load_install_state, pack_release_bundle_with_version,
-    rollback_to_previous, sign_manifest, uninstall, InstallConfig, InstallSource, InstallerError,
-    ReleaseManifest, Result, TargetPlatform, TrustedPublicKey, UpdateCheckResult, UpdaterConfig,
-    DEFAULT_CHECK_INTERVAL_MINUTES,
+    rollback_to_previous, sign_manifest, uninstall, verify_signed_manifest, InstallConfig,
+    InstallSource, InstallerError, ReleaseManifest, Result, SignedReleaseManifest, TargetPlatform,
+    TrustedPublicKey, UpdateCheckResult, UpdaterConfig, DEFAULT_CHECK_INTERVAL_MINUTES,
 };
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use ed25519_dalek::SigningKey;
+use pkcs8::DecodePrivateKey;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -48,6 +50,8 @@ enum Commands {
     ReleasePack(ReleasePackArgs),
     /// Assina um manifesto JSON de release com chave privada Ed25519 PKCS#8.
     ReleaseSign(ReleaseSignArgs),
+    /// Verifica um manifesto assinado Ed25519 contra uma chave pública confiável.
+    ReleaseVerify(ReleaseVerifyArgs),
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -82,6 +86,9 @@ struct InstallArgs {
     /// Diretório de dados/cofre customizado.
     #[arg(long)]
     data_dir: Option<PathBuf>,
+    /// Diretório customizado para o wrapper CLI (`atrium`).
+    #[arg(long)]
+    bin_dir: Option<PathBuf>,
     /// Não criar atalhos de desktop/menu ou bundle .app.
     #[arg(long)]
     no_shortcuts: bool,
@@ -195,6 +202,24 @@ struct ReleaseSignArgs {
     key_id: String,
     #[arg(long)]
     out: PathBuf,
+    /// Grava a chave pública Ed25519 derivada em Base64 no arquivo indicado (opcional).
+    #[arg(long)]
+    write_pubkey: Option<PathBuf>,
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+struct ReleaseVerifyArgs {
+    /// Caminho do arquivo `manifest.signed.json`.
+    #[arg(long)]
+    manifest: PathBuf,
+    /// Chave pública Ed25519 bruta (32 bytes) em Base64.
+    #[arg(long)]
+    pubkey: String,
+    /// Identificador esperado da chave (`key_id`).
+    #[arg(long)]
+    key_id: String,
     #[arg(long)]
     json: bool,
 }
@@ -221,6 +246,7 @@ fn run(cli: Cli) -> Result<()> {
         Commands::ReleaseKeygen(args) => cmd_release_keygen(args),
         Commands::ReleasePack(args) => cmd_release_pack(args),
         Commands::ReleaseSign(args) => cmd_release_sign(args),
+        Commands::ReleaseVerify(args) => cmd_release_verify(args),
     }
 }
 
@@ -232,6 +258,9 @@ fn cmd_install(args: InstallArgs) -> Result<()> {
     }
     if let Some(dir) = args.data_dir {
         paths.data_dir = dir;
+    }
+    if let Some(dir) = args.bin_dir {
+        paths.bin_dir = dir;
     }
 
     let trusted_public_keys = parse_trusted_keys(&args.trusted_keys)?;
@@ -544,12 +573,50 @@ fn cmd_release_sign(args: ReleaseSignArgs) -> Result<()> {
     })?;
     atrium_installer::fs_safe::write_file_atomic(&args.out, &out_bytes, Some(0o644))?;
 
+    if let Some(pubkey_out) = &args.write_pubkey {
+        let signing_key = SigningKey::from_pkcs8_der(&pkcs8_bytes).map_err(|_| {
+            InstallerError::Crypto("chave privada Ed25519 PKCS#8 inválida".to_string())
+        })?;
+        let pub_b64 = BASE64_STANDARD.encode(signing_key.verifying_key().to_bytes());
+        atrium_installer::fs_safe::write_file_atomic(
+            pubkey_out,
+            format!("{pub_b64}\n").as_bytes(),
+            Some(0o600),
+        )?;
+    }
+
     if args.json {
         print_json(&signed)?;
     } else {
         println!("Manifesto assinado gravado em {}", args.out.display());
         println!("  key_id : {}", signed.key_id);
         println!("  versão : {}", manifest.version);
+    }
+    Ok(())
+}
+
+fn cmd_release_verify(args: ReleaseVerifyArgs) -> Result<()> {
+    let signed_bytes = fs::read(&args.manifest).map_err(|e| InstallerError::Io {
+        path: args.manifest.clone(),
+        source: e,
+    })?;
+    let signed: SignedReleaseManifest = serde_json::from_slice(&signed_bytes).map_err(|e| {
+        InstallerError::InvalidManifest(format!("falha ao ler manifesto assinado JSON: {e}"))
+    })?;
+    let trusted = vec![TrustedPublicKey {
+        key_id: args.key_id,
+        public_key_base64: args.pubkey,
+    }];
+    let verified = verify_signed_manifest(&signed, &trusted)?;
+    if args.json {
+        print_json(&verified)?;
+    } else {
+        println!(
+            "Assinatura Ed25519 verificada com sucesso: v{} ({}, {} artefatos).",
+            verified.version,
+            verified.channel,
+            verified.artifacts.len()
+        );
     }
     Ok(())
 }

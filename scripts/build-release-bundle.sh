@@ -173,16 +173,21 @@ if [[ "$SMOKE_TEST" -eq 1 ]]; then
 
   SMOKE_INSTALL_DIR="$SMOKE_TMP/install"
   SMOKE_DATA_DIR="$SMOKE_TMP/data"
+  SMOKE_HOME="$SMOKE_TMP/home"
+  SMOKE_BIN_DIR="$SMOKE_TMP/bin"
+  mkdir -p "$SMOKE_HOME" "$SMOKE_BIN_DIR"
   echo "[smoke] Executando instalação limpa em $SMOKE_TMP..."
-  "$INSTALLER_OUT" install \
-    --bundle "$BUNDLE_ZIP" \
-    --bundle-version "$VERSION" \
-    --install-dir "$SMOKE_INSTALL_DIR" \
-    --data-dir "$SMOKE_DATA_DIR" \
-    --no-shortcuts \
-    --no-service \
-    --yes \
-    --json > "$SMOKE_TMP/install-report.json"
+  HOME="$SMOKE_HOME" USERPROFILE="$SMOKE_HOME" LOCALAPPDATA="$SMOKE_HOME" \
+    "$INSTALLER_OUT" install \
+      --bundle "$BUNDLE_ZIP" \
+      --bundle-version "$VERSION" \
+      --install-dir "$SMOKE_INSTALL_DIR" \
+      --data-dir "$SMOKE_DATA_DIR" \
+      --bin-dir "$SMOKE_BIN_DIR" \
+      --no-shortcuts \
+      --no-service \
+      --yes \
+      --json > "$SMOKE_TMP/install-report.json"
 
   if [[ ! -f "$SMOKE_INSTALL_DIR/install-state.json" ]]; then
     echo "Erro [smoke]: install-state.json ausente." >&2

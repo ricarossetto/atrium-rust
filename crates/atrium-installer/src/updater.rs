@@ -3,9 +3,10 @@
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,12 @@ const MANIFEST_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Timeout total para download de artefato `.zip` (180 segundos).
 const ARTIFACT_TOTAL_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Número máximo de redirecionamentos HTTPS seguros seguidos manualmente (ex.: GitHub Releases `302`).
+const MAX_REDIRECTS: usize = 5;
+
+/// Timeout estrito para a sonda de saúde do novo binário (10 segundos).
+const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Configuração do subsistema de auto-update.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,27 +121,66 @@ pub const fn clamp_check_interval_minutes(minutes: u64) -> u64 {
     }
 }
 
-/// Sonda de saúde padrão: executa `<new_binary> --version` e confirma saída com código 0.
+/// Sonda de saúde padrão: executa `<new_binary> --version` em ambiente limpo (`.env_clear()`)
+/// com timeout estrito de 10 segundos e confirma saída com código 0.
 pub fn default_binary_health_probe(binary_path: &Path) -> Result<()> {
-    let output = Command::new(binary_path)
-        .arg("--version")
-        .output()
-        .map_err(|e| InstallerError::HealthProbeFailed {
-            version: binary_path.display().to_string(),
-            reason: format!("não foi possível executar o binário: {e}"),
-        })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(InstallerError::HealthProbeFailed {
-            version: binary_path.display().to_string(),
-            reason: format!(
-                "binário retornou status {} ({})",
-                output.status,
-                stderr.trim()
-            ),
-        });
+    let mut cmd = Command::new(binary_path);
+    cmd.arg("--version")
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(windows)]
+    {
+        for var in ["SYSTEMROOT", "PATH"] {
+            if let Some(val) = std::env::var_os(var) {
+                cmd.env(var, val);
+            }
+        }
     }
-    Ok(())
+
+    let mut child = cmd.spawn().map_err(|e| InstallerError::HealthProbeFailed {
+        version: "binário".to_string(),
+        reason: format!("não foi possível iniciar o binário ({})", e.kind()),
+    })?;
+
+    let deadline = Instant::now() + HEALTH_PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(InstallerError::HealthProbeFailed {
+                    version: "binário".to_string(),
+                    reason: format!("binário retornou código de saída não-zero ({status})"),
+                });
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(InstallerError::HealthProbeFailed {
+                        version: "binário".to_string(),
+                        reason: format!(
+                            "tempo limite de {}s excedido na verificação de inicialização",
+                            HEALTH_PROBE_TIMEOUT.as_secs()
+                        ),
+                    });
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(InstallerError::HealthProbeFailed {
+                    version: "binário".to_string(),
+                    reason: format!("falha ao aguardar verificação do binário ({})", e.kind()),
+                });
+            }
+        }
+    }
 }
 
 /// Consulta o feed de atualizações, verifica a assinatura Ed25519 em modo fail-closed
@@ -182,6 +228,12 @@ pub fn check_for_update(
     }
 
     let candidate_semver = manifest.parsed_version()?;
+    if manifest.channel == "stable" && !candidate_semver.pre.is_empty() {
+        return Err(InstallerError::InvalidManifest(format!(
+            "versão pré-release '{}' não é permitida no canal 'stable'",
+            manifest.version
+        )));
+    }
     // Anti-downgrade estrito: somente promove quando candidate > current.
     if candidate_semver <= current_semver {
         return Ok(UpdateCheckResult::UpToDate {
@@ -305,16 +357,22 @@ where
 
     let new_binary_path = release_dir.join(&artifact.binary_rel_path);
     if let Err(probe_err) = health_probe(&new_binary_path) {
-        // Rollback automático: mantém active_version anterior, remove release reprovada e registra motivo.
+        // Rollback automático: mantém active_version anterior, remove release reprovada e registra motivo sanitizado.
         let _ = fs::remove_dir_all(&release_dir);
-        let reason = probe_err.to_string();
-        state.last_error = Some(reason.clone());
+        let sanitized_reason = format!(
+            "A versão {new_version} não passou na verificação de inicialização; a versão anterior foi mantida."
+        );
+        let probe_detail = match &probe_err {
+            InstallerError::HealthProbeFailed { reason, .. } => reason.clone(),
+            _ => sanitized_reason.clone(),
+        };
+        state.last_error = Some(sanitized_reason);
         state.rolled_back_from = Some(new_version.clone());
         state.updated_at = utc_now_iso8601();
         let _ = save_install_state_atomic(&config.install_dir, &state);
         return Err(InstallerError::HealthProbeFailed {
             version: new_version.clone(),
-            reason,
+            reason: probe_detail,
         });
     }
 
@@ -332,7 +390,9 @@ where
     if let Err(save_err) = save_install_state_atomic(&config.install_dir, &state) {
         // Se a promoção falhar, tenta restaurar estado anterior atomicamente.
         state.active_version = previous.clone();
-        state.last_error = Some(save_err.to_string());
+        state.last_error = Some(format!(
+            "Falha ao promover a versão {new_version}; estado anterior restaurado."
+        ));
         state.rolled_back_from = Some(new_version.clone());
         let _ = save_install_state_atomic(&config.install_dir, &state);
         return Err(save_err);
@@ -360,9 +420,7 @@ pub fn rollback_to_previous(install_dir: &Path, reason: Option<&str>) -> Result<
     reject_symlinks_in_path(&prev_dir)?;
     if !prev_dir.is_dir() {
         return Err(InstallerError::InvalidState(format!(
-            "diretório da versão anterior '{}' não encontrado em {}",
-            previous,
-            prev_dir.display()
+            "diretório da versão anterior '{previous}' não encontrado"
         )));
     }
 
@@ -426,7 +484,12 @@ pub fn fetch_and_verify_manifest(
     allow_insecure_loopback_for_tests: bool,
 ) -> Result<ReleaseManifest> {
     validate_release_url(feed_url, allow_insecure_loopback_for_tests)?;
-    let bytes = http_get_bytes(feed_url, MAX_MANIFEST_BYTES as u64, MANIFEST_TOTAL_TIMEOUT)?;
+    let bytes = http_get_bytes(
+        feed_url,
+        MAX_MANIFEST_BYTES as u64,
+        MANIFEST_TOTAL_TIMEOUT,
+        allow_insecure_loopback_for_tests,
+    )?;
     let signed: SignedReleaseManifest =
         serde_json::from_slice(&bytes).map_err(|e| InstallerError::json("feed assinado", e))?;
     verify_signed_manifest_with_options(
@@ -450,7 +513,12 @@ pub fn download_artifact_bytes(
             "tamanho esperado do artefato fora do limite (1..={MAX_ARTIFACT_BYTES}): {expected_size_bytes}"
         )));
     }
-    let bytes = http_get_bytes(artifact_url, MAX_ARTIFACT_BYTES, ARTIFACT_TOTAL_TIMEOUT)?;
+    let bytes = http_get_bytes(
+        artifact_url,
+        MAX_ARTIFACT_BYTES,
+        ARTIFACT_TOTAL_TIMEOUT,
+        allow_insecure_loopback_for_tests,
+    )?;
     if bytes.len() as u64 != expected_size_bytes {
         return Err(InstallerError::Archive(format!(
             "tamanho do artefato baixado ({}) diverge do declarado no manifesto ({expected_size_bytes})",
@@ -484,39 +552,114 @@ fn build_http_agent(total_timeout: Duration) -> ureq::Agent {
     ureq::Agent::new_with_config(cfg)
 }
 
-fn http_get_bytes(url: &str, max_bytes: u64, total_timeout: Duration) -> Result<Vec<u8>> {
+fn http_get_bytes(
+    url: &str,
+    max_bytes: u64,
+    total_timeout: Duration,
+    allow_insecure_loopback_for_tests: bool,
+) -> Result<Vec<u8>> {
     let agent = build_http_agent(total_timeout);
-    let response = agent.get(url).call().map_err(|e| InstallerError::Network {
-        url: url.to_string(),
-        reason: e.to_string(),
-    })?;
+    let mut current_url = url.to_string();
+    let mut hops: usize = 0;
 
-    let status = response.status().as_u16();
-    if status != 200 {
-        return Err(InstallerError::Network {
-            url: url.to_string(),
-            reason: format!("resposta HTTP inesperada: {status}"),
-        });
+    loop {
+        validate_release_url(&current_url, allow_insecure_loopback_for_tests)?;
+        let response = agent
+            .get(&current_url)
+            .call()
+            .map_err(|e| InstallerError::Network {
+                url: current_url.clone(),
+                reason: e.to_string(),
+            })?;
+
+        let status = response.status().as_u16();
+        if matches!(status, 301 | 302 | 303 | 307 | 308) {
+            if hops >= MAX_REDIRECTS {
+                return Err(InstallerError::Network {
+                    url: current_url,
+                    reason: format!(
+                        "número máximo de redirecionamentos ({MAX_REDIRECTS}) excedido"
+                    ),
+                });
+            }
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| InstallerError::Network {
+                    url: current_url.clone(),
+                    reason: format!("redirecionamento HTTP {status} sem cabeçalho Location válido"),
+                })?;
+            let next_url = resolve_redirect_url(&current_url, location)?;
+            validate_release_url(&next_url, allow_insecure_loopback_for_tests)?;
+            current_url = next_url;
+            hops += 1;
+            continue;
+        }
+
+        if status != 200 {
+            return Err(InstallerError::Network {
+                url: current_url,
+                reason: format!("resposta HTTP inesperada: {status}"),
+            });
+        }
+
+        let mut reader = response
+            .into_body()
+            .into_reader()
+            .take(max_bytes.saturating_add(1));
+        let mut buf = Vec::new();
+        reader
+            .read_to_end(&mut buf)
+            .map_err(|e| InstallerError::Network {
+                url: current_url.clone(),
+                reason: format!("erro ao ler corpo da resposta: {e}"),
+            })?;
+
+        if buf.len() as u64 > max_bytes {
+            return Err(InstallerError::Network {
+                url: current_url,
+                reason: format!("corpo da resposta excedeu o limite máximo de {max_bytes} bytes"),
+            });
+        }
+
+        return Ok(buf);
     }
+}
 
-    let mut reader = response
-        .into_body()
-        .into_reader()
-        .take(max_bytes.saturating_add(1));
-    let mut buf = Vec::new();
-    reader
-        .read_to_end(&mut buf)
-        .map_err(|e| InstallerError::Network {
-            url: url.to_string(),
-            reason: format!("erro ao ler corpo da resposta: {e}"),
-        })?;
-
-    if buf.len() as u64 > max_bytes {
-        return Err(InstallerError::Network {
-            url: url.to_string(),
-            reason: format!("corpo da resposta excedeu o limite máximo de {max_bytes} bytes"),
-        });
+fn resolve_redirect_url(base_url: &str, location: &str) -> Result<String> {
+    if location.contains("://")
+        || location.starts_with("javascript:")
+        || location.starts_with("data:")
+    {
+        return Ok(location.to_string());
     }
+    let Some(scheme_end) = base_url.find("://") else {
+        return Err(InstallerError::InvalidManifest(format!(
+            "URL base inválida ao resolver redirecionamento: {base_url}"
+        )));
+    };
+    let scheme = &base_url[..scheme_end];
+    let after_scheme = &base_url[scheme_end + 3..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let origin = format!("{scheme}://{authority}");
 
-    Ok(buf)
+    if location.starts_with("//") {
+        return Ok(format!("{scheme}:{location}"));
+    }
+    if location.starts_with('/') {
+        return Ok(format!("{origin}{location}"));
+    }
+    let path_part = &after_scheme[authority_end..];
+    let path_only = path_part.split(['?', '#']).next().unwrap_or("");
+    let base_dir = match path_only.rfind('/') {
+        Some(idx) => &path_only[..=idx],
+        None => "/",
+    };
+    Ok(format!("{origin}{base_dir}{location}"))
 }

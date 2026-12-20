@@ -6,9 +6,9 @@ use std::process::ExitCode;
 use atrium_installer::{
     apply_update, check_for_update, clamp_check_interval_minutes, default_binary_health_probe,
     load_install_state, rollback_to_previous, InstallerError, TargetPlatform, TrustedPublicKey,
-    UpdateCheckResult, UpdaterConfig,
+    UpdateCheckResult, UpdaterConfig, EMBEDDED_RELEASE_PUBLIC_KEYS,
 };
-use atrium_server::ServerConfig;
+use atrium_server::update_env_config_from_env;
 use clap::{Args, Subcommand};
 
 #[derive(Debug, Subcommand)]
@@ -119,15 +119,8 @@ fn resolve_install_dir(explicit: Option<PathBuf>) -> Result<PathBuf, InstallerEr
     Ok(platform.default_paths()?.install_dir)
 }
 
-fn env_update_config() -> (Option<String>, Vec<TrustedPublicKey>, bool) {
-    match ServerConfig::from_env() {
-        Ok(cfg) => (
-            cfg.update_feed_url,
-            cfg.update_public_keys,
-            cfg.update_allow_loopback_http,
-        ),
-        Err(_) => (None, Vec::new(), false),
-    }
+fn env_update_config() -> Result<(Option<String>, Vec<TrustedPublicKey>, bool), InstallerError> {
+    update_env_config_from_env().map_err(|err| InstallerError::Config(err.to_string()))
 }
 
 fn build_updater_config(
@@ -135,7 +128,7 @@ fn build_updater_config(
     explicit_feed_url: Option<String>,
 ) -> Result<(TargetPlatform, String, UpdaterConfig), InstallerError> {
     let state = load_install_state(&install_dir)?;
-    let (env_feed, env_keys, allow_loopback) = env_update_config();
+    let (env_feed, env_keys, allow_loopback) = env_update_config()?;
     let feed_url = explicit_feed_url
         .or(env_feed)
         .or_else(|| state.update_feed_url.clone())
@@ -149,6 +142,14 @@ fn build_updater_config(
     for key in &state.trusted_public_keys {
         if !keys.iter().any(|existing| existing.key_id == key.key_id) {
             keys.push(key.clone());
+        }
+    }
+    for (key_id, pub_b64) in EMBEDDED_RELEASE_PUBLIC_KEYS {
+        if !keys.iter().any(|existing| existing.key_id == *key_id) {
+            keys.push(TrustedPublicKey {
+                key_id: (*key_id).to_string(),
+                public_key_base64: (*pub_b64).to_string(),
+            });
         }
     }
     if keys.is_empty() {

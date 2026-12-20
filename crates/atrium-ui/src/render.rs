@@ -2618,11 +2618,12 @@ fn system_updates_card(app: &App) -> String {
                 atualizações do aplicativo.</p></section>"
             .to_string();
     }
-    let disabled = if app.system_updates_busy {
-        " disabled"
-    } else {
-        ""
-    };
+    let server_in_progress = matches!(
+        &app.system_updates,
+        SystemUpdateLoadState::Loaded(st) if st.update_in_progress
+    );
+    let busy = app.system_updates_busy || server_in_progress;
+    let disabled = if busy { " disabled" } else { "" };
     let mut body = String::new();
     if let Some(notice) = &app.system_updates_notice {
         let _ = write!(
@@ -2781,10 +2782,7 @@ fn system_updates_card(app: &App) -> String {
                 } else {
                     ""
                 };
-                let check_disabled = if app.system_updates_busy
-                    || !status.feed_configured
-                    || !status.keys_configured
-                {
+                let check_disabled = if busy || !status.feed_configured || !status.keys_configured {
                     " disabled"
                 } else {
                     ""

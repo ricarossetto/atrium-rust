@@ -1,6 +1,7 @@
 //! Manifesto de release assinado com Ed25519 e verificação fail-closed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::Ipv6Addr;
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -25,6 +26,10 @@ pub const MAX_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Teto defensivo para o tamanho do JSON de manifesto assinado (1 MiB).
 pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+
+/// Chaves públicas Ed25519 embutidas para releases oficiais de produção.
+/// Mantida vazia até a cerimônia de publicação da chave oficial (fail-closed).
+pub const EMBEDDED_RELEASE_PUBLIC_KEYS: &[(&str, &str)] = &[];
 
 /// Par de chaves Ed25519 gerado para assinatura de releases.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -201,6 +206,16 @@ pub fn verify_signed_manifest_with_options(
         ));
     }
 
+    let mut seen_key_ids = BTreeSet::new();
+    for key in trusted_public_keys {
+        if !seen_key_ids.insert(key.key_id.as_str()) {
+            return Err(InstallerError::InvalidManifest(format!(
+                "key_id duplicado na lista de chaves confiáveis: '{}'",
+                key.key_id
+            )));
+        }
+    }
+
     let trusted = trusted_public_keys
         .iter()
         .find(|k| k.key_id == signed.key_id)
@@ -261,6 +276,8 @@ pub fn verify_signed_manifest_with_options(
 
 /// Valida uma URL de feed ou artefato: HTTPS obrigatório em produção;
 /// HTTP loopback permitido somente quando `allow_insecure_loopback_for_tests` for `true`.
+/// Rejeita credenciais embutidas (`@`), backslashes, espaços/controles, hosts inválidos
+/// e portas fora de `1..=65535`.
 pub fn validate_release_url(url: &str, allow_insecure_loopback_for_tests: bool) -> Result<()> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
@@ -268,23 +285,21 @@ pub fn validate_release_url(url: &str, allow_insecure_loopback_for_tests: bool) 
             "URL vazia não é permitida".to_string(),
         ));
     }
-    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
         return Err(InstallerError::InvalidManifest(
-            "URL contém caracteres de controle ou espaços".to_string(),
+            "URL contém caracteres de controle, espaços ou barra invertida".to_string(),
         ));
     }
     if let Some(rest) = trimmed.strip_prefix("https://") {
-        let host = extract_host(rest);
-        if host.is_empty() {
-            return Err(InstallerError::InvalidManifest(format!(
-                "URL HTTPS sem host válido: {trimmed}"
-            )));
-        }
+        let _host = parse_and_validate_authority(rest, trimmed)?;
         return Ok(());
     }
     if allow_insecure_loopback_for_tests {
         if let Some(rest) = trimmed.strip_prefix("http://") {
-            let host = extract_host(rest);
+            let host = parse_and_validate_authority(rest, trimmed)?;
             if is_loopback_host(host) {
                 return Ok(());
             }
@@ -319,7 +334,13 @@ fn validate_manifest_contents(manifest: &ReleaseManifest, options: VerifyOptions
             manifest.channel
         )));
     }
-    let _ = manifest.parsed_version()?;
+    let parsed_version = manifest.parsed_version()?;
+    if manifest.channel == "stable" && !parsed_version.pre.is_empty() {
+        return Err(InstallerError::InvalidManifest(format!(
+            "versão pré-release '{}' não é permitida no canal 'stable'",
+            manifest.version
+        )));
+    }
     if manifest.published_at.trim().is_empty() {
         return Err(InstallerError::InvalidManifest(
             "campo published_at não pode ser vazio".to_string(),
@@ -365,18 +386,104 @@ fn build_signing_message(manifest_json: &str) -> Vec<u8> {
     msg
 }
 
-fn extract_host(after_scheme: &str) -> &str {
+fn parse_and_validate_authority<'a>(after_scheme: &'a str, full_url: &str) -> Result<&'a str> {
     let authority = after_scheme
         .split(['/', '?', '#'])
         .next()
         .unwrap_or_default();
-    if let Some(bracketed) = authority.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or_default()
-    } else {
-        authority.split(':').next().unwrap_or_default()
+    if authority.is_empty() {
+        return Err(InstallerError::InvalidManifest(format!(
+            "URL sem autoridade/host válido: {full_url}"
+        )));
     }
+    if authority.contains('@') {
+        return Err(InstallerError::InvalidManifest(format!(
+            "URL com credenciais embutidas (userinfo '@') é proibida: {full_url}"
+        )));
+    }
+
+    if let Some(rest) = authority.strip_prefix('[') {
+        let Some(close_idx) = rest.find(']') else {
+            return Err(InstallerError::InvalidManifest(format!(
+                "URL com colchete IPv6 não fechado: {full_url}"
+            )));
+        };
+        let host = &rest[..close_idx];
+        let after_bracket = &rest[close_idx + 1..];
+        if host.is_empty() || host.parse::<Ipv6Addr>().is_err() {
+            return Err(InstallerError::InvalidManifest(format!(
+                "endereço IPv6 inválido na URL: {full_url}"
+            )));
+        }
+        if !after_bracket.is_empty() {
+            let Some(port_str) = after_bracket.strip_prefix(':') else {
+                return Err(InstallerError::InvalidManifest(format!(
+                    "autoridade IPv6 malformada na URL: {full_url}"
+                )));
+            };
+            validate_port(port_str, full_url)?;
+        }
+        return Ok(host);
+    }
+
+    if authority.contains('[') || authority.contains(']') {
+        return Err(InstallerError::InvalidManifest(format!(
+            "colchetes inválidos no host da URL: {full_url}"
+        )));
+    }
+
+    let host = if let Some((h, port_str)) = authority.split_once(':') {
+        if port_str.contains(':') {
+            return Err(InstallerError::InvalidManifest(format!(
+                "autoridade malformada com múltiplos ':' na URL: {full_url}"
+            )));
+        }
+        validate_port(port_str, full_url)?;
+        h
+    } else {
+        authority
+    };
+
+    if !is_valid_hostname(host) {
+        return Err(InstallerError::InvalidManifest(format!(
+            "host inválido na URL: {full_url}"
+        )));
+    }
+    Ok(host)
+}
+
+fn validate_port(port_str: &str, full_url: &str) -> Result<()> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(InstallerError::InvalidManifest(format!(
+            "porta inválida na URL: {full_url}"
+        )));
+    }
+    let port: u16 = port_str.parse().map_err(|_| {
+        InstallerError::InvalidManifest(format!("porta fora do intervalo 1..=65535: {full_url}"))
+    })?;
+    if port == 0 {
+        return Err(InstallerError::InvalidManifest(format!(
+            "porta 0 não é permitida na URL: {full_url}"
+        )));
+    }
+    Ok(())
+}
+
+fn is_valid_hostname(host: &str) -> bool {
+    if host.is_empty()
+        || host.len() > 253
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.starts_with('-')
+        || host.ends_with('-')
+        || host.contains("..")
+    {
+        return false;
+    }
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")
 }

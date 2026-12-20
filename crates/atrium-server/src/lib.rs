@@ -44,8 +44,8 @@ pub use app::{
 pub use atrium_security::EncryptionKey;
 pub use atrium_storage::{WorkspaceLock, APP_STATE_FILE_NAME, DEFAULT_WORKSPACE_ID};
 pub use config::{
-    default_data_dir, default_static_dir, encryption_key_from_env, ConfigError, SecretText,
-    ServerConfig,
+    default_data_dir, default_static_dir, encryption_key_from_env, update_env_config_from_env,
+    ConfigError, SecretText, ServerConfig,
 };
 pub use error::ApiError;
 pub use judicial_diagnose::{

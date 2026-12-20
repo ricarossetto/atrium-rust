@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::archive::{extract_bundle_unchecked_hash, extract_verified_bundle};
 use crate::error::{InstallerError, Result};
 use crate::fs_safe::{
-    ensure_dir_no_symlink, random_hex, reject_symlinks_in_path, utc_now_iso8601, write_file_atomic,
+    ensure_dir_no_symlink, random_hex, reject_symlinks_in_path, utc_now_iso8601,
+    validate_safe_rel_path, write_file_atomic,
 };
 use crate::manifest::TrustedPublicKey;
 use crate::os_integration::{apply_os_integration, IntegrationSpec};
@@ -244,6 +245,23 @@ pub fn install(config: &InstallConfig) -> Result<InstallReport> {
                     trusted_public_keys,
                     *allow_insecure_loopback_for_tests,
                 )?;
+                if let Some(min_updater) = manifest.min_updater_version.as_deref() {
+                    let required = Version::parse(min_updater).map_err(|e| {
+                        InstallerError::InvalidManifest(format!(
+                            "min_updater_version inválida: {e}"
+                        ))
+                    })?;
+                    let self_ver = Version::parse(env!("CARGO_PKG_VERSION")).map_err(|e| {
+                        InstallerError::Config(format!(
+                            "versão interna do instalador inválida: {e}"
+                        ))
+                    })?;
+                    if self_ver < required {
+                        return Err(InstallerError::InvalidManifest(format!(
+                            "instalador versão {self_ver} é inferior ao mínimo exigido ({required})"
+                        )));
+                    }
+                }
                 let artifact = manifest.artifact_for(config.platform).ok_or_else(|| {
                     InstallerError::InvalidManifest(format!(
                         "manifesto {} não contém artefato para plataforma '{}'",
@@ -293,16 +311,37 @@ pub fn install(config: &InstallConfig) -> Result<InstallReport> {
         )));
     }
 
-    let final_binary_rel = extracted
-        .metadata
-        .as_ref()
-        .map(|m| m.binary_rel_path.clone())
-        .unwrap_or(binary_rel_path);
-    let final_ui_rel = extracted
-        .metadata
-        .as_ref()
-        .map(|m| m.ui_dir_rel_path.clone())
-        .unwrap_or(ui_dir_rel_path);
+    let is_remote_manifest = matches!(config.source, InstallSource::RemoteManifest { .. });
+    let (final_binary_rel, final_ui_rel) = if is_remote_manifest {
+        if let Some(meta) = extracted.metadata.as_ref() {
+            if meta.binary_rel_path != binary_rel_path || meta.ui_dir_rel_path != ui_dir_rel_path {
+                let _ = fs::remove_dir_all(&staging_dir);
+                return Err(InstallerError::Archive(
+                    "bundle-meta.json diverge dos caminhos assinados no manifesto de release"
+                        .to_string(),
+                ));
+            }
+        }
+        (binary_rel_path, ui_dir_rel_path)
+    } else {
+        let bin_rel = extracted
+            .metadata
+            .as_ref()
+            .map(|m| m.binary_rel_path.clone())
+            .unwrap_or(binary_rel_path);
+        let ui_rel = extracted
+            .metadata
+            .as_ref()
+            .map(|m| m.ui_dir_rel_path.clone())
+            .unwrap_or(ui_dir_rel_path);
+        (bin_rel, ui_rel)
+    };
+    if let Err(err) = validate_safe_rel_path(&final_binary_rel)
+        .and_then(|_| validate_safe_rel_path(&final_ui_rel))
+    {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err);
+    }
 
     let release_dir = release_dir_for(&config.paths.install_dir, &version);
     if release_dir.exists() {
@@ -423,8 +462,12 @@ pub fn uninstall(install_dir: &Path, purge_data: bool) -> Result<UninstallReport
         for managed in &st.managed_files {
             if let Ok(meta) = fs::symlink_metadata(managed) {
                 if meta.is_dir() && !meta.file_type().is_symlink() {
+                    reject_symlinks_in_path(managed)?;
                     let _ = fs::remove_dir_all(managed);
                 } else {
+                    if let Some(parent) = managed.parent() {
+                        reject_symlinks_in_path(parent)?;
+                    }
                     let _ = fs::remove_file(managed);
                 }
                 removed_managed.push(managed.clone());

@@ -74,9 +74,9 @@ async fn spawn_release_server(
     (addr, state, handle)
 }
 
-fn create_fake_executable(path: &Path, version_label: &str) {
-    let script = format!("#!/bin/sh\necho \"atrium {version_label}\"\nexit 0\n");
-    fs::write(path, script).expect("write fake executable");
+fn create_fake_executable(path: &Path, _version_label: &str) {
+    let real_bin = Path::new(env!("CARGO_BIN_EXE_atrium-server"));
+    fs::copy(real_bin, path).expect("copy compiled atrium-server binary");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -432,6 +432,23 @@ async fn updater_rbac_csrf_e_fluxo_completo_apply_rollback_settings() {
     assert!(!persisted.auto_update_enabled);
     assert_eq!(persisted.check_interval_minutes, 1440);
     assert_eq!(persisted.channel, "beta");
+
+    // 9. I-2: last_error persistido com caminho absoluto do servidor nunca vaza no JSON.
+    let mut polluted = persisted;
+    polluted.last_error =
+        Some("erro em /home/secret/install/releases/0.2.0/bin/atrium".to_string());
+    atrium_installer::save_install_state_atomic(&install_dir, &polluted)
+        .expect("save polluted state");
+    let sanitized_resp = get(&router, "/api/system/updates", Some(&admin.cookie)).await;
+    assert_eq!(sanitized_resp.status, StatusCode::OK);
+    let sanitized_err = sanitized_resp.json()["lastError"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        !sanitized_err.contains("/home/secret"),
+        "lastError vazou caminho absoluto do servidor: {sanitized_err}"
+    );
 
     rel_handle.abort();
 }

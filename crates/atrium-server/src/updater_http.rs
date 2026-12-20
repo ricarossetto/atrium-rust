@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+pub use atrium_installer::EMBEDDED_RELEASE_PUBLIC_KEYS;
 use atrium_installer::{
     apply_update, check_for_update, clamp_check_interval_minutes, default_binary_health_probe,
     load_install_state, rollback_to_previous, save_install_state_atomic, validate_release_url,
@@ -32,9 +33,8 @@ use crate::error::ApiError;
 use crate::ports::{AuthService, SessionInfo};
 use crate::timefmt::format_iso8601_utc;
 
-/// Chaves públicas Ed25519 embutidas para releases oficiais de produção.
-/// Mantida vazia até a cerimônia de publicação da chave oficial (fail-closed).
-pub const EMBEDDED_RELEASE_PUBLIC_KEYS: &[(&str, &str)] = &[];
+/// Comprimento máximo de mensagem de erro sanitizada exposta na API JSON de atualizações.
+const MAX_PUBLIC_ERROR_LEN: usize = 200;
 
 #[derive(Debug, Default, Clone)]
 struct UpdateRuntimeState {
@@ -108,6 +108,7 @@ pub struct UpdateManager {
     allow_loopback_http: bool,
     in_progress: Arc<AtomicBool>,
     runtime: Arc<Mutex<UpdateRuntimeState>>,
+    settings_notify: Arc<tokio::sync::Notify>,
 }
 
 impl UpdateManager {
@@ -121,6 +122,7 @@ impl UpdateManager {
             allow_loopback_http: config.update_allow_loopback_http,
             in_progress: Arc::new(AtomicBool::new(false)),
             runtime: Arc::new(Mutex::new(UpdateRuntimeState::default())),
+            settings_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -272,7 +274,10 @@ impl UpdateManager {
                 release_notes: rt.release_notes,
                 restart_required,
                 previous_version: st.previous_version,
-                last_error: rt.last_error.or(st.last_error),
+                last_error: rt
+                    .last_error
+                    .or(st.last_error)
+                    .and_then(|raw| sanitize_public_error_text(&raw)),
                 rolled_back_from: rt.rolled_back_from.or(st.rolled_back_from),
             }
         } else {
@@ -294,7 +299,9 @@ impl UpdateManager {
                 release_notes: None,
                 restart_required: false,
                 previous_version: None,
-                last_error: rt.last_error,
+                last_error: rt
+                    .last_error
+                    .and_then(|raw| sanitize_public_error_text(&raw)),
                 rolled_back_from: None,
             }
         }
@@ -311,12 +318,18 @@ impl UpdateManager {
         Some(tokio::spawn(async move {
             let mut next_minutes = initial_interval;
             loop {
-                tokio::time::sleep(Duration::from_secs(next_minutes.saturating_mul(60))).await;
-                let Ok((platform, state, cfg)) = manager.build_updater_config() else {
+                let notified = tokio::select! {
+                    () = tokio::time::sleep(Duration::from_secs(next_minutes.saturating_mul(60))) => false,
+                    () = manager.settings_notify.notified() => true,
+                };
+                let cfg_manager = Arc::clone(&manager);
+                let Ok(Ok((platform, state, cfg))) =
+                    tokio::task::spawn_blocking(move || cfg_manager.build_updater_config()).await
+                else {
                     break;
                 };
                 next_minutes = clamp_check_interval_minutes(state.check_interval_minutes);
-                if !state.auto_update_enabled {
+                if notified || !state.auto_update_enabled {
                     continue;
                 }
                 let Some(_guard) = InProgressGuard::try_acquire(&manager.in_progress) else {
@@ -452,13 +465,45 @@ fn require_update_admin(state: &AppState, session: &SessionInfo) -> Result<(), A
     Ok(())
 }
 
+fn sanitize_public_error_text(raw: &str) -> Option<String> {
+    let single_line: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = single_line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Bloqueia vazamento de caminhos absolutos de filesystem (Unix ou Windows) ou stderr bruto.
+    let contains_abs_path = trimmed.contains(":\\")
+        || trimmed.contains(":/")
+        || trimmed.split_whitespace().any(|tok| {
+            let clean = tok.trim_matches(|c: char| matches!(c, '\'' | '"' | '(' | ')' | ',' | ';'));
+            clean.starts_with('/') && clean.len() > 1
+        });
+    if contains_abs_path {
+        return Some(
+            "Não foi possível concluir a operação de atualização. Consulte os logs do servidor."
+                .to_string(),
+        );
+    }
+    if trimmed.chars().count() > MAX_PUBLIC_ERROR_LEN {
+        let truncated: String = trimmed.chars().take(MAX_PUBLIC_ERROR_LEN).collect();
+        Some(format!("{truncated}…"))
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 fn sanitize_updater_error(err: &InstallerError) -> String {
     match err {
         InstallerError::Crypto(_) => {
             "Assinatura digital ou chave pública do pacote de atualização é inválida.".to_string()
         }
         InstallerError::InvalidManifest(msg) => {
-            format!("Manifesto de atualização inválido: {msg}")
+            let safe = sanitize_public_error_text(msg)
+                .unwrap_or_else(|| "estrutura inválida".to_string());
+            format!("Manifesto de atualização inválido: {safe}")
         }
         InstallerError::HealthProbeFailed { version, .. } => {
             format!(
@@ -468,7 +513,8 @@ fn sanitize_updater_error(err: &InstallerError) -> String {
         InstallerError::Network { .. } => {
             "Não foi possível conectar ao servidor de atualizações.".to_string()
         }
-        InstallerError::InvalidState(msg) => msg.clone(),
+        InstallerError::InvalidState(msg) => sanitize_public_error_text(msg)
+            .unwrap_or_else(|| "Estado de instalação inválido para esta operação.".to_string()),
         InstallerError::Archive(_) => {
             "A verificação de integridade do pacote de atualização falhou ou o arquivo está corrompido."
                 .to_string()
@@ -476,7 +522,11 @@ fn sanitize_updater_error(err: &InstallerError) -> String {
         InstallerError::UnsafePath { .. } => {
             "Caminho inseguro detectado no pacote de atualização.".to_string()
         }
-        InstallerError::Config(msg) => format!("Configuração de atualização inválida: {msg}"),
+        InstallerError::Config(msg) => {
+            let safe = sanitize_public_error_text(msg)
+                .unwrap_or_else(|| "parâmetros inválidos".to_string());
+            format!("Configuração de atualização inválida: {safe}")
+        }
         _ => "Não foi possível concluir a operação de atualização.".to_string(),
     }
 }
@@ -557,7 +607,11 @@ pub(crate) async fn check_system_updates(
             .with_code("UPDATE_IN_PROGRESS")
     })?;
 
-    let (platform, install_state, updater_cfg) = manager.build_updater_config()?;
+    let cfg_manager = Arc::clone(&manager);
+    let (platform, install_state, updater_cfg) =
+        tokio::task::spawn_blocking(move || cfg_manager.build_updater_config())
+            .await
+            .map_err(|_| ApiError::internal())??;
     let current_version = install_state.active_version.clone();
     let result = tokio::task::spawn_blocking(move || {
         check_for_update(&current_version, platform, &updater_cfg)
@@ -575,7 +629,9 @@ pub(crate) async fn check_system_updates(
                 rt.last_error = None;
             });
             drop(_guard);
-            let dto = manager.status_dto();
+            let dto = tokio::task::spawn_blocking(move || manager.status_dto())
+                .await
+                .map_err(|_| ApiError::internal())?;
             Ok(json_no_store(dto))
         }
         Ok(UpdateCheckResult::UpdateAvailable {
@@ -590,7 +646,9 @@ pub(crate) async fn check_system_updates(
                 rt.last_error = None;
             });
             drop(_guard);
-            let dto = manager.status_dto();
+            let dto = tokio::task::spawn_blocking(move || manager.status_dto())
+                .await
+                .map_err(|_| ApiError::internal())?;
             Ok(json_no_store(dto))
         }
         Err(err) => {
@@ -633,7 +691,11 @@ pub(crate) async fn apply_system_update(
             .with_code("UPDATE_IN_PROGRESS")
     })?;
 
-    let (platform, install_state, updater_cfg) = manager.build_updater_config()?;
+    let cfg_manager = Arc::clone(&manager);
+    let (platform, install_state, updater_cfg) =
+        tokio::task::spawn_blocking(move || cfg_manager.build_updater_config())
+            .await
+            .map_err(|_| ApiError::internal())??;
     let current_version = install_state.active_version.clone();
     let apply_outcome = tokio::task::spawn_blocking(move || {
         let checked = check_for_update(&current_version, platform, &updater_cfg)?;
@@ -659,7 +721,9 @@ pub(crate) async fn apply_system_update(
                 rt.rolled_back_from = None;
             });
             drop(_guard);
-            let dto = manager.status_dto();
+            let dto = tokio::task::spawn_blocking(move || manager.status_dto())
+                .await
+                .map_err(|_| ApiError::internal())?;
             Ok(json_no_store(dto))
         }
         Err(err) => {
@@ -737,7 +801,9 @@ pub(crate) async fn rollback_system_update(
                 rt.rolled_back_from = Some(report.rolled_back_from);
             });
             drop(_guard);
-            let dto = manager.status_dto();
+            let dto = tokio::task::spawn_blocking(move || manager.status_dto())
+                .await
+                .map_err(|_| ApiError::internal())?;
             Ok(json_no_store(dto))
         }
         Err(err) => Err(map_updater_error(&err)),
@@ -783,6 +849,10 @@ pub(crate) async fn save_system_update_settings(
     }
 
     let manager = state.inner.updater.clone();
+    let _guard = InProgressGuard::try_acquire(&manager.in_progress).ok_or_else(|| {
+        ApiError::conflict("Já existe uma operação de atualização em andamento.")
+            .with_code("UPDATE_IN_PROGRESS")
+    })?;
     let Some(install_dir) = manager.install_dir.clone() else {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -809,6 +879,10 @@ pub(crate) async fn save_system_update_settings(
     .map_err(|_| ApiError::internal())?
     .map_err(|err| map_updater_error(&err))?;
 
-    let dto = manager.status_dto();
+    manager.settings_notify.notify_one();
+    drop(_guard);
+    let dto = tokio::task::spawn_blocking(move || manager.status_dto())
+        .await
+        .map_err(|_| ApiError::internal())?;
     Ok(json_no_store(dto))
 }

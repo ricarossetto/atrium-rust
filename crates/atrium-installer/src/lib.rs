@@ -27,8 +27,8 @@ pub use manifest::{
     compute_key_id, generate_release_keypair, sign_manifest, validate_release_url,
     validate_sha256_hex, verify_signed_manifest, verify_signed_manifest_with_options,
     ArtifactEntry, GeneratedReleaseKeypair, ReleaseManifest, SignedReleaseManifest,
-    TrustedPublicKey, VerifyOptions, MANIFEST_SCHEMA_VERSION, MANIFEST_SIGNATURE_DOMAIN,
-    MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES,
+    TrustedPublicKey, VerifyOptions, EMBEDDED_RELEASE_PUBLIC_KEYS, MANIFEST_SCHEMA_VERSION,
+    MANIFEST_SIGNATURE_DOMAIN, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES,
 };
 pub use os_integration::{
     apply_os_integration, render_os_integration, GeneratedIntegrationFile, IntegrationKind,

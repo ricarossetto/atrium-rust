@@ -258,16 +258,8 @@ where
     .map(SecretText::new);
 
     let install_dir = value_first(lookup, &["ATRIUM_INSTALL_DIR"]).map(PathBuf::from);
-    let update_feed_url = value_first(lookup, &["ATRIUM_UPDATE_FEED_URL"]);
-    let update_public_keys = parse_update_public_keys(lookup)?;
-    let update_allow_loopback_http = value_first(lookup, &["ATRIUM_UPDATE_ALLOW_LOOPBACK_HTTP"])
-        .map(|value| {
-            matches!(
-                value.to_ascii_lowercase().as_str(),
-                "1" | "true" | "sim" | "yes"
-            )
-        })
-        .unwrap_or(false);
+    let (update_feed_url, update_public_keys, update_allow_loopback_http) =
+        update_env_config_from_lookup(lookup)?;
 
     Ok(ServerConfig {
         bind_addr: SocketAddr::new(host, port),
@@ -288,6 +280,36 @@ where
         update_public_keys,
         update_allow_loopback_http,
     })
+}
+
+/// Lê somente as variáveis `ATRIUM_UPDATE_*` do ambiente, propagando erros de configuração
+/// (ex.: JSON malformado em `ATRIUM_UPDATE_PUBLIC_KEYS_JSON` ou chave Ed25519 inválida).
+pub fn update_env_config_from_env(
+) -> Result<(Option<String>, Vec<TrustedPublicKey>, bool), ConfigError> {
+    update_env_config_from_lookup(&|name| std::env::var(name).ok())
+}
+
+fn update_env_config_from_lookup<F>(
+    lookup: &F,
+) -> Result<(Option<String>, Vec<TrustedPublicKey>, bool), ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let update_feed_url = value_first(lookup, &["ATRIUM_UPDATE_FEED_URL"]);
+    let update_public_keys = parse_update_public_keys(lookup)?;
+    let update_allow_loopback_http = value_first(lookup, &["ATRIUM_UPDATE_ALLOW_LOOPBACK_HTTP"])
+        .map(|value| {
+            matches!(
+                value.to_ascii_lowercase().as_str(),
+                "1" | "true" | "sim" | "yes"
+            )
+        })
+        .unwrap_or(false);
+    Ok((
+        update_feed_url,
+        update_public_keys,
+        update_allow_loopback_http,
+    ))
 }
 
 fn parse_update_public_keys<F>(lookup: &F) -> Result<Vec<TrustedPublicKey>, ConfigError>
