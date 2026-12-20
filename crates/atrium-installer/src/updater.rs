@@ -1,0 +1,522 @@
+//! Subsistema de auto-updater fail-closed com troca atômica de versão e rollback automático.
+
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use semver::Version;
+use serde::{Deserialize, Serialize};
+
+use crate::archive::extract_verified_bundle;
+use crate::error::{InstallerError, Result};
+use crate::fs_safe::{
+    ensure_dir_no_symlink, random_hex, reject_symlinks_in_path, utc_now_iso8601, write_file_atomic,
+};
+use crate::install::{
+    load_install_state, release_dir_for, save_install_state_atomic, InstallState,
+};
+use crate::manifest::{
+    validate_release_url, verify_signed_manifest_with_options, ArtifactEntry, ReleaseManifest,
+    SignedReleaseManifest, TrustedPublicKey, VerifyOptions, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES,
+};
+use crate::platform::TargetPlatform;
+
+/// Intervalo mínimo permitido entre verificações automáticas (15 minutos).
+pub const MIN_CHECK_INTERVAL_MINUTES: u64 = 15;
+
+/// Intervalo máximo permitido entre verificações automáticas (7 dias = 10080 minutos).
+pub const MAX_CHECK_INTERVAL_MINUTES: u64 = 10_080;
+
+/// Intervalo padrão de verificação automática (6 horas = 360 minutos).
+pub const DEFAULT_CHECK_INTERVAL_MINUTES: u64 = 360;
+
+/// Timeout de conexão HTTP/HTTPS (10 segundos).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Timeout total para busca de manifesto (30 segundos).
+const MANIFEST_TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Timeout total para download de artefato `.zip` (180 segundos).
+const ARTIFACT_TOTAL_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Configuração do subsistema de auto-update.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdaterConfig {
+    /// Diretório raiz de instalação do ATRIUM.
+    pub install_dir: PathBuf,
+    /// URL do feed JSON assinado (`SignedReleaseManifest`). HTTPS obrigatório em produção.
+    pub feed_url: String,
+    /// Canal de release esperado (`"stable"` ou `"beta"`).
+    pub channel: String,
+    /// Conjunto de chaves públicas Ed25519 confiáveis.
+    pub trusted_public_keys: Vec<TrustedPublicKey>,
+    /// Se o auto-update automático está habilitado.
+    pub auto_update_enabled: bool,
+    /// Intervalo periódico em minutos (limitado entre 15 e 10080).
+    pub check_interval_minutes: u64,
+    /// Permite HTTP em loopback (`127.0.0.1` / `localhost` / `[::1]`) somente em testes.
+    #[serde(default)]
+    pub allow_insecure_loopback_for_tests: bool,
+    /// Versão do atualizador para validar `min_updater_version` (padrão: `CARGO_PKG_VERSION`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updater_version: Option<String>,
+}
+
+/// Resultado de uma verificação de atualização.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub enum UpdateCheckResult {
+    /// Já está na versão mais recente (ou versão remota é igual/inferior — anti-downgrade).
+    UpToDate {
+        current_version: String,
+        latest_version: String,
+    },
+    /// Existe uma versão SemVer estritamente superior e verificada criptograficamente.
+    UpdateAvailable {
+        current_version: String,
+        new_version: String,
+        release_notes: String,
+        published_at: String,
+        artifact: Box<ArtifactEntry>,
+        manifest: Box<ReleaseManifest>,
+    },
+}
+
+/// Relatório de uma atualização aplicada com sucesso.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateApplyReport {
+    pub previous_version: String,
+    pub active_version: String,
+    pub release_dir: PathBuf,
+    pub binary_path: PathBuf,
+    pub pruned_versions: Vec<String>,
+}
+
+/// Relatório de um rollback explícito para a versão anterior.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RollbackReport {
+    pub rolled_back_from: String,
+    pub restored_version: String,
+    pub reason: Option<String>,
+}
+
+/// Aplica o clamp seguro `[15, 10080]` ao intervalo de verificação em minutos.
+pub const fn clamp_check_interval_minutes(minutes: u64) -> u64 {
+    if minutes < MIN_CHECK_INTERVAL_MINUTES {
+        MIN_CHECK_INTERVAL_MINUTES
+    } else if minutes > MAX_CHECK_INTERVAL_MINUTES {
+        MAX_CHECK_INTERVAL_MINUTES
+    } else {
+        minutes
+    }
+}
+
+/// Sonda de saúde padrão: executa `<new_binary> --version` e confirma saída com código 0.
+pub fn default_binary_health_probe(binary_path: &Path) -> Result<()> {
+    let output = Command::new(binary_path)
+        .arg("--version")
+        .output()
+        .map_err(|e| InstallerError::HealthProbeFailed {
+            version: binary_path.display().to_string(),
+            reason: format!("não foi possível executar o binário: {e}"),
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(InstallerError::HealthProbeFailed {
+            version: binary_path.display().to_string(),
+            reason: format!(
+                "binário retornou status {} ({})",
+                output.status,
+                stderr.trim()
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Consulta o feed de atualizações, verifica a assinatura Ed25519 em modo fail-closed
+/// e decide se há atualização disponível (rejeitando downgrades estritamente).
+pub fn check_for_update(
+    current_version: &str,
+    platform: TargetPlatform,
+    config: &UpdaterConfig,
+) -> Result<UpdateCheckResult> {
+    let current_semver = Version::parse(current_version).map_err(|e| {
+        InstallerError::InvalidState(format!(
+            "versão atual '{current_version}' não é SemVer válido: {e}"
+        ))
+    })?;
+
+    let manifest = fetch_and_verify_manifest(
+        &config.feed_url,
+        &config.trusted_public_keys,
+        config.allow_insecure_loopback_for_tests,
+    )?;
+
+    if !config.channel.is_empty() && manifest.channel != config.channel {
+        return Err(InstallerError::InvalidManifest(format!(
+            "canal do manifesto ('{}') diverge do canal configurado ('{}')",
+            manifest.channel, config.channel
+        )));
+    }
+
+    if let Some(min_updater) = manifest.min_updater_version.as_deref() {
+        let required = Version::parse(min_updater).map_err(|e| {
+            InstallerError::InvalidManifest(format!("min_updater_version inválida: {e}"))
+        })?;
+        let self_ver_str = config
+            .updater_version
+            .as_deref()
+            .unwrap_or(env!("CARGO_PKG_VERSION"));
+        let self_ver = Version::parse(self_ver_str).map_err(|e| {
+            InstallerError::Config(format!("updater_version inválida '{self_ver_str}': {e}"))
+        })?;
+        if self_ver < required {
+            return Err(InstallerError::InvalidManifest(format!(
+                "atualizador versão {self_ver} é inferior ao mínimo exigido ({required})"
+            )));
+        }
+    }
+
+    let candidate_semver = manifest.parsed_version()?;
+    // Anti-downgrade estrito: somente promove quando candidate > current.
+    if candidate_semver <= current_semver {
+        return Ok(UpdateCheckResult::UpToDate {
+            current_version: current_semver.to_string(),
+            latest_version: candidate_semver.to_string(),
+        });
+    }
+
+    let artifact = manifest
+        .artifact_for(platform)
+        .ok_or_else(|| {
+            InstallerError::InvalidManifest(format!(
+                "manifesto {} não contém artefato para plataforma '{}'",
+                manifest.version,
+                platform.id()
+            ))
+        })?
+        .clone();
+
+    Ok(UpdateCheckResult::UpdateAvailable {
+        current_version: current_semver.to_string(),
+        new_version: candidate_semver.to_string(),
+        release_notes: manifest.release_notes.clone(),
+        published_at: manifest.published_at.clone(),
+        artifact: Box::new(artifact),
+        manifest: Box::new(manifest),
+    })
+}
+
+/// Baixa, verifica SHA-256, extrai em `releases/<new_version>`, executa `health_probe`
+/// e promove atomicamente. Em caso de falha na sonda de saúde, mantém a versão atual
+/// ativa (rollback automático) e registra o erro em `install-state.json`.
+/// **Nunca** toca em `data_dir`.
+pub fn apply_update<F>(
+    check_result: &UpdateCheckResult,
+    config: &UpdaterConfig,
+    health_probe: F,
+) -> Result<UpdateApplyReport>
+where
+    F: Fn(&Path) -> Result<()>,
+{
+    let (current_version, new_version, artifact) = match check_result {
+        UpdateCheckResult::UpToDate {
+            current_version, ..
+        } => {
+            return Err(InstallerError::InvalidState(format!(
+                "nenhuma atualização pendente (versão atual: {current_version})"
+            )));
+        }
+        UpdateCheckResult::UpdateAvailable {
+            current_version,
+            new_version,
+            artifact,
+            ..
+        } => (current_version, new_version, artifact),
+    };
+
+    let mut state = load_install_state(&config.install_dir)?;
+    if state.active_version != *current_version {
+        return Err(InstallerError::InvalidState(format!(
+            "versão ativa em disco ('{}') diverge da versão verificada ('{current_version}')",
+            state.active_version
+        )));
+    }
+
+    let staging_dir = config
+        .install_dir
+        .join("updates")
+        .join(format!("staging-{new_version}-{}", random_hex(4)?));
+    let extract_dir = staging_dir.join("extracted");
+    ensure_dir_no_symlink(&extract_dir, None)?;
+
+    // 1. Download seguro com teto MAX_ARTIFACT_BYTES e validação exata de tamanho.
+    let zip_bytes = match download_artifact_bytes(
+        &artifact.url,
+        artifact.size_bytes,
+        config.allow_insecure_loopback_for_tests,
+    ) {
+        Ok(b) => b,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err);
+        }
+    };
+
+    let staged_zip = staging_dir.join("bundle.zip");
+    if let Err(err) = write_file_atomic(&staged_zip, &zip_bytes, Some(0o600)) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err);
+    }
+
+    // 2. Extração verificada (SHA-256 em tempo constante antes de gravar qualquer byte).
+    if let Err(err) = extract_verified_bundle(&zip_bytes, &artifact.sha256, &extract_dir) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err);
+    }
+
+    // 3. Confirma presença de binário e ui-dist/index.html antes da sonda de saúde.
+    let staged_binary = extract_dir.join(&artifact.binary_rel_path);
+    let staged_ui_index = extract_dir
+        .join(&artifact.ui_dir_rel_path)
+        .join("index.html");
+    if !staged_binary.is_file() || !staged_ui_index.is_file() {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(InstallerError::Archive(format!(
+            "bundle da versão {new_version} incompleto (binário ou ui-dist/index.html ausente)"
+        )));
+    }
+
+    // 4. Move para `install_dir/releases/<new_version>/` e executa health_probe antes de promover.
+    let release_dir = release_dir_for(&config.install_dir, new_version);
+    if release_dir.exists() {
+        reject_symlinks_in_path(&release_dir)?;
+        fs::remove_dir_all(&release_dir).map_err(|e| InstallerError::io(&release_dir, e))?;
+    }
+    if let Err(err) = fs::rename(&extract_dir, &release_dir) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(InstallerError::io(&release_dir, err));
+    }
+    let _ = fs::remove_dir_all(&staging_dir);
+
+    let new_binary_path = release_dir.join(&artifact.binary_rel_path);
+    if let Err(probe_err) = health_probe(&new_binary_path) {
+        // Rollback automático: mantém active_version anterior, remove release reprovada e registra motivo.
+        let _ = fs::remove_dir_all(&release_dir);
+        let reason = probe_err.to_string();
+        state.last_error = Some(reason.clone());
+        state.rolled_back_from = Some(new_version.clone());
+        state.updated_at = utc_now_iso8601();
+        let _ = save_install_state_atomic(&config.install_dir, &state);
+        return Err(InstallerError::HealthProbeFailed {
+            version: new_version.clone(),
+            reason,
+        });
+    }
+
+    // 5. Promoção atômica (nunca toca em data_dir!).
+    let previous = state.active_version.clone();
+    state.previous_version = Some(previous.clone());
+    state.active_version = new_version.clone();
+    state.updated_at = utc_now_iso8601();
+    state.last_error = None;
+    state.rolled_back_from = None;
+    state.auto_update_enabled = config.auto_update_enabled;
+    state.check_interval_minutes = clamp_check_interval_minutes(config.check_interval_minutes);
+    state.update_feed_url = Some(config.feed_url.clone());
+
+    if let Err(save_err) = save_install_state_atomic(&config.install_dir, &state) {
+        // Se a promoção falhar, tenta restaurar estado anterior atomicamente.
+        state.active_version = previous.clone();
+        state.last_error = Some(save_err.to_string());
+        state.rolled_back_from = Some(new_version.clone());
+        let _ = save_install_state_atomic(&config.install_dir, &state);
+        return Err(save_err);
+    }
+
+    let pruned_versions = prune_old_releases(&config.install_dir, &state)?;
+
+    Ok(UpdateApplyReport {
+        previous_version: previous,
+        active_version: new_version.clone(),
+        release_dir,
+        binary_path: new_binary_path,
+        pruned_versions,
+    })
+}
+
+/// Restaura atomicamente a versão anterior registrada em `install-state.json`.
+pub fn rollback_to_previous(install_dir: &Path, reason: Option<&str>) -> Result<RollbackReport> {
+    let mut state = load_install_state(install_dir)?;
+    let previous = state.previous_version.clone().ok_or_else(|| {
+        InstallerError::InvalidState("não há versão anterior registrada para rollback".to_string())
+    })?;
+
+    let prev_dir = release_dir_for(install_dir, &previous);
+    reject_symlinks_in_path(&prev_dir)?;
+    if !prev_dir.is_dir() {
+        return Err(InstallerError::InvalidState(format!(
+            "diretório da versão anterior '{}' não encontrado em {}",
+            previous,
+            prev_dir.display()
+        )));
+    }
+
+    let failed_version = state.active_version.clone();
+    state.active_version = previous.clone();
+    state.previous_version = Some(failed_version.clone());
+    state.rolled_back_from = Some(failed_version.clone());
+    state.last_error = reason.map(ToOwned::to_owned);
+    state.updated_at = utc_now_iso8601();
+
+    save_install_state_atomic(install_dir, &state)?;
+
+    Ok(RollbackReport {
+        rolled_back_from: failed_version,
+        restored_version: previous,
+        reason: reason.map(ToOwned::to_owned),
+    })
+}
+
+/// Remove versões antigas em `install_dir/releases/` mantendo sempre `active_version`
+/// e `previous_version` para garantir rollback seguro.
+pub fn prune_old_releases(install_dir: &Path, state: &InstallState) -> Result<Vec<String>> {
+    let releases_root = install_dir.join("releases");
+    if !releases_root.exists() {
+        return Ok(Vec::new());
+    }
+    reject_symlinks_in_path(&releases_root)?;
+
+    let mut pruned = Vec::new();
+    for entry in fs::read_dir(&releases_root).map_err(|e| InstallerError::io(&releases_root, e))? {
+        let entry = entry.map_err(|e| InstallerError::io(&releases_root, e))?;
+        let path = entry.path();
+        let name = match path.file_name().and_then(|n| n.to_str()) {
+            Some(n) => n.to_string(),
+            None => continue,
+        };
+        if name == state.active_version {
+            continue;
+        }
+        if state.previous_version.as_deref() == Some(name.as_str()) {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&path).map_err(|e| InstallerError::io(&path, e))?;
+        if meta.file_type().is_symlink() {
+            fs::remove_file(&path).map_err(|e| InstallerError::io(&path, e))?;
+        } else if meta.is_dir() {
+            fs::remove_dir_all(&path).map_err(|e| InstallerError::io(&path, e))?;
+        } else {
+            fs::remove_file(&path).map_err(|e| InstallerError::io(&path, e))?;
+        }
+        pruned.push(name);
+    }
+    pruned.sort();
+    Ok(pruned)
+}
+
+/// Baixa e verifica um `SignedReleaseManifest` via HTTPS sem proxy implícito de ambiente.
+pub fn fetch_and_verify_manifest(
+    feed_url: &str,
+    trusted_public_keys: &[TrustedPublicKey],
+    allow_insecure_loopback_for_tests: bool,
+) -> Result<ReleaseManifest> {
+    validate_release_url(feed_url, allow_insecure_loopback_for_tests)?;
+    let bytes = http_get_bytes(feed_url, MAX_MANIFEST_BYTES as u64, MANIFEST_TOTAL_TIMEOUT)?;
+    let signed: SignedReleaseManifest =
+        serde_json::from_slice(&bytes).map_err(|e| InstallerError::json("feed assinado", e))?;
+    verify_signed_manifest_with_options(
+        &signed,
+        trusted_public_keys,
+        VerifyOptions {
+            allow_insecure_loopback_for_tests,
+        },
+    )
+}
+
+/// Baixa os bytes de um artefato `.zip` validando URL, teto `MAX_ARTIFACT_BYTES` e tamanho exato.
+pub fn download_artifact_bytes(
+    artifact_url: &str,
+    expected_size_bytes: u64,
+    allow_insecure_loopback_for_tests: bool,
+) -> Result<Vec<u8>> {
+    validate_release_url(artifact_url, allow_insecure_loopback_for_tests)?;
+    if expected_size_bytes == 0 || expected_size_bytes > MAX_ARTIFACT_BYTES {
+        return Err(InstallerError::InvalidManifest(format!(
+            "tamanho esperado do artefato fora do limite (1..={MAX_ARTIFACT_BYTES}): {expected_size_bytes}"
+        )));
+    }
+    let bytes = http_get_bytes(artifact_url, MAX_ARTIFACT_BYTES, ARTIFACT_TOTAL_TIMEOUT)?;
+    if bytes.len() as u64 != expected_size_bytes {
+        return Err(InstallerError::Archive(format!(
+            "tamanho do artefato baixado ({}) diverge do declarado no manifesto ({expected_size_bytes})",
+            bytes.len()
+        )));
+    }
+    Ok(bytes)
+}
+
+fn build_http_agent(total_timeout: Duration) -> ureq::Agent {
+    let provider = Arc::new(rustls_rustcrypto::provider());
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::Rustls)
+        .root_certs(ureq::tls::RootCerts::WebPki)
+        .unversioned_rustls_crypto_provider(provider)
+        .build();
+
+    let cfg = ureq::config::Config::builder()
+        .tls_config(tls)
+        .proxy(None)
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .user_agent(format!("atrium-installer/{}", env!("CARGO_PKG_VERSION")))
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_resolve(Some(CONNECT_TIMEOUT))
+        .timeout_global(Some(total_timeout))
+        .timeout_per_call(Some(total_timeout))
+        .max_response_header_size(64 * 1024)
+        .build();
+
+    ureq::Agent::new_with_config(cfg)
+}
+
+fn http_get_bytes(url: &str, max_bytes: u64, total_timeout: Duration) -> Result<Vec<u8>> {
+    let agent = build_http_agent(total_timeout);
+    let response = agent.get(url).call().map_err(|e| InstallerError::Network {
+        url: url.to_string(),
+        reason: e.to_string(),
+    })?;
+
+    let status = response.status().as_u16();
+    if status != 200 {
+        return Err(InstallerError::Network {
+            url: url.to_string(),
+            reason: format!("resposta HTTP inesperada: {status}"),
+        });
+    }
+
+    let mut reader = response
+        .into_body()
+        .into_reader()
+        .take(max_bytes.saturating_add(1));
+    let mut buf = Vec::new();
+    reader
+        .read_to_end(&mut buf)
+        .map_err(|e| InstallerError::Network {
+            url: url.to_string(),
+            reason: format!("erro ao ler corpo da resposta: {e}"),
+        })?;
+
+    if buf.len() as u64 > max_bytes {
+        return Err(InstallerError::Network {
+            url: url.to_string(),
+            reason: format!("corpo da resposta excedeu o limite máximo de {max_bytes} bytes"),
+        });
+    }
+
+    Ok(buf)
+}
