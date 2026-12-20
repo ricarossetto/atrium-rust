@@ -971,15 +971,22 @@ pub struct App {
     /// Aviso durável (nunca apenas toast transitório para erro/conflito).
     pub notice: Option<String>,
     pub sidebar_open: bool,
+    /// Em mobile (<= 639px), expande o campo de busca global sob demanda na topbar.
+    pub mobile_search_open: bool,
     pub process_query: String,
+    pub process_limit: usize,
     pub selected_process: Option<String>,
     pub publication_query: String,
+    pub publication_limit: usize,
     pub publication_filter: PublicationFilter,
     pub selected_publication: Option<String>,
     pub task_query: String,
+    pub task_limit: usize,
     pub task_mode: TaskViewMode,
     pub agenda_query: String,
+    pub agenda_limit: usize,
     pub contact_query: String,
+    pub contact_limit: usize,
     pub contact_role: Option<ContactRole>,
     pub calc_input: CalcInput,
     pub calc_form: CalcForm,
@@ -1157,15 +1164,21 @@ impl Default for App {
             api: ApiInfo::default(),
             notice: None,
             sidebar_open: false,
+            mobile_search_open: false,
             process_query: String::new(),
+            process_limit: DEFAULT_PAGE_LIMIT,
             selected_process: Some("proc-1".to_string()),
             publication_query: String::new(),
+            publication_limit: DEFAULT_PAGE_LIMIT,
             publication_filter: PublicationFilter::All,
             selected_publication: Some("pub-1".to_string()),
             task_query: String::new(),
+            task_limit: DEFAULT_PAGE_LIMIT,
             task_mode: TaskViewMode::List,
             agenda_query: String::new(),
+            agenda_limit: DEFAULT_PAGE_LIMIT,
             contact_query: String::new(),
+            contact_limit: DEFAULT_PAGE_LIMIT,
             contact_role: None,
             calc_input: CalcInput::default(),
             calc_form: CalcForm::default(),
@@ -1351,12 +1364,53 @@ impl std::fmt::Debug for App {
     }
 }
 
+/// Quantidade padrão de itens exibidos por página/coluna nas telas de listagem.
+pub const DEFAULT_PAGE_LIMIT: usize = 50;
+
+fn fold_latin_char(ch: char) -> char {
+    match ch {
+        'A'..='Z' => ch.to_ascii_lowercase(),
+        'á' | 'à' | 'ã' | 'â' | 'ä' | 'Á' | 'À' | 'Ã' | 'Â' | 'Ä' => 'a',
+        'é' | 'è' | 'ê' | 'ë' | 'É' | 'È' | 'Ê' | 'Ë' => 'e',
+        'í' | 'ì' | 'î' | 'ï' | 'Í' | 'Ì' | 'Î' | 'Ï' => 'i',
+        'ó' | 'ò' | 'õ' | 'ô' | 'ö' | 'Ó' | 'Ò' | 'Õ' | 'Ô' | 'Ö' => 'o',
+        'ú' | 'ù' | 'û' | 'ü' | 'Ú' | 'Ù' | 'Û' | 'Ü' => 'u',
+        'ç' | 'Ç' => 'c',
+        'ñ' | 'Ñ' => 'n',
+        other if other.is_ascii() => other,
+        other => other.to_lowercase().next().unwrap_or(other),
+    }
+}
+
 fn normalize_query(value: &str) -> String {
-    value.trim().to_lowercase()
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    for ch in trimmed.chars() {
+        out.push(fold_latin_char(ch));
+    }
+    out
 }
 
 fn matches_query(haystack: &str, needle: &str) -> bool {
-    needle.is_empty() || haystack.to_lowercase().contains(needle)
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let nb = needle.as_bytes();
+        let hb = haystack.as_bytes();
+        if nb.len() > hb.len() {
+            return false;
+        }
+        return hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb));
+    }
+    let mut folded = String::with_capacity(haystack.len());
+    for ch in haystack.chars() {
+        folded.push(fold_latin_char(ch));
+    }
+    folded.contains(needle)
 }
 
 fn digits_only(value: &str) -> String {
@@ -1367,6 +1421,9 @@ impl App {
     /// Navega para uma tela. Não altera dados nem dispara persistência.
     /// Fecha a navegação móvel quando estava aberta.
     pub fn navigate(&mut self, screen: Screen) {
+        if self.screen != screen {
+            self.reset_list_limits();
+        }
         self.screen = screen;
         if screen == Screen::Acesso {
             self.account_tab = AccountTab::Account;
@@ -1374,20 +1431,82 @@ impl App {
             self.credentials_tab = CredentialsTab::Vault;
         }
         self.sidebar_open = false;
+        self.mobile_search_open = false;
     }
 
     /// Abre a tela `Acesso` na aba desejada (Conta/MFA, Administração ou Backups).
     pub fn open_account_tab(&mut self, tab: AccountTab) {
+        if self.screen != Screen::Acesso {
+            self.reset_list_limits();
+        }
         self.screen = Screen::Acesso;
         self.account_tab = tab;
         self.sidebar_open = false;
+        self.mobile_search_open = false;
     }
 
     /// Abre a tela `Credenciais` na aba desejada (Cofre, Novo Cadastro, Diagnóstico ou Auditoria).
     pub fn open_credentials_tab(&mut self, tab: CredentialsTab) {
+        if self.screen != Screen::Credenciais {
+            self.reset_list_limits();
+        }
         self.screen = Screen::Credenciais;
         self.credentials_tab = tab;
         self.sidebar_open = false;
+        self.mobile_search_open = false;
+    }
+
+    /// Reseta os limites de paginação client-side de todas as telas de lista para 50.
+    pub fn reset_list_limits(&mut self) {
+        self.process_limit = DEFAULT_PAGE_LIMIT;
+        self.publication_limit = DEFAULT_PAGE_LIMIT;
+        self.task_limit = DEFAULT_PAGE_LIMIT;
+        self.agenda_limit = DEFAULT_PAGE_LIMIT;
+        self.contact_limit = DEFAULT_PAGE_LIMIT;
+    }
+
+    /// Reseta o limite de paginação de uma região específica para 50.
+    pub fn reset_region_limit(&mut self, region: &str) {
+        match region {
+            "processes" => self.process_limit = DEFAULT_PAGE_LIMIT,
+            "publications" => self.publication_limit = DEFAULT_PAGE_LIMIT,
+            "tasks" => self.task_limit = DEFAULT_PAGE_LIMIT,
+            "agenda" => self.agenda_limit = DEFAULT_PAGE_LIMIT,
+            "contacts" => self.contact_limit = DEFAULT_PAGE_LIMIT,
+            _ => {}
+        }
+    }
+
+    /// Incrementa em 50 o número de itens visíveis na lista informada.
+    pub fn load_more(&mut self, region: &str) -> bool {
+        match region {
+            "processes" => {
+                self.process_limit = self.process_limit.saturating_add(DEFAULT_PAGE_LIMIT);
+                true
+            }
+            "publications" => {
+                self.publication_limit = self.publication_limit.saturating_add(DEFAULT_PAGE_LIMIT);
+                true
+            }
+            "tasks" => {
+                self.task_limit = self.task_limit.saturating_add(DEFAULT_PAGE_LIMIT);
+                true
+            }
+            "agenda" => {
+                self.agenda_limit = self.agenda_limit.saturating_add(DEFAULT_PAGE_LIMIT);
+                true
+            }
+            "contacts" => {
+                self.contact_limit = self.contact_limit.saturating_add(DEFAULT_PAGE_LIMIT);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Alterna a exibição do campo de busca global no cabeçalho móvel.
+    pub fn toggle_mobile_search(&mut self) {
+        self.mobile_search_open = !self.mobile_search_open;
     }
 
     /// Abre/fecha o menu lateral no layout móvel (apresentação local).
@@ -2067,6 +2186,9 @@ impl App {
 
     pub fn filtered_processes(&self) -> Vec<&Process> {
         let query = normalize_query(&self.process_query);
+        if query.is_empty() {
+            return self.data.processes.iter().collect();
+        }
         let query_digits = digits_only(&query);
         self.data
             .processes
@@ -2086,10 +2208,13 @@ impl App {
     }
 
     pub fn filtered_publications(&self) -> Vec<&Publication> {
-        let query = normalize_query(&self.publication_query);
-        let query_digits = digits_only(&query);
         let mut visible = self.visible_publications();
         visible.retain(|item| self.publication_filter.matches(item));
+        let query = normalize_query(&self.publication_query);
+        if query.is_empty() {
+            return visible;
+        }
+        let query_digits = digits_only(&query);
         visible.retain(|item| {
             let displayed_client = item.display_client();
             matches_query(&item.summary, &query)
@@ -2124,15 +2249,18 @@ impl App {
 
     pub fn filtered_tasks(&self) -> Vec<&Task> {
         let query = normalize_query(&self.task_query);
-        let mut tasks: Vec<&Task> = self
-            .data
-            .tasks
-            .iter()
-            .filter(|item| {
-                let displayed_client = item.display_client();
-                matches_query(&item.title, &query) || matches_query(&displayed_client, &query)
-            })
-            .collect();
+        let mut tasks: Vec<&Task> = if query.is_empty() {
+            self.data.tasks.iter().collect()
+        } else {
+            self.data
+                .tasks
+                .iter()
+                .filter(|item| {
+                    let displayed_client = item.display_client();
+                    matches_query(&item.title, &query) || matches_query(&displayed_client, &query)
+                })
+                .collect()
+        };
         tasks.sort_by(|a, b| {
             let ua = self.task_urgency(a);
             let ub = self.task_urgency(b);
@@ -2164,6 +2292,9 @@ impl App {
 
     pub fn filtered_agenda(&self) -> Vec<&AgendaEvent> {
         let query = normalize_query(&self.agenda_query);
+        if query.is_empty() {
+            return self.data.agenda.iter().collect();
+        }
         self.data
             .agenda
             .iter()
@@ -2177,22 +2308,46 @@ impl App {
             .collect()
     }
 
-    /// Próximo compromisso declarado (ordem por data/hora), independente do
-    /// filtro de busca da tela Agenda. Sem relógio do sistema no host.
+    /// Próximo compromisso declarado a partir de hoje (`date >= today_iso` para
+    /// datas ISO AAAA-MM-DD), independente do filtro de busca da tela Agenda.
     pub fn next_agenda_item(&self) -> Option<&AgendaEvent> {
+        let today = self.today_iso.trim();
+        let today_iso_valid = today.len() >= 10
+            && today.as_bytes()[4] == b'-'
+            && today.as_bytes()[7] == b'-'
+            && today.as_bytes()[..4].iter().all(u8::is_ascii_digit);
         self.data
             .agenda
             .iter()
-            .filter(|item| !item.date.trim().is_empty())
+            .filter(|item| {
+                let date = item.date.trim();
+                if date.is_empty() {
+                    return false;
+                }
+                let item_iso_valid = date.len() >= 10
+                    && date.as_bytes()[4] == b'-'
+                    && date.as_bytes()[7] == b'-'
+                    && date.as_bytes()[..4].iter().all(u8::is_ascii_digit);
+                if today_iso_valid && item_iso_valid {
+                    date[..10] >= today[..10]
+                } else {
+                    true
+                }
+            })
             .min_by(|a, b| a.date.cmp(&b.date).then_with(|| a.time.cmp(&b.time)))
     }
 
     pub fn filtered_contacts(&self) -> Vec<&Contact> {
         let query = normalize_query(&self.contact_query);
-        self.data
+        let role_filtered = self
+            .data
             .contacts
             .iter()
-            .filter(|item| self.contact_role.is_none_or(|role| item.role == role))
+            .filter(|item| self.contact_role.is_none_or(|role| item.role == role));
+        if query.is_empty() {
+            return role_filtered.collect();
+        }
+        role_filtered
             .filter(|item| {
                 let displayed_name = item.display_name();
                 let displayed_email = item.display_email();
@@ -4145,6 +4300,86 @@ mod tests {
         let next = app.next_agenda_item().expect("compromisso");
         assert_eq!(next.id, "ag-1");
         assert_eq!(next.date, "2026-06-18");
+    }
+
+    #[test]
+    fn next_agenda_item_ignora_compromissos_passados() {
+        let mut app = App {
+            today_iso: "2026-12-20".to_string(),
+            ..App::default()
+        };
+        app.data.agenda = vec![
+            crate::model::AgendaEvent {
+                id: "ag-past".to_string(),
+                date: "2026-12-18".to_string(),
+                time: "10:00".to_string(),
+                title: "Audiência passada".to_string(),
+                kind: "Audiência".to_string(),
+                detail: String::new(),
+                secrecy: false,
+            },
+            crate::model::AgendaEvent {
+                id: "ag-future".to_string(),
+                date: "2026-12-22".to_string(),
+                time: "14:00".to_string(),
+                title: "Reunião futura".to_string(),
+                kind: "Reunião".to_string(),
+                detail: String::new(),
+                secrecy: false,
+            },
+        ];
+        let next = app
+            .next_agenda_item()
+            .expect("deve escolher compromisso futuro");
+        assert_eq!(next.id, "ag-future");
+        assert_eq!(next.date, "2026-12-22");
+
+        // Quando só há compromissos anteriores a hoje, retorna None.
+        app.data.agenda.retain(|item| item.id == "ag-past");
+        assert!(app.next_agenda_item().is_none());
+    }
+
+    #[test]
+    fn busca_normaliza_acentos_sem_quebrar_sigilo() {
+        let mut app = App::default();
+        app.data.tasks.push(crate::model::Task {
+            id: "t-acento".to_string(),
+            title: "Protocolar Petição Inicial".to_string(),
+            client: "José Conceição".to_string(),
+            due_on: "2026-12-25".to_string(),
+            priority: Priority::Normal,
+            fatal: false,
+            status: TaskStatus::Pending,
+            secrecy: false,
+        });
+        app.data.tasks.push(crate::model::Task {
+            id: "t-sigilo".to_string(),
+            title: "Acompanhar autos".to_string(),
+            client: "Conceição Secreta".to_string(),
+            due_on: "2026-12-25".to_string(),
+            priority: Priority::Normal,
+            fatal: false,
+            status: TaskStatus::Pending,
+            secrecy: true,
+        });
+        app.task_query = "peticao".to_string();
+        let found = app.filtered_tasks();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, "t-acento");
+
+        // Busca por nome mascarado não pode vazar registro sob segredo de justiça.
+        app.task_query = "conceicao secreta".to_string();
+        assert!(app.filtered_tasks().is_empty());
+    }
+
+    #[test]
+    fn paginacao_carrega_mais_e_reseta_ao_navegar() {
+        let mut app = App::default();
+        assert_eq!(app.publication_limit, DEFAULT_PAGE_LIMIT);
+        assert!(app.load_more("publications"));
+        assert_eq!(app.publication_limit, DEFAULT_PAGE_LIMIT * 2);
+        app.navigate(Screen::Processos);
+        assert_eq!(app.publication_limit, DEFAULT_PAGE_LIMIT);
     }
 
     #[test]

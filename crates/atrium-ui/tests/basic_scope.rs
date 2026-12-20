@@ -230,7 +230,7 @@ fn erro_e_409_ficam_visiveis_e_duram_entre_telas() {
     app.report_conflict("revisão 7 recebida, servidor em 8");
     app.navigate(Screen::Integracoes);
     let html = render_app(&app);
-    assert!(html.contains("Conflito de revisão (409)"));
+    assert!(html.contains("Conflito de atualização"));
     assert!(html.contains("revisão 7 recebida, servidor em 8"));
     assert!(html.contains("role=\"alert\""));
     assert!(matches!(app.load, LoadState::Conflict(_)));
@@ -245,7 +245,7 @@ fn erro_e_409_ficam_visiveis_e_duram_entre_telas() {
     app.api_unauthenticated("sessão ausente em /api/auth/status");
     let html = render_app(&app);
     assert!(html.contains("Sessão não autenticada"));
-    assert!(html.contains("dados sintéticos de demonstração"));
+    assert!(html.contains("Modo demonstração"));
 }
 
 #[test]
@@ -298,7 +298,7 @@ fn sondagem_api_percorre_estados_sem_fingir_dados_do_servidor() {
     assert!(render_app(&app).contains("Modo demonstração"));
     app.begin_api_check();
     let html = render_app(&app);
-    assert!(html.contains("Verificando /api/health"));
+    assert!(html.contains("Verificando conexão com o escritório"));
     assert!(html.contains("aria-busy=\"true\""));
 
     app.api_fallback_demo("fetch recusado em /api/health");
@@ -308,6 +308,7 @@ fn sondagem_api_percorre_estados_sem_fingir_dados_do_servidor() {
     assert_eq!(app.source, atrium_ui::state::DataSource::Demo);
 
     let mut app = App::default();
+    app.navigate(Screen::Integracoes);
     app.api_health_recorded(true);
     app.api_authenticated();
     let summary = parse_state_summary(
@@ -317,12 +318,10 @@ fn sondagem_api_percorre_estados_sem_fingir_dados_do_servidor() {
     assert_eq!(summary.schema_version, Some(12));
     app.api_state_loaded(summary);
     let html = render_app(&app);
-    assert!(html.contains("Backend conectado e autenticado"));
+    assert!(html.contains("Conectado e autenticado"));
     assert!(html.contains("revisão 12"));
     assert!(html.contains("2 processo(s)"));
-    assert!(
-        html.contains("As telas operacionais desta entrega continuam exibindo dados sintéticos")
-    );
+    assert!(html.contains("Demonstração sintética"));
 
     app.apply_api_error(&ApiError::Forbidden { detail: None });
     assert!(matches!(app.load, LoadState::Error(_)));
@@ -343,7 +342,7 @@ fn api_exibe_state_status_e_store_status_honestos() {
     let html = render_app(&app);
     assert!(html.contains("stateStatus=NEW_INSTALL (instalação nova"));
     assert!(html.contains("storeStatus=READY"));
-    assert!(html.contains("Backend conectado e autenticado"));
+    assert!(html.contains("Conectado e autenticado"));
 
     let recovery = parse_state_summary(
         r#"{"stateStatus":"RECOVERY_REQUIRED","state":null,"recoveryDetails":{"message":"backup íntegro disponível"},"message":"Problema ao abrir os dados"}"#,
@@ -399,12 +398,12 @@ fn instalacao_nova_no_health_e_sucesso_sem_banner_de_erro() {
     assert_eq!(app.load, LoadState::ApiReady);
     assert!(app.api.connected());
     let html = render_app(&app);
-    assert!(html.contains("Backend conectado e autenticado"));
+    assert!(html.contains("Conectado e autenticado"));
     assert!(html.contains("stateStatus=NEW_INSTALL (instalação nova"));
     assert!(html.contains("storeStatus=NEW_INSTALL"));
     assert!(html.contains("storeIntegrity=ok"));
     assert!(html.contains("ok=true (instalação nova)"));
-    assert!(!html.contains("Não foi possível carregar os dados do backend"));
+    assert!(!html.contains("Não foi possível carregar os dados do escritório"));
     assert!(!html.contains("saúde degradada"));
     assert!(!html.contains("role=\"alert\""));
 
@@ -436,7 +435,7 @@ fn instalacao_nova_no_health_e_sucesso_sem_banner_de_erro() {
                 .expect("detalhe de falha de saúde"),
         );
         let html = render_app(&app);
-        assert!(html.contains("Não foi possível carregar os dados do backend"));
+        assert!(html.contains("Não foi possível carregar os dados do escritório"));
         assert!(html.contains("role=\"alert\""));
     }
 }
@@ -453,7 +452,7 @@ fn tema_densidade_e_dados_sinteticos_identificados() {
     assert!(html.contains("Advogada Teste"));
     assert!(html.contains("OAB/RS 000000"));
     assert!(html.contains("teste@example.test"));
-    assert!(html.contains("Dados sintéticos de teste"));
+    assert!(html.contains("Dados sintéticos para avaliação local"));
     assert!(!html.contains("🔥"));
 }
 

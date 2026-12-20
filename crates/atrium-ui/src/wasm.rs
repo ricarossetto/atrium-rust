@@ -74,6 +74,7 @@ use crate::qr::decode_qr_from_rgba_scrubbing;
 use crate::render::{
     parse_auth_mode, parse_contact_role, parse_priority, parse_publication_filter,
     parse_screen_key, parse_task_mode, parse_task_status, parse_treatment, render_app,
+    render_list_region,
 };
 use crate::state::{
     format_deep_link_query_full, parse_deep_link, should_preserve_qr_on_credential_error,
@@ -97,7 +98,13 @@ thread_local! {
     static PENDING_QR_TOTP: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Documento selecionado para envio cifrado: (nome, mime, base64). Apenas memória.
     static PENDING_DOCUMENT: RefCell<Option<(String, String, String)>> = const { RefCell::new(None) };
+    /// Última tela renderizada para acionar `atrium-steps-enter` somente na troca de tela.
+    static LAST_RENDERED_SCREEN: RefCell<Option<Screen>> = const { RefCell::new(None) };
+    /// Timer de debounce (150 ms) para filtros de lista (`*-query`).
+    static LIST_DEBOUNCE_TIMER: RefCell<Option<(i32, Closure<dyn FnMut()>)>> = const { RefCell::new(None) };
 }
+
+const LIST_QUERY_DEBOUNCE_MS: i32 = 150;
 
 const THEME_KEY: &str = "atrium_theme";
 
@@ -171,12 +178,88 @@ fn apply_document_chrome(doc: &Document) {
 }
 
 fn render_now() {
-    let html = APP.with(|cell| render_app(&cell.borrow()));
+    let (html, screen) = APP.with(|cell| {
+        let app = cell.borrow();
+        (render_app(&app), app.screen)
+    });
+    let screen_changed = LAST_RENDERED_SCREEN.with(|cell| {
+        let prev = *cell.borrow();
+        if prev != Some(screen) {
+            *cell.borrow_mut() = Some(screen);
+            true
+        } else {
+            false
+        }
+    });
     let Some(doc) = document() else { return };
     if let Some(root) = doc.get_element_by_id("app") {
         root.set_inner_html(&html);
     }
+    if screen_changed {
+        if let Some(main) = doc.get_element_by_id("appMain") {
+            let current = main.get_attribute("class").unwrap_or_default();
+            if !current.split_whitespace().any(|c| c == "is-screen-enter") {
+                let next = if current.is_empty() {
+                    "is-screen-enter".to_string()
+                } else {
+                    format!("{current} is-screen-enter")
+                };
+                let _ = main.set_attribute("class", &next);
+            }
+        }
+    }
     apply_document_chrome(&doc);
+}
+
+fn cancel_list_debounce() {
+    LIST_DEBOUNCE_TIMER.with(|cell| {
+        if let Some((handle, _cb)) = cell.borrow_mut().take() {
+            if let Some(win) = window() {
+                win.clear_timeout_with_handle(handle);
+            }
+        }
+    });
+}
+
+fn render_list_region_now() {
+    let region_html = APP.with(|cell| render_list_region(&cell.borrow()));
+    let Some(html) = region_html else {
+        render_preserving_focus();
+        return;
+    };
+    let Some(doc) = document() else { return };
+    if let Some(region) = doc.get_element_by_id("list-region") {
+        region.set_inner_html(&html);
+    } else {
+        render_preserving_focus();
+    }
+}
+
+fn schedule_list_region_debounce() {
+    cancel_list_debounce();
+    let Some(win) = window() else {
+        render_list_region_now();
+        return;
+    };
+    let callback = Closure::wrap(Box::new(move || {
+        LIST_DEBOUNCE_TIMER.with(|cell| {
+            let _ = cell.borrow_mut().take();
+        });
+        render_list_region_now();
+    }) as Box<dyn FnMut()>);
+    match win.set_timeout_with_callback_and_timeout_and_arguments_0(
+        callback.as_ref().unchecked_ref(),
+        LIST_QUERY_DEBOUNCE_MS,
+    ) {
+        Ok(handle) => {
+            LIST_DEBOUNCE_TIMER.with(|cell| {
+                *cell.borrow_mut() = Some((handle, callback));
+            });
+        }
+        Err(_) => {
+            render_list_region_now();
+        }
+    }
 }
 
 fn reflect_number(el: &Element, key: &str) -> Option<u32> {
@@ -263,6 +346,9 @@ fn render_preserving_focus() {
 fn announce(message: &str) {
     let Some(doc) = document() else { return };
     if let Some(region) = doc.get_element_by_id("announcer") {
+        if region.text_content().as_deref() == Some(message) {
+            region.set_text_content(Some(""));
+        }
         region.set_text_content(Some(message));
     }
 }
@@ -793,6 +879,7 @@ async fn run_save_state(plan: StateSaveRequestPlan) {
         finish_async();
         return;
     };
+    let mut announced: Option<&'static str> = None;
     match http_request_with_headers(
         "POST",
         STATE_PATH,
@@ -808,7 +895,7 @@ async fn run_save_state(plan: StateSaveRequestPlan) {
                     with_app(|app| {
                         app.state_mutation_saved(plan.next_raw_state, &saved, outcome.etag)
                     });
-                    announce("Alteração salva no servidor.");
+                    announced = Some("Alteração salva no servidor.");
                 }
                 Err(error) => {
                     with_app(|app| app.state_mutation_failed(&error, false));
@@ -832,6 +919,9 @@ async fn run_save_state(plan: StateSaveRequestPlan) {
         }
     }
     finish_async();
+    if let Some(msg) = announced {
+        announce(msg);
+    }
 }
 
 fn spawn_state_mutation(plan: StateSaveRequestPlan) {
@@ -1102,6 +1192,7 @@ async fn run_logout() {
 
 async fn run_revoke_trusted_device() {
     let csrf = with_app(|app| app.csrf_token.clone());
+    let mut announced: Option<&'static str> = None;
     match http_request(
         "POST",
         AUTH_TRUSTED_DEVICE_REVOKE_PATH,
@@ -1114,7 +1205,7 @@ async fn run_revoke_trusted_device() {
             match parse_revoke_trusted_device(&outcome.body) {
                 Ok(parsed) => {
                     with_app(|app| app.trusted_device_revoked(parsed.revoked));
-                    announce("Dispositivo confiável revogado.");
+                    announced = Some("Dispositivo confiável revogado.");
                 }
                 Err(error) => {
                     with_app(|app| app.revoke_trusted_device_failed(error.message()));
@@ -1143,6 +1234,9 @@ async fn run_revoke_trusted_device() {
         }
     }
     finish_async();
+    if let Some(msg) = announced {
+        announce(msg);
+    }
 }
 
 fn spawn_login(username: String, password: String, code: Option<String>, trust_browser: bool) {
@@ -2182,8 +2276,31 @@ fn handle_action(element: &Element, action: &str) {
         }
         "pub-filter" => {
             if let Some(filter) = parse_publication_filter(&value) {
-                with_app(|app| app.publication_filter = filter);
+                cancel_list_debounce();
+                with_app(|app| {
+                    app.publication_filter = filter;
+                    app.reset_region_limit("publications");
+                });
                 render_preserving_focus();
+            }
+        }
+        "load-more" => {
+            let changed = with_app(|app| app.load_more(&value));
+            if changed {
+                render_list_region_now();
+                announce("Mais itens carregados.");
+            }
+        }
+        "toggle-mobile-search" => {
+            let opened = with_app(|app| {
+                app.toggle_mobile_search();
+                app.mobile_search_open
+            });
+            render_now();
+            if opened {
+                if let Some(doc) = document() {
+                    focus_id(&doc, "global-search-input");
+                }
             }
         }
         "pub-read" => {
@@ -2222,7 +2339,11 @@ fn handle_action(element: &Element, action: &str) {
         }
         "contact-role" => {
             if let Some(role) = parse_contact_role(&value) {
-                with_app(|app| app.contact_role = role);
+                cancel_list_debounce();
+                with_app(|app| {
+                    app.contact_role = role;
+                    app.reset_region_limit("contacts");
+                });
                 render_preserving_focus();
             }
         }
@@ -2718,27 +2839,44 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
         };
         let value = input.value();
         let checked = input.checked();
+        let is_list_query = matches!(
+            key.as_str(),
+            "process-query" | "publication-query" | "task-query" | "agenda-query" | "contact-query"
+        );
+        if is_list_query {
+            let cleared = value.trim().is_empty();
+            with_app(|app| match key.as_str() {
+                "process-query" => {
+                    app.process_query = value;
+                    app.reset_region_limit("processes");
+                }
+                "publication-query" => {
+                    app.publication_query = value;
+                    app.reset_region_limit("publications");
+                }
+                "task-query" => {
+                    app.task_query = value;
+                    app.reset_region_limit("tasks");
+                }
+                "agenda-query" => {
+                    app.agenda_query = value;
+                    app.reset_region_limit("agenda");
+                }
+                "contact-query" => {
+                    app.contact_query = value;
+                    app.reset_region_limit("contacts");
+                }
+                _ => {}
+            });
+            if cleared {
+                cancel_list_debounce();
+                render_list_region_now();
+            } else {
+                schedule_list_region_debounce();
+            }
+            return;
+        }
         let needs_render = with_app(|app| match key.as_str() {
-            "process-query" => {
-                app.process_query = value;
-                true
-            }
-            "publication-query" => {
-                app.publication_query = value;
-                true
-            }
-            "task-query" => {
-                app.task_query = value;
-                true
-            }
-            "agenda-query" => {
-                app.agenda_query = value;
-                true
-            }
-            "contact-query" => {
-                app.contact_query = value;
-                true
-            }
             "calc-principal" => {
                 app.calc_form.principal = value;
                 false
@@ -4967,6 +5105,7 @@ pub fn start() -> Result<(), JsValue> {
     with_app(|app| {
         app.theme = theme;
         app.today_iso = today_iso;
+        app.begin_api_check();
         if let Some(link) = initial_link {
             app.set_pending_deep_link(Some(link));
         }
@@ -4995,12 +5134,13 @@ fn spawn_invite_accept(payload: AcceptInviteRequest) {
         drop(payload);
         // `http_request_full` zeroiza o buffer `body` imediatamente após `init.set_body`.
         let result = http_request("POST", AUTH_INVITE_ACCEPT_PATH, Some(body), None).await;
+        let mut announced: Option<&'static str> = None;
         match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_invite_accept_response(&outcome.body) {
                     Ok(resp) => {
                         with_app(|app| app.invite_accepted(&resp.user.username, &resp.user.status));
-                        announce("Convite aceito. Redirecionado para o login.");
+                        announced = Some("Convite aceito. Redirecionado para o login.");
                     }
                     Err(err) => with_app(|app| app.auth_failed(err.message())),
                 }
@@ -5017,6 +5157,9 @@ fn spawn_invite_accept(payload: AcceptInviteRequest) {
             }),
         }
         finish_async();
+        if let Some(msg) = announced {
+            announce(msg);
+        }
     });
 }
 
@@ -5653,12 +5796,13 @@ fn trigger_calc_memorial_generate() {
         if !with_app(|app| app.is_authenticated()) {
             return;
         }
+        let mut announced: Option<&'static str> = None;
         match outcome {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_calculation_memorial_response(&outcome.body) {
                     Ok(resp) => {
                         with_app(|app| app.calc_memorial_completed(resp));
-                        announce("Memorial de cálculo pronto para download.");
+                        announced = Some("Memorial de cálculo pronto para download.");
                     }
                     Err(err) => with_app(|app| app.calc_memorial_failed(&err)),
                 }
@@ -5674,6 +5818,9 @@ fn trigger_calc_memorial_generate() {
             Err(detail) => with_app(|app| app.calc_memorial_failed(&ApiError::Unavailable(detail))),
         }
         finish_async();
+        if let Some(msg) = announced {
+            announce(msg);
+        }
     });
 }
 
@@ -5918,6 +6065,7 @@ fn spawn_inspect_qr(req: QrInspectRequest, csrf: Option<String>, seq: u64) {
         if with_app(|app| app.admin_gate()) != AdminGate::Allowed {
             return;
         }
+        let mut announced: Option<String> = None;
         let applied = match outcome {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 if !with_app(|app| app.qr_inspect_seq == seq) {
@@ -5928,7 +6076,8 @@ fn spawn_inspect_qr(req: QrInspectRequest, csrf: Option<String>, seq: u64) {
                         let count = resp.count;
                         let ok = with_app(|app| app.qr_inspect_completed_seq(seq, resp));
                         if ok {
-                            announce(&format!("QR inspecionado: {count} conta(s) encontrada(s)."));
+                            announced =
+                                Some(format!("QR inspecionado: {count} conta(s) encontrada(s)."));
                         }
                         ok
                     }
@@ -5950,6 +6099,9 @@ fn spawn_inspect_qr(req: QrInspectRequest, csrf: Option<String>, seq: u64) {
         };
         if applied {
             finish_async();
+            if let Some(msg) = announced {
+                announce(&msg);
+            }
         }
     });
 }

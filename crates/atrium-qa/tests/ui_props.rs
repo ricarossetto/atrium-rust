@@ -144,11 +144,17 @@ fn render_todas_as_telas_e_estados_sem_panico() {
                     Screen::Acesso => "Acesso",
                     Screen::Credenciais => "Credenciais judiciais",
                 };
+                let expected_title =
+                    if matches!(app.load, LoadState::CheckingApi) && !app.auth_checked {
+                        "Verificando conexão com o escritório…"
+                    } else {
+                        title
+                    };
                 assert!(
                     html.contains(&format!(
-                        "<h1 id=\"page-title\" tabindex=\"-1\">{title}</h1>"
+                        "<h1 id=\"page-title\" tabindex=\"-1\">{expected_title}</h1>"
                     )),
-                    "conteúdo principal de {screen:?} ausente ({title})"
+                    "conteúdo principal de {screen:?} ausente ({expected_title})"
                 );
                 assert_eq!(
                     html.matches("class=\"nav-item is-active\"").count(),
@@ -235,10 +241,11 @@ fn new_install_e_sucesso_de_instalacao_nova_sem_banner_degradado() {
     });
     assert!(matches!(app.load, LoadState::ApiReady));
 
+    app.navigate(Screen::Integracoes);
     let html = render_app(&app);
     assert!(html.contains("instalação nova"));
     assert!(html.contains("stateStatus=NEW_INSTALL (instalação nova"));
-    assert!(!html.contains("Não foi possível carregar os dados do backend"));
+    assert!(!html.contains("Não foi possível carregar os dados do escritório"));
     assert!(!html.contains("saúde degradada"));
     assert!(!html.contains("resposta degradada"));
 
@@ -504,4 +511,129 @@ fn contrato_b2_sigilo_oficial_e_propagacao_em_html_e_busca() {
     assert!(app.filtered_agenda().is_empty());
     app.contact_query = "contato.sigilo@example.test".to_string();
     assert!(app.filtered_contacts().is_empty());
+}
+
+#[test]
+fn item123_bloco_b_next_agenda_paginacao_busca_sem_acentos_copy_e_announcer() {
+    // 1. next_agenda_item ignora compromissos passados e exibe fallback no Dashboard.
+    let mut app = App {
+        today_iso: "2026-12-20".to_string(),
+        ..App::default()
+    };
+    app.data.agenda = vec![atrium_ui::model::AgendaEvent {
+        id: "ag-passado".to_string(),
+        date: "2026-12-18".to_string(),
+        time: "09:00".to_string(),
+        title: "Audiência já ocorrida".to_string(),
+        kind: "Audiência".to_string(),
+        detail: String::new(),
+        secrecy: false,
+    }];
+    assert!(app.next_agenda_item().is_none());
+    app.navigate(Screen::Dashboard);
+    let dash_html = render_app(&app);
+    assert!(dash_html.contains("Sem compromissos futuros"));
+    assert!(!dash_html.contains("18/12/2026"));
+
+    // 2. Paginação client-side (50 itens + Carregar mais 50 + reset ao navegar).
+    let mut app = App::default();
+    app.data.publications = (0..120)
+        .map(|i| atrium_ui::model::Publication {
+            id: format!("pub-{i}"),
+            summary: if i == 0 {
+                "Petição protocolada com acento".to_string()
+            } else {
+                format!("Publicação sintética #{i}")
+            },
+            court: "TJRS".to_string(),
+            process_number: format!("5000{i:03}-11.2026.8.21.0001"),
+            client: format!("Cliente {i}"),
+            published_on: "2026-12-20".to_string(),
+            deadline: None,
+            fatal_deadline: None,
+            read: false,
+            treatment: atrium_ui::model::Treatment::Untreated,
+            particular: false,
+            owner: String::new(),
+            secrecy: false,
+        })
+        .collect();
+    app.navigate(Screen::Publicacoes);
+    let html_50 = render_app(&app);
+    assert!(html_50.contains("id=\"list-region\""));
+    assert!(html_50.contains("Exibindo 50 de 120"));
+    assert!(html_50.contains("Carregar mais 50"));
+    assert!(html_50.contains("pub-record-pub-49"));
+    assert!(!html_50.contains("pub-record-pub-50"));
+
+    assert!(app.load_more("publications"));
+    let html_100 = atrium_ui::render::render_list_region(&app).expect("list region");
+    assert!(html_100.contains("Exibindo 100 de 120"));
+    assert!(html_100.contains("pub-record-pub-99"));
+    assert!(!html_100.contains("pub-record-pub-100"));
+
+    // 3. Busca normalizada sem acentos ("peticao" -> "Petição").
+    app.publication_query = "peticao".to_string();
+    app.reset_region_limit("publications");
+    let found = app.filtered_publications();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].id, "pub-0");
+
+    // 4. Ausência de jargão técnico cru no HTML renderizado do estado ApiReady.
+    let mut app = App::default();
+    app.api_health_recorded(true);
+    app.api_authenticated();
+    app.api_loaded_state(
+        atrium_ui::api::parse_state(r#"{"revision":"1","state":{"processes":[]}}"#)
+            .expect("state válido"),
+    );
+    for screen in [
+        Screen::Dashboard,
+        Screen::Processos,
+        Screen::Publicacoes,
+        Screen::Tarefas,
+        Screen::Agenda,
+        Screen::Contatos,
+        Screen::Calculos,
+        Screen::Integracoes,
+    ] {
+        app.navigate(screen);
+        let html = render_app(&app);
+        for jargon in [
+            "/api/health",
+            "/api/auth/status",
+            "/api/state",
+            "If-Match",
+            "X-CSRF-Token",
+            "dryRun: true",
+            "Payload JSON",
+        ] {
+            assert!(
+                !html.contains(jargon),
+                "jargão técnico cru {jargon:?} encontrado na tela {screen:?} em ApiReady"
+            );
+        }
+        assert!(
+            !html.contains("id=\"announcer\""),
+            "#announcer deve viver fora de #app em index.html, não em render_app()"
+        );
+    }
+
+    // 5. #announcer fora de #app em crates/atrium-ui/index.html.
+    let index_html = include_str!("../../atrium-ui/index.html");
+    let app_pos = index_html.find("id=\"app\"").expect("#app em index.html");
+    let announcer_pos = index_html
+        .find("id=\"announcer\"")
+        .expect("#announcer em index.html");
+    assert!(
+        announcer_pos > app_pos,
+        "#announcer deve ser irmão persistente após #app"
+    );
+    let app_close = index_html[app_pos..]
+        .find("</div>")
+        .expect("fechamento de #app");
+    assert!(
+        announcer_pos > app_pos + app_close,
+        "#announcer deve ficar fora do fechamento de #app"
+    );
 }

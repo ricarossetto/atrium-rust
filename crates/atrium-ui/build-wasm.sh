@@ -52,8 +52,11 @@ EOF
   fi
   cargo build --release -p atrium-ui --target wasm32-unknown-unknown --manifest-path "$REPO_ROOT/Cargo.toml"
   mkdir -p "$DIST_DIR/assets"
-  wasm-bindgen --target web --out-dir "$DIST_DIR" --out-name atrium_ui \
+  wasm-bindgen --target web --no-typescript --out-dir "$DIST_DIR" --out-name atrium_ui \
     "$REPO_ROOT/target/wasm32-unknown-unknown/release/atrium_ui.wasm"
+  if command -v wasm-opt >/dev/null 2>&1; then
+    wasm-opt -Oz --strip-debug "$DIST_DIR/atrium_ui_bg.wasm" -o "$DIST_DIR/atrium_ui_bg.wasm"
+  fi
   cp "$CRATE_DIR/styles.css" "$DIST_DIR/styles.css"
   cp "$CRATE_DIR/assets/favicon.ico" "$DIST_DIR/favicon.ico"
   cp -R "$CRATE_DIR/assets/." "$DIST_DIR/assets/"

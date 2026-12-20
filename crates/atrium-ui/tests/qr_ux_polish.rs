@@ -366,10 +366,10 @@ fn diagnostico_diferencia_simulacao_local_de_ao_vivo_somente_leitura() {
     let mut app = admin_app();
     app.open_credentials_tab(CredentialsTab::Diagnose);
 
-    // Padrão: simulação local (dryRun: true).
+    // Padrão: simulação local (sem consulta externa).
     assert!(app.diagnose_draft.dry_run);
     let html_dry = render_app(&app);
-    assert!(html_dry.contains("Simulação local (<code>dryRun: true</code>)"));
+    assert!(html_dry.contains("Simulação local (sem consulta externa)"));
     assert!(html_dry.contains("Diagnóstico ao vivo (somente leitura)"));
     assert!(html_dry.contains("id=\"diagnose-mode-dry-run\""));
     assert!(html_dry.contains("id=\"diagnose-mode-live\""));

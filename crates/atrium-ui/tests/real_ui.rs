@@ -125,7 +125,7 @@ fn estado_real_alimenta_as_oito_telas_e_nao_esconde_item_devolvido_pelo_backend(
     assert!(html.contains("Prazo declarado"));
     app.navigate(Screen::Calculos);
     let html = render_app(&app);
-    assert!(html.contains("Cálculos salvos no backend"));
+    assert!(html.contains("Cálculos salvos no escritório"));
     assert!(html.contains("Cálculo real sintético"));
 }
 
@@ -470,9 +470,14 @@ fn falhas_401_403_404_409_429_viram_estado_duravel_com_fallback_identificado() {
         assert!(app.load.is_failure(), "falha durável em {marker}");
         let html = render_app(&app);
         assert!(html.contains("Modo demonstração"), "demo em {marker}");
-        assert!(html.contains(marker), "status em {marker}");
         assert!(
-            html.contains("dados sintéticos") || html.contains("demonstração"),
+            html.contains(marker)
+                || html.contains("Conflito de atualização")
+                || html.contains("Muitas tentativas"),
+            "status em {marker}"
+        );
+        assert!(
+            html.contains("Dados sintéticos") || html.contains("demonstração"),
             "fallback identificado em {marker}"
         );
     }
@@ -513,6 +518,7 @@ fn instalacao_nova_nao_inventa_registros() {
     assert_eq!(app.source, DataSource::Api);
     assert!(app.data.processes.is_empty());
     assert!(app.selected_process.is_none());
+    app.navigate(Screen::Integracoes);
     let html = render_app(&app);
     assert!(!html.contains("Modo demonstração"));
     assert!(html.contains("instalação nova"));
@@ -592,7 +598,7 @@ fn trusted_device_conflito_recarregar_tarefas_e_diagnostico_renderizam_com_segur
     app.report_conflict("revisão 5 x 6");
     let conflict_html = render_app(&app);
     assert!(conflict_html.contains("id=\"reload-state\""));
-    assert!(conflict_html.contains("Recarregar estado atual"));
+    assert!(conflict_html.contains("Recarregar dados"));
 
     app.navigate(Screen::Tarefas);
     let tasks_html = render_app(&app);

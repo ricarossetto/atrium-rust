@@ -715,7 +715,7 @@ fn regressao_rev_i2_i3_s3_contrato_memorial_audit_e_hint() {
     assert!(calc_html.contains("RMI estimada"));
     assert!(calc_html.contains("R$ 3.812,45"));
     assert!(calc_html.contains("Salário de benefício"));
-    assert!(calc_html.contains("modo: &quot;lc142&quot;"));
+    assert!(calc_html.contains("modo LC 142"));
 
     // Outcomes reais "valid" / "invalid" e fallback "label" de VaultAuditEntry.
     let audit = parse_credential_audit_response(

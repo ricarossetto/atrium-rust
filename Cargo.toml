@@ -23,6 +23,7 @@ strip = true
 opt-level = "s"
 
 [profile.release.package.atrium-ui]
+opt-level = "z"
 strip = "none"
 
 [profile.dev]
