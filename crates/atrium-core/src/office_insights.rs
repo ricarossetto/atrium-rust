@@ -753,6 +753,9 @@ pub fn merge_scoped_terms(
                 Value::String(resolved_owner.clone()),
             );
             map.insert("ownerUserId".into(), Value::String(resolved_owner.clone()));
+        } else {
+            map.remove("privateOwnerUserId");
+            map.remove("ownerUserId");
         }
         next.push(Value::Object(map));
     }

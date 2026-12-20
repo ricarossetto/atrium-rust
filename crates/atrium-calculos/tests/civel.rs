@@ -775,3 +775,20 @@ fn civel_regressoes_vazios_e_overflow() {
     .unwrap();
     assert!(build_amortizacao_calculation(&amort_601).is_err());
 }
+
+#[test]
+fn regressao_audit2_s04_civel_htm_import_respeita_limite_defensivo_2mib() {
+    use atrium_calculos::civel_htm_import::{audit_legacy_htm_sheet, MAX_HTM_BYTES};
+
+    let oversized = format!(
+        "<table><tr><td>{}</td></tr></table>",
+        "a".repeat(MAX_HTM_BYTES)
+    );
+    let err =
+        audit_legacy_htm_sheet(&oversized).expect_err("HTML acima de 2 MiB deve ser recusado");
+    assert!(
+        err.0.contains("2 MiB"),
+        "mensagem inesperada para limite de HTML: {}",
+        err.0
+    );
+}

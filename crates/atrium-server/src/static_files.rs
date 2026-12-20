@@ -150,24 +150,28 @@ fn extension_of(relative: &str) -> &str {
 }
 
 fn is_private_static_path(relative: &str) -> bool {
-    let segments: Vec<&str> = relative
+    let lower = relative.to_ascii_lowercase();
+    let segments: Vec<&str> = lower
         .split('/')
         .filter(|segment| !segment.is_empty())
         .collect();
     if segments.iter().any(|segment| segment.starts_with('.')) {
         return true;
     }
-    if PRIVATE_FILES.contains(&relative) {
+    if PRIVATE_FILES
+        .iter()
+        .any(|file| file.eq_ignore_ascii_case(&lower))
+    {
         return true;
     }
     if PRIVATE_PREFIXES
         .iter()
-        .any(|prefix| relative.starts_with(prefix))
+        .any(|prefix| lower.starts_with(&prefix.to_ascii_lowercase()))
     {
         return true;
     }
-    let extension = extension_of(relative).to_ascii_lowercase();
-    PRIVATE_EXTENSIONS.contains(&extension.as_str())
+    let extension = extension_of(&lower);
+    PRIVATE_EXTENSIONS.contains(&extension)
 }
 
 fn is_allowed_static_path(relative: &str) -> bool {
@@ -313,7 +317,7 @@ pub fn resolve_static_file(static_dir: &Path, raw_path: &str) -> StaticResolutio
         .strip_prefix(&real_root)
         .map(|path| path.to_string_lossy().replace('\\', "/"))
         .unwrap_or_default();
-    if is_private_static_path(&target_relative) {
+    if !is_allowed_static_path(&target_relative) || is_private_static_path(&target_relative) {
         return StaticResolution::NotFound;
     }
     match std::fs::metadata(&target) {

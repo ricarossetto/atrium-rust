@@ -720,7 +720,7 @@ impl SecurityAuthService {
             return None;
         }
         state.users.iter().position(|user| {
-            user.username == normalized
+            user.username.trim().to_ascii_lowercase() == normalized
                 || (!user.email.is_empty() && user.email.to_ascii_lowercase() == normalized)
         })
     }
@@ -736,7 +736,7 @@ impl SecurityAuthService {
                     state
                         .users
                         .iter()
-                        .position(|user| user.username == normalized)
+                        .position(|user| user.username.trim().to_ascii_lowercase() == normalized)
                 })
             })
             .or_else(|| (!state.users.is_empty()).then_some(0))
@@ -794,7 +794,7 @@ impl SecurityAuthService {
             .state
             .users
             .iter()
-            .position(|user| user.username == normalized)
+            .position(|user| user.username.trim().to_ascii_lowercase() == normalized)
             .ok_or(AuthError::InvalidCredentials)?;
         let user = &inner.state.users[index];
         if user.status != "active" || (!session.user_id.is_empty() && user.id != session.user_id) {
@@ -886,13 +886,17 @@ impl SecurityAuthService {
         let removed_hashes: Vec<String> = state
             .trusted_devices
             .iter()
-            .filter(|device| device.workspace_id == workspace_id && device.username == username)
+            .filter(|device| {
+                device.workspace_id == workspace_id
+                    && device.username.trim().eq_ignore_ascii_case(username.trim())
+            })
             .map(|device| device.token_hash.clone())
             .collect();
         let before = state.trusted_devices.len();
-        state
-            .trusted_devices
-            .retain(|device| !(device.workspace_id == workspace_id && device.username == username));
+        state.trusted_devices.retain(|device| {
+            !(device.workspace_id == workspace_id
+                && device.username.trim().eq_ignore_ascii_case(username.trim()))
+        });
         for hash in removed_hashes {
             trusted_sessions.remove(&hash);
         }
@@ -1049,7 +1053,7 @@ impl SecurityAuthService {
             .state
             .users
             .iter()
-            .find(|candidate| candidate.username == normalized)
+            .find(|candidate| candidate.username.trim().to_ascii_lowercase() == normalized)
             .cloned()?;
         if user.status != "active" {
             return None;
@@ -1064,7 +1068,12 @@ impl SecurityAuthService {
         }
         if let Some(existing_token) = inner.trusted_sessions.get(&token_hash).cloned() {
             if let Some(info) = Self::resolve_token_locked(inner, &existing_token, now_ms) {
-                if info.user.username == user.username {
+                if info
+                    .user
+                    .username
+                    .trim()
+                    .eq_ignore_ascii_case(user.username.trim())
+                {
                     return Some((existing_token, info));
                 }
             }
@@ -1306,19 +1315,22 @@ impl AuthService for SecurityAuthService {
         input: SetupInput,
         ctx: &AuthContext,
     ) -> Result<SetupBeginOutcome, AuthError> {
-        let mut inner = self.lock_inner()?;
-        if inner.state.configured || !inner.state.users.is_empty() {
-            return Err(AuthError::AlreadyConfigured);
-        }
-        let now = self.now_ms();
-        let setup_key = atrium_security::setup_key(ctx.remote_address.as_deref());
-        if let Err(error) = inner.attempts.assert_allowed(&setup_key, now) {
-            return Err(throttled_from(error));
-        }
-        let mut next_attempts = inner.attempts.clone();
-        next_attempts.register_login_attempt(&setup_key, now);
-        self.persist_parts(&inner.state, &next_attempts)?;
-        inner.attempts = next_attempts;
+        let now = {
+            let mut inner = self.lock_inner()?;
+            if inner.state.configured || !inner.state.users.is_empty() {
+                return Err(AuthError::AlreadyConfigured);
+            }
+            let now = self.now_ms();
+            let setup_key = atrium_security::setup_key(ctx.remote_address.as_deref());
+            if let Err(error) = inner.attempts.assert_allowed(&setup_key, now) {
+                return Err(throttled_from(error));
+            }
+            let mut next_attempts = inner.attempts.clone();
+            next_attempts.register_login_attempt(&setup_key, now);
+            self.persist_parts(&inner.state, &next_attempts)?;
+            inner.attempts = next_attempts;
+            now
+        };
 
         let (username, display_name, email, oab, oab_uf, workspace_name) =
             Self::validate_setup_input(&input)?;
@@ -1357,6 +1369,11 @@ impl AuthService for SecurityAuthService {
             verification_attempts: 0,
             created_at: self.iso_now(),
         };
+
+        let mut inner = self.lock_inner()?;
+        if inner.state.configured || !inner.state.users.is_empty() {
+            return Err(AuthError::AlreadyConfigured);
+        }
         let mut next_state = inner.state.clone();
         let updated_at = self.iso_now();
         next_state.pending = Some(pending);
@@ -2094,10 +2111,19 @@ impl AuthService for SecurityAuthService {
             false,
             now,
         );
+        let mut next_trusted_sessions = inner.trusted_sessions.clone();
+        Self::revoke_devices_for_user(
+            &mut next_state,
+            &mut next_trusted_sessions,
+            &workspace_id,
+            &user.username,
+        );
+        Self::prune_trusted_sessions(&mut next_trusted_sessions, &next_state, &next_sessions);
         self.persist_both(&next_state, &next_attempts, &next_sessions, now)?;
         inner.state = next_state;
         inner.attempts = next_attempts;
         inner.sessions = next_sessions;
+        inner.trusted_sessions = next_trusted_sessions;
         Ok(())
     }
 
@@ -2639,12 +2665,9 @@ impl AuthService for SecurityAuthService {
             .as_ref()
             .map(SecretString::expose_secret)
             .filter(|value| !value.is_empty());
-        let password_ok = match supplied_password {
-            Some(password) => {
-                verify_password(password, &snapshot_user.salt, &snapshot_user.password_hash)
-            }
-            None => false,
-        };
+        let password_checked = supplied_password.map(|password| {
+            verify_password(password, &snapshot_user.salt, &snapshot_user.password_hash)
+        });
 
         let mut inner = self.lock_inner()?;
         let now = self.now_ms();
@@ -2654,18 +2677,30 @@ impl AuthService for SecurityAuthService {
             return Err(throttled_from(error));
         }
         let user = inner.state.users[index].clone();
-        if !password_ok
-            || !constant_time_eq_str(&user.salt, &snapshot_user.salt)
-            || !constant_time_eq_str(&user.password_hash, &snapshot_user.password_hash)
-        {
-            self.record_failures_locked(&mut inner, &[throttle_key.as_str()], now)?;
-            return Err(AuthError::UnauthorizedWithCode {
-                message: "Credenciais de reautenticação inválidas.".to_string(),
-                code: "INVALID_CREDENTIALS",
-            });
-        }
-
         let mut mfa = build_mfa_config(&user)?;
+        match password_checked {
+            Some(password_ok) => {
+                if !password_ok
+                    || !constant_time_eq_str(&user.salt, &snapshot_user.salt)
+                    || !constant_time_eq_str(&user.password_hash, &snapshot_user.password_hash)
+                {
+                    self.record_failures_locked(&mut inner, &[throttle_key.as_str()], now)?;
+                    return Err(AuthError::UnauthorizedWithCode {
+                        message: "Credenciais de reautenticação inválidas.".to_string(),
+                        code: "INVALID_CREDENTIALS",
+                    });
+                }
+            }
+            None => {
+                if !mfa.is_enabled() {
+                    self.record_failures_locked(&mut inner, &[throttle_key.as_str()], now)?;
+                    return Err(AuthError::UnauthorizedWithCode {
+                        message: "Credenciais de reautenticação inválidas.".to_string(),
+                        code: "INVALID_CREDENTIALS",
+                    });
+                }
+            }
+        }
         let mut state_changed = false;
         let mut consumed_totp_step: Option<u64> = None;
         if mfa.is_enabled() {

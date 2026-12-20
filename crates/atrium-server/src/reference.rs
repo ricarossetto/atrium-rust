@@ -12,7 +12,7 @@
 //!   `atrium-security` (scrypt/TOTP/RBAC/throttle persistido).
 
 use std::collections::HashMap;
-use std::io::{self, Write};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -87,41 +87,10 @@ fn atomic_write_json(path: &Path, value: &Value) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let file_name = path
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "atrium.json".to_string());
-    let tmp_path = path.with_file_name(format!(
-        ".{file_name}.tmp-{}",
-        hex_lower(&random_bytes::<6>())
-    ));
     let text = serde_json::to_string_pretty(value)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    let result = (|| -> io::Result<()> {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&tmp_path)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp_path, path)?;
-        #[cfg(unix)]
-        if let Some(parent) = path.parent() {
-            if let Ok(directory) = std::fs::File::open(parent) {
-                let _ = directory.sync_all();
-            }
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-    result
+    atrium_storage::atomic::atomic_write_bytes(path, text.as_bytes())
+        .map_err(|error| io::Error::other(error.to_string()))
 }
 
 fn new_revision() -> String {
@@ -718,7 +687,7 @@ impl AuthService for ReferenceAuthService {
         let Some(user) = inner
             .users
             .iter()
-            .find(|user| user.username == normalized)
+            .find(|user| user.username.trim().eq_ignore_ascii_case(&normalized))
             .cloned()
         else {
             // Custo equivalente ao de uma senha real, sem revelar se a conta existe.

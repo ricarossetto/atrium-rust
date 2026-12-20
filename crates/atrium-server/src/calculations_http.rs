@@ -81,6 +81,7 @@ pub const MEMORIAL_MAX_INTERESSADO_CHARS: usize = 160;
 pub const CALCULATION_KINDS: &[&str] = &[
     "cnis",
     "previdenciario",
+    "lc142",
     "tempo_contribuicao",
     "civel",
     "trabalhista",
@@ -882,6 +883,7 @@ fn run_calculation(kind: &str, payload: Value) -> Result<Value, ApiError> {
             )
             .with_code("INVALID_CALCULATION_PAYLOAD"))
         }
+        "lc142" => run_lc142_payload(object.get("lc142").unwrap_or(&payload)),
         "tempo_contribuicao" => {
             let input: TempoInput = serde_json::from_value(payload).map_err(|_| {
                 ApiError::bad_request("Parâmetros de tempo de contribuição inválidos.")
@@ -901,7 +903,7 @@ fn run_calculation(kind: &str, payload: Value) -> Result<Value, ApiError> {
             serde_json::to_value(result).map_err(|_| ApiError::internal())
         }
         _ => Err(ApiError::bad_request(
-            "Tipo de cálculo inválido. Use cnis, previdenciario, tempo_contribuicao, civel ou trabalhista.",
+            "Tipo de cálculo inválido. Use cnis, previdenciario, tempo_contribuicao, civel, trabalhista ou lc142.",
         )
         .with_code("INVALID_CALCULATION_KIND")),
     }
@@ -1064,20 +1066,22 @@ pub(crate) async fn import_cnis(
     ensure_calculations_allowed(&state, &session)?;
 
     let bytes = read_body_limited(request, CNIS_IMPORT_BODY_LIMIT).await?;
-    let mut body: CnisImportRequest = parse_json_body(&bytes, "JSON de importação CNIS inválido.")?;
-    let format = body.format.trim().to_ascii_lowercase();
-    if !matches!(format.as_str(), "xlsx" | "pdf" | "csv" | "text") {
-        return Err(
-            ApiError::bad_request("Formato CNIS inválido. Use xlsx, pdf, csv ou text.")
-                .with_code("INVALID_CNIS_FORMAT"),
-        );
-    }
-    let content_base64 = body.content_base64.take().map(SecretString::new);
-    let text = body.text.take().map(SecretString::new);
-
-    let result = tokio::task::spawn_blocking(move || run_cnis_import(format, content_base64, text))
-        .await
-        .map_err(|_| ApiError::internal())??;
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let mut body: CnisImportRequest =
+            parse_json_body(&bytes, "JSON de importação CNIS inválido.")?;
+        let format = body.format.trim().to_ascii_lowercase();
+        if !matches!(format.as_str(), "xlsx" | "pdf" | "csv" | "text") {
+            return Err(ApiError::bad_request(
+                "Formato CNIS inválido. Use xlsx, pdf, csv ou text.",
+            )
+            .with_code("INVALID_CNIS_FORMAT"));
+        }
+        let content_base64 = body.content_base64.take().map(SecretString::new);
+        let text = body.text.take().map(SecretString::new);
+        run_cnis_import(format, content_base64, text)
+    })
+    .await
+    .map_err(|_| ApiError::internal())??;
     Ok(Json(result))
 }
 
@@ -1097,24 +1101,25 @@ pub(crate) async fn run_calculation_handler(
     ensure_calculations_allowed(&state, &session)?;
 
     let bytes = read_body_limited(request, CALCULATION_RUN_BODY_LIMIT).await?;
-    let body: CalculationRunRequest = parse_json_body(&bytes, "JSON de cálculo inválido.")?;
-    let kind = body.kind.trim().to_ascii_lowercase();
-    if !CALCULATION_KINDS.contains(&kind.as_str()) {
-        return Err(ApiError::bad_request(
-            "Tipo de cálculo inválido. Use cnis, previdenciario, tempo_contribuicao, civel ou trabalhista.",
-        )
-        .with_code("INVALID_CALCULATION_KIND"));
-    }
-    if !body.payload.is_object() {
-        return Err(
-            ApiError::bad_request("O payload do cálculo deve ser um objeto JSON.")
-                .with_code("INVALID_CALCULATION_PAYLOAD"),
-        );
-    }
-
-    let kind_for_task = kind.clone();
-    let payload = body.payload;
-    let result = tokio::task::spawn_blocking(move || run_calculation(&kind_for_task, payload))
+    let (kind, result) =
+        tokio::task::spawn_blocking(move || -> Result<(String, Value), ApiError> {
+            let body: CalculationRunRequest = parse_json_body(&bytes, "JSON de cálculo inválido.")?;
+            let kind = body.kind.trim().to_ascii_lowercase();
+            if !CALCULATION_KINDS.contains(&kind.as_str()) {
+                return Err(ApiError::bad_request(
+                    "Tipo de cálculo inválido. Use cnis, previdenciario, lc142, tempo_contribuicao, civel ou trabalhista.",
+                )
+                .with_code("INVALID_CALCULATION_KIND"));
+            }
+            if !body.payload.is_object() {
+                return Err(
+                    ApiError::bad_request("O payload do cálculo deve ser um objeto JSON.")
+                        .with_code("INVALID_CALCULATION_PAYLOAD"),
+                );
+            }
+            let result = run_calculation(&kind, body.payload)?;
+            Ok((kind, result))
+        })
         .await
         .map_err(|_| ApiError::internal())??;
     Ok(Json(json!({
@@ -1142,37 +1147,37 @@ pub(crate) async fn memorial_handler(
     let bytes = read_body_limited(request, CALCULATION_MEMORIAL_BODY_LIMIT)
         .await
         .map_err(|err| err.with_code("PAYLOAD_TOO_LARGE"))?;
-    let mut body: CalculationMemorialRequest =
-        parse_json_body(&bytes, "JSON de memorial de cálculo inválido.")?;
-    let kind = body.kind.trim().to_ascii_lowercase();
-    if !MEMORIAL_KINDS.contains(&kind.as_str()) {
-        return Err(ApiError::bad_request(
-            "Tipo de memorial inválido. Use previdenciario, lc142, civel ou trabalhista.",
-        )
-        .with_code("INVALID_CALCULATION_KIND"));
-    }
-    if !body.payload.is_object() {
-        return Err(
-            ApiError::bad_request("O payload do cálculo deve ser um objeto JSON.")
-                .with_code("INVALID_CALCULATION_PAYLOAD"),
-        );
-    }
-    let titulo =
-        validate_memorial_meta_field(body.titulo.take(), MEMORIAL_MAX_TITULO_CHARS, "titulo")?;
-    let numero_processo = validate_memorial_meta_field(
-        body.numero_processo.take(),
-        MEMORIAL_MAX_PROCESSO_CHARS,
-        "numeroProcesso",
-    )?;
-    let interessado = validate_memorial_meta_field(
-        body.interessado.take(),
-        MEMORIAL_MAX_INTERESSADO_CHARS,
-        "interessado",
-    )?;
-    let payload = std::mem::take(&mut body.payload);
     let gerado_em = format_iso8601_utc(state.inner.clock.now_unix());
 
-    let result = tokio::task::spawn_blocking(move || {
+    let result = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {
+        let mut body: CalculationMemorialRequest =
+            parse_json_body(&bytes, "JSON de memorial de cálculo inválido.")?;
+        let kind = body.kind.trim().to_ascii_lowercase();
+        if !MEMORIAL_KINDS.contains(&kind.as_str()) {
+            return Err(ApiError::bad_request(
+                "Tipo de memorial inválido. Use previdenciario, lc142, civel ou trabalhista.",
+            )
+            .with_code("INVALID_CALCULATION_KIND"));
+        }
+        if !body.payload.is_object() {
+            return Err(
+                ApiError::bad_request("O payload do cálculo deve ser um objeto JSON.")
+                    .with_code("INVALID_CALCULATION_PAYLOAD"),
+            );
+        }
+        let titulo =
+            validate_memorial_meta_field(body.titulo.take(), MEMORIAL_MAX_TITULO_CHARS, "titulo")?;
+        let numero_processo = validate_memorial_meta_field(
+            body.numero_processo.take(),
+            MEMORIAL_MAX_PROCESSO_CHARS,
+            "numeroProcesso",
+        )?;
+        let interessado = validate_memorial_meta_field(
+            body.interessado.take(),
+            MEMORIAL_MAX_INTERESSADO_CHARS,
+            "interessado",
+        )?;
+        let payload = std::mem::take(&mut body.payload);
         generate_memorial_bundle(
             &kind,
             titulo,
