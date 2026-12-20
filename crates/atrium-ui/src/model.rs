@@ -329,12 +329,22 @@ pub struct Task {
     pub priority: Priority,
     pub status: TaskStatus,
     pub fatal: bool,
+    pub secrecy: bool,
 }
 
 impl Task {
     /// Verdadeiro quando a tarefa ainda exige atenção (não terminal).
     pub fn is_open(&self) -> bool {
         !matches!(self.status, TaskStatus::Done | TaskStatus::Archived)
+    }
+
+    /// Nome do cliente respeitando o segredo de justiça.
+    pub fn display_client(&self) -> String {
+        if self.secrecy {
+            SECRET_LABEL.to_string()
+        } else {
+            self.client.clone()
+        }
     }
 }
 
@@ -579,7 +589,12 @@ pub fn format_brl(cents: i64) -> String {
 pub fn format_date_br(iso: &str) -> String {
     let date = part_date(iso);
     let parts: Vec<&str> = date.split('-').collect();
-    if parts.len() == 3 && parts.iter().all(|p| !p.is_empty()) {
+    if parts.len() == 3
+        && parts[0].len() == 4
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+    {
         format!("{}/{}/{}", parts[2], parts[1], parts[0])
     } else {
         iso.to_string()
@@ -922,6 +937,7 @@ pub fn demo_data() -> DemoData {
                 priority: Priority::High,
                 status: TaskStatus::Pending,
                 fatal: false,
+                secrecy: false,
             },
             Task {
                 id: "task-2".to_string(),
@@ -931,6 +947,7 @@ pub fn demo_data() -> DemoData {
                 priority: Priority::Normal,
                 status: TaskStatus::InProgress,
                 fatal: true,
+                secrecy: false,
             },
             Task {
                 id: "task-3".to_string(),
@@ -940,6 +957,7 @@ pub fn demo_data() -> DemoData {
                 priority: Priority::Normal,
                 status: TaskStatus::Review,
                 fatal: false,
+                secrecy: false,
             },
             Task {
                 id: "task-4".to_string(),
@@ -949,6 +967,7 @@ pub fn demo_data() -> DemoData {
                 priority: Priority::Low,
                 status: TaskStatus::Done,
                 fatal: false,
+                secrecy: false,
             },
         ],
         agenda: vec![

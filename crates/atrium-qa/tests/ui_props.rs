@@ -290,3 +290,153 @@ fn busca_de_processos_sob_segredo_nao_casa_nome_bruto() {
     assert_eq!(found.len(), 1);
     assert_ne!(found[0].display_client(), "Nome Protegido");
 }
+
+#[test]
+fn contrato_b1_agenda_date_hostil_nunca_sai_sem_escape_no_dashboard() {
+    let payload = "0<style>body{display:none}</style><button data-action=\"logout\">x</button>";
+    let dto: atrium_ui::api::StateDto = serde_json::from_value(serde_json::json!({
+        "agenda": [
+            {
+                "id": "ag-hostil",
+                "title": "Audiência",
+                "date": payload,
+                "status": "Audiência"
+            },
+            {
+                "id": "ag-valido",
+                "title": "Reunião normal",
+                "date": "2026-12-20",
+                "status": "Reunião"
+            }
+        ]
+    }))
+    .expect("StateDto");
+
+    let mut app = App {
+        screen: Screen::Dashboard,
+        ..App::default()
+    };
+    app.data = dto.to_view_data();
+    let html = render_app(&app);
+    assert!(
+        !html.contains("<style>body{display:none}</style>"),
+        "CSS injetado em agenda[].date não pode sair sem escape no Dashboard"
+    );
+    assert!(
+        !html.contains("<button data-action=\"logout\">x</button>"),
+        "data-action forjado em agenda[].date não pode sair sem escape no Dashboard"
+    );
+    assert!(html.contains("&lt;style&gt;body{display:none}&lt;/style&gt;"));
+    assert!(html.contains("&lt;button data-action=&quot;logout&quot;&gt;x&lt;/button&gt;"));
+}
+
+#[test]
+fn contrato_b2_sigilo_oficial_e_propagacao_em_html_e_busca() {
+    let dto: atrium_ui::api::StateDto = serde_json::from_value(serde_json::json!({
+        "processes": [
+            {
+                "id": "p-segredo",
+                "number": "5001000-11.2025.8.21.0001",
+                "client": "Sigilo Nome Processo Um",
+                "opposing": "Adverso Secreto Um",
+                "court": "TJRS",
+                "segredoJustica": true
+            },
+            {
+                "id": "p-nivel-num",
+                "number": "5002000-22.2025.8.21.0001",
+                "client": "Sigilo Nivel Numerico",
+                "opposing": "Adverso Nivel Numerico",
+                "court": "TJRS",
+                "nivelSigilo": 1
+            },
+            {
+                "id": "p-nivel-str",
+                "number": "5003000-33.2025.8.21.0001",
+                "client": "Sigilo Nivel String",
+                "opposing": "Adverso Nivel String",
+                "court": "TJRS",
+                "nivelSigilo": "2"
+            },
+            {
+                "id": "p-domicilio",
+                "number": "5004000-44.2025.8.21.0001",
+                "client": "Sigilo Domicilio Meta",
+                "opposing": "Adverso Domicilio Meta",
+                "court": "TJRS",
+                "domicilioMeta": { "segredoJustica": true }
+            }
+        ],
+        "intimations": [
+            {
+                "id": "pub-from-proc",
+                "processNumber": "50010001120258210001",
+                "client": "Sigilo Nome Processo Um",
+                "description": "Intimação propagada do processo",
+                "court": "TJRS"
+            },
+            {
+                "id": "pub-domicilio-nivel",
+                "processNumber": "5005000-55.2025.8.21.0001",
+                "client": "Sigilo Publicacao Domicilio",
+                "description": "Intimação com domicilioMeta.nivelSigilo",
+                "court": "TJRS",
+                "domicilioMeta": { "nivelSigilo": 2 }
+            }
+        ],
+        "tasks": [
+            {
+                "id": "t-from-proc-id",
+                "title": "Cumprir prazo",
+                "processId": "p-segredo",
+                "client": "Sigilo Nome Processo Um"
+            },
+            {
+                "id": "t-from-proc-cnj",
+                "title": "Protocolar recurso",
+                "process": "5002000-22.2025.8.21.0001",
+                "client": "Sigilo Nivel Numerico"
+            }
+        ]
+    }))
+    .expect("StateDto");
+
+    let mut app = App {
+        data: dto.to_view_data(),
+        ..App::default()
+    };
+
+    assert!(app.data.processes.iter().all(|p| p.secrecy));
+    assert!(app.data.publications.iter().all(|p| p.secrecy));
+    assert!(app.data.tasks.iter().all(|t| t.secrecy));
+
+    let forbidden = [
+        "Sigilo Nome Processo Um",
+        "Adverso Secreto Um",
+        "Sigilo Nivel Numerico",
+        "Adverso Nivel Numerico",
+        "Sigilo Nivel String",
+        "Adverso Nivel String",
+        "Sigilo Domicilio Meta",
+        "Adverso Domicilio Meta",
+        "Sigilo Publicacao Domicilio",
+    ];
+
+    for screen in [Screen::Processos, Screen::Publicacoes, Screen::Tarefas] {
+        app.navigate(screen);
+        let html = render_app(&app);
+        for secret_name in &forbidden {
+            assert!(
+                !html.contains(secret_name),
+                "nome protegido {secret_name:?} vazou no HTML da tela {screen:?}"
+            );
+        }
+    }
+
+    app.process_query = "Sigilo Nome Processo Um".to_string();
+    assert!(app.filtered_processes().is_empty());
+    app.publication_query = "Sigilo Publicacao Domicilio".to_string();
+    assert!(app.filtered_publications().is_empty());
+    app.task_query = "Sigilo Nivel Numerico".to_string();
+    assert!(app.filtered_tasks().is_empty());
+}

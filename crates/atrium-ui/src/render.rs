@@ -662,6 +662,7 @@ fn dashboard(app: &App) -> String {
         icon_eye = icon("eye"),
         icon_tasks = icon("tasks"),
         icon_agenda = icon("agenda"),
+        next_agenda = escape_html(&next_agenda),
     ));
     html.push_str("<section class=\"card\" aria-labelledby=\"attention-title\">");
     html.push_str("<h2 id=\"attention-title\">Precisa de atenção</h2>");
@@ -1430,7 +1431,7 @@ fn task_card(
          <p class=\"record-meta\">{client} · {due} · prioridade {priority}</p>\
          {fatal}{moves}</article>",
         title = escape_html(&task.title),
-        client = escape_html(&task.client),
+        client = escape_html(&task.display_client()),
         due = escape_html(&due),
         priority = escape_html(task.priority.label()),
         fatal = fatal_badge,
@@ -5791,5 +5792,159 @@ mod tests {
         assert!(html.contains("otpauth://totp/X?secret=ABC"));
         app.dismiss_credential_feedback();
         assert!(!render_app(&app).contains("otpauth://totp/X"));
+    }
+
+    #[test]
+    fn b1_next_agenda_payload_html_css_e_escapado_no_dashboard() {
+        let payload = "0<style>body{display:none}</style><button data-action=\"logout\">x</button>";
+        let dto: crate::api::StateDto = serde_json::from_value(serde_json::json!({
+            "agenda": [
+                {
+                    "id": "ag-xss",
+                    "title": "Compromisso malicioso",
+                    "date": payload,
+                    "status": "Audiência"
+                }
+            ]
+        }))
+        .expect("StateDto");
+        let mut app = App {
+            data: dto.to_view_data(),
+            ..App::default()
+        };
+        app.navigate(Screen::Dashboard);
+        let html = render_app(&app);
+        assert!(
+            !html.contains("<style>body{display:none}</style>"),
+            "payload <style> não pode aparecer sem escape no Dashboard"
+        );
+        assert!(
+            !html.contains("<button data-action=\"logout\">x</button>"),
+            "payload data-action não pode aparecer sem escape no Dashboard"
+        );
+        assert!(html.contains("&lt;style&gt;body{display:none}&lt;/style&gt;"));
+        assert!(html.contains("&lt;button data-action=&quot;logout&quot;&gt;x&lt;/button&gt;"));
+    }
+
+    #[test]
+    fn b2_sigilo_oficial_e_propagacao_mascaram_html_e_busca() {
+        let dto: crate::api::StateDto = serde_json::from_value(serde_json::json!({
+            "processes": [
+                {
+                    "id": "proc-segredo-1",
+                    "number": "5001234-56.2025.8.21.0001",
+                    "client": "Cliente Ultra Confidencial Alpha",
+                    "opposing": "Parte Adversa Secreta Alpha",
+                    "court": "TJRS",
+                    "segredoJustica": true
+                },
+                {
+                    "id": "proc-sigilo-num",
+                    "number": "5009999-11.2025.8.21.0001",
+                    "client": "Cliente Nivel Um Beta",
+                    "opposing": "Parte Nivel Um Beta",
+                    "court": "TJRS",
+                    "nivelSigilo": 1
+                },
+                {
+                    "id": "proc-sigilo-str",
+                    "number": "5008888-22.2025.8.21.0001",
+                    "client": "Cliente Nivel Dois Gama",
+                    "opposing": "Parte Nivel Dois Gama",
+                    "court": "TJRS",
+                    "nivelSigilo": "2"
+                },
+                {
+                    "id": "proc-domicilio",
+                    "number": "5007777-33.2025.8.21.0001",
+                    "client": "Cliente Domicilio Delta",
+                    "opposing": "Parte Domicilio Delta",
+                    "court": "TJRS",
+                    "domicilioMeta": { "segredoJustica": true }
+                }
+            ],
+            "intimations": [
+                {
+                    "id": "pub-prop-cnj",
+                    "processNumber": "50012345620258210001",
+                    "client": "Cliente Ultra Confidencial Alpha",
+                    "description": "Intimação vinculada ao CNJ",
+                    "court": "TJRS"
+                },
+                {
+                    "id": "pub-domicilio-nivel",
+                    "processNumber": "5006666-44.2025.8.21.0001",
+                    "client": "Cliente Domicilio Nivel Epsilon",
+                    "description": "Intimação com domicilioMeta.nivelSigilo",
+                    "court": "TJRS",
+                    "domicilioMeta": { "nivelSigilo": "3" }
+                }
+            ],
+            "tasks": [
+                {
+                    "id": "task-prop-id",
+                    "title": "Petição urgente",
+                    "processId": "proc-segredo-1",
+                    "client": "Cliente Ultra Confidencial Alpha"
+                },
+                {
+                    "id": "task-prop-cnj",
+                    "title": "Revisar despacho",
+                    "process": "5009999-11.2025.8.21.0001",
+                    "client": "Cliente Nivel Um Beta"
+                },
+                {
+                    "id": "task-direct-secret",
+                    "title": "Conferir sigilo",
+                    "client": "Cliente Direto Zeta",
+                    "isSecret": true
+                }
+            ]
+        }))
+        .expect("StateDto");
+
+        let mut app = App {
+            data: dto.to_view_data(),
+            ..App::default()
+        };
+
+        // Todos os processos, publicações e tarefas devem estar sob sigilo.
+        assert!(app.data.processes.iter().all(|p| p.secrecy));
+        assert!(app.data.publications.iter().all(|p| p.secrecy));
+        assert!(app.data.tasks.iter().all(|t| t.secrecy));
+
+        let forbidden_names = [
+            "Cliente Ultra Confidencial Alpha",
+            "Parte Adversa Secreta Alpha",
+            "Cliente Nivel Um Beta",
+            "Parte Nivel Um Beta",
+            "Cliente Nivel Dois Gama",
+            "Parte Nivel Dois Gama",
+            "Cliente Domicilio Delta",
+            "Parte Domicilio Delta",
+            "Cliente Domicilio Nivel Epsilon",
+            "Cliente Direto Zeta",
+        ];
+
+        // Nenhum nome pode vazar nas telas de Processos, Publicações ou Tarefas.
+        for screen in [Screen::Processos, Screen::Publicacoes, Screen::Tarefas] {
+            app.navigate(screen);
+            let html = render_app(&app);
+            for name in &forbidden_names {
+                assert!(
+                    !html.contains(name),
+                    "nome sigiloso '{name}' vazou na tela {screen:?}"
+                );
+            }
+            assert!(html.contains(crate::model::SECRET_LABEL));
+        }
+
+        // Busca client-side não pode encontrar nenhum registro pelo nome real.
+        app.process_query = "Ultra Confidencial".to_string();
+        assert!(app.filtered_processes().is_empty());
+        app.publication_query = "Domicilio Nivel Epsilon".to_string();
+        assert!(app.filtered_publications().is_empty());
+        app.task_query = "Cliente Direto Zeta".to_string();
+        assert!(app.filtered_tasks().is_empty());
     }
 }

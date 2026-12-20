@@ -53,7 +53,7 @@ assert_output_contains() {
 
 # 1. Sintaxe dos scripts shell e compilação do script Python.
 assert_exit 0 "bash -n dos scripts shell" \
-  bash -n scripts/ci.sh scripts/check-hygiene.sh scripts/run-colab-rust-ci.sh scripts/test-ci-scripts.sh
+  bash -n scripts/ci.sh scripts/check-hygiene.sh scripts/run-colab-rust-ci.sh scripts/test-ci-scripts.sh scripts/start-test-env.sh scripts/run-e2e-browser.sh
 PYTHONPYCACHEPREFIX="$TMP_DIR/pycache" python3 -m py_compile scripts/colab-rust-ci.py
 pass "py_compile de scripts/colab-rust-ci.py"
 

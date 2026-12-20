@@ -35,10 +35,11 @@ use crate::http::{
 };
 use crate::text::{collapse_whitespace, digits_only, normalize_identity_text, strip_accents_char};
 
+static REGEX_CACHE: LazyLock<Mutex<HashMap<String, Option<Regex>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 fn regex_cached(padrao: &str) -> Option<Regex> {
-    static CACHE: LazyLock<Mutex<HashMap<String, Option<Regex>>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
-    let mut guard = CACHE.lock().ok()?;
+    let mut guard = REGEX_CACHE.lock().ok()?;
     if let Some(existente) = guard.get(padrao) {
         return existente.clone();
     }
@@ -1181,12 +1182,8 @@ pub fn fetch_pje_confirmed_route_with_target(
             }
             .boxed());
         }
-        let haystack = format!(
-            "{} {}",
-            rota_partes.path,
-            rota_partes.query.as_deref().unwrap_or("")
-        );
-        let mutantes = find_pje_mutation_tokens(&haystack);
+        let query = rota_partes.query.as_deref().unwrap_or("");
+        let mutantes = find_pje_mutation_tokens(query);
         if !mutantes.is_empty() {
             return Err(PjeTransportError {
                 code: "PJE-READ-ONLY-BLOCKED".to_string(),
@@ -1468,6 +1465,26 @@ fn find_cnj(text: &str) -> Option<String> {
         .map(|m| m.as_str().to_string())
 }
 
+/// Verifica em tempo linear O(N), sem compilar `Regex` dinâmico e sem
+/// alocações, se `cell_id` aparece em `text` imediatamente cercado por `'('`
+/// (+ whitespace opcional) e whitespace opcional + `')'`.
+fn mentions_parenthesized_cell_id(text: &str, cell_id: &str) -> bool {
+    if cell_id.is_empty() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel_idx) = text[start..].find(cell_id) {
+        let abs_idx = start + rel_idx;
+        let before = &text[..abs_idx];
+        let after = &text[abs_idx + cell_id.len()..];
+        if before.trim_end().ends_with('(') && after.trim_start().starts_with(')') {
+            return true;
+        }
+        start = abs_idx + cell_id.len();
+    }
+    false
+}
+
 /// Seleciona linhas reais de expediente a partir de candidatos raspados do DOM.
 pub fn select_expediente_cells(candidates: &[PjeExpedienteCandidate]) -> PjeCellSelection {
     let mut stats = PjeCellSelectionStats::default();
@@ -1493,11 +1510,7 @@ pub fn select_expediente_cells(candidates: &[PjeExpedienteCandidate]) -> PjeCell
             stats.sem_cnj += 1;
             continue;
         }
-        let mencao = format!(r"\(\s*{cell_id}\s*\)");
-        let menciona = regex_cached(&mencao)
-            .map(|re| re.is_match(&text))
-            .unwrap_or(false);
-        if !menciona {
+        if !mentions_parenthesized_cell_id(&text, &cell_id) {
             stats.sem_vinculo += 1;
             continue;
         }
@@ -3194,5 +3207,113 @@ mod test {
         let projecao =
             project_pje_communications_to_intimations(&comunicacoes, "2026-10-03T12:00:00.000Z");
         assert_eq!(projecao[0].court, "pje-fallback-1g");
+    }
+
+    #[test]
+    fn i3_mentions_parenthesized_cell_id_sem_regex_dinamico() {
+        assert!(mentions_parenthesized_cell_id(
+            "Expediente (12345) ok",
+            "12345"
+        ));
+        assert!(mentions_parenthesized_cell_id(
+            "Expediente ( 12345 ) ok",
+            "12345"
+        ));
+        assert!(mentions_parenthesized_cell_id(
+            "Expediente (\t12345\n) ok",
+            "12345"
+        ));
+        assert!(mentions_parenthesized_cell_id(
+            "(012345) e depois (12345)",
+            "12345"
+        ));
+
+        // Falsos positivos devem retornar false.
+        assert!(!mentions_parenthesized_cell_id(
+            "Expediente 12345 ok",
+            "12345"
+        ));
+        assert!(!mentions_parenthesized_cell_id(
+            "Expediente (123456) ok",
+            "12345"
+        ));
+        assert!(!mentions_parenthesized_cell_id(
+            "Expediente (012345) ok",
+            "12345"
+        ));
+        assert!(!mentions_parenthesized_cell_id(
+            "Expediente (12345 ok",
+            "12345"
+        ));
+        assert!(!mentions_parenthesized_cell_id(
+            "Expediente 12345) ok",
+            "12345"
+        ));
+        assert!(!mentions_parenthesized_cell_id("()", ""));
+
+        // Grande volume de IDs distintos não cresce o cache global de Regex.
+        let antes = REGEX_CACHE.lock().map(|guard| guard.len()).unwrap_or(0);
+        let candidatos: Vec<PjeExpedienteCandidate> = (10_000..10_500)
+            .map(|id| PjeExpedienteCandidate {
+                row_id: format!("formExpedientes:tbExpedientes:{id}:col"),
+                external_id: String::new(),
+                text: format!("Intimação ({id}) processo {CNJ} 01/10/2026"),
+            })
+            .collect();
+        let selection = select_expediente_cells(&candidatos);
+        assert_eq!(selection.rows.len(), 400);
+        assert_eq!(selection.stats.sem_vinculo, 0);
+        let depois = REGEX_CACHE.lock().map(|guard| guard.len()).unwrap_or(0);
+        assert!(
+            depois <= antes + 4,
+            "cache global de regex não pode crescer proporcionalmente aos cell_id (antes={antes}, depois={depois})"
+        );
+    }
+
+    #[test]
+    fn s2_loopback_permite_pendentes_manifestacao_confirmada_e_bloqueia_mutacao_em_query() {
+        struct MockOkClient;
+        impl HttpClient for MockOkClient {
+            fn execute(
+                &self,
+                _request: &crate::http::HttpRequest,
+            ) -> Result<crate::http::HttpResponse, crate::http::TransportError> {
+                Ok(crate::http::HttpResponse {
+                    status: 200,
+                    headers: vec![],
+                    body: "<html><body>OK</body></html>".to_string(),
+                    final_url: Some(
+                        "http://127.0.0.1:9999/pjekz/pendentes-manifestacao".to_string(),
+                    ),
+                    hops: 0,
+                })
+            }
+        }
+
+        let portal = get_pje_portal_by_id("pje-trt4-1g").expect("portal TRT4");
+        let client = MockOkClient;
+        let ok = fetch_pje_confirmed_route_with_target(
+            &client,
+            portal,
+            "expedientes",
+            Some("http://127.0.0.1:9999"),
+            true,
+        );
+        assert!(
+            ok.is_ok(),
+            "rota confirmada 'expedientes' (/pendentes-manifestacao) deve ser permitida em loopback: {ok:?}"
+        );
+
+        let unconfirmed = fetch_pje_confirmed_route_with_target(
+            &client,
+            portal,
+            "assinar",
+            Some("http://127.0.0.1:9999"),
+            true,
+        );
+        assert!(
+            unconfirmed.is_err(),
+            "rota não confirmada deve continuar bloqueada em loopback"
+        );
     }
 }

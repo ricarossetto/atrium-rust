@@ -234,11 +234,14 @@ pub fn html_to_text(valor: &str) -> String {
 }
 
 /// Remove `<nome ...>...</nome>` (sem aninhamento da mesma etiqueta, como
-/// nas implementações por expressão regular do Senda). A comparação é
-/// insensível à caixa; o restante da string é preservado.
+/// nas implementações por expressão regular do Senda). A comparação de nomes
+/// de tags é ASCII case-insensitive (preservando mapeamento 1:1 com caracteres
+/// Unicode como `'İ'`) e evita varredura O(N²) quando há tags sem fechamento.
 pub fn remove_tagged_blocks(valor: &str, nomes: &[&str]) -> String {
-    let minusculo = folded_chars(valor);
     let original: Vec<char> = valor.chars().collect();
+    let ascii_lower: Vec<char> = original.iter().map(|c| c.to_ascii_lowercase()).collect();
+    let nomes_lower: Vec<String> = nomes.iter().map(|n| n.to_ascii_lowercase()).collect();
+    let mut sem_fechamento = vec![false; nomes_lower.len()];
     let mut manter = vec![true; original.len()];
     let mut i = 0;
     while i < original.len() {
@@ -249,11 +252,15 @@ pub fn remove_tagged_blocks(valor: &str, nomes: &[&str]) -> String {
         // Nome da etiqueta de abertura.
         let mut j = i + 1;
         let mut nome = String::new();
-        while j < original.len() && (original[j].is_ascii_alphanumeric()) {
-            nome.push(minusculo[j]);
+        while j < original.len() && original[j].is_ascii_alphanumeric() {
+            nome.push(ascii_lower[j]);
             j += 1;
         }
-        if !nomes.contains(&nome.as_str()) {
+        let Some(nome_idx) = nomes_lower.iter().position(|n| n == &nome) else {
+            i += 1;
+            continue;
+        };
+        if sem_fechamento[nome_idx] {
             i += 1;
             continue;
         }
@@ -265,13 +272,12 @@ pub fn remove_tagged_blocks(valor: &str, nomes: &[&str]) -> String {
         if fim_abertura >= original.len() {
             break;
         }
-        let fechamento = format!("</{nome}");
-        let fechamento_len = fechamento.chars().count();
+        let fechamento: Vec<char> = format!("</{nome}").chars().collect();
+        let fechamento_len = fechamento.len();
         let mut k = fim_abertura + 1;
         let mut fim_bloco = None;
         while k + fechamento_len <= original.len() {
-            let trecho: String = minusculo[k..k + fechamento_len].iter().collect();
-            if trecho == fechamento {
+            if ascii_lower[k..k + fechamento_len] == fechamento[..] {
                 let mut depois = k + fechamento_len;
                 while depois < original.len() && original[depois] != '>' {
                     depois += 1;
@@ -282,7 +288,8 @@ pub fn remove_tagged_blocks(valor: &str, nomes: &[&str]) -> String {
             k += 1;
         }
         // Sem fechamento correspondente, preserva o trecho (o Senda usa
-        // expressão regular não gananciosa, que também não remove bloco aberto).
+        // expressão regular não gananciosa, que também não remove bloco aberto)
+        // e marca que não existe mais `</nome>` até o fim da entrada.
         match fim_bloco {
             Some(fim) => {
                 for manter_pos in manter.iter_mut().take(fim.min(original.len())).skip(i) {
@@ -290,7 +297,10 @@ pub fn remove_tagged_blocks(valor: &str, nomes: &[&str]) -> String {
                 }
                 i = fim;
             }
-            None => i += 1,
+            None => {
+                sem_fechamento[nome_idx] = true;
+                i += 1;
+            }
         }
     }
     original
@@ -350,5 +360,21 @@ mod test {
     fn colapso_limita_por_caracteres() {
         assert_eq!(collapse_whitespace("a\n\n b\tc", 100), "a b c");
         assert_eq!(collapse_whitespace("áéíõúabc", 3), "áéí");
+    }
+
+    #[test]
+    fn s1_remove_tagged_blocks_preserva_alinhamento_unicode_i_turco_e_evita_quadratico() {
+        // '\u{0130}' (İ) expande em to_lowercase() para 2 chars, mas não pode
+        // desalinhar índices ao remover <script>...</script>.
+        let com_i_turco = "İİİ<p>Antes</p><SCRIPT>secret()</SCRIPT><p>Depois</p>";
+        assert_eq!(html_to_text(com_i_turco), "İİİ Antes Depois");
+
+        // Grande volume de <script> não fechados deve executar em tempo linear.
+        let mut grande = String::with_capacity(40_000);
+        for _ in 0..4_000 {
+            grande.push_str("<script>x");
+        }
+        let resultado = remove_tagged_blocks(&grande, &["script", "style"]);
+        assert_eq!(resultado.len(), grande.len());
     }
 }

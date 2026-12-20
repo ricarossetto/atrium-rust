@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Compila o aplicativo desktop Tauri 2 do atrium-rust.
-# Uso: desktop/scripts/build-desktop.sh [--with-ui]
+# Uso: desktop/scripts/build-desktop.sh [--with-ui|--skip-ui]
 #   1. Compila e copia atrium-server para desktop/resources/bin/.
-#   2. Opcionalmente gera/sincroniza a UI WASM (crates/atrium-ui/dist -> desktop/ui-dist).
+#   2. Gera/sincroniza a UI WASM por padrão (crates/atrium-ui/dist -> desktop/ui-dist),
+#      garantindo que bundle.resources ("../ui-dist": "ui-dist") esteja pronto.
 #   3. Compila o crate desktop/src-tauri (cargo build --release --locked).
 #
 # desktop/www permanece em frontendDist como tela local de abertura/erro; o
@@ -15,12 +16,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DESKTOP_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 ROOT_DIR="$(cd "${DESKTOP_DIR}/.." && pwd)"
 
-WITH_UI=0
+WITH_UI=1
 for arg in "$@"; do
   case "${arg}" in
     --with-ui) WITH_UI=1 ;;
+    --skip-ui) WITH_UI=0 ;;
     *)
-      echo "ERRO: argumento desconhecido: ${arg}. Uso: $0 [--with-ui]" >&2
+      echo "ERRO: argumento desconhecido: ${arg}. Uso: $0 [--with-ui|--skip-ui]" >&2
       exit 2
       ;;
   esac
@@ -44,6 +46,10 @@ fi
 bash "${SCRIPT_DIR}/build-server.sh"
 if [[ "${WITH_UI}" -eq 1 ]]; then
   bash "${SCRIPT_DIR}/build-ui.sh"
+  if [[ ! -f "${DESKTOP_DIR}/ui-dist/index.html" ]]; then
+    echo "ERRO: ${DESKTOP_DIR}/ui-dist/index.html ausente após build-ui.sh; o empacotamento release exige ui-dist." >&2
+    exit 1
+  fi
 fi
 
 echo "== cargo build --release --locked (desktop/src-tauri) =="

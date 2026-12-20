@@ -41,6 +41,8 @@
 //! Falha de rede, 401, 403, 404, 409, 429 e 5xx nunca viram sucesso. Nenhum
 //! segredo de formulário é impresso em `Debug` ou em mensagem de erro.
 
+use std::collections::HashSet;
+
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -1562,6 +1564,74 @@ where
     })
 }
 
+fn nivel_sigilo_is_positive(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v > 0.0),
+        Some(Value::String(s)) => s.trim().parse::<f64>().is_ok_and(|v| v > 0.0),
+        _ => false,
+    }
+}
+
+fn domicilio_meta_is_secret(value: Option<&Value>) -> bool {
+    let Some(meta) = value.and_then(Value::as_object) else {
+        return false;
+    };
+    if meta
+        .get("segredoJustica")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    nivel_sigilo_is_positive(meta.get("nivelSigilo"))
+}
+
+fn normalize_process_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() >= 10 {
+        Some(digits)
+    } else {
+        Some(trimmed.to_ascii_lowercase())
+    }
+}
+
+/// Sinalizadores oficiais de segredo de justiça em paridade com
+/// `atrium_core::privacy::extra_is_secret`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SecrecyFlagsDto {
+    #[serde(default, deserialize_with = "de_bool")]
+    pub segredo_justica: bool,
+    #[serde(default, deserialize_with = "de_bool")]
+    pub secret_justice: bool,
+    #[serde(default, deserialize_with = "de_bool")]
+    pub secret: bool,
+    #[serde(default, deserialize_with = "de_bool")]
+    pub segredo: bool,
+    #[serde(default, deserialize_with = "de_bool")]
+    pub is_secret: bool,
+    #[serde(default)]
+    pub nivel_sigilo: Option<Value>,
+    #[serde(default)]
+    pub domicilio_meta: Option<Value>,
+}
+
+impl SecrecyFlagsDto {
+    pub fn is_secret(&self) -> bool {
+        self.segredo_justica
+            || self.secret_justice
+            || self.secret
+            || self.segredo
+            || self.is_secret
+            || nivel_sigilo_is_positive(self.nivel_sigilo.as_ref())
+            || domicilio_meta_is_secret(self.domicilio_meta.as_ref())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // DTOs do estado (schema 12, tolerantes a campos ausentes/legados)
 // ---------------------------------------------------------------------------
@@ -1605,6 +1675,8 @@ pub struct ProcessDto {
     pub secrecy: bool,
     #[serde(default, deserialize_with = "de_bool")]
     pub restricted: bool,
+    #[serde(flatten)]
+    pub secrecy_flags: SecrecyFlagsDto,
     #[serde(
         default,
         alias = "areaJuridica",
@@ -1690,7 +1762,7 @@ impl ProcessDto {
             court: self.court.trim().to_string(),
             client: self.client.trim().to_string(),
             opposing: self.opposing.trim().to_string(),
-            secrecy: self.secrecy || self.restricted,
+            secrecy: self.secrecy || self.restricted || self.secrecy_flags.is_secret(),
             area: self.area.trim().to_string(),
             last_movement,
             movements,
@@ -1720,6 +1792,8 @@ pub struct PublicationDto {
         deserialize_with = "de_string"
     )]
     pub process: String,
+    #[serde(default, alias = "process_id", deserialize_with = "de_string")]
+    pub process_id: String,
     #[serde(default, alias = "clientName", deserialize_with = "de_string")]
     pub client: String,
     #[serde(
@@ -1764,6 +1838,8 @@ pub struct PublicationDto {
     pub restricted: bool,
     #[serde(default, deserialize_with = "de_bool")]
     pub secrecy: bool,
+    #[serde(flatten)]
+    pub secrecy_flags: SecrecyFlagsDto,
     #[serde(default, deserialize_with = "de_opt_string")]
     pub deadline: Option<String>,
     #[serde(default, deserialize_with = "de_opt_string")]
@@ -1826,7 +1902,7 @@ impl PublicationDto {
                 self.private_owner_user_id.as_deref().unwrap_or(""),
                 self.owner_user_id.as_deref().unwrap_or(""),
             ]),
-            secrecy: self.secrecy || self.restricted,
+            secrecy: self.secrecy || self.restricted || self.secrecy_flags.is_secret(),
             deadline: self.deadline.clone(),
             fatal_deadline: self.fatal_deadline.clone(),
         }
@@ -1861,14 +1937,27 @@ pub struct TaskDto {
     pub fatal_deadline: Option<String>,
     #[serde(default, deserialize_with = "de_string")]
     pub client: String,
-    #[serde(default, deserialize_with = "de_string")]
+    #[serde(
+        default,
+        alias = "processNumber",
+        alias = "numeroProcesso",
+        deserialize_with = "de_string"
+    )]
     pub process: String,
+    #[serde(default, alias = "process_id", deserialize_with = "de_string")]
+    pub process_id: String,
     #[serde(default, deserialize_with = "de_bool")]
     pub fatal: bool,
     #[serde(default, deserialize_with = "de_bool")]
     pub active: bool,
     #[serde(default, deserialize_with = "de_opt_string")]
     pub scope: Option<String>,
+    #[serde(default, deserialize_with = "de_bool")]
+    pub secrecy: bool,
+    #[serde(default, deserialize_with = "de_bool")]
+    pub restricted: bool,
+    #[serde(flatten)]
+    pub secrecy_flags: SecrecyFlagsDto,
 }
 
 impl TaskDto {
@@ -1906,6 +1995,7 @@ impl TaskDto {
             priority: Priority::from_senda(&self.priority),
             status: TaskStatus::from_senda(&self.status),
             fatal,
+            secrecy: self.secrecy || self.restricted || self.secrecy_flags.is_secret(),
         }
     }
 }
@@ -1946,7 +2036,11 @@ impl AgendaDto {
         };
         let date = date_only(&self.date);
         let date = if date.is_empty() {
-            self.date.trim().to_string()
+            self.date
+                .trim()
+                .chars()
+                .filter(|ch| !ch.is_control())
+                .collect()
         } else {
             date
         };
@@ -2154,29 +2248,68 @@ pub struct StateDto {
 impl StateDto {
     /// Normaliza as coleções em view models das telas.
     pub fn to_view_data(&self) -> DemoData {
-        let publications = if self.intimations.is_empty() {
+        let publications_dto = if self.intimations.is_empty() {
             &self.publications
         } else {
             &self.intimations
         };
+        let processes: Vec<Process> = self
+            .processes
+            .iter()
+            .enumerate()
+            .map(|(index, item)| item.to_view(index))
+            .collect();
+        let mut secret_process_ids = HashSet::new();
+        let mut secret_process_numbers = HashSet::new();
+        for proc_view in &processes {
+            if proc_view.secrecy {
+                if !proc_view.id.trim().is_empty() {
+                    secret_process_ids.insert(proc_view.id.trim().to_string());
+                }
+                if let Some(key) = normalize_process_key(&proc_view.number) {
+                    secret_process_numbers.insert(key);
+                }
+            }
+        }
+        let publications = publications_dto
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let mut view = item.to_view(index);
+                if !view.secrecy {
+                    let by_id = !item.process_id.trim().is_empty()
+                        && secret_process_ids.contains(item.process_id.trim());
+                    let by_number = normalize_process_key(&item.process)
+                        .is_some_and(|key| secret_process_numbers.contains(&key));
+                    if by_id || by_number {
+                        view.secrecy = true;
+                    }
+                }
+                view
+            })
+            .collect();
+        let tasks = self
+            .tasks
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let mut view = item.to_view(index);
+                if !view.secrecy {
+                    let by_id = !item.process_id.trim().is_empty()
+                        && secret_process_ids.contains(item.process_id.trim());
+                    let by_number = normalize_process_key(&item.process)
+                        .is_some_and(|key| secret_process_numbers.contains(&key));
+                    if by_id || by_number {
+                        view.secrecy = true;
+                    }
+                }
+                view
+            })
+            .collect();
         DemoData {
-            processes: self
-                .processes
-                .iter()
-                .enumerate()
-                .map(|(index, item)| item.to_view(index))
-                .collect(),
-            publications: publications
-                .iter()
-                .enumerate()
-                .map(|(index, item)| item.to_view(index))
-                .collect(),
-            tasks: self
-                .tasks
-                .iter()
-                .enumerate()
-                .map(|(index, item)| item.to_view(index))
-                .collect(),
+            processes,
+            publications,
+            tasks,
             agenda: self
                 .agenda
                 .iter()
@@ -7631,6 +7764,7 @@ mod tests {
                 priority: Priority::High,
                 status: TaskStatus::Pending,
                 fatal: true,
+                secrecy: false,
             }
         ));
         assert_eq!(raw["settings"]["officeName"], "Escritório Sintético");
@@ -7964,5 +8098,50 @@ mod tests {
         )
         .expect("regular user");
         assert!(!regular_user.is_admin());
+    }
+
+    #[test]
+    fn b2_secrecy_flags_paridade_com_extra_is_secret() {
+        let cases = [
+            serde_json::json!({"secrecy": true}),
+            serde_json::json!({"restricted": true}),
+            serde_json::json!({"segredoJustica": true}),
+            serde_json::json!({"secretJustice": true}),
+            serde_json::json!({"secret": true}),
+            serde_json::json!({"segredo": true}),
+            serde_json::json!({"isSecret": true}),
+            serde_json::json!({"nivelSigilo": 1}),
+            serde_json::json!({"nivelSigilo": "2"}),
+            serde_json::json!({"domicilioMeta": {"segredoJustica": true}}),
+            serde_json::json!({"domicilioMeta": {"nivelSigilo": 3}}),
+            serde_json::json!({"domicilioMeta": {"nivelSigilo": "4"}}),
+        ];
+        for (idx, payload) in cases.iter().enumerate() {
+            let p: ProcessDto = serde_json::from_value(payload.clone()).expect("ProcessDto");
+            assert!(
+                p.to_view(idx).secrecy,
+                "ProcessDto caso {idx} deve ser sigiloso"
+            );
+            let pub_dto: PublicationDto =
+                serde_json::from_value(payload.clone()).expect("PublicationDto");
+            assert!(
+                pub_dto.to_view(idx).secrecy,
+                "PublicationDto caso {idx} deve ser sigiloso"
+            );
+            let t: TaskDto = serde_json::from_value(payload.clone()).expect("TaskDto");
+            assert!(
+                t.to_view(idx).secrecy,
+                "TaskDto caso {idx} deve ser sigiloso"
+            );
+        }
+
+        // Valores neutros / zero não ativam sigilo.
+        let non_secret = serde_json::json!({
+            "segredoJustica": false,
+            "nivelSigilo": 0,
+            "domicilioMeta": {"segredoJustica": false, "nivelSigilo": "0"}
+        });
+        let p: ProcessDto = serde_json::from_value(non_secret).expect("ProcessDto");
+        assert!(!p.to_view(0).secrecy);
     }
 }

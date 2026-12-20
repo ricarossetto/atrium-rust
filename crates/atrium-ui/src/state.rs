@@ -2129,7 +2129,8 @@ impl App {
             .tasks
             .iter()
             .filter(|item| {
-                matches_query(&item.title, &query) || matches_query(&item.client, &query)
+                let displayed_client = item.display_client();
+                matches_query(&item.title, &query) || matches_query(&displayed_client, &query)
             })
             .collect();
         tasks.sort_by(|a, b| {
@@ -3645,6 +3646,7 @@ fn build_task_from_draft(id: String, draft: &TaskDraft) -> Result<Task, &'static
         priority: draft.priority,
         status: TaskStatus::Pending,
         fatal: draft.fatal,
+        secrecy: false,
     })
 }
 

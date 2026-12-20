@@ -1568,6 +1568,97 @@ fn b1_sidecar_ignora_proxy_de_ambiente_sem_vazar_token() {
 }
 
 #[test]
+#[ignore = "executado em subprocesso isolado por i1_concrete_http_client_ignora_proxy_de_ambiente"]
+fn i1_concrete_http_proxy_helper_subprocess() {
+    use atrium_judicial::http::{ConcreteHttpClient, ConcreteHttpConfig, HttpClient, HttpRequest};
+
+    let target_origin = std::env::var("ATRIUM_TEST_TARGET_ORIGIN").unwrap();
+    let mut cfg = ConcreteHttpConfig::default()
+        .with_allowlist(["127.0.0.1"])
+        .with_max_retries_zero();
+    cfg.allow_insecure_loopback = true;
+    let client = ConcreteHttpClient::try_new(cfg).unwrap();
+    let req = HttpRequest::get(format!("{target_origin}/ok"))
+        .with_header("Authorization", "Bearer tok-i1-never-leak-to-proxy");
+    let resp = client.execute(&req).unwrap();
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body, "direct-ok");
+}
+
+#[test]
+fn i1_concrete_http_client_ignora_proxy_de_ambiente() {
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_bg = proxy_hits.clone();
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy armadilha");
+    proxy_listener.set_nonblocking(true).unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let stop_proxy = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop_proxy.clone();
+    let proxy_thread = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match proxy_listener.accept() {
+                Ok((mut stream, _)) => {
+                    proxy_bg.fetch_add(1, Ordering::SeqCst);
+                    let _ =
+                        stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n");
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let target_bg = target_hits.clone();
+    let target = LocalHttpServer::start_v4(move |_req| {
+        target_bg.fetch_add(1, Ordering::SeqCst);
+        SyntheticResponse {
+            status: 200,
+            reason: "OK",
+            headers: vec![("Content-Type".to_string(), "text/plain".to_string())],
+            body: "direct-ok".to_string(),
+        }
+    });
+
+    let exe = std::env::current_exe().unwrap();
+    let proxy_url = format!("http://{proxy_addr}");
+    let status = std::process::Command::new(exe)
+        .args([
+            "--ignored",
+            "--exact",
+            "i1_concrete_http_proxy_helper_subprocess",
+        ])
+        .env("HTTP_PROXY", &proxy_url)
+        .env("HTTPS_PROXY", &proxy_url)
+        .env("ALL_PROXY", &proxy_url)
+        .env("http_proxy", &proxy_url)
+        .env("https_proxy", &proxy_url)
+        .env("all_proxy", &proxy_url)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .env("ATRIUM_TEST_TARGET_ORIGIN", &target.origin)
+        .status()
+        .expect("executar subprocesso proxy ConcreteHttpClient");
+
+    stop_proxy.store(true, Ordering::Relaxed);
+    let _ = TcpStream::connect(proxy_addr);
+    let _ = proxy_thread.join();
+
+    assert!(
+        status.success(),
+        "ConcreteHttpClient deveria ignorar proxy de ambiente e conectar direto ao destino"
+    );
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        0,
+        "proxy de ambiente jamais pode interceptar ConcreteHttpClient"
+    );
+    assert_eq!(target_hits.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn b2_sidecar_bloqueia_bypasses_mutacao_encoding_nfd_nulo_e_caminho_arbitrario() {
     let token = "tok-b2-guard-secret";
     let sidecar_hits = Arc::new(AtomicUsize::new(0));

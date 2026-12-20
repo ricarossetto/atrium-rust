@@ -24,6 +24,7 @@ fn tarefas_vencidas_e_vence_hoje_sempre_primeiro() {
             priority: Priority::High,
             status: TaskStatus::Done,
             fatal: false,
+            secrecy: false,
         },
         Task {
             id: "t-future".to_string(),
@@ -33,6 +34,7 @@ fn tarefas_vencidas_e_vence_hoje_sempre_primeiro() {
             priority: Priority::High,
             status: TaskStatus::Pending,
             fatal: false,
+            secrecy: false,
         },
         Task {
             id: "t-today".to_string(),
@@ -42,6 +44,7 @@ fn tarefas_vencidas_e_vence_hoje_sempre_primeiro() {
             priority: Priority::Normal,
             status: TaskStatus::InProgress,
             fatal: true,
+            secrecy: false,
         },
         Task {
             id: "t-overdue".to_string(),
@@ -51,6 +54,7 @@ fn tarefas_vencidas_e_vence_hoje_sempre_primeiro() {
             priority: Priority::Low,
             status: TaskStatus::Review,
             fatal: false,
+            secrecy: false,
         },
     ];
 
