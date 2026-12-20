@@ -387,7 +387,10 @@ fn corpo_busca_datajud(
     corpo
 }
 
-fn validar_api_base_datajud(api_base: &str) -> Result<String, JudicialError> {
+fn validar_api_base_datajud(
+    api_base: &str,
+    allow_loopback_http: bool,
+) -> Result<String, JudicialError> {
     let bruto = api_base.trim().trim_end_matches('/');
     if bruto.is_empty() {
         return Err(JudicialError::EndpointNotAllowed);
@@ -400,9 +403,10 @@ fn validar_api_base_datajud(api_base: &str) -> Result<String, JudicialError> {
     {
         return Err(JudicialError::EndpointNotAllowed);
     }
+    let oficial_https = partes.is_https() && partes.host.eq_ignore_ascii_case(DATAJUD_API_HOST);
     let loopback =
         partes.scheme.eq_ignore_ascii_case("http") && partes.host.eq_ignore_ascii_case("127.0.0.1");
-    if !partes.is_https() && !loopback {
+    if !oficial_https && !(allow_loopback_http && loopback) {
         return Err(JudicialError::EndpointNotAllowed);
     }
     Ok(bruto.to_string())
@@ -416,7 +420,15 @@ pub fn build_datajud_search_request(
     numbers: &[String],
     api_key: &str,
 ) -> Result<HttpRequest, JudicialError> {
-    build_datajud_search_request_paged_at(DATAJUD_API_BASE, alias, numbers, api_key, None, None)
+    build_datajud_search_request_paged_internal(
+        DATAJUD_API_BASE,
+        false,
+        alias,
+        numbers,
+        api_key,
+        None,
+        None,
+    )
 }
 
 /// Igual a [`build_datajud_search_request`], aceitando `size`/`from` dentro dos
@@ -429,7 +441,15 @@ pub fn build_datajud_search_request_paged(
     size: Option<usize>,
     from: Option<usize>,
 ) -> Result<HttpRequest, JudicialError> {
-    build_datajud_search_request_paged_at(DATAJUD_API_BASE, alias, numbers, api_key, size, from)
+    build_datajud_search_request_paged_internal(
+        DATAJUD_API_BASE,
+        false,
+        alias,
+        numbers,
+        api_key,
+        size,
+        from,
+    )
 }
 
 /// Variante com base explícita (produção usa `DATAJUD_API_BASE`; testes
@@ -443,7 +463,19 @@ pub fn build_datajud_search_request_paged_at(
     size: Option<usize>,
     from: Option<usize>,
 ) -> Result<HttpRequest, JudicialError> {
-    let base = validar_api_base_datajud(api_base)?;
+    build_datajud_search_request_paged_internal(api_base, true, alias, numbers, api_key, size, from)
+}
+
+fn build_datajud_search_request_paged_internal(
+    api_base: &str,
+    allow_loopback_http: bool,
+    alias: &str,
+    numbers: &[String],
+    api_key: &str,
+    size: Option<usize>,
+    from: Option<usize>,
+) -> Result<HttpRequest, JudicialError> {
+    let base = validar_api_base_datajud(api_base, allow_loopback_http)?;
     let alias_normalizado = normalize_datajud_alias(alias);
     if alias_normalizado.is_empty() {
         return Err(JudicialError::UnknownSource);
@@ -1652,7 +1684,18 @@ pub fn search_datajud_processes(
     api_key: &str,
     options: &DataJudSearchOptions,
 ) -> Result<DataJudSearchOutcome, DataJudFlowError> {
-    search_datajud_processes_at(client, DATAJUD_API_BASE, alias, numbers, api_key, options)
+    let mut ignored = false;
+    search_datajud_processes_with_deadline(
+        client,
+        DATAJUD_API_BASE,
+        false,
+        alias,
+        numbers,
+        api_key,
+        options,
+        None,
+        &mut ignored,
+    )
 }
 
 /// Variante com base explícita (`DATAJUD_API_BASE` em produção; servidor
@@ -1669,6 +1712,7 @@ pub fn search_datajud_processes_at(
     search_datajud_processes_with_deadline(
         client,
         api_base,
+        true,
         alias,
         numbers,
         api_key,
@@ -1682,6 +1726,7 @@ pub fn search_datajud_processes_at(
 fn search_datajud_processes_with_deadline(
     client: &dyn HttpClient,
     api_base: &str,
+    allow_loopback_http: bool,
     alias: &str,
     numbers: &[String],
     api_key: &str,
@@ -1704,8 +1749,9 @@ fn search_datajud_processes_with_deadline(
             &segredos,
         ));
     }
-    let request = build_datajud_search_request_paged_at(
+    let request = build_datajud_search_request_paged_internal(
         api_base,
+        allow_loopback_http,
         alias,
         numbers,
         &chave,
@@ -2215,6 +2261,7 @@ fn run_datajud_batch_collection_internal(
         let mut attempt_result = search_datajud_processes_with_deadline(
             client,
             api_base,
+            allow_loopback_http_for_tests,
             &alias,
             &lote,
             current_key.as_str(),
@@ -2245,6 +2292,7 @@ fn run_datajud_batch_collection_internal(
                     attempt_result = search_datajud_processes_with_deadline(
                         client,
                         api_base,
+                        allow_loopback_http_for_tests,
                         &alias,
                         &lote,
                         current_key.as_str(),
@@ -2808,5 +2856,41 @@ mod test {
         let resultado = parse_datajud_search_response(&payload_restrito_antigo, None).unwrap();
         assert_eq!(resultado.hits.len(), 1, "o mais recente público prevalece");
         assert_eq!(resultado.restricted, 0);
+    }
+
+    #[test]
+    fn i2_validar_api_base_datajud_exige_host_oficial_e_respeita_flag_loopback() {
+        assert!(validar_api_base_datajud(DATAJUD_API_BASE, false).is_ok());
+        assert!(validar_api_base_datajud(DATAJUD_API_BASE, true).is_ok());
+
+        // Host arbitrário HTTPS deve ser rejeitado mesmo com allow_loopback_http = true.
+        assert!(matches!(
+            validar_api_base_datajud("https://evil.example.com/api_publica_tjrs/_search", false),
+            Err(JudicialError::EndpointNotAllowed)
+        ));
+        assert!(matches!(
+            validar_api_base_datajud("https://evil.example.com/api_publica_tjrs/_search", true),
+            Err(JudicialError::EndpointNotAllowed)
+        ));
+
+        // Loopback HTTP deve ser rejeitado quando allow_loopback_http = false e aceito quando true.
+        assert!(matches!(
+            validar_api_base_datajud("http://127.0.0.1:8080", false),
+            Err(JudicialError::EndpointNotAllowed)
+        ));
+        assert!(validar_api_base_datajud("http://127.0.0.1:8080", true).is_ok());
+
+        // build_datajud_search_request_paged_at também rejeita host arbitrário.
+        assert!(matches!(
+            build_datajud_search_request_paged_at(
+                "https://evil.example.com",
+                "tjrs",
+                &["00012341820248210001".to_string()],
+                "chave-teste-1234567890",
+                None,
+                None,
+            ),
+            Err(JudicialError::EndpointNotAllowed)
+        ));
     }
 }

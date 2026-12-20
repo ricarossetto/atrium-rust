@@ -2129,7 +2129,8 @@ impl App {
             .tasks
             .iter()
             .filter(|item| {
-                matches_query(&item.title, &query) || matches_query(&item.client, &query)
+                let displayed_client = item.display_client();
+                matches_query(&item.title, &query) || matches_query(&displayed_client, &query)
             })
             .collect();
         tasks.sort_by(|a, b| {
@@ -2167,8 +2168,10 @@ impl App {
             .agenda
             .iter()
             .filter(|item| {
-                matches_query(&item.title, &query)
-                    || matches_query(&item.detail, &query)
+                let displayed_title = item.display_title();
+                let displayed_detail = item.display_detail();
+                matches_query(&displayed_title, &query)
+                    || matches_query(&displayed_detail, &query)
                     || matches_query(&item.kind, &query)
             })
             .collect()
@@ -2191,9 +2194,12 @@ impl App {
             .iter()
             .filter(|item| self.contact_role.is_none_or(|role| item.role == role))
             .filter(|item| {
-                matches_query(&item.name, &query)
-                    || matches_query(&item.email, &query)
-                    || matches_query(&item.phone, &query)
+                let displayed_name = item.display_name();
+                let displayed_email = item.display_email();
+                let displayed_phone = item.display_phone();
+                matches_query(&displayed_name, &query)
+                    || matches_query(&displayed_email, &query)
+                    || matches_query(&displayed_phone, &query)
             })
             .collect()
     }
@@ -3645,6 +3651,7 @@ fn build_task_from_draft(id: String, draft: &TaskDraft) -> Result<Task, &'static
         priority: draft.priority,
         status: TaskStatus::Pending,
         fatal: draft.fatal,
+        secrecy: false,
     })
 }
 

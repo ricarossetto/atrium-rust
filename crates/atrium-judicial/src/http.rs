@@ -712,39 +712,58 @@ pub fn parse_url(entrada: &str) -> Option<UrlParts> {
     })
 }
 
-/// Resolve `relativa` contra `base` (suficiente para ações de formulário e
-/// links relativos de portais), normalizando segmentos `.` e `..`.
+fn has_url_scheme(value: &str) -> bool {
+    let Some((scheme, _)) = value.split_once("://") else {
+        return false;
+    };
+    let mut chars = scheme.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// Resolve `relativa` contra `base` conforme RFC 3986 §5.2.2 (suficiente para
+/// ações de formulário e links relativos de portais), removendo `#fragment` e
+/// normalizando segmentos `.` e `..`.
 pub fn resolve_url(base: &str, relativa: &str) -> Option<String> {
-    if relativa.contains("://") {
-        return parse_url(relativa).map(|url| url.to_url_string());
+    if has_url_scheme(relativa) {
+        let sem_fragmento = relativa
+            .split_once('#')
+            .map_or(relativa, |(antes, _)| antes);
+        return parse_url(sem_fragmento).map(|url| url.to_url_string());
     }
     let base = parse_url(base)?;
-    if relativa.starts_with("//") {
-        let composta = format!("{}:{}", base.scheme, relativa);
+    let sem_fragmento = relativa
+        .split_once('#')
+        .map_or(relativa, |(antes, _)| antes);
+    if sem_fragmento.starts_with("//") {
+        let composta = format!("{}:{}", base.scheme, sem_fragmento);
         return parse_url(&composta).map(|url| url.to_url_string());
     }
-    if relativa.starts_with('?') {
-        let origem = base.origin();
-        let mut caminho = base.path.clone();
-        caminho.push_str(relativa);
-        let composta = format!("{origem}{caminho}");
-        return parse_url(&composta).map(|url| url.to_url_string());
-    }
-    let (path_rel, query_rel) = match relativa.split_once('?') {
-        Some((p, q)) => (p.to_string(), Some(q.to_string())),
-        None => (relativa.to_string(), None),
+    let (path_rel, query_rel) = match sem_fragmento.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (sem_fragmento, None),
     };
-    let caminho = if path_rel.starts_with('/') {
-        normalizar_caminho(&path_rel)
+    let (caminho, query) = if path_rel.is_empty() {
+        (
+            base.path.clone(),
+            query_rel.map(str::to_string).or_else(|| base.query.clone()),
+        )
     } else {
-        let diretorio = match base.path.rfind('/') {
-            Some(indice) => &base.path[..=indice],
-            None => "/",
+        let caminho = if path_rel.starts_with('/') {
+            normalizar_caminho(path_rel)
+        } else {
+            let diretorio = match base.path.rfind('/') {
+                Some(indice) => &base.path[..=indice],
+                None => "/",
+            };
+            normalizar_caminho(&format!("{diretorio}{path_rel}"))
         };
-        normalizar_caminho(&format!("{diretorio}{path_rel}"))
+        (caminho, query_rel.map(str::to_string))
     };
     let origem = base.origin();
-    let query = query_rel.or_else(|| base.query.clone());
     let mut composta = format!("{origem}{caminho}");
     if let Some(q) = query {
         composta.push('?');
@@ -1590,6 +1609,7 @@ fn build_agent(config: &ConcreteHttpConfig) -> Result<ureq::Agent, TransportErro
     let tls = tls_builder.build();
     let agente_cfg = ureq::config::Config::builder()
         .tls_config(tls)
+        .proxy(None)
         .max_redirects(0)
         .http_status_as_error(false)
         .user_agent(config.user_agent.clone())
@@ -2402,5 +2422,58 @@ mod test {
                 "allows_mtls_origin deveria rejeitar {bad}"
             );
         }
+    }
+
+    #[test]
+    fn i4_resolve_url_segue_rfc3986_sem_vazar_base_query_nem_corromper_fragmento() {
+        let base = "https://host.jus.br/dir/login?code=SECRET&state=XYZ";
+        // Caminho relativo absoluto descarta base.query.
+        assert_eq!(
+            resolve_url(base, "/painel").as_deref(),
+            Some("https://host.jus.br/painel")
+        );
+        // Caminho relativo sem barra descarta base.query.
+        assert_eq!(
+            resolve_url(base, "painel").as_deref(),
+            Some("https://host.jus.br/dir/painel")
+        );
+        // Query-only substitui base.query e preserva base.path.
+        assert_eq!(
+            resolve_url(base, "?a=1").as_deref(),
+            Some("https://host.jus.br/dir/login?a=1")
+        );
+        // Referência vazia herda base.path e base.query.
+        assert_eq!(
+            resolve_url(base, "").as_deref(),
+            Some("https://host.jus.br/dir/login?code=SECRET&state=XYZ")
+        );
+        // Fragmento puro herda base.path e base.query (sem o fragmento).
+        assert_eq!(
+            resolve_url(base, "#topo").as_deref(),
+            Some("https://host.jus.br/dir/login?code=SECRET&state=XYZ")
+        );
+        // Caminho com fragmento remove fragmento e descarta base.query.
+        assert_eq!(
+            resolve_url(base, "/painel#secao").as_deref(),
+            Some("https://host.jus.br/painel")
+        );
+        // Caminho com query e fragmento mantém apenas a query relativa.
+        assert_eq!(
+            resolve_url(base, "/painel?tab=2#secao").as_deref(),
+            Some("https://host.jus.br/painel?tab=2")
+        );
+        // Relativa contendo "://" na query ou no fragmento continua relativa (OBS-1).
+        assert_eq!(
+            resolve_url(base, "/login?next=https://host.jus.br/painel").as_deref(),
+            Some("https://host.jus.br/login?next=https://host.jus.br/painel")
+        );
+        assert_eq!(
+            resolve_url(
+                base,
+                "?next=https://host.jus.br/painel#https://outro.jus.br"
+            )
+            .as_deref(),
+            Some("https://host.jus.br/dir/login?next=https://host.jus.br/painel")
+        );
     }
 }

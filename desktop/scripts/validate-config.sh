@@ -36,11 +36,19 @@ for icon in icons:
     path = (src_tauri / icon).resolve()
     assert path.is_file(), f"ícone ausente: {icon}"
 
+csp = conf["app"]["security"].get("csp", "")
+for directive in ("object-src 'none'", "base-uri 'self'", "frame-ancestors 'none'"):
+    assert directive in csp, f"CSP deve incluir {directive}"
+
 resources = conf["bundle"].get("resources", {})
 assert resources, "bundle.resources ausente"
 assert "../resources/bin" in resources, "bundle.resources deve mapear ../resources/bin"
+assert resources.get("../ui-dist") == "ui-dist", "bundle.resources deve mapear ../ui-dist -> ui-dist"
 for source in resources:
     path = (src_tauri / source).resolve()
+    if source == "../ui-dist" and not path.exists():
+        print("Info: desktop/ui-dist ainda não gerado (checkout limpo); build-desktop.sh gera via build-ui.sh.")
+        continue
     assert path.exists(), f"recurso ausente: {source}"
 
 assert cap["identifier"] == "default", "capability default ausente"

@@ -717,6 +717,27 @@ async function main() {
       assert(dlHtml.includes("&lt;img"), "Payload hostil esperado escapado como &lt;img não encontrado.");
       assert(dlSha === memJson.sha256, `SHA-256 divergente no download (esperado ${memJson.sha256}, obtido ${dlSha}).`);
 
+      // Cálculo LC 142 (aposentadoria PcD) real via UI -> POST /api/calculations/run.
+      await page.selectOption("#calc-run-kind", "lc142");
+      const payloadLc142 = {
+        sex: "M",
+        birthDate: "1965-01-10",
+        der: "2025-02-10",
+        modality: "tempo",
+        periods: [
+          { start: "1990-01-01", end: "2024-12-31", degree: "leve" },
+        ],
+      };
+      await page.fill("#calc-run-payload", JSON.stringify(payloadLc142));
+      const [runLc142Resp] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/calculations/run"),
+        page.click("#calc-run-submit"),
+      ]);
+      assert(runLc142Resp.ok(), `POST /api/calculations/run (lc142) retornou HTTP ${runLc142Resp.status()}`);
+      const runLc142Json = await runLc142Resp.json();
+      assert(runLc142Json?.ok === true && runLc142Json?.kind === "lc142", "Resposta LC 142 inválida.");
+      await page.waitForSelector("#calc-run-result", { timeout: 10000 });
+
       return {
         cnisLinks: cnisJson.links.length,
         fatorAlfaMasc: runMascJson.result.fatorPrevidenciario.alfa,

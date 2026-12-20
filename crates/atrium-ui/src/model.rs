@@ -329,12 +329,22 @@ pub struct Task {
     pub priority: Priority,
     pub status: TaskStatus,
     pub fatal: bool,
+    pub secrecy: bool,
 }
 
 impl Task {
     /// Verdadeiro quando a tarefa ainda exige atenção (não terminal).
     pub fn is_open(&self) -> bool {
         !matches!(self.status, TaskStatus::Done | TaskStatus::Archived)
+    }
+
+    /// Nome do cliente respeitando o segredo de justiça.
+    pub fn display_client(&self) -> String {
+        if self.secrecy {
+            SECRET_LABEL.to_string()
+        } else {
+            self.client.clone()
+        }
     }
 }
 
@@ -348,6 +358,27 @@ pub struct AgendaEvent {
     pub time: String,
     pub kind: String,
     pub detail: String,
+    pub secrecy: bool,
+}
+
+impl AgendaEvent {
+    /// Título do compromisso respeitando o segredo de justiça.
+    pub fn display_title(&self) -> String {
+        if self.secrecy {
+            SECRET_LABEL.to_string()
+        } else {
+            self.title.clone()
+        }
+    }
+
+    /// Detalhe do compromisso respeitando o segredo de justiça.
+    pub fn display_detail(&self) -> String {
+        if self.secrecy {
+            SECRET_LABEL.to_string()
+        } else {
+            self.detail.clone()
+        }
+    }
 }
 
 /// Papel do contato (mesmas categorias do Senda).
@@ -409,6 +440,45 @@ pub struct Contact {
     pub email: String,
     pub phone: String,
     pub note: String,
+    pub secrecy: bool,
+}
+
+impl Contact {
+    /// Nome do contato respeitando o segredo de justiça.
+    pub fn display_name(&self) -> String {
+        if self.secrecy {
+            SECRET_LABEL.to_string()
+        } else {
+            self.name.clone()
+        }
+    }
+
+    /// E-mail do contato respeitando o segredo de justiça.
+    pub fn display_email(&self) -> String {
+        if self.secrecy {
+            String::new()
+        } else {
+            self.email.clone()
+        }
+    }
+
+    /// Telefone do contato respeitando o segredo de justiça.
+    pub fn display_phone(&self) -> String {
+        if self.secrecy {
+            String::new()
+        } else {
+            self.phone.clone()
+        }
+    }
+
+    /// Observação do contato respeitando o segredo de justiça.
+    pub fn display_note(&self) -> String {
+        if self.secrecy {
+            SECRET_LABEL.to_string()
+        } else {
+            self.note.clone()
+        }
+    }
 }
 
 /// Fonte/integração em modo somente leitura.
@@ -579,7 +649,12 @@ pub fn format_brl(cents: i64) -> String {
 pub fn format_date_br(iso: &str) -> String {
     let date = part_date(iso);
     let parts: Vec<&str> = date.split('-').collect();
-    if parts.len() == 3 && parts.iter().all(|p| !p.is_empty()) {
+    if parts.len() == 3
+        && parts[0].len() == 4
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+    {
         format!("{}/{}/{}", parts[2], parts[1], parts[0])
     } else {
         iso.to_string()
@@ -922,6 +997,7 @@ pub fn demo_data() -> DemoData {
                 priority: Priority::High,
                 status: TaskStatus::Pending,
                 fatal: false,
+                secrecy: false,
             },
             Task {
                 id: "task-2".to_string(),
@@ -931,6 +1007,7 @@ pub fn demo_data() -> DemoData {
                 priority: Priority::Normal,
                 status: TaskStatus::InProgress,
                 fatal: true,
+                secrecy: false,
             },
             Task {
                 id: "task-3".to_string(),
@@ -940,6 +1017,7 @@ pub fn demo_data() -> DemoData {
                 priority: Priority::Normal,
                 status: TaskStatus::Review,
                 fatal: false,
+                secrecy: false,
             },
             Task {
                 id: "task-4".to_string(),
@@ -949,6 +1027,7 @@ pub fn demo_data() -> DemoData {
                 priority: Priority::Low,
                 status: TaskStatus::Done,
                 fatal: false,
+                secrecy: false,
             },
         ],
         agenda: vec![
@@ -959,6 +1038,7 @@ pub fn demo_data() -> DemoData {
                 time: "14:00".to_string(),
                 kind: "Audiência".to_string(),
                 detail: "Comarca de Demonstração.".to_string(),
+                secrecy: false,
             },
             AgendaEvent {
                 id: "ag-2".to_string(),
@@ -967,6 +1047,7 @@ pub fn demo_data() -> DemoData {
                 time: "10:30".to_string(),
                 kind: "Compromisso".to_string(),
                 detail: "Escritório de demonstração.".to_string(),
+                secrecy: false,
             },
         ],
         contacts: vec![
@@ -977,6 +1058,7 @@ pub fn demo_data() -> DemoData {
                 email: "cliente.teste@example.test".to_string(),
                 phone: "(51) 90000-0001".to_string(),
                 note: "Cliente de demonstração.".to_string(),
+                secrecy: false,
             },
             Contact {
                 id: "ct-2".to_string(),
@@ -985,6 +1067,7 @@ pub fn demo_data() -> DemoData {
                 email: "testemunha.teste@example.test".to_string(),
                 phone: "(51) 90000-0002".to_string(),
                 note: "Testemunha de demonstração.".to_string(),
+                secrecy: false,
             },
             Contact {
                 id: "ct-3".to_string(),
@@ -993,6 +1076,7 @@ pub fn demo_data() -> DemoData {
                 email: "perito.teste@example.test".to_string(),
                 phone: "(51) 90000-0003".to_string(),
                 note: "Perito de demonstração.".to_string(),
+                secrecy: false,
             },
             Contact {
                 id: "ct-4".to_string(),
@@ -1001,6 +1085,7 @@ pub fn demo_data() -> DemoData {
                 email: "adverso.teste@example.test".to_string(),
                 phone: "(51) 90000-0004".to_string(),
                 note: "Parte adversa de demonstração.".to_string(),
+                secrecy: false,
             },
             Contact {
                 id: "ct-5".to_string(),
@@ -1009,6 +1094,7 @@ pub fn demo_data() -> DemoData {
                 email: "correspondente.teste@example.test".to_string(),
                 phone: "(51) 90000-0005".to_string(),
                 note: "Correspondente de demonstração em outra comarca.".to_string(),
+                secrecy: false,
             },
         ],
         sources: vec![

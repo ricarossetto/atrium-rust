@@ -5733,9 +5733,34 @@ fn trigger_html_download(html: &str, raw_filename: &str) -> Result<(), String> {
         }
         Err(err) => Some(err),
     };
-    if let Ok(revoke_val) = js_sys::Reflect::get(&url_ns, &JsValue::from_str("revokeObjectURL")) {
-        if let Some(revoke_fn) = revoke_val.dyn_ref::<js_sys::Function>() {
-            let _ = revoke_fn.call1(&url_ns, &object_url_val);
+    if anchor_err.is_some() {
+        if let Ok(revoke_val) = js_sys::Reflect::get(&url_ns, &JsValue::from_str("revokeObjectURL"))
+        {
+            if let Some(revoke_fn) = revoke_val.dyn_ref::<js_sys::Function>() {
+                let _ = revoke_fn.call1(&url_ns, &object_url_val);
+            }
+        }
+    } else {
+        let revoke_cb = Closure::once_into_js(move || {
+            if let Ok(revoke_val) =
+                js_sys::Reflect::get(&url_ns, &JsValue::from_str("revokeObjectURL"))
+            {
+                if let Some(revoke_fn) = revoke_val.dyn_ref::<js_sys::Function>() {
+                    let _ = revoke_fn.call1(&url_ns, &object_url_val);
+                }
+            }
+        });
+        let scheduled = revoke_cb
+            .dyn_ref::<js_sys::Function>()
+            .and_then(|cb| {
+                win.set_timeout_with_callback_and_timeout_and_arguments_0(cb, 1_000)
+                    .ok()
+            })
+            .is_some();
+        if !scheduled {
+            if let Some(cb) = revoke_cb.dyn_ref::<js_sys::Function>() {
+                let _ = cb.call0(&JsValue::NULL);
+            }
         }
     }
     match anchor_err {

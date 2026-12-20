@@ -53,7 +53,7 @@ assert_output_contains() {
 
 # 1. Sintaxe dos scripts shell e compilação do script Python.
 assert_exit 0 "bash -n dos scripts shell" \
-  bash -n scripts/ci.sh scripts/check-hygiene.sh scripts/run-colab-rust-ci.sh scripts/test-ci-scripts.sh
+  bash -n scripts/ci.sh scripts/check-hygiene.sh scripts/run-colab-rust-ci.sh scripts/test-ci-scripts.sh scripts/start-test-env.sh scripts/run-e2e-browser.sh desktop/scripts/build-desktop.sh
 PYTHONPYCACHEPREFIX="$TMP_DIR/pycache" python3 -m py_compile scripts/colab-rust-ci.py
 pass "py_compile de scripts/colab-rust-ci.py"
 
@@ -602,6 +602,41 @@ run_hygiene_fail_case "diretório node_modules versionado" \
 run_hygiene_ok_case "ícone grande justificado" \
   "mkdir -p desktop/src-tauri/icons && python3 -c 'from pathlib import Path; Path(\"desktop/src-tauri/icons/icone.png\").write_bytes(b\"0\" * (5 * 1024 * 1024 + 1))'" \
   "git rm -q -f desktop/src-tauri/icons/icone.png; rmdir desktop/src-tauri/icons desktop/src-tauri desktop 2>/dev/null || true"
+
+# 8. desktop/scripts/build-desktop.sh --skip-ui exige ui-dist/index.html antes de compilar servidor.
+FAKE_DESKTOP_ROOT="$TMP_DIR/fake-desktop"
+mkdir -p "$FAKE_DESKTOP_ROOT/desktop/scripts"
+cp desktop/scripts/build-desktop.sh "$FAKE_DESKTOP_ROOT/desktop/scripts/build-desktop.sh"
+FAKE_BUILD_SERVER_LOG="$TMP_DIR/build-server-called.log"
+cat >"$FAKE_DESKTOP_ROOT/desktop/scripts/build-server.sh" <<EOF
+#!/usr/bin/env bash
+echo "CHAMADO" >>"$FAKE_BUILD_SERVER_LOG"
+exit 99
+EOF
+chmod +x "$FAKE_DESKTOP_ROOT/desktop/scripts/build-server.sh"
+
+rm -f "$FAKE_BUILD_SERVER_LOG"
+assert_exit 1 "build-desktop.sh --skip-ui falha sem ui-dist/index.html" \
+  bash "$FAKE_DESKTOP_ROOT/desktop/scripts/build-desktop.sh" --skip-ui
+assert_output_contains "$TMP_DIR/err" "ui-dist/index.html ausente com --skip-ui" \
+  "build-desktop.sh --skip-ui orienta sobre ui-dist/index.html"
+assert_output_contains "$TMP_DIR/err" "desktop/scripts/build-ui.sh" \
+  "build-desktop.sh --skip-ui orienta a executar build-ui.sh"
+if [[ ! -e "$FAKE_BUILD_SERVER_LOG" ]]; then
+  pass "build-desktop.sh --skip-ui não dispara build-server.sh sem ui-dist"
+else
+  fail_test "build-desktop.sh --skip-ui disparou build-server.sh indevidamente"
+fi
+
+mkdir -p "$FAKE_DESKTOP_ROOT/desktop/ui-dist"
+rm -f "$FAKE_BUILD_SERVER_LOG"
+assert_exit 1 "build-desktop.sh --skip-ui falha com diretório ui-dist vazio" \
+  bash "$FAKE_DESKTOP_ROOT/desktop/scripts/build-desktop.sh" --skip-ui
+if [[ ! -e "$FAKE_BUILD_SERVER_LOG" ]]; then
+  pass "build-desktop.sh --skip-ui não dispara build-server.sh com ui-dist vazio"
+else
+  fail_test "build-desktop.sh --skip-ui disparou build-server.sh com ui-dist vazio"
+fi
 
 echo
 if (( FAILED > 0 )); then

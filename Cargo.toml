@@ -22,5 +22,8 @@ codegen-units = 1
 strip = true
 opt-level = "s"
 
+[profile.release.package.atrium-ui]
+strip = "none"
+
 [profile.dev]
 debug = 1
