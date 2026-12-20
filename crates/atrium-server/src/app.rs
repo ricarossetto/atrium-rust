@@ -63,6 +63,7 @@ use crate::static_files::{
 };
 use crate::storage_adapter::StorageStateRepository;
 use crate::timefmt::format_iso8601_utc;
+use crate::updater_http::UpdateManager;
 use crate::validator::CoreStateValidator;
 
 /// Versão do contrato interno da API, a mesma do Senda (`lib/api/api-contract.mjs`).
@@ -153,6 +154,7 @@ pub(crate) struct AppInner {
     pub(crate) clock: Arc<dyn Clock>,
     vault: Option<Arc<JudicialVaultService>>,
     pub(crate) collector_runtime: Arc<CollectorRuntime>,
+    pub(crate) updater: Arc<UpdateManager>,
     static_cache: Arc<StaticFileCache>,
     claim_lock: std::sync::Mutex<()>,
     started_at: Instant,
@@ -181,6 +183,14 @@ impl AppState {
 /// falha de schema futuro/recuperação é refletida em `/api/health` e
 /// `/api/state`, não impede o servidor de subir.
 pub fn build_router(config: ServerConfig) -> Result<Router, BuildError> {
+    let updater = Arc::new(UpdateManager::from_config(&config));
+    build_router_with_updater(config, updater)
+}
+
+fn build_router_with_updater(
+    config: ServerConfig,
+    updater: Arc<UpdateManager>,
+) -> Result<Router, BuildError> {
     let storage_key = config.encryption_key()?;
     let auth_key = config.encryption_key()?;
     let vault_key = config.encryption_key()?;
@@ -216,7 +226,7 @@ pub fn build_router(config: ServerConfig) -> Result<Router, BuildError> {
             .with_max_envelope_bytes(max_vault_bytes),
     );
     let collector_runtime = Arc::new(CollectorRuntime::from_env());
-    Ok(build_router_with_ports_and_judicial(
+    Ok(build_router_with_ports_and_judicial_and_updater(
         config,
         Arc::new(repository),
         Arc::new(auth),
@@ -224,6 +234,7 @@ pub fn build_router(config: ServerConfig) -> Result<Router, BuildError> {
         clock,
         Some(vault),
         collector_runtime,
+        updater,
     ))
 }
 
@@ -268,6 +279,30 @@ pub fn build_router_with_ports_and_judicial(
     vault: Option<Arc<JudicialVaultService>>,
     collector_runtime: Arc<CollectorRuntime>,
 ) -> Router {
+    let updater = Arc::new(UpdateManager::from_config(&config));
+    build_router_with_ports_and_judicial_and_updater(
+        config,
+        states,
+        auth,
+        validator,
+        clock,
+        vault,
+        collector_runtime,
+        updater,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_router_with_ports_and_judicial_and_updater(
+    config: ServerConfig,
+    states: Arc<dyn StateRepository>,
+    auth: Arc<dyn AuthService>,
+    validator: Arc<dyn StateValidator>,
+    clock: Arc<dyn Clock>,
+    vault: Option<Arc<JudicialVaultService>>,
+    collector_runtime: Arc<CollectorRuntime>,
+    updater: Arc<UpdateManager>,
+) -> Router {
     let app_state = AppState {
         inner: Arc::new(AppInner {
             config,
@@ -277,6 +312,7 @@ pub fn build_router_with_ports_and_judicial(
             clock,
             vault,
             collector_runtime,
+            updater,
             static_cache: Arc::new(StaticFileCache::new()),
             claim_lock: std::sync::Mutex::new(()),
             started_at: Instant::now(),
@@ -327,6 +363,26 @@ pub fn build_router_with_ports_and_judicial(
         .route(
             "/api/system/backups/restore",
             post(crate::ops_http::restore_system_backup),
+        )
+        .route(
+            "/api/system/updates",
+            get(crate::updater_http::get_system_updates),
+        )
+        .route(
+            "/api/system/updates/check",
+            post(crate::updater_http::check_system_updates),
+        )
+        .route(
+            "/api/system/updates/apply",
+            post(crate::updater_http::apply_system_update),
+        )
+        .route(
+            "/api/system/updates/rollback",
+            post(crate::updater_http::rollback_system_update),
+        )
+        .route(
+            "/api/system/updates/settings",
+            post(crate::updater_http::save_system_update_settings),
         )
         .route(
             "/api/calculations/cnis/import",
@@ -433,7 +489,8 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServeError> {
     };
     let bind_addr = config.bind_addr;
     let version = config.version.clone();
-    let router = match build_router(config) {
+    let updater_for_loop = Arc::new(UpdateManager::from_config(&config));
+    let router = match build_router_with_updater(config, Arc::clone(&updater_for_loop)) {
         Ok(router) => router,
         Err(error) => {
             let _ = lock.release();
@@ -447,6 +504,7 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServeError> {
             return Err(ServeError::Io(error));
         }
     };
+    let auto_update_task = updater_for_loop.spawn_auto_update_loop();
     let local_addr = listener.local_addr().unwrap_or(bind_addr);
     println!("ATRIUM {version} — servidor em http://{local_addr} (schema {SCHEMA_VERSION})");
     let result = axum::serve(
@@ -455,6 +513,9 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServeError> {
     )
     .with_graceful_shutdown(shutdown_signal())
     .await;
+    if let Some(handle) = auto_update_task {
+        handle.abort();
+    }
     let _ = lock.release();
     result?;
     Ok(())

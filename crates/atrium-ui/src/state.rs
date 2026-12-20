@@ -20,8 +20,8 @@ use crate::api::{
     CollectorDiagnoseResponse, CommunicationItem, CredentialAuditResponse, CredentialDraft,
     CredentialMetadata, DiagnoseDraft, DocumentItem, GlobalSearchResponse, JudicialJobItem,
     LoadedState, MfaEnrollChallenge, QrInspectResponse, QrTotpKind, SetupChallenge,
-    StateSaveRequest, StateSaveResponse, StateSummary, StepUpResponse, WorkspaceItem,
-    WorkspacesResponse, ADMIN_ASSIGNABLE_ROLES, CALCULATION_KINDS, DIAGNOSE_PORTALS,
+    StateSaveRequest, StateSaveResponse, StateSummary, StepUpResponse, SystemUpdateStatus,
+    WorkspaceItem, WorkspacesResponse, ADMIN_ASSIGNABLE_ROLES, CALCULATION_KINDS, DIAGNOSE_PORTALS,
     STATE_SCHEMA_VERSION, STEP_UP_SCOPES,
 };
 use crate::model::{
@@ -1103,6 +1103,15 @@ pub struct App {
     pub backup_pending_restore: Option<String>,
     pub backup_restore_confirmed: bool,
 
+    // ----- Atualizações do aplicativo -----
+    pub system_updates: SystemUpdateLoadState,
+    pub system_updates_busy: bool,
+    pub system_updates_error: Option<String>,
+    pub system_updates_notice: Option<String>,
+    pub update_draft_auto: bool,
+    pub update_draft_interval: u64,
+    pub update_draft_channel: String,
+
     // ----- Importação CNIS e execução de cálculo no servidor -----
     pub cnis_file_name: Option<String>,
     pub cnis_file_format: Option<String>,
@@ -1256,6 +1265,13 @@ impl Default for App {
             backups_notice: None,
             backup_pending_restore: None,
             backup_restore_confirmed: false,
+            system_updates: SystemUpdateLoadState::NotLoaded,
+            system_updates_busy: false,
+            system_updates_error: None,
+            system_updates_notice: None,
+            update_draft_auto: true,
+            update_draft_interval: 360,
+            update_draft_channel: "stable".to_string(),
             cnis_file_name: None,
             cnis_file_format: None,
             cnis_state: CnisImportState::default(),
@@ -1344,6 +1360,7 @@ impl std::fmt::Debug for App {
                 &self.pending_invite_token.as_ref().map(|_| "[redigido]"),
             )
             .field("backups", &self.backups)
+            .field("system_updates", &self.system_updates)
             .field("cnis_state", &self.cnis_state)
             .field("calc_run_kind", &self.calc_run_kind)
             .field("calc_run_state", &self.calc_run_state)
@@ -1759,6 +1776,13 @@ impl App {
         self.backups_notice = None;
         self.backup_pending_restore = None;
         self.backup_restore_confirmed = false;
+        self.system_updates = SystemUpdateLoadState::NotLoaded;
+        self.system_updates_busy = false;
+        self.system_updates_error = None;
+        self.system_updates_notice = None;
+        self.update_draft_auto = true;
+        self.update_draft_interval = 360;
+        self.update_draft_channel = "stable".to_string();
         self.cnis_file_name = None;
         self.cnis_file_format = None;
         self.cnis_state = CnisImportState::Idle;
@@ -4162,6 +4186,67 @@ fn upsert_job(state: &mut RemoteListState<JudicialJobItem>, job: JudicialJobItem
         _ => {
             *state = RemoteListState::Loaded(vec![job]);
         }
+    }
+}
+
+/// Estado de carregamento do painel de atualizações do aplicativo.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum SystemUpdateLoadState {
+    #[default]
+    NotLoaded,
+    Loading,
+    Loaded(Box<SystemUpdateStatus>),
+    Failed(String),
+}
+
+impl App {
+    pub fn system_updates_loading(&mut self) {
+        self.system_updates = SystemUpdateLoadState::Loading;
+        self.system_updates_error = None;
+    }
+
+    pub fn system_updates_loaded(&mut self, status: SystemUpdateStatus) {
+        self.update_draft_auto = status.auto_update_enabled;
+        self.update_draft_interval = if status.check_interval_minutes >= 15 {
+            status.check_interval_minutes
+        } else {
+            360
+        };
+        self.update_draft_channel = if status.channel == "beta" {
+            "beta".to_string()
+        } else {
+            "stable".to_string()
+        };
+        self.system_updates_busy = false;
+        self.system_updates_error = None;
+        self.system_updates = SystemUpdateLoadState::Loaded(Box::new(status));
+    }
+
+    pub fn system_updates_failed(&mut self, error: &ApiError) {
+        self.system_updates_busy = false;
+        let detail = error.message().to_string();
+        self.system_updates = SystemUpdateLoadState::Failed(detail);
+    }
+
+    pub fn begin_system_update_mutation(&mut self) {
+        self.system_updates_busy = true;
+        self.system_updates_error = None;
+        self.system_updates_notice = None;
+    }
+
+    pub fn system_update_mutation_succeeded(
+        &mut self,
+        status: SystemUpdateStatus,
+        notice: impl Into<String>,
+    ) {
+        self.system_updates_loaded(status);
+        self.system_updates_notice = Some(notice.into());
+    }
+
+    pub fn system_update_mutation_failed(&mut self, error: &ApiError) {
+        self.system_updates_busy = false;
+        self.system_updates_notice = None;
+        self.system_updates_error = Some(error.message().to_string());
     }
 }
 

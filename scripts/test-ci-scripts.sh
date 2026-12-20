@@ -53,7 +53,7 @@ assert_output_contains() {
 
 # 1. Sintaxe dos scripts shell e compilação do script Python.
 assert_exit 0 "bash -n dos scripts shell" \
-  bash -n scripts/ci.sh scripts/check-hygiene.sh scripts/run-colab-rust-ci.sh scripts/test-ci-scripts.sh scripts/start-test-env.sh scripts/run-e2e-browser.sh desktop/scripts/build-desktop.sh
+  bash -n scripts/ci.sh scripts/check-hygiene.sh scripts/run-colab-rust-ci.sh scripts/test-ci-scripts.sh scripts/start-test-env.sh scripts/run-e2e-browser.sh scripts/build-release-bundle.sh desktop/scripts/build-desktop.sh
 PYTHONPYCACHEPREFIX="$TMP_DIR/pycache" python3 -m py_compile scripts/colab-rust-ci.py
 pass "py_compile de scripts/colab-rust-ci.py"
 
@@ -636,6 +636,28 @@ if [[ ! -e "$FAKE_BUILD_SERVER_LOG" ]]; then
   pass "build-desktop.sh --skip-ui não dispara build-server.sh com ui-dist vazio"
 else
   fail_test "build-desktop.sh --skip-ui disparou build-server.sh com ui-dist vazio"
+fi
+
+# 9. scripts/build-release-bundle.sh --help e validação do workflow release-installers.yml (6 alvos).
+assert_exit 0 "build-release-bundle.sh --help" bash scripts/build-release-bundle.sh --help
+assert_output_contains "$TMP_DIR/out" "Uso: bash scripts/build-release-bundle.sh" \
+  "build-release-bundle.sh --help mostra uso"
+assert_exit 2 "build-release-bundle.sh opção inválida" \
+  bash scripts/build-release-bundle.sh --opcao-inexistente
+
+RELEASE_WF=".github/workflows/release-installers.yml"
+if [[ -f "$RELEASE_WF" ]]; then
+  pass "workflow release-installers.yml existe"
+  for plat in windows-x64 windows-arm64 macos-arm64 macos-x64 linux-x64 linux-arm64; do
+    assert_output_contains "$RELEASE_WF" "platform: $plat" \
+      "release-installers.yml declara alvo $plat"
+  done
+  assert_output_contains "$RELEASE_WF" "assemble-and-sign:" \
+    "release-installers.yml declara job assemble-and-sign"
+  assert_output_contains "$RELEASE_WF" "release-sign" \
+    "release-installers.yml assina manifesto com atrium-installer release-sign"
+else
+  fail_test "workflow $RELEASE_WF não encontrado"
 fi
 
 echo

@@ -33,6 +33,7 @@ pub mod security_adapter;
 pub mod static_files;
 pub mod storage_adapter;
 pub mod timefmt;
+pub mod updater_http;
 pub mod validator;
 
 pub use app::{
@@ -75,6 +76,7 @@ pub use reference::{
 pub use security_adapter::SecurityAuthService;
 pub use static_files::StaticPathError;
 pub use storage_adapter::StorageStateRepository;
+pub use updater_http::{SystemUpdateStatusDto, UpdateManager, EMBEDDED_RELEASE_PUBLIC_KEYS};
 pub use validator::CoreStateValidator;
 
 /// Nome lógico do crate, usado em diagnósticos e na rota `/api/version`.

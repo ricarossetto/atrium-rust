@@ -33,6 +33,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
+use atrium_installer::{compute_key_id, TrustedPublicKey};
 use atrium_security::{base64_decode, base64url_decode, EncryptionKey};
 use thiserror::Error;
 
@@ -61,6 +62,9 @@ pub enum ConfigError {
     /// Segredo de sessão inválido (sem ecoar o valor recebido).
     #[error("AUTH_SESSION_SECRET inválida: informe ao menos 32 bytes em base64url.")]
     InvalidSessionSecret,
+    /// Configuração de atualização automática inválida.
+    #[error("Configuração de atualização inválida: {0}")]
+    InvalidUpdateConfig(String),
 }
 
 /// Bytes sensíveis com `Debug` redigido. Usado para chave de workspace e
@@ -253,6 +257,18 @@ where
     )
     .map(SecretText::new);
 
+    let install_dir = value_first(lookup, &["ATRIUM_INSTALL_DIR"]).map(PathBuf::from);
+    let update_feed_url = value_first(lookup, &["ATRIUM_UPDATE_FEED_URL"]);
+    let update_public_keys = parse_update_public_keys(lookup)?;
+    let update_allow_loopback_http = value_first(lookup, &["ATRIUM_UPDATE_ALLOW_LOOPBACK_HTTP"])
+        .map(|value| {
+            matches!(
+                value.to_ascii_lowercase().as_str(),
+                "1" | "true" | "sim" | "yes"
+            )
+        })
+        .unwrap_or(false);
+
     Ok(ServerConfig {
         bind_addr: SocketAddr::new(host, port),
         data_dir,
@@ -267,7 +283,75 @@ where
         session_secret,
         boot_token,
         setup_bootstrap_token,
+        install_dir,
+        update_feed_url,
+        update_public_keys,
+        update_allow_loopback_http,
     })
+}
+
+fn parse_update_public_keys<F>(lookup: &F) -> Result<Vec<TrustedPublicKey>, ConfigError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut keys: Vec<TrustedPublicKey> = Vec::new();
+    if let Some(raw_json) = value_first(lookup, &["ATRIUM_UPDATE_PUBLIC_KEYS_JSON"]) {
+        let parsed: Vec<TrustedPublicKey> = serde_json::from_str(&raw_json).map_err(|_| {
+            ConfigError::InvalidUpdateConfig(
+                "ATRIUM_UPDATE_PUBLIC_KEYS_JSON deve ser um array JSON de chaves públicas confiáveis."
+                    .to_string(),
+            )
+        })?;
+        for key in parsed {
+            validate_public_key_entry(&key)?;
+            if !keys.iter().any(|existing| existing.key_id == key.key_id) {
+                keys.push(key);
+            }
+        }
+    }
+    if let Some(raw_pub) = value_first(lookup, &["ATRIUM_UPDATE_PUBLIC_KEY"]) {
+        let bytes = base64_decode(&raw_pub).map_err(|_| {
+            ConfigError::InvalidUpdateConfig(
+                "ATRIUM_UPDATE_PUBLIC_KEY deve ser uma chave pública Ed25519 de 32 bytes em Base64."
+                    .to_string(),
+            )
+        })?;
+        if bytes.len() != 32 {
+            return Err(ConfigError::InvalidUpdateConfig(
+                "ATRIUM_UPDATE_PUBLIC_KEY deve conter exatamente 32 bytes.".to_string(),
+            ));
+        }
+        let key_id = value_first(lookup, &["ATRIUM_UPDATE_KEY_ID"])
+            .unwrap_or_else(|| compute_key_id(&bytes));
+        let entry = TrustedPublicKey {
+            key_id,
+            public_key_base64: raw_pub,
+        };
+        validate_public_key_entry(&entry)?;
+        if !keys.iter().any(|existing| existing.key_id == entry.key_id) {
+            keys.push(entry);
+        }
+    }
+    Ok(keys)
+}
+
+fn validate_public_key_entry(entry: &TrustedPublicKey) -> Result<(), ConfigError> {
+    if entry.key_id.trim().is_empty() {
+        return Err(ConfigError::InvalidUpdateConfig(
+            "key_id da chave pública de atualização não pode ser vazio.".to_string(),
+        ));
+    }
+    let bytes = base64_decode(entry.public_key_base64.trim()).map_err(|_| {
+        ConfigError::InvalidUpdateConfig(
+            "public_key_base64 inválida na configuração de atualização.".to_string(),
+        )
+    })?;
+    if bytes.len() != 32 {
+        return Err(ConfigError::InvalidUpdateConfig(
+            "chave pública Ed25519 de atualização deve ter exatamente 32 bytes.".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Configuração completa do servidor.
@@ -297,6 +381,14 @@ pub struct ServerConfig {
     boot_token: Option<SecretText>,
     /// Token opcional de bootstrap exigido no setup inicial (`Debug` redigido).
     setup_bootstrap_token: Option<SecretText>,
+    /// Diretório raiz da instalação gerenciada pelo `atrium-installer` (`ATRIUM_INSTALL_DIR`).
+    pub install_dir: Option<PathBuf>,
+    /// URL HTTPS do feed assinado de atualizações (`ATRIUM_UPDATE_FEED_URL`).
+    pub update_feed_url: Option<String>,
+    /// Chaves públicas Ed25519 confiáveis para verificação fail-closed de atualizações.
+    pub update_public_keys: Vec<TrustedPublicKey>,
+    /// Permite HTTP em loopback apenas em testes controlados (`ATRIUM_UPDATE_ALLOW_LOOPBACK_HTTP`).
+    pub update_allow_loopback_http: bool,
 }
 
 impl ServerConfig {
@@ -319,6 +411,10 @@ impl ServerConfig {
             session_secret: None,
             boot_token: None,
             setup_bootstrap_token: None,
+            install_dir: None,
+            update_feed_url: None,
+            update_public_keys: Vec::new(),
+            update_allow_loopback_http: false,
         }
     }
 
@@ -389,6 +485,32 @@ impl ServerConfig {
     /// Bytes do segredo de sessão explícito, quando configurado.
     pub fn session_secret_bytes(&self) -> Option<&[u8]> {
         self.session_secret.as_ref().map(SecretBytes::expose)
+    }
+
+    /// Define o diretório da instalação gerenciada pelo `atrium-installer`.
+    pub fn with_install_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.install_dir = Some(dir.into());
+        self
+    }
+
+    /// Define a URL do feed de atualizações.
+    pub fn with_update_feed_url(mut self, url: impl Into<String>) -> Self {
+        let raw = url.into();
+        let trimmed = raw.trim();
+        self.update_feed_url = (!trimmed.is_empty()).then(|| trimmed.to_string());
+        self
+    }
+
+    /// Define as chaves públicas Ed25519 confiáveis para verificação de atualizações.
+    pub fn with_update_public_keys(mut self, keys: Vec<TrustedPublicKey>) -> Self {
+        self.update_public_keys = keys;
+        self
+    }
+
+    /// Permite HTTP em loopback para testes controlados do auto-updater (padrão `false`).
+    pub fn with_update_allow_loopback_http(mut self, allow: bool) -> Self {
+        self.update_allow_loopback_http = allow;
+        self
     }
 }
 

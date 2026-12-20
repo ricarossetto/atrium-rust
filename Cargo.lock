@@ -227,6 +227,7 @@ dependencies = [
 name = "atrium-cli"
 version = "0.1.0"
 dependencies = [
+ "atrium-installer",
  "atrium-security",
  "atrium-server",
  "atrium-storage",
@@ -347,6 +348,7 @@ version = "0.1.0"
 dependencies = [
  "atrium-calculos",
  "atrium-core",
+ "atrium-installer",
  "atrium-judicial",
  "atrium-security",
  "atrium-storage",

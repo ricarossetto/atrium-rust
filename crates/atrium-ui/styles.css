@@ -1854,6 +1854,32 @@ h3 {
   margin-bottom: var(--v2-space-4);
 }
 
+.updates-card {
+  margin-bottom: var(--v2-space-4);
+}
+
+.updates-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 0.5rem;
+}
+
+.updates-settings-grid {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 0.75rem 1rem;
+  margin: 0.75rem 0;
+}
+
+.updates-settings-grid .field {
+  min-width: 11rem;
+  flex: 0 1 auto;
+  max-width: 100%;
+}
+
 .api-facts {
   display: grid;
   grid-template-columns: minmax(150px, 200px) minmax(0, 1fr);
