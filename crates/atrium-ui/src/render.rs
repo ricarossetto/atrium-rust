@@ -22,7 +22,8 @@ use crate::state::{
     AccountTab, AdminGate, App, AuthMode, CalcMemorialState, CalcRunState, CnisImportState,
     CredentialAuditState, CredentialsState, CredentialsTab, DataSource, DiagnoseState,
     GlobalSearchState, IntegrationsTab, LoadState, ProcessesTab, PublicationFilter,
-    PublicationsTab, QrInspectState, RemoteListState, Screen, TaskUrgency, TaskViewMode, Theme,
+    PublicationsTab, QrInspectState, RemoteListState, Screen, SystemUpdateLoadState, TaskUrgency,
+    TaskViewMode, Theme,
 };
 
 pub use crate::model::{parse_calc_form, parse_percent_hundredths, parse_reais_to_cents};
@@ -2606,6 +2607,237 @@ fn judicial_jobs_panel(app: &App) -> String {
     )
 }
 
+fn system_updates_card(app: &App) -> String {
+    if !app.is_authenticated() {
+        return String::new();
+    }
+    if !app.is_admin() {
+        return "<section class=\"card updates-card\" aria-labelledby=\"updates-title\">\
+                <h2 id=\"updates-title\">Atualizações do aplicativo</h2>\
+                <p class=\"muted\">Apenas administradores podem verificar ou configurar \
+                atualizações do aplicativo.</p></section>"
+            .to_string();
+    }
+    let server_in_progress = matches!(
+        &app.system_updates,
+        SystemUpdateLoadState::Loaded(st) if st.update_in_progress
+    );
+    let busy = app.system_updates_busy || server_in_progress;
+    let disabled = if busy { " disabled" } else { "" };
+    let mut body = String::new();
+    if let Some(notice) = &app.system_updates_notice {
+        let _ = write!(
+            body,
+            "<p class=\"banner is-success\" role=\"status\">{}</p>",
+            escape_html(notice)
+        );
+    }
+    if let Some(err) = &app.system_updates_error {
+        let _ = write!(
+            body,
+            "<div class=\"banner is-error\" role=\"alert\">\
+             <strong>Não foi possível concluir a atualização.</strong>\
+             <details class=\"error-details\"><summary>Detalhes técnicos</summary>\
+             <p>{}</p></details></div>",
+            escape_html(err)
+        );
+    }
+
+    match &app.system_updates {
+        SystemUpdateLoadState::NotLoaded => {
+            body.push_str(
+                "<p class=\"muted\">Consulte o estado das atualizações desta instalação.</p>\
+                 <div class=\"button-row\">\
+                 <button type=\"button\" id=\"updates-refresh\" class=\"button button-secondary\" \
+                 data-action=\"system-updates-refresh\">Verificar status</button></div>",
+            );
+        }
+        SystemUpdateLoadState::Loading => {
+            body.push_str(
+                "<p class=\"muted\" role=\"status\" aria-busy=\"true\">\
+                 Consultando estado das atualizações…</p>",
+            );
+        }
+        SystemUpdateLoadState::Failed(detail) => {
+            let _ = write!(
+                body,
+                "<div class=\"banner is-error\" role=\"alert\">\
+                 <strong>Não foi possível consultar o estado das atualizações.</strong>\
+                 <details class=\"error-details\"><summary>Detalhes técnicos</summary>\
+                 <p>{}</p></details></div>\
+                 <div class=\"button-row\">\
+                 <button type=\"button\" id=\"updates-refresh\" class=\"button button-secondary\" \
+                 data-action=\"system-updates-refresh\"{disabled}>Tentar novamente</button></div>",
+                escape_html(detail)
+            );
+        }
+        SystemUpdateLoadState::Loaded(status) => {
+            let badge = if status.restart_required {
+                "<span class=\"badge is-warning\">Reinicie o aplicativo para concluir</span>"
+            } else if !status.managed_install {
+                "<span class=\"badge is-info\">Instalação manual</span>"
+            } else if status.available_version.is_some() {
+                "<span class=\"badge is-info\">Nova versão disponível</span>"
+            } else {
+                "<span class=\"badge is-success\">Atualizado</span>"
+            };
+            let version_text = if status.current_version.is_empty() {
+                "v0.1.0".to_string()
+            } else {
+                format!("v{}", status.current_version)
+            };
+            let _ = write!(
+                body,
+                "<p class=\"updates-summary\"><strong>Versão instalada:</strong> {ver} · {plat} {badge}</p>",
+                ver = escape_html(&version_text),
+                plat = escape_html(&status.platform_label()),
+                badge = badge,
+            );
+            if let Some(checked) = &status.last_checked_at {
+                let _ = write!(
+                    body,
+                    "<p class=\"muted\">Última verificação: {}</p>",
+                    escape_html(checked)
+                );
+            }
+            if status.restart_required {
+                body.push_str(
+                    "<p class=\"banner is-warning\" role=\"status\">\
+                     Uma atualização foi instalada em segundo plano. Reinicie o aplicativo \
+                     para usar a nova versão.</p>",
+                );
+            }
+            if let Some(avail) = &status.available_version {
+                let notes = status
+                    .release_notes
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| format!("<p class=\"muted\">{}</p>", escape_html(s)))
+                    .unwrap_or_default();
+                let _ = write!(
+                    body,
+                    "<div class=\"banner is-info\" role=\"status\">\
+                     <strong>Nova versão disponível: v{ver}</strong>{notes}</div>",
+                    ver = escape_html(avail),
+                    notes = notes
+                );
+            }
+            if let Some(last_err) = &status.last_error {
+                if app.system_updates_error.is_none() {
+                    let _ = write!(
+                        body,
+                        "<div class=\"banner is-error\" role=\"alert\">\
+                         <strong>A última tentativa de atualização encontrou um problema.</strong>\
+                         <details class=\"error-details\"><summary>Detalhes técnicos</summary>\
+                         <p>{}</p></details></div>",
+                        escape_html(last_err)
+                    );
+                }
+            }
+
+            if !status.managed_install {
+                body.push_str(
+                    "<p class=\"muted\">Instalação manual / sem atualizador configurado. \
+                     Use o instalador oficial para habilitar atualizações automáticas.</p>\
+                     <div class=\"button-row\">\
+                     <button type=\"button\" id=\"updates-refresh\" class=\"button button-secondary\" \
+                     data-action=\"system-updates-refresh\"{disabled}>Atualizar status</button></div>",
+                );
+            } else {
+                let auto_checked = if app.update_draft_auto {
+                    " checked"
+                } else {
+                    ""
+                };
+                let sel_360 = if app.update_draft_interval == 360 {
+                    " selected"
+                } else {
+                    ""
+                };
+                let sel_1440 = if app.update_draft_interval == 1440 {
+                    " selected"
+                } else {
+                    ""
+                };
+                let sel_10080 = if app.update_draft_interval == 10080 {
+                    " selected"
+                } else {
+                    ""
+                };
+                let custom_opt = if !matches!(app.update_draft_interval, 360 | 1440 | 10080) {
+                    format!(
+                        "<option value=\"{}\" selected>A cada {} min</option>",
+                        app.update_draft_interval, app.update_draft_interval
+                    )
+                } else {
+                    String::new()
+                };
+                let sel_stable = if app.update_draft_channel != "beta" {
+                    " selected"
+                } else {
+                    ""
+                };
+                let sel_beta = if app.update_draft_channel == "beta" {
+                    " selected"
+                } else {
+                    ""
+                };
+                let check_disabled = if busy || !status.feed_configured || !status.keys_configured {
+                    " disabled"
+                } else {
+                    ""
+                };
+                let _ = write!(
+                    body,
+                    "<div class=\"updates-settings-grid\">\
+                     <label class=\"field-check\">\
+                     <input type=\"checkbox\" id=\"update-auto-enabled\" \
+                     data-input=\"update-auto-enabled\"{auto_checked}{disabled}> \
+                     Atualizar automaticamente</label>\
+                     <label class=\"field\"><span>Frequência</span>\
+                     <select id=\"update-interval\" data-change=\"update-interval\"{disabled}>\
+                     <option value=\"360\"{sel_360}>A cada 6 horas</option>\
+                     <option value=\"1440\"{sel_1440}>Diariamente</option>\
+                     <option value=\"10080\"{sel_10080}>Semanalmente</option>\
+                     {custom_opt}</select></label>\
+                     <label class=\"field\"><span>Canal</span>\
+                     <select id=\"update-channel\" data-change=\"update-channel\"{disabled}>\
+                     <option value=\"stable\"{sel_stable}>Estável</option>\
+                     <option value=\"beta\"{sel_beta}>Beta</option>\
+                     </select></label></div>\
+                     <div class=\"button-row\">\
+                     <button type=\"button\" id=\"updates-check\" class=\"button button-secondary\" \
+                     data-action=\"system-updates-check\"{check_disabled}>Verificar agora</button>\
+                     <button type=\"button\" id=\"updates-save-settings\" class=\"button button-ghost\" \
+                     data-action=\"system-updates-save-settings\"{disabled}>Salvar preferências</button>"
+                );
+                if let Some(avail) = &status.available_version {
+                    let _ = write!(
+                        body,
+                        "<button type=\"button\" id=\"updates-apply\" class=\"button button-primary\" \
+                         data-action=\"system-updates-apply\"{disabled}>Atualizar para v{}</button>",
+                        escape_html(avail)
+                    );
+                }
+                if let Some(prev) = &status.previous_version {
+                    let _ = write!(
+                        body,
+                        "<button type=\"button\" id=\"updates-rollback\" class=\"button button-ghost\" \
+                         data-action=\"system-updates-rollback\"{disabled}>Voltar para versão anterior (v{})</button>",
+                        escape_html(prev)
+                    );
+                }
+                body.push_str("</div>");
+            }
+        }
+    }
+
+    format!(
+        "<section class=\"card updates-card\" aria-labelledby=\"updates-title\">\
+         <h2 id=\"updates-title\">Atualizações do aplicativo</h2>{body}</section>"
+    )
+}
+
 fn integrations(app: &App) -> String {
     let mut html = page_head(
         app,
@@ -2688,6 +2920,7 @@ fn integrations(app: &App) -> String {
         data_label = escape_html(&data_label),
         icon = icon("refresh"),
     ));
+    html.push_str(&system_updates_card(app));
     if app.source == DataSource::Api && app.data.sources.is_empty() {
         html.push_str(&empty_state(
             "Nenhuma fonte cadastrada no backend",

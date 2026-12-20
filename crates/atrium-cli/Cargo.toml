@@ -15,6 +15,7 @@ name = "atrium"
 path = "src/main.rs"
 
 [dependencies]
+atrium-installer = { path = "../atrium-installer" }
 atrium-security = { path = "../atrium-security" }
 atrium-server = { path = "../atrium-server" }
 atrium-storage = { path = "../atrium-storage" }

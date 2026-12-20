@@ -24,7 +24,7 @@ locked_wasm_bindgen_version() {
       print $3
       exit
     }
-  ' "$lock"
+  ' "$lock" | tr -d '\r'
 }
 
 if command -v trunk >/dev/null 2>&1; then
@@ -37,7 +37,7 @@ fi
 
 if command -v wasm-bindgen >/dev/null 2>&1; then
   LOCKED_VERSION="$(locked_wasm_bindgen_version)"
-  CLI_VERSION="$(wasm-bindgen --version | awk '{print $2; exit}')"
+  CLI_VERSION="$(wasm-bindgen --version | awk '{print $2; exit}' | tr -d '\r')"
   if [ -z "$LOCKED_VERSION" ]; then
     echo "AVISO: não foi possível ler a versão de wasm-bindgen em $REPO_ROOT/Cargo.lock; atualize o Cargo.lock antes do build." >&2
     exit 1

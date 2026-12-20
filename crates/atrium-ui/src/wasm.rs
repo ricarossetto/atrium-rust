@@ -49,15 +49,16 @@ use crate::api::{
     parse_mfa_enroll_response, parse_mfa_rotate_response, parse_mfa_verify_response,
     parse_ownership_transfer_response, parse_password_change_response, parse_qr_inspect_response,
     parse_revoke_trusted_device, parse_setup_response, parse_state, parse_state_save_response,
-    parse_step_up_response, parse_totp_verify_response, parse_workspaces,
-    sanitize_memorial_filename, scrub_string, starts_with_ignore_ascii_case, AcceptInviteRequest,
-    AdminUserRoleRequest, AdminUserStatusRequest, ApiError, AuthSessionResponse,
-    BackupRestoreRequest, CalculationMemorialRequest, CalculationRunRequest, CnisImportRequest,
-    CreateInviteRequest, CreateJudicialJobRequest, CredentialPayload, CredentialSecrets,
-    DiagnoseRequest, DiagnoseSecrets, ForgotPasswordRequest, LoginRequest, MfaDisableRequest,
-    MfaRotateRequest, MfaVerifyRequest, OwnershipTransferRequest, PasswordChangeRequest,
-    QrInspectRequest, QrTotpKind, ResetPasswordRequest, SetupRequest, SetupResponse,
-    SetupVerifyRequest, StepUpRequest, TotpVerifyRequest, UploadDocumentRequest,
+    parse_step_up_response, parse_system_update_status, parse_totp_verify_response,
+    parse_workspaces, sanitize_memorial_filename, scrub_string, serialize_system_update_settings,
+    starts_with_ignore_ascii_case, AcceptInviteRequest, AdminUserRoleRequest,
+    AdminUserStatusRequest, ApiError, AuthSessionResponse, BackupRestoreRequest,
+    CalculationMemorialRequest, CalculationRunRequest, CnisImportRequest, CreateInviteRequest,
+    CreateJudicialJobRequest, CredentialPayload, CredentialSecrets, DiagnoseRequest,
+    DiagnoseSecrets, ForgotPasswordRequest, LoginRequest, MfaDisableRequest, MfaRotateRequest,
+    MfaVerifyRequest, OwnershipTransferRequest, PasswordChangeRequest, QrInspectRequest,
+    QrTotpKind, ResetPasswordRequest, SetupRequest, SetupResponse, SetupVerifyRequest,
+    StepUpRequest, SystemUpdateSettingsRequest, TotpVerifyRequest, UploadDocumentRequest,
     ADMIN_INVITES_PATH, ADMIN_OWNERSHIP_TRANSFER_PATH, ADMIN_USERS_PATH, AUTH_FORGOT_PATH,
     AUTH_INVITE_ACCEPT_PATH, AUTH_LOGIN_PATH, AUTH_LOGOUT_PATH, AUTH_MFA_DISABLE_PATH,
     AUTH_MFA_ENROLL_PATH, AUTH_MFA_ROTATE_PATH, AUTH_MFA_VERIFY_PATH, AUTH_PASSWORD_CHANGE_PATH,
@@ -67,7 +68,9 @@ use crate::api::{
     DOCUMENTS_PATH, GLOBAL_SEARCH_LIMIT, JUDICIAL_COLLECTORS_DIAGNOSE_PATH,
     JUDICIAL_CREDENTIALS_INSPECT_QR_PATH, JUDICIAL_CREDENTIALS_PATH, JUDICIAL_JOBS_PATH,
     MAX_CNIS_UPLOAD_BYTES, MAX_DOCUMENT_BYTES, MAX_PFX_BYTES, MAX_QR_IMAGE_BYTES, STATE_PATH,
-    SYSTEM_BACKUPS_PATH, SYSTEM_BACKUPS_RESTORE_PATH, WORKSPACES_PATH,
+    SYSTEM_BACKUPS_PATH, SYSTEM_BACKUPS_RESTORE_PATH, SYSTEM_UPDATES_APPLY_PATH,
+    SYSTEM_UPDATES_CHECK_PATH, SYSTEM_UPDATES_PATH, SYSTEM_UPDATES_ROLLBACK_PATH,
+    SYSTEM_UPDATES_SETTINGS_PATH, WORKSPACES_PATH,
 };
 use crate::model::{Priority, Treatment};
 use crate::qr::decode_qr_from_rgba_scrubbing;
@@ -80,8 +83,8 @@ use crate::state::{
     format_deep_link_query_full, parse_deep_link, should_preserve_qr_on_credential_error,
     AccountTab, AdminGate, App, AuthMode, CalcMemorialState, CredentialAuditState,
     CredentialsState, CredentialsTab, DataSource, IntegrationsTab, ProcessesTab, PublicationsTab,
-    QrInspectState, RemoteListState, Screen, SetupVerifyAction, StateSaveRequestPlan, TaskViewMode,
-    Theme,
+    QrInspectState, RemoteListState, Screen, SetupVerifyAction, StateSaveRequestPlan,
+    SystemUpdateLoadState, TaskViewMode, Theme,
 };
 
 type EventListener = Closure<dyn Fn(Event)>;
@@ -577,6 +580,13 @@ fn maybe_load_screen_data(
             }
             AccountTab::Account => {}
         },
+        Screen::Integracoes => {
+            if with_app(|app| {
+                app.is_admin() && matches!(app.system_updates, SystemUpdateLoadState::NotLoaded)
+            }) {
+                fetch_system_updates();
+            }
+        }
         _ => {}
     }
 }
@@ -2598,6 +2608,21 @@ fn handle_action(element: &Element, action: &str) {
         "backups-refresh" => {
             spawn_backups_load();
         }
+        "system-updates-refresh" => {
+            fetch_system_updates();
+        }
+        "system-updates-check" => {
+            check_system_updates();
+        }
+        "system-updates-apply" => {
+            apply_system_update();
+        }
+        "system-updates-rollback" => {
+            rollback_system_update();
+        }
+        "system-updates-save-settings" => {
+            save_system_update_settings();
+        }
         "backup-create" => {
             spawn_backup_create();
         }
@@ -3081,6 +3106,10 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
                 app.set_backup_restore_confirmed(checked);
                 true
             }
+            "update-auto-enabled" => {
+                app.update_draft_auto = checked;
+                false
+            }
             "memorial-titulo" => {
                 app.calc_memorial_titulo = value;
                 false
@@ -3189,6 +3218,20 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
         if let Ok(Some(select)) = target.closest("[data-change=\"ownership-target\"]") {
             if let Ok(select) = select.dyn_into::<HtmlSelectElement>() {
                 with_app(|app| app.ownership_target_select = select.value());
+            }
+            return;
+        }
+        if let Ok(Some(select)) = target.closest("[data-change=\"update-interval\"]") {
+            if let Ok(select) = select.dyn_into::<HtmlSelectElement>() {
+                if let Ok(minutes) = select.value().trim().parse::<u64>() {
+                    with_app(|app| app.update_draft_interval = minutes);
+                }
+            }
+            return;
+        }
+        if let Ok(Some(select)) = target.closest("[data-change=\"update-channel\"]") {
+            if let Ok(select) = select.dyn_into::<HtmlSelectElement>() {
+                with_app(|app| app.update_draft_channel = select.value());
             }
             return;
         }
@@ -4399,6 +4442,261 @@ fn spawn_ownership_transfer(target_user_id: String, step_up_token: String) {
 }
 
 // ----- Backups e restauração -----
+
+fn fetch_system_updates() {
+    if !with_app(|app| app.is_admin()) {
+        return;
+    }
+    with_app(|app| app.system_updates_loading());
+    render_preserving_focus();
+    wasm_bindgen_futures::spawn_local(async move {
+        match http_request("GET", SYSTEM_UPDATES_PATH, None, None).await {
+            Ok(outcome) if (200..300).contains(&outcome.status) => {
+                match parse_system_update_status(&outcome.body) {
+                    Ok(status) => with_app(|app| app.system_updates_loaded(status)),
+                    Err(err) => with_app(|app| app.system_updates_failed(&err)),
+                }
+            }
+            Ok(outcome) => {
+                let err = http_error(&outcome);
+                if is_session_expired_401(outcome.status, &outcome.body, false) {
+                    handle_session_401("A sessão expirou ao consultar atualizações.");
+                }
+                with_app(|app| app.system_updates_failed(&err));
+            }
+            Err(detail) => {
+                with_app(|app| app.system_updates_failed(&ApiError::Unavailable(detail)))
+            }
+        }
+        finish_async();
+    });
+}
+
+fn check_system_updates() {
+    if !with_app(|app| app.is_admin()) {
+        return;
+    }
+    let csrf = with_app(|app| {
+        app.begin_system_update_mutation();
+        app.csrf_token.clone()
+    });
+    render_preserving_focus();
+    wasm_bindgen_futures::spawn_local(async move {
+        let announcement = match http_request(
+            "POST",
+            SYSTEM_UPDATES_CHECK_PATH,
+            Some("{}".to_string()),
+            csrf.as_deref(),
+        )
+        .await
+        {
+            Ok(outcome) if (200..300).contains(&outcome.status) => {
+                match parse_system_update_status(&outcome.body) {
+                    Ok(status) => {
+                        let msg = match &status.available_version {
+                            Some(ver) => format!("Nova versão v{ver} disponível para instalação."),
+                            None => "O aplicativo já está na versão mais recente.".to_string(),
+                        };
+                        with_app(|app| app.system_update_mutation_succeeded(status, msg.clone()));
+                        msg
+                    }
+                    Err(err) => {
+                        with_app(|app| app.system_update_mutation_failed(&err));
+                        "Não foi possível verificar atualizações.".to_string()
+                    }
+                }
+            }
+            Ok(outcome) => {
+                let err = http_error(&outcome);
+                if is_session_expired_401(outcome.status, &outcome.body, false) {
+                    handle_session_401("A sessão expirou ao verificar atualizações.");
+                }
+                with_app(|app| app.system_update_mutation_failed(&err));
+                "Não foi possível verificar atualizações.".to_string()
+            }
+            Err(detail) => {
+                with_app(|app| {
+                    app.system_update_mutation_failed(&ApiError::Unavailable(detail));
+                });
+                "Não foi possível verificar atualizações.".to_string()
+            }
+        };
+        finish_async();
+        announce(&announcement);
+    });
+}
+
+fn apply_system_update() {
+    if !with_app(|app| app.is_admin()) {
+        return;
+    }
+    let csrf = with_app(|app| {
+        app.begin_system_update_mutation();
+        app.csrf_token.clone()
+    });
+    render_preserving_focus();
+    wasm_bindgen_futures::spawn_local(async move {
+        let announcement = match http_request(
+            "POST",
+            SYSTEM_UPDATES_APPLY_PATH,
+            Some("{}".to_string()),
+            csrf.as_deref(),
+        )
+        .await
+        {
+            Ok(outcome) if (200..300).contains(&outcome.status) => {
+                match parse_system_update_status(&outcome.body) {
+                    Ok(status) => {
+                        let msg = format!(
+                            "Atualização para v{} concluída. Reinicie o aplicativo para finalizar.",
+                            status.current_version
+                        );
+                        with_app(|app| app.system_update_mutation_succeeded(status, msg.clone()));
+                        msg
+                    }
+                    Err(err) => {
+                        with_app(|app| app.system_update_mutation_failed(&err));
+                        "Não foi possível aplicar a atualização.".to_string()
+                    }
+                }
+            }
+            Ok(outcome) => {
+                let err = http_error(&outcome);
+                if is_session_expired_401(outcome.status, &outcome.body, false) {
+                    handle_session_401("A sessão expirou ao aplicar atualização.");
+                }
+                with_app(|app| app.system_update_mutation_failed(&err));
+                "Não foi possível aplicar a atualização.".to_string()
+            }
+            Err(detail) => {
+                with_app(|app| {
+                    app.system_update_mutation_failed(&ApiError::Unavailable(detail));
+                });
+                "Não foi possível aplicar a atualização.".to_string()
+            }
+        };
+        finish_async();
+        announce(&announcement);
+    });
+}
+
+fn rollback_system_update() {
+    if !with_app(|app| app.is_admin()) {
+        return;
+    }
+    let csrf = with_app(|app| {
+        app.begin_system_update_mutation();
+        app.csrf_token.clone()
+    });
+    render_preserving_focus();
+    wasm_bindgen_futures::spawn_local(async move {
+        let announcement = match http_request(
+            "POST",
+            SYSTEM_UPDATES_ROLLBACK_PATH,
+            Some("{}".to_string()),
+            csrf.as_deref(),
+        )
+        .await
+        {
+            Ok(outcome) if (200..300).contains(&outcome.status) => {
+                match parse_system_update_status(&outcome.body) {
+                    Ok(status) => {
+                        let msg = format!(
+                            "Versão anterior v{} restaurada. Reinicie o aplicativo para finalizar.",
+                            status.current_version
+                        );
+                        with_app(|app| app.system_update_mutation_succeeded(status, msg.clone()));
+                        msg
+                    }
+                    Err(err) => {
+                        with_app(|app| app.system_update_mutation_failed(&err));
+                        "Não foi possível restaurar a versão anterior.".to_string()
+                    }
+                }
+            }
+            Ok(outcome) => {
+                let err = http_error(&outcome);
+                if is_session_expired_401(outcome.status, &outcome.body, false) {
+                    handle_session_401("A sessão expirou ao restaurar a versão anterior.");
+                }
+                with_app(|app| app.system_update_mutation_failed(&err));
+                "Não foi possível restaurar a versão anterior.".to_string()
+            }
+            Err(detail) => {
+                with_app(|app| {
+                    app.system_update_mutation_failed(&ApiError::Unavailable(detail));
+                });
+                "Não foi possível restaurar a versão anterior.".to_string()
+            }
+        };
+        finish_async();
+        announce(&announcement);
+    });
+}
+
+fn save_system_update_settings() {
+    if !with_app(|app| app.is_admin()) {
+        return;
+    }
+    let (csrf, req) = with_app(|app| {
+        app.begin_system_update_mutation();
+        let req = SystemUpdateSettingsRequest {
+            auto_update_enabled: app.update_draft_auto,
+            check_interval_minutes: app.update_draft_interval,
+            channel: app.update_draft_channel.clone(),
+        };
+        (app.csrf_token.clone(), req)
+    });
+    let payload = match serialize_system_update_settings(&req) {
+        Ok(body) => body,
+        Err(err) => {
+            with_app(|app| app.system_update_mutation_failed(&err));
+            render_preserving_focus();
+            return;
+        }
+    };
+    render_preserving_focus();
+    wasm_bindgen_futures::spawn_local(async move {
+        let announcement = match http_request(
+            "POST",
+            SYSTEM_UPDATES_SETTINGS_PATH,
+            Some(payload),
+            csrf.as_deref(),
+        )
+        .await
+        {
+            Ok(outcome) if (200..300).contains(&outcome.status) => {
+                match parse_system_update_status(&outcome.body) {
+                    Ok(status) => {
+                        let msg = "Preferências de atualização salvas.".to_string();
+                        with_app(|app| app.system_update_mutation_succeeded(status, msg.clone()));
+                        msg
+                    }
+                    Err(err) => {
+                        with_app(|app| app.system_update_mutation_failed(&err));
+                        "Não foi possível salvar as preferências de atualização.".to_string()
+                    }
+                }
+            }
+            Ok(outcome) => {
+                let err = http_error(&outcome);
+                if is_session_expired_401(outcome.status, &outcome.body, false) {
+                    handle_session_401("A sessão expirou ao salvar preferências de atualização.");
+                }
+                with_app(|app| app.system_update_mutation_failed(&err));
+                "Não foi possível salvar as preferências de atualização.".to_string()
+            }
+            Err(detail) => {
+                with_app(|app| {
+                    app.system_update_mutation_failed(&ApiError::Unavailable(detail));
+                });
+                "Não foi possível salvar as preferências de atualização.".to_string()
+            }
+        };
+        finish_async();
+        announce(&announcement);
+    });
+}
 
 fn spawn_backups_load() {
     if !with_app(|app| app.is_admin()) {

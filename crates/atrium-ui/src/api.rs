@@ -114,6 +114,16 @@ pub const ADMIN_OWNERSHIP_TRANSFER_PATH: &str = "/api/admin/ownership/transfer";
 pub const SYSTEM_BACKUPS_PATH: &str = "/api/system/backups";
 /// Restauração de backup (admin + `X-Step-Up-Token`).
 pub const SYSTEM_BACKUPS_RESTORE_PATH: &str = "/api/system/backups/restore";
+/// Estado de atualizações do aplicativo (admin).
+pub const SYSTEM_UPDATES_PATH: &str = "/api/system/updates";
+/// Verificação manual de atualizações do aplicativo (admin + CSRF).
+pub const SYSTEM_UPDATES_CHECK_PATH: &str = "/api/system/updates/check";
+/// Aplicação de atualização verificada do aplicativo (admin + CSRF).
+pub const SYSTEM_UPDATES_APPLY_PATH: &str = "/api/system/updates/apply";
+/// Rollback para versão anterior do aplicativo (admin + CSRF).
+pub const SYSTEM_UPDATES_ROLLBACK_PATH: &str = "/api/system/updates/rollback";
+/// Preferências de atualização automática (admin + CSRF).
+pub const SYSTEM_UPDATES_SETTINGS_PATH: &str = "/api/system/updates/settings";
 /// Importação de extrato CNIS (XLSX/PDF/CSV/texto) no backend.
 pub const CALCULATIONS_CNIS_IMPORT_PATH: &str = "/api/calculations/cnis/import";
 /// Execução de cálculo estruturado no backend.
@@ -6811,6 +6821,91 @@ pub fn parse_credential_audit_response(body: &str) -> Result<CredentialAuditResp
         total,
         truncated,
         entries,
+    })
+}
+
+// ----- Atualizações do aplicativo -----
+
+/// Estado sanitizado de atualizações retornado por `/api/system/updates*`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemUpdateStatus {
+    #[serde(default)]
+    pub current_version: String,
+    #[serde(default)]
+    pub platform: String,
+    #[serde(default)]
+    pub managed_install: bool,
+    #[serde(default)]
+    pub channel: String,
+    #[serde(default)]
+    pub auto_update_enabled: bool,
+    #[serde(default)]
+    pub check_interval_minutes: u64,
+    #[serde(default)]
+    pub feed_configured: bool,
+    #[serde(default)]
+    pub keys_configured: bool,
+    #[serde(default)]
+    pub update_in_progress: bool,
+    #[serde(default)]
+    pub last_checked_at: Option<String>,
+    #[serde(default)]
+    pub available_version: Option<String>,
+    #[serde(default)]
+    pub release_notes: Option<String>,
+    #[serde(default)]
+    pub restart_required: bool,
+    #[serde(default)]
+    pub previous_version: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub rolled_back_from: Option<String>,
+}
+
+impl SystemUpdateStatus {
+    /// Nome amigável da plataforma para exibição na interface.
+    pub fn platform_label(&self) -> String {
+        match self.platform.as_str() {
+            "windows-x64" => "Windows (x64)".to_string(),
+            "windows-arm64" => "Windows (ARM64)".to_string(),
+            "macos-arm64" => "macOS (Apple Silicon)".to_string(),
+            "macos-x64" => "macOS (Intel)".to_string(),
+            "linux-x64" => "Linux (x64)".to_string(),
+            "linux-arm64" => "Linux (ARM64)".to_string(),
+            other if !other.is_empty() => other.to_string(),
+            _ => "Plataforma local".to_string(),
+        }
+    }
+}
+
+/// Corpo enviado a `POST /api/system/updates/settings`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemUpdateSettingsRequest {
+    pub auto_update_enabled: bool,
+    pub check_interval_minutes: u64,
+    pub channel: String,
+}
+
+/// Faz o parse da resposta de `/api/system/updates*`.
+pub fn parse_system_update_status(body: &str) -> Result<SystemUpdateStatus, ApiError> {
+    serde_json::from_str(body).map_err(|err| {
+        ApiError::Unavailable(format!(
+            "Não foi possível ler o estado de atualizações: {err}"
+        ))
+    })
+}
+
+/// Serializa as preferências de atualização para envio ao servidor.
+pub fn serialize_system_update_settings(
+    req: &SystemUpdateSettingsRequest,
+) -> Result<String, ApiError> {
+    serde_json::to_string(req).map_err(|err| {
+        ApiError::Unavailable(format!(
+            "Não foi possível preparar as preferências de atualização: {err}"
+        ))
     })
 }
 

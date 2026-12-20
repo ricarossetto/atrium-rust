@@ -33,6 +33,7 @@ pub mod security_adapter;
 pub mod static_files;
 pub mod storage_adapter;
 pub mod timefmt;
+pub mod updater_http;
 pub mod validator;
 
 pub use app::{
@@ -43,8 +44,8 @@ pub use app::{
 pub use atrium_security::EncryptionKey;
 pub use atrium_storage::{WorkspaceLock, APP_STATE_FILE_NAME, DEFAULT_WORKSPACE_ID};
 pub use config::{
-    default_data_dir, default_static_dir, encryption_key_from_env, ConfigError, SecretText,
-    ServerConfig,
+    default_data_dir, default_static_dir, encryption_key_from_env, update_env_config_from_env,
+    ConfigError, SecretText, ServerConfig,
 };
 pub use error::ApiError;
 pub use judicial_diagnose::{
@@ -75,6 +76,7 @@ pub use reference::{
 pub use security_adapter::SecurityAuthService;
 pub use static_files::StaticPathError;
 pub use storage_adapter::StorageStateRepository;
+pub use updater_http::{SystemUpdateStatusDto, UpdateManager, EMBEDDED_RELEASE_PUBLIC_KEYS};
 pub use validator::CoreStateValidator;
 
 /// Nome lógico do crate, usado em diagnósticos e na rota `/api/version`.

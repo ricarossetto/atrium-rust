@@ -6,6 +6,7 @@ mod common;
 mod judicial;
 mod key;
 mod queue;
+mod update;
 mod user;
 
 use std::net::{IpAddr, SocketAddr, TcpListener};
@@ -76,6 +77,11 @@ enum Commands {
         subcommand
     )]
     Judicial(judicial::JudicialCommands),
+    #[command(
+        about = "Consulta, aplica ou reverte atualizações da instalação",
+        subcommand
+    )]
+    Update(update::UpdateCommands),
 }
 
 #[derive(Debug, Args)]
@@ -261,6 +267,7 @@ pub async fn run() -> ExitCode {
         Commands::Key(command) => key::run(command),
         Commands::User(command) => user::run(command),
         Commands::Judicial(command) => judicial::run(command),
+        Commands::Update(command) => update::run(command),
     }
 }
 

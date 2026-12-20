@@ -1,0 +1,297 @@
+name: Release Installers (Multiplataforma)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Versão SemVer da release (ex.: 0.2.0)'
+        required: true
+        type: string
+      channel:
+        description: 'Canal de distribuição'
+        required: true
+        default: 'stable'
+        type: choice
+        options:
+          - stable
+          - beta
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            exe_ext: '.exe'
+          - platform: windows-arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            exe_ext: '.exe'
+          - platform: macos-arm64
+            runner: macos-14
+            target: aarch64-apple-darwin
+            exe_ext: ''
+          - platform: macos-x64
+            runner: macos-14
+            target: x86_64-apple-darwin
+            exe_ext: ''
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            exe_ext: ''
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            exe_ext: ''
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolver versão da release
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            VER="$INPUT_VERSION"
+          else
+            VER="${REF_NAME#v}"
+          fi
+          if [[ "$VER" == *$'\n'* || "$VER" == *$'\r'* ]] || [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Erro: versão SemVer inválida: '$VER'" >&2
+            exit 1
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Instalar Rust toolchain e targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown,${{ matrix.target }}
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.platform }}
+
+      - name: Instalar wasm-bindgen-cli compatível com Cargo.lock
+        shell: bash
+        run: |
+          WBG_VER="$(awk '/^name = "wasm-bindgen"$/{f=1;next} f && /^version = /{gsub(/"/,"",$3); print $3; exit}' Cargo.lock | tr -d '\r')"
+          CURRENT_WBG=""
+          if command -v wasm-bindgen >/dev/null 2>&1; then
+            CURRENT_WBG="$(wasm-bindgen --version | awk '{print $2}' | tr -d '\r')"
+          fi
+          if [[ "$CURRENT_WBG" != "$WBG_VER" ]]; then
+            cargo install wasm-bindgen-cli --version "$WBG_VER" --locked
+          fi
+
+      - name: Compilar UI WASM
+        shell: bash
+        run: bash crates/atrium-ui/build-wasm.sh
+
+      - name: Compilar atrium e atrium-installer (${{ matrix.target }})
+        shell: bash
+        run: |
+          cargo build --release --locked --target "${{ matrix.target }}" -p atrium-cli -p atrium-installer
+          # Quando cross-compilando (ex.: macos-x64 em macos-14 ARM64), compila empacotador nativo.
+          if [[ "${{ matrix.platform }}" == "macos-x64" ]]; then
+            cargo build --release --locked -p atrium-installer
+          fi
+
+      - name: Empacotar bundle .zip e preparar artefatos
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          mkdir -p release-out
+          PACKER="target/${{ matrix.target }}/release/atrium-installer${{ matrix.exe_ext }}"
+          if [[ "${{ matrix.platform }}" == "macos-x64" ]]; then
+            PACKER="target/release/atrium-installer"
+          fi
+          "$PACKER" release-pack \
+            --binary "target/${{ matrix.target }}/release/atrium${{ matrix.exe_ext }}" \
+            --ui-dist crates/atrium-ui/dist \
+            --platform "${{ matrix.platform }}" \
+            --version "$RELEASE_VERSION" \
+            --out "release-out/atrium-${{ matrix.platform }}.zip" \
+            --json > "release-out/artifact-${{ matrix.platform }}.json"
+          cp "target/${{ matrix.target }}/release/atrium-installer${{ matrix.exe_ext }}" \
+            "release-out/atrium-installer-${{ matrix.platform }}${{ matrix.exe_ext }}"
+
+      - name: Upload artefatos de ${{ matrix.platform }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: release-out/*
+          if-no-files-found: error
+
+  assemble-and-sign:
+    name: Montar e assinar manifesto (6 alvos)
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Instalar Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-signer
+
+      - name: Compilar atrium-installer para assinatura e verificação
+        run: cargo build --release --locked -p atrium-installer
+
+      - name: Baixar artefatos dos 6 alvos
+        uses: actions/download-artifact@v4
+        with:
+          path: downloaded-artifacts
+
+      - name: Montar ReleaseManifest e assinar com Ed25519
+        env:
+          SIGNING_KEY_B64: ${{ secrets.ATRIUM_RELEASE_ED25519_PKCS8_B64 }}
+          SIGNING_PUBKEY_B64: ${{ secrets.ATRIUM_RELEASE_ED25519_PUBKEY_B64 }}
+          SIGNING_KEY_ID: ${{ secrets.ATRIUM_RELEASE_KEY_ID }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          mkdir -p final-release
+          for f in downloaded-artifacts/release-*/*; do
+            cp "$f" final-release/
+          done
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            VERSION="$INPUT_VERSION"
+            CHANNEL="${INPUT_CHANNEL:-stable}"
+          else
+            VERSION="${REF_NAME#v}"
+            if [[ "$VERSION" == *-* ]]; then
+              CHANNEL="beta"
+            else
+              CHANNEL="stable"
+            fi
+          fi
+          if [[ "$VERSION" == *$'\n'* || "$VERSION" == *$'\r'* ]] || [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Erro: versão SemVer inválida: '$VERSION'" >&2
+            exit 1
+          fi
+          TAG="v${VERSION}"
+          BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
+
+          python3 - "$VERSION" "$CHANNEL" "$BASE_URL" <<'PY'
+          import datetime, json, pathlib, sys
+          version, channel, base_url = sys.argv[1], sys.argv[2], sys.argv[3]
+          platforms = [
+              "windows-x64",
+              "windows-arm64",
+              "macos-arm64",
+              "macos-x64",
+              "linux-x64",
+              "linux-arm64",
+          ]
+          artifacts = {}
+          for plat in platforms:
+              meta_path = pathlib.Path("final-release") / f"artifact-{plat}.json"
+              meta = json.loads(meta_path.read_text(encoding="utf-8"))
+              artifacts[plat] = {
+                  "url": f"{base_url}/atrium-{plat}.zip",
+                  "sha256": meta["sha256"],
+                  "size_bytes": meta["size_bytes"],
+                  "binary_rel_path": meta["binary_rel_path"],
+                  "ui_dir_rel_path": meta["ui_dir_rel_path"],
+              }
+          manifest = {
+              "schema_version": 1,
+              "channel": channel,
+              "version": version,
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "release_notes": f"ATRIUM v{version} ({channel})",
+              "artifacts": artifacts,
+          }
+          pathlib.Path("final-release/manifest.json").write_text(
+              json.dumps(manifest, indent=2, sort_keys=True) + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+          if [[ -n "$SIGNING_KEY_B64" && -n "$SIGNING_KEY_ID" ]]; then
+            KEY_FILE="$(mktemp)"
+            PUBKEY_FILE="$(mktemp)"
+            trap 'rm -f "$KEY_FILE" "$PUBKEY_FILE"' EXIT
+            chmod 600 "$KEY_FILE" "$PUBKEY_FILE"
+            printf '%s' "$SIGNING_KEY_B64" > "$KEY_FILE"
+            ./target/release/atrium-installer release-sign \
+              --manifest final-release/manifest.json \
+              --key "$KEY_FILE" \
+              --key-id "$SIGNING_KEY_ID" \
+              --out final-release/manifest.signed.json \
+              --write-pubkey "$PUBKEY_FILE" \
+              --json
+            rm -f "$KEY_FILE"
+            VERIFY_PUBKEY="${SIGNING_PUBKEY_B64:-$(tr -d '\r\n' < "$PUBKEY_FILE")}"
+            rm -f "$PUBKEY_FILE"
+            ./target/release/atrium-installer release-verify \
+              --manifest final-release/manifest.signed.json \
+              --pubkey "$VERIFY_PUBKEY" \
+              --key-id "$SIGNING_KEY_ID" \
+              --json
+          else
+            echo "AVISO: segredo ATRIUM_RELEASE_ED25519_PKCS8_B64/ATRIUM_RELEASE_KEY_ID ausente."
+            if [[ "$EVENT_NAME" != "workflow_dispatch" ]]; then
+              echo "Erro: assinatura Ed25519 é obrigatória para publicação de tag." >&2
+              exit 1
+            fi
+          fi
+
+          (
+            cd final-release
+            sha256sum atrium-*.zip atrium-installer-* manifest.json \
+              $(test -f manifest.signed.json && echo manifest.signed.json) > SHA256SUMS.txt
+          )
+
+      - name: Upload pacote final de release
+        uses: actions/upload-artifact@v4
+        with:
+          name: atrium-release-bundle-all-platforms
+          path: final-release/*
+          if-no-files-found: error
+
+      - name: Publicar anexos no GitHub Release (somente em tags v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" final-release/* --clobber
+          else
+            gh release create "$TAG" final-release/* \
+              --title "ATRIUM ${TAG}" \
+              --notes "Release multiplataforma assinada Ed25519 (6 alvos: Windows x64/ARM64, macOS ARM64/x64, Linux x64/ARM64)."
+          fi
