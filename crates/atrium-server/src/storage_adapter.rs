@@ -107,6 +107,10 @@ impl StateRepository for StorageStateRepository {
         }))
     }
 
+    fn current_revision(&self) -> Result<Option<String>, StateRepositoryError> {
+        self.store.current_revision().map_err(map_storage_error)
+    }
+
     fn save(
         &self,
         expected_revision: Option<&str>,

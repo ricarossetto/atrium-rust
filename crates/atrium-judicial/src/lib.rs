@@ -32,3 +32,17 @@ pub mod text;
 pub const CRATE_NAME: &str = "atrium-judicial";
 
 pub use error::{redact_secrets, sanitize_error_message, JudicialError};
+
+/// Comprime bytes em formato `gzip` (nível rápido) usando `flate2`.
+///
+/// Reaproveita a dependência `flate2` já travada no workspace para compressão
+/// HTTP sem introduzir novas dependências no `Cargo.lock`.
+pub fn gzip_compress_fast(input: &[u8]) -> std::io::Result<Vec<u8>> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(
+        Vec::with_capacity(input.len() / 2),
+        flate2::Compression::fast(),
+    );
+    encoder.write_all(input)?;
+    encoder.finish()
+}

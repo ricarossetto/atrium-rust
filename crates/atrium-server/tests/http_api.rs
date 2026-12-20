@@ -469,7 +469,11 @@ async fn bundle_wasm_na_raiz_e_servido_e_nomes_arbitrarios_sao_recusados() {
         assert_eq!(response.status, StatusCode::OK, "bundle {name}");
         assert_eq!(response.header("content-type"), Some(mime), "mime {name}");
         assert!(response.text().contains(content), "conteúdo {name}");
-        assert_eq!(response.header("cache-control"), Some("no-store, private"));
+        assert_eq!(
+            response.header("cache-control"),
+            Some("public, max-age=0, must-revalidate")
+        );
+        assert!(response.header("etag").is_some());
         assert_security_headers(&response);
     }
     for name in denied {

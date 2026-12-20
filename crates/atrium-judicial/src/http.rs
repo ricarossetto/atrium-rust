@@ -1136,6 +1136,46 @@ pub struct ConcreteHttpConfig {
     pub mtls_allowed_origins: Vec<String>,
     /// Âncoras CA raiz explícitas apenas para testes locais em `127.0.0.1`.
     test_root_certs_der: Vec<Vec<u8>>,
+    /// Proxy HTTP(S) de egresso explícito e opt-in (ex.: saída por IP brasileiro
+    /// via `ATRIUM_JUDICIAL_EGRESS_PROXY`). Por padrão é `None` (fail-closed,
+    /// ignorando `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` do ambiente). Nunca é
+    /// aplicado a destinos loopback (`127.0.0.1`/`localhost`/`::1`).
+    pub egress_proxy_url: Option<String>,
+}
+
+/// Variável de ambiente dedicada para proxy HTTP(S) de egresso judicial opt-in.
+pub const EGRESS_PROXY_ENV: &str = "ATRIUM_JUDICIAL_EGRESS_PROXY";
+
+/// Detecta respostas HTTP `403` características de bloqueio geográfico ou WAF
+/// (CloudFront, AWS ELB/WAF, Cloudflare).
+pub fn is_geo_or_waf_blocked_403(response: &HttpResponse) -> bool {
+    if response.status != 403 {
+        return false;
+    }
+    let server = response.header("server").unwrap_or("").to_ascii_lowercase();
+    if server.contains("cloudfront") || server.contains("awselb") {
+        return true;
+    }
+    let x_cache = response
+        .header("x-cache")
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if x_cache.contains("error from cloudfront") {
+        return true;
+    }
+    if response.header("cf-ray").is_some() {
+        return true;
+    }
+    let snippet_end = response
+        .body
+        .char_indices()
+        .nth(2048)
+        .map(|(idx, _)| idx)
+        .unwrap_or(response.body.len());
+    let body_lower = response.body[..snippet_end].to_ascii_lowercase();
+    body_lower.contains("block access from your country")
+        || body_lower.contains("configured to block access")
+        || body_lower.contains("cloudfront")
 }
 
 impl PartialEq for ConcreteHttpConfig {
@@ -1163,6 +1203,7 @@ impl PartialEq for ConcreteHttpConfig {
             && same_identity
             && self.mtls_allowed_origins == other.mtls_allowed_origins
             && self.test_root_certs_der == other.test_root_certs_der
+            && self.egress_proxy_url == other.egress_proxy_url
     }
 }
 
@@ -1189,6 +1230,7 @@ impl Default for ConcreteHttpConfig {
             a1_identity: None,
             mtls_allowed_origins: Vec::new(),
             test_root_certs_der: Vec::new(),
+            egress_proxy_url: None,
         }
     }
 }
@@ -1217,6 +1259,10 @@ impl fmt::Debug for ConcreteHttpConfig {
             )
             .field("mtls_allowed_origins", &self.mtls_allowed_origins)
             .field("test_root_certs_count", &self.test_root_certs_der.len())
+            .field(
+                "egress_proxy_url",
+                &self.egress_proxy_url.as_ref().map(|_| "<redigido>"),
+            )
             .finish()
     }
 }
@@ -1265,6 +1311,28 @@ impl ConcreteHttpConfig {
     /// TLS/mTLS em `127.0.0.1`, preservando verificação estrita do servidor.
     pub fn with_custom_root_certs_for_tests(mut self, roots_der: Vec<Vec<u8>>) -> Self {
         self.test_root_certs_der = roots_der;
+        self
+    }
+
+    /// Configura proxy HTTP(S) de egresso explícito e opt-in.
+    ///
+    /// Deve iniciar com `http://` ou `https://`. Nunca é aplicado a destinos
+    /// loopback (`127.0.0.1`/`localhost`/`::1`) nem ao sidecar.
+    pub fn with_egress_proxy(mut self, proxy_url: impl Into<String>) -> Self {
+        let trimmed = proxy_url.into().trim().to_string();
+        self.egress_proxy_url = (!trimmed.is_empty()).then_some(trimmed);
+        self
+    }
+
+    /// Lê `ATRIUM_JUDICIAL_EGRESS_PROXY` do ambiente (opt-in explícito),
+    /// continuando a ignorar `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`.
+    pub fn with_egress_proxy_from_env(mut self) -> Self {
+        if let Ok(raw) = std::env::var(EGRESS_PROXY_ENV) {
+            let trimmed = raw.trim().to_string();
+            if !trimmed.is_empty() {
+                self.egress_proxy_url = Some(trimmed);
+            }
+        }
         self
     }
 }
@@ -1546,7 +1614,46 @@ fn aplicar_cabecalhos<B>(
     Ok(req)
 }
 
+fn validate_egress_proxy(raw: &str) -> Result<ureq::Proxy, TransportError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(erro_estatico(
+            TransportErrorCode::InvalidUrl,
+            "Proxy de egresso judicial inválido.",
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Err(erro_estatico(
+            TransportErrorCode::InvalidUrl,
+            "Proxy de egresso judicial deve usar esquema http:// ou https://.",
+        ));
+    }
+    ureq::Proxy::new(trimmed).map_err(|_| {
+        erro_estatico(
+            TransportErrorCode::InvalidUrl,
+            "URL de proxy de egresso judicial inválida.",
+        )
+    })
+}
+
 fn build_agent(config: &ConcreteHttpConfig) -> Result<ureq::Agent, TransportError> {
+    let resolved_proxy = match config.egress_proxy_url.as_deref() {
+        Some(raw) => {
+            let proxy = validate_egress_proxy(raw)?;
+            let targets_loopback = config.allow_insecure_loopback
+                || config
+                    .allowlist
+                    .iter()
+                    .any(|host| crate::sidecar::is_loopback_host(host));
+            if targets_loopback {
+                None
+            } else {
+                Some(proxy)
+            }
+        }
+        None => None,
+    };
     let provider = Arc::new(rustls_rustcrypto::provider());
 
     let (root_certs_ureq, root_store) = if config.test_root_certs_der.is_empty() {
@@ -1609,7 +1716,7 @@ fn build_agent(config: &ConcreteHttpConfig) -> Result<ureq::Agent, TransportErro
     let tls = tls_builder.build();
     let agente_cfg = ureq::config::Config::builder()
         .tls_config(tls)
-        .proxy(None)
+        .proxy(resolved_proxy)
         .max_redirects(0)
         .http_status_as_error(false)
         .user_agent(config.user_agent.clone())
@@ -2474,6 +2581,36 @@ mod test {
             )
             .as_deref(),
             Some("https://host.jus.br/dir/login?next=https://host.jus.br/painel")
+        );
+    }
+
+    #[test]
+    fn egress_proxy_redige_debug_valida_esquema_e_nao_quebra_loopback() {
+        let cfg = ConcreteHttpConfig::default()
+            .with_allowlist(["comunicaapi.pje.jus.br"])
+            .with_egress_proxy("http://usuario:senha-ultra-secreta@proxy.br.example:8080");
+        let debug_str = format!("{cfg:?}");
+        assert!(
+            !debug_str.contains("senha-ultra-secreta"),
+            "Debug não pode vazar credenciais do proxy"
+        );
+        assert!(
+            !debug_str.contains("proxy.br.example"),
+            "Debug deve redigir URL do proxy"
+        );
+        assert!(debug_str.contains("<redigido>"));
+
+        let valid = ConcreteHttpClient::try_new(cfg);
+        assert!(valid.is_ok(), "proxy http:// válido deve inicializar");
+
+        let invalid_scheme = ConcreteHttpClient::try_new(
+            ConcreteHttpConfig::default()
+                .with_allowlist(["comunicaapi.pje.jus.br"])
+                .with_egress_proxy("socks5://proxy.example:1080"),
+        );
+        assert!(
+            invalid_scheme.is_err(),
+            "esquema fora de http:// ou https:// deve ser recusado"
         );
     }
 }

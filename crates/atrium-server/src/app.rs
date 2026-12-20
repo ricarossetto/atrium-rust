@@ -58,7 +58,8 @@ use crate::ports::{
 };
 use crate::security_adapter::SecurityAuthService;
 use crate::static_files::{
-    decode_static_path, mime_type_for, resolve_static_file, StaticResolution,
+    decode_static_path, is_compressible_mime, resolve_static_file, StaticFileCache,
+    StaticResolution, GZIP_MIN_BYTES,
 };
 use crate::storage_adapter::StorageStateRepository;
 use crate::timefmt::format_iso8601_utc;
@@ -152,6 +153,7 @@ pub(crate) struct AppInner {
     pub(crate) clock: Arc<dyn Clock>,
     vault: Option<Arc<JudicialVaultService>>,
     pub(crate) collector_runtime: Arc<CollectorRuntime>,
+    static_cache: Arc<StaticFileCache>,
     claim_lock: std::sync::Mutex<()>,
     started_at: Instant,
 }
@@ -275,6 +277,7 @@ pub fn build_router_with_ports_and_judicial(
             clock,
             vault,
             collector_runtime,
+            static_cache: Arc::new(StaticFileCache::new()),
             claim_lock: std::sync::Mutex::new(()),
             started_at: Instant::now(),
         }),
@@ -385,6 +388,7 @@ pub fn build_router_with_ports_and_judicial(
         )
         .fallback(static_or_unknown_api)
         .method_not_allowed_fallback(method_not_allowed)
+        .layer(middleware::from_fn(gzip_compression_middleware))
         .layer(middleware::from_fn(security_headers))
         .with_state(app_state)
 }
@@ -518,6 +522,104 @@ async fn security_headers(request: Request, next: Next) -> Response {
         }
     }
     response
+}
+
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    let Some(raw) = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return false;
+    };
+    for part in raw.split(',') {
+        let mut segments = part.split(';');
+        let coding = segments.next().unwrap_or("").trim();
+        if !coding.eq_ignore_ascii_case("gzip") {
+            continue;
+        }
+        let mut quality = 1.0_f32;
+        for param in segments {
+            let trimmed = param.trim();
+            if let Some(q_raw) = trimmed
+                .strip_prefix("q=")
+                .or_else(|| trimmed.strip_prefix("Q="))
+            {
+                if let Ok(parsed) = q_raw.trim().parse::<f32>() {
+                    quality = parsed;
+                }
+            }
+        }
+        if quality > 0.0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn append_vary_accept_encoding(headers: &mut HeaderMap) {
+    if let Some(existing) = headers
+        .get(header::VARY)
+        .and_then(|value| value.to_str().ok())
+    {
+        if existing
+            .split(',')
+            .any(|item| item.trim().eq_ignore_ascii_case("accept-encoding"))
+        {
+            return;
+        }
+        let combined = format!("{existing}, Accept-Encoding");
+        if let Ok(value) = HeaderValue::from_str(&combined) {
+            headers.insert(header::VARY, value);
+        }
+    } else {
+        headers.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+}
+
+async fn gzip_compression_middleware(request: Request, next: Next) -> Response {
+    let is_head = request.method() == Method::HEAD;
+    let client_accepts_gzip = accepts_gzip(request.headers());
+    let response = next.run(request).await;
+    if is_head || !client_accepts_gzip || response.status() != StatusCode::OK {
+        return response;
+    }
+    if response.headers().contains_key(header::CONTENT_ENCODING) {
+        return response;
+    }
+    let compressible = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(is_compressible_mime);
+    if !compressible {
+        return response;
+    }
+    let (mut parts, body) = response.into_parts();
+    let Ok(bytes) = to_bytes(body, 32 * 1024 * 1024).await else {
+        return Response::from_parts(parts, Body::empty());
+    };
+    if bytes.len() < GZIP_MIN_BYTES {
+        return Response::from_parts(parts, Body::from(bytes));
+    }
+    let raw_for_compress = bytes.clone();
+    let compressed =
+        tokio::task::spawn_blocking(move || atrium_judicial::gzip_compress_fast(&raw_for_compress))
+            .await;
+    match compressed {
+        Ok(Ok(gz)) if gz.len() < bytes.len() => {
+            parts
+                .headers
+                .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            append_vary_accept_encoding(&mut parts.headers);
+            if let Ok(length_val) = HeaderValue::from_str(&gz.len().to_string()) {
+                parts.headers.insert(header::CONTENT_LENGTH, length_val);
+            } else {
+                parts.headers.remove(header::CONTENT_LENGTH);
+            }
+            Response::from_parts(parts, Body::from(gz))
+        }
+        _ => Response::from_parts(parts, Body::from(bytes)),
+    }
 }
 
 async fn method_not_allowed() -> ApiError {
@@ -1013,6 +1115,15 @@ pub(crate) async fn repo_load(
     states: Arc<dyn StateRepository>,
 ) -> Result<Option<crate::ports::StateEnvelope>, StateRepositoryError> {
     match tokio::task::spawn_blocking(move || states.load()).await {
+        Ok(result) => result,
+        Err(_) => Err(StateRepositoryError::Io),
+    }
+}
+
+async fn repo_current_revision(
+    states: Arc<dyn StateRepository>,
+) -> Result<Option<String>, StateRepositoryError> {
+    match tokio::task::spawn_blocking(move || states.current_revision()).await {
         Ok(result) => result,
         Err(_) => Err(StateRepositoryError::Io),
     }
@@ -2262,6 +2373,26 @@ async fn get_state(State(state): State<AppState>, request: Request) -> Result<Re
         }))
         .into_response());
     }
+    let principal = principal_context_from_session(&session, now_ms_i64(&state));
+    let if_none_match = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok());
+    if if_none_match.is_some() {
+        let Some(revision) = repo_current_revision(state.inner.states.clone()).await? else {
+            return Ok(Json(json!({
+                "stateStatus": "NEW_INSTALL",
+                "state": Value::Null,
+                "revision": Value::Null,
+                "schemaVersion": SCHEMA_VERSION,
+                "updatedAt": Value::Null,
+            }))
+            .into_response());
+        };
+        let etag = etag_for(&revision, &session, &principal);
+        if if_none_match_matches(if_none_match, &etag) {
+            return Ok(not_modified(&etag));
+        }
+    }
     let envelope = repo_load(state.inner.states.clone()).await?;
     let Some(envelope) = envelope else {
         return Ok(Json(json!({
@@ -2274,11 +2405,7 @@ async fn get_state(State(state): State<AppState>, request: Request) -> Result<Re
         .into_response());
     };
     let revision = envelope.revision.clone().unwrap_or_default();
-    let principal = principal_context_from_session(&session, now_ms_i64(&state));
     let etag = etag_for(&revision, &session, &principal);
-    let if_none_match = headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|value| value.to_str().ok());
     if if_none_match_matches(if_none_match, &etag) {
         return Ok(not_modified(&etag));
     }
@@ -2350,10 +2477,22 @@ async fn post_state(State(state): State<AppState>, request: Request) -> Result<R
     let validator = state.inner.validator.clone();
     let (next_state, body_expected) =
         tokio::task::spawn_blocking(move || -> Result<(Value, Option<String>), ApiError> {
-            let body: Value = parse_json_body(&bytes, "JSON inválido.")?;
+            let mut body: Value = parse_json_body(&bytes, "JSON inválido.")?;
+            let body_expected = match body
+                .get("expectedRevision")
+                .or_else(|| body.get("revision"))
+            {
+                Some(Value::Null) | None => None,
+                Some(Value::String(text)) => Some(text.clone()),
+                Some(_) => {
+                    return Err(ApiError::bad_request(
+                        "Revisão inválida. Envie expectedRevision como texto.",
+                    ))
+                }
+            };
             let next_state = body
-                .get("state")
-                .cloned()
+                .as_object_mut()
+                .and_then(|map| map.remove("state"))
                 .ok_or_else(|| ApiError::bad_request("Estado da aplicação inválido."))?;
             if !next_state.is_object() {
                 return Err(ApiError::bad_request("Estado da aplicação inválido."));
@@ -2372,18 +2511,6 @@ async fn post_state(State(state): State<AppState>, request: Request) -> Result<R
                         ApiError::bad_request(message)
                     }
                 })?;
-            let body_expected = match body
-                .get("expectedRevision")
-                .or_else(|| body.get("revision"))
-            {
-                Some(Value::Null) | None => None,
-                Some(Value::String(text)) => Some(text.clone()),
-                Some(_) => {
-                    return Err(ApiError::bad_request(
-                        "Revisão inválida. Envie expectedRevision como texto.",
-                    ))
-                }
-            };
             Ok((next_state, body_expected))
         })
         .await
@@ -3234,42 +3361,82 @@ async fn static_or_unknown_api(
             "Método não permitido para este endereço.",
         ));
     }
+    let request_headers = request.headers().clone();
     let static_dir = state.inner.config.static_dir.clone();
+    let static_cache = state.inner.static_cache.clone();
     let path_for_task = raw_path.clone();
-    let resolution =
-        tokio::task::spawn_blocking(move || resolve_static_file(&static_dir, &path_for_task))
-            .await
-            .map_err(|_| ApiError::internal())?;
+    let resolution = tokio::task::spawn_blocking(move || {
+        match resolve_static_file(&static_dir, &path_for_task) {
+            StaticResolution::InvalidPath => Ok(None),
+            StaticResolution::NotFound => Err(StatusCode::NOT_FOUND),
+            StaticResolution::File(file) => static_cache
+                .get_or_load(&file)
+                .map(Some)
+                .map_err(|_| StatusCode::NOT_FOUND),
+        }
+    })
+    .await
+    .map_err(|_| ApiError::internal())?;
     match resolution {
-        StaticResolution::InvalidPath => Err(ApiError::bad_request("Caminho inválido.")),
-        StaticResolution::NotFound => Err(ApiError::not_found("Arquivo não encontrado.")),
-        StaticResolution::File(file) => {
-            let mime = mime_type_for(&file);
+        Ok(None) => Err(ApiError::bad_request("Caminho inválido.")),
+        Err(_) => Err(ApiError::not_found("Arquivo não encontrado.")),
+        Ok(Some(asset)) => {
+            let if_none_match = request_headers
+                .get(header::IF_NONE_MATCH)
+                .and_then(|value| value.to_str().ok());
+            if if_none_match_matches(if_none_match, &asset.etag) {
+                let mut response = Response::new(Body::empty());
+                *response.status_mut() = StatusCode::NOT_MODIFIED;
+                if let Ok(etag_val) = HeaderValue::from_str(&asset.etag) {
+                    response.headers_mut().insert(header::ETAG, etag_val);
+                }
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static(asset.cache_control),
+                );
+                if asset.gzip.is_some() {
+                    append_vary_accept_encoding(response.headers_mut());
+                }
+                return Ok(response);
+            }
+
             let is_head = method == Method::HEAD;
-            let (body, length) = if is_head {
-                let length = tokio::fs::metadata(&file)
-                    .await
-                    .map(|info| info.len())
-                    .unwrap_or(0);
-                (Body::empty(), length)
+            let use_gzip = accepts_gzip(&request_headers) && asset.gzip.is_some();
+            let (body, length) = if let (true, Some(gz)) = (use_gzip, asset.gzip.as_ref()) {
+                let len = gz.len() as u64;
+                if is_head {
+                    (Body::empty(), len)
+                } else {
+                    (Body::from(gz.clone()), len)
+                }
             } else {
-                match tokio::fs::read(&file).await {
-                    Ok(bytes) => {
-                        let length = bytes.len() as u64;
-                        (Body::from(bytes), length)
-                    }
-                    Err(_) => return Err(ApiError::not_found("Arquivo não encontrado.")),
+                let len = asset.raw.len() as u64;
+                if is_head {
+                    (Body::empty(), len)
+                } else {
+                    (Body::from(asset.raw.clone()), len)
                 }
             };
             let mut response = Response::new(body);
             *response.status_mut() = StatusCode::OK;
             response
                 .headers_mut()
-                .insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+                .insert(header::CONTENT_TYPE, HeaderValue::from_static(asset.mime));
             response.headers_mut().insert(
                 header::CACHE_CONTROL,
-                HeaderValue::from_static("no-store, private"),
+                HeaderValue::from_static(asset.cache_control),
             );
+            if let Ok(etag_val) = HeaderValue::from_str(&asset.etag) {
+                response.headers_mut().insert(header::ETAG, etag_val);
+            }
+            if use_gzip {
+                response
+                    .headers_mut()
+                    .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+            }
+            if asset.gzip.is_some() {
+                append_vary_accept_encoding(response.headers_mut());
+            }
             if let Ok(value) = HeaderValue::from_str(&length.to_string()) {
                 response.headers_mut().insert(header::CONTENT_LENGTH, value);
             }

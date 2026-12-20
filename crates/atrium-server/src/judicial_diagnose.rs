@@ -16,16 +16,17 @@
 //! Domicílio sem sessão em memória ou eproc fora do TJRS) retornam status
 //! honesto (`not_implemented_live` ou `auth_required`).
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use atrium_judicial::a1::{load_a1_identity, A1Identity};
 use atrium_judicial::cnj::{clean_cnj, is_valid_cnj};
 use atrium_judicial::datajud::{
-    alias_for_process, normalize_api_key, run_datajud_batch_collection,
-    run_datajud_batch_collection_at, DataJudBatchOptions, DataJudFlowErrorKind,
-    DataJudSearchOptions, DATAJUD_API_BASE, DATAJUD_API_HOST, DATAJUD_API_KEY_ENV,
-    DATAJUD_KEY_PAGE_HOST, DATAJUD_MAX_BATCH_SIZE, DATAJUD_MAX_PROCESSES_PER_RUN,
+    alias_for_process, fetch_datajud_public_key_at, normalize_api_key,
+    run_datajud_batch_collection, run_datajud_batch_collection_at, DataJudBatchOptions,
+    DataJudFlowErrorKind, DataJudSearchOptions, DATAJUD_API_BASE, DATAJUD_API_HOST,
+    DATAJUD_API_KEY_ENV, DATAJUD_KEY_PAGE_HOST, DATAJUD_MAX_BATCH_SIZE,
+    DATAJUD_MAX_PROCESSES_PER_RUN,
 };
 use atrium_judicial::djen::{
     collect_djen_workspace_terms, djen_query_window, resolve_djen_capture_window,
@@ -41,12 +42,15 @@ use atrium_judicial::eproc::{
     EprocDiagnosticStatus, EprocPortal, EprocSearchFailureReason, EprocSearchTarget,
     EprocTjrsDiagnosticOptions,
 };
-use atrium_judicial::http::{ConcreteHttpClient, ConcreteHttpConfig, CookieJar, HttpClient};
+use atrium_judicial::http::{
+    ConcreteHttpClient, ConcreteHttpConfig, CookieJar, HttpClient, EGRESS_PROXY_ENV,
+};
 use atrium_judicial::pje::{
     fetch_pje_confirmed_route_with_target, get_pje_portal_by_id, parse_pje_process_rows,
     PjeProcessRowInput,
 };
 use atrium_judicial::redact_secrets;
+use atrium_judicial::sidecar::{LoopbackSidecarClient, SidecarConfig};
 use atrium_judicial::text::html_to_text;
 use atrium_security::{
     CertificateMetadata, JudicialCredential, SecretString, BRAZILIAN_UFS, MAX_PFX_BYTES,
@@ -76,6 +80,7 @@ pub enum DiagnoseStatus {
     AuthRequired,
     CaptchaRequired,
     RateLimited,
+    GeoBlocked,
     Unavailable,
     ConfigMissing,
     NotImplementedLive,
@@ -89,6 +94,7 @@ impl DiagnoseStatus {
             Self::AuthRequired => "auth_required",
             Self::CaptchaRequired => "captcha_required",
             Self::RateLimited => "rate_limited",
+            Self::GeoBlocked => "geo_blocked",
             Self::Unavailable => "unavailable",
             Self::ConfigMissing => "config_missing",
             Self::NotImplementedLive => "not_implemented_live",
@@ -228,6 +234,13 @@ pub struct DiagnoseResponse {
 /// Fábrica de cliente HTTP síncrono (recebe a allowlist de hosts do alvo).
 pub type HttpClientFactory = Arc<dyn Fn(&[String]) -> Box<dyn HttpClient> + Send + Sync>;
 
+/// TTL do cache em memória da chave pública do DataJud obtida na wiki oficial (6h).
+const DATAJUD_WIKI_KEY_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+/// Variável de ambiente opcional para URL loopback do sidecar do Domicílio.
+pub const DOMICILIO_SIDECAR_URL_ENV: &str = "ATRIUM_DOMICILIO_SIDECAR_URL";
+/// Variável de ambiente opcional para token efêmero do sidecar do Domicílio.
+pub const DOMICILIO_SIDECAR_TOKEN_ENV: &str = "ATRIUM_DOMICILIO_SIDECAR_TOKEN";
+
 /// Configuração de transporte e segredos de runtime para os diagnósticos.
 ///
 /// Em produção, usa [`ConcreteHttpClient`] com TLS verificado, allowlist
@@ -237,6 +250,8 @@ pub type HttpClientFactory = Arc<dyn Fn(&[String]) -> Box<dyn HttpClient> + Send
 pub struct CollectorRuntime {
     http_factory: Option<HttpClientFactory>,
     datajud_api_key: Option<SecretString>,
+    wiki_key_cache: Arc<Mutex<Option<(String, Instant)>>>,
+    egress_proxy_url: Option<SecretString>,
     djen_endpoint_override: Option<String>,
     datajud_api_base_override: Option<String>,
     datajud_key_page_override: Option<String>,
@@ -246,6 +261,8 @@ pub struct CollectorRuntime {
     pje_base_url_override: Option<String>,
     domicilio_session: Option<Arc<DomicilioSession>>,
     domicilio_base_url_override: Option<String>,
+    domicilio_sidecar_url: Option<String>,
+    domicilio_sidecar_token: Option<SecretString>,
     test_root_certs_der: Vec<Vec<u8>>,
     allow_loopback_http_test: bool,
 }
@@ -255,6 +272,11 @@ impl std::fmt::Debug for CollectorRuntime {
         f.debug_struct("CollectorRuntime")
             .field("custom_http_factory", &self.http_factory.is_some())
             .field("datajud_api_key_present", &self.datajud_api_key.is_some())
+            .field("egress_proxy_present", &self.egress_proxy_url.is_some())
+            .field(
+                "domicilio_sidecar_present",
+                &self.domicilio_sidecar_url.is_some(),
+            )
             .field(
                 "djen_override_present",
                 &self.djen_endpoint_override.is_some(),
@@ -294,18 +316,58 @@ impl std::fmt::Debug for CollectorRuntime {
 }
 
 impl CollectorRuntime {
-    /// Cria o runtime de produção lendo apenas `DATAJUD_API_KEY` do ambiente
-    /// (quando presente). TLS estrito, allowlist oficial e loopback desligado.
+    /// Cria o runtime de produção lendo `DATAJUD_API_KEY`,
+    /// `ATRIUM_JUDICIAL_EGRESS_PROXY` (opt-in explícito) e
+    /// `ATRIUM_DOMICILIO_SIDECAR_URL` (loopback opcional) do ambiente.
+    /// TLS estrito, allowlist oficial e loopback desligado.
     pub fn from_env() -> Self {
         let key = std::env::var(DATAJUD_API_KEY_ENV)
             .ok()
             .map(|raw| normalize_api_key(&raw))
             .filter(|value| !value.is_empty())
             .map(SecretString::new);
+        let egress_proxy = std::env::var(EGRESS_PROXY_ENV)
+            .ok()
+            .map(|raw| raw.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(SecretString::new);
+        let sidecar_url = std::env::var(DOMICILIO_SIDECAR_URL_ENV)
+            .ok()
+            .map(|raw| raw.trim().to_string())
+            .filter(|value| !value.is_empty());
+        let sidecar_token = std::env::var(DOMICILIO_SIDECAR_TOKEN_ENV)
+            .ok()
+            .map(|raw| raw.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(SecretString::new);
         Self {
             datajud_api_key: key,
+            egress_proxy_url: egress_proxy,
+            domicilio_sidecar_url: sidecar_url,
+            domicilio_sidecar_token: sidecar_token,
             ..Self::default()
         }
+    }
+
+    /// Define explicitamente o proxy HTTP(S) de egresso judicial (opt-in).
+    pub fn with_egress_proxy(mut self, proxy_url: impl Into<String>) -> Self {
+        let trimmed = proxy_url.into().trim().to_string();
+        self.egress_proxy_url = (!trimmed.is_empty()).then(|| SecretString::new(trimmed));
+        self
+    }
+
+    /// Define a URL loopback e o token efêmero do sidecar do Domicílio Eletrônico.
+    pub fn with_domicilio_sidecar(
+        mut self,
+        sidecar_url: impl Into<String>,
+        token: impl Into<String>,
+    ) -> Self {
+        let url_trimmed = sidecar_url.into().trim().to_string();
+        let token_trimmed = token.into().trim().to_string();
+        self.domicilio_sidecar_url = (!url_trimmed.is_empty()).then_some(url_trimmed);
+        self.domicilio_sidecar_token =
+            (!token_trimmed.is_empty()).then(|| SecretString::new(token_trimmed));
+        self
     }
 
     /// Define a chave pública do DataJud em memória (sobrescreve o ambiente).
@@ -409,10 +471,10 @@ impl CollectorRuntime {
             return factory(allowlist);
         }
         let mut config = ConcreteHttpConfig::default().with_allowlist(allowlist.iter().cloned());
-        config.connect_timeout = Duration::from_secs(8);
-        config.read_timeout = Duration::from_secs(12);
-        config.write_timeout = Duration::from_secs(8);
-        config.total_timeout = Duration::from_secs(20);
+        config.connect_timeout = Duration::from_secs(10);
+        config.read_timeout = Duration::from_secs(30);
+        config.write_timeout = Duration::from_secs(10);
+        config.total_timeout = Duration::from_secs(45);
         config.max_retries = 0;
         if let Some(identity) = a1_identity {
             config = config.with_a1_identity(identity);
@@ -425,6 +487,8 @@ impl CollectorRuntime {
         }
         if self.allow_loopback_http_test {
             config = config.allow_loopback_http_for_tests();
+        } else if let Some(proxy) = &self.egress_proxy_url {
+            config = config.with_egress_proxy(proxy.expose_secret());
         }
         Box::new(ConcreteHttpClient::new(config))
     }
@@ -453,6 +517,75 @@ impl CollectorRuntime {
         self.datajud_api_key
             .as_ref()
             .map(|secret| secret.expose_secret().to_string())
+    }
+
+    /// Resolve a chave pública do DataJud: usa `DATAJUD_API_KEY` quando
+    /// configurada, ou busca automaticamente na wiki oficial do CNJ com cache
+    /// em memória de 6 horas. Retorna `(chave, obtida_da_wiki)`.
+    pub(crate) fn resolve_datajud_api_key(&self) -> Result<(String, bool), String> {
+        if let Some(key) = self.datajud_api_key() {
+            return Ok((key, false));
+        }
+        if let Ok(guard) = self.wiki_key_cache.lock() {
+            if let Some((cached, fetched_at)) = guard.as_ref() {
+                if fetched_at.elapsed() < DATAJUD_WIKI_KEY_TTL {
+                    return Ok((cached.clone(), true));
+                }
+            }
+        }
+        let key_page = self.datajud_key_page_override.as_deref();
+        let mut allowlist = vec![DATAJUD_KEY_PAGE_HOST.to_string()];
+        if let Some(custom_host) = key_page.and_then(host_from_url) {
+            if !allowlist
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(&custom_host))
+            {
+                allowlist.push(custom_host);
+            }
+        }
+        let client = self.build_client(&allowlist);
+        match fetch_datajud_public_key_at(client.as_ref(), key_page, self.allow_loopback_http_test)
+        {
+            Ok(key) => {
+                if let Ok(mut guard) = self.wiki_key_cache.lock() {
+                    *guard = Some((key.clone(), Instant::now()));
+                }
+                Ok((key, true))
+            }
+            Err(error) => Err(format!(
+                "{DATAJUD_API_KEY_ENV} ausente e falha ao obter chave pública automaticamente na wiki do CNJ: {}",
+                error.message
+            )),
+        }
+    }
+
+    pub(crate) fn domicilio_session(&self) -> Option<Arc<DomicilioSession>> {
+        self.domicilio_session.clone()
+    }
+
+    pub(crate) fn domicilio_base_url(&self) -> String {
+        self.domicilio_base_url_override
+            .clone()
+            .unwrap_or_else(|| DOMICILIO_BASE_URL.to_string())
+    }
+
+    pub(crate) fn domicilio_allowed_origins(&self) -> Vec<String> {
+        match &self.domicilio_base_url_override {
+            Some(custom) => atrium_judicial::http::parse_url(custom)
+                .map(|parts| vec![parts.origin()])
+                .unwrap_or_default(),
+            None => DOMICILIO_ALLOWED_API_ORIGINS
+                .iter()
+                .map(|origin| (*origin).to_string())
+                .collect(),
+        }
+    }
+
+    pub(crate) fn domicilio_sidecar_client(&self) -> Option<LoopbackSidecarClient> {
+        let base_url = self.domicilio_sidecar_url.as_deref()?;
+        let token = self.domicilio_sidecar_token.as_ref()?.expose_secret();
+        let config = SidecarConfig::new(base_url, token).ok()?;
+        LoopbackSidecarClient::new(config).ok()
     }
 
     pub(crate) fn allow_loopback_http_test(&self) -> bool {
@@ -1175,15 +1308,32 @@ fn diagnose_djen(
     if outcome.communications.is_empty() && !outcome.failed_terms.is_empty() {
         let message = outcome.failed_terms[0].message.clone();
         let lower = message.to_ascii_lowercase();
-        let status = if lower.contains("429")
+        let (status, summary) = if lower.contains("bloqueado geograficamente")
+            || lower.contains("cloudfront")
+            || lower.contains("atrium_judicial_egress_proxy")
+        {
+            (
+                DiagnoseStatus::GeoBlocked,
+                "Acesso ao DJEN bloqueado geograficamente (CloudFront/WAF HTTP 403). Execute a partir de um IP brasileiro ou configure ATRIUM_JUDICIAL_EGRESS_PROXY.",
+            )
+        } else if lower.contains("429")
             || lower.contains("limite de requisi")
             || lower.contains("rate limit")
         {
-            DiagnoseStatus::RateLimited
+            (
+                DiagnoseStatus::RateLimited,
+                "Consulta somente leitura ao DJEN não pôde ser concluída.",
+            )
         } else if lower.contains("inválid") || lower.contains("invalida") {
-            DiagnoseStatus::ConfigMissing
+            (
+                DiagnoseStatus::ConfigMissing,
+                "Consulta somente leitura ao DJEN não pôde ser concluída.",
+            )
         } else {
-            DiagnoseStatus::Unavailable
+            (
+                DiagnoseStatus::Unavailable,
+                "Consulta somente leitura ao DJEN não pôde ser concluída.",
+            )
         };
         diagnostics.push(DiagnosticStep::new(
             "djen_collect",
@@ -1194,7 +1344,7 @@ fn diagnose_djen(
             "djen",
             checked_at,
             status,
-            "Consulta somente leitura ao DJEN não pôde ser concluída.",
+            summary,
             0,
             credential_summary,
             diagnostics,
@@ -1238,19 +1388,20 @@ fn diagnose_datajud(
     credential_summary: Option<DiagnoseCredentialSummary>,
     mut diagnostics: Vec<DiagnosticStep>,
 ) -> DiagnoseResponse {
-    let api_key = runtime
+    let env_api_key = runtime
         .datajud_api_key
         .as_ref()
         .map(SecretString::expose_secret)
-        .filter(|value| !value.is_empty());
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
 
-    if api_key.is_some() {
+    if env_api_key.is_some() {
         diagnostics.push(DiagnosticStep::new(
             "api_key",
             StepStatus::Ok,
             format!("{DATAJUD_API_KEY_ENV} configurada no ambiente (valor oculto)."),
         ));
-    } else {
+    } else if dry_run {
         diagnostics.push(DiagnosticStep::new(
             "api_key",
             StepStatus::Error,
@@ -1313,19 +1464,18 @@ fn diagnose_datajud(
         format!("Alias público resolvido para o CNJ: {alias}."),
     ));
 
-    let Some(api_key) = api_key else {
-        return make_response(
-            "datajud",
-            checked_at,
-            DiagnoseStatus::ConfigMissing,
-            format!("Configure {DATAJUD_API_KEY_ENV} para executar consultas no DataJud."),
-            0,
-            credential_summary,
-            diagnostics,
-        );
-    };
-
     if dry_run {
+        if env_api_key.is_none() {
+            return make_response(
+                "datajud",
+                checked_at,
+                DiagnoseStatus::ConfigMissing,
+                format!("Configure {DATAJUD_API_KEY_ENV} para executar consultas no DataJud."),
+                0,
+                credential_summary,
+                diagnostics,
+            );
+        }
         diagnostics.push(DiagnosticStep::new(
             "network",
             StepStatus::Skipped,
@@ -1341,6 +1491,34 @@ fn diagnose_datajud(
             diagnostics,
         );
     }
+
+    let api_key = match env_api_key {
+        Some(key) => key,
+        None => match runtime.resolve_datajud_api_key() {
+            Ok((key, _)) => {
+                diagnostics.push(DiagnosticStep::new(
+                    "api_key",
+                    StepStatus::Ok,
+                    "Chave pública do DataJud obtida automaticamente da wiki oficial do CNJ (cache 6h; valor oculto).",
+                ));
+                key
+            }
+            Err(message) => {
+                diagnostics.push(DiagnosticStep::new("api_key", StepStatus::Error, message));
+                return make_response(
+                    "datajud",
+                    checked_at,
+                    DiagnoseStatus::ConfigMissing,
+                    format!(
+                        "Configure {DATAJUD_API_KEY_ENV} ou verifique o acesso à wiki oficial do CNJ para consultar o DataJud."
+                    ),
+                    0,
+                    credential_summary,
+                    diagnostics,
+                );
+            }
+        },
+    };
 
     let api_base = runtime
         .datajud_api_base_override
@@ -1372,7 +1550,7 @@ fn diagnose_datajud(
             size: Some(5),
             from: None,
         },
-        max_run_duration: Duration::from_secs(20),
+        max_run_duration: Duration::from_secs(90),
         inter_batch_delay: Duration::ZERO,
         refresh_key_on_auth_error,
     };
@@ -1384,11 +1562,11 @@ fn diagnose_datajud(
             runtime.datajud_key_page_override.as_deref(),
             runtime.allow_loopback_http_test,
             &numbers,
-            api_key,
+            &api_key,
             &batch_options,
         )
     } else {
-        run_datajud_batch_collection(client.as_ref(), &numbers, api_key, &batch_options)
+        run_datajud_batch_collection(client.as_ref(), &numbers, &api_key, &batch_options)
     };
 
     if outcome.batches_succeeded == 0 && !outcome.failed_batches.is_empty() {
@@ -2140,15 +2318,29 @@ fn diagnose_domicilio(
             )
         }
         Err(error) => {
-            let status = match error.code.as_str() {
+            let (status, summary) = match error.code.as_str() {
+                "DOMICILIO_GEO_BLOCKED" => (
+                    DiagnoseStatus::GeoBlocked,
+                    "Acesso ao Domicílio Eletrônico (PDPJ) bloqueado geograficamente (WAF/GeoIP HTTP 403). Execute de um IP brasileiro ou configure ATRIUM_JUDICIAL_EGRESS_PROXY.",
+                ),
                 "DOMICILIO_UNAUTHORIZED"
                 | "DOMICILIO_FORBIDDEN"
-                | "DOMICILIO_NOT_AUTHENTICATED" => DiagnoseStatus::AuthRequired,
-                "DOMICILIO_RATE_LIMITED" => DiagnoseStatus::RateLimited,
-                "DOMICILIO_WINDOW_INVALID" | "DOMICILIO_WINDOW_EXCEEDED" => {
-                    DiagnoseStatus::ConfigMissing
-                }
-                _ => DiagnoseStatus::Unavailable,
+                | "DOMICILIO_NOT_AUTHENTICATED" => (
+                    DiagnoseStatus::AuthRequired,
+                    "Consulta somente leitura ao Domicílio Eletrônico não pôde ser concluída.",
+                ),
+                "DOMICILIO_RATE_LIMITED" => (
+                    DiagnoseStatus::RateLimited,
+                    "Consulta somente leitura ao Domicílio Eletrônico não pôde ser concluída.",
+                ),
+                "DOMICILIO_WINDOW_INVALID" | "DOMICILIO_WINDOW_EXCEEDED" => (
+                    DiagnoseStatus::ConfigMissing,
+                    "Consulta somente leitura ao Domicílio Eletrônico não pôde ser concluída.",
+                ),
+                _ => (
+                    DiagnoseStatus::Unavailable,
+                    "Consulta somente leitura ao Domicílio Eletrônico não pôde ser concluída.",
+                ),
             };
             diagnostics.push(DiagnosticStep::new(
                 "domicilio_list",
@@ -2159,7 +2351,7 @@ fn diagnose_domicilio(
                 "domicilio",
                 checked_at,
                 status,
-                "Consulta somente leitura ao Domicílio Eletrônico não pôde ser concluída.",
+                summary,
                 0,
                 credential_summary,
                 diagnostics,

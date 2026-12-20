@@ -25,13 +25,18 @@ use atrium_core::text::{digits_only, strip_accents_lowercase};
 use atrium_judicial::cnj::clean_cnj;
 use atrium_judicial::collector_runner::{
     run_read_only_collection_round, CollectionRoundClients, CollectionRoundPlan,
-    CollectionRoundReport, CollectorSourceConfig, CollectorSourceStatus, DataJudRoundSource,
-    DjenRoundSource,
+    CollectionRoundReport, CollectorSourceConfig, CollectorSourceKind, CollectorSourceStatus,
+    DataJudRoundSource, DjenRoundSource, DomicilioSidecarRoundSource, FailedSourceEntry,
+    SourceRunSummary,
 };
 use atrium_judicial::datajud::{DataJudBatchOptions, DATAJUD_API_HOST, DATAJUD_KEY_PAGE_HOST};
 use atrium_judicial::djen::{
-    sao_paulo_date_from_unix, DjenFetchOptions, DjenWorkspaceCollectionOptions, DjenWorkspaceTerm,
-    DJEN_OFFICIAL_HOST,
+    sao_paulo_date_from_unix, DjenFetchOptions, DjenMarker, DjenWorkspaceCollectionOptions,
+    DjenWorkspaceTerm, DJEN_OFFICIAL_HOST,
+};
+use atrium_judicial::domicilio::{
+    capture_window_from_unix, list_domicilio_communications_with_policy, normalize_domicilio_batch,
+    DomicilioListingParams,
 };
 use atrium_judicial::redact_secrets;
 use atrium_security::{random_bytes, EncryptionKey, SecretBytes, SecretString, SecurityError};
@@ -1570,6 +1575,8 @@ struct RunJobBody {
     cnj: Option<String>,
     #[serde(default, alias = "portal_id")]
     portal_id: Option<String>,
+    #[serde(default, alias = "max_pages")]
+    max_pages: Option<usize>,
 }
 
 /// `GET /api/judicial/jobs`
@@ -1756,6 +1763,8 @@ fn execute_collector_job_live(
     job: &CollectorJob,
     body: &RunJobBody,
     now_ms: i64,
+    portal_first_capture_completed: bool,
+    portal_watermark_ms: Option<i64>,
 ) -> (
     CollectionRoundReport,
     Option<CollectorErrorKind>,
@@ -1772,7 +1781,10 @@ fn execute_collector_job_live(
         end_date,
         now_unix,
     );
-    plan.max_duration = Duration::from_secs(30);
+    plan.max_duration = match job.portal {
+        CollectorPortal::Datajud => Duration::from_secs(90),
+        _ => Duration::from_secs(60),
+    };
 
     let parsed_term = parse_job_term_id(job.term_id.as_deref());
     match job.portal {
@@ -1816,16 +1828,42 @@ fn execute_collector_job_live(
             }
             let mut options = DjenWorkspaceCollectionOptions::new(end_date, collected_at);
             options.fetch_options = DjenFetchOptions {
-                max_attempts: 1,
+                max_attempts: 3,
+                retry_base_delay_ms: if runtime.allow_loopback_http_test() {
+                    10
+                } else {
+                    500
+                },
+                retry_max_delay_ms: if runtime.allow_loopback_http_test() {
+                    50
+                } else {
+                    5_000
+                },
                 allow_loopback_http_test: runtime.allow_loopback_http_test(),
                 ..DjenFetchOptions::default()
             };
-            options.max_pages = 2;
+            options.max_pages = body.max_pages.unwrap_or(20).clamp(1, 50);
+            if !runtime.allow_loopback_http_test() {
+                options.inter_page_delay = Duration::from_millis(200);
+                options.inter_term_delay = Duration::from_millis(400);
+            }
+            let marker = if portal_first_capture_completed {
+                let ts = portal_watermark_ms.map(format_iso8601_ms);
+                Some(DjenMarker {
+                    initial_capture_completed_at: ts
+                        .clone()
+                        .or_else(|| Some("completed".to_string())),
+                    last_successful_sync_at: ts,
+                    term_cursor: None,
+                })
+            } else {
+                None
+            };
             plan.sources
                 .push(CollectorSourceConfig::Djen(DjenRoundSource {
                     endpoint: Some(endpoint),
                     terms,
-                    marker: None,
+                    marker,
                     options,
                 }));
             let mut clients = CollectionRoundClients {
@@ -1848,7 +1886,7 @@ fn execute_collector_job_live(
             }
         }
         CollectorPortal::Datajud => {
-            let Some(api_key) = runtime.datajud_api_key() else {
+            let Ok((api_key, _from_wiki)) = runtime.resolve_datajud_api_key() else {
                 let report =
                     run_read_only_collection_round(&plan, &mut CollectionRoundClients::default());
                 return (report, Some(CollectorErrorKind::AuthRequired), None, None);
@@ -1880,6 +1918,10 @@ fn execute_collector_job_live(
             {
                 numbers.push(cnj);
             }
+            let options = DataJudBatchOptions {
+                max_run_duration: Duration::from_secs(90),
+                ..DataJudBatchOptions::default()
+            };
             plan.sources
                 .push(CollectorSourceConfig::Datajud(DataJudRoundSource {
                     api_base: Some(api_base),
@@ -1887,7 +1929,7 @@ fn execute_collector_job_live(
                     allow_loopback_http_for_tests: runtime.allow_loopback_http_test(),
                     numbers,
                     api_key: api_key.into(),
-                    options: DataJudBatchOptions::default(),
+                    options,
                 }));
             let mut clients = CollectionRoundClients {
                 datajud: Some(client.as_ref()),
@@ -1908,7 +1950,139 @@ fn execute_collector_job_live(
                 None => (report, None, None, None),
             }
         }
-        CollectorPortal::Eproc | CollectorPortal::Pje | CollectorPortal::Domicilio => {
+        CollectorPortal::Domicilio => {
+            let base_url = runtime.domicilio_base_url();
+            let allowed_origins = runtime.domicilio_allowed_origins();
+            let allowlist: Vec<String> = allowed_origins
+                .iter()
+                .filter_map(|origin| CollectorRuntime::host_from_url_checked(origin))
+                .collect();
+            let window = capture_window_from_unix(now_unix as i64, !portal_first_capture_completed);
+            let max_pages = body.max_pages.unwrap_or(5).clamp(1, 20) as u32;
+
+            if let Some(session) = runtime.domicilio_session() {
+                let client = runtime.build_http_client(&allowlist);
+                let params =
+                    DomicilioListingParams::for_window(&window.data_inicio, &window.data_fim, 0);
+                let mut report =
+                    run_read_only_collection_round(&plan, &mut CollectionRoundClients::default());
+                match list_domicilio_communications_with_policy(
+                    client.as_ref(),
+                    &base_url,
+                    session.as_ref(),
+                    &params,
+                    max_pages,
+                    &allowed_origins,
+                    runtime.allow_loopback_http_test(),
+                ) {
+                    Ok(listing) => {
+                        let normalized = normalize_domicilio_batch(&listing.items, &collected_at);
+                        let count = normalized.intimations.len();
+                        report.domicilio_intimations = normalized.intimations;
+                        report.total_items_collected = count;
+                        report.partial = listing.truncated;
+                        report.source_results.push(SourceRunSummary {
+                            source: CollectorSourceKind::DomicilioSidecar,
+                            portal_id: None,
+                            status: if listing.truncated {
+                                CollectorSourceStatus::Partial
+                            } else {
+                                CollectorSourceStatus::Ok
+                            },
+                            items_collected: count,
+                            duplicates_skipped: normalized.resumo.ignoradas,
+                            retry_after_seconds: None,
+                            status_code: Some(200),
+                            detail: Some(format!(
+                                "Domicílio Eletrônico coletou {count} comunicação(ões) ({} a {}).",
+                                listing.data_inicio, listing.data_fim
+                            )),
+                            next_djen_marker: None,
+                            eproc_outcome: None,
+                            pje_health: None,
+                            read_only: true,
+                        });
+                        return (report, None, None, Some(200));
+                    }
+                    Err(error) => {
+                        let err_kind = match error.status_code {
+                            401 | 403 if error.code != "DOMICILIO_GEO_BLOCKED" => {
+                                CollectorErrorKind::AuthRequired
+                            }
+                            429 => CollectorErrorKind::RateLimited,
+                            _ => CollectorErrorKind::NetworkError,
+                        };
+                        let source_status = match err_kind {
+                            CollectorErrorKind::AuthRequired => CollectorSourceStatus::AuthRequired,
+                            CollectorErrorKind::RateLimited => CollectorSourceStatus::RateLimited,
+                            _ => CollectorSourceStatus::Unavailable,
+                        };
+                        report.failed_sources.push(FailedSourceEntry {
+                            source: CollectorSourceKind::DomicilioSidecar,
+                            portal_id: None,
+                            status: source_status,
+                            code: error.code.clone(),
+                            message: error.message.clone(),
+                            status_code: Some(error.status_code),
+                            retry_after_seconds: error.retry_after_seconds,
+                            retryable: matches!(error.status_code, 429 | 500..=599),
+                        });
+                        let retry_ms = error
+                            .retry_after_seconds
+                            .map(|secs| (secs.saturating_mul(1000)).min(i64::MAX as u64) as i64);
+                        return (report, Some(err_kind), retry_ms, Some(error.status_code));
+                    }
+                }
+            }
+
+            if let Some(sidecar) = runtime.domicilio_sidecar_client() {
+                let api_client = runtime.build_http_client(&allowlist);
+                let (oab_num, oab_uf) = match (body.oab.as_deref(), body.uf.as_deref()) {
+                    (Some(oab), Some(uf)) => (digits_only(oab), uf.trim().to_ascii_uppercase()),
+                    _ => (
+                        parsed_term.oab_number.clone().unwrap_or_default(),
+                        parsed_term.oab_uf.clone().unwrap_or_default(),
+                    ),
+                };
+                plan.sources.push(CollectorSourceConfig::DomicilioSidecar(
+                    DomicilioSidecarRoundSource {
+                        session_path: None,
+                        api_base_url: base_url,
+                        allowed_origins,
+                        allow_loopback_http_for_tests: runtime.allow_loopback_http_test(),
+                        uf_oab: oab_uf,
+                        numero_oab: oab_num,
+                        data_inicio: window.data_inicio,
+                        data_fim: window.data_fim,
+                        max_pages,
+                        max_session_ttl_secs: None,
+                    },
+                ));
+                let mut clients = CollectionRoundClients {
+                    domicilio_sidecar: Some((&sidecar, api_client.as_ref())),
+                    ..CollectionRoundClients::default()
+                };
+                let report = run_read_only_collection_round(&plan, &mut clients);
+                let err_info = report.failed_sources.first().map(|entry| {
+                    (
+                        map_source_status_to_error_kind(entry.status),
+                        entry
+                            .retry_after_seconds
+                            .map(|secs| (secs.saturating_mul(1000)).min(i64::MAX as u64) as i64),
+                        entry.status_code,
+                    )
+                });
+                return match err_info {
+                    Some((kind, retry, status_code)) => (report, Some(kind), retry, status_code),
+                    None => (report, None, None, None),
+                };
+            }
+
+            let report =
+                run_read_only_collection_round(&plan, &mut CollectionRoundClients::default());
+            (report, Some(CollectorErrorKind::AuthRequired), None, None)
+        }
+        CollectorPortal::Eproc | CollectorPortal::Pje => {
             // Sem sidecar/sessão autenticada ativa neste servidor HTTP, falha
             // de forma honesta e estritamente read-only sem expor segredos.
             let report =
@@ -1982,6 +2156,8 @@ pub(crate) async fn run_judicial_job(
                 Live {
                     claimed: atrium_storage::ClaimedJob,
                     is_tjrs: bool,
+                    portal_first_capture_completed: bool,
+                    portal_watermark_ms: Option<i64>,
                 },
             }
 
@@ -2072,6 +2248,8 @@ pub(crate) async fn run_judicial_job(
                         Some(claimed) if claimed.job.job_id == job_id => Dispatch::Live {
                             claimed,
                             is_tjrs: parsed.is_tjrs,
+                            portal_first_capture_completed: portal_state.first_capture_completed,
+                            portal_watermark_ms: portal_state.watermark_ms,
                         },
                         Some(_) | None => {
                             // Não mutamos nem aplicamos backoff em outro job da fila (B-02).
@@ -2113,7 +2291,12 @@ pub(crate) async fn run_judicial_job(
                     });
                     Ok((job_to_json(&job), report_json))
                 }
-                Dispatch::Live { claimed, is_tjrs } => {
+                Dispatch::Live {
+                    claimed,
+                    is_tjrs,
+                    portal_first_capture_completed,
+                    portal_watermark_ms,
+                } => {
                     let (round_report, err_kind, retry_after_ms, http_status) =
                         execute_collector_job_live(
                             &runtime,
@@ -2121,6 +2304,8 @@ pub(crate) async fn run_judicial_job(
                             &claimed.job,
                             &body,
                             now_ms,
+                            portal_first_capture_completed,
+                            portal_watermark_ms,
                         );
                     let failure_info = err_kind.map(|k| (k, retry_after_ms, http_status));
                     // Relê o relógio após a execução de rede (I-03).
@@ -2159,7 +2344,13 @@ pub(crate) async fn run_judicial_job(
                                         .source_results
                                         .first()
                                         .and_then(|s| s.status_code),
-                                    advance_watermark_to_ms: None,
+                                    advance_watermark_to_ms: if !round_report.partial
+                                        && round_report.failed_sources.is_empty()
+                                    {
+                                        Some(finished_ms)
+                                    } else {
+                                        None
+                                    },
                                 },
                                 finished_ms,
                             )
@@ -2251,33 +2442,45 @@ pub(crate) async fn list_communications(
     }
     let params = parse_query_params(raw_query.as_deref())?;
     let limit = parse_limit_param(&params, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT)?;
-    let key = encryption_key_required(&state)?;
+    let key_probe = encryption_key_required(&state)?;
     let workspace_id = session_workspace(&session);
     let data_dir = state.inner.config.data_dir.clone();
 
+    let empty = {
+        let data_dir_probe = data_dir.clone();
+        let workspace_probe = workspace_id.clone();
+        tokio::task::spawn_blocking(move || -> Result<bool, ApiError> {
+            let store =
+                CommunicationsStore::for_workspace(&data_dir_probe, &workspace_probe, key_probe)
+                    .map_err(|err| map_store_error(err, "COMMUNICATIONS_ERROR"))?;
+            store
+                .is_empty()
+                .map_err(|err| map_store_error(err, "COMMUNICATIONS_ERROR"))
+        })
+        .await
+        .map_err(|_| ApiError::internal())??
+    };
+    if empty {
+        return Ok(Json(json!({
+            "ok": true,
+            "communications": [],
+        })));
+    }
+
+    let key = encryption_key_required(&state)?;
     let access = load_process_access_sets(&state, &principal).await?;
 
     let items = tokio::task::spawn_blocking(move || -> Result<Vec<Value>, ApiError> {
         let store = CommunicationsStore::for_workspace(&data_dir, &workspace_id, key)
             .map_err(|err| map_store_error(err, "COMMUNICATIONS_ERROR"))?;
-        let mut filtered: Vec<Value> = Vec::new();
-        let mut offset = 0usize;
-        while filtered.len() < limit && offset < MAX_COMMUNICATIONS_ITEMS {
-            let page = store
-                .list_page(&CommunicationsQuery {
-                    offset,
-                    limit: MAX_PAGE_LIMIT,
-                    ..CommunicationsQuery::default()
-                })
-                .map_err(|err| map_store_error(err, "COMMUNICATIONS_ERROR"))?;
-            if page.items.is_empty() {
-                break;
-            }
-            let fetched = page.items.len();
-            for comm in page.items {
-                if !can_view_communication(comm.process_number.as_deref(), &principal, &access) {
-                    continue;
-                }
+        let records = store
+            .list_filtered(&CommunicationsQuery::default(), limit, |comm| {
+                can_view_communication(comm.process_number.as_deref(), &principal, &access)
+            })
+            .map_err(|err| map_store_error(err, "COMMUNICATIONS_ERROR"))?;
+        let filtered: Vec<Value> = records
+            .into_iter()
+            .map(|comm| {
                 let status = if comm.read { "read" } else { "unread" };
                 let is_secret = comm_is_secret(comm.process_number.as_deref(), &access);
                 let summary = if is_secret {
@@ -2289,7 +2492,7 @@ pub(crate) async fn list_communications(
                 } else {
                     comm.summary
                 };
-                filtered.push(json!({
+                json!({
                     "id": comm.id,
                     "source": comm.source.as_str(),
                     "processNumber": comm.process_number.unwrap_or_default(),
@@ -2298,16 +2501,9 @@ pub(crate) async fn list_communications(
                     "summary": summary,
                     "status": status,
                     "treatmentStatus": treatment_status_str(comm.treatment_status),
-                }));
-                if filtered.len() >= limit {
-                    break;
-                }
-            }
-            if !page.has_more {
-                break;
-            }
-            offset = offset.saturating_add(fetched);
-        }
+                })
+            })
+            .collect();
         Ok(filtered)
     })
     .await

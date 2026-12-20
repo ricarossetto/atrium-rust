@@ -1938,6 +1938,38 @@ pub fn fetch_datajud_public_key(client: &dyn HttpClient) -> Result<String, DataJ
     executar_busca_chave_datajud(client, &request)
 }
 
+/// Variante de [`fetch_datajud_public_key`] com override explícito de URL e
+/// suporte controlado a HTTP loopback (`127.0.0.1`/`localhost`) em testes.
+pub fn fetch_datajud_public_key_at(
+    client: &dyn HttpClient,
+    url_override: Option<&str>,
+    allow_loopback_http_for_tests: bool,
+) -> Result<String, DataJudFlowError> {
+    let request = match url_override {
+        Some(raw) => {
+            let url = parse_url(raw)
+                .ok_or_else(|| erro_datajud_de_judicial(JudicialError::EndpointNotAllowed))?;
+            let is_official = url.is_https()
+                && url.host == DATAJUD_KEY_PAGE_HOST
+                && url.username.is_none()
+                && url.password.is_none();
+            let is_test_loopback = allow_loopback_http_for_tests
+                && url.scheme == "http"
+                && crate::sidecar::is_loopback_host(&url.host)
+                && url.username.is_none()
+                && url.password.is_none();
+            if !is_official && !is_test_loopback {
+                return Err(erro_datajud_de_judicial(JudicialError::EndpointNotAllowed));
+            }
+            HttpRequest::get(url.to_url_string())
+                .with_header("Accept", "text/html")
+                .with_header("User-Agent", USER_AGENT)
+        }
+        None => build_datajud_key_page_request(None).map_err(erro_datajud_de_judicial)?,
+    };
+    executar_busca_chave_datajud(client, &request)
+}
+
 fn executar_busca_chave_datajud(
     client: &dyn HttpClient,
     request: &HttpRequest,

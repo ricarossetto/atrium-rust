@@ -1161,10 +1161,90 @@ pub struct DomicilioListingResult {
 }
 
 fn erro_de_resposta_domicilio(resposta: &crate::http::HttpResponse) -> DomicilioError {
+    if resposta.status == 403 && crate::http::is_geo_or_waf_blocked_403(resposta) {
+        return DomicilioError::new(
+            "DOMICILIO_GEO_BLOCKED",
+            403,
+            "O acesso ao Domicílio Eletrônico (PDPJ) foi bloqueado geograficamente (WAF/GeoIP HTTP 403) a partir do IP atual do servidor. Execute a partir de um IP brasileiro ou configure ATRIUM_JUDICIAL_EGRESS_PROXY.",
+        );
+    }
     let retry = resposta
         .header("retry-after")
         .and_then(|valor| parse_retry_after_seconds(valor, current_unix_ms(), 3_600_000));
     domicilio_error_from_status(resposta.status, retry)
+}
+
+const DOMICILIO_MAX_RETRY_ATTEMPTS: u32 = 3;
+const DOMICILIO_RETRY_BASE_MS: u64 = 250;
+const DOMICILIO_RETRY_MAX_MS: u64 = 5_000;
+
+fn is_domicilio_retryable_status(status: u16) -> bool {
+    matches!(status, 429 | 502 | 503 | 504)
+}
+
+fn execute_domicilio_with_retry(
+    client: &dyn HttpClient,
+    request: &HttpRequest,
+    operacao: &str,
+    allow_loopback_http: bool,
+) -> Result<crate::http::HttpResponse, DomicilioError> {
+    let mut attempt = 1u32;
+    let mut last_retryable: Option<crate::http::HttpResponse> = None;
+    loop {
+        match client.execute(request) {
+            Ok(resposta) => {
+                if is_domicilio_retryable_status(resposta.status)
+                    && attempt < DOMICILIO_MAX_RETRY_ATTEMPTS
+                {
+                    let retry_after_ms = resposta.header("retry-after").and_then(|valor| {
+                        crate::http::parse_retry_after_ms(
+                            valor,
+                            current_unix_ms(),
+                            DOMICILIO_RETRY_MAX_MS,
+                        )
+                    });
+                    last_retryable = Some(resposta);
+                    let delay_ms = if allow_loopback_http {
+                        retry_after_ms.unwrap_or(0).min(50)
+                    } else if let Some(ms) = retry_after_ms {
+                        ms.min(DOMICILIO_RETRY_MAX_MS)
+                    } else {
+                        let shift = attempt.saturating_sub(1).min(10);
+                        DOMICILIO_RETRY_BASE_MS
+                            .saturating_mul(1u64 << shift)
+                            .min(DOMICILIO_RETRY_MAX_MS)
+                    };
+                    if delay_ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    }
+                    attempt += 1;
+                    continue;
+                }
+                return Ok(resposta);
+            }
+            Err(_) => {
+                if attempt < DOMICILIO_MAX_RETRY_ATTEMPTS {
+                    let delay_ms = if allow_loopback_http {
+                        0
+                    } else {
+                        let shift = attempt.saturating_sub(1).min(10);
+                        DOMICILIO_RETRY_BASE_MS
+                            .saturating_mul(1u64 << shift)
+                            .min(DOMICILIO_RETRY_MAX_MS)
+                    };
+                    if delay_ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    }
+                    attempt += 1;
+                    continue;
+                }
+                if let Some(previous) = last_retryable {
+                    return Ok(previous);
+                }
+                return Err(erro_rede_domicilio(operacao));
+            }
+        }
+    }
 }
 
 fn erro_resposta_invalida_domicilio() -> DomicilioError {
@@ -1229,13 +1309,12 @@ pub fn list_domicilio_communications_with_policy(
             allowed_origins,
             allow_loopback_http,
         )?;
-        let resposta = client.execute(&requisicao).map_err(|_| {
-            DomicilioError::new(
-                "DOMICILIO_NETWORK",
-                502,
-                "Falha de rede ao consultar o Domicílio Eletrônico (listarComunicacoes).",
-            )
-        })?;
+        let resposta = execute_domicilio_with_retry(
+            client,
+            &requisicao,
+            "listarComunicacoes",
+            allow_loopback_http,
+        )?;
         if !resposta.is_success() {
             return Err(erro_de_resposta_domicilio(&resposta));
         }
@@ -1684,9 +1763,8 @@ pub fn fetch_domicilio_ticket_with_policy(
         allowed_origins,
         allow_loopback_http,
     )?;
-    let resposta = client
-        .execute(&requisicao)
-        .map_err(|_| erro_rede_domicilio("ticket"))?;
+    let resposta =
+        execute_domicilio_with_retry(client, &requisicao, "ticket", allow_loopback_http)?;
     if !resposta.is_success() {
         return Err(erro_de_resposta_domicilio(&resposta));
     }
@@ -1769,9 +1847,8 @@ pub fn fetch_domicilio_central_page_with_policy(
         allowed_origins,
         allow_loopback_http,
     )?;
-    let resposta = client
-        .execute(&requisicao)
-        .map_err(|_| erro_rede_domicilio("Central"))?;
+    let resposta =
+        execute_domicilio_with_retry(client, &requisicao, "Central", allow_loopback_http)?;
     if !resposta.is_success() {
         return Err(erro_de_resposta_domicilio(&resposta));
     }
@@ -3326,5 +3403,59 @@ mod test {
             crate::http::HttpResponse::new(503, "corpo-sigiloso")
         );
         assert!(!debug_resp.contains("corpo-sigiloso"));
+    }
+
+    #[test]
+    fn domicilio_retry_429_503_e_deteccao_geo_blocked() {
+        let params = DomicilioListingParams::for_window("2026-04-01", "2026-04-05", 0);
+        let mut resp_429 = crate::http::HttpResponse::new(429, "");
+        resp_429
+            .headers
+            .push(("Retry-After".to_string(), "0".to_string()));
+        let cliente_retry = ClienteListagem {
+            respostas: vec![
+                resp_429,
+                crate::http::HttpResponse::new(503, ""),
+                crate::http::HttpResponse::new(
+                    200,
+                    json!({
+                        "content": [{"numeroComunicacao": "42"}],
+                        "number": 0,
+                        "last": true
+                    })
+                    .to_string(),
+                ),
+            ],
+            chamadas: std::cell::RefCell::new(Vec::new()),
+        };
+        let resultado = list_domicilio_communications_with_policy(
+            &cliente_retry,
+            "",
+            &sessao(),
+            &params,
+            1,
+            &DOMICILIO_ALLOWED_API_ORIGINS
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>(),
+            true,
+        )
+        .expect("deve recuperar na 3a tentativa");
+        assert_eq!(resultado.items.len(), 1);
+        assert_eq!(cliente_retry.chamadas.borrow().len(), 3);
+
+        let mut resp_403 = crate::http::HttpResponse::new(403, "403 Forbidden");
+        resp_403
+            .headers
+            .push(("server".to_string(), "awselb/2.0".to_string()));
+        let cliente_geo = ClienteListagem {
+            respostas: vec![resp_403],
+            chamadas: std::cell::RefCell::new(Vec::new()),
+        };
+        let erro = list_domicilio_communications(&cliente_geo, "", &sessao(), &params, 1)
+            .expect_err("403 awselb deve classificar como GeoBlocked");
+        assert_eq!(erro.code, "DOMICILIO_GEO_BLOCKED");
+        assert_eq!(erro.status_code, 403);
+        assert!(erro.message.contains("ATRIUM_JUDICIAL_EGRESS_PROXY"));
     }
 }

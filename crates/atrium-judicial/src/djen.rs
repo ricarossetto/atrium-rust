@@ -1387,6 +1387,7 @@ impl Default for DjenFetchOptions {
 pub enum DjenFetchErrorKind {
     InvalidRequest,
     RateLimited,
+    GeoBlocked,
     Server,
     UnexpectedStatus,
     Network,
@@ -1402,6 +1403,7 @@ impl DjenFetchErrorKind {
         match self {
             Self::InvalidRequest => "invalid_request",
             Self::RateLimited => "rate_limited",
+            Self::GeoBlocked => "geo_blocked",
             Self::Server => "server",
             Self::UnexpectedStatus => "unexpected_status",
             Self::Network => "network",
@@ -1468,6 +1470,10 @@ pub struct DjenPageOutcome {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub final_url: Option<String>,
     pub hops: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_remaining: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_ms: Option<u64>,
 }
 
 fn agora_ms_djen() -> u64 {
@@ -1584,6 +1590,14 @@ pub fn fetch_djen_page(
                         .com_tentativas(tentativa));
                 }
                 if !(200..300).contains(&status) {
+                    if status == 403 && crate::http::is_geo_or_waf_blocked_403(&resposta) {
+                        return Err(DjenFetchError::novo(
+                            DjenFetchErrorKind::GeoBlocked,
+                            "O acesso ao DJEN foi bloqueado geograficamente (CloudFront/WAF HTTP 403) a partir do IP atual do servidor. Execute a coleta a partir de um IP brasileiro ou configure ATRIUM_JUDICIAL_EGRESS_PROXY.",
+                        )
+                        .com_status(status)
+                        .com_tentativas(tentativa));
+                    }
                     return Err(DjenFetchError::novo(
                         DjenFetchErrorKind::UnexpectedStatus,
                         format!("DJEN respondeu HTTP {status}."),
@@ -1591,6 +1605,12 @@ pub fn fetch_djen_page(
                     .com_status(status)
                     .com_tentativas(tentativa));
                 }
+                let rate_limit_remaining = resposta
+                    .header("x-ratelimit-remaining")
+                    .and_then(|value| value.trim().parse::<u32>().ok());
+                let response_retry_after_ms = resposta
+                    .header("retry-after")
+                    .and_then(|value| parse_retry_after_ms(value, agora_ms_djen(), 60_000));
                 let parse_resultado = if resposta.body.trim().is_empty() {
                     Err(JudicialError::parse("DJEN", "Resposta vazia do DJEN."))
                 } else {
@@ -1614,6 +1634,8 @@ pub fn fetch_djen_page(
                             raw_received,
                             final_url: resposta.final_url,
                             hops: resposta.hops,
+                            rate_limit_remaining,
+                            retry_after_ms: response_retry_after_ms,
                         });
                     }
                     Err(erro) => {
@@ -2007,6 +2029,20 @@ pub fn collect_djen_workspace_terms(
                     }
                     if page == max_pages {
                         truncated_by_page_limit = true;
+                    } else if outcome.rate_limit_remaining == Some(0) {
+                        let pause_ms = outcome
+                            .retry_after_ms
+                            .unwrap_or_else(|| {
+                                if options.inter_page_delay.is_zero() {
+                                    0
+                                } else {
+                                    options.inter_page_delay.as_millis().min(5_000) as u64
+                                }
+                            })
+                            .min(5_000);
+                        if pause_ms > 0 {
+                            std::thread::sleep(Duration::from_millis(pause_ms));
+                        }
                     }
                 }
                 Err(err) => {
@@ -2535,5 +2571,41 @@ mod test {
         assert_eq!(vista_outra.terms[0].term_id, "term-office");
         let sem_termos = filter_capture_errors_for_session(Some(&fila_escopo), &dona, &[]);
         assert_eq!(sem_termos.terms.len(), 1);
+    }
+
+    #[test]
+    fn djen_detecta_geo_blocked_cloudfront_403() {
+        struct CloudFront403Client;
+        impl HttpClient for CloudFront403Client {
+            fn execute(
+                &self,
+                _request: &HttpRequest,
+            ) -> Result<crate::http::HttpResponse, crate::http::TransportError> {
+                let mut resp = crate::http::HttpResponse::new(
+                    403,
+                    "<html>The Amazon CloudFront distribution is configured to block access from your country.</html>",
+                );
+                resp.headers
+                    .push(("server".to_string(), "CloudFront".to_string()));
+                resp.headers
+                    .push(("x-cache".to_string(), "Error from cloudfront".to_string()));
+                Ok(resp)
+            }
+        }
+        let query = DjenQuery::by_oab("000000", "RS", "2026-12-01", "2026-12-20");
+        let err = fetch_djen_page(
+            &CloudFront403Client,
+            None,
+            &query,
+            1,
+            50,
+            &DjenFetchOptions::default(),
+        )
+        .expect_err("403 CloudFront deve classificar como GeoBlocked");
+        assert_eq!(err.kind, DjenFetchErrorKind::GeoBlocked);
+        assert_eq!(err.kind.as_str(), "geo_blocked");
+        assert_eq!(err.status_code, Some(403));
+        assert!(err.message.contains("CloudFront"));
+        assert!(err.message.contains("ATRIUM_JUDICIAL_EGRESS_PROXY"));
     }
 }
