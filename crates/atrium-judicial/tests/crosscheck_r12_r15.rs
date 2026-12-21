@@ -4,8 +4,8 @@ use atrium_judicial::djen::{build_djen_page_request_with_policy, parse_djen_item
 use atrium_judicial::domicilio::parse_domicilio_central_html;
 use atrium_judicial::eproc::{parse_eproc_movements, parse_eproc_public_key_form};
 use atrium_judicial::pje::{
-    build_pje_communications, parse_pje_jt_acervo_row, parse_pje_process_rows,
-    select_expediente_cells, PjeExpedienteCandidate, PjeProcessRowInput,
+    build_pje_communications, parse_pje_jt_acervo_row, parse_pje_jt_expediente_row,
+    parse_pje_process_rows, select_expediente_cells, PjeExpedienteCandidate, PjeProcessRowInput,
 };
 use serde_json::json;
 use std::time::Instant;
@@ -141,4 +141,96 @@ fn classe2_eproc_rejeita_hora_invalida_e_formularios_sao_lineares() {
     );
     assert_eq!(dom.forms.len(), 1);
     assert!(dom.forms[0].fields.len() <= 1024);
+}
+
+const CNJ_JT: &str = "0001234-56.2025.5.04.0001";
+
+/// Prazo propagado a `build_pje_communications` para uma linha de expediente.
+fn deadline_for_row(row: &str) -> (String, Option<String>) {
+    let record = parse_pje_jt_expediente_row(row, Some("1")).expect("linha com CNJ");
+    let inventory = json!({
+        "portalId": "pje-trt4",
+        "portalName": "PJe TRT4",
+        "expedientes": { "expedientes": [record] }
+    });
+    let mut comms = build_pje_communications(&inventory, "ws-1", "2026-04-10T00:00:00Z");
+    assert_eq!(comms.len(), 1);
+    let comm = comms.remove(0);
+    assert_eq!(comm.source_reported_deadline_at, comm.deadline);
+    (comm.deadline, comm.deadline_source)
+}
+
+#[test]
+fn classe2_pje_jt_prazo_invalido_nunca_vira_data_da_audiencia() {
+    for bad in [
+        "31/02/2026",
+        "29/02/2025",
+        "99/99/9999",
+        "1/3/2026",
+        "31/02/26",
+        "120/03/2026",
+        "",
+    ] {
+        let row = format!(
+            "{CNJ_JT} Data de Criação 10/03/2026 Data da Ciência 12/03/2026 \
+             Prazo Final {bad} Data da Audiência 25/03/2026"
+        );
+        let record = parse_pje_jt_expediente_row(&row, None).expect("linha com CNJ");
+        assert_eq!(record.prazo_final, "", "prazo {bad:?}");
+        assert_eq!(record.created_at, "10/03/2026");
+        assert_eq!(record.ciencia_at, "12/03/2026");
+        assert_eq!(record.audiencia_at, "25/03/2026");
+        assert_eq!(deadline_for_row(&row), (String::new(), None));
+    }
+}
+
+#[test]
+fn classe2_pje_jt_datas_invalidas_ou_ausentes_nao_herdam_outro_campo() {
+    let row = format!(
+        "{CNJ_JT} Data de Criação 31/02/2026 Data da Ciência 12/03/2026 \
+         Prazo Final 20/03/2026 Data da Audiência 25/03/2026"
+    );
+    let record = parse_pje_jt_expediente_row(&row, None).expect("linha com CNJ");
+    assert_eq!(record.created_at, "");
+    assert_eq!(record.ciencia_at, "12/03/2026");
+    assert_eq!(record.prazo_final, "20/03/2026");
+
+    let row = format!(
+        "{CNJ_JT} Data de Criação 10/03/2026 Data da Ciência 31/02/2026 \
+         Data da Audiência 30/02/2026 Prazo Final 20/03/2026"
+    );
+    let record = parse_pje_jt_expediente_row(&row, None).expect("linha com CNJ");
+    assert_eq!(record.ciencia_at, "");
+    assert_eq!(record.audiencia_at, "");
+    assert_eq!(record.prazo_final, "20/03/2026");
+
+    // Sem o rótulo, a data de criação não pode ser lida como prazo final.
+    let row = format!("{CNJ_JT} Data de Criação 10/03/2026 Data da Audiência 25/03/2026");
+    let record = parse_pje_jt_expediente_row(&row, None).expect("linha com CNJ");
+    assert_eq!(record.prazo_final, "");
+    assert_eq!(record.ciencia_at, "");
+    assert_eq!(deadline_for_row(&row), (String::new(), None));
+
+    // Mesmo defeito no acervo: autuação inválida não vira data da audiência.
+    let row = format!("Data da Autuação 31/02/2026 {CNJ_JT} Audiência em: 15/03/2026 14:30");
+    let record = parse_pje_jt_acervo_row(&row).expect("linha com CNJ");
+    assert_eq!(record.data_autuacao, "");
+    assert_eq!(record.data_audiencia, "15/03/2026");
+}
+
+#[test]
+fn classe2_pje_jt_prazo_valido_e_preservado() {
+    let row = format!(
+        "{CNJ_JT} Data de Criação 10/03/2026 Data da Ciência 12/03/2026 \
+         Prazo Final 20/03/2026 Data da Audiência 25/03/2026"
+    );
+    let record = parse_pje_jt_expediente_row(&row, None).expect("linha com CNJ");
+    assert_eq!(record.prazo_final, "20/03/2026");
+    assert_eq!(
+        deadline_for_row(&row),
+        ("2026-03-20".to_string(), Some("pje".to_string()))
+    );
+    let row = format!("{CNJ_JT} Prazo Final: (15 dias) em 20/03/2026 23:59");
+    let record = parse_pje_jt_expediente_row(&row, None).expect("linha com CNJ");
+    assert_eq!(record.prazo_final, "20/03/2026");
 }

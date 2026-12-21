@@ -826,10 +826,18 @@ impl StepUpGrant {
     }
 }
 
-impl Drop for StepUpGrant {
-    fn drop(&mut self) {
+impl StepUpGrant {
+    /// Zera em memória o token e o escopo da concessão.
+    pub(crate) fn scrub(&mut self) {
         scrub_string(&mut self.token);
         scrub_string(&mut self.scope);
+        self.expires_at_ms = None;
+    }
+}
+
+impl Drop for StepUpGrant {
+    fn drop(&mut self) {
+        self.scrub();
     }
 }
 
@@ -5678,17 +5686,31 @@ mod tests {
             scope: "vault:write".to_string(),
             expires_at_ms: Some(12345),
         };
-        // Invoca Drop explicitamente (e garante que Drop está implementado nesses tipos).
-        assert!(std::mem::needs_drop::<crate::api::SetupChallenge>());
-        assert!(std::mem::needs_drop::<crate::api::MfaEnrollChallenge>());
-        assert!(std::mem::needs_drop::<StepUpGrant>());
-        // Verifica comportamento direto do scrub_string usado no Drop.
-        scrub_string(&mut setup.setup_token);
-        scrub_string(&mut mfa.enroll_token);
-        scrub_string(&mut grant.token);
+        // Só compila se cada tipo tiver `impl Drop` próprio (`needs_drop` já seria
+        // verdadeiro para qualquer struct com `String`).
+        #[allow(drop_bounds)]
+        fn assert_implements_drop<T: Drop>(_: &T) {}
+        assert_implements_drop(&setup);
+        assert_implements_drop(&mfa);
+        assert_implements_drop(&grant);
+
+        // `scrub` é o corpo do `Drop` de cada tipo.
+        setup.scrub();
         assert!(setup.setup_token.is_empty());
+        assert!(setup.manual_secret.is_empty());
+        assert!(setup.otpauth_url.is_empty());
+        assert!(setup.qr_data_url.is_none());
+        assert!(setup.expires_at_ms.is_none());
+        mfa.scrub();
         assert!(mfa.enroll_token.is_empty());
+        assert!(mfa.manual_secret.is_empty());
+        assert!(mfa.otpauth_url.is_empty());
+        assert!(mfa.qr_data_url.is_none());
+        assert!(mfa.expires_at_ms.is_none());
+        grant.scrub();
         assert!(grant.token.is_empty());
+        assert!(grant.scope.is_empty());
+        assert!(grant.expires_at_ms.is_none());
         drop(setup);
         drop(mfa);
         drop(grant);

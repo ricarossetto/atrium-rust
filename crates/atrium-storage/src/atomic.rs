@@ -582,6 +582,74 @@ pub fn atomic_write_bytes(target: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// `true` quando o erro indica que o sistema de arquivos não oferece hard link
+/// (ex.: FAT/exFAT e alguns compartilhamentos de rede).
+fn is_hard_link_unsupported(error: &std::io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        ErrorKind::Unsupported | ErrorKind::PermissionDenied
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        // ERROR_INVALID_FUNCTION (1), ERROR_NOT_SUPPORTED (50).
+        matches!(error.raw_os_error(), Some(1 | 50))
+    }
+    #[cfg(not(windows))]
+    {
+        // EPERM (1), ENOSYS (38/78), EOPNOTSUPP (45/95).
+        matches!(error.raw_os_error(), Some(1 | 38 | 45 | 78 | 95))
+    }
+}
+
+/// Cria `target` com `bytes` de forma durável e exclusiva: temporário `0600` no
+/// mesmo diretório, `sync_all`, hard link para o nome final (falha com
+/// `AlreadyExists` sem tocar no arquivo existente), remoção do temporário e
+/// `fsync` do diretório. O nome final nunca expõe conteúdo truncado.
+///
+/// Só quando o sistema de arquivos não suporta hard link o destino é criado
+/// diretamente com `create_new`, mantendo exclusividade, `sync_all` e `fsync`.
+pub(crate) fn create_new_durable(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    create_new_durable_with(target, bytes, |source, link| fs::hard_link(source, link))
+}
+
+fn write_private_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = create_private_temp(path)?;
+    let result = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.sync_all()
+    })();
+    if result.is_err() {
+        drop(file);
+        let _ = fs::remove_file(path);
+    }
+    result
+}
+
+fn create_new_durable_with(
+    target: &Path,
+    bytes: &[u8],
+    link: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let tmp = temp_path_for(target);
+    write_private_new(&tmp, bytes)?;
+    let linked = link(&tmp, target);
+    let _ = fs::remove_file(&tmp);
+    match linked {
+        Ok(()) => {}
+        Err(error) if is_hard_link_unsupported(&error) => write_private_new(target, bytes)?,
+        Err(error) => return Err(error),
+    }
+    fsync_parent_best_effort(target);
+    Ok(())
+}
+
 /// Serializa um valor JSON com formatação indentada (2 espaços, como o
 /// `JSON.stringify(valor, null, 2)` do Senda) e grava atomicamente.
 pub fn atomic_write_json_pretty(target: &Path, value: &serde_json::Value) -> Result<()> {
@@ -638,6 +706,63 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tempfile::tempdir;
+
+    #[test]
+    fn create_new_durable_e_exclusivo_e_nao_deixa_temporario() {
+        let unsupported = |_: &Path, _: &Path| Err(std::io::Error::from(ErrorKind::Unsupported));
+        for fallback in [false, true] {
+            let directory = tempdir().expect("tempdir");
+            let target = directory.path().join("x.atrium-backup");
+            let create = |bytes: &[u8]| {
+                if fallback {
+                    create_new_durable_with(&target, bytes, unsupported)
+                } else {
+                    create_new_durable(&target, bytes)
+                }
+            };
+            create(b"primeiro").expect("criar");
+            let error = create(b"segundo").expect_err("colisão");
+            assert_eq!(error.kind(), ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(&target).expect("ler"), b"primeiro");
+            let names: Vec<_> = fs::read_dir(directory.path())
+                .expect("listar")
+                .map(|entry| entry.expect("entrada").file_name())
+                .collect();
+            assert_eq!(
+                names,
+                vec![target.file_name().expect("nome").to_os_string()]
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                let metadata = fs::metadata(&target).expect("metadados");
+                assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+                assert_eq!(metadata.nlink(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn create_new_durable_so_publica_o_nome_final_com_conteudo_completo() {
+        let directory = tempdir().expect("tempdir");
+        let target = directory.path().join("x.atrium-backup");
+        create_new_durable_with(&target, b"completo", |source, link| {
+            assert!(!link.exists(), "nome final não pode existir antes do link");
+            assert_eq!(fs::read(source).expect("temporário"), b"completo");
+            fs::hard_link(source, link)
+        })
+        .expect("criar");
+
+        // Falha que não seja falta de suporte é propagada, sem usar o fallback.
+        let other = directory.path().join("y.atrium-backup");
+        let error = create_new_durable_with(&other, b"dados", |_, _| {
+            Err(std::io::Error::from(ErrorKind::StorageFull))
+        })
+        .expect_err("ENOSPC");
+        assert_eq!(error.kind(), ErrorKind::StorageFull);
+        assert!(!other.exists());
+        assert_eq!(fs::read_dir(directory.path()).expect("listar").count(), 1);
+    }
 
     #[test]
     fn grava_atomicamente_com_0600_e_sem_temporarios() {

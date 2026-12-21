@@ -716,14 +716,22 @@ impl SetupChallenge {
     }
 }
 
-impl Drop for SetupChallenge {
-    fn drop(&mut self) {
+impl SetupChallenge {
+    /// Zera em memória todos os segredos do desafio.
+    pub(crate) fn scrub(&mut self) {
         scrub_string(&mut self.setup_token);
         scrub_string(&mut self.manual_secret);
         scrub_string(&mut self.otpauth_url);
         if let Some(mut qr) = self.qr_data_url.take() {
             scrub_string(&mut qr);
         }
+        self.expires_at_ms = None;
+    }
+}
+
+impl Drop for SetupChallenge {
+    fn drop(&mut self) {
+        self.scrub();
     }
 }
 
@@ -3719,14 +3727,22 @@ impl MfaEnrollChallenge {
     }
 }
 
-impl Drop for MfaEnrollChallenge {
-    fn drop(&mut self) {
+impl MfaEnrollChallenge {
+    /// Zera em memória todos os segredos do desafio.
+    pub(crate) fn scrub(&mut self) {
         scrub_string(&mut self.enroll_token);
         scrub_string(&mut self.manual_secret);
         scrub_string(&mut self.otpauth_url);
         if let Some(mut qr) = self.qr_data_url.take() {
             scrub_string(&mut qr);
         }
+        self.expires_at_ms = None;
+    }
+}
+
+impl Drop for MfaEnrollChallenge {
+    fn drop(&mut self) {
+        self.scrub();
     }
 }
 

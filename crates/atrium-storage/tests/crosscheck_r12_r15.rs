@@ -239,7 +239,18 @@ fn classes8_e_10_documents_bidi_unlink_e_gc_de_blobs_orfaos() {
 
     let cleaned = store.gc_orphan_blobs().expect("gc");
     assert_eq!(cleaned, 1);
-    assert!(!orphan.exists(), "blob órfão deve ser removido");
+    assert!(!orphan.exists(), "blob órfão deve sair de documents/");
+    let quarantine = dir.path().join("recovery").join("orphan-blobs");
+    let quarantined = quarantine.join("doc-orphan.deadbeef.doc.enc.json");
+    assert_eq!(fs::read(&quarantined).expect("quarentena"), b"{}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode =
+            |path: &std::path::Path| fs::metadata(path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode(&quarantine), 0o700);
+        assert_eq!(mode(&quarantined), 0o600);
+    }
     assert!(
         store.get("doc-p1").expect("read doc-p1").is_some(),
         "blob referenciado deve permanecer íntegro"
@@ -249,4 +260,116 @@ fn classes8_e_10_documents_bidi_unlink_e_gc_de_blobs_orfaos() {
         assert!(symlink_blob.0.symlink_metadata().is_ok());
         assert!(symlink_blob.1.exists());
     }
+}
+
+fn put_doc(store: &DocumentsStore, id: &str) -> atrium_storage::DocumentMetadata {
+    store
+        .put(
+            PutDocumentInput {
+                id,
+                process_id: Some("proc-1"),
+                title: "Peticao.pdf",
+                mime_type: "application/pdf",
+                bytes: id.as_bytes(),
+                visibility_scope: VisibilityScope::Workspace,
+                owner_user_id: None,
+            },
+            1_000,
+        )
+        .expect("put doc")
+}
+
+/// R2-O1: índice perdido + uso normal não pode destruir os blobs anteriores.
+#[test]
+fn classe10_gc_nao_apaga_blobs_quando_indice_foi_perdido() {
+    for new_docs in [1usize, 2, 8] {
+        let dir = TempDir::new().expect("tempdir");
+        let store = DocumentsStore::for_workspace(dir.path(), "ws-default", key()).expect("store");
+        let originals: Vec<(String, Vec<u8>)> = (0..5)
+            .map(|i| {
+                let meta = put_doc(&store, &format!("doc-old-{i}"));
+                let name = meta.blob_file_name.expect("blob");
+                let bytes = fs::read(store.documents_dir().join(&name)).expect("blob original");
+                (name, bytes)
+            })
+            .collect();
+        fs::remove_file(store.index_file_path()).expect("perde índice");
+
+        // Sem índice em disco, a coleta explícita não toca em nada.
+        assert_eq!(store.gc_orphan_blobs().expect("gc sem índice"), 0);
+
+        for i in 0..new_docs {
+            put_doc(&store, &format!("doc-new-{i}"));
+        }
+        assert!(store.delete("doc-new-0", 2_000).expect("delete"));
+
+        let quarantine = dir.path().join("recovery").join("orphan-blobs");
+        for (name, bytes) in &originals {
+            let in_place = store.documents_dir().join(name);
+            let kept = fs::read(&in_place).or_else(|_| fs::read(quarantine.join(name)));
+            assert_eq!(
+                kept.ok().as_ref(),
+                Some(bytes),
+                "blob original perdido com {new_docs} documento(s) novo(s)"
+            );
+            if new_docs <= 2 {
+                assert!(in_place.exists(), "órfãos em massa ficam em documents/");
+            }
+        }
+    }
+}
+
+/// R2-O6: demais invisíveis e controle bidi árabe também são recusados.
+#[test]
+fn classe8_titulo_rejeita_invisiveis_adicionais() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = DocumentsStore::for_workspace(dir.path(), "ws-default", key()).expect("store");
+    for c in [
+        '\u{061C}', '\u{200B}', '\u{200C}', '\u{200D}', '\u{2060}', '\u{00AD}',
+    ] {
+        let title = format!("contrato{c}.pdf");
+        let result = store.put(
+            PutDocumentInput {
+                id: "doc-inv",
+                process_id: None,
+                title: &title,
+                mime_type: "application/pdf",
+                bytes: b"%PDF-1.4",
+                visibility_scope: VisibilityScope::Workspace,
+                owner_user_id: None,
+            },
+            1_000,
+        );
+        assert!(result.is_err(), "U+{:04X} deve ser rejeitado", c as u32);
+    }
+}
+
+/// R2-O8: sem desvínculo, o índice não ganha campo desconhecido por versões
+/// anteriores (que usam `deny_unknown_fields`).
+#[test]
+fn classe8_upload_nao_emite_updated_at_ms() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = DocumentsStore::for_workspace(dir.path(), "ws-default", key()).expect("store");
+    let meta = put_doc(&store, "doc-1");
+    assert_eq!(meta.updated_at_ms, None);
+    let stored = store.get_metadata("doc-1").expect("get").expect("doc");
+    let value = serde_json::to_value(&stored).expect("json");
+    assert!(value.get("updatedAtMs").is_none());
+}
+
+/// R2-O2: backups criados pelo store não deixam temporários no diretório.
+#[test]
+fn classe6_backup_nao_deixa_temporario_nem_link_extra() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = StateStore::for_workspace(dir.path(), "ws-default", key(), "3.5.1").expect("store");
+    let first = store.create_backup("admin").expect("backup 1");
+    let second = store.create_backup("admin").expect("backup 2");
+    let mut names: Vec<String> = fs::read_dir(first.path.parent().expect("backups"))
+        .expect("listar")
+        .map(|e| e.expect("entrada").file_name().to_string_lossy().into())
+        .collect();
+    names.sort();
+    let mut expected = vec![first.file_name, second.file_name];
+    expected.sort();
+    assert_eq!(names, expected);
 }

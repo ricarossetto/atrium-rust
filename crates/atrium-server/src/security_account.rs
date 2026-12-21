@@ -750,20 +750,14 @@ pub(super) fn load_sessions_snapshot(
         return Ok(SessionStore::new());
     };
     if bytes.is_empty() || bytes.len() > MAX_SNAPSHOT_BYTES {
-        quarantine_corrupt_security_file(path, "sessions-corrupt", "enc.json", &bytes, now_ms);
+        quarantine_corrupt_security_file(path, "sessions-corrupt", "enc.json", &bytes);
         return Err(AuthError::Internal);
     }
     let opened =
         match open_sessions_snapshot_bytes(&bytes, key, &state.default_workspace_id, now_ms) {
             Ok(opened) => opened,
             Err(error) => {
-                quarantine_corrupt_security_file(
-                    path,
-                    "sessions-corrupt",
-                    "enc.json",
-                    &bytes,
-                    now_ms,
-                );
+                quarantine_corrupt_security_file(path, "sessions-corrupt", "enc.json", &bytes);
                 return Err(map_security_error(error));
             }
         };
@@ -972,6 +966,69 @@ mod tests {
         assert!(
             !sec_path.exists(),
             "security.json recém-criado deve ser removido quando sessions.enc.json falha"
+        );
+    }
+
+    /// `security.json` presente mas ilegível aborta antes de qualquer escrita.
+    /// O teste cobre `sessions` gravável (não pode virar `Ok`) e bloqueado (o
+    /// rollback não pode apagar o original).
+    fn assert_leitura_falha_nao_altera_nada(prepare: impl Fn(&Path), original: &[u8]) {
+        for sessions_blocked in [false, true] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let sec_path = temp.path().join("security.json");
+            let snap_path = temp.path().join("sessions.enc.json");
+            fs::write(&sec_path, original).expect("security original");
+            prepare(&sec_path);
+            if sessions_blocked {
+                fs::create_dir(&snap_path).expect("bloqueio de sessions");
+            }
+
+            let result = persist_security_and_sessions(&sec_path, &snap_path, b"{}", b"{}");
+            assert!(matches!(result, Err(AuthError::Internal)));
+
+            let mut names: Vec<String> = fs::read_dir(temp.path())
+                .expect("listar")
+                .map(|e| e.expect("entrada").file_name().to_string_lossy().into())
+                .collect();
+            names.sort();
+            let mut expected = vec!["security.json"];
+            if sessions_blocked {
+                expected.push("sessions.enc.json");
+            }
+            assert_eq!(names, expected, "nada pode ser criado nem removido");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&sec_path, fs::Permissions::from_mode(0o600)).expect("chmod");
+            }
+            assert!(
+                fs::read(&sec_path).expect("reler original") == original,
+                "security.json original deve permanecer intacto"
+            );
+        }
+    }
+
+    #[test]
+    fn persist_aborta_antes_de_escrever_quando_security_excede_o_limite_de_leitura() {
+        assert_leitura_falha_nao_altera_nada(|_| {}, &vec![b' '; MAX_SECURITY_FILE_BYTES + 1]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persist_aborta_antes_de_escrever_quando_security_esta_sem_permissao() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root ignora 0000; o teste do limite de leitura cobre esse ambiente.
+        let probe = tempfile::NamedTempFile::new().expect("sonda");
+        fs::set_permissions(probe.path(), fs::Permissions::from_mode(0o000)).expect("chmod");
+        if fs::File::open(probe.path()).is_ok() {
+            return;
+        }
+        assert_leitura_falha_nao_altera_nada(
+            |path| {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o000)).expect("chmod 0000");
+            },
+            br#"{"original":true}"#,
         );
     }
 

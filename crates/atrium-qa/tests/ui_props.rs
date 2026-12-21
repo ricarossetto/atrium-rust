@@ -5,7 +5,7 @@
 //! identificação do fallback de demonstração e busca de processos sob segredo
 //! de justiça. Sem DOM e sem rede.
 
-use atrium_ui::api::{parse_health, StateSummary};
+use atrium_ui::api::{parse_health, AuthUser, StateSummary};
 use atrium_ui::model::{DemoData, Process, Publication, Treatment};
 use atrium_ui::render::{escape_html, render_app, screen_data_key};
 use atrium_ui::state::{App, DataSource, LoadState, Screen, Theme};
@@ -233,6 +233,14 @@ fn new_install_e_sucesso_de_instalacao_nova_sem_banner_degradado() {
     let mut app = App::default();
     app.api_health_recorded(true);
     app.api_health_details(Some("NEW_INSTALL".to_string()), Some("ok".to_string()));
+    app.auth_signed_in(
+        AuthUser {
+            username: "admin".to_string(),
+            role: "admin".to_string(),
+            ..AuthUser::default()
+        },
+        Some("csrf-test".to_string()),
+    );
     app.api_state_loaded(StateSummary {
         state_status: Some("NEW_INSTALL".to_string()),
         message: Some("Instalação nova: ainda não há estado persistido.".to_string()),

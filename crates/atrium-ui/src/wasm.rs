@@ -1353,8 +1353,15 @@ async fn run_reset(token: String, password: String) {
     finish_async();
 }
 
+/// Limpa RAM, DOM e demais abas antes de falar com o servidor: um backend lento
+/// ou travado não pode manter dados do escritório na tela. A resposta só ajusta
+/// a mensagem exibida.
 async fn run_logout() {
-    let csrf = with_app(|app| app.csrf_token.clone());
+    let csrf = with_app(|app| app.csrf_token.take());
+    scrub_after_logout("Dados locais limpos. Encerrando a sessão no servidor…");
+    let epoch = current_auth_epoch();
+    render_now();
+
     let result = http_request(
         "POST",
         AUTH_LOGOUT_PATH,
@@ -1362,45 +1369,51 @@ async fn run_logout() {
         csrf.as_deref(),
     )
     .await;
-    clear_all_pending_secrets();
-    match result {
+    if let Some(mut token) = csrf {
+        scrub_string(&mut token);
+    }
+    if current_auth_epoch() != epoch {
+        // Novo login (ou outro encerramento) já assumiu o estado da aba.
+        return;
+    }
+    if with_app(|app| app.is_authenticated()) {
+        // Uma sondagem atendida antes do encerramento repôs a sessão.
+        scrub_after_logout("Sessão encerrada.");
+    }
+    let failure = match result {
         Ok(outcome) if (200..300).contains(&outcome.status) => {
-            with_app(|app| {
-                app.auth_signed_out(Some("Sessão encerrada.".to_string()));
-                app.api_unauthenticated("Sessão encerrada pelo usuário.");
-            });
+            with_app(|app| app.auth_notice = Some("Sessão encerrada.".to_string()));
+            None
         }
         Ok(outcome) if outcome.status == 401 => {
-            with_app(|app| {
-                app.auth_signed_out(Some("A sessão já estava expirada.".to_string()));
-                app.api_unauthenticated("Sessão expirada.".to_string());
-            });
+            with_app(|app| app.auth_notice = Some("A sessão já estava expirada.".to_string()));
+            None
         }
-        Ok(outcome) => {
-            let error = http_error(&outcome);
-            let msg = format!(
-                "Falha ao encerrar a sessão no servidor ({}); os dados locais foram limpos.",
-                error.message()
-            );
-            with_app(|app| {
-                app.auth_signed_out(None);
-                app.api_unauthenticated(msg.clone());
-                app.auth_failed(msg);
-            });
-        }
-        Err(detail) => {
-            let msg = format!(
-                "Não foi possível encerrar a sessão no servidor ({detail}); os dados locais foram limpos."
-            );
-            with_app(|app| {
-                app.auth_signed_out(None);
-                app.api_unauthenticated(msg.clone());
-                app.auth_failed(msg);
-            });
-        }
+        Ok(outcome) => Some(format!(
+            "Falha ao encerrar a sessão no servidor ({}); os dados locais foram limpos.",
+            http_error(&outcome).message()
+        )),
+        Err(detail) => Some(format!(
+            "Não foi possível encerrar a sessão no servidor ({detail}); os dados locais foram limpos."
+        )),
+    };
+    if let Some(message) = failure {
+        with_app(|app| {
+            app.auth_notice = None;
+            app.api_unauthenticated(message.clone());
+            app.auth_failed(message);
+        });
     }
-    emit_cross_tab_logout();
     finish_async();
+}
+
+fn scrub_after_logout(message: &str) {
+    clear_all_pending_secrets();
+    with_app(|app| {
+        app.auth_signed_out(Some(message.to_string()));
+        app.api_unauthenticated("Sessão encerrada pelo usuário.");
+    });
+    emit_cross_tab_logout();
 }
 
 async fn run_revoke_trusted_device() {
@@ -3907,8 +3920,14 @@ async fn probe_api() {
         app.api_health_details(health.store_status.clone(), health.store_integrity.clone());
     });
 
-    // 2. /api/auth/status
-    let outcome = match http_request("GET", AUTH_STATUS_PATH, None, None).await {
+    // 2. /api/auth/status: resposta emitida antes de um logout/login é descartada,
+    // senão reporia em RAM o perfil e o CSRF da sessão anterior.
+    let epoch = current_auth_epoch();
+    let result = http_request("GET", AUTH_STATUS_PATH, None, None).await;
+    if current_auth_epoch() != epoch {
+        return;
+    }
+    let outcome = match result {
         Ok(outcome) => outcome,
         Err(detail) => {
             with_app(|app| {

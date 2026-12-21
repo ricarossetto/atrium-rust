@@ -23,8 +23,8 @@
 
 use crate::atomic::{
     atomic_write_bytes, check_dir_not_symlink_if_exists, check_file_not_symlink_if_exists,
-    is_windows_reserved_name, read_bytes_limited_no_symlink, remove_file_no_symlink,
-    with_shared_path_lock,
+    ensure_private_dir_no_symlink, is_windows_reserved_name, read_bytes_limited_no_symlink,
+    remove_file_no_symlink, with_shared_path_lock,
 };
 use crate::envelope::{
     check_json_workspace_id_precedence, open_workspace_envelope, open_workspace_json_envelope,
@@ -69,6 +69,8 @@ pub const MAX_DOCUMENTS_INDEX_PLAINTEXT_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_DOCUMENTS_INDEX_ENVELOPE_BYTES: usize = 6 * 1024 * 1024;
 
 const MAX_BLOB_HEADER_BYTES: usize = 1024;
+/// Subdiretório de `recovery/` que recebe blobs órfãos retirados de `documents/`.
+const ORPHAN_BLOBS_DIR_NAME: &str = "orphan-blobs";
 
 /// Escopo de visibilidade do documento dentro do workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,7 +111,8 @@ pub struct DocumentMetadata {
     /// resolve para `<id>.doc.enc.json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blob_file_name: Option<String>,
-    /// Carimbo de última atualização de metadados em milissegundos UTC (ex.: desvínculo).
+    /// Carimbo de alteração de metadados após a gravação, em milissegundos UTC
+    /// (ex.: desvínculo de processo). Ausente em documentos nunca alterados.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at_ms: Option<i64>,
 }
@@ -305,6 +308,25 @@ fn validate_blob_file_name(document_id: &str, file_name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Move um blob órfão para a quarentena sem sobrescrever outro de mesmo nome.
+fn quarantine_orphan_blob(source: &Path, quarantine_dir: &Path, name: &str) -> std::io::Result<()> {
+    let mut target = quarantine_dir.join(name);
+    while target.symlink_metadata().is_ok() {
+        let suffix = random_bytes(4)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        target = quarantine_dir.join(format!("{name}.{suffix}"));
+    }
+    std::fs::rename(source, &target)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 fn resolve_blob_file_name(metadata: &DocumentMetadata) -> Result<String> {
     match metadata.blob_file_name.as_deref() {
         Some(name) => {
@@ -318,7 +340,13 @@ fn resolve_blob_file_name(metadata: &DocumentMetadata) -> Result<String> {
 fn is_forbidden_bidi_or_invisible(c: char) -> bool {
     matches!(
         c,
-        '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
     )
 }
 
@@ -767,7 +795,9 @@ impl DocumentsStore {
                 visibility_scope: input.visibility_scope,
                 owner_user_id,
                 blob_file_name: Some(new_blob_name),
-                updated_at_ms: Some(now_ms),
+                // `created_at` já registra a gravação; omitir o campo mantém o
+                // índice legível por versões que não conhecem `updatedAtMs`.
+                updated_at_ms: None,
             };
             let blob_plaintext =
                 encode_blob_plaintext(self.paths.workspace_id(), &id, &sha256, input.bytes)?;
@@ -962,56 +992,68 @@ impl DocumentsStore {
         })
     }
 
-    /// Coleta de lixo oportunista sob o lock do store: remove blobs regulares
-    /// `*.doc.enc.json` (nunca symlinks) em `documents/` não referenciados pelo
-    /// índice atual. Retorna a quantidade de blobs órfãos removidos.
+    /// Coleta oportunista sob o lock do store: move blobs regulares
+    /// `*.doc.enc.json` (nunca symlinks) não referenciados pelo índice atual de
+    /// `documents/` para a quarentena `recovery/orphan-blobs/` (`0700`/`0600`).
+    /// Nenhum blob é apagado. Retorna a quantidade de blobs movidos.
+    ///
+    /// Não faz nada quando o índice está ausente ou quando há mais de um órfão
+    /// e eles superam os documentos referenciados: esse quadro indica índice
+    /// perdido ou recriado, não resíduo de gravação interrompida.
     pub fn gc_orphan_blobs(&self) -> Result<usize> {
         with_shared_path_lock(&self.index_file_path(), || {
+            if !check_file_not_symlink_if_exists(&self.index_file_path())? {
+                return Ok(0);
+            }
             let index = self.load_index_locked()?;
             self.gc_orphan_blobs_locked(&index)
         })
     }
 
+    /// Exige que o índice já existisse em disco antes da operação corrente.
     fn gc_orphan_blobs_locked(&self, index: &DocumentsIndexPayload) -> Result<usize> {
         let docs_dir = self.paths.documents_dir();
-        if !docs_dir.exists() {
-            return Ok(0);
-        }
-        let mut referenced = std::collections::HashSet::with_capacity(index.documents.len());
+        let mut referenced = HashSet::with_capacity(index.documents.len());
         for doc in &index.documents {
-            if let Ok(name) = resolve_blob_file_name(doc) {
-                referenced.insert(name);
-            }
+            referenced.insert(resolve_blob_file_name(doc)?);
         }
         let entries = match std::fs::read_dir(&docs_dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(error) => return Err(StorageError::io("listar diretório de documentos", error)),
         };
-        let mut removed = 0usize;
+        let mut orphans: Vec<String> = Vec::new();
         for entry in entries {
             let Ok(entry) = entry else {
                 continue;
             };
             let file_name = entry.file_name();
-            let Some(name_str) = file_name.to_str() else {
+            let Some(name) = file_name.to_str() else {
                 continue;
             };
-            if !name_str.ends_with(DOCUMENT_FILE_SUFFIX) || referenced.contains(name_str) {
+            if !name.ends_with(DOCUMENT_FILE_SUFFIX) || referenced.contains(name) {
                 continue;
             }
-            let path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                continue;
-            }
-            if matches!(remove_file_no_symlink(&path), Ok(true)) {
-                removed += 1;
+            // `DirEntry::file_type` não segue links simbólicos.
+            if entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                orphans.push(name.to_string());
             }
         }
-        Ok(removed)
+        if orphans.is_empty() || (orphans.len() > 1 && orphans.len() > referenced.len()) {
+            return Ok(0);
+        }
+        let quarantine_dir = self
+            .paths
+            .ensure_recovery_dir()?
+            .join(ORPHAN_BLOBS_DIR_NAME);
+        ensure_private_dir_no_symlink(&quarantine_dir)?;
+        let mut moved = 0usize;
+        for name in orphans {
+            if quarantine_orphan_blob(&docs_dir.join(&name), &quarantine_dir, &name).is_ok() {
+                moved += 1;
+            }
+        }
+        Ok(moved)
     }
 
     /// Total de bytes crus atualmente contabilizados no índice do workspace.

@@ -32,7 +32,7 @@
 //! [`StateStore::restore_pre_migration_backup`] aceita tanto esse envelope
 //! (migrando-o de volta ao schema corrente) quanto um `.atrium-backup` padrão.
 
-use crate::atomic::list_files_with_suffix;
+use crate::atomic::{create_new_durable, list_files_with_suffix};
 use crate::error::{Result, StorageError};
 use crate::health::reasons;
 use crate::migrations::{run_state_migrations, CURRENT_DATA_VERSION, CURRENT_SCHEMA_VERSION};
@@ -48,8 +48,8 @@ use atrium_security::{
     ENCRYPTED_BACKUP_FORMAT, ENCRYPTED_BACKUP_FORMAT_V1,
 };
 use serde_json::Value;
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 /// Finalidade do snapshot de segurança criado antes de restaurar um backup.
@@ -144,33 +144,11 @@ fn write_unique_backup_json(
     for _ in 0..32 {
         let candidate = format!("{stem}-{}{BACKUP_SUFFIX}", hex_suffix(8));
         let target = directory.join(&candidate);
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = match options.open(&target) {
-            Ok(file) => file,
+        match create_new_durable(&target, &bytes) {
+            Ok(()) => return Ok((candidate, target)),
             Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(StorageError::io("criar arquivo de backup", error)),
-        };
-        let write_result = (|| -> std::io::Result<()> {
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(fs::Permissions::from_mode(0o600))?;
-            }
-            Ok(())
-        })();
-        if let Err(error) = write_result {
-            let _ = fs::remove_file(&target);
-            return Err(StorageError::io("gravar arquivo de backup", error));
+            Err(error) => return Err(StorageError::io("gravar arquivo de backup", error)),
         }
-        return Ok((candidate, target));
     }
     // Fallback defensivo: preserva `unique_backup_name` exercitada e falha fechado.
     let _ = unique_backup_name(directory, base)?;

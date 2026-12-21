@@ -1239,11 +1239,33 @@ async function main() {
           { timeout: 15000 },
         );
 
-        // Dispara logout real na aba 1.
-        const [logoutResp] = await Promise.all([
-          waitForResponseMatching(page, "POST", "/api/auth/logout"),
-          page.click("#logout"),
-        ]);
+        // Retém o POST de logout (sem simular resposta: a requisição real segue depois) para
+        // provar que RAM/DOM das duas abas são limpos antes de o servidor responder.
+        let releaseLogout = () => {};
+        const logoutHeld = new Promise((resolve) => {
+          releaseLogout = resolve;
+        });
+        await page.route("**/api/auth/logout", async (route) => {
+          await logoutHeld;
+          await route.continue();
+        });
+        const logoutRespPromise = waitForResponseMatching(page, "POST", "/api/auth/logout", 30000);
+        logoutRespPromise.catch(() => {});
+        try {
+          await page.click("#logout");
+          for (const [label, tab] of [["1", page], ["2", secondTab]]) {
+            await tab.waitForSelector('form[data-form="auth"][data-mode="login"]', { timeout: 10000 });
+            const html = await tab.evaluate(() => document.querySelector("#app")?.innerHTML || "");
+            assert(
+              !html.includes(sensitiveTaskTitle) && !html.includes(sensitiveClientName),
+              `Aba ${label} manteve dados no DOM enquanto o logout aguardava o servidor.`,
+            );
+          }
+        } finally {
+          releaseLogout();
+        }
+        const logoutResp = await logoutRespPromise;
+        await page.unroute("**/api/auth/logout");
         assert(logoutResp.ok(), `POST /api/auth/logout retornou HTTP ${logoutResp.status()}`);
 
         // Aba 1: volta à tela de login sem nenhum resíduo no DOM #app.
@@ -1293,6 +1315,7 @@ async function main() {
         qrCleared: true,
         taskDataScrubbedFromDom: true,
         crossTabLogoutScrubbed: true,
+        scrubbedBeforeLogoutResponse: true,
         localStorageClean: postStorage.ok,
       };
     });

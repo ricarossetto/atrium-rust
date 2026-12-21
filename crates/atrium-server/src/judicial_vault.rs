@@ -1206,7 +1206,6 @@ impl JudicialVaultService {
         };
 
         let now_iso = self.now_iso();
-        let now_ms = self.now_ms();
         let credential = JudicialCredential::create(NewJudicialCredential {
             id,
             label: input.label.clone(),
@@ -1238,7 +1237,7 @@ impl JudicialVaultService {
             };
             let mut replay_guard = TotpReplayGuard::new(initial_step);
             let consumed = totp_cred
-                .verify_and_consume(&mut replay_guard, code, now_ms)
+                .verify_and_consume(&mut replay_guard, code, self.now_ms())
                 .map_err(|_| {
                     VaultError::InvalidInput("Código TOTP inválido ou já utilizado.".to_string())
                 })?;

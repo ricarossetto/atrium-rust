@@ -36,6 +36,7 @@ use atrium_security::{
 };
 use atrium_storage::atomic::{
     atomic_write_bytes, ensure_private_dir_no_symlink, read_bytes_limited_no_symlink,
+    remove_file_no_symlink,
 };
 use atrium_storage::{format_iso8601_ms, parse_iso8601_ms};
 use serde::{Deserialize, Serialize};
@@ -548,12 +549,19 @@ fn normalize_state(state: &mut SecurityState, now_ms: u64) {
 
 pub(super) const MAX_SECURITY_FILE_BYTES: usize = 8 * 1024 * 1024;
 
+/// Máximo de cópias em quarentena por tipo de arquivo (`prefix`).
+const MAX_QUARANTINED_FILES: usize = 10;
+
+/// Preserva em `recovery/` (`0700`/`0600`) uma cópia dos bytes corrompidos.
+///
+/// O nome deriva do SHA-256 do conteúdo, então reinícios repetidos com o mesmo
+/// arquivo não acumulam cópias. Mantém no máximo [`MAX_QUARANTINED_FILES`] por
+/// `prefix`, descartando as mais antigas; o original nunca é tocado.
 pub(super) fn quarantine_corrupt_security_file(
     original_path: &Path,
     prefix: &str,
     extension: &str,
     raw_bytes: &[u8],
-    now_ms: u64,
 ) {
     let Some(data_dir) = original_path.parent() else {
         return;
@@ -562,14 +570,46 @@ pub(super) fn quarantine_corrupt_security_file(
     if ensure_private_dir_no_symlink(&recovery_dir).is_err() {
         return;
     }
-    let base_name = format!("{prefix}-{now_ms}.{extension}");
-    let mut target = recovery_dir.join(&base_name);
-    if target.exists() {
-        let suffix = atrium_security::random_bytes(4);
-        let suffix_hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
-        target = recovery_dir.join(format!("{prefix}-{now_ms}-{suffix_hex}.{extension}"));
+    let digest = atrium_security::sha256_hex(raw_bytes);
+    let file_name = format!(
+        "{prefix}-{}.{extension}",
+        digest.chars().take(16).collect::<String>()
+    );
+    let target = recovery_dir.join(&file_name);
+    let already_quarantined = matches!(
+        read_bytes_limited_no_symlink(&target, raw_bytes.len()),
+        Ok(Some(existing)) if existing == raw_bytes
+    );
+    if !already_quarantined && atomic_write_bytes(&target, raw_bytes).is_err() {
+        return;
     }
-    let _ = atomic_write_bytes(&target, raw_bytes);
+    prune_quarantine(&recovery_dir, prefix, extension, &file_name);
+}
+
+/// Remove as cópias mais antigas de `prefix` além do teto, preservando sempre
+/// `keep` (a cópia do arquivo corrompido atual).
+fn prune_quarantine(recovery_dir: &Path, prefix: &str, extension: &str, keep: &str) {
+    let Ok(entries) = std::fs::read_dir(recovery_dir) else {
+        return;
+    };
+    let name_prefix = format!("{prefix}-");
+    let name_suffix = format!(".{extension}");
+    let mut others: Vec<(std::time::SystemTime, String)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_string();
+            if name == keep || !name.starts_with(&name_prefix) || !name.ends_with(&name_suffix) {
+                return None;
+            }
+            // `DirEntry::metadata` não segue links simbólicos.
+            let metadata = entry.metadata().ok().filter(|meta| meta.is_file())?;
+            Some((metadata.modified().ok()?, name))
+        })
+        .collect();
+    others.sort_unstable_by(|left, right| right.cmp(left));
+    for (_, name) in others.into_iter().skip(MAX_QUARANTINED_FILES - 1) {
+        let _ = remove_file_no_symlink(&recovery_dir.join(name));
+    }
 }
 
 fn load_state(path: &Path, now_ms: u64) -> Result<(SecurityState, LoginAttempts), AuthError> {
@@ -579,19 +619,19 @@ fn load_state(path: &Path, now_ms: u64) -> Result<(SecurityState, LoginAttempts)
         return Ok((SecurityState::fresh(), LoginAttempts::new()));
     };
     let Ok(text) = std::str::from_utf8(&bytes) else {
-        quarantine_corrupt_security_file(path, "security-corrupt", "json", &bytes, now_ms);
+        quarantine_corrupt_security_file(path, "security-corrupt", "json", &bytes);
         return Err(AuthError::Internal);
     };
     let Ok(value) = serde_json::from_str::<Value>(text) else {
-        quarantine_corrupt_security_file(path, "security-corrupt", "json", &bytes, now_ms);
+        quarantine_corrupt_security_file(path, "security-corrupt", "json", &bytes);
         return Err(AuthError::Internal);
     };
     if !value.is_object() {
-        quarantine_corrupt_security_file(path, "security-corrupt", "json", &bytes, now_ms);
+        quarantine_corrupt_security_file(path, "security-corrupt", "json", &bytes);
         return Err(AuthError::Internal);
     }
     let Ok(mut state) = serde_json::from_value::<SecurityState>(value.clone()) else {
-        quarantine_corrupt_security_file(path, "security-corrupt", "json", &bytes, now_ms);
+        quarantine_corrupt_security_file(path, "security-corrupt", "json", &bytes);
         return Err(AuthError::Internal);
     };
     let (attempts, _) = LoginAttempts::hydrate_from_security_state(&value, now_ms);
