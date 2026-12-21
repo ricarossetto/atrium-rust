@@ -735,6 +735,19 @@ fn regressao_rev_i3_e_s1_s2_s3_s4() {
     assert!(modal_html.contains("Senha atual (obrigatória)"));
     assert!(modal_html.contains(r#"class="app-shell" inert>"#));
     assert!(modal_html.contains(r#"aria-label="Navegação rápida" inert>"#));
+    assert!(modal_html.contains(r#"value="admin:users""#));
+    assert!(modal_html.contains(r#"value="backup:create""#));
+
+    // Classe 4: escopos admin:users e backup:create aceitos e prompt natural renderizado.
+    assert!(StepUpRequest::new("admin:users", "SenhaForte#1", "", "").is_ok());
+    assert!(StepUpRequest::new("backup:create", "SenhaForte#1", "", "").is_ok());
+    app.open_step_up_modal_for(
+        "admin:users",
+        "Confirme sua identidade para alterar o papel deste usuário.",
+    );
+    let prompt_html = render_app(&app);
+    assert!(prompt_html.contains("Confirme sua identidade para alterar o papel deste usuário."));
+    assert!(prompt_html.contains(r#"value="admin:users" selected"#));
 
     // S-4: ResetPasswordRequest serializa newPassword.
     let reset = ResetPasswordRequest {

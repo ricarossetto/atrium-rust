@@ -136,11 +136,11 @@ async fn class8_intern_nao_trata_publicacao_via_post_api_state_recebe_403() {
     let env = env_without_static();
     let admin = setup_admin(&env.router).await;
 
-    let invite = post_json(
+    let invite = support::post_json_step_up(
         &env.router,
         "/api/admin/invites",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "admin:users",
         &json!({
             "email": "estagiario@example.test",
             "role": "collaborator",
@@ -248,4 +248,370 @@ async fn class8_intern_nao_trata_publicacao_via_post_api_state_recebe_403() {
     admin_state["intimations"][0]["treatmentStatus"] = json!("treated");
     let ok_admin = save_state(&env.router, &admin, admin_state, Some(&admin_rev)).await;
     assert_eq!(ok_admin.status, StatusCode::OK, "{}", ok_admin.text());
+}
+
+#[tokio::test]
+async fn class4_step_up_obrigatorio_escopo_e_anti_replay_nas_6_rotas_sensiveis() {
+    let env = env_without_static();
+    let admin = setup_admin(&env.router).await;
+
+    // 1. POST /api/admin/invites (admin:users)
+    let invite_payload = json!({
+        "email": "membro.stepup@example.test",
+        "role": "associate"
+    });
+    let no_su = post_json(
+        &env.router,
+        "/api/admin/invites",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &invite_payload,
+    )
+    .await;
+    assert_eq!(no_su.status, StatusCode::FORBIDDEN);
+    assert_eq!(no_su.json()["code"], "STEP_UP_REQUIRED");
+
+    let wrong_scope = support::issue_step_up(&env.router, &admin, "backup:create").await;
+    let bad_scope = support::post_json_with_step_up(
+        &env.router,
+        "/api/admin/invites",
+        &admin,
+        &wrong_scope,
+        &invite_payload,
+    )
+    .await;
+    assert_eq!(bad_scope.status, StatusCode::FORBIDDEN);
+    assert_eq!(bad_scope.json()["code"], "STEP_UP_REQUIRED");
+
+    let inv_token_su = support::issue_step_up(&env.router, &admin, "admin:users").await;
+    let inv_ok = support::post_json_with_step_up(
+        &env.router,
+        "/api/admin/invites",
+        &admin,
+        &inv_token_su,
+        &invite_payload,
+    )
+    .await;
+    assert_eq!(inv_ok.status, StatusCode::CREATED, "{}", inv_ok.text());
+    let invite_token = inv_ok.json()["inviteToken"]
+        .as_str()
+        .expect("inviteToken")
+        .to_string();
+
+    let inv_replay = support::post_json_with_step_up(
+        &env.router,
+        "/api/admin/invites",
+        &admin,
+        &inv_token_su,
+        &json!({ "email": "outro@example.test", "role": "associate" }),
+    )
+    .await;
+    assert_eq!(inv_replay.status, StatusCode::FORBIDDEN);
+    assert_eq!(inv_replay.json()["code"], "STEP_UP_REQUIRED");
+
+    // Aceita convite para obter user_id alvo das rotas de status e papel.
+    let accept = post_json(
+        &env.router,
+        "/api/auth/invite/accept",
+        None,
+        None,
+        &json!({
+            "inviteToken": invite_token,
+            "username": "membro_su",
+            "displayName": "Membro StepUp",
+            "email": "membro.stepup@example.test",
+            "password": "SenhaMembro#2026!"
+        }),
+    )
+    .await;
+    assert_eq!(accept.status, StatusCode::CREATED, "{}", accept.text());
+    let member_id = accept.json()["user"]["id"]
+        .as_str()
+        .expect("user.id")
+        .to_string();
+
+    // 2. POST /api/admin/users/{id}/role (admin:users)
+    let role_uri = format!("/api/admin/users/{member_id}/role");
+    let role_payload = json!({ "role": "partner" });
+    let role_no_su = post_json(
+        &env.router,
+        &role_uri,
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &role_payload,
+    )
+    .await;
+    assert_eq!(role_no_su.status, StatusCode::FORBIDDEN);
+    assert_eq!(role_no_su.json()["code"], "STEP_UP_REQUIRED");
+
+    let role_bad_scope = support::post_json_with_step_up(
+        &env.router,
+        &role_uri,
+        &admin,
+        &wrong_scope,
+        &role_payload,
+    )
+    .await;
+    assert_eq!(role_bad_scope.status, StatusCode::FORBIDDEN);
+    assert_eq!(role_bad_scope.json()["code"], "STEP_UP_REQUIRED");
+
+    let role_su = support::issue_step_up(&env.router, &admin, "admin:users").await;
+    let role_ok =
+        support::post_json_with_step_up(&env.router, &role_uri, &admin, &role_su, &role_payload)
+            .await;
+    assert_eq!(role_ok.status, StatusCode::OK, "{}", role_ok.text());
+
+    let role_replay = support::post_json_with_step_up(
+        &env.router,
+        &role_uri,
+        &admin,
+        &role_su,
+        &json!({ "role": "associate" }),
+    )
+    .await;
+    assert_eq!(role_replay.status, StatusCode::FORBIDDEN);
+    assert_eq!(role_replay.json()["code"], "STEP_UP_REQUIRED");
+
+    // 3. POST /api/admin/users/{id}/status (admin:users)
+    let status_uri = format!("/api/admin/users/{member_id}/status");
+    let status_payload = json!({ "status": "suspended" });
+    let status_no_su = post_json(
+        &env.router,
+        &status_uri,
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &status_payload,
+    )
+    .await;
+    assert_eq!(status_no_su.status, StatusCode::FORBIDDEN);
+    assert_eq!(status_no_su.json()["code"], "STEP_UP_REQUIRED");
+
+    let status_bad_scope = support::post_json_with_step_up(
+        &env.router,
+        &status_uri,
+        &admin,
+        &wrong_scope,
+        &status_payload,
+    )
+    .await;
+    assert_eq!(status_bad_scope.status, StatusCode::FORBIDDEN);
+    assert_eq!(status_bad_scope.json()["code"], "STEP_UP_REQUIRED");
+
+    let status_su = support::issue_step_up(&env.router, &admin, "admin:users").await;
+    let status_ok = support::post_json_with_step_up(
+        &env.router,
+        &status_uri,
+        &admin,
+        &status_su,
+        &status_payload,
+    )
+    .await;
+    assert_eq!(status_ok.status, StatusCode::OK, "{}", status_ok.text());
+
+    let status_replay = support::post_json_with_step_up(
+        &env.router,
+        &status_uri,
+        &admin,
+        &status_su,
+        &json!({ "status": "active" }),
+    )
+    .await;
+    assert_eq!(status_replay.status, StatusCode::FORBIDDEN);
+    assert_eq!(status_replay.json()["code"], "STEP_UP_REQUIRED");
+
+    // 4. POST & DELETE /api/judicial/credentials (vault:write)
+    let cred_payload = json!({
+        "portal": "pje",
+        "label": "Credencial StepUp",
+        "holderName": "Advogada StepUp",
+        "oabNumber": "123456",
+        "oabUf": "SP",
+        "totpSecret": "JBSWY3DPEHPK3PXP"
+    });
+    let cred_no_su = post_json(
+        &env.router,
+        "/api/judicial/credentials",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &cred_payload,
+    )
+    .await;
+    assert_eq!(cred_no_su.status, StatusCode::FORBIDDEN);
+    assert_eq!(cred_no_su.json()["code"], "STEP_UP_REQUIRED");
+
+    let cred_bad_scope = support::post_json_with_step_up(
+        &env.router,
+        "/api/judicial/credentials",
+        &admin,
+        &wrong_scope,
+        &cred_payload,
+    )
+    .await;
+    assert_eq!(cred_bad_scope.status, StatusCode::FORBIDDEN);
+    assert_eq!(cred_bad_scope.json()["code"], "STEP_UP_REQUIRED");
+
+    let vault_su = support::issue_step_up(&env.router, &admin, "vault:write").await;
+    let cred_ok = support::post_json_with_step_up(
+        &env.router,
+        "/api/judicial/credentials",
+        &admin,
+        &vault_su,
+        &cred_payload,
+    )
+    .await;
+    assert_eq!(cred_ok.status, StatusCode::CREATED, "{}", cred_ok.text());
+    let cred_id = cred_ok.json()["credential"]["id"]
+        .as_str()
+        .expect("credential.id")
+        .to_string();
+
+    let cred_replay = support::post_json_with_step_up(
+        &env.router,
+        "/api/judicial/credentials",
+        &admin,
+        &vault_su,
+        &cred_payload,
+    )
+    .await;
+    assert_eq!(cred_replay.status, StatusCode::FORBIDDEN);
+    assert_eq!(cred_replay.json()["code"], "STEP_UP_REQUIRED");
+
+    let del_uri = format!("/api/judicial/credentials/{cred_id}");
+    let del_no_su = support::send(
+        &env.router,
+        "DELETE",
+        &del_uri,
+        &[
+            ("cookie".to_string(), admin.cookie.clone()),
+            ("x-csrf-token".to_string(), admin.csrf.clone()),
+        ],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(del_no_su.status, StatusCode::FORBIDDEN);
+    assert_eq!(del_no_su.json()["code"], "STEP_UP_REQUIRED");
+
+    let del_bad_scope =
+        support::delete_with_step_up(&env.router, &del_uri, &admin, &wrong_scope).await;
+    assert_eq!(del_bad_scope.status, StatusCode::FORBIDDEN);
+    assert_eq!(del_bad_scope.json()["code"], "STEP_UP_REQUIRED");
+
+    let del_su = support::issue_step_up(&env.router, &admin, "vault:write").await;
+    let del_ok = support::delete_with_step_up(&env.router, &del_uri, &admin, &del_su).await;
+    assert_eq!(del_ok.status, StatusCode::OK, "{}", del_ok.text());
+
+    let del_replay = support::delete_with_step_up(&env.router, &del_uri, &admin, &del_su).await;
+    assert_eq!(del_replay.status, StatusCode::FORBIDDEN);
+    assert_eq!(del_replay.json()["code"], "STEP_UP_REQUIRED");
+
+    // 5. POST /api/system/backups (backup:create)
+    let saved = save_state(
+        &env.router,
+        &admin,
+        json!({
+            "schemaVersion": SCHEMA_VERSION,
+            "dataVersion": SCHEMA_VERSION,
+            "tasks": []
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(saved.status, StatusCode::OK);
+
+    let bkp_no_su = post_json(
+        &env.router,
+        "/api/system/backups",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &json!({}),
+    )
+    .await;
+    assert_eq!(bkp_no_su.status, StatusCode::FORBIDDEN);
+    assert_eq!(bkp_no_su.json()["code"], "STEP_UP_REQUIRED");
+
+    let wrong_bkp_scope = support::issue_step_up(&env.router, &admin, "admin:users").await;
+    let bkp_bad_scope = support::post_json_with_step_up(
+        &env.router,
+        "/api/system/backups",
+        &admin,
+        &wrong_bkp_scope,
+        &json!({}),
+    )
+    .await;
+    assert_eq!(bkp_bad_scope.status, StatusCode::FORBIDDEN);
+    assert_eq!(bkp_bad_scope.json()["code"], "STEP_UP_REQUIRED");
+
+    let bkp_ok = support::post_json_with_step_up(
+        &env.router,
+        "/api/system/backups",
+        &admin,
+        &wrong_scope, // backup:create emitido acima e ainda não consumido
+        &json!({}),
+    )
+    .await;
+    assert_eq!(bkp_ok.status, StatusCode::CREATED, "{}", bkp_ok.text());
+
+    let bkp_replay = support::post_json_with_step_up(
+        &env.router,
+        "/api/system/backups",
+        &admin,
+        &wrong_scope,
+        &json!({}),
+    )
+    .await;
+    assert_eq!(bkp_replay.status, StatusCode::FORBIDDEN);
+    assert_eq!(bkp_replay.json()["code"], "STEP_UP_REQUIRED");
+
+    // 6. POST /api/auth/password/change (account:password)
+    let new_pwd = "Nova-Senha-StepUp-2026!";
+    let pwd_payload = json!({
+        "currentPassword": support::PASSWORD,
+        "newPassword": new_pwd
+    });
+    let pwd_no_su = post_json(
+        &env.router,
+        "/api/auth/password/change",
+        Some(&admin.cookie),
+        Some(&admin.csrf),
+        &pwd_payload,
+    )
+    .await;
+    assert_eq!(pwd_no_su.status, StatusCode::FORBIDDEN);
+    assert_eq!(pwd_no_su.json()["code"], "STEP_UP_REQUIRED");
+
+    let pwd_bad_scope = support::post_json_with_step_up(
+        &env.router,
+        "/api/auth/password/change",
+        &admin,
+        &wrong_bkp_scope,
+        &pwd_payload,
+    )
+    .await;
+    assert_eq!(pwd_bad_scope.status, StatusCode::FORBIDDEN);
+    assert_eq!(pwd_bad_scope.json()["code"], "STEP_UP_REQUIRED");
+
+    let pwd_su = support::issue_step_up(&env.router, &admin, "account:password").await;
+    let pwd_ok = support::post_json_with_step_up(
+        &env.router,
+        "/api/auth/password/change",
+        &admin,
+        &pwd_su,
+        &pwd_payload,
+    )
+    .await;
+    assert_eq!(pwd_ok.status, StatusCode::OK, "{}", pwd_ok.text());
+
+    let pwd_replay = support::post_json_with_step_up(
+        &env.router,
+        "/api/auth/password/change",
+        &admin,
+        &pwd_su,
+        &json!({
+            "currentPassword": new_pwd,
+            "newPassword": "Outra-Senha-StepUp-2026!"
+        }),
+    )
+    .await;
+    assert_eq!(pwd_replay.status, StatusCode::FORBIDDEN);
+    assert_eq!(pwd_replay.json()["code"], "STEP_UP_REQUIRED");
 }

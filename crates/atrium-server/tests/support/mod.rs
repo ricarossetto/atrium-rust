@@ -284,6 +284,101 @@ pub async fn post_json(
     .await
 }
 
+pub async fn issue_step_up_with_password(
+    router: &Router,
+    session: &Session,
+    scope: &str,
+    password: &str,
+) -> String {
+    let resp = post_json(
+        router,
+        "/api/auth/step-up",
+        Some(&session.cookie),
+        Some(&session.csrf),
+        &json!({
+            "scope": scope,
+            "password": password,
+        }),
+    )
+    .await;
+    assert_eq!(
+        resp.status,
+        StatusCode::OK,
+        "step-up ({scope}) falhou: {}",
+        resp.text()
+    );
+    resp.json()["stepUpToken"]
+        .as_str()
+        .expect("stepUpToken")
+        .to_string()
+}
+
+pub async fn issue_step_up(router: &Router, session: &Session, scope: &str) -> String {
+    issue_step_up_with_password(router, session, scope, PASSWORD).await
+}
+
+pub async fn post_json_with_step_up(
+    router: &Router,
+    uri: &str,
+    session: &Session,
+    step_up_token: &str,
+    body: &Value,
+) -> TestResponse {
+    send(
+        router,
+        "POST",
+        uri,
+        &[
+            ("cookie".to_string(), session.cookie.clone()),
+            ("x-csrf-token".to_string(), session.csrf.clone()),
+            ("x-step-up-token".to_string(), step_up_token.to_string()),
+        ],
+        serde_json::to_vec(body).expect("serializa JSON de teste"),
+    )
+    .await
+}
+
+pub async fn post_json_step_up(
+    router: &Router,
+    uri: &str,
+    session: &Session,
+    scope: &str,
+    body: &Value,
+) -> TestResponse {
+    let token = issue_step_up(router, session, scope).await;
+    post_json_with_step_up(router, uri, session, &token, body).await
+}
+
+pub async fn delete_with_step_up(
+    router: &Router,
+    uri: &str,
+    session: &Session,
+    step_up_token: &str,
+) -> TestResponse {
+    send(
+        router,
+        "DELETE",
+        uri,
+        &[
+            ("cookie".to_string(), session.cookie.clone()),
+            ("x-csrf-token".to_string(), session.csrf.clone()),
+            ("x-step-up-token".to_string(), step_up_token.to_string()),
+        ],
+        Vec::new(),
+    )
+    .await
+}
+
+pub async fn delete_step_up(
+    router: &Router,
+    uri: &str,
+    session: &Session,
+    scope: &str,
+) -> TestResponse {
+    let token = issue_step_up(router, session, scope).await;
+    delete_with_step_up(router, uri, session, &token).await
+}
+
 pub fn setup_payload() -> Value {
     json!({
         "username": USERNAME,

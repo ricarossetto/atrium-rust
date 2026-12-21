@@ -149,6 +149,8 @@ pub const STEP_UP_SCOPES: &[&str] = &[
     "account:password",
     "office:ownership",
     "backup:restore",
+    "admin:users",
+    "backup:create",
 ];
 /// Status aceitos para atualização administrativa de usuários.
 pub const ADMIN_USER_STATUSES: &[&str] = &["active", "suspended", "inactive"];
@@ -3563,12 +3565,14 @@ pub fn sanitize_qr_data_url(value: &str) -> Option<String> {
 /// Rótulo em português para um escopo de step-up.
 pub fn step_up_scope_label(scope: &str) -> &'static str {
     match scope.trim() {
-        "vault:write" => "Cofre judicial (vault:write)",
-        "account:mfa" => "MFA da conta (account:mfa)",
-        "account:password" => "Senha da conta (account:password)",
-        "office:ownership" => "Transferência de titularidade (office:ownership)",
-        "backup:restore" => "Restauração de backup (backup:restore)",
-        _ => "Escopo personalizado",
+        "vault:write" => "Cofre de credenciais judiciais",
+        "account:mfa" => "Segundo fator da conta",
+        "account:password" => "Alteração de senha da conta",
+        "office:ownership" => "Transferência de titularidade",
+        "backup:restore" => "Restauração de backup cifrado",
+        "admin:users" => "Gestão de usuários, papéis e convites",
+        "backup:create" => "Criação de backup cifrado",
+        _ => "Ação sensível",
     }
 }
 

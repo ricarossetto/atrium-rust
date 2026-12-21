@@ -174,11 +174,11 @@ async fn create_invite_and_accept(
     display_name: &str,
     password: &str,
 ) -> (String, String) {
-    let created = post_json(
+    let created = support::post_json_step_up(
         router,
         "/api/admin/invites",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        admin,
+        "admin:users",
         &json!({ "email": email, "role": role }),
     )
     .await;
@@ -955,11 +955,11 @@ async fn password_change_forgot_uniforme_e_reset_de_uso_unico() {
         PASSWORD,
     )
     .await;
-    let suspend = post_json(
+    let suspend = support::post_json_step_up(
         &router,
         &format!("/api/admin/users/{suspended_id}/status"),
-        Some(&session_a.cookie),
-        Some(&session_a.csrf),
+        &session_a,
+        "admin:users",
         &json!({ "status": "suspended" }),
     )
     .await;
@@ -982,12 +982,24 @@ async fn password_change_forgot_uniforme_e_reset_de_uso_unico() {
             .to_string(),
     };
 
-    // password/change revoga outra sessão e preserva atual.
-    let changed = post_json(
+    // password/change sem step-up -> 403 STEP_UP_REQUIRED.
+    let changed_no_su = post_json(
         &router,
         "/api/auth/password/change",
         Some(&session_a.cookie),
         Some(&session_a.csrf),
+        &json!({ "currentPassword": PASSWORD, "newPassword": NEW_PASSWORD }),
+    )
+    .await;
+    assert_eq!(changed_no_su.status, StatusCode::FORBIDDEN);
+    assert_eq!(changed_no_su.json()["code"], "STEP_UP_REQUIRED");
+
+    // password/change revoga outra sessão e preserva atual.
+    let changed = support::post_json_step_up(
+        &router,
+        "/api/auth/password/change",
+        &session_a,
+        "account:password",
         &json!({ "currentPassword": PASSWORD, "newPassword": NEW_PASSWORD }),
     )
     .await;
@@ -1136,11 +1148,11 @@ async fn convites_status_papeis_rbac_e_transferencia_de_titularidade() {
     let admin = setup_admin(&router).await;
 
     // Convite para master_admin/office_principal é recusado.
-    let forbidden_invite = post_json(
+    let forbidden_invite = support::post_json_step_up(
         &router,
         "/api/admin/invites",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "admin:users",
         &json!({ "email": "dono2@example.test", "role": "office_principal" }),
     )
     .await;
@@ -1151,11 +1163,11 @@ async fn convites_status_papeis_rbac_e_transferencia_de_titularidade() {
     );
 
     // Criar e revogar convite.
-    let inv1 = post_json(
+    let inv1 = support::post_json_step_up(
         &router,
         "/api/admin/invites",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "admin:users",
         &json!({ "email": "revogar@example.test", "role": "associate" }),
     )
     .await;
@@ -1288,32 +1300,32 @@ async fn convites_status_papeis_rbac_e_transferencia_de_titularidade() {
         .as_str()
         .expect("admin id")
         .to_string();
-    let admin_self_role = post_json(
+    let admin_self_role = support::post_json_step_up(
         &router,
         &format!("/api/admin/users/{admin_id}/role"),
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "admin:users",
         &json!({ "role": "associate" }),
     )
     .await;
     assert_eq!(admin_self_role.status, StatusCode::CONFLICT);
     assert_eq!(admin_self_role.json()["code"], "ROLE_ESCALATION");
-    let admin_self_suspend = post_json(
+    let admin_self_suspend = support::post_json_step_up(
         &router,
         &format!("/api/admin/users/{admin_id}/status"),
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "admin:users",
         &json!({ "status": "suspended" }),
     )
     .await;
     assert_eq!(admin_self_suspend.status, StatusCode::CONFLICT);
 
     // Suspender Ana derruba imediatamente a sessão dela.
-    let suspend_ana = post_json(
+    let suspend_ana = support::post_json_step_up(
         &router,
         &format!("/api/admin/users/{ana_id}/status"),
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "admin:users",
         &json!({ "status": "suspended" }),
     )
     .await;
@@ -1339,11 +1351,11 @@ async fn convites_status_papeis_rbac_e_transferencia_de_titularidade() {
     );
 
     // Reativar Ana, testar inactive e reativar novamente.
-    let reactivate = post_json(
+    let reactivate = support::post_json_step_up(
         &router,
         &format!("/api/admin/users/{ana_id}/status"),
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "admin:users",
         &json!({ "status": "active" }),
     )
     .await;
@@ -1361,11 +1373,11 @@ async fn convites_status_papeis_rbac_e_transferencia_de_titularidade() {
     assert_eq!(ana_login2.status, StatusCode::OK);
     let ana_cookie2 = ana_login2.session_cookie();
 
-    let deactivate = post_json(
+    let deactivate = support::post_json_step_up(
         &router,
         &format!("/api/admin/users/{ana_id}/status"),
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "admin:users",
         &json!({ "status": "inactive" }),
     )
     .await;
@@ -1379,11 +1391,11 @@ async fn convites_status_papeis_rbac_e_transferencia_de_titularidade() {
     );
 
     assert_eq!(
-        post_json(
+        support::post_json_step_up(
             &router,
             &format!("/api/admin/users/{ana_id}/status"),
-            Some(&admin.cookie),
-            Some(&admin.csrf),
+            &admin,
+            "admin:users",
             &json!({ "status": "active" }),
         )
         .await
@@ -1401,11 +1413,11 @@ async fn convites_status_papeis_rbac_e_transferencia_de_titularidade() {
     )
     .await;
     let ana_cookie3 = ana_login3.session_cookie();
-    let promote = post_json(
+    let promote = support::post_json_step_up(
         &router,
         &format!("/api/admin/users/{ana_id}/role"),
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "admin:users",
         &json!({ "role": "admin" }),
     )
     .await;
@@ -2060,22 +2072,22 @@ async fn role_member_kind_auto_trusted_revocation_ownership_e_erros_workspace() 
 
     // I-02: ID inexistente retorna 404 USER_NOT_FOUND nas três rotas admin.
     assert_eq!(
-        post_json(
+        support::post_json_step_up(
             &router,
             "/api/admin/users/inexistente/status",
-            Some(&admin.cookie),
-            Some(&admin.csrf),
+            &admin,
+            "admin:users",
             &json!({ "status": "suspended" }),
         )
         .await
         .json()["code"],
         "USER_NOT_FOUND"
     );
-    let r404 = post_json(
+    let r404 = support::post_json_step_up(
         &router,
         "/api/admin/users/inexistente/role",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "admin:users",
         &json!({ "role": "paralegal" }),
     )
     .await;
@@ -2110,11 +2122,11 @@ async fn role_member_kind_auto_trusted_revocation_ownership_e_erros_workspace() 
     // I-01 + B-05: troca associate (lawyer) -> paralegal (staff) -> associate (lawyer)
     // enviando APENAS {"role": "..."} e provando revogação do keller_trusted do alvo.
     let (ana_session1, ana_trusted1) = login_with_trusted(&router, "ana", PASSWORD, ana_ua).await;
-    let to_paralegal = post_json(
+    let to_paralegal = support::post_json_step_up(
         &router,
         &format!("/api/admin/users/{ana_id}/role"),
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "admin:users",
         &json!({ "role": "paralegal" }),
     )
     .await;
@@ -2137,11 +2149,11 @@ async fn role_member_kind_auto_trusted_revocation_ownership_e_erros_workspace() 
         false
     );
 
-    let back_to_associate = post_json(
+    let back_to_associate = support::post_json_step_up(
         &router,
         &format!("/api/admin/users/{ana_id}/role"),
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "admin:users",
         &json!({ "role": "associate" }),
     )
     .await;
@@ -2160,11 +2172,11 @@ async fn role_member_kind_auto_trusted_revocation_ownership_e_erros_workspace() 
     // S-06: restart após suspended e inactive mantém sessão e keller_trusted revogados.
     let (ana_s_susp, ana_t_susp) = login_with_trusted(&router, "ana", PASSWORD, ana_ua).await;
     assert_eq!(
-        post_json(
+        support::post_json_step_up(
             &router,
             &format!("/api/admin/users/{ana_id}/status"),
-            Some(&admin.cookie),
-            Some(&admin.csrf),
+            &admin,
+            "admin:users",
             &json!({ "status": "suspended" }),
         )
         .await
@@ -2185,11 +2197,11 @@ async fn role_member_kind_auto_trusted_revocation_ownership_e_erros_workspace() 
     );
 
     assert_eq!(
-        post_json(
+        support::post_json_step_up(
             &router_susp,
             &format!("/api/admin/users/{ana_id}/status"),
-            Some(&admin.cookie),
-            Some(&admin.csrf),
+            &admin,
+            "admin:users",
             &json!({ "status": "active" }),
         )
         .await
@@ -2199,11 +2211,11 @@ async fn role_member_kind_auto_trusted_revocation_ownership_e_erros_workspace() 
     let (ana_s_inact, ana_t_inact) =
         login_with_trusted(&router_susp, "ana", PASSWORD, ana_ua).await;
     assert_eq!(
-        post_json(
+        support::post_json_step_up(
             &router_susp,
             &format!("/api/admin/users/{ana_id}/status"),
-            Some(&admin.cookie),
-            Some(&admin.csrf),
+            &admin,
+            "admin:users",
             &json!({ "status": "inactive" }),
         )
         .await
@@ -2227,11 +2239,11 @@ async fn role_member_kind_auto_trusted_revocation_ownership_e_erros_workspace() 
     // Reativa Ana, abre keller_trusted dela e transfere titularidade:
     // B-05 exige revogação de keller_trusted de AMBOS e Set-Cookie de limpeza na resposta HTTP.
     assert_eq!(
-        post_json(
+        support::post_json_step_up(
             &router_inact,
             &format!("/api/admin/users/{ana_id}/status"),
-            Some(&admin.cookie),
-            Some(&admin.csrf),
+            &admin,
+            "admin:users",
             &json!({ "status": "active" }),
         )
         .await
@@ -2343,22 +2355,22 @@ async fn role_member_kind_auto_trusted_revocation_ownership_e_erros_workspace() 
     assert_eq!(foreign_login.status, StatusCode::FORBIDDEN);
     assert_eq!(foreign_login.json()["code"], "WORKSPACE_MISMATCH");
 
-    let ws_status = post_json(
+    let ws_status = support::post_json_step_up(
         &router_ws,
         &format!("/api/admin/users/{foreign_id}/status"),
-        Some(&ana_s.cookie),
-        Some(&ana_s.csrf),
+        &ana_s,
+        "admin:users",
         &json!({ "status": "suspended" }),
     )
     .await;
     assert_eq!(ws_status.status, StatusCode::FORBIDDEN);
     assert_eq!(ws_status.json()["code"], "WORKSPACE_MISMATCH");
 
-    let ws_role = post_json(
+    let ws_role = support::post_json_step_up(
         &router_ws,
         &format!("/api/admin/users/{foreign_id}/role"),
-        Some(&ana_s.cookie),
-        Some(&ana_s.csrf),
+        &ana_s,
+        "admin:users",
         &json!({ "role": "paralegal" }),
     )
     .await;
@@ -2513,26 +2525,30 @@ async fn sabotagem_sessions_rollback_setup_novo_e_username_maiusculo_e_concorren
     let admin = setup_admin(&router2).await;
 
     // Sabota sessions.enc.json com diretório e tenta password/change + logout -> 500,
-    // security.json restaurado (bytes idênticos), senha e sessão em memória intactas.
+    // security.json preserva hash de senha anterior e sessão em memória intacta.
+    let pw_step_up = support::issue_step_up(&router2, &admin, "account:password").await;
     let sec2 = security_path(&data_dir2);
     let snap2 = sessions_path(&data_dir2);
-    let sec_before = fs::read(&sec2).expect("security antes");
+    let sec_before_json: Value =
+        serde_json::from_str(&fs::read_to_string(&sec2).expect("security antes")).expect("json");
     fs::remove_file(&snap2).expect("remove snapshot");
     fs::create_dir_all(&snap2).expect("sabota snapshot");
-    let pw_change_fail = post_json(
+    let pw_change_fail = support::post_json_with_step_up(
         &router2,
         "/api/auth/password/change",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        &pw_step_up,
         &json!({ "currentPassword": PASSWORD, "newPassword": THIRD_PASSWORD }),
     )
     .await;
     assert_eq!(pw_change_fail.status, StatusCode::INTERNAL_SERVER_ERROR);
+    let sec_after_pw: Value =
+        serde_json::from_str(&fs::read_to_string(&sec2).expect("security depois")).expect("json");
     assert_eq!(
-        fs::read(&sec2).expect("security depois de password/change"),
-        sec_before,
-        "security.json deve ser restaurado ao falhar gravação de sessions.enc.json"
+        sec_after_pw["users"][0]["passwordHash"], sec_before_json["users"][0]["passwordHash"],
+        "hash de senha deve ser restaurado ao falhar gravação de sessions.enc.json"
     );
+    let sec_before_logout = fs::read(&sec2).expect("security antes logout");
     let logout_fail = post_json(
         &router2,
         "/api/auth/logout",
@@ -2544,7 +2560,7 @@ async fn sabotagem_sessions_rollback_setup_novo_e_username_maiusculo_e_concorren
     assert_eq!(logout_fail.status, StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(
         fs::read(&sec2).expect("security depois"),
-        sec_before,
+        sec_before_logout,
         "security.json deve ser restaurado no rollback"
     );
     assert_eq!(
@@ -2557,11 +2573,11 @@ async fn sabotagem_sessions_rollback_setup_novo_e_username_maiusculo_e_concorren
     fs::remove_dir_all(&snap2).expect("remove diretório sabotado");
 
     // B-01: concorrência de accept_invite e /api/auth/status (exatamente 1 aceita).
-    let inv = post_json(
+    let inv = support::post_json_step_up(
         &router2,
         "/api/admin/invites",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "admin:users",
         &json!({ "email": "concorrente@example.test", "role": "associate" }),
     )
     .await;

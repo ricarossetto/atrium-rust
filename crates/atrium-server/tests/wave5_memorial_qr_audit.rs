@@ -139,14 +139,9 @@ async fn invite_and_login_user(
     if let Some(office) = office_role_id {
         payload["officeRoleId"] = json!(office);
     }
-    let invite_resp = post_json(
-        router,
-        "/api/admin/invites",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
-        &payload,
-    )
-    .await;
+    let invite_resp =
+        support::post_json_step_up(router, "/api/admin/invites", admin, "admin:users", &payload)
+            .await;
     assert_eq!(
         invite_resp.status,
         StatusCode::CREATED,
@@ -197,20 +192,6 @@ async fn invite_and_login_user(
         cookie: login_resp.session_cookie(),
         csrf,
     }
-}
-
-async fn delete_with_csrf(router: &Router, path: &str, session: &Session) -> support::TestResponse {
-    send(
-        router,
-        "DELETE",
-        path,
-        &[
-            (header::COOKIE.as_str().to_string(), session.cookie.clone()),
-            ("x-csrf-token".to_string(), session.csrf.clone()),
-        ],
-        Vec::new(),
-    )
-    .await
 }
 
 fn push_varint(buf: &mut Vec<u8>, mut value: u64) {
@@ -1000,11 +981,11 @@ async fn credentials_qr_account_index_selecao_e_fail_closed() {
     let migration_uri = build_migration_uri(&[entry_ok, entry_sha256], 1, 1, 0);
 
     // 1. Multi-conta sem qrAccountIndex -> 400 fail-closed (comportamento existente preservado).
-    let no_idx = post_json(
+    let no_idx = support::post_json_step_up(
         &router,
         "/api/judicial/credentials",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "vault:write",
         &json!({
             "label": "Multi sem índice",
             "portal": "tjrs",
@@ -1016,11 +997,11 @@ async fn credentials_qr_account_index_selecao_e_fail_closed() {
     assert!(!no_idx.text().contains(SYNTH_SECRET_0_B32));
 
     // 2. qrAccountIndex sem qrPayload -> 400 INVALID_QR_ACCOUNT_INDEX (nunca ignorar).
-    let idx_no_qr = post_json(
+    let idx_no_qr = support::post_json_step_up(
         &router,
         "/api/judicial/credentials",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "vault:write",
         &json!({
             "label": "Índice sem QR",
             "portal": "tjrs",
@@ -1033,11 +1014,11 @@ async fn credentials_qr_account_index_selecao_e_fail_closed() {
     assert_eq!(idx_no_qr.json()["code"], "INVALID_QR_ACCOUNT_INDEX");
 
     // 3. Índice fora de faixa -> 400 INVALID_QR_ACCOUNT_INDEX.
-    let out_of_range = post_json(
+    let out_of_range = support::post_json_step_up(
         &router,
         "/api/judicial/credentials",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "vault:write",
         &json!({
             "label": "Fora de faixa",
             "portal": "tjrs",
@@ -1050,11 +1031,11 @@ async fn credentials_qr_account_index_selecao_e_fail_closed() {
     assert_eq!(out_of_range.json()["code"], "INVALID_QR_ACCOUNT_INDEX");
 
     // 4. Índice apontando para conta incompatível (SHA256/8) -> 400 INVALID_QR_ACCOUNT_INDEX.
-    let incompat = post_json(
+    let incompat = support::post_json_step_up(
         &router,
         "/api/judicial/credentials",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "vault:write",
         &json!({
             "label": "Conta incompatível",
             "portal": "tjrs",
@@ -1068,11 +1049,11 @@ async fn credentials_qr_account_index_selecao_e_fail_closed() {
     assert!(!incompat.text().contains(SYNTH_SECRET_1_B32));
 
     // 5. Seleção válida (índice 0) -> 201 e TOTP verifica contra o segredo da conta 0.
-    let created = post_json(
+    let created = support::post_json_step_up(
         &router,
         "/api/judicial/credentials",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "vault:write",
         &json!({
             "label": "Eproc Selecionada",
             "portal": "tjrs",
@@ -1110,11 +1091,11 @@ async fn credentials_qr_account_index_selecao_e_fail_closed() {
     let single_uri = format!(
         "otpauth://totp/Eproc:{SYNTH_ACCOUNT_0}?secret={SYNTH_SECRET_0_B32}&issuer=Eproc&algorithm=SHA1&digits=6&period=30"
     );
-    let single_bad_idx = post_json(
+    let single_bad_idx = support::post_json_step_up(
         &router,
         "/api/judicial/credentials",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "vault:write",
         &json!({
             "label": "Simples idx 1",
             "portal": "tjrs",
@@ -1126,11 +1107,11 @@ async fn credentials_qr_account_index_selecao_e_fail_closed() {
     assert_eq!(single_bad_idx.status, StatusCode::BAD_REQUEST);
     assert_eq!(single_bad_idx.json()["code"], "INVALID_QR_ACCOUNT_INDEX");
 
-    let single_ok = post_json(
+    let single_ok = support::post_json_step_up(
         &router,
         "/api/judicial/credentials",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "vault:write",
         &json!({
             "label": "Simples idx 0",
             "portal": "tjrs",
@@ -1250,11 +1231,11 @@ async fn credentials_audit_vazio_ordenacao_filtros_rbac_anti_symlink_e_sigilo() 
     }
 
     // Cria cred1, cred2, verifica TOTP em cred1, lista, remove cred2.
-    let c1 = post_json(
+    let c1 = support::post_json_step_up(
         &router,
         "/api/judicial/credentials",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "vault:write",
         &json!({
             "label": "Credencial Um",
             "portal": "tjrs",
@@ -1269,11 +1250,11 @@ async fn credentials_audit_vazio_ordenacao_filtros_rbac_anti_symlink_e_sigilo() 
         .to_string();
 
     clock.advance_secs(5);
-    let c2 = post_json(
+    let c2 = support::post_json_step_up(
         &router,
         "/api/judicial/credentials",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "vault:write",
         &json!({
             "label": "Credencial Dois",
             "portal": "eproc",
@@ -1310,10 +1291,11 @@ async fn credentials_audit_vazio_ordenacao_filtros_rbac_anti_symlink_e_sigilo() 
 
     clock.advance_secs(5);
     assert_eq!(
-        delete_with_csrf(
+        support::delete_step_up(
             &router,
             &format!("/api/judicial/credentials/{c2_id}"),
-            &admin
+            &admin,
+            "vault:write"
         )
         .await
         .status,
@@ -1486,11 +1468,11 @@ async fn b1_contrato_ui_otpauth_uri_com_qr_account_index_e_migracao_direta() {
     );
 
     // 1. Contrato exato atrium-ui (cf35c2c): otpauthUri + qrAccountIndex (multi-conta).
-    let ui_multi_ok = post_json(
+    let ui_multi_ok = support::post_json_step_up(
         &router,
         "/api/judicial/credentials",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "vault:write",
         &json!({
             "label": "UI Multi TJRS",
             "portal": "tjrs",
@@ -1528,11 +1510,11 @@ async fn b1_contrato_ui_otpauth_uri_com_qr_account_index_e_migracao_direta() {
     assert_eq!(verify.json()["valid"], true);
 
     // 2. OTPAUTH-MIGRATION:// (caixa alta) + conta incompatível -> 400 INVALID_QR_ACCOUNT_INDEX.
-    let ui_upper_incompat = post_json(
+    let ui_upper_incompat = support::post_json_step_up(
         &router,
         "/api/judicial/credentials",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "vault:write",
         &json!({
             "label": "UI Upper Incompatível",
             "portal": "tjrs",
@@ -1546,11 +1528,11 @@ async fn b1_contrato_ui_otpauth_uri_com_qr_account_index_e_migracao_direta() {
     assert!(!ui_upper_incompat.text().contains(SYNTH_SECRET_1_B32));
 
     // 3. otpauth:// simples em otpauthUri com qrAccountIndex: 0 (201) e 1 (400).
-    let ui_single_bad = post_json(
+    let ui_single_bad = support::post_json_step_up(
         &router,
         "/api/judicial/credentials",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "vault:write",
         &json!({
             "label": "UI Simples idx 1",
             "portal": "tjrs",
@@ -1562,11 +1544,11 @@ async fn b1_contrato_ui_otpauth_uri_com_qr_account_index_e_migracao_direta() {
     assert_eq!(ui_single_bad.status, StatusCode::BAD_REQUEST);
     assert_eq!(ui_single_bad.json()["code"], "INVALID_QR_ACCOUNT_INDEX");
 
-    let ui_single_ok = post_json(
+    let ui_single_ok = support::post_json_step_up(
         &router,
         "/api/judicial/credentials",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "vault:write",
         &json!({
             "label": "UI Simples idx 0",
             "portal": "tjrs",
@@ -1583,11 +1565,11 @@ async fn b1_contrato_ui_otpauth_uri_com_qr_account_index_e_migracao_direta() {
     );
 
     // 4. otpauth-migration:// direta de conta única sem qrAccountIndex -> 201; multi-conta -> 400.
-    let direct_single = post_json(
+    let direct_single = support::post_json_step_up(
         &router,
         "/api/judicial/credentials",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "vault:write",
         &json!({
             "label": "Migração única direta",
             "portal": "tjrs",
@@ -1602,11 +1584,11 @@ async fn b1_contrato_ui_otpauth_uri_com_qr_account_index_e_migracao_direta() {
         direct_single.text()
     );
 
-    let direct_multi = post_json(
+    let direct_multi = support::post_json_step_up(
         &router,
         "/api/judicial/credentials",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "vault:write",
         &json!({
             "label": "Migração multi direta",
             "portal": "tjrs",
@@ -1618,11 +1600,11 @@ async fn b1_contrato_ui_otpauth_uri_com_qr_account_index_e_migracao_direta() {
     assert_eq!(direct_multi.json()["code"], "INVALID_CREDENTIAL");
 
     // 5. Base32 puro em otpauthUri (sem índice) continua rejeitado.
-    let bare_in_uri = post_json(
+    let bare_in_uri = support::post_json_step_up(
         &router,
         "/api/judicial/credentials",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "vault:write",
         &json!({
             "label": "Base32 em otpauthUri",
             "portal": "tjrs",
@@ -1634,11 +1616,11 @@ async fn b1_contrato_ui_otpauth_uri_com_qr_account_index_e_migracao_direta() {
     assert_eq!(bare_in_uri.json()["code"], "INVALID_CREDENTIAL");
 
     // 6. qrPayload + otpauthUri divergentes com qrAccountIndex -> 400; iguais -> 201; alias totpQrPayload -> 201.
-    let divergent = post_json(
+    let divergent = support::post_json_step_up(
         &router,
         "/api/judicial/credentials",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "vault:write",
         &json!({
             "label": "Divergente",
             "portal": "tjrs",
@@ -1651,11 +1633,11 @@ async fn b1_contrato_ui_otpauth_uri_com_qr_account_index_e_migracao_direta() {
     assert_eq!(divergent.status, StatusCode::BAD_REQUEST);
     assert_eq!(divergent.json()["code"], "INVALID_QR_ACCOUNT_INDEX");
 
-    let matching_both = post_json(
+    let matching_both = support::post_json_step_up(
         &router,
         "/api/judicial/credentials",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "vault:write",
         &json!({
             "label": "Ambos iguais",
             "portal": "tjrs",
@@ -1672,11 +1654,11 @@ async fn b1_contrato_ui_otpauth_uri_com_qr_account_index_e_migracao_direta() {
         matching_both.text()
     );
 
-    let alias_totp_qr = post_json(
+    let alias_totp_qr = support::post_json_step_up(
         &router,
         "/api/judicial/credentials",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "vault:write",
         &json!({
             "label": "Alias totpQrPayload",
             "portal": "tjrs",

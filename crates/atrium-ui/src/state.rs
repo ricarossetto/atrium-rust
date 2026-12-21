@@ -1071,6 +1071,7 @@ pub struct App {
     pub step_up_grant: Option<StepUpGrant>,
     pub step_up_modal_open: bool,
     pub step_up_modal_scope: String,
+    pub step_up_modal_prompt: Option<String>,
     pub step_up_busy: bool,
     pub step_up_error: Option<String>,
     pub step_up_notice: Option<String>,
@@ -1242,6 +1243,7 @@ impl Default for App {
             step_up_grant: None,
             step_up_modal_open: false,
             step_up_modal_scope: STEP_UP_SCOPES[1].to_string(),
+            step_up_modal_prompt: None,
             step_up_busy: false,
             step_up_error: None,
             step_up_notice: None,
@@ -1754,6 +1756,7 @@ impl App {
         self.mfa_notice = None;
         self.step_up_grant = None;
         self.step_up_modal_open = false;
+        self.step_up_modal_prompt = None;
         self.step_up_busy = false;
         self.step_up_error = None;
         self.step_up_notice = None;
@@ -3111,12 +3114,19 @@ impl App {
             self.step_up_modal_scope = scope.trim().to_string();
         }
         self.step_up_modal_open = true;
+        self.step_up_modal_prompt = None;
         self.step_up_error = None;
         self.step_up_notice = None;
     }
 
+    pub fn open_step_up_modal_for(&mut self, scope: &str, prompt: impl Into<String>) {
+        self.open_step_up_modal(scope);
+        self.step_up_modal_prompt = Some(prompt.into());
+    }
+
     pub fn close_step_up_modal(&mut self) {
         self.step_up_modal_open = false;
+        self.step_up_modal_prompt = None;
         self.step_up_busy = false;
         self.step_up_error = None;
     }
@@ -3138,9 +3148,10 @@ impl App {
         self.step_up_busy = false;
         self.step_up_error = None;
         self.step_up_modal_open = false;
+        self.step_up_modal_prompt = None;
         self.step_up_notice = Some(format!(
-            "Reautenticação confirmada em memória para {scope_label}.{expires} O token será limpo \
-             após o uso ou logout."
+            "Identidade confirmada para {scope_label}.{expires} A confirmação vale apenas uma vez \
+             e é limpa após o uso ou ao sair."
         ));
     }
 

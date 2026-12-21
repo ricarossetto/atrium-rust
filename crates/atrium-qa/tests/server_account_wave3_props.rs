@@ -451,13 +451,37 @@ async fn fluxo_completo_conta_mfa_step_up_rotate_senha_convite_papeis_e_ownershi
     assert_eq!(rot_confirm.recovery_codes.len(), 8);
     let active_secret = rot_challenge.manual_secret;
 
-    // 6. password/change -> parser real atrium-ui!
+    // 6. password/change (exige step-up account:password) -> parser real atrium-ui!
+    clock.advance_ms(30_000);
+    let pw_su_code =
+        generate_totp(&active_secret, totp_counter_at(clock.now_unix_ms())).expect("totp pw su");
+    let pw_su_resp = send_req(
+        &router,
+        "POST",
+        "/api/auth/step-up",
+        None,
+        &[("cookie", &cookie), ("x-csrf-token", &csrf)],
+        Some(&json!({
+            "scope": "account:password",
+            "password": ADMIN_PASS_1,
+            "code": pw_su_code
+        })),
+    )
+    .await;
+    assert_eq!(pw_su_resp.status, StatusCode::OK, "{}", pw_su_resp.body);
+    let pw_su_token = parse_step_up_response(&pw_su_resp.body)
+        .expect("parse step-up")
+        .step_up_token;
     let pw_change_resp = send_req(
         &router,
         "POST",
         "/api/auth/password/change",
         None,
-        &[("cookie", &cookie), ("x-csrf-token", &csrf)],
+        &[
+            ("cookie", &cookie),
+            ("x-csrf-token", &csrf),
+            ("x-step-up-token", &pw_su_token),
+        ],
         Some(&json!({
             "currentPassword": ADMIN_PASS_1,
             "newPassword": ADMIN_PASS_2
@@ -641,13 +665,37 @@ async fn fluxo_completo_conta_mfa_step_up_rotate_senha_convite_papeis_e_ownershi
     .await;
     assert_eq!(old_chk.json()["authenticated"], false);
 
-    // 9. Convite + listagem + revogação + aceite (com parsers reais atrium-ui).
+    // 9. Convite + listagem + revogação + aceite (com step-up admin:users e parsers reais atrium-ui).
+    clock.advance_ms(30_000);
+    let inv1_su_code =
+        generate_totp(&active_secret, totp_counter_at(clock.now_unix_ms())).expect("totp inv1 su");
+    let inv1_su_resp = send_req(
+        &router,
+        "POST",
+        "/api/auth/step-up",
+        None,
+        &[("cookie", &cookie), ("x-csrf-token", &csrf)],
+        Some(&json!({
+            "scope": "admin:users",
+            "password": ADMIN_PASS_4,
+            "code": inv1_su_code
+        })),
+    )
+    .await;
+    assert_eq!(inv1_su_resp.status, StatusCode::OK, "{}", inv1_su_resp.body);
+    let inv1_su_token = parse_step_up_response(&inv1_su_resp.body)
+        .expect("parse step-up")
+        .step_up_token;
     let revoke_inv_resp = send_req(
         &router,
         "POST",
         "/api/admin/invites",
         None,
-        &[("cookie", &cookie), ("x-csrf-token", &csrf)],
+        &[
+            ("cookie", &cookie),
+            ("x-csrf-token", &csrf),
+            ("x-step-up-token", &inv1_su_token),
+        ],
         Some(&json!({ "email": "revogar@example.test", "role": "paralegal" })),
     )
     .await;
@@ -669,12 +717,36 @@ async fn fluxo_completo_conta_mfa_step_up_rotate_senha_convite_papeis_e_ownershi
             .ok
     );
 
+    clock.advance_ms(30_000);
+    let inv2_su_code =
+        generate_totp(&active_secret, totp_counter_at(clock.now_unix_ms())).expect("totp inv2 su");
+    let inv2_su_resp = send_req(
+        &router,
+        "POST",
+        "/api/auth/step-up",
+        None,
+        &[("cookie", &cookie), ("x-csrf-token", &csrf)],
+        Some(&json!({
+            "scope": "admin:users",
+            "password": ADMIN_PASS_4,
+            "code": inv2_su_code
+        })),
+    )
+    .await;
+    assert_eq!(inv2_su_resp.status, StatusCode::OK, "{}", inv2_su_resp.body);
+    let inv2_su_token = parse_step_up_response(&inv2_su_resp.body)
+        .expect("parse step-up")
+        .step_up_token;
     let inv_resp = send_req(
         &router,
         "POST",
         "/api/admin/invites",
         None,
-        &[("cookie", &cookie), ("x-csrf-token", &csrf)],
+        &[
+            ("cookie", &cookie),
+            ("x-csrf-token", &csrf),
+            ("x-step-up-token", &inv2_su_token),
+        ],
         Some(&json!({ "email": "advogada@example.test", "role": "associate" })),
     )
     .await;
@@ -727,12 +799,41 @@ async fn fluxo_completo_conta_mfa_step_up_rotate_senha_convite_papeis_e_ownershi
         .to_string();
 
     // 10. Troca de papel associate (lawyer) -> paralegal (staff) -> associate (lawyer).
+    clock.advance_ms(30_000);
+    let role1_su_code =
+        generate_totp(&active_secret, totp_counter_at(clock.now_unix_ms())).expect("totp role1");
+    let role1_su_resp = send_req(
+        &router,
+        "POST",
+        "/api/auth/step-up",
+        None,
+        &[("cookie", &cookie), ("x-csrf-token", &csrf)],
+        Some(&json!({
+            "scope": "admin:users",
+            "password": ADMIN_PASS_4,
+            "code": role1_su_code
+        })),
+    )
+    .await;
+    assert_eq!(
+        role1_su_resp.status,
+        StatusCode::OK,
+        "{}",
+        role1_su_resp.body
+    );
+    let role1_su_token = parse_step_up_response(&role1_su_resp.body)
+        .expect("parse step-up")
+        .step_up_token;
     let to_staff = send_req(
         &router,
         "POST",
         &format!("/api/admin/users/{target_user_id}/role"),
         None,
-        &[("cookie", &cookie), ("x-csrf-token", &csrf)],
+        &[
+            ("cookie", &cookie),
+            ("x-csrf-token", &csrf),
+            ("x-step-up-token", &role1_su_token),
+        ],
         Some(&json!({ "role": "paralegal" })),
     )
     .await;
@@ -747,12 +848,41 @@ async fn fluxo_completo_conta_mfa_step_up_rotate_senha_convite_papeis_e_ownershi
     let staff_mut = parse_admin_user_mutation_response(&to_staff.body).expect("parse role staff");
     assert_eq!(staff_mut.user.expect("user").effective_role(), "paralegal");
 
+    clock.advance_ms(30_000);
+    let role2_su_code =
+        generate_totp(&active_secret, totp_counter_at(clock.now_unix_ms())).expect("totp role2");
+    let role2_su_resp = send_req(
+        &router,
+        "POST",
+        "/api/auth/step-up",
+        None,
+        &[("cookie", &cookie), ("x-csrf-token", &csrf)],
+        Some(&json!({
+            "scope": "admin:users",
+            "password": ADMIN_PASS_4,
+            "code": role2_su_code
+        })),
+    )
+    .await;
+    assert_eq!(
+        role2_su_resp.status,
+        StatusCode::OK,
+        "{}",
+        role2_su_resp.body
+    );
+    let role2_su_token = parse_step_up_response(&role2_su_resp.body)
+        .expect("parse step-up")
+        .step_up_token;
     let to_lawyer = send_req(
         &router,
         "POST",
         &format!("/api/admin/users/{target_user_id}/role"),
         None,
-        &[("cookie", &cookie), ("x-csrf-token", &csrf)],
+        &[
+            ("cookie", &cookie),
+            ("x-csrf-token", &csrf),
+            ("x-step-up-token", &role2_su_token),
+        ],
         Some(&json!({ "role": "associate" })),
     )
     .await;

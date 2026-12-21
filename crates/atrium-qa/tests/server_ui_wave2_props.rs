@@ -604,6 +604,23 @@ async fn contrato_http_cofre_judicial_diagnostico_e_ui() {
         ("x-csrf-token".to_string(), csrf.clone()),
     ];
 
+    let issue_vault_step_up = || async {
+        let su_body = serde_json::to_vec(&json!({
+            "scope": "vault:write",
+            "password": "Senha-Forte-QA-2026!"
+        }))
+        .expect("step-up json");
+        let (st, _, sb) = send(&router, "POST", "/api/auth/step-up", &auth_headers, su_body).await;
+        assert_eq!(st, StatusCode::OK, "step-up falhou: {sb}");
+        let v: Value = serde_json::from_str(&sb).expect("step-up val");
+        let tok = v["stepUpToken"].as_str().expect("stepUpToken").to_string();
+        vec![
+            ("cookie".to_string(), cookie.clone()),
+            ("x-csrf-token".to_string(), csrf.clone()),
+            ("x-step-up-token".to_string(), tok),
+        ]
+    };
+
     // 4. PFX não-DER é recusado com 400 INVALID_CREDENTIAL sem vazar segredos.
     let pfx_password = "Senha-A1-Contract-QA-7788!";
     let totp_secret = "JBSWY3DPEHPK3PXP";
@@ -619,11 +636,12 @@ async fn contrato_http_cofre_judicial_diagnostico_e_ui() {
         "totpSecret": totp_secret
     }))
     .expect("bad upsert json");
+    let bad_su_headers = issue_vault_step_up().await;
     let (bad_status, _, bad_body) = send(
         &router,
         "POST",
         "/api/judicial/credentials",
-        &auth_headers,
+        &bad_su_headers,
         bad_upsert_body,
     )
     .await;
@@ -652,11 +670,12 @@ async fn contrato_http_cofre_judicial_diagnostico_e_ui() {
         "totpSecret": totp_secret
     }))
     .expect("upsert json");
+    let upsert_su_headers = issue_vault_step_up().await;
     let (status, _, save_body) = send(
         &router,
         "POST",
         "/api/judicial/credentials",
-        &auth_headers,
+        &upsert_su_headers,
         upsert_body,
     )
     .await;
@@ -756,11 +775,12 @@ async fn contrato_http_cofre_judicial_diagnostico_e_ui() {
     assert!(ui_revoke.ok);
 
     // 9. DELETE remove a credencial.
+    let del_su_headers = issue_vault_step_up().await;
     let (status, _, _) = send(
         &router,
         "DELETE",
         "/api/judicial/credentials/cred-qa-http",
-        &auth_headers,
+        &del_su_headers,
         Vec::new(),
     )
     .await;

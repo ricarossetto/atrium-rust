@@ -288,13 +288,12 @@ async fn crud_completo_do_cofre_cifrado_0600_totp_antireplay_e_auditoria_sem_seg
     let pfx_b64 = base64_encode(&pki.client_pfx);
     let initial_code =
         generate_totp(SYNTHETIC_TOTP_SECRET, totp_counter_at(clock.now_unix_ms())).expect("totp");
-    let created = send_json_with_session(
+    let created = support::post_json_step_up(
         &router,
-        "POST",
         "/api/judicial/credentials",
         &admin,
-        &[],
-        Some(json!({
+        "vault:write",
+        &json!({
             "label": "TJRS Principal",
             "portal": "TJRS",
             "oab": "000000",
@@ -305,7 +304,7 @@ async fn crud_completo_do_cofre_cifrado_0600_totp_antireplay_e_auditoria_sem_seg
             "password": SYNTHETIC_PFX_PASSWORD,
             "otpauthUri": SYNTHETIC_TOTP_URI,
             "totpCode": initial_code,
-        })),
+        }),
     )
     .await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
@@ -437,19 +436,18 @@ async fn crud_completo_do_cofre_cifrado_0600_totp_antireplay_e_auditoria_sem_seg
     assert_eq!(replay_initial.json()["valid"], json!(false));
 
     // Update de rótulo preserva certificado, TOTP e anti-replay.
-    let updated = send_json_with_session(
+    let updated = support::post_json_step_up(
         &router,
-        "POST",
         "/api/judicial/credentials",
         &admin,
-        &[],
-        Some(json!({
+        "vault:write",
+        &json!({
             "id": cred_id,
             "label": "TJRS Atualizado",
             "portal": "tjrs",
             "oab": "000000",
             "oabUf": "RS",
-        })),
+        }),
     )
     .await;
     assert_eq!(updated.status, StatusCode::OK, "{}", updated.text());
@@ -498,18 +496,17 @@ async fn crud_completo_do_cofre_cifrado_0600_totp_antireplay_e_auditoria_sem_seg
     assert_eq!(replay_resp.json(), json!({ "valid": false }));
 
     // Rejeições de validação não vazam segredos.
-    let bad_conflict = send_json_with_session(
+    let bad_conflict = support::post_json_step_up(
         &router,
-        "POST",
         "/api/judicial/credentials",
         &admin,
-        &[],
-        Some(json!({
+        "vault:write",
+        &json!({
             "label": "Conflito",
             "portal": "eproc",
             "totpSecret": "MFRGGZDFMZTWQ2LK",
             "totpUri": SYNTHETIC_TOTP_URI,
-        })),
+        }),
     )
     .await;
     assert_eq!(bad_conflict.status, StatusCode::BAD_REQUEST);
@@ -520,18 +517,17 @@ async fn crud_completo_do_cofre_cifrado_0600_totp_antireplay_e_auditoria_sem_seg
         &["MFRGGZDFMZTWQ2LK"],
     );
 
-    let bad_pass_only = send_json_with_session(
+    let bad_pass_only = support::post_json_step_up(
         &router,
-        "POST",
         "/api/judicial/credentials",
         &admin,
-        &[],
-        Some(json!({
+        "vault:write",
+        &json!({
             "id": cred_id,
             "label": "Sem PFX",
             "portal": "tjrs",
             "certificatePassword": SYNTHETIC_PFX_PASSWORD,
-        })),
+        }),
     )
     .await;
     assert_eq!(bad_pass_only.status, StatusCode::BAD_REQUEST);
@@ -543,15 +539,11 @@ async fn crud_completo_do_cofre_cifrado_0600_totp_antireplay_e_auditoria_sem_seg
     );
 
     // Remoção sem corpo e sem Content-Type (contrato exato da atrium-ui).
-    let deleted = send(
+    let deleted = support::delete_step_up(
         &router,
-        "DELETE",
         &format!("/api/judicial/credentials/{cred_id}"),
-        &[
-            ("cookie".to_string(), admin.cookie.clone()),
-            ("x-csrf-token".to_string(), admin.csrf.clone()),
-        ],
-        Vec::new(),
+        &admin,
+        "vault:write",
     )
     .await;
     assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.text());
@@ -560,15 +552,11 @@ async fn crud_completo_do_cofre_cifrado_0600_totp_antireplay_e_auditoria_sem_seg
     let after_delete = get(&router, "/api/judicial/credentials", Some(&admin.cookie)).await;
     assert_eq!(after_delete.json()["credentials"], json!([]));
 
-    let delete_missing = send(
+    let delete_missing = support::delete_step_up(
         &router,
-        "DELETE",
         &format!("/api/judicial/credentials/{cred_id}"),
-        &[
-            ("cookie".to_string(), admin.cookie.clone()),
-            ("x-csrf-token".to_string(), admin.csrf.clone()),
-        ],
-        Vec::new(),
+        &admin,
+        "vault:write",
     )
     .await;
     assert_eq!(delete_missing.status, StatusCode::NOT_FOUND);
@@ -1065,13 +1053,12 @@ async fn diagnose_dry_run_e_ao_vivo_contra_servidor_local_sem_vazar_segredos() {
     let admin = setup_admin(&router).await;
 
     // Cadastra credencial TJRS completa.
-    let created = send_json_with_session(
+    let created = support::post_json_step_up(
         &router,
-        "POST",
         "/api/judicial/credentials",
         &admin,
-        &[],
-        Some(json!({
+        "vault:write",
+        &json!({
             "label": "TJRS Teste",
             "portal": "tjrs",
             "oab": "000000",
@@ -1079,7 +1066,7 @@ async fn diagnose_dry_run_e_ao_vivo_contra_servidor_local_sem_vazar_segredos() {
             "pfxBase64": base64_encode(&pki.client_pfx),
             "certificatePassword": SYNTHETIC_PFX_PASSWORD,
             "totpUri": SYNTHETIC_TOTP_URI,
-        })),
+        }),
     )
     .await;
     assert_eq!(created.status, StatusCode::CREATED);
@@ -1402,20 +1389,19 @@ async fn rejeita_envelope_acima_do_teto_com_413_sem_corromper_cofre() {
     let admin = setup_admin(&router).await;
 
     // 1. Primeira credencial cabe com folga no teto de 6144 bytes.
-    let first = send_json_with_session(
+    let first = support::post_json_step_up(
         &router,
-        "POST",
         "/api/judicial/credentials",
         &admin,
-        &[],
-        Some(json!({
+        "vault:write",
+        &json!({
             "label": "Credencial Inicial",
             "portal": "tjrs",
             "oab": "000000",
             "oabUf": "RS",
             "pfxBase64": base64_encode(&pki.client_pfx),
             "certificatePassword": SYNTHETIC_PFX_PASSWORD,
-        })),
+        }),
     )
     .await;
     assert_eq!(first.status, StatusCode::CREATED, "{}", first.text());
@@ -1430,20 +1416,19 @@ async fn rejeita_envelope_acima_do_teto_com_413_sem_corromper_cofre() {
 
     // 2. Segunda credencial (PFX RSA-2048 válido) excede o teto -> 413 VAULT_TOO_LARGE antes de gravar.
     let large_pfx = &pki.large_pfx;
-    let rejected = send_json_with_session(
+    let rejected = support::post_json_step_up(
         &router,
-        "POST",
         "/api/judicial/credentials",
         &admin,
-        &[],
-        Some(json!({
+        "vault:write",
+        &json!({
             "label": "Credencial Grande",
             "portal": "eproc",
             "oab": "000001",
             "oabUf": "RS",
             "pfxBase64": base64_encode(large_pfx),
             "certificatePassword": SYNTHETIC_PFX_PASSWORD,
-        })),
+        }),
     )
     .await;
     assert_eq!(
@@ -1456,13 +1441,12 @@ async fn rejeita_envelope_acima_do_teto_com_413_sem_corromper_cofre() {
     assert_no_secrets(&rejected.text(), "413 VAULT_TOO_LARGE", large_pfx, &[]);
 
     // 3. Atualização da primeira credencial também é recusada com 413 se estourar o teto.
-    let rejected_update = send_json_with_session(
+    let rejected_update = support::post_json_step_up(
         &router,
-        "POST",
         "/api/judicial/credentials",
         &admin,
-        &[],
-        Some(json!({
+        "vault:write",
+        &json!({
             "id": first_id,
             "label": "Credencial Inicial",
             "portal": "tjrs",
@@ -1470,7 +1454,7 @@ async fn rejeita_envelope_acima_do_teto_com_413_sem_corromper_cofre() {
             "oabUf": "RS",
             "pfxBase64": base64_encode(large_pfx),
             "certificatePassword": SYNTHETIC_PFX_PASSWORD,
-        })),
+        }),
     )
     .await;
     assert_eq!(rejected_update.status, StatusCode::PAYLOAD_TOO_LARGE);
@@ -1487,15 +1471,11 @@ async fn rejeita_envelope_acima_do_teto_com_413_sem_corromper_cofre() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0]["id"], first_id);
 
-    let deleted = send(
+    let deleted = support::delete_step_up(
         &router,
-        "DELETE",
         &format!("/api/judicial/credentials/{first_id}"),
-        &[
-            ("cookie".to_string(), admin.cookie.clone()),
-            ("x-csrf-token".to_string(), admin.csrf.clone()),
-        ],
-        Vec::new(),
+        &admin,
+        "vault:write",
     )
     .await;
     assert_eq!(deleted.status, StatusCode::OK, "{}", deleted.text());

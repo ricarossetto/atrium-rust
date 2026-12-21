@@ -54,15 +54,15 @@ use crate::api::{
     starts_with_ignore_ascii_case, AcceptInviteRequest, AdminUserRoleRequest,
     AdminUserStatusRequest, ApiError, AuthSessionResponse, BackupRestoreRequest,
     CalculationMemorialRequest, CalculationRunRequest, CnisImportRequest, CreateInviteRequest,
-    CreateJudicialJobRequest, CredentialPayload, CredentialSecrets, DiagnoseRequest,
-    DiagnoseSecrets, ForgotPasswordRequest, LoginRequest, MfaDisableRequest, MfaRotateRequest,
-    MfaVerifyRequest, OwnershipTransferRequest, PasswordChangeRequest, QrInspectRequest,
-    QrTotpKind, ResetPasswordRequest, SetupRequest, SetupResponse, SetupVerifyRequest,
-    StepUpRequest, SystemUpdateSettingsRequest, TotpVerifyRequest, UploadDocumentRequest,
-    ADMIN_INVITES_PATH, ADMIN_OWNERSHIP_TRANSFER_PATH, ADMIN_USERS_PATH, AUTH_FORGOT_PATH,
-    AUTH_INVITE_ACCEPT_PATH, AUTH_LOGIN_PATH, AUTH_LOGOUT_PATH, AUTH_MFA_DISABLE_PATH,
-    AUTH_MFA_ENROLL_PATH, AUTH_MFA_ROTATE_PATH, AUTH_MFA_VERIFY_PATH, AUTH_PASSWORD_CHANGE_PATH,
-    AUTH_RESET_PATH, AUTH_SETUP_PATH, AUTH_SETUP_VERIFY_PATH, AUTH_STATUS_PATH, AUTH_STEP_UP_PATH,
+    CreateJudicialJobRequest, CredentialSecrets, DiagnoseRequest, DiagnoseSecrets,
+    ForgotPasswordRequest, LoginRequest, MfaDisableRequest, MfaRotateRequest, MfaVerifyRequest,
+    OwnershipTransferRequest, PasswordChangeRequest, QrInspectRequest, QrTotpKind,
+    ResetPasswordRequest, SetupRequest, SetupResponse, SetupVerifyRequest, StepUpRequest,
+    SystemUpdateSettingsRequest, TotpVerifyRequest, UploadDocumentRequest, ADMIN_INVITES_PATH,
+    ADMIN_OWNERSHIP_TRANSFER_PATH, ADMIN_USERS_PATH, AUTH_FORGOT_PATH, AUTH_INVITE_ACCEPT_PATH,
+    AUTH_LOGIN_PATH, AUTH_LOGOUT_PATH, AUTH_MFA_DISABLE_PATH, AUTH_MFA_ENROLL_PATH,
+    AUTH_MFA_ROTATE_PATH, AUTH_MFA_VERIFY_PATH, AUTH_PASSWORD_CHANGE_PATH, AUTH_RESET_PATH,
+    AUTH_SETUP_PATH, AUTH_SETUP_VERIFY_PATH, AUTH_STATUS_PATH, AUTH_STEP_UP_PATH,
     AUTH_TRUSTED_DEVICE_REVOKE_PATH, CALCULATIONS_CNIS_IMPORT_PATH, CALCULATIONS_MEMORIAL_PATH,
     CALCULATIONS_RUN_PATH, COMMUNICATIONS_LIMIT, CREDENTIALS_AUDIT_LIMIT, DOCUMENTS_LIMIT,
     DOCUMENTS_PATH, GLOBAL_SEARCH_LIMIT, JUDICIAL_COLLECTORS_DIAGNOSE_PATH,
@@ -101,6 +101,10 @@ thread_local! {
     static PENDING_QR_TOTP: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Documento selecionado para envio cifrado: (nome, mime, base64). Apenas memória.
     static PENDING_DOCUMENT: RefCell<Option<(String, String, String)>> = const { RefCell::new(None) };
+    /// Ação sensível aguardando confirmação de identidade no modal de step-up.
+    /// Payloads com segredos (credencial judicial, troca de senha) ficam em
+    /// `ScrubOptString` e são zeroizados ao concluir, cancelar ou sair.
+    static PENDING_STEP_UP_ACTION: RefCell<Option<PendingStepUpAction>> = const { RefCell::new(None) };
     /// Última tela renderizada para acionar `atrium-steps-enter` somente na troca de tela.
     static LAST_RENDERED_SCREEN: RefCell<Option<Screen>> = const { RefCell::new(None) };
     /// Timer de debounce (150 ms) para filtros de lista (`*-query`).
@@ -628,6 +632,119 @@ impl Drop for ScrubOptString {
     }
 }
 
+enum PendingStepUpAction {
+    AdminUserRole {
+        id: String,
+        role: String,
+    },
+    AdminUserStatus {
+        id: String,
+        status: String,
+    },
+    AdminInviteCreate {
+        payload: CreateInviteRequest,
+    },
+    CredentialSave {
+        body: ScrubOptString,
+        csrf: Option<String>,
+    },
+    CredentialDelete {
+        id: String,
+    },
+    PasswordChange {
+        body: ScrubOptString,
+        csrf: Option<String>,
+    },
+    BackupCreate,
+}
+
+impl PendingStepUpAction {
+    fn scope(&self) -> &'static str {
+        match self {
+            Self::AdminUserRole { .. }
+            | Self::AdminUserStatus { .. }
+            | Self::AdminInviteCreate { .. } => "admin:users",
+            Self::CredentialSave { .. } | Self::CredentialDelete { .. } => "vault:write",
+            Self::PasswordChange { .. } => "account:password",
+            Self::BackupCreate => "backup:create",
+        }
+    }
+
+    fn prompt(&self) -> &'static str {
+        match self {
+            Self::AdminUserRole { .. } => {
+                "Confirme sua identidade para alterar o papel deste usuário."
+            }
+            Self::AdminUserStatus { .. } => {
+                "Confirme sua identidade para alterar o status deste usuário."
+            }
+            Self::AdminInviteCreate { .. } => {
+                "Confirme sua identidade para criar o convite de novo membro."
+            }
+            Self::CredentialSave { .. } => {
+                "Confirme sua identidade para salvar a credencial no cofre judicial."
+            }
+            Self::CredentialDelete { .. } => {
+                "Confirme sua identidade para remover a credencial do cofre judicial."
+            }
+            Self::PasswordChange { .. } => {
+                "Confirme sua identidade para alterar a senha da sua conta."
+            }
+            Self::BackupCreate => "Confirme sua identidade para criar um backup cifrado.",
+        }
+    }
+}
+
+fn clear_pending_step_up_action() {
+    PENDING_STEP_UP_ACTION.with(|cell| {
+        drop(cell.borrow_mut().take());
+    });
+}
+
+fn prompt_step_up_for_action(action: PendingStepUpAction) {
+    let scope = action.scope();
+    let prompt = action.prompt();
+    PENDING_STEP_UP_ACTION.with(|cell| {
+        drop(cell.borrow_mut().replace(action));
+    });
+    with_app(|app| app.open_step_up_modal_for(scope, prompt));
+    render_now();
+    if let Some(doc) = document() {
+        if !focus_id(&doc, "step-up-password") {
+            focus_id(&doc, "step-up-modal-title");
+        }
+    }
+    announce(prompt);
+}
+
+fn dispatch_pending_step_up_action(action: PendingStepUpAction, step_up_token: String) {
+    match action {
+        PendingStepUpAction::AdminUserRole { id, role } => {
+            spawn_admin_user_role(id, role, step_up_token);
+        }
+        PendingStepUpAction::AdminUserStatus { id, status } => {
+            spawn_admin_user_status(id, status, step_up_token);
+        }
+        PendingStepUpAction::AdminInviteCreate { payload } => {
+            spawn_admin_invite_create(payload, step_up_token);
+        }
+        PendingStepUpAction::CredentialSave { body, csrf } => {
+            with_app(|app| app.begin_credential_submit());
+            render_preserving_focus();
+            spawn_save_credential_body(body, csrf, step_up_token);
+        }
+        PendingStepUpAction::CredentialDelete { id } => {
+            spawn_delete_credential(id, step_up_token);
+        }
+        PendingStepUpAction::PasswordChange { body, csrf } => {
+            spawn_password_change_body(body, csrf, step_up_token);
+        }
+        PendingStepUpAction::BackupCreate => {
+            spawn_backup_create(step_up_token);
+        }
+    }
+}
+
 /// Executa uma requisição `fetch` com cookies `same-origin`, `cache: no-store`,
 /// e opcionalmente `X-CSRF-Token`, `If-Match` e `X-Step-Up-Token`.
 /// Zeroiza o buffer `body` imediatamente após passá-lo ao `RequestInit` (e em
@@ -734,6 +851,7 @@ fn clear_all_pending_secrets() {
     clear_pending_cnis();
     clear_pending_qr_totp();
     clear_pending_document();
+    clear_pending_step_up_action();
 }
 
 fn clear_pending_cnis() {
@@ -1399,19 +1517,26 @@ fn credential_mutation_http_failure(outcome: &HttpOutcome) {
     with_app(|app| app.credential_mutation_failed(&error, code.as_deref()));
 }
 
-async fn run_save_credential(payload: CredentialPayload, csrf: Option<String>) {
-    let Some(body) = json_body(&payload) else {
+async fn run_save_credential_body(
+    mut body_guard: ScrubOptString,
+    csrf: Option<String>,
+    mut step_up_token: String,
+) {
+    let Some(body) = body_guard.0.take() else {
+        scrub_string(&mut step_up_token);
         with_app(|app| app.credential_failed("Não foi possível preparar o envio da credencial."));
         finish_async();
+        announce("Não foi possível salvar a credencial.");
         return;
     };
-    drop(payload);
     let mut saved_ok = false;
-    match http_request(
+    match http_request_full(
         "POST",
         JUDICIAL_CREDENTIALS_PATH,
         Some(body),
         csrf.as_deref(),
+        None,
+        Some(&step_up_token),
     )
     .await
     {
@@ -1446,6 +1571,7 @@ async fn run_save_credential(payload: CredentialPayload, csrf: Option<String>) {
             with_app(|app| app.credential_mutation_failed(&ApiError::Unavailable(detail), None))
         }
     }
+    scrub_string(&mut step_up_token);
     if saved_ok {
         if with_app(|app| app.is_authenticated() && app.screen == Screen::Credenciais) {
             replace_deep_link(
@@ -1455,22 +1581,35 @@ async fn run_save_credential(payload: CredentialPayload, csrf: Option<String>) {
             );
         }
         load_credentials().await;
+        announce("Credencial salva no cofre judicial.");
     } else {
         finish_async();
+        announce("Não foi possível salvar a credencial no cofre judicial.");
     }
 }
 
-fn spawn_save_credential(payload: CredentialPayload, csrf: Option<String>) {
+fn spawn_save_credential_body(body: ScrubOptString, csrf: Option<String>, step_up_token: String) {
     wasm_bindgen_futures::spawn_local(async move {
-        run_save_credential(payload, csrf).await;
+        run_save_credential_body(body, csrf, step_up_token).await;
     });
 }
 
-async fn run_delete_credential(id: String) {
+async fn run_delete_credential(id: String, mut step_up_token: String) {
     let csrf = with_app(|app| app.csrf_token.clone());
     let path = credential_delete_path(&id);
-    match http_request("DELETE", &path, None, csrf.as_deref()).await {
+    let mut deleted_ok = false;
+    match http_request_full(
+        "DELETE",
+        &path,
+        None,
+        csrf.as_deref(),
+        None,
+        Some(&step_up_token),
+    )
+    .await
+    {
         Ok(outcome) if (200..300).contains(&outcome.status) => {
+            deleted_ok = true;
             with_app(|app| app.credential_deleted(&id));
         }
         Ok(outcome) => credential_mutation_http_failure(&outcome),
@@ -1478,12 +1617,18 @@ async fn run_delete_credential(id: String) {
             with_app(|app| app.credential_mutation_failed(&ApiError::Unavailable(detail), None))
         }
     }
+    scrub_string(&mut step_up_token);
     finish_async();
+    announce(if deleted_ok {
+        "Credencial removida do cofre judicial."
+    } else {
+        "Não foi possível remover a credencial."
+    });
 }
 
-fn spawn_delete_credential(id: String) {
+fn spawn_delete_credential(id: String, step_up_token: String) {
     wasm_bindgen_futures::spawn_local(async move {
-        run_delete_credential(id).await;
+        run_delete_credential(id, step_up_token).await;
     });
 }
 
@@ -1982,12 +2127,31 @@ fn submit_credential(form: &Element) {
         Ok(payload) => {
             clear_pending_pfx();
             clear_pending_qr_totp();
-            with_app(|app| {
+            let serialized = json_body(&payload);
+            drop(payload);
+            let Some(body) = serialized else {
+                with_app(|app| {
+                    app.clear_qr_totp_loaded();
+                    app.credential_failed("Não foi possível preparar o envio da credencial.");
+                });
+                render_preserving_focus();
+                return;
+            };
+            let body_guard = ScrubOptString(Some(body));
+            let step_up = with_app(|app| {
                 app.clear_qr_totp_loaded();
-                app.begin_credential_submit();
+                app.take_step_up_token("vault:write", now_ms())
             });
-            render_preserving_focus();
-            spawn_save_credential(payload, csrf);
+            if let Some(step_up) = step_up {
+                with_app(|app| app.begin_credential_submit());
+                render_preserving_focus();
+                spawn_save_credential_body(body_guard, csrf, step_up);
+            } else {
+                prompt_step_up_for_action(PendingStepUpAction::CredentialSave {
+                    body: body_guard,
+                    csrf,
+                });
+            }
         }
         Err(err) => {
             let field = err.field;
@@ -2482,7 +2646,12 @@ fn handle_action(element: &Element, action: &str) {
             render_preserving_focus();
         }
         "credential-delete" => {
-            spawn_delete_credential(id);
+            let step_up = with_app(|app| app.take_step_up_token("vault:write", now_ms()));
+            if let Some(step_up) = step_up {
+                spawn_delete_credential(id, step_up);
+            } else {
+                prompt_step_up_for_action(PendingStepUpAction::CredentialDelete { id });
+            }
         }
         "credential-request-totp-verify" => {
             with_app(|app| app.request_credential_totp_verify(&id));
@@ -2531,9 +2700,11 @@ fn handle_action(element: &Element, action: &str) {
             }
         }
         "close-step-up" => {
+            clear_pending_step_up_action();
             with_app(|app| app.close_step_up_modal());
             render_now();
             focus_page_title();
+            announce("Confirmação de identidade cancelada.");
         }
         "clear-step-up" => {
             with_app(|app| app.clear_step_up_token());
@@ -2624,7 +2795,15 @@ fn handle_action(element: &Element, action: &str) {
             save_system_update_settings();
         }
         "backup-create" => {
-            spawn_backup_create();
+            if !with_app(|app| app.is_admin()) {
+                return;
+            }
+            let step_up = with_app(|app| app.take_step_up_token("backup:create", now_ms()));
+            if let Some(step_up) = step_up {
+                spawn_backup_create(step_up);
+            } else {
+                prompt_step_up_for_action(PendingStepUpAction::BackupCreate);
+            }
         }
         "backup-request-restore" => {
             with_app(|app| app.request_backup_restore(&value));
@@ -3238,14 +3417,14 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
         if let Ok(Some(select)) = target.closest("[data-change=\"admin-user-status\"]") {
             let id = select.get_attribute("data-id").unwrap_or_default();
             if let Ok(select) = select.dyn_into::<HtmlSelectElement>() {
-                spawn_admin_user_status(id, select.value());
+                request_admin_user_status(id, select.value());
             }
             return;
         }
         if let Ok(Some(select)) = target.closest("[data-change=\"admin-user-role\"]") {
             let id = select.get_attribute("data-id").unwrap_or_default();
             if let Ok(select) = select.dyn_into::<HtmlSelectElement>() {
-                spawn_admin_user_role(id, select.value());
+                request_admin_user_role(id, select.value());
             }
             return;
         }
@@ -3475,9 +3654,11 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
         };
         let (open, modal_open) = with_app(|app| (app.sidebar_open, app.step_up_modal_open));
         if key_event.key() == "Escape" && modal_open {
+            clear_pending_step_up_action();
             with_app(|app| app.close_step_up_modal());
             render_now();
             focus_page_title();
+            announce("Confirmação de identidade cancelada.");
             return;
         }
         if key_event.key() == "Escape" && open {
@@ -3729,10 +3910,14 @@ fn submit_step_up(form: &Element) {
             return;
         };
         drop(payload);
+        let mut succeeded = false;
         match http_request("POST", AUTH_STEP_UP_PATH, Some(body), csrf.as_deref()).await {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_step_up_response(&outcome.body) {
-                    Ok(resp) => with_app(|app| app.step_up_succeeded(resp, &scope)),
+                    Ok(resp) => {
+                        with_app(|app| app.step_up_succeeded(resp, &scope));
+                        succeeded = true;
+                    }
                     Err(err) => with_app(|app| app.step_up_failed(&err)),
                 }
             }
@@ -3746,7 +3931,24 @@ fn submit_step_up(form: &Element) {
             }
             Err(detail) => with_app(|app| app.step_up_failed(&ApiError::Unavailable(detail))),
         }
-        finish_async();
+        if succeeded {
+            let pending = PENDING_STEP_UP_ACTION.with(|cell| cell.borrow_mut().take());
+            if let Some(action) = pending {
+                if action.scope() == scope.trim() {
+                    if let Some(step_up_token) =
+                        with_app(|app| app.take_step_up_token(action.scope(), now_ms()))
+                    {
+                        dispatch_pending_step_up_action(action, step_up_token);
+                        return;
+                    }
+                }
+                drop(action);
+            }
+            finish_async();
+            announce("Identidade confirmada.");
+        } else {
+            finish_async();
+        }
     });
 }
 
@@ -4019,45 +4221,88 @@ fn submit_mfa_disable(form: &Element) {
 // ----- Troca de senha -----
 
 fn submit_password_change(form: &Element) {
-    let current = input_value(form, "input[name=\"current-password\"]");
-    let new_pwd = input_value(form, "input[name=\"new-password\"]");
+    let mut current = input_value(form, "input[name=\"current-password\"]");
+    let mut new_pwd = input_value(form, "input[name=\"new-password\"]");
     clear_input_value(form, "input[name=\"current-password\"]");
     clear_input_value(form, "input[name=\"new-password\"]");
     let payload = match PasswordChangeRequest::new(&current, &new_pwd) {
-        Ok(req) => req,
+        Ok(req) => {
+            scrub_string(&mut current);
+            scrub_string(&mut new_pwd);
+            req
+        }
         Err(msg) => {
+            scrub_string(&mut current);
+            scrub_string(&mut new_pwd);
             with_app(|app| app.password_change_failed(&ApiError::Validation(msg.to_string())));
             render_preserving_focus();
             return;
         }
     };
-    let csrf = with_app(|app| {
-        app.begin_password_change();
-        app.csrf_token.clone()
+    let serialized = json_body(&payload);
+    drop(payload);
+    let Some(body) = serialized else {
+        with_app(|app| {
+            app.password_change_failed(&ApiError::Unavailable(
+                "Falha ao preparar a troca de senha.".to_string(),
+            ))
+        });
+        render_preserving_focus();
+        return;
+    };
+    let body_guard = ScrubOptString(Some(body));
+    let (csrf, step_up) = with_app(|app| {
+        (
+            app.csrf_token.clone(),
+            app.take_step_up_token("account:password", now_ms()),
+        )
     });
+    if let Some(step_up) = step_up {
+        spawn_password_change_body(body_guard, csrf, step_up);
+    } else {
+        prompt_step_up_for_action(PendingStepUpAction::PasswordChange {
+            body: body_guard,
+            csrf,
+        });
+    }
+}
+
+fn spawn_password_change_body(
+    mut body_guard: ScrubOptString,
+    csrf: Option<String>,
+    mut step_up_token: String,
+) {
+    with_app(|app| app.begin_password_change());
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
-        let Some(body) = json_body(&payload) else {
+        let Some(body) = body_guard.0.take() else {
+            scrub_string(&mut step_up_token);
             with_app(|app| {
                 app.password_change_failed(&ApiError::Unavailable(
-                    "Falha ao serializar troca de senha.".to_string(),
+                    "Falha ao preparar a troca de senha.".to_string(),
                 ))
             });
             finish_async();
+            announce("Não foi possível alterar a senha.");
             return;
         };
-        drop(payload);
-        match http_request(
+        let mut changed_ok = false;
+        match http_request_full(
             "POST",
             AUTH_PASSWORD_CHANGE_PATH,
             Some(body),
             csrf.as_deref(),
+            None,
+            Some(&step_up_token),
         )
         .await
         {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_password_change_response(&outcome.body) {
-                    Ok(resp) => with_app(|app| app.password_changed(resp.sessions_revoked)),
+                    Ok(resp) => {
+                        changed_ok = true;
+                        with_app(|app| app.password_changed(resp.sessions_revoked));
+                    }
                     Err(err) => with_app(|app| app.password_change_failed(&err)),
                 }
             }
@@ -4072,7 +4317,13 @@ fn submit_password_change(form: &Element) {
                 with_app(|app| app.password_change_failed(&ApiError::Unavailable(detail)))
             }
         }
+        scrub_string(&mut step_up_token);
         finish_async();
+        announce(if changed_ok {
+            "Senha da conta atualizada com sucesso."
+        } else {
+            "Não foi possível alterar a senha."
+        });
     });
 }
 
@@ -4152,15 +4403,31 @@ fn submit_admin_invite_create(form: &Element) {
             return;
         }
     };
-    let csrf = with_app(|app| {
+    let step_up = with_app(|app| {
         app.invite_draft_email = email;
         app.invite_draft_role = role;
+        app.take_step_up_token("admin:users", now_ms())
+    });
+    if let Some(step_up) = step_up {
+        spawn_admin_invite_create(payload, step_up);
+    } else {
+        prompt_step_up_for_action(PendingStepUpAction::AdminInviteCreate { payload });
+    }
+}
+
+fn spawn_admin_invite_create(payload: CreateInviteRequest, mut step_up_token: String) {
+    if !with_app(|app| app.is_admin()) {
+        scrub_string(&mut step_up_token);
+        return;
+    }
+    let csrf = with_app(|app| {
         app.begin_admin_mutation();
         app.csrf_token.clone()
     });
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
         let Some(body) = json_body(&payload) else {
+            scrub_string(&mut step_up_token);
             with_app(|app| {
                 app.admin_mutation_failed(
                     ADMIN_INVITES_PATH,
@@ -4168,12 +4435,26 @@ fn submit_admin_invite_create(form: &Element) {
                 )
             });
             finish_async();
+            announce("Não foi possível criar o convite.");
             return;
         };
-        match http_request("POST", ADMIN_INVITES_PATH, Some(body), csrf.as_deref()).await {
+        let mut created_ok = false;
+        match http_request_full(
+            "POST",
+            ADMIN_INVITES_PATH,
+            Some(body),
+            csrf.as_deref(),
+            None,
+            Some(&step_up_token),
+        )
+        .await
+        {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_create_invite_response(&outcome.body) {
-                    Ok(resp) => with_app(|app| app.invite_created(resp.invite, resp.invite_token)),
+                    Ok(resp) => {
+                        created_ok = true;
+                        with_app(|app| app.invite_created(resp.invite, resp.invite_token));
+                    }
                     Err(err) => with_app(|app| app.admin_mutation_failed(ADMIN_INVITES_PATH, &err)),
                 }
             }
@@ -4188,7 +4469,13 @@ fn submit_admin_invite_create(form: &Element) {
                 app.admin_mutation_failed(ADMIN_INVITES_PATH, &ApiError::Unavailable(detail))
             }),
         }
+        scrub_string(&mut step_up_token);
         finish_async();
+        announce(if created_ok {
+            "Convite criado com sucesso."
+        } else {
+            "Não foi possível criar o convite."
+        });
     });
 }
 
@@ -4231,13 +4518,34 @@ fn spawn_admin_invite_revoke(id: String) {
     });
 }
 
-fn spawn_admin_user_status(id: String, status: String) {
+fn request_admin_user_status(id: String, status: String) {
     if !with_app(|app| app.is_admin()) {
+        return;
+    }
+    if let Err(msg) = AdminUserStatusRequest::new(&status) {
+        with_app(|app| {
+            app.admin_mutation_failed(ADMIN_USERS_PATH, &ApiError::Validation(msg.to_string()))
+        });
+        render_preserving_focus();
+        return;
+    }
+    let step_up = with_app(|app| app.take_step_up_token("admin:users", now_ms()));
+    if let Some(step_up) = step_up {
+        spawn_admin_user_status(id, status, step_up);
+    } else {
+        prompt_step_up_for_action(PendingStepUpAction::AdminUserStatus { id, status });
+    }
+}
+
+fn spawn_admin_user_status(id: String, status: String, mut step_up_token: String) {
+    if !with_app(|app| app.is_admin()) {
+        scrub_string(&mut step_up_token);
         return;
     }
     let payload = match AdminUserStatusRequest::new(&status) {
         Ok(req) => req,
         Err(msg) => {
+            scrub_string(&mut step_up_token);
             with_app(|app| {
                 app.admin_mutation_failed(ADMIN_USERS_PATH, &ApiError::Validation(msg.to_string()))
             });
@@ -4253,6 +4561,7 @@ fn spawn_admin_user_status(id: String, status: String) {
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
         let Some(body) = json_body(&payload) else {
+            scrub_string(&mut step_up_token);
             with_app(|app| {
                 app.admin_mutation_failed(
                     &path,
@@ -4260,12 +4569,24 @@ fn spawn_admin_user_status(id: String, status: String) {
                 )
             });
             finish_async();
+            announce("Não foi possível atualizar o status do usuário.");
             return;
         };
-        match http_request("POST", &path, Some(body), csrf.as_deref()).await {
+        let mut updated_ok = false;
+        match http_request_full(
+            "POST",
+            &path,
+            Some(body),
+            csrf.as_deref(),
+            None,
+            Some(&step_up_token),
+        )
+        .await
+        {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_admin_user_mutation_response(&outcome.body) {
                     Ok(resp) => {
+                        updated_ok = true;
                         if let Some(user) = resp.user {
                             with_app(|app| {
                                 app.admin_user_updated(
@@ -4295,17 +4616,44 @@ fn spawn_admin_user_status(id: String, status: String) {
                 with_app(|app| app.admin_mutation_failed(&path, &ApiError::Unavailable(detail)))
             }
         }
+        scrub_string(&mut step_up_token);
         finish_async();
+        announce(if updated_ok {
+            "Status do usuário atualizado."
+        } else {
+            "Não foi possível atualizar o status do usuário."
+        });
     });
 }
 
-fn spawn_admin_user_role(id: String, role: String) {
+fn request_admin_user_role(id: String, role: String) {
     if !with_app(|app| app.is_admin()) {
+        return;
+    }
+    if let Err(msg) = AdminUserRoleRequest::new(&role) {
+        with_app(|app| {
+            app.admin_mutation_failed(ADMIN_USERS_PATH, &ApiError::Validation(msg.to_string()))
+        });
+        render_preserving_focus();
+        return;
+    }
+    let step_up = with_app(|app| app.take_step_up_token("admin:users", now_ms()));
+    if let Some(step_up) = step_up {
+        spawn_admin_user_role(id, role, step_up);
+    } else {
+        prompt_step_up_for_action(PendingStepUpAction::AdminUserRole { id, role });
+    }
+}
+
+fn spawn_admin_user_role(id: String, role: String, mut step_up_token: String) {
+    if !with_app(|app| app.is_admin()) {
+        scrub_string(&mut step_up_token);
         return;
     }
     let payload = match AdminUserRoleRequest::new(&role) {
         Ok(req) => req,
         Err(msg) => {
+            scrub_string(&mut step_up_token);
             with_app(|app| {
                 app.admin_mutation_failed(ADMIN_USERS_PATH, &ApiError::Validation(msg.to_string()))
             });
@@ -4321,6 +4669,7 @@ fn spawn_admin_user_role(id: String, role: String) {
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
         let Some(body) = json_body(&payload) else {
+            scrub_string(&mut step_up_token);
             with_app(|app| {
                 app.admin_mutation_failed(
                     &path,
@@ -4328,12 +4677,24 @@ fn spawn_admin_user_role(id: String, role: String) {
                 )
             });
             finish_async();
+            announce("Não foi possível atualizar o papel do usuário.");
             return;
         };
-        match http_request("POST", &path, Some(body), csrf.as_deref()).await {
+        let mut updated_ok = false;
+        match http_request_full(
+            "POST",
+            &path,
+            Some(body),
+            csrf.as_deref(),
+            None,
+            Some(&step_up_token),
+        )
+        .await
+        {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_admin_user_mutation_response(&outcome.body) {
                     Ok(resp) => {
+                        updated_ok = true;
                         if let Some(user) = resp.user {
                             with_app(|app| {
                                 app.admin_user_updated(
@@ -4363,7 +4724,13 @@ fn spawn_admin_user_role(id: String, role: String) {
                 with_app(|app| app.admin_mutation_failed(&path, &ApiError::Unavailable(detail)))
             }
         }
+        scrub_string(&mut step_up_token);
         finish_async();
+        announce(if updated_ok {
+            "Papel do usuário atualizado."
+        } else {
+            "Não foi possível atualizar o papel do usuário."
+        });
     });
 }
 
@@ -4725,8 +5092,9 @@ fn spawn_backups_load() {
     });
 }
 
-fn spawn_backup_create() {
+fn spawn_backup_create(mut step_up_token: String) {
     if !with_app(|app| app.is_admin()) {
+        scrub_string(&mut step_up_token);
         return;
     }
     let csrf = with_app(|app| {
@@ -4735,17 +5103,23 @@ fn spawn_backup_create() {
     });
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
-        match http_request(
+        let mut created_ok = false;
+        match http_request_full(
             "POST",
             SYSTEM_BACKUPS_PATH,
             Some("{}".to_string()),
             csrf.as_deref(),
+            None,
+            Some(&step_up_token),
         )
         .await
         {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_backup_create_response(&outcome.body) {
-                    Ok(resp) => with_app(|app| app.backup_created(resp.backup)),
+                    Ok(resp) => {
+                        created_ok = true;
+                        with_app(|app| app.backup_created(resp.backup));
+                    }
                     Err(err) => {
                         with_app(|app| app.backup_mutation_failed(SYSTEM_BACKUPS_PATH, &err))
                     }
@@ -4762,7 +5136,13 @@ fn spawn_backup_create() {
                 app.backup_mutation_failed(SYSTEM_BACKUPS_PATH, &ApiError::Unavailable(detail))
             }),
         }
+        scrub_string(&mut step_up_token);
         finish_async();
+        announce(if created_ok {
+            "Backup cifrado criado com sucesso."
+        } else {
+            "Não foi possível criar o backup cifrado."
+        });
     });
 }
 

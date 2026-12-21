@@ -529,6 +529,25 @@ fn step_up_vinculo_escopo_expiracao_anti_replay_e_teto() {
         StepUpScope::parse("vault:write").unwrap(),
         StepUpScope::VaultWrite
     );
+    for (raw, expected) in [
+        ("vault:write", StepUpScope::VaultWrite),
+        ("account:mfa", StepUpScope::AccountMfa),
+        ("account:password", StepUpScope::AccountPassword),
+        ("office:ownership", StepUpScope::OfficeOwnership),
+        ("backup:restore", StepUpScope::BackupRestore),
+        ("admin:users", StepUpScope::AdminUsers),
+        ("backup:create", StepUpScope::BackupCreate),
+    ] {
+        assert_eq!(StepUpScope::parse(raw).unwrap(), expected);
+        assert_eq!(expected.as_str(), raw);
+        assert_eq!(expected.to_string(), raw);
+        let serialized = serde_json::to_string(&expected).unwrap();
+        assert_eq!(serialized, format!("\"{raw}\""));
+        assert_eq!(
+            serde_json::from_str::<StepUpScope>(&serialized).unwrap(),
+            expected
+        );
+    }
     assert!(StepUpScope::parse("vault:admin").is_err());
     // TTL fora do limite falha fechado.
     assert!(issue_step_up_proof(&SESSION_SECRET, ctx, 0, NOW_MS).is_err());

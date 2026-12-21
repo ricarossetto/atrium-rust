@@ -58,8 +58,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::app::{
-    context_from_request, ensure_allowed_origin, ensure_json_content_type, now_ms_i64,
-    parse_json_body, principal_context_from_session, read_body_limited, repo_load,
+    consume_step_up_async, context_from_request, ensure_allowed_origin, ensure_json_content_type,
+    now_ms_i64, parse_json_body, principal_context_from_session, read_body_limited, repo_load,
     require_judicial_admin, require_mutation_session_async, require_session_async, scrub_string,
     session_workspace, step_up_header_required, AppState, AUTH_BODY_LIMIT,
 };
@@ -91,6 +91,8 @@ const MAX_JOB_ID_CHARS: usize = 128;
 /// `next_attempt_at_ms > now_ms` para evitar head-of-line deadlock sobre jobs
 /// live do mesmo portal e impedir disparo ao vivo por override acidental.
 const DRY_RUN_DEFERRED_MS: i64 = i64::MAX;
+/// Escopo de step-up exigido para criar backups.
+pub const BACKUP_CREATE_STEP_UP_SCOPE: &str = "backup:create";
 /// Escopo de step-up exigido para restaurar backups.
 pub const BACKUP_RESTORE_STEP_UP_SCOPE: &str = "backup:restore";
 
@@ -718,7 +720,7 @@ pub(crate) async fn create_system_backup(
     let csrf = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
-    let (_, session) = require_mutation_session_async(&state, ctx, csrf).await?;
+    let (token, session) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
     require_office_admin(&state, &session)?;
     ensure_backup_workspace(&state, &session)?;
 
@@ -730,6 +732,16 @@ pub(crate) async fn create_system_backup(
             let _: Value = parse_json_body(&bytes, "JSON inválido.")?;
         }
     }
+    let step_up_token = step_up_header_required(&headers)?;
+
+    consume_step_up_async(
+        &state,
+        token,
+        step_up_token,
+        BACKUP_CREATE_STEP_UP_SCOPE,
+        ctx,
+    )
+    .await?;
 
     let actor = session.user.username.clone();
     let repo = state.inner.states.clone();
