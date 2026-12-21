@@ -430,14 +430,14 @@ fn validar_xml_planilha(xml: &[u8], shared_strings: usize) -> Result<(), CnisExt
         buf.clear();
         let evento = leitor
             .read_event_into(&mut buf)
-            .map_err(|erro| erro_xlsx_invalido(erro.to_string()))?;
+            .map_err(|_| erro_xlsx_invalido("estrutura XML inválida na planilha"))?;
         match evento {
             Event::Start(elemento) => estado.inicio(&elemento, false)?,
             Event::Empty(elemento) => estado.inicio(&elemento, true)?,
             Event::Text(texto) => {
                 let texto = texto
                     .unescape()
-                    .map_err(|erro| erro_xlsx_invalido(erro.to_string()))?;
+                    .map_err(|_| erro_xlsx_invalido("entidade XML inválida na planilha"))?;
                 estado.texto(&texto);
             }
             Event::End(elemento) => estado.fim(elemento.local_name().as_ref())?,
@@ -456,7 +456,7 @@ fn contar_shared_strings(xml: &[u8]) -> Result<usize, CnisExtratoError> {
         buf.clear();
         let evento = leitor
             .read_event_into(&mut buf)
-            .map_err(|erro| erro_xlsx_invalido(erro.to_string()))?;
+            .map_err(|_| erro_xlsx_invalido("estrutura XML inválida em sharedStrings"))?;
         match evento {
             Event::Start(elemento) | Event::Empty(elemento)
                 if elemento.local_name().as_ref() == b"si" =>
@@ -483,7 +483,7 @@ fn targets_de_rels(xml: &[u8]) -> Result<Vec<String>, CnisExtratoError> {
         buf.clear();
         let evento = leitor
             .read_event_into(&mut buf)
-            .map_err(|erro| erro_xlsx_invalido(erro.to_string()))?;
+            .map_err(|_| erro_xlsx_invalido("estrutura XML inválida nos relacionamentos"))?;
         match evento {
             Event::Start(elemento) | Event::Empty(elemento)
                 if elemento.local_name().as_ref() == b"Relationship" =>
@@ -526,14 +526,14 @@ fn ler_entrada_xml(
     let arquivo = match archive.by_name(nome) {
         Ok(arquivo) => arquivo,
         Err(zip::result::ZipError::FileNotFound) => return Ok(None),
-        Err(erro) => return Err(erro_xlsx_invalido(erro.to_string())),
+        Err(_) => return Err(erro_xlsx_invalido("entrada ZIP corrompida ou ilegível")),
     };
     let limite = u64::try_from(MAX_BYTES_XLSX_DESCOMPRIMIDOS).unwrap_or(u64::MAX);
     let mut limitado = arquivo.take(limite.saturating_add(1));
     let mut conteudo = Vec::new();
     limitado
         .read_to_end(&mut conteudo)
-        .map_err(|erro| erro_xlsx_invalido(erro.to_string()))?;
+        .map_err(|_| erro_xlsx_invalido("falha ao descompactar entrada XML"))?;
     if conteudo.len() > MAX_BYTES_XLSX_DESCOMPRIMIDOS {
         return Err(CnisExtratoError::new(
             "XLSX excede o limite de descompressão.",
@@ -548,8 +548,8 @@ fn ler_entrada_xml(
 /// extremas, zip bomb ou sharedStrings fora de faixa.
 fn validar_xlsx_com_limites(bytes: &[u8]) -> Result<(), CnisExtratoError> {
     let cursor = Cursor::new(bytes);
-    let mut archive =
-        zip::ZipArchive::new(cursor).map_err(|erro| erro_xlsx_invalido(erro.to_string()))?;
+    let mut archive = zip::ZipArchive::new(cursor)
+        .map_err(|_| erro_xlsx_invalido("arquivo ZIP corrompido ou truncado"))?;
     if archive.len() > MAX_ENTRADAS_XLSX {
         return Err(CnisExtratoError::new(
             "XLSX excede o limite de entradas do ZIP.",
@@ -562,7 +562,7 @@ fn validar_xlsx_com_limites(bytes: &[u8]) -> Result<(), CnisExtratoError> {
     for indice in 0..archive.len() {
         let arquivo = archive
             .by_index(indice)
-            .map_err(|erro| erro_xlsx_invalido(erro.to_string()))?;
+            .map_err(|_| erro_xlsx_invalido("entrada ZIP corrompida ou truncada"))?;
         let nome = arquivo.name().to_string();
         if !vistos.insert(nome.clone()) {
             return Err(erro_xlsx_invalido("entrada ZIP duplicada"));
@@ -577,7 +577,7 @@ fn validar_xlsx_com_limites(bytes: &[u8]) -> Result<(), CnisExtratoError> {
         loop {
             let lidos = leitor
                 .read(&mut buf)
-                .map_err(|erro| erro_xlsx_invalido(erro.to_string()))?;
+                .map_err(|_| erro_xlsx_invalido("falha ao descompactar entrada do ZIP"))?;
             if lidos == 0 {
                 break;
             }

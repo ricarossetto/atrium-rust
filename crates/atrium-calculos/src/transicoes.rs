@@ -93,6 +93,13 @@ fn idade_em_meses(nascimento_iso: &str, referencia_iso: &str) -> Result<i64, Tra
         .map_err(|e| TransicoesError::new(e.to_string()))?;
     let referencia = parts_from_iso(referencia_iso, "data de referência")
         .map_err(|e| TransicoesError::new(e.to_string()))?;
+    if (referencia.year, referencia.month, referencia.day)
+        < (nascimento.year, nascimento.month, nascimento.day)
+    {
+        return Err(TransicoesError::new(
+            "Data de referência não pode ser anterior à data de nascimento.",
+        ));
+    }
     let mut meses = i64::from(referencia.year - nascimento.year) * 12
         + i64::from(referencia.month as i32 - nascimento.month as i32);
     if referencia.day < nascimento.day {

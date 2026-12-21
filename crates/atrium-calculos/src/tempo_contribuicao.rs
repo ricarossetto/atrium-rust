@@ -47,8 +47,17 @@ fn assert_iso(value: &str, label: &str) -> Result<(), TempoContribuicaoError> {
             "{label} inválida: use AAAA-MM-DD."
         )));
     }
-    parts_from_iso(value, label)
+    let parts = parts_from_iso(value, label)
         .map_err(|_| TempoContribuicaoError::new(format!("{label} inválida: {value}.")))?;
+    if parts.year < crate::limits::MIN_OPERATIONAL_YEAR
+        || parts.year > crate::limits::MAX_OPERATIONAL_YEAR
+    {
+        return Err(TempoContribuicaoError::new(format!(
+            "{label} fora da faixa operacional ({} a {}): {value}.",
+            crate::limits::MIN_OPERATIONAL_YEAR,
+            crate::limits::MAX_OPERATIONAL_YEAR
+        )));
+    }
     Ok(())
 }
 
@@ -197,6 +206,12 @@ pub fn calcular_tempo_contribuicao(
             "Informe ao menos um vínculo para calcular o tempo.",
         ));
     }
+    if input.vinculos.len() > crate::limits::MAX_CALC_ITEMS {
+        return Err(TempoContribuicaoError::new(format!(
+            "Quantidade de vínculos excede o limite de {}.",
+            crate::limits::MAX_CALC_ITEMS
+        )));
+    }
     if let Some(data_ref) = &input.data_referencia {
         if !data_ref.is_empty() {
             assert_iso(data_ref, "Data de referência")?;
@@ -295,12 +310,32 @@ pub fn calcular_tempo_contribuicao(
                 fim: vinculo.fim.clone(),
                 fator: vinculo.fator,
             });
+            let inicio_parts = parts_from_iso(&inicio_efetivo, "início do vínculo")
+                .map_err(|e| TempoContribuicaoError::new(e.to_string()))?;
+            let fim_parts = parts_from_iso(&vinculo.fim, "fim do vínculo")
+                .map_err(|e| TempoContribuicaoError::new(e.to_string()))?;
+            let span_months = (fim_parts.year - inicio_parts.year) * 12
+                + (fim_parts.month as i32 - inicio_parts.month as i32)
+                + 1;
+            if span_months < 0 || span_months as usize > crate::limits::MAX_MONTH_SPAN {
+                return Err(TempoContribuicaoError::new(format!(
+                    "Vínculo {} excede a janela máxima de {} meses.",
+                    vinculo.indice,
+                    crate::limits::MAX_MONTH_SPAN
+                )));
+            }
             let mut periodo = month_of(&inicio_efetivo)
                 .map_err(|e| TempoContribuicaoError::new(e.to_string()))?;
             let ultimo_periodo =
                 month_of(&vinculo.fim).map_err(|e| TempoContribuicaoError::new(e.to_string()))?;
             while periodo.as_str() <= ultimo_periodo.as_str() {
                 competencias.insert(periodo.clone());
+                if competencias.len() > crate::limits::MAX_MONTH_SPAN {
+                    return Err(TempoContribuicaoError::new(format!(
+                        "Período total excede o limite de {} competências.",
+                        crate::limits::MAX_MONTH_SPAN
+                    )));
+                }
                 periodo = month_after(&periodo)
                     .map_err(|e| TempoContribuicaoError::new(e.to_string()))?;
             }

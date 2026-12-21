@@ -470,6 +470,13 @@ pub fn build_correcao_calculation(
             "Percentuais de juros, multa e honorários não podem ser negativos.",
         ));
     }
+    let max_rate = Decimal::from_i64(crate::limits::MAX_RATE_PCT);
+    if juros_mensal_pct.gt(&max_rate) || multa_pct.gt(&max_rate) || honorarios_pct.gt(&max_rate) {
+        return Err(CorrecaoCivelError::new(format!(
+            "Percentuais de juros, multa e honorários excedem o limite máximo permitido ({}%).",
+            crate::limits::MAX_RATE_PCT
+        )));
+    }
     let mut juros_taxa_total_pct = Decimal::zero();
     let mut juros_valor = Decimal::zero();
     if juros_mensal_pct.is_positive() && chain.direcao == "direta" && chain.dias_corridos > 0 {

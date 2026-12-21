@@ -1762,6 +1762,68 @@ fn build_agent(config: &ConcreteHttpConfig) -> Result<ureq::Agent, TransportErro
     Ok(ureq::Agent::new_with_config(agente_cfg))
 }
 
+/// Indica se um endereço IPv4 pertence a faixa privada, reservada, loopback,
+/// link-local, CGNAT, documentação ou multicast (bloqueio anti-SSRF).
+fn is_forbidden_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, c, _d] = ip.octets();
+    a == 0
+        || a == 10
+        || (a == 100 && (64..=127).contains(&b))
+        || a == 127
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 0 && c == 2)
+        || (a == 192 && b == 168)
+        || (a == 198 && (18..=19).contains(&b))
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
+        || a >= 224
+}
+
+/// Indica se um endereço IP (IPv4 ou IPv6) pertence a faixa privada/reservada
+/// proibida para requisições de saída dos coletores judiciais (anti-SSRF).
+pub fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => is_forbidden_ipv4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if v6.is_unspecified() || v6.is_loopback() {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_ipv4(v4);
+            }
+            let segs = v6.segments();
+            let is_nat64_well_known = segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0;
+            let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+            let is_discard = segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+            let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+            let is_doc = segs[0] == 0x2001 && segs[1] == 0x0db8;
+            let is_6to4 = segs[0] == 0x2002;
+            let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
+            let is_multicast = (segs[0] & 0xff00) == 0xff00;
+
+            is_nat64_well_known
+                || is_nat64_local
+                || is_discard
+                || is_teredo
+                || is_doc
+                || is_6to4
+                || is_ula
+                || is_link_local
+                || is_site_local
+                || is_multicast
+        }
+    }
+}
+
 impl ConcreteHttpClient {
     /// Cria o cliente concreto com TLS verificado, mTLS opcional e allowlist fail-closed.
     pub fn try_new(config: ConcreteHttpConfig) -> Result<Self, TransportError> {
@@ -1858,6 +1920,41 @@ impl ConcreteHttpClient {
                     partes.host
                 ),
             ));
+        }
+        let raw_host = partes
+            .host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&partes.host);
+        let explicit_loopback_literal = self
+            .allowlist
+            .iter()
+            .any(|h| h == "127.0.0.1" || h == "::1" || h == "[::1]");
+        let allow_loopback_literal = self.config.allow_insecure_loopback
+            || !self.config.test_root_certs_der.is_empty()
+            || explicit_loopback_literal;
+        if let Ok(ip) = raw_host.parse::<std::net::IpAddr>() {
+            if is_forbidden_ip(ip) && !(allow_loopback_literal && ip.is_loopback()) {
+                return Err(erro_estatico(
+                    TransportErrorCode::HostNotAllowed,
+                    "Endereço IP privado ou reservado bloqueado pela política anti-SSRF.",
+                ));
+            }
+        } else if !self.config.allow_insecure_loopback {
+            use std::net::ToSocketAddrs;
+            let port = partes
+                .port
+                .unwrap_or(if partes.is_https() { 443 } else { 80 });
+            if let Ok(addrs) = (raw_host, port).to_socket_addrs() {
+                for addr in addrs {
+                    if is_forbidden_ip(addr.ip()) {
+                        return Err(erro_estatico(
+                            TransportErrorCode::HostNotAllowed,
+                            "Resolução DNS apontou para endereço IP privado ou reservado (bloqueado).",
+                        ));
+                    }
+                }
+            }
         }
         if self.config.a1_identity.is_some()
             && !self.mtls_allowed_origins.is_empty()

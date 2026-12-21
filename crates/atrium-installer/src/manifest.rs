@@ -1,7 +1,7 @@
 //! Manifesto de release assinado com Ed25519 e verificação fail-closed.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::Ipv6Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -274,10 +274,127 @@ pub fn verify_signed_manifest_with_options(
     Ok(manifest)
 }
 
+/// Indica se um endereço IPv4 pertence a faixa privada, reservada, loopback,
+/// link-local, CGNAT, documentação ou multicast (proibido contra SSRF).
+fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, c, _d] = ip.octets();
+    a == 0
+        || a == 10
+        || (a == 100 && (64..=127).contains(&b))
+        || a == 127
+        || (a == 169 && b == 254)
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 0 && c == 0)
+        || (a == 192 && b == 0 && c == 2)
+        || (a == 192 && b == 168)
+        || (a == 198 && (18..=19).contains(&b))
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
+        || a >= 224
+}
+
+/// Indica se um endereço IP (IPv4 ou IPv6) pertence a faixa privada/reservada
+/// proibida para requisições de saída (proteção anti-SSRF).
+pub fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if v6.is_unspecified() || v6.is_loopback() {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_forbidden_ipv4(v4);
+            }
+            let segs = v6.segments();
+            // NAT64 well-known (64:ff9b::/96) e local-use (64:ff9b:1::/48)
+            let is_nat64_well_known = segs[0] == 0x0064
+                && segs[1] == 0xff9b
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0;
+            let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+            // Discard (100::/64)
+            let is_discard = segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0;
+            // Teredo (2001::/32)
+            let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+            // Documentation (2001:db8::/32)
+            let is_doc = segs[0] == 0x2001 && segs[1] == 0x0db8;
+            // 6to4 (2002::/16)
+            let is_6to4 = segs[0] == 0x2002;
+            // ULA (fc00::/7)
+            let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+            // Link-local (fe80::/10)
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            // Site-local (fec0::/10)
+            let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
+            // Multicast (ff00::/8)
+            let is_multicast = (segs[0] & 0xff00) == 0xff00;
+
+            is_nat64_well_known
+                || is_nat64_local
+                || is_discard
+                || is_teredo
+                || is_doc
+                || is_6to4
+                || is_ula
+                || is_link_local
+                || is_site_local
+                || is_multicast
+        }
+    }
+}
+
+fn is_forbidden_hostname(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local")
+}
+
+/// Extrai `(host, port)` de uma URL `https://` ou `http://` já validada.
+pub fn extract_url_host_and_port(url: &str) -> Result<(String, u16)> {
+    let trimmed = url.trim();
+    let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (443u16, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (80u16, r)
+    } else {
+        return Err(InstallerError::InvalidManifest(format!(
+            "Esquema de URL não suportado: {trimmed}"
+        )));
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if let Some(bracket_rest) = authority.strip_prefix('[') {
+        let Some(close_idx) = bracket_rest.find(']') else {
+            return Err(InstallerError::InvalidManifest(format!(
+                "URL com colchete IPv6 não fechado: {trimmed}"
+            )));
+        };
+        let host = bracket_rest[..close_idx].to_string();
+        let after = &bracket_rest[close_idx + 1..];
+        let port = if let Some(port_str) = after.strip_prefix(':') {
+            port_str.parse::<u16>().map_err(|_| {
+                InstallerError::InvalidManifest(format!("porta inválida na URL: {trimmed}"))
+            })?
+        } else {
+            default_port
+        };
+        return Ok((host, port));
+    }
+    if let Some((host, port_str)) = authority.split_once(':') {
+        let port = port_str.parse::<u16>().map_err(|_| {
+            InstallerError::InvalidManifest(format!("porta inválida na URL: {trimmed}"))
+        })?;
+        Ok((host.to_string(), port))
+    } else {
+        Ok((authority.to_string(), default_port))
+    }
+}
+
 /// Valida uma URL de feed ou artefato: HTTPS obrigatório em produção;
 /// HTTP loopback permitido somente quando `allow_insecure_loopback_for_tests` for `true`.
-/// Rejeita credenciais embutidas (`@`), backslashes, espaços/controles, hosts inválidos
-/// e portas fora de `1..=65535`.
+/// Rejeita credenciais embutidas (`@`), backslashes, espaços/controles, hosts inválidos,
+/// endereços IP privados/reservados (IPv4 e IPv6) e portas fora de `1..=65535`.
 pub fn validate_release_url(url: &str, allow_insecure_loopback_for_tests: bool) -> Result<()> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
@@ -294,7 +411,20 @@ pub fn validate_release_url(url: &str, allow_insecure_loopback_for_tests: bool) 
         ));
     }
     if let Some(rest) = trimmed.strip_prefix("https://") {
-        let _host = parse_and_validate_authority(rest, trimmed)?;
+        let host = parse_and_validate_authority(rest, trimmed)?;
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            if is_forbidden_ip(ip) && !(allow_insecure_loopback_for_tests && ip.is_loopback()) {
+                return Err(InstallerError::InvalidManifest(format!(
+                    "URL aponta para endereço IP privado ou reservado (bloqueado): {trimmed}"
+                )));
+            }
+        } else if is_forbidden_hostname(host)
+            && !(allow_insecure_loopback_for_tests && is_loopback_host(host))
+        {
+            return Err(InstallerError::InvalidManifest(format!(
+                "URL aponta para host local reservado (bloqueado): {trimmed}"
+            )));
+        }
         return Ok(());
     }
     if allow_insecure_loopback_for_tests {

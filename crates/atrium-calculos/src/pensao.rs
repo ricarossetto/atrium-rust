@@ -211,13 +211,7 @@ fn data_valida(value: Option<&str>) -> bool {
     let Some(value) = value else {
         return false;
     };
-    let bytes = value.as_bytes();
-    value.len() == 10
-        && bytes[4] == b'-'
-        && bytes[7] == b'-'
-        && bytes[0..4].iter().all(|b| b.is_ascii_digit())
-        && bytes[5..7].iter().all(|b| b.is_ascii_digit())
-        && bytes[8..10].iter().all(|b| b.is_ascii_digit())
+    crate::calendar::parts_from_iso(value, "data de referência").is_ok()
 }
 
 /// Acumula rendas conforme a política declarada.

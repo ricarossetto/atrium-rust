@@ -7,7 +7,7 @@ use super::{
 use crate::roles::{
     factory_role, legacy_role_to_office_role, OFFICE_PERMISSIONS, PERM_AUDIT_READ,
     PERM_FINANCE_READ, PERM_FINANCE_WRITE, PERM_OFFICE_MANAGE, PERM_OFFICE_PRINCIPAL,
-    PERM_PROCESSES_CREATE, PERM_PROCESSES_READ_ALL,
+    PERM_PROCESSES_CREATE, PERM_PROCESSES_READ_ALL, PERM_PUBLICATIONS_TREAT,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -460,6 +460,15 @@ impl PrincipalContext {
             return false;
         }
         self.has_permission(PERM_FINANCE_WRITE) || self.has_permission(PERM_OFFICE_MANAGE)
+    }
+
+    /// Pode tratar ou descartar publicações/intimações (`publications.treat` ou `office.manage`),
+    /// independentemente do modo `Shadow`.
+    pub fn can_treat_publications(&self) -> bool {
+        if self.is_unknown() || self.is_secretary_restricted() {
+            return false;
+        }
+        self.has_permission(PERM_PUBLICATIONS_TREAT) || self.has_permission(PERM_OFFICE_MANAGE)
     }
 
     /// Pode ler a trilha de auditoria (`audit.read` ou `office.manage`).

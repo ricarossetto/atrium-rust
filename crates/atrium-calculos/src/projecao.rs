@@ -470,6 +470,11 @@ pub fn projetar_aposentadoria(input: &ProjecaoInput) -> Result<ProjecaoResult, P
         .filter(|s| !s.is_empty())
         .ok_or_else(|| ProjecaoError::new("Data de referência inválida: ."))?;
     exigir_data(&data_referencia, "Data de referência")?;
+    if data_referencia.as_str() < data_nascimento.as_str() {
+        return Err(ProjecaoError::new(
+            "Data de referência não pode ser anterior à data de nascimento.",
+        ));
+    }
     if input.competencias.is_empty() {
         return Err(ProjecaoError::new(
             "A projeção exige ao menos uma competência com salário.",

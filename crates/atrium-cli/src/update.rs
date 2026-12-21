@@ -169,6 +169,7 @@ fn build_updater_config(
         check_interval_minutes: clamp_check_interval_minutes(state.check_interval_minutes),
         allow_insecure_loopback_for_tests: allow_loopback,
         updater_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+        allowed_release_hosts: Vec::new(),
     };
     Ok((platform, active_version, cfg))
 }

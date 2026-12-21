@@ -36,6 +36,7 @@ pub mod lc142_persistence;
 pub mod lc142_profile;
 pub mod lc142_snapshot;
 pub mod lc142_snapshot_source;
+pub mod limits;
 pub mod memorial;
 pub mod pcd;
 pub mod pensao;

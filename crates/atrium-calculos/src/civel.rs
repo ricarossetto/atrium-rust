@@ -497,7 +497,17 @@ fn ensure_non_negative(value: Option<&str>, label: &str) -> Result<Decimal, Cive
 
 fn ensure_date(iso: Option<&str>, label: &str) -> Result<String, CivelError> {
     let raw = iso.ok_or_else(|| CivelError::new(format!("{label} inválida: undefined.")))?;
-    month_of(raw).map_err(|_| CivelError::new(format!("{label} inválida: {raw}.")))?;
+    let parts = crate::calendar::parts_from_iso(raw, label)
+        .map_err(|_| CivelError::new(format!("{label} inválida: {raw}.")))?;
+    if parts.year < crate::limits::MIN_OPERATIONAL_YEAR
+        || parts.year > crate::limits::MAX_OPERATIONAL_YEAR
+    {
+        return Err(CivelError::new(format!(
+            "{label} fora da faixa operacional ({} a {}): {raw}.",
+            crate::limits::MIN_OPERATIONAL_YEAR,
+            crate::limits::MAX_OPERATIONAL_YEAR
+        )));
+    }
     Ok(raw.to_string())
 }
 
@@ -577,6 +587,12 @@ fn validate_input(input: &CivelInput) -> Result<(), CivelError> {
     if input.itens.is_empty() {
         return Err(CivelError::new("O cálculo exige ao menos um item."));
     }
+    if input.itens.len() > crate::limits::MAX_CALC_ITEMS {
+        return Err(CivelError::new(format!(
+            "O cálculo excede o limite de {} itens.",
+            crate::limits::MAX_CALC_ITEMS
+        )));
+    }
     let mut ids = std::collections::BTreeSet::new();
     for (index, item) in input.itens.iter().enumerate() {
         if item.id.is_empty() {
@@ -622,7 +638,13 @@ fn validate_input(input: &CivelInput) -> Result<(), CivelError> {
             )));
         }
         if juros.tipo == "percentual-fixo" {
-            ensure_non_negative(juros.percentual.as_deref(), "Percentual de juros")?;
+            let pct = ensure_non_negative(juros.percentual.as_deref(), "Percentual de juros")?;
+            if pct.gt(&Decimal::from_i64(crate::limits::MAX_RATE_PCT)) {
+                return Err(CivelError::new(format!(
+                    "Percentual de juros excede o limite máximo permitido ({}%).",
+                    crate::limits::MAX_RATE_PCT
+                )));
+            }
         }
         if juros.tipo == "serie-mensal" && juros.serie.as_deref().is_none_or(|s| s.is_empty()) {
             return Err(CivelError::new("Juros por série exigem serie."));
@@ -643,10 +665,16 @@ fn validate_input(input: &CivelInput) -> Result<(), CivelError> {
         }
     }
     if let Some(jc) = &input.juros_compensatorios {
-        ensure_non_negative(
+        let pct = ensure_non_negative(
             jc.percentual.as_deref().or(Some("0")),
             "Percentual de juros compensatórios",
         )?;
+        if pct.gt(&Decimal::from_i64(crate::limits::MAX_RATE_PCT)) {
+            return Err(CivelError::new(format!(
+                "Percentual de juros compensatórios excede o limite máximo permitido ({}%).",
+                crate::limits::MAX_RATE_PCT
+            )));
+        }
         if let Some(cap) = &jc.capitalizacao {
             if !["simples", "composto"].contains(&cap.as_str()) {
                 return Err(CivelError::new(format!(
@@ -905,6 +933,11 @@ fn compute_interest(
                     .map_err(|e| CivelError::new(e.to_string()))?
             };
             factor = mul(&factor, &step_factor);
+            if factor.raw().bits() > crate::limits::MAX_DECIMAL_BITS {
+                return Err(CivelError::new(format!(
+                    "Item {item_id}: fator de juros compostos excede o limite seguro de precisão."
+                )));
+            }
             let applied_pct = mul(&sub(&step_factor, &one), &hundred);
             detail.push(MesJuros {
                 periodo: month.period,

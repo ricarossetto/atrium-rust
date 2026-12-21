@@ -221,6 +221,7 @@ impl UpdateManager {
             check_interval_minutes: clamp_check_interval_minutes(state.check_interval_minutes),
             allow_insecure_loopback_for_tests: self.allow_loopback_http,
             updater_version: Some(self.running_version.clone()),
+            allowed_release_hosts: Vec::new(),
         };
         Ok((platform, state, updater_cfg))
     }

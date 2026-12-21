@@ -578,8 +578,20 @@ async fn security_headers(request: Request, next: Next) -> Response {
     if is_api {
         insert_header(headers, "X-Atrium-API-Version", API_CONTRACT_VERSION);
         insert_header(headers, "X-Atrium-API-Stability", API_STABILITY);
-        if !headers.contains_key(header::CACHE_CONTROL) {
-            insert_header(headers, "Cache-Control", "no-store, private");
+        match headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok())
+        {
+            None => insert_header(headers, "Cache-Control", "no-store, private"),
+            Some(existing)
+                if !existing
+                    .split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case("no-store")) =>
+            {
+                let hardened = format!("no-store, {existing}");
+                insert_header(headers, "Cache-Control", &hardened);
+            }
+            Some(_) => {}
         }
     }
     response
@@ -1033,7 +1045,7 @@ fn not_modified(etag: &str) -> Response {
     }
     headers.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("no-cache, private"),
+        HeaderValue::from_static("no-store, private"),
     );
     headers.insert(header::VARY, HeaderValue::from_static("Cookie"));
     response
@@ -2522,7 +2534,7 @@ async fn get_state(State(state): State<AppState>, request: Request) -> Result<Re
         payload,
         &[
             ("ETag", etag),
-            ("Cache-Control", "no-cache, private".to_string()),
+            ("Cache-Control", "no-store, private".to_string()),
             ("Vary", "Cookie".to_string()),
         ],
     ))

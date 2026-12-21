@@ -654,6 +654,7 @@ fn build_updater_config(
         check_interval_minutes: state.check_interval_minutes,
         allow_insecure_loopback_for_tests: false,
         updater_version: None,
+        allowed_release_hosts: Vec::new(),
     })
 }
 

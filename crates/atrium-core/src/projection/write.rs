@@ -854,6 +854,8 @@ fn merge_domain_collection(
                         }
                     } else if matches!(collection, "contacts" | "leads") {
                         preserve_and_guard_contact_fields(collection, map, None, ctx, restored)?;
+                    } else if matches!(collection, "intimations" | "publications") {
+                        guard_publication_treatment_fields(collection, map, None, ctx.principal)?;
                     }
                 }
                 created
@@ -892,6 +894,13 @@ fn merge_domain_collection(
                         prev_map,
                         ctx,
                         restored,
+                    )?;
+                } else if matches!(collection, "intimations" | "publications") {
+                    guard_publication_treatment_fields(
+                        collection,
+                        &updated,
+                        prev_map,
+                        ctx.principal,
                     )?;
                 }
                 // Valida vínculos em updates (B-3). Em contatos amplos, preserva links de
@@ -961,6 +970,59 @@ fn merge_domain_collection(
     let mut merged = hidden;
     merged.extend(incoming_visible);
     Ok(Value::Array(merged))
+}
+
+const PUBLICATION_TREATMENT_FIELDS: [&str; 12] = [
+    "treatmentStatus",
+    "treatmentStartedAt",
+    "treatmentStartedBy",
+    "treatedAt",
+    "treatedBy",
+    "discardedAt",
+    "discardedBy",
+    "treatmentNote",
+    "treatmentSource",
+    "treatmentTaskId",
+    "treated",
+    "discarded",
+];
+
+fn normalized_treatment_field<'a>(field: &str, value: Option<&'a Value>) -> Option<&'a Value> {
+    match value {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(Value::Bool(false)) if matches!(field, "treated" | "discarded") => None,
+        Some(Value::String(s))
+            if field == "treatmentStatus"
+                && (s.trim().eq_ignore_ascii_case("untreated")
+                    || s.trim().eq_ignore_ascii_case("pending")) =>
+        {
+            None
+        }
+        other => other,
+    }
+}
+
+fn guard_publication_treatment_fields(
+    collection: &str,
+    incoming: &Map<String, Value>,
+    prev: Option<&Map<String, Value>>,
+    principal: &PrincipalContext,
+) -> Result<(), ProjectionError> {
+    if principal.can_treat_publications() {
+        return Ok(());
+    }
+    for field in PUBLICATION_TREATMENT_FIELDS {
+        let prev_norm = prev.and_then(|pm| normalized_treatment_field(field, pm.get(field)));
+        let next_norm = normalized_treatment_field(field, incoming.get(field));
+        if prev_norm != next_norm {
+            return Err(ProjectionError::unauthorized(
+                collection,
+                "tratar ou descartar publicações exige publications.treat ou office.manage.",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn merge_finance_collection(

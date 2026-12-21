@@ -1089,7 +1089,7 @@ async fn projecao_multi_principal_get_e_post_state_com_etag_e_sem_oraculo() {
     assert!(assoc_get
         .header("vary")
         .is_some_and(|v| v.to_lowercase().contains("cookie")));
-    assert_eq!(assoc_get.header("cache-control"), Some("no-cache, private"));
+    assert_eq!(assoc_get.header("cache-control"), Some("no-store, private"));
     let assoc_body = assoc_get.text();
     assert!(!assoc_body.contains("proc-priv-1"));
     assert!(!assoc_body.contains(SYNTHETIC_PRIVATE_CNJ));

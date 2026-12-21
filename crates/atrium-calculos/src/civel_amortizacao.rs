@@ -267,7 +267,7 @@ fn build_single_amortization(
     let entrada = parse_opt(&input.entrada, "Entrada")?;
     let tarifas = parse_opt(&input.tarifas_financiadas, "Tarifas financiadas")?;
     let prazo = input.prazo_meses.unwrap_or(0);
-    let carencia_i64 = input.carencia_meses.unwrap_or(0).max(0);
+    let carencia_i64 = input.carencia_meses.unwrap_or(0);
     let modo_carencia = if carencia_i64 > 0 {
         input
             .modo_carencia
@@ -283,7 +283,7 @@ fn build_single_amortization(
             "O prazo deve estar entre 1 e 600 meses.",
         ));
     }
-    if carencia_i64 > 600 {
+    if !(0..=600).contains(&carencia_i64) {
         return Err(AmortizacaoCivelError::new(
             "A carência deve estar entre 0 e 600 meses.",
         ));
@@ -308,6 +308,12 @@ fn build_single_amortization(
         return Err(AmortizacaoCivelError::new(
             "A taxa de juros não pode ser negativa.",
         ));
+    }
+    if taxa_juros_pct.gt(&Decimal::from_i64(crate::limits::MAX_RATE_PCT)) {
+        return Err(AmortizacaoCivelError::new(format!(
+            "A taxa de juros excede o limite máximo permitido ({}%).",
+            crate::limits::MAX_RATE_PCT
+        )));
     }
     let periodicidade = input.periodicidade_taxa.as_deref().unwrap_or("mensal");
     let tipo_taxa = input.tipo_taxa_anual.as_deref().unwrap_or("efetiva");

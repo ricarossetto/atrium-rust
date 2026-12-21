@@ -218,10 +218,30 @@ pub fn days_in_month_ym(year: i32, month: u32) -> u32 {
 
 /// Frações mensais de um intervalo (início exclusivo, fim inclusivo).
 pub fn month_fractions(from_iso: &str, to_iso: &str) -> Result<Vec<MonthFraction>, CalendarError> {
-    parts_from_iso(from_iso, "data inicial")?;
-    parts_from_iso(to_iso, "data final")?;
+    let from_parts = parts_from_iso(from_iso, "data inicial")?;
+    let to_parts = parts_from_iso(to_iso, "data final")?;
+    if from_parts.year < crate::limits::MIN_OPERATIONAL_YEAR
+        || from_parts.year > crate::limits::MAX_OPERATIONAL_YEAR
+        || to_parts.year < crate::limits::MIN_OPERATIONAL_YEAR
+        || to_parts.year > crate::limits::MAX_OPERATIONAL_YEAR
+    {
+        return Err(CalendarError::new(format!(
+            "Datas fora da faixa operacional ({} a {}).",
+            crate::limits::MIN_OPERATIONAL_YEAR,
+            crate::limits::MAX_OPERATIONAL_YEAR
+        )));
+    }
     if to_iso <= from_iso {
         return Ok(Vec::new());
+    }
+    let span_months = (to_parts.year - from_parts.year) * 12
+        + (to_parts.month as i32 - from_parts.month as i32)
+        + 1;
+    if span_months < 0 || span_months as usize > crate::limits::MAX_MONTH_SPAN {
+        return Err(CalendarError::new(format!(
+            "Intervalo excede o limite de {} meses.",
+            crate::limits::MAX_MONTH_SPAN
+        )));
     }
     let last_period = from_month_of(to_iso)?;
     let mut fractions = Vec::new();
