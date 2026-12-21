@@ -103,6 +103,9 @@ pub const BACKUP_RESTORE_STEP_UP_SCOPE: &str = "backup:restore";
 fn is_office_admin(auth: &dyn AuthService, session: &SessionInfo) -> bool {
     let role = session.user.role.trim().to_ascii_lowercase();
     let office_role = session.office_role_id.trim().to_ascii_lowercase();
+    if role == "secretary" || office_role == "secretary" {
+        return false;
+    }
     session.is_principal
         || matches!(
             role.as_str(),
@@ -266,6 +269,19 @@ fn validate_backup_name(raw: &str) -> Result<String, ApiError> {
     Ok(name.to_string())
 }
 
+fn is_forbidden_bidi_or_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
 fn validate_document_name(raw: &str) -> Result<String, ApiError> {
     let name = raw.trim();
     if name.is_empty()
@@ -273,7 +289,9 @@ fn validate_document_name(raw: &str) -> Result<String, ApiError> {
         || name.starts_with('.')
         || name.contains(['/', '\\', '\0'])
         || name.contains("..")
-        || name.chars().any(char::is_control)
+        || name
+            .chars()
+            .any(|c| c.is_control() || is_forbidden_bidi_or_invisible(c))
     {
         return Err(
             ApiError::bad_request("Nome do documento inválido.").with_code("INVALID_DOCUMENT_NAME")

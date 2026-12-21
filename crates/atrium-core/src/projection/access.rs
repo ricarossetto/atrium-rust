@@ -533,6 +533,9 @@ pub(crate) struct AccessContext<'a> {
     pub(crate) protected_process_numbers: BTreeSet<String>,
     hidden_publication_ids: BTreeSet<String>,
     strict_hidden_contact_ids: BTreeSet<String>,
+    hidden_task_ids: BTreeSet<String>,
+    hidden_agenda_ids: BTreeSet<String>,
+    hidden_calculation_ids: BTreeSet<String>,
 }
 
 impl<'a> AccessContext<'a> {
@@ -656,6 +659,9 @@ impl<'a> AccessContext<'a> {
             protected_process_numbers,
             hidden_publication_ids: BTreeSet::new(),
             strict_hidden_contact_ids: BTreeSet::new(),
+            hidden_task_ids: BTreeSet::new(),
+            hidden_agenda_ids: BTreeSet::new(),
+            hidden_calculation_ids: BTreeSet::new(),
         };
 
         // Passo 1: identifica contatos estritamente ocultos (sem depender de hidden_publication_ids).
@@ -694,6 +700,50 @@ impl<'a> AccessContext<'a> {
             if ctx.references_hidden_publication(contact) {
                 for key in record_lookup_keys(contact, false) {
                     ctx.strict_hidden_contact_ids
+                        .insert(normalize_collision_key(&key));
+                }
+            }
+        }
+
+        // Passo 4: identifica tasks, agenda e calculations ocultos para cascata em `audit`.
+        let tasks = persisted
+            .get("tasks")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for task in tasks {
+            if task.is_object() && ctx.eval_task_access(task) != HideReason::Visible {
+                for key in record_lookup_keys(task, false) {
+                    ctx.hidden_task_ids.insert(normalize_collision_key(&key));
+                }
+            }
+        }
+        let agenda = persisted
+            .get("agenda")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let events = persisted
+            .get("events")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for item in agenda.iter().chain(events.iter()) {
+            if item.is_object() && ctx.eval_agenda_access(item) != HideReason::Visible {
+                for key in record_lookup_keys(item, false) {
+                    ctx.hidden_agenda_ids.insert(normalize_collision_key(&key));
+                }
+            }
+        }
+        let calculations = persisted
+            .get("calculations")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for calc in calculations {
+            if calc.is_object() && ctx.eval_calculation_access(calc) != HideReason::Visible {
+                for key in record_lookup_keys(calc, false) {
+                    ctx.hidden_calculation_ids
                         .insert(normalize_collision_key(&key));
                 }
             }
@@ -1402,6 +1452,62 @@ impl<'a> AccessContext<'a> {
         HideReason::Visible
     }
 
+    fn references_hidden_secondary_entity(&self, entry: &Value) -> bool {
+        for field in ["taskId", "task_id"] {
+            if let Some(raw) = trimmed_field(entry, field) {
+                if self.hidden_task_ids.contains(&normalize_collision_key(raw)) {
+                    return true;
+                }
+            }
+        }
+        for field in ["agendaId", "agenda_id", "eventId", "event_id"] {
+            if let Some(raw) = trimmed_field(entry, field) {
+                if self
+                    .hidden_agenda_ids
+                    .contains(&normalize_collision_key(raw))
+                {
+                    return true;
+                }
+            }
+        }
+        for field in ["calculationId", "calculation_id"] {
+            if let Some(raw) = trimmed_field(entry, field) {
+                if self
+                    .hidden_calculation_ids
+                    .contains(&normalize_collision_key(raw))
+                {
+                    return true;
+                }
+            }
+        }
+        let entity_type = trimmed_field(entry, "entityType")
+            .or_else(|| trimmed_field(entry, "entity_type"))
+            .or_else(|| trimmed_field(entry, "targetType"))
+            .map(|s| s.to_ascii_lowercase());
+        for field in ["entityId", "entity_id", "targetId", "target_id"] {
+            if let Some(raw) = trimmed_field(entry, field) {
+                let norm = normalize_collision_key(raw);
+                let blocked = match entity_type.as_deref() {
+                    Some("task" | "tasks") => self.hidden_task_ids.contains(&norm),
+                    Some("agenda" | "event" | "events") => self.hidden_agenda_ids.contains(&norm),
+                    Some("calculation" | "calculations") => {
+                        self.hidden_calculation_ids.contains(&norm)
+                    }
+                    None => {
+                        self.hidden_task_ids.contains(&norm)
+                            || self.hidden_agenda_ids.contains(&norm)
+                            || self.hidden_calculation_ids.contains(&norm)
+                    }
+                    _ => false,
+                };
+                if blocked {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub(crate) fn eval_audit_entry_access(&self, entry: &Value) -> HideReason {
         if !entry.is_object() {
             return HideReason::Unauthorized;
@@ -1418,7 +1524,9 @@ impl<'a> AccessContext<'a> {
         if let Some(reason) = self.eval_monitored_terms(entry) {
             return reason;
         }
-        if self.references_hidden_publication(entry) {
+        if self.references_hidden_publication(entry)
+            || self.references_hidden_secondary_entity(entry)
+        {
             return HideReason::Cascade;
         }
         let (link_block, _) = self.check_all_entity_links(entry, true, false);

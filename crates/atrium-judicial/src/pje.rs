@@ -1518,14 +1518,7 @@ pub fn select_expediente_cells(candidates: &[PjeExpedienteCandidate]) -> PjeCell
             stats.agrupados += 1;
             continue;
         }
-        let dates: Vec<String> = BR_DATE_RE
-            .as_ref()
-            .map(|re| {
-                re.find_iter(&text)
-                    .map(|m| m.as_str().to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let dates = extract_dates(&text);
         let prazo_final = PRAZO_FINAL_RE
             .as_ref()
             .and_then(|re| re.captures(&text))
@@ -1593,14 +1586,7 @@ pub fn parse_pje_process_rows(rows: &[PjeProcessRowInput]) -> Vec<PjeProcessSumm
         if !vistos.insert(process_number.clone()) {
             continue;
         }
-        let dates: Vec<String> = BR_DATE_RE
-            .as_ref()
-            .map(|re| {
-                re.find_iter(&text)
-                    .map(|m| m.as_str().to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let dates = extract_dates(&text);
         let last_date = dates.last().cloned().unwrap_or_default();
         records.push(PjeProcessSummary {
             process_number,
@@ -1880,7 +1866,66 @@ fn strip_label(text: &str, label: &str) -> String {
 fn extract_dates(text: &str) -> Vec<String> {
     BR_DATE_RE
         .as_ref()
-        .map(|re| re.find_iter(text).map(|m| m.as_str().to_string()).collect())
+        .map(|re| {
+            re.find_iter(text)
+                .filter(|m| crate::dates::DateOnly::parse_br(m.as_str()).is_some())
+                .map(|m| m.as_str().to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Rótulos de data das linhas do PJe-JT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JtLabel {
+    Criacao,
+    Ciencia,
+    PrazoFinal,
+    Audiencia,
+    Autuacao,
+}
+
+impl JtLabel {
+    fn pattern(self) -> &'static str {
+        match self {
+            Self::Criacao => r"(?i)Data\s+de\s+Cria[çc][ãa]o",
+            Self::Ciencia => r"(?i)Data\s+da\s+Ci[êe]ncia",
+            Self::PrazoFinal => r"(?i)Prazo\s+Final",
+            Self::Audiencia => r"(?i)Data\s+da\s+Audi[êe]ncia",
+            Self::Autuacao => r"(?i)Data\s+da\s+Autua[çc][ãa]o",
+        }
+    }
+}
+
+/// Qualquer rótulo conhecido das linhas do PJe-JT: delimita o campo anterior.
+static JT_ANY_LABEL_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)Data\s+de\s+Cria[çc][ãa]o|Data\s+da\s+(?:Ci[êe]ncia|Audi[êe]ncia|Autua[çc][ãa]o)|Prazo\s+Final|Audi[êe]ncia\s+em\b|[ÓO]rg[ãa]o\s+Julgador",
+    )
+    .ok()
+});
+/// Data bruta, inclusive malformada (`1/3/2026`, `31/02/26`).
+static RAW_DATE_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\b\d{1,4}/\d{1,2}/\d{1,4}\b").ok());
+
+/// Data associada a `label`: a primeira data bruta entre o rótulo e o próximo
+/// rótulo conhecido. Rótulo ausente, campo sem data ou data inválida devolvem
+/// vazio; a data de outro campo nunca é promovida.
+fn labeled_date(normalized: &str, label: JtLabel) -> String {
+    let campo = regex_cached(label.pattern())
+        .and_then(|re| re.find(normalized))
+        .and_then(|m| normalized.get(m.end()..))
+        .unwrap_or("");
+    let fim = JT_ANY_LABEL_RE
+        .as_ref()
+        .and_then(|re| re.find(campo))
+        .map_or(campo.len(), |m| m.start());
+    RAW_DATE_RE
+        .as_ref()
+        .and_then(|re| re.find(campo.get(..fim).unwrap_or("")))
+        .map(|m| m.as_str())
+        .filter(|data| data.len() == 10 && crate::dates::DateOnly::parse_br(data).is_some())
+        .map(str::to_string)
         .unwrap_or_default()
 }
 
@@ -1896,19 +1941,22 @@ fn extract_acervo_hearing(normalized: &str) -> Option<PjeJtHearing> {
         .and_then(|re| re.captures(normalized))
         .or_else(|| RE_B.as_ref().and_then(|re| re.captures(normalized)))?;
     let data = capturas.get(1)?.as_str().to_string();
+    let parsed_date = crate::dates::DateOnly::parse_br(&data)?;
     let hora = capturas
         .get(2)
         .map(|m| m.as_str().to_string())
         .unwrap_or_default();
-    let partes_data: Vec<&str> = data.split('/').collect();
-    if partes_data.len() != 3 {
-        return None;
+    if !hora.is_empty() {
+        let mut partes_hora = hora.split(':');
+        let hh: u8 = partes_hora.next()?.parse().ok()?;
+        let mm: u8 = partes_hora.next()?.parse().ok()?;
+        if partes_hora.next().is_some() || hh > 23 || mm > 59 {
+            return None;
+        }
     }
     let scheduled_at = format!(
-        "{}-{}-{}{}",
-        partes_data[2],
-        partes_data[1],
-        partes_data[0],
+        "{}{}",
+        parsed_date.to_iso_string(),
         if hora.is_empty() {
             String::new()
         } else {
@@ -2003,10 +2051,7 @@ pub fn parse_pje_jt_acervo_row(text: &str) -> Option<PjeJtAcervoRecord> {
         .chars()
         .take(200)
         .collect::<String>();
-    let data_autuacao = extract_dates(&strip_label(&normalized, "Data da Autuação"))
-        .into_iter()
-        .next()
-        .unwrap_or_default();
+    let data_autuacao = labeled_date(&normalized, JtLabel::Autuacao);
     let segredo = normalized.to_lowercase().contains("segredo")
         || normalized.to_lowercase().contains("prioridade");
     Some(PjeJtAcervoRecord {
@@ -2044,37 +2089,10 @@ pub fn parse_pje_jt_expediente_row(
 ) -> Option<PjeJtExpedienteRecord> {
     let normalized = collapse_text(text);
     let process_number = find_cnj(&normalized)?;
-    let created_at = extract_dates(
-        strip_label(&normalized, "Data de Criação")
-            .split("Data da Audiência")
-            .next()
-            .unwrap_or(""),
-    )
-    .into_iter()
-    .next()
-    .unwrap_or_default();
-    let ciencia_at = extract_dates(
-        strip_label(&normalized, "Data da Ciência")
-            .split("Prazo Final")
-            .next()
-            .unwrap_or(""),
-    )
-    .into_iter()
-    .next()
-    .unwrap_or_default();
-    let prazo_final = extract_dates(&strip_label(&normalized, "Prazo Final"))
-        .into_iter()
-        .next()
-        .unwrap_or_default();
-    let audiencia_at = extract_dates(
-        strip_label(&normalized, "Data da Audiência")
-            .split("Data da Ciência")
-            .next()
-            .unwrap_or(""),
-    )
-    .into_iter()
-    .next()
-    .unwrap_or_default();
+    let created_at = labeled_date(&normalized, JtLabel::Criacao);
+    let ciencia_at = labeled_date(&normalized, JtLabel::Ciencia);
+    let prazo_final = labeled_date(&normalized, JtLabel::PrazoFinal);
+    let audiencia_at = labeled_date(&normalized, JtLabel::Audiencia);
     let orgao = strip_label(&normalized, "Órgão Julgador")
         .split("Data de Criação")
         .next()
@@ -2177,16 +2195,12 @@ pub fn communication_id_for(
 }
 
 fn parse_brazilian_date(value: &str) -> String {
-    let Some(re) = regex_cached(r"\b(\d{2})/(\d{2})/(\d{4})\b") else {
+    let Some(re) = regex_cached(r"\b(\d{2}/\d{2}/\d{4})\b") else {
         return String::new();
     };
-    re.captures(value)
-        .and_then(|c| {
-            let dia = c.get(1)?.as_str();
-            let mes = c.get(2)?.as_str();
-            let ano = c.get(3)?.as_str();
-            Some(format!("{ano}-{mes}-{dia}"))
-        })
+    re.find(value)
+        .and_then(|m| crate::dates::DateOnly::parse_br(m.as_str()))
+        .map(|date| date.to_iso_string())
         .unwrap_or_default()
 }
 

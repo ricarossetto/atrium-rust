@@ -1243,13 +1243,22 @@ fn privacidade_particular_visivel_so_ao_dono_e_nao_conta_pendencia() {
         created_by_user_id: Some(owner().user_id.clone()),
         ..LancamentoFinanceiro::default()
     };
+    let owner_finance = UserAccess::with_permissions(
+        owner().user_id.clone(),
+        owner().username.clone(),
+        ["finance.read"],
+    );
     assert!(can_access_financial_entry(
-        &owner(),
+        &owner_finance,
         &private_finance,
         &state.processes,
         &teams,
         now
     ));
+    assert!(
+        !can_access_financial_entry(&owner(), &private_finance, &state.processes, &teams, now),
+        "sem finance.read/office.manage o acesso financeiro deve ser negado"
+    );
     assert!(!can_access_financial_entry(
         &other(),
         &private_finance,
@@ -1351,13 +1360,10 @@ fn acl_por_atribuicao_equipe_concessao_e_financeiro() {
         &teams,
         now
     ));
-    assert!(can_access_financial_entry(
-        &owner(),
-        &entry,
-        &[finance_owner.clone()],
-        &teams,
-        now
-    ));
+    assert!(
+        !can_access_financial_entry(&owner(), &entry, &[finance_owner.clone()], &teams, now),
+        "acesso ao processo não concede leitura financeira sem finance.read/office.manage"
+    );
     assert!(!can_access_financial_entry(
         &other_user,
         &entry,
@@ -1371,13 +1377,10 @@ fn acl_por_atribuicao_equipe_concessao_e_financeiro() {
         created_by_user_id: Some(other().user_id.clone()),
         ..LancamentoFinanceiro::default()
     };
-    assert!(can_access_financial_entry(
-        &other_user,
-        &unlinked,
-        &[],
-        &teams,
-        now
-    ));
+    assert!(
+        !can_access_financial_entry(&other_user, &unlinked, &[], &teams, now),
+        "sem finance.read/office.manage não acessa despesa mesmo sendo criador"
+    );
     assert!(!can_access_financial_entry(
         &owner(),
         &unlinked,
@@ -1532,7 +1535,22 @@ fn busca_full_text_respeita_permissoes_escopo_e_ranking() {
         .iter()
         .any(|result| result.entity_type == SearchEntityType::Movement));
     assert!(
-        search_state(&state, "custas processuais raras", &owner_opts)
+        !search_state(&state, "custas processuais raras", &owner_opts)
+            .iter()
+            .any(|result| result.entity_type == SearchEntityType::Financial),
+        "sem finance.read/office.manage a busca financeira não deve retornar resultados"
+    );
+    let finance_owner_user = UserAccess::with_permissions(
+        owner().user_id.clone(),
+        owner().username.clone(),
+        ["finance.read"],
+    );
+    let finance_owner_opts = SearchOptions {
+        user: Some(&finance_owner_user),
+        ..owner_opts
+    };
+    assert!(
+        search_state(&state, "custas processuais raras", &finance_owner_opts)
             .iter()
             .any(|result| result.entity_type == SearchEntityType::Financial)
     );
@@ -1930,7 +1948,7 @@ fn busca_nao_vaza_metadados_de_documento_e_extras_de_registro_secreto() {
 
 #[test]
 fn escopo_particular_exclusivo_do_dono_mesmo_contra_criador_e_gestor() {
-    let alice = UserAccess::with_permissions("u-alice", "alice.teste", Vec::<String>::new());
+    let alice = UserAccess::with_permissions("u-alice", "alice.teste", ["finance.read"]);
     let bob = UserAccess::with_permissions(
         "u-bob",
         "bob.teste",

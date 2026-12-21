@@ -793,9 +793,13 @@ impl StateStore {
         }
 
         if payload_version < CURRENT_SCHEMA_VERSION {
-            if let Err(error) =
-                crate::backup::write_pre_migration_envelope(&self.paths, &parsed_value, &now_iso)
-            {
+            if let Err(error) = crate::backup::write_pre_migration_envelope(
+                &self.paths,
+                &self.key,
+                &self.app_version,
+                &decrypted,
+                &now_iso,
+            ) {
                 let details = RecoveryDetails::new(reasons::PRE_MIGRATION_BACKUP_FAILED, &now_iso)
                     .with_error(error.to_string());
                 self.set_health_recovery(details.clone())?;

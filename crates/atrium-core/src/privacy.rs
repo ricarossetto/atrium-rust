@@ -167,7 +167,7 @@ pub fn is_owned_by(
 /// ordem do Senda para o dono: `privateOwnerUserId` → `ownerUserId` →
 /// `createdByUserId`. O criador só vale como dono quando não há dono
 /// particular declarado; nunca o sobrescreve.
-fn private_owner_matches(
+pub(crate) fn private_owner_matches(
     scope: Option<&str>,
     private_owner: Option<&str>,
     owner: Option<&str>,
@@ -620,14 +620,18 @@ pub fn can_write_financial(user: &UserAccess) -> bool {
 }
 
 /// Acesso a um lançamento financeiro (espelho de `canAccessFinancialEntry`).
+/// Exige `finance.read`/`finance.write`/`office.manage` (sem fallback por acesso ao processo).
 pub fn can_access_financial_entry(
     user: &UserAccess,
     entry: &LancamentoFinanceiro,
     processes: &[Processo],
-    teams: &[TeamRef],
-    now_ms: i64,
+    _teams: &[TeamRef],
+    _now_ms: i64,
 ) -> bool {
     if entry.capture_suppressed {
+        return false;
+    }
+    if !can_manage_finance(user) {
         return false;
     }
     let process_number = entry
@@ -667,13 +671,7 @@ pub fn can_access_financial_entry(
             user,
         );
     }
-    if can_manage_finance(user) {
-        return true;
-    }
-    match process {
-        Some(p) => can_access_process(user, p, teams, now_ms),
-        None => owner_matches(entry.created_by_user_id.as_deref(), user),
-    }
+    true
 }
 
 /// Acesso a um cálculo salvo (espelho reduzido de `canAccessCalculation`).

@@ -82,8 +82,17 @@ fn round_cents(value: &Decimal) -> Result<Decimal, TrabalhistaError> {
 }
 
 fn ensure_date(iso: &str, label: &str) -> Result<(), TrabalhistaError> {
-    parts_from_iso(iso, label)
+    let parts = parts_from_iso(iso, label)
         .map_err(|_| TrabalhistaError::new(format!("{label} inválida: {iso}.")))?;
+    if !(crate::limits::MIN_OPERATIONAL_YEAR..=crate::limits::MAX_OPERATIONAL_YEAR)
+        .contains(&parts.year)
+    {
+        return Err(TrabalhistaError::new(format!(
+            "{label} fora da faixa operacional ({}-{}): {iso}.",
+            crate::limits::MIN_OPERATIONAL_YEAR,
+            crate::limits::MAX_OPERATIONAL_YEAR
+        )));
+    }
     Ok(())
 }
 
@@ -115,6 +124,18 @@ fn full_years_between(start_iso: &str, end_iso: &str) -> i64 {
 fn avos_between(start_iso: &str, end_iso: &str) -> Result<i64, TrabalhistaError> {
     if end_iso < start_iso {
         return Ok(0);
+    }
+    let start_parts = parts_from_iso(start_iso, "data inicial")
+        .map_err(|e| TrabalhistaError::new(e.to_string()))?;
+    let end_parts =
+        parts_from_iso(end_iso, "data final").map_err(|e| TrabalhistaError::new(e.to_string()))?;
+    let span_months = i64::from(end_parts.year - start_parts.year) * 12
+        + (i64::from(end_parts.month) - i64::from(start_parts.month));
+    if span_months < 0 || span_months as usize > crate::limits::MAX_MONTH_SPAN {
+        return Err(TrabalhistaError::new(format!(
+            "Intervalo entre {start_iso} e {end_iso} excede o limite de {} meses.",
+            crate::limits::MAX_MONTH_SPAN
+        )));
     }
     let mut count = 0i64;
     let mut period = month_of(start_iso).map_err(|e| TrabalhistaError::new(e.to_string()))?;

@@ -154,6 +154,23 @@ pub struct ResolvedDeadline {
     pub declared_source: Option<String>,
 }
 
+fn is_valid_deadline_date(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if crate::calendar::is_valid_date_only(trimmed) {
+        return true;
+    }
+    if trimmed.len() >= 11 && trimmed.as_bytes().get(10) == Some(&b'T') {
+        if let Some(head) = trimmed.get(..10) {
+            return crate::calendar::is_valid_date_only(head)
+                && crate::calendar::parse_iso_timestamp_ms(trimmed).is_some();
+        }
+    }
+    false
+}
+
 /// Resolve o prazo operativo a partir de declaração da fonte e/ou
 /// confirmação humana. Sem fonte aplicável e sem confirmação, o prazo
 /// permanece **ausente** — a ausência continua ausência.
@@ -164,12 +181,13 @@ pub fn resolve_effective_deadline(
     declared_source_name: Option<&str>,
 ) -> Option<ResolvedDeadline> {
     if let Some(h) = human {
-        if !h.date.trim().is_empty() {
+        if is_valid_deadline_date(&h.date) {
+            let trimmed = h.date.trim();
             let reference = declared
-                .filter(|d| d.date != h.date)
-                .map(|d| d.date.clone());
+                .filter(|d| is_valid_deadline_date(&d.date) && d.date.trim() != trimmed)
+                .map(|d| d.date.trim().to_string());
             return Some(ResolvedDeadline {
-                date: h.date.trim().to_string(),
+                date: trimmed.to_string(),
                 origin: DeadlineOrigin::Human,
                 source_reference: reference,
                 declared_source: None,
@@ -178,7 +196,7 @@ pub fn resolve_effective_deadline(
     }
     let declaration = declared?;
     let date = declaration.date.trim();
-    if date.is_empty() {
+    if !is_valid_deadline_date(date) {
         return None;
     }
     let source = normalized_source_name(declared_source_name.unwrap_or(&declaration.source))
@@ -206,7 +224,7 @@ pub fn resolve_effective_deadline(
 /// conferência (modo manual ou fonte de referência), sem valer como prazo.
 pub fn source_deadline_reference(declared: Option<&SourceDeadlineDeclaration>) -> Option<String> {
     declared
-        .filter(|d| !d.date.trim().is_empty() && d.is_declared())
+        .filter(|d| is_valid_deadline_date(&d.date) && d.is_declared())
         .map(|d| d.date.trim().to_string())
 }
 
@@ -266,7 +284,7 @@ pub fn publication_deadline_declaration(
         .source_reported_deadline_at
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())?;
+        .filter(|s| is_valid_deadline_date(s))?;
     let explicit = publication
         .source_reported_deadline_source
         .as_deref()
@@ -299,7 +317,7 @@ pub fn task_deadline_declaration(task: &Tarefa) -> Option<SourceDeadlineDeclarat
         .source_reported_deadline_at
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())?;
+        .filter(|s| is_valid_deadline_date(s))?;
     let mut candidates: Vec<&str> = Vec::new();
     if let Some(v) = task
         .extra
@@ -326,7 +344,7 @@ fn existing_publication_human(
     declared: Option<&SourceDeadlineDeclaration>,
 ) -> Option<HumanConfirmation> {
     let current = publication.deadline.as_deref()?.trim();
-    if current.is_empty() {
+    if !is_valid_deadline_date(current) {
         return None;
     }
     let source_is_auto = publication
@@ -426,7 +444,7 @@ pub fn apply_resolved_deadline_to_publication(
     let Some(resolved) = resolved else {
         return false;
     };
-    if resolved.date.trim().is_empty() {
+    if !is_valid_deadline_date(&resolved.date) {
         return false;
     }
     let trimmed = resolved.date.trim();
@@ -452,7 +470,7 @@ pub fn apply_resolved_deadline_to_task(
     let Some(resolved) = resolved else {
         return false;
     };
-    if resolved.date.trim().is_empty() {
+    if !is_valid_deadline_date(&resolved.date) {
         return false;
     }
     let trimmed = resolved.date.trim();

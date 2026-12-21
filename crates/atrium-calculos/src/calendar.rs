@@ -283,13 +283,39 @@ fn from_month_of(iso: &str) -> Result<String, CalendarError> {
     Ok(iso[0..7].to_string())
 }
 
+fn parse_operational_period(period: &str, label: &str) -> Result<(i32, i32), CalendarError> {
+    assert_period_value(period, label)?;
+    let year = period[0..4]
+        .parse::<i32>()
+        .map_err(|_| CalendarError::new(format!("{label} inválido: {period}.")))?;
+    let month = period[5..7]
+        .parse::<i32>()
+        .map_err(|_| CalendarError::new(format!("{label} inválido: {period}.")))?;
+    if !(crate::limits::MIN_OPERATIONAL_YEAR..=crate::limits::MAX_OPERATIONAL_YEAR).contains(&year)
+    {
+        return Err(CalendarError::new(format!(
+            "{label} fora da faixa operacional ({}-{}): {period}.",
+            crate::limits::MIN_OPERATIONAL_YEAR,
+            crate::limits::MAX_OPERATIONAL_YEAR
+        )));
+    }
+    Ok((year, month))
+}
+
 /// Competências de um intervalo, inclusive.
 pub fn periods_in_range(from_period: &str, to_period: &str) -> Result<Vec<String>, CalendarError> {
-    assert_period_value(from_period, "período inicial")?;
-    assert_period_value(to_period, "período final")?;
+    let (from_y, from_m) = parse_operational_period(from_period, "período inicial")?;
+    let (to_y, to_m) = parse_operational_period(to_period, "período final")?;
     if from_period > to_period {
         return Err(CalendarError::new(format!(
             "Período inicial {from_period} é posterior ao final {to_period}."
+        )));
+    }
+    let span_months = i64::from(to_y - from_y) * 12 + i64::from(to_m - from_m);
+    if span_months < 0 || span_months as usize > crate::limits::MAX_MONTH_SPAN {
+        return Err(CalendarError::new(format!(
+            "Intervalo entre {from_period} e {to_period} excede o limite de {} meses.",
+            crate::limits::MAX_MONTH_SPAN
         )));
     }
     let mut periods = Vec::new();
@@ -306,10 +332,17 @@ pub fn previous_periods_between(
     from_period: &str,
     to_period: &str,
 ) -> Result<Vec<String>, CalendarError> {
-    assert_period_value(from_period, "período inicial")?;
-    assert_period_value(to_period, "período final")?;
+    let (from_y, from_m) = parse_operational_period(from_period, "período inicial")?;
+    let (to_y, to_m) = parse_operational_period(to_period, "período final")?;
     if from_period >= to_period {
         return Ok(Vec::new());
+    }
+    let span_months = i64::from(to_y - from_y) * 12 + i64::from(to_m - from_m);
+    if span_months < 0 || span_months as usize > crate::limits::MAX_MONTH_SPAN {
+        return Err(CalendarError::new(format!(
+            "Intervalo entre {from_period} e {to_period} excede o limite de {} meses.",
+            crate::limits::MAX_MONTH_SPAN
+        )));
     }
     let mut periods = Vec::new();
     let mut cursor = month_after(from_period)?;
@@ -574,41 +607,45 @@ pub fn next_competence_lc142(competence: &str) -> Result<String, Lc142CalendarEr
     }
 }
 
-/// Soma dias em data ISO com validação do perfil.
+/// Soma dias em data ISO com validação do perfil em tempo O(1) via dias julianos
+/// e checagem da faixa operacional `1900..=2100`.
 pub fn add_days_iso_lc142(iso: &str, days: i64) -> Result<String, Lc142CalendarError> {
-    parse_iso_date_lc142(iso)?;
-    let mut parts = parse_iso_date_lc142(iso)?;
-    let mut remaining = days;
-    while remaining > 0 {
-        let limit = days_in_month_ym(parts.year, parts.month);
-        if parts.day < limit {
-            parts.day += 1;
-        } else if parts.month < 12 {
-            parts.month += 1;
-            parts.day = 1;
-        } else {
-            parts.year += 1;
-            parts.month = 1;
-            parts.day = 1;
-        }
-        remaining -= 1;
-    }
-    while remaining < 0 {
-        if parts.day > 1 {
-            parts.day -= 1;
-        } else if parts.month > 1 {
-            parts.month -= 1;
-            parts.day = days_in_month_ym(parts.year, parts.month);
-        } else {
-            parts.year -= 1;
-            parts.month = 12;
-            parts.day = days_in_month_ym(parts.year, 12);
-        }
-        remaining += 1;
+    let parts = parse_iso_date_lc142(iso)?;
+    let month = Month::try_from(parts.month as u8)
+        .map_err(|_| Lc142CalendarError::new(format!("Data inválida: {iso}.")))?;
+    let date = Date::from_calendar_date(parts.year, month, parts.day as u8)
+        .map_err(|_| Lc142CalendarError::new(format!("Data inválida: {iso}.")))?;
+    let target_julian = i64::from(date.to_julian_day())
+        .checked_add(days)
+        .and_then(|j| i32::try_from(j).ok())
+        .ok_or_else(|| {
+            Lc142CalendarError::new(format!(
+                "Data resultante fora da faixa operacional ({}-{}).",
+                crate::limits::MIN_OPERATIONAL_YEAR,
+                crate::limits::MAX_OPERATIONAL_YEAR
+            ))
+        })?;
+    let target = Date::from_julian_day(target_julian).map_err(|_| {
+        Lc142CalendarError::new(format!(
+            "Data resultante fora da faixa operacional ({}-{}).",
+            crate::limits::MIN_OPERATIONAL_YEAR,
+            crate::limits::MAX_OPERATIONAL_YEAR
+        ))
+    })?;
+    let year = target.year();
+    if !(crate::limits::MIN_OPERATIONAL_YEAR..=crate::limits::MAX_OPERATIONAL_YEAR).contains(&year)
+    {
+        return Err(Lc142CalendarError::new(format!(
+            "Data resultante fora da faixa operacional ({}-{}): {year:04}.",
+            crate::limits::MIN_OPERATIONAL_YEAR,
+            crate::limits::MAX_OPERATIONAL_YEAR
+        )));
     }
     Ok(format!(
         "{:04}-{:02}-{:02}",
-        parts.year, parts.month, parts.day
+        year,
+        u8::from(target.month()),
+        target.day()
     ))
 }
 

@@ -4,8 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::{self, File};
-use std::io::{ErrorKind, Read};
+use std::fs;
 use std::path::Path;
 
 use atrium_security::{
@@ -16,7 +15,7 @@ use atrium_security::{
     SecurityError, Session, SessionStore, StepUpReplayCache, TrustedDevice, WorkspaceAccounts,
     MAX_SNAPSHOT_BYTES, TRUSTED_DEVICE_MAX_AGE_MS,
 };
-use atrium_storage::atomic::atomic_write_bytes;
+use atrium_storage::atomic::{atomic_write_bytes, read_bytes_limited_no_symlink};
 use atrium_storage::{format_iso8601_ms, parse_iso8601_ms};
 use serde::{Deserialize, Serialize};
 use serde_json::Map;
@@ -25,7 +24,10 @@ use crate::ports::{
     AcceptedInviteUserDto, AdminInviteDto, AdminUserDto, AuthError, MfaEnrollChallengeDto,
     MfaVerifyOutcome,
 };
-use crate::security_adapter::{SecurityState, StoredUser, TrustedDevicePersisted};
+use crate::security_adapter::{
+    quarantine_corrupt_security_file, SecurityState, StoredUser, TrustedDevicePersisted,
+    MAX_SECURITY_FILE_BYTES,
+};
 
 const REDACTED: &str = "<redigido>";
 const SESSION_THROTTLE_MESSAGE: &str = "Muitas tentativas. Aguarde antes de tentar novamente.";
@@ -742,24 +744,23 @@ pub(super) fn load_sessions_snapshot(
     state: &mut SecurityState,
     now_ms: u64,
 ) -> Result<SessionStore, AuthError> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(SessionStore::new()),
-        Err(_) => return Err(AuthError::Internal),
+    let Some(bytes) =
+        read_bytes_limited_no_symlink(path, MAX_SNAPSHOT_BYTES).map_err(|_| AuthError::Internal)?
+    else {
+        return Ok(SessionStore::new());
     };
-    let metadata = file.metadata().map_err(|_| AuthError::Internal)?;
-    if !metadata.is_file() || metadata.len() > MAX_SNAPSHOT_BYTES as u64 {
-        return Err(AuthError::Internal);
-    }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take((MAX_SNAPSHOT_BYTES as u64).saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|_| AuthError::Internal)?;
     if bytes.is_empty() || bytes.len() > MAX_SNAPSHOT_BYTES {
+        quarantine_corrupt_security_file(path, "sessions-corrupt", "enc.json", &bytes);
         return Err(AuthError::Internal);
     }
-    let opened = open_sessions_snapshot_bytes(&bytes, key, &state.default_workspace_id, now_ms)
-        .map_err(map_security_error)?;
+    let opened =
+        match open_sessions_snapshot_bytes(&bytes, key, &state.default_workspace_id, now_ms) {
+            Ok(opened) => opened,
+            Err(error) => {
+                quarantine_corrupt_security_file(path, "sessions-corrupt", "enc.json", &bytes);
+                return Err(map_security_error(error));
+            }
+        };
 
     // Invariante single-workspace: apenas contas ativas do `default_workspace_id`
     // podem hidratar sessões/dispositivos de `sessions.enc.json`, com normalização
@@ -835,7 +836,10 @@ pub(super) fn persist_security_and_sessions(
     security_bytes: &[u8],
     sessions_bytes: &[u8],
 ) -> Result<(), AuthError> {
-    let previous_security = fs::read(security_path).ok();
+    // Distingue explicitamente NotFound (Ok(None)) de qualquer erro de leitura/E/S
+    // antes de gravar, evitando remover um security.json pré-existente no rollback.
+    let previous_security = read_bytes_limited_no_symlink(security_path, MAX_SECURITY_FILE_BYTES)
+        .map_err(|_| AuthError::Internal)?;
     atomic_write_bytes(security_path, security_bytes).map_err(|_| AuthError::Internal)?;
     if atomic_write_bytes(sessions_path, sessions_bytes).is_err() {
         match previous_security {
@@ -962,6 +966,69 @@ mod tests {
         assert!(
             !sec_path.exists(),
             "security.json recém-criado deve ser removido quando sessions.enc.json falha"
+        );
+    }
+
+    /// `security.json` presente mas ilegível aborta antes de qualquer escrita.
+    /// O teste cobre `sessions` gravável (não pode virar `Ok`) e bloqueado (o
+    /// rollback não pode apagar o original).
+    fn assert_leitura_falha_nao_altera_nada(prepare: impl Fn(&Path), original: &[u8]) {
+        for sessions_blocked in [false, true] {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let sec_path = temp.path().join("security.json");
+            let snap_path = temp.path().join("sessions.enc.json");
+            fs::write(&sec_path, original).expect("security original");
+            prepare(&sec_path);
+            if sessions_blocked {
+                fs::create_dir(&snap_path).expect("bloqueio de sessions");
+            }
+
+            let result = persist_security_and_sessions(&sec_path, &snap_path, b"{}", b"{}");
+            assert!(matches!(result, Err(AuthError::Internal)));
+
+            let mut names: Vec<String> = fs::read_dir(temp.path())
+                .expect("listar")
+                .map(|e| e.expect("entrada").file_name().to_string_lossy().into())
+                .collect();
+            names.sort();
+            let mut expected = vec!["security.json"];
+            if sessions_blocked {
+                expected.push("sessions.enc.json");
+            }
+            assert_eq!(names, expected, "nada pode ser criado nem removido");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&sec_path, fs::Permissions::from_mode(0o600)).expect("chmod");
+            }
+            assert!(
+                fs::read(&sec_path).expect("reler original") == original,
+                "security.json original deve permanecer intacto"
+            );
+        }
+    }
+
+    #[test]
+    fn persist_aborta_antes_de_escrever_quando_security_excede_o_limite_de_leitura() {
+        assert_leitura_falha_nao_altera_nada(|_| {}, &vec![b' '; MAX_SECURITY_FILE_BYTES + 1]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persist_aborta_antes_de_escrever_quando_security_esta_sem_permissao() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Root ignora 0000; o teste do limite de leitura cobre esse ambiente.
+        let probe = tempfile::NamedTempFile::new().expect("sonda");
+        fs::set_permissions(probe.path(), fs::Permissions::from_mode(0o000)).expect("chmod");
+        if fs::File::open(probe.path()).is_ok() {
+            return;
+        }
+        assert_leitura_falha_nao_altera_nada(
+            |path| {
+                fs::set_permissions(path, fs::Permissions::from_mode(0o000)).expect("chmod 0000");
+            },
+            br#"{"original":true}"#,
         );
     }
 
