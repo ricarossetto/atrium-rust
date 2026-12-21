@@ -255,10 +255,7 @@ fn build_single_sfh_internal(
     let dfi_pct_raw = parse_opt(&input.dfi_pct_mensal, "DFI")?;
     let mip_pct = div(&mip_pct_raw, &Decimal::from_i64(100))?;
     let dfi_pct = div(&dfi_pct_raw, &Decimal::from_i64(100))?;
-    let tca = round_money(&parse_opt(
-        &input.taxa_administracao_mensal,
-        "Taxa administrativa",
-    )?)?;
+    let tca_raw = parse_opt(&input.taxa_administracao_mensal, "Taxa administrativa")?;
     let use_half_down = input.usar_arredondamento_bancario.unwrap_or(true)
         && input.usar_truncamento_dr_calc.unwrap_or(true);
     if !valor_financiado.is_positive() || !valor_imovel.is_positive() {
@@ -277,11 +274,12 @@ fn build_single_sfh_internal(
             "As taxas de juros e TR não podem ser negativas.",
         ));
     }
-    if mip_pct_raw.is_negative() || dfi_pct_raw.is_negative() || tca.is_negative() {
+    if mip_pct_raw.is_negative() || dfi_pct_raw.is_negative() || tca_raw.is_negative() {
         return Err(SfhCivelError::new(
             "MIP, DFI e taxa de administração não podem ser negativos.",
         ));
     }
+    let tca = round_money(&tca_raw)?;
     let max_rate = Decimal::from_i64(crate::limits::MAX_RATE_PCT);
     if ju_anual_pct.gt(&max_rate)
         || tr_mensal_pct.gt(&max_rate)

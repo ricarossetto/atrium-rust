@@ -1794,6 +1794,18 @@ pub fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
                 return is_forbidden_ipv4(v4);
             }
             let segs = v6.segments();
+            let is_ipv4_compatible = segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0;
+            let is_ipv4_translated_siit = segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0xffff
+                && segs[5] == 0;
             let is_nat64_well_known = segs[0] == 0x0064
                 && segs[1] == 0xff9b
                 && segs[2] == 0
@@ -1810,7 +1822,9 @@ pub fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
             let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
             let is_multicast = (segs[0] & 0xff00) == 0xff00;
 
-            is_nat64_well_known
+            is_ipv4_compatible
+                || is_ipv4_translated_siit
+                || is_nat64_well_known
                 || is_nat64_local
                 || is_discard
                 || is_teredo

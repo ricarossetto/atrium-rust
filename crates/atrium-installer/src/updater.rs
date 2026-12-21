@@ -47,6 +47,15 @@ const ARTIFACT_TOTAL_TIMEOUT: Duration = Duration::from_secs(180);
 /// Número máximo de redirecionamentos HTTPS seguros seguidos manualmente (ex.: GitHub Releases `302`).
 const MAX_REDIRECTS: usize = 5;
 
+/// Hosts oficiais de GitHub Releases aceitos por padrão em redirecionamentos
+/// quando `UpdaterConfig::allowed_release_hosts` está vazio.
+const DEFAULT_GITHUB_RELEASE_HOSTS: [&str; 4] = [
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "raw.githubusercontent.com",
+];
+
 /// Timeout estrito para a sonda de saúde do novo binário (10 segundos).
 const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -589,6 +598,50 @@ fn build_http_agent(total_timeout: Duration) -> ureq::Agent {
     ureq::Agent::new_with_config(cfg)
 }
 
+fn effective_allowed_release_hosts(
+    initial_url: &str,
+    configured: &[String],
+) -> Result<Vec<String>> {
+    if !configured.is_empty() {
+        return Ok(configured.to_vec());
+    }
+    let (initial_host, _) = extract_url_host_and_port(initial_url)?;
+    let mut hosts = Vec::with_capacity(1 + DEFAULT_GITHUB_RELEASE_HOSTS.len());
+    hosts.push(initial_host);
+    for official in DEFAULT_GITHUB_RELEASE_HOSTS {
+        if !hosts.iter().any(|h| h.eq_ignore_ascii_case(official)) {
+            hosts.push(official.to_string());
+        }
+    }
+    Ok(hosts)
+}
+
+fn validate_resolved_addrs(
+    url: &str,
+    host: &str,
+    addrs: impl IntoIterator<Item = std::net::SocketAddr>,
+    allow_insecure_loopback_for_tests: bool,
+) -> Result<()> {
+    let mut count: usize = 0;
+    for addr in addrs {
+        count += 1;
+        let ip = addr.ip();
+        if is_forbidden_ip(ip) && !(allow_insecure_loopback_for_tests && ip.is_loopback()) {
+            return Err(InstallerError::Network {
+                url: url.to_string(),
+                reason: format!("IP de destino bloqueado por política anti-SSRF: {ip}"),
+            });
+        }
+    }
+    if count == 0 {
+        return Err(InstallerError::Network {
+            url: url.to_string(),
+            reason: format!("resolução DNS para '{host}' retornou zero endereços"),
+        });
+    }
+    Ok(())
+}
+
 fn validate_hop_dns_and_host(
     url: &str,
     allow_insecure_loopback_for_tests: bool,
@@ -596,14 +649,13 @@ fn validate_hop_dns_and_host(
 ) -> Result<()> {
     use std::net::ToSocketAddrs;
     let (host, port) = extract_url_host_and_port(url)?;
-    if !allowed_release_hosts.is_empty()
-        && !allowed_release_hosts
-            .iter()
-            .any(|allowed| allowed.eq_ignore_ascii_case(&host))
+    if !allowed_release_hosts
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(&host))
     {
         return Err(InstallerError::Network {
             url: url.to_string(),
-            reason: format!("host '{host}' fora da allowlist de release configurada"),
+            reason: format!("host '{host}' fora da allowlist de release permitida"),
         });
     }
     let resolved =
@@ -613,16 +665,7 @@ fn validate_hop_dns_and_host(
                 url: url.to_string(),
                 reason: format!("falha ao resolver DNS para '{host}': {e}"),
             })?;
-    for addr in resolved {
-        let ip = addr.ip();
-        if is_forbidden_ip(ip) && !(allow_insecure_loopback_for_tests && ip.is_loopback()) {
-            return Err(InstallerError::Network {
-                url: url.to_string(),
-                reason: format!("IP de destino bloqueado por política anti-SSRF: {ip}"),
-            });
-        }
-    }
-    Ok(())
+    validate_resolved_addrs(url, &host, resolved, allow_insecure_loopback_for_tests)
 }
 
 fn http_get_bytes(
@@ -634,6 +677,8 @@ fn http_get_bytes(
 ) -> Result<Vec<u8>> {
     let agent = build_http_agent(total_timeout);
     let mut current_url = url.to_string();
+    validate_release_url(&current_url, allow_insecure_loopback_for_tests)?;
+    let effective_hosts = effective_allowed_release_hosts(&current_url, allowed_release_hosts)?;
     let mut hops: usize = 0;
 
     loop {
@@ -641,7 +686,7 @@ fn http_get_bytes(
         validate_hop_dns_and_host(
             &current_url,
             allow_insecure_loopback_for_tests,
-            allowed_release_hosts,
+            &effective_hosts,
         )?;
         let response = agent
             .get(&current_url)
@@ -741,4 +786,48 @@ fn resolve_redirect_url(base_url: &str, location: &str) -> Result<String> {
         None => "/",
     };
     Ok(format!("{origin}{base_dir}{location}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_resolved_addrs_rejeita_lista_dns_vazia_fail_closed() {
+        let err = validate_resolved_addrs(
+            "https://github.com/org/repo/releases/latest/feed.json",
+            "github.com",
+            std::iter::empty(),
+            false,
+        )
+        .expect_err("DNS vazio deve falhar fail-closed");
+        match err {
+            InstallerError::Network { reason, .. } => {
+                assert!(
+                    reason.contains("zero endereços"),
+                    "motivo inesperado: {reason}"
+                );
+            }
+            other => panic!("esperado InstallerError::Network, obtido {other:?}"),
+        }
+    }
+
+    #[test]
+    fn effective_allowed_release_hosts_deriva_host_inicial_e_github_quando_vazia() {
+        let hosts = effective_allowed_release_hosts("https://releases.atrium.test/feed.json", &[])
+            .expect("derivação válida");
+        assert!(hosts.iter().any(|h| h == "releases.atrium.test"));
+        for official in DEFAULT_GITHUB_RELEASE_HOSTS {
+            assert!(
+                hosts.iter().any(|h| h == official),
+                "host oficial {official} deve constar na allowlist efetiva"
+            );
+        }
+
+        let explicit = vec!["custom.example.com".to_string()];
+        let kept =
+            effective_allowed_release_hosts("https://releases.atrium.test/feed.json", &explicit)
+                .expect("allowlist explícita");
+        assert_eq!(kept, explicit);
+    }
 }

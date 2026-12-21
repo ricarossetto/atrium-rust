@@ -411,6 +411,11 @@ fn preserve_and_guard_nested_subitems(
                 None => {
                     let clean =
                         validate_new_record_scope_and_links(&sub_col, item, ctx, policy, false)?;
+                    if matches!(sub_name, "intimations" | "publications") {
+                        if let Some(map) = clean.as_object() {
+                            guard_publication_treatment_fields(&sub_col, map, None, ctx.principal)?;
+                        }
+                    }
                     merged_sub.push(clean);
                 }
                 Some(p) => {
@@ -418,6 +423,14 @@ fn preserve_and_guard_nested_subitems(
                     reject_if_secret(item, &sub_col, false)?;
                     if let Some(pm) = p.as_object() {
                         check_immutable_access_fields(&sub_col, &mut updated, pm, ctx.principal)?;
+                    }
+                    if matches!(sub_name, "intimations" | "publications") {
+                        guard_publication_treatment_fields(
+                            &sub_col,
+                            &updated,
+                            p.as_object(),
+                            ctx.principal,
+                        )?;
                     }
                     ctx.validate_record_links(
                         &sub_col,

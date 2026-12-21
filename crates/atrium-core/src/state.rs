@@ -752,7 +752,7 @@ pub fn validate_state(state: &Value, expected: Option<u32>) -> Result<ValidatedS
             )));
         }
     }
-    const OBJECT_RECORD_COLLECTIONS: [&str; 7] = [
+    const OBJECT_RECORD_COLLECTIONS: [&str; 8] = [
         "processes",
         "tasks",
         "contacts",
@@ -760,6 +760,7 @@ pub fn validate_state(state: &Value, expected: Option<u32>) -> Result<ValidatedS
         "documents",
         "agenda",
         "audit",
+        "sources",
     ];
     for col in ARRAY_COLLECTIONS {
         if let Some(v) = obj.get(col) {

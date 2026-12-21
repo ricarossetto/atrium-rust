@@ -1598,6 +1598,9 @@ pub fn apply_safe_defaults(state: &Value) -> Result<Value> {
         obj.insert("terms".to_string(), Value::Array(vec![Value::Object(term)]));
     }
 
+    if let Some(Value::Array(items)) = obj.get_mut("sources") {
+        items.retain(Value::is_object);
+    }
     let sources_empty = match obj.get("sources") {
         Some(Value::Array(items)) => items.is_empty(),
         _ => true,
@@ -1687,6 +1690,7 @@ pub fn apply_safe_defaults(state: &Value) -> Result<Value> {
         "documents",
         "agenda",
         "audit",
+        "sources",
     ] {
         if let Some(Value::Array(items)) = obj.get_mut(collection) {
             items.retain(Value::is_object);

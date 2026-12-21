@@ -167,9 +167,13 @@ fn sfh_rejeita_encargos_negativos_e_amortizacao_rejeita_carencia_negativa() {
     neg_dfi.dfi_pct_mensal = Some("-0.02".to_string());
     assert!(build_sfh_calculation(&neg_dfi).is_err());
 
-    let mut neg_tca = base_sfh;
+    let mut neg_tca = base_sfh.clone();
     neg_tca.taxa_administracao_mensal = Some("-25".to_string());
     assert!(build_sfh_calculation(&neg_tca).is_err());
+
+    let mut tiny_neg_tca = base_sfh;
+    tiny_neg_tca.taxa_administracao_mensal = Some("-0.004".to_string());
+    assert!(build_sfh_calculation(&tiny_neg_tca).is_err());
 
     let amort_neg_carencia = AmortizacaoInput {
         valor_bem: Some("100000".to_string()),

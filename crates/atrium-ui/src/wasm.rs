@@ -3621,6 +3621,11 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
 
     if let Some(win) = window() {
         let popstate = Closure::<dyn Fn(Event)>::new(move |_event: Event| {
+            let modal_open = with_app(|app| app.step_up_modal_open);
+            if modal_open {
+                clear_pending_step_up_action();
+                with_app(|app| app.close_step_up_modal());
+            }
             let search = read_location_search().unwrap_or_default();
             let parsed = parse_deep_link(&search);
             let is_auth = with_app(|app| app.is_authenticated());
@@ -3636,13 +3641,20 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
                 }
                 Some(link) => {
                     with_app(|app| app.set_pending_deep_link(Some(link)));
+                    if modal_open {
+                        render_now();
+                    }
                 }
                 None if search.trim().is_empty() && is_auth => {
                     with_app(|app| app.navigate(Screen::Dashboard));
                     render_now();
                     focus_page_title();
                 }
-                None => {}
+                None => {
+                    if modal_open {
+                        render_now();
+                    }
+                }
             }
         });
         listen_window(&win, "popstate", popstate)?;
