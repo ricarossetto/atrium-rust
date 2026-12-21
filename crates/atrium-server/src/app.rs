@@ -474,12 +474,8 @@ async fn shutdown_signal() {
 /// Cria o diretório de dados, adquire o lock de instância, inicializa o store
 /// real e escuta na `bind_addr` configurada até SIGINT/SIGTERM.
 pub async fn serve(config: ServerConfig) -> Result<(), ServeError> {
-    std::fs::create_dir_all(&config.data_dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&config.data_dir, std::fs::Permissions::from_mode(0o700));
-    }
+    atrium_storage::atomic::ensure_private_dir_no_symlink(&config.data_dir)
+        .map_err(|error| ServeError::Io(std::io::Error::other(error.to_string())))?;
     let mut lock = match WorkspaceLock::acquire(&config.data_dir) {
         Ok(lock) => lock,
         Err(SecurityError::InstanceLocked { holder_pid }) => {
@@ -2744,6 +2740,22 @@ async fn post_state(State(state): State<AppState>, request: Request) -> Result<R
         return Err(revision_conflict(current_revision));
     }
 
+    let previous_process_ids: std::collections::HashSet<String> = current_envelope
+        .as_ref()
+        .and_then(|envelope| envelope.state.as_ref())
+        .and_then(|s| s.get("processes"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("id").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
     let state_to_save = match current_envelope.and_then(|envelope| envelope.state) {
         Some(persisted_state) => {
             let merge_principal = principal.clone();
@@ -2814,7 +2826,44 @@ async fn post_state(State(state): State<AppState>, request: Request) -> Result<R
         }
     };
 
+    let next_process_ids: std::collections::HashSet<String> = state_to_save
+        .get("processes")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("id").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    let removed_process_ids: std::collections::HashSet<String> = previous_process_ids
+        .difference(&next_process_ids)
+        .cloned()
+        .collect();
+
     let saved = repo_save(state.inner.states.clone(), expected, state_to_save).await?;
+    if !removed_process_ids.is_empty() {
+        if let Ok(key) = state.inner.config.encryption_key() {
+            let data_dir = state.inner.config.data_dir.clone();
+            let workspace_id = session_workspace(&session);
+            let now_ms = now_ms_i64(&state);
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(store) =
+                    atrium_storage::DocumentsStore::for_workspace(&data_dir, &workspace_id, key)
+                {
+                    if let Err(err) = store.unlink_process_ids(&removed_process_ids, now_ms) {
+                        eprintln!(
+                            "[aviso] falha ao desvincular documentos de processos removidos: {err}"
+                        );
+                    }
+                }
+            })
+            .await;
+        }
+    }
     let revision = saved.revision.clone().unwrap_or_default();
     let etag = etag_for(&revision, &session, &principal);
     Ok(json_with_headers(
@@ -2853,6 +2902,9 @@ async fn api_metadata(
 fn is_judicial_admin(auth: &dyn AuthService, session: &SessionInfo) -> bool {
     let role = session.user.role.trim().to_ascii_lowercase();
     let office_role = session.office_role_id.trim().to_ascii_lowercase();
+    if role == "secretary" || office_role == "secretary" {
+        return false;
+    }
     session.is_principal
         || role == "master_admin"
         || office_role == "office_principal"

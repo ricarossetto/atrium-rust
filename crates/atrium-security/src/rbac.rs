@@ -618,6 +618,7 @@ impl RoleCatalog {
     ) -> Vec<String> {
         let role = self.role_by_id(role_id, workspace_id);
         let is_principal_role = role_id == "office_principal";
+        let is_secretary_role = role_id.trim().eq_ignore_ascii_case("secretary");
         let mut resolved: Vec<String> = Vec::new();
         for permission in role.iter().flat_map(|role| role.default_permissions.iter()) {
             if !is_office_permission(permission) {
@@ -630,15 +631,19 @@ impl RoleCatalog {
                 resolved.push(permission.clone());
             }
         }
-        for permission in overrides {
-            if !is_office_permission(permission) {
-                continue;
-            }
-            if permission == "office.principal" && !is_principal_role {
-                continue;
-            }
-            if !resolved.contains(permission) {
-                resolved.push(permission.clone());
+        // Papel legado `secretary` é imune a elevação por `permission_overrides`,
+        // alinhado com `PrincipalRole::Secretary` em `atrium-core`.
+        if !is_secretary_role {
+            for permission in overrides {
+                if !is_office_permission(permission) {
+                    continue;
+                }
+                if permission == "office.principal" && !is_principal_role {
+                    continue;
+                }
+                if !resolved.contains(permission) {
+                    resolved.push(permission.clone());
+                }
             }
         }
         resolved

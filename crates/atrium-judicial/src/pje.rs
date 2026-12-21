@@ -1518,14 +1518,7 @@ pub fn select_expediente_cells(candidates: &[PjeExpedienteCandidate]) -> PjeCell
             stats.agrupados += 1;
             continue;
         }
-        let dates: Vec<String> = BR_DATE_RE
-            .as_ref()
-            .map(|re| {
-                re.find_iter(&text)
-                    .map(|m| m.as_str().to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let dates = extract_dates(&text);
         let prazo_final = PRAZO_FINAL_RE
             .as_ref()
             .and_then(|re| re.captures(&text))
@@ -1593,14 +1586,7 @@ pub fn parse_pje_process_rows(rows: &[PjeProcessRowInput]) -> Vec<PjeProcessSumm
         if !vistos.insert(process_number.clone()) {
             continue;
         }
-        let dates: Vec<String> = BR_DATE_RE
-            .as_ref()
-            .map(|re| {
-                re.find_iter(&text)
-                    .map(|m| m.as_str().to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let dates = extract_dates(&text);
         let last_date = dates.last().cloned().unwrap_or_default();
         records.push(PjeProcessSummary {
             process_number,
@@ -1880,7 +1866,12 @@ fn strip_label(text: &str, label: &str) -> String {
 fn extract_dates(text: &str) -> Vec<String> {
     BR_DATE_RE
         .as_ref()
-        .map(|re| re.find_iter(text).map(|m| m.as_str().to_string()).collect())
+        .map(|re| {
+            re.find_iter(text)
+                .filter(|m| crate::dates::DateOnly::parse_br(m.as_str()).is_some())
+                .map(|m| m.as_str().to_string())
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -1896,19 +1887,22 @@ fn extract_acervo_hearing(normalized: &str) -> Option<PjeJtHearing> {
         .and_then(|re| re.captures(normalized))
         .or_else(|| RE_B.as_ref().and_then(|re| re.captures(normalized)))?;
     let data = capturas.get(1)?.as_str().to_string();
+    let parsed_date = crate::dates::DateOnly::parse_br(&data)?;
     let hora = capturas
         .get(2)
         .map(|m| m.as_str().to_string())
         .unwrap_or_default();
-    let partes_data: Vec<&str> = data.split('/').collect();
-    if partes_data.len() != 3 {
-        return None;
+    if !hora.is_empty() {
+        let mut partes_hora = hora.split(':');
+        let hh: u8 = partes_hora.next()?.parse().ok()?;
+        let mm: u8 = partes_hora.next()?.parse().ok()?;
+        if partes_hora.next().is_some() || hh > 23 || mm > 59 {
+            return None;
+        }
     }
     let scheduled_at = format!(
-        "{}-{}-{}{}",
-        partes_data[2],
-        partes_data[1],
-        partes_data[0],
+        "{}{}",
+        parsed_date.to_iso_string(),
         if hora.is_empty() {
             String::new()
         } else {
@@ -2177,16 +2171,12 @@ pub fn communication_id_for(
 }
 
 fn parse_brazilian_date(value: &str) -> String {
-    let Some(re) = regex_cached(r"\b(\d{2})/(\d{2})/(\d{4})\b") else {
+    let Some(re) = regex_cached(r"\b(\d{2}/\d{2}/\d{4})\b") else {
         return String::new();
     };
-    re.captures(value)
-        .and_then(|c| {
-            let dia = c.get(1)?.as_str();
-            let mes = c.get(2)?.as_str();
-            let ano = c.get(3)?.as_str();
-            Some(format!("{ano}-{mes}-{dia}"))
-        })
+    re.find(value)
+        .and_then(|m| crate::dates::DateOnly::parse_br(m.as_str()))
+        .map(|date| date.to_iso_string())
         .unwrap_or_default()
 }
 

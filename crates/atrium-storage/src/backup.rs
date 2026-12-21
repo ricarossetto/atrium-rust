@@ -32,7 +32,7 @@
 //! [`StateStore::restore_pre_migration_backup`] aceita tanto esse envelope
 //! (migrando-o de volta ao schema corrente) quanto um `.atrium-backup` padrão.
 
-use crate::atomic::{atomic_write_json_pretty, list_files_with_suffix};
+use crate::atomic::list_files_with_suffix;
 use crate::error::{Result, StorageError};
 use crate::health::reasons;
 use crate::migrations::{run_state_migrations, CURRENT_DATA_VERSION, CURRENT_SCHEMA_VERSION};
@@ -48,7 +48,8 @@ use atrium_security::{
     ENCRYPTED_BACKUP_FORMAT, ENCRYPTED_BACKUP_FORMAT_V1,
 };
 use serde_json::Value;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 /// Finalidade do snapshot de segurança criado antes de restaurar um backup.
@@ -113,29 +114,110 @@ fn hex_suffix(bytes: usize) -> String {
         .collect()
 }
 
-fn unique_backup_name(directory: &Path, base: &str) -> String {
-    if !directory.join(base).exists() {
-        return base.to_string();
-    }
+fn unique_backup_name(directory: &Path, base: &str) -> Result<String> {
     let stem = base.strip_suffix(BACKUP_SUFFIX).unwrap_or(base);
-    format!("{stem}-{}{BACKUP_SUFFIX}", hex_suffix(4))
+    for _ in 0..32 {
+        let candidate = format!("{stem}-{}{BACKUP_SUFFIX}", hex_suffix(8));
+        if !directory.join(&candidate).exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(StorageError::io(
+        "gerar nome único de backup",
+        std::io::Error::new(
+            ErrorKind::AlreadyExists,
+            "Não foi possível gerar nome único de backup após 32 tentativas.",
+        ),
+    ))
 }
 
-/// Grava o backup automático pré-migração contendo o envelope bruto do estado
-/// anterior (`pre-migration-<timestamp>.atrium-backup`, 0600, atômico).
+fn write_unique_backup_json(
+    directory: &Path,
+    base: &str,
+    value: &Value,
+) -> Result<(String, PathBuf)> {
+    let mut bytes = serde_json::to_vec_pretty(value).map_err(|error| {
+        StorageError::InvalidState(format!("Falha ao serializar JSON: {error}"))
+    })?;
+    bytes.push(b'\n');
+    let stem = base.strip_suffix(BACKUP_SUFFIX).unwrap_or(base);
+    for _ in 0..32 {
+        let candidate = format!("{stem}-{}{BACKUP_SUFFIX}", hex_suffix(8));
+        let target = directory.join(&candidate);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&target) {
+            Ok(file) => file,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(StorageError::io("criar arquivo de backup", error)),
+        };
+        let write_result = (|| -> std::io::Result<()> {
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            let _ = fs::remove_file(&target);
+            return Err(StorageError::io("gravar arquivo de backup", error));
+        }
+        return Ok((candidate, target));
+    }
+    // Fallback defensivo: preserva `unique_backup_name` exercitada e falha fechado.
+    let _ = unique_backup_name(directory, base)?;
+    Err(StorageError::io(
+        "criar arquivo de backup",
+        std::io::Error::new(
+            ErrorKind::AlreadyExists,
+            "Não foi possível criar arquivo de backup exclusivo após 32 tentativas.",
+        ),
+    ))
+}
+
+/// Grava o backup automático pré-migração no formato `atrium-encrypted-backup-v2`
+/// com `workspaceId` autenticado em AAD (`pre-migration-<timestamp>-<hex>.atrium-backup`,
+/// `0600`, criação exclusiva sem sobrescrever).
 pub(crate) fn write_pre_migration_envelope(
     paths: &WorkspacePaths,
-    envelope_value: &Value,
+    key: &atrium_security::EncryptionKey,
+    app_version: &str,
+    state_value: &Value,
     now_iso: &str,
 ) -> Result<PathBuf> {
     let directory = paths.ensure_pre_migration_dir()?;
+    let plaintext = serde_json::to_vec(state_value).map_err(|error| {
+        StorageError::InvalidState(format!("Falha ao serializar estado pré-migração: {error}"))
+    })?;
+    let payload = create_encrypted_backup(
+        key,
+        &plaintext,
+        BackupMetadata {
+            created_at: now_iso.to_string(),
+            created_by: "system".to_string(),
+            app_version: app_version.to_string(),
+            workspace_id: paths.workspace_id().to_string(),
+            purpose: Some("pre-migration".to_string()),
+            source_revision: None,
+        },
+    )
+    .map_err(StorageError::from_backup_security)?;
+    let value = serde_json::to_value(&payload).map_err(|error| {
+        StorageError::InvalidState(format!("Falha ao serializar backup pré-migração: {error}"))
+    })?;
     let base = format!(
         "{PRE_MIGRATION_PREFIX}{}{BACKUP_SUFFIX}",
         timestamp_slug(now_iso)
     );
-    let file_name = unique_backup_name(&directory, &base);
-    let target = directory.join(&file_name);
-    atomic_write_json_pretty(&target, envelope_value)?;
+    let (_, target) = write_unique_backup_json(&directory, &base, &value)?;
     Ok(target)
 }
 
@@ -194,16 +276,15 @@ impl StateStore {
     fn write_backup_record(
         &self,
         directory: &Path,
-        file_name: &str,
+        base_name: &str,
         payload: &EncryptedBackup,
     ) -> Result<BackupFileRecord> {
-        let target = directory.join(file_name);
         let value = serde_json::to_value(payload).map_err(|error| {
             StorageError::InvalidState(format!("Falha ao serializar backup: {error}"))
         })?;
-        atomic_write_json_pretty(&target, &value)?;
+        let (file_name, target) = write_unique_backup_json(directory, base_name, &value)?;
         Ok(BackupFileRecord {
-            file_name: file_name.to_string(),
+            file_name,
             path: target,
             created_at: payload.created_at.clone(),
             checksum: payload.checksum.clone(),
@@ -235,8 +316,7 @@ impl StateStore {
             "{BACKUP_FILE_PREFIX}{}{BACKUP_SUFFIX}",
             timestamp_slug(&now_iso)
         );
-        let file_name = unique_backup_name(&directory, &base);
-        self.write_backup_record(&directory, &file_name, &payload)
+        self.write_backup_record(&directory, &base, &payload)
     }
 
     fn create_safety_snapshot_locked(
@@ -255,12 +335,10 @@ impl StateStore {
         )?;
         let directory = self.paths().ensure_backups_dir()?;
         let base = format!(
-            "{SAFETY_SNAPSHOT_PREFIX}{}-{}{BACKUP_SUFFIX}",
-            timestamp_slug(now_iso),
-            hex_suffix(4)
+            "{SAFETY_SNAPSHOT_PREFIX}{}{BACKUP_SUFFIX}",
+            timestamp_slug(now_iso)
         );
-        let file_name = unique_backup_name(&directory, &base);
-        self.write_backup_record(&directory, &file_name, &payload)
+        self.write_backup_record(&directory, &base, &payload)
     }
 
     /// Lista backups (`.atrium-backup`, incluindo snapshots de segurança)

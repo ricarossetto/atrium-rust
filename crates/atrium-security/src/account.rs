@@ -1983,6 +1983,15 @@ impl WorkspaceAccounts {
             return Err(SecurityError::PrincipalTransferRequired);
         }
         let permission_overrides = dedup_valid_overrides(input.permission_overrides)?;
+        if (role == "secretary"
+            || input
+                .office_role_id
+                .trim()
+                .eq_ignore_ascii_case("secretary"))
+            && !permission_overrides.is_empty()
+        {
+            return Err(SecurityError::RoleEscalation);
+        }
         assert_no_exclusive_principal_permission(&permission_overrides)?;
         if role == "admin" && !actor_has_principal {
             return Err(SecurityError::RoleEscalation);
@@ -2440,6 +2449,15 @@ impl WorkspaceAccounts {
             return Err(SecurityError::PrincipalTransferRequired);
         }
         let next_overrides = dedup_valid_overrides(input.next_permission_overrides)?;
+        if (next_role == "secretary"
+            || input
+                .next_office_role_id
+                .trim()
+                .eq_ignore_ascii_case("secretary"))
+            && !next_overrides.is_empty()
+        {
+            return Err(SecurityError::RoleEscalation);
+        }
         assert_no_exclusive_principal_permission(&next_overrides)?;
 
         assert_principal_mutation_allowed(

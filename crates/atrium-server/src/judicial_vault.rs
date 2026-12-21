@@ -13,7 +13,6 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -31,7 +30,7 @@ use atrium_security::{
 };
 use atrium_storage::atomic::{
     atomic_write_bytes, check_dir_not_symlink_if_exists, ensure_private_dir,
-    read_bytes_limited_no_symlink, read_to_string_limited,
+    read_bytes_limited_no_symlink, read_to_string_limited, remove_file_no_symlink,
 };
 use atrium_storage::{validate_workspace_id, StorageError, DEFAULT_WORKSPACE_ID};
 use serde::{Deserialize, Serialize};
@@ -892,28 +891,18 @@ fn ensure_vault_dirs(data_dir: &Path, workspace_id: &str) -> Result<PathBuf, Vau
     Ok(dir)
 }
 
-/// Lê no máximo `max_bytes` de um arquivo regular sem TOCTOU entre `stat` e
-/// `read`. Retorna `Ok(None)` se o arquivo não existir e `Err(VaultTooLarge)` se
-/// exceder `max_bytes`.
+/// Lê no máximo `max_bytes` de um arquivo regular recusando links simbólicos e
+/// sem TOCTOU entre `stat` e `read`. Retorna `Ok(None)` se o arquivo não existir
+/// e `Err(VaultTooLarge)` se exceder `max_bytes`.
 fn read_file_bytes_limited(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, VaultError> {
-    let file = match fs::File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(VaultError::Io),
-    };
-    let meta = file.metadata().map_err(|_| VaultError::Io)?;
-    if !meta.is_file() {
-        return Err(VaultError::Io);
+    match read_bytes_limited_no_symlink(path, max_bytes) {
+        Ok(bytes) => Ok(bytes),
+        Err(StorageError::PayloadTooLarge { .. }) => Err(VaultError::VaultTooLarge),
+        Err(StorageError::InvalidWorkspacePath(_)) => Err(VaultError::UnsafePath(
+            "Caminho do cofre recusado por segurança.".to_string(),
+        )),
+        Err(_) => Err(VaultError::Io),
     }
-    let mut bytes = Vec::new();
-    let limit = (max_bytes as u64).saturating_add(1);
-    file.take(limit)
-        .read_to_end(&mut bytes)
-        .map_err(|_| VaultError::Io)?;
-    if bytes.len() > max_bytes {
-        return Err(VaultError::VaultTooLarge);
-    }
-    Ok(Some(bytes))
 }
 
 /// Serviço thread-safe do cofre de credenciais judiciais.
@@ -1009,7 +998,8 @@ impl JudicialVaultService {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+                .map_err(|_| VaultError::Io)?;
         }
         Ok(())
     }
@@ -1258,13 +1248,25 @@ impl JudicialVaultService {
             steps_dirty = true;
         }
 
+        let vault_path = vault_file_path(&self.data_dir, &valid_ws)?;
+        let previous_vault_bytes = read_file_bytes_limited(&vault_path, MAX_ENVELOPE_BYTES)?;
         let public_meta = PublicCredentialMetadata::from(credential.metadata());
         vault
             .save(credential, &now_iso)
             .map_err(map_security_error)?;
         self.save_vault_locked(&valid_ws, &vault, &now_iso, self.max_envelope_bytes)?;
         if steps_dirty {
-            self.save_totp_steps_locked(&valid_ws, &steps)?;
+            if let Err(err) = self.save_totp_steps_locked(&valid_ws, &steps) {
+                match previous_vault_bytes {
+                    Some(prev) => {
+                        let _ = atomic_write_bytes(&vault_path, &prev);
+                    }
+                    None => {
+                        let _ = remove_file_no_symlink(&vault_path);
+                    }
+                }
+                return Err(err);
+            }
         }
 
         let action = if created {
@@ -1301,11 +1303,24 @@ impl JudicialVaultService {
         if !vault.remove(id) {
             return Ok(false);
         }
+        let vault_path = vault_file_path(&self.data_dir, &valid_ws)?;
+        let previous_vault_bytes = read_file_bytes_limited(&vault_path, MAX_ENVELOPE_BYTES)?;
+        let mut steps = self.load_totp_steps_locked(&valid_ws)?;
+        let steps_dirty = steps.remove(&existing.id).is_some();
         let now_iso = self.now_iso();
         self.save_vault_locked(&valid_ws, &vault, &now_iso, MAX_ENVELOPE_BYTES)?;
-        let mut steps = self.load_totp_steps_locked(&valid_ws)?;
-        if steps.remove(&existing.id).is_some() {
-            self.save_totp_steps_locked(&valid_ws, &steps)?;
+        if steps_dirty {
+            if let Err(err) = self.save_totp_steps_locked(&valid_ws, &steps) {
+                match previous_vault_bytes {
+                    Some(prev) => {
+                        let _ = atomic_write_bytes(&vault_path, &prev);
+                    }
+                    None => {
+                        let _ = remove_file_no_symlink(&vault_path);
+                    }
+                }
+                return Err(err);
+            }
         }
         let _ = self.append_audit_locked(
             &valid_ws,

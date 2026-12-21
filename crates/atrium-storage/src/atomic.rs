@@ -79,9 +79,60 @@ pub(crate) fn is_windows_reserved_name(name: &str) -> bool {
 /// Atrasos entre tentativas de renomeação (mesmos valores de `atomic-rename.mjs`).
 pub const RENAME_RETRY_DELAYS_MS: [u64; 5] = [25, 50, 100, 200, 400];
 
-/// Cria/garante um diretório com permissão privada (0700 no Unix).
-pub fn ensure_private_dir(path: &Path) -> Result<()> {
-    fs::create_dir_all(path).map_err(|error| StorageError::io("criar diretório", error))?;
+/// Cria componentes ausentes de `path` um a um com permissão `0700` no Unix,
+/// recusando symlinks em qualquer componente.
+fn create_private_dir_components(path: &Path) -> Result<()> {
+    let mut prefix = PathBuf::new();
+    for component in path.components() {
+        prefix.push(component.as_os_str());
+        if matches!(
+            component,
+            std::path::Component::Prefix(_)
+                | std::path::Component::RootDir
+                | std::path::Component::CurDir
+        ) {
+            continue;
+        }
+        match fs::symlink_metadata(&prefix) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                    return Err(StorageError::InvalidWorkspacePath(
+                        "Diretório simbólico recusado por segurança.".to_string(),
+                    ));
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let mut builder = fs::DirBuilder::new();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                match builder.create(&prefix) {
+                    Ok(()) => {}
+                    Err(create_err) if create_err.kind() == ErrorKind::AlreadyExists => {
+                        let meta = fs::symlink_metadata(&prefix)
+                            .map_err(|err| StorageError::io("inspecionar diretório", err))?;
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(StorageError::InvalidWorkspacePath(
+                                "Diretório simbólico recusado por segurança.".to_string(),
+                            ));
+                        }
+                    }
+                    Err(create_err) => {
+                        return Err(StorageError::io("criar diretório", create_err));
+                    }
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700))
+                        .map_err(|err| StorageError::io("ajustar permissão do diretório", err))?;
+                }
+            }
+            Err(error) => return Err(StorageError::io("inspecionar diretório", error)),
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -89,6 +140,12 @@ pub fn ensure_private_dir(path: &Path) -> Result<()> {
             .map_err(|error| StorageError::io("ajustar permissão do diretório", error))?;
     }
     Ok(())
+}
+
+/// Cria/garante um diretório com permissão privada (0700 no Unix), criando
+/// diretórios intermediários ausentes com `0700` e recusando links simbólicos.
+pub fn ensure_private_dir(path: &Path) -> Result<()> {
+    ensure_private_dir_no_symlink(path)
 }
 
 fn temp_suffix() -> String {
@@ -465,7 +522,7 @@ pub fn read_bytes_limited_no_symlink(path: &Path, max_bytes: usize) -> Result<Op
 pub fn ensure_private_dir_no_symlink(path: &Path) -> Result<()> {
     let normalized =
         validate_and_normalize_dir_no_symlink(path, "Diretório simbólico recusado por segurança.")?;
-    ensure_private_dir(&normalized)
+    create_private_dir_components(&normalized)
 }
 
 /// Remove um arquivo regular recusando links simbólicos. Retorna `true` se

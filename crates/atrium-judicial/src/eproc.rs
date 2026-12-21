@@ -922,7 +922,10 @@ pub fn parse_eproc_public_key_form(html: &str, base_url: &str) -> Option<EprocPu
     } else {
         resolve_url(base_url, &action_raw)?
     };
+    const MAX_FORM_FIELDS: usize = 1024;
     let mut fields: Vec<(String, String)> = Vec::new();
+    let mut field_indices: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     let input_re = INPUT_RE.as_ref()?;
     for input in input_re.find_iter(body).map(|m| m.as_str()) {
         let name = decode_html_entities(&first_capture(&ATTR_NAME_RE, input));
@@ -933,26 +936,23 @@ pub fn parse_eproc_public_key_form(html: &str, base_url: &str) -> Option<EprocPu
             continue;
         }
         let valor = decode_html_entities(&first_capture(&ATTR_VALUE_RE, input));
-        if let Some(item) = fields.iter_mut().find(|(chave, _)| *chave == name) {
-            item.1 = valor;
-        } else {
+        if let Some(&idx) = field_indices.get(&name) {
+            if let Some(item) = fields.get_mut(idx) {
+                item.1 = valor;
+            }
+        } else if fields.len() < MAX_FORM_FIELDS {
+            let idx = fields.len();
+            field_indices.insert(name.clone(), idx);
             fields.push((name, valor));
         }
     }
     let process_field = EPROC_PUBLIC_KEY_SEARCH.process_number_field;
-    let has_process = fields.iter().any(|(nome, _)| nome == process_field);
-    if !has_process {
+    if !field_indices.contains_key(process_field) {
         return None;
     }
-    let key_field = if fields
-        .iter()
-        .any(|(nome, _)| nome == EPROC_PUBLIC_KEY_SEARCH.access_key_field)
-    {
+    let key_field = if field_indices.contains_key(EPROC_PUBLIC_KEY_SEARCH.access_key_field) {
         EPROC_PUBLIC_KEY_SEARCH.access_key_field
-    } else if fields
-        .iter()
-        .any(|(nome, _)| nome == EPROC_PUBLIC_KEY_SEARCH.legacy_access_key_field)
-    {
+    } else if field_indices.contains_key(EPROC_PUBLIC_KEY_SEARCH.legacy_access_key_field) {
         EPROC_PUBLIC_KEY_SEARCH.legacy_access_key_field
     } else {
         return None;
@@ -1770,6 +1770,12 @@ fn parse_br_date_to_iso_eproc(date_str: &str) -> Option<String> {
     let hora = c.get(4).map(|m| m.as_str()).unwrap_or("12");
     let minuto = c.get(5).map(|m| m.as_str()).unwrap_or("00");
     let segundo = c.get(6).map(|m| m.as_str()).unwrap_or("00");
+    let hora_num: u8 = hora.parse().ok()?;
+    let minuto_num: u8 = minuto.parse().ok()?;
+    let segundo_num: u8 = segundo.parse().ok()?;
+    if hora_num > 23 || minuto_num > 59 || segundo_num > 59 {
+        return None;
+    }
     let data =
         crate::dates::DateOnly::new(ano.parse().ok()?, mes.parse().ok()?, dia.parse().ok()?)?;
     Some(format!(

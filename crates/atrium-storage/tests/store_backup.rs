@@ -484,11 +484,13 @@ fn migracao_de_boot_cria_backup_pre_migracao_e_restaura() {
     assert!(backup_name.ends_with(BACKUP_SUFFIX));
     let backup_path = pre_dir.join(&backup_name);
     assert_eq!(rights_mode(&backup_path), 0o600);
-    let backup_value: Value =
-        serde_json::from_str(&fs::read_to_string(&backup_path).expect("ler")).expect("json");
-    let old_envelope: StateEnvelope =
-        serde_json::from_value(backup_value).expect("envelope pré-migração");
-    let decrypted = old_envelope.decrypt(&key()).expect("abrir backup");
+    let backup_text = fs::read_to_string(&backup_path).expect("ler");
+    let pre_backup = EncryptedBackup::parse_json(&backup_text).expect("backup pré-migração v2");
+    assert_eq!(pre_backup.format, "atrium-encrypted-backup-v2");
+    assert_eq!(pre_backup.workspace_id, "ws-default");
+    let decrypted = pre_backup
+        .decrypt(&key(), Some("ws-default"))
+        .expect("abrir backup");
     let old_state: Value = serde_json::from_slice(&decrypted).expect("estado antigo");
     assert_eq!(old_state["version"], 1);
     assert_eq!(
@@ -797,9 +799,13 @@ fn backup_criado_listado_lido_e_restaurado_com_snapshot() {
         .expect("save A");
 
     let record = store.create_backup("advogada.teste").expect("backup");
-    assert_eq!(
-        record.file_name,
-        "atrium-backup-2026-01-01T00-00-00-000Z.atrium-backup"
+    assert!(
+        record
+            .file_name
+            .starts_with("atrium-backup-2026-01-01T00-00-00-000Z-")
+            && record.file_name.ends_with(".atrium-backup"),
+        "esperado prefixo com sufixo CSPRNG, recebido {}",
+        record.file_name
     );
     assert!(record.path.starts_with(directory.path().join("backups")));
     assert_eq!(rights_mode(&record.path), 0o600);

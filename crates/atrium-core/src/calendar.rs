@@ -50,7 +50,7 @@ pub fn is_valid_date_only(value: &str) -> bool {
         Some(v) => v,
         None => return false,
     };
-    if !(1..=12).contains(&month) || day == 0 {
+    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) || day == 0 {
         return false;
     }
     day <= days_in_month(year, month)

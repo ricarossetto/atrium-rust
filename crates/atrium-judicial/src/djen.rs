@@ -392,7 +392,10 @@ pub fn parse_djen_item(item: &Value) -> Result<DjenCommunication, JudicialError>
         .join(" · ");
 
     let available_raw = texto_nao_nulo(item, &["data_disponibilizacao", "dataDisponibilizacao"]);
-    let available_at: String = available_raw.chars().take(10).collect();
+    let available_candidate: String = available_raw.trim().chars().take(10).collect();
+    let available_at = DateOnly::parse_iso(&available_candidate)
+        .map(|data| data.to_iso_string())
+        .unwrap_or_default();
     let derivacao = derive_publication_date(&available_at);
     let published_at = derivacao
         .published_at
@@ -650,15 +653,20 @@ pub fn build_djen_page_request_with_policy(
             "Informe o início e o fim da janela de disponibilização do DJEN.".to_string(),
         ));
     }
-    if let (Some(inicio), Some(fim)) = (
-        DateOnly::parse_iso(query.start.trim()),
-        DateOnly::parse_iso(query.end.trim()),
-    ) {
-        if fim < inicio {
-            return Err(JudicialError::InvalidWindow(
-                "A janela do DJEN tem data final anterior à inicial.".to_string(),
-            ));
-        }
+    let Some(inicio) = DateOnly::parse_iso(query.start.trim()) else {
+        return Err(JudicialError::InvalidWindow(
+            "A data inicial da janela de disponibilização do DJEN é inválida.".to_string(),
+        ));
+    };
+    let Some(fim) = DateOnly::parse_iso(query.end.trim()) else {
+        return Err(JudicialError::InvalidWindow(
+            "A data final da janela de disponibilização do DJEN é inválida.".to_string(),
+        ));
+    };
+    if fim < inicio {
+        return Err(JudicialError::InvalidWindow(
+            "A janela do DJEN tem data final anterior à inicial.".to_string(),
+        ));
     }
     let tamanho_pagina = page_size.clamp(1, DJEN_PAGE_SIZE_MAX as usize);
     let pagina = page.max(1).to_string();

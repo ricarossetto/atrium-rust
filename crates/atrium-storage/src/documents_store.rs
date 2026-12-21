@@ -109,6 +109,9 @@ pub struct DocumentMetadata {
     /// resolve para `<id>.doc.enc.json`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blob_file_name: Option<String>,
+    /// Carimbo de última atualização de metadados em milissegundos UTC (ex.: desvínculo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<i64>,
 }
 
 impl fmt::Debug for DocumentMetadata {
@@ -312,6 +315,13 @@ fn resolve_blob_file_name(metadata: &DocumentMetadata) -> Result<String> {
     }
 }
 
+fn is_forbidden_bidi_or_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+    )
+}
+
 fn sanitize_title(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -319,9 +329,13 @@ fn sanitize_title(raw: &str) -> Result<String> {
             "Título do documento não pode ser vazio.".to_string(),
         ));
     }
-    if trimmed.chars().any(char::is_control) {
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || is_forbidden_bidi_or_invisible(c))
+    {
         return Err(StorageError::InvalidState(
-            "Título do documento contém caracteres de controle inválidos.".to_string(),
+            "Título do documento contém caracteres de controle ou bidirecionais inválidos."
+                .to_string(),
         ));
     }
     if trimmed.chars().count() > MAX_DOCUMENT_TITLE_CHARS {
@@ -753,6 +767,7 @@ impl DocumentsStore {
                 visibility_scope: input.visibility_scope,
                 owner_user_id,
                 blob_file_name: Some(new_blob_name),
+                updated_at_ms: Some(now_ms),
             };
             let blob_plaintext =
                 encode_blob_plaintext(self.paths.workspace_id(), &id, &sha256, input.bytes)?;
@@ -904,8 +919,99 @@ impl DocumentsStore {
             self.paths.ensure_documents_dir()?;
             atomic_write_bytes(&self.index_file_path(), &index_encoded)?;
             let _ = remove_file_no_symlink(&blob_path)?;
+            let _ = self.gc_orphan_blobs_locked(&index);
             Ok(true)
         })
+    }
+
+    /// Remove o vínculo `process_id` de todos os documentos que apontem para
+    /// qualquer processo em `removed_process_ids`, atualizando `updated_at_ms`.
+    /// Retorna a quantidade de documentos desvinculados.
+    pub fn unlink_process_ids(
+        &self,
+        removed_process_ids: &std::collections::HashSet<String>,
+        now_ms: i64,
+    ) -> Result<usize> {
+        if removed_process_ids.is_empty() {
+            return Ok(0);
+        }
+        with_shared_path_lock(&self.index_file_path(), || {
+            if !self.index_file_path().exists() {
+                return Ok(0);
+            }
+            let mut index = self.load_index_locked()?;
+            let mut unlinked = 0usize;
+            for doc in &mut index.documents {
+                if doc
+                    .process_id
+                    .as_deref()
+                    .is_some_and(|pid| removed_process_ids.contains(pid))
+                {
+                    doc.process_id = None;
+                    doc.updated_at_ms = Some(now_ms);
+                    unlinked += 1;
+                }
+            }
+            if unlinked > 0 {
+                let now_iso = format_iso8601_ms(now_ms);
+                let index_encoded = self.seal_index(&index, &now_iso)?;
+                self.paths.ensure_documents_dir()?;
+                atomic_write_bytes(&self.index_file_path(), &index_encoded)?;
+            }
+            Ok(unlinked)
+        })
+    }
+
+    /// Coleta de lixo oportunista sob o lock do store: remove blobs regulares
+    /// `*.doc.enc.json` (nunca symlinks) em `documents/` não referenciados pelo
+    /// índice atual. Retorna a quantidade de blobs órfãos removidos.
+    pub fn gc_orphan_blobs(&self) -> Result<usize> {
+        with_shared_path_lock(&self.index_file_path(), || {
+            let index = self.load_index_locked()?;
+            self.gc_orphan_blobs_locked(&index)
+        })
+    }
+
+    fn gc_orphan_blobs_locked(&self, index: &DocumentsIndexPayload) -> Result<usize> {
+        let docs_dir = self.paths.documents_dir();
+        if !docs_dir.exists() {
+            return Ok(0);
+        }
+        let mut referenced = std::collections::HashSet::with_capacity(index.documents.len());
+        for doc in &index.documents {
+            if let Ok(name) = resolve_blob_file_name(doc) {
+                referenced.insert(name);
+            }
+        }
+        let entries = match std::fs::read_dir(&docs_dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(StorageError::io("listar diretório de documentos", error)),
+        };
+        let mut removed = 0usize;
+        for entry in entries {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            if !name_str.ends_with(DOCUMENT_FILE_SUFFIX) || referenced.contains(name_str) {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            if matches!(remove_file_no_symlink(&path), Ok(true)) {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     /// Total de bytes crus atualmente contabilizados no índice do workspace.

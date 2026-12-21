@@ -1553,11 +1553,38 @@ fn captura_html(regex: &Option<Regex>, texto: &str, grupo: usize) -> String {
         .unwrap_or_default()
 }
 
+fn atributo_html_com_regex(tag: &str, re: &Regex) -> Option<String> {
+    let valor = re.captures(tag)?.get(1)?.as_str();
+    Some(crate::text::decode_html_entities(valor).trim().to_string())
+}
+
 fn atributo_html(tag: &str, nome: &str) -> Option<String> {
-    let padrao = format!(r#"(?is)\b{}=["']([^"']*)["']"#, regex::escape(nome));
-    let re = regex_cached_local(&padrao)?;
-    let valor = re.captures(tag)?.get(1)?.as_str().to_string();
-    Some(crate::text::decode_html_entities(&valor).trim().to_string())
+    static ATTR_TYPE_RE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r#"(?is)\btype=["']([^"']*)["']"#).ok());
+    static ATTR_NAME_RE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r#"(?is)\bname=["']([^"']*)["']"#).ok());
+    static ATTR_VALUE_RE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r#"(?is)\bvalue=["']([^"']*)["']"#).ok());
+    static ATTR_ACTION_RE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r#"(?is)\baction=["']([^"']*)["']"#).ok());
+    static ATTR_METHOD_RE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r#"(?is)\bmethod=["']([^"']*)["']"#).ok());
+    static ATTR_ID_RE: LazyLock<Option<Regex>> =
+        LazyLock::new(|| Regex::new(r#"(?is)\bid=["']([^"']*)["']"#).ok());
+
+    match nome {
+        "type" => atributo_html_com_regex(tag, ATTR_TYPE_RE.as_ref()?),
+        "name" => atributo_html_com_regex(tag, ATTR_NAME_RE.as_ref()?),
+        "value" => atributo_html_com_regex(tag, ATTR_VALUE_RE.as_ref()?),
+        "action" => atributo_html_com_regex(tag, ATTR_ACTION_RE.as_ref()?),
+        "method" => atributo_html_com_regex(tag, ATTR_METHOD_RE.as_ref()?),
+        "id" => atributo_html_com_regex(tag, ATTR_ID_RE.as_ref()?),
+        _ => {
+            let padrao = format!(r#"(?is)\b{}=["']([^"']*)["']"#, regex::escape(nome));
+            let re = regex_cached_local(&padrao)?;
+            atributo_html_com_regex(tag, &re)
+        }
+    }
 }
 
 /// Interpreta o HTML Spring da Central de Comunicações: título, formulários
@@ -1595,16 +1622,21 @@ pub fn parse_domicilio_central_html(html: &str) -> DomicilioCentralHtml {
                         };
                         let id = atributo_html(&format!("<form {attrs}>"), "id")
                             .filter(|v| !v.is_empty());
+                        const MAX_FORM_FIELDS: usize = 1024;
                         let mut fields: Vec<(String, String)> = Vec::new();
+                        let mut field_indices: std::collections::HashMap<String, usize> =
+                            std::collections::HashMap::new();
                         let mut registra = |nome: String, valor: String| {
                             if nome.is_empty() {
                                 return;
                             }
-                            if let Some(existente) =
-                                fields.iter_mut().find(|(chave, _)| *chave == nome)
-                            {
-                                existente.1 = valor;
-                            } else {
+                            if let Some(&idx) = field_indices.get(&nome) {
+                                if let Some(existente) = fields.get_mut(idx) {
+                                    existente.1 = valor;
+                                }
+                            } else if fields.len() < MAX_FORM_FIELDS {
+                                let idx = fields.len();
+                                field_indices.insert(nome.clone(), idx);
                                 fields.push((nome, valor));
                             }
                         };

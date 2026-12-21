@@ -14,7 +14,6 @@ mod security_account;
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -35,7 +34,9 @@ use atrium_security::{
     MAX_ACCOUNTS_PER_WORKSPACE, MAX_INVITE_TOKEN_BYTES, MAX_PASSWORD_RESET_TOKEN_BYTES,
     PASSWORD_RESET_DEFAULT_TTL_MS, STEP_UP_MAX_TTL_MS, STEP_UP_RECOMMENDED_TTL_MS,
 };
-use atrium_storage::atomic::atomic_write_bytes;
+use atrium_storage::atomic::{
+    atomic_write_bytes, ensure_private_dir_no_symlink, read_bytes_limited_no_symlink,
+};
 use atrium_storage::{format_iso8601_ms, parse_iso8601_ms};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -545,20 +546,54 @@ fn normalize_state(state: &mut SecurityState, now_ms: u64) {
     }
 }
 
-fn load_state(path: &Path, now_ms: u64) -> Result<(SecurityState, LoginAttempts), AuthError> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((SecurityState::fresh(), LoginAttempts::new()));
-        }
-        Err(_) => return Err(AuthError::Internal),
+pub(super) const MAX_SECURITY_FILE_BYTES: usize = 8 * 1024 * 1024;
+
+pub(super) fn quarantine_corrupt_security_file(
+    original_path: &Path,
+    prefix: &str,
+    extension: &str,
+    raw_bytes: &[u8],
+    now_ms: u64,
+) {
+    let Some(data_dir) = original_path.parent() else {
+        return;
     };
-    let value: Value = serde_json::from_str(&text).map_err(|_| AuthError::Internal)?;
+    let recovery_dir = data_dir.join("recovery");
+    if ensure_private_dir_no_symlink(&recovery_dir).is_err() {
+        return;
+    }
+    let base_name = format!("{prefix}-{now_ms}.{extension}");
+    let mut target = recovery_dir.join(&base_name);
+    if target.exists() {
+        let suffix = atrium_security::random_bytes(4);
+        let suffix_hex: String = suffix.iter().map(|b| format!("{b:02x}")).collect();
+        target = recovery_dir.join(format!("{prefix}-{now_ms}-{suffix_hex}.{extension}"));
+    }
+    let _ = atomic_write_bytes(&target, raw_bytes);
+}
+
+fn load_state(path: &Path, now_ms: u64) -> Result<(SecurityState, LoginAttempts), AuthError> {
+    let Some(bytes) = read_bytes_limited_no_symlink(path, MAX_SECURITY_FILE_BYTES)
+        .map_err(|_| AuthError::Internal)?
+    else {
+        return Ok((SecurityState::fresh(), LoginAttempts::new()));
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        quarantine_corrupt_security_file(path, "security-corrupt", "json", &bytes, now_ms);
+        return Err(AuthError::Internal);
+    };
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        quarantine_corrupt_security_file(path, "security-corrupt", "json", &bytes, now_ms);
+        return Err(AuthError::Internal);
+    };
     if !value.is_object() {
+        quarantine_corrupt_security_file(path, "security-corrupt", "json", &bytes, now_ms);
         return Err(AuthError::Internal);
     }
-    let mut state: SecurityState =
-        serde_json::from_value(value.clone()).map_err(|_| AuthError::Internal)?;
+    let Ok(mut state) = serde_json::from_value::<SecurityState>(value.clone()) else {
+        quarantine_corrupt_security_file(path, "security-corrupt", "json", &bytes, now_ms);
+        return Err(AuthError::Internal);
+    };
     let (attempts, _) = LoginAttempts::hydrate_from_security_state(&value, now_ms);
     normalize_state(&mut state, now_ms);
     Ok((state, attempts))
@@ -820,6 +855,11 @@ impl SecurityAuthService {
         permissions: &[&str],
     ) -> bool {
         let office_role_id = Self::effective_office_role(user);
+        if office_role_id.eq_ignore_ascii_case("secretary")
+            || user.role.trim().eq_ignore_ascii_case("secretary")
+        {
+            return false;
+        }
         if Self::effective_is_principal(user, &office_role_id) {
             return true;
         }

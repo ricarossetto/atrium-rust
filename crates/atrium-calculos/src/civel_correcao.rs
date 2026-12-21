@@ -207,11 +207,37 @@ pub fn compute_correcao_chain(
             "Informe o índice de correção monetária.",
         ));
     }
-    parts_from_iso(input.data_inicial, "data inicial")
+    let start_parts = parts_from_iso(input.data_inicial, "data inicial")
         .map_err(|e| CorrecaoCivelError::new(e.to_string()))?;
-    parts_from_iso(input.data_final, "data final")
+    let end_parts = parts_from_iso(input.data_final, "data final")
         .map_err(|e| CorrecaoCivelError::new(e.to_string()))?;
+    let operational_years =
+        crate::limits::MIN_OPERATIONAL_YEAR..=crate::limits::MAX_OPERATIONAL_YEAR;
+    if !operational_years.contains(&start_parts.year)
+        || !operational_years.contains(&end_parts.year)
+    {
+        return Err(CorrecaoCivelError::new(format!(
+            "Datas fora da faixa operacional ({}-{}).",
+            crate::limits::MIN_OPERATIONAL_YEAR,
+            crate::limits::MAX_OPERATIONAL_YEAR
+        )));
+    }
     let is_reverse = input.data_final < input.data_inicial;
+    let (low_parts, high_parts) = if is_reverse {
+        (end_parts, start_parts)
+    } else {
+        (start_parts, end_parts)
+    };
+    let span_months = i64::from(high_parts.year - low_parts.year) * 12
+        + (i64::from(high_parts.month) - i64::from(low_parts.month));
+    if span_months < 0 || span_months as usize > crate::limits::MAX_MONTH_SPAN {
+        return Err(CorrecaoCivelError::new(format!(
+            "Intervalo entre {} e {} excede o limite de {} meses.",
+            input.data_inicial,
+            input.data_final,
+            crate::limits::MAX_MONTH_SPAN
+        )));
+    }
     let low_date = if is_reverse {
         input.data_final
     } else {

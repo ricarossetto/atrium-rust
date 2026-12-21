@@ -17,9 +17,10 @@
 
 use crate::cnj::clean_cnj;
 use crate::privacy::{
-    blocked_by_hidden_process, can_access_agenda, can_access_contact, can_access_financial_entry,
-    can_access_process, can_access_publication, can_access_task, extra_is_secret, is_private_scope,
-    mask_process_secret, mask_secret_value, owner_matches, process_for_record, process_is_secret,
+    blocked_by_hidden_process, can_access_agenda, can_access_calculation, can_access_contact,
+    can_access_financial_entry, can_access_process, can_access_publication, can_access_task,
+    can_manage_finance, extra_is_secret, is_private_scope, mask_process_secret, mask_secret_value,
+    owner_matches, private_owner_matches, process_for_record, process_is_secret,
     publication_is_secret, SEGREDO_PLACEHOLDER,
 };
 use crate::roles::{
@@ -538,6 +539,194 @@ fn date_part(value: &str) -> String {
         }
     }
     String::new()
+}
+
+fn value_is_suppressed(item: &Value) -> bool {
+    item.get("captureSuppressed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || item
+            .get("suppressed")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        || item
+            .get("deletedAt")
+            .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
+}
+
+fn workspace_allows_value(options: &SearchOptions<'_>, item: &Value) -> bool {
+    let Some(user) = options.user else {
+        return true;
+    };
+    let Some(user_ws) = user
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return true;
+    };
+    match obj_str(item, "workspaceId")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(item_ws) => item_ws.eq_ignore_ascii_case(user_ws),
+        None => true,
+    }
+}
+
+fn private_value_allows_user(options: &SearchOptions<'_>, item: &Value) -> bool {
+    let scope = obj_str(item, "scope");
+    let private_owner = obj_str(item, "privateOwnerUserId");
+    let owner = obj_str(item, "ownerUserId");
+    let created_by = obj_str(item, "createdByUserId");
+    if !scope_allows(options, scope, private_owner, owner) {
+        return false;
+    }
+    if is_private_scope(scope, private_owner, owner) {
+        match options.user {
+            Some(user) => private_owner_matches(scope, private_owner, owner, created_by, user),
+            None => false,
+        }
+    } else {
+        true
+    }
+}
+
+fn audit_links_allowed(
+    options: &SearchOptions<'_>,
+    item: &Value,
+    state: &AppState,
+    teams: &[TeamRef],
+    now_ms: i64,
+) -> bool {
+    let Some(user) = options.user else {
+        return true;
+    };
+    let proc_id = obj_str(item, "processId");
+    let proc_num = obj_str(item, "processNumber")
+        .or_else(|| obj_str(item, "process"))
+        .unwrap_or("");
+    if proc_id.is_some() || !proc_num.trim().is_empty() {
+        if let Some(process) = process_for_record(&state.processes, proc_id, proc_num) {
+            if !can_access_process(user, process, teams, now_ms) {
+                return false;
+            }
+        }
+    }
+    if let Some(contact_id) = obj_str(item, "contactId")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(contact) = state.contacts.iter().find(|c| c.id == contact_id) {
+            if !can_access_contact(user, contact, &state.processes, teams, now_ms) {
+                return false;
+            }
+        }
+    }
+    if let Some(pub_id) = obj_str(item, "publicationId")
+        .or_else(|| obj_str(item, "intimationId"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(pub_item) = state.intimations.iter().find(|p| p.id == pub_id) {
+            if !can_access_publication(user, pub_item, &state.processes, teams, now_ms) {
+                return false;
+            }
+        }
+    }
+    if let Some(task_id) = obj_str(item, "taskId")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(task) = state.tasks.iter().find(|t| t.id == task_id) {
+            if !can_access_task(user, task, &state.processes, teams, now_ms) {
+                return false;
+            }
+        }
+    }
+    if let Some(agenda_id) = obj_str(item, "agendaId")
+        .or_else(|| obj_str(item, "eventId"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(ev) = state.agenda.iter().find(|a| a.id == agenda_id) {
+            if !can_access_agenda(user, ev, &state.processes, teams, now_ms) {
+                return false;
+            }
+        }
+    }
+    if let Some(calc_id) = obj_str(item, "calculationId")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(calc) = state.calculations.iter().find(|c| c.id == calc_id) {
+            if !can_access_calculation(user, calc, &state.processes, teams, now_ms) {
+                return false;
+            }
+        }
+    }
+    if let Some(entity_id) = obj_str(item, "entityId")
+        .or_else(|| obj_str(item, "targetId"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let entity_type = obj_str(item, "entityType")
+            .or_else(|| obj_str(item, "targetType"))
+            .map(|s| s.trim().to_ascii_lowercase());
+        if matches!(entity_type.as_deref(), None | Some("process" | "processes")) {
+            if let Some(p) = state.processes.iter().find(|p| p.id == entity_id) {
+                if !can_access_process(user, p, teams, now_ms) {
+                    return false;
+                }
+            }
+        }
+        if matches!(entity_type.as_deref(), None | Some("contact" | "contacts")) {
+            if let Some(c) = state.contacts.iter().find(|c| c.id == entity_id) {
+                if !can_access_contact(user, c, &state.processes, teams, now_ms) {
+                    return false;
+                }
+            }
+        }
+        if matches!(
+            entity_type.as_deref(),
+            None | Some("publication" | "publications" | "intimation" | "intimations")
+        ) {
+            if let Some(p) = state.intimations.iter().find(|p| p.id == entity_id) {
+                if !can_access_publication(user, p, &state.processes, teams, now_ms) {
+                    return false;
+                }
+            }
+        }
+        if matches!(entity_type.as_deref(), None | Some("task" | "tasks")) {
+            if let Some(t) = state.tasks.iter().find(|t| t.id == entity_id) {
+                if !can_access_task(user, t, &state.processes, teams, now_ms) {
+                    return false;
+                }
+            }
+        }
+        if matches!(
+            entity_type.as_deref(),
+            None | Some("agenda" | "event" | "events")
+        ) {
+            if let Some(a) = state.agenda.iter().find(|a| a.id == entity_id) {
+                if !can_access_agenda(user, a, &state.processes, teams, now_ms) {
+                    return false;
+                }
+            }
+        }
+        if matches!(
+            entity_type.as_deref(),
+            None | Some("calculation" | "calculations")
+        ) {
+            if let Some(c) = state.calculations.iter().find(|c| c.id == entity_id) {
+                if !can_access_calculation(user, c, &state.processes, teams, now_ms) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 fn scope_allows(
@@ -1618,7 +1807,9 @@ pub fn build_search_entries(state: &AppState, options: &SearchOptions<'_>) -> Ve
                     }
                 }
             }
-            if allow_type(options, SearchEntityType::Financial) {
+            if allow_type(options, SearchEntityType::Financial)
+                && options.user.is_none_or(can_manage_finance)
+            {
                 if secret {
                     continue;
                 }
@@ -1749,7 +1940,9 @@ pub fn build_search_entries(state: &AppState, options: &SearchOptions<'_>) -> Ve
     }
 
     // Lançamentos financeiros do escritório.
-    if allow_type(options, SearchEntityType::Financial) {
+    if allow_type(options, SearchEntityType::Financial)
+        && options.user.is_none_or(can_manage_finance)
+    {
         for entry in &state.office_expenses {
             if let Some(user) = options.user {
                 if !can_access_financial_entry(user, entry, &state.processes, teams, now_ms) {
@@ -2023,7 +2216,11 @@ pub fn build_search_entries(state: &AppState, options: &SearchOptions<'_>) -> Ve
     // Prompts personalizados.
     if allow_type(options, SearchEntityType::Prompt) {
         for prompt in &state.custom_prompts {
-            if value_is_secret(prompt) {
+            if value_is_secret(prompt)
+                || value_is_suppressed(prompt)
+                || !workspace_allows_value(options, prompt)
+                || !private_value_allows_user(options, prompt)
+            {
                 continue;
             }
             let id = obj_text(prompt, "id");
@@ -2103,7 +2300,12 @@ pub fn build_search_entries(state: &AppState, options: &SearchOptions<'_>) -> Ve
         };
         if allowed {
             for (index, item) in state.audit.iter().enumerate() {
-                if value_is_secret(item) {
+                if value_is_secret(item)
+                    || value_is_suppressed(item)
+                    || !workspace_allows_value(options, item)
+                    || !private_value_allows_user(options, item)
+                    || !audit_links_allowed(options, item, state, teams, now_ms)
+                {
                     continue;
                 }
                 let id = obj_text(item, "id");

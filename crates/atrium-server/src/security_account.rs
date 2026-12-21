@@ -4,8 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::fs::{self, File};
-use std::io::{ErrorKind, Read};
+use std::fs;
 use std::path::Path;
 
 use atrium_security::{
@@ -16,7 +15,7 @@ use atrium_security::{
     SecurityError, Session, SessionStore, StepUpReplayCache, TrustedDevice, WorkspaceAccounts,
     MAX_SNAPSHOT_BYTES, TRUSTED_DEVICE_MAX_AGE_MS,
 };
-use atrium_storage::atomic::atomic_write_bytes;
+use atrium_storage::atomic::{atomic_write_bytes, read_bytes_limited_no_symlink};
 use atrium_storage::{format_iso8601_ms, parse_iso8601_ms};
 use serde::{Deserialize, Serialize};
 use serde_json::Map;
@@ -25,7 +24,10 @@ use crate::ports::{
     AcceptedInviteUserDto, AdminInviteDto, AdminUserDto, AuthError, MfaEnrollChallengeDto,
     MfaVerifyOutcome,
 };
-use crate::security_adapter::{SecurityState, StoredUser, TrustedDevicePersisted};
+use crate::security_adapter::{
+    quarantine_corrupt_security_file, SecurityState, StoredUser, TrustedDevicePersisted,
+    MAX_SECURITY_FILE_BYTES,
+};
 
 const REDACTED: &str = "<redigido>";
 const SESSION_THROTTLE_MESSAGE: &str = "Muitas tentativas. Aguarde antes de tentar novamente.";
@@ -742,24 +744,29 @@ pub(super) fn load_sessions_snapshot(
     state: &mut SecurityState,
     now_ms: u64,
 ) -> Result<SessionStore, AuthError> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(SessionStore::new()),
-        Err(_) => return Err(AuthError::Internal),
+    let Some(bytes) =
+        read_bytes_limited_no_symlink(path, MAX_SNAPSHOT_BYTES).map_err(|_| AuthError::Internal)?
+    else {
+        return Ok(SessionStore::new());
     };
-    let metadata = file.metadata().map_err(|_| AuthError::Internal)?;
-    if !metadata.is_file() || metadata.len() > MAX_SNAPSHOT_BYTES as u64 {
-        return Err(AuthError::Internal);
-    }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take((MAX_SNAPSHOT_BYTES as u64).saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|_| AuthError::Internal)?;
     if bytes.is_empty() || bytes.len() > MAX_SNAPSHOT_BYTES {
+        quarantine_corrupt_security_file(path, "sessions-corrupt", "enc.json", &bytes, now_ms);
         return Err(AuthError::Internal);
     }
-    let opened = open_sessions_snapshot_bytes(&bytes, key, &state.default_workspace_id, now_ms)
-        .map_err(map_security_error)?;
+    let opened =
+        match open_sessions_snapshot_bytes(&bytes, key, &state.default_workspace_id, now_ms) {
+            Ok(opened) => opened,
+            Err(error) => {
+                quarantine_corrupt_security_file(
+                    path,
+                    "sessions-corrupt",
+                    "enc.json",
+                    &bytes,
+                    now_ms,
+                );
+                return Err(map_security_error(error));
+            }
+        };
 
     // Invariante single-workspace: apenas contas ativas do `default_workspace_id`
     // podem hidratar sessões/dispositivos de `sessions.enc.json`, com normalização
@@ -835,7 +842,10 @@ pub(super) fn persist_security_and_sessions(
     security_bytes: &[u8],
     sessions_bytes: &[u8],
 ) -> Result<(), AuthError> {
-    let previous_security = fs::read(security_path).ok();
+    // Distingue explicitamente NotFound (Ok(None)) de qualquer erro de leitura/E/S
+    // antes de gravar, evitando remover um security.json pré-existente no rollback.
+    let previous_security = read_bytes_limited_no_symlink(security_path, MAX_SECURITY_FILE_BYTES)
+        .map_err(|_| AuthError::Internal)?;
     atomic_write_bytes(security_path, security_bytes).map_err(|_| AuthError::Internal)?;
     if atomic_write_bytes(sessions_path, sessions_bytes).is_err() {
         match previous_security {

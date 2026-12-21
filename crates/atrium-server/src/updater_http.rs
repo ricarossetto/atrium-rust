@@ -446,6 +446,9 @@ fn current_utc_iso() -> String {
 fn is_office_admin(auth: &dyn AuthService, session: &SessionInfo) -> bool {
     let role = session.user.role.trim().to_ascii_lowercase();
     let office_role = session.office_role_id.trim().to_ascii_lowercase();
+    if role == "secretary" || office_role == "secretary" {
+        return false;
+    }
     session.is_principal
         || matches!(
             role.as_str(),
