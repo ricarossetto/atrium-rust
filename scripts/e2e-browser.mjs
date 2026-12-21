@@ -570,6 +570,13 @@ async function main() {
         page.click('button[data-action="auth-submit"]'),
       ]);
       assert(verifyResp.ok(), `POST /api/auth/setup/verify retornou HTTP ${verifyResp.status()}`);
+      const verifyJson = await verifyResp.json();
+      const recoveryCodes = Array.isArray(verifyJson?.recoveryCodes) ? verifyJson.recoveryCodes : [];
+      for (const rc of recoveryCodes) {
+        sensitiveStrings.push(String(rc));
+      }
+      globalThis.__e2eAdminTotpSecret = manualSecret;
+      globalThis.__e2eAdminRecoveryCodes = recoveryCodes.slice();
 
       await page.waitForFunction(
         () =>
@@ -901,13 +908,37 @@ async function main() {
       );
       await page.fill("#credential-password", pfxPassword);
 
+      // Clicar em salvar credencial sem step-up prévio abre o modal #step-up-modal no escopo vault:write.
+      await page.click('button[data-action="credential-submit"]');
+      await page.waitForSelector("#step-up-modal", { state: "visible", timeout: 10000 });
+      const credStepUpScope = await page.locator("#step-up-scope").inputValue();
+      assert(
+        credStepUpScope === "vault:write",
+        `Modal step-up deveria abrir em vault:write, abriu em ${credStepUpScope}.`,
+      );
+      await page.fill("#step-up-password", adminPassword);
+      const vaultRecovery = globalThis.__e2eAdminRecoveryCodes?.shift();
+      if (vaultRecovery) {
+        await page.fill("#step-up-recovery", vaultRecovery);
+      } else {
+        const freshCode = await computeFreshTotp(globalThis.__e2eAdminTotpSecret);
+        sensitiveStrings.push(freshCode);
+        await page.fill("#step-up-code", freshCode);
+      }
+
+      const stepUpRespPromise = waitForResponseMatching(page, "POST", "/api/auth/step-up");
       const postReqPromise = page.waitForRequest(
         (req) => req.method() === "POST" && new URL(req.url()).pathname === "/api/judicial/credentials",
         { timeout: 15000 },
       );
       const postRespPromise = waitForResponseMatching(page, "POST", "/api/judicial/credentials");
-      await page.click('button[data-action="credential-submit"]');
-      const [credReq, credResp] = await Promise.all([postReqPromise, postRespPromise]);
+      await page.click("#step-up-submit");
+      const [stepUpResp, credReq, credResp] = await Promise.all([
+        stepUpRespPromise,
+        postReqPromise,
+        postRespPromise,
+      ]);
+      assert(stepUpResp.ok(), `POST /api/auth/step-up (vault:write) retornou HTTP ${stepUpResp.status()}`);
 
       const sentBody = JSON.parse(credReq.postData() || "{}");
       assert(sentBody.qrAccountIndex === 1, `Esperado qrAccountIndex=1 no POST, enviado ${sentBody.qrAccountIndex}.`);
@@ -1092,10 +1123,33 @@ async function main() {
         { timeout: 10000 },
       );
 
-      const [backupResp] = await Promise.all([
+      // Clicar em criar backup abre o modal #step-up-modal no escopo backup:create.
+      await page.click("#backup-create");
+      await page.waitForSelector("#step-up-modal", { state: "visible", timeout: 10000 });
+      const bkpStepUpScope = await page.locator("#step-up-scope").inputValue();
+      assert(
+        bkpStepUpScope === "backup:create",
+        `Modal step-up deveria abrir em backup:create, abriu em ${bkpStepUpScope}.`,
+      );
+      await page.fill("#step-up-password", adminPassword);
+      const bkpRecovery = globalThis.__e2eAdminRecoveryCodes?.shift();
+      if (bkpRecovery) {
+        await page.fill("#step-up-recovery", bkpRecovery);
+      } else {
+        const freshCode = await computeFreshTotp(globalThis.__e2eAdminTotpSecret);
+        sensitiveStrings.push(freshCode);
+        await page.fill("#step-up-code", freshCode);
+      }
+
+      const [bkpStepUpResp, backupResp] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/auth/step-up"),
         waitForResponseMatching(page, "POST", "/api/system/backups"),
-        page.click("#backup-create"),
+        page.click("#step-up-submit"),
       ]);
+      assert(
+        bkpStepUpResp.ok(),
+        `POST /api/auth/step-up (backup:create) retornou HTTP ${bkpStepUpResp.status()}`,
+      );
       assert(backupResp.ok(), `POST /api/system/backups retornou HTTP ${backupResp.status()}`);
       const backupJson = await backupResp.json();
       const backupName = backupJson?.backup?.name || backupJson?.backup?.file || backupJson?.name || backupJson?.file || "";

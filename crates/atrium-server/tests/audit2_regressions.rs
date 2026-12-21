@@ -129,14 +129,9 @@ async fn invite_and_login_user(
     if let Some(office) = office_role_id {
         payload["officeRoleId"] = json!(office);
     }
-    let invite_resp = post_json(
-        router,
-        "/api/admin/invites",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
-        &payload,
-    )
-    .await;
+    let invite_resp =
+        support::post_json_step_up(router, "/api/admin/invites", admin, "admin:users", &payload)
+            .await;
     assert_eq!(
         invite_resp.status,
         StatusCode::CREATED,

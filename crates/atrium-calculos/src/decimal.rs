@@ -454,6 +454,18 @@ pub fn percent_of(value: &Decimal, percent: &Decimal) -> Decimal {
 
 /// Potência inteira com arredondamento `half-up` em cada multiplicação.
 pub fn pow_int(base: &Decimal, exponent: i64) -> Result<Decimal, DecimalError> {
+    if exponent.unsigned_abs() > crate::limits::MAX_POW_EXPONENT as u64 {
+        return Err(DecimalError::new(format!(
+            "Expoente fora do limite seguro ({} a {}).",
+            -crate::limits::MAX_POW_EXPONENT,
+            crate::limits::MAX_POW_EXPONENT
+        )));
+    }
+    if base.raw.bits() > crate::limits::MAX_DECIMAL_BITS {
+        return Err(DecimalError::new(
+            "Base numérica excede o limite seguro de precisão.",
+        ));
+    }
     if exponent == 0 {
         return Ok(Decimal::one());
     }
@@ -466,11 +478,33 @@ pub fn pow_int(base: &Decimal, exponent: i64) -> Result<Decimal, DecimalError> {
     let mut remaining = exponent;
     while remaining > 0 {
         if remaining % 2 == 1 {
+            if result.raw.bits() > crate::limits::MAX_DECIMAL_BITS
+                || factor.raw.bits() > crate::limits::MAX_DECIMAL_BITS
+            {
+                return Err(DecimalError::new(
+                    "Resultado numérico excede o limite seguro de precisão.",
+                ));
+            }
             result = result.mul(&factor);
+            if result.raw.bits() > crate::limits::MAX_DECIMAL_BITS {
+                return Err(DecimalError::new(
+                    "Resultado numérico excede o limite seguro de precisão.",
+                ));
+            }
         }
         remaining /= 2;
         if remaining > 0 {
+            if factor.raw.bits() > crate::limits::MAX_DECIMAL_BITS {
+                return Err(DecimalError::new(
+                    "Resultado numérico excede o limite seguro de precisão.",
+                ));
+            }
             factor = factor.mul(&factor);
+            if factor.raw.bits() > crate::limits::MAX_DECIMAL_BITS {
+                return Err(DecimalError::new(
+                    "Resultado numérico excede o limite seguro de precisão.",
+                ));
+            }
         }
     }
     Ok(result)
@@ -478,10 +512,15 @@ pub fn pow_int(base: &Decimal, exponent: i64) -> Result<Decimal, DecimalError> {
 
 /// Raiz enésima por Newton, com a mesma iteração do Senda.
 pub fn nth_root(value: &Decimal, degree: i64) -> Result<Decimal, DecimalError> {
-    if degree <= 0 {
+    if degree <= 0 || degree > crate::limits::MAX_POW_EXPONENT {
         return Err(DecimalError::new(format!(
             "Grau da raiz inválido: {degree}."
         )));
+    }
+    if value.raw.bits() > crate::limits::MAX_DECIMAL_BITS {
+        return Err(DecimalError::new(
+            "Valor numérico excede o limite seguro para cálculo de raiz.",
+        ));
     }
     if value.raw.is_negative() {
         return Err(DecimalError::new(

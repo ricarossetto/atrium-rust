@@ -251,18 +251,11 @@ fn build_single_sfh_internal(
     let tr_mensal_pct = parse_opt(&input.tr_mensal_pct, "TR mensal")?;
     let prazo_anos = input.prazo_anos.unwrap_or(0);
     let ciclo_recalc_i64 = input.ciclo_recalculo_meses.unwrap_or(12).max(1);
-    let mip_pct = div(
-        &parse_opt(&input.mip_pct_mensal, "MIP")?,
-        &Decimal::from_i64(100),
-    )?;
-    let dfi_pct = div(
-        &parse_opt(&input.dfi_pct_mensal, "DFI")?,
-        &Decimal::from_i64(100),
-    )?;
-    let tca = round_money(&parse_opt(
-        &input.taxa_administracao_mensal,
-        "Taxa administrativa",
-    )?)?;
+    let mip_pct_raw = parse_opt(&input.mip_pct_mensal, "MIP")?;
+    let dfi_pct_raw = parse_opt(&input.dfi_pct_mensal, "DFI")?;
+    let mip_pct = div(&mip_pct_raw, &Decimal::from_i64(100))?;
+    let dfi_pct = div(&dfi_pct_raw, &Decimal::from_i64(100))?;
+    let tca_raw = parse_opt(&input.taxa_administracao_mensal, "Taxa administrativa")?;
     let use_half_down = input.usar_arredondamento_bancario.unwrap_or(true)
         && input.usar_truncamento_dr_calc.unwrap_or(true);
     if !valor_financiado.is_positive() || !valor_imovel.is_positive() {
@@ -280,6 +273,23 @@ fn build_single_sfh_internal(
         return Err(SfhCivelError::new(
             "As taxas de juros e TR não podem ser negativas.",
         ));
+    }
+    if mip_pct_raw.is_negative() || dfi_pct_raw.is_negative() || tca_raw.is_negative() {
+        return Err(SfhCivelError::new(
+            "MIP, DFI e taxa de administração não podem ser negativos.",
+        ));
+    }
+    let tca = round_money(&tca_raw)?;
+    let max_rate = Decimal::from_i64(crate::limits::MAX_RATE_PCT);
+    if ju_anual_pct.gt(&max_rate)
+        || tr_mensal_pct.gt(&max_rate)
+        || mip_pct_raw.gt(&max_rate)
+        || dfi_pct_raw.gt(&max_rate)
+    {
+        return Err(SfhCivelError::new(format!(
+            "As taxas informadas excedem o limite máximo permitido ({}%).",
+            crate::limits::MAX_RATE_PCT
+        )));
     }
     let ju_anual = div(&ju_anual_pct, &Decimal::from_i64(100))?;
     let ju_mensal = div(&ju_anual, &Decimal::from_i64(12))?;

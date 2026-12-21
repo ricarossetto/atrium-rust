@@ -661,7 +661,7 @@ async fn state_csrf_revisao_etag_if_match_e_metadados() {
     assert!(fetched
         .header("vary")
         .is_some_and(|value| value.to_lowercase().contains("cookie")));
-    assert_eq!(fetched.header("cache-control"), Some("no-cache, private"));
+    assert_eq!(fetched.header("cache-control"), Some("no-store, private"));
 
     let not_modified = get_with_headers(
         &env.router,

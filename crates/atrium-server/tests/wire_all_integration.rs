@@ -190,13 +190,12 @@ async fn a1_pfx_real_valida_metadados_mascarados_e_rejeita_invalidos() {
 
     // 1. PFX válido com metadados falsificados pelo cliente -> servidor ignora
     // metadados falsos e preenche automaticamente os metadados reais mascarados.
-    let ok_resp = send_json_with_session(
+    let ok_resp = support::post_json_step_up(
         &router,
-        "POST",
         "/api/judicial/credentials",
         &admin,
-        &[],
-        Some(json!({
+        "vault:write",
+        &json!({
             "label": "TJRS A1 Real",
             "portal": "tjrs",
             "oab": "123456",
@@ -208,7 +207,7 @@ async fn a1_pfx_real_valida_metadados_mascarados_e_rejeita_invalidos() {
                 "issuer": "CA Falsificada",
                 "algorithm": "FAKE-ALG"
             }
-        })),
+        }),
     )
     .await;
     assert_eq!(ok_resp.status, StatusCode::CREATED, "{}", ok_resp.text());
@@ -235,18 +234,17 @@ async fn a1_pfx_real_valida_metadados_mascarados_e_rejeita_invalidos() {
         .is_some_and(|fp| fp.contains("...")));
 
     // 2. Senha errada -> 400 sanitizado sem vazar senha nem PFX.
-    let bad_pass = send_json_with_session(
+    let bad_pass = support::post_json_step_up(
         &router,
-        "POST",
         "/api/judicial/credentials",
         &admin,
-        &[],
-        Some(json!({
+        "vault:write",
+        &json!({
             "label": "Senha Errada",
             "portal": "tjrs",
             "pfxBase64": base64_encode(&pki.client_pfx),
             "certificatePassword": SYNTHETIC_WRONG_PASSWORD,
-        })),
+        }),
     )
     .await;
     assert_eq!(bad_pass.status, StatusCode::BAD_REQUEST);
@@ -255,18 +253,17 @@ async fn a1_pfx_real_valida_metadados_mascarados_e_rejeita_invalidos() {
 
     // 3. PFX corrompido -> 400 sanitizado.
     let corrupt_bytes = b"NAO-E-UM-PFX-PKCS12-VALIDO-00001111";
-    let corrupt = send_json_with_session(
+    let corrupt = support::post_json_step_up(
         &router,
-        "POST",
         "/api/judicial/credentials",
         &admin,
-        &[],
-        Some(json!({
+        "vault:write",
+        &json!({
             "label": "Corrompido",
             "portal": "tjrs",
             "pfxBase64": base64_encode(corrupt_bytes),
             "certificatePassword": SYNTHETIC_PFX_PASSWORD,
-        })),
+        }),
     )
     .await;
     assert_eq!(corrupt.status, StatusCode::BAD_REQUEST);
@@ -279,18 +276,17 @@ async fn a1_pfx_real_valida_metadados_mascarados_e_rejeita_invalidos() {
     );
 
     // 4. PFX sem chave privada -> 400 sanitizado.
-    let nokeys = send_json_with_session(
+    let nokeys = support::post_json_step_up(
         &router,
-        "POST",
         "/api/judicial/credentials",
         &admin,
-        &[],
-        Some(json!({
+        "vault:write",
+        &json!({
             "label": "Sem Chave Privada",
             "portal": "tjrs",
             "pfxBase64": base64_encode(&pki.client_pfx_nokeys),
             "certificatePassword": SYNTHETIC_PFX_PASSWORD,
-        })),
+        }),
     )
     .await;
     assert_eq!(nokeys.status, StatusCode::BAD_REQUEST);
@@ -298,18 +294,17 @@ async fn a1_pfx_real_valida_metadados_mascarados_e_rejeita_invalidos() {
     assert_no_secrets(&nokeys.text(), "pfx sem chave", &pki.client_pfx_nokeys, &[]);
 
     // 5. Certificado expirado -> 400 sanitizado com aviso claro de expiração.
-    let expired = send_json_with_session(
+    let expired = support::post_json_step_up(
         &router,
-        "POST",
         "/api/judicial/credentials",
         &admin,
-        &[],
-        Some(json!({
+        "vault:write",
+        &json!({
             "label": "Expirado",
             "portal": "tjrs",
             "pfxBase64": base64_encode(&pki.expired_pfx),
             "certificatePassword": SYNTHETIC_PFX_PASSWORD,
-        })),
+        }),
     )
     .await;
     assert_eq!(expired.status, StatusCode::BAD_REQUEST);
@@ -550,13 +545,12 @@ async fn diagnose_tjrs_mtls_totp_ao_vivo_e_bloqueio_read_only_em_loopback() {
     let router = mk_router(format!("https://127.0.0.1:{}/eproc/login", server.port));
     let admin = setup_admin(&router).await;
 
-    let created = send_json_with_session(
+    let created = support::post_json_step_up(
         &router,
-        "POST",
         "/api/judicial/credentials",
         &admin,
-        &[],
-        Some(json!({
+        "vault:write",
+        &json!({
             "label": "TJRS mTLS Real",
             "portal": "tjrs",
             "oab": "654321",
@@ -564,7 +558,7 @@ async fn diagnose_tjrs_mtls_totp_ao_vivo_e_bloqueio_read_only_em_loopback() {
             "pfxBase64": base64_encode(&pki.client_pfx),
             "certificatePassword": SYNTHETIC_PFX_PASSWORD,
             "totpUri": SYNTHETIC_TOTP_URI,
-        })),
+        }),
     )
     .await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
@@ -1089,7 +1083,7 @@ async fn projecao_multi_principal_get_e_post_state_com_etag_e_sem_oraculo() {
     assert!(assoc_get
         .header("vary")
         .is_some_and(|v| v.to_lowercase().contains("cookie")));
-    assert_eq!(assoc_get.header("cache-control"), Some("no-cache, private"));
+    assert_eq!(assoc_get.header("cache-control"), Some("no-store, private"));
     let assoc_body = assoc_get.text();
     assert!(!assoc_body.contains("proc-priv-1"));
     assert!(!assoc_body.contains(SYNTHETIC_PRIVATE_CNJ));
@@ -1765,13 +1759,12 @@ async fn diagnose_tjrs_sso_pdpj_mtls_escopado_e_bloqueio_fora_da_allowlist() {
     ));
     let admin = setup_admin(&router).await;
 
-    let created = send_json_with_session(
+    let created = support::post_json_step_up(
         &router,
-        "POST",
         "/api/judicial/credentials",
         &admin,
-        &[],
-        Some(json!({
+        "vault:write",
+        &json!({
             "label": "TJRS SSO PDPJ",
             "portal": "tjrs",
             "oab": "654321",
@@ -1779,7 +1772,7 @@ async fn diagnose_tjrs_sso_pdpj_mtls_escopado_e_bloqueio_fora_da_allowlist() {
             "pfxBase64": base64_encode(&pki.client_pfx),
             "certificatePassword": SYNTHETIC_PFX_PASSWORD,
             "totpUri": SYNTHETIC_TOTP_URI,
-        })),
+        }),
     )
     .await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());

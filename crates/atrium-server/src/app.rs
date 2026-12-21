@@ -578,8 +578,20 @@ async fn security_headers(request: Request, next: Next) -> Response {
     if is_api {
         insert_header(headers, "X-Atrium-API-Version", API_CONTRACT_VERSION);
         insert_header(headers, "X-Atrium-API-Stability", API_STABILITY);
-        if !headers.contains_key(header::CACHE_CONTROL) {
-            insert_header(headers, "Cache-Control", "no-store, private");
+        match headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|value| value.to_str().ok())
+        {
+            None => insert_header(headers, "Cache-Control", "no-store, private"),
+            Some(existing)
+                if !existing
+                    .split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case("no-store")) =>
+            {
+                let hardened = format!("no-store, {existing}");
+                insert_header(headers, "Cache-Control", &hardened);
+            }
+            Some(_) => {}
         }
     }
     response
@@ -1033,7 +1045,7 @@ fn not_modified(etag: &str) -> Response {
     }
     headers.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("no-cache, private"),
+        HeaderValue::from_static("no-store, private"),
     );
     headers.insert(header::VARY, HeaderValue::from_static("Cookie"));
     response
@@ -1653,6 +1665,41 @@ pub(crate) fn step_up_header_required(headers: &HeaderMap) -> Result<String, Api
         .ok_or_else(|| AuthError::StepUpRequired.into())
 }
 
+pub(crate) async fn consume_step_up_async(
+    state: &AppState,
+    session_token: String,
+    step_up_token: String,
+    scope: &'static str,
+    ctx: AuthContext,
+) -> Result<(), ApiError> {
+    let auth = state.inner.auth.clone();
+    tokio::task::spawn_blocking(move || {
+        auth.consume_step_up(&session_token, &step_up_token, scope, &ctx)
+    })
+    .await
+    .map_err(|_| ApiError::internal())??;
+    Ok(())
+}
+
+fn require_admin_users_permission(
+    state: &AppState,
+    session: &SessionInfo,
+    allow_invite_only: bool,
+) -> Result<(), ApiError> {
+    let auth = state.inner.auth.as_ref();
+    let allowed = session.is_principal
+        || auth.has_permission(session, "members.manage")
+        || (allow_invite_only && auth.has_permission(session, "members.invite"));
+    if !allowed {
+        return Err(AuthError::Conflict {
+            message: atrium_security::SecurityError::RoleEscalation.to_string(),
+            code: Some("ROLE_ESCALATION"),
+        }
+        .into());
+    }
+    Ok(())
+}
+
 fn non_empty_secret(value: Option<String>) -> Option<SecretString> {
     value
         .map(|text| text.trim().to_string())
@@ -2046,12 +2093,21 @@ async fn auth_password_change(
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
     let (token, _) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
+    let step_up_token = step_up_header_required(&headers)?;
     let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
     let mut body: PasswordChangeRequest = parse_json_body(&bytes, "JSON inválido.")?;
     let input = PasswordChangeDtoInput {
         current_password: SecretString::new(std::mem::take(&mut body.current_password)),
         new_password: SecretString::new(std::mem::take(&mut body.new_password)),
     };
+    consume_step_up_async(
+        &state,
+        token.clone(),
+        step_up_token,
+        "account:password",
+        ctx.clone(),
+    )
+    .await?;
     let auth = state.inner.auth.clone();
     let outcome = tokio::task::spawn_blocking(move || auth.change_password(&token, input, &ctx))
         .await
@@ -2198,7 +2254,9 @@ async fn admin_create_invite(
     let csrf = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
-    let (token, _) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
+    let (token, session) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
+    require_admin_users_permission(&state, &session, true)?;
+    let step_up_token = step_up_header_required(&headers)?;
     let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
     let body: CreateInviteRequest = parse_json_body(&bytes, "JSON inválido.")?;
     let input = CreateInviteDtoInput {
@@ -2210,6 +2268,14 @@ async fn admin_create_invite(
         requires_approval: body.requires_approval,
         ttl_ms: body.ttl_ms,
     };
+    consume_step_up_async(
+        &state,
+        token.clone(),
+        step_up_token,
+        "admin:users",
+        ctx.clone(),
+    )
+    .await?;
     let auth = state.inner.auth.clone();
     let created = tokio::task::spawn_blocking(move || auth.create_invite(&token, input, &ctx))
         .await
@@ -2332,9 +2398,19 @@ async fn admin_change_user_status(
     let csrf = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
-    let (token, _) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
+    let (token, session) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
+    require_admin_users_permission(&state, &session, false)?;
+    let step_up_token = step_up_header_required(&headers)?;
     let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
     let body: UserStatusRequest = parse_json_body(&bytes, "JSON inválido.")?;
+    consume_step_up_async(
+        &state,
+        token.clone(),
+        step_up_token,
+        "admin:users",
+        ctx.clone(),
+    )
+    .await?;
     let auth = state.inner.auth.clone();
     let user = tokio::task::spawn_blocking(move || {
         auth.change_user_status(&token, &id, &body.status, &ctx)
@@ -2372,7 +2448,9 @@ async fn admin_change_user_role(
     let csrf = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
-    let (token, _) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
+    let (token, session) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
+    require_admin_users_permission(&state, &session, false)?;
+    let step_up_token = step_up_header_required(&headers)?;
     let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
     let body: UserRoleRequest = parse_json_body(&bytes, "JSON inválido.")?;
     let input = ChangeUserRoleDtoInput {
@@ -2381,6 +2459,14 @@ async fn admin_change_user_role(
         member_kind: body.member_kind,
         permission_overrides: body.permission_overrides,
     };
+    consume_step_up_async(
+        &state,
+        token.clone(),
+        step_up_token,
+        "admin:users",
+        ctx.clone(),
+    )
+    .await?;
     let auth = state.inner.auth.clone();
     let user = tokio::task::spawn_blocking(move || auth.change_user_role(&token, &id, input, &ctx))
         .await
@@ -2522,7 +2608,7 @@ async fn get_state(State(state): State<AppState>, request: Request) -> Result<Re
         payload,
         &[
             ("ETag", etag),
-            ("Cache-Control", "no-cache, private".to_string()),
+            ("Cache-Control", "no-store, private".to_string()),
             ("Vary", "Cookie".to_string()),
         ],
     ))
@@ -3171,15 +3257,17 @@ async fn upsert_judicial_credential(
     let csrf = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
-    let (_, session) = require_mutation_session_async(&state, ctx, csrf).await?;
+    let (token, session) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
     require_judicial_admin(&state, &session)?;
     let vault = require_vault(&state)?;
+    let step_up_token = step_up_header_required(&headers)?;
 
     let bytes = read_body_limited(request, CREDENTIALS_BODY_LIMIT)
         .await
         .map_err(|err| err.with_code("PAYLOAD_TOO_LARGE"))?;
     let http_req: UpsertCredentialHttpRequest =
         parse_zeroized_json_body(bytes, "JSON de credencial inválido.")?;
+    consume_step_up_async(&state, token, step_up_token, "vault:write", ctx).await?;
     let (mut input, qr_account_index) = http_req.into_parts();
     let workspace_id = session_workspace(&session);
     let actor = session.user.username.clone();
@@ -3273,7 +3361,7 @@ async fn delete_judicial_credential(
     let csrf = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
-    let (_, session) = require_mutation_session_async(&state, ctx, csrf).await?;
+    let (token, session) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
     require_judicial_admin(&state, &session)?;
     let vault = require_vault(&state)?;
 
@@ -3282,6 +3370,9 @@ async fn delete_judicial_credential(
     if !bytes.is_empty() || content_type_present {
         ensure_json_content_type(&headers)?;
     }
+    let step_up_token = step_up_header_required(&headers)?;
+
+    consume_step_up_async(&state, token, step_up_token, "vault:write", ctx).await?;
 
     let workspace_id = session_workspace(&session);
     let actor = session.user.username.clone();

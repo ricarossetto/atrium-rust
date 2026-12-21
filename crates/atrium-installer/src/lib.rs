@@ -24,7 +24,7 @@ pub use install::{
     INSTALL_STATE_SCHEMA_VERSION,
 };
 pub use manifest::{
-    compute_key_id, generate_release_keypair, sign_manifest, validate_release_url,
+    compute_key_id, generate_release_keypair, is_forbidden_ip, sign_manifest, validate_release_url,
     validate_sha256_hex, verify_signed_manifest, verify_signed_manifest_with_options,
     ArtifactEntry, GeneratedReleaseKeypair, ReleaseManifest, SignedReleaseManifest,
     TrustedPublicKey, VerifyOptions, EMBEDDED_RELEASE_PUBLIC_KEYS, MANIFEST_SCHEMA_VERSION,

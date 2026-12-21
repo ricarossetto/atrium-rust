@@ -752,6 +752,16 @@ pub fn validate_state(state: &Value, expected: Option<u32>) -> Result<ValidatedS
             )));
         }
     }
+    const OBJECT_RECORD_COLLECTIONS: [&str; 8] = [
+        "processes",
+        "tasks",
+        "contacts",
+        "intimations",
+        "documents",
+        "agenda",
+        "audit",
+        "sources",
+    ];
     for col in ARRAY_COLLECTIONS {
         if let Some(v) = obj.get(col) {
             let Some(arr) = v.as_array() else {
@@ -762,6 +772,12 @@ pub fn validate_state(state: &Value, expected: Option<u32>) -> Result<ValidatedS
             if arr.len() > MAX_COLLECTION_ITEMS {
                 return Err(CoreError::corrupted(format!(
                     "Coleção '{col}' excede limite de segurança."
+                )));
+            }
+            if OBJECT_RECORD_COLLECTIONS.contains(&col) && arr.iter().any(|item| !item.is_object())
+            {
+                return Err(CoreError::corrupted(format!(
+                    "Coleção '{col}' contém item inválido (esperado objeto JSON)."
                 )));
             }
         }

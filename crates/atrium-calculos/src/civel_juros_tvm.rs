@@ -122,10 +122,25 @@ pub fn convert_equivalent_rates(
             "A taxa de juros deve ser superior a -100%.",
         ));
     }
+    if rate.gt(&Decimal::from_i64(crate::limits::MAX_RATE_PCT)) {
+        return Err(JurosTvmCivelError::new(format!(
+            "A taxa de juros excede o limite máximo permitido ({}%).",
+            crate::limits::MAX_RATE_PCT
+        )));
+    }
     let spec = BASIS_SPECS
         .iter()
         .find(|item| item.basis == basis)
         .ok_or_else(|| JurosTvmCivelError::new(format!("Base temporal inválida: {basis}.")))?;
+    if capitalizacao == "composto"
+        && matches!(basis, "dia_365" | "dia_360")
+        && rate.gt(&Decimal::from_i64(crate::limits::MAX_DAILY_RATE_PCT))
+    {
+        return Err(JurosTvmCivelError::new(format!(
+            "Para base diária composta, a taxa de juros deve ser de até {}%.",
+            crate::limits::MAX_DAILY_RATE_PCT
+        )));
+    }
     let r = div(&rate, &hundred())?;
     let annual_fraction = if capitalizacao == "composto" {
         let base = add(&one(), &r);
@@ -166,18 +181,34 @@ fn eval_compound_factor(
     nper_dec: &Decimal,
 ) -> Result<Decimal, JurosTvmCivelError> {
     let n_str = fixed(nper_dec, 8)?;
-    let n_float = n_str.parse::<f64>().unwrap_or(0.0);
-    let is_integer = n_str
+    let n_float = n_str
         .parse::<f64>()
-        .map(|value| (value.fract()).abs() < 1e-12)
-        .unwrap_or(false);
-    if is_integer && n_float.abs() <= 1200.0 {
-        return pow_int(one_plus_r, n_float as i64)
+        .map_err(|_| JurosTvmCivelError::new("Prazo inválido para fator composto."))?;
+    if !n_float.is_finite() {
+        return Err(JurosTvmCivelError::new(
+            "Prazo excede o limite numérico para fator composto.",
+        ));
+    }
+    let is_integer = (n_float.fract()).abs() < 1e-12;
+    if is_integer && n_float.abs() <= crate::limits::MAX_POW_EXPONENT as f64 {
+        return pow_int(one_plus_r, n_float.round() as i64)
             .map_err(|e| JurosTvmCivelError::new(e.to_string()));
     }
     let one_plus_str = fixed(one_plus_r, 12)?;
-    let r_float = one_plus_str.parse::<f64>().unwrap_or(0.0);
+    let r_float = one_plus_str
+        .parse::<f64>()
+        .map_err(|_| JurosTvmCivelError::new("Taxa inválida para fator composto."))?;
+    if !r_float.is_finite() {
+        return Err(JurosTvmCivelError::new(
+            "Taxa excede o limite numérico para fator composto.",
+        ));
+    }
     let val = r_float.powf(n_float);
+    if !val.is_finite() {
+        return Err(JurosTvmCivelError::new(
+            "Overflow numérico ao calcular fator composto.",
+        ));
+    }
     let text = format!("{val:.12}");
     parse_dec(&text).map_err(|e| JurosTvmCivelError::new(e.to_string()))
 }
@@ -260,6 +291,22 @@ pub fn solve_tvm(input: &TvmInput) -> Result<TvmResult, JurosTvmCivelError> {
     let mut pmt = parse(input.pmt.as_deref().unwrap_or("0"), "PMT")?;
     let mut rate_pct = parse(input.rate_pct.as_deref().unwrap_or("0"), "Taxa")?;
     let mut nper = parse(input.nper.as_deref().unwrap_or("0"), "Prazo")?;
+    if solve_for != "nper" && nper.abs().gt(&Decimal::from_i64(crate::limits::MAX_NPER)) {
+        return Err(JurosTvmCivelError::new(format!(
+            "O prazo excede o limite máximo permitido de {} períodos.",
+            crate::limits::MAX_NPER
+        )));
+    }
+    if solve_for != "rate"
+        && rate_pct
+            .abs()
+            .gt(&Decimal::from_i64(crate::limits::MAX_RATE_PCT))
+    {
+        return Err(JurosTvmCivelError::new(format!(
+            "A taxa de juros excede o limite máximo permitido ({}%).",
+            crate::limits::MAX_RATE_PCT
+        )));
+    }
     let r = div(&rate_pct, &hundred())?;
 
     if capitalizacao == "simples" && pmt.is_zero() && solve_for != "pmt" {
@@ -366,9 +413,24 @@ pub fn solve_tvm(input: &TvmInput) -> Result<TvmResult, JurosTvmCivelError> {
                         "PV, FV e Taxa devem ser positivos para calcular o prazo.",
                     ));
                 }
-                let ratio = fixed(&div(&fv, &pv)?, 12)?.parse::<f64>().unwrap_or(1.0);
-                let one_plus = fixed(&add(&one(), &r), 12)?.parse::<f64>().unwrap_or(1.0);
-                let text = format!("{:.8}", ratio.ln() / one_plus.ln());
+                let ratio = fixed(&div(&fv, &pv)?, 12)?.parse::<f64>().map_err(|_| {
+                    JurosTvmCivelError::new("Overflow numérico ao calcular o prazo.")
+                })?;
+                let one_plus = fixed(&add(&one(), &r), 12)?.parse::<f64>().map_err(|_| {
+                    JurosTvmCivelError::new("Overflow numérico ao calcular o prazo.")
+                })?;
+                if !ratio.is_finite() || !one_plus.is_finite() || ratio <= 0.0 || one_plus <= 0.0 {
+                    return Err(JurosTvmCivelError::new(
+                        "Overflow numérico ao calcular o prazo.",
+                    ));
+                }
+                let solved = ratio.ln() / one_plus.ln();
+                if !solved.is_finite() {
+                    return Err(JurosTvmCivelError::new(
+                        "Overflow numérico ao calcular o prazo.",
+                    ));
+                }
+                let text = format!("{solved:.8}");
                 nper = parse_dec(&text).map_err(|e| JurosTvmCivelError::new(e.to_string()))?;
             } else if r.is_zero() {
                 nper = div(&sub(&pv, &fv), &pmt)?;
@@ -381,9 +443,24 @@ pub fn solve_tvm(input: &TvmInput) -> Result<TvmResult, JurosTvmCivelError> {
                         "Prestação insuficiente para amortizar os juros da taxa informada.",
                     ));
                 }
-                let ratio = fixed(&div(&num, &den)?, 12)?.parse::<f64>().unwrap_or(1.0);
-                let one_plus = fixed(&add(&one(), &r), 12)?.parse::<f64>().unwrap_or(1.0);
-                let text = format!("{:.8}", ratio.ln() / one_plus.ln());
+                let ratio = fixed(&div(&num, &den)?, 12)?.parse::<f64>().map_err(|_| {
+                    JurosTvmCivelError::new("Overflow numérico ao calcular o prazo.")
+                })?;
+                let one_plus = fixed(&add(&one(), &r), 12)?.parse::<f64>().map_err(|_| {
+                    JurosTvmCivelError::new("Overflow numérico ao calcular o prazo.")
+                })?;
+                if !ratio.is_finite() || !one_plus.is_finite() || ratio <= 0.0 || one_plus <= 0.0 {
+                    return Err(JurosTvmCivelError::new(
+                        "Overflow numérico ao calcular o prazo.",
+                    ));
+                }
+                let solved = ratio.ln() / one_plus.ln();
+                if !solved.is_finite() {
+                    return Err(JurosTvmCivelError::new(
+                        "Overflow numérico ao calcular o prazo.",
+                    ));
+                }
+                let text = format!("{solved:.8}");
                 nper = parse_dec(&text).map_err(|e| JurosTvmCivelError::new(e.to_string()))?;
             }
         }
@@ -394,17 +471,34 @@ pub fn solve_tvm(input: &TvmInput) -> Result<TvmResult, JurosTvmCivelError> {
                         "PV, FV e Prazo devem ser positivos para calcular a taxa.",
                     ));
                 }
-                let n_int = fixed(&nper, 4)?
+                let n_f = fixed(&nper, 8)?
                     .parse::<f64>()
-                    .map(|value| value.trunc())
-                    .unwrap_or(0.0);
+                    .map_err(|_| JurosTvmCivelError::new("Prazo inválido para cálculo da taxa."))?;
+                if !n_f.is_finite() || n_f <= 0.0 {
+                    return Err(JurosTvmCivelError::new(
+                        "Prazo inválido para cálculo da taxa.",
+                    ));
+                }
                 let ratio = div(&fv, &pv)?;
-                let root = if n_int > 0.0 && n_int.fract() == 0.0 {
-                    nth_root(&ratio, n_int as i64)?
+                let is_exact_int =
+                    (n_f.fract()).abs() < 1e-12 && n_f <= crate::limits::MAX_POW_EXPONENT as f64;
+                let root = if is_exact_int {
+                    nth_root(&ratio, n_f.round() as i64)?
                 } else {
-                    let ratio_f = fixed(&ratio, 12)?.parse::<f64>().unwrap_or(1.0);
-                    let n_f = fixed(&nper, 8)?.parse::<f64>().unwrap_or(1.0);
+                    let ratio_f = fixed(&ratio, 12)?.parse::<f64>().map_err(|_| {
+                        JurosTvmCivelError::new("Overflow numérico ao calcular a taxa.")
+                    })?;
+                    if !ratio_f.is_finite() || ratio_f <= 0.0 {
+                        return Err(JurosTvmCivelError::new(
+                            "Overflow numérico ao calcular a taxa.",
+                        ));
+                    }
                     let value = ratio_f.powf(1.0 / n_f);
+                    if !value.is_finite() {
+                        return Err(JurosTvmCivelError::new(
+                            "Overflow numérico ao calcular a taxa.",
+                        ));
+                    }
                     let text = format!("{value:.12}");
                     parse_dec(&text).map_err(|e| JurosTvmCivelError::new(e.to_string()))?
                 };

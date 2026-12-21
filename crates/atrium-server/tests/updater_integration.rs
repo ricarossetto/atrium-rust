@@ -187,11 +187,11 @@ fn build_signed_v020(
 }
 
 async fn invite_and_login_non_admin(router: &Router, admin: &Session) -> Session {
-    let invite_resp = post_json(
+    let invite_resp = support::post_json_step_up(
         router,
         "/api/admin/invites",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        admin,
+        "admin:users",
         &json!({
             "email": "colab.updater@example.test",
             "role": "collaborator",

@@ -72,14 +72,9 @@ async fn invite_and_login_user_with_office_role(
     if let Some(office) = office_role_id {
         payload["officeRoleId"] = json!(office);
     }
-    let invite_resp = post_json(
-        router,
-        "/api/admin/invites",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
-        &payload,
-    )
-    .await;
+    let invite_resp =
+        support::post_json_step_up(router, "/api/admin/invites", admin, "admin:users", &payload)
+            .await;
     assert_eq!(
         invite_resp.status,
         StatusCode::CREATED,
@@ -249,7 +244,8 @@ async fn backups_listar_criar_e_restaurar_com_step_up_de_uso_unico() {
         .expect("rev_v1")
         .to_string();
 
-    let created = post_json(
+    // Criar backup sem step-up -> 403 STEP_UP_REQUIRED.
+    let created_no_step_up = post_json(
         &router,
         "/api/system/backups",
         Some(&admin.cookie),
@@ -257,7 +253,30 @@ async fn backups_listar_criar_e_restaurar_com_step_up_de_uso_unico() {
         &json!({}),
     )
     .await;
+    assert_eq!(created_no_step_up.status, StatusCode::FORBIDDEN);
+    assert_eq!(created_no_step_up.json()["code"], "STEP_UP_REQUIRED");
+
+    let backup_create_token = issue_step_up(&router, &admin, "backup:create").await;
+    let created = support::post_json_with_step_up(
+        &router,
+        "/api/system/backups",
+        &admin,
+        &backup_create_token,
+        &json!({}),
+    )
+    .await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    // Reuso do mesmo token de step-up -> 403 (anti-replay).
+    let replay_create = support::post_json_with_step_up(
+        &router,
+        "/api/system/backups",
+        &admin,
+        &backup_create_token,
+        &json!({}),
+    )
+    .await;
+    assert_eq!(replay_create.status, StatusCode::FORBIDDEN);
+    assert_eq!(replay_create.json()["code"], "STEP_UP_REQUIRED");
     let created_json = created.json();
     assert_eq!(created_json["ok"], true);
     let backup_name = created_json["backup"]["name"]

@@ -3586,24 +3586,27 @@ fn step_up_modal(app: &App) -> String {
         None => String::new(),
     };
     let disabled = if app.step_up_busy { " disabled" } else { "" };
+    let subtitle = app
+        .step_up_modal_prompt
+        .as_deref()
+        .unwrap_or("Esta ação sensível exige uma confirmação recente da sua identidade.");
     format!(
         "<div class=\"modal-backdrop\" role=\"presentation\">\
          <section id=\"step-up-modal\" class=\"card modal-dialog\" role=\"dialog\" \
          aria-modal=\"true\" aria-labelledby=\"step-up-modal-title\">\
-         <div class=\"v2-sheet-header\"><div><h2 id=\"step-up-modal-title\">Reautenticação (Step-up)</h2>\
-         <p class=\"muted\">Confirme sua identidade via <code>POST /api/auth/step-up</code>. O \
-         <code>stepUpToken</code> retornado fica apenas em memória, é redigido em diagnósticos \
-         e é limpo após o uso ou logout.</p></div></div>{error}\
+         <div class=\"v2-sheet-header\"><div><h2 id=\"step-up-modal-title\">Confirme sua identidade</h2>\
+         <p class=\"muted\">{subtitle} A confirmação vale apenas uma vez e é limpa após o uso ou ao sair.</p>\
+         </div></div>{error}\
          <form class=\"auth-form\" data-form=\"step-up\" novalidate>\
          <div class=\"form-grid\">\
-           <div class=\"field\"><label for=\"step-up-scope\">Escopo</label>\
+           <div class=\"field\"><label for=\"step-up-scope\">Ação protegida</label>\
              <select id=\"step-up-scope\" name=\"scope\" data-change=\"step-up-scope\">\
              {scope_options}</select></div>\
            <div class=\"field\"><label for=\"step-up-password\">Senha atual (obrigatória)</label>\
              <input id=\"step-up-password\" name=\"password\" type=\"password\" value=\"\" \
              autocomplete=\"current-password\">\
-             <p class=\"field-hint\">Quando o MFA estiver ativo, informe também o código TOTP ou de recuperação.</p></div>\
-           <div class=\"field\"><label for=\"step-up-code\">Código TOTP (opcional, 6 dígitos)</label>\
+             <p class=\"field-hint\">Se a autenticação em dois fatores estiver ativa, informe também o código do autenticador ou um código de recuperação.</p></div>\
+           <div class=\"field\"><label for=\"step-up-code\">Código do autenticador (6 dígitos)</label>\
              <input id=\"step-up-code\" name=\"code\" type=\"text\" inputmode=\"numeric\" \
              value=\"\" autocomplete=\"one-time-code\"></div>\
            <div class=\"field\"><label for=\"step-up-recovery\">Código de recuperação (opcional)</label>\
@@ -3615,7 +3618,8 @@ fn step_up_modal(app: &App) -> String {
            data-action=\"close-step-up\">Cancelar</button>\
            <button type=\"submit\" id=\"step-up-submit\" class=\"button button-primary\" \
            data-action=\"step-up-submit\"{disabled}>Confirmar identidade</button>\
-         </div></form></section></div>"
+         </div></form></section></div>",
+        subtitle = escape_html(subtitle),
     )
 }
 

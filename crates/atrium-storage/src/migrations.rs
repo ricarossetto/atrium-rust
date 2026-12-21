@@ -1598,6 +1598,9 @@ pub fn apply_safe_defaults(state: &Value) -> Result<Value> {
         obj.insert("terms".to_string(), Value::Array(vec![Value::Object(term)]));
     }
 
+    if let Some(Value::Array(items)) = obj.get_mut("sources") {
+        items.retain(Value::is_object);
+    }
     let sources_empty = match obj.get("sources") {
         Some(Value::Array(items)) => items.is_empty(),
         _ => true,
@@ -1650,9 +1653,47 @@ pub fn apply_safe_defaults(state: &Value) -> Result<Value> {
             }
         }
     }
+    if !obj.get("configuration").is_some_and(Value::is_object) {
+        obj.insert("configuration".to_string(), Value::Object(Map::new()));
+    }
+    if let Some(configuration) = obj.get_mut("configuration").and_then(Value::as_object_mut) {
+        for key in [
+            "taskDefinitions",
+            "actionGroups",
+            "actionTypes",
+            "stages",
+            "goals",
+            "origins",
+            "partners",
+            "inboxSections",
+            "notificationAssignments",
+            "integrations",
+            "sourceProducts",
+            "users",
+            "monitoredTerms",
+        ] {
+            if !configuration.get(key).is_some_and(Value::is_array) {
+                configuration.insert(key.to_string(), Value::Array(Vec::new()));
+            }
+        }
+    }
     for collection in ["documents", "documentTemplates", "calculations"] {
         if !obj.get(collection).is_some_and(Value::is_array) {
             obj.insert(collection.to_string(), Value::Array(Vec::new()));
+        }
+    }
+    for collection in [
+        "processes",
+        "tasks",
+        "contacts",
+        "intimations",
+        "documents",
+        "agenda",
+        "audit",
+        "sources",
+    ] {
+        if let Some(Value::Array(items)) = obj.get_mut(collection) {
+            items.retain(Value::is_object);
         }
     }
     Ok(next)
@@ -1738,8 +1779,8 @@ pub fn run_state_migrations(
             history.push(Value::Object(entry));
         }
     }
-    validate_state(&state, Some(CURRENT_SCHEMA_VERSION)).map_err(StorageError::from_core)?;
     state = apply_safe_defaults(&state)?;
+    validate_state(&state, Some(CURRENT_SCHEMA_VERSION)).map_err(StorageError::from_core)?;
     Ok(MigrationOutcome {
         state,
         migrated: !applied.is_empty(),

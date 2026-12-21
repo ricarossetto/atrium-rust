@@ -454,6 +454,7 @@ fn end_to_end_install_reinstall_autoupdate_rollback_and_uninstall() {
         check_interval_minutes: 360,
         allow_insecure_loopback_for_tests: true,
         updater_version: Some("0.1.0".to_string()),
+        allowed_release_hosts: Vec::new(),
     };
 
     let check_v2 = check_for_update("0.1.0", platform, &updater_v2).unwrap();

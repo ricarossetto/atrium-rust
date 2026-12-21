@@ -54,6 +54,12 @@ pub enum StepUpScope {
     /// Restauração de backup criptografado.
     #[serde(rename = "backup:restore")]
     BackupRestore,
+    /// Gestão administrativa de usuários, papéis e convites do escritório.
+    #[serde(rename = "admin:users")]
+    AdminUsers,
+    /// Criação de backup/snapshot criptografado do estado do escritório.
+    #[serde(rename = "backup:create")]
+    BackupCreate,
 }
 
 impl StepUpScope {
@@ -65,6 +71,8 @@ impl StepUpScope {
             Self::AccountPassword => "account:password",
             Self::OfficeOwnership => "office:ownership",
             Self::BackupRestore => "backup:restore",
+            Self::AdminUsers => "admin:users",
+            Self::BackupCreate => "backup:create",
         }
     }
 
@@ -76,6 +84,8 @@ impl StepUpScope {
             "account:password" => Ok(Self::AccountPassword),
             "office:ownership" => Ok(Self::OfficeOwnership),
             "backup:restore" => Ok(Self::BackupRestore),
+            "admin:users" => Ok(Self::AdminUsers),
+            "backup:create" => Ok(Self::BackupCreate),
             _ => Err(SecurityError::InvalidInput(
                 "Escopo de step-up inválido.".into(),
             )),
