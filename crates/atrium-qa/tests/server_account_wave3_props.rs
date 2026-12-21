@@ -449,7 +449,7 @@ async fn fluxo_completo_conta_mfa_step_up_rotate_senha_convite_papeis_e_ownershi
         parse_mfa_rotate_response(&rotate_confirm_resp.body).expect("UI parse_mfa_rotate confirm");
     assert!(rot_confirm.ok);
     assert_eq!(rot_confirm.recovery_codes.len(), 8);
-    let active_secret = rot_challenge.manual_secret;
+    let active_secret = rot_challenge.manual_secret.clone();
 
     // 6. password/change (exige step-up account:password) -> parser real atrium-ui!
     clock.advance_ms(30_000);

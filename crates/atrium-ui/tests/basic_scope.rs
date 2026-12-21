@@ -310,6 +310,14 @@ fn sondagem_api_percorre_estados_sem_fingir_dados_do_servidor() {
     let mut app = App::default();
     app.navigate(Screen::Integracoes);
     app.api_health_recorded(true);
+    app.auth_signed_in(
+        atrium_ui::api::AuthUser {
+            username: "admin".to_string(),
+            role: "admin".to_string(),
+            ..atrium_ui::api::AuthUser::default()
+        },
+        Some("csrf-test".to_string()),
+    );
     app.api_authenticated();
     let summary = parse_state_summary(
         r#"{"revision":"12","state":{"schemaVersion":12,"processes":[{},{}],"intimations":[{}],"tasks":[],"agenda":[{}],"contacts":[{}]}}"#,
@@ -338,6 +346,14 @@ fn api_exibe_state_status_e_store_status_honestos() {
     app.navigate(Screen::Integracoes);
     app.api_health_recorded(true);
     app.api_health_details(Some("READY".to_string()), Some("ok".to_string()));
+    app.auth_signed_in(
+        atrium_ui::api::AuthUser {
+            username: "admin".to_string(),
+            role: "admin".to_string(),
+            ..atrium_ui::api::AuthUser::default()
+        },
+        Some("csrf-test".to_string()),
+    );
     app.api_state_loaded(new_install);
     let html = render_app(&app);
     assert!(html.contains("stateStatus=NEW_INSTALL (instalação nova"));
@@ -393,6 +409,14 @@ fn instalacao_nova_no_health_e_sucesso_sem_banner_de_erro() {
     app.navigate(Screen::Integracoes);
     app.api_health_recorded(health.is_operational());
     app.api_health_details(health.store_status.clone(), health.store_integrity.clone());
+    app.auth_signed_in(
+        atrium_ui::api::AuthUser {
+            username: "admin".to_string(),
+            role: "admin".to_string(),
+            ..atrium_ui::api::AuthUser::default()
+        },
+        Some("csrf-test".to_string()),
+    );
     app.api_authenticated();
     app.api_state_loaded(summary);
     assert_eq!(app.load, LoadState::ApiReady);

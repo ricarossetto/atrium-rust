@@ -114,6 +114,23 @@ thread_local! {
 const LIST_QUERY_DEBOUNCE_MS: i32 = 150;
 
 const THEME_KEY: &str = "atrium_theme";
+const AUTH_EVENT_KEY: &str = "atrium_auth_event";
+
+fn current_auth_epoch() -> u64 {
+    APP.with(|cell| cell.borrow().auth_epoch)
+}
+
+/// Sinaliza encerramento de sessão para outras abas na mesma origem via
+/// `localStorage` e remove a chave imediatamente para manter o storage limpo.
+fn emit_cross_tab_logout() {
+    let Some(win) = window() else { return };
+    let Ok(Some(storage)) = win.local_storage() else {
+        return;
+    };
+    let payload = format!("logout:{}:{}", now_ms(), current_auth_epoch());
+    let _ = storage.set_item(AUTH_EVENT_KEY, &payload);
+    let _ = storage.remove_item(AUTH_EVENT_KEY);
+}
 
 struct FocusSnapshot {
     id: String,
@@ -994,7 +1011,12 @@ fn finish_async() {
 
 /// Carrega `/api/state` e aplica as coleções reais (ou o fallback honesto).
 async fn load_state() {
-    match http_request("GET", STATE_PATH, None, None).await {
+    let epoch = current_auth_epoch();
+    let result = http_request("GET", STATE_PATH, None, None).await;
+    if current_auth_epoch() != epoch {
+        return;
+    }
+    match result {
         Ok(outcome) if (200..300).contains(&outcome.status) => match parse_state(&outcome.body) {
             Ok(loaded) => {
                 let loaded = loaded.with_etag(outcome.etag);
@@ -1011,6 +1033,7 @@ async fn load_state() {
                         "A sessão expirou. Entre novamente para acessar os dados.".to_string(),
                     ))
                 });
+                emit_cross_tab_logout();
             }
             with_app(|app| app.state_load_failed(&error));
         }
@@ -1038,6 +1061,7 @@ fn spawn_reload_state() {
 }
 
 async fn run_save_state(plan: StateSaveRequestPlan) {
+    let epoch = current_auth_epoch();
     let csrf = with_app(|app| app.csrf_token.clone());
     let Some(body) = json_body(&plan.request) else {
         with_app(|app| {
@@ -1050,15 +1074,18 @@ async fn run_save_state(plan: StateSaveRequestPlan) {
         return;
     };
     let mut announced: Option<&'static str> = None;
-    match http_request_with_headers(
+    let result = http_request_with_headers(
         "POST",
         STATE_PATH,
         Some(body),
         csrf.as_deref(),
         plan.if_match.as_deref(),
     )
-    .await
-    {
+    .await;
+    if current_auth_epoch() != epoch {
+        return;
+    }
+    match result {
         Ok(outcome) if (200..300).contains(&outcome.status) => {
             match parse_state_save_response(&outcome.body) {
                 Ok(saved) => {
@@ -1083,6 +1110,9 @@ async fn run_save_state(plan: StateSaveRequestPlan) {
                 clear_all_pending_secrets();
             }
             with_app(|app| app.state_mutation_failed(&error, expired));
+            if expired {
+                emit_cross_tab_logout();
+            }
         }
         Err(detail) => {
             with_app(|app| app.state_mutation_failed(&ApiError::Unavailable(detail), false));
@@ -1325,23 +1355,22 @@ async fn run_reset(token: String, password: String) {
 
 async fn run_logout() {
     let csrf = with_app(|app| app.csrf_token.clone());
-    match http_request(
+    let result = http_request(
         "POST",
         AUTH_LOGOUT_PATH,
         Some("{}".to_string()),
         csrf.as_deref(),
     )
-    .await
-    {
+    .await;
+    clear_all_pending_secrets();
+    match result {
         Ok(outcome) if (200..300).contains(&outcome.status) => {
-            clear_all_pending_secrets();
             with_app(|app| {
                 app.auth_signed_out(Some("Sessão encerrada.".to_string()));
                 app.api_unauthenticated("Sessão encerrada pelo usuário.");
             });
         }
         Ok(outcome) if outcome.status == 401 => {
-            clear_all_pending_secrets();
             with_app(|app| {
                 app.auth_signed_out(Some("A sessão já estava expirada.".to_string()));
                 app.api_unauthenticated("Sessão expirada.".to_string());
@@ -1349,28 +1378,46 @@ async fn run_logout() {
         }
         Ok(outcome) => {
             let error = http_error(&outcome);
-            with_app(|app| app.auth_failed(error.message()));
+            let msg = format!(
+                "Falha ao encerrar a sessão no servidor ({}); os dados locais foram limpos.",
+                error.message()
+            );
+            with_app(|app| {
+                app.auth_signed_out(None);
+                app.api_unauthenticated(msg.clone());
+                app.auth_failed(msg);
+            });
         }
-        Err(detail) => with_app(|app| {
-            app.auth_failed(format!(
-                "Não foi possível encerrar a sessão no servidor: {detail}."
-            ))
-        }),
+        Err(detail) => {
+            let msg = format!(
+                "Não foi possível encerrar a sessão no servidor ({detail}); os dados locais foram limpos."
+            );
+            with_app(|app| {
+                app.auth_signed_out(None);
+                app.api_unauthenticated(msg.clone());
+                app.auth_failed(msg);
+            });
+        }
     }
+    emit_cross_tab_logout();
     finish_async();
 }
 
 async fn run_revoke_trusted_device() {
+    let epoch = current_auth_epoch();
     let csrf = with_app(|app| app.csrf_token.clone());
     let mut announced: Option<&'static str> = None;
-    match http_request(
+    let result = http_request(
         "POST",
         AUTH_TRUSTED_DEVICE_REVOKE_PATH,
         Some("{}".to_string()),
         csrf.as_deref(),
     )
-    .await
-    {
+    .await;
+    if current_auth_epoch() != epoch {
+        return;
+    }
+    match result {
         Ok(outcome) if (200..300).contains(&outcome.status) => {
             match parse_revoke_trusted_device(&outcome.body) {
                 Ok(parsed) => {
@@ -1390,6 +1437,7 @@ async fn run_revoke_trusted_device() {
                 app.api_unauthenticated(error.message());
                 app.auth_failed(error.message());
             });
+            emit_cross_tab_logout();
         }
         Ok(outcome) => {
             let error = http_error(&outcome);
@@ -1458,20 +1506,25 @@ fn spawn_logout() {
 /// duráveis no estado do cofre.
 fn credential_http_failure(outcome: &HttpOutcome) {
     let error = http_error(outcome);
-    if matches!(&error, ApiError::Unauthorized { .. }) {
+    let expired = matches!(&error, ApiError::Unauthorized { .. });
+    if expired {
         clear_all_pending_secrets();
     }
     with_app(|app| {
-        if matches!(&error, ApiError::Unauthorized { .. }) {
+        if expired {
             app.session_expired(
                 "A sessão expirou ao acessar o cofre judicial. Entre novamente como administrador.",
             );
         }
         app.credentials_failed(&error);
     });
+    if expired {
+        emit_cross_tab_logout();
+    }
 }
 
 async fn load_credentials() {
+    let epoch = current_auth_epoch();
     let gate = with_app(|app| app.admin_gate());
     if gate != AdminGate::Allowed {
         with_app(|app| {
@@ -1482,7 +1535,11 @@ async fn load_credentials() {
     }
     with_app(|app| app.credentials_loading());
     render_preserving_focus();
-    match http_request("GET", JUDICIAL_CREDENTIALS_PATH, None, None).await {
+    let result = http_request("GET", JUDICIAL_CREDENTIALS_PATH, None, None).await;
+    if current_auth_epoch() != epoch {
+        return;
+    }
+    match result {
         Ok(outcome) if (200..300).contains(&outcome.status) => {
             match parse_credentials(&outcome.body) {
                 Ok(items) => with_app(|app| app.credentials_loaded(items)),
@@ -1512,6 +1569,7 @@ fn credential_mutation_http_failure(outcome: &HttpOutcome) {
             );
             app.credentials_failed(&error);
         });
+        emit_cross_tab_logout();
         return;
     }
     with_app(|app| app.credential_mutation_failed(&error, code.as_deref()));
@@ -1522,6 +1580,7 @@ async fn run_save_credential_body(
     csrf: Option<String>,
     mut step_up_token: String,
 ) {
+    let epoch = current_auth_epoch();
     let Some(body) = body_guard.0.take() else {
         scrub_string(&mut step_up_token);
         with_app(|app| app.credential_failed("Não foi possível preparar o envio da credencial."));
@@ -1530,7 +1589,7 @@ async fn run_save_credential_body(
         return;
     };
     let mut saved_ok = false;
-    match http_request_full(
+    let result = http_request_full(
         "POST",
         JUDICIAL_CREDENTIALS_PATH,
         Some(body),
@@ -1538,8 +1597,12 @@ async fn run_save_credential_body(
         None,
         Some(&step_up_token),
     )
-    .await
-    {
+    .await;
+    scrub_string(&mut step_up_token);
+    if current_auth_epoch() != epoch {
+        return;
+    }
+    match result {
         Ok(outcome) if (200..300).contains(&outcome.status) => {
             if outcome.body.trim().is_empty() {
                 saved_ok = true;
@@ -1571,7 +1634,6 @@ async fn run_save_credential_body(
             with_app(|app| app.credential_mutation_failed(&ApiError::Unavailable(detail), None))
         }
     }
-    scrub_string(&mut step_up_token);
     if saved_ok {
         if with_app(|app| app.is_authenticated() && app.screen == Screen::Credenciais) {
             replace_deep_link(
@@ -1595,10 +1657,11 @@ fn spawn_save_credential_body(body: ScrubOptString, csrf: Option<String>, step_u
 }
 
 async fn run_delete_credential(id: String, mut step_up_token: String) {
+    let epoch = current_auth_epoch();
     let csrf = with_app(|app| app.csrf_token.clone());
     let path = credential_delete_path(&id);
     let mut deleted_ok = false;
-    match http_request_full(
+    let result = http_request_full(
         "DELETE",
         &path,
         None,
@@ -1606,8 +1669,12 @@ async fn run_delete_credential(id: String, mut step_up_token: String) {
         None,
         Some(&step_up_token),
     )
-    .await
-    {
+    .await;
+    scrub_string(&mut step_up_token);
+    if current_auth_epoch() != epoch {
+        return;
+    }
+    match result {
         Ok(outcome) if (200..300).contains(&outcome.status) => {
             deleted_ok = true;
             with_app(|app| app.credential_deleted(&id));
@@ -1617,7 +1684,6 @@ async fn run_delete_credential(id: String, mut step_up_token: String) {
             with_app(|app| app.credential_mutation_failed(&ApiError::Unavailable(detail), None))
         }
     }
-    scrub_string(&mut step_up_token);
     finish_async();
     announce(if deleted_ok {
         "Credencial removida do cofre judicial."
@@ -1633,6 +1699,7 @@ fn spawn_delete_credential(id: String, step_up_token: String) {
 }
 
 async fn run_totp_verify(id: String, payload: TotpVerifyRequest, csrf: Option<String>) {
+    let epoch = current_auth_epoch();
     let Some(body) = json_body(&payload) else {
         with_app(|app| {
             app.credential_totp_verify_failed(&ApiError::Unavailable(
@@ -1644,7 +1711,11 @@ async fn run_totp_verify(id: String, payload: TotpVerifyRequest, csrf: Option<St
     };
     drop(payload);
     let path = credential_totp_verify_path(&id);
-    match http_request("POST", &path, Some(body), csrf.as_deref()).await {
+    let result = http_request("POST", &path, Some(body), csrf.as_deref()).await;
+    if current_auth_epoch() != epoch {
+        return;
+    }
+    match result {
         Ok(outcome) if (200..300).contains(&outcome.status) => {
             match parse_totp_verify_response(&outcome.body) {
                 Ok(result) => {
@@ -1670,6 +1741,7 @@ async fn run_totp_verify(id: String, payload: TotpVerifyRequest, csrf: Option<St
                         "A sessão expirou ao verificar TOTP. Entre novamente como administrador.",
                     )
                 });
+                emit_cross_tab_logout();
             }
             with_app(|app| app.credential_totp_verify_failed_with_code(&error, code.as_deref()));
         }
@@ -1687,6 +1759,7 @@ fn spawn_totp_verify(id: String, payload: TotpVerifyRequest, csrf: Option<String
 }
 
 async fn run_collector_diagnose(payload: DiagnoseRequest, csrf: Option<String>) {
+    let epoch = current_auth_epoch();
     let Some(body) = json_body(&payload) else {
         with_app(|app| {
             app.collector_diagnose_failed(&ApiError::Unavailable(
@@ -1697,14 +1770,17 @@ async fn run_collector_diagnose(payload: DiagnoseRequest, csrf: Option<String>) 
         return;
     };
     drop(payload);
-    match http_request(
+    let result = http_request(
         "POST",
         JUDICIAL_COLLECTORS_DIAGNOSE_PATH,
         Some(body),
         csrf.as_deref(),
     )
-    .await
-    {
+    .await;
+    if current_auth_epoch() != epoch {
+        return;
+    }
+    match result {
         Ok(outcome) if (200..300).contains(&outcome.status) => {
             match parse_collector_diagnose_response(&outcome.body) {
                 Ok(result) => with_app(|app| app.collector_diagnose_completed(result)),
@@ -1720,6 +1796,7 @@ async fn run_collector_diagnose(payload: DiagnoseRequest, csrf: Option<String>) 
                         "A sessão expirou ao executar o diagnóstico. Entre novamente.",
                     )
                 });
+                emit_cross_tab_logout();
             }
             with_app(|app| app.collector_diagnose_failed(&error));
         }
@@ -3658,6 +3735,30 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
             }
         });
         listen_window(&win, "popstate", popstate)?;
+
+        let storage = Closure::<dyn Fn(Event)>::new(move |event: Event| {
+            let key = js_sys::Reflect::get(event.as_ref(), &JsValue::from_str("key"))
+                .ok()
+                .and_then(|v| v.as_string());
+            let new_value = js_sys::Reflect::get(event.as_ref(), &JsValue::from_str("newValue"))
+                .ok()
+                .and_then(|v| v.as_string());
+            if key.as_deref() == Some(AUTH_EVENT_KEY)
+                && new_value
+                    .as_deref()
+                    .is_some_and(|val| val.starts_with("logout:"))
+            {
+                clear_all_pending_secrets();
+                with_app(|app| {
+                    app.session_expired(
+                        "Sessão encerrada em outra aba. Os dados locais foram limpos.",
+                    );
+                });
+                render_now();
+                announce("Sessão encerrada em outra aba.");
+            }
+        });
+        listen_window(&win, "storage", storage)?;
     }
 
     let keydown = Closure::<dyn Fn(Event)>::new(move |event: Event| {
@@ -3879,6 +3980,7 @@ fn handle_session_401(detail: &str) {
     with_app(|app| {
         app.session_expired(detail.to_string());
     });
+    emit_cross_tab_logout();
 }
 
 // ----- Step-up -----
@@ -3910,6 +4012,7 @@ fn submit_step_up(form: &Element) {
         app.begin_step_up();
         app.csrf_token.clone()
     });
+    let epoch = current_auth_epoch();
     render_now();
     wasm_bindgen_futures::spawn_local(async move {
         let Some(body) = json_body(&payload) else {
@@ -3923,7 +4026,11 @@ fn submit_step_up(form: &Element) {
         };
         drop(payload);
         let mut succeeded = false;
-        match http_request("POST", AUTH_STEP_UP_PATH, Some(body), csrf.as_deref()).await {
+        let result = http_request("POST", AUTH_STEP_UP_PATH, Some(body), csrf.as_deref()).await;
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_step_up_response(&outcome.body) {
                     Ok(resp) => {
@@ -3967,20 +4074,24 @@ fn submit_step_up(form: &Element) {
 // ----- MFA da conta -----
 
 fn spawn_mfa_enroll() {
+    let epoch = current_auth_epoch();
     let csrf = with_app(|app| {
         app.begin_mfa_action();
         app.csrf_token.clone()
     });
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
-        match http_request(
+        let result = http_request(
             "POST",
             AUTH_MFA_ENROLL_PATH,
             Some("{}".to_string()),
             csrf.as_deref(),
         )
-        .await
-        {
+        .await;
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_mfa_enroll_response(&outcome.body) {
                     Ok(challenge) => with_app(|app| app.mfa_enroll_started(challenge)),
@@ -4036,6 +4147,7 @@ fn submit_mfa_verify(form: &Element) {
             return;
         }
     };
+    let epoch = current_auth_epoch();
     with_app(|app| app.begin_mfa_action());
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
@@ -4050,7 +4162,11 @@ fn submit_mfa_verify(form: &Element) {
             return;
         };
         drop(payload);
-        match http_request("POST", AUTH_MFA_VERIFY_PATH, Some(body), csrf.as_deref()).await {
+        let result = http_request("POST", AUTH_MFA_VERIFY_PATH, Some(body), csrf.as_deref()).await;
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_mfa_verify_response(&outcome.body) {
                     Ok(resp) => with_app(|app| {
@@ -4074,7 +4190,8 @@ fn submit_mfa_verify(form: &Element) {
     });
 }
 
-fn spawn_mfa_rotate(payload: MfaRotateRequest, step_up_token: Option<String>) {
+fn spawn_mfa_rotate(payload: MfaRotateRequest, mut step_up_token: Option<String>) {
+    let epoch = current_auth_epoch();
     let csrf = with_app(|app| {
         app.begin_mfa_action();
         app.csrf_token.clone()
@@ -4082,6 +4199,9 @@ fn spawn_mfa_rotate(payload: MfaRotateRequest, step_up_token: Option<String>) {
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
         let Some(body) = json_body(&payload) else {
+            if let Some(mut token) = step_up_token.take() {
+                scrub_string(&mut token);
+            }
             with_app(|app| {
                 app.mfa_action_failed(
                     AUTH_MFA_ROTATE_PATH,
@@ -4092,7 +4212,7 @@ fn spawn_mfa_rotate(payload: MfaRotateRequest, step_up_token: Option<String>) {
             return;
         };
         drop(payload);
-        match http_request_full(
+        let result = http_request_full(
             "POST",
             AUTH_MFA_ROTATE_PATH,
             Some(body),
@@ -4100,8 +4220,14 @@ fn spawn_mfa_rotate(payload: MfaRotateRequest, step_up_token: Option<String>) {
             None,
             step_up_token.as_deref(),
         )
-        .await
-        {
+        .await;
+        if let Some(mut token) = step_up_token.take() {
+            scrub_string(&mut token);
+        }
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_mfa_rotate_response(&outcome.body) {
                     Ok(resp) => {
@@ -4191,6 +4317,7 @@ fn submit_mfa_disable(form: &Element) {
             return;
         }
     };
+    let epoch = current_auth_epoch();
     let csrf = with_app(|app| {
         app.begin_mfa_action();
         app.csrf_token.clone()
@@ -4208,7 +4335,11 @@ fn submit_mfa_disable(form: &Element) {
             return;
         };
         drop(payload);
-        match http_request("POST", AUTH_MFA_DISABLE_PATH, Some(body), csrf.as_deref()).await {
+        let result = http_request("POST", AUTH_MFA_DISABLE_PATH, Some(body), csrf.as_deref()).await;
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_mfa_disable_response(&outcome.body) {
                     Ok(resp) => with_app(|app| app.mfa_disabled(resp.mfa_enabled)),
@@ -4284,6 +4415,7 @@ fn spawn_password_change_body(
     csrf: Option<String>,
     mut step_up_token: String,
 ) {
+    let epoch = current_auth_epoch();
     with_app(|app| app.begin_password_change());
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
@@ -4299,7 +4431,7 @@ fn spawn_password_change_body(
             return;
         };
         let mut changed_ok = false;
-        match http_request_full(
+        let result = http_request_full(
             "POST",
             AUTH_PASSWORD_CHANGE_PATH,
             Some(body),
@@ -4307,8 +4439,12 @@ fn spawn_password_change_body(
             None,
             Some(&step_up_token),
         )
-        .await
-        {
+        .await;
+        scrub_string(&mut step_up_token);
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_password_change_response(&outcome.body) {
                     Ok(resp) => {
@@ -4345,13 +4481,18 @@ fn spawn_admin_load() {
     if !with_app(|app| app.is_admin()) {
         return;
     }
+    let epoch = current_auth_epoch();
     with_app(|app| {
         app.admin_users_loading();
         app.admin_invites_loading();
     });
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
-        match http_request("GET", ADMIN_USERS_PATH, None, None).await {
+        let users_res = http_request("GET", ADMIN_USERS_PATH, None, None).await;
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        match users_res {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_admin_users(&outcome.body) {
                     Ok(users) => with_app(|app| app.admin_users_loaded(users)),
@@ -4370,7 +4511,11 @@ fn spawn_admin_load() {
             }
             Err(detail) => with_app(|app| app.admin_users_failed(&ApiError::Unavailable(detail))),
         }
-        match http_request("GET", ADMIN_INVITES_PATH, None, None).await {
+        let invites_res = http_request("GET", ADMIN_INVITES_PATH, None, None).await;
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        match invites_res {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_admin_invites(&outcome.body) {
                     Ok(invites) => with_app(|app| app.admin_invites_loaded(invites)),
@@ -4432,6 +4577,7 @@ fn spawn_admin_invite_create(payload: CreateInviteRequest, mut step_up_token: St
         scrub_string(&mut step_up_token);
         return;
     }
+    let epoch = current_auth_epoch();
     let csrf = with_app(|app| {
         app.begin_admin_mutation();
         app.csrf_token.clone()
@@ -4451,7 +4597,7 @@ fn spawn_admin_invite_create(payload: CreateInviteRequest, mut step_up_token: St
             return;
         };
         let mut created_ok = false;
-        match http_request_full(
+        let result = http_request_full(
             "POST",
             ADMIN_INVITES_PATH,
             Some(body),
@@ -4459,8 +4605,12 @@ fn spawn_admin_invite_create(payload: CreateInviteRequest, mut step_up_token: St
             None,
             Some(&step_up_token),
         )
-        .await
-        {
+        .await;
+        scrub_string(&mut step_up_token);
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_create_invite_response(&outcome.body) {
                     Ok(resp) => {
@@ -4495,6 +4645,7 @@ fn spawn_admin_invite_revoke(id: String) {
     if !with_app(|app| app.is_admin()) {
         return;
     }
+    let epoch = current_auth_epoch();
     let csrf = with_app(|app| {
         app.begin_admin_mutation();
         app.csrf_token.clone()
@@ -4502,7 +4653,11 @@ fn spawn_admin_invite_revoke(id: String) {
     let path = admin_invite_delete_path(&id);
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
-        match http_request("DELETE", &path, None, csrf.as_deref()).await {
+        let result = http_request("DELETE", &path, None, csrf.as_deref()).await;
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_admin_invite_revoke_response(&outcome.body) {
                     Ok(resp) if resp.revoked => with_app(|app| app.invite_revoked(&id)),
@@ -4565,6 +4720,7 @@ fn spawn_admin_user_status(id: String, status: String, mut step_up_token: String
             return;
         }
     };
+    let epoch = current_auth_epoch();
     let path = admin_user_status_path(&id);
     let csrf = with_app(|app| {
         app.begin_admin_mutation();
@@ -4585,7 +4741,7 @@ fn spawn_admin_user_status(id: String, status: String, mut step_up_token: String
             return;
         };
         let mut updated_ok = false;
-        match http_request_full(
+        let result = http_request_full(
             "POST",
             &path,
             Some(body),
@@ -4593,8 +4749,12 @@ fn spawn_admin_user_status(id: String, status: String, mut step_up_token: String
             None,
             Some(&step_up_token),
         )
-        .await
-        {
+        .await;
+        scrub_string(&mut step_up_token);
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_admin_user_mutation_response(&outcome.body) {
                     Ok(resp) => {
@@ -4673,6 +4833,7 @@ fn spawn_admin_user_role(id: String, role: String, mut step_up_token: String) {
             return;
         }
     };
+    let epoch = current_auth_epoch();
     let path = admin_user_role_path(&id);
     let csrf = with_app(|app| {
         app.begin_admin_mutation();
@@ -4693,7 +4854,7 @@ fn spawn_admin_user_role(id: String, role: String, mut step_up_token: String) {
             return;
         };
         let mut updated_ok = false;
-        match http_request_full(
+        let result = http_request_full(
             "POST",
             &path,
             Some(body),
@@ -4701,8 +4862,12 @@ fn spawn_admin_user_role(id: String, role: String, mut step_up_token: String) {
             None,
             Some(&step_up_token),
         )
-        .await
-        {
+        .await;
+        scrub_string(&mut step_up_token);
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_admin_user_mutation_response(&outcome.body) {
                     Ok(resp) => {
@@ -4746,13 +4911,16 @@ fn spawn_admin_user_role(id: String, role: String, mut step_up_token: String) {
     });
 }
 
-fn spawn_ownership_transfer(target_user_id: String, step_up_token: String) {
+fn spawn_ownership_transfer(target_user_id: String, mut step_up_token: String) {
     if !with_app(|app| app.is_admin()) {
+        scrub_string(&mut step_up_token);
         return;
     }
+    let epoch = current_auth_epoch();
     let payload = match OwnershipTransferRequest::new(&target_user_id) {
         Ok(req) => req,
         Err(msg) => {
+            scrub_string(&mut step_up_token);
             with_app(|app| {
                 app.admin_mutation_failed(
                     ADMIN_OWNERSHIP_TRANSFER_PATH,
@@ -4770,6 +4938,7 @@ fn spawn_ownership_transfer(target_user_id: String, step_up_token: String) {
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
         let Some(body) = json_body(&payload) else {
+            scrub_string(&mut step_up_token);
             with_app(|app| {
                 app.admin_mutation_failed(
                     ADMIN_OWNERSHIP_TRANSFER_PATH,
@@ -4779,7 +4948,7 @@ fn spawn_ownership_transfer(target_user_id: String, step_up_token: String) {
             finish_async();
             return;
         };
-        match http_request_full(
+        let result = http_request_full(
             "POST",
             ADMIN_OWNERSHIP_TRANSFER_PATH,
             Some(body),
@@ -4787,8 +4956,12 @@ fn spawn_ownership_transfer(target_user_id: String, step_up_token: String) {
             None,
             Some(&step_up_token),
         )
-        .await
-        {
+        .await;
+        scrub_string(&mut step_up_token);
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_ownership_transfer_response(&outcome.body) {
                     Ok(resp) => {
@@ -4796,6 +4969,7 @@ fn spawn_ownership_transfer(target_user_id: String, step_up_token: String) {
                         with_app(|app| {
                             app.ownership_transferred(&resp.previous_owner_id, &resp.new_owner_id)
                         });
+                        emit_cross_tab_logout();
                     }
                     Err(err) => with_app(|app| {
                         app.admin_mutation_failed(ADMIN_OWNERSHIP_TRANSFER_PATH, &err)
@@ -4826,10 +5000,15 @@ fn fetch_system_updates() {
     if !with_app(|app| app.is_admin()) {
         return;
     }
+    let epoch = current_auth_epoch();
     with_app(|app| app.system_updates_loading());
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
-        match http_request("GET", SYSTEM_UPDATES_PATH, None, None).await {
+        let result = http_request("GET", SYSTEM_UPDATES_PATH, None, None).await;
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_system_update_status(&outcome.body) {
                     Ok(status) => with_app(|app| app.system_updates_loaded(status)),
@@ -4855,20 +5034,24 @@ fn check_system_updates() {
     if !with_app(|app| app.is_admin()) {
         return;
     }
+    let epoch = current_auth_epoch();
     let csrf = with_app(|app| {
         app.begin_system_update_mutation();
         app.csrf_token.clone()
     });
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
-        let announcement = match http_request(
+        let result = http_request(
             "POST",
             SYSTEM_UPDATES_CHECK_PATH,
             Some("{}".to_string()),
             csrf.as_deref(),
         )
-        .await
-        {
+        .await;
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        let announcement = match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_system_update_status(&outcome.body) {
                     Ok(status) => {
@@ -4909,20 +5092,24 @@ fn apply_system_update() {
     if !with_app(|app| app.is_admin()) {
         return;
     }
+    let epoch = current_auth_epoch();
     let csrf = with_app(|app| {
         app.begin_system_update_mutation();
         app.csrf_token.clone()
     });
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
-        let announcement = match http_request(
+        let result = http_request(
             "POST",
             SYSTEM_UPDATES_APPLY_PATH,
             Some("{}".to_string()),
             csrf.as_deref(),
         )
-        .await
-        {
+        .await;
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        let announcement = match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_system_update_status(&outcome.body) {
                     Ok(status) => {
@@ -4963,20 +5150,24 @@ fn rollback_system_update() {
     if !with_app(|app| app.is_admin()) {
         return;
     }
+    let epoch = current_auth_epoch();
     let csrf = with_app(|app| {
         app.begin_system_update_mutation();
         app.csrf_token.clone()
     });
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
-        let announcement = match http_request(
+        let result = http_request(
             "POST",
             SYSTEM_UPDATES_ROLLBACK_PATH,
             Some("{}".to_string()),
             csrf.as_deref(),
         )
-        .await
-        {
+        .await;
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        let announcement = match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_system_update_status(&outcome.body) {
                     Ok(status) => {
@@ -5034,16 +5225,20 @@ fn save_system_update_settings() {
             return;
         }
     };
+    let epoch = current_auth_epoch();
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
-        let announcement = match http_request(
+        let result = http_request(
             "POST",
             SYSTEM_UPDATES_SETTINGS_PATH,
             Some(payload),
             csrf.as_deref(),
         )
-        .await
-        {
+        .await;
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        let announcement = match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_system_update_status(&outcome.body) {
                     Ok(status) => {
@@ -5081,10 +5276,15 @@ fn spawn_backups_load() {
     if !with_app(|app| app.is_admin()) {
         return;
     }
+    let epoch = current_auth_epoch();
     with_app(|app| app.backups_loading());
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
-        match http_request("GET", SYSTEM_BACKUPS_PATH, None, None).await {
+        let result = http_request("GET", SYSTEM_BACKUPS_PATH, None, None).await;
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_backups_list(&outcome.body) {
                     Ok(items) => with_app(|app| app.backups_loaded(items)),
@@ -5109,6 +5309,7 @@ fn spawn_backup_create(mut step_up_token: String) {
         scrub_string(&mut step_up_token);
         return;
     }
+    let epoch = current_auth_epoch();
     let csrf = with_app(|app| {
         app.begin_backup_mutation();
         app.csrf_token.clone()
@@ -5116,7 +5317,7 @@ fn spawn_backup_create(mut step_up_token: String) {
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
         let mut created_ok = false;
-        match http_request_full(
+        let result = http_request_full(
             "POST",
             SYSTEM_BACKUPS_PATH,
             Some("{}".to_string()),
@@ -5124,8 +5325,12 @@ fn spawn_backup_create(mut step_up_token: String) {
             None,
             Some(&step_up_token),
         )
-        .await
-        {
+        .await;
+        scrub_string(&mut step_up_token);
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_backup_create_response(&outcome.body) {
                     Ok(resp) => {
@@ -5158,13 +5363,16 @@ fn spawn_backup_create(mut step_up_token: String) {
     });
 }
 
-fn spawn_backup_restore(name: String, step_up_token: String) {
+fn spawn_backup_restore(name: String, mut step_up_token: String) {
     if !with_app(|app| app.is_admin()) {
+        scrub_string(&mut step_up_token);
         return;
     }
+    let epoch = current_auth_epoch();
     let payload = match BackupRestoreRequest::new(&name) {
         Ok(req) => req,
         Err(msg) => {
+            scrub_string(&mut step_up_token);
             with_app(|app| {
                 app.backup_mutation_failed(
                     SYSTEM_BACKUPS_RESTORE_PATH,
@@ -5182,6 +5390,7 @@ fn spawn_backup_restore(name: String, step_up_token: String) {
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
         let Some(body) = json_body(&payload) else {
+            scrub_string(&mut step_up_token);
             with_app(|app| {
                 app.backup_mutation_failed(
                     SYSTEM_BACKUPS_RESTORE_PATH,
@@ -5191,7 +5400,7 @@ fn spawn_backup_restore(name: String, step_up_token: String) {
             finish_async();
             return;
         };
-        match http_request_full(
+        let result = http_request_full(
             "POST",
             SYSTEM_BACKUPS_RESTORE_PATH,
             Some(body),
@@ -5199,8 +5408,12 @@ fn spawn_backup_restore(name: String, step_up_token: String) {
             None,
             Some(&step_up_token),
         )
-        .await
-        {
+        .await;
+        scrub_string(&mut step_up_token);
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_backup_restore_response(&outcome.body) {
                     Ok(resp) => {
@@ -5353,6 +5566,7 @@ fn submit_cnis_import(form: &Element) {
             return;
         }
     };
+    let epoch = current_auth_epoch();
     let csrf = with_app(|app| {
         app.begin_cnis_import();
         app.csrf_token.clone()
@@ -5369,14 +5583,17 @@ fn submit_cnis_import(form: &Element) {
             return;
         };
         drop(req);
-        match http_request(
+        let result = http_request(
             "POST",
             CALCULATIONS_CNIS_IMPORT_PATH,
             Some(body),
             csrf.as_deref(),
         )
-        .await
-        {
+        .await;
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_cnis_import_response(&outcome.body) {
                     Ok(resp) => with_app(|app| app.cnis_import_completed(resp)),
@@ -5430,6 +5647,7 @@ fn submit_calc_run(form: &Element) {
             return;
         }
     };
+    let epoch = current_auth_epoch();
     let csrf = with_app(|app| {
         app.begin_calc_run();
         app.csrf_token.clone()
@@ -5446,7 +5664,11 @@ fn submit_calc_run(form: &Element) {
             return;
         };
         drop(req);
-        match http_request("POST", CALCULATIONS_RUN_PATH, Some(body), csrf.as_deref()).await {
+        let result = http_request("POST", CALCULATIONS_RUN_PATH, Some(body), csrf.as_deref()).await;
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_calculation_run_response(&outcome.body) {
                     Ok(resp) => with_app(|app| app.calc_run_completed(resp)),
@@ -5915,12 +6137,17 @@ fn submit_global_search(form: &Element) {
         render_preserving_focus();
         return;
     }
+    let epoch = current_auth_epoch();
     let query_owned = trimmed.to_string();
     let seq = with_app(|app| app.begin_global_search(&query_owned));
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
         let path = global_search_path(&query_owned, GLOBAL_SEARCH_LIMIT);
-        match http_request("GET", &path, None, None).await {
+        let result = http_request("GET", &path, None, None).await;
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_global_search_response(&outcome.body) {
                     Ok(resp) => with_app(|app| app.global_search_loaded(seq, resp)),
@@ -5953,10 +6180,15 @@ fn spawn_judicial_jobs_load() {
         render_preserving_focus();
         return;
     }
+    let epoch = current_auth_epoch();
     with_app(|app| app.judicial_jobs_loading());
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
-        match http_request("GET", JUDICIAL_JOBS_PATH, None, None).await {
+        let result = http_request("GET", JUDICIAL_JOBS_PATH, None, None).await;
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_judicial_jobs(&outcome.body) {
                     Ok(jobs) => with_app(|app| app.judicial_jobs_loaded(jobs)),
@@ -6018,6 +6250,7 @@ fn submit_judicial_job_create(form: &Element) {
             return;
         }
     };
+    let epoch = current_auth_epoch();
     let csrf = with_app(|app| {
         app.judicial_job_draft.portal = portal;
         app.judicial_job_draft.dry_run = dry_run;
@@ -6038,7 +6271,11 @@ fn submit_judicial_job_create(form: &Element) {
             finish_async();
             return;
         };
-        match http_request("POST", JUDICIAL_JOBS_PATH, Some(body), csrf.as_deref()).await {
+        let result = http_request("POST", JUDICIAL_JOBS_PATH, Some(body), csrf.as_deref()).await;
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_judicial_job_response(&outcome.body) {
                     Ok(job) => with_app(|app| app.judicial_job_created(job)),
@@ -6071,6 +6308,7 @@ fn spawn_judicial_job_run(id: String) {
         render_preserving_focus();
         return;
     }
+    let epoch = current_auth_epoch();
     let csrf = with_app(|app| {
         app.begin_judicial_job_run(&id);
         app.csrf_token.clone()
@@ -6078,7 +6316,11 @@ fn spawn_judicial_job_run(id: String) {
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
         let path = judicial_job_run_path(&id);
-        match http_request("POST", &path, Some("{}".to_string()), csrf.as_deref()).await {
+        let result = http_request("POST", &path, Some("{}".to_string()), csrf.as_deref()).await;
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_judicial_job_response(&outcome.body) {
                     Ok(job) => with_app(|app| app.judicial_job_ran(job)),
@@ -6111,11 +6353,16 @@ fn spawn_communications_load() {
         render_preserving_focus();
         return;
     }
+    let epoch = current_auth_epoch();
     with_app(|app| app.communications_loading());
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
         let path = communications_list_path(COMMUNICATIONS_LIMIT);
-        match http_request("GET", &path, None, None).await {
+        let result = http_request("GET", &path, None, None).await;
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_communications(&outcome.body) {
                     Ok(items) => with_app(|app| app.communications_loaded(items)),
@@ -6148,11 +6395,16 @@ fn spawn_documents_load() {
         render_preserving_focus();
         return;
     }
+    let epoch = current_auth_epoch();
     with_app(|app| app.documents_loading());
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
         let path = documents_list_path(DOCUMENTS_LIMIT);
-        match http_request("GET", &path, None, None).await {
+        let result = http_request("GET", &path, None, None).await;
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_documents(&outcome.body) {
                     Ok(items) => with_app(|app| app.documents_loaded(items)),
@@ -6318,6 +6570,7 @@ fn submit_document_upload(form: &Element) {
             return;
         }
     };
+    let epoch = current_auth_epoch();
     let csrf = with_app(|app| {
         app.document_upload_process_id = process_id;
         app.begin_document_upload();
@@ -6338,6 +6591,9 @@ fn submit_document_upload(form: &Element) {
         drop(req);
         // `http_request_full` zeroiza o buffer `body` imediatamente após `init.set_body`.
         let result = http_request("POST", DOCUMENTS_PATH, Some(body), csrf.as_deref()).await;
+        if current_auth_epoch() != epoch {
+            return;
+        }
         match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_document_saved(&outcome.body) {
@@ -6371,6 +6627,7 @@ fn spawn_document_delete(id: String) {
         render_preserving_focus();
         return;
     }
+    let epoch = current_auth_epoch();
     let csrf = with_app(|app| {
         app.document_busy = true;
         app.csrf_token.clone()
@@ -6378,7 +6635,11 @@ fn spawn_document_delete(id: String) {
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
         let path = document_delete_path(&id);
-        match http_request("DELETE", &path, None, csrf.as_deref()).await {
+        let result = http_request("DELETE", &path, None, csrf.as_deref()).await;
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_document_delete_response(&outcome.body) {
                     Ok(_) => with_app(|app| app.document_deleted(&id)),
@@ -6402,8 +6663,13 @@ fn spawn_document_delete(id: String) {
 }
 
 async fn load_workspaces() {
+    let epoch = current_auth_epoch();
     with_app(|app| app.workspaces_loading());
-    match http_request("GET", WORKSPACES_PATH, None, None).await {
+    let result = http_request("GET", WORKSPACES_PATH, None, None).await;
+    if current_auth_epoch() != epoch {
+        return;
+    }
+    match result {
         Ok(outcome) if (200..300).contains(&outcome.status) => {
             match parse_workspaces(&outcome.body) {
                 Ok(resp) => with_app(|app| app.workspaces_loaded(resp)),
@@ -6503,6 +6769,7 @@ fn trigger_calc_memorial_generate() {
             return;
         }
     };
+    let epoch = current_auth_epoch();
     let csrf = with_app(|app| {
         app.begin_calc_memorial();
         app.csrf_token.clone()
@@ -6526,7 +6793,7 @@ fn trigger_calc_memorial_generate() {
             csrf.as_deref(),
         )
         .await;
-        if !with_app(|app| app.is_authenticated()) {
+        if current_auth_epoch() != epoch || !with_app(|app| app.is_authenticated()) {
             return;
         }
         let mut announced: Option<&'static str> = None;
@@ -6770,6 +7037,7 @@ fn maybe_inspect_pasted_migration_text(event: &Event) -> bool {
 }
 
 fn spawn_inspect_qr(req: QrInspectRequest, csrf: Option<String>, seq: u64) {
+    let epoch = current_auth_epoch();
     wasm_bindgen_futures::spawn_local(async move {
         let Some(body) = json_body(&req) else {
             drop(req);
@@ -6795,7 +7063,7 @@ fn spawn_inspect_qr(req: QrInspectRequest, csrf: Option<String>, seq: u64) {
             csrf.as_deref(),
         )
         .await;
-        if with_app(|app| app.admin_gate()) != AdminGate::Allowed {
+        if current_auth_epoch() != epoch || with_app(|app| app.admin_gate()) != AdminGate::Allowed {
             return;
         }
         let mut announced: Option<String> = None;
@@ -6869,11 +7137,12 @@ fn spawn_credential_audit_load() {
         app.credential_audit_filter_credential_id = credential_id.clone();
         app.begin_credential_audit_load();
     });
+    let epoch = current_auth_epoch();
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
         let path = credentials_audit_path(CREDENTIALS_AUDIT_LIMIT, &action, &credential_id);
         let outcome = http_request("GET", &path, None, None).await;
-        if with_app(|app| app.admin_gate()) != AdminGate::Allowed {
+        if current_auth_epoch() != epoch || with_app(|app| app.admin_gate()) != AdminGate::Allowed {
             return;
         }
         match outcome {

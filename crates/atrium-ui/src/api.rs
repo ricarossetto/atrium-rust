@@ -716,6 +716,17 @@ impl SetupChallenge {
     }
 }
 
+impl Drop for SetupChallenge {
+    fn drop(&mut self) {
+        scrub_string(&mut self.setup_token);
+        scrub_string(&mut self.manual_secret);
+        scrub_string(&mut self.otpauth_url);
+        if let Some(mut qr) = self.qr_data_url.take() {
+            scrub_string(&mut qr);
+        }
+    }
+}
+
 impl std::fmt::Debug for SetupChallenge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SetupChallenge")
@@ -3705,6 +3716,17 @@ impl MfaEnrollChallenge {
                 format_timestamp_ms_utc(ms)
             )
         })
+    }
+}
+
+impl Drop for MfaEnrollChallenge {
+    fn drop(&mut self) {
+        scrub_string(&mut self.enroll_token);
+        scrub_string(&mut self.manual_secret);
+        scrub_string(&mut self.otpauth_url);
+        if let Some(mut qr) = self.qr_data_url.take() {
+            scrub_string(&mut qr);
+        }
     }
 }
 

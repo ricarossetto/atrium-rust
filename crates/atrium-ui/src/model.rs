@@ -865,6 +865,13 @@ pub struct DemoData {
     pub calculations: Vec<SavedCalculation>,
 }
 
+impl DemoData {
+    /// Retorna uma coleção completamente vazia (sem dados reais nem demo).
+    pub fn empty() -> Self {
+        Self::default()
+    }
+}
+
 /// Dados sintéticos de demonstração (nenhum registro real).
 pub fn demo_data() -> DemoData {
     DemoData {

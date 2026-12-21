@@ -1954,6 +1954,9 @@ fn contacts(app: &App) -> String {
 /// Renderiza apenas o conteúdo interno da região `#list-region` da tela ativa,
 /// permitindo atualização parcial do DOM durante busca/paginação sem recriar o `<input>`.
 pub fn render_list_region(app: &App) -> Option<String> {
+    if app.api.connected() && !app.is_authenticated() {
+        return None;
+    }
     match app.screen {
         Screen::Processos if app.processes_tab == ProcessesTab::Processes => {
             Some(processes_list_region(app))
@@ -5574,10 +5577,17 @@ pub fn render_app(app: &App) -> String {
     } else {
         mobile_nav_raw
     };
-    let main_wide = if matches!(
-        app.screen,
-        Screen::Processos | Screen::Publicacoes | Screen::Tarefas | Screen::Contatos
-    ) {
+    let auth_locked = app.api.connected() && !app.is_authenticated() && !is_booting(app);
+    let effective_screen = if auth_locked {
+        Screen::Acesso
+    } else {
+        app.screen
+    };
+    let main_wide = if !auth_locked
+        && matches!(
+            effective_screen,
+            Screen::Processos | Screen::Publicacoes | Screen::Tarefas | Screen::Contatos
+        ) {
         " app-main-wide"
     } else {
         ""
@@ -5588,8 +5598,15 @@ pub fn render_app(app: &App) -> String {
          <p class=\"muted\">Aguarde enquanto confirmamos sua sessão e carregamos os dados.</p>\
          </section>"
             .to_string()
+    } else if auth_locked {
+        access(app)
     } else {
         screen_content(app)
+    };
+    let search_panel = if auth_locked {
+        String::new()
+    } else {
+        global_search_panel(app)
     };
     format!(
         "<div class=\"atrium-app theme-{theme}\" data-theme=\"{theme_str}\" data-density=\"{density}\">\
@@ -5601,14 +5618,14 @@ pub fn render_app(app: &App) -> String {
         theme = app.theme.as_str(),
         theme_str = app.theme.as_str(),
         density = if app.density_basic { "basic" } else { "pro" },
-        screen_key = screen_key(app.screen),
+        screen_key = screen_key(effective_screen),
         sidebar = sidebar(app),
         scrim = scrim,
         shell_inert = shell_inert,
         main_inert = main_inert,
         topbar = topbar(app),
         banners = banners(app),
-        search_panel = global_search_panel(app),
+        search_panel = search_panel,
         content = content,
         mobile_nav = mobile_nav_html,
         step_up_modal = step_up_modal(app),
@@ -5903,6 +5920,14 @@ mod tests {
         );
         app.api_health_recorded(true);
         app.api_health_details(Some("READY".to_string()), Some("ok".to_string()));
+        app.auth_signed_in(
+            crate::api::AuthUser {
+                username: "admin".to_string(),
+                role: "admin".to_string(),
+                ..crate::api::AuthUser::default()
+            },
+            Some("csrf-integracoes".to_string()),
+        );
         app.api_state_loaded(crate::api::StateSummary {
             state_status: Some("READY".to_string()),
             revision: Some("9".to_string()),
@@ -5947,6 +5972,14 @@ mod tests {
         let mut app = App::default();
         app.navigate(Screen::Integracoes);
         app.api_health_recorded(true);
+        app.auth_signed_in(
+            crate::api::AuthUser {
+                username: "admin".to_string(),
+                role: "admin".to_string(),
+                ..crate::api::AuthUser::default()
+            },
+            Some("csrf-new-install".to_string()),
+        );
         app.api_state_loaded(crate::api::StateSummary {
             state_status: Some("NEW_INSTALL".to_string()),
             schema_version: Some(12),
@@ -6586,6 +6619,79 @@ mod tests {
             assert!(
                 app.filtered_contacts().is_empty(),
                 "filtered_contacts não deve casar '{q}'"
+            );
+        }
+    }
+
+    #[test]
+    fn classe7_render_app_conectado_sem_sessao_renderiza_apenas_acesso_sem_vazar_dados() {
+        let mut app = App::default();
+        app.api_health_recorded(true);
+        app.auth_checked = true;
+        app.auth_signed_in(
+            crate::api::AuthUser {
+                username: "adv.teste".to_string(),
+                display_name: "Dra. Teste".to_string(),
+                role: "admin".to_string(),
+                ..crate::api::AuthUser::default()
+            },
+            Some("csrf-teste".to_string()),
+        );
+        let loaded = crate::api::parse_state(
+            r#"{
+                "stateStatus": "READY",
+                "revision": "rev-1",
+                "schemaVersion": 12,
+                "state": {
+                    "schemaVersion": 12,
+                    "processes": [{"id": "p1", "number": "00011112220268210001", "client": "Cliente Confidencial Omega", "court": "TJRS"}],
+                    "intimations": [{"id": "i1", "title": "Publicação Confidencial Omega", "unread": true, "treatmentStatus": "untreated"}],
+                    "tasks": [{"id": "t1", "title": "Tarefa Confidencial Omega", "client": "Cliente Confidencial Omega", "status": "pendente"}],
+                    "agenda": [{"id": "a1", "date": "2026-09-01", "title": "Audiência Confidencial Omega"}],
+                    "contacts": [{"id": "c1", "name": "Contato Confidencial Omega", "email": "omega@cliente.test"}]
+                }
+            }"#,
+        )
+        .expect("estado");
+        app.api_loaded_state(loaded);
+        app.navigate(Screen::Processos);
+        let authed_html = render_app(&app);
+        assert!(authed_html.contains("Cliente Confidencial Omega"));
+
+        // Expiração 401: nenhum dado do usuário pode permanecer no DOM #app.
+        app.session_expired("Sessão expirada (401).");
+        for screen in [
+            Screen::Dashboard,
+            Screen::Processos,
+            Screen::Publicacoes,
+            Screen::Tarefas,
+            Screen::Agenda,
+            Screen::Contatos,
+            Screen::Calculos,
+        ] {
+            app.navigate(screen);
+            let html = render_app(&app);
+            assert!(
+                html.contains("data-screen=\"acesso\""),
+                "conectado sem sessão deve renderizar tela acesso mesmo após navigate({screen:?})"
+            );
+            assert!(html.contains("data-form=\"auth\""));
+            for forbidden in [
+                "Cliente Confidencial Omega",
+                "Publicação Confidencial Omega",
+                "Tarefa Confidencial Omega",
+                "Audiência Confidencial Omega",
+                "Contato Confidencial Omega",
+                "omega@cliente.test",
+            ] {
+                assert!(
+                    !html.contains(forbidden),
+                    "dado sensível '{forbidden}' vazou no HTML após session_expired em {screen:?}"
+                );
+            }
+            assert!(
+                render_list_region(&app).is_none(),
+                "render_list_region deve retornar None quando conectado e não autenticado"
             );
         }
     }

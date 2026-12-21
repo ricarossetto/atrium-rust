@@ -601,6 +601,20 @@ fn trusted_device_conflito_recarregar_tarefas_e_diagnostico_renderizam_com_segur
     assert!(conflict_html.contains("Recarregar dados"));
 
     app.navigate(Screen::Tarefas);
+    app.api_loaded_state(
+        parse_state(
+            r#"{
+                "stateStatus": "READY",
+                "revision": "rev-5",
+                "schemaVersion": 12,
+                "state": {
+                    "schemaVersion": 12,
+                    "tasks": [{"id": "t-1", "title": "Tarefa Operacional", "status": "pendente"}]
+                }
+            }"#,
+        )
+        .expect("estado tarefas"),
+    );
     let tasks_html = render_app(&app);
     assert!(tasks_html.contains("data-form=\"task-add\""));
     assert!(tasks_html.contains("data-action=\"task-toggle\""));

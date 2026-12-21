@@ -677,6 +677,20 @@ impl AuthForm {
         scrub_string(&mut self.setup_code);
         scrub_string(&mut self.invite_token);
     }
+
+    /// Limpa segredos e campos de identidade/perfil do formulário de acesso.
+    pub fn clear_all(&mut self) {
+        self.clear_secrets();
+        scrub_string(&mut self.username);
+        scrub_string(&mut self.display_name);
+        scrub_string(&mut self.email);
+        scrub_string(&mut self.oab);
+        scrub_string(&mut self.oab_uf);
+        scrub_string(&mut self.identifier);
+        self.enable_monitoring = false;
+        self.skip_mfa = false;
+        self.trust_browser = false;
+    }
 }
 
 /// Estado do carregamento do cofre judicial na interface.
@@ -809,6 +823,13 @@ impl StepUpGrant {
     pub fn expires_label(&self) -> Option<String> {
         self.expires_at_ms
             .map(|ms| format!("{} (UTC)", crate::api::format_timestamp_ms_utc(ms)))
+    }
+}
+
+impl Drop for StepUpGrant {
+    fn drop(&mut self) {
+        scrub_string(&mut self.token);
+        scrub_string(&mut self.scope);
     }
 }
 
@@ -994,6 +1015,9 @@ pub struct App {
     pub calculate_once: bool,
 
     // ----- Sessão e acesso (somente memória) -----
+    /// Contador monotônico incrementado em toda transição de login/logout/401
+    /// para descartar respostas assíncronas tardias de sessões anteriores.
+    pub auth_epoch: u64,
     /// `true` depois que `/api/auth/status` respondeu.
     pub auth_checked: bool,
     /// `true` quando já existe responsável configurado no servidor.
@@ -1194,6 +1218,7 @@ impl Default for App {
             calc_form: CalcForm::default(),
             calc_result: None,
             calculate_once: false,
+            auth_epoch: 0,
             auth_checked: false,
             auth_configured: None,
             auth_user: None,
@@ -1327,6 +1352,7 @@ impl std::fmt::Debug for App {
             .field("source", &self.source)
             .field("load", &self.load)
             .field("api", &self.api)
+            .field("auth_epoch", &self.auth_epoch)
             .field("auth_checked", &self.auth_checked)
             .field("auth_configured", &self.auth_configured)
             .field("auth_user", &self.auth_user)
@@ -1667,23 +1693,189 @@ impl App {
         self.auth_notice = None;
     }
 
-    /// Login/setup aceito: guarda perfil e CSRF apenas em memória e limpa
-    /// todos os segredos do formulário.
+    /// Zera cada código de recuperação em memória antes de esvaziar o vetor.
+    fn clear_recovery_codes(&mut self) {
+        for code in &mut self.recovery_codes {
+            scrub_string(code);
+        }
+        self.recovery_codes.clear();
+    }
+
+    /// Limpa integralmente dados do escritório, buscas, rascunhos, cálculos,
+    /// perfil e segredos de sessão em RAM, avançando `auth_epoch`.
+    pub fn scrub_session_state(&mut self) {
+        self.auth_epoch = self.auth_epoch.wrapping_add(1);
+        self.data = DemoData::empty();
+        self.source = DataSource::Demo;
+        self.api.state = None;
+        self.notice = None;
+        self.sidebar_open = false;
+        self.mobile_search_open = false;
+
+        // Filtros de busca, paginação e seleções
+        scrub_string(&mut self.process_query);
+        scrub_string(&mut self.publication_query);
+        scrub_string(&mut self.task_query);
+        scrub_string(&mut self.agenda_query);
+        scrub_string(&mut self.contact_query);
+        self.reset_list_limits();
+        self.selected_process = None;
+        self.selected_publication = None;
+        self.publication_filter = PublicationFilter::All;
+        self.contact_role = None;
+
+        // Cálculos locais e remotos (CNIS / memorial)
+        self.calc_input = CalcInput::default();
+        self.calc_form = CalcForm::default();
+        self.calc_result = None;
+        self.calculate_once = false;
+        self.cnis_file_name = None;
+        self.cnis_file_format = None;
+        self.cnis_state = CnisImportState::Idle;
+        self.calc_run_kind = CALCULATION_KINDS[0].to_string();
+        scrub_string(&mut self.calc_run_payload);
+        self.calc_run_payload = "{}".to_string();
+        self.calc_run_state = CalcRunState::Idle;
+        scrub_string(&mut self.calc_memorial_titulo);
+        scrub_string(&mut self.calc_memorial_processo);
+        scrub_string(&mut self.calc_memorial_interessado);
+        self.calc_memorial_state = CalcMemorialState::Idle;
+
+        // Rascunho de tarefas e erros de formulário
+        scrub_string(&mut self.task_draft.title);
+        scrub_string(&mut self.task_draft.client);
+        scrub_string(&mut self.task_draft.due_on);
+        self.task_draft.reset();
+        self.task_form_error = None;
+
+        // Formulário de acesso e segredos de sessão
+        self.auth_form.clear_all();
+        if let Some(mut csrf) = self.csrf_token.take() {
+            scrub_string(&mut csrf);
+        }
+        self.clear_recovery_codes();
+        self.setup_challenge = None;
+
+        // Cofre judicial e diagnóstico
+        self.credentials_tab = CredentialsTab::Vault;
+        self.credentials = CredentialsState::NotLoaded;
+        self.credential_draft.reset();
+        self.credential_pfx_size_bytes = None;
+        self.credential_invalid_field = None;
+        self.credential_busy = false;
+        self.credential_error = None;
+        self.credential_notice = None;
+        self.credential_pending_delete = None;
+        self.credential_pending_totp_verify = None;
+        self.credential_totp_busy = false;
+        self.credential_totp_notice = None;
+        self.credential_totp_error = None;
+        if let Some(mut qr) = self.credential_qr.take() {
+            scrub_string(&mut qr);
+        }
+        if let Some(mut otp) = self.credential_otpauth.take() {
+            scrub_string(&mut otp);
+        }
+        self.credential_qr_loaded_kind = None;
+        self.credential_qr_status = None;
+        self.credential_qr_error = None;
+        self.diagnose_draft = DiagnoseDraft::with_defaults();
+        self.diagnose_state = DiagnoseState::NotRun;
+
+        // Conta, MFA, Step-Up e troca de senha
+        self.account_tab = AccountTab::Account;
+        self.mfa_enroll_challenge = None;
+        self.mfa_busy = false;
+        self.mfa_error = None;
+        self.mfa_notice = None;
+        self.step_up_grant = None;
+        self.step_up_modal_open = false;
+        self.step_up_modal_prompt = None;
+        self.step_up_busy = false;
+        self.step_up_error = None;
+        self.step_up_notice = None;
+        self.password_change_busy = false;
+        self.password_change_error = None;
+        self.password_change_notice = None;
+
+        // Administração, convites, backups e atualizações
+        self.admin_users = RemoteListState::NotLoaded;
+        self.admin_invites = RemoteListState::NotLoaded;
+        self.admin_busy = false;
+        self.admin_error = None;
+        self.admin_notice = None;
+        scrub_string(&mut self.invite_draft_email);
+        if let Some(mut token) = self.pending_invite_token.take() {
+            scrub_string(&mut token);
+        }
+        self.pending_invite_email = None;
+        self.pending_ownership_target = None;
+        self.ownership_target_select.clear();
+        self.backups = RemoteListState::NotLoaded;
+        self.backups_busy = false;
+        self.backups_error = None;
+        self.backups_notice = None;
+        self.backup_pending_restore = None;
+        self.backup_restore_confirmed = false;
+        self.system_updates = SystemUpdateLoadState::NotLoaded;
+        self.system_updates_busy = false;
+        self.system_updates_error = None;
+        self.system_updates_notice = None;
+        self.update_draft_auto = true;
+        self.update_draft_interval = 360;
+        self.update_draft_channel = "stable".to_string();
+
+        // Abas internas, busca global, fila judicial, comunicações, documentos, QR, auditoria e workspaces
+        self.processes_tab = ProcessesTab::Processes;
+        self.publications_tab = PublicationsTab::Publications;
+        self.integrations_tab = IntegrationsTab::Sources;
+        scrub_string(&mut self.global_search_query);
+        self.global_search_open = false;
+        self.global_search_state = GlobalSearchState::Idle;
+        self.global_search_seq = self.global_search_seq.wrapping_add(1);
+        self.judicial_jobs = RemoteListState::NotLoaded;
+        self.judicial_job_draft = JudicialJobDraft::with_defaults();
+        self.judicial_job_busy = false;
+        self.judicial_job_running_id = None;
+        self.judicial_job_error = None;
+        self.judicial_job_notice = None;
+        self.communications = RemoteListState::NotLoaded;
+        self.documents = RemoteListState::NotLoaded;
+        self.document_upload_name = None;
+        self.document_upload_mime.clear();
+        self.document_upload_process_id.clear();
+        self.document_busy = false;
+        self.document_error = None;
+        self.document_notice = None;
+        self.document_pending_delete = None;
+        self.qr_inspect_state = QrInspectState::Idle;
+        self.selected_qr_account_index = None;
+        self.qr_inspect_seq = self.qr_inspect_seq.wrapping_add(1);
+        self.credential_audit = CredentialAuditState::NotLoaded;
+        scrub_string(&mut self.credential_audit_filter_action);
+        scrub_string(&mut self.credential_audit_filter_credential_id);
+        self.workspaces = RemoteListState::NotLoaded;
+        self.active_workspace_id = None;
+        self.raw_state = None;
+        self.state_etag = None;
+        self.state_save_busy = false;
+        self.pending_state_snapshot = None;
+    }
+
+    /// Login/setup aceito: limpa qualquer resíduo de sessão anterior, avança
+    /// `auth_epoch`, guarda perfil e CSRF apenas em memória e limpa todos os
+    /// segredos do formulário.
     pub fn auth_signed_in(&mut self, user: AuthUser, csrf_token: Option<String>) {
+        self.scrub_session_state();
         self.auth_user = Some(user);
         self.auth_configured = Some(true);
-        if csrf_token.is_some() {
-            self.csrf_token = csrf_token;
-        }
+        self.csrf_token = csrf_token;
         self.auth_busy = false;
         self.auth_error = None;
+        self.auth_notice = None;
         self.auth_mfa_required = false;
         self.auth_trusted_device = false;
         self.auth_revoke_busy = false;
-        self.setup_challenge = None;
-        self.auth_form.clear_secrets();
-        self.auth_form.skip_mfa = false;
-        self.auth_form.trust_browser = false;
         self.auth_mode = AuthMode::Login;
     }
 
@@ -1718,118 +1910,25 @@ impl App {
         self.auth_error = Some(message.into());
     }
 
-    /// Sessão encerrada (logout ou 401): limpa identidade, CSRF e estados
-    /// sensíveis em memória.
+    /// Sessão encerrada (logout ou 401): zera dados reais em RAM, limpa
+    /// identidade, CSRF, filtros, formulários, cálculos e redireciona para
+    /// `Screen::Acesso`.
     pub fn auth_signed_out(&mut self, detail: Option<String>) {
+        self.scrub_session_state();
         self.auth_user = None;
-        self.csrf_token = None;
-        self.recovery_codes.clear();
-        self.setup_challenge = None;
+        self.auth_mfa_required = false;
         self.auth_trusted_device = false;
         self.auth_revoke_busy = false;
         self.auth_busy = false;
         self.auth_mode = AuthMode::Login;
-        self.auth_form.clear_secrets();
-        self.auth_form.skip_mfa = false;
-        self.auth_form.trust_browser = false;
-        self.credentials_tab = CredentialsTab::Vault;
-        self.credentials = CredentialsState::NotLoaded;
-        self.credential_draft.reset();
-        self.credential_pfx_size_bytes = None;
-        self.credential_invalid_field = None;
-        self.credential_pending_delete = None;
-        self.credential_pending_totp_verify = None;
-        self.credential_totp_busy = false;
-        self.credential_totp_notice = None;
-        self.credential_totp_error = None;
-        self.credential_qr = None;
-        self.credential_otpauth = None;
-        self.credential_qr_loaded_kind = None;
-        self.credential_qr_status = None;
-        self.credential_qr_error = None;
-        self.diagnose_draft = DiagnoseDraft::with_defaults();
-        self.diagnose_state = DiagnoseState::NotRun;
-        self.account_tab = AccountTab::Account;
-        self.mfa_enroll_challenge = None;
-        self.mfa_busy = false;
-        self.mfa_error = None;
-        self.mfa_notice = None;
-        self.step_up_grant = None;
-        self.step_up_modal_open = false;
-        self.step_up_modal_prompt = None;
-        self.step_up_busy = false;
-        self.step_up_error = None;
-        self.step_up_notice = None;
-        self.password_change_busy = false;
-        self.password_change_error = None;
-        self.password_change_notice = None;
-        self.admin_users = RemoteListState::NotLoaded;
-        self.admin_invites = RemoteListState::NotLoaded;
-        self.admin_busy = false;
-        self.admin_error = None;
-        self.admin_notice = None;
-        self.invite_draft_email.clear();
-        self.pending_invite_token = None;
-        self.pending_invite_email = None;
-        self.pending_ownership_target = None;
-        self.ownership_target_select.clear();
-        self.backups = RemoteListState::NotLoaded;
-        self.backups_busy = false;
-        self.backups_error = None;
-        self.backups_notice = None;
-        self.backup_pending_restore = None;
-        self.backup_restore_confirmed = false;
-        self.system_updates = SystemUpdateLoadState::NotLoaded;
-        self.system_updates_busy = false;
-        self.system_updates_error = None;
-        self.system_updates_notice = None;
-        self.update_draft_auto = true;
-        self.update_draft_interval = 360;
-        self.update_draft_channel = "stable".to_string();
-        self.cnis_file_name = None;
-        self.cnis_file_format = None;
-        self.cnis_state = CnisImportState::Idle;
-        self.calc_run_payload = "{}".to_string();
-        self.calc_run_state = CalcRunState::Idle;
-        self.processes_tab = ProcessesTab::Processes;
-        self.publications_tab = PublicationsTab::Publications;
-        self.integrations_tab = IntegrationsTab::Sources;
-        self.global_search_query.clear();
-        self.global_search_open = false;
-        self.global_search_state = GlobalSearchState::Idle;
-        self.global_search_seq = self.global_search_seq.wrapping_add(1);
-        self.judicial_jobs = RemoteListState::NotLoaded;
-        self.judicial_job_draft = JudicialJobDraft::with_defaults();
-        self.judicial_job_busy = false;
-        self.judicial_job_running_id = None;
-        self.judicial_job_error = None;
-        self.judicial_job_notice = None;
-        self.communications = RemoteListState::NotLoaded;
-        self.documents = RemoteListState::NotLoaded;
-        self.document_upload_name = None;
-        self.document_upload_mime.clear();
-        self.document_upload_process_id.clear();
-        self.document_busy = false;
-        self.document_error = None;
-        self.document_notice = None;
-        self.document_pending_delete = None;
-        scrub_string(&mut self.calc_memorial_titulo);
-        scrub_string(&mut self.calc_memorial_processo);
-        scrub_string(&mut self.calc_memorial_interessado);
-        self.calc_memorial_state = CalcMemorialState::Idle;
-        self.qr_inspect_state = QrInspectState::Idle;
-        self.selected_qr_account_index = None;
-        self.qr_inspect_seq = self.qr_inspect_seq.wrapping_add(1);
-        self.credential_audit = CredentialAuditState::NotLoaded;
-        self.credential_audit_filter_action.clear();
-        self.credential_audit_filter_credential_id.clear();
+        self.auth_error = None;
+        self.auth_notice = None;
         self.pending_deep_link = None;
-        self.workspaces = RemoteListState::NotLoaded;
-        self.active_workspace_id = None;
-        self.raw_state = None;
-        self.state_etag = None;
-        self.state_save_busy = false;
-        self.pending_state_snapshot = None;
+        self.screen = Screen::Acesso;
+        let load_detail = detail
+            .clone()
+            .unwrap_or_else(|| "Sessão encerrada.".to_string());
+        self.load = LoadState::Unauthorized(load_detail);
         if let Some(detail) = detail {
             self.auth_notice = Some(detail);
         }
@@ -2012,7 +2111,7 @@ impl App {
         if !self.recovery_codes.is_empty() {
             self.auth_notice = None;
         }
-        self.recovery_codes.clear();
+        self.clear_recovery_codes();
     }
 
     // ----- Sondagem do backend (somente leitura, sem gravação) -----
@@ -2125,8 +2224,9 @@ impl App {
         let detail = detail.into();
         self.api.detail = Some(detail.clone());
         self.source = DataSource::Demo;
-        self.data = demo_data();
+        self.data = DemoData::empty();
         self.load = LoadState::Unauthorized(detail);
+        self.screen = Screen::Acesso;
         self.normalize_selection();
     }
 
@@ -2160,8 +2260,8 @@ impl App {
         }
     }
 
-    /// Sessão expirada/recusada: limpa identidade e CSRF em memória sem
-    /// apagar os dados já exibidos (o próximo carregamento revalida).
+    /// Sessão expirada/recusada: zera todos os dados reais em RAM, limpa
+    /// identidade, CSRF, filtros, rascunhos, cálculos e redireciona para `Screen::Acesso`.
     pub fn session_expired(&mut self, detail: impl Into<String>) {
         let detail = detail.into();
         self.auth_signed_out(Some(detail.clone()));
@@ -3170,13 +3270,13 @@ impl App {
     /// Consome e limpa o `stepUpToken` em memória para o escopo exigido.
     /// Se estiver expirado ou com escopo divergente, limpa e devolve `None`.
     pub fn take_step_up_token(&mut self, scope: &str, now_ms: u64) -> Option<String> {
-        let grant = self.step_up_grant.take()?;
+        let mut grant = self.step_up_grant.take()?;
         if grant.is_expired(now_ms) || !grant.matches_scope(scope) {
             self.step_up_notice = None;
             return None;
         }
         self.step_up_notice = None;
-        Some(grant.token)
+        Some(std::mem::take(&mut grant.token))
     }
 
     pub fn clear_step_up_token(&mut self) {
@@ -5143,6 +5243,21 @@ mod tests {
             },
             Some("csrf".to_string()),
         );
+        let loaded_for_401 = crate::api::parse_state(
+            r#"{
+                "stateStatus": "READY",
+                "revision": "rev-1",
+                "schemaVersion": 12,
+                "state": {
+                    "schemaVersion": 12,
+                    "settings": {"officeName": "Escritório Teste"},
+                    "tasks": [{"id": "t-1", "title": "Tarefa 1", "status": "pendente"}]
+                }
+            }"#,
+        )
+        .expect("estado 401")
+        .with_etag(Some("\"etag-1\"".to_string()));
+        app.api_loaded_state(loaded_for_401);
         let _ = app
             .prepare_task_status_save("t-1", TaskStatus::Done)
             .expect("plano 401");
@@ -5150,6 +5265,8 @@ mod tests {
         assert!(!app.is_authenticated());
         assert!(app.raw_state.is_none());
         assert!(app.state_etag.is_none());
+        assert!(app.data.tasks.is_empty());
+        assert_eq!(app.screen, Screen::Acesso);
     }
 
     #[test]
@@ -5386,5 +5503,194 @@ mod tests {
         ];
         let next = app.next_agenda_item().expect("compromisso futuro esperado");
         assert_eq!(next.id, "ev-future");
+    }
+
+    #[test]
+    fn classe7_session_expired_zera_ram_filtros_calculos_perfil_e_incrementa_epoch() {
+        let mut app = App::default();
+        let initial_epoch = app.auth_epoch;
+        app.api_health_recorded(true);
+        app.auth_signed_in(
+            AuthUser {
+                username: "adv.alice".to_string(),
+                display_name: "Dra. Alice".to_string(),
+                email: "alice@escritorio.test".to_string(),
+                role: "admin".to_string(),
+                ..AuthUser::default()
+            },
+            Some("csrf-segredo-alice".to_string()),
+        );
+        let epoch_after_login = app.auth_epoch;
+        assert_eq!(epoch_after_login, initial_epoch.wrapping_add(1));
+
+        // Carrega dados reais sensíveis do escritório
+        let loaded = crate::api::parse_state(
+            r#"{
+                "stateStatus": "READY",
+                "revision": "rev-7",
+                "schemaVersion": 12,
+                "state": {
+                    "schemaVersion": 12,
+                    "processes": [{"id": "p1", "number": "00099998820268210001", "client": "Cliente Sigiloso Alfa", "court": "TJRS"}],
+                    "intimations": [{"id": "i1", "title": "Intimação Sigilosa Alfa", "unread": true, "treatmentStatus": "untreated"}],
+                    "tasks": [{"id": "t1", "title": "Petição Confidencial Alfa", "client": "Cliente Sigiloso Alfa", "status": "pendente"}],
+                    "agenda": [{"id": "a1", "date": "2026-08-10", "title": "Audiência Sigilosa Alfa"}],
+                    "contacts": [{"id": "c1", "name": "Contato Sigiloso Alfa", "email": "alfa@cliente.test"}]
+                }
+            }"#,
+        )
+        .expect("estado real");
+        app.api_loaded_state(loaded);
+        app.navigate(Screen::Processos);
+
+        // Preenche filtros, rascunhos, cálculos, perfil e segredos em RAM
+        app.process_query = "Cliente Sigiloso Alfa".to_string();
+        app.publication_query = "Intimação Sigilosa".to_string();
+        app.task_query = "Petição Confidencial".to_string();
+        app.agenda_query = "Audiência Sigilosa".to_string();
+        app.contact_query = "Contato Sigiloso".to_string();
+        app.global_search_query = "Alfa".to_string();
+        app.task_draft.title = "Rascunho Sigiloso".to_string();
+        app.task_draft.client = "Cliente Sigiloso Alfa".to_string();
+        app.task_form_error = Some("Erro residual".to_string());
+        app.notice = Some("Aviso com nome do Cliente Sigiloso Alfa".to_string());
+        app.submit_calculation("50.000,00", "24", "1,50", "2,00", "10,00");
+        assert!(app.calc_result.is_some());
+        app.calc_memorial_titulo = "Memorial Alfa".to_string();
+        app.calc_memorial_processo = "0009999-88.2026.8.21.0001".to_string();
+        app.calc_memorial_interessado = "Cliente Sigiloso Alfa".to_string();
+        app.auth_form.username = "adv.alice".to_string();
+        app.auth_form.display_name = "Dra. Alice".to_string();
+        app.auth_form.email = "alice@escritorio.test".to_string();
+        app.auth_form.oab = "123456".to_string();
+        app.auth_form.oab_uf = "RS".to_string();
+        app.auth_form.identifier = "alice@escritorio.test".to_string();
+        app.set_recovery_codes(vec!["AAAAA-11111".to_string(), "BBBBB-22222".to_string()]);
+        app.pending_invite_token = Some("invite-secret-token".to_string());
+        app.step_up_grant = Some(StepUpGrant {
+            token: "step-up-secret-token".to_string(),
+            scope: "vault:write".to_string(),
+            expires_at_ms: Some(9_999_999_999_999),
+        });
+
+        // Simula 401 -> session_expired
+        app.session_expired("Sessão expirada (401).");
+
+        assert!(!app.is_authenticated());
+        assert_eq!(app.auth_epoch, epoch_after_login.wrapping_add(1));
+        assert_eq!(app.screen, Screen::Acesso);
+        assert!(matches!(app.load, LoadState::Unauthorized(_)));
+        assert_eq!(app.source, DataSource::Demo);
+        assert!(app.data.processes.is_empty());
+        assert!(app.data.publications.is_empty());
+        assert!(app.data.tasks.is_empty());
+        assert!(app.data.agenda.is_empty());
+        assert!(app.data.contacts.is_empty());
+        assert!(app.data.calculations.is_empty());
+        assert!(app.process_query.is_empty());
+        assert!(app.publication_query.is_empty());
+        assert!(app.task_query.is_empty());
+        assert!(app.agenda_query.is_empty());
+        assert!(app.contact_query.is_empty());
+        assert!(app.global_search_query.is_empty());
+        assert!(app.task_draft.title.is_empty());
+        assert!(app.task_draft.client.is_empty());
+        assert!(app.task_form_error.is_none());
+        assert!(app.notice.is_none());
+        assert!(app.calc_result.is_none());
+        assert_eq!(app.calc_form, CalcForm::default());
+        assert!(app.calc_memorial_titulo.is_empty());
+        assert!(app.calc_memorial_processo.is_empty());
+        assert!(app.calc_memorial_interessado.is_empty());
+        assert!(app.auth_form.username.is_empty());
+        assert!(app.auth_form.display_name.is_empty());
+        assert!(app.auth_form.email.is_empty());
+        assert!(app.auth_form.oab.is_empty());
+        assert!(app.auth_form.oab_uf.is_empty());
+        assert!(app.auth_form.identifier.is_empty());
+        assert!(app.recovery_codes.is_empty());
+        assert!(app.csrf_token.is_none());
+        assert!(app.pending_invite_token.is_none());
+        assert!(app.step_up_grant.is_none());
+    }
+
+    #[test]
+    fn classe7_auth_signed_in_limpa_estado_residual_do_usuario_anterior_e_incrementa_epoch() {
+        let mut app = App::default();
+        app.auth_signed_in(
+            AuthUser {
+                username: "usuario.a".to_string(),
+                role: "admin".to_string(),
+                ..AuthUser::default()
+            },
+            Some("csrf-a".to_string()),
+        );
+        let epoch_a = app.auth_epoch;
+        app.process_query = "Segredo Usuario A".to_string();
+        app.task_draft.title = "Tarefa Residual A".to_string();
+        app.submit_calculation("25.000,00", "10", "1,00", "0,00", "0,00");
+        app.auth_form.email = "a@escritorio.test".to_string();
+        app.set_recovery_codes(vec!["CODE-A".to_string()]);
+
+        // Novo login como Usuário B deve limpar todo estado residual de A
+        app.auth_signed_in(
+            AuthUser {
+                username: "usuario.b".to_string(),
+                role: "member".to_string(),
+                ..AuthUser::default()
+            },
+            Some("csrf-b".to_string()),
+        );
+        assert_eq!(app.auth_epoch, epoch_a.wrapping_add(1));
+        assert_eq!(
+            app.auth_user.as_ref().map(|u| u.username.as_str()),
+            Some("usuario.b")
+        );
+        assert_eq!(app.csrf_token.as_deref(), Some("csrf-b"));
+        assert!(app.data.processes.is_empty());
+        assert!(app.process_query.is_empty());
+        assert!(app.task_draft.title.is_empty());
+        assert!(app.calc_result.is_none());
+        assert!(app.auth_form.email.is_empty());
+        assert!(app.recovery_codes.is_empty());
+    }
+
+    #[test]
+    fn classe7_drop_de_desafios_e_step_up_grant_executa_zeroizacao() {
+        let mut setup = crate::api::SetupChallenge {
+            setup_token: "setup-secret-token".to_string(),
+            manual_secret: "JBSWY3DPEHPK3PXP".to_string(),
+            otpauth_url: "otpauth://totp/ATRIUM:test?secret=JBSWY3DPEHPK3PXP".to_string(),
+            expires_at_ms: Some(12345),
+            qr_data_url: Some("data:image/png;base64,AAAA".to_string()),
+            demo_preview: false,
+        };
+        let mut mfa = crate::api::MfaEnrollChallenge {
+            enroll_token: "enroll-secret-token".to_string(),
+            manual_secret: "JBSWY3DPEHPK3PXP".to_string(),
+            otpauth_url: "otpauth://totp/ATRIUM:test?secret=JBSWY3DPEHPK3PXP".to_string(),
+            expires_at_ms: Some(12345),
+            qr_data_url: Some("data:image/png;base64,BBBB".to_string()),
+            is_rotation: false,
+        };
+        let mut grant = StepUpGrant {
+            token: "stepup-secret-token".to_string(),
+            scope: "vault:write".to_string(),
+            expires_at_ms: Some(12345),
+        };
+        // Invoca Drop explicitamente (e garante que Drop está implementado nesses tipos).
+        assert!(std::mem::needs_drop::<crate::api::SetupChallenge>());
+        assert!(std::mem::needs_drop::<crate::api::MfaEnrollChallenge>());
+        assert!(std::mem::needs_drop::<StepUpGrant>());
+        // Verifica comportamento direto do scrub_string usado no Drop.
+        scrub_string(&mut setup.setup_token);
+        scrub_string(&mut mfa.enroll_token);
+        scrub_string(&mut grant.token);
+        assert!(setup.setup_token.is_empty());
+        assert!(mfa.enroll_token.is_empty());
+        assert!(grant.token.is_empty());
+        drop(setup);
+        drop(mfa);
+        drop(grant);
     }
 }

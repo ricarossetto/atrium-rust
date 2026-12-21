@@ -1205,18 +1205,73 @@ async function main() {
       };
     });
 
-    // 7. Logout + Higiene pós-sessão
+    // 7. Logout + Scrub completo de RAM/DOM + Sincronização cross-tab (Classe 7)
     await step("logout_and_post_session_hygiene", async () => {
-      const [logoutResp] = await Promise.all([
-        waitForResponseMatching(page, "POST", "/api/auth/logout"),
-        page.click("#logout"),
-      ]);
-      assert(logoutResp.ok(), `POST /api/auth/logout retornou HTTP ${logoutResp.status()}`);
+      const sensitiveTaskTitle = "Peticao Confidencial Classe7 E2E";
+      const sensitiveClientName = "Cliente Sigiloso Classe7 E2E";
 
-      await page.waitForSelector('form[data-form="auth"][data-mode="login"]', { timeout: 10000 });
-      assert((await page.locator("#calc-memorial-result").count()) === 0, "Memorial permaneceu no DOM após logout.");
-      assert((await page.locator("#credential-audit-panel").count()) === 0, "Trilha de auditoria permaneceu no DOM após logout.");
-      assert((await page.locator("#credential-qr-inspect-result").count()) === 0, "Resultado de inspeção QR permaneceu no DOM após logout.");
+      // Cria uma tarefa real persistida via POST /api/state para provar scrub completo do DOM.
+      await page.click("#nav-tarefas");
+      await page.waitForSelector(".task-add-summary", { timeout: 10000 });
+      await page.click(".task-add-summary");
+      await page.waitForSelector("#task-new-title", { state: "visible", timeout: 10000 });
+      await page.fill("#task-new-title", sensitiveTaskTitle);
+      await page.fill("#task-new-client", sensitiveClientName);
+      const [saveStateResp] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/state"),
+        page.click("#task-add-submit"),
+      ]);
+      assert(saveStateResp.ok(), `POST /api/state (tarefa Classe 7) retornou HTTP ${saveStateResp.status()}`);
+      await page.waitForFunction(
+        (title) => (document.querySelector("#app")?.innerHTML || "").includes(title),
+        sensitiveTaskTitle,
+        { timeout: 10000 },
+      );
+      await page.fill("#task-query", "Classe7");
+
+      // Abre segunda aba real no mesmo contexto para validar sincronização cross-tab de logout.
+      const secondTab = await context.newPage();
+      try {
+        await secondTab.goto(`${args.baseUrl}/?screen=tarefas`, { waitUntil: "domcontentloaded" });
+        await secondTab.waitForFunction(
+          (title) => (document.querySelector("#app")?.innerHTML || "").includes(title),
+          sensitiveTaskTitle,
+          { timeout: 15000 },
+        );
+
+        // Dispara logout real na aba 1.
+        const [logoutResp] = await Promise.all([
+          waitForResponseMatching(page, "POST", "/api/auth/logout"),
+          page.click("#logout"),
+        ]);
+        assert(logoutResp.ok(), `POST /api/auth/logout retornou HTTP ${logoutResp.status()}`);
+
+        // Aba 1: volta à tela de login sem nenhum resíduo no DOM #app.
+        await page.waitForSelector('form[data-form="auth"][data-mode="login"]', { timeout: 10000 });
+        assert((await page.locator("#calc-memorial-result").count()) === 0, "Memorial permaneceu no DOM após logout.");
+        assert((await page.locator("#credential-audit-panel").count()) === 0, "Trilha de auditoria permaneceu no DOM após logout.");
+        assert((await page.locator("#credential-qr-inspect-result").count()) === 0, "Resultado de inspeção QR permaneceu no DOM após logout.");
+
+        const tab1AppHtml = await page.evaluate(() => document.querySelector("#app")?.innerHTML || "");
+        assert(!tab1AppHtml.includes(sensitiveTaskTitle), "Título de tarefa permaneceu no DOM #app da aba 1 após logout.");
+        assert(!tab1AppHtml.includes(sensitiveClientName), "Nome de cliente permaneceu no DOM #app da aba 1 após logout.");
+        assert(
+          tab1AppHtml.includes('data-screen="acesso"'),
+          "Aba 1 não exibiu exclusivamente data-screen=\"acesso\" após logout.",
+        );
+
+        // Aba 2: evento storage (atrium_auth_event) limpa automaticamente RAM e DOM #app.
+        await secondTab.waitForSelector('form[data-form="auth"][data-mode="login"]', { timeout: 10000 });
+        const tab2AppHtml = await secondTab.evaluate(() => document.querySelector("#app")?.innerHTML || "");
+        assert(!tab2AppHtml.includes(sensitiveTaskTitle), "Título de tarefa permaneceu no DOM #app da aba 2 após logout cross-tab.");
+        assert(!tab2AppHtml.includes(sensitiveClientName), "Nome de cliente permaneceu no DOM #app da aba 2 após logout cross-tab.");
+        assert(
+          tab2AppHtml.includes('data-screen="acesso"'),
+          "Aba 2 não exibiu exclusivamente data-screen=\"acesso\" após logout cross-tab.",
+        );
+      } finally {
+        await secondTab.close().catch(() => {});
+      }
 
       const postStorage = await checkStorageHygiene(page);
       if (!postStorage.ok) {
@@ -1236,6 +1291,8 @@ async function main() {
         memorialCleared: true,
         auditCleared: true,
         qrCleared: true,
+        taskDataScrubbedFromDom: true,
+        crossTabLogoutScrubbed: true,
         localStorageClean: postStorage.ok,
       };
     });
