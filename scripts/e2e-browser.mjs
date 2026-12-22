@@ -391,10 +391,9 @@ async function main() {
       acceptDownloads: true,
       viewport: { width: 1440, height: 900 },
     });
-    const page = await context.newPage();
 
-    // Monitoramento contínuo desde o frame 0 (sem mockar nenhuma rota HTTP).
-    await page.addInitScript(() => {
+    // Monitoramento contínuo de todas as abas desde o frame 0 (sem mockar nenhuma rota HTTP).
+    await context.addInitScript(() => {
       window.__e2eCspViolations = [];
       document.addEventListener("securitypolicyviolation", (ev) => {
         window.__e2eCspViolations.push({
@@ -407,56 +406,70 @@ async function main() {
       });
     });
 
-    page.on("pageerror", (err) => {
-      report.diagnostics.pageErrors.push({
-        step: currentStep,
-        message: sanitizeText(err?.message || String(err), sensitiveStrings),
-      });
-    });
-
-    page.on("console", (msg) => {
-      if (msg.type() === "error") {
-        report.diagnostics.consoleErrors.push({
+    let expectedMfaChallenges = 0;
+    const collectCsp = async (tab) => {
+      report.diagnostics.cspViolations.push(...(await tab.evaluate(() => window.__e2eCspViolations || [])));
+    };
+    const monitor = (tab) => {
+      tab.on("pageerror", (err) => {
+        report.diagnostics.pageErrors.push({
           step: currentStep,
-          text: sanitizeText(msg.text(), sensitiveStrings),
+          message: sanitizeText(err?.message || String(err), sensitiveStrings),
         });
-      }
-    });
+      });
 
-    page.on("request", (req) => {
-      const url = req.url();
-      if (
-        !url.startsWith(args.baseUrl) &&
-        !url.startsWith("data:") &&
-        !url.startsWith("blob:")
-      ) {
-        report.diagnostics.externalRequests.push(url.slice(0, 200));
-      }
-    });
+      tab.on("console", (msg) => {
+        if (msg.type() === "error") {
+          // O Chromium registra todo 401 como erro; só o desafio de 2FA esperado é descontado.
+          const from = msg.location()?.url || "";
+          if (expectedMfaChallenges > 0 && from.endsWith("/api/auth/login") && msg.text().includes("401")) {
+            expectedMfaChallenges -= 1;
+            return;
+          }
+          report.diagnostics.consoleErrors.push({
+            step: currentStep,
+            text: sanitizeText(msg.text(), sensitiveStrings),
+          });
+        }
+      });
 
-    page.on("response", (resp) => {
-      const status = resp.status();
-      if (status >= 500) {
-        const u = new URL(resp.url());
-        report.diagnostics.http5xx.push({
-          method: resp.request().method(),
-          path: u.pathname,
-          status,
-        });
-      }
-      if (resp.request().method() === "GET") {
-        const u = new URL(resp.url());
-        if (u.origin === args.baseUrl && u.pathname === "/" && !report.csp.present) {
-          const csp = resp.headers()["content-security-policy"] || "";
-          if (csp) {
-            report.csp.present = true;
-            report.csp.header = csp;
-            report.csp.hasScriptSelfWasmUnsafeEval = csp.includes("script-src 'self' 'wasm-unsafe-eval'");
-            report.csp.hasFrameAncestorsNone = csp.includes("frame-ancestors 'none'");
+      tab.on("request", (req) => {
+        const url = req.url();
+        if (
+          !url.startsWith(args.baseUrl) &&
+          !url.startsWith("data:") &&
+          !url.startsWith("blob:")
+        ) {
+          report.diagnostics.externalRequests.push(url.slice(0, 200));
+        }
+      });
+
+      tab.on("response", (resp) => {
+        const status = resp.status();
+        if (status >= 500) {
+          const u = new URL(resp.url());
+          report.diagnostics.http5xx.push({
+            method: resp.request().method(),
+            path: u.pathname,
+            status,
+          });
+        }
+        if (resp.request().method() === "GET") {
+          const u = new URL(resp.url());
+          if (u.origin === args.baseUrl && u.pathname === "/" && !report.csp.present) {
+            const csp = resp.headers()["content-security-policy"] || "";
+            if (csp) {
+              report.csp.present = true;
+              report.csp.header = csp;
+              report.csp.hasScriptSelfWasmUnsafeEval = csp.includes("script-src 'self' 'wasm-unsafe-eval'");
+              report.csp.hasFrameAncestorsNone = csp.includes("frame-ancestors 'none'");
+            }
           }
         }
-      }
-    });
+      });
+    };
+    context.on("page", monitor);
+    const page = await context.newPage();
 
     // 1. Deep-link pré-login (/?screen=calculos) + Setup inicial real em 2 etapas com TOTP RFC 6238
     await step("setup_deeplink_and_mfa_totp", async () => {
@@ -1231,6 +1244,7 @@ async function main() {
 
       // Abre segunda aba real no mesmo contexto para validar sincronização cross-tab de logout.
       const secondTab = await context.newPage();
+      let lateTab = null;
       try {
         await secondTab.goto(`${args.baseUrl}/?screen=tarefas`, { waitUntil: "domcontentloaded" });
         await secondTab.waitForFunction(
@@ -1261,6 +1275,15 @@ async function main() {
               `Aba ${label} manteve dados no DOM enquanto o logout aguardava o servidor.`,
             );
           }
+          // Aba aberta com o logout ainda em curso: a sessão vale no servidor e ela carrega os
+          // dados; só o segundo aviso, emitido depois da resposta, pode limpá-la.
+          lateTab = await context.newPage();
+          await lateTab.goto(`${args.baseUrl}/?screen=tarefas`, { waitUntil: "domcontentloaded" });
+          await lateTab.waitForFunction(
+            (title) => (document.querySelector("#app")?.innerHTML || "").includes(title),
+            sensitiveTaskTitle,
+            { timeout: 15000 },
+          );
         } finally {
           releaseLogout();
         }
@@ -1291,8 +1314,18 @@ async function main() {
           tab2AppHtml.includes('data-screen="acesso"'),
           "Aba 2 não exibiu exclusivamente data-screen=\"acesso\" após logout cross-tab.",
         );
+
+        await lateTab.waitForSelector('form[data-form="auth"][data-mode="login"]', { timeout: 10000 });
+        const lateHtml = await lateTab.evaluate(() => document.querySelector("#app")?.innerHTML || "");
+        assert(
+          !lateHtml.includes(sensitiveTaskTitle) && !lateHtml.includes(sensitiveClientName),
+          "Aba aberta durante o logout manteve dados após o segundo aviso.",
+        );
+        await collectCsp(secondTab);
+        await collectCsp(lateTab);
       } finally {
         await secondTab.close().catch(() => {});
+        await lateTab?.close().catch(() => {});
       }
 
       const postStorage = await checkStorageHygiene(page);
@@ -1315,13 +1348,109 @@ async function main() {
         qrCleared: true,
         taskDataScrubbedFromDom: true,
         crossTabLogoutScrubbed: true,
+        tabOpenedDuringLogoutScrubbed: true,
         scrubbedBeforeLogoutResponse: true,
         localStorageClean: postStorage.ok,
       };
     });
 
-    const cspViolations = await page.evaluate(() => window.__e2eCspViolations || []);
-    report.diagnostics.cspViolations = cspViolations;
+    // 8. Dispositivo confiável: dispensa o 2FA, aparece na lista e deixa de valer ao ser revogado.
+    await step("trusted_devices_login_list_and_revoke", async () => {
+      const submit = 'button[data-action="auth-submit"]';
+      const trustedCookie = async () =>
+        (await context.cookies()).find((c) => c.name === "keller_trusted" && c.value) || null;
+      const passwordLogin = async (trust) => {
+        await page.waitForSelector('form[data-form="auth"][data-mode="login"]', { timeout: 10000 });
+        await page.fill("#auth-username", "admin.e2e");
+        await page.fill("#auth-password", adminPassword);
+        await page.setChecked("#auth-trust-browser", trust);
+        const [resp] = await Promise.all([
+          waitForResponseMatching(page, "POST", "/api/auth/login"),
+          page.click(submit),
+        ]);
+        return resp.status();
+      };
+      // Sair de propósito também esquece o navegador; a dispensa vale quando a sessão expira.
+      const expireSession = async () => {
+        await collectCsp(page);
+        await context.clearCookies({ name: "atrium_session" });
+        await page.goto(`${args.baseUrl}/?screen=acesso`, { waitUntil: "networkidle" });
+      };
+      const openDevices = async () => {
+        await page.waitForSelector("#logout", { timeout: 15000 });
+        await page.click("#nav-acesso");
+        await page.waitForSelector("#trusted-devices-refresh:not([disabled])", { timeout: 10000 });
+        const [resp] = await Promise.all([
+          waitForResponseMatching(page, "GET", "/api/auth/trusted-devices"),
+          page.click("#trusted-devices-refresh"),
+        ]);
+        assert(resp.ok(), `GET /api/auth/trusted-devices retornou HTTP ${resp.status()}`);
+      };
+
+      assert((await trustedCookie()) === null, "Cookie de dispositivo confiável antes de confiar.");
+      expectedMfaChallenges = 1;
+      assert((await passwordLogin(true)) === 401, "Login sem TOTP deveria pedir o segundo fator.");
+      await page.waitForSelector("#auth-totp", { timeout: 10000 });
+      // Um código já usado no setup não vale de novo: espera o próximo período se preciso.
+      let code = await computeFreshTotp(globalThis.__e2eAdminTotpSecret);
+      while (sensitiveStrings.includes(code)) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        code = await computeFreshTotp(globalThis.__e2eAdminTotpSecret);
+      }
+      sensitiveStrings.push(code);
+      await page.fill("#auth-password", adminPassword);
+      await page.fill("#auth-totp", code);
+      await page.setChecked("#auth-trust-browser", true);
+      const [totpResp] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/auth/login"),
+        page.click(submit),
+      ]);
+      assert(totpResp.ok(), `Login com TOTP retornou HTTP ${totpResp.status()}`);
+      const cookie = await trustedCookie();
+      assert(cookie?.httpOnly, "Cookie de dispositivo confiável ausente ou sem HttpOnly.");
+      sensitiveStrings.push(cookie.value);
+
+      await openDevices();
+      await page.waitForFunction(
+        () => (document.querySelector("#trusted-devices tbody")?.textContent || "").includes("Este navegador"),
+        { timeout: 10000 },
+      );
+      assert(
+        (await page.locator('#trusted-devices [data-action="trusted-devices-revoke"]').count()) === 1,
+        "A lista deveria ter exatamente um dispositivo confiável.",
+      );
+      const leaks = await checkNoSecretInDomAndStorage(page, sensitiveStrings);
+      if (leaks.length > 0) {
+        report.diagnostics.secretLeaks.push({ phase: "trusted-devices", hits: leaks });
+      }
+
+      await expireSession();
+      assert((await passwordLogin(false)) === 200, "Dispositivo confiável deveria dispensar o TOTP.");
+      await openDevices();
+      await page.waitForSelector("#trusted-devices-revoke-all:not([disabled])", { timeout: 10000 });
+      const [revokeResp] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/auth/trusted-devices/revoke-all"),
+        page.click("#trusted-devices-revoke-all"),
+      ]);
+      assert(revokeResp.ok(), `Revogar todos retornou HTTP ${revokeResp.status()}`);
+      await page.waitForFunction(
+        () => (document.querySelector("#trusted-devices")?.textContent || "").includes("Nenhum dispositivo"),
+        { timeout: 10000 },
+      );
+      assert((await trustedCookie()) === null, "Cookie de dispositivo confiável sobrou após revogar.");
+
+      await expireSession();
+      expectedMfaChallenges = 1;
+      assert((await passwordLogin(false)) === 401, "Dispositivo revogado ainda dispensou o TOTP.");
+      await page.waitForSelector("#auth-totp", { timeout: 10000 });
+      const storage = await checkStorageHygiene(page);
+      if (!storage.ok) {
+        report.diagnostics.storageLeaks.push({ phase: "trusted-devices", ...storage });
+      }
+      return { mfaRequiredFirst: true, trustedSkipsTotp: true, listed: 1, revokedRequiresTotp: true };
+    });
+
+    await collectCsp(page);
   } catch (err) {
     report.error = sanitizeText(err?.message || String(err), sensitiveStrings);
     console.error(`[e2e] FALHA: ${report.error}`);
