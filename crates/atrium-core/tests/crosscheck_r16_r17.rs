@@ -78,6 +78,16 @@ const PROTECTED: [(&str, &str); 4] = [
     ("processes", "rpvAmount"),
 ];
 
+/// Valor válido para o tipo do campo: a forma errada é recusada antes, pelo
+/// esquema, e não provaria a regra de permissão.
+fn sample(field: &str) -> Value {
+    if field == "feeInstallments" {
+        json!([{ "id": "p", "amount": 1 }])
+    } else {
+        json!(1)
+    }
+}
+
 fn write(base: &Value, incoming: &Value, who: &PrincipalContext) -> Result<Value, String> {
     merge_projected_write(base, incoming, who, &WriteMergePolicy::default())
         .map(|result| result.state)
@@ -112,7 +122,7 @@ fn a1_a2_escrita_sem_permissao_financeira_e_recusada_em_registro_existente_e_nov
             .state;
         for (collection, field) in PROTECTED {
             // Existente: nem o valor idêntico é aceito, para não virar oráculo.
-            for value in [json!(1), base[collection][0][field].clone()] {
+            for value in [sample(field), base[collection][0][field].clone()] {
                 let mut incoming = view.clone();
                 incoming[collection][0][field] = value;
                 let error = write(&base, &incoming, &who).expect_err(&label);
@@ -129,7 +139,7 @@ fn a1_a2_escrita_sem_permissao_financeira_e_recusada_em_registro_existente_e_nov
                     "number": "0000102-75.2024.8.21.0001",
                     "client": "Cliente Novo",
                     "workspaceId": "ws-1",
-                    field: [{ "id": "p", "amount": 1 }]
+                    field: sample(field)
                 }));
             let error = write(&base, &incoming, &who).expect_err(&label);
             // Secretaria é barrada antes, por não poder criar processos.
@@ -177,7 +187,7 @@ fn a1_a2_bloqueio_financeiro_impede_escrita_mesmo_de_quem_le_o_financeiro() {
         for (collection, field) in PROTECTED {
             assert_eq!(view[collection][0][field], base[collection][0][field]);
             let mut incoming = view.clone();
-            incoming[collection][0][field] = json!([]);
+            incoming[collection][0][field] = sample(field);
             assert!(write(&base, &incoming, &admin).is_ok());
             let blocked = admin.clone().with_finance_blocked(true);
             assert!(write(&base, &incoming, &blocked).is_err());

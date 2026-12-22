@@ -14,6 +14,7 @@ use crate::migrations::{
 };
 use crate::time::{now_iso8601, StorageClock, SystemClock};
 use crate::workspace::WorkspacePaths;
+use atrium_core::record_rules::normalize_legacy_records;
 use atrium_core::state::validate_state;
 use atrium_core::CoreError;
 use atrium_security::{
@@ -628,9 +629,10 @@ impl StateStore {
         let raw = std::str::from_utf8(&raw_bytes).map_err(|_| StorageError::StateUnreadable)?;
         let value: Value = serde_json::from_str(raw).map_err(|_| StorageError::StateUnreadable)?;
         let envelope = parse_envelope_value(&value).map_err(|_| StorageError::StateUnreadable)?;
-        let state = envelope
+        let mut state = envelope
             .decrypt_value(&self.key)
             .map_err(|_| StorageError::StateUnreadable)?;
+        normalize_legacy_records(&mut state);
         Ok(Some(CurrentEnvelopeData {
             state,
             revision: envelope.revision_or_updated_at().to_string(),
@@ -754,7 +756,7 @@ impl StateStore {
             }
         };
 
-        let decrypted = match envelope.decrypt_value(&self.key) {
+        let mut decrypted = match envelope.decrypt_value(&self.key) {
             Ok(state) => state,
             Err(_) => {
                 return self.quarantine_outcome_locked(
@@ -865,6 +867,7 @@ impl StateStore {
                 }
             }
         } else {
+            normalize_legacy_records(&mut decrypted);
             if let Err(error) = validate_state(&decrypted, Some(CURRENT_SCHEMA_VERSION)) {
                 if let CoreError::FutureSchema { found, current } = &error {
                     let details = future_schema_recovery(*found, *current, &now_iso);

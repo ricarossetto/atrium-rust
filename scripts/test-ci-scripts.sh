@@ -656,6 +656,21 @@ if [[ -f "$RELEASE_WF" ]]; then
     "release-installers.yml declara job assemble-and-sign"
   assert_output_contains "$RELEASE_WF" "release-sign" \
     "release-installers.yml assina manifesto com atrium-installer release-sign"
+  assert_output_contains "$RELEASE_WF" "--use-embedded-keys" \
+    "release-installers.yml verifica o manifesto com a chave embutida"
+  # Executa o comando real de SHA256SUMS.txt do workflow sobre arquivos sintéticos.
+  SUMS_ROOT="$TMP_DIR/sums"
+  mkdir -p "$SUMS_ROOT/final-release"
+  for name in atrium-linux-x64.zip atrium-installer-linux-x64 artifact-linux-x64.json manifest.json manifest.signed.json; do
+    printf '%s\n' "$name" >"$SUMS_ROOT/final-release/$name"
+  done
+  sed -n '/^          ($/,/^          )$/p' "$RELEASE_WF" >"$SUMS_ROOT/sums.sh"
+  assert_exit 0 "release-installers.yml gera SHA256SUMS.txt" \
+    env -C "$SUMS_ROOT" bash -euo pipefail sums.sh
+  for name in atrium-linux-x64.zip atrium-installer-linux-x64 artifact-linux-x64.json manifest.json manifest.signed.json; do
+    assert_output_contains "$SUMS_ROOT/final-release/SHA256SUMS.txt" "  $name" \
+      "SHA256SUMS.txt cobre $name"
+  done
 else
   fail_test "workflow $RELEASE_WF não encontrado"
 fi

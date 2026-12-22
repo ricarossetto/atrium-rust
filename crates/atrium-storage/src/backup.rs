@@ -41,6 +41,7 @@ use crate::time::timestamp_slug;
 use crate::workspace::{
     backup_file_path, pre_migration_file_path, resolve_child_file, WorkspacePaths,
 };
+use atrium_core::record_rules::normalize_legacy_records;
 use atrium_core::state::validate_state;
 use atrium_core::CoreError;
 use atrium_security::{
@@ -506,6 +507,7 @@ impl StateStore {
                 }
             }
         }
+        normalize_legacy_records(&mut state);
         if let Err(error) = validate_state(&state, Some(CURRENT_SCHEMA_VERSION)) {
             return match error {
                 CoreError::FutureSchema { found, current } => {

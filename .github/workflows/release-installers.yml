@@ -269,6 +269,11 @@ jobs:
               --pubkey "$VERIFY_PUBKEY" \
               --key-id "$SIGNING_KEY_ID" \
               --json
+            # Prova que o segredo de assinatura é o par da chave embutida no binário.
+            ./target/release/atrium-installer release-verify \
+              --manifest final-release/manifest.signed.json \
+              --use-embedded-keys \
+              --json
           else
             echo "AVISO: segredo ATRIUM_RELEASE_ED25519_PKCS8_B64/ATRIUM_RELEASE_KEY_ID ausente."
             if [[ "$EVENT_NAME" != "workflow_dispatch" ]]; then
@@ -279,7 +284,7 @@ jobs:
 
           (
             cd final-release
-            sha256sum atrium-*.zip atrium-installer-* manifest.json \
+            sha256sum atrium-*.zip atrium-installer-* artifact-*.json manifest.json \
               $(test -f manifest.signed.json && echo manifest.signed.json) > SHA256SUMS.txt
           )
 

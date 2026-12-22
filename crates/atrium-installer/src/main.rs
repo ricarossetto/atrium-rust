@@ -219,12 +219,16 @@ struct ReleaseVerifyArgs {
     /// Caminho do arquivo `manifest.signed.json`.
     #[arg(long)]
     manifest: PathBuf,
-    /// Chave pública Ed25519 bruta (32 bytes) em Base64.
-    #[arg(long)]
-    pubkey: String,
+    /// Chave pública Ed25519 bruta (32 bytes) em Base64. Sem ela, a verificação usa
+    /// as chaves oficiais embutidas neste binário.
+    #[arg(long, requires = "key_id")]
+    pubkey: Option<String>,
     /// Identificador esperado da chave (`key_id`).
     #[arg(long)]
-    key_id: String,
+    key_id: Option<String>,
+    /// Verifica contra as chaves oficiais embutidas neste binário.
+    #[arg(long, conflicts_with = "pubkey")]
+    use_embedded_keys: bool,
     #[arg(long)]
     json: bool,
 }
@@ -624,10 +628,23 @@ fn cmd_release_verify(args: ReleaseVerifyArgs) -> Result<()> {
     let signed: SignedReleaseManifest = serde_json::from_slice(&signed_bytes).map_err(|e| {
         InstallerError::InvalidManifest(format!("falha ao ler manifesto assinado JSON: {e}"))
     })?;
-    let trusted = vec![TrustedPublicKey {
-        key_id: args.key_id,
-        public_key_base64: args.pubkey,
-    }];
+    let mut trusted = match (args.pubkey, &args.key_id) {
+        (Some(public_key_base64), Some(key_id)) if !args.use_embedded_keys => {
+            vec![TrustedPublicKey {
+                key_id: key_id.clone(),
+                public_key_base64,
+            }]
+        }
+        (None, _) => with_embedded_release_keys(Vec::new()),
+        _ => {
+            return Err(InstallerError::Config(
+                "use --pubkey com --key-id, ou --use-embedded-keys".to_string(),
+            ))
+        }
+    };
+    if let Some(key_id) = &args.key_id {
+        trusted.retain(|key| key.key_id == *key_id);
+    }
     let verified = verify_signed_manifest(&signed, &trusted)?;
     if args.json {
         print_json(&verified)?;

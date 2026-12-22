@@ -1435,6 +1435,9 @@ async fn run_logout() {
     if with_app(|app| app.is_authenticated()) {
         // Uma sondagem atendida antes do encerramento repôs a sessão.
         scrub_after_logout("Sessão encerrada.");
+    } else {
+        // Outra aba recarregada durante a requisição ainda viu a sessão válida.
+        emit_cross_tab_logout();
     }
     let failure = match result {
         Ok(outcome) if (200..300).contains(&outcome.status) => {

@@ -22,6 +22,8 @@
 //! | `officeExpenses` | array | lançamentos financeiros ([`LancamentoFinanceiro`](crate::entities::LancamentoFinanceiro)) |
 //! | `officeRecurringExpenses` | array | despesas recorrentes (máx. 200) |
 //! | `officeImportRules` | array | regras de importação (máx. 150) |
+//! | `financialEntries` | array | lançamentos com valor, situação e datas validados |
+//! | `leads` | array | atendimentos (`status`, `estimatedFee`, `registeredAt`, textos limitados) |
 //! | `audit` | array | trilha de auditoria |
 //! | `customPrompts`/`customLinks` | array | personalizações |
 //! | `communications` | array | comunicações registradas |
@@ -79,7 +81,7 @@ pub const MAX_IMPORT_RULES: usize = 150;
 pub const DANGEROUS_KEYS: [&str; 3] = ["__proto__", "constructor", "prototype"];
 
 /// Coleções do topo do estado que devem ser arrays.
-pub const ARRAY_COLLECTIONS: [&str; 16] = [
+pub const ARRAY_COLLECTIONS: [&str; 18] = [
     "terms",
     "sources",
     "intimations",
@@ -96,6 +98,8 @@ pub const ARRAY_COLLECTIONS: [&str; 16] = [
     "officeImportRules",
     "calculations",
     "communications",
+    "financialEntries",
+    "leads",
 ];
 
 /// Resumo devolvido pela validação bem-sucedida.
@@ -726,7 +730,9 @@ pub fn validate_state_current(state: &Value) -> Result<ValidatedState> {
 /// - coleções conhecidas devem ser arrays de até 100.000 itens;
 /// - `calculations`: máx. 200 registros, cada um com até 150.000 caracteres;
 /// - despesas operacionais, recorrentes e regras de importação seguem os
-///   limites do formulário do Senda.
+///   limites do formulário do Senda;
+/// - lançamentos, financeiro aninhado, `leads` e o modelo de nomes seguem
+///   [`crate::record_rules`].
 pub fn validate_state(state: &Value, expected: Option<u32>) -> Result<ValidatedState> {
     let Some(obj) = state.as_object() else {
         return Err(CoreError::corrupted(
@@ -811,6 +817,7 @@ pub fn validate_state(state: &Value, expected: Option<u32>) -> Result<ValidatedS
             }
         }
     }
+    crate::record_rules::check_records(obj).map_err(CoreError::corrupted)?;
     if let Some(rules) = obj.get("officeRecurringExpenses").and_then(Value::as_array) {
         if rules.len() > MAX_RECURRING_EXPENSES {
             return Err(CoreError::corrupted(format!(
