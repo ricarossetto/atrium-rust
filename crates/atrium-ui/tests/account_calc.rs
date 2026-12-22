@@ -198,10 +198,27 @@ fn contratos_json_e_campos_duplicados_snake_camel() {
     let disable_resp =
         parse_mfa_disable_response(r#"{"ok":true,"mfaEnabled":false}"#).expect("disable resp");
     assert!(!disable_resp.mfa_enabled);
+    assert!(disable_resp.csrf_token.is_none());
+    let disable_rotated = parse_mfa_disable_response(
+        r#"{"ok":true,"mfaEnabled":false,"csrfToken":"csrf-rotacionado"}"#,
+    )
+    .expect("disable com csrf");
+    assert_eq!(
+        disable_rotated.csrf_token.as_deref(),
+        Some("csrf-rotacionado")
+    );
+    assert!(!format!("{disable_rotated:?}").contains("csrf-rotacionado"));
 
     let pwd_resp =
         parse_password_change_response(r#"{"ok":true,"sessionsRevoked":3}"#).expect("pwd resp");
     assert_eq!(pwd_resp.sessions_revoked, 3);
+    assert!(pwd_resp.csrf_token.is_none());
+    let pwd_rotated = parse_password_change_response(
+        r#"{"ok":true,"sessionsRevoked":0,"csrfToken":"csrf-rotacionado"}"#,
+    )
+    .expect("pwd com csrf");
+    assert_eq!(pwd_rotated.csrf_token.as_deref(), Some("csrf-rotacionado"));
+    assert!(!format!("{pwd_rotated:?}").contains("csrf-rotacionado"));
 
     // Aceita ambos camelCase e snake_case sem erro de campo duplicado.
     let users = parse_admin_users(
@@ -760,4 +777,33 @@ fn regressao_rev_i3_e_s1_s2_s3_s4() {
     let reset_dbg = format!("{reset:?}");
     assert!(!reset_dbg.contains("TOK-RESET-SEGREDO"));
     assert!(!reset_dbg.contains("NovaSenhaForte1!"));
+}
+
+#[test]
+fn r16_r17_sessao_rotacionada_troca_csrf_e_descarta_step_up_sem_deslogar() {
+    let mut app = App::default();
+    // Sem sessão local, uma resposta atrasada não pode instalar CSRF.
+    app.session_rotated(Some("csrf-tardio".to_string()));
+    assert!(app.csrf_token.is_none());
+
+    app.auth_signed_in(admin_user(), Some("csrf-antigo".to_string()));
+    let epoch = app.auth_epoch;
+    let grant = parse_step_up_response(
+        r#"{"stepUpToken":"prova-antiga","scope":"admin:users","expiresAtMs":9999999999999}"#,
+    )
+    .expect("step-up");
+    app.step_up_succeeded(grant, "admin:users");
+    assert!(app.has_valid_step_up("admin:users", 1));
+
+    // Servidor antigo, sem rotação: nada muda.
+    app.session_rotated(None);
+    app.session_rotated(Some("  ".to_string()));
+    assert_eq!(app.csrf_token.as_deref(), Some("csrf-antigo"));
+    assert!(app.has_valid_step_up("admin:users", 1));
+
+    app.session_rotated(Some("csrf-novo".to_string()));
+    assert_eq!(app.csrf_token.as_deref(), Some("csrf-novo"));
+    assert!(!app.has_valid_step_up("admin:users", 1));
+    assert!(app.is_authenticated());
+    assert_eq!(app.auth_epoch, epoch, "a identidade não mudou");
 }

@@ -1887,6 +1887,22 @@ impl App {
         self.auth_mode = AuthMode::Login;
     }
 
+    /// O servidor trocou a sessão deste usuário (MFA desativado ou senha nova):
+    /// adota o CSRF novo em memória e descarta a prova de step-up, que estava
+    /// vinculada à sessão anterior. Mantém `auth_epoch`: a identidade não mudou.
+    pub fn session_rotated(&mut self, csrf_token: Option<String>) {
+        let Some(csrf) = csrf_token.filter(|value| !value.trim().is_empty()) else {
+            return;
+        };
+        if !self.is_authenticated() {
+            return;
+        }
+        if let Some(mut previous) = self.csrf_token.replace(csrf) {
+            scrub_string(&mut previous);
+        }
+        self.clear_step_up_token();
+    }
+
     /// Atualiza o indicador de dispositivo confiável retornado pela sessão.
     pub fn set_trusted_device(&mut self, trusted: bool) {
         self.auth_trusted_device = self.is_authenticated() && trusted;
@@ -3345,6 +3361,9 @@ impl App {
         self.mfa_enroll_challenge = None;
         if let Some(user) = &mut self.auth_user {
             user.mfa_enabled = Some(mfa_enabled);
+        }
+        if !mfa_enabled {
+            self.auth_trusted_device = false;
         }
         self.mfa_notice = Some(if !mfa_enabled {
             "Segundo fator (MFA) desativado na conta.".to_string()

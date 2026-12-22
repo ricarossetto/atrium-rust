@@ -491,6 +491,7 @@ impl ReferenceAuthService {
             user: profile,
             recovery_codes: Vec::new(),
             trusted_token: None,
+            trusted_device: false,
         }
     }
 

@@ -601,10 +601,12 @@ async fn class4_step_up_obrigatorio_escopo_e_anti_replay_nas_6_rotas_sensiveis()
     .await;
     assert_eq!(pwd_ok.status, StatusCode::OK, "{}", pwd_ok.text());
 
+    // A troca de senha emite sessão nova; a prova já consumida continua inválida nela.
+    let rotated = support::session_from(&pwd_ok);
     let pwd_replay = support::post_json_with_step_up(
         &env.router,
         "/api/auth/password/change",
-        &admin,
+        &rotated,
         &pwd_su,
         &json!({
             "currentPassword": new_pwd,

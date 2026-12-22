@@ -773,16 +773,15 @@ async fn dispositivo_confiavel_ponta_a_ponta_e_falha_de_persistencia_propaga_500
     assert!(persisted["trustedDevices"][0]["tokenHash"].is_string());
     assert!(persisted["trustedDevices"][0]["userAgentHash"].is_string());
 
-    // O cookie confiável autentica status e estado sem cookie de sessão.
+    // O cookie confiável é reconhecido, mas não autentica sem cookie de sessão.
     let status_trusted = get(&router, "/api/auth/status", Some(&trusted_cookie)).await;
     assert_eq!(status_trusted.status, axum::http::StatusCode::OK);
-    assert_eq!(status_trusted.json()["authenticated"], true);
+    assert_eq!(status_trusted.json()["authenticated"], false);
     assert_eq!(status_trusted.json()["trustedDevice"], true);
-    assert_eq!(status_trusted.json()["user"]["username"], "ativo");
-    assert!(status_trusted.json()["csrfToken"].is_string());
+    assert!(status_trusted.json()["user"].is_null());
+    assert!(status_trusted.json()["csrfToken"].is_null());
     let state_trusted = get(&router, "/api/state", Some(&trusted_cookie)).await;
-    assert_eq!(state_trusted.status, axum::http::StatusCode::OK);
-    assert_eq!(state_trusted.json()["stateStatus"], "NEW_INSTALL");
+    assert_eq!(state_trusted.status, axum::http::StatusCode::UNAUTHORIZED);
 
     let both_cookies = format!("{session_cookie}; {trusted_cookie}");
 
@@ -803,7 +802,7 @@ async fn dispositivo_confiavel_ponta_a_ponta_e_falha_de_persistencia_propaga_500
     );
     assert!(failed_revoke.json().get("revoked").is_none());
     let still_trusted = get(&router, "/api/auth/status", Some(&trusted_cookie)).await;
-    assert_eq!(still_trusted.json()["authenticated"], true);
+    assert_eq!(still_trusted.json()["authenticated"], false);
     assert_eq!(still_trusted.json()["trustedDevice"], true);
     restore_security_file(&data_dir, &original);
 
@@ -879,7 +878,8 @@ async fn dispositivo_confiavel_ponta_a_ponta_e_falha_de_persistencia_propaga_500
     let session_still_alive = get(&router, "/api/auth/status", Some(&session_cookie2)).await;
     assert_eq!(session_still_alive.json()["authenticated"], true);
     let trusted_still_alive = get(&router, "/api/auth/status", Some(&trusted_cookie2)).await;
-    assert_eq!(trusted_still_alive.json()["authenticated"], true);
+    assert_eq!(trusted_still_alive.json()["authenticated"], false);
+    assert_eq!(trusted_still_alive.json()["trustedDevice"], true);
     restore_security_file(&data_dir, &original2);
 
     let logout = post_json(
@@ -908,6 +908,7 @@ async fn dispositivo_confiavel_ponta_a_ponta_e_falha_de_persistencia_propaga_500
     assert_eq!(after_logout_session.json()["authenticated"], false);
     let after_logout_trusted = get(&router, "/api/auth/status", Some(&trusted_cookie2)).await;
     assert_eq!(after_logout_trusted.json()["authenticated"], false);
+    assert_eq!(after_logout_trusted.json()["trustedDevice"], false);
     let final_persisted: Value =
         serde_json::from_str(&fs::read_to_string(security_path(&data_dir)).expect("security"))
             .expect("JSON");

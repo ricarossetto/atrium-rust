@@ -18,7 +18,7 @@ use std::fmt;
 use std::sync::LazyLock;
 
 /// Campos financeiros do processo protegidos por `finance.write`.
-pub const PROCESS_FINANCE_FIELDS: [&str; 10] = [
+pub const PROCESS_FINANCE_FIELDS: [&str; 11] = [
     "feeType",
     "feePercentage",
     "feeAmount",
@@ -29,6 +29,7 @@ pub const PROCESS_FINANCE_FIELDS: [&str; 10] = [
     "requisitionAmount",
     "requisitionBank",
     "requisitionStatus",
+    "rpvAmount",
 ];
 
 static ACCESS_ACTIONS: LazyLock<Option<Regex>> = LazyLock::new(|| {

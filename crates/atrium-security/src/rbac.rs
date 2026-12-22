@@ -73,7 +73,7 @@ pub const SECRETARY_RESTRICTED_COLLECTIONS: [&str; 9] = [
 ];
 
 /// Campos processuais removidos para o papel legado `secretary`.
-pub const SECRETARY_REDACTED_PROCESS_FIELDS: [&str; 13] = [
+pub const SECRETARY_REDACTED_PROCESS_FIELDS: [&str; 14] = [
     "feeType",
     "feePercentage",
     "feeAmount",
@@ -87,6 +87,7 @@ pub const SECRETARY_REDACTED_PROCESS_FIELDS: [&str; 13] = [
     "requisitionAmount",
     "requisitionBank",
     "requisitionStatus",
+    "rpvAmount",
 ];
 
 /// Tipos de busca liberados para o papel legado `secretary`.
@@ -1329,7 +1330,7 @@ mod tests {
             &[]
         ));
         assert_eq!(SECRETARY_RESTRICTED_COLLECTIONS.len(), 9);
-        assert_eq!(SECRETARY_REDACTED_PROCESS_FIELDS.len(), 13);
+        assert_eq!(SECRETARY_REDACTED_PROCESS_FIELDS.len(), 14);
         assert!(is_secretary_allowed_search_type("Process"));
         assert!(!is_secretary_allowed_search_type("financialEntry"));
     }

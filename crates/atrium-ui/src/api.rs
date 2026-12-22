@@ -3926,10 +3926,22 @@ impl std::fmt::Debug for MfaDisableRequest {
 }
 
 /// Resposta de `POST /api/auth/mfa/disable`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct MfaDisableResponse {
     pub ok: bool,
     pub mfa_enabled: bool,
+    /// CSRF da sessão nova emitida pelo servidor (a anterior foi revogada).
+    pub csrf_token: Option<String>,
+}
+
+impl std::fmt::Debug for MfaDisableResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MfaDisableResponse")
+            .field("ok", &self.ok)
+            .field("mfa_enabled", &self.mfa_enabled)
+            .field("csrf_token", &redacted_opt(&self.csrf_token))
+            .finish()
+    }
 }
 
 pub fn parse_mfa_disable_response(body: &str) -> Result<MfaDisableResponse, ApiError> {
@@ -3950,6 +3962,7 @@ pub fn parse_mfa_disable_response(body: &str) -> Result<MfaDisableResponse, ApiE
     Ok(MfaDisableResponse {
         ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
         mfa_enabled,
+        csrf_token: first_json_string(object, &["csrfToken", "csrf_token"]),
     })
 }
 
@@ -4262,10 +4275,22 @@ impl std::fmt::Debug for PasswordChangeRequest {
 }
 
 /// Resposta de `POST /api/auth/password/change`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct PasswordChangeResponse {
     pub ok: bool,
     pub sessions_revoked: u64,
+    /// CSRF da sessão nova emitida pelo servidor (a anterior foi revogada).
+    pub csrf_token: Option<String>,
+}
+
+impl std::fmt::Debug for PasswordChangeResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasswordChangeResponse")
+            .field("ok", &self.ok)
+            .field("sessions_revoked", &self.sessions_revoked)
+            .field("csrf_token", &redacted_opt(&self.csrf_token))
+            .finish()
+    }
 }
 
 pub fn parse_password_change_response(body: &str) -> Result<PasswordChangeResponse, ApiError> {
@@ -4282,6 +4307,7 @@ pub fn parse_password_change_response(body: &str) -> Result<PasswordChangeRespon
     Ok(PasswordChangeResponse {
         ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
         sessions_revoked,
+        csrf_token: first_json_string(object, &["csrfToken", "csrf_token"]),
     })
 }
 

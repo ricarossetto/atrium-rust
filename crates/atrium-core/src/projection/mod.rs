@@ -54,7 +54,7 @@ pub const SECRETARY_RESTRICTED_COLLECTIONS: [&str; 9] = [
 
 /// Campos processuais removidos para o papel `secretary` e para qualquer
 /// principal sem permissão de leitura financeira.
-pub const SECRETARY_REDACTED_PROCESS_FIELDS: [&str; 13] = [
+pub const SECRETARY_REDACTED_PROCESS_FIELDS: [&str; 14] = [
     "feeType",
     "feePercentage",
     "feeAmount",
@@ -68,6 +68,8 @@ pub const SECRETARY_REDACTED_PROCESS_FIELDS: [&str; 13] = [
     "requisitionAmount",
     "requisitionBank",
     "requisitionStatus",
+    // Nome legado de `requisitionAmount`, preservado no processo pela migração.
+    "rpvAmount",
 ];
 
 /// Coleções financeiras oficiais do escritório.
@@ -105,9 +107,10 @@ pub(crate) const EXTRA_PROCESS_FINANCIAL_KEYS: [&str; 8] = [
     "invoices",
 ];
 
-pub(crate) const CONTACT_FINANCIAL_KEYS: [&str; 13] = [
+pub(crate) const CONTACT_FINANCIAL_KEYS: [&str; 14] = [
     "financialSummary",
     "feeTotal",
+    "feeInstallments",
     "totalBilled",
     "totalPaid",
     "pendingAmount",

@@ -418,6 +418,9 @@ pub struct LoginOutcome {
     pub recovery_codes: Vec<String>,
     /// Token de dispositivo confiável (somente quando pedido no login).
     pub trusted_token: Option<String>,
+    /// Este navegador é confiável para a conta (novo vínculo ou vínculo vigente
+    /// que dispensou o segundo fator).
+    pub trusted_device: bool,
 }
 
 /// Estado público de autenticação, espelho do `publicStatus` do Senda.
@@ -858,11 +861,35 @@ impl fmt::Debug for PasswordChangeDtoInput {
     }
 }
 
+/// Sessão emitida em substituição às anteriores após mudança de credencial
+/// (senha trocada ou MFA desativado). `Debug` redige token e CSRF.
+#[derive(Clone)]
+pub struct RotatedSession {
+    /// Novo token opaco para o cookie de sessão.
+    pub token: SecretString,
+    /// Novo token CSRF pareado à sessão.
+    pub csrf_token: SecretString,
+    /// Outras sessões revogadas (não conta a sessão atual, que foi substituída).
+    pub other_sessions_revoked: usize,
+}
+
+impl fmt::Debug for RotatedSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RotatedSession")
+            .field("token", &"<redigido>")
+            .field("csrf_token", &"<redigido>")
+            .field("other_sessions_revoked", &self.other_sessions_revoked)
+            .finish()
+    }
+}
+
 /// Resultado de `POST /api/auth/password/change`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct PasswordChangeOutcome {
     /// Quantidade de outras sessões revogadas no workspace.
     pub sessions_revoked: usize,
+    /// Sessão nova que substitui a que fez a troca.
+    pub session: RotatedSession,
 }
 
 /// Entrada de `POST /api/auth/password/forgot`.
@@ -1189,7 +1216,8 @@ pub trait AuthService: Send + Sync {
         self.login(&input.username, &input.password)
     }
 
-    /// Resolve a sessão considerando cookies de sessão e dispositivo confiável.
+    /// Resolve a sessão pelos cookies de sessão. O dispositivo confiável não
+    /// autentica: apenas dispensa o segundo fator em `login_with_context`.
     fn resolve_with_context(&self, ctx: &AuthContext) -> Option<(String, SessionInfo)> {
         for token in &ctx.session_tokens {
             if let Some(info) = self.resolve(token) {
@@ -1254,13 +1282,14 @@ pub trait AuthService: Send + Sync {
         ))
     }
 
-    /// Desativa MFA após verificar senha atual e segundo fator.
+    /// Desativa MFA após verificar senha atual e segundo fator; revoga todas as
+    /// sessões do usuário no workspace e devolve a sessão substituta.
     fn mfa_disable(
         &self,
         _session_token: &str,
         _input: MfaDisableInput,
         _ctx: &AuthContext,
-    ) -> Result<(), AuthError> {
+    ) -> Result<RotatedSession, AuthError> {
         Err(AuthError::NotImplemented(
             "Gestão de MFA indisponível neste provedor de autenticação.".to_string(),
         ))
@@ -1303,7 +1332,8 @@ pub trait AuthService: Send + Sync {
         Err(AuthError::StepUpRequired)
     }
 
-    /// Troca a senha da conta autenticada e revoga outras sessões no workspace.
+    /// Troca a senha da conta autenticada, revoga todas as sessões dela no
+    /// workspace e devolve a sessão substituta.
     fn change_password(
         &self,
         _session_token: &str,
