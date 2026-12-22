@@ -255,7 +255,8 @@ por identidade `dev`+`ino`).
 
 ## Configuração Tauri e segurança
 
-- `productName`: `ATRIUM`; versão `0.1.0` (acompanha o workspace Rust).
+- `productName`: `ATRIUM`; versão `0.1.0` (base do workspace Rust, sem o
+  sufixo de pré-release).
 - `identifier`: `br.adv.atrium.rust` (distinto do `br.adv.atriumsenda` do
   Senda) e `upgradeCode` WiX próprio (`9458D92A-0691-4D51-9B13-4FC2F64D3B02`).
   Somados à pasta `atrium-rust`, evitam colisão de instalador, lock e dados

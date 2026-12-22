@@ -28,8 +28,25 @@ pub const MAX_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 
 /// Chaves públicas Ed25519 embutidas para releases oficiais de produção.
-/// Mantida vazia até a cerimônia de publicação da chave oficial (fail-closed).
-pub const EMBEDDED_RELEASE_PUBLIC_KEYS: &[(&str, &str)] = &[];
+/// Cada entrada é `(key_id, chave pública bruta em Base64)`; a privada existe só
+/// nos segredos do CI. Feed assinado por outra chave continua recusado.
+pub const EMBEDDED_RELEASE_PUBLIC_KEYS: &[(&str, &str)] = &[(
+    "5e433486b0139dde",
+    "xWF7cBA8vhRGcb+xWp0ItJ6g503zpPENT56pZEPfhTs=",
+)];
+
+/// Acrescenta a `keys` as chaves oficiais embutidas cujo `key_id` ainda não consta.
+pub fn with_embedded_release_keys(mut keys: Vec<TrustedPublicKey>) -> Vec<TrustedPublicKey> {
+    for (key_id, public_key) in EMBEDDED_RELEASE_PUBLIC_KEYS {
+        if !keys.iter().any(|existing| existing.key_id == *key_id) {
+            keys.push(TrustedPublicKey {
+                key_id: (*key_id).to_string(),
+                public_key_base64: (*public_key).to_string(),
+            });
+        }
+    }
+    keys
+}
 
 /// Par de chaves Ed25519 gerado para assinatura de releases.
 #[derive(Debug, Clone, Serialize, Deserialize)]

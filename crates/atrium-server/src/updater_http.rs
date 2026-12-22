@@ -161,15 +161,7 @@ impl UpdateManager {
                 }
             }
         }
-        for (key_id, pub_b64) in EMBEDDED_RELEASE_PUBLIC_KEYS {
-            if !keys.iter().any(|existing| existing.key_id == *key_id) {
-                keys.push(TrustedPublicKey {
-                    key_id: (*key_id).to_string(),
-                    public_key_base64: (*pub_b64).to_string(),
-                });
-            }
-        }
-        keys
+        atrium_installer::with_embedded_release_keys(keys)
     }
 
     fn build_updater_config(

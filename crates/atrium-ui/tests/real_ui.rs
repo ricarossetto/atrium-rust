@@ -576,7 +576,10 @@ fn trusted_device_conflito_recarregar_tarefas_e_diagnostico_renderizam_com_segur
     app.navigate(Screen::Acesso);
     let login_html = render_app(&app);
     assert!(login_html.contains("id=\"auth-trust-browser\""));
-    assert!(login_html.contains("Confiar neste navegador"));
+    assert!(
+        login_html.contains("segundo fator (2FA/MFA) neste navegador por 30 dias")
+            && login_html.contains("A senha continua obrigatória")
+    );
 
     app.auth_signed_in(
         AuthUser {
@@ -588,7 +591,7 @@ fn trusted_device_conflito_recarregar_tarefas_e_diagnostico_renderizam_com_segur
     );
     app.set_trusted_device(true);
     let session_html = render_app(&app);
-    assert!(session_html.contains("Navegador confiável ativo"));
+    assert!(session_html.contains("Segundo fator (2FA/MFA) dispensado por até 30 dias"));
     assert!(session_html.contains("id=\"revoke-trusted-device\""));
     app.revoke_trusted_device_failed("Falha 403 ao revogar.");
     let error_html = render_app(&app);

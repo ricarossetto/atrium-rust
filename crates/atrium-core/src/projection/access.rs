@@ -161,7 +161,7 @@ pub(crate) fn is_process_financial_key(key: &str) -> bool {
 }
 
 pub(crate) fn is_contact_financial_key(key: &str) -> bool {
-    CONTACT_FINANCIAL_KEYS.contains(&key)
+    CONTACT_FINANCIAL_KEYS.contains(&key) || is_process_financial_key(key)
 }
 
 pub(crate) fn is_insight_financial_key(key: &str) -> bool {

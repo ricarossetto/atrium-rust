@@ -326,7 +326,7 @@ async fn fluxo_completo_conta_mfa_step_up_rotate_senha_convite_papeis_e_ownershi
     assert!(mfa_verify.mfa_enabled);
     assert_eq!(mfa_verify.recovery_codes.len(), 8);
 
-    // Trusted browser anterior deixou de autenticar.
+    // Trusted browser anterior deixou de ser reconhecido.
     let status_old_trusted = send_req(
         &router,
         "GET",
@@ -336,7 +336,7 @@ async fn fluxo_completo_conta_mfa_step_up_rotate_senha_convite_papeis_e_ownershi
         None,
     )
     .await;
-    assert_eq!(status_old_trusted.json()["authenticated"], false);
+    assert_eq!(status_old_trusted.json()["trustedDevice"], false);
 
     // Login com MFA agora reporta mfaEnabled == true.
     clock.advance_ms(30_000);
@@ -497,6 +497,12 @@ async fn fluxo_completo_conta_mfa_step_up_rotate_senha_convite_papeis_e_ownershi
     let pw_change =
         parse_password_change_response(&pw_change_resp.body).expect("UI parse_password_change");
     assert!(pw_change.ok);
+    let new_csrf = pw_change.csrf_token.expect("csrf da sessão rotacionada");
+    assert_ne!(new_csrf, csrf);
+    assert_eq!(
+        pw_change_resp.json()["csrfToken"].as_str(),
+        Some(new_csrf.as_str())
+    );
 
     // 7. password/forgot (anti-enumeração + throttle por IP).
     let peer_a: SocketAddr = "198.51.100.10:40000".parse().expect("peer A");
@@ -663,7 +669,7 @@ async fn fluxo_completo_conta_mfa_step_up_rotate_senha_convite_papeis_e_ownershi
         None,
     )
     .await;
-    assert_eq!(old_chk.json()["authenticated"], false);
+    assert_eq!(old_chk.json()["trustedDevice"], false);
 
     // 9. Convite + listagem + revogação + aceite (com step-up admin:users e parsers reais atrium-ui).
     clock.advance_ms(30_000);
@@ -972,7 +978,7 @@ async fn fluxo_completo_conta_mfa_step_up_rotate_senha_convite_papeis_e_ownershi
         None,
     )
     .await;
-    assert_eq!(after_transfer_status.json()["authenticated"], false);
+    assert_eq!(after_transfer_status.json()["trustedDevice"], false);
 }
 
 #[tokio::test]
@@ -1067,7 +1073,8 @@ async fn sessions_enc_json_persiste_em_reinicio_e_falha_fechado_em_chave_errada_
         None,
     )
     .await;
-    assert_eq!(st_trust.json()["authenticated"], true);
+    assert_eq!(st_trust.json()["authenticated"], false);
+    assert_eq!(st_trust.json()["trustedDevice"], true);
     drop(router2);
 
     // Chave errada -> fail-closed na inicialização!

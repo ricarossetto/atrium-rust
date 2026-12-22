@@ -553,7 +553,7 @@ async fn regressao_audit2_i02_mfa_disable_revoga_trusted_devices_e_limpa_cookie(
             .to_string(),
     };
 
-    // Confirma que o trusted device autentica sozinho antes do disable.
+    // Antes do disable o dispositivo é reconhecido, sem autenticar sozinho.
     let pre_status = send(
         &router,
         "GET",
@@ -562,7 +562,8 @@ async fn regressao_audit2_i02_mfa_disable_revoga_trusted_devices_e_limpa_cookie(
         Vec::new(),
     )
     .await;
-    assert_eq!(pre_status.json()["authenticated"], true);
+    assert_eq!(pre_status.json()["authenticated"], false);
+    assert_eq!(pre_status.json()["trustedDevice"], true);
 
     // Desativa MFA.
     clock.advance_secs(30);
@@ -593,7 +594,7 @@ async fn regressao_audit2_i02_mfa_disable_revoga_trusted_devices_e_limpa_cookie(
         disable.set_cookies()
     );
 
-    // Trusted device anterior não pode mais auto-autenticar!
+    // Trusted device anterior não é mais reconhecido!
     let post_status = send(
         &router,
         "GET",
@@ -603,9 +604,9 @@ async fn regressao_audit2_i02_mfa_disable_revoga_trusted_devices_e_limpa_cookie(
     )
     .await;
     assert_eq!(
-        post_status.json()["authenticated"],
+        post_status.json()["trustedDevice"],
         false,
-        "dispositivo confiável antigo não pode autenticar após mfa_disable"
+        "dispositivo confiável antigo não pode seguir reconhecido após mfa_disable"
     );
 }
 
@@ -1155,7 +1156,7 @@ async fn regressao_audit2_r2_b2_mfa_disable_revoga_trusted_device_em_conta_legad
         clock.clone(),
     );
 
-    // Antes do mfa/disable, o trusted device legado autentica normalmente.
+    // Antes do mfa/disable, o trusted device legado é reconhecido.
     let pre_status = send(
         &router2,
         "GET",
@@ -1164,7 +1165,8 @@ async fn regressao_audit2_r2_b2_mfa_disable_revoga_trusted_device_em_conta_legad
         Vec::new(),
     )
     .await;
-    assert_eq!(pre_status.json()["authenticated"], true);
+    assert_eq!(pre_status.json()["authenticated"], false);
+    assert_eq!(pre_status.json()["trustedDevice"], true);
 
     // Faz login interativo e desativa MFA.
     clock.advance_secs(30);
@@ -1217,9 +1219,9 @@ async fn regressao_audit2_r2_b2_mfa_disable_revoga_trusted_device_em_conta_legad
     )
     .await;
     assert_eq!(
-        post_status.json()["authenticated"],
+        post_status.json()["trustedDevice"],
         false,
-        "trusted device legado não pode auto-autenticar após mfa/disable: {}",
+        "trusted device legado não pode seguir reconhecido após mfa/disable: {}",
         post_status.text()
     );
 }

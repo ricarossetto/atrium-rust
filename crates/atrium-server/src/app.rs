@@ -52,9 +52,9 @@ use crate::ports::{
     AcceptInviteDtoInput, AuthContext, AuthError, AuthService, ChangeUserRoleDtoInput, Clock,
     CreateInviteDtoInput, LoginInput, LoginOutcome, MfaDisableInput, MfaRotateAction,
     MfaRotateInput, MfaRotateOutcome, MfaVerifyInput, PasswordChangeDtoInput,
-    PasswordForgotDtoInput, PasswordResetDtoInput, SessionInfo, SetupBeginOutcome, SetupInput,
-    SetupVerifyInput, StateRepository, StateRepositoryError, StateValidator, StepUpIssueInput,
-    StoreHealthInfo, SystemClock, SCHEMA_VERSION,
+    PasswordForgotDtoInput, PasswordResetDtoInput, RotatedSession, SessionInfo, SetupBeginOutcome,
+    SetupInput, SetupVerifyInput, StateRepository, StateRepositoryError, StateValidator,
+    StepUpIssueInput, StoreHealthInfo, SystemClock, SCHEMA_VERSION,
 };
 use crate::security_adapter::SecurityAuthService;
 use crate::static_files::{
@@ -869,6 +869,20 @@ fn append_set_cookie(response: &mut Response, value: &str) {
     }
 }
 
+/// Publica a sessão substituta e apaga cookies que ficaram inválidos: o nome
+/// legado (que apontaria para um token revogado) e o dispositivo confiável.
+fn append_rotated_session_cookies(response: &mut Response, session: &RotatedSession, secure: bool) {
+    append_set_cookie(
+        response,
+        &session_cookie_value(session.token.expose_secret(), secure),
+    );
+    append_set_cookie(
+        response,
+        &clear_cookie_value(LEGACY_SESSION_COOKIE_NAME, secure),
+    );
+    append_set_cookie(response, &clear_trusted_device_cookie_header(secure));
+}
+
 fn login_response(state: &AppState, outcome: &LoginOutcome) -> Response {
     let mut body = serde_json::Map::new();
     body.insert("authenticated".to_string(), json!(true));
@@ -878,10 +892,7 @@ fn login_response(state: &AppState, outcome: &LoginOutcome) -> Response {
         serde_json::to_value(&outcome.user).unwrap_or(Value::Null),
     );
     body.insert("mfaRequired".to_string(), json!(false));
-    body.insert(
-        "trustedDevice".to_string(),
-        json!(outcome.trusted_token.is_some()),
-    );
+    body.insert("trustedDevice".to_string(), json!(outcome.trusted_device));
     if !outcome.recovery_codes.is_empty() {
         body.insert("recoveryCodes".to_string(), json!(outcome.recovery_codes));
     }
@@ -1846,18 +1857,16 @@ async fn auth_mfa_disable(
         recovery_code: non_empty_secret(body.recovery_code.take()),
     };
     let auth = state.inner.auth.clone();
-    tokio::task::spawn_blocking(move || auth.mfa_disable(&token, input, &ctx))
+    let session = tokio::task::spawn_blocking(move || auth.mfa_disable(&token, input, &ctx))
         .await
         .map_err(|_| ApiError::internal())??;
     let mut response = Json(json!({
         "ok": true,
         "mfaEnabled": false,
+        "csrfToken": session.csrf_token.expose_secret(),
     }))
     .into_response();
-    append_set_cookie(
-        &mut response,
-        &clear_trusted_device_cookie_header(state.inner.config.secure_cookie),
-    );
+    append_rotated_session_cookies(&mut response, &session, state.inner.config.secure_cookie);
     Ok(response)
 }
 
@@ -2112,9 +2121,10 @@ async fn auth_password_change(
     let mut response = Json(json!({
         "ok": true,
         "sessionsRevoked": outcome.sessions_revoked,
+        "csrfToken": outcome.session.csrf_token.expose_secret(),
     }))
     .into_response();
-    append_set_cookie(&mut response, &clear_trusted_device_cookie_header(secure));
+    append_rotated_session_cookies(&mut response, &outcome.session, secure);
     Ok(response)
 }
 

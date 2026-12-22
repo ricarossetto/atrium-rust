@@ -5,8 +5,8 @@ use std::process::ExitCode;
 
 use atrium_installer::{
     apply_update, check_for_update, clamp_check_interval_minutes, default_binary_health_probe,
-    load_install_state, rollback_to_previous, InstallerError, TargetPlatform, TrustedPublicKey,
-    UpdateCheckResult, UpdaterConfig, EMBEDDED_RELEASE_PUBLIC_KEYS,
+    load_install_state, rollback_to_previous, with_embedded_release_keys, InstallerError,
+    TargetPlatform, TrustedPublicKey, UpdateCheckResult, UpdaterConfig,
 };
 use atrium_server::update_env_config_from_env;
 use clap::{Args, Subcommand};
@@ -144,14 +144,7 @@ fn build_updater_config(
             keys.push(key.clone());
         }
     }
-    for (key_id, pub_b64) in EMBEDDED_RELEASE_PUBLIC_KEYS {
-        if !keys.iter().any(|existing| existing.key_id == *key_id) {
-            keys.push(TrustedPublicKey {
-                key_id: (*key_id).to_string(),
-                public_key_base64: (*pub_b64).to_string(),
-            });
-        }
-    }
+    let keys = with_embedded_release_keys(keys);
     if keys.is_empty() {
         return Err(InstallerError::Config(
             "nenhuma chave pública Ed25519 confiável configurada para verificar atualizações"

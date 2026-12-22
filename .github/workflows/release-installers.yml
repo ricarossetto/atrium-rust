@@ -77,6 +77,15 @@ jobs:
             echo "Erro: versão SemVer inválida: '$VER'" >&2
             exit 1
           fi
+          CARGO_VER="$(awk '
+            /^\[workspace\.package\]/ { in_pkg = 1; next }
+            /^\[/ { in_pkg = 0 }
+            in_pkg && /^version[[:space:]]*=/ { gsub(/"/, "", $3); print $3; exit }
+          ' Cargo.toml | tr -d '\r')"
+          if [[ "$VER" != "$CARGO_VER" ]]; then
+            echo "Erro: versão da release ('$VER') diverge de [workspace.package] version em Cargo.toml ('$CARGO_VER')." >&2
+            exit 1
+          fi
           echo "version=${VER}" >> "$GITHUB_OUTPUT"
 
       - name: Instalar Rust toolchain e targets
@@ -288,10 +297,17 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
+          PRERELEASE_FLAGS=()
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE_FLAGS=(--prerelease --latest=false)
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" final-release/* --clobber
+            if [[ ${#PRERELEASE_FLAGS[@]} -gt 0 ]]; then
+              gh release edit "$TAG" "${PRERELEASE_FLAGS[@]}"
+            fi
           else
-            gh release create "$TAG" final-release/* \
+            gh release create "$TAG" final-release/* "${PRERELEASE_FLAGS[@]}" \
               --title "ATRIUM ${TAG}" \
               --notes "Release multiplataforma assinada Ed25519 (6 alvos: Windows x64/ARM64, macOS ARM64/x64, Linux x64/ARM64)."
           fi

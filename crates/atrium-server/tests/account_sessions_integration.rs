@@ -285,7 +285,7 @@ async fn sessoes_e_dispositivo_confiavel_sobrevivem_ao_reinicio_e_nao_voltam_apo
         Vec::new(),
     )
     .await;
-    assert_eq!(st_trusted.json()["authenticated"], true);
+    assert_eq!(st_trusted.json()["authenticated"], false);
     assert_eq!(st_trusted.json()["trustedDevice"], true);
 
     // Revogar dispositivo confiável: sessão sobrevive ao reinício, dispositivo não volta.
@@ -318,7 +318,7 @@ async fn sessoes_e_dispositivo_confiavel_sobrevivem_ao_reinicio_e_nao_voltam_apo
         Vec::new(),
     )
     .await;
-    assert_eq!(st_after_revoke_trusted.json()["authenticated"], false);
+    assert_eq!(st_after_revoke_trusted.json()["trustedDevice"], false);
 
     // Logout: após reinício, sessão não volta.
     let logout = post_json(
@@ -994,7 +994,7 @@ async fn password_change_forgot_uniforme_e_reset_de_uso_unico() {
     assert_eq!(changed_no_su.status, StatusCode::FORBIDDEN);
     assert_eq!(changed_no_su.json()["code"], "STEP_UP_REQUIRED");
 
-    // password/change revoga outra sessão e preserva atual.
+    // password/change revoga outra sessão e substitui a atual.
     let changed = support::post_json_step_up(
         &router,
         "/api/auth/password/change",
@@ -1007,6 +1007,14 @@ async fn password_change_forgot_uniforme_e_reset_de_uso_unico() {
     assert_eq!(changed.json()["sessionsRevoked"], 1);
     assert_eq!(
         get(&router, "/api/auth/status", Some(&session_a.cookie))
+            .await
+            .json()["authenticated"],
+        false,
+        "o token anterior à troca de senha deve cair"
+    );
+    let rotated = support::session_from(&changed);
+    assert_eq!(
+        get(&router, "/api/auth/status", Some(&rotated.cookie))
             .await
             .json()["authenticated"],
         true
@@ -1673,7 +1681,7 @@ async fn mfa_rotate_sem_avancar_relogio_aliases_e_revogacao_de_dispositivo_confi
         "mfa/verify deve limpar keller_trusted"
     );
     assert_eq!(
-        status_with_trusted(&router, &trusted_before_mfa, ua).await["authenticated"],
+        status_with_trusted(&router, &trusted_before_mfa, ua).await["trustedDevice"],
         false
     );
 
@@ -1829,7 +1837,7 @@ async fn mfa_rotate_sem_avancar_relogio_aliases_e_revogacao_de_dispositivo_confi
         "confirm de rotação deve limpar keller_trusted"
     );
     assert_eq!(
-        status_with_trusted(&router, &trusted_after_mfa, ua).await["authenticated"],
+        status_with_trusted(&router, &trusted_after_mfa, ua).await["trustedDevice"],
         false
     );
 
@@ -1910,11 +1918,11 @@ async fn mfa_rotate_sem_avancar_relogio_aliases_e_revogacao_de_dispositivo_confi
     drop(router);
     let router2 = build_real_router(config, clock, None).expect("router 2");
     assert_eq!(
-        status_with_trusted(&router2, &trusted_before_mfa, ua).await["authenticated"],
+        status_with_trusted(&router2, &trusted_before_mfa, ua).await["trustedDevice"],
         false
     );
     assert_eq!(
-        status_with_trusted(&router2, &trusted_after_mfa, ua).await["authenticated"],
+        status_with_trusted(&router2, &trusted_after_mfa, ua).await["trustedDevice"],
         false
     );
 }
@@ -2145,7 +2153,7 @@ async fn role_member_kind_auto_trusted_revocation_ownership_e_erros_workspace() 
         false
     );
     assert_eq!(
-        status_with_trusted(&router, &ana_trusted1, ana_ua).await["authenticated"],
+        status_with_trusted(&router, &ana_trusted1, ana_ua).await["trustedDevice"],
         false
     );
 
@@ -2192,7 +2200,7 @@ async fn role_member_kind_auto_trusted_revocation_ownership_e_erros_workspace() 
         false
     );
     assert_eq!(
-        status_with_trusted(&router_susp, &ana_t_susp, ana_ua).await["authenticated"],
+        status_with_trusted(&router_susp, &ana_t_susp, ana_ua).await["trustedDevice"],
         false
     );
 
@@ -2232,7 +2240,7 @@ async fn role_member_kind_auto_trusted_revocation_ownership_e_erros_workspace() 
         false
     );
     assert_eq!(
-        status_with_trusted(&router_inact, &ana_t_inact, ana_ua).await["authenticated"],
+        status_with_trusted(&router_inact, &ana_t_inact, ana_ua).await["trustedDevice"],
         false
     );
 
@@ -2289,15 +2297,15 @@ async fn role_member_kind_auto_trusted_revocation_ownership_e_erros_workspace() 
 
     let router_after = build_real_router(config.clone(), clock.clone(), None).expect("router");
     assert_eq!(
-        status_with_trusted(&router_after, &admin_trusted, admin_ua).await["authenticated"],
+        status_with_trusted(&router_after, &admin_trusted, admin_ua).await["trustedDevice"],
         false
     );
     assert_eq!(
-        status_with_trusted(&router_after, &ana_t_owner, ana_ua).await["authenticated"],
+        status_with_trusted(&router_after, &ana_t_owner, ana_ua).await["trustedDevice"],
         false
     );
     assert_eq!(
-        status_with_trusted(&router_after, &ana_trusted1, ana_ua).await["authenticated"],
+        status_with_trusted(&router_after, &ana_trusted1, ana_ua).await["trustedDevice"],
         false
     );
 

@@ -12,7 +12,6 @@
 #[path = "security_account.rs"]
 mod security_account;
 
-use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -49,15 +48,16 @@ use crate::ports::{
     MfaEnrollChallengeDto, MfaRotateAction, MfaRotateInput, MfaRotateOutcome, MfaVerifyInput,
     MfaVerifyOutcome, NoopAuditPasswordResetDelivery, OwnershipTransferDto, PasswordChangeDtoInput,
     PasswordChangeOutcome, PasswordForgotDtoInput, PasswordResetDelivery, PasswordResetDtoInput,
-    PasswordResetMessage, SessionInfo, SetupBeginOutcome, SetupInput, SetupVerifyInput,
-    StepUpIssueInput, StepUpIssuedDto, PASSWORD_RESET_PUBLIC_MESSAGE, SESSIONS_SNAPSHOT_FILE_NAME,
+    PasswordResetMessage, RotatedSession, SessionInfo, SetupBeginOutcome, SetupInput,
+    SetupVerifyInput, StepUpIssueInput, StepUpIssuedDto, PASSWORD_RESET_PUBLIC_MESSAGE,
+    SESSIONS_SNAPSHOT_FILE_NAME,
 };
 
 use self::security_account::{
     accepted_user_dto, admin_invite_dto, admin_user_dto, apply_mfa_config,
     apply_workspace_accounts, build_mfa_config, build_workspace_accounts, clone_session_store,
     load_sessions_snapshot, map_security_error, mfa_challenge_dto, mfa_verify_outcome,
-    persist_security_and_sessions, resolve_role_pair, seal_sessions_for_disk, session_keys_set,
+    persist_security_and_sessions, resolve_role_pair, seal_sessions_for_disk,
     set_session_mfa_verified, stored_status_to_account, strip_whitespace, sync_step_up_state,
     validate_and_prune_security_extensions, StoredInvite, StoredPasswordReset,
     StoredPendingMfaEnroll, StoredStepUpEntry, StoredStepUpMfaGrant,
@@ -644,7 +644,6 @@ struct AuthInner {
     sessions: SessionStore,
     attempts: LoginAttempts,
     roles: RoleCatalog,
-    trusted_sessions: HashMap<String, String>,
     step_up_cache: StepUpReplayCache,
 }
 
@@ -701,7 +700,6 @@ impl SecurityAuthService {
                 sessions,
                 attempts,
                 roles,
-                trusted_sessions: HashMap::new(),
                 step_up_cache,
             }),
         })
@@ -838,23 +836,6 @@ impl SecurityAuthService {
         state.totp_last_used_step = master.totp_last_used_step;
     }
 
-    fn prune_trusted_sessions(
-        trusted_sessions: &mut HashMap<String, String>,
-        state: &SecurityState,
-        sessions: &SessionStore,
-    ) {
-        let active_keys = session_keys_set(sessions);
-        let active_device_hashes: std::collections::HashSet<&str> = state
-            .trusted_devices
-            .iter()
-            .map(|device| device.token_hash.as_str())
-            .collect();
-        trusted_sessions.retain(|device_hash, token| {
-            active_device_hashes.contains(device_hash.as_str())
-                && active_keys.contains(&SessionStore::key_for_token(token))
-        });
-    }
-
     fn require_active_session_user_index(
         inner: &mut AuthInner,
         session_token: &str,
@@ -959,28 +940,58 @@ impl SecurityAuthService {
 
     fn revoke_devices_for_user(
         state: &mut SecurityState,
-        trusted_sessions: &mut HashMap<String, String>,
         workspace_id: &str,
         username: &str,
     ) -> usize {
-        let removed_hashes: Vec<String> = state
-            .trusted_devices
-            .iter()
-            .filter(|device| {
-                device.workspace_id == workspace_id
-                    && device.username.trim().eq_ignore_ascii_case(username.trim())
-            })
-            .map(|device| device.token_hash.clone())
-            .collect();
         let before = state.trusted_devices.len();
         state.trusted_devices.retain(|device| {
             !(device.workspace_id == workspace_id
                 && device.username.trim().eq_ignore_ascii_case(username.trim()))
         });
-        for hash in removed_hashes {
-            trusted_sessions.remove(&hash);
-        }
         before - state.trusted_devices.len()
+    }
+
+    /// Revoga **todas** as sessões do usuário no workspace (inclusive a atual) e
+    /// emite uma sessão nova, com token e CSRF novos, a partir do estado já
+    /// atualizado. Não persiste: o chamador grava `next_sessions` de forma
+    /// atômica com `security.json`.
+    fn rotate_user_sessions(
+        roles: &RoleCatalog,
+        next_sessions: &mut SessionStore,
+        user: &StoredUser,
+        workspace_id: &str,
+        mfa_verified: bool,
+        now_ms: u64,
+    ) -> Result<RotatedSession, AuthError> {
+        let revoked =
+            next_sessions.revoke_all_for_user_in_workspace(workspace_id, &user.username, None);
+        let office_role_id = Self::effective_office_role(user);
+        let permissions =
+            roles.resolve_permissions(&office_role_id, &user.permission_overrides, workspace_id);
+        let is_principal = Self::effective_is_principal(user, &office_role_id);
+        let created = next_sessions
+            .create(
+                NewSession {
+                    user_id: user.id.clone(),
+                    username: user.username.clone(),
+                    role: user.role.clone(),
+                    office_role_id,
+                    workspace_id: workspace_id.to_string(),
+                    permissions,
+                    is_principal,
+                    team_ids: user.team_ids.clone(),
+                    mfa_verified,
+                    trusted_device: false,
+                },
+                now_ms,
+            )
+            .map_err(|_| AuthError::Internal)?;
+        Ok(RotatedSession {
+            token: SecretString::new(created.token),
+            csrf_token: SecretString::new(created.session.csrf_token.clone()),
+            // A sessão atual é substituída, não encerrada: conta só as outras.
+            other_sessions_revoked: revoked.saturating_sub(1),
+        })
     }
 
     fn workspace_for<'a>(
@@ -1099,7 +1110,7 @@ impl SecurityAuthService {
         token: Option<&str>,
         user_agent: &str,
         now_ms: u64,
-    ) -> Option<(usize, String, String)> {
+    ) -> Option<usize> {
         let token = token.filter(|value| !value.is_empty())?;
         let devices: Vec<TrustedDevice> = state
             .trusted_devices
@@ -1107,99 +1118,28 @@ impl SecurityAuthService {
             .map(TrustedDevicePersisted::to_device)
             .collect();
         let found = find_trusted_device(&devices, token, user_agent, now_ms)?;
-        let index = devices.iter().position(|device| device.id == found.id)?;
-        let persisted = &state.trusted_devices[index];
-        Some((
-            index,
-            persisted.username.clone(),
-            persisted.token_hash.clone(),
-        ))
+        devices.iter().position(|device| device.id == found.id)
     }
 
-    fn resolve_trusted_locked(
-        &self,
-        inner: &mut AuthInner,
+    /// O dispositivo confiável apresentado pertence a este usuário **e** a este
+    /// workspace? Serve apenas para dispensar o segundo fator depois da senha
+    /// correta; nunca abre nem renova sessão sozinho.
+    fn trusted_device_matches_user(
+        state: &SecurityState,
         ctx: &AuthContext,
+        username: &str,
+        workspace_id: &str,
         now_ms: u64,
-    ) -> Option<(String, SessionInfo)> {
-        let (_, username, token_hash) = Self::find_trusted_index(
-            &inner.state,
-            ctx.trusted_token.as_deref(),
-            &ctx.user_agent,
-            now_ms,
-        )?;
-        let normalized = username.trim().to_ascii_lowercase();
-        let user = inner
-            .state
-            .users
-            .iter()
-            .find(|candidate| candidate.username.trim().to_ascii_lowercase() == normalized)
-            .cloned()?;
-        if user.status != "active" {
-            return None;
-        }
-        let workspace_id = Self::effective_workspace_id(&inner.state, &user);
-        if workspace_id != inner.state.default_workspace_id {
-            return None;
-        }
-        let workspace = Self::workspace_for(&inner.state, &workspace_id)?.clone();
-        if workspace.status != "active" {
-            return None;
-        }
-        if let Some(existing_token) = inner.trusted_sessions.get(&token_hash).cloned() {
-            if let Some(info) = Self::resolve_token_locked(inner, &existing_token, now_ms) {
-                if info
-                    .user
-                    .username
-                    .trim()
-                    .eq_ignore_ascii_case(user.username.trim())
-                {
-                    return Some((existing_token, info));
-                }
-            }
-            inner.trusted_sessions.remove(&token_hash);
-        }
-        let office_role_id = Self::effective_office_role(&user);
-        let permissions = inner.roles.resolve_permissions(
-            &office_role_id,
-            &user.permission_overrides,
-            &workspace_id,
-        );
-        let is_principal = Self::effective_is_principal(&user, &office_role_id);
-        let mut next_sessions = clone_session_store(&inner.sessions, now_ms);
-        let created = next_sessions
-            .create(
-                NewSession {
-                    user_id: user.id.clone(),
-                    username: user.username.clone(),
-                    role: user.role.clone(),
-                    office_role_id,
-                    workspace_id,
-                    permissions,
-                    is_principal,
-                    team_ids: user.team_ids.clone(),
-                    mfa_verified: false,
-                    trusted_device: true,
-                },
-                now_ms,
-            )
-            .ok()?;
-        self.persist_sessions_only(&inner.state, &next_sessions, now_ms)
-            .ok()?;
-        inner.sessions = next_sessions;
-        inner
-            .trusted_sessions
-            .insert(token_hash, created.token.clone());
-        let info = Self::session_info_for(inner, &created.session)?;
-        Some((created.token, info))
+    ) -> bool {
+        Self::find_trusted_index(state, ctx.trusted_token.as_deref(), &ctx.user_agent, now_ms)
+            .and_then(|index| state.trusted_devices.get(index))
+            .is_some_and(|device| {
+                device.workspace_id == workspace_id
+                    && device.username.trim().eq_ignore_ascii_case(username.trim())
+            })
     }
 
-    fn status_for_locked(
-        &self,
-        inner: &mut AuthInner,
-        ctx: &AuthContext,
-        now_ms: u64,
-    ) -> AuthStatus {
+    fn status_for_locked(inner: &mut AuthInner, ctx: &AuthContext, now_ms: u64) -> AuthStatus {
         let configured = inner.state.configured || !inner.state.users.is_empty();
         let trusted_present = Self::find_trusted_index(
             &inner.state,
@@ -1219,16 +1159,6 @@ impl SecurityAuthService {
                     trusted_device: trusted_present,
                 };
             }
-        }
-        if let Some((_, info)) = self.resolve_trusted_locked(inner, ctx, now_ms) {
-            return AuthStatus {
-                configured,
-                authenticated: true,
-                user: Some(info.user),
-                csrf_token: Some(info.csrf_token),
-                mfa_required: false,
-                trusted_device: true,
-            };
         }
         AuthStatus {
             configured,
@@ -1644,6 +1574,7 @@ impl AuthService for SecurityAuthService {
             user: public,
             recovery_codes,
             trusted_token: None,
+            trusted_device: false,
         })
     }
 
@@ -1739,7 +1670,9 @@ impl AuthService for SecurityAuthService {
         }
 
         let has_mfa = user.has_active_mfa();
-        let mut second_factor_ok = !has_mfa;
+        let workspace_id = Self::effective_workspace_id(&inner.state, &user);
+        let mut second_factor_verified = false;
+        let mut second_factor_waived = false;
         let mut updated_totp_step = user.totp_last_used_step;
         let mut updated_recovery_hashes = user.recovery_hashes.clone();
         if has_mfa {
@@ -1755,41 +1688,53 @@ impl AuthService for SecurityAuthService {
                         .map(str::trim)
                         .filter(|value| !value.is_empty())
                 });
-            let Some(candidate) = candidate else {
+            // Senha correta e conta ativa já foram conferidas acima. Sem código
+            // informado, o dispositivo confiável do mesmo usuário e workspace
+            // dispensa somente o segundo fator; código informado é sempre validado.
+            second_factor_waived = candidate.is_none()
+                && Self::trusted_device_matches_user(
+                    &inner.state,
+                    ctx,
+                    &user.username,
+                    &workspace_id,
+                    now,
+                );
+            if candidate.is_none() && !second_factor_waived {
                 return Err(AuthError::MfaRequired);
-            };
-            let clean: String = candidate
-                .chars()
-                .filter(|character| !character.is_whitespace())
-                .collect();
-            let mut ok = false;
-            if clean.len() == 6 && clean.bytes().all(|byte| byte.is_ascii_digit()) {
-                if let Some(encrypted) = user.encrypted_totp.as_ref() {
-                    if let Ok(secret) = decrypt_text(&self.key, encrypted) {
-                        let mut guard = TotpReplayGuard::new(user.totp_last_used_step);
-                        if let Ok(step) = guard.verify_and_consume(&secret, &clean, now) {
-                            updated_totp_step = Some(step);
+            }
+            if let Some(candidate) = candidate {
+                let clean: String = candidate
+                    .chars()
+                    .filter(|character| !character.is_whitespace())
+                    .collect();
+                let mut ok = false;
+                if clean.len() == 6 && clean.bytes().all(|byte| byte.is_ascii_digit()) {
+                    if let Some(encrypted) = user.encrypted_totp.as_ref() {
+                        if let Ok(secret) = decrypt_text(&self.key, encrypted) {
+                            let mut guard = TotpReplayGuard::new(user.totp_last_used_step);
+                            if let Ok(step) = guard.verify_and_consume(&secret, &clean, now) {
+                                updated_totp_step = Some(step);
+                                ok = true;
+                            }
+                        }
+                    }
+                } else if let Some(salt) = user.recovery_salt.as_deref() {
+                    if !user.recovery_hashes.is_empty() {
+                        let mut hashes = user.recovery_hashes.clone();
+                        if consume_recovery_code(candidate, salt, &mut hashes) {
+                            updated_recovery_hashes = hashes;
                             ok = true;
                         }
                     }
                 }
-            } else if let Some(salt) = user.recovery_salt.as_deref() {
-                if !user.recovery_hashes.is_empty() {
-                    let mut hashes = user.recovery_hashes.clone();
-                    if consume_recovery_code(candidate, salt, &mut hashes) {
-                        updated_recovery_hashes = hashes;
-                        ok = true;
-                    }
+                if !ok {
+                    self.record_failures_locked(&mut inner, &key_refs, now)?;
+                    return Err(AuthError::InvalidCredentials);
                 }
+                second_factor_verified = true;
             }
-            if !ok {
-                self.record_failures_locked(&mut inner, &key_refs, now)?;
-                return Err(AuthError::InvalidCredentials);
-            }
-            second_factor_ok = true;
         }
 
-        let workspace_id = Self::effective_workspace_id(&inner.state, &user);
         if workspace_id != inner.state.default_workspace_id {
             return Err(AuthError::WorkspaceMismatch);
         }
@@ -1807,7 +1752,8 @@ impl AuthService for SecurityAuthService {
         Self::sync_master_legacy(&mut next_state);
 
         let mut trusted_token = None;
-        if input.trust_browser {
+        // Sem segundo fator novo a confiança não se renova: vale o prazo original.
+        if input.trust_browser && !second_factor_waived {
             let mut devices: Vec<TrustedDevice> = next_state
                 .trusted_devices
                 .iter()
@@ -1847,8 +1793,8 @@ impl AuthService for SecurityAuthService {
                     permissions: permissions.clone(),
                     is_principal,
                     team_ids: user.team_ids.clone(),
-                    mfa_verified: has_mfa && second_factor_ok,
-                    trusted_device: false,
+                    mfa_verified: second_factor_verified,
+                    trusted_device: second_factor_waived,
                 },
                 now,
             )
@@ -1863,6 +1809,7 @@ impl AuthService for SecurityAuthService {
             csrf_token: created.session.csrf_token.clone(),
             user: public,
             recovery_codes: Vec::new(),
+            trusted_device: second_factor_waived || trusted_token.is_some(),
             trusted_token,
         })
     }
@@ -1881,7 +1828,8 @@ impl AuthService for SecurityAuthService {
                 return Some((token.clone(), info));
             }
         }
-        self.resolve_trusted_locked(&mut inner, ctx, now)
+        // `keller_trusted` nunca abre sessão: só dispensa o 2º fator no login.
+        None
     }
 
     fn logout(&self, session_token: &str) {
@@ -1894,9 +1842,6 @@ impl AuthService for SecurityAuthService {
                     .is_ok()
             {
                 inner.sessions = next_sessions;
-                inner
-                    .trusted_sessions
-                    .retain(|_, value| value != session_token);
             }
         }
     }
@@ -1914,9 +1859,8 @@ impl AuthService for SecurityAuthService {
         let now = self.now_ms();
         let mut next_sessions = clone_session_store(&inner.sessions, now);
         next_sessions.revoke(session_token);
-        let mut removed_token_hash = None;
         let mut next_state = inner.state.clone();
-        if let Some((index, _, token_hash)) = Self::find_trusted_index(
+        if let Some(index) = Self::find_trusted_index(
             &inner.state,
             ctx.trusted_token.as_deref(),
             &ctx.user_agent,
@@ -1924,19 +1868,12 @@ impl AuthService for SecurityAuthService {
         ) {
             next_state.trusted_devices.remove(index);
             next_state.updated_at = Some(self.iso_now());
-            removed_token_hash = Some(token_hash);
             self.persist_both(&next_state, &inner.attempts, &next_sessions, now)?;
             inner.state = next_state;
         } else {
             self.persist_sessions_only(&inner.state, &next_sessions, now)?;
         }
         inner.sessions = next_sessions;
-        inner
-            .trusted_sessions
-            .retain(|_, value| value != session_token);
-        if let Some(token_hash) = removed_token_hash {
-            inner.trusted_sessions.remove(&token_hash);
-        }
         Ok(())
     }
 
@@ -1947,7 +1884,7 @@ impl AuthService for SecurityAuthService {
     fn try_revoke_trusted_device(&self, ctx: &AuthContext) -> Result<bool, AuthError> {
         let mut inner = self.lock_inner()?;
         let now = self.now_ms();
-        let Some((index, _, token_hash)) = Self::find_trusted_index(
+        let Some(index) = Self::find_trusted_index(
             &inner.state,
             ctx.trusted_token.as_deref(),
             &ctx.user_agent,
@@ -1960,7 +1897,6 @@ impl AuthService for SecurityAuthService {
         next_state.updated_at = Some(self.iso_now());
         self.persist_both(&next_state, &inner.attempts, &inner.sessions, now)?;
         inner.state = next_state;
-        inner.trusted_sessions.remove(&token_hash);
         Ok(true)
     }
 
@@ -1968,7 +1904,7 @@ impl AuthService for SecurityAuthService {
         match self.inner.lock() {
             Ok(mut inner) => {
                 let now = self.now_ms();
-                self.status_for_locked(&mut inner, ctx, now)
+                Self::status_for_locked(&mut inner, ctx, now)
             }
             Err(_) => AuthStatus {
                 configured: false,
@@ -2084,19 +2020,11 @@ impl AuthService for SecurityAuthService {
             now,
         );
         // I-06: ativar ou rotacionar MFA revoga navegadores confiáveis antigos.
-        let mut next_trusted_sessions = inner.trusted_sessions.clone();
-        Self::revoke_devices_for_user(
-            &mut next_state,
-            &mut next_trusted_sessions,
-            &workspace_id,
-            &user.username,
-        );
-        Self::prune_trusted_sessions(&mut next_trusted_sessions, &next_state, &next_sessions);
+        Self::revoke_devices_for_user(&mut next_state, &workspace_id, &user.username);
         self.persist_both(&next_state, &next_attempts, &next_sessions, now)?;
         inner.state = next_state;
         inner.attempts = next_attempts;
         inner.sessions = next_sessions;
-        inner.trusted_sessions = next_trusted_sessions;
         Ok(mfa_verify_outcome(&activation))
     }
 
@@ -2105,7 +2033,7 @@ impl AuthService for SecurityAuthService {
         session_token: &str,
         input: MfaDisableInput,
         ctx: &AuthContext,
-    ) -> Result<(), AuthError> {
+    ) -> Result<RotatedSession, AuthError> {
         let (throttle_key, snapshot_user) = {
             let mut inner = self.lock_inner()?;
             let now = self.now_ms();
@@ -2183,28 +2111,21 @@ impl AuthService for SecurityAuthService {
         Self::sync_master_legacy(&mut next_state);
         let mut next_attempts = inner.attempts.clone();
         next_attempts.clear(&throttle_key);
-        let next_sessions = set_session_mfa_verified(
-            &inner.sessions,
-            None,
+        let mut next_sessions = clone_session_store(&inner.sessions, now);
+        let rotated = Self::rotate_user_sessions(
+            &inner.roles,
+            &mut next_sessions,
+            &next_state.users[index],
             &workspace_id,
-            &user.username,
             false,
             now,
-        );
-        let mut next_trusted_sessions = inner.trusted_sessions.clone();
-        Self::revoke_devices_for_user(
-            &mut next_state,
-            &mut next_trusted_sessions,
-            &workspace_id,
-            &user.username,
-        );
-        Self::prune_trusted_sessions(&mut next_trusted_sessions, &next_state, &next_sessions);
+        )?;
+        Self::revoke_devices_for_user(&mut next_state, &workspace_id, &user.username);
         self.persist_both(&next_state, &next_attempts, &next_sessions, now)?;
         inner.state = next_state;
         inner.attempts = next_attempts;
         inner.sessions = next_sessions;
-        inner.trusted_sessions = next_trusted_sessions;
-        Ok(())
+        Ok(rotated)
     }
 
     fn mfa_rotate(
@@ -2322,19 +2243,11 @@ impl AuthService for SecurityAuthService {
                 true,
                 now,
             );
-            let mut next_trusted_sessions = inner.trusted_sessions.clone();
-            Self::revoke_devices_for_user(
-                &mut next_state,
-                &mut next_trusted_sessions,
-                &workspace_id,
-                &user.username,
-            );
-            Self::prune_trusted_sessions(&mut next_trusted_sessions, &next_state, &next_sessions);
+            Self::revoke_devices_for_user(&mut next_state, &workspace_id, &user.username);
             self.persist_both(&next_state, &next_attempts, &next_sessions, now)?;
             inner.state = next_state;
             inner.attempts = next_attempts;
             inner.sessions = next_sessions;
-            inner.trusted_sessions = next_trusted_sessions;
             return Ok(MfaRotateOutcome::TotpConfirmed(mfa_verify_outcome(
                 &activation,
             )));
@@ -2489,24 +2402,12 @@ impl AuthService for SecurityAuthService {
                         true,
                         now,
                     );
-                    let mut next_trusted_sessions = inner.trusted_sessions.clone();
-                    Self::revoke_devices_for_user(
-                        &mut next_state,
-                        &mut next_trusted_sessions,
-                        &workspace_id,
-                        &user.username,
-                    );
-                    Self::prune_trusted_sessions(
-                        &mut next_trusted_sessions,
-                        &next_state,
-                        &next_sessions,
-                    );
+                    Self::revoke_devices_for_user(&mut next_state, &workspace_id, &user.username);
                     self.persist_both(&next_state, &next_attempts, &next_sessions, now)?;
                     inner.state = next_state;
                     inner.attempts = next_attempts;
                     inner.sessions = next_sessions;
                     inner.step_up_cache = next_cache;
-                    inner.trusted_sessions = next_trusted_sessions;
                     return Ok(MfaRotateOutcome::TotpConfirmed(mfa_verify_outcome(
                         &activation,
                     )));
@@ -2958,27 +2859,28 @@ impl AuthService for SecurityAuthService {
         Self::sync_master_legacy(&mut next_state);
 
         let mut next_sessions = clone_session_store(&inner.sessions, now);
-        let sessions_revoked = next_sessions.revoke_all_for_user_in_workspace(
+        let mfa_verified = next_sessions
+            .authenticate(session_token, now)
+            .is_some_and(|session| session.mfa_verified);
+        let session = Self::rotate_user_sessions(
+            &inner.roles,
+            &mut next_sessions,
+            &next_state.users[index],
             &workspace_id,
-            &user.username,
-            Some(session_token),
-        );
-        let mut next_trusted_sessions = inner.trusted_sessions.clone();
-        Self::revoke_devices_for_user(
-            &mut next_state,
-            &mut next_trusted_sessions,
-            &workspace_id,
-            &user.username,
-        );
-        Self::prune_trusted_sessions(&mut next_trusted_sessions, &next_state, &next_sessions);
+            mfa_verified,
+            now,
+        )?;
+        Self::revoke_devices_for_user(&mut next_state, &workspace_id, &user.username);
         let mut next_attempts = inner.attempts.clone();
         next_attempts.clear(&throttle_key);
         self.persist_both(&next_state, &next_attempts, &next_sessions, now)?;
         inner.state = next_state;
         inner.attempts = next_attempts;
         inner.sessions = next_sessions;
-        inner.trusted_sessions = next_trusted_sessions;
-        Ok(PasswordChangeOutcome { sessions_revoked })
+        Ok(PasswordChangeOutcome {
+            sessions_revoked: session.other_sessions_revoked,
+            session,
+        })
     }
 
     fn forgot_password(
@@ -3256,18 +3158,10 @@ impl AuthService for SecurityAuthService {
 
         let mut next_sessions = clone_session_store(&inner.sessions, commit_now);
         next_sessions.revoke_all_for_user_in_workspace(&workspace_id, &target_username, None);
-        let mut next_trusted_sessions = inner.trusted_sessions.clone();
-        Self::revoke_devices_for_user(
-            &mut next_state,
-            &mut next_trusted_sessions,
-            &workspace_id,
-            &target_username,
-        );
-        Self::prune_trusted_sessions(&mut next_trusted_sessions, &next_state, &next_sessions);
+        Self::revoke_devices_for_user(&mut next_state, &workspace_id, &target_username);
         self.persist_both(&next_state, &inner.attempts, &next_sessions, commit_now)?;
         inner.state = next_state;
         inner.sessions = next_sessions;
-        inner.trusted_sessions = next_trusted_sessions;
         Ok(())
     }
 
@@ -3667,7 +3561,6 @@ impl AuthService for SecurityAuthService {
         let iso = self.iso_now();
         let mut next_state = inner.state.clone();
         let mut next_sessions = clone_session_store(&inner.sessions, now);
-        let mut next_trusted_sessions = inner.trusted_sessions.clone();
 
         match desired.as_str() {
             "active" => {
@@ -3721,7 +3614,6 @@ impl AuthService for SecurityAuthService {
                     .collect();
                 Self::revoke_devices_for_user(
                     &mut next_state,
-                    &mut next_trusted_sessions,
                     &workspace_id,
                     &target_snapshot.username,
                 );
@@ -3793,7 +3685,6 @@ impl AuthService for SecurityAuthService {
                 );
                 Self::revoke_devices_for_user(
                     &mut next_state,
-                    &mut next_trusted_sessions,
                     &workspace_id,
                     &target_snapshot.username,
                 );
@@ -3804,13 +3695,11 @@ impl AuthService for SecurityAuthService {
                 ));
             }
         }
-        Self::prune_trusted_sessions(&mut next_trusted_sessions, &next_state, &next_sessions);
         Self::sync_master_legacy(&mut next_state);
         self.persist_both(&next_state, &inner.attempts, &next_sessions, now)?;
         let dto = admin_user_dto(&next_state.users[target_index]);
         inner.state = next_state;
         inner.sessions = next_sessions;
-        inner.trusted_sessions = next_trusted_sessions;
         Ok(dto)
     }
 
@@ -3914,21 +3803,13 @@ impl AuthService for SecurityAuthService {
         let mut next_state = inner.state.clone();
         apply_workspace_accounts(&mut next_state, &accounts, &workspace_id, &iso);
         next_state.users[target_index].step_up_mfa_grant = None;
-        let mut next_trusted_sessions = inner.trusted_sessions.clone();
         // B-05: revoga dispositivos confiáveis do usuário cujo papel mudou.
-        Self::revoke_devices_for_user(
-            &mut next_state,
-            &mut next_trusted_sessions,
-            &workspace_id,
-            &target_snapshot.username,
-        );
-        Self::prune_trusted_sessions(&mut next_trusted_sessions, &next_state, &next_sessions);
+        Self::revoke_devices_for_user(&mut next_state, &workspace_id, &target_snapshot.username);
         Self::sync_master_legacy(&mut next_state);
         self.persist_both(&next_state, &inner.attempts, &next_sessions, now)?;
         let dto = admin_user_dto(&next_state.users[target_index]);
         inner.state = next_state;
         inner.sessions = next_sessions;
-        inner.trusted_sessions = next_trusted_sessions;
         Ok(dto)
     }
 
@@ -3992,26 +3873,21 @@ impl AuthService for SecurityAuthService {
         next_state.users[target_index].step_up_mfa_grant = None;
         sync_step_up_state(&mut next_state, &next_cache, now);
         Self::sync_master_legacy(&mut next_state);
-        let mut next_trusted_sessions = inner.trusted_sessions.clone();
         // B-05: revoga dispositivos confiáveis de AMBOS (antigo e novo titular).
         Self::revoke_devices_for_user(
             &mut next_state,
-            &mut next_trusted_sessions,
             &workspace_id,
             &transferred.previous_owner.username,
         );
         Self::revoke_devices_for_user(
             &mut next_state,
-            &mut next_trusted_sessions,
             &workspace_id,
             &transferred.new_owner.username,
         );
-        Self::prune_trusted_sessions(&mut next_trusted_sessions, &next_state, &next_sessions);
         self.persist_both(&next_state, &inner.attempts, &next_sessions, now)?;
         inner.state = next_state;
         inner.sessions = next_sessions;
         inner.step_up_cache = next_cache;
-        inner.trusted_sessions = next_trusted_sessions;
         Ok(OwnershipTransferDto {
             previous_owner_id: transferred.previous_owner.id,
             new_owner_id: transferred.new_owner.id,

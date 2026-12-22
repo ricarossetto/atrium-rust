@@ -65,9 +65,9 @@ pub use ports::{
     MfaRotateAction, MfaRotateInput, MfaRotateOutcome, MfaVerifyInput, MfaVerifyOutcome,
     NoopAuditPasswordResetDelivery, OwnershipTransferDto, PasswordChangeDtoInput,
     PasswordChangeOutcome, PasswordForgotDtoInput, PasswordResetDelivery, PasswordResetDtoInput,
-    PasswordResetMessage, SessionInfo, SetupInput, StateEnvelope, StateRepository, StateValidator,
-    StepUpIssueInput, StepUpIssuedDto, SystemClock, PASSWORD_RESET_PUBLIC_MESSAGE, SCHEMA_VERSION,
-    SESSIONS_SNAPSHOT_FILE_NAME, STATE_FILE_NAME,
+    PasswordResetMessage, RotatedSession, SessionInfo, SetupInput, StateEnvelope, StateRepository,
+    StateValidator, StepUpIssueInput, StepUpIssuedDto, SystemClock, PASSWORD_RESET_PUBLIC_MESSAGE,
+    SCHEMA_VERSION, SESSIONS_SNAPSHOT_FILE_NAME, STATE_FILE_NAME,
 };
 pub use reference::{
     inspect_state_file, FileStateRepository, InMemoryStateRepository, ReferenceAuthService,

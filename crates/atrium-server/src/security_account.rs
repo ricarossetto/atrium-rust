@@ -654,10 +654,6 @@ pub(super) fn clone_session_store(store: &SessionStore, now_ms: u64) -> SessionS
     cloned
 }
 
-pub(super) fn session_keys_set(store: &SessionStore) -> HashSet<String> {
-    store.snapshot().into_iter().map(|(key, _)| key).collect()
-}
-
 pub(super) fn set_session_mfa_verified(
     store: &SessionStore,
     target_key: Option<&str>,

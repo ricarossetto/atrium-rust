@@ -18,17 +18,17 @@ pub use archive::{
 };
 pub use error::{InstallerError, Result};
 pub use install::{
-    build_install_plan, install, load_install_state, release_dir_for, save_install_state_atomic,
-    uninstall, InstallConfig, InstallPlan, InstallReport, InstallSource, InstallState,
-    UninstallReport, CURRENT_VERSION_FILE, INITIAL_ENV_FILE, INSTALL_STATE_FILE,
-    INSTALL_STATE_SCHEMA_VERSION,
+    build_install_plan, install, load_install_state, release_dir_for, resolve_local_bundle_sha256,
+    save_install_state_atomic, uninstall, InstallConfig, InstallPlan, InstallReport, InstallSource,
+    InstallState, UninstallReport, CURRENT_VERSION_FILE, INITIAL_ENV_FILE, INSTALL_STATE_FILE,
+    INSTALL_STATE_SCHEMA_VERSION, SHA256SUMS_FILE,
 };
 pub use manifest::{
     compute_key_id, generate_release_keypair, is_forbidden_ip, sign_manifest, validate_release_url,
     validate_sha256_hex, verify_signed_manifest, verify_signed_manifest_with_options,
-    ArtifactEntry, GeneratedReleaseKeypair, ReleaseManifest, SignedReleaseManifest,
-    TrustedPublicKey, VerifyOptions, EMBEDDED_RELEASE_PUBLIC_KEYS, MANIFEST_SCHEMA_VERSION,
-    MANIFEST_SIGNATURE_DOMAIN, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES,
+    with_embedded_release_keys, ArtifactEntry, GeneratedReleaseKeypair, ReleaseManifest,
+    SignedReleaseManifest, TrustedPublicKey, VerifyOptions, EMBEDDED_RELEASE_PUBLIC_KEYS,
+    MANIFEST_SCHEMA_VERSION, MANIFEST_SIGNATURE_DOMAIN, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES,
 };
 pub use os_integration::{
     apply_os_integration, render_os_integration, GeneratedIntegrationFile, IntegrationKind,

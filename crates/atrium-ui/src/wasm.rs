@@ -132,6 +132,50 @@ fn emit_cross_tab_logout() {
     let _ = storage.remove_item(AUTH_EVENT_KEY);
 }
 
+/// Avisa outras abas de que a sessão foi trocada para que busquem o CSRF novo.
+/// O token em si nunca passa pelo `localStorage`.
+fn emit_cross_tab_session_rotated() {
+    let Some(win) = window() else { return };
+    let Ok(Some(storage)) = win.local_storage() else {
+        return;
+    };
+    let _ = storage.set_item(AUTH_EVENT_KEY, &format!("rotated:{}", now_ms()));
+    let _ = storage.remove_item(AUTH_EVENT_KEY);
+}
+
+/// Adota a sessão substituta devolvida por `mfa/disable` ou `password/change`.
+fn apply_session_rotation(csrf_token: Option<String>) {
+    if csrf_token.is_none() {
+        return;
+    }
+    with_app(|app| app.session_rotated(csrf_token));
+    emit_cross_tab_session_rotated();
+}
+
+/// Outra aba trocou a sessão compartilhada: relê o CSRF em `/api/auth/status`
+/// sem recarregar dados nem descartar edições em curso.
+async fn refresh_csrf_after_rotation() {
+    let epoch = current_auth_epoch();
+    let Ok(outcome) = http_request("GET", AUTH_STATUS_PATH, None, None).await else {
+        return;
+    };
+    if current_auth_epoch() != epoch || !(200..300).contains(&outcome.status) {
+        return;
+    }
+    let Ok(status) = parse_auth_status(&outcome.body) else {
+        return;
+    };
+    with_app(|app| {
+        let same_user = match (&app.auth_user, &status.user) {
+            (Some(current), Some(remote)) => current.id == remote.id,
+            _ => false,
+        };
+        if status.authenticated && same_user {
+            app.session_rotated(status.csrf_token);
+        }
+    });
+}
+
 struct FocusSnapshot {
     id: String,
     selection_start: Option<u32>,
@@ -3759,6 +3803,16 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
             if key.as_deref() == Some(AUTH_EVENT_KEY)
                 && new_value
                     .as_deref()
+                    .is_some_and(|val| val.starts_with("rotated:"))
+            {
+                if with_app(|app| app.is_authenticated()) {
+                    wasm_bindgen_futures::spawn_local(refresh_csrf_after_rotation());
+                }
+                return;
+            }
+            if key.as_deref() == Some(AUTH_EVENT_KEY)
+                && new_value
+                    .as_deref()
                     .is_some_and(|val| val.starts_with("logout:"))
             {
                 clear_all_pending_secrets();
@@ -4361,7 +4415,10 @@ fn submit_mfa_disable(form: &Element) {
         match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_mfa_disable_response(&outcome.body) {
-                    Ok(resp) => with_app(|app| app.mfa_disabled(resp.mfa_enabled)),
+                    Ok(resp) => {
+                        apply_session_rotation(resp.csrf_token);
+                        with_app(|app| app.mfa_disabled(resp.mfa_enabled));
+                    }
                     Err(err) => with_app(|app| app.mfa_action_failed(AUTH_MFA_DISABLE_PATH, &err)),
                 }
             }
@@ -4468,6 +4525,7 @@ fn spawn_password_change_body(
                 match parse_password_change_response(&outcome.body) {
                     Ok(resp) => {
                         changed_ok = true;
+                        apply_session_rotation(resp.csrf_token);
                         with_app(|app| app.password_changed(resp.sessions_revoked));
                     }
                     Err(err) => with_app(|app| app.password_change_failed(&err)),

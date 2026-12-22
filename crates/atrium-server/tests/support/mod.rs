@@ -284,6 +284,27 @@ pub async fn post_json(
     .await
 }
 
+pub async fn issue_step_up_with_code(
+    router: &Router,
+    session: &Session,
+    scope: &str,
+    code: &str,
+) -> String {
+    let resp = post_json(
+        router,
+        "/api/auth/step-up",
+        Some(&session.cookie),
+        Some(&session.csrf),
+        &json!({ "scope": scope, "password": PASSWORD, "code": code }),
+    )
+    .await;
+    assert_eq!(resp.status, StatusCode::OK, "{}", resp.text());
+    resp.json()["stepUpToken"]
+        .as_str()
+        .expect("stepUpToken")
+        .to_string()
+}
+
 pub async fn issue_step_up_with_password(
     router: &Router,
     session: &Session,
@@ -393,6 +414,17 @@ pub fn setup_payload() -> Value {
 pub struct Session {
     pub cookie: String,
     pub csrf: String,
+}
+
+/// Sessão contida em uma resposta que emite cookie e `csrfToken` novos.
+pub fn session_from(response: &TestResponse) -> Session {
+    Session {
+        cookie: response.session_cookie(),
+        csrf: response.json()["csrfToken"]
+            .as_str()
+            .expect("csrfToken na resposta")
+            .to_string(),
+    }
 }
 
 pub async fn setup_admin(router: &Router) -> Session {

@@ -202,7 +202,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "atrium-calculos"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "base64 0.23.1",
  "calamine",
@@ -225,7 +225,7 @@ dependencies = [
 
 [[package]]
 name = "atrium-cli"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "atrium-installer",
  "atrium-security",
@@ -239,7 +239,7 @@ dependencies = [
 
 [[package]]
 name = "atrium-core"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "proptest",
  "regex",
@@ -250,7 +250,7 @@ dependencies = [
 
 [[package]]
 name = "atrium-installer"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -273,7 +273,7 @@ dependencies = [
 
 [[package]]
 name = "atrium-judicial"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "cbc 0.2.1",
  "der",
@@ -304,7 +304,7 @@ dependencies = [
 
 [[package]]
 name = "atrium-qa"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "atrium-calculos",
  "atrium-core",
@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "atrium-security"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64 0.22.1",
@@ -344,7 +344,7 @@ dependencies = [
 
 [[package]]
 name = "atrium-server"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "atrium-calculos",
  "atrium-core",
@@ -366,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "atrium-storage"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "atrium-core",
  "atrium-security",
@@ -379,7 +379,7 @@ dependencies = [
 
 [[package]]
 name = "atrium-ui"
-version = "0.1.0"
+version = "0.1.0-beta.1"
 dependencies = [
  "js-sys",
  "qrcodegen",

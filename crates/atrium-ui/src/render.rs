@@ -3125,8 +3125,9 @@ fn auth_form(app: &App) -> String {
             }
             fields.push_str(&format!(
                 "<label class=\"field-check\"><input type=\"checkbox\" id=\"auth-trust-browser\" \
-                 name=\"trust-browser\" data-input=\"auth-trust-browser\"{checked}> Confiar neste \
-                 navegador (cookie <code>HttpOnly</code> emitido pelo servidor)</label>",
+                 name=\"trust-browser\" data-input=\"auth-trust-browser\"{checked}> Não pedir o \
+                 segundo fator (2FA/MFA) neste navegador por 30 dias. A senha continua \
+                 obrigatória.</label>",
                 checked = if app.auth_form.trust_browser {
                     " checked"
                 } else {
@@ -3453,8 +3454,8 @@ fn session_card(app: &App) -> String {
         .map(|label| format!("<dt>OAB</dt><dd>{}</dd>", escape_html(&label)))
         .unwrap_or_default();
     let trusted_row = if app.auth_trusted_device {
-        "<dt>Dispositivo confiável</dt><dd><span class=\"badge is-info\">Navegador confiável \
-         ativo</span></dd>"
+        "<dt>Dispositivo confiável</dt><dd><span class=\"badge is-info\">Segundo fator (2FA/MFA) \
+         dispensado por até 30 dias; a senha continua obrigatória</span></dd>"
     } else {
         ""
     };
