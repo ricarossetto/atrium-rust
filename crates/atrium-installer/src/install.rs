@@ -12,7 +12,7 @@ use crate::fs_safe::{
     ensure_dir_no_symlink, random_hex, reject_symlinks_in_path, utc_now_iso8601,
     validate_safe_rel_path, write_file_atomic,
 };
-use crate::manifest::TrustedPublicKey;
+use crate::manifest::{validate_sha256_hex, TrustedPublicKey, EMBEDDED_RELEASE_PUBLIC_KEYS};
 use crate::os_integration::{apply_os_integration, IntegrationSpec};
 use crate::platform::{PlatformPaths, TargetPlatform};
 use crate::updater::{
@@ -29,16 +29,25 @@ pub const INSTALL_STATE_FILE: &str = "install-state.json";
 /// Nome do ponteiro textual atômico da versão ativa em `install_dir`.
 pub const CURRENT_VERSION_FILE: &str = "current-version.txt";
 
+/// Lista de digests publicada junto com os pacotes de release.
+pub const SHA256SUMS_FILE: &str = "SHA256SUMS.txt";
+
+/// Teto defensivo de leitura do `SHA256SUMS.txt` (1 MiB).
+const MAX_SHA256SUMS_BYTES: u64 = 1024 * 1024;
+
 /// Nome do arquivo de configuração inicial gerado em `data_dir` (modo `0600`).
 pub const INITIAL_ENV_FILE: &str = "atrium.env";
 
 /// Origem do payload de instalação.
 #[derive(Debug, Clone)]
 pub enum InstallSource {
-    /// Pacote `.zip` local (com verificação SHA-256 opcional quando informado).
+    /// Pacote `.zip` local. O SHA-256 é obrigatório: vem de `expected_sha256` ou
+    /// do `SHA256SUMS.txt` ao lado do pacote. Só `allow_unverified` dispensa a
+    /// verificação, e apenas quando nenhum dos dois existe.
     LocalBundle {
         zip_path: PathBuf,
         expected_sha256: Option<String>,
+        allow_unverified: bool,
         version: Option<String>,
     },
     /// Manifesto remoto assinado Ed25519 via HTTPS (ou loopback apenas em testes).
@@ -194,6 +203,68 @@ pub fn release_dir_for(install_dir: &Path, version: &str) -> PathBuf {
     install_dir.join("releases").join(version)
 }
 
+/// Resolve o SHA-256 esperado de um pacote local: digest explícito ou, na falta
+/// dele, a entrada do pacote no `SHA256SUMS.txt` do mesmo diretório. `Ok(None)`
+/// só ocorre com `allow_unverified` e sem nenhuma das duas fontes.
+pub fn resolve_local_bundle_sha256(
+    zip_path: &Path,
+    explicit: Option<&str>,
+    allow_unverified: bool,
+) -> Result<Option<String>> {
+    if let Some(digest) = explicit {
+        return validate_sha256_hex(digest).map(Some);
+    }
+    if let Some(digest) = adjacent_sha256sums_digest(zip_path)? {
+        return Ok(Some(digest));
+    }
+    if allow_unverified {
+        return Ok(None);
+    }
+    Err(InstallerError::Config(format!(
+        "pacote local sem SHA-256: informe --sha256 <hex64> ou mantenha o {SHA256SUMS_FILE} \
+         oficial, com a entrada deste pacote, no mesmo diretório do .zip"
+    )))
+}
+
+fn adjacent_sha256sums_digest(zip_path: &Path) -> Result<Option<String>> {
+    let Some(file_name) = zip_path.file_name().and_then(|name| name.to_str()) else {
+        return Ok(None);
+    };
+    let sums_path = zip_path.with_file_name(SHA256SUMS_FILE);
+    let meta = match fs::symlink_metadata(&sums_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(InstallerError::io(&sums_path, err)),
+    };
+    reject_symlinks_in_path(&sums_path)?;
+    if !meta.is_file() || meta.len() > MAX_SHA256SUMS_BYTES {
+        return Err(InstallerError::Config(format!(
+            "{SHA256SUMS_FILE} inválido ao lado do pacote (não é arquivo regular ou excede 1 MiB)"
+        )));
+    }
+    let text = fs::read_to_string(&sums_path).map_err(|e| InstallerError::io(&sums_path, e))?;
+    let mut found: Option<String> = None;
+    for line in text.lines() {
+        // Formato do `sha256sum`: `<hex>  <nome>` ou `<hex> *<nome>` (binário).
+        let Some((digest, name)) = line.trim().split_once(char::is_whitespace) else {
+            continue;
+        };
+        let name = name.trim_start();
+        let name = name.strip_prefix('*').unwrap_or(name);
+        if name.strip_prefix("./").unwrap_or(name) != file_name {
+            continue;
+        }
+        let digest = validate_sha256_hex(digest)?;
+        if found.as_ref().is_some_and(|previous| *previous != digest) {
+            return Err(InstallerError::Config(format!(
+                "{SHA256SUMS_FILE} contém digests conflitantes para '{file_name}'"
+            )));
+        }
+        found = Some(digest);
+    }
+    Ok(found)
+}
+
 /// Executa a instalação ponta a ponta do ATRIUM.
 pub fn install(config: &InstallConfig) -> Result<InstallReport> {
     if config.paths.install_dir == config.paths.data_dir {
@@ -209,6 +280,17 @@ pub fn install(config: &InstallConfig) -> Result<InstallReport> {
         )));
     }
 
+    // Pacote local sem digest é recusado antes de tocar o disco.
+    let local_sha256 = match &config.source {
+        InstallSource::LocalBundle {
+            zip_path,
+            expected_sha256,
+            allow_unverified,
+            ..
+        } => resolve_local_bundle_sha256(zip_path, expected_sha256.as_deref(), *allow_unverified)?,
+        InstallSource::RemoteManifest { .. } => None,
+    };
+
     // Passo 1: validar e criar diretórios com proteção anti-symlink e permissões estritas em data_dir.
     ensure_dir_no_symlink(&config.paths.install_dir, None)?;
     ensure_dir_no_symlink(&config.paths.install_dir.join("releases"), None)?;
@@ -221,15 +303,13 @@ pub fn install(config: &InstallConfig) -> Result<InstallReport> {
     let (zip_bytes, expected_sha256, resolved_version, binary_rel_path, ui_dir_rel_path) =
         match &config.source {
             InstallSource::LocalBundle {
-                zip_path,
-                expected_sha256,
-                version,
+                zip_path, version, ..
             } => {
                 reject_symlinks_in_path(zip_path)?;
                 let bytes = fs::read(zip_path).map_err(|e| InstallerError::io(zip_path, e))?;
                 (
                     bytes,
-                    expected_sha256.clone(),
+                    local_sha256,
                     version.clone(),
                     config.platform.default_binary_rel_path(),
                     "ui-dist".to_string(),
@@ -397,7 +477,17 @@ pub fn install(config: &InstallConfig) -> Result<InstallReport> {
         ..
     } = &config.source
     {
-        trusted_public_keys.clone()
+        // As chaves embutidas acompanham o binário; gravá-las no estado as manteria
+        // confiáveis mesmo depois de uma rotação oficial.
+        trusted_public_keys
+            .iter()
+            .filter(|key| {
+                !EMBEDDED_RELEASE_PUBLIC_KEYS
+                    .iter()
+                    .any(|(key_id, _)| *key_id == key.key_id)
+            })
+            .cloned()
+            .collect()
     } else {
         existing_state
             .as_ref()

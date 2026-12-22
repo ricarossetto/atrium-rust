@@ -340,6 +340,7 @@ fn end_to_end_install_reinstall_autoupdate_rollback_and_uninstall() {
         source: InstallSource::LocalBundle {
             zip_path: v1_zip.clone(),
             expected_sha256: Some(p1.sha256.clone()),
+            allow_unverified: false,
             version: Some("0.1.0".to_string()),
         },
         paths: paths.clone(),

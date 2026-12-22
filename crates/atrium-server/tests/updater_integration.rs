@@ -124,6 +124,7 @@ fn setup_managed_install_v010(
         source: InstallSource::LocalBundle {
             zip_path: zip_v1,
             expected_sha256: Some(packed_v1.sha256),
+            allow_unverified: false,
             version: Some("0.1.0".to_string()),
         },
         paths,
@@ -289,11 +290,13 @@ async fn updater_rbac_csrf_e_fluxo_completo_apply_rollback_settings() {
         trusted_key.clone(),
     );
 
-    let config = test_config(&data_dir, &static_dir)
+    let mut config = test_config(&data_dir, &static_dir)
         .with_install_dir(&install_dir)
         .with_update_feed_url(&feed_url)
         .with_update_public_keys(vec![trusted_key])
         .with_update_allow_loopback_http(true);
+    // O servidor em execução é a própria versão instalada nestes cenários.
+    config.version = "0.1.0".to_string();
     let router = build_router(config).expect("build_router");
     let admin = setup_admin(&router).await;
     let non_admin = invite_and_login_non_admin(&router, &admin).await;
@@ -486,11 +489,13 @@ async fn updater_fail_closed_rejeita_assinatura_adulterada_e_sha256_invalido() {
         trusted_key.clone(),
     );
 
-    let config = test_config(&data_dir, &static_dir)
+    let mut config = test_config(&data_dir, &static_dir)
         .with_install_dir(&install_dir)
         .with_update_feed_url(&feed_url)
         .with_update_public_keys(vec![trusted_key])
         .with_update_allow_loopback_http(true);
+    // O servidor em execução é a própria versão instalada nestes cenários.
+    config.version = "0.1.0".to_string();
     let router = build_router(config).expect("build_router");
     let admin = setup_admin(&router).await;
 

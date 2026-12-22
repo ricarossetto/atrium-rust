@@ -85,7 +85,7 @@ detect_workspace_version() {
       print $3
       exit
     }
-  ' "$REPO_ROOT/Cargo.toml"
+  ' "$REPO_ROOT/Cargo.toml" | tr -d '\r'
 }
 
 if [[ -z "$PLATFORM" ]]; then
@@ -176,10 +176,19 @@ if [[ "$SMOKE_TEST" -eq 1 ]]; then
   SMOKE_HOME="$SMOKE_TMP/home"
   SMOKE_BIN_DIR="$SMOKE_TMP/bin"
   mkdir -p "$SMOKE_HOME" "$SMOKE_BIN_DIR"
+  SMOKE_SHA256="$(awk -v name="atrium-${PLATFORM}.zip" '
+    { file = $2; sub(/^\*/, "", file) }
+    file == name { print $1; exit }
+  ' "$OUT_DIR/SHA256SUMS.txt")"
+  if [[ ! "$SMOKE_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "Erro [smoke]: SHA-256 de atrium-${PLATFORM}.zip ausente em SHA256SUMS.txt." >&2
+    exit 1
+  fi
   echo "[smoke] Executando instalação limpa em $SMOKE_TMP..."
   HOME="$SMOKE_HOME" USERPROFILE="$SMOKE_HOME" LOCALAPPDATA="$SMOKE_HOME" \
     "$INSTALLER_OUT" install \
       --bundle "$BUNDLE_ZIP" \
+      --sha256 "$SMOKE_SHA256" \
       --bundle-version "$VERSION" \
       --install-dir "$SMOKE_INSTALL_DIR" \
       --data-dir "$SMOKE_DATA_DIR" \

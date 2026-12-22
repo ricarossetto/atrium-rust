@@ -9,8 +9,9 @@ use std::process::ExitCode;
 use atrium_installer::{
     apply_update, build_install_plan, check_for_update, default_binary_health_probe,
     generate_release_keypair, install, load_install_state, pack_release_bundle_with_version,
-    rollback_to_previous, sign_manifest, uninstall, verify_signed_manifest, InstallConfig,
-    InstallSource, InstallerError, ReleaseManifest, Result, SignedReleaseManifest, TargetPlatform,
+    resolve_local_bundle_sha256, rollback_to_previous, sign_manifest, uninstall,
+    verify_signed_manifest, with_embedded_release_keys, InstallConfig, InstallSource,
+    InstallerError, ReleaseManifest, Result, SignedReleaseManifest, TargetPlatform,
     TrustedPublicKey, UpdateCheckResult, UpdaterConfig, DEFAULT_CHECK_INTERVAL_MINUTES,
 };
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -65,9 +66,13 @@ struct InstallArgs {
     /// Pacote .zip local para instalação offline.
     #[arg(long)]
     bundle: Option<PathBuf>,
-    /// SHA-256 esperado do pacote local (opcional).
+    /// SHA-256 esperado do pacote local. Sem ele, usa a entrada do pacote no
+    /// `SHA256SUMS.txt` do mesmo diretório; se ambos faltarem, a instalação é recusada.
     #[arg(long)]
     sha256: Option<String>,
+    /// Uso avançado: instala o pacote local mesmo sem nenhum SHA-256 disponível.
+    #[arg(long, requires = "bundle", conflicts_with = "sha256")]
+    allow_unverified_bundle: bool,
     /// Versão explícita para o pacote local (opcional; lida de bundle-meta.json se ausente).
     #[arg(long)]
     bundle_version: Option<String>,
@@ -269,11 +274,12 @@ fn cmd_install(args: InstallArgs) -> Result<()> {
         (Some(zip_path), _) => InstallSource::LocalBundle {
             zip_path,
             expected_sha256: args.sha256,
+            allow_unverified: args.allow_unverified_bundle,
             version: args.bundle_version,
         },
         (None, Some(feed_url)) => InstallSource::RemoteManifest {
             feed_url,
-            trusted_public_keys: trusted_public_keys.clone(),
+            trusted_public_keys: with_embedded_release_keys(trusted_public_keys.clone()),
             allow_insecure_loopback_for_tests: false,
         },
         (None, None) => {
@@ -296,6 +302,21 @@ fn cmd_install(args: InstallArgs) -> Result<()> {
         create_shortcuts: !args.no_shortcuts,
         install_service: !args.no_service,
     };
+
+    if let InstallSource::LocalBundle {
+        zip_path,
+        expected_sha256,
+        allow_unverified: true,
+        ..
+    } = &config.source
+    {
+        if resolve_local_bundle_sha256(zip_path, expected_sha256.as_deref(), true)?.is_none() {
+            eprintln!(
+                "AVISO: instalando pacote local sem verificação de SHA-256 \
+                 (--allow-unverified-bundle)."
+            );
+        }
+    }
 
     let plan = build_install_plan(&config);
     if !args.yes && !args.json {
@@ -649,7 +670,7 @@ fn build_updater_config(
         install_dir: state.install_dir.clone(),
         feed_url,
         channel: state.channel.clone(),
-        trusted_public_keys: keys,
+        trusted_public_keys: with_embedded_release_keys(keys),
         auto_update_enabled: state.auto_update_enabled,
         check_interval_minutes: state.check_interval_minutes,
         allow_insecure_loopback_for_tests: false,
