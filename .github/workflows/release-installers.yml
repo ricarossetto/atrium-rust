@@ -40,11 +40,11 @@ jobs:
             target: aarch64-pc-windows-msvc
             exe_ext: '.exe'
           - platform: macos-arm64
-            runner: macos-14
+            runner: macos-latest
             target: aarch64-apple-darwin
             exe_ext: ''
           - platform: macos-x64
-            runner: macos-14
+            runner: macos-latest
             target: x86_64-apple-darwin
             exe_ext: ''
           - platform: linux-x64
@@ -118,7 +118,7 @@ jobs:
         shell: bash
         run: |
           cargo build --release --locked --target "${{ matrix.target }}" -p atrium-cli -p atrium-installer
-          # Quando cross-compilando (ex.: macos-x64 em macos-14 ARM64), compila empacotador nativo.
+          # Quando cross-compilando (ex.: macos-x64 em macos-latest ARM64), compila empacotador nativo.
           if [[ "${{ matrix.platform }}" == "macos-x64" ]]; then
             cargo build --release --locked -p atrium-installer
           fi
