@@ -147,8 +147,8 @@ pub use session::{
     sign_setup_token_with_env_secret, trusted_device_cookie_header, verify_setup_token,
     CreatedSession, NewSession, Session, SessionStore, SetupTokenPayload, TrustedDevice,
     LEGACY_SESSION_COOKIE_NAME, MAX_SETUP_TOKEN_BYTES, SESSION_COOKIE_NAME, SESSION_IDLE_MS,
-    SESSION_MAX_AGE_MS, STEP_UP_TTL_MS, TRUSTED_DEVICES_MAX, TRUSTED_DEVICE_COOKIE_NAME,
-    TRUSTED_DEVICE_MAX_AGE_MS,
+    SESSION_MAX_AGE_MS, STEP_UP_TTL_MS, TRUSTED_DEVICES_MAX, TRUSTED_DEVICES_MAX_PER_ACCOUNT,
+    TRUSTED_DEVICE_COOKIE_NAME, TRUSTED_DEVICE_MAX_AGE_MS,
 };
 pub use session_snapshot::{
     open_sessions_snapshot, open_sessions_snapshot_bytes, seal_sessions_snapshot,

@@ -11,8 +11,8 @@
 //! - `mfaVerified`/`trustedDevice` registrados na sessão; dispositivo
 //!   confiável usa token de 48 bytes guardado como hash, amarrado ao
 //!   `User-Agent` normalizado (primeiros 500 caracteres, depois trim), por
-//!   até 30 dias; a lista persistida retém no máximo 10 dispositivos no total,
-//!   descartando os mais antigos (igual ao `slice(-10)` do Senda) — use
+//!   até 30 dias; a lista persistida retém no máximo 5 dispositivos por conta
+//!   (`workspaceId` + usuário) e 500 no total, descartando os mais antigos — use
 //!   [`add_trusted_device`] para criar+inserir+reter atomicamente;
 //! - step-up de 10 min para operações sensíveis (`stepUpAt`).
 //!
@@ -43,9 +43,11 @@ pub const SESSION_IDLE_MS: u64 = 30 * 60 * 1000;
 pub const STEP_UP_TTL_MS: u64 = 10 * 60 * 1000;
 /// Validade do dispositivo confiável: 30 dias.
 pub const TRUSTED_DEVICE_MAX_AGE_MS: u64 = 30 * 24 * 60 * 60 * 1000;
-/// Teto de dispositivos confiáveis retidos na lista persistida (o Senda
-/// mantém os 10 mais recentes no total).
-pub const TRUSTED_DEVICES_MAX: usize = 10;
+/// Teto de dispositivos confiáveis por conta (`workspaceId` + usuário). O sexto
+/// dispositivo expulsa só o mais antigo da própria conta.
+pub const TRUSTED_DEVICES_MAX_PER_ACCOUNT: usize = 5;
+/// Teto global defensivo da lista persistida, somadas todas as contas.
+pub const TRUSTED_DEVICES_MAX: usize = 500;
 
 /// Nome atual do cookie de sessão emitido pelo Senda.
 pub const SESSION_COOKIE_NAME: &str = "keller_session";
@@ -447,6 +449,27 @@ pub struct TrustedDevice {
     /// Expiração (ms Unix).
     #[serde(rename = "expiresAt")]
     pub expires_at_ms: u64,
+    /// Resumo legível do navegador (ver [`user_agent_summary`]); vazio em
+    /// registros anteriores a este campo.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// Último login que usou o dispositivo (ms Unix).
+    #[serde(
+        rename = "lastUsedAt",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_used_at_ms: Option<u64>,
+}
+
+impl TrustedDevice {
+    /// Pertence à conta `(workspace_id, username)`? O nome de usuário é único
+    /// na instalação e comparado sem distinguir caixa.
+    pub fn belongs_to(&self, workspace_id: &str, username: &str) -> bool {
+        self.workspace_id == workspace_id
+            && crate::throttle::normalized_username(&self.username)
+                == crate::throttle::normalized_username(username)
+    }
 }
 
 impl fmt::Debug for TrustedDevice {
@@ -460,7 +483,48 @@ impl fmt::Debug for TrustedDevice {
             .field("workspace_id", &self.workspace_id)
             .field("created_at_ms", &self.created_at_ms)
             .field("expires_at_ms", &self.expires_at_ms)
+            .field("label", &self.label)
+            .field("last_used_at_ms", &self.last_used_at_ms)
             .finish()
+    }
+}
+
+/// Resume o `User-Agent` em "Navegador em Sistema", só com nomes de uma lista
+/// fixa: nenhum trecho do cabeçalho recebido é copiado para o resultado.
+pub fn user_agent_summary(user_agent: &str) -> String {
+    let normalized = normalize_user_agent(user_agent).to_ascii_lowercase();
+    let pick = |table: &[(&str, &'static str)]| {
+        table
+            .iter()
+            .find(|(needle, _)| normalized.contains(needle))
+            .map(|(_, name)| *name)
+    };
+    // A ordem importa: Edge e Opera também declaram "chrome" e "safari".
+    let browser = pick(&[
+        ("edg", "Edge"),
+        ("opr/", "Opera"),
+        ("samsungbrowser", "Samsung Internet"),
+        ("firefox", "Firefox"),
+        ("fxios", "Firefox"),
+        ("crios", "Chrome"),
+        ("chrome", "Chrome"),
+        ("safari", "Safari"),
+    ]);
+    let system = pick(&[
+        ("android", "Android"),
+        ("iphone", "iPhone"),
+        ("ipad", "iPad"),
+        ("windows", "Windows"),
+        ("mac os", "macOS"),
+        ("macintosh", "macOS"),
+        ("cros", "ChromeOS"),
+        ("linux", "Linux"),
+    ]);
+    match (browser, system) {
+        (Some(browser), Some(system)) => format!("{browser} em {system}"),
+        (Some(browser), None) => browser.to_owned(),
+        (None, Some(system)) => format!("Navegador em {system}"),
+        (None, None) => "Navegador não identificado".to_owned(),
     }
 }
 
@@ -481,7 +545,7 @@ pub fn normalize_user_agent(user_agent: &str) -> String {
 /// Esta função não altera a lista persistida. O chamador DEVE inserir o
 /// registro e chamar [`retain_trusted_devices`] (ou usar
 /// [`add_trusted_device`], que faz criação + inserção + retenção de forma
-/// atômica) para garantir a cota global de 10 dispositivos do Senda.
+/// atômica) para garantir as cotas por conta e global.
 pub fn create_trusted_device(
     username: &str,
     workspace_id: &str,
@@ -498,23 +562,42 @@ pub fn create_trusted_device(
         workspace_id: workspace_id.to_owned(),
         created_at_ms: now_ms,
         expires_at_ms: now_ms.saturating_add(TRUSTED_DEVICE_MAX_AGE_MS),
+        label: user_agent_summary(user_agent),
+        last_used_at_ms: Some(now_ms),
     };
     Ok((token, device))
 }
 
-/// Retém no máximo [`TRUSTED_DEVICES_MAX`] dispositivos na lista (os mais
-/// recentes, que o Senda mantém no fim do array) e descarta os expirados.
+/// Descarta os expirados e retém os mais recentes (fim da lista): no máximo
+/// [`TRUSTED_DEVICES_MAX_PER_ACCOUNT`] por conta e, como teto defensivo,
+/// [`TRUSTED_DEVICES_MAX`] no total.
 pub fn retain_trusted_devices(devices: &mut Vec<TrustedDevice>, now_ms: u64) {
     devices.retain(|device| device.expires_at_ms > now_ms);
+    let mut per_account: HashMap<(String, String), usize> = HashMap::new();
+    // Do mais novo para o mais antigo, para que o excesso caia nos antigos.
+    let mut keep: Vec<bool> = devices
+        .iter()
+        .rev()
+        .map(|device| {
+            let account = (
+                device.workspace_id.clone(),
+                crate::throttle::normalized_username(&device.username),
+            );
+            let count = per_account.entry(account).or_insert(0);
+            *count += 1;
+            *count <= TRUSTED_DEVICES_MAX_PER_ACCOUNT
+        })
+        .collect();
+    // `keep` está invertido: `pop` devolve as decisões na ordem da lista.
+    devices.retain(|_| keep.pop().unwrap_or(false));
     if devices.len() > TRUSTED_DEVICES_MAX {
         let excess = devices.len() - TRUSTED_DEVICES_MAX;
         devices.drain(0..excess);
     }
 }
 
-/// Cria o dispositivo, insere na lista persistida e aplica expiração + cota
-/// global de forma atômica, reproduzindo `createTrustedDevice` do Senda
-/// (`filter(...).slice(-9)` + `push`). Caminho recomendado para o servidor.
+/// Cria o dispositivo, insere na lista persistida e aplica expiração + cotas
+/// de forma atômica. Caminho recomendado para o servidor.
 pub fn add_trusted_device(
     devices: &mut Vec<TrustedDevice>,
     username: &str,
@@ -900,7 +983,7 @@ mod tests {
         )
         .is_none());
 
-        // Retenção: expirados saem; teto global de 10 preserva os mais novos.
+        // Retenção: expirados saem; o teto por conta preserva os mais novos.
         let mut many: Vec<TrustedDevice> = (0..15)
             .map(|i| {
                 let (_, mut d) = create_trusted_device("ana", "ws1", "UA", now + i).unwrap();
@@ -913,14 +996,14 @@ mod tests {
             ..many[0].clone()
         });
         retain_trusted_devices(&mut many, now);
-        assert_eq!(many.len(), TRUSTED_DEVICES_MAX);
+        assert_eq!(many.len(), TRUSTED_DEVICES_MAX_PER_ACCOUNT);
         assert!(many.iter().all(|d| d.username == "ana"));
-        assert_eq!(many.first().unwrap().created_at_ms, now + 5);
+        assert_eq!(many.first().unwrap().created_at_ms, now + 10);
         assert_eq!(many.last().unwrap().created_at_ms, now + 14);
     }
 
     #[test]
-    fn add_trusted_device_aplica_cota_global() {
+    fn add_trusted_device_aplica_cota_por_conta() {
         let now = 1_700_000_000_000;
         let mut devices = Vec::new();
         let mut last_token = String::new();
@@ -930,19 +1013,77 @@ mod tests {
                     .unwrap();
             assert_eq!(device.id.len(), 16);
             last_token = token;
-            assert!(devices.len() <= TRUSTED_DEVICES_MAX);
+            assert!(devices.len() <= TRUSTED_DEVICES_MAX_PER_ACCOUNT);
         }
-        assert_eq!(devices.len(), TRUSTED_DEVICES_MAX);
+        assert_eq!(devices.len(), TRUSTED_DEVICES_MAX_PER_ACCOUNT);
         // O mais novo continua na lista e é encontrado pelo token.
         assert_eq!(devices.last().unwrap().created_at_ms, now + 11_000);
         assert!(find_trusted_device(&devices, &last_token, "Navegador", now + 12_000).is_some());
         // Dispositivos expirados são descartados na próxima criação.
         devices[0].expires_at_ms = now;
         add_trusted_device(&mut devices, "ana", "ws1", "Navegador", now + 13_000).unwrap();
-        assert_eq!(devices.len(), TRUSTED_DEVICES_MAX);
+        assert_eq!(devices.len(), TRUSTED_DEVICES_MAX_PER_ACCOUNT);
         assert!(devices
             .iter()
             .all(|device| device.expires_at_ms > now + 13_000));
+    }
+
+    #[test]
+    fn sexto_dispositivo_expulsa_so_o_mais_antigo_da_propria_conta() {
+        let now = 1_700_000_000_000;
+        let mut devices = Vec::new();
+        // Mais antigos da lista, de outra conta e do mesmo usuário em outro workspace.
+        let (_, bia) = add_trusted_device(&mut devices, "bia", "ws1", "UA", now).unwrap();
+        let (_, other_ws) = add_trusted_device(&mut devices, "ana", "ws2", "UA", now).unwrap();
+        let mut ana = Vec::new();
+        for index in 1..=6u64 {
+            // A caixa do nome não cria uma segunda cota.
+            let name = if index % 2 == 0 { "ANA" } else { "ana" };
+            let (_, device) =
+                add_trusted_device(&mut devices, name, "ws1", "UA", now + index).unwrap();
+            ana.push(device.id);
+        }
+        let ids: Vec<&str> = devices.iter().map(|device| device.id.as_str()).collect();
+        let mut expected = vec![bia.id.as_str(), other_ws.id.as_str()];
+        expected.extend(ana[1..].iter().map(String::as_str));
+        assert_eq!(ids, expected);
+    }
+
+    #[test]
+    fn teto_global_defensivo_de_dispositivos() {
+        let now = 1_700_000_000_000;
+        let (_, base) = create_trusted_device("ana", "ws1", "UA", now).unwrap();
+        let mut devices: Vec<TrustedDevice> = (0..TRUSTED_DEVICES_MAX + 3)
+            .map(|index| TrustedDevice {
+                username: format!("conta-{index}"),
+                ..base.clone()
+            })
+            .collect();
+        retain_trusted_devices(&mut devices, now);
+        assert_eq!(devices.len(), TRUSTED_DEVICES_MAX);
+        assert_eq!(devices[0].username, "conta-3");
+    }
+
+    #[test]
+    fn resumo_do_user_agent_usa_apenas_vocabulario_fixo() {
+        for (ua, expected) in [
+            (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36 Edg/126.0",
+                "Edge em Windows",
+            ),
+            (
+                "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36",
+                "Chrome em Android",
+            ),
+            (
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15",
+                "Safari em macOS",
+            ),
+            ("<script>alert(1)</script>", "Navegador não identificado"),
+            ("", "Navegador não identificado"),
+        ] {
+            assert_eq!(user_agent_summary(ua), expected);
+        }
     }
 
     #[test]

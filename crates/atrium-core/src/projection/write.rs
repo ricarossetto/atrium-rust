@@ -704,6 +704,56 @@ fn is_office_term(record: &Value) -> bool {
     !is_private && !is_suppressed(record)
 }
 
+/// Valor presente de fato: `null`, texto em branco e listas/objetos sem conteúdo
+/// não contam. Número (inclusive zero) e booleano contam.
+fn has_content(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Array(items) => items.iter().any(has_content),
+        Value::Object(map) => map.values().any(has_content),
+        Value::Bool(_) | Value::Number(_) => true,
+    }
+}
+
+/// O registro de `processes`, `contacts` ou `leads` carrega dado financeiro?
+fn has_financial_content(collection: &str, record: &Value) -> bool {
+    let is_financial: fn(&str) -> bool = match collection {
+        "processes" => is_process_financial_key,
+        "contacts" | "leads" => is_contact_financial_key,
+        _ => return false,
+    };
+    record.as_object().is_some_and(|map| {
+        map.iter()
+            .any(|(key, value)| is_financial(key) && has_content(value))
+    })
+}
+
+/// Sem `finance.write`, recusa a omissão (exclusão) de registro visível com dado
+/// financeiro. `kept` traz os índices de `visible_persisted` que seguem no
+/// resultado. A mensagem é genérica: não diz qual registro nem qual campo pesou.
+fn guard_financial_record_removal(
+    collection: &str,
+    visible_persisted: &[Value],
+    kept: &BTreeSet<usize>,
+    principal: &PrincipalContext,
+) -> Result<(), ProjectionError> {
+    if principal.can_write_finance() {
+        return Ok(());
+    }
+    let blocked = visible_persisted
+        .iter()
+        .enumerate()
+        .any(|(index, record)| !kept.contains(&index) && has_financial_content(collection, record));
+    if blocked {
+        return Err(ProjectionError::unauthorized(
+            collection,
+            "Operação não permitida para o seu perfil.",
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn merge_domain_collection(
     collection: &str,
@@ -718,7 +768,8 @@ fn merge_domain_collection(
 ) -> Result<Value, ProjectionError> {
     let is_process_col = collection == "processes";
     let mut hidden: Vec<Value> = Vec::new();
-    let mut visible_by_id: BTreeMap<String, Value> = BTreeMap::new();
+    // Chave de busca -> índice em `visible_persisted`.
+    let mut visible_by_id: BTreeMap<String, usize> = BTreeMap::new();
     let mut hidden_ids: BTreeSet<String> = BTreeSet::new();
     let mut visible_persisted: Vec<Value> = Vec::new();
     let mut visible_persisted_clean: Vec<Value> = Vec::new();
@@ -728,10 +779,11 @@ fn merge_domain_collection(
         if reason == HideReason::Visible {
             let (clean, count) = strip_credential_secrets(item, false);
             *stripped_secrets += count;
+            let index = visible_persisted.len();
             visible_persisted.push(item.clone());
-            visible_persisted_clean.push(clean.clone());
+            visible_persisted_clean.push(clean);
             for key in record_lookup_keys(item, is_process_col) {
-                visible_by_id.insert(normalize_collision_key(&key), item.clone());
+                visible_by_id.insert(normalize_collision_key(&key), index);
             }
         } else {
             for key in record_lookup_keys(item, is_process_col) {
@@ -812,6 +864,8 @@ fn merge_domain_collection(
     }
 
     let mut incoming_visible: Vec<Value> = Vec::with_capacity(inc_items.len());
+    // Origem persistida de cada item de `incoming_visible` (mesma posição).
+    let mut incoming_sources: Vec<Option<usize>> = Vec::with_capacity(inc_items.len());
     let mut seen_incoming_ids: BTreeMap<String, usize> = BTreeMap::new();
 
     for raw_item in inc_items {
@@ -822,11 +876,11 @@ fn merge_domain_collection(
         }
         reject_if_secret(raw_item, collection, false)?;
         let keys = record_lookup_keys(raw_item, is_process_col);
-        let previous = keys
+        let source = keys
             .iter()
-            .find_map(|k| visible_by_id.get(&normalize_collision_key(k)));
+            .find_map(|k| visible_by_id.get(&normalize_collision_key(k)).copied());
 
-        let final_item = match previous {
+        let final_item = match source.and_then(|index| visible_persisted.get(index)) {
             None => {
                 // B-4: criar novo processo exige processes.create ou office.manage.
                 if is_process_col && !ctx.principal.can_create_processes() {
@@ -954,14 +1008,21 @@ fn merge_domain_collection(
         if let Some(id) = record_primary_id(&final_item) {
             if let Some(&pos) = seen_incoming_ids.get(&id) {
                 incoming_visible[pos] = final_item;
+                incoming_sources[pos] = source;
             } else {
                 seen_incoming_ids.insert(id, incoming_visible.len());
                 incoming_visible.push(final_item);
+                incoming_sources.push(source);
             }
         } else {
             incoming_visible.push(final_item);
+            incoming_sources.push(source);
         }
     }
+
+    // A3: a exclusão não pode contornar `finance.write`.
+    let kept: BTreeSet<usize> = incoming_sources.into_iter().flatten().collect();
+    guard_financial_record_removal(collection, &visible_persisted, &kept, ctx.principal)?;
 
     // B-1: impede truncamento silencioso de registros ocultos em calculations ou arrays grandes.
     let total = hidden.len() + incoming_visible.len();

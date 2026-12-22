@@ -50,27 +50,29 @@ use crate::api::{
     parse_ownership_transfer_response, parse_password_change_response, parse_qr_inspect_response,
     parse_revoke_trusted_device, parse_setup_response, parse_state, parse_state_save_response,
     parse_step_up_response, parse_system_update_status, parse_totp_verify_response,
-    parse_workspaces, sanitize_memorial_filename, scrub_string, serialize_system_update_settings,
-    starts_with_ignore_ascii_case, AcceptInviteRequest, AdminUserRoleRequest,
-    AdminUserStatusRequest, ApiError, AuthSessionResponse, BackupRestoreRequest,
-    CalculationMemorialRequest, CalculationRunRequest, CnisImportRequest, CreateInviteRequest,
-    CreateJudicialJobRequest, CredentialSecrets, DiagnoseRequest, DiagnoseSecrets,
-    ForgotPasswordRequest, LoginRequest, MfaDisableRequest, MfaRotateRequest, MfaVerifyRequest,
-    OwnershipTransferRequest, PasswordChangeRequest, QrInspectRequest, QrTotpKind,
-    ResetPasswordRequest, SetupRequest, SetupResponse, SetupVerifyRequest, StepUpRequest,
-    SystemUpdateSettingsRequest, TotpVerifyRequest, UploadDocumentRequest, ADMIN_INVITES_PATH,
-    ADMIN_OWNERSHIP_TRANSFER_PATH, ADMIN_USERS_PATH, AUTH_FORGOT_PATH, AUTH_INVITE_ACCEPT_PATH,
-    AUTH_LOGIN_PATH, AUTH_LOGOUT_PATH, AUTH_MFA_DISABLE_PATH, AUTH_MFA_ENROLL_PATH,
-    AUTH_MFA_ROTATE_PATH, AUTH_MFA_VERIFY_PATH, AUTH_PASSWORD_CHANGE_PATH, AUTH_RESET_PATH,
-    AUTH_SETUP_PATH, AUTH_SETUP_VERIFY_PATH, AUTH_STATUS_PATH, AUTH_STEP_UP_PATH,
-    AUTH_TRUSTED_DEVICE_REVOKE_PATH, CALCULATIONS_CNIS_IMPORT_PATH, CALCULATIONS_MEMORIAL_PATH,
-    CALCULATIONS_RUN_PATH, COMMUNICATIONS_LIMIT, CREDENTIALS_AUDIT_LIMIT, DOCUMENTS_LIMIT,
-    DOCUMENTS_PATH, GLOBAL_SEARCH_LIMIT, JUDICIAL_COLLECTORS_DIAGNOSE_PATH,
-    JUDICIAL_CREDENTIALS_INSPECT_QR_PATH, JUDICIAL_CREDENTIALS_PATH, JUDICIAL_JOBS_PATH,
-    MAX_CNIS_UPLOAD_BYTES, MAX_DOCUMENT_BYTES, MAX_PFX_BYTES, MAX_QR_IMAGE_BYTES, STATE_PATH,
-    SYSTEM_BACKUPS_PATH, SYSTEM_BACKUPS_RESTORE_PATH, SYSTEM_UPDATES_APPLY_PATH,
-    SYSTEM_UPDATES_CHECK_PATH, SYSTEM_UPDATES_PATH, SYSTEM_UPDATES_ROLLBACK_PATH,
-    SYSTEM_UPDATES_SETTINGS_PATH, WORKSPACES_PATH,
+    parse_trusted_devices, parse_workspaces, sanitize_memorial_filename, scrub_string,
+    serialize_system_update_settings, starts_with_ignore_ascii_case, trusted_device_path,
+    AcceptInviteRequest, AdminUserRoleRequest, AdminUserStatusRequest, ApiError,
+    AuthSessionResponse, BackupRestoreRequest, CalculationMemorialRequest, CalculationRunRequest,
+    CnisImportRequest, CreateInviteRequest, CreateJudicialJobRequest, CredentialSecrets,
+    DiagnoseRequest, DiagnoseSecrets, ForgotPasswordRequest, LoginRequest, MfaDisableRequest,
+    MfaRotateRequest, MfaVerifyRequest, OwnershipTransferRequest, PasswordChangeRequest,
+    QrInspectRequest, QrTotpKind, ResetPasswordRequest, SetupRequest, SetupResponse,
+    SetupVerifyRequest, StepUpRequest, SystemUpdateSettingsRequest, TotpVerifyRequest,
+    UploadDocumentRequest, ADMIN_INVITES_PATH, ADMIN_OWNERSHIP_TRANSFER_PATH, ADMIN_USERS_PATH,
+    AUTH_FORGOT_PATH, AUTH_INVITE_ACCEPT_PATH, AUTH_LOGIN_PATH, AUTH_LOGOUT_PATH,
+    AUTH_MFA_DISABLE_PATH, AUTH_MFA_ENROLL_PATH, AUTH_MFA_ROTATE_PATH, AUTH_MFA_VERIFY_PATH,
+    AUTH_PASSWORD_CHANGE_PATH, AUTH_RESET_PATH, AUTH_SETUP_PATH, AUTH_SETUP_VERIFY_PATH,
+    AUTH_STATUS_PATH, AUTH_STEP_UP_PATH, AUTH_TRUSTED_DEVICES_PATH,
+    AUTH_TRUSTED_DEVICES_REVOKE_ALL_PATH, AUTH_TRUSTED_DEVICE_REVOKE_PATH,
+    CALCULATIONS_CNIS_IMPORT_PATH, CALCULATIONS_MEMORIAL_PATH, CALCULATIONS_RUN_PATH,
+    COMMUNICATIONS_LIMIT, CREDENTIALS_AUDIT_LIMIT, DOCUMENTS_LIMIT, DOCUMENTS_PATH,
+    GLOBAL_SEARCH_LIMIT, JUDICIAL_COLLECTORS_DIAGNOSE_PATH, JUDICIAL_CREDENTIALS_INSPECT_QR_PATH,
+    JUDICIAL_CREDENTIALS_PATH, JUDICIAL_JOBS_PATH, MAX_CNIS_UPLOAD_BYTES, MAX_DOCUMENT_BYTES,
+    MAX_PFX_BYTES, MAX_QR_IMAGE_BYTES, STATE_PATH, SYSTEM_BACKUPS_PATH,
+    SYSTEM_BACKUPS_RESTORE_PATH, SYSTEM_UPDATES_APPLY_PATH, SYSTEM_UPDATES_CHECK_PATH,
+    SYSTEM_UPDATES_PATH, SYSTEM_UPDATES_ROLLBACK_PATH, SYSTEM_UPDATES_SETTINGS_PATH,
+    WORKSPACES_PATH,
 };
 use crate::model::{Priority, Treatment};
 use crate::qr::decode_qr_from_rgba_scrubbing;
@@ -643,7 +645,11 @@ fn maybe_load_screen_data(
                     spawn_backups_load();
                 }
             }
-            AccountTab::Account => {}
+            AccountTab::Account => {
+                if with_app(|app| app.should_load_trusted_devices()) {
+                    spawn_trusted_devices_load();
+                }
+            }
         },
         Screen::Integracoes => {
             if with_app(|app| {
@@ -1046,6 +1052,12 @@ fn apply_session_success(session: AuthSessionResponse) -> bool {
         }
     });
     apply_pending_deep_link_if_authenticated();
+    let (screen, account_tab, credentials_tab) =
+        with_app(|app| (app.screen, app.account_tab, app.credentials_tab));
+    if screen == Screen::Acesso {
+        // O login feito na própria tela não passa pela navegação que carrega a aba.
+        maybe_load_screen_data(screen, account_tab, credentials_tab);
+    }
     true
 }
 
@@ -1523,6 +1535,96 @@ fn spawn_login(username: String, password: String, code: Option<String>, trust_b
 fn spawn_revoke_trusted_device() {
     wasm_bindgen_futures::spawn_local(async move {
         run_revoke_trusted_device().await;
+    });
+}
+
+fn spawn_trusted_devices_load() {
+    if !with_app(|app| app.is_authenticated()) {
+        return;
+    }
+    let epoch = current_auth_epoch();
+    with_app(|app| app.trusted_devices_loading());
+    render_preserving_focus();
+    wasm_bindgen_futures::spawn_local(async move {
+        let result = http_request("GET", AUTH_TRUSTED_DEVICES_PATH, None, None).await;
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        match result {
+            Ok(outcome) if (200..300).contains(&outcome.status) => {
+                match parse_trusted_devices(&outcome.body) {
+                    Ok(items) => with_app(|app| app.trusted_devices_loaded(items)),
+                    Err(err) => with_app(|app| app.trusted_devices_load_failed(&err)),
+                }
+            }
+            Ok(outcome) => {
+                let err = http_error(&outcome);
+                if is_session_expired_401(outcome.status, &outcome.body, false) {
+                    handle_session_401("A sessão expirou ao listar dispositivos confiáveis.");
+                }
+                with_app(|app| app.trusted_devices_load_failed(&err));
+            }
+            Err(detail) => {
+                with_app(|app| app.trusted_devices_load_failed(&ApiError::Unavailable(detail)))
+            }
+        }
+        finish_async();
+    });
+}
+
+/// Revoga um dispositivo da lista (`Some(id)`) ou todos os da conta (`None`).
+fn spawn_trusted_devices_revoke(id: Option<String>) {
+    if !with_app(|app| app.is_authenticated() && !app.trusted_devices_busy) {
+        return;
+    }
+    let epoch = current_auth_epoch();
+    let csrf = with_app(|app| {
+        app.begin_trusted_devices_revoke();
+        app.csrf_token.clone()
+    });
+    render_preserving_focus();
+    wasm_bindgen_futures::spawn_local(async move {
+        let result = match &id {
+            Some(id) => {
+                http_request("DELETE", &trusted_device_path(id), None, csrf.as_deref()).await
+            }
+            None => {
+                http_request(
+                    "POST",
+                    AUTH_TRUSTED_DEVICES_REVOKE_ALL_PATH,
+                    Some("{}".to_string()),
+                    csrf.as_deref(),
+                )
+                .await
+            }
+        };
+        if current_auth_epoch() != epoch {
+            return;
+        }
+        let mut announced = None;
+        match result {
+            Ok(outcome) if (200..300).contains(&outcome.status) => {
+                with_app(|app| app.trusted_devices_revoked(id.as_deref()));
+                announced = with_app(|app| app.trusted_devices_notice.clone());
+            }
+            Ok(outcome) => {
+                let message = http_error(&outcome).message();
+                if is_session_expired_401(outcome.status, &outcome.body, false) {
+                    handle_session_401("A sessão expirou ao revogar dispositivos confiáveis.");
+                } else {
+                    with_app(|app| app.trusted_devices_revoke_failed(message));
+                }
+            }
+            Err(detail) => with_app(|app| {
+                app.trusted_devices_revoke_failed(format!(
+                    "Não foi possível revogar o dispositivo: {detail}."
+                ))
+            }),
+        }
+        finish_async();
+        if let Some(message) = announced {
+            announce(&message);
+        }
     });
 }
 
@@ -2729,6 +2831,17 @@ fn handle_action(element: &Element, action: &str) {
             with_app(|app| app.begin_revoke_trusted_device());
             render_preserving_focus();
             spawn_revoke_trusted_device();
+        }
+        "trusted-devices-refresh" => {
+            spawn_trusted_devices_load();
+        }
+        "trusted-devices-revoke" => {
+            if !value.is_empty() {
+                spawn_trusted_devices_revoke(Some(value));
+            }
+        }
+        "trusted-devices-revoke-all" => {
+            spawn_trusted_devices_revoke(None);
         }
         "setup-preview" => {
             with_app(|app| app.preview_setup_challenge());

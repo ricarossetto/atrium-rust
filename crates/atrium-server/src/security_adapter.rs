@@ -12,6 +12,7 @@
 #[path = "security_account.rs"]
 mod security_account;
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -22,16 +23,17 @@ use atrium_security::{
     consume_recovery_code, consume_step_up_proof, decrypt_text, encrypt_text, find_trusted_device,
     generate_recovery_codes, generate_salt_base64, generate_totp, generate_totp_secret,
     hash_password, issue_step_up_proof, match_totp_step, random_token_base64url,
-    regenerate_recovery_codes, rotate_mfa_totp, sha256_base64url, sha256_hex, sign_setup_token,
-    totp_counter_at, validate_password_strength, verify_mfa_second_factor, verify_password,
-    verify_setup_token, verify_step_up_proof_with_cache, AcceptInviteInput, AesGcmPayload,
-    CreateInviteInput, CustomOfficeRole, EncryptionKey, InviteStatus, LoginAttempts,
-    MfaEnrollPurpose, MfaSecondFactor, NewSession, OwnershipTransferInput, RoleCatalog,
-    RoleChangeInput, SecretBytes, SecretString, SecurityError, Session, SessionStore,
-    SetupTokenPayload, StepUpContext, StepUpReplayCache, StepUpScope, TotpReplayGuard,
-    TrustedDevice, DEFAULT_MFA_ISSUER, INVITE_DEFAULT_TTL_MS, LOGIN_ATTEMPT_MAX_ENTRIES,
-    MAX_ACCOUNTS_PER_WORKSPACE, MAX_INVITE_TOKEN_BYTES, MAX_PASSWORD_RESET_TOKEN_BYTES,
-    PASSWORD_RESET_DEFAULT_TTL_MS, STEP_UP_MAX_TTL_MS, STEP_UP_RECOMMENDED_TTL_MS,
+    regenerate_recovery_codes, retain_trusted_devices, rotate_mfa_totp, sha256_base64url,
+    sha256_hex, sign_setup_token, totp_counter_at, validate_password_strength,
+    verify_mfa_second_factor, verify_password, verify_setup_token, verify_step_up_proof_with_cache,
+    AcceptInviteInput, AesGcmPayload, CreateInviteInput, CustomOfficeRole, EncryptionKey,
+    InviteStatus, LoginAttempts, MfaEnrollPurpose, MfaSecondFactor, NewSession,
+    OwnershipTransferInput, RoleCatalog, RoleChangeInput, SecretBytes, SecretString, SecurityError,
+    Session, SessionStore, SetupTokenPayload, StepUpContext, StepUpReplayCache, StepUpScope,
+    TotpReplayGuard, TrustedDevice, DEFAULT_MFA_ISSUER, INVITE_DEFAULT_TTL_MS,
+    LOGIN_ATTEMPT_MAX_ENTRIES, MAX_ACCOUNTS_PER_WORKSPACE, MAX_INVITE_TOKEN_BYTES,
+    MAX_PASSWORD_RESET_TOKEN_BYTES, PASSWORD_RESET_DEFAULT_TTL_MS, STEP_UP_MAX_TTL_MS,
+    STEP_UP_RECOMMENDED_TTL_MS,
 };
 use atrium_storage::atomic::{
     atomic_write_bytes, ensure_private_dir_no_symlink, read_bytes_limited_no_symlink,
@@ -49,8 +51,8 @@ use crate::ports::{
     MfaVerifyOutcome, NoopAuditPasswordResetDelivery, OwnershipTransferDto, PasswordChangeDtoInput,
     PasswordChangeOutcome, PasswordForgotDtoInput, PasswordResetDelivery, PasswordResetDtoInput,
     PasswordResetMessage, RotatedSession, SessionInfo, SetupBeginOutcome, SetupInput,
-    SetupVerifyInput, StepUpIssueInput, StepUpIssuedDto, PASSWORD_RESET_PUBLIC_MESSAGE,
-    SESSIONS_SNAPSHOT_FILE_NAME,
+    SetupVerifyInput, StepUpIssueInput, StepUpIssuedDto, TrustedDeviceDto,
+    PASSWORD_RESET_PUBLIC_MESSAGE, SESSIONS_SNAPSHOT_FILE_NAME,
 };
 
 use self::security_account::{
@@ -236,6 +238,14 @@ struct TrustedDevicePersisted {
     created_at: String,
     #[serde(rename = "expiresAt", default)]
     expires_at: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    label: String,
+    #[serde(
+        rename = "lastUsedAt",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    last_used_at: Option<u64>,
     #[serde(flatten)]
     extra: Map<String, Value>,
 }
@@ -264,6 +274,8 @@ impl TrustedDevicePersisted {
             workspace_id: device.workspace_id.clone(),
             created_at: format_iso8601_ms(device.created_at_ms.min(i64::MAX as u64) as i64),
             expires_at: device.expires_at_ms,
+            label: device.label.clone(),
+            last_used_at: device.last_used_at_ms,
             extra: Map::new(),
         }
     }
@@ -279,6 +291,8 @@ impl TrustedDevicePersisted {
                 .map(|value| value.max(0) as u64)
                 .unwrap_or(0),
             expires_at_ms: self.expires_at,
+            label: self.label.clone(),
+            last_used_at_ms: self.last_used_at,
         }
     }
 }
@@ -541,10 +555,19 @@ fn normalize_state(state: &mut SecurityState, now_ms: u64) {
     state
         .trusted_devices
         .retain(|device| device.expires_at > now_ms && !device.token_hash.is_empty());
-    if state.trusted_devices.len() > 10 {
-        let excess = state.trusted_devices.len() - 10;
-        state.trusted_devices.drain(0..excess);
-    }
+    let mut devices: Vec<TrustedDevice> = state
+        .trusted_devices
+        .iter()
+        .map(TrustedDevicePersisted::to_device)
+        .collect();
+    retain_trusted_devices(&mut devices, now_ms);
+    let kept: HashSet<String> = devices
+        .into_iter()
+        .map(|device| device.token_hash)
+        .collect();
+    state
+        .trusted_devices
+        .retain(|device| kept.contains(&device.token_hash));
 }
 
 pub(super) const MAX_SECURITY_FILE_BYTES: usize = 8 * 1024 * 1024;
@@ -1119,6 +1142,35 @@ impl SecurityAuthService {
             .collect();
         let found = find_trusted_device(&devices, token, user_agent, now_ms)?;
         devices.iter().position(|device| device.id == found.id)
+    }
+
+    /// Nome de usuário da conta `(workspace_id, user_id)`: os dispositivos são
+    /// gravados por nome, que é único na instalação.
+    fn account_username(
+        state: &SecurityState,
+        workspace_id: &str,
+        user_id: &str,
+    ) -> Option<String> {
+        if user_id.trim().is_empty() {
+            return None;
+        }
+        state
+            .users
+            .iter()
+            .find(|user| {
+                user.id == user_id && Self::effective_workspace_id(state, user) == workspace_id
+            })
+            .map(|user| user.username.clone())
+    }
+
+    fn is_current_device(device: &TrustedDevicePersisted, token_hash: Option<&str>) -> bool {
+        token_hash.is_some_and(|hash| constant_time_eq_str(&device.token_hash, hash))
+    }
+
+    fn trusted_token_hash(token: Option<&str>) -> Option<String> {
+        token
+            .filter(|value| !value.is_empty())
+            .map(|value| sha256_base64url(value.as_bytes()))
     }
 
     /// O dispositivo confiável apresentado pertence a este usuário **e** a este
@@ -1751,6 +1803,19 @@ impl AuthService for SecurityAuthService {
         next_state.updated_at = Some(iso);
         Self::sync_master_legacy(&mut next_state);
 
+        if second_factor_waived {
+            if let Some(device) = Self::find_trusted_index(
+                &next_state,
+                ctx.trusted_token.as_deref(),
+                &ctx.user_agent,
+                now,
+            )
+            .and_then(|position| next_state.trusted_devices.get_mut(position))
+            {
+                device.last_used_at = Some(now);
+            }
+        }
+
         let mut trusted_token = None;
         // Sem segundo fator novo a confiança não se renova: vale o prazo original.
         if input.trust_browser && !second_factor_waived {
@@ -1898,6 +1963,97 @@ impl AuthService for SecurityAuthService {
         self.persist_both(&next_state, &inner.attempts, &inner.sessions, now)?;
         inner.state = next_state;
         Ok(true)
+    }
+
+    fn list_trusted_devices_for_user(
+        &self,
+        workspace_id: &str,
+        user_id: &str,
+        current_trusted_token: Option<&str>,
+    ) -> Result<Vec<TrustedDeviceDto>, AuthError> {
+        let inner = self.lock_inner()?;
+        let now = self.now_ms();
+        let Some(username) = Self::account_username(&inner.state, workspace_id, user_id) else {
+            return Ok(Vec::new());
+        };
+        let current = Self::trusted_token_hash(current_trusted_token);
+        Ok(inner
+            .state
+            .trusted_devices
+            .iter()
+            .rev()
+            .filter_map(|persisted| {
+                let device = persisted.to_device();
+                (device.expires_at_ms > now && device.belongs_to(workspace_id, &username)).then(
+                    || TrustedDeviceDto {
+                        is_current: Self::is_current_device(persisted, current.as_deref()),
+                        id: device.id,
+                        label: if device.label.trim().is_empty() {
+                            "Navegador não identificado".to_string()
+                        } else {
+                            device.label
+                        },
+                        created_at_ms: device.created_at_ms,
+                        expires_at_ms: device.expires_at_ms,
+                        last_used_at_ms: device.last_used_at_ms,
+                    },
+                )
+            })
+            .collect())
+    }
+
+    fn revoke_trusted_device_by_id(
+        &self,
+        workspace_id: &str,
+        user_id: &str,
+        device_id: &str,
+        current_trusted_token: Option<&str>,
+    ) -> Result<bool, AuthError> {
+        let mut inner = self.lock_inner()?;
+        let now = self.now_ms();
+        let username = Self::account_username(&inner.state, workspace_id, user_id)
+            .ok_or_else(AuthError::trusted_device_not_found)?;
+        let index = inner
+            .state
+            .trusted_devices
+            .iter()
+            .position(|persisted| {
+                !device_id.is_empty()
+                    && persisted.id == device_id
+                    && persisted.expires_at > now
+                    && persisted.to_device().belongs_to(workspace_id, &username)
+            })
+            .ok_or_else(AuthError::trusted_device_not_found)?;
+        let mut next_state = inner.state.clone();
+        let removed = next_state.trusted_devices.remove(index);
+        next_state.updated_at = Some(self.iso_now());
+        self.persist_both(&next_state, &inner.attempts, &inner.sessions, now)?;
+        inner.state = next_state;
+        let current = Self::trusted_token_hash(current_trusted_token);
+        Ok(Self::is_current_device(&removed, current.as_deref()))
+    }
+
+    fn revoke_all_trusted_devices_for_user(
+        &self,
+        workspace_id: &str,
+        user_id: &str,
+    ) -> Result<usize, AuthError> {
+        let mut inner = self.lock_inner()?;
+        let now = self.now_ms();
+        let Some(username) = Self::account_username(&inner.state, workspace_id, user_id) else {
+            return Ok(0);
+        };
+        let mut next_state = inner.state.clone();
+        next_state
+            .trusted_devices
+            .retain(|device| device.expires_at > now);
+        let revoked = Self::revoke_devices_for_user(&mut next_state, workspace_id, &username);
+        if revoked > 0 {
+            next_state.updated_at = Some(self.iso_now());
+            self.persist_both(&next_state, &inner.attempts, &inner.sessions, now)?;
+            inner.state = next_state;
+        }
+        Ok(revoked)
     }
 
     fn status_with_context(&self, _session_token: Option<&str>, ctx: &AuthContext) -> AuthStatus {

@@ -54,8 +54,8 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use crate::app::{
-    context_from_request, ensure_allowed_origin, ensure_json_content_type, now_ms_i64,
-    parse_json_body, principal_context_from_session, read_body_limited,
+    code_payload_too_large, context_from_request, ensure_allowed_origin, ensure_json_content_type,
+    now_ms_i64, parse_json_body, principal_context_from_session, read_body_limited,
     require_mutation_session_async, scrub_opt_string, scrub_string, AppState,
 };
 use crate::error::ApiError;
@@ -1146,7 +1146,7 @@ pub(crate) async fn memorial_handler(
 
     let bytes = read_body_limited(request, CALCULATION_MEMORIAL_BODY_LIMIT)
         .await
-        .map_err(|err| err.with_code("PAYLOAD_TOO_LARGE"))?;
+        .map_err(code_payload_too_large)?;
     let gerado_em = format_iso8601_utc(state.inner.clock.now_unix());
 
     let result = tokio::task::spawn_blocking(move || -> Result<Value, ApiError> {

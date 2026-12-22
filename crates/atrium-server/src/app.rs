@@ -40,6 +40,7 @@ use atrium_storage::{StorageLimits, WorkspaceLock, MAX_BACKUP_RESTORE_BYTES};
 
 use crate::config::{ConfigError, ServerConfig};
 use crate::error::ApiError;
+use crate::http_limits::{serve_with_limits, BodyReadTimeout, HttpLimits, BODY_READ_TIMEOUT};
 use crate::judicial_diagnose::{
     run_collector_diagnose, CollectorRuntime, DiagnoseRequest, DIAGNOSE_BODY_LIMIT,
 };
@@ -330,6 +331,15 @@ fn build_router_with_ports_and_judicial_and_updater(
             "/api/auth/trusted-device/revoke",
             post(auth_trusted_device_revoke),
         )
+        .route("/api/auth/trusted-devices", get(auth_trusted_devices_list))
+        .route(
+            "/api/auth/trusted-devices/revoke-all",
+            post(auth_trusted_devices_revoke_all),
+        )
+        .route(
+            "/api/auth/trusted-devices/{id}",
+            delete(auth_trusted_devices_revoke_one),
+        )
         .route("/api/auth/mfa/enroll", post(auth_mfa_enroll))
         .route("/api/auth/mfa/verify", post(auth_mfa_verify))
         .route("/api/auth/mfa/disable", post(auth_mfa_disable))
@@ -503,12 +513,8 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServeError> {
     let auto_update_task = updater_for_loop.spawn_auto_update_loop();
     let local_addr = listener.local_addr().unwrap_or(bind_addr);
     println!("ATRIUM {version} — servidor em http://{local_addr} (schema {SCHEMA_VERSION})");
-    let result = axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown_signal())
-    .await;
+    let result =
+        serve_with_limits(listener, router, HttpLimits::default(), shutdown_signal()).await;
     if let Some(handle) = auto_update_task {
         handle.abort();
     }
@@ -827,9 +833,18 @@ pub(crate) async fn require_session_async(
     state: &AppState,
     ctx: AuthContext,
 ) -> Result<(String, SessionInfo), ApiError> {
-    resolve_session_async(state, ctx).await?.ok_or_else(|| {
-        ApiError::unauthorized("Faça login para acessar a Central.").with_code("NOT_AUTHENTICATED")
-    })
+    resolve_session_async(state, ctx)
+        .await?
+        .ok_or_else(not_authenticated)
+}
+
+fn not_authenticated() -> ApiError {
+    ApiError::unauthorized("Faça login para acessar a Central.").with_code("NOT_AUTHENTICATED")
+}
+
+fn invalid_csrf() -> ApiError {
+    ApiError::forbidden("Validação de segurança da sessão ausente ou inválida.")
+        .with_code("INVALID_CSRF_TOKEN")
 }
 
 pub(crate) async fn require_mutation_session_async(
@@ -839,10 +854,7 @@ pub(crate) async fn require_mutation_session_async(
 ) -> Result<(String, SessionInfo), ApiError> {
     let (token, session) = require_session_async(state, ctx).await?;
     if !state.inner.auth.validate_csrf(&session, csrf) {
-        return Err(
-            ApiError::forbidden("Validação de segurança da sessão ausente ou inválida.")
-                .with_code("INVALID_CSRF_TOKEN"),
-        );
+        return Err(invalid_csrf());
     }
     Ok((token, session))
 }
@@ -880,6 +892,14 @@ fn append_rotated_session_cookies(response: &mut Response, session: &RotatedSess
         response,
         &clear_cookie_value(LEGACY_SESSION_COOKIE_NAME, secure),
     );
+    append_set_cookie(response, &clear_trusted_device_cookie_header(secure));
+}
+
+/// Apaga sessão (nomes atual e legado) e dispositivo confiável do navegador.
+fn append_cleared_auth_cookies(response: &mut Response, secure: bool) {
+    for name in [SESSION_COOKIE_NAME, LEGACY_SESSION_COOKIE_NAME] {
+        append_set_cookie(response, &clear_cookie_value(name, secure));
+    }
     append_set_cookie(response, &clear_trusted_device_cookie_header(secure));
 }
 
@@ -1058,13 +1078,36 @@ fn not_modified(etag: &str) -> Response {
     response
 }
 
+/// Lê o corpo inteiro dentro do limite de bytes (`413`) e do prazo (`408`).
+/// O prazo é total: enviar aos poucos não o renova.
 pub(crate) async fn read_body_limited(request: Request, limit: usize) -> Result<Bytes, ApiError> {
-    to_bytes(request.into_body(), limit).await.map_err(|_| {
-        ApiError::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "O corpo da requisição excede o limite aceito pelo servidor.",
+    let timeout = request
+        .extensions()
+        .get::<BodyReadTimeout>()
+        .map_or(BODY_READ_TIMEOUT, |value| value.0);
+    match tokio::time::timeout(timeout, to_bytes(request.into_body(), limit)).await {
+        Ok(result) => result.map_err(|_| {
+            ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "O corpo da requisição excede o limite aceito pelo servidor.",
+            )
+        }),
+        Err(_) => Err(ApiError::new(
+            StatusCode::REQUEST_TIMEOUT,
+            "O envio da requisição demorou demais. Verifique a conexão e tente novamente.",
         )
-    })
+        .with_code("REQUEST_TIMEOUT")
+        .with_field("error", json!("REQUEST_TIMEOUT"))),
+    }
+}
+
+/// Acrescenta o código estável ao `413`, sem encobrir outras falhas de leitura.
+pub(crate) fn code_payload_too_large(error: ApiError) -> ApiError {
+    if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        error.with_code("PAYLOAD_TOO_LARGE")
+    } else {
+        error
+    }
 }
 
 pub(crate) fn parse_json_body<T: DeserializeOwned>(
@@ -1234,17 +1277,41 @@ async fn repo_current_revision(
     }
 }
 
-async fn repo_save(
-    states: Arc<dyn StateRepository>,
+/// Grava o estado só se a sessão que autorizou a mesclagem ainda valer.
+///
+/// Sessão, CSRF e conta são resolvidos de novo na mesma tarefa bloqueante da
+/// gravação, imediatamente antes dela. Sessão revogada ou conta suspensa dá
+/// `401`; papel, permissões ou equipes diferentes dos usados na mesclagem dão
+/// `403`, porque o estado mesclado reflete a autorização antiga.
+async fn save_state_revalidated(
+    state: &AppState,
+    ctx: AuthContext,
+    csrf: Option<String>,
+    principal: PrincipalContext,
+    now_ms: i64,
     expected_revision: Option<String>,
     next_state: Value,
-) -> Result<crate::ports::StateEnvelope, StateRepositoryError> {
-    match tokio::task::spawn_blocking(move || states.save(expected_revision.as_deref(), next_state))
-        .await
-    {
-        Ok(result) => result,
-        Err(_) => Err(StateRepositoryError::Io),
-    }
+) -> Result<crate::ports::StateEnvelope, ApiError> {
+    let auth = state.inner.auth.clone();
+    let states = state.inner.states.clone();
+    tokio::task::spawn_blocking(move || {
+        let session = auth
+            .resolve_with_context(&ctx)
+            .map(|(_, session)| session)
+            .ok_or_else(not_authenticated)?;
+        if !auth.validate_csrf(&session, csrf.as_deref()) {
+            return Err(invalid_csrf());
+        }
+        if principal_context_from_session(&session, now_ms) != principal {
+            return Err(ApiError::forbidden(
+                "Suas permissões mudaram durante o envio. Recarregue a Central antes de salvar.",
+            )
+            .with_code("SESSION_PERMISSIONS_CHANGED"));
+        }
+        Ok(states.save(expected_revision.as_deref(), next_state)?)
+    })
+    .await
+    .map_err(|_| ApiError::internal())?
 }
 
 async fn repo_health(
@@ -1629,10 +1696,7 @@ async fn auth_logout(
     .map_err(|_| ApiError::internal())??;
     let secure = state.inner.config.secure_cookie;
     let mut response = Json(json!({ "ok": true, "user": session.user.username })).into_response();
-    for name in [SESSION_COOKIE_NAME, LEGACY_SESSION_COOKIE_NAME] {
-        append_set_cookie(&mut response, &clear_cookie_value(name, secure));
-    }
-    append_set_cookie(&mut response, &clear_trusted_device_cookie_header(secure));
+    append_cleared_auth_cookies(&mut response, secure);
     Ok(response)
 }
 
@@ -1655,6 +1719,92 @@ async fn auth_trusted_device_revoke(
     let secure = state.inner.config.secure_cookie;
     let mut response = Json(json!({ "ok": true, "revoked": revoked })).into_response();
     append_set_cookie(&mut response, &clear_trusted_device_cookie_header(secure));
+    Ok(response)
+}
+
+/// Dispositivos confiáveis da própria conta. Somente leitura.
+async fn auth_trusted_devices_list(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let ctx = context_from_request(&request);
+    let (_, session) = require_session_async(&state, ctx.clone()).await?;
+    let auth = state.inner.auth.clone();
+    let devices = tokio::task::spawn_blocking(move || {
+        auth.list_trusted_devices_for_user(
+            &session.workspace_id,
+            &session.user.id,
+            ctx.trusted_token.as_deref(),
+        )
+    })
+    .await
+    .map_err(|_| ApiError::internal())??;
+    Ok(no_store_json(StatusCode::OK, json!({ "devices": devices })))
+}
+
+async fn auth_trusted_devices_revoke_one(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    let csrf = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok());
+    let (_, session) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
+    read_optional_empty_or_json_body(&headers, request, AUTH_BODY_LIMIT).await?;
+    let auth = state.inner.auth.clone();
+    let was_current = tokio::task::spawn_blocking(move || {
+        auth.revoke_trusted_device_by_id(
+            &session.workspace_id,
+            &session.user.id,
+            &id,
+            ctx.trusted_token.as_deref(),
+        )
+    })
+    .await
+    .map_err(|_| ApiError::internal())??;
+    let mut response = no_store_json(
+        StatusCode::OK,
+        json!({ "ok": true, "revoked": 1, "currentRevoked": was_current }),
+    );
+    if was_current {
+        append_set_cookie(
+            &mut response,
+            &clear_trusted_device_cookie_header(state.inner.config.secure_cookie),
+        );
+    }
+    Ok(response)
+}
+
+async fn auth_trusted_devices_revoke_all(
+    State(state): State<AppState>,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let ctx = context_from_request(&request);
+    let headers = request.headers().clone();
+    ensure_allowed_origin(&headers)?;
+    let csrf = headers
+        .get("x-csrf-token")
+        .and_then(|value| value.to_str().ok());
+    let (_, session) = require_mutation_session_async(&state, ctx, csrf).await?;
+    read_optional_empty_or_json_body(&headers, request, AUTH_BODY_LIMIT).await?;
+    let auth = state.inner.auth.clone();
+    let revoked = tokio::task::spawn_blocking(move || {
+        auth.revoke_all_trusted_devices_for_user(&session.workspace_id, &session.user.id)
+    })
+    .await
+    .map_err(|_| ApiError::internal())??;
+    let mut response = no_store_json(
+        StatusCode::OK,
+        json!({ "ok": true, "revoked": revoked, "currentRevoked": true }),
+    );
+    append_set_cookie(
+        &mut response,
+        &clear_trusted_device_cookie_header(state.inner.config.secure_cookie),
+    );
     Ok(response)
 }
 
@@ -2186,7 +2336,7 @@ impl Drop for PasswordResetRequest {
 async fn auth_password_reset(
     State(state): State<AppState>,
     request: Request,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let ctx = context_from_request(&request);
     let headers = request.headers().clone();
     ensure_allowed_origin(&headers)?;
@@ -2201,7 +2351,9 @@ async fn auth_password_reset(
     tokio::task::spawn_blocking(move || auth.reset_password(input, &ctx))
         .await
         .map_err(|_| ApiError::internal())??;
-    Ok(Json(json!({ "ok": true })))
+    let mut response = Json(json!({ "ok": true })).into_response();
+    append_cleared_auth_cookies(&mut response, state.inner.config.secure_cookie);
+    Ok(response)
 }
 
 async fn admin_list_users(
@@ -2649,9 +2801,16 @@ async fn post_state(State(state): State<AppState>, request: Request) -> Result<R
     let csrf = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
-    let (_, session) = require_mutation_session_async(&state, ctx, csrf).await?;
+    let (token, _) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
 
     let bytes = read_body_limited(request, state.inner.config.max_state_bytes).await?;
+    // O envio pode demorar: a autorização vale a partir daqui, com o papel atual.
+    // Só o token já aceito conta, para outro cookie do navegador não assumir.
+    let ctx = AuthContext {
+        session_tokens: vec![token],
+        ..ctx
+    };
+    let (_, session) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
     let validator = state.inner.validator.clone();
     let (next_state, body_expected) =
         tokio::task::spawn_blocking(move || -> Result<(Value, Option<String>), ApiError> {
@@ -2693,7 +2852,8 @@ async fn post_state(State(state): State<AppState>, request: Request) -> Result<R
         })
         .await
         .map_err(|_| ApiError::internal())??;
-    let principal = principal_context_from_session(&session, now_ms_i64(&state));
+    let authorized_at_ms = now_ms_i64(&state);
+    let principal = principal_context_from_session(&session, authorized_at_ms);
     let header_raw = parse_if_match(&headers)?;
     let health = repo_health(state.inner.states.clone()).await?;
     if health.is_blocked() {
@@ -2854,7 +3014,16 @@ async fn post_state(State(state): State<AppState>, request: Request) -> Result<R
         .cloned()
         .collect();
 
-    let saved = repo_save(state.inner.states.clone(), expected, state_to_save).await?;
+    let saved = save_state_revalidated(
+        &state,
+        ctx,
+        csrf.map(str::to_string),
+        principal.clone(),
+        authorized_at_ms,
+        expected,
+        state_to_save,
+    )
+    .await?;
     if !removed_process_ids.is_empty() {
         if let Ok(key) = state.inner.config.encryption_key() {
             let data_dir = state.inner.config.data_dir.clone();
@@ -3326,7 +3495,7 @@ async fn upsert_judicial_credential(
 
     let bytes = read_body_limited(request, CREDENTIALS_BODY_LIMIT)
         .await
-        .map_err(|err| err.with_code("PAYLOAD_TOO_LARGE"))?;
+        .map_err(code_payload_too_large)?;
     let http_req: UpsertCredentialHttpRequest =
         parse_zeroized_json_body(bytes, "JSON de credencial inválido.")?;
     consume_step_up_async(&state, token, step_up_token, "vault:write", ctx).await?;
@@ -3370,7 +3539,7 @@ async fn inspect_judicial_credential_qr(
 
     let bytes = read_body_limited(request, INSPECT_QR_BODY_LIMIT)
         .await
-        .map_err(|err| err.with_code("PAYLOAD_TOO_LARGE"))?;
+        .map_err(code_payload_too_large)?;
     let mut body: InspectQrHttpRequest =
         parse_zeroized_json_body(bytes, "JSON de inspeção QR inválido.")?;
     let qr_secret = atrium_security::SecretString::new(std::mem::take(&mut body.qr_payload));

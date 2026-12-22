@@ -23,6 +23,7 @@ pub mod app;
 pub mod calculations_http;
 pub mod config;
 pub mod error;
+pub mod http_limits;
 pub mod judicial_diagnose;
 pub mod judicial_vault;
 pub mod ops;
@@ -48,6 +49,7 @@ pub use config::{
     ConfigError, SecretText, ServerConfig,
 };
 pub use error::ApiError;
+pub use http_limits::{serve_with_limits, HttpLimits};
 pub use judicial_diagnose::{
     run_collector_diagnose, CollectorRuntime, DiagnoseCredentialSummary, DiagnoseRequest,
     DiagnoseResponse, DiagnoseStatus, DiagnosticStep, StepStatus, DIAGNOSE_PORTALS,
@@ -66,8 +68,8 @@ pub use ports::{
     NoopAuditPasswordResetDelivery, OwnershipTransferDto, PasswordChangeDtoInput,
     PasswordChangeOutcome, PasswordForgotDtoInput, PasswordResetDelivery, PasswordResetDtoInput,
     PasswordResetMessage, RotatedSession, SessionInfo, SetupInput, StateEnvelope, StateRepository,
-    StateValidator, StepUpIssueInput, StepUpIssuedDto, SystemClock, PASSWORD_RESET_PUBLIC_MESSAGE,
-    SCHEMA_VERSION, SESSIONS_SNAPSHOT_FILE_NAME, STATE_FILE_NAME,
+    StateValidator, StepUpIssueInput, StepUpIssuedDto, SystemClock, TrustedDeviceDto,
+    PASSWORD_RESET_PUBLIC_MESSAGE, SCHEMA_VERSION, SESSIONS_SNAPSHOT_FILE_NAME, STATE_FILE_NAME,
 };
 pub use reference::{
     inspect_state_file, FileStateRepository, InMemoryStateRepository, ReferenceAuthService,

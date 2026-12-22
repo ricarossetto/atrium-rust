@@ -15,7 +15,7 @@
 //! - sessões expiradas/ociosas/corrompidas/duplicadas e dispositivos
 //!   vencidos/corrompidos/duplicados descartados seletivamente na hidratação
 //!   (mantendo `WorkspaceMismatch`, AEAD e cabeçalho fail-closed), com
-//!   retenção global de [`TRUSTED_DEVICES_MAX`] dispositivos;
+//!   retenção por conta e teto global de [`TRUSTED_DEVICES_MAX`] dispositivos;
 //! - texto puro JSON e campos intermediários sensíveis zerados em memória.
 
 use crate::crypto::{
@@ -56,8 +56,9 @@ pub const MAX_SNAPSHOT_CIPHERTEXT_BASE64_BYTES: usize =
 pub const MAX_SNAPSHOT_PLAINTEXT_BYTES: usize = (MAX_SNAPSHOT_CIPHERTEXT_BASE64_BYTES / 4) * 3;
 /// Limite máximo de sessões permitidas em um snapshot.
 pub const MAX_SNAPSHOT_SESSIONS: usize = 1024;
-/// Limite máximo de dispositivos confiáveis lidos antes da retenção global.
-pub const MAX_SNAPSHOT_TRUSTED_DEVICES: usize = 64;
+/// Limite máximo de dispositivos confiáveis em um snapshot (o teto global). Era
+/// 64; snapshots antigos, sempre menores, continuam legíveis.
+pub const MAX_SNAPSHOT_TRUSTED_DEVICES: usize = TRUSTED_DEVICES_MAX;
 const MAX_CSRF_TOKEN_CHARS: usize = 128;
 
 /// Envelope versionado AES-256-GCM de sessões e dispositivos confiáveis.
@@ -292,6 +293,10 @@ struct WireTrustedDevice {
     workspace_id: String,
     created_at: u64,
     expires_at: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_used_at: Option<u64>,
 }
 
 impl Drop for WireTrustedDevice {
@@ -311,6 +316,8 @@ impl WireTrustedDevice {
             workspace_id: device.workspace_id.clone(),
             created_at: device.created_at_ms,
             expires_at: device.expires_at_ms,
+            label: device.label.clone(),
+            last_used_at: device.last_used_at_ms,
         }
     }
 
@@ -323,6 +330,8 @@ impl WireTrustedDevice {
             workspace_id: std::mem::take(&mut self.workspace_id),
             created_at_ms: self.created_at,
             expires_at_ms: self.expires_at,
+            label: std::mem::take(&mut self.label),
+            last_used_at_ms: self.last_used_at,
         }
     }
 }
