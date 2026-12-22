@@ -93,6 +93,7 @@ pub mod process_rows;
 pub mod projection;
 pub mod publication_action_map;
 pub mod publication_funnel_weekly;
+pub mod record_rules;
 pub mod recurrence;
 pub mod roles;
 pub mod search;

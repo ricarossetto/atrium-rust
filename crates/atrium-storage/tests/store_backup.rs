@@ -1803,3 +1803,66 @@ fn restore_pre_migration_aceita_backup_padrao_e_respeita_limite() {
         "recusa por limite não altera o estado"
     );
 }
+
+/// Item 195: base gravada antes das regras de finanças e `leads` abre, grava e
+/// restaura; a gravação de dado novo fora das regras continua recusada.
+#[test]
+fn base_antiga_fora_do_esquema_financeiro_nao_vai_para_quarentena() {
+    let mut old = synthetic_state("Escritório Antigo");
+    old["processes"][0]["feeAmount"] = json!(-50);
+    old["leads"] = json!([{ "id": "l", "status": "ganho", "registeredAt": "01/12/2022" }]);
+    old["financialEntries"] = json!([{ "id": "f", "amount": "R$ 1.500,50" }]);
+    let check = |state: &Value| {
+        assert_eq!(state["leads"][0]["status"], "novo");
+        assert_eq!(state["leads"][0]["legacyStatus"], "ganho");
+        assert_eq!(state["leads"][0]["registeredAt"], "2022-12-01");
+        assert_eq!(state["financialEntries"][0]["amount"], 1500.5);
+        assert!(state["processes"][0]["feeNotes"]
+            .as_str()
+            .is_some_and(|notes| notes.contains("feeAmount: -50")));
+    };
+
+    for version in [12u32, 11] {
+        let directory = TempDir::new().expect("tempdir");
+        let app_state = directory.path().join("app-state.json");
+        old["schemaVersion"] = json!(version);
+        old["dataVersion"] = json!(version);
+        write_encrypted_state_file(&app_state, &key(), &old, version, APP_VERSION, NOW_ISO);
+
+        // Leitura direta do disco (sem `init`) e boot usam a mesma adequação.
+        if version == 12 {
+            let loaded = make_store(directory.path()).load().expect("load");
+            check(&loaded.expect("estado").state);
+        }
+        let store = make_store(directory.path());
+        let outcome = store.init().expect("init");
+        assert_eq!(outcome.status, StoreStatus::Ready, "schema {version}");
+        assert!(store.list_recovery_files().expect("quarentena").is_empty());
+        let loaded = store.load().expect("load").expect("estado");
+        check(&loaded.state);
+
+        let mut invalid = loaded.state.clone();
+        invalid["leads"][0]["estimatedFee"] = json!(-1);
+        assert!(matches!(
+            store.save(&invalid, Some(&loaded.revision)),
+            Err(StorageError::InvalidState(_))
+        ));
+        store
+            .save(&loaded.state, Some(&loaded.revision))
+            .expect("gravação após adequação");
+    }
+
+    // Backup antigo no schema atual.
+    old["schemaVersion"] = json!(12);
+    old["dataVersion"] = json!(12);
+    let source = TempDir::new().expect("tempdir");
+    let backup = make_store(source.path())
+        .build_backup_payload(&old, "advogada.teste", None, None)
+        .expect("backup");
+    let directory = TempDir::new().expect("tempdir");
+    let store = make_store(directory.path());
+    store
+        .restore_backup_payload(&backup, "advogada.teste")
+        .expect("restauração");
+    check(&store.load().expect("load").expect("estado").state);
+}

@@ -769,3 +769,22 @@ fn listeners_globais_wasm_nao_usam_fnmut_reentrante() {
         "Nenhum listener DOM global em wasm.rs deve usar FnMut(Event)."
     );
 }
+
+#[test]
+fn logout_avisa_as_outras_abas_antes_e_depois_da_resposta() {
+    // N1 do Item 178: contrato estático, pois `run_logout` só existe em wasm32.
+    let wasm_src = include_str!("../src/wasm.rs");
+    let start = wasm_src.find("async fn run_logout()").expect("run_logout");
+    let body = &wasm_src[start..];
+    let body = &body[..body.find("\n}\n").expect("fim de run_logout")];
+    let (before, after) = body.split_once(".await;").expect("requisição");
+    assert!(before.contains("scrub_after_logout("));
+    assert!(before.contains("AUTH_LOGOUT_PATH"));
+    // O segundo aviso não pode depender do resultado nem encerrar um login novo.
+    let epoch = after.find("current_auth_epoch() != epoch").expect("epoch");
+    let emit = after
+        .find("emit_cross_tab_logout();")
+        .expect("segundo aviso");
+    let outcome = after.find("match result").expect("resultado");
+    assert!(epoch < emit && emit < outcome);
+}

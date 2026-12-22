@@ -37,6 +37,7 @@ use crate::time::parse_iso8601_ms;
 use atrium_core::calendar::derive_publication_date;
 use atrium_core::entities::{Publicacao, TreatmentStatus};
 use atrium_core::merge::{choose_keeper, group_auto_merge, merge_pair, MergePlan};
+use atrium_core::record_rules::normalize_legacy_records;
 use atrium_core::state::validate_state;
 use atrium_core::CoreError;
 use atrium_security::sha256_hex;
@@ -1779,6 +1780,7 @@ pub fn run_state_migrations(
             history.push(Value::Object(entry));
         }
     }
+    normalize_legacy_records(&mut state);
     state = apply_safe_defaults(&state)?;
     validate_state(&state, Some(CURRENT_SCHEMA_VERSION)).map_err(StorageError::from_core)?;
     Ok(MigrationOutcome {

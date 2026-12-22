@@ -593,6 +593,18 @@ fn private_value_allows_user(options: &SearchOptions<'_>, item: &Value) -> bool 
     }
 }
 
+/// Contatos vinculados por `contactId` e por `clientContactId`. Os dois são
+/// conferidos: um vínculo visível não libera o outro.
+fn linked_contacts<'a>(
+    item: &'a Value,
+    state: &'a AppState,
+) -> impl Iterator<Item = &'a crate::entities::Contato> {
+    ["contactId", "clientContactId"]
+        .into_iter()
+        .filter_map(move |key| obj_str(item, key))
+        .flat_map(move |id| state.contacts.iter().filter(move |c| c.id.trim() == id))
+}
+
 fn audit_links_allowed(
     options: &SearchOptions<'_>,
     item: &Value,
@@ -614,14 +626,9 @@ fn audit_links_allowed(
             }
         }
     }
-    if let Some(contact_id) = obj_str(item, "contactId")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if let Some(contact) = state.contacts.iter().find(|c| c.id == contact_id) {
-            if !can_access_contact(user, contact, &state.processes, teams, now_ms) {
-                return false;
-            }
+    for contact in linked_contacts(item, state) {
+        if !can_access_contact(user, contact, &state.processes, teams, now_ms) {
+            return false;
         }
     }
     if let Some(pub_id) = obj_str(item, "publicationId")
@@ -984,19 +991,15 @@ fn can_access_lead_value(options: &SearchOptions<'_>, lead: &Value, state: &AppS
             .unwrap_or("");
         let process =
             process_for_record(&state.processes, obj_str(lead, "processId"), process_number);
-        if let Some(contact_id) =
-            obj_str(lead, "contactId").or_else(|| obj_str(lead, "clientContactId"))
-        {
-            if let Some(contact) = state.contacts.iter().find(|c| c.id.trim() == contact_id) {
-                if contact.capture_suppressed
-                    || is_private_scope(
-                        contact.scope.as_deref(),
-                        contact.private_owner_user_id.as_deref(),
-                        contact.owner_user_id.as_deref(),
-                    )
-                {
-                    return false;
-                }
+        for contact in linked_contacts(lead, state) {
+            if contact.capture_suppressed
+                || is_private_scope(
+                    contact.scope.as_deref(),
+                    contact.private_owner_user_id.as_deref(),
+                    contact.owner_user_id.as_deref(),
+                )
+            {
+                return false;
             }
         }
         return process
@@ -1023,22 +1026,18 @@ fn can_access_lead_value(options: &SearchOptions<'_>, lead: &Value, state: &AppS
     if blocked_by_hidden_process(user, process) {
         return false;
     }
-    if let Some(contact_id) =
-        obj_str(lead, "contactId").or_else(|| obj_str(lead, "clientContactId"))
-    {
-        if let Some(contact) = state.contacts.iter().find(|c| c.id.trim() == contact_id) {
-            if contact.capture_suppressed {
-                return false;
-            }
-            if is_private_scope(
-                contact.scope.as_deref(),
-                contact.private_owner_user_id.as_deref(),
-                contact.owner_user_id.as_deref(),
-            ) && !(owner_matches(contact.private_owner_user_id.as_deref(), user)
-                || owner_matches(contact.owner_user_id.as_deref(), user))
-            {
-                return false;
-            }
+    for contact in linked_contacts(lead, state) {
+        if contact.capture_suppressed {
+            return false;
+        }
+        if is_private_scope(
+            contact.scope.as_deref(),
+            contact.private_owner_user_id.as_deref(),
+            contact.owner_user_id.as_deref(),
+        ) && !(owner_matches(contact.private_owner_user_id.as_deref(), user)
+            || owner_matches(contact.owner_user_id.as_deref(), user))
+        {
+            return false;
         }
     }
     if owned_private {

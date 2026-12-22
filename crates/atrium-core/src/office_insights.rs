@@ -182,27 +182,47 @@ pub struct FinancePortfolio {
     pub totals: FinancePortfolioTotals,
 }
 
-fn process_fee_amount(process: &Processo) -> f64 {
+/// Valor monetário em centavos inteiros; negativo ou inválido conta como zero.
+fn money_cents(value: Option<&Value>) -> i64 {
+    let amount = js_number(value);
+    if amount > 0.0 {
+        (amount * 100.0).round() as i64
+    } else {
+        0
+    }
+}
+
+fn cents_to_amount(cents: i64) -> f64 {
+    cents as f64 / 100.0
+}
+
+fn process_fee_cents(process: &Processo) -> i64 {
     let fee_type = process
         .extra
         .get("feeType")
         .and_then(Value::as_str)
         .unwrap_or("");
     if fee_type == "mensal" {
-        js_number(process.extra.get("feeMonthly"))
+        money_cents(process.extra.get("feeMonthly"))
     } else {
-        js_number(process.extra.get("feeAmount"))
+        money_cents(process.extra.get("feeAmount"))
     }
 }
 
 /// Carteira consolidada por responsável, para o sócio. Só soma o que está
-/// cadastrado.
+/// cadastrado, em centavos inteiros para não acumular erro de ponto flutuante.
 pub fn finance_portfolio(state: &AppState) -> FinancePortfolio {
-    let mut groups: Vec<FinancePortfolioRow> = Vec::new();
+    struct Group {
+        responsible: String,
+        processes: u64,
+        fees: i64,
+        requisitions: i64,
+    }
+    let mut groups: Vec<Group> = Vec::new();
     for process in &state.processes {
-        let amount = process_fee_amount(process);
-        let requisition = js_number(process.extra.get("requisitionAmount"));
-        if amount == 0.0 && requisition == 0.0 {
+        let fees = process_fee_cents(process);
+        let requisitions = money_cents(process.extra.get("requisitionAmount"));
+        if fees == 0 && requisitions == 0 {
             continue;
         }
         let responsible = process
@@ -211,39 +231,43 @@ pub fn finance_portfolio(state: &AppState) -> FinancePortfolio {
             .next()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .unwrap_or("Sem responsável")
-            .to_string();
+            .unwrap_or("Sem responsável");
         match groups.iter_mut().find(|row| row.responsible == responsible) {
             Some(row) => {
                 row.processes += 1;
-                row.fees += amount;
-                row.requisitions += requisition;
+                row.fees = row.fees.saturating_add(fees);
+                row.requisitions = row.requisitions.saturating_add(requisitions);
             }
-            None => groups.push(FinancePortfolioRow {
-                responsible,
+            None => groups.push(Group {
+                responsible: responsible.to_string(),
                 processes: 1,
-                fees: amount,
-                requisitions: requisition,
+                fees,
+                requisitions,
             }),
         }
     }
-    groups.sort_by(|left, right| {
-        right
-            .fees
-            .partial_cmp(&left.fees)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let totals = groups
-        .iter()
-        .fold(FinancePortfolioTotals::default(), |mut sum, row| {
-            sum.processes += row.processes;
-            sum.fees += row.fees;
-            sum.requisitions += row.requisitions;
-            sum
-        });
+    groups.sort_by_key(|row| std::cmp::Reverse(row.fees));
+    let (mut processes, mut fees, mut requisitions) = (0u64, 0i64, 0i64);
+    for row in &groups {
+        processes += row.processes;
+        fees = fees.saturating_add(row.fees);
+        requisitions = requisitions.saturating_add(row.requisitions);
+    }
     FinancePortfolio {
-        rows: groups,
-        totals,
+        rows: groups
+            .into_iter()
+            .map(|row| FinancePortfolioRow {
+                responsible: row.responsible,
+                processes: row.processes,
+                fees: cents_to_amount(row.fees),
+                requisitions: cents_to_amount(row.requisitions),
+            })
+            .collect(),
+        totals: FinancePortfolioTotals {
+            processes,
+            fees: cents_to_amount(fees),
+            requisitions: cents_to_amount(requisitions),
+        },
     }
 }
 
