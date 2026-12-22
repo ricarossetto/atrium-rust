@@ -20,8 +20,8 @@ use atrium_security::{
     MAX_STEP_UP_CONSUMED_ENTRIES, MFA_ENROLL_TTL_MS, MFA_MAX_VERIFY_ATTEMPTS,
     PASSWORD_RESET_DEFAULT_TTL_MS, PASSWORD_RESET_MAX_TTL_MS, PASSWORD_RESET_UNIFORM_MESSAGE,
     RECOVERY_CODE_COUNT, SESSIONS_SNAPSHOT_SCHEMA, SESSIONS_SNAPSHOT_VERSION, SESSION_IDLE_MS,
-    SESSION_MAX_AGE_MS, STEP_UP_MAX_TTL_MS, STEP_UP_RECOMMENDED_TTL_MS, TRUSTED_DEVICES_MAX,
-    TRUSTED_DEVICE_MAX_AGE_MS,
+    SESSION_MAX_AGE_MS, STEP_UP_MAX_TTL_MS, STEP_UP_RECOMMENDED_TTL_MS,
+    TRUSTED_DEVICES_MAX_PER_ACCOUNT, TRUSTED_DEVICE_MAX_AGE_MS,
 };
 
 const NOW_MS: u64 = 1_760_000_000_000;
@@ -1641,7 +1641,7 @@ fn snapshot_cifrado_sessoes_e_dispositivos_limites_e_isolamento() {
         Err(SecurityError::WorkspaceMismatch)
     ));
 
-    // Acima de 10 dispositivos válidos: selagem aplica retenção para 10 mais novos.
+    // Acima do teto por conta: a selagem retém só os mais novos.
     let mut many_devices = Vec::new();
     for i in 0..12u64 {
         let (_, d) = atrium_security::create_trusted_device(
@@ -1655,7 +1655,10 @@ fn snapshot_cifrado_sessoes_e_dispositivos_limites_e_isolamento() {
     }
     let env_devices =
         seal_sessions_snapshot(&key, WS_A, &sessions, &many_devices, NOW_MS + 100).unwrap();
-    assert_eq!(env_devices.trusted_device_count, TRUSTED_DEVICES_MAX);
+    assert_eq!(
+        env_devices.trusted_device_count,
+        TRUSTED_DEVICES_MAX_PER_ACCOUNT
+    );
 
     // Payload adulterado internamente com > MAX_SNAPSHOT_SESSIONS (header mentindo 0)
     // é recusado durante a desserialização limitada.

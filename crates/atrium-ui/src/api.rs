@@ -8,7 +8,9 @@
 //! Contratos cobertos:
 //! - `GET /api/health` (saúde operacional);
 //! - `GET /api/auth/status`, `POST /api/auth/setup|setup/verify|login|logout`,
-//!   `POST /api/auth/trusted-device/revoke`, `POST /api/auth/mfa/enroll|verify|disable|rotate`,
+//!   `POST /api/auth/trusted-device/revoke`, `GET /api/auth/trusted-devices`,
+//!   `DELETE /api/auth/trusted-devices/{id}`, `POST /api/auth/trusted-devices/revoke-all`,
+//!   `POST /api/auth/mfa/enroll|verify|disable|rotate`,
 //!   `POST /api/auth/step-up`, `POST /api/auth/password/change` e
 //!   `POST /api/auth/password/forgot|reset` (contrato documentado no README;
 //!   rota ausente no servidor é exibida como 404 honesto). O setup real do
@@ -68,6 +70,8 @@ pub const AUTH_LOGIN_PATH: &str = "/api/auth/login";
 pub const AUTH_LOGOUT_PATH: &str = "/api/auth/logout";
 /// Revogação do navegador confiável atual (exige sessão e `X-CSRF-Token`).
 pub const AUTH_TRUSTED_DEVICE_REVOKE_PATH: &str = "/api/auth/trusted-device/revoke";
+pub const AUTH_TRUSTED_DEVICES_PATH: &str = "/api/auth/trusted-devices";
+pub const AUTH_TRUSTED_DEVICES_REVOKE_ALL_PATH: &str = "/api/auth/trusted-devices/revoke-all";
 /// Solicitação de redefinição de senha (quando o servidor oferecer).
 pub const AUTH_FORGOT_PATH: &str = "/api/auth/password/forgot";
 /// Conclusão da redefinição de senha (quando o servidor oferecer).
@@ -538,6 +542,46 @@ pub fn parse_revoke_trusted_device(body: &str) -> Result<RevokeTrustedDeviceResp
         return Err(ApiError::Server(200, message));
     }
     Ok(parsed)
+}
+
+/// Item de `GET /api/auth/trusted-devices` (o servidor não envia token nem hash).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrustedDeviceItem {
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub created_at_ms: u64,
+    #[serde(default)]
+    pub expires_at_ms: u64,
+    #[serde(default)]
+    pub last_used_at_ms: Option<u64>,
+    #[serde(default)]
+    pub is_current: bool,
+}
+
+/// Interpreta `GET /api/auth/trusted-devices`.
+pub fn parse_trusted_devices(body: &str) -> Result<Vec<TrustedDeviceItem>, ApiError> {
+    #[derive(Deserialize)]
+    struct Response {
+        devices: Vec<TrustedDeviceItem>,
+    }
+    serde_json::from_str::<Response>(body)
+        .map(|parsed| parsed.devices)
+        .map_err(|err| {
+            ApiError::Unavailable(format!(
+                "Lista de dispositivos confiáveis em formato inesperado: {err}"
+            ))
+        })
+}
+
+/// Caminho de `DELETE /api/auth/trusted-devices/{id}`.
+pub fn trusted_device_path(id: &str) -> String {
+    format!(
+        "{AUTH_TRUSTED_DEVICES_PATH}/{}",
+        encode_path_segment(id.trim())
+    )
 }
 
 impl std::fmt::Debug for LoginRequest {
@@ -7894,6 +7938,24 @@ mod tests {
         assert!(parse_credential_saved(r#"{"ok":false,"message":"não integrado"}"#).is_err());
         assert!(parse_credential_saved("[1,2]").is_err());
         assert!(parse_credential_saved("não é JSON").is_err());
+    }
+
+    #[test]
+    fn lista_de_dispositivos_confiaveis_respeita_contrato() {
+        let items = parse_trusted_devices(
+            r#"{"devices":[{"id":"a_1","label":"Chrome em Windows","createdAtMs":1,
+                "expiresAtMs":2,"lastUsedAtMs":null,"isCurrent":true},{"id":"b"}]}"#,
+        )
+        .expect("lista");
+        assert_eq!(items.len(), 2);
+        assert!(items[0].is_current && items[0].last_used_at_ms.is_none());
+        assert_eq!((items[0].created_at_ms, items[0].expires_at_ms), (1, 2));
+        assert!(!items[1].is_current);
+        assert!(parse_trusted_devices("{}").is_err());
+        assert_eq!(
+            trusted_device_path("a/../b"),
+            "/api/auth/trusted-devices/a%2F..%2Fb"
+        );
     }
 
     #[test]

@@ -9,10 +9,10 @@
 //! HTML: o formulário os lê do DOM no envio e os limpa em seguida.
 
 use crate::api::{
-    format_file_size, invite_status_label, role_display_label, step_up_scope_label,
-    summarize_cnis_link, user_status_label, StateSummary, ADMIN_ASSIGNABLE_ROLES,
-    ADMIN_USER_STATUSES, CALCULATION_KINDS, CREDENTIAL_PORTALS, DIAGNOSE_PORTALS,
-    MEMORIAL_CALCULATION_KINDS, STEP_UP_SCOPES,
+    format_file_size, format_timestamp_ms_utc, invite_status_label, role_display_label,
+    step_up_scope_label, summarize_cnis_link, user_status_label, StateSummary,
+    ADMIN_ASSIGNABLE_ROLES, ADMIN_USER_STATUSES, CALCULATION_KINDS, CREDENTIAL_PORTALS,
+    DIAGNOSE_PORTALS, MEMORIAL_CALCULATION_KINDS, STEP_UP_SCOPES,
 };
 use crate::model::{
     format_brl, format_date_br, month_name_pt, ContactRole, Priority, TaskStatus, Treatment,
@@ -3563,6 +3563,107 @@ fn session_card(app: &App) -> String {
     )
 }
 
+/// Card "Dispositivos Confiáveis (2FA)" da conta autenticada.
+fn trusted_devices_card(app: &App) -> String {
+    if !app.is_authenticated() {
+        return String::new();
+    }
+    let disabled = if app.trusted_devices_busy {
+        " disabled"
+    } else {
+        ""
+    };
+    let list = match &app.trusted_devices {
+        RemoteListState::NotLoaded => {
+            "<p class=\"muted\">Lista ainda não carregada.</p>".to_string()
+        }
+        RemoteListState::Loading => {
+            "<p class=\"muted\" role=\"status\">Carregando dispositivos…</p>".to_string()
+        }
+        RemoteListState::Unavailable(message)
+        | RemoteListState::Forbidden(message)
+        | RemoteListState::Error(message) => format!(
+            "<p class=\"form-error\" role=\"alert\">{}</p>",
+            escape_html(message)
+        ),
+        RemoteListState::Loaded(items) if items.is_empty() => {
+            "<p class=\"muted\">Nenhum dispositivo confiável nesta conta.</p>".to_string()
+        }
+        RemoteListState::Loaded(items) => {
+            let rows: String = items
+                .iter()
+                .map(|item| {
+                    let current = if item.is_current {
+                        " <span class=\"badge is-info\">Este navegador</span>"
+                    } else {
+                        ""
+                    };
+                    let last_used = item
+                        .last_used_at_ms
+                        .map(format_timestamp_ms_utc)
+                        .unwrap_or_else(|| "não informado".to_string());
+                    format!(
+                        "<tr><td>{label}{current}</td><td>{last_used}</td><td>{expires}</td>\
+                         <td><button type=\"button\" class=\"button button-ghost button-small\" \
+                         data-action=\"trusted-devices-revoke\" data-value=\"{id}\" \
+                         aria-label=\"Revogar {label}\"{disabled}>Revogar</button></td></tr>",
+                        label = escape_html(&item.label),
+                        last_used = escape_html(&last_used),
+                        expires = escape_html(&format_timestamp_ms_utc(item.expires_at_ms)),
+                        id = escape_html(&item.id),
+                    )
+                })
+                .collect();
+            format!(
+                "<div class=\"table-wrap\"><table class=\"data-table\"><thead><tr>\
+                 <th scope=\"col\">Navegador</th><th scope=\"col\">Último uso</th>\
+                 <th scope=\"col\">Expira em</th><th scope=\"col\">Ação</th></tr></thead>\
+                 <tbody>{rows}</tbody></table></div>"
+            )
+        }
+    };
+    let revoke_all = if app.trusted_devices.items().is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<button type=\"button\" id=\"trusted-devices-revoke-all\" \
+             class=\"button button-secondary button-small\" \
+             data-action=\"trusted-devices-revoke-all\"{disabled}>Revogar todos</button>"
+        )
+    };
+    let error = app
+        .trusted_devices_error
+        .as_deref()
+        .map(|message| {
+            format!(
+                "<p class=\"form-error\" role=\"alert\">{}</p>",
+                escape_html(message)
+            )
+        })
+        .unwrap_or_default();
+    let notice = app
+        .trusted_devices_notice
+        .as_deref()
+        .map(|message| {
+            format!(
+                "<p class=\"muted\" role=\"status\">{}</p>",
+                escape_html(message)
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        "<section class=\"card\" id=\"trusted-devices\" aria-labelledby=\"trusted-devices-title\">\
+         <h2 id=\"trusted-devices-title\">Dispositivos Confiáveis (2FA)</h2>\
+         <p class=\"muted\">Dispensam o segundo fator por até 30 dias; a senha continua \
+         obrigatória. Limite de 5 por conta: o sexto substitui o mais antigo.</p>\
+         {error}{notice}{list}\
+         <div class=\"button-row\"><button type=\"button\" id=\"trusted-devices-refresh\" \
+         class=\"button button-ghost button-small\" \
+         data-action=\"trusted-devices-refresh\"{disabled}>Atualizar lista</button>\
+         {revoke_all}</div></section>"
+    )
+}
+
 fn step_up_modal(app: &App) -> String {
     if !app.step_up_modal_open {
         return String::new();
@@ -3865,6 +3966,7 @@ fn access(app: &App) -> String {
                 html.push_str(&session_card(app));
                 html.push_str(&recovery_codes_panel(app));
                 html.push_str(&mfa_management_card(app));
+                html.push_str(&trusted_devices_card(app));
                 html.push_str(&password_change_card(app));
             }
             AccountTab::Admin => {
@@ -6030,6 +6132,35 @@ mod tests {
         assert_eq!(parse_auth_mode("setup"), Some(AuthMode::Setup));
         assert_eq!(parse_auth_mode("setup-verify"), Some(AuthMode::SetupVerify));
         assert_eq!(parse_auth_mode("x"), None);
+    }
+
+    #[test]
+    fn card_de_dispositivos_confiaveis_so_com_sessao_e_com_escape() {
+        let mut app = App::default();
+        app.navigate(Screen::Acesso);
+        assert!(!render_app(&app).contains("trusted-devices"));
+
+        app.auth_signed_in(
+            crate::api::AuthUser::default(),
+            Some("csrf-sintetico".to_string()),
+        );
+        app.navigate(Screen::Acesso);
+        app.trusted_devices_loaded(vec![crate::api::TrustedDeviceItem {
+            id: "id\"><b>".to_string(),
+            label: "<img src=x onerror=alert(1)>".to_string(),
+            is_current: true,
+            ..crate::api::TrustedDeviceItem::default()
+        }]);
+        let html = render_app(&app);
+        assert!(html.contains("Dispositivos Confiáveis (2FA)"));
+        assert!(html.contains("Este navegador"));
+        assert!(html.contains("data-action=\"trusted-devices-revoke-all\""));
+        assert!(html.contains("&lt;img src=x"));
+        assert!(!html.contains("<img src=x") && !html.contains("id\"><b>"));
+
+        app.session_expired("Sessão expirada (401).");
+        let html = render_app(&app);
+        assert!(!html.contains("trusted-devices") && !html.contains("img src=x"));
     }
 
     #[test]

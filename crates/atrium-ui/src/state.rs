@@ -21,8 +21,8 @@ use crate::api::{
     CredentialMetadata, DiagnoseDraft, DocumentItem, GlobalSearchResponse, JudicialJobItem,
     LoadedState, MfaEnrollChallenge, QrInspectResponse, QrTotpKind, SetupChallenge,
     StateSaveRequest, StateSaveResponse, StateSummary, StepUpResponse, SystemUpdateStatus,
-    WorkspaceItem, WorkspacesResponse, ADMIN_ASSIGNABLE_ROLES, CALCULATION_KINDS, DIAGNOSE_PORTALS,
-    STATE_SCHEMA_VERSION, STEP_UP_SCOPES,
+    TrustedDeviceItem, WorkspaceItem, WorkspacesResponse, ADMIN_ASSIGNABLE_ROLES,
+    CALCULATION_KINDS, DIAGNOSE_PORTALS, STATE_SCHEMA_VERSION, STEP_UP_SCOPES,
 };
 use crate::model::{
     calculate, demo_data, format_brl, format_percent_hundredths, parse_calc_form, AgendaEvent,
@@ -1054,6 +1054,12 @@ pub struct App {
     pub auth_trusted_device: bool,
     /// Revogação do dispositivo confiável em curso.
     pub auth_revoke_busy: bool,
+    /// Dispositivos confiáveis da própria conta.
+    pub trusted_devices: RemoteListState<TrustedDeviceItem>,
+    /// Revogação pela lista em curso.
+    pub trusted_devices_busy: bool,
+    pub trusted_devices_error: Option<String>,
+    pub trusted_devices_notice: Option<String>,
 
     // ----- Persistência otimista de /api/state (memória apenas) -----
     pub raw_state: Option<Value>,
@@ -1240,6 +1246,10 @@ impl Default for App {
             recovery_codes: Vec::new(),
             setup_challenge: None,
             auth_trusted_device: false,
+            trusted_devices: RemoteListState::default(),
+            trusted_devices_busy: false,
+            trusted_devices_error: None,
+            trusted_devices_notice: None,
             auth_revoke_busy: false,
             raw_state: None,
             state_etag: None,
@@ -1383,6 +1393,7 @@ impl std::fmt::Debug for App {
             .field("step_up_modal_open", &self.step_up_modal_open)
             .field("step_up_modal_scope", &self.step_up_modal_scope)
             .field("auth_trusted_device", &self.auth_trusted_device)
+            .field("trusted_devices", &self.trusted_devices.items().len())
             .field("auth_revoke_busy", &self.auth_revoke_busy)
             .field("state_save_busy", &self.state_save_busy)
             .field("credentials_tab", &self.credentials_tab)
@@ -1763,6 +1774,10 @@ impl App {
         }
         self.clear_recovery_codes();
         self.setup_challenge = None;
+        self.trusted_devices = RemoteListState::NotLoaded;
+        self.trusted_devices_busy = false;
+        self.trusted_devices_error = None;
+        self.trusted_devices_notice = None;
 
         // Cofre judicial e diagnóstico
         self.credentials_tab = CredentialsTab::Vault;
@@ -1914,10 +1929,76 @@ impl App {
         self.auth_notice = None;
     }
 
+    /// A lista deve ser pedida: há sessão e ainda não houve carga.
+    pub fn should_load_trusted_devices(&self) -> bool {
+        self.is_authenticated() && matches!(self.trusted_devices, RemoteListState::NotLoaded)
+    }
+
+    pub fn trusted_devices_loading(&mut self) {
+        self.trusted_devices = RemoteListState::Loading;
+    }
+
+    pub fn trusted_devices_loaded(&mut self, items: Vec<TrustedDeviceItem>) {
+        if self.is_authenticated() {
+            self.trusted_devices = RemoteListState::Loaded(items);
+        }
+    }
+
+    pub fn trusted_devices_load_failed(&mut self, err: &ApiError) {
+        if self.is_authenticated() {
+            self.trusted_devices = map_remote_list_failure("Dispositivos confiáveis", err);
+        }
+    }
+
+    pub fn begin_trusted_devices_revoke(&mut self) {
+        self.trusted_devices_busy = true;
+        self.trusted_devices_error = None;
+        self.trusted_devices_notice = None;
+    }
+
+    /// Revogação pela lista confirmada: `Some(id)` para um item, `None` para todos.
+    pub fn trusted_devices_revoked(&mut self, id: Option<&str>) {
+        self.trusted_devices_busy = false;
+        if let RemoteListState::Loaded(items) = &mut self.trusted_devices {
+            let removes = |item: &TrustedDeviceItem| id.is_none_or(|id| item.id == id);
+            if items.iter().any(|item| item.is_current && removes(item)) {
+                self.auth_trusted_device = false;
+            }
+            items.retain(|item| !removes(item));
+        }
+        if id.is_none() {
+            self.auth_trusted_device = false;
+        }
+        self.trusted_devices_notice = Some(
+            if id.is_some() {
+                "Dispositivo revogado."
+            } else {
+                "Todos os dispositivos confiáveis foram revogados."
+            }
+            .to_string(),
+        );
+    }
+
+    pub fn trusted_devices_revoke_failed(&mut self, message: impl Into<String>) {
+        self.trusted_devices_busy = false;
+        self.trusted_devices_error = Some(message.into());
+    }
+
+    /// O servidor revogou todos os dispositivos da conta junto de outra operação.
+    fn forget_trusted_devices(&mut self) {
+        self.auth_trusted_device = false;
+        self.trusted_devices = RemoteListState::Loaded(Vec::new());
+        self.trusted_devices_error = None;
+        self.trusted_devices_notice = None;
+    }
+
     /// Revogação confirmada pelo servidor (`POST /api/auth/trusted-device/revoke`).
     pub fn trusted_device_revoked(&mut self, revoked: Option<bool>) {
         self.auth_revoke_busy = false;
         self.auth_trusted_device = false;
+        if let RemoteListState::Loaded(items) = &mut self.trusted_devices {
+            items.retain(|item| !item.is_current);
+        }
         self.auth_notice = Some(if revoked == Some(false) {
             "Nenhum vínculo de dispositivo confiável ativo estava registrado neste servidor; o \
              indicador local foi limpo."
@@ -3344,6 +3425,10 @@ impl App {
         if let Some(user) = &mut self.auth_user {
             user.mfa_enabled = Some(mfa_enabled);
         }
+        if mfa_enabled {
+            // Ativar ou rotacionar o MFA revoga os dispositivos no servidor.
+            self.forget_trusted_devices();
+        }
         if !recovery_codes.is_empty() {
             self.set_recovery_codes(recovery_codes);
         }
@@ -3363,7 +3448,7 @@ impl App {
             user.mfa_enabled = Some(mfa_enabled);
         }
         if !mfa_enabled {
-            self.auth_trusted_device = false;
+            self.forget_trusted_devices();
         }
         self.mfa_notice = Some(if !mfa_enabled {
             "Segundo fator (MFA) desativado na conta.".to_string()
@@ -3417,7 +3502,7 @@ impl App {
     pub fn password_changed(&mut self, sessions_revoked: u64) {
         self.password_change_busy = false;
         self.password_change_error = None;
-        self.auth_trusted_device = false;
+        self.forget_trusted_devices();
         self.password_change_notice = Some(format!(
             "Senha alterada com sucesso. Sessões revogadas pelo servidor: {sessions_revoked}. \
              Dispositivos confiáveis foram revogados."
@@ -5129,6 +5214,57 @@ mod tests {
         assert!(app.data.processes.is_empty());
         assert!(app.selected_process.is_none());
         assert_eq!(app.load, LoadState::ApiReady);
+    }
+
+    #[test]
+    fn lista_de_dispositivos_confiaveis_revoga_e_limpa_na_saida() {
+        let device = |id: &str, is_current| TrustedDeviceItem {
+            id: id.to_string(),
+            is_current,
+            ..TrustedDeviceItem::default()
+        };
+        let list = || vec![device("atual", true), device("outro", false)];
+        let sign_in = |app: &mut App| {
+            app.auth_signed_in(AuthUser::default(), Some("csrf-sintetico".to_string()));
+            app.set_trusted_device(true);
+        };
+        let mut app = App::default();
+        // Resposta tardia sem sessão não repõe dados.
+        assert!(!app.should_load_trusted_devices());
+        app.trusted_devices_loaded(list());
+        assert!(app.trusted_devices.items().is_empty());
+
+        sign_in(&mut app);
+        assert!(app.should_load_trusted_devices());
+        app.trusted_devices_loaded(list());
+        app.begin_trusted_devices_revoke();
+        app.trusted_devices_revoked(Some("outro"));
+        assert!(app.auth_trusted_device, "o navegador atual segue confiável");
+        assert_eq!(app.trusted_devices.items().len(), 1);
+        app.trusted_devices_revoked(Some("atual"));
+        assert!(!app.auth_trusted_device);
+        assert!(app.trusted_devices.items().is_empty());
+
+        app.set_trusted_device(true);
+        app.trusted_devices_loaded(list());
+        app.trusted_devices_revoked(None);
+        assert!(!app.auth_trusted_device && app.trusted_devices.items().is_empty());
+
+        for expire in [false, true] {
+            sign_in(&mut app);
+            app.trusted_devices_loaded(list());
+            app.begin_trusted_devices_revoke();
+            app.trusted_devices_error = Some("falha".to_string());
+            app.trusted_devices_notice = Some("aviso".to_string());
+            if expire {
+                app.session_expired("Sessão expirada (401).");
+            } else {
+                app.auth_signed_out(None);
+            }
+            assert_eq!(app.trusted_devices, RemoteListState::NotLoaded);
+            assert!(!app.trusted_devices_busy);
+            assert!(app.trusted_devices_error.is_none() && app.trusted_devices_notice.is_none());
+        }
     }
 
     #[test]

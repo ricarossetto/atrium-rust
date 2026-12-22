@@ -405,6 +405,24 @@ pub struct SessionInfo {
     pub team_ids: Vec<String>,
 }
 
+/// Dispositivo confiável da própria conta, sem token nem hash.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrustedDeviceDto {
+    /// Identificador público, usado para revogar.
+    pub id: String,
+    /// Resumo do navegador (ex.: `Chrome em Windows`).
+    pub label: String,
+    /// Registro (ms Unix).
+    pub created_at_ms: u64,
+    /// Expiração (ms Unix).
+    pub expires_at_ms: u64,
+    /// Último login com o dispositivo (ms Unix), quando conhecido.
+    pub last_used_at_ms: Option<u64>,
+    /// É o navegador que fez esta requisição?
+    pub is_current: bool,
+}
+
 /// Resultado de login/setup: token de sessão novo + perfil público.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoginOutcome {
@@ -1137,6 +1155,16 @@ pub enum AuthError {
     Internal,
 }
 
+impl AuthError {
+    /// `404` único para dispositivo inexistente ou de outra conta (anti-IDOR).
+    pub fn trusted_device_not_found() -> Self {
+        Self::NotFound {
+            message: "Dispositivo confiável não encontrado.".to_string(),
+            code: Some("TRUSTED_DEVICE_NOT_FOUND"),
+        }
+    }
+}
+
 /// Porta de autenticação e sessão.
 ///
 /// Toda mutação autenticada deve passar por [`AuthService::validate_csrf`] —
@@ -1252,6 +1280,39 @@ pub trait AuthService: Send + Sync {
     /// de persistência em `security.json` sem alegar sucesso.
     fn try_revoke_trusted_device(&self, ctx: &AuthContext) -> Result<bool, AuthError> {
         Ok(self.revoke_trusted_device(ctx))
+    }
+
+    /// Dispositivos confiáveis vigentes da conta `(workspace_id, user_id)`, do
+    /// mais novo para o mais antigo. O token atual só marca `is_current`.
+    fn list_trusted_devices_for_user(
+        &self,
+        _workspace_id: &str,
+        _user_id: &str,
+        _current_trusted_token: Option<&str>,
+    ) -> Result<Vec<TrustedDeviceDto>, AuthError> {
+        Ok(Vec::new())
+    }
+
+    /// Revoga um dispositivo da conta `(workspace_id, user_id)`; `true` quando era
+    /// o do token atual. ID inexistente ou de outra conta dá o mesmo `NotFound`.
+    fn revoke_trusted_device_by_id(
+        &self,
+        _workspace_id: &str,
+        _user_id: &str,
+        _device_id: &str,
+        _current_trusted_token: Option<&str>,
+    ) -> Result<bool, AuthError> {
+        Err(AuthError::trusted_device_not_found())
+    }
+
+    /// Revoga todos os dispositivos da conta `(workspace_id, user_id)` e devolve
+    /// quantos vigentes saíram.
+    fn revoke_all_trusted_devices_for_user(
+        &self,
+        _workspace_id: &str,
+        _user_id: &str,
+    ) -> Result<usize, AuthError> {
+        Ok(0)
     }
 
     /// RBAC básico: consulta se a sessão possui a permissão.
