@@ -24,9 +24,9 @@ permissions:
 
 jobs:
   build:
-    name: Build ${{ matrix.platform }}
+    name: Build ${{ matrix.extra_platform && format('{0} + {1}', matrix.platform, matrix.extra_platform) || matrix.platform }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -40,13 +40,11 @@ jobs:
             target: aarch64-pc-windows-msvc
             exe_ext: '.exe'
           - platform: macos-arm64
-            runner: macos-latest
+            runner: macos-15
             target: aarch64-apple-darwin
             exe_ext: ''
-          - platform: macos-x64
-            runner: macos-latest
-            target: x86_64-apple-darwin
-            exe_ext: ''
+            extra_platform: macos-x64
+            extra_target: x86_64-apple-darwin
           - platform: linux-x64
             runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
@@ -91,7 +89,7 @@ jobs:
       - name: Instalar Rust toolchain e targets
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: wasm32-unknown-unknown,${{ matrix.target }}
+          targets: wasm32-unknown-unknown,${{ matrix.target }}${{ matrix.extra_target && format(',{0}', matrix.extra_target) || '' }}
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
@@ -114,42 +112,66 @@ jobs:
         shell: bash
         run: bash crates/atrium-ui/build-wasm.sh
 
-      - name: Compilar atrium e atrium-installer (${{ matrix.target }})
+      - name: Compilar atrium e atrium-installer (${{ matrix.target }}${{ matrix.extra_target && format(' + {0}', matrix.extra_target) || '' }})
         shell: bash
+        env:
+          EXTRA_TARGET: ${{ matrix.extra_target }}
         run: |
+          set -euo pipefail
           cargo build --release --locked --target "${{ matrix.target }}" -p atrium-cli -p atrium-installer
-          # Quando cross-compilando (ex.: macos-x64 em macos-latest ARM64), compila empacotador nativo.
-          if [[ "${{ matrix.platform }}" == "macos-x64" ]]; then
-            cargo build --release --locked -p atrium-installer
+          if [[ -n "$EXTRA_TARGET" ]]; then
+            cargo build --release --locked --target "$EXTRA_TARGET" -p atrium-cli -p atrium-installer
           fi
 
       - name: Empacotar bundle .zip e preparar artefatos
         shell: bash
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          EXTRA_PLATFORM: ${{ matrix.extra_platform }}
+          EXTRA_TARGET: ${{ matrix.extra_target }}
         run: |
+          set -euo pipefail
           mkdir -p release-out
           PACKER="target/${{ matrix.target }}/release/atrium-installer${{ matrix.exe_ext }}"
-          if [[ "${{ matrix.platform }}" == "macos-x64" ]]; then
-            PACKER="target/release/atrium-installer"
+          pack_target() {
+            local plat="$1"
+            local tgt="$2"
+            "$PACKER" release-pack \
+              --binary "target/${tgt}/release/atrium${{ matrix.exe_ext }}" \
+              --ui-dist crates/atrium-ui/dist \
+              --platform "$plat" \
+              --version "$RELEASE_VERSION" \
+              --out "release-out/atrium-${plat}.zip" \
+              --include-file LICENSE \
+              --include-file NOTICE.md \
+              --json > "release-out/artifact-${plat}.json"
+            cp "target/${tgt}/release/atrium-installer${{ matrix.exe_ext }}" \
+              "release-out/atrium-installer-${plat}${{ matrix.exe_ext }}"
+          }
+          pack_target "${{ matrix.platform }}" "${{ matrix.target }}"
+          if [[ -n "$EXTRA_PLATFORM" ]]; then
+            pack_target "$EXTRA_PLATFORM" "$EXTRA_TARGET"
           fi
-          "$PACKER" release-pack \
-            --binary "target/${{ matrix.target }}/release/atrium${{ matrix.exe_ext }}" \
-            --ui-dist crates/atrium-ui/dist \
-            --platform "${{ matrix.platform }}" \
-            --version "$RELEASE_VERSION" \
-            --out "release-out/atrium-${{ matrix.platform }}.zip" \
-            --include-file LICENSE \
-            --include-file NOTICE.md \
-            --json > "release-out/artifact-${{ matrix.platform }}.json"
-          cp "target/${{ matrix.target }}/release/atrium-installer${{ matrix.exe_ext }}" \
-            "release-out/atrium-installer-${{ matrix.platform }}${{ matrix.exe_ext }}"
 
       - name: Upload artefatos de ${{ matrix.platform }}
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.platform }}
-          path: release-out/*
+          path: |
+            release-out/atrium-${{ matrix.platform }}.zip
+            release-out/artifact-${{ matrix.platform }}.json
+            release-out/atrium-installer-${{ matrix.platform }}${{ matrix.exe_ext }}
+          if-no-files-found: error
+
+      - name: Upload artefatos de ${{ matrix.extra_platform }}
+        if: matrix.extra_platform != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.extra_platform }}
+          path: |
+            release-out/atrium-${{ matrix.extra_platform }}.zip
+            release-out/artifact-${{ matrix.extra_platform }}.json
+            release-out/atrium-installer-${{ matrix.extra_platform }}${{ matrix.exe_ext }}
           if-no-files-found: error
 
   assemble-and-sign:
