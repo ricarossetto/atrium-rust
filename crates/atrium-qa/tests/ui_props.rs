@@ -133,7 +133,7 @@ fn render_todas_as_telas_e_estados_sem_panico() {
                     "tela {screen:?} não está ativa: {nav_button}"
                 );
                 let title = match screen {
-                    Screen::Dashboard => "Dashboard",
+                    Screen::Dashboard => "Visão geral",
                     Screen::Processos => "Processos",
                     Screen::Publicacoes => "Publicações",
                     Screen::Tarefas => "Tarefas",
@@ -252,7 +252,8 @@ fn new_install_e_sucesso_de_instalacao_nova_sem_banner_degradado() {
     app.navigate(Screen::Integracoes);
     let html = render_app(&app);
     assert!(html.contains("instalação nova"));
-    assert!(html.contains("stateStatus=NEW_INSTALL (instalação nova"));
+    assert!(!html.contains("NEW_INSTALL"));
+    assert!(!html.contains("stateStatus"));
     assert!(!html.contains("Não foi possível carregar os dados do escritório"));
     assert!(!html.contains("saúde degradada"));
     assert!(!html.contains("resposta degradada"));
@@ -277,8 +278,9 @@ fn fallback_demo_e_identificado_e_nao_presume_sucesso() {
     assert!(!app.api.connected());
     let html = render_app(&app);
     assert!(html.contains("Modo demonstração"));
-    assert!(html.contains("fetch recusado na sondagem sintética"));
-    assert!(html.contains("Demonstração (dados sintéticos)"));
+    // O detalhe técnico fica só no registro do navegador.
+    assert!(!html.contains("fetch recusado na sondagem sintética"));
+    assert!(html.contains("Dados sintéticos"));
 }
 
 #[test]
@@ -543,7 +545,7 @@ fn item123_bloco_b_next_agenda_paginacao_busca_sem_acentos_copy_e_announcer() {
     assert!(dash_html.contains("Sem compromissos futuros"));
     assert!(!dash_html.contains("18/12/2026"));
 
-    // 2. Paginação client-side (50 itens + Carregar mais 50 + reset ao navegar).
+    // 2. Paginação client-side (50 itens + Mostrar mais + reset ao navegar).
     let mut app = App::default();
     app.data.publications = (0..120)
         .map(|i| atrium_ui::model::Publication {
@@ -570,7 +572,7 @@ fn item123_bloco_b_next_agenda_paginacao_busca_sem_acentos_copy_e_announcer() {
     let html_50 = render_app(&app);
     assert!(html_50.contains("id=\"list-region\""));
     assert!(html_50.contains("Exibindo 50 de 120"));
-    assert!(html_50.contains("Carregar mais 50"));
+    assert!(html_50.contains("Mostrar mais"));
     assert!(html_50.contains("pub-record-pub-49"));
     assert!(!html_50.contains("pub-record-pub-50"));
 
@@ -615,6 +617,14 @@ fn item123_bloco_b_next_agenda_paginacao_busca_sem_acentos_copy_e_announcer() {
             "X-CSRF-Token",
             "dryRun: true",
             "Payload JSON",
+            "stateStatus",
+            "storeStatus",
+            "storeIntegrity",
+            "NEW_INSTALL",
+            "readOnly",
+            "ok=true",
+            "WebAssembly",
+            "backend",
         ] {
             assert!(
                 !html.contains(jargon),

@@ -66,13 +66,13 @@ use crate::api::{
     AUTH_STATUS_PATH, AUTH_STEP_UP_PATH, AUTH_TRUSTED_DEVICES_PATH,
     AUTH_TRUSTED_DEVICES_REVOKE_ALL_PATH, AUTH_TRUSTED_DEVICE_REVOKE_PATH,
     CALCULATIONS_CNIS_IMPORT_PATH, CALCULATIONS_MEMORIAL_PATH, CALCULATIONS_RUN_PATH,
-    COMMUNICATIONS_LIMIT, CREDENTIALS_AUDIT_LIMIT, DOCUMENTS_LIMIT, DOCUMENTS_PATH,
-    GLOBAL_SEARCH_LIMIT, JUDICIAL_COLLECTORS_DIAGNOSE_PATH, JUDICIAL_CREDENTIALS_INSPECT_QR_PATH,
-    JUDICIAL_CREDENTIALS_PATH, JUDICIAL_JOBS_PATH, MAX_CNIS_UPLOAD_BYTES, MAX_DOCUMENT_BYTES,
-    MAX_PFX_BYTES, MAX_QR_IMAGE_BYTES, STATE_PATH, SYSTEM_BACKUPS_PATH,
-    SYSTEM_BACKUPS_RESTORE_PATH, SYSTEM_UPDATES_APPLY_PATH, SYSTEM_UPDATES_CHECK_PATH,
-    SYSTEM_UPDATES_PATH, SYSTEM_UPDATES_ROLLBACK_PATH, SYSTEM_UPDATES_SETTINGS_PATH,
-    WORKSPACES_PATH,
+    COMMUNICATIONS_LIMIT, CONNECTION_FAILED, CREDENTIALS_AUDIT_LIMIT, DOCUMENTS_LIMIT,
+    DOCUMENTS_PATH, GLOBAL_SEARCH_LIMIT, HEALTH_PROBLEM, JUDICIAL_COLLECTORS_DIAGNOSE_PATH,
+    JUDICIAL_CREDENTIALS_INSPECT_QR_PATH, JUDICIAL_CREDENTIALS_PATH, JUDICIAL_JOBS_PATH,
+    MAX_CNIS_UPLOAD_BYTES, MAX_DOCUMENT_BYTES, MAX_PFX_BYTES, MAX_QR_IMAGE_BYTES, STATE_PATH,
+    SYSTEM_BACKUPS_PATH, SYSTEM_BACKUPS_RESTORE_PATH, SYSTEM_UPDATES_APPLY_PATH,
+    SYSTEM_UPDATES_CHECK_PATH, SYSTEM_UPDATES_PATH, SYSTEM_UPDATES_ROLLBACK_PATH,
+    SYSTEM_UPDATES_SETTINGS_PATH, WORKSPACES_PATH,
 };
 use crate::model::{Priority, Treatment};
 use crate::qr::decode_qr_from_rgba_scrubbing;
@@ -82,11 +82,10 @@ use crate::render::{
     render_list_region,
 };
 use crate::state::{
-    format_deep_link_query_full, parse_deep_link, should_preserve_qr_on_credential_error,
-    AccountTab, AdminGate, App, AuthMode, CalcMemorialState, CredentialAuditState,
-    CredentialsState, CredentialsTab, DataSource, IntegrationsTab, ProcessesTab, PublicationsTab,
-    QrInspectState, RemoteListState, Screen, SetupVerifyAction, StateSaveRequestPlan,
-    SystemUpdateLoadState, TaskViewMode, Theme,
+    parse_deep_link, should_preserve_qr_on_credential_error, AccountTab, AdminGate, App, AuthMode,
+    CalcMemorialState, CredentialAuditState, CredentialsState, CredentialsTab, DataSource,
+    IntegrationsTab, ProcessesTab, PublicationsTab, QrInspectState, RemoteListState, Screen,
+    SetupVerifyAction, StateSaveRequestPlan, SystemUpdateLoadState, TaskViewMode, Theme,
 };
 
 type EventListener = Closure<dyn Fn(Event)>;
@@ -107,6 +106,10 @@ thread_local! {
     /// Payloads com segredos (credencial judicial, troca de senha) ficam em
     /// `ScrubOptString` e são zeroizados ao concluir, cancelar ou sair.
     static PENDING_STEP_UP_ACTION: RefCell<Option<PendingStepUpAction>> = const { RefCell::new(None) };
+    /// `id` do controle que abriu a confirmação de identidade.
+    static STEP_UP_OPENER: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// `id` do controle que perdeu o foco por estar desativado durante o envio.
+    static FOCUS_WAITING: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Última tela renderizada para acionar `atrium-steps-enter` somente na troca de tela.
     static LAST_RENDERED_SCREEN: RefCell<Option<Screen>> = const { RefCell::new(None) };
     /// Timer de debounce (150 ms) para filtros de lista (`*-query`).
@@ -114,6 +117,15 @@ thread_local! {
 }
 
 const LIST_QUERY_DEBOUNCE_MS: i32 = 150;
+
+const SEND_FAILED: &str = "Não foi possível enviar. Tente novamente.";
+const QR_UNREADABLE: &str =
+    "Não foi possível ler este QR Code. Tente outra imagem ou cole o código.";
+const QR_TOO_LARGE: &str = "A imagem passa de 5 MB. Escolha outra ou cole o código.";
+const DOWNLOAD_FAILED: &str = "Não foi possível baixar o arquivo.";
+const SIGN_IN_FIRST: &str = "Entre para continuar.";
+const ADMIN_SIGN_IN_FIRST: &str = "Entre como administrador para continuar.";
+const SESSION_ENDED: &str = "Sua sessão expirou. Entre novamente.";
 
 const THEME_KEY: &str = "atrium_theme";
 const AUTH_EVENT_KEY: &str = "atrium_auth_event";
@@ -198,6 +210,40 @@ fn js_error_text(value: JsValue) -> String {
         .unwrap_or_else(|| format!("{value:?}").replace('\n', " "))
 }
 
+/// Rota sem query e sem identificadores: o console nunca recebe dado pessoal.
+fn loggable_route(url: &str) -> String {
+    url.split('?')
+        .next()
+        .unwrap_or_default()
+        .split('/')
+        .map(|part| {
+            if part
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte == b'-')
+            {
+                part
+            } else {
+                "*"
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Detalhe técnico somente no console, com rota e status. Nunca corpo, token
+/// ou dado do escritório.
+fn log_warn(message: &str) {
+    let Ok(console) = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("console")) else {
+        return;
+    };
+    let Ok(warn) = js_sys::Reflect::get(&console, &JsValue::from_str("warn")) else {
+        return;
+    };
+    if let Some(warn) = warn.dyn_ref::<js_sys::Function>() {
+        let _ = warn.call1(&console, &JsValue::from_str(message));
+    }
+}
+
 fn with_app<T>(f: impl FnOnce(&mut App) -> T) -> T {
     APP.with(|cell| f(&mut cell.borrow_mut()))
 }
@@ -247,6 +293,27 @@ fn apply_document_chrome(doc: &Document) {
     }
 }
 
+/// Troca o HTML mantendo abertos os `<details id>` que a pessoa abriu.
+fn set_html_keeping_details(doc: &Document, root: &Element, html: &str) {
+    let mut open_ids: Vec<String> = Vec::new();
+    if let Ok(list) = root.query_selector_all("details[open][id]") {
+        for index in 0..list.length() {
+            if let Some(element) = list
+                .item(index)
+                .and_then(|node| node.dyn_into::<Element>().ok())
+            {
+                open_ids.push(element.id());
+            }
+        }
+    }
+    root.set_inner_html(html);
+    for id in open_ids {
+        if let Some(element) = doc.get_element_by_id(&id) {
+            let _ = element.set_attribute("open", "");
+        }
+    }
+}
+
 fn render_now() {
     cancel_list_debounce();
     let (html, screen) = APP.with(|cell| {
@@ -264,7 +331,7 @@ fn render_now() {
     });
     let Some(doc) = document() else { return };
     if let Some(root) = doc.get_element_by_id("app") {
-        root.set_inner_html(&html);
+        set_html_keeping_details(&doc, &root, &html);
     }
     if screen_changed {
         if let Some(main) = doc.get_element_by_id("appMain") {
@@ -313,7 +380,7 @@ fn render_list_region_now() {
     };
     let Some(doc) = document() else { return };
     if let Some(region) = doc.get_element_by_id("list-region") {
-        region.set_inner_html(&html);
+        set_html_keeping_details(&doc, &region, &html);
     } else {
         render_preserving_focus();
     }
@@ -337,7 +404,7 @@ fn render_list_region_if_matching(expected_screen: Screen, expected_region: &'st
     if region.get_attribute("data-list-region").as_deref() != Some(expected_region) {
         return;
     }
-    region.set_inner_html(&html);
+    set_html_keeping_details(&doc, &region, &html);
 }
 
 fn schedule_list_region_debounce() {
@@ -424,10 +491,10 @@ fn focus_id(doc: &Document, id: &str) -> bool {
     }
 }
 
-fn restore_focus(doc: &Document, snapshot: Option<FocusSnapshot>) {
-    let Some(snapshot) = snapshot else { return };
+/// Devolve `true` quando o elemento existe e recebeu o foco.
+fn restore_focus(doc: &Document, snapshot: &FocusSnapshot) -> bool {
     let Some(element) = doc.get_element_by_id(&snapshot.id) else {
-        return;
+        return false;
     };
     focus_element(&element);
     if let (Some(start), Some(end)) = (snapshot.selection_start, snapshot.selection_end) {
@@ -443,6 +510,14 @@ fn restore_focus(doc: &Document, snapshot: Option<FocusSnapshot>) {
             &JsValue::from_f64(f64::from(end)),
         );
     }
+    doc.active_element()
+        .is_some_and(|active| active.id() == snapshot.id)
+}
+
+/// Sem elemento focado, o navegador devolve o `body`.
+fn focus_was_lost(doc: &Document) -> bool {
+    doc.active_element()
+        .is_none_or(|active| active.tag_name().eq_ignore_ascii_case("body"))
 }
 
 fn render_preserving_focus() {
@@ -450,9 +525,50 @@ fn render_preserving_focus() {
         render_now();
         return;
     };
-    let snapshot = capture_focus(&doc);
+    // Botão desativado durante o envio perde o foco: ele volta quando reativar.
+    let waiting = FOCUS_WAITING.with(|cell| cell.borrow_mut().take());
+    let snapshot = capture_focus(&doc).or_else(|| {
+        waiting
+            .filter(|_| focus_was_lost(&doc))
+            .map(|id| FocusSnapshot {
+                id,
+                selection_start: None,
+                selection_end: None,
+            })
+    });
     render_now();
-    restore_focus(&doc, snapshot);
+    if let Some(snapshot) = snapshot {
+        if !restore_focus(&doc, &snapshot) {
+            FOCUS_WAITING.with(|cell| *cell.borrow_mut() = Some(snapshot.id));
+        }
+    }
+}
+
+/// Fecha a confirmação de identidade sem executar a ação e volta ao botão de origem.
+fn cancel_step_up() {
+    clear_pending_step_up_action();
+    with_app(|app| app.close_step_up_modal());
+    render_now();
+    focus_step_up_opener();
+    announce("Confirmação de identidade cancelada.");
+}
+
+fn focus_step_up_opener() {
+    let opener = STEP_UP_OPENER.with(|cell| cell.borrow_mut().take());
+    let focused = match (document(), opener) {
+        (Some(doc), Some(id)) => restore_focus(
+            &doc,
+            &FocusSnapshot {
+                id,
+                selection_start: None,
+                selection_end: None,
+            },
+        ),
+        _ => false,
+    };
+    if !focused {
+        focus_page_title();
+    }
 }
 
 fn announce(message: &str) {
@@ -534,19 +650,7 @@ fn clear_credential_invalid_dom(field_id: &str) {
     if let Some(el) = doc.get_element_by_id(field_id) {
         let _ = el.remove_attribute("aria-invalid");
         let _ = el.remove_attribute("class");
-        if field_id == "credential-pfx" {
-            let _ = el.set_attribute("aria-describedby", "credential-pfx-hint");
-        } else if field_id == "credential-totp" {
-            let _ = el.set_attribute("aria-describedby", "credential-totp-hint");
-        } else if field_id == "credential-label"
-            || field_id == "credential-holder-name"
-            || field_id == "credential-oab-uf"
-        {
-            let hint_id = format!("{field_id}-hint");
-            let _ = el.set_attribute("aria-describedby", &hint_id);
-        } else {
-            let _ = el.remove_attribute("aria-describedby");
-        }
+        let _ = el.remove_attribute("aria-describedby");
     }
     if let Some(wrap) = doc.get_element_by_id(&format!("{field_id}-wrap")) {
         wrap.set_class_name("field");
@@ -563,13 +667,11 @@ fn clear_credential_invalid_dom(field_id: &str) {
 
 /// Atualiza a query string via `history.pushState` ou `history.replaceState` sem
 /// duplicar entrada igual e ignorando erros em origens opacas/`file://`.
-fn update_history_deep_link(
-    method: &str,
-    screen: Screen,
-    account_tab: AccountTab,
-    credentials_tab: CredentialsTab,
-) {
-    let target_query = format_deep_link_query_full(screen, account_tab, credentials_tab);
+fn update_history_deep_link(method: &str) {
+    let Some(target_query) = with_app(|app| app.is_authenticated().then(|| app.deep_link_query()))
+    else {
+        return;
+    };
     let current = read_location_search().unwrap_or_default();
     if current == target_query {
         return;
@@ -594,23 +696,20 @@ fn update_history_deep_link(
     );
 }
 
-/// Empilha deep-link somente quando autenticado (mantém `pushState`/`popstate` simétricos).
-fn push_deep_link(screen: Screen, account_tab: AccountTab, credentials_tab: CredentialsTab) {
-    if !with_app(|app| app.is_authenticated()) {
-        return;
-    }
-    update_history_deep_link("pushState", screen, account_tab, credentials_tab);
+/// Nova entrada no histórico: mudança de tela ou de aba.
+fn push_deep_link() {
+    update_history_deep_link("pushState");
 }
 
-fn replace_deep_link(screen: Screen, account_tab: AccountTab, credentials_tab: CredentialsTab) {
-    update_history_deep_link("replaceState", screen, account_tab, credentials_tab);
+/// Mesma entrada do histórico: filtro ou modo da tela atual.
+fn replace_deep_link() {
+    update_history_deep_link("replaceState");
 }
 
-fn maybe_load_screen_data(
-    screen: Screen,
-    account_tab: AccountTab,
-    credentials_tab: CredentialsTab,
-) {
+/// Carrega o que a tela atual precisa e ainda não foi carregado.
+fn maybe_load_screen_data() {
+    let (screen, account_tab, credentials_tab) =
+        with_app(|app| (app.screen, app.account_tab, app.credentials_tab));
     match screen {
         Screen::Credenciais => {
             if with_app(|app| {
@@ -657,23 +756,58 @@ fn maybe_load_screen_data(
             }) {
                 fetch_system_updates();
             }
+            if with_app(|app| {
+                app.integrations_tab == IntegrationsTab::Jobs
+                    && app.is_authenticated()
+                    && matches!(app.judicial_jobs, RemoteListState::NotLoaded)
+            }) {
+                spawn_judicial_jobs_load();
+            }
+        }
+        Screen::Processos => {
+            if with_app(|app| {
+                app.processes_tab == ProcessesTab::Documents
+                    && app.is_authenticated()
+                    && matches!(app.documents, RemoteListState::NotLoaded)
+            }) {
+                spawn_documents_load();
+            }
+        }
+        Screen::Publicacoes => {
+            if with_app(|app| {
+                app.publications_tab == PublicationsTab::Communications
+                    && app.is_authenticated()
+                    && matches!(app.communications, RemoteListState::NotLoaded)
+            }) {
+                spawn_communications_load();
+            }
         }
         _ => {}
     }
 }
 
+/// Tela ou aba nova: grava a URL, desenha, foca o título e carrega os dados.
+fn show_current_view() {
+    push_deep_link();
+    render_now();
+    focus_page_title();
+    maybe_load_screen_data();
+}
+
 fn apply_pending_deep_link_if_authenticated() {
     let applied = with_app(|app| {
         if !app.is_authenticated() {
-            return None;
+            return false;
         }
-        let link = app.take_pending_deep_link()?;
+        let Some(link) = app.take_pending_deep_link() else {
+            return false;
+        };
         app.apply_deep_link(link);
-        Some((link.screen, app.account_tab, app.credentials_tab))
+        true
     });
-    if let Some((screen, account_tab, credentials_tab)) = applied {
-        replace_deep_link(screen, account_tab, credentials_tab);
-        maybe_load_screen_data(screen, account_tab, credentials_tab);
+    if applied {
+        replace_deep_link();
+        maybe_load_screen_data();
     }
 }
 
@@ -723,6 +857,14 @@ enum PendingStepUpAction {
         csrf: Option<String>,
     },
     BackupCreate,
+    BackupRestore {
+        name: String,
+    },
+    MfaRotateStart,
+    MfaRecoveryCodes,
+    OwnershipTransfer {
+        target: String,
+    },
 }
 
 impl PendingStepUpAction {
@@ -734,30 +876,33 @@ impl PendingStepUpAction {
             Self::CredentialSave { .. } | Self::CredentialDelete { .. } => "vault:write",
             Self::PasswordChange { .. } => "account:password",
             Self::BackupCreate => "backup:create",
+            Self::BackupRestore { .. } => "backup:restore",
+            Self::MfaRotateStart | Self::MfaRecoveryCodes => "account:mfa",
+            Self::OwnershipTransfer { .. } => "office:ownership",
         }
     }
 
     fn prompt(&self) -> &'static str {
         match self {
             Self::AdminUserRole { .. } => {
-                "Confirme sua identidade para alterar o papel deste usuário."
+                "Confirme sua identidade para alterar o papel do usuário."
             }
             Self::AdminUserStatus { .. } => {
-                "Confirme sua identidade para alterar o status deste usuário."
+                "Confirme sua identidade para alterar a situação do usuário."
             }
-            Self::AdminInviteCreate { .. } => {
-                "Confirme sua identidade para criar o convite de novo membro."
+            Self::AdminInviteCreate { .. } => "Confirme sua identidade para criar o convite.",
+            Self::CredentialSave { .. } => "Confirme sua identidade para salvar a credencial.",
+            Self::CredentialDelete { .. } => "Confirme sua identidade para remover a credencial.",
+            Self::PasswordChange { .. } => "Confirme sua identidade para alterar sua senha.",
+            Self::BackupCreate => "Confirme sua identidade para criar o backup.",
+            Self::BackupRestore { .. } => "Confirme sua identidade para restaurar o backup.",
+            Self::MfaRotateStart => "Confirme sua identidade para trocar o autenticador.",
+            Self::MfaRecoveryCodes => {
+                "Confirme sua identidade para gerar novos códigos de recuperação."
             }
-            Self::CredentialSave { .. } => {
-                "Confirme sua identidade para salvar a credencial no cofre judicial."
+            Self::OwnershipTransfer { .. } => {
+                "Confirme sua identidade para transferir a titularidade."
             }
-            Self::CredentialDelete { .. } => {
-                "Confirme sua identidade para remover a credencial do cofre judicial."
-            }
-            Self::PasswordChange { .. } => {
-                "Confirme sua identidade para alterar a senha da sua conta."
-            }
-            Self::BackupCreate => "Confirme sua identidade para criar um backup cifrado.",
         }
     }
 }
@@ -774,6 +919,11 @@ fn prompt_step_up_for_action(action: PendingStepUpAction) {
     PENDING_STEP_UP_ACTION.with(|cell| {
         drop(cell.borrow_mut().replace(action));
     });
+    let opener = document()
+        .and_then(|doc| doc.active_element())
+        .map(|element| element.id())
+        .filter(|id| !id.is_empty());
+    STEP_UP_OPENER.with(|cell| *cell.borrow_mut() = opener);
     with_app(|app| app.open_step_up_modal_for(scope, prompt));
     render_now();
     if let Some(doc) = document() {
@@ -785,6 +935,9 @@ fn prompt_step_up_for_action(action: PendingStepUpAction) {
 }
 
 fn dispatch_pending_step_up_action(action: PendingStepUpAction, step_up_token: String) {
+    // O modal já fechou: o foco volta ao controle de origem antes do envio.
+    render_now();
+    focus_step_up_opener();
     match action {
         PendingStepUpAction::AdminUserRole { id, role } => {
             spawn_admin_user_role(id, role, step_up_token);
@@ -809,6 +962,18 @@ fn dispatch_pending_step_up_action(action: PendingStepUpAction, step_up_token: S
         PendingStepUpAction::BackupCreate => {
             spawn_backup_create(step_up_token);
         }
+        PendingStepUpAction::BackupRestore { name } => {
+            spawn_backup_restore(name, step_up_token);
+        }
+        PendingStepUpAction::MfaRotateStart => {
+            spawn_mfa_rotate(MfaRotateRequest::start_after_step_up(), step_up_token);
+        }
+        PendingStepUpAction::MfaRecoveryCodes => {
+            spawn_mfa_rotate(MfaRotateRequest::regenerate_recovery_codes(), step_up_token);
+        }
+        PendingStepUpAction::OwnershipTransfer { target } => {
+            spawn_ownership_transfer(target, step_up_token);
+        }
     }
 }
 
@@ -817,6 +982,30 @@ fn dispatch_pending_step_up_action(action: PendingStepUpAction, step_up_token: S
 /// Zeroiza o buffer `body` imediatamente após passá-lo ao `RequestInit` (e em
 /// qualquer retorno antecipado de erro via `Drop`).
 async fn http_request_full(
+    method: &str,
+    url: &str,
+    body: Option<String>,
+    csrf: Option<&str>,
+    if_match: Option<&str>,
+    step_up_token: Option<&str>,
+) -> Result<HttpOutcome, String> {
+    let result = http_request_raw(method, url, body, csrf, if_match, step_up_token).await;
+    match &result {
+        Ok(outcome) if outcome.status >= 500 => log_warn(&format!(
+            "ATRIUM: {method} {} -> {}",
+            loggable_route(url),
+            outcome.status
+        )),
+        Ok(_) => {}
+        Err(_) => log_warn(&format!(
+            "ATRIUM: {method} {} -> sem resposta",
+            loggable_route(url)
+        )),
+    }
+    result
+}
+
+async fn http_request_raw(
     method: &str,
     url: &str,
     body: Option<String>,
@@ -1035,11 +1224,7 @@ fn now_ms() -> u64 {
 /// duplicar segredos: CSRF e códigos de recuperação ficam só em memória.
 fn apply_session_success(session: AuthSessionResponse) -> bool {
     let Some(user) = session.user else {
-        with_app(|app| {
-            app.auth_failed(
-                "O backend respondeu sem o perfil público. Recarregue o status antes de continuar.",
-            )
-        });
+        with_app(|app| app.auth_failed("Não foi possível entrar. Tente novamente."));
         return false;
     };
     let recovery = session.recovery_codes.clone();
@@ -1052,11 +1237,9 @@ fn apply_session_success(session: AuthSessionResponse) -> bool {
         }
     });
     apply_pending_deep_link_if_authenticated();
-    let (screen, account_tab, credentials_tab) =
-        with_app(|app| (app.screen, app.account_tab, app.credentials_tab));
-    if screen == Screen::Acesso {
+    if with_app(|app| app.screen) == Screen::Acesso {
         // O login feito na própria tela não passa pela navegação que carrega a aba.
-        maybe_load_screen_data(screen, account_tab, credentials_tab);
+        maybe_load_screen_data();
     }
     true
 }
@@ -1084,18 +1267,12 @@ async fn load_state() {
             let error = http_error(&outcome);
             if outcome.status == 401 {
                 clear_all_pending_secrets();
-                with_app(|app| {
-                    app.auth_signed_out(Some(
-                        "A sessão expirou. Entre novamente para acessar os dados.".to_string(),
-                    ))
-                });
+                with_app(|app| app.auth_signed_out(Some(SESSION_ENDED.to_string())));
                 emit_cross_tab_logout();
             }
             with_app(|app| app.state_load_failed(&error));
         }
-        Err(detail) => with_app(|app| {
-            app.api_fallback_demo(format!("Backend não respondeu em {STATE_PATH}: {detail}"))
-        }),
+        Err(_) => with_app(|app| app.api_fallback_demo(CONNECTION_FAILED)),
     }
 }
 
@@ -1121,10 +1298,7 @@ async fn run_save_state(plan: StateSaveRequestPlan) {
     let csrf = with_app(|app| app.csrf_token.clone());
     let Some(body) = json_body(&plan.request) else {
         with_app(|app| {
-            app.state_mutation_failed(
-                &ApiError::Unavailable("Não foi possível serializar o estado para envio.".into()),
-                false,
-            )
+            app.state_mutation_failed(&ApiError::Validation(SEND_FAILED.to_string()), false)
         });
         finish_async();
         return;
@@ -1191,7 +1365,7 @@ async fn run_login(username: String, password: String, code: Option<String>, tru
     let payload =
         LoginRequest::new(&username, &password, code.as_deref()).with_trust_browser(trust_browser);
     let Some(body) = json_body(&payload) else {
-        with_app(|app| app.auth_failed("Não foi possível preparar a requisição de login."));
+        with_app(|app| app.auth_failed(SEND_FAILED));
         finish_async();
         return;
     };
@@ -1218,18 +1392,14 @@ async fn run_login(username: String, password: String, code: Option<String>, tru
                 with_app(|app| app.auth_failed(error.message()));
             }
         }
-        Err(detail) => with_app(|app| {
-            app.auth_failed(format!(
-                "Não foi possível alcançar o backend: {detail}. Nada foi enviado ao servidor."
-            ))
-        }),
+        Err(_) => with_app(|app| app.auth_failed(CONNECTION_FAILED)),
     }
     finish_async();
 }
 
 async fn run_setup(payload: SetupRequest) {
     let Some(body) = json_body(&payload) else {
-        with_app(|app| app.auth_failed("Não foi possível preparar a requisição de cadastro."));
+        with_app(|app| app.auth_failed(SEND_FAILED));
         finish_async();
         return;
     };
@@ -1264,11 +1434,7 @@ async fn run_setup(payload: SetupRequest) {
                 with_app(|app| app.auth_failed(message));
             }
         }
-        Err(detail) => with_app(|app| {
-            app.auth_failed(format!(
-                "Não foi possível alcançar o backend: {detail}. Nada foi enviado ao servidor."
-            ))
-        }),
+        Err(_) => with_app(|app| app.auth_failed(CONNECTION_FAILED)),
     }
     finish_async();
 }
@@ -1280,7 +1446,7 @@ async fn run_setup_verify(setup_token: String, code: Option<String>, skip_mfa: b
         SetupVerifyRequest::with_code(&setup_token, code.as_deref().unwrap_or(""))
     };
     let Some(body) = json_body(&payload) else {
-        with_app(|app| app.auth_failed("Não foi possível preparar a confirmação do cadastro."));
+        with_app(|app| app.auth_failed(SEND_FAILED));
         finish_async();
         return;
     };
@@ -1314,11 +1480,7 @@ async fn run_setup_verify(setup_token: String, code: Option<String>, skip_mfa: b
                 }
             });
         }
-        Err(detail) => with_app(|app| {
-            app.auth_failed(format!(
-                "Não foi possível alcançar o backend: {detail}. Nada foi enviado ao servidor."
-            ))
-        }),
+        Err(_) => with_app(|app| app.auth_failed(CONNECTION_FAILED)),
     }
     finish_async();
 }
@@ -1326,7 +1488,7 @@ async fn run_setup_verify(setup_token: String, code: Option<String>, skip_mfa: b
 async fn run_forgot(identifier: String) {
     let payload = ForgotPasswordRequest { identifier };
     let Some(body) = json_body(&payload) else {
-        with_app(|app| app.auth_failed("Não foi possível preparar a solicitação."));
+        with_app(|app| app.auth_failed(SEND_FAILED));
         finish_async();
         return;
     };
@@ -1341,8 +1503,7 @@ async fn run_forgot(identifier: String) {
                         .map(str::to_string)
                 })
                 .unwrap_or_else(|| {
-                    "Se o identificador existir, o servidor enviará um link de redefinição."
-                        .to_string()
+                    "Se a conta existir, você receberá um link por e-mail.".to_string()
                 });
             with_app(|app| {
                 app.auth_busy = false;
@@ -1353,20 +1514,13 @@ async fn run_forgot(identifier: String) {
         Ok(outcome) => {
             let error = http_error(&outcome);
             let message = if outcome.status == 404 {
-                format!(
-                    "Recuperação de senha indisponível neste servidor (404). {}",
-                    error.message()
-                )
+                "Recuperação de senha indisponível neste servidor (404).".to_string()
             } else {
                 error.message()
             };
             with_app(|app| app.auth_failed(message));
         }
-        Err(detail) => with_app(|app| {
-            app.auth_failed(format!(
-                "Não foi possível alcançar o backend: {detail}. Nada foi enviado ao servidor."
-            ))
-        }),
+        Err(_) => with_app(|app| app.auth_failed(CONNECTION_FAILED)),
     }
     finish_async();
 }
@@ -1377,7 +1531,7 @@ async fn run_reset(token: String, password: String) {
         new_password: password,
     };
     let Some(body) = json_body(&payload) else {
-        with_app(|app| app.auth_failed("Não foi possível preparar a redefinição."));
+        with_app(|app| app.auth_failed(SEND_FAILED));
         finish_async();
         return;
     };
@@ -1391,20 +1545,13 @@ async fn run_reset(token: String, password: String) {
         Ok(outcome) => {
             let error = http_error(&outcome);
             let message = if outcome.status == 404 {
-                format!(
-                    "Redefinição de senha indisponível neste servidor (404). {}",
-                    error.message()
-                )
+                "Redefinição de senha indisponível neste servidor (404).".to_string()
             } else {
                 error.message()
             };
             with_app(|app| app.auth_failed(message));
         }
-        Err(detail) => with_app(|app| {
-            app.auth_failed(format!(
-                "Não foi possível alcançar o backend: {detail}. Nada foi enviado ao servidor."
-            ))
-        }),
+        Err(_) => with_app(|app| app.auth_failed(CONNECTION_FAILED)),
     }
     finish_async();
 }
@@ -1414,7 +1561,7 @@ async fn run_reset(token: String, password: String) {
 /// a mensagem exibida.
 async fn run_logout() {
     let csrf = with_app(|app| app.csrf_token.take());
-    scrub_after_logout("Dados locais limpos. Encerrando a sessão no servidor…");
+    scrub_after_logout("Saindo…");
     let epoch = current_auth_epoch();
     render_now();
 
@@ -1445,17 +1592,15 @@ async fn run_logout() {
             None
         }
         Ok(outcome) if outcome.status == 401 => {
-            with_app(|app| app.auth_notice = Some("A sessão já estava expirada.".to_string()));
+            with_app(|app| app.auth_notice = Some("Sessão encerrada.".to_string()));
             None
         }
-        Ok(outcome) => Some(format!(
-            "Falha ao encerrar a sessão no servidor ({}); os dados locais foram limpos.",
-            http_error(&outcome).message()
-        )),
-        Err(detail) => Some(format!(
-            "Não foi possível encerrar a sessão no servidor ({detail}); os dados locais foram limpos."
-        )),
-    };
+        Ok(outcome) => Some(http_error(&outcome).message()),
+        Err(_) => Some(CONNECTION_FAILED.to_string()),
+    }
+    .map(|reason| {
+        format!("Os dados desta aba foram limpos. O servidor não confirmou a saída. {reason}")
+    });
     if let Some(message) = failure {
         with_app(|app| {
             app.auth_notice = None;
@@ -1470,7 +1615,7 @@ fn scrub_after_logout(message: &str) {
     clear_all_pending_secrets();
     with_app(|app| {
         app.auth_signed_out(Some(message.to_string()));
-        app.api_unauthenticated("Sessão encerrada pelo usuário.");
+        app.api_unauthenticated("Sessão encerrada.");
     });
     emit_cross_tab_logout();
 }
@@ -1494,7 +1639,7 @@ async fn run_revoke_trusted_device() {
             match parse_revoke_trusted_device(&outcome.body) {
                 Ok(parsed) => {
                     with_app(|app| app.trusted_device_revoked(parsed.revoked));
-                    announced = Some("Dispositivo confiável revogado.");
+                    announced = Some("Dispositivo removido.");
                 }
                 Err(error) => {
                     with_app(|app| app.revoke_trusted_device_failed(error.message()));
@@ -1515,12 +1660,8 @@ async fn run_revoke_trusted_device() {
             let error = http_error(&outcome);
             with_app(|app| app.revoke_trusted_device_failed(error.message()));
         }
-        Err(detail) => {
-            with_app(|app| {
-                app.revoke_trusted_device_failed(format!(
-                    "Não foi possível revogar o dispositivo confiável: {detail}."
-                ))
-            });
+        Err(_) => {
+            with_app(|app| app.revoke_trusted_device_failed(CONNECTION_FAILED));
         }
     }
     finish_async();
@@ -1563,7 +1704,7 @@ fn spawn_trusted_devices_load() {
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao listar dispositivos confiáveis.");
+                    handle_session_401(SESSION_ENDED);
                 }
                 with_app(|app| app.trusted_devices_load_failed(&err));
             }
@@ -1613,16 +1754,12 @@ fn spawn_trusted_devices_revoke(id: Option<String>) {
             Ok(outcome) => {
                 let message = http_error(&outcome).message();
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao revogar dispositivos confiáveis.");
+                    handle_session_401(SESSION_ENDED);
                 } else {
                     with_app(|app| app.trusted_devices_revoke_failed(message));
                 }
             }
-            Err(detail) => with_app(|app| {
-                app.trusted_devices_revoke_failed(format!(
-                    "Não foi possível revogar o dispositivo: {detail}."
-                ))
-            }),
+            Err(_) => with_app(|app| app.trusted_devices_revoke_failed(CONNECTION_FAILED)),
         }
         finish_async();
         if let Some(message) = announced {
@@ -1674,9 +1811,7 @@ fn credential_http_failure(outcome: &HttpOutcome) {
     }
     with_app(|app| {
         if expired {
-            app.session_expired(
-                "A sessão expirou ao acessar o cofre judicial. Entre novamente como administrador.",
-            );
+            app.session_expired(SESSION_ENDED);
         }
         app.credentials_failed(&error);
     });
@@ -1690,7 +1825,7 @@ async fn load_credentials() {
     let gate = with_app(|app| app.admin_gate());
     if gate != AdminGate::Allowed {
         with_app(|app| {
-            app.credential_failed("Entre como administrador para consultar o cofre judicial.");
+            app.credential_failed(ADMIN_SIGN_IN_FIRST);
         });
         finish_async();
         return;
@@ -1726,9 +1861,7 @@ fn credential_mutation_http_failure(outcome: &HttpOutcome) {
     if matches!(&error, ApiError::Unauthorized { .. }) {
         clear_all_pending_secrets();
         with_app(|app| {
-            app.session_expired(
-                "A sessão expirou ao acessar o cofre judicial. Entre novamente como administrador.",
-            );
+            app.session_expired(SESSION_ENDED);
             app.credentials_failed(&error);
         });
         emit_cross_tab_logout();
@@ -1745,7 +1878,7 @@ async fn run_save_credential_body(
     let epoch = current_auth_epoch();
     let Some(body) = body_guard.0.take() else {
         scrub_string(&mut step_up_token);
-        with_app(|app| app.credential_failed("Não foi possível preparar o envio da credencial."));
+        with_app(|app| app.credential_failed(SEND_FAILED));
         finish_async();
         announce("Não foi possível salvar a credencial.");
         return;
@@ -1782,11 +1915,7 @@ async fn run_save_credential_body(
                         });
                     }
                     Err(_) => with_app(|app| {
-                        app.credential_failed(format!(
-                            "O servidor respondeu {} mas o corpo da credencial não pôde ser lido. \
-                             Consulte o cofre antes de repetir o envio.",
-                            outcome.status
-                        ))
+                        app.credential_failed("Não foi possível confirmar se a credencial foi salva. Confira a lista antes de repetir.")
                     }),
                 }
             }
@@ -1798,17 +1927,13 @@ async fn run_save_credential_body(
     }
     if saved_ok {
         if with_app(|app| app.is_authenticated() && app.screen == Screen::Credenciais) {
-            replace_deep_link(
-                Screen::Credenciais,
-                AccountTab::Account,
-                CredentialsTab::Vault,
-            );
+            replace_deep_link();
         }
         load_credentials().await;
-        announce("Credencial salva no cofre judicial.");
+        announce("Credencial salva.");
     } else {
         finish_async();
-        announce("Não foi possível salvar a credencial no cofre judicial.");
+        announce("Não foi possível salvar a credencial.");
     }
 }
 
@@ -1848,7 +1973,7 @@ async fn run_delete_credential(id: String, mut step_up_token: String) {
     }
     finish_async();
     announce(if deleted_ok {
-        "Credencial removida do cofre judicial."
+        "Credencial removida."
     } else {
         "Não foi possível remover a credencial."
     });
@@ -1864,9 +1989,7 @@ async fn run_totp_verify(id: String, payload: TotpVerifyRequest, csrf: Option<St
     let epoch = current_auth_epoch();
     let Some(body) = json_body(&payload) else {
         with_app(|app| {
-            app.credential_totp_verify_failed(&ApiError::Unavailable(
-                "Não foi possível preparar a verificação TOTP.".to_string(),
-            ))
+            app.credential_totp_verify_failed(&ApiError::Validation(SEND_FAILED.to_string()))
         });
         finish_async();
         return;
@@ -1883,9 +2006,9 @@ async fn run_totp_verify(id: String, payload: TotpVerifyRequest, csrf: Option<St
                 Ok(result) => {
                     let message = result.message.unwrap_or_else(|| {
                         if result.valid {
-                            "Código TOTP validado pelo servidor.".to_string()
+                            "Código confirmado.".to_string()
                         } else {
-                            "Código TOTP recusado pelo servidor.".to_string()
+                            "Código incorreto.".to_string()
                         }
                     });
                     with_app(|app| app.credential_totp_verified(result.valid, message));
@@ -1898,11 +2021,7 @@ async fn run_totp_verify(id: String, payload: TotpVerifyRequest, csrf: Option<St
             let code = error_code(&outcome.body);
             if outcome.status == 401 {
                 clear_all_pending_secrets();
-                with_app(|app| {
-                    app.session_expired(
-                        "A sessão expirou ao verificar TOTP. Entre novamente como administrador.",
-                    )
-                });
+                with_app(|app| app.session_expired(SESSION_ENDED));
                 emit_cross_tab_logout();
             }
             with_app(|app| app.credential_totp_verify_failed_with_code(&error, code.as_deref()));
@@ -1924,9 +2043,7 @@ async fn run_collector_diagnose(payload: DiagnoseRequest, csrf: Option<String>) 
     let epoch = current_auth_epoch();
     let Some(body) = json_body(&payload) else {
         with_app(|app| {
-            app.collector_diagnose_failed(&ApiError::Unavailable(
-                "Não foi possível preparar a requisição de diagnóstico.".to_string(),
-            ))
+            app.collector_diagnose_failed(&ApiError::Validation(SEND_FAILED.to_string()))
         });
         finish_async();
         return;
@@ -1953,11 +2070,7 @@ async fn run_collector_diagnose(payload: DiagnoseRequest, csrf: Option<String>) 
             let error = http_error(&outcome);
             if outcome.status == 401 {
                 clear_all_pending_secrets();
-                with_app(|app| {
-                    app.session_expired(
-                        "A sessão expirou ao executar o diagnóstico. Entre novamente.",
-                    )
-                });
+                with_app(|app| app.session_expired(SESSION_ENDED));
                 emit_cross_tab_logout();
             }
             with_app(|app| app.collector_diagnose_failed(&error));
@@ -1983,11 +2096,7 @@ fn handle_pfx_file(input: &HtmlInputElement) {
     if gate != AdminGate::Allowed {
         clear_pending_pfx();
         input.set_value("");
-        with_app(|app| {
-            app.credential_failed(
-                "Sem sessão administrativa: entre como administrador para anexar certificado.",
-            )
-        });
+        with_app(|app| app.credential_failed(ADMIN_SIGN_IN_FIRST));
         render_preserving_focus();
         return;
     }
@@ -2002,7 +2111,9 @@ fn handle_pfx_file(input: &HtmlInputElement) {
     if file.size() > MAX_PFX_BYTES as f64 {
         clear_pending_pfx();
         input.set_value("");
-        with_app(|app| app.credential_failed("Certificado A1/PFX excede o limite de 1 MiB."));
+        with_app(|app| {
+            app.credential_failed("O certificado passa de 1 MB. Escolha outro arquivo.")
+        });
         render_preserving_focus();
         return;
     }
@@ -2022,7 +2133,7 @@ fn handle_pfx_file(input: &HtmlInputElement) {
                     std::hint::black_box(&bytes);
                     clear_pending_pfx();
                     with_app(|app| {
-                        app.credential_failed("Certificado A1/PFX excede o limite de 1 MiB.")
+                        app.credential_failed("O certificado passa de 1 MB. Escolha outro arquivo.")
                     });
                     render_preserving_focus();
                     return;
@@ -2039,18 +2150,17 @@ fn handle_pfx_file(input: &HtmlInputElement) {
                 });
                 with_app(|app| app.set_credential_pfx_loaded(name, size_bytes));
                 render_preserving_focus();
-                announce("Certificado A1 carregado em memória.");
+                announce("Certificado selecionado.");
             }
-            Err(detail) => {
+            Err(_) => {
                 if with_app(|app| app.admin_gate()) != AdminGate::Allowed {
                     clear_pending_pfx();
                     return;
                 }
                 with_app(|app| {
-                    app.credential_failed(format!(
-                        "Não foi possível ler o arquivo: {}.",
-                        js_error_text(detail)
-                    ))
+                    app.credential_failed(
+                        "Não foi possível ler o arquivo. Tente novamente.".to_string(),
+                    )
                 });
                 render_preserving_focus();
             }
@@ -2124,7 +2234,7 @@ fn submit_auth(form: &Element) {
                 app.begin_auth_submit();
             });
             if password != confirm {
-                with_app(|app| app.auth_failed("As senhas informadas não conferem."));
+                with_app(|app| app.auth_failed("As senhas não são iguais."));
                 render_now();
                 return;
             }
@@ -2247,9 +2357,7 @@ fn submit_credential(form: &Element) {
         clear_textarea_value(form, "textarea[name=\"totp\"]");
         with_app(|app| {
             app.clear_qr_inspection();
-            app.credential_failed(
-                "Sem sessão administrativa: nada foi enviado ao servidor. Entre como administrador.",
-            )
+            app.credential_failed(ADMIN_SIGN_IN_FIRST)
         });
         render_preserving_focus();
         return;
@@ -2309,7 +2417,7 @@ fn submit_credential(form: &Element) {
         with_app(|app| {
             app.credential_failed_on_field(
                 "credential-totp",
-                "Nenhuma conta compatível com TOTP foi encontrada neste QR code.",
+                "Nenhuma conta compatível neste QR Code.",
             )
         });
         render_now();
@@ -2328,7 +2436,7 @@ fn submit_credential(form: &Element) {
         with_app(|app| {
             app.credential_failed_on_field(
                 "credential-totp",
-                "Selecione uma conta compatível da inspeção do QR antes de salvar.",
+                "Escolha uma conta do QR Code antes de salvar.",
             )
         });
         render_now();
@@ -2371,7 +2479,7 @@ fn submit_credential(form: &Element) {
             let Some(body) = serialized else {
                 with_app(|app| {
                     app.clear_qr_totp_loaded();
-                    app.credential_failed("Não foi possível preparar o envio da credencial.");
+                    app.credential_failed(SEND_FAILED);
                 });
                 render_preserving_focus();
                 return;
@@ -2429,7 +2537,7 @@ fn submit_totp_verify(form: &Element) {
     if gate != AdminGate::Allowed {
         with_app(|app| {
             app.credential_totp_verify_failed(&ApiError::Forbidden {
-                detail: Some("Entre como administrador para validar TOTP.".to_string()),
+                detail: Some(ADMIN_SIGN_IN_FIRST.to_string()),
             })
         });
         render_preserving_focus();
@@ -2457,11 +2565,7 @@ fn submit_collector_diagnose(form: &Element) {
     if gate != AdminGate::Allowed {
         with_app(|app| {
             app.collector_diagnose_failed(&ApiError::Forbidden {
-                detail: Some(
-                    "Sem sessão administrativa: entre como administrador para executar o \
-                     diagnóstico."
-                        .to_string(),
-                ),
+                detail: Some(ADMIN_SIGN_IN_FIRST.to_string()),
             })
         });
         render_preserving_focus();
@@ -2569,7 +2673,7 @@ fn submit_task_add(form: &Element) {
         match with_app(|app| app.add_task(id, &draft)) {
             Ok(_) => {
                 render_preserving_focus();
-                announce("Tarefa adicionada em memória local.");
+                announce("Tarefa adicionada.");
             }
             Err(message) => {
                 with_app(|app| app.task_form_error = Some(message.to_string()));
@@ -2593,9 +2697,9 @@ fn apply_publication_read(id: &str, read: bool) {
         with_app(|app| app.set_read(id, read));
         render_preserving_focus();
         announce(if read {
-            "Publicação marcada como lida nesta visualização."
+            "Publicação marcada como lida."
         } else {
-            "Publicação marcada como não lida nesta visualização."
+            "Publicação marcada como não lida."
         });
     }
 }
@@ -2613,14 +2717,11 @@ fn apply_publication_treatment(id: &str, treatment: Treatment) {
     } else {
         with_app(|app| app.set_treatment(id, treatment));
         render_preserving_focus();
-        announce(&format!(
-            "Tratamento definido como {} nesta visualização.",
-            treatment.label()
-        ));
+        announce(&format!("Tratamento: {}.", treatment.label()));
     }
 }
 
-fn apply_task_status_change(id: &str, status: crate::model::TaskStatus, focus_title: bool) {
+fn apply_task_status_change(id: &str, status: crate::model::TaskStatus) {
     let source = with_app(|app| app.source);
     if source == DataSource::Api {
         match with_app(|app| app.prepare_task_status_save(id, status)) {
@@ -2632,13 +2733,8 @@ fn apply_task_status_change(id: &str, status: crate::model::TaskStatus, focus_ti
         }
     } else {
         with_app(|app| app.move_task(id, status));
-        if focus_title {
-            render_now();
-            focus_page_title();
-        } else {
-            render_preserving_focus();
-        }
-        announce(&format!("Tarefa movida para {}.", status.label()));
+        render_preserving_focus();
+        announce(&format!("Situação da tarefa: {}.", status.label()));
     }
 }
 
@@ -2652,44 +2748,40 @@ fn handle_action(element: &Element, action: &str) {
                 return;
             };
             with_app(|app| app.navigate(screen));
-            push_deep_link(screen, AccountTab::Account, CredentialsTab::Vault);
-            render_now();
-            focus_page_title();
-            announce(&format!("Tela {} aberta.", screen.label()));
-            maybe_load_screen_data(screen, AccountTab::Account, CredentialsTab::Vault);
+            show_current_view();
+            announce(screen.label());
         }
         "open-account-tab" => {
             let Some(tab) = AccountTab::from_key(&value) else {
                 return;
             };
             with_app(|app| app.open_account_tab(tab));
-            push_deep_link(Screen::Acesso, tab, CredentialsTab::Vault);
-            render_now();
-            focus_page_title();
-            maybe_load_screen_data(Screen::Acesso, tab, CredentialsTab::Vault);
+            show_current_view();
         }
         "open-credentials-tab" => {
             let Some(tab) = CredentialsTab::from_key(&value) else {
                 return;
             };
             with_app(|app| app.open_credentials_tab(tab));
-            push_deep_link(Screen::Credenciais, AccountTab::Account, tab);
-            render_now();
-            focus_page_title();
-            maybe_load_screen_data(Screen::Credenciais, AccountTab::Account, tab);
+            show_current_view();
         }
         "open-publication" => {
-            let selected = with_app(|app| app.select_publication(&id));
-            if selected {
-                with_app(|app| app.navigate(Screen::Publicacoes));
-                push_deep_link(
-                    Screen::Publicacoes,
-                    AccountTab::Account,
-                    CredentialsTab::Vault,
-                );
-                render_now();
-                focus_page_title();
+            if with_app(|app| app.open_publication(&id)) {
+                show_current_view();
                 announce("Publicação aberta.");
+            }
+        }
+        "open-task" => {
+            if with_app(|app| app.open_task(&id)) {
+                show_current_view();
+                if let Some(doc) = document() {
+                    let card_id = format!("task-card-{id}");
+                    if let Some(card) = doc.get_element_by_id(&card_id) {
+                        card.scroll_into_view();
+                        focus_element(&card);
+                    }
+                }
+                announce("Tarefa aberta.");
             }
         }
         "menu" => {
@@ -2736,6 +2828,7 @@ fn handle_action(element: &Element, action: &str) {
                     app.publication_filter = filter;
                     app.reset_region_limit("publications");
                 });
+                replace_deep_link();
                 render_preserving_focus();
             }
         }
@@ -2773,6 +2866,7 @@ fn handle_action(element: &Element, action: &str) {
         "task-mode" => {
             if let Some(mode) = parse_task_mode(&value) {
                 with_app(|app| app.set_task_mode(mode));
+                replace_deep_link();
                 render_preserving_focus();
                 announce(match mode {
                     TaskViewMode::List => "Tarefas em lista.",
@@ -2780,14 +2874,9 @@ fn handle_action(element: &Element, action: &str) {
                 });
             }
         }
-        "task-move" => {
-            if let Some(status) = parse_task_status(&value) {
-                apply_task_status_change(&id, status, true);
-            }
-        }
         "task-toggle" => {
             if let Some(status) = parse_task_status(&value) {
-                apply_task_status_change(&id, status, false);
+                apply_task_status_change(&id, status);
             }
         }
         "reload-state" => {
@@ -2800,21 +2889,12 @@ fn handle_action(element: &Element, action: &str) {
                     app.contact_role = role;
                     app.reset_region_limit("contacts");
                 });
+                replace_deep_link();
                 render_preserving_focus();
             }
         }
         "refresh-api" => {
             spawn_api_probe();
-        }
-        "simulate-conflict" => {
-            with_app(|app| {
-                app.report_conflict(
-                    "Pré-visualização local de conflito 409 (demonstração): revisão local \
-                     desatualizada em relação ao servidor.",
-                );
-            });
-            render_preserving_focus();
-            announce("Pré-visualização de conflito 409 exibida.");
         }
         "auth-mode" => {
             if let Some(mode) = parse_auth_mode(&value) {
@@ -2927,7 +3007,7 @@ fn handle_action(element: &Element, action: &str) {
             }
             with_app(|app| app.clear_credential_pfx());
             render_preserving_focus();
-            announce("Certificado .pfx removido da memória.");
+            announce("Certificado removido.");
         }
         "credential-qr-clear" => {
             clear_pending_qr_totp();
@@ -2938,27 +3018,10 @@ fn handle_action(element: &Element, action: &str) {
             }
             with_app(|app| app.clear_qr_totp_loaded());
             render_preserving_focus();
-            announce("QR e inspeção limpos da memória.");
-        }
-        "open-step-up" => {
-            with_app(|app| app.open_step_up_modal(&value));
-            render_now();
-            if let Some(doc) = document() {
-                if !focus_id(&doc, "step-up-password") {
-                    focus_id(&doc, "step-up-modal-title");
-                }
-            }
+            announce("QR Code removido.");
         }
         "close-step-up" => {
-            clear_pending_step_up_action();
-            with_app(|app| app.close_step_up_modal());
-            render_now();
-            focus_page_title();
-            announce("Confirmação de identidade cancelada.");
-        }
-        "clear-step-up" => {
-            with_app(|app| app.clear_step_up_token());
-            render_preserving_focus();
+            cancel_step_up();
         }
         "mfa-enroll" => {
             spawn_mfa_enroll();
@@ -2969,18 +3032,19 @@ fn handle_action(element: &Element, action: &str) {
         }
         "mfa-rotate-codes" => {
             let token = with_app(|app| app.take_step_up_token("account:mfa", now_ms()));
-            let Some(step_up) = token else {
-                with_app(|app| {
-                    app.open_step_up_modal("account:mfa");
-                    app.step_up_error = Some(
-                        "Reautentique-se para o escopo account:mfa antes de regenerar os códigos."
-                            .to_string(),
-                    );
-                });
-                render_now();
-                return;
-            };
-            spawn_mfa_rotate(MfaRotateRequest::regenerate_recovery_codes(), Some(step_up));
+            if let Some(step_up) = token {
+                spawn_mfa_rotate(MfaRotateRequest::regenerate_recovery_codes(), step_up);
+            } else {
+                prompt_step_up_for_action(PendingStepUpAction::MfaRecoveryCodes);
+            }
+        }
+        "mfa-rotate-start" => {
+            let token = with_app(|app| app.take_step_up_token("account:mfa", now_ms()));
+            if let Some(step_up) = token {
+                spawn_mfa_rotate(MfaRotateRequest::start_after_step_up(), step_up);
+            } else {
+                prompt_step_up_for_action(PendingStepUpAction::MfaRotateStart);
+            }
         }
         "admin-refresh" => {
             spawn_admin_load();
@@ -3012,19 +3076,11 @@ fn handle_action(element: &Element, action: &str) {
                 (target, token)
             });
             let Some(target) = target else { return };
-            let Some(step_up) = step_up else {
-                with_app(|app| {
-                    app.open_step_up_modal("office:ownership");
-                    app.step_up_error = Some(
-                        "Reautentique-se para o escopo office:ownership antes de confirmar a \
-                         transferência."
-                            .to_string(),
-                    );
-                });
-                render_now();
-                return;
-            };
-            spawn_ownership_transfer(target, step_up);
+            if let Some(step_up) = step_up {
+                spawn_ownership_transfer(target, step_up);
+            } else {
+                prompt_step_up_for_action(PendingStepUpAction::OwnershipTransfer { target });
+            }
         }
         "backups-refresh" => {
             spawn_backups_load();
@@ -3077,106 +3133,46 @@ fn handle_action(element: &Element, action: &str) {
             let Some(name) = name else { return };
             if !confirmed {
                 with_app(|app| {
-                    app.backups_error = Some(
-                        "Marque a caixa de confirmação dupla antes de restaurar o backup."
-                            .to_string(),
-                    );
+                    app.backups_error =
+                        Some("Marque a confirmação antes de restaurar.".to_string());
                 });
                 render_preserving_focus();
                 return;
             }
-            let Some(step_up) = step_up else {
-                with_app(|app| {
-                    app.open_step_up_modal("backup:restore");
-                    app.step_up_error = Some(
-                        "Reautentique-se para o escopo backup:restore antes de restaurar o backup."
-                            .to_string(),
-                    );
-                });
-                render_now();
-                return;
-            };
-            spawn_backup_restore(name, step_up);
+            if let Some(step_up) = step_up {
+                spawn_backup_restore(name, step_up);
+            } else {
+                prompt_step_up_for_action(PendingStepUpAction::BackupRestore { name });
+            }
         }
         "open-processes-tab" => {
             let Some(tab) = ProcessesTab::from_key(&value) else {
                 return;
             };
             with_app(|app| app.open_processes_tab(tab));
-            render_now();
-            focus_page_title();
-            if tab == ProcessesTab::Documents
-                && with_app(|app| {
-                    app.is_authenticated() && matches!(app.documents, RemoteListState::NotLoaded)
-                })
-            {
-                spawn_documents_load();
-            }
+            show_current_view();
         }
         "open-publications-tab" => {
             let Some(tab) = PublicationsTab::from_key(&value) else {
                 return;
             };
             with_app(|app| app.open_publications_tab(tab));
-            render_now();
-            focus_page_title();
-            if tab == PublicationsTab::Communications
-                && with_app(|app| {
-                    app.is_authenticated()
-                        && matches!(app.communications, RemoteListState::NotLoaded)
-                })
-            {
-                spawn_communications_load();
-            }
+            show_current_view();
         }
         "open-integrations-tab" => {
             let Some(tab) = IntegrationsTab::from_key(&value) else {
                 return;
             };
             with_app(|app| app.open_integrations_tab(tab));
-            render_now();
-            focus_page_title();
-            if tab == IntegrationsTab::Jobs
-                && with_app(|app| {
-                    app.is_authenticated()
-                        && matches!(app.judicial_jobs, RemoteListState::NotLoaded)
-                })
-            {
-                spawn_judicial_jobs_load();
-            }
+            show_current_view();
         }
         "global-search-close" => {
             with_app(|app| app.close_global_search());
             render_preserving_focus();
         }
         "open-search-result" => {
-            let kind = value.clone();
-            let dest = with_app(|app| {
-                app.open_global_search_item(&kind, &id);
-                (app.screen, app.account_tab, app.credentials_tab)
-            });
-            push_deep_link(dest.0, dest.1, dest.2);
-            render_now();
-            focus_page_title();
-            match kind.trim().to_ascii_lowercase().as_str() {
-                "document"
-                    if with_app(|app| {
-                        app.is_authenticated()
-                            && matches!(app.documents, RemoteListState::NotLoaded)
-                    }) =>
-                {
-                    spawn_documents_load();
-                }
-                "communication"
-                    if with_app(|app| {
-                        app.is_authenticated()
-                            && matches!(app.communications, RemoteListState::NotLoaded)
-                    }) =>
-                {
-                    spawn_communications_load();
-                }
-                _ => {}
-            }
+            with_app(|app| app.open_global_search_item(&value, &id));
+            show_current_view();
         }
         "judicial-jobs-refresh" => {
             spawn_judicial_jobs_load();
@@ -3201,7 +3197,7 @@ fn handle_action(element: &Element, action: &str) {
             }
             with_app(|app| app.clear_document_selection());
             render_preserving_focus();
-            announce("Arquivo selecionado removido da memória.");
+            announce("Arquivo removido.");
         }
         "document-request-delete" => {
             with_app(|app| app.request_document_delete(&id));
@@ -3214,9 +3210,6 @@ fn handle_action(element: &Element, action: &str) {
         "document-delete" => {
             spawn_document_delete(id);
         }
-        "workspaces-refresh" => {
-            spawn_workspaces_load();
-        }
         "calc-memorial-generate" => {
             trigger_calc_memorial_generate();
         }
@@ -3226,7 +3219,7 @@ fn handle_action(element: &Element, action: &str) {
         "calc-memorial-clear" => {
             with_app(|app| app.clear_calc_memorial());
             render_preserving_focus();
-            announce("Memorial limpo da memória.");
+            announce("Memorial removido.");
         }
         "credential-qr-inspect" => {
             trigger_qr_inspect();
@@ -3242,7 +3235,6 @@ fn handle_action(element: &Element, action: &str) {
         | "diagnose-submit"
         | "step-up-submit"
         | "mfa-verify-submit"
-        | "mfa-rotate-start-submit"
         | "mfa-disable-submit"
         | "password-change-submit"
         | "invite-create-submit"
@@ -3316,8 +3308,8 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
                             container.set_inner_html("");
                         }
                         if let Some(status) = doc.get_element_by_id("credential-qr-status") {
-                            status.set_class_name("field-hint");
-                            status.set_text_content(Some("Nenhuma imagem QR lida."));
+                            status.set_class_name("file-status");
+                            status.set_text_content(Some(""));
                         }
                         if let Some(btn) = doc.get_element_by_id("credential-qr-inspect") {
                             let _ = btn.remove_attribute("disabled");
@@ -3551,14 +3543,6 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
                 app.calc_memorial_interessado = value;
                 false
             }
-            "audit-filter-action" => {
-                app.credential_audit_filter_action = value;
-                false
-            }
-            "audit-filter-credential-id" => {
-                app.credential_audit_filter_credential_id = value;
-                false
-            }
             _ => false,
         });
         if needs_render {
@@ -3600,7 +3584,7 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
                         ok
                     }) {
                         render_preserving_focus();
-                        announce(&format!("Conta #{index} selecionada."));
+                        announce(&format!("Conta {index} selecionada."));
                     }
                 }
             }
@@ -3632,9 +3616,12 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
             }
             return;
         }
-        if let Ok(Some(select)) = target.closest("[data-change=\"step-up-scope\"]") {
-            if let Ok(select) = select.dyn_into::<HtmlSelectElement>() {
-                with_app(|app| app.step_up_modal_scope = select.value());
+        if let Ok(Some(select)) = target.closest(
+            "[data-change=\"audit-filter-action\"], [data-change=\"audit-filter-credential-id\"]",
+        ) {
+            // A carga lê os dois filtros direto do formulário.
+            if select.is_instance_of::<HtmlSelectElement>() {
+                spawn_credential_audit_load();
             }
             return;
         }
@@ -3690,9 +3677,9 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
                 with_app(|app| app.diagnose_draft.dry_run = is_dry_run);
                 render_preserving_focus();
                 announce(if is_dry_run {
-                    "Modo simulação local ativado."
+                    "Simulação selecionada."
                 } else {
-                    "Modo diagnóstico ao vivo somente leitura ativado."
+                    "Diagnóstico ao vivo selecionado."
                 });
             }
             return;
@@ -3739,7 +3726,7 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
             return;
         };
         if let Some(status) = parse_task_status(&select.value()) {
-            apply_task_status_change(&id, status, false);
+            apply_task_status_change(&id, status);
         }
     });
     listen(&doc, "change", change)?;
@@ -3805,10 +3792,6 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
             Some("mfa-verify") => {
                 event.prevent_default();
                 submit_mfa_verify(&form);
-            }
-            Some("mfa-rotate-start") => {
-                event.prevent_default();
-                submit_mfa_rotate_start(&form);
             }
             Some("mfa-disable") => {
                 event.prevent_default();
@@ -3881,13 +3864,10 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
             let is_auth = with_app(|app| app.is_authenticated());
             match parsed {
                 Some(link) if is_auth => {
-                    let (account_tab, credentials_tab) = with_app(|app| {
-                        app.apply_deep_link(link);
-                        (app.account_tab, app.credentials_tab)
-                    });
+                    with_app(|app| app.apply_deep_link(link));
                     render_now();
                     focus_page_title();
-                    maybe_load_screen_data(link.screen, account_tab, credentials_tab);
+                    maybe_load_screen_data();
                 }
                 Some(link) => {
                     with_app(|app| app.set_pending_deep_link(Some(link)));
@@ -3933,12 +3913,10 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
             {
                 clear_all_pending_secrets();
                 with_app(|app| {
-                    app.session_expired(
-                        "Sessão encerrada em outra aba. Os dados locais foram limpos.",
-                    );
+                    app.session_expired("Você saiu em outra aba. Entre novamente.");
                 });
                 render_now();
-                announce("Sessão encerrada em outra aba.");
+                announce("Você saiu em outra aba.");
             }
         });
         listen_window(&win, "storage", storage)?;
@@ -3950,11 +3928,7 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
         };
         let (open, modal_open) = with_app(|app| (app.sidebar_open, app.step_up_modal_open));
         if key_event.key() == "Escape" && modal_open {
-            clear_pending_step_up_action();
-            with_app(|app| app.close_step_up_modal());
-            render_now();
-            focus_page_title();
-            announce("Confirmação de identidade cancelada.");
+            cancel_step_up();
             return;
         }
         if key_event.key() == "Escape" && open {
@@ -4041,22 +4015,14 @@ async fn probe_api() {
     // 1. /api/health
     let outcome = match http_request("GET", "/api/health", None, None).await {
         Ok(outcome) => outcome,
-        Err(detail) => {
-            with_app(|app| {
-                app.api_fallback_demo(format!("Backend não respondeu em /api/health: {detail}"))
-            });
+        Err(_) => {
+            with_app(|app| app.api_fallback_demo(CONNECTION_FAILED));
             return;
         }
     };
     if !(200..300).contains(&outcome.status) {
         if outcome.status == 404 || outcome.status == 405 {
-            with_app(|app| {
-                app.api_fallback_demo(format!(
-                    "Backend não encontrado em /api/health (HTTP {}); \
-                     exibindo dados sintéticos de demonstração.",
-                    outcome.status
-                ))
-            });
+            with_app(|app| app.api_fallback_demo("Servidor não encontrado."));
             return;
         }
         with_app(|app| app.api_health_recorded(false));
@@ -4078,10 +4044,11 @@ async fn probe_api() {
         }
     };
     if let Some(detail) = health.degradation_detail() {
+        log_warn(&format!("ATRIUM: {detail}"));
         with_app(|app| {
             app.api_health_recorded(false);
             app.api_health_details(health.store_status.clone(), health.store_integrity.clone());
-            app.report_error(&detail);
+            app.report_error(HEALTH_PROBLEM);
         });
         return;
     }
@@ -4099,12 +4066,8 @@ async fn probe_api() {
     }
     let outcome = match result {
         Ok(outcome) => outcome,
-        Err(detail) => {
-            with_app(|app| {
-                app.report_error(&format!(
-                    "Backend saudável, mas /api/auth/status não respondeu: {detail}"
-                ))
-            });
+        Err(_) => {
+            with_app(|app| app.report_error(CONNECTION_FAILED));
             return;
         }
     };
@@ -4114,12 +4077,7 @@ async fn probe_api() {
             &outcome.body,
             outcome.retry_after.as_deref(),
         );
-        with_app(|app| {
-            app.auth_status_failed(format!(
-                "/api/auth/status respondeu HTTP {}; a sessão não foi presumida.",
-                outcome.status
-            ))
-        });
+        with_app(|app| app.auth_status_failed("Não foi possível verificar sua sessão."));
         return;
     }
     let auth = match parse_auth_status(&outcome.body) {
@@ -4132,12 +4090,7 @@ async fn probe_api() {
     let authenticated = auth.authenticated;
     with_app(|app| app.apply_auth_status(auth));
     if !authenticated {
-        with_app(|app| {
-            app.api_unauthenticated(
-                "O backend está ativo, mas /api/auth/status informou sessão não autenticada. \
-                 Entre para acessar /api/state.",
-            )
-        });
+        with_app(|app| app.api_unauthenticated(""));
         return;
     }
     with_app(|app| app.api_authenticated());
@@ -4175,13 +4128,7 @@ fn handle_session_401(detail: &str) {
 // ----- Step-up -----
 
 fn submit_step_up(form: &Element) {
-    let scope = form
-        .query_selector("select[name=\"scope\"]")
-        .ok()
-        .flatten()
-        .and_then(|el| el.dyn_into::<HtmlSelectElement>().ok())
-        .map(|s| s.value())
-        .unwrap_or_default();
+    let scope = input_value(form, "input[name=\"scope\"]");
     let password = input_value(form, "input[name=\"password\"]");
     let code = input_value(form, "input[name=\"code\"]");
     let recovery_code = input_value(form, "input[name=\"recovery-code\"]");
@@ -4205,11 +4152,7 @@ fn submit_step_up(form: &Element) {
     render_now();
     wasm_bindgen_futures::spawn_local(async move {
         let Some(body) = json_body(&payload) else {
-            with_app(|app| {
-                app.step_up_failed(&ApiError::Unavailable(
-                    "Não foi possível preparar a requisição de step-up.".to_string(),
-                ))
-            });
+            with_app(|app| app.step_up_failed(&ApiError::Validation(SEND_FAILED.to_string())));
             finish_async();
             return;
         };
@@ -4232,7 +4175,7 @@ fn submit_step_up(form: &Element) {
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, true) {
-                    handle_session_401("A sessão expirou ao confirmar identidade.");
+                    handle_session_401(SESSION_ENDED);
                 } else {
                     with_app(|app| app.step_up_failed(&err));
                 }
@@ -4284,19 +4227,17 @@ fn spawn_mfa_enroll() {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_mfa_enroll_response(&outcome.body) {
                     Ok(challenge) => with_app(|app| app.mfa_enroll_started(challenge)),
-                    Err(err) => with_app(|app| app.mfa_action_failed(AUTH_MFA_ENROLL_PATH, &err)),
+                    Err(err) => with_app(|app| app.mfa_action_failed(&err)),
                 }
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao iniciar ativação do MFA.");
+                    handle_session_401(SESSION_ENDED);
                 }
-                with_app(|app| app.mfa_action_failed(AUTH_MFA_ENROLL_PATH, &err));
+                with_app(|app| app.mfa_action_failed(&err));
             }
-            Err(detail) => with_app(|app| {
-                app.mfa_action_failed(AUTH_MFA_ENROLL_PATH, &ApiError::Unavailable(detail))
-            }),
+            Err(detail) => with_app(|app| app.mfa_action_failed(&ApiError::Unavailable(detail))),
         }
         finish_async();
     });
@@ -4320,8 +4261,7 @@ fn submit_mfa_verify(form: &Element) {
     if expired {
         with_app(|app| {
             app.cancel_mfa_challenge();
-            app.mfa_error =
-                Some("O desafio de ativação/rotação MFA expirou. Inicie novamente.".to_string());
+            app.mfa_error = Some("O código expirou. Comece novamente.".to_string());
         });
         render_preserving_focus();
         return;
@@ -4329,9 +4269,7 @@ fn submit_mfa_verify(form: &Element) {
     let payload = match MfaVerifyRequest::new(&enroll_token, &code) {
         Ok(req) => req,
         Err(msg) => {
-            with_app(|app| {
-                app.mfa_action_failed(AUTH_MFA_VERIFY_PATH, &ApiError::Validation(msg.to_string()))
-            });
+            with_app(|app| app.mfa_action_failed(&ApiError::Validation(msg.to_string())));
             render_preserving_focus();
             return;
         }
@@ -4341,12 +4279,7 @@ fn submit_mfa_verify(form: &Element) {
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
         let Some(body) = json_body(&payload) else {
-            with_app(|app| {
-                app.mfa_action_failed(
-                    AUTH_MFA_VERIFY_PATH,
-                    &ApiError::Unavailable("Falha ao serializar confirmação MFA.".to_string()),
-                )
-            });
+            with_app(|app| app.mfa_action_failed(&ApiError::Validation(SEND_FAILED.to_string())));
             finish_async();
             return;
         };
@@ -4361,25 +4294,23 @@ fn submit_mfa_verify(form: &Element) {
                     Ok(resp) => with_app(|app| {
                         app.mfa_enroll_verified(resp.mfa_enabled, resp.recovery_codes)
                     }),
-                    Err(err) => with_app(|app| app.mfa_action_failed(AUTH_MFA_VERIFY_PATH, &err)),
+                    Err(err) => with_app(|app| app.mfa_action_failed(&err)),
                 }
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, true) {
-                    handle_session_401("A sessão expirou ao confirmar o código MFA.");
+                    handle_session_401(SESSION_ENDED);
                 }
-                with_app(|app| app.mfa_action_failed(AUTH_MFA_VERIFY_PATH, &err));
+                with_app(|app| app.mfa_action_failed(&err));
             }
-            Err(detail) => with_app(|app| {
-                app.mfa_action_failed(AUTH_MFA_VERIFY_PATH, &ApiError::Unavailable(detail))
-            }),
+            Err(detail) => with_app(|app| app.mfa_action_failed(&ApiError::Unavailable(detail))),
         }
         finish_async();
     });
 }
 
-fn spawn_mfa_rotate(payload: MfaRotateRequest, mut step_up_token: Option<String>) {
+fn spawn_mfa_rotate(payload: MfaRotateRequest, mut step_up_token: String) {
     let epoch = current_auth_epoch();
     let csrf = with_app(|app| {
         app.begin_mfa_action();
@@ -4388,15 +4319,8 @@ fn spawn_mfa_rotate(payload: MfaRotateRequest, mut step_up_token: Option<String>
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
         let Some(body) = json_body(&payload) else {
-            if let Some(mut token) = step_up_token.take() {
-                scrub_string(&mut token);
-            }
-            with_app(|app| {
-                app.mfa_action_failed(
-                    AUTH_MFA_ROTATE_PATH,
-                    &ApiError::Unavailable("Falha ao serializar rotação MFA.".to_string()),
-                )
-            });
+            scrub_string(&mut step_up_token);
+            with_app(|app| app.mfa_action_failed(&ApiError::Validation(SEND_FAILED.to_string())));
             finish_async();
             return;
         };
@@ -4407,12 +4331,10 @@ fn spawn_mfa_rotate(payload: MfaRotateRequest, mut step_up_token: Option<String>
             Some(body),
             csrf.as_deref(),
             None,
-            step_up_token.as_deref(),
+            Some(&step_up_token),
         )
         .await;
-        if let Some(mut token) = step_up_token.take() {
-            scrub_string(&mut token);
-        }
+        scrub_string(&mut step_up_token);
         if current_auth_epoch() != epoch {
             return;
         }
@@ -4425,65 +4347,31 @@ fn spawn_mfa_rotate(payload: MfaRotateRequest, mut step_up_token: Option<String>
                                 with_app(|app| app.mfa_enroll_started(challenge));
                             } else {
                                 with_app(|app| {
-                                    app.mfa_action_failed(
-                                        AUTH_MFA_ROTATE_PATH,
-                                        &ApiError::Server(
-                                            200,
-                                            "Resposta de rotação MFA incompleta.".to_string(),
-                                        ),
-                                    )
+                                    app.mfa_action_failed(&ApiError::Server(
+                                        200,
+                                        "Não foi possível trocar o autenticador. Tente novamente."
+                                            .to_string(),
+                                    ))
                                 });
                             }
                         } else {
                             with_app(|app| app.mfa_recovery_codes_rotated(resp.recovery_codes));
                         }
                     }
-                    Err(err) => with_app(|app| app.mfa_action_failed(AUTH_MFA_ROTATE_PATH, &err)),
+                    Err(err) => with_app(|app| app.mfa_action_failed(&err)),
                 }
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, true) {
-                    handle_session_401("A sessão expirou ao rotacionar MFA.");
+                    handle_session_401(SESSION_ENDED);
                 }
-                with_app(|app| app.mfa_action_failed(AUTH_MFA_ROTATE_PATH, &err));
+                with_app(|app| app.mfa_action_failed(&err));
             }
-            Err(detail) => with_app(|app| {
-                app.mfa_action_failed(AUTH_MFA_ROTATE_PATH, &ApiError::Unavailable(detail))
-            }),
+            Err(detail) => with_app(|app| app.mfa_action_failed(&ApiError::Unavailable(detail))),
         }
         finish_async();
     });
-}
-
-fn submit_mfa_rotate_start(form: &Element) {
-    let code = input_value(form, "input[name=\"code\"]");
-    let recovery_code = input_value(form, "input[name=\"recovery-code\"]");
-    clear_input_value(form, "input[name=\"code\"]");
-    clear_input_value(form, "input[name=\"recovery-code\"]");
-    let req = match MfaRotateRequest::start_totp_rotate(&code, &recovery_code) {
-        Ok(req) => req,
-        Err(msg) => {
-            with_app(|app| {
-                app.mfa_action_failed(AUTH_MFA_ROTATE_PATH, &ApiError::Validation(msg.to_string()))
-            });
-            render_preserving_focus();
-            return;
-        }
-    };
-    let step_up = with_app(|app| app.take_step_up_token("account:mfa", now_ms()));
-    let Some(step_up) = step_up else {
-        with_app(|app| {
-            app.open_step_up_modal("account:mfa");
-            app.step_up_error = Some(
-                "Reautentique-se para o escopo account:mfa antes de rotacionar o segredo TOTP."
-                    .to_string(),
-            );
-        });
-        render_now();
-        return;
-    };
-    spawn_mfa_rotate(req, Some(step_up));
 }
 
 fn submit_mfa_disable(form: &Element) {
@@ -4496,12 +4384,7 @@ fn submit_mfa_disable(form: &Element) {
     let payload = match MfaDisableRequest::new(&password, &code, &recovery_code) {
         Ok(req) => req,
         Err(msg) => {
-            with_app(|app| {
-                app.mfa_action_failed(
-                    AUTH_MFA_DISABLE_PATH,
-                    &ApiError::Validation(msg.to_string()),
-                )
-            });
+            with_app(|app| app.mfa_action_failed(&ApiError::Validation(msg.to_string())));
             render_preserving_focus();
             return;
         }
@@ -4514,12 +4397,7 @@ fn submit_mfa_disable(form: &Element) {
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
         let Some(body) = json_body(&payload) else {
-            with_app(|app| {
-                app.mfa_action_failed(
-                    AUTH_MFA_DISABLE_PATH,
-                    &ApiError::Unavailable("Falha ao serializar desativação MFA.".to_string()),
-                )
-            });
+            with_app(|app| app.mfa_action_failed(&ApiError::Validation(SEND_FAILED.to_string())));
             finish_async();
             return;
         };
@@ -4535,19 +4413,17 @@ fn submit_mfa_disable(form: &Element) {
                         apply_session_rotation(resp.csrf_token);
                         with_app(|app| app.mfa_disabled(resp.mfa_enabled));
                     }
-                    Err(err) => with_app(|app| app.mfa_action_failed(AUTH_MFA_DISABLE_PATH, &err)),
+                    Err(err) => with_app(|app| app.mfa_action_failed(&err)),
                 }
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, true) {
-                    handle_session_401("A sessão expirou ao desativar o MFA.");
+                    handle_session_401(SESSION_ENDED);
                 }
-                with_app(|app| app.mfa_action_failed(AUTH_MFA_DISABLE_PATH, &err));
+                with_app(|app| app.mfa_action_failed(&err));
             }
-            Err(detail) => with_app(|app| {
-                app.mfa_action_failed(AUTH_MFA_DISABLE_PATH, &ApiError::Unavailable(detail))
-            }),
+            Err(detail) => with_app(|app| app.mfa_action_failed(&ApiError::Unavailable(detail))),
         }
         finish_async();
     });
@@ -4577,11 +4453,7 @@ fn submit_password_change(form: &Element) {
     let serialized = json_body(&payload);
     drop(payload);
     let Some(body) = serialized else {
-        with_app(|app| {
-            app.password_change_failed(&ApiError::Unavailable(
-                "Falha ao preparar a troca de senha.".to_string(),
-            ))
-        });
+        with_app(|app| app.password_change_failed(&ApiError::Validation(SEND_FAILED.to_string())));
         render_preserving_focus();
         return;
     };
@@ -4614,9 +4486,7 @@ fn spawn_password_change_body(
         let Some(body) = body_guard.0.take() else {
             scrub_string(&mut step_up_token);
             with_app(|app| {
-                app.password_change_failed(&ApiError::Unavailable(
-                    "Falha ao preparar a troca de senha.".to_string(),
-                ))
+                app.password_change_failed(&ApiError::Validation(SEND_FAILED.to_string()))
             });
             finish_async();
             announce("Não foi possível alterar a senha.");
@@ -4650,7 +4520,7 @@ fn spawn_password_change_body(
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, true) {
-                    handle_session_401("A sessão expirou ao alterar a senha.");
+                    handle_session_401(SESSION_ENDED);
                 }
                 with_app(|app| app.password_change_failed(&err));
             }
@@ -4661,7 +4531,7 @@ fn spawn_password_change_body(
         scrub_string(&mut step_up_token);
         finish_async();
         announce(if changed_ok {
-            "Senha da conta atualizada com sucesso."
+            "Senha alterada."
         } else {
             "Não foi possível alterar a senha."
         });
@@ -4695,7 +4565,7 @@ fn spawn_admin_load() {
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao listar usuários.");
+                    handle_session_401(SESSION_ENDED);
                     with_app(|app| app.admin_users_failed(&err));
                     finish_async();
                     return;
@@ -4718,7 +4588,7 @@ fn spawn_admin_load() {
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao listar convites.");
+                    handle_session_401(SESSION_ENDED);
                 }
                 with_app(|app| app.admin_invites_failed(&err));
             }
@@ -4743,12 +4613,7 @@ fn submit_admin_invite_create(form: &Element) {
     let payload = match CreateInviteRequest::new(&email, &role) {
         Ok(req) => req,
         Err(msg) => {
-            with_app(|app| {
-                app.admin_mutation_failed(
-                    ADMIN_INVITES_PATH,
-                    &ApiError::Validation(msg.to_string()),
-                )
-            });
+            with_app(|app| app.admin_mutation_failed(&ApiError::Validation(msg.to_string())));
             render_preserving_focus();
             return;
         }
@@ -4780,10 +4645,7 @@ fn spawn_admin_invite_create(payload: CreateInviteRequest, mut step_up_token: St
         let Some(body) = json_body(&payload) else {
             scrub_string(&mut step_up_token);
             with_app(|app| {
-                app.admin_mutation_failed(
-                    ADMIN_INVITES_PATH,
-                    &ApiError::Unavailable("Falha ao serializar convite.".to_string()),
-                )
+                app.admin_mutation_failed(&ApiError::Validation(SEND_FAILED.to_string()))
             });
             finish_async();
             announce("Não foi possível criar o convite.");
@@ -4810,24 +4672,24 @@ fn spawn_admin_invite_create(payload: CreateInviteRequest, mut step_up_token: St
                         created_ok = true;
                         with_app(|app| app.invite_created(resp.invite, resp.invite_token));
                     }
-                    Err(err) => with_app(|app| app.admin_mutation_failed(ADMIN_INVITES_PATH, &err)),
+                    Err(err) => with_app(|app| app.admin_mutation_failed(&err)),
                 }
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao criar convite.");
+                    handle_session_401(SESSION_ENDED);
                 }
-                with_app(|app| app.admin_mutation_failed(ADMIN_INVITES_PATH, &err));
+                with_app(|app| app.admin_mutation_failed(&err));
             }
-            Err(detail) => with_app(|app| {
-                app.admin_mutation_failed(ADMIN_INVITES_PATH, &ApiError::Unavailable(detail))
-            }),
+            Err(detail) => {
+                with_app(|app| app.admin_mutation_failed(&ApiError::Unavailable(detail)))
+            }
         }
         scrub_string(&mut step_up_token);
         finish_async();
         announce(if created_ok {
-            "Convite criado com sucesso."
+            "Convite criado."
         } else {
             "Não foi possível criar o convite."
         });
@@ -4855,23 +4717,23 @@ fn spawn_admin_invite_revoke(id: String) {
                 match parse_admin_invite_revoke_response(&outcome.body) {
                     Ok(resp) if resp.revoked => with_app(|app| app.invite_revoked(&id)),
                     Ok(_) => with_app(|app| {
-                        app.admin_mutation_failed(
-                            &path,
-                            &ApiError::Server(200, "O servidor não confirmou a revogação.".into()),
-                        )
+                        app.admin_mutation_failed(&ApiError::Server(
+                            200,
+                            "Não foi possível cancelar o convite.".into(),
+                        ))
                     }),
-                    Err(err) => with_app(|app| app.admin_mutation_failed(&path, &err)),
+                    Err(err) => with_app(|app| app.admin_mutation_failed(&err)),
                 }
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao revogar convite.");
+                    handle_session_401(SESSION_ENDED);
                 }
-                with_app(|app| app.admin_mutation_failed(&path, &err));
+                with_app(|app| app.admin_mutation_failed(&err));
             }
             Err(detail) => {
-                with_app(|app| app.admin_mutation_failed(&path, &ApiError::Unavailable(detail)))
+                with_app(|app| app.admin_mutation_failed(&ApiError::Unavailable(detail)))
             }
         }
         finish_async();
@@ -4883,9 +4745,7 @@ fn request_admin_user_status(id: String, status: String) {
         return;
     }
     if let Err(msg) = AdminUserStatusRequest::new(&status) {
-        with_app(|app| {
-            app.admin_mutation_failed(ADMIN_USERS_PATH, &ApiError::Validation(msg.to_string()))
-        });
+        with_app(|app| app.admin_mutation_failed(&ApiError::Validation(msg.to_string())));
         render_preserving_focus();
         return;
     }
@@ -4906,9 +4766,7 @@ fn spawn_admin_user_status(id: String, status: String, mut step_up_token: String
         Ok(req) => req,
         Err(msg) => {
             scrub_string(&mut step_up_token);
-            with_app(|app| {
-                app.admin_mutation_failed(ADMIN_USERS_PATH, &ApiError::Validation(msg.to_string()))
-            });
+            with_app(|app| app.admin_mutation_failed(&ApiError::Validation(msg.to_string())));
             render_preserving_focus();
             return;
         }
@@ -4924,13 +4782,10 @@ fn spawn_admin_user_status(id: String, status: String, mut step_up_token: String
         let Some(body) = json_body(&payload) else {
             scrub_string(&mut step_up_token);
             with_app(|app| {
-                app.admin_mutation_failed(
-                    &path,
-                    &ApiError::Unavailable("Falha ao serializar status.".to_string()),
-                )
+                app.admin_mutation_failed(&ApiError::Validation(SEND_FAILED.to_string()))
             });
             finish_async();
-            announce("Não foi possível atualizar o status do usuário.");
+            announce("Não foi possível alterar a situação.");
             return;
         };
         let mut updated_ok = false;
@@ -4953,40 +4808,34 @@ fn spawn_admin_user_status(id: String, status: String, mut step_up_token: String
                     Ok(resp) => {
                         updated_ok = true;
                         if let Some(user) = resp.user {
-                            with_app(|app| {
-                                app.admin_user_updated(
-                                    user,
-                                    format!("Status do usuário atualizado para {status}."),
-                                )
-                            });
+                            with_app(|app| app.admin_user_updated(user, "Situação atualizada."));
                         } else {
                             with_app(|app| {
                                 app.admin_busy = false;
-                                app.admin_notice =
-                                    Some("Status do usuário atualizado no servidor.".to_string());
+                                app.admin_notice = Some("Situação atualizada.".to_string());
                             });
                         }
                     }
-                    Err(err) => with_app(|app| app.admin_mutation_failed(&path, &err)),
+                    Err(err) => with_app(|app| app.admin_mutation_failed(&err)),
                 }
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao atualizar status do usuário.");
+                    handle_session_401(SESSION_ENDED);
                 }
-                with_app(|app| app.admin_mutation_failed(&path, &err));
+                with_app(|app| app.admin_mutation_failed(&err));
             }
             Err(detail) => {
-                with_app(|app| app.admin_mutation_failed(&path, &ApiError::Unavailable(detail)))
+                with_app(|app| app.admin_mutation_failed(&ApiError::Unavailable(detail)))
             }
         }
         scrub_string(&mut step_up_token);
         finish_async();
         announce(if updated_ok {
-            "Status do usuário atualizado."
+            "Situação atualizada."
         } else {
-            "Não foi possível atualizar o status do usuário."
+            "Não foi possível alterar a situação."
         });
     });
 }
@@ -4996,9 +4845,7 @@ fn request_admin_user_role(id: String, role: String) {
         return;
     }
     if let Err(msg) = AdminUserRoleRequest::new(&role) {
-        with_app(|app| {
-            app.admin_mutation_failed(ADMIN_USERS_PATH, &ApiError::Validation(msg.to_string()))
-        });
+        with_app(|app| app.admin_mutation_failed(&ApiError::Validation(msg.to_string())));
         render_preserving_focus();
         return;
     }
@@ -5019,9 +4866,7 @@ fn spawn_admin_user_role(id: String, role: String, mut step_up_token: String) {
         Ok(req) => req,
         Err(msg) => {
             scrub_string(&mut step_up_token);
-            with_app(|app| {
-                app.admin_mutation_failed(ADMIN_USERS_PATH, &ApiError::Validation(msg.to_string()))
-            });
+            with_app(|app| app.admin_mutation_failed(&ApiError::Validation(msg.to_string())));
             render_preserving_focus();
             return;
         }
@@ -5037,13 +4882,10 @@ fn spawn_admin_user_role(id: String, role: String, mut step_up_token: String) {
         let Some(body) = json_body(&payload) else {
             scrub_string(&mut step_up_token);
             with_app(|app| {
-                app.admin_mutation_failed(
-                    &path,
-                    &ApiError::Unavailable("Falha ao serializar papel.".to_string()),
-                )
+                app.admin_mutation_failed(&ApiError::Validation(SEND_FAILED.to_string()))
             });
             finish_async();
-            announce("Não foi possível atualizar o papel do usuário.");
+            announce("Não foi possível alterar o papel.");
             return;
         };
         let mut updated_ok = false;
@@ -5066,40 +4908,34 @@ fn spawn_admin_user_role(id: String, role: String, mut step_up_token: String) {
                     Ok(resp) => {
                         updated_ok = true;
                         if let Some(user) = resp.user {
-                            with_app(|app| {
-                                app.admin_user_updated(
-                                    user,
-                                    format!("Papel do usuário atualizado para {role}."),
-                                )
-                            });
+                            with_app(|app| app.admin_user_updated(user, "Papel atualizado."));
                         } else {
                             with_app(|app| {
                                 app.admin_busy = false;
-                                app.admin_notice =
-                                    Some("Papel do usuário atualizado no servidor.".to_string());
+                                app.admin_notice = Some("Papel atualizado.".to_string());
                             });
                         }
                     }
-                    Err(err) => with_app(|app| app.admin_mutation_failed(&path, &err)),
+                    Err(err) => with_app(|app| app.admin_mutation_failed(&err)),
                 }
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao atualizar papel do usuário.");
+                    handle_session_401(SESSION_ENDED);
                 }
-                with_app(|app| app.admin_mutation_failed(&path, &err));
+                with_app(|app| app.admin_mutation_failed(&err));
             }
             Err(detail) => {
-                with_app(|app| app.admin_mutation_failed(&path, &ApiError::Unavailable(detail)))
+                with_app(|app| app.admin_mutation_failed(&ApiError::Unavailable(detail)))
             }
         }
         scrub_string(&mut step_up_token);
         finish_async();
         announce(if updated_ok {
-            "Papel do usuário atualizado."
+            "Papel atualizado."
         } else {
-            "Não foi possível atualizar o papel do usuário."
+            "Não foi possível alterar o papel."
         });
     });
 }
@@ -5114,12 +4950,7 @@ fn spawn_ownership_transfer(target_user_id: String, mut step_up_token: String) {
         Ok(req) => req,
         Err(msg) => {
             scrub_string(&mut step_up_token);
-            with_app(|app| {
-                app.admin_mutation_failed(
-                    ADMIN_OWNERSHIP_TRANSFER_PATH,
-                    &ApiError::Validation(msg.to_string()),
-                )
-            });
+            with_app(|app| app.admin_mutation_failed(&ApiError::Validation(msg.to_string())));
             render_preserving_focus();
             return;
         }
@@ -5133,10 +4964,7 @@ fn spawn_ownership_transfer(target_user_id: String, mut step_up_token: String) {
         let Some(body) = json_body(&payload) else {
             scrub_string(&mut step_up_token);
             with_app(|app| {
-                app.admin_mutation_failed(
-                    ADMIN_OWNERSHIP_TRANSFER_PATH,
-                    &ApiError::Unavailable("Falha ao serializar transferência.".to_string()),
-                )
+                app.admin_mutation_failed(&ApiError::Validation(SEND_FAILED.to_string()))
             });
             finish_async();
             return;
@@ -5159,29 +4987,22 @@ fn spawn_ownership_transfer(target_user_id: String, mut step_up_token: String) {
                 match parse_ownership_transfer_response(&outcome.body) {
                     Ok(resp) => {
                         clear_all_pending_secrets();
-                        with_app(|app| {
-                            app.ownership_transferred(&resp.previous_owner_id, &resp.new_owner_id)
-                        });
+                        with_app(|app| app.ownership_transferred(&resp.new_owner_id));
                         emit_cross_tab_logout();
                     }
-                    Err(err) => with_app(|app| {
-                        app.admin_mutation_failed(ADMIN_OWNERSHIP_TRANSFER_PATH, &err)
-                    }),
+                    Err(err) => with_app(|app| app.admin_mutation_failed(&err)),
                 }
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao transferir titularidade.");
+                    handle_session_401(SESSION_ENDED);
                 }
-                with_app(|app| app.admin_mutation_failed(ADMIN_OWNERSHIP_TRANSFER_PATH, &err));
+                with_app(|app| app.admin_mutation_failed(&err));
             }
-            Err(detail) => with_app(|app| {
-                app.admin_mutation_failed(
-                    ADMIN_OWNERSHIP_TRANSFER_PATH,
-                    &ApiError::Unavailable(detail),
-                )
-            }),
+            Err(detail) => {
+                with_app(|app| app.admin_mutation_failed(&ApiError::Unavailable(detail)))
+            }
         }
         finish_async();
     });
@@ -5211,7 +5032,7 @@ fn fetch_system_updates() {
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao consultar atualizações.");
+                    handle_session_401(SESSION_ENDED);
                 }
                 with_app(|app| app.system_updates_failed(&err));
             }
@@ -5250,7 +5071,7 @@ fn check_system_updates() {
                     Ok(status) => {
                         let msg = match &status.available_version {
                             Some(ver) => format!("Nova versão v{ver} disponível para instalação."),
-                            None => "O aplicativo já está na versão mais recente.".to_string(),
+                            None => "Você já usa a versão mais recente.".to_string(),
                         };
                         with_app(|app| app.system_update_mutation_succeeded(status, msg.clone()));
                         msg
@@ -5264,7 +5085,7 @@ fn check_system_updates() {
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao verificar atualizações.");
+                    handle_session_401(SESSION_ENDED);
                 }
                 with_app(|app| app.system_update_mutation_failed(&err));
                 "Não foi possível verificar atualizações.".to_string()
@@ -5322,7 +5143,7 @@ fn apply_system_update() {
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao aplicar atualização.");
+                    handle_session_401(SESSION_ENDED);
                 }
                 with_app(|app| app.system_update_mutation_failed(&err));
                 "Não foi possível aplicar a atualização.".to_string()
@@ -5380,7 +5201,7 @@ fn rollback_system_update() {
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao restaurar a versão anterior.");
+                    handle_session_401(SESSION_ENDED);
                 }
                 with_app(|app| app.system_update_mutation_failed(&err));
                 "Não foi possível restaurar a versão anterior.".to_string()
@@ -5448,7 +5269,7 @@ fn save_system_update_settings() {
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao salvar preferências de atualização.");
+                    handle_session_401(SESSION_ENDED);
                 }
                 with_app(|app| app.system_update_mutation_failed(&err));
                 "Não foi possível salvar as preferências de atualização.".to_string()
@@ -5487,7 +5308,7 @@ fn spawn_backups_load() {
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao listar backups.");
+                    handle_session_401(SESSION_ENDED);
                 }
                 with_app(|app| app.backups_failed(&err));
             }
@@ -5530,28 +5351,26 @@ fn spawn_backup_create(mut step_up_token: String) {
                         created_ok = true;
                         with_app(|app| app.backup_created(resp.backup));
                     }
-                    Err(err) => {
-                        with_app(|app| app.backup_mutation_failed(SYSTEM_BACKUPS_PATH, &err))
-                    }
+                    Err(err) => with_app(|app| app.backup_mutation_failed(&err)),
                 }
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao criar backup.");
+                    handle_session_401(SESSION_ENDED);
                 }
-                with_app(|app| app.backup_mutation_failed(SYSTEM_BACKUPS_PATH, &err));
+                with_app(|app| app.backup_mutation_failed(&err));
             }
-            Err(detail) => with_app(|app| {
-                app.backup_mutation_failed(SYSTEM_BACKUPS_PATH, &ApiError::Unavailable(detail))
-            }),
+            Err(detail) => {
+                with_app(|app| app.backup_mutation_failed(&ApiError::Unavailable(detail)))
+            }
         }
         scrub_string(&mut step_up_token);
         finish_async();
         announce(if created_ok {
-            "Backup cifrado criado com sucesso."
+            "Backup criado."
         } else {
-            "Não foi possível criar o backup cifrado."
+            "Não foi possível criar o backup."
         });
     });
 }
@@ -5566,12 +5385,7 @@ fn spawn_backup_restore(name: String, mut step_up_token: String) {
         Ok(req) => req,
         Err(msg) => {
             scrub_string(&mut step_up_token);
-            with_app(|app| {
-                app.backup_mutation_failed(
-                    SYSTEM_BACKUPS_RESTORE_PATH,
-                    &ApiError::Validation(msg.to_string()),
-                )
-            });
+            with_app(|app| app.backup_mutation_failed(&ApiError::Validation(msg.to_string())));
             render_preserving_focus();
             return;
         }
@@ -5585,10 +5399,7 @@ fn spawn_backup_restore(name: String, mut step_up_token: String) {
         let Some(body) = json_body(&payload) else {
             scrub_string(&mut step_up_token);
             with_app(|app| {
-                app.backup_mutation_failed(
-                    SYSTEM_BACKUPS_RESTORE_PATH,
-                    &ApiError::Unavailable("Falha ao serializar restauração.".to_string()),
-                )
+                app.backup_mutation_failed(&ApiError::Validation(SEND_FAILED.to_string()))
             });
             finish_async();
             return;
@@ -5609,27 +5420,20 @@ fn spawn_backup_restore(name: String, mut step_up_token: String) {
         match result {
             Ok(outcome) if (200..300).contains(&outcome.status) => {
                 match parse_backup_restore_response(&outcome.body) {
-                    Ok(resp) => {
-                        with_app(|app| app.backup_restored(&resp.restored_from, &resp.revision))
-                    }
-                    Err(err) => with_app(|app| {
-                        app.backup_mutation_failed(SYSTEM_BACKUPS_RESTORE_PATH, &err)
-                    }),
+                    Ok(_) => with_app(|app| app.backup_restored()),
+                    Err(err) => with_app(|app| app.backup_mutation_failed(&err)),
                 }
             }
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao restaurar backup.");
+                    handle_session_401(SESSION_ENDED);
                 }
-                with_app(|app| app.backup_mutation_failed(SYSTEM_BACKUPS_RESTORE_PATH, &err));
+                with_app(|app| app.backup_mutation_failed(&err));
             }
-            Err(detail) => with_app(|app| {
-                app.backup_mutation_failed(
-                    SYSTEM_BACKUPS_RESTORE_PATH,
-                    &ApiError::Unavailable(detail),
-                )
-            }),
+            Err(detail) => {
+                with_app(|app| app.backup_mutation_failed(&ApiError::Unavailable(detail)))
+            }
         }
         finish_async();
     });
@@ -5645,10 +5449,7 @@ fn handle_cnis_file(input: &HtmlInputElement) {
             app.cnis_file_name = None;
             app.cnis_file_format = None;
             app.cnis_import_failed(&ApiError::Unauthorized {
-                detail: Some(
-                    "Modo demonstração / sem sessão: entre em Acesso antes de importar CNIS."
-                        .to_string(),
-                ),
+                detail: Some(SIGN_IN_FIRST.to_string()),
             });
         });
         render_preserving_focus();
@@ -5676,7 +5477,7 @@ fn handle_cnis_file(input: &HtmlInputElement) {
             app.cnis_file_name = None;
             app.cnis_file_format = None;
             app.cnis_import_failed(&ApiError::Validation(
-                "O arquivo CNIS excede o limite de 10 MiB.".to_string(),
+                "O extrato passa de 10 MB. Escolha outro arquivo.".to_string(),
             ));
         });
         render_preserving_focus();
@@ -5693,7 +5494,7 @@ fn handle_cnis_file(input: &HtmlInputElement) {
                         app.cnis_file_name = None;
                         app.cnis_file_format = None;
                         app.cnis_import_failed(&ApiError::Validation(
-                            "O arquivo CNIS excede o limite de 10 MiB.".to_string(),
+                            "O extrato passa de 10 MB. Escolha outro arquivo.".to_string(),
                         ));
                     });
                     render_preserving_focus();
@@ -5708,15 +5509,14 @@ fn handle_cnis_file(input: &HtmlInputElement) {
                     app.cnis_file_format = Some(format.to_string());
                 });
                 render_preserving_focus();
-                announce("Arquivo CNIS carregado em memória.");
+                announce("Extrato selecionado.");
             }
-            Err(detail) => {
+            Err(_) => {
                 clear_pending_cnis();
                 with_app(|app| {
-                    app.cnis_import_failed(&ApiError::Validation(format!(
-                        "Não foi possível ler o arquivo CNIS: {}.",
-                        js_error_text(detail)
-                    )))
+                    app.cnis_import_failed(&ApiError::Validation(
+                        "Não foi possível ler o arquivo. Tente novamente.".to_string(),
+                    ))
                 });
                 render_preserving_focus();
             }
@@ -5734,10 +5534,7 @@ fn submit_cnis_import(form: &Element) {
             app.cnis_file_name = None;
             app.cnis_file_format = None;
             app.cnis_import_failed(&ApiError::Unauthorized {
-                detail: Some(
-                    "Modo demonstração / sem sessão: entre em Acesso antes de importar CNIS."
-                        .to_string(),
-                ),
+                detail: Some(SIGN_IN_FIRST.to_string()),
             });
         });
         render_preserving_focus();
@@ -5767,11 +5564,7 @@ fn submit_cnis_import(form: &Element) {
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
         let Some(body) = json_body(&req) else {
-            with_app(|app| {
-                app.cnis_import_failed(&ApiError::Unavailable(
-                    "Não foi possível preparar o envio do CNIS.".to_string(),
-                ))
-            });
+            with_app(|app| app.cnis_import_failed(&ApiError::Validation(SEND_FAILED.to_string())));
             finish_async();
             return;
         };
@@ -5796,7 +5589,7 @@ fn submit_cnis_import(form: &Element) {
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao importar CNIS.");
+                    handle_session_401(SESSION_ENDED);
                 }
                 with_app(|app| app.cnis_import_failed(&err));
             }
@@ -5818,11 +5611,7 @@ fn submit_calc_run(form: &Element) {
     if !with_app(|app| app.is_authenticated()) {
         with_app(|app| {
             app.calc_run_failed(&ApiError::Unauthorized {
-                detail: Some(
-                    "Modo demonstração / sem sessão: entre em Acesso antes de executar cálculos \
-                     no servidor."
-                        .to_string(),
-                ),
+                detail: Some(SIGN_IN_FIRST.to_string()),
             })
         });
         render_preserving_focus();
@@ -5848,11 +5637,7 @@ fn submit_calc_run(form: &Element) {
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
         let Some(body) = json_body(&req) else {
-            with_app(|app| {
-                app.calc_run_failed(&ApiError::Unavailable(
-                    "Não foi possível preparar a execução do cálculo.".to_string(),
-                ))
-            });
+            with_app(|app| app.calc_run_failed(&ApiError::Validation(SEND_FAILED.to_string())));
             finish_async();
             return;
         };
@@ -5871,7 +5656,7 @@ fn submit_calc_run(form: &Element) {
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao executar cálculo.");
+                    handle_session_401(SESSION_ENDED);
                 }
                 with_app(|app| app.calc_run_failed(&err));
             }
@@ -5889,11 +5674,7 @@ fn handle_qr_image_file(input: &HtmlInputElement) {
     if with_app(|app| app.admin_gate()) != AdminGate::Allowed {
         clear_pending_qr_totp();
         input.set_value("");
-        with_app(|app| {
-            app.set_qr_totp_error(
-                "Sem sessão administrativa: entre como administrador para ler imagem QR.",
-            )
-        });
+        with_app(|app| app.set_qr_totp_error(ADMIN_SIGN_IN_FIRST));
         render_preserving_focus();
         return;
     }
@@ -5906,19 +5687,14 @@ fn handle_qr_image_file(input: &HtmlInputElement) {
     if !is_supported_qr_image(&mime, &name) {
         clear_pending_qr_totp();
         with_app(|app| {
-            app.set_qr_totp_error(
-                "Formato de imagem não suportado. Use PNG, JPEG ou WebP, ou cole a URI \
-                 otpauth:// ou o segredo base32 manualmente.",
-            )
+            app.set_qr_totp_error("Use uma imagem PNG, JPEG ou WebP, ou cole o código.")
         });
         render_preserving_focus();
         return;
     }
     if size > MAX_QR_IMAGE_BYTES as f64 {
         clear_pending_qr_totp();
-        with_app(|app| {
-            app.set_qr_totp_error("A imagem QR excede o limite de 5 MiB. Cole a URI manualmente.")
-        });
+        with_app(|app| app.set_qr_totp_error(QR_TOO_LARGE));
         render_preserving_focus();
         return;
     }
@@ -5957,11 +5733,7 @@ fn handle_qr_paste_event(event: &Event) {
     event.prevent_default();
     if size > MAX_QR_IMAGE_BYTES as f64 {
         clear_pending_qr_totp();
-        with_app(|app| {
-            app.set_qr_totp_error(
-                "A imagem QR colada excede o limite de 5 MiB. Cole a URI manualmente.",
-            )
-        });
+        with_app(|app| app.set_qr_totp_error(QR_TOO_LARGE));
         render_preserving_focus();
         return;
     }
@@ -6002,12 +5774,10 @@ async fn extract_qr_rgba_from_blob(
     doc: &Document,
     blob: &web_sys::Blob,
 ) -> Result<(Vec<u8>, u32, u32), &'static str> {
-    let canvas_el = doc.create_element("canvas").map_err(|_| {
-        "Não foi possível criar canvas local para ler o QR code. Cole a URI manualmente."
-    })?;
-    let canvas = canvas_el.dyn_into::<HtmlCanvasElement>().map_err(|_| {
-        "Canvas HTML indisponível para leitura local do QR code. Cole a URI manualmente."
-    })?;
+    let canvas_el = doc.create_element("canvas").map_err(|_| QR_UNREADABLE)?;
+    let canvas = canvas_el
+        .dyn_into::<HtmlCanvasElement>()
+        .map_err(|_| QR_UNREADABLE)?;
 
     // Caminho principal: createImageBitmap(blob) — não aciona img-src da CSP e evita base64.
     let maybe_create_bitmap = window()
@@ -6020,21 +5790,17 @@ async fn extract_qr_rgba_from_blob(
     if let (Some(win), Some(create_bitmap)) = (window(), maybe_create_bitmap) {
         let promise_val = create_bitmap
             .call1(win.as_ref(), blob.as_ref())
-            .map_err(|_| "Não foi possível abrir a imagem selecionada. Verifique se é um PNG/JPEG/WebP válido.")?;
+            .map_err(|_| QR_UNREADABLE)?;
         let promise = promise_val
             .dyn_into::<js_sys::Promise>()
-            .map_err(|_| "Falha ao preparar a imagem do QR code. Cole a URI manualmente.")?;
-        let bitmap_val = JsFuture::from(promise).await.map_err(|_| {
-            "Não foi possível decodificar a imagem do QR code. Verifique se é um PNG/JPEG/WebP válido."
-        })?;
-        let bitmap = bitmap_val.dyn_into::<ImageBitmap>().map_err(|_| {
-            "Formato de bitmap inesperado ao ler o QR code. Cole a URI manualmente."
-        })?;
+            .map_err(|_| QR_UNREADABLE)?;
+        let bitmap_val = JsFuture::from(promise).await.map_err(|_| QR_UNREADABLE)?;
+        let bitmap = bitmap_val
+            .dyn_into::<ImageBitmap>()
+            .map_err(|_| QR_UNREADABLE)?;
         let Some((draw_w, draw_h)) = cap_qr_dimensions(bitmap.width(), bitmap.height()) else {
             bitmap.close();
-            return Err(
-                "A imagem selecionada não possui dimensões válidas. Cole a URI manualmente.",
-            );
+            return Err(QR_UNREADABLE);
         };
         canvas.set_width(draw_w);
         canvas.set_height(draw_h);
@@ -6047,9 +5813,7 @@ async fn extract_qr_rgba_from_blob(
             bitmap.close();
             canvas.set_width(0);
             canvas.set_height(0);
-            return Err(
-                "Contexto 2D indisponível para leitura local do QR code. Cole a URI manualmente.",
-            );
+            return Err(QR_UNREADABLE);
         };
         let dw_f = f64::from(draw_w);
         let dh_f = f64::from(draw_h);
@@ -6062,27 +5826,25 @@ async fn extract_qr_rgba_from_blob(
             ctx.clear_rect(0.0, 0.0, dw_f, dh_f);
             canvas.set_width(0);
             canvas.set_height(0);
-            return Err("Não foi possível renderizar a imagem do QR code localmente. Cole a URI manualmente.");
+            return Err(QR_UNREADABLE);
         }
         let image_data = ctx.get_image_data(0.0, 0.0, dw_f, dh_f);
         ctx.clear_rect(0.0, 0.0, dw_f, dh_f);
         canvas.set_width(0);
         canvas.set_height(0);
-        let image_data = image_data.map_err(|_| {
-            "Não foi possível extrair os pixels da imagem do QR code. Cole a URI manualmente."
-        })?;
+        let image_data = image_data.map_err(|_| QR_UNREADABLE)?;
         return Ok((image_data.data().0, draw_w, draw_h));
     }
 
     // Fallback sem createImageBitmap: data URL compatível com img-src 'self' data:.
-    let buffer = JsFuture::from(blob.array_buffer()).await.map_err(|_| {
-        "Não foi possível ler os bytes da imagem selecionada. Cole a URI manualmente."
-    })?;
+    let buffer = JsFuture::from(blob.array_buffer())
+        .await
+        .map_err(|_| QR_UNREADABLE)?;
     let mut bytes = js_sys::Uint8Array::new(&buffer).to_vec();
     if bytes.len() > MAX_QR_IMAGE_BYTES {
         bytes.fill(0);
         std::hint::black_box(&bytes);
-        return Err("A imagem QR excede o limite de 5 MiB. Cole a URI manualmente.");
+        return Err(QR_TOO_LARGE);
     }
     let mime = safe_qr_data_url_mime(&blob.type_());
     let mut b64 = encode_base64(&bytes);
@@ -6093,21 +5855,19 @@ async fn extract_qr_rgba_from_blob(
 
     let Ok(img) = HtmlImageElement::new() else {
         scrub_string(&mut data_url);
-        return Err(
-            "Não foi possível preparar o leitor local de imagem QR. Cole a URI manualmente.",
-        );
+        return Err(QR_UNREADABLE);
     };
     img.set_src(&data_url);
     scrub_string(&mut data_url);
     let decode_res = JsFuture::from(img.decode()).await;
     if decode_res.is_err() {
         img.set_src("");
-        return Err("Não foi possível decodificar a imagem do QR code. Verifique se é um PNG/JPEG/WebP válido.");
+        return Err(QR_UNREADABLE);
     }
     let Some((draw_w, draw_h)) = cap_qr_dimensions(img.natural_width(), img.natural_height())
     else {
         img.set_src("");
-        return Err("A imagem selecionada não possui dimensões válidas. Cole a URI manualmente.");
+        return Err(QR_UNREADABLE);
     };
     canvas.set_width(draw_w);
     canvas.set_height(draw_h);
@@ -6120,9 +5880,7 @@ async fn extract_qr_rgba_from_blob(
         canvas.set_width(0);
         canvas.set_height(0);
         img.set_src("");
-        return Err(
-            "Contexto 2D indisponível para leitura local do QR code. Cole a URI manualmente.",
-        );
+        return Err(QR_UNREADABLE);
     };
     let dw_f = f64::from(draw_w);
     let dh_f = f64::from(draw_h);
@@ -6134,17 +5892,13 @@ async fn extract_qr_rgba_from_blob(
         ctx.clear_rect(0.0, 0.0, dw_f, dh_f);
         canvas.set_width(0);
         canvas.set_height(0);
-        return Err(
-            "Não foi possível renderizar a imagem do QR code localmente. Cole a URI manualmente.",
-        );
+        return Err(QR_UNREADABLE);
     }
     let image_data = ctx.get_image_data(0.0, 0.0, dw_f, dh_f);
     ctx.clear_rect(0.0, 0.0, dw_f, dh_f);
     canvas.set_width(0);
     canvas.set_height(0);
-    let image_data = image_data.map_err(|_| {
-        "Não foi possível extrair os pixels da imagem do QR code. Cole a URI manualmente."
-    })?;
+    let image_data = image_data.map_err(|_| QR_UNREADABLE)?;
     Ok((image_data.data().0, draw_w, draw_h))
 }
 
@@ -6152,7 +5906,7 @@ async fn decode_qr_image_blob(blob: web_sys::Blob) -> bool {
     let Some(doc) = document() else {
         clear_pending_qr_totp();
         if with_app(|app| app.admin_gate()) == AdminGate::Allowed {
-            with_app(|app| app.set_qr_totp_error("Documento do navegador indisponível."));
+            with_app(|app| app.set_qr_totp_error(QR_UNREADABLE));
             return true;
         }
         return false;
@@ -6221,7 +5975,7 @@ async fn decode_qr_image_blob(blob: web_sys::Blob) -> bool {
                 let (seq, csrf) = with_app(|app| (app.begin_qr_inspect(), app.csrf_token.clone()));
                 spawn_inspect_qr(req, csrf, seq);
             } else {
-                announce("QR TOTP carregado em memória.");
+                announce("QR Code lido.");
             }
             true
         }
@@ -6273,9 +6027,7 @@ fn spawn_invite_accept(payload: AcceptInviteRequest) {
     wasm_bindgen_futures::spawn_local(async move {
         let Some(body) = json_body(&payload) else {
             drop(payload);
-            with_app(|app| {
-                app.auth_failed("Não foi possível preparar o aceite de convite.".to_string())
-            });
+            with_app(|app| app.auth_failed(SEND_FAILED.to_string()));
             finish_async();
             return;
         };
@@ -6288,7 +6040,7 @@ fn spawn_invite_accept(payload: AcceptInviteRequest) {
                 match parse_invite_accept_response(&outcome.body) {
                     Ok(resp) => {
                         with_app(|app| app.invite_accepted(&resp.user.username, &resp.user.status));
-                        announced = Some("Convite aceito. Redirecionado para o login.");
+                        announced = Some("Convite aceito. Entre com sua nova senha.");
                     }
                     Err(err) => with_app(|app| app.auth_failed(err.message())),
                 }
@@ -6298,11 +6050,7 @@ fn spawn_invite_accept(payload: AcceptInviteRequest) {
                 let message = format_invite_accept_error(&err);
                 with_app(|app| app.auth_failed(message));
             }
-            Err(detail) => with_app(|app| {
-                app.auth_failed(format!(
-                    "Não foi possível alcançar o backend: {detail}. Nada foi enviado ao servidor."
-                ))
-            }),
+            Err(_) => with_app(|app| app.auth_failed(CONNECTION_FAILED)),
         }
         finish_async();
         if let Some(msg) = announced {
@@ -6317,7 +6065,7 @@ fn submit_global_search(form: &Element) {
     if !with_app(|app| app.is_authenticated()) {
         with_app(|app| {
             app.global_search_query = trimmed.to_string();
-            app.global_search_validation_error("Entre em Acesso para pesquisar no servidor.");
+            app.global_search_validation_error("Entre para pesquisar.");
         });
         render_preserving_focus();
         return;
@@ -6325,7 +6073,7 @@ fn submit_global_search(form: &Element) {
     if trimmed.is_empty() {
         with_app(|app| {
             app.global_search_query.clear();
-            app.global_search_validation_error("Digite um termo para pesquisar.");
+            app.global_search_validation_error("Digite o que procura.");
         });
         render_preserving_focus();
         return;
@@ -6350,7 +6098,7 @@ fn submit_global_search(form: &Element) {
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou durante a busca global.");
+                    handle_session_401(SESSION_ENDED);
                 } else {
                     with_app(|app| app.global_search_failed(seq, &err));
                 }
@@ -6367,7 +6115,7 @@ fn spawn_judicial_jobs_load() {
     if !with_app(|app| app.is_authenticated()) {
         with_app(|app| {
             app.judicial_jobs_load_failed(&ApiError::Unauthorized {
-                detail: Some("Entre em Acesso para consultar a fila de coleta.".to_string()),
+                detail: Some(SIGN_IN_FIRST.to_string()),
             })
         });
         render_preserving_focus();
@@ -6391,7 +6139,7 @@ fn spawn_judicial_jobs_load() {
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao carregar a fila de coleta.");
+                    handle_session_401(SESSION_ENDED);
                 } else {
                     with_app(|app| app.judicial_jobs_load_failed(&err));
                 }
@@ -6408,7 +6156,7 @@ fn submit_judicial_job_create(form: &Element) {
     if !with_app(|app| app.is_authenticated()) {
         with_app(|app| {
             app.judicial_job_mutation_failed(&ApiError::Unauthorized {
-                detail: Some("Entre em Acesso antes de agendar um job de coleta.".to_string()),
+                detail: Some(SIGN_IN_FIRST.to_string()),
             })
         });
         render_preserving_focus();
@@ -6457,9 +6205,7 @@ fn submit_judicial_job_create(form: &Element) {
     wasm_bindgen_futures::spawn_local(async move {
         let Some(body) = json_body(&req) else {
             with_app(|app| {
-                app.judicial_job_mutation_failed(&ApiError::Unavailable(
-                    "Não foi possível serializar o job.".to_string(),
-                ))
+                app.judicial_job_mutation_failed(&ApiError::Validation(SEND_FAILED.to_string()))
             });
             finish_async();
             return;
@@ -6478,7 +6224,7 @@ fn submit_judicial_job_create(form: &Element) {
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao agendar o job.");
+                    handle_session_401(SESSION_ENDED);
                 } else {
                     with_app(|app| app.judicial_job_mutation_failed(&err));
                 }
@@ -6495,7 +6241,7 @@ fn spawn_judicial_job_run(id: String) {
     if !with_app(|app| app.is_authenticated()) {
         with_app(|app| {
             app.judicial_job_mutation_failed(&ApiError::Unauthorized {
-                detail: Some("Entre em Acesso antes de executar um job.".to_string()),
+                detail: Some(SIGN_IN_FIRST.to_string()),
             })
         });
         render_preserving_focus();
@@ -6523,7 +6269,7 @@ fn spawn_judicial_job_run(id: String) {
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao executar o job.");
+                    handle_session_401(SESSION_ENDED);
                 } else {
                     with_app(|app| app.judicial_job_mutation_failed(&err));
                 }
@@ -6540,7 +6286,7 @@ fn spawn_communications_load() {
     if !with_app(|app| app.is_authenticated()) {
         with_app(|app| {
             app.communications_load_failed(&ApiError::Unauthorized {
-                detail: Some("Entre em Acesso para consultar comunicações.".to_string()),
+                detail: Some(SIGN_IN_FIRST.to_string()),
             })
         });
         render_preserving_focus();
@@ -6565,7 +6311,7 @@ fn spawn_communications_load() {
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao carregar comunicações.");
+                    handle_session_401(SESSION_ENDED);
                 } else {
                     with_app(|app| app.communications_load_failed(&err));
                 }
@@ -6582,7 +6328,7 @@ fn spawn_documents_load() {
     if !with_app(|app| app.is_authenticated()) {
         with_app(|app| {
             app.documents_load_failed(&ApiError::Unauthorized {
-                detail: Some("Entre em Acesso para consultar documentos cifrados.".to_string()),
+                detail: Some(SIGN_IN_FIRST.to_string()),
             })
         });
         render_preserving_focus();
@@ -6607,7 +6353,7 @@ fn spawn_documents_load() {
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao carregar documentos.");
+                    handle_session_401(SESSION_ENDED);
                 } else {
                     with_app(|app| app.documents_load_failed(&err));
                 }
@@ -6626,7 +6372,7 @@ fn handle_document_file(input: &HtmlInputElement) {
         input.set_value("");
         with_app(|app| {
             app.document_mutation_failed(&ApiError::Unauthorized {
-                detail: Some("Entre em Acesso antes de selecionar um documento.".to_string()),
+                detail: Some(SIGN_IN_FIRST.to_string()),
             })
         });
         render_preserving_focus();
@@ -6648,7 +6394,7 @@ fn handle_document_file(input: &HtmlInputElement) {
         input.set_value("");
         with_app(|app| {
             app.document_mutation_failed(&ApiError::Validation(
-                "O documento excede o limite de 5 MiB.".to_string(),
+                "O documento passa de 5 MB. Escolha outro arquivo.".to_string(),
             ))
         });
         render_preserving_focus();
@@ -6669,7 +6415,7 @@ fn handle_document_file(input: &HtmlInputElement) {
                     clear_pending_document();
                     with_app(|app| {
                         app.document_mutation_failed(&ApiError::Validation(
-                            "O arquivo selecionado está vazio.".to_string(),
+                            "O arquivo está vazio. Escolha outro.".to_string(),
                         ))
                     });
                     render_preserving_focus();
@@ -6680,12 +6426,13 @@ fn handle_document_file(input: &HtmlInputElement) {
                     clear_pending_document();
                     with_app(|app| {
                         app.document_mutation_failed(&ApiError::Validation(
-                            "O documento excede o limite de 5 MiB.".to_string(),
+                            "O documento passa de 5 MB. Escolha outro arquivo.".to_string(),
                         ))
                     });
                     render_preserving_focus();
                     return;
                 }
+                let size_bytes = bytes.len();
                 let encoded = encode_base64(&bytes);
                 bytes.fill(0);
                 std::hint::black_box(&bytes);
@@ -6699,22 +6446,22 @@ fn handle_document_file(input: &HtmlInputElement) {
                 });
                 with_app(|app| {
                     app.document_upload_name = Some(file_name);
+                    app.document_upload_size = Some(size_bytes);
                     app.document_upload_mime = mime_type;
                     app.document_error = None;
                 });
                 render_preserving_focus();
-                announce("Documento carregado em memória.");
+                announce("Documento selecionado.");
             }
-            Err(detail) => {
+            Err(_) => {
                 clear_pending_document();
                 if !with_app(|app| app.is_authenticated()) {
                     return;
                 }
                 with_app(|app| {
-                    app.document_mutation_failed(&ApiError::Validation(format!(
-                        "Não foi possível ler o arquivo: {}.",
-                        js_error_text(detail)
-                    )))
+                    app.document_mutation_failed(&ApiError::Validation(
+                        "Não foi possível ler o arquivo. Tente novamente.".to_string(),
+                    ))
                 });
                 render_preserving_focus();
             }
@@ -6731,7 +6478,7 @@ fn submit_document_upload(form: &Element) {
         }
         with_app(|app| {
             app.document_mutation_failed(&ApiError::Unauthorized {
-                detail: Some("Entre em Acesso antes de enviar documentos.".to_string()),
+                detail: Some(SIGN_IN_FIRST.to_string()),
             })
         });
         render_preserving_focus();
@@ -6774,9 +6521,7 @@ fn submit_document_upload(form: &Element) {
         let Some(body) = json_body(&req) else {
             drop(req);
             with_app(|app| {
-                app.document_mutation_failed(&ApiError::Unavailable(
-                    "Não foi possível preparar o envio do documento.".to_string(),
-                ))
+                app.document_mutation_failed(&ApiError::Validation(SEND_FAILED.to_string()))
             });
             finish_async();
             return;
@@ -6797,7 +6542,7 @@ fn submit_document_upload(form: &Element) {
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao enviar o documento.");
+                    handle_session_401(SESSION_ENDED);
                 } else {
                     with_app(|app| app.document_mutation_failed(&err));
                 }
@@ -6814,7 +6559,7 @@ fn spawn_document_delete(id: String) {
     if !with_app(|app| app.is_authenticated()) {
         with_app(|app| {
             app.document_mutation_failed(&ApiError::Unauthorized {
-                detail: Some("Entre em Acesso antes de remover documentos.".to_string()),
+                detail: Some(SIGN_IN_FIRST.to_string()),
             })
         });
         render_preserving_focus();
@@ -6842,7 +6587,7 @@ fn spawn_document_delete(id: String) {
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao remover o documento.");
+                    handle_session_401(SESSION_ENDED);
                 } else {
                     with_app(|app| app.document_delete_failed(&err));
                 }
@@ -6872,24 +6617,13 @@ async fn load_workspaces() {
         Ok(outcome) => {
             let err = http_error(&outcome);
             if is_session_expired_401(outcome.status, &outcome.body, false) {
-                handle_session_401("A sessão expirou ao carregar workspaces.");
+                handle_session_401(SESSION_ENDED);
                 return;
             }
             with_app(|app| app.workspaces_load_failed(&err));
         }
         Err(detail) => with_app(|app| app.workspaces_load_failed(&ApiError::Unavailable(detail))),
     }
-}
-
-fn spawn_workspaces_load() {
-    if !with_app(|app| app.is_authenticated()) {
-        return;
-    }
-    render_preserving_focus();
-    wasm_bindgen_futures::spawn_local(async move {
-        load_workspaces().await;
-        finish_async();
-    });
 }
 
 // ---------------------------------------------------------------------------
@@ -6938,11 +6672,7 @@ fn trigger_calc_memorial_generate() {
     if !is_auth {
         with_app(|app| {
             app.calc_memorial_failed(&ApiError::Unauthorized {
-                detail: Some(
-                    "Modo demonstração / sem sessão: entre em Acesso antes de gerar memoriais no \
-                     servidor."
-                        .to_string(),
-                ),
+                detail: Some(SIGN_IN_FIRST.to_string()),
             })
         });
         render_preserving_focus();
@@ -6971,9 +6701,7 @@ fn trigger_calc_memorial_generate() {
     wasm_bindgen_futures::spawn_local(async move {
         let Some(body) = json_body(&req) else {
             with_app(|app| {
-                app.calc_memorial_failed(&ApiError::Unavailable(
-                    "Não foi possível preparar a geração do memorial.".to_string(),
-                ))
+                app.calc_memorial_failed(&ApiError::Validation(SEND_FAILED.to_string()))
             });
             finish_async();
             return;
@@ -6995,7 +6723,7 @@ fn trigger_calc_memorial_generate() {
                 match parse_calculation_memorial_response(&outcome.body) {
                     Ok(resp) => {
                         with_app(|app| app.calc_memorial_completed(resp));
-                        announced = Some("Memorial de cálculo pronto para download.");
+                        announced = Some("Memorial pronto.");
                     }
                     Err(err) => with_app(|app| app.calc_memorial_failed(&err)),
                 }
@@ -7003,7 +6731,7 @@ fn trigger_calc_memorial_generate() {
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao gerar memorial de cálculo.");
+                    handle_session_401(SESSION_ENDED);
                 } else {
                     with_app(|app| app.calc_memorial_failed(&err));
                 }
@@ -7017,15 +6745,13 @@ fn trigger_calc_memorial_generate() {
     });
 }
 
-fn trigger_html_download(html: &str, raw_filename: &str) -> Result<(), String> {
+fn trigger_html_download(html: &str, raw_filename: &str) -> Result<(), &'static str> {
     let safe_name = sanitize_memorial_filename(raw_filename);
-    let win = window().ok_or_else(|| "window indisponível".to_string())?;
-    let doc = document().ok_or_else(|| "documento indisponível".to_string())?;
+    let win = window().ok_or(DOWNLOAD_FAILED)?;
+    let doc = document().ok_or(DOWNLOAD_FAILED)?;
     let blob_ctor_val = js_sys::Reflect::get(win.as_ref(), &JsValue::from_str("Blob"))
-        .map_err(|_| "Construtor Blob indisponível".to_string())?;
-    let blob_ctor: js_sys::Function = blob_ctor_val
-        .dyn_into()
-        .map_err(|_| "Construtor Blob inválido".to_string())?;
+        .map_err(|_| DOWNLOAD_FAILED)?;
+    let blob_ctor: js_sys::Function = blob_ctor_val.dyn_into().map_err(|_| DOWNLOAD_FAILED)?;
     let parts = js_sys::Array::of1(&JsValue::from_str(html));
     let opts = js_sys::Object::new();
     let _ = js_sys::Reflect::set(
@@ -7034,25 +6760,20 @@ fn trigger_html_download(html: &str, raw_filename: &str) -> Result<(), String> {
         &JsValue::from_str("text/html;charset=utf-8"),
     );
     let blob_args = js_sys::Array::of2(&parts, &opts);
-    let blob = js_sys::Reflect::construct(&blob_ctor, &blob_args)
-        .map_err(|_| "Não foi possível criar o Blob HTML".to_string())?;
+    let blob = js_sys::Reflect::construct(&blob_ctor, &blob_args).map_err(|_| DOWNLOAD_FAILED)?;
     let url_ns = js_sys::Reflect::get(win.as_ref(), &JsValue::from_str("URL"))
-        .map_err(|_| "API URL indisponível".to_string())?;
+        .map_err(|_| DOWNLOAD_FAILED)?;
     let create_val = js_sys::Reflect::get(&url_ns, &JsValue::from_str("createObjectURL"))
-        .map_err(|_| "URL.createObjectURL indisponível".to_string())?;
+        .map_err(|_| DOWNLOAD_FAILED)?;
     let create_fn = create_val
         .dyn_ref::<js_sys::Function>()
-        .ok_or_else(|| "URL.createObjectURL inválido".to_string())?;
+        .ok_or(DOWNLOAD_FAILED)?;
     let object_url_val = create_fn
         .call1(&url_ns, &blob)
-        .map_err(|_| "Falha ao criar URL temporária do Blob".to_string())?;
-    let object_url = object_url_val
-        .as_string()
-        .ok_or_else(|| "URL temporária inválida".to_string())?;
+        .map_err(|_| DOWNLOAD_FAILED)?;
+    let object_url = object_url_val.as_string().ok_or(DOWNLOAD_FAILED)?;
 
-    let anchor_res = doc
-        .create_element("a")
-        .map_err(|_| "Falha ao criar link de download".to_string());
+    let anchor_res = doc.create_element("a").map_err(|_| DOWNLOAD_FAILED);
     let anchor_err = match anchor_res {
         Ok(anchor) => {
             let _ = anchor.set_attribute("href", &object_url);
@@ -7121,9 +6842,11 @@ fn trigger_calc_memorial_download() {
     let res = trigger_html_download(&html_guard, &safe_name);
     scrub_string(&mut html_guard);
     match res {
-        Ok(()) => announce(&format!("Download iniciado: {safe_name}.")),
+        Ok(()) => announce(&format!("Arquivo baixado: {safe_name}.")),
         Err(msg) => {
-            announce(&format!("Não foi possível baixar o memorial: {msg}"));
+            with_app(|app| app.notice = Some(msg.to_string()));
+            render_preserving_focus();
+            announce(msg);
         }
     }
 }
@@ -7132,10 +6855,7 @@ fn trigger_qr_inspect() {
     if with_app(|app| app.admin_gate()) != AdminGate::Allowed {
         with_app(|app| {
             app.qr_inspect_failed(&ApiError::Forbidden {
-                detail: Some(
-                    "Sem sessão administrativa: entre como administrador para inspecionar QR codes."
-                        .to_string(),
-                ),
+                detail: Some(ADMIN_SIGN_IN_FIRST.to_string()),
             })
         });
         render_preserving_focus();
@@ -7236,12 +6956,8 @@ fn spawn_inspect_qr(req: QrInspectRequest, csrf: Option<String>, seq: u64) {
             drop(req);
             if with_app(|app| {
                 app.admin_gate() == AdminGate::Allowed
-                    && app.qr_inspect_failed_seq(
-                        seq,
-                        &ApiError::Unavailable(
-                            "Não foi possível preparar a inspeção do QR.".to_string(),
-                        ),
-                    )
+                    && app
+                        .qr_inspect_failed_seq(seq, &ApiError::Validation(SEND_FAILED.to_string()))
             }) {
                 finish_async();
             }
@@ -7270,8 +6986,7 @@ fn spawn_inspect_qr(req: QrInspectRequest, csrf: Option<String>, seq: u64) {
                         let count = resp.count;
                         let ok = with_app(|app| app.qr_inspect_completed_seq(seq, resp));
                         if ok {
-                            announced =
-                                Some(format!("QR inspecionado: {count} conta(s) encontrada(s)."));
+                            announced = Some(format!("QR Code lido. Contas encontradas: {count}."));
                         }
                         ok
                     }
@@ -7281,7 +6996,7 @@ fn spawn_inspect_qr(req: QrInspectRequest, csrf: Option<String>, seq: u64) {
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao inspecionar o QR code.");
+                    handle_session_401(SESSION_ENDED);
                     true
                 } else {
                     with_app(|app| app.qr_inspect_failed_seq(seq, &err))
@@ -7304,16 +7019,16 @@ fn spawn_credential_audit_load() {
     if with_app(|app| app.admin_gate()) != AdminGate::Allowed {
         with_app(|app| {
             app.credential_audit_failed(&ApiError::Forbidden {
-                detail: Some("Acesso restrito a administradores do escritório.".to_string()),
+                detail: Some("Só administradores podem ver a auditoria".to_string()),
             })
         });
         render_preserving_focus();
         return;
     }
-    let read_input = |id: &str, fallback: String| -> String {
+    let read_select = |id: &str, fallback: String| -> String {
         document()
             .and_then(|d| d.get_element_by_id(id))
-            .and_then(|el| el.dyn_into::<HtmlInputElement>().ok())
+            .and_then(|el| el.dyn_into::<HtmlSelectElement>().ok())
             .map(|el| el.value())
             .unwrap_or(fallback)
     };
@@ -7323,8 +7038,8 @@ fn spawn_credential_audit_load() {
             app.credential_audit_filter_credential_id.clone(),
         )
     });
-    let action = read_input("audit-filter-action", fb_action);
-    let credential_id = read_input("audit-filter-credential-id", fb_cred);
+    let action = read_select("audit-filter-action", fb_action);
+    let credential_id = read_select("audit-filter-credential-id", fb_cred);
     with_app(|app| {
         app.credential_audit_filter_action = action.clone();
         app.credential_audit_filter_credential_id = credential_id.clone();
@@ -7348,7 +7063,7 @@ fn spawn_credential_audit_load() {
             Ok(outcome) => {
                 let err = http_error(&outcome);
                 if is_session_expired_401(outcome.status, &outcome.body, false) {
-                    handle_session_401("A sessão expirou ao consultar a trilha de auditoria.");
+                    handle_session_401(SESSION_ENDED);
                 } else {
                     with_app(|app| app.credential_audit_failed(&err));
                 }

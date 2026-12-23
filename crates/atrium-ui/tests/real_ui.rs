@@ -122,10 +122,10 @@ fn estado_real_alimenta_as_oito_telas_e_nao_esconde_item_devolvido_pelo_backend(
     app.navigate(Screen::Publicacoes);
     let html = render_app(&app);
     assert!(html.contains("Intimação real sintética"));
-    assert!(html.contains("Prazo declarado"));
+    assert!(html.contains("Prazo"));
     app.navigate(Screen::Calculos);
     let html = render_app(&app);
-    assert!(html.contains("Cálculos salvos no escritório"));
+    assert!(html.contains("Cálculos salvos"));
     assert!(html.contains("Cálculo real sintético"));
 }
 
@@ -157,7 +157,7 @@ fn acesso_mapeia_status_setup_sessao_e_csrf_sem_vazar_segredo() {
     assert_eq!(app.csrf_token.as_deref(), Some("csrf-sintetico-nao-vazar"));
     app.navigate(Screen::Acesso);
     let html = render_app(&app);
-    assert!(html.contains("Sessão ativa"));
+    assert!(html.contains("Sua conta"));
     assert!(html.contains("Admin Teste"));
     assert!(!html.contains("csrf-sintetico-nao-vazar"));
     assert!(!html.contains("senha-sintetica-nao-vazar"));
@@ -226,7 +226,7 @@ fn setup_em_duas_etapas_com_bootstrap_e_recovery_codes_uma_unica_vez() {
     assert!(html.contains("<svg "));
     assert!(html.contains("class=\"qr-svg\""));
     assert!(html.contains("auth-setup-code"));
-    assert!(html.contains("Continuar sem 2FA"));
+    assert!(html.contains("Continuar sem verificação em duas etapas"));
     assert!(html.contains("data-action=\"setup-skip-mfa\""));
     assert!(!html.contains("bootstrap-sintetico"));
     assert!(!html.contains("setup-token-sintetico"));
@@ -271,7 +271,7 @@ fn setup_em_duas_etapas_com_bootstrap_e_recovery_codes_uma_unica_vez() {
     assert!(app.is_admin());
     assert_eq!(app.csrf_token.as_deref(), Some("csrf-setup-sintetico"));
     let html = render_app(&app);
-    assert!(html.contains("Sessão ativa"));
+    assert!(html.contains("Sua conta"));
     assert!(html.contains("Advogada Teste"));
     assert_eq!(html.matches("11111-22222").count(), 1);
     assert_eq!(html.matches("33333-44444").count(), 1);
@@ -295,7 +295,7 @@ fn erros_do_setup_sao_honestos_e_expiracao_permite_reenvio() {
         (
             401,
             r#"{"message":"A configuração expirou. Recomece o cadastro."}"#,
-            "A configuração expirou. Recomece o cadastro.",
+            "A configuração expirou. Recomece o cadastro (401).",
         ),
         (
             409,
@@ -310,12 +310,12 @@ fn erros_do_setup_sao_honestos_e_expiracao_permite_reenvio() {
         (
             429,
             r#"{"message":"Recomece a configuração para gerar um novo código de configuração."}"#,
-            "Recomece a configuração",
+            "Muitas tentativas (429). Tente novamente em 30 s.",
         ),
         (
             500,
             r#"{"message":"Erro interno do servidor. Tente novamente em instantes."}"#,
-            "Erro interno do servidor",
+            "O servidor falhou (500). Tente novamente.",
         ),
     ] {
         let error = map_status_with_retry_after(status, body, Some("30")).expect("erro mapeado");
@@ -398,7 +398,7 @@ fn credenciais_respeitam_papel_e_mapeiam_404_sem_sucesso_ficticio() {
     assert!(html.contains("Pré-visualização"));
     assert!(html.contains("data-form=\"credential\""));
     assert!(html.contains("type=\"password\""));
-    assert!(html.contains("Certificado A1/PFX"));
+    assert!(html.contains("Certificado A1"));
 
     app.auth_signed_in(
         AuthUser {
@@ -432,14 +432,14 @@ fn credenciais_respeitam_papel_e_mapeiam_404_sem_sucesso_ficticio() {
         ..CredentialMetadata::default()
     }]);
     let html = render_app(&app);
-    assert!(html.contains("TJRS · TJRS"));
-    assert!(html.contains("A1 + TOTP"));
+    assert!(html.contains("<strong>TJRS</strong>"));
+    assert!(html.contains("<span>Certificado e autenticador</span>"));
 
     app.credentials_failed(&ApiError::NotFound("Rota não encontrada.".to_string()));
     assert!(matches!(app.credentials, CredentialsState::Unavailable(_)));
     let html = render_app(&app);
-    assert!(html.contains("Disponível quando o servidor integrar o cofre"));
-    assert!(html.contains("Cofre não disponível neste servidor"));
+    assert!(html.contains("As credenciais não estão disponíveis neste servidor (404)."));
+    assert!(!html.contains("credential-item"));
 
     app.credentials_failed(&ApiError::Throttled {
         retry_after: Some("30".to_string()),
@@ -472,7 +472,7 @@ fn falhas_401_403_404_409_429_viram_estado_duravel_com_fallback_identificado() {
         assert!(html.contains("Modo demonstração"), "demo em {marker}");
         assert!(
             html.contains(marker)
-                || html.contains("Conflito de atualização")
+                || html.contains("Outra pessoa salvou antes de você.")
                 || html.contains("Muitas tentativas"),
             "status em {marker}"
         );
@@ -490,7 +490,7 @@ fn detalhe_do_backend_aparece_em_401_e_403() {
         detail: Some("Usuário ou senha inválido.".to_string()),
     });
     let html = render_app(&app);
-    assert!(html.contains("Usuário ou senha inválido."));
+    assert!(html.contains("Usuário ou senha inválido"));
     assert!(html.contains("401"));
 
     let mut app = App::default();
@@ -498,7 +498,7 @@ fn detalhe_do_backend_aparece_em_401_e_403() {
         detail: Some("Validação de segurança da sessão ausente ou inválida.".to_string()),
     });
     let html = render_app(&app);
-    assert!(html.contains("Validação de segurança da sessão ausente ou inválida."));
+    assert!(html.contains("Validação de segurança da sessão ausente ou inválida"));
     assert!(html.contains("403"));
 }
 
@@ -543,14 +543,11 @@ fn css_e_sprite_cobrem_os_novos_componentes_e_alvos_mobile() {
     for marker in [
         ".auth-form",
         ".auth-challenge",
-        ".auth-recovery",
         ".recovery-codes",
-        ".session-chip",
         ".credential-form",
         ".credential-vault",
         ".credential-qr",
         ".saved-calc",
-        ".plain-list",
         ".button-danger",
         ".secret-once",
     ] {
@@ -559,7 +556,6 @@ fn css_e_sprite_cobrem_os_novos_componentes_e_alvos_mobile() {
     assert!(styles.contains("focus-visible"));
     assert!(styles.contains("prefers-reduced-motion"));
     assert!(styles.contains("min-height: 44px"));
-    assert!(styles.contains(".topbar .session-chip"));
 
     let index = include_str!("../index.html");
     for name in ["login", "logout", "shield"] {
@@ -577,8 +573,8 @@ fn trusted_device_conflito_recarregar_tarefas_e_diagnostico_renderizam_com_segur
     let login_html = render_app(&app);
     assert!(login_html.contains("id=\"auth-trust-browser\""));
     assert!(
-        login_html.contains("segundo fator (2FA/MFA) neste navegador por 30 dias")
-            && login_html.contains("A senha continua obrigatória")
+        login_html.contains("Confiar neste navegador por 30 dias")
+            && login_html.contains("senha continua obrigatória")
     );
 
     app.auth_signed_in(
@@ -591,7 +587,7 @@ fn trusted_device_conflito_recarregar_tarefas_e_diagnostico_renderizam_com_segur
     );
     app.set_trusted_device(true);
     let session_html = render_app(&app);
-    assert!(session_html.contains("Segundo fator (2FA/MFA) dispensado por até 30 dias"));
+    assert!(session_html.contains("Deixar de confiar neste navegador"));
     assert!(session_html.contains("id=\"revoke-trusted-device\""));
     app.revoke_trusted_device_failed("Falha 403 ao revogar.");
     let error_html = render_app(&app);
@@ -663,7 +659,9 @@ fn trusted_device_conflito_recarregar_tarefas_e_diagnostico_renderizam_com_segur
     let cred_html = render_app(&app);
     assert!(cred_html.contains("data-form=\"collector-diagnose\""));
     assert!(cred_html.contains("id=\"diagnose-access-key\""));
-    assert!(cred_html.contains("readOnly=true"));
+    // Consulta só de leitura é o esperado: só a exceção vira aviso.
+    assert!(!cred_html.contains("readOnly"));
+    assert!(!cred_html.contains("a consulta não foi só de leitura"));
     assert!(!cred_html.contains("<script>alert(1)</script>"));
     assert!(cred_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
     assert!(!cred_html.contains("<b>sanitizado</b>"));
@@ -672,5 +670,5 @@ fn trusted_device_conflito_recarregar_tarefas_e_diagnostico_renderizam_com_segur
 
     app.collector_diagnose_failed(&ApiError::NotFound("Rota não encontrada".to_string()));
     let unavailable_html = render_app(&app);
-    assert!(unavailable_html.contains("Rota ainda não habilitada neste servidor"));
+    assert!(unavailable_html.contains("não está disponível neste servidor"));
 }

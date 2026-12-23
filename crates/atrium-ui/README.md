@@ -1,6 +1,6 @@
 # atrium-ui — interface Rust/WASM do ATRIUM (escopo Basic)
 
-Interface do ATRIUM em Rust para `wasm32-unknown-unknown`, sem Node e sem JavaScript próprio no produto. O escopo **Basic** cobre as oito telas: Dashboard, Processos, Publicações, Tarefas (Lista e Kanban), Agenda, Contatos, Cálculos e Integrações/Fontes. A etapa **UI real** acrescenta a tela de **Acesso** (sessão, MFA, step-up e troca de senha, com as abas administrativas internas **Administração** — usuários, convites, papéis e titularidade — e **Backups** — snapshots e restauração com confirmação dupla, preservando as 10 variantes públicas de `Screen`), a tela administrativa de **Credenciais judiciais** (com leitura/colagem local de imagem QR via `BarcodeDetector`) e a importação CNIS (XLSX/PDF/CSV/texto) + execução de cálculos no servidor na aba **Cálculos**, alimentando as telas com as coleções reais de `GET /api/state` quando há sessão e mantendo a demonstração sintética identificada como fallback quando não há backend, sessão ou estado.
+Interface do ATRIUM em Rust para `wasm32-unknown-unknown`, sem Node e sem JavaScript próprio no produto. O escopo **Basic** cobre as oito telas: Visão geral, Processos, Publicações, Tarefas (Lista e Kanban), Agenda, Contatos, Cálculos e Integrações/Fontes. A etapa **UI real** acrescenta a tela de **Acesso** (sessão, MFA, step-up e troca de senha, com as abas administrativas internas **Administração** — usuários, convites, papéis e titularidade — e **Backups** — snapshots e restauração com confirmação, preservando as 10 variantes públicas de `Screen`), a tela administrativa de **Credenciais judiciais** (com leitura/colagem local de imagem QR em Rust puro, com `rqrr`) e a importação CNIS (XLSX/PDF/CSV/texto) + execução de cálculos no servidor na aba **Cálculos**, alimentando as telas com as coleções reais de `GET /api/state` quando há sessão e mantendo a demonstração sintética identificada como fallback quando não há backend, sessão ou estado.
 
 ## Stack escolhida
 
@@ -30,14 +30,14 @@ Interface do ATRIUM em Rust para `wasm32-unknown-unknown`, sem Node e sem JavaSc
 ### Dados e autoridade
 
 - Sem backend, as telas mostram **dados sintéticos de demonstração** (`Advogada Teste`, `Cliente Teste`, `teste@example.test`, `OAB/RS 000000`, sufixo `.test`), sempre rotulados `Modo demonstração`.
-- Com sessão autenticada e `GET /api/state` disponível, as telas exibem as coleções reais (`processes`, `intimations`/`publications`, `tasks`, `agenda`, `contacts`, `calculations`, `sources`) convertidas em view models. O badge do topo passa a `Backend (API)`.
+- Com sessão autenticada e `GET /api/state` disponível, as telas exibem as coleções reais (`processes`, `intimations`/`publications`, `tasks`, `agenda`, `contacts`, `calculations`, `sources`) convertidas em view models. O aviso de demonstração desaparece.
 - O parser aceita o envelope `{ revision, state }` e o estado direto, campos ausentes, nomes legados (`processNumber`, `publications`, `type`, `summary`, `role`…) e itens malformados (omitidos sem derrubar a coleção). Nenhum caminho de produção usa `unwrap`/`expect` para dados do backend.
 - O **backend é a autoridade** de ACL, escopo particular, segredo de justiça, prazo e revisão. O cliente não duplica essas regras: com dados reais, exibe o que o backend devolveu (a UI não replica a projeção por usuário/papel) e mascara nomes sob segredo declarado na apresentação. Busca e filtros são apenas de apresentação sobre o que o backend devolveu.
   - **Lacuna do servidor de referência:** o `atrium-server` deste repositório ainda devolve o estado bruto em `GET /api/state` (sem projeção por principal, escopo `private` ou `captureSuppressed`). A UI não inventa essa filtragem no cliente; a projeção por sessão/papel/equipe deve ser implementada no servidor (`atrium-storage`/`atrium-core`/`atrium-security`) antes de uso com dados reais de terceiros.
 - Em falha de rede, 401, 403, 404, 409, 429, estado ausente ou `stateStatus` de recuperação/versão incompatível, a mensagem é durável e a demonstração sintética volta **identificada**; nunca há sucesso fictício. Instalação nova (`NEW_INSTALL`) mostra telas vazias honestas, sem inventar registros.
 - O tema (`atrium_theme`) e a densidade Basic são preferências locais de apresentação; não disparam `Store`, request ou gravação. Sessão, CSRF, senha e segredos nunca vão para `localStorage`.
 - Leitura (`Lida`/`Não lida`) é distinta de tratamento (`Não tratada`/`Em revisão`/`Tratada`/`Descartada`) e de ciência judicial; nenhum prazo é inferido de texto (só datas declaradas).
-- Ações de leitura/tratamento de publicação e status/criação rápida de tarefa persistem via `POST /api/state` quando há backend conectado (`Content-Type: application/json`, `X-CSRF-Token`, cabeçalho `If-Match` com o `ETag`/revisão atual e `expectedRevision` no JSON, preservando os campos brutos do estado recebido em `GET /api/state`). No modo demonstração, as mesmas ações operam apenas em memória local, sem requisições. Em `200`, `revision`/`etag` são atualizados; em `409 REVISION_CONFLICT`, a alteração otimista é revertida e o banner exibe o botão **Recarregar estado atual** sem sobrescrever silenciosamente; em `422 FUTURE_SCHEMA`, `423 RECOVERY_REQUIRED`, `401`, `403`, `429` ou `5xx`, o estado otimista é revertido e o erro permanece visível em pt-BR (em `401`, a sessão local é encerrada).
+- Ações de leitura/tratamento de publicação e status/criação rápida de tarefa persistem via `POST /api/state` quando há backend conectado (`Content-Type: application/json`, `X-CSRF-Token`, cabeçalho `If-Match` com o `ETag`/revisão atual e `expectedRevision` no JSON, preservando os campos brutos do estado recebido em `GET /api/state`). No modo demonstração, as mesmas ações operam apenas em memória local, sem requisições. Em `200`, `revision`/`etag` são atualizados; em `409 REVISION_CONFLICT`, a alteração otimista é revertida e o aviso exibe um botão para recarregar os dados sem sobrescrever silenciosamente; em `422 FUTURE_SCHEMA`, `423 RECOVERY_REQUIRED`, `401`, `403`, `429` ou `5xx`, o estado otimista é revertido e o erro permanece visível em pt-BR (em `401`, a sessão local é encerrada).
 
 ## Contrato de autenticação
 
@@ -76,7 +76,7 @@ Rotas ainda opcionais no `atrium-server` atual: a UI trata `404` como indisponib
 | `POST /api/admin/ownership/transfer` | `{targetUserId}` + `X-CSRF-Token` + `X-Step-Up-Token` (`office:ownership`) | `{ok, previousOwnerId, newOwnerId}` (exige confirmação explícita na tela; encerra a sessão local porque o servidor revoga a sessão do titular anterior) |
 | `GET /api/system/backups` | sessão admin | `{backups: [{name, sizeBytes, createdAt}]}` |
 | `POST /api/system/backups` | `{}` + `X-CSRF-Token` | `201 {ok, backup}` |
-| `POST /api/system/backups/restore` | `{name}` + `X-CSRF-Token` + `X-Step-Up-Token` (`backup:restore`) | `{ok, restoredFrom, revision}` (exige confirmação dupla: seleção + checkbox) |
+| `POST /api/system/backups/restore` | `{name}` + `X-CSRF-Token` + `X-Step-Up-Token` (`backup:restore`) | `{ok, restoredFrom, revision}` (exige confirmação: seleção + checkbox) |
 | `POST /api/calculations/cnis/import` | `{format: "xlsx"|"pdf"|"csv"|"text", contentBase64?, text?}` + `X-CSRF-Token` | `{ok, source, links, warnings}` (teto de 10 MiB validado em bytes e base64 antes do envio; `Debug` redige `links`; saída escapada contra XSS; limpa nome do arquivo selecionado em falha/envio) |
 | `POST /api/calculations/run` | `{kind, payload}` + `X-CSRF-Token` | `{ok, kind, result}` (saída escapada em `<pre>`) |
 
@@ -93,7 +93,7 @@ Novas seções entram como abas internas (`ProcessesTab`, `PublicationsTab`, `In
 | `GET /api/communications?limit=50` | sessão | `{ok, communications|items: [{id, processCnj|processNumber?, court|organ?, kind?, summary, recipient?, publishedAt|ingestedAt|updatedAt?, status|treatmentStatus?}]}` (`Debug` redige CNJ, resumo e destinatário) |
 | `GET /api/documents?limit=50` | sessão | `{ok, documents|items: [{id, name, mimeType, sizeBytes, processId?, sha256?, encrypted?, createdAt}]}` (`Debug` redige nome, vínculo e digest) |
 | `POST /api/documents` | `{name, mimeType, contentBase64, processId?}` + `X-CSRF-Token` | `{ok, document}` (limite de 5 MiB validado sem cópia duplicada; base64 apenas em memória em `PENDING_DOCUMENT`, com botão **Limpar arquivo** e zeroização em `http_request_full`/`Drop`/logout/`401`) |
-| `DELETE /api/documents/{id}` | `X-CSRF-Token` | `{ok, deleted}` (confirmação dupla; falha não apaga eventual upload pendente) |
+| `DELETE /api/documents/{id}` | `X-CSRF-Token` | `{ok, deleted}` (confirmação; falha não apaga eventual upload pendente) |
 | `GET /api/workspaces` | sessão | `{ok, activeWorkspaceId?, workspaces|items: [{id|workspaceId, displayName|name, slug?, active?, isDefault?, role?}]}` (exibido no chip do topo e no cartão de sessão; carregado apenas com sessão ativa) |
 
 Observação de expiração de sessão: respostas `401` com `code: "NOT_AUTHENTICATED"` ou `"UNAUTHENTICATED"` (ou qualquer `401` em rotas que não aceitam credenciais) encerram a sessão local e limpam buffers em memória (`PENDING_PFX`, `PENDING_CNIS_FILE`, `PENDING_QR_TOTP`, `PENDING_DOCUMENT`); `401` de credencial/TOTP inválido (`INVALID_CREDENTIALS`, `INVALID_MFA_CODE`, `MFA_REQUIRED`) mantém a sessão ativa.
@@ -101,9 +101,9 @@ Observação de expiração de sessão: respostas `401` com `code: "NOT_AUTHENTI
 ### Leitura local de imagem QR para TOTP (Credenciais judiciais)
 
 - Permite selecionar ou colar (`Ctrl+V`) uma imagem PNG/JPEG/WebP (limite de 5 MiB) no campo de QR da tela de credenciais.
-- Usa exclusivamente `BarcodeDetector` e `createImageBitmap` nativos do navegador via `js_sys::Reflect`, sem script inline e sem dependências externas (100% compatível com CSP `script-src 'self' 'wasm-unsafe-eval'`).
+- Decodifica a imagem em Rust puro (`rqrr`) dentro do WASM, sem `BarcodeDetector`, script inline ou envio da imagem ao servidor (compatível com a CSP `script-src 'self' 'wasm-unsafe-eval'`).
 - Payloads `otpauth://totp/...`, `otpauth://hotp/...` ou segredos base32 válidos são guardados apenas em memória (`PENDING_QR_TOTP`) até o envio/limpeza/logout — nunca em `localStorage`, `sessionStorage`, console ou DOM persistente.
-- Quando o navegador não suporta `BarcodeDetector` ou a imagem não contém QR legível, a UI exibe aviso honesto em pt-BR orientando colar a URI `otpauth://` ou o segredo base32 manualmente.
+- Quando a imagem não contém QR legível, a tela avisa e a pessoa pode colar o endereço `otpauth://` ou a chave.
 
 ### Setup em duas etapas (primeiro acesso)
 
@@ -145,10 +145,10 @@ O `atrium-server` atual **ainda não expõe** rotas de cofre judicial nem de dia
 
 ## Telas e estados
 
-- **Dashboard**: métricas (não tratadas, não lidas, tarefas abertas, próximo compromisso — ordenado por data/hora declarada e independente do filtro de busca da Agenda) e fila “Precisa de atenção”.
+- **Visão geral**: fila "Precisa de atenção" no topo (abre a tarefa ou a publicação) e métricas de publicações não tratadas, tarefas abertas e próximo compromisso.
 - **Processos**: busca (cliente exibido/mascarado, órgão, área, movimento, número/CNJ com ou sem máscara), tabela com scroll local e alvo de toque ≥ 44px no mobile, detalhe com movimentos declarados e máscara de segredo.
 - **Publicações**: busca, filtros por tratamento/leitura, lista e detalhe com ações de leitura e tratamento (persistidas via `POST /api/state` com `If-Match`/ETag quando conectado; locais no modo demonstração), selos de particular/segredo e prazo declarado (nunca inferido).
-- **Tarefas**: formulário de nova tarefa rápida, busca, alternância Lista/Kanban, atalho Concluir/Reabrir e mudança de situação por select (lista) ou botões (Kanban — alternativa acessível ao arraste), persistidos via `POST /api/state` com `If-Match`/ETag quando conectado.
+- **Tarefas**: formulário de nova tarefa rápida, busca, alternância Lista/Kanban, atalho Concluir/Reabrir e mudança de situação por select (lista) nos dois modos, persistidos via `POST /api/state` com `If-Match`/ETag quando conectado.
 - **Agenda**: busca e lista de compromissos com data declarada em pt-BR.
 - **Contatos**: busca, filtro por papel com contagens e cartões com e-mail/telefone.
 - **Cálculos**: lista somente leitura dos cálculos salvos vindos do backend e formulário declaratório em centavos (sem ponto flutuante), com validação e memória de cálculo.

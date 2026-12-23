@@ -300,7 +300,6 @@ fn qr_inspect_multi_conta_pre_selecao_redacao_e_xss() {
 
     let html = render_app(&app);
     assert!(html.contains("id=\"credential-qr-inspect\""));
-    assert!(html.contains("Compatível"));
     assert!(html.contains("Incompatível"));
     assert!(!html.contains("<script>x</script>"));
     assert!(!html.contains("<img src=x onerror=alert(9)>"));
@@ -402,9 +401,9 @@ fn trilha_auditoria_encoding_redacao_badges_erros_e_xss() {
     assert_eq!(parsed.total, 3);
     assert!(parsed.truncated);
     assert_eq!(parsed.entries.len(), 3);
-    assert_eq!(parsed.entries[0].outcome_badge_class(), "is-ok");
-    assert_eq!(parsed.entries[1].outcome_badge_class(), "is-danger");
-    assert_eq!(parsed.entries[2].outcome_badge_class(), "is-warn");
+    assert!(!parsed.entries[0].is_failure());
+    assert!(parsed.entries[1].is_failure());
+    assert!(parsed.entries[2].is_failure());
 
     let entry_dbg = format!("{:?}", parsed.entries[0]);
     assert!(!entry_dbg.contains("cred-secret-id-1"));
@@ -416,11 +415,12 @@ fn trilha_auditoria_encoding_redacao_badges_erros_e_xss() {
     app.open_credentials_tab(CredentialsTab::Audit);
     app.credential_audit_loaded(parsed);
     let html = render_app(&app);
-    assert!(html.contains("Trilha de Auditoria do Cofre"));
-    assert!(html.contains("badge is-ok"));
+    assert!(html.contains(">Histórico</h2>"));
+    // Só falhas recebem selo.
+    assert!(!html.contains("badge is-ok"));
     assert!(html.contains("badge is-danger"));
-    assert!(html.contains("badge is-warn"));
-    assert!(html.contains("exibição truncada"));
+    assert!(html.contains("Concluído em parte"));
+    assert!(html.contains("Só os eventos mais recentes são exibidos."));
     assert!(!html.contains("<script>bad</script>"));
     assert!(!html.contains("<script>alert(1)</script>"));
     assert!(!html.contains("<img src=x onerror=alert(2)>"));
@@ -430,10 +430,10 @@ fn trilha_auditoria_encoding_redacao_badges_erros_e_xss() {
     app.credential_audit_failed(&ApiError::Forbidden { detail: None });
     assert!(matches!(
         &app.credential_audit,
-        CredentialAuditState::Forbidden(msg) if msg.contains("Acesso restrito a administradores do escritório.")
+        CredentialAuditState::Forbidden(msg) if msg.contains("Acesso restrito a administradores.")
     ));
     let html_403 = render_app(&app);
-    assert!(html_403.contains("Acesso restrito a administradores do escritório."));
+    assert!(html_403.contains("Acesso restrito a administradores."));
 
     app.credential_audit_failed(&ApiError::NotFound("no route".to_string()));
     assert!(matches!(
@@ -459,11 +459,7 @@ fn deep_link_round_trip_todas_as_10_telas_e_fail_closed() {
             }
             assert_eq!(
                 parse_deep_link("?screen=acesso"),
-                Some(DeepLink {
-                    screen: Screen::Acesso,
-                    account_tab: None,
-                    credentials_tab: None,
-                })
+                Some(DeepLink::new(Screen::Acesso))
             );
         } else {
             let query = format_deep_link_query(screen, AccountTab::Account);
@@ -499,6 +495,7 @@ fn deep_link_round_trip_todas_as_10_telas_e_fail_closed() {
         screen: Screen::Acesso,
         account_tab: Some(AccountTab::Backups),
         credentials_tab: None,
+        ..DeepLink::new(Screen::Acesso)
     }));
     let link = app.take_pending_deep_link().expect("pending");
     app.apply_deep_link(link);
@@ -536,6 +533,7 @@ fn logout_limpa_memorial_qr_auditoria_e_deep_link() {
         screen: Screen::Credenciais,
         account_tab: None,
         credentials_tab: Some(CredentialsTab::Audit),
+        ..DeepLink::new(Screen::Credenciais)
     }));
 
     app.auth_signed_out(Some("logout".to_string()));
@@ -747,9 +745,9 @@ fn regressao_rev_i2_i3_s3_contrato_memorial_audit_e_hint() {
         }"#,
     )
     .expect("audit real");
-    assert_eq!(audit.entries[0].outcome_badge_class(), "is-ok");
+    assert!(!audit.entries[0].is_failure());
     assert_eq!(audit.entries[0].detail, "TJRS 1º grau");
-    assert_eq!(audit.entries[1].outcome_badge_class(), "is-danger");
+    assert!(audit.entries[1].is_failure());
     assert_eq!(audit.entries[1].detail, "TJRS 1º grau");
 }
 

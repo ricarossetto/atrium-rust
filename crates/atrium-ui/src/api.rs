@@ -50,9 +50,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::model::{
-    date_only, first_non_empty, time_from_iso, truncate_chars, AgendaEvent, Contact, ContactRole,
-    DemoData, IntegrationSource, Priority, Process, Publication, SavedCalculation, Task,
-    TaskStatus, Treatment, SUMMARY_MAX_CHARS,
+    date_only, first_non_empty, format_date_br, time_from_iso, truncate_chars, AgendaEvent,
+    Contact, ContactRole, DemoData, IntegrationSource, Priority, Process, Publication,
+    SavedCalculation, Task, TaskStatus, Treatment, SUMMARY_MAX_CHARS,
 };
 
 /// Caminho do estado da aplicação.
@@ -249,22 +249,19 @@ impl HealthResponse {
         self.ok && self.store_ready() != Some(false) && self.integrity_ok() != Some(false)
     }
 
-    /// Detalhe legível quando `/api/health` não está operacional (nunca sucesso).
+    /// Diagnóstico para registro técnico quando `/api/health` não está operacional
+    /// (nunca sucesso). A tela mostra [`HEALTH_PROBLEM`], não este texto.
     /// `ok=false`, `storeStatus` desconhecido/recuperação/versão incompatível e
     /// `storeIntegrity` diferente de `ok` continuam sendo falha explícita.
     pub fn degradation_detail(&self) -> Option<String> {
         if !self.ok {
-            return Some(
-                "O backend respondeu /api/health com ok=false (saúde degradada).".to_string(),
-            );
+            return Some("Servidor sem condições de uso (ok=false).".to_string());
         }
         if self.store_ready() == Some(false) || self.integrity_ok() == Some(false) {
             let status = self.store_status.as_deref().unwrap_or("não informado");
             let integrity = self.store_integrity.as_deref().unwrap_or("não informada");
             return Some(format!(
-                "O backend respondeu /api/health com saúde degradada (storeStatus={status}, \
-                 storeIntegrity={integrity}). A interface não presume estado operacional \
-                 saudável nem grava dados."
+                "Servidor sem condições de uso (storeStatus={status}, storeIntegrity={integrity})."
             ));
         }
         None
@@ -307,7 +304,7 @@ impl AuthUser {
         first_non_empty([
             self.display_name.as_str(),
             self.username.as_str(),
-            "Sessão autenticada",
+            "Sua conta",
         ])
     }
 
@@ -363,7 +360,7 @@ impl AuthUser {
             "finance" => "Financeiro",
             "operations" => "Operações",
             "collaborator" => "Colaborador(a)",
-            "secretary" => "Secretaria (legado)",
+            "secretary" => "Secretaria",
             _ => "",
         };
         if label.is_empty() {
@@ -529,16 +526,13 @@ pub fn parse_revoke_trusted_device(body: &str) -> Result<RevokeTrustedDeviceResp
             message: None,
         });
     }
-    let parsed: RevokeTrustedDeviceResponse = serde_json::from_str(body).map_err(|err| {
-        ApiError::Unavailable(format!(
-            "Resposta de revogação de dispositivo confiável ilegível: {err}"
-        ))
-    })?;
+    let parsed: RevokeTrustedDeviceResponse =
+        serde_json::from_str(body).map_err(|_| unexpected_response())?;
     if !parsed.ok {
         let message = parsed
             .message
             .clone()
-            .unwrap_or_else(|| "O servidor não confirmou a revogação do dispositivo.".to_string());
+            .unwrap_or_else(|| "Não foi possível revogar o dispositivo.".to_string());
         return Err(ApiError::Server(200, message));
     }
     Ok(parsed)
@@ -569,11 +563,7 @@ pub fn parse_trusted_devices(body: &str) -> Result<Vec<TrustedDeviceItem>, ApiEr
     }
     serde_json::from_str::<Response>(body)
         .map(|parsed| parsed.devices)
-        .map_err(|err| {
-            ApiError::Unavailable(format!(
-                "Lista de dispositivos confiáveis em formato inesperado: {err}"
-            ))
-        })
+        .map_err(|_| unexpected_response())
 }
 
 /// Caminho de `DELETE /api/auth/trusted-devices/{id}`.
@@ -749,14 +739,10 @@ impl SetupChallenge {
             .is_some_and(|expires_at_ms| now_ms >= expires_at_ms)
     }
 
-    /// Rótulo seguro de validade (UTC), quando o servidor informou `expiresAt`.
+    /// Validade em hora local, quando o servidor informou `expiresAt`.
     pub fn expires_label(&self) -> Option<String> {
-        self.expires_at_ms.map(|ms| {
-            format!(
-                "Validade do desafio: {} (UTC).",
-                format_timestamp_ms_utc(ms)
-            )
-        })
+        self.expires_at_ms
+            .map(|ms| format!("Válido até {}.", format_datetime_local(ms)))
     }
 }
 
@@ -843,6 +829,90 @@ pub fn format_timestamp_ms_utc(ms: u64) -> String {
     let month = mp + if mp < 10 { 3 } else { -9 };
     let year = year + i64::from(month <= 2);
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Minutos a subtrair do UTC para obter a hora local. No host (testes) é UTC.
+fn local_offset_minutes(ms: u64) -> i64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(ms as f64));
+        let offset = date.get_timezone_offset();
+        if offset.is_finite() {
+            return offset as i64;
+        }
+        0
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = ms;
+        0
+    }
+}
+
+/// Data e hora locais (`DD/MM/AAAA HH:MM`); vazio quando o carimbo é zero.
+pub fn format_datetime_local(ms: u64) -> String {
+    if ms == 0 {
+        return String::new();
+    }
+    let offset_ms = local_offset_minutes(ms).saturating_mul(60_000);
+    let local = ms.saturating_add_signed(offset_ms.saturating_neg());
+    let iso = format_timestamp_ms_utc(local);
+    format!("{} {}", format_date_br(&iso), time_from_iso(&iso))
+}
+
+/// Carimbo do servidor em data e hora locais. Só a data continua só a data;
+/// texto que não é data devolve vazio.
+pub fn format_when(raw: &str) -> String {
+    let raw = raw.trim();
+    if date_only(raw).is_empty() {
+        return String::new();
+    }
+    match parse_iso_ms(raw) {
+        Some(ms) => format_datetime_local(ms),
+        None => format!("{} {}", format_date_br(raw), time_from_iso(raw))
+            .trim()
+            .to_string(),
+    }
+}
+
+/// Converte ISO 8601 com fuso (`Z` ou `±HH:MM`) em milissegundos Unix.
+fn parse_iso_ms(raw: &str) -> Option<u64> {
+    let (date, time) = raw.split_once('T')?;
+    let (clock, offset_minutes) = if let Some(clock) = time.strip_suffix(['Z', 'z']) {
+        (clock, 0)
+    } else {
+        let at = time.rfind(['+', '-'])?;
+        let (hours, minutes) = time.get(at + 1..)?.split_once(':')?;
+        let total = hours.parse::<i64>().ok()? * 60 + minutes.parse::<i64>().ok()?;
+        let sign = if time.get(at..=at)? == "-" { -1 } else { 1 };
+        (time.get(..at)?, sign * total)
+    };
+    let mut date_parts = date.split('-').map(|part| part.parse::<i64>().ok());
+    let (year, month, day) = (
+        date_parts.next()??,
+        date_parts.next()??,
+        date_parts.next()??,
+    );
+    let mut clock_parts = clock.split(':');
+    let hour = clock_parts.next()?.parse::<i64>().ok()?;
+    let minute = clock_parts.next()?.parse::<i64>().ok()?;
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..24).contains(&hour)
+        || !(0..60).contains(&minute)
+    {
+        return None;
+    }
+    // Dias desde 1970-01-01 no calendário gregoriano (algoritmo de Hinnant).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let minutes = days * 1_440 + hour * 60 + minute - offset_minutes;
+    u64::try_from(minutes * 60_000).ok()
 }
 
 /// Pedido de recuperação de senha.
@@ -983,16 +1053,13 @@ pub struct StateSaveResponse {
 
 /// Interpreta a resposta de `POST /api/state`.
 pub fn parse_state_save_response(body: &str) -> Result<StateSaveResponse, ApiError> {
-    let parsed: StateSaveResponse = serde_json::from_str(body).map_err(|err| {
-        ApiError::Unavailable(format!(
-            "Resposta de gravação de estado (/api/state) ilegível: {err}"
-        ))
-    })?;
+    let parsed: StateSaveResponse =
+        serde_json::from_str(body).map_err(|_| unexpected_response())?;
     if !parsed.ok {
         let message = parsed
             .message
             .clone()
-            .unwrap_or_else(|| "O backend não confirmou a gravação do estado.".to_string());
+            .unwrap_or_else(|| "Não foi possível salvar.".to_string());
         return Err(ApiError::Server(200, message));
     }
     Ok(parsed)
@@ -1040,19 +1107,12 @@ pub fn map_state_mutation_error(status: u16, body: &str, retry_after: Option<&st
             ApiError::Conflict(text)
         }
         422 if code.as_deref() == Some("FUTURE_SCHEMA") => {
-            ApiError::Validation(if detail.is_empty() {
-                "Schema futuro incompatível (FUTURE_SCHEMA). Atualize o ATRIUM antes de salvar."
-                    .to_string()
-            } else {
-                format!("FUTURE_SCHEMA: {detail}")
-            })
+            ApiError::Validation("Atualize o ATRIUM para salvar.".to_string())
         }
         423 => ApiError::Locked(if detail.is_empty() {
-            "RECOVERY_REQUIRED: o sistema está em modo de recuperação e bloqueou gravações para \
-             evitar perda de dados."
-                .to_string()
+            "Os dados do servidor estão em recuperação. Fale com o administrador.".to_string()
         } else {
-            format!("RECOVERY_REQUIRED: {detail}")
+            detail
         }),
         _ => base,
     }
@@ -1253,6 +1313,20 @@ impl ApiInfo {
     }
 }
 
+/// Corpo que o cliente não reconhece.
+const UNEXPECTED_RESPONSE: &str = "O servidor enviou uma resposta inesperada. Tente novamente.";
+
+/// Falha de rede ou servidor fora do ar.
+pub const CONNECTION_FAILED: &str = "Sem conexão com o servidor. Nada foi salvo. Tente novamente.";
+
+/// Servidor no ar, mas sem condições de abrir os dados.
+pub const HEALTH_PROBLEM: &str =
+    "Os dados do servidor apresentaram um problema. Fale com o administrador.";
+
+fn unexpected_response() -> ApiError {
+    ApiError::Unavailable(UNEXPECTED_RESPONSE.to_string())
+}
+
 /// Erro tipado do cliente HTTP.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApiError {
@@ -1289,53 +1363,55 @@ fn optional_detail(detail: String) -> Option<String> {
 }
 
 impl ApiError {
-    /// Mensagem durável em português, sem prometer sucesso.
+    /// Mensagem da tela: o que aconteceu e o que fazer, sem rota nem campo interno.
     pub fn message(&self) -> String {
+        let with_code = |detail: &str, code: u16| {
+            let detail = detail.trim();
+            format!("{} ({code}).", detail.trim_end_matches('.'))
+        };
         match self {
-            ApiError::Unavailable(detail) => {
-                format!("Não foi possível alcançar o backend. {detail} Nenhum dado foi salvo.")
+            ApiError::Unavailable(detail) if detail == UNEXPECTED_RESPONSE => detail.clone(),
+            ApiError::Unavailable(_) => CONNECTION_FAILED.to_string(),
+            ApiError::Unauthorized { detail } => with_code(
+                detail
+                    .as_deref()
+                    .unwrap_or("Entre novamente para continuar"),
+                401,
+            ),
+            ApiError::Forbidden { detail } => with_code(
+                detail
+                    .as_deref()
+                    .unwrap_or("Você não tem permissão para esta ação"),
+                403,
+            ),
+            ApiError::NotFound(detail) if !detail.trim().is_empty() => with_code(detail, 404),
+            ApiError::NotFound(_) => "Não encontrado (404).".to_string(),
+            ApiError::Conflict(detail) if !detail.trim().is_empty() => {
+                format!("Não foi possível salvar (409). {}", detail.trim())
             }
-            ApiError::Unauthorized { detail } => match detail {
-                Some(detail) => format!("Sessão não autenticada (401). {detail}"),
-                None => "Sessão não autenticada (401). Faça login no backend para continuar."
-                    .to_string(),
-            },
-            ApiError::Forbidden { detail } => match detail {
-                Some(detail) => format!("Permissão negada (403). {detail}"),
-                None => "Permissão negada (403). Esta ação exige um papel que você não possui."
-                    .to_string(),
-            },
-            ApiError::NotFound(detail) => format!(
-                "Recurso não encontrado (404). {} Nada foi presumido como disponível.",
-                detail.trim()
-            ),
-            ApiError::Conflict(detail) => format!(
-                "Conflito de revisão (409). {detail} Nada foi sobrescrito; recarregue os \
-                 dados antes de continuar."
-            ),
-            ApiError::Throttled {
-                retry_after,
-                detail,
-            } => {
+            ApiError::Conflict(_) => {
+                "Outra pessoa salvou antes de você (409). Recarregue os dados.".to_string()
+            }
+            ApiError::Throttled { retry_after, .. } => {
                 let wait = retry_after
                     .as_deref()
-                    .map(|value| format!(" Tente novamente em {value} segundo(s)."))
+                    .map(|value| format!(" Tente novamente em {value} s."))
                     .unwrap_or_default();
-                format!(
-                    "Muitas tentativas (429).{wait} {} Nada foi confirmado.",
-                    detail.trim()
-                )
+                format!("Muitas tentativas (429).{wait}")
             }
-            ApiError::Validation(detail) => format!(
-                "O backend recusou os dados enviados. {} Nada foi confirmado.",
-                detail.trim()
-            ),
-            ApiError::Locked(detail) => format!(
-                "Gravação bloqueada (423). {} Nenhum dado foi sobrescrito.",
-                detail.trim()
-            ),
-            ApiError::Server(status, detail) => {
-                format!("O backend respondeu {status}. {detail} A operação não foi confirmada.")
+            ApiError::Validation(detail) if !detail.trim().is_empty() => detail.trim().to_string(),
+            ApiError::Validation(_) => "Confira os dados informados.".to_string(),
+            ApiError::Locked(detail) => format!("Gravação bloqueada (423). {}", detail.trim())
+                .trim_end()
+                .to_string(),
+            // 2xx com recusa explícita: o texto já vem pronto para a tela.
+            ApiError::Server(status, detail)
+                if (200..300).contains(status) && !detail.trim().is_empty() =>
+            {
+                detail.trim().to_string()
+            }
+            ApiError::Server(status, _) => {
+                format!("O servidor falhou ({status}). Tente novamente.")
             }
         }
     }
@@ -1387,7 +1463,7 @@ pub fn describe_error_body(body: &str) -> String {
     if trimmed.starts_with('<') {
         return String::new();
     }
-    "O backend respondeu sem detalhe estruturado.".to_string()
+    String::new()
 }
 
 /// Mapeia um status HTTP para erro tipado. `None` significa sucesso (2xx).
@@ -1434,21 +1510,17 @@ pub fn should_use_demo(health: Option<&HealthResponse>) -> bool {
 
 /// Interpreta o corpo de `/api/health`.
 pub fn parse_health(body: &str) -> Result<HealthResponse, ApiError> {
-    serde_json::from_str(body)
-        .map_err(|err| ApiError::Unavailable(format!("Resposta de saúde ilegível: {err}")))
+    serde_json::from_str(body).map_err(|_| unexpected_response())
 }
 
 /// Interpreta o corpo de `/api/auth/status`.
 pub fn parse_auth_status(body: &str) -> Result<AuthStatus, ApiError> {
-    serde_json::from_str(body).map_err(|err| {
-        ApiError::Unavailable(format!("Resposta de sessão (auth/status) ilegível: {err}"))
-    })
+    serde_json::from_str(body).map_err(|_| unexpected_response())
 }
 
 /// Interpreta a resposta de login/setup/logout.
 pub fn parse_auth_session(body: &str) -> Result<AuthSessionResponse, ApiError> {
-    serde_json::from_str(body)
-        .map_err(|err| ApiError::Unavailable(format!("Resposta de autenticação ilegível: {err}")))
+    serde_json::from_str(body).map_err(|_| unexpected_response())
 }
 
 /// Extrai o `code` público estável de um corpo de erro JSON, sem ecoar HTML.
@@ -1494,19 +1566,15 @@ fn timestamp_ms(value: Option<&Value>) -> Option<u64> {
 /// adaptador legado devolve `{authenticated, csrfToken, user, recoveryCodes?}`
 /// já autenticado. Ambos são tratados explicitamente, nunca por acidente.
 pub fn parse_setup_response(body: &str) -> Result<SetupResponse, ApiError> {
-    let value: Value = serde_json::from_str(body).map_err(|err| {
-        ApiError::Unavailable(format!("Resposta de cadastro inicial ilegível: {err}"))
-    })?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
     let Some(object) = value.as_object() else {
-        return Err(ApiError::Unavailable(
-            "Resposta de cadastro inicial não é um objeto JSON.".to_string(),
-        ));
+        return Err(unexpected_response());
     };
     if object.get("ok").and_then(Value::as_bool) == Some(false) {
         let message = object
             .get("message")
             .and_then(Value::as_str)
-            .unwrap_or("O backend não confirmou a configuração inicial.");
+            .unwrap_or("Não foi possível criar o primeiro acesso.");
         return Err(ApiError::Server(200, message.to_string()));
     }
     let challenge_keys = [
@@ -1520,12 +1588,8 @@ pub fn parse_setup_response(body: &str) -> Result<SetupResponse, ApiError> {
         "expires_at",
     ];
     if challenge_keys.iter().any(|key| object.contains_key(*key)) {
-        let setup_token =
-            first_json_string(object, &["setupToken", "setup_token"]).ok_or_else(|| {
-                ApiError::Unavailable(
-                    "Desafio de configuração sem setupToken utilizável.".to_string(),
-                )
-            })?;
+        let setup_token = first_json_string(object, &["setupToken", "setup_token"])
+            .ok_or_else(unexpected_response)?;
         let manual_secret =
             first_json_string(object, &["manualSecret", "manual_secret"]).unwrap_or_default();
         let otpauth_url =
@@ -1545,11 +1609,8 @@ pub fn parse_setup_response(body: &str) -> Result<SetupResponse, ApiError> {
             demo_preview: false,
         }));
     }
-    let session: AuthSessionResponse = serde_json::from_value(value).map_err(|err| {
-        ApiError::Unavailable(format!(
-            "Resposta de cadastro inicial em formato inválido: {err}"
-        ))
-    })?;
+    let session: AuthSessionResponse =
+        serde_json::from_value(value).map_err(|_| unexpected_response())?;
     Ok(SetupResponse::Session(session))
 }
 
@@ -2485,13 +2546,9 @@ fn json_count(collection: &str, value: &Value) -> Option<usize> {
 /// Rejeita JSON que não tenha nenhuma coleção reconhecível, para nunca
 /// apresentar um corpo estranho como estado válido.
 pub fn parse_state(body: &str) -> Result<LoadedState, ApiError> {
-    let mut value: Value = serde_json::from_str(body).map_err(|err| {
-        ApiError::Unavailable(format!("Resposta de estado (/api/state) ilegível: {err}"))
-    })?;
+    let mut value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
     if !value.is_object() {
-        return Err(ApiError::Unavailable(
-            "Resposta de estado não é um objeto JSON.".to_string(),
-        ));
+        return Err(unexpected_response());
     }
     let state_status = value
         .get("stateStatus")
@@ -2539,9 +2596,7 @@ pub fn parse_state(body: &str) -> Result<LoadedState, ApiError> {
             return Ok(LoadedState {
                 summary: StateSummary {
                     state_status: Some("NEW_INSTALL".to_string()),
-                    message: Some(message.unwrap_or_else(|| {
-                        "Instalação nova: ainda não há estado persistido no workspace.".to_string()
-                    })),
+                    message: Some(message.unwrap_or_else(|| "Instalação nova.".to_string())),
                     revision: None,
                     schema_version,
                     ..StateSummary::default()
@@ -2557,7 +2612,7 @@ pub fn parse_state(body: &str) -> Result<LoadedState, ApiError> {
             let default_message = if status == "FUTURE_SCHEMA_ERROR" {
                 "Versão de dados incompatível com esta versão do ATRIUM."
             } else {
-                "O ATRIUM encontrou um problema ao abrir os dados existentes. Nenhum dado foi sobrescrito."
+                "Os dados do servidor apresentaram um problema. Fale com o administrador."
             };
             return Ok(LoadedState {
                 summary: StateSummary {
@@ -2574,10 +2629,8 @@ pub fn parse_state(body: &str) -> Result<LoadedState, ApiError> {
             });
         }
         Some("READY") | None => {}
-        Some(other) => {
-            return Err(ApiError::Unavailable(format!(
-                "Resposta de estado com stateStatus desconhecido: {other}."
-            )));
+        Some(_) => {
+            return Err(unexpected_response());
         }
     }
     // Mesma fonte para contagem e exibição: `intimations` (oficial) quando tem
@@ -2605,10 +2658,7 @@ pub fn parse_state(body: &str) -> Result<LoadedState, ApiError> {
         || calculations.is_some()
         || sources.is_some();
     if !recognized {
-        return Err(ApiError::Unavailable(match state_status.as_deref() {
-            Some("READY") => "Envelope READY sem coleções reconhecíveis do ATRIUM.".to_string(),
-            _ => "Resposta de estado sem coleções reconhecíveis do ATRIUM.".to_string(),
-        }));
+        return Err(unexpected_response());
     }
     let raw_state_val = match value.as_object_mut().and_then(|obj| {
         if obj.get("state").is_some_and(Value::is_object) {
@@ -2620,9 +2670,7 @@ pub fn parse_state(body: &str) -> Result<LoadedState, ApiError> {
         Some(state) => state,
         None => value,
     };
-    let dto = StateDto::deserialize(&raw_state_val).map_err(|err| {
-        ApiError::Unavailable(format!("Estado do ATRIUM em formato inválido: {err}"))
-    })?;
+    let dto = StateDto::deserialize(&raw_state_val).map_err(|_| unexpected_response())?;
     let raw_state = Some(raw_state_val);
     let summary = StateSummary {
         state_status,
@@ -2728,29 +2776,32 @@ impl<'de> Deserialize<'de> for CredentialMetadata {
 impl CredentialMetadata {
     /// Rótulo curto: nome declarado e portal.
     pub fn label_with_portal(&self) -> String {
-        let label = first_non_empty([self.label.as_str(), self.id.as_str()]);
-        let portal = self.portal.trim().to_ascii_uppercase();
-        match (label.is_empty(), portal.is_empty()) {
-            (true, true) => "Credencial judicial".to_string(),
-            (true, false) => format!("Credencial {portal}"),
-            (false, true) => label,
-            (false, false) => format!("{label} · {portal}"),
+        let label = self.display_label();
+        let portal = portal_label(&self.portal);
+        if portal.is_empty() || label.eq_ignore_ascii_case(portal) {
+            label
+        } else {
+            format!("{label} ({portal})")
         }
+    }
+
+    /// Rótulo informado no cadastro, sem expor o identificador interno.
+    pub fn display_label(&self) -> String {
+        first_non_empty([self.label.as_str(), "Credencial judicial"])
     }
 
     /// Fatores presentes, em texto.
     pub fn factors_label(&self) -> String {
         let mut factors: Vec<&str> = Vec::new();
         if self.has_pfx {
-            factors.push("A1");
+            factors.push("Certificado");
         }
         if self.has_totp {
-            factors.push("TOTP");
+            factors.push("autenticador");
         }
-        if factors.is_empty() {
-            "sem fatores declarados".to_string()
-        } else {
-            factors.join(" + ")
+        match factors.as_slice() {
+            ["autenticador"] => "Autenticador".to_string(),
+            _ => factors.join(" e "),
         }
     }
 }
@@ -2959,7 +3010,7 @@ pub fn build_credential_payload_detailed(
         scrub_string(&mut otpauth_uri);
         return Err(CredentialValidationError {
             field: "credential-pfx",
-            message: "O certificado A1 deve estar em base64 (PFX/P12).",
+            message: "O certificado A1 não é válido. Escolha um arquivo .pfx ou .p12.",
         });
     }
     if !pfx.is_empty() && secrets.password.is_empty() {
@@ -2974,7 +3025,7 @@ pub fn build_credential_payload_detailed(
     if pfx.is_empty() && totp_secret.is_empty() && otpauth_uri.is_empty() {
         return Err(CredentialValidationError {
             field: "credential-pfx",
-            message: "Anexe o certificado A1 ou informe o segredo TOTP/URI otpauth.",
+            message: "Anexe o certificado A1 ou informe o código do autenticador.",
         });
     }
     let has_totp_secret = !totp_secret.is_empty();
@@ -2997,7 +3048,7 @@ pub fn build_credential_payload_detailed(
         scrub_string(&mut otpauth_uri);
         return Err(CredentialValidationError {
             field: "credential-holder-name",
-            message: "Nome do titular contém caracteres de controle.",
+            message: "O nome do titular contém caracteres inválidos.",
         });
     }
     let pfx_file_name = draft.pfx_file_name.trim();
@@ -3101,21 +3152,15 @@ impl std::fmt::Debug for SavedCredential {
 /// data URL de imagem raster; a URI só é aceita com esquema `otpauth://`.
 /// Não cria metadados fantasma vazios em caso de erro no campo `credential`.
 pub fn parse_credential_saved(body: &str) -> Result<SavedCredential, ApiError> {
-    let value: Value = serde_json::from_str(body).map_err(|err| {
-        ApiError::Unavailable(format!(
-            "Resposta de cadastro de credencial ilegível: {err}"
-        ))
-    })?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
     let Some(object) = value.as_object() else {
-        return Err(ApiError::Unavailable(
-            "Resposta de cadastro de credencial não é um objeto JSON.".to_string(),
-        ));
+        return Err(unexpected_response());
     };
     if object.get("ok").and_then(Value::as_bool) == Some(false) {
         let message = object
             .get("message")
             .and_then(Value::as_str)
-            .unwrap_or("O backend não confirmou o cadastro da credencial.");
+            .unwrap_or("Não foi possível salvar a credencial.");
         return Err(ApiError::Server(200, message.to_string()));
     }
     let metadata = if let Some(item) = object.get("credential") {
@@ -3192,7 +3237,7 @@ impl TotpVerifyRequest {
         let trimmed = code.trim();
         let digits: String = trimmed.chars().filter(|ch| !ch.is_whitespace()).collect();
         if digits.len() != 6 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err("Informe um código TOTP com 6 dígitos.");
+            return Err("Informe o código do autenticador com 6 dígitos.");
         }
         Ok(Self { code: digits })
     }
@@ -3219,13 +3264,9 @@ pub struct TotpVerifyResponse {
 /// de forma fail-closed: exige campo booleano explícito `valid` ou `matched`
 /// (salvo recusa explícita `ok: false`).
 pub fn parse_totp_verify_response(body: &str) -> Result<TotpVerifyResponse, ApiError> {
-    let value: Value = serde_json::from_str(body).map_err(|err| {
-        ApiError::Unavailable(format!("Resposta de verificação TOTP ilegível: {err}"))
-    })?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
     let Some(object) = value.as_object() else {
-        return Err(ApiError::Unavailable(
-            "Resposta de verificação TOTP não é um objeto JSON.".to_string(),
-        ));
+        return Err(unexpected_response());
     };
     let ok = object.get("ok").and_then(Value::as_bool);
     let message = first_json_string(object, &["message", "detail", "error"]);
@@ -3243,9 +3284,7 @@ pub fn parse_totp_verify_response(body: &str) -> Result<TotpVerifyResponse, ApiE
         .or_else(|| object.get("matched"))
         .and_then(Value::as_bool)
     else {
-        return Err(ApiError::Unavailable(
-            "Resposta de verificação TOTP sem campo booleano valid/matched.".to_string(),
-        ));
+        return Err(unexpected_response());
     };
     Ok(TotpVerifyResponse {
         ok: ok.unwrap_or(true),
@@ -3376,12 +3415,12 @@ pub fn build_diagnose_request(
     }
     let oab_number = opt_trimmed(&draft.oab_number);
     if oab_number.is_some() != oab_uf.is_some() {
-        return Err("Informe número e UF da OAB em conjunto para o diagnóstico.");
+        return Err("Informe o número e a UF da OAB.");
     }
     let totp_code = opt_trimmed(&secrets.totp_code);
     if let Some(code) = &totp_code {
         if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err("Código TOTP do diagnóstico deve ter 6 dígitos.");
+            return Err("O código do autenticador deve ter 6 dígitos.");
         }
     }
     Ok(DiagnoseRequest {
@@ -3396,12 +3435,34 @@ pub fn build_diagnose_request(
     })
 }
 
+/// Nome curto do portal; vazio quando desconhecido.
+pub fn portal_label(portal: &str) -> &'static str {
+    match portal.trim().to_ascii_lowercase().as_str() {
+        "tjrs" => "TJRS",
+        "eproc" => "eproc",
+        "pje" => "PJe",
+        "domicilio" => "Domicílio Judicial",
+        "djen" => "DJEN",
+        "datajud" => "DataJud",
+        _ => "",
+    }
+}
+
 /// Item individual retornado em `diagnostics[]`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DiagnoseEntry {
     pub step: String,
     pub status: String,
     pub message: String,
+}
+
+impl DiagnoseEntry {
+    pub fn is_failure(&self) -> bool {
+        matches!(
+            self.status.trim().to_ascii_lowercase().as_str(),
+            "error" | "erro" | "fail" | "failed" | "falha" | "blocked"
+        )
+    }
 }
 
 /// Resposta sanitizada de `POST /api/judicial/collectors/diagnose`.
@@ -3423,11 +3484,14 @@ fn summarize_credential_value(value: Option<&Value>) -> Option<String> {
         Value::String(text) => opt_trimmed(text),
         Value::Object(map) => {
             let mut parts: Vec<String> = Vec::new();
-            if let Some(label) = first_json_string(map, &["label", "id"]) {
+            if let Some(label) = first_json_string(map, &["label"]) {
                 parts.push(label);
             }
             if let Some(portal) = first_json_string(map, &["portal"]) {
-                parts.push(portal.to_ascii_uppercase());
+                let name = portal_label(&portal);
+                if !name.is_empty() {
+                    parts.push(name.to_string());
+                }
             }
             if let Some(oab_masked) = first_json_string(map, &["oabMasked", "oab_masked"]) {
                 parts.push(oab_masked);
@@ -3446,15 +3510,15 @@ fn summarize_credential_value(value: Option<&Value>) -> Option<String> {
                 .and_then(Value::as_bool);
             let has_totp = map.get("hasTotp").and_then(Value::as_bool);
             if has_pfx == Some(true) {
-                parts.push("A1".to_string());
+                parts.push("certificado A1".to_string());
             }
             if has_totp == Some(true) {
-                parts.push("TOTP".to_string());
+                parts.push("autenticador".to_string());
             }
             if parts.is_empty() {
                 None
             } else {
-                Some(parts.join(" · "))
+                Some(parts.join(", "))
             }
         }
         _ => None,
@@ -3508,12 +3572,9 @@ fn parse_diagnose_entries(value: Option<&Value>) -> Vec<DiagnoseEntry> {
 pub fn parse_collector_diagnose_response(
     body: &str,
 ) -> Result<CollectorDiagnoseResponse, ApiError> {
-    let value: Value = serde_json::from_str(body)
-        .map_err(|err| ApiError::Unavailable(format!("Resposta de diagnóstico ilegível: {err}")))?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
     let Some(object) = value.as_object() else {
-        return Err(ApiError::Unavailable(
-            "Resposta de diagnóstico não é um objeto JSON.".to_string(),
-        ));
+        return Err(unexpected_response());
     };
     let ok = object.get("ok").and_then(Value::as_bool).unwrap_or(false);
     let read_only = object.get("readOnly").and_then(Value::as_bool);
@@ -3544,14 +3605,13 @@ pub fn parse_collector_diagnose_response(
 /// Interpreta a lista de credenciais (array direto ou `{credentials: [...]}`).
 /// Itens malformados são omitidos; nenhum segredo é esperado na resposta.
 pub fn parse_credentials(body: &str) -> Result<Vec<CredentialMetadata>, ApiError> {
-    let value: Value = serde_json::from_str(body)
-        .map_err(|err| ApiError::Unavailable(format!("Resposta de credenciais ilegível: {err}")))?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
     if let Some(object) = value.as_object() {
         if object.get("ok").and_then(Value::as_bool) == Some(false) {
             let message = object
                 .get("message")
                 .and_then(Value::as_str)
-                .unwrap_or("O backend não confirmou a operação de credenciais.");
+                .unwrap_or("Não foi possível alterar as credenciais.");
             return Err(ApiError::Server(200, message.to_string()));
         }
     }
@@ -3559,18 +3619,10 @@ pub fn parse_credentials(body: &str) -> Result<Vec<CredentialMetadata>, ApiError
         Value::Array(items) => items.clone(),
         Value::Object(object) => match object.get("credentials") {
             Some(Value::Array(items)) => items.clone(),
-            Some(_) => {
-                return Err(ApiError::Unavailable(
-                    "Resposta de credenciais com lista inválida.".to_string(),
-                ))
-            }
+            Some(_) => return Err(unexpected_response()),
             None => Vec::new(),
         },
-        _ => {
-            return Err(ApiError::Unavailable(
-                "Resposta de credenciais não é uma lista.".to_string(),
-            ))
-        }
+        _ => return Err(unexpected_response()),
     };
     Ok(items
         .into_iter()
@@ -3628,13 +3680,13 @@ pub fn sanitize_qr_data_url(value: &str) -> Option<String> {
 /// Rótulo em português para um escopo de step-up.
 pub fn step_up_scope_label(scope: &str) -> &'static str {
     match scope.trim() {
-        "vault:write" => "Cofre de credenciais judiciais",
-        "account:mfa" => "Segundo fator da conta",
+        "vault:write" => "Credenciais judiciais",
+        "account:mfa" => "Verificação em duas etapas",
         "account:password" => "Alteração de senha da conta",
         "office:ownership" => "Transferência de titularidade",
-        "backup:restore" => "Restauração de backup cifrado",
+        "backup:restore" => "Restauração de backup",
         "admin:users" => "Gestão de usuários, papéis e convites",
-        "backup:create" => "Criação de backup cifrado",
+        "backup:create" => "Criação de backup",
         _ => "Ação sensível",
     }
 }
@@ -3653,7 +3705,7 @@ pub fn role_display_label(role: &str) -> String {
         "intern" => "Estagiário(a)",
         "finance" => "Financeiro",
         "operations" => "Operações",
-        "secretary" => "Secretaria (legado)",
+        "secretary" => "Secretaria",
         "collaborator" => "Colaborador(a)",
         _ => "",
     };
@@ -3723,13 +3775,8 @@ fn redacted_str(value: &str) -> &'static str {
     }
 }
 
-fn parse_json_object<'a>(
-    value: &'a Value,
-    context: &str,
-) -> Result<&'a serde_json::Map<String, Value>, ApiError> {
-    value
-        .as_object()
-        .ok_or_else(|| ApiError::Unavailable(format!("{context} não é um objeto JSON.")))
+fn parse_json_object(value: &Value) -> Result<&serde_json::Map<String, Value>, ApiError> {
+    value.as_object().ok_or_else(unexpected_response)
 }
 
 fn ensure_ok_flag(object: &serde_json::Map<String, Value>, fallback: &str) -> Result<(), ApiError> {
@@ -3762,12 +3809,8 @@ impl MfaEnrollChallenge {
     }
 
     pub fn expires_label(&self) -> Option<String> {
-        self.expires_at_ms.map(|ms| {
-            format!(
-                "Validade do desafio: {} (UTC).",
-                format_timestamp_ms_utc(ms)
-            )
-        })
+        self.expires_at_ms
+            .map(|ms| format!("Válido até {}.", format_datetime_local(ms)))
     }
 }
 
@@ -3805,17 +3848,14 @@ impl std::fmt::Debug for MfaEnrollChallenge {
 
 /// Interpreta `POST /api/auth/mfa/enroll` sem aceitar `qrDataUrl` não raster.
 pub fn parse_mfa_enroll_response(body: &str) -> Result<MfaEnrollChallenge, ApiError> {
-    let value: Value = serde_json::from_str(body).map_err(|err| {
-        ApiError::Unavailable(format!("Resposta de ativação MFA ilegível: {err}"))
-    })?;
-    let object = parse_json_object(&value, "Resposta de ativação MFA")?;
-    ensure_ok_flag(object, "O backend não iniciou a ativação do MFA.")?;
-    let enroll_token =
-        first_json_string(object, &["enrollToken", "enroll_token"]).ok_or_else(|| {
-            ApiError::Unavailable(
-                "Resposta de ativação MFA sem enrollToken utilizável.".to_string(),
-            )
-        })?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
+    let object = parse_json_object(&value)?;
+    ensure_ok_flag(
+        object,
+        "Não foi possível iniciar a verificação em duas etapas.",
+    )?;
+    let enroll_token = first_json_string(object, &["enrollToken", "enroll_token"])
+        .ok_or_else(unexpected_response)?;
     let manual_secret =
         first_json_string(object, &["manualSecret", "manual_secret"]).unwrap_or_default();
     let otpauth_url = first_json_string(object, &["otpauthUrl", "otpauth_url"])
@@ -3848,11 +3888,11 @@ impl MfaVerifyRequest {
     pub fn new(enroll_token: &str, code: &str) -> Result<Self, &'static str> {
         let token = enroll_token.trim();
         if token.is_empty() {
-            return Err("Desafio de ativação MFA ausente; inicie novamente.");
+            return Err("A ativação expirou. Comece novamente.");
         }
         let digits: String = code.chars().filter(|ch| !ch.is_whitespace()).collect();
         if digits.len() != 6 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err("Informe um código TOTP de 6 dígitos.");
+            return Err("Informe o código do autenticador com 6 dígitos.");
         }
         Ok(Self {
             enroll_token: token.to_string(),
@@ -3905,20 +3945,17 @@ fn parse_string_list(value: Option<&Value>) -> Vec<String> {
 }
 
 pub fn parse_mfa_verify_response(body: &str) -> Result<MfaVerifyResponse, ApiError> {
-    let value: Value = serde_json::from_str(body).map_err(|err| {
-        ApiError::Unavailable(format!("Resposta de confirmação MFA ilegível: {err}"))
-    })?;
-    let object = parse_json_object(&value, "Resposta de confirmação MFA")?;
-    ensure_ok_flag(object, "O backend não confirmou a ativação do MFA.")?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
+    let object = parse_json_object(&value)?;
+    ensure_ok_flag(
+        object,
+        "Não foi possível ativar a verificação em duas etapas.",
+    )?;
     let mfa_enabled = object
         .get("mfaEnabled")
         .or_else(|| object.get("mfa_enabled"))
         .and_then(Value::as_bool)
-        .ok_or_else(|| {
-            ApiError::Unavailable(
-                "Resposta de confirmação MFA sem mfaEnabled booleano.".to_string(),
-            )
-        })?;
+        .ok_or_else(unexpected_response)?;
     Ok(MfaVerifyResponse {
         ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
         mfa_enabled,
@@ -3944,12 +3981,12 @@ pub struct MfaDisableRequest {
 impl MfaDisableRequest {
     pub fn new(password: &str, code: &str, recovery_code: &str) -> Result<Self, &'static str> {
         if password.is_empty() {
-            return Err("Informe sua senha atual para desativar o MFA.");
+            return Err("Informe sua senha.");
         }
         let code = opt_trimmed(code);
         let recovery_code = opt_trimmed(recovery_code);
         if code.is_none() && recovery_code.is_none() {
-            return Err("Informe o código TOTP ou um código de recuperação para desativar o MFA.");
+            return Err("Informe o código do autenticador ou um código de recuperação.");
         }
         Ok(Self {
             password: password.to_string(),
@@ -3989,20 +4026,17 @@ impl std::fmt::Debug for MfaDisableResponse {
 }
 
 pub fn parse_mfa_disable_response(body: &str) -> Result<MfaDisableResponse, ApiError> {
-    let value: Value = serde_json::from_str(body).map_err(|err| {
-        ApiError::Unavailable(format!("Resposta de desativação MFA ilegível: {err}"))
-    })?;
-    let object = parse_json_object(&value, "Resposta de desativação MFA")?;
-    ensure_ok_flag(object, "O backend não confirmou a desativação do MFA.")?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
+    let object = parse_json_object(&value)?;
+    ensure_ok_flag(
+        object,
+        "Não foi possível desativar a verificação em duas etapas.",
+    )?;
     let mfa_enabled = object
         .get("mfaEnabled")
         .or_else(|| object.get("mfa_enabled"))
         .and_then(Value::as_bool)
-        .ok_or_else(|| {
-            ApiError::Unavailable(
-                "Resposta de desativação MFA sem mfaEnabled booleano.".to_string(),
-            )
-        })?;
+        .ok_or_else(unexpected_response)?;
     Ok(MfaDisableResponse {
         ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
         mfa_enabled,
@@ -4055,13 +4089,11 @@ impl MfaRotateRequest {
         } else if digits.len() == 6 && digits.bytes().all(|byte| byte.is_ascii_digit()) {
             Some(digits)
         } else {
-            return Err("Informe um código TOTP atual com 6 dígitos.");
+            return Err("Informe o código do autenticador atual com 6 dígitos.");
         };
         let recovery_opt = opt_trimmed(recovery_code);
         if code_opt.is_none() && recovery_opt.is_none() {
-            return Err(
-                "Informe o código TOTP ou código de recuperação atual para iniciar a rotação.",
-            );
+            return Err("Informe o código do autenticador ou um código de recuperação.");
         }
         Ok(Self {
             action: "totp".to_string(),
@@ -4071,16 +4103,27 @@ impl MfaRotateRequest {
         })
     }
 
+    /// Inicia a rotação só com o `X-Step-Up-Token` `account:mfa`: a confirmação
+    /// de identidade já provou o segundo fator e o código não é pedido de novo.
+    pub fn start_after_step_up() -> Self {
+        Self {
+            action: "totp".to_string(),
+            code: None,
+            recovery_code: None,
+            enroll_token: None,
+        }
+    }
+
     /// Confirma a rotação TOTP em `/api/auth/mfa/rotate` (alternativa a `/api/auth/mfa/verify`;
     /// exige um novo `X-Step-Up-Token` quando enviada para `/rotate`).
     pub fn confirm_rotate(enroll_token: &str, code: &str) -> Result<Self, &'static str> {
         let token = enroll_token.trim();
         if token.is_empty() {
-            return Err("Desafio de rotação MFA ausente; inicie novamente.");
+            return Err("A troca expirou. Comece novamente.");
         }
         let digits: String = code.chars().filter(|ch| !ch.is_whitespace()).collect();
         if digits.len() != 6 || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err("Informe um código TOTP de 6 dígitos.");
+            return Err("Informe o código do autenticador com 6 dígitos.");
         }
         Ok(Self {
             action: "totp".to_string(),
@@ -4156,10 +4199,9 @@ impl std::fmt::Debug for MfaRotateResponse {
 }
 
 pub fn parse_mfa_rotate_response(body: &str) -> Result<MfaRotateResponse, ApiError> {
-    let value: Value = serde_json::from_str(body)
-        .map_err(|err| ApiError::Unavailable(format!("Resposta de rotação MFA ilegível: {err}")))?;
-    let object = parse_json_object(&value, "Resposta de rotação MFA")?;
-    ensure_ok_flag(object, "O backend não confirmou a rotação do MFA.")?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
+    let object = parse_json_object(&value)?;
+    ensure_ok_flag(object, "Não foi possível concluir a troca.")?;
     let otpauth_url = first_json_string(object, &["otpauthUrl", "otpauth_url"])
         .filter(|uri| uri.to_ascii_lowercase().starts_with("otpauth://"));
     let qr_data_url = ["qrDataUrl", "qr_data_url", "qrCode"]
@@ -4205,13 +4247,13 @@ impl StepUpRequest {
     ) -> Result<Self, &'static str> {
         let scope = scope.trim();
         if !STEP_UP_SCOPES.contains(&scope) {
-            return Err("Escopo de reautenticação inválido.");
+            return Err("Esta ação não está disponível.");
         }
         let password = (!password.is_empty()).then(|| password.to_string());
         let code = opt_trimmed(code);
         let recovery_code = opt_trimmed(recovery_code);
         if password.is_none() && code.is_none() && recovery_code.is_none() {
-            return Err("Informe senha, código TOTP ou código de recuperação para confirmar.");
+            return Err("Informe a senha, o código do autenticador ou um código de recuperação.");
         }
         Ok(Self {
             scope: scope.to_string(),
@@ -4264,14 +4306,11 @@ impl std::fmt::Debug for StepUpResponse {
 }
 
 pub fn parse_step_up_response(body: &str) -> Result<StepUpResponse, ApiError> {
-    let value: Value = serde_json::from_str(body)
-        .map_err(|err| ApiError::Unavailable(format!("Resposta de step-up ilegível: {err}")))?;
-    let object = parse_json_object(&value, "Resposta de step-up")?;
-    ensure_ok_flag(object, "O backend não confirmou a reautenticação.")?;
-    let step_up_token =
-        first_json_string(object, &["stepUpToken", "step_up_token"]).ok_or_else(|| {
-            ApiError::Unavailable("Resposta de step-up sem stepUpToken utilizável.".to_string())
-        })?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
+    let object = parse_json_object(&value)?;
+    ensure_ok_flag(object, "Não foi possível confirmar sua identidade.")?;
+    let step_up_token = first_json_string(object, &["stepUpToken", "step_up_token"])
+        .ok_or_else(unexpected_response)?;
     let scope = first_json_string(object, &["scope"]).unwrap_or_default();
     let expires_at_ms = timestamp_ms(object.get("expiresAt").or_else(|| object.get("expires_at")));
     Ok(StepUpResponse {
@@ -4338,11 +4377,9 @@ impl std::fmt::Debug for PasswordChangeResponse {
 }
 
 pub fn parse_password_change_response(body: &str) -> Result<PasswordChangeResponse, ApiError> {
-    let value: Value = serde_json::from_str(body).map_err(|err| {
-        ApiError::Unavailable(format!("Resposta de troca de senha ilegível: {err}"))
-    })?;
-    let object = parse_json_object(&value, "Resposta de troca de senha")?;
-    ensure_ok_flag(object, "O backend não confirmou a troca de senha.")?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
+    let object = parse_json_object(&value)?;
+    ensure_ok_flag(object, "Não foi possível alterar a senha.")?;
     let sessions_revoked = object
         .get("sessionsRevoked")
         .or_else(|| object.get("sessions_revoked"))
@@ -4437,14 +4474,11 @@ fn parse_admin_user_value(value: &Value) -> Option<AdminUserItem> {
 }
 
 pub fn parse_admin_users(body: &str) -> Result<Vec<AdminUserItem>, ApiError> {
-    let value: Value = serde_json::from_str(body)
-        .map_err(|err| ApiError::Unavailable(format!("Resposta de usuários ilegível: {err}")))?;
-    let object = parse_json_object(&value, "Resposta de usuários")?;
-    ensure_ok_flag(object, "O backend não retornou a lista de usuários.")?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
+    let object = parse_json_object(&value)?;
+    ensure_ok_flag(object, "Não foi possível carregar os usuários.")?;
     let Some(items) = object.get("users").and_then(Value::as_array) else {
-        return Err(ApiError::Unavailable(
-            "Resposta de usuários sem lista users válida.".to_string(),
-        ));
+        return Err(unexpected_response());
     };
     Ok(items.iter().filter_map(parse_admin_user_value).collect())
 }
@@ -4492,14 +4526,11 @@ fn parse_admin_invite_value(value: &Value) -> Option<AdminInviteItem> {
 }
 
 pub fn parse_admin_invites(body: &str) -> Result<Vec<AdminInviteItem>, ApiError> {
-    let value: Value = serde_json::from_str(body)
-        .map_err(|err| ApiError::Unavailable(format!("Resposta de convites ilegível: {err}")))?;
-    let object = parse_json_object(&value, "Resposta de convites")?;
-    ensure_ok_flag(object, "O backend não retornou a lista de convites.")?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
+    let object = parse_json_object(&value)?;
+    ensure_ok_flag(object, "Não foi possível carregar os convites.")?;
     let Some(items) = object.get("invites").and_then(Value::as_array) else {
-        return Err(ApiError::Unavailable(
-            "Resposta de convites sem lista invites válida.".to_string(),
-        ));
+        return Err(unexpected_response());
     };
     Ok(items.iter().filter_map(parse_admin_invite_value).collect())
 }
@@ -4545,18 +4576,13 @@ impl std::fmt::Debug for CreateInviteResponse {
 }
 
 pub fn parse_create_invite_response(body: &str) -> Result<CreateInviteResponse, ApiError> {
-    let value: Value = serde_json::from_str(body)
-        .map_err(|err| ApiError::Unavailable(format!("Resposta de convite ilegível: {err}")))?;
-    let object = parse_json_object(&value, "Resposta de convite")?;
-    ensure_ok_flag(object, "O backend não confirmou a criação do convite.")?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
+    let object = parse_json_object(&value)?;
+    ensure_ok_flag(object, "Não foi possível criar o convite.")?;
     let invite = object
         .get("invite")
         .and_then(parse_admin_invite_value)
-        .ok_or_else(|| {
-            ApiError::Unavailable(
-                "Resposta de criação de convite sem objeto invite válido.".to_string(),
-            )
-        })?;
+        .ok_or_else(unexpected_response)?;
     let invite_token =
         first_json_string(object, &["inviteToken", "invite_token"]).unwrap_or_default();
     Ok(CreateInviteResponse {
@@ -4575,11 +4601,9 @@ pub struct AdminInviteRevokeResponse {
 pub fn parse_admin_invite_revoke_response(
     body: &str,
 ) -> Result<AdminInviteRevokeResponse, ApiError> {
-    let value: Value = serde_json::from_str(body).map_err(|err| {
-        ApiError::Unavailable(format!("Resposta de revogação de convite ilegível: {err}"))
-    })?;
-    let object = parse_json_object(&value, "Resposta de revogação de convite")?;
-    ensure_ok_flag(object, "O backend não confirmou a revogação do convite.")?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
+    let object = parse_json_object(&value)?;
+    ensure_ok_flag(object, "Não foi possível revogar o convite.")?;
     Ok(AdminInviteRevokeResponse {
         ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
         revoked: object
@@ -4613,7 +4637,7 @@ impl AdminUserStatusRequest {
     pub fn new(status: &str) -> Result<Self, &'static str> {
         let status = status.trim().to_ascii_lowercase();
         if !ADMIN_USER_STATUSES.contains(&status.as_str()) {
-            return Err("Status de usuário inválido (use active, suspended ou inactive).");
+            return Err("Selecione uma situação válida.");
         }
         Ok(Self { status })
     }
@@ -4645,11 +4669,9 @@ pub struct AdminUserMutationResponse {
 pub fn parse_admin_user_mutation_response(
     body: &str,
 ) -> Result<AdminUserMutationResponse, ApiError> {
-    let value: Value = serde_json::from_str(body).map_err(|err| {
-        ApiError::Unavailable(format!("Resposta de alteração de usuário ilegível: {err}"))
-    })?;
-    let object = parse_json_object(&value, "Resposta de alteração de usuário")?;
-    ensure_ok_flag(object, "O backend não confirmou a alteração do usuário.")?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
+    let object = parse_json_object(&value)?;
+    ensure_ok_flag(object, "Não foi possível alterar o usuário.")?;
     let user = object.get("user").and_then(parse_admin_user_value);
     Ok(AdminUserMutationResponse {
         ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
@@ -4687,16 +4709,9 @@ pub struct OwnershipTransferResponse {
 pub fn parse_ownership_transfer_response(
     body: &str,
 ) -> Result<OwnershipTransferResponse, ApiError> {
-    let value: Value = serde_json::from_str(body).map_err(|err| {
-        ApiError::Unavailable(format!(
-            "Resposta de transferência de titularidade ilegível: {err}"
-        ))
-    })?;
-    let object = parse_json_object(&value, "Resposta de transferência de titularidade")?;
-    ensure_ok_flag(
-        object,
-        "O backend não confirmou a transferência de titularidade.",
-    )?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
+    let object = parse_json_object(&value)?;
+    ensure_ok_flag(object, "Não foi possível transferir a titularidade.")?;
     Ok(OwnershipTransferResponse {
         ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
         previous_owner_id: first_json_string(object, &["previousOwnerId", "previous_owner_id"])
@@ -4747,14 +4762,11 @@ fn parse_backup_entry(value: &Value) -> Option<BackupEntry> {
 }
 
 pub fn parse_backups_list(body: &str) -> Result<Vec<BackupEntry>, ApiError> {
-    let value: Value = serde_json::from_str(body)
-        .map_err(|err| ApiError::Unavailable(format!("Resposta de backups ilegível: {err}")))?;
-    let object = parse_json_object(&value, "Resposta de backups")?;
-    ensure_ok_flag(object, "O backend não retornou a lista de backups.")?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
+    let object = parse_json_object(&value)?;
+    ensure_ok_flag(object, "Não foi possível carregar os backups.")?;
     let Some(items) = object.get("backups").and_then(Value::as_array) else {
-        return Err(ApiError::Unavailable(
-            "Resposta de backups sem lista backups válida.".to_string(),
-        ));
+        return Err(unexpected_response());
     };
     Ok(items.iter().filter_map(parse_backup_entry).collect())
 }
@@ -4766,11 +4778,9 @@ pub struct BackupCreateResponse {
 }
 
 pub fn parse_backup_create_response(body: &str) -> Result<BackupCreateResponse, ApiError> {
-    let value: Value = serde_json::from_str(body).map_err(|err| {
-        ApiError::Unavailable(format!("Resposta de criação de backup ilegível: {err}"))
-    })?;
-    let object = parse_json_object(&value, "Resposta de criação de backup")?;
-    ensure_ok_flag(object, "O backend não confirmou a criação do backup.")?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
+    let object = parse_json_object(&value)?;
+    ensure_ok_flag(object, "Não foi possível criar o backup.")?;
     Ok(BackupCreateResponse {
         ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
         backup: object.get("backup").and_then(parse_backup_entry),
@@ -4802,11 +4812,9 @@ pub struct BackupRestoreResponse {
 }
 
 pub fn parse_backup_restore_response(body: &str) -> Result<BackupRestoreResponse, ApiError> {
-    let value: Value = serde_json::from_str(body).map_err(|err| {
-        ApiError::Unavailable(format!("Resposta de restauração de backup ilegível: {err}"))
-    })?;
-    let object = parse_json_object(&value, "Resposta de restauração de backup")?;
-    ensure_ok_flag(object, "O backend não confirmou a restauração do backup.")?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
+    let object = parse_json_object(&value)?;
+    ensure_ok_flag(object, "Não foi possível restaurar o backup.")?;
     Ok(BackupRestoreResponse {
         ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
         restored_from: first_json_string(object, &["restoredFrom", "restored_from"])
@@ -4858,7 +4866,7 @@ impl CnisImportRequest {
         }
         let encoded = normalize_base64(content_base64);
         if encoded.is_empty() || !is_base64_text(&encoded) {
-            return Err("Conteúdo base64 do arquivo CNIS inválido.");
+            return Err("Não foi possível ler o arquivo CNIS.");
         }
         let max_base64_len = MAX_CNIS_UPLOAD_BYTES.div_ceil(3) * 4;
         if encoded.len() > max_base64_len {
@@ -4944,7 +4952,7 @@ pub fn summarize_cnis_link(value: &Value) -> CnisLinkSummary {
         .or_else(|| obj.get("remunerations"))
         .or_else(|| obj.get("entries"))
         .and_then(Value::as_array)
-        .map(|items| format!("{} competência(s)", items.len()))
+        .map(|items| items.len().to_string())
         .or_else(|| first_json_string(obj, &["competenciesCount", "competenciasCount"]))
         .unwrap_or_default();
     let indicators = match obj.get("indicadores").or_else(|| obj.get("indicators")) {
@@ -4991,11 +4999,9 @@ impl std::fmt::Debug for CnisImportResponse {
 }
 
 pub fn parse_cnis_import_response(body: &str) -> Result<CnisImportResponse, ApiError> {
-    let value: Value = serde_json::from_str(body).map_err(|err| {
-        ApiError::Unavailable(format!("Resposta de importação CNIS ilegível: {err}"))
-    })?;
-    let object = parse_json_object(&value, "Resposta de importação CNIS")?;
-    ensure_ok_flag(object, "O backend não confirmou a importação do CNIS.")?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
+    let object = parse_json_object(&value)?;
+    ensure_ok_flag(object, "Não foi possível importar o CNIS.")?;
     let links = object
         .get("links")
         .and_then(Value::as_array)
@@ -5021,12 +5027,12 @@ impl CalculationRunRequest {
     pub fn new(kind: &str, raw_payload_json: &str) -> Result<Self, &'static str> {
         let kind = kind.trim();
         if kind.is_empty() || kind.chars().any(char::is_control) {
-            return Err("Informe o tipo (kind) do cálculo.");
+            return Err("Selecione o tipo de cálculo.");
         }
         let payload: Value = serde_json::from_str(raw_payload_json.trim())
-            .map_err(|_| "O payload do cálculo deve ser um JSON válido.")?;
+            .map_err(|_| "Confira os dados do cálculo.")?;
         if !payload.is_object() {
-            return Err("O payload do cálculo deve ser um objeto JSON ({...}).");
+            return Err("Confira os dados do cálculo.");
         }
         Ok(Self {
             kind: kind.to_string(),
@@ -5044,6 +5050,47 @@ impl std::fmt::Debug for CalculationRunRequest {
     }
 }
 
+/// Rótulo de um campo conhecido de resultado de cálculo.
+fn calculation_field_label(key: &str) -> Option<&'static str> {
+    Some(match key {
+        "total" | "totalBrl" | "valorTotal" => "Total",
+        "rmi" | "rmiBrl" => "Renda mensal inicial",
+        "rmiBruta" => "Renda mensal inicial bruta",
+        "salarioBeneficio" => "Salário de benefício",
+        "somaSalarios" => "Soma dos salários",
+        "coeficiente" => "Coeficiente",
+        "competencias" => "Competências",
+        "carenciaMeses" => "Carência em meses",
+        "beneficio" => "Benefício",
+        "tempoTotal" => "Tempo total",
+        "elegivel" | "eligible" => "Elegível",
+        "resumo" => "Resumo",
+        "status" => "Situação",
+        "fator" => "Fator previdenciário",
+        "debitosAtualizados" => "Débitos atualizados",
+        "custasDespesas" => "Custas e despesas",
+        "juros" => "Juros",
+        "jurosCompensatorios" => "Juros compensatórios",
+        "multa" => "Multa",
+        "multaContratual" => "Multa contratual",
+        "multaArt523" => "Multa do art. 523",
+        "honorarios" => "Honorários",
+        "honorariosArt523" => "Honorários do art. 523",
+        "custasFinais" => "Custas finais",
+        "abatimentos" => "Abatimentos",
+        "proventos" => "Proventos",
+        "descontos" => "Descontos",
+        "liquido" => "Líquido",
+        "saldo" => "Saldo de salário",
+        "decimo" => "Décimo terceiro",
+        "feriasProporcionais" => "Férias proporcionais",
+        "feriasVencidas" => "Férias vencidas",
+        "aviso" => "Aviso prévio",
+        "multaFgts" => "Multa do FGTS",
+        _ => return None,
+    })
+}
+
 /// Resposta de `POST /api/calculations/run` (`Debug` resume sem despejar valores).
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct CalculationRunResponse {
@@ -5053,6 +5100,42 @@ pub struct CalculationRunResponse {
 }
 
 impl CalculationRunResponse {
+    /// Campos conhecidos do resultado, com rótulo; o restante fica no detalhe avançado.
+    pub fn summary_rows(&self) -> Vec<(String, String)> {
+        let Some(result) = self.result.as_object() else {
+            return Vec::new();
+        };
+        let mut rows = Vec::new();
+        for source in [
+            result.get("resumo").and_then(Value::as_object),
+            Some(result),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for (key, value) in source {
+                if let (Some(label), Some(text)) =
+                    (calculation_field_label(key), json_scalar_display(value))
+                {
+                    rows.push((label.to_string(), text));
+                }
+            }
+        }
+        if let Some(total) = result.get("total").and_then(Value::as_object) {
+            let part = |key: &str| total.get(key).and_then(Value::as_i64).unwrap_or_default();
+            rows.push((
+                "Tempo total".to_string(),
+                format!(
+                    "{} anos, {} meses e {} dias",
+                    part("anos"),
+                    part("meses"),
+                    part("dias")
+                ),
+            ));
+        }
+        rows
+    }
+
     /// JSON formatado para exibição escapada via `escape_html`.
     pub fn pretty_result(&self) -> String {
         serde_json::to_string_pretty(&self.result).unwrap_or_else(|_| self.result.to_string())
@@ -5070,10 +5153,9 @@ impl std::fmt::Debug for CalculationRunResponse {
 }
 
 pub fn parse_calculation_run_response(body: &str) -> Result<CalculationRunResponse, ApiError> {
-    let value: Value = serde_json::from_str(body)
-        .map_err(|err| ApiError::Unavailable(format!("Resposta de cálculo ilegível: {err}")))?;
-    let object = parse_json_object(&value, "Resposta de cálculo")?;
-    ensure_ok_flag(object, "O backend não confirmou a execução do cálculo.")?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
+    let object = parse_json_object(&value)?;
+    ensure_ok_flag(object, "Não foi possível calcular.")?;
     Ok(CalculationRunResponse {
         ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
         kind: first_json_string(object, &["kind"]).unwrap_or_default(),
@@ -5094,9 +5176,9 @@ pub enum QrTotpKind {
 impl QrTotpKind {
     pub fn label(self) -> &'static str {
         match self {
-            QrTotpKind::OtpAuthUri => "URI otpauth:// carregada em memória",
-            QrTotpKind::OtpAuthMigration => "URI otpauth-migration:// carregada em memória",
-            QrTotpKind::Base32Secret => "Segredo base32 carregado em memória",
+            QrTotpKind::OtpAuthUri => "QR Code lido",
+            QrTotpKind::OtpAuthMigration => "QR Code lido",
+            QrTotpKind::Base32Secret => "QR Code lido",
         }
     }
 }
@@ -5168,19 +5250,19 @@ pub fn is_supported_qr_image(mime: &str, file_name: &str) -> bool {
 pub fn extract_totp_from_qr_payload(raw: &str) -> Result<TotpQrPayload, &'static str> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err("O QR code lido está vazio.");
+        return Err("O QR Code está vazio.");
     }
     if trimmed.chars().any(char::is_control) {
-        return Err("Conteúdo do QR code inválido.");
+        return Err("Este QR Code não é compatível.");
     }
     if starts_with_ignore_ascii_case(trimmed, "otpauth-migration://") {
         if trimmed.len() > MAX_QR_PAYLOAD_BYTES {
-            return Err("O QR de migração excede o tamanho máximo suportado.");
+            return Err("Este QR Code não é compatível.");
         }
         return Ok(TotpQrPayload::OtpAuthMigration(trimmed.to_string()));
     }
     if trimmed.len() > 2048 {
-        return Err("Conteúdo do QR code inválido.");
+        return Err("Este QR Code não é compatível.");
     }
     if starts_with_ignore_ascii_case(trimmed, "otpauth://totp/")
         || starts_with_ignore_ascii_case(trimmed, "otpauth://hotp/")
@@ -5200,7 +5282,7 @@ pub fn extract_totp_from_qr_payload(raw: &str) -> Result<TotpQrPayload, &'static
         return Ok(TotpQrPayload::Base32Secret(cleaned));
     }
     scrub_string(&mut cleaned);
-    Err("O QR code não contém uma URI otpauth:// nem um segredo base32 válido. Cole o valor manualmente.")
+    Err("Este QR Code não é de um autenticador. Cole o código.")
 }
 
 // ----- Onda 3B-3: utilitários, convite, busca global, fila, comunicações, documentos e workspaces -----
@@ -5266,7 +5348,7 @@ impl AcceptInviteRequest {
                 .chars()
                 .any(|ch| ch.is_control() || ch.is_ascii_whitespace())
         {
-            return Err("Informe um token de convite válido.");
+            return Err("Informe um código de convite válido.");
         }
         let username = username.trim().to_ascii_lowercase();
         let username_bytes = username.as_bytes();
@@ -5338,19 +5420,13 @@ pub struct AcceptInviteResponse {
 }
 
 pub fn parse_invite_accept_response(body: &str) -> Result<AcceptInviteResponse, ApiError> {
-    let value: Value = serde_json::from_str(body).map_err(|err| {
-        ApiError::Unavailable(format!("Resposta de aceite de convite ilegível: {err}"))
-    })?;
-    let object = parse_json_object(&value, "Resposta de aceite de convite")?;
-    ensure_ok_flag(object, "O backend não confirmou o aceite do convite.")?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
+    let object = parse_json_object(&value)?;
+    ensure_ok_flag(object, "Não foi possível aceitar o convite.")?;
     let user = object
         .get("user")
         .and_then(parse_admin_user_value)
-        .ok_or_else(|| {
-            ApiError::Unavailable(
-                "Resposta de aceite de convite sem objeto user válido.".to_string(),
-            )
-        })?;
+        .ok_or_else(unexpected_response)?;
     Ok(AcceptInviteResponse {
         ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
         user,
@@ -5377,7 +5453,7 @@ pub fn format_invite_accept_error(err: &ApiError) -> String {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or("Token de convite inválido ou expirado.");
+                .unwrap_or("Peça um novo código ao administrador.");
             format!("Convite inválido ou expirado (401). {text}")
         }
         ApiError::Conflict(detail) => {
@@ -5389,10 +5465,7 @@ pub fn format_invite_accept_error(err: &ApiError) -> String {
             format!("Não foi possível criar a conta (409). {text}")
         }
         ApiError::NotFound(_) | ApiError::Server(501, _) => {
-            format!(
-                "Aceite de convite indisponível neste servidor. {}",
-                err.message()
-            )
+            "Os convites não estão disponíveis neste servidor.".to_string()
         }
         _ => err.message(),
     }
@@ -5489,17 +5562,14 @@ fn parse_search_item_value(value: &Value) -> Option<GlobalSearchItem> {
 }
 
 pub fn parse_global_search_response(body: &str) -> Result<GlobalSearchResponse, ApiError> {
-    let value: Value = serde_json::from_str(body)
-        .map_err(|err| ApiError::Unavailable(format!("Resposta de busca ilegível: {err}")))?;
-    let object = parse_json_object(&value, "Resposta de busca")?;
-    ensure_ok_flag(object, "O backend não concluiu a busca global.")?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
+    let object = parse_json_object(&value)?;
+    ensure_ok_flag(object, "Não foi possível buscar.")?;
     let raw_items = object
         .get("items")
         .or_else(|| object.get("results"))
         .and_then(Value::as_array)
-        .ok_or_else(|| {
-            ApiError::Unavailable("Resposta de busca sem lista items/results válida.".to_string())
-        })?;
+        .ok_or_else(unexpected_response)?;
     let items: Vec<GlobalSearchItem> = raw_items
         .iter()
         .filter_map(parse_search_item_value)
@@ -5566,13 +5636,13 @@ impl JudicialJobItem {
 
     pub fn mode_label(&self) -> &'static str {
         if self.dry_run {
-            return "Somente leitura (dry-run)";
+            return "Simulação";
         }
         match self.mode.trim().to_ascii_lowercase().as_str() {
             "first_capture" => "Primeira captura",
-            "routine" => "Captura rotineira",
-            "dry_run" => "Somente leitura (dry-run)",
-            _ => "Coleta ao vivo",
+            "routine" => "Rotina",
+            "dry_run" => "Simulação",
+            _ => "Ao vivo",
         }
     }
 
@@ -5621,12 +5691,12 @@ impl CreateJudicialJobRequest {
     ) -> Result<Self, &'static str> {
         let portal = portal.trim().to_ascii_lowercase();
         if !DIAGNOSE_PORTALS.contains(&portal.as_str()) {
-            return Err("Selecione um portal/fonte válido para agendar a coleta.");
+            return Err("Selecione um portal válido.");
         }
         let clean_opt = |raw: &str| -> Result<Option<String>, &'static str> {
             let trimmed = raw.trim();
             if trimmed.chars().any(char::is_control) {
-                return Err("Remova caracteres de controle dos campos do job.");
+                return Err("Há caracteres inválidos nos campos da coleta.");
             }
             Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
         };
@@ -5739,33 +5809,26 @@ fn parse_judicial_job_value(value: &Value) -> Option<JudicialJobItem> {
 }
 
 pub fn parse_judicial_jobs(body: &str) -> Result<Vec<JudicialJobItem>, ApiError> {
-    let value: Value = serde_json::from_str(body).map_err(|err| {
-        ApiError::Unavailable(format!("Resposta de fila de coleta ilegível: {err}"))
-    })?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
     if let Some(arr) = value.as_array() {
         return Ok(arr.iter().filter_map(parse_judicial_job_value).collect());
     }
-    let object = parse_json_object(&value, "Resposta de fila de coleta")?;
-    ensure_ok_flag(object, "O backend não retornou a fila de coleta.")?;
+    let object = parse_json_object(&value)?;
+    ensure_ok_flag(object, "Não foi possível carregar as coletas.")?;
     let items = object
         .get("jobs")
         .or_else(|| object.get("items"))
         .and_then(Value::as_array)
-        .ok_or_else(|| {
-            ApiError::Unavailable("Resposta de fila de coleta sem lista jobs válida.".to_string())
-        })?;
+        .ok_or_else(unexpected_response)?;
     Ok(items.iter().filter_map(parse_judicial_job_value).collect())
 }
 
 pub fn parse_judicial_job_response(body: &str) -> Result<JudicialJobItem, ApiError> {
-    let value: Value = serde_json::from_str(body)
-        .map_err(|err| ApiError::Unavailable(format!("Resposta do job ilegível: {err}")))?;
-    let object = parse_json_object(&value, "Resposta do job")?;
-    ensure_ok_flag(object, "O backend não confirmou a operação no job.")?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
+    let object = parse_json_object(&value)?;
+    ensure_ok_flag(object, "Não foi possível concluir a coleta.")?;
     let job_value = object.get("job").unwrap_or(&value);
-    parse_judicial_job_value(job_value).ok_or_else(|| {
-        ApiError::Unavailable("Resposta do job sem identificador válido.".to_string())
-    })
+    parse_judicial_job_value(job_value).ok_or_else(unexpected_response)
 }
 
 // ----- Comunicações capturadas -----
@@ -5866,23 +5929,17 @@ fn parse_communication_value(value: &Value) -> Option<CommunicationItem> {
 }
 
 pub fn parse_communications(body: &str) -> Result<Vec<CommunicationItem>, ApiError> {
-    let value: Value = serde_json::from_str(body).map_err(|err| {
-        ApiError::Unavailable(format!("Resposta de comunicações ilegível: {err}"))
-    })?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
     if let Some(arr) = value.as_array() {
         return Ok(arr.iter().filter_map(parse_communication_value).collect());
     }
-    let object = parse_json_object(&value, "Resposta de comunicações")?;
-    ensure_ok_flag(object, "O backend não retornou as comunicações.")?;
+    let object = parse_json_object(&value)?;
+    ensure_ok_flag(object, "Não foi possível carregar as comunicações.")?;
     let items = object
         .get("communications")
         .or_else(|| object.get("items"))
         .and_then(Value::as_array)
-        .ok_or_else(|| {
-            ApiError::Unavailable(
-                "Resposta de comunicações sem lista communications válida.".to_string(),
-            )
-        })?;
+        .ok_or_else(unexpected_response)?;
     Ok(items.iter().filter_map(parse_communication_value).collect())
 }
 
@@ -5941,13 +5998,13 @@ pub fn validate_base64_size_limit(encoded: &str, max_bytes: usize) -> Result<usi
             saw_pad = true;
             pad_count = pad_count.saturating_add(1);
             if pad_count > 2 {
-                return Err("Conteúdo do arquivo em base64 inválido.".to_string());
+                return Err("Não foi possível ler o arquivo.".to_string());
             }
         } else if saw_pad
             || !ch.is_ascii()
             || !(ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/'))
         {
-            return Err("Conteúdo do arquivo em base64 inválido.".to_string());
+            return Err("Não foi possível ler o arquivo.".to_string());
         }
         total_chars = total_chars.saturating_add(1);
     }
@@ -5955,7 +6012,7 @@ pub fn validate_base64_size_limit(encoded: &str, max_bytes: usize) -> Result<usi
         return Err("Selecione um arquivo antes de enviar.".to_string());
     }
     if !total_chars.is_multiple_of(4) {
-        return Err("Conteúdo do arquivo em base64 inválido.".to_string());
+        return Err("Não foi possível ler o arquivo.".to_string());
     }
     let decoded = (total_chars / 4)
         .saturating_mul(3)
@@ -6029,7 +6086,7 @@ impl UploadDocumentRequest {
             || !mime_trimmed.contains('/')
             || mime_trimmed.chars().count() > 120
         {
-            return Err("Tipo MIME do documento inválido.".to_string());
+            return Err("O tipo do arquivo não é válido.".to_string());
         } else {
             mime_trimmed.to_string()
         };
@@ -6037,7 +6094,7 @@ impl UploadDocumentRequest {
         let process_id = if proc_trimmed.is_empty() {
             None
         } else if proc_trimmed.chars().any(char::is_control) {
-            return Err("Identificador de processo inválido.".to_string());
+            return Err("Selecione um processo válido.".to_string());
         } else {
             Some(proc_trimmed.to_string())
         };
@@ -6114,43 +6171,32 @@ fn parse_document_value(value: &Value) -> Option<DocumentItem> {
 }
 
 pub fn parse_documents(body: &str) -> Result<Vec<DocumentItem>, ApiError> {
-    let value: Value = serde_json::from_str(body)
-        .map_err(|err| ApiError::Unavailable(format!("Resposta de documentos ilegível: {err}")))?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
     if let Some(arr) = value.as_array() {
         return Ok(arr.iter().filter_map(parse_document_value).collect());
     }
-    let object = parse_json_object(&value, "Resposta de documentos")?;
-    ensure_ok_flag(object, "O backend não retornou a lista de documentos.")?;
+    let object = parse_json_object(&value)?;
+    ensure_ok_flag(object, "Não foi possível carregar os documentos.")?;
     let items = object
         .get("documents")
         .or_else(|| object.get("items"))
         .and_then(Value::as_array)
-        .ok_or_else(|| {
-            ApiError::Unavailable("Resposta de documentos sem lista documents válida.".to_string())
-        })?;
+        .ok_or_else(unexpected_response)?;
     Ok(items.iter().filter_map(parse_document_value).collect())
 }
 
 pub fn parse_document_saved(body: &str) -> Result<DocumentItem, ApiError> {
-    let value: Value = serde_json::from_str(body).map_err(|err| {
-        ApiError::Unavailable(format!("Resposta de envio de documento ilegível: {err}"))
-    })?;
-    let object = parse_json_object(&value, "Resposta de envio de documento")?;
-    ensure_ok_flag(object, "O backend não confirmou o envio do documento.")?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
+    let object = parse_json_object(&value)?;
+    ensure_ok_flag(object, "Não foi possível adicionar o documento.")?;
     let doc_value = object.get("document").unwrap_or(&value);
-    parse_document_value(doc_value).ok_or_else(|| {
-        ApiError::Unavailable(
-            "Resposta de envio de documento sem identificador válido.".to_string(),
-        )
-    })
+    parse_document_value(doc_value).ok_or_else(unexpected_response)
 }
 
 pub fn parse_document_delete_response(body: &str) -> Result<DocumentDeleteResponse, ApiError> {
-    let value: Value = serde_json::from_str(body).map_err(|err| {
-        ApiError::Unavailable(format!("Resposta de remoção de documento ilegível: {err}"))
-    })?;
-    let object = parse_json_object(&value, "Resposta de remoção de documento")?;
-    ensure_ok_flag(object, "O backend não confirmou a remoção do documento.")?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
+    let object = parse_json_object(&value)?;
+    ensure_ok_flag(object, "Não foi possível remover o documento.")?;
     Ok(DocumentDeleteResponse {
         ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
         deleted: object
@@ -6246,8 +6292,7 @@ fn find_default_workspace_id(raw_arr: &[Value]) -> Option<String> {
 }
 
 pub fn parse_workspaces(body: &str) -> Result<WorkspacesResponse, ApiError> {
-    let value: Value = serde_json::from_str(body)
-        .map_err(|err| ApiError::Unavailable(format!("Resposta de workspaces ilegível: {err}")))?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
     if let Some(arr) = value.as_array() {
         let items: Vec<WorkspaceItem> = arr.iter().filter_map(parse_workspace_value).collect();
         let active_workspace_id = items
@@ -6261,15 +6306,13 @@ pub fn parse_workspaces(body: &str) -> Result<WorkspacesResponse, ApiError> {
             items,
         });
     }
-    let object = parse_json_object(&value, "Resposta de workspaces")?;
-    ensure_ok_flag(object, "O backend não retornou os workspaces.")?;
+    let object = parse_json_object(&value)?;
+    ensure_ok_flag(object, "Não foi possível carregar os escritórios.")?;
     let raw_arr = object
         .get("workspaces")
         .or_else(|| object.get("items"))
         .and_then(Value::as_array)
-        .ok_or_else(|| {
-            ApiError::Unavailable("Resposta de workspaces sem lista workspaces válida.".to_string())
-        })?;
+        .ok_or_else(unexpected_response)?;
     let items: Vec<WorkspaceItem> = raw_arr.iter().filter_map(parse_workspace_value).collect();
     let active_workspace_id = first_json_string(
         object,
@@ -6399,32 +6442,32 @@ impl CalculationMemorialRequest {
         let normalized_kind = kind.trim().to_ascii_lowercase();
         if !MEMORIAL_CALCULATION_KINDS.contains(&normalized_kind.as_str()) {
             return Err(
-                "Selecione um tipo compatível com memorial: previdenciario, lc142, civel ou trabalhista.",
+                "O memorial só está disponível para Previdenciário, LC 142, Cível e Trabalhista.",
             );
         }
         let payload: Value = serde_json::from_str(raw_payload_json.trim())
-            .map_err(|_| "O payload do cálculo deve ser um JSON válido.")?;
+            .map_err(|_| "Confira os dados do cálculo.")?;
         if !payload.is_object() {
-            return Err("O payload do cálculo deve ser um objeto JSON ({...}).");
+            return Err("Confira os dados do cálculo.");
         }
         Ok(Self {
             kind: normalized_kind,
             titulo: clean_memorial_meta(
                 titulo,
                 160,
-                "O título do memorial contém caracteres de controle.",
+                "O título do memorial contém caracteres inválidos.",
                 "O título do memorial não pode exceder 160 caracteres.",
             )?,
             numero_processo: clean_memorial_meta(
                 numero_processo,
                 64,
-                "O número do processo contém caracteres de controle.",
+                "O número do processo contém caracteres inválidos.",
                 "O número do processo não pode exceder 64 caracteres.",
             )?,
             interessado: clean_memorial_meta(
                 interessado,
                 160,
-                "O nome do interessado contém caracteres de controle.",
+                "O nome do interessado contém caracteres inválidos.",
                 "O nome do interessado não pode exceder 160 caracteres.",
             )?,
             payload,
@@ -6556,7 +6599,7 @@ impl CalculationMemorialResponse {
         {
             for (k, v) in totals_obj {
                 if let Some(text) = json_scalar_display(v) {
-                    out.push((k.clone(), text));
+                    out.push((calculation_field_label(k).unwrap_or(k).to_string(), text));
                 }
             }
             return out;
@@ -6575,7 +6618,10 @@ impl CalculationMemorialResponse {
             "resumo",
         ] {
             if let Some(text) = obj.get(key).and_then(json_scalar_display) {
-                out.push((key.to_string(), text));
+                out.push((
+                    calculation_field_label(key).unwrap_or(key).to_string(),
+                    text,
+                ));
             }
         }
         out
@@ -6621,17 +6667,14 @@ impl std::fmt::Debug for CalculationMemorialResponse {
 pub fn parse_calculation_memorial_response(
     body: &str,
 ) -> Result<CalculationMemorialResponse, ApiError> {
-    let value: Value = serde_json::from_str(body)
-        .map_err(|err| ApiError::Unavailable(format!("Resposta de memorial ilegível: {err}")))?;
-    let object = parse_json_object(&value, "Resposta de memorial")?;
-    ensure_ok_flag(object, "O backend não confirmou a geração do memorial.")?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
+    let object = parse_json_object(&value)?;
+    ensure_ok_flag(object, "Não foi possível gerar o memorial.")?;
     let html = object
         .get("html")
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| {
-            ApiError::Unavailable("Resposta de memorial sem conteúdo HTML.".to_string())
-        })?;
+        .ok_or_else(unexpected_response)?;
     let raw_filename = first_json_string(object, &["filename", "fileName"]).unwrap_or_default();
     Ok(CalculationMemorialResponse {
         ok: object.get("ok").and_then(Value::as_bool).unwrap_or(true),
@@ -6656,21 +6699,19 @@ impl QrInspectRequest {
     pub fn new(raw: &str) -> Result<Self, &'static str> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
-            return Err(
-                "Cole ou leia uma URI otpauth-migration:// ou otpauth:// para inspecionar.",
-            );
+            return Err("Escolha a imagem do QR Code ou cole o código.");
         }
         if trimmed.len() > MAX_QR_PAYLOAD_BYTES {
-            return Err("O payload QR excede o tamanho máximo suportado (8 KiB).");
+            return Err("Este QR Code não é compatível.");
         }
         if trimmed.chars().any(char::is_control) {
-            return Err("O payload QR contém caracteres de controle inválidos.");
+            return Err("Este QR Code não é compatível.");
         }
         if !starts_with_ignore_ascii_case(trimmed, "otpauth-migration://")
             && !starts_with_ignore_ascii_case(trimmed, "otpauth://totp/")
             && !starts_with_ignore_ascii_case(trimmed, "otpauth://hotp/")
         {
-            return Err("Informe uma URI otpauth-migration:// ou otpauth:// para inspeção.");
+            return Err("Este código não é de um autenticador.");
         }
         Ok(Self {
             qr_payload: trimmed.to_string(),
@@ -6782,10 +6823,9 @@ fn parse_qr_account_value(fallback_index: usize, value: &Value) -> Option<QrAcco
 }
 
 pub fn parse_qr_inspect_response(body: &str) -> Result<QrInspectResponse, ApiError> {
-    let value: Value = serde_json::from_str(body)
-        .map_err(|err| ApiError::Unavailable(format!("Resposta de inspeção QR ilegível: {err}")))?;
-    let object = parse_json_object(&value, "Resposta de inspeção QR")?;
-    ensure_ok_flag(object, "O backend não confirmou a inspeção do QR code.")?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
+    let object = parse_json_object(&value)?;
+    ensure_ok_flag(object, "Não foi possível ler o QR Code.")?;
     let accounts: Vec<QrAccountInfo> = object
         .get("accounts")
         .and_then(Value::as_array)
@@ -6848,17 +6888,49 @@ pub struct CredentialAuditEntry {
 }
 
 impl CredentialAuditEntry {
-    /// Classe CSS de destaque (`is-ok`, `is-danger` ou `is-warn`) segundo o resultado.
-    pub fn outcome_badge_class(&self) -> &'static str {
+    /// Verdadeiro em negação ou falha: a única situação que recebe selo.
+    pub fn is_failure(&self) -> bool {
+        !matches!(self.outcome_label(), "Concluído" | "Código válido" | "")
+    }
+
+    /// Resultado em português.
+    pub fn outcome_label(&self) -> &'static str {
         match self.outcome.trim().to_ascii_lowercase().as_str() {
-            "ok" | "success" | "succeeded" | "allowed" | "sucesso" | "valid" | "valido"
-            | "válido" => "is-ok",
-            "error" | "err" | "fail" | "failed" | "denied" | "rejected" | "blocked" | "falha"
-            | "erro" | "invalid" | "invalido" | "inválido" => "is-danger",
-            _ => "is-warn",
+            "" => "",
+            "ok" | "success" | "succeeded" | "allowed" | "sucesso" => "Concluído",
+            "valid" | "valido" | "válido" => "Código válido",
+            "invalid" | "invalido" | "inválido" => "Código inválido",
+            "denied" | "rejected" | "blocked" => "Negado",
+            "auth_required" => "Autenticação necessária",
+            "captcha_required" => "Captcha exigido",
+            "partial" => "Concluído em parte",
+            "rate_limited" => "Muitas tentativas",
+            "geo_blocked" => "Bloqueio regional",
+            "unavailable" => "Portal indisponível",
+            "config_missing" => "Configuração incompleta",
+            "not_implemented_live" => "Portal não suportado",
+            _ => "Falha",
         }
     }
+
+    /// Ação em português.
+    pub fn action_label(&self) -> &'static str {
+        let action = self.action.trim();
+        CREDENTIAL_AUDIT_ACTIONS
+            .iter()
+            .find(|(key, _)| *key == action)
+            .map_or("Outra ação", |(_, label)| *label)
+    }
 }
+
+/// Ações registradas pelo servidor no histórico de credenciais.
+pub const CREDENTIAL_AUDIT_ACTIONS: &[(&str, &str)] = &[
+    ("credential.created", "Credencial criada"),
+    ("credential.updated", "Credencial alterada"),
+    ("credential.deleted", "Credencial removida"),
+    ("credential.totp_verified", "Autenticador testado"),
+    ("collector.diagnosed", "Diagnóstico executado"),
+];
 
 impl std::fmt::Debug for CredentialAuditEntry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -6899,14 +6971,9 @@ fn parse_credential_audit_entry(value: &Value) -> Option<CredentialAuditEntry> {
 }
 
 pub fn parse_credential_audit_response(body: &str) -> Result<CredentialAuditResponse, ApiError> {
-    let value: Value = serde_json::from_str(body).map_err(|err| {
-        ApiError::Unavailable(format!("Resposta de auditoria do cofre ilegível: {err}"))
-    })?;
-    let object = parse_json_object(&value, "Resposta de auditoria do cofre")?;
-    ensure_ok_flag(
-        object,
-        "O backend não confirmou a leitura da trilha de auditoria.",
-    )?;
+    let value: Value = serde_json::from_str(body).map_err(|_| unexpected_response())?;
+    let object = parse_json_object(&value)?;
+    ensure_ok_flag(object, "Não foi possível carregar o histórico.")?;
     let entries: Vec<CredentialAuditEntry> = object
         .get("entries")
         .or_else(|| object.get("items"))
@@ -6987,7 +7054,7 @@ impl SystemUpdateStatus {
             "linux-x64" => "Linux (x64)".to_string(),
             "linux-arm64" => "Linux (ARM64)".to_string(),
             other if !other.is_empty() => other.to_string(),
-            _ => "Plataforma local".to_string(),
+            _ => "".to_string(),
         }
     }
 }
@@ -7003,22 +7070,15 @@ pub struct SystemUpdateSettingsRequest {
 
 /// Faz o parse da resposta de `/api/system/updates*`.
 pub fn parse_system_update_status(body: &str) -> Result<SystemUpdateStatus, ApiError> {
-    serde_json::from_str(body).map_err(|err| {
-        ApiError::Unavailable(format!(
-            "Não foi possível ler o estado de atualizações: {err}"
-        ))
-    })
+    serde_json::from_str(body).map_err(|_| unexpected_response())
 }
 
 /// Serializa as preferências de atualização para envio ao servidor.
 pub fn serialize_system_update_settings(
     req: &SystemUpdateSettingsRequest,
 ) -> Result<String, ApiError> {
-    serde_json::to_string(req).map_err(|err| {
-        ApiError::Unavailable(format!(
-            "Não foi possível preparar as preferências de atualização: {err}"
-        ))
-    })
+    serde_json::to_string(req)
+        .map_err(|_| ApiError::Validation("Não foi possível enviar. Tente novamente.".to_string()))
 }
 
 #[cfg(test)]
@@ -7071,7 +7131,7 @@ mod tests {
             .expect("401 com detalhe");
         assert!(unauthorized
             .message()
-            .contains("Usuário ou senha inválido."));
+            .contains("Usuário ou senha inválido (401)."));
         assert_eq!(unauthorized.status_code(), Some(401));
         let forbidden = map_status(
             403,
@@ -7094,11 +7154,7 @@ mod tests {
         assert!(ApiError::NotFound("rota".into()).message().contains("404"));
         // Corpos estranhos não são ecoados em HTML/JSON de erro.
         assert_eq!(describe_error_body("<html>erro</html>"), "");
-        assert_eq!(
-            describe_error_body("texto puro com senha=abc"),
-            "O backend respondeu sem detalhe estruturado."
-        );
-        assert!(!describe_error_body("texto puro com senha=abc").contains("abc"));
+        assert_eq!(describe_error_body("texto puro com senha=abc"), "");
         assert_eq!(
             describe_error_body(r#"{"message":"Falha segura."}"#),
             "Falha segura."
@@ -7338,7 +7394,7 @@ mod tests {
         assert_eq!(format_timestamp_ms_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(
             challenge.expires_label().as_deref(),
-            Some("Validade do desafio: 2023-11-14T22:13:20Z (UTC).")
+            Some("Válido até 14/11/2023 22:13.")
         );
         let debug = format!("{challenge:?}");
         for secret in [
@@ -7683,10 +7739,7 @@ mod tests {
         assert_eq!(data.contacts[1].role, ContactRole::Perito);
         assert_eq!(data.contacts[1].phone, "(51) 90000-0002");
 
-        assert_eq!(
-            data.calculations[0].label(),
-            "Cálculo sintético · 2026-06-10"
-        );
+        assert_eq!(data.calculations[0].label(), "Cálculo sintético");
         assert_eq!(data.calculations[0].summary, "Total sintético");
         assert!(data.sources[0].healthy);
         assert_eq!(data.sources[0].kind, "API pública");
@@ -7797,9 +7850,9 @@ mod tests {
         .expect("lista");
         assert_eq!(list.len(), 2);
         assert!(list[0].has_pfx);
-        assert_eq!(list[0].label_with_portal(), "TJRS · TJRS");
-        assert_eq!(list[0].factors_label(), "A1 + TOTP");
-        assert_eq!(list[1].factors_label(), "sem fatores declarados");
+        assert_eq!(list[0].label_with_portal(), "TJRS");
+        assert_eq!(list[0].factors_label(), "Certificado e autenticador");
+        assert_eq!(list[1].factors_label(), "");
 
         let envelope = parse_credentials(r#"{"ok":true,"credentials":[{"id":"c","label":"x"}]}"#)
             .expect("envelope");
@@ -8010,13 +8063,14 @@ mod tests {
             None,
         );
         assert!(matches!(future, ApiError::Validation(_)));
-        assert!(future.message().contains("FUTURE_SCHEMA"));
+        assert_eq!(future.message(), "Atualize o ATRIUM para salvar.");
 
         let locked =
             map_state_mutation_error(423, r#"{"message":"Modo de recuperação ativo."}"#, None);
         assert!(matches!(locked, ApiError::Locked(_)));
         assert_eq!(locked.status_code(), Some(423));
-        assert!(locked.message().contains("RECOVERY_REQUIRED"));
+        assert!(locked.message().contains("423"));
+        assert!(locked.message().contains("Modo de recuperação ativo."));
 
         let mut loaded = parse_state(RICH_STATE)
             .expect("rico")

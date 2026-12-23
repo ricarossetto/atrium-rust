@@ -495,8 +495,8 @@ fn run() -> Result<(), String> {
         "parse_datajud_record falhou",
     )?;
     ensure(
-        render_app(&ui_app).contains("Dashboard"),
-        "render_app precisa conter Dashboard",
+        render_app(&ui_app).contains("Visão geral"),
+        "render_app precisa conter Visão geral",
     )?;
 
     results.push(measure(iterations, warmup, "core_sanitize_value", || {

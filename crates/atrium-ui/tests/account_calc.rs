@@ -359,7 +359,12 @@ fn telas_admin_e_backups_respeitam_papel_e_confirmacao_dupla() {
     let member_html = render_app(&app);
     assert!(!member_html.contains("id=\"nav-administracao\""));
     assert!(!member_html.contains("id=\"nav-backups\""));
-    assert!(member_html.contains("mfa-enroll-start"));
+    if let Some(user) = app.auth_user.as_mut() {
+        user.mfa_enabled = Some(false);
+    }
+    let without_mfa = render_app(&app);
+    assert!(without_mfa.contains("mfa-enroll-start"));
+    assert!(!without_mfa.contains("mfa-disable-details"));
     assert!(member_html.contains("password-change"));
     assert!(!member_html.contains("csrf-m"));
 
@@ -425,7 +430,8 @@ fn telas_admin_e_backups_respeitam_papel_e_confirmacao_dupla() {
     );
     let html_with_grant = render_app(&app);
     assert!(!html_with_grant.contains("STEP-UP-SECRET-VALUE"));
-    assert!(html_with_grant.contains("backup:restore"));
+    assert!(html_with_grant.contains("Identidade confirmada."));
+    assert!(!html_with_grant.contains("backup:restore"));
     assert!(app.take_step_up_token("office:ownership", 1_000).is_none());
     // Divergência de escopo também limpa o token.
     assert!(app.step_up_grant.is_none());
@@ -474,7 +480,7 @@ fn cnis_import_e_calculo_escapam_xss_e_tratam_404() {
     app.cnis_import_failed(&ApiError::NotFound("rota ausente".to_string()));
     let html_404 = render_app(&app);
     assert!(html_404.contains("404"));
-    assert!(html_404.contains("Importação CNIS indisponível"));
+    assert!(html_404.contains("A importação do CNIS não está disponível neste servidor"));
 
     let imported = parse_cnis_import_response(
         r#"{
@@ -503,9 +509,8 @@ fn cnis_import_e_calculo_escapam_xss_e_tratam_404() {
     assert!(!html.contains("<img src=x onerror=alert(1)>"));
     assert!(!html.contains("<svg onload=alert(1)>"));
     assert!(!html.contains("<script>bad()</script>"));
-    assert!(html.contains("&lt;script&gt;window.__xss=1&lt;/script&gt;xlsx"));
     assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;Empresa"));
-    assert!(html.contains("2 competência(s)"));
+    assert!(html.contains("<td data-label=\"Competências\">2</td>"));
 }
 
 #[test]
@@ -516,9 +521,8 @@ fn qr_local_na_tela_de_credenciais_nao_expoe_segredo() {
     let html = render_app(&app);
     assert!(html.contains("credential-qr-file"));
     assert!(html.contains("credential-qr-paste"));
-    assert!(html.contains("WebAssembly"));
-    assert!(!html.contains("BarcodeDetector"));
-    assert!(html.contains("URI otpauth:// carregada em memória"));
+    assert!(!html.contains("WebAssembly"));
+    assert!(html.contains("QR Code lido."));
     assert!(html.contains("data-action=\"credential-qr-clear\""));
     app.set_qr_totp_error("Não foi possível ler o QR; cole manualmente.");
     let html_err = render_app(&app);
@@ -555,15 +559,23 @@ fn regressao_rev_b1_rotacao_mfa_alinhada_ao_servidor() {
     assert_eq!(confirm_json["enrollToken"], "ROT-TOK");
     assert_eq!(confirm_json["code"], "654321");
 
-    // Renderização: formulário de início de rotação envia fator atual, e
-    // confirmação do desafio usa POST /api/auth/mfa/verify.
+    // A confirmação de identidade `account:mfa` já prova o segundo fator: o
+    // início não repete o código, e o desafio usa POST /api/auth/mfa/verify.
+    let start: serde_json::Value =
+        serde_json::to_value(MfaRotateRequest::start_after_step_up()).expect("json start");
+    assert_eq!(start, serde_json::json!({ "action": "totp" }));
     let mut app = App::default();
-    app.auth_signed_in(admin_user(), Some("csrf-rot".to_string()));
+    app.auth_signed_in(
+        AuthUser {
+            mfa_enabled: Some(true),
+            ..admin_user()
+        },
+        Some("csrf-rot".to_string()),
+    );
     app.open_account_tab(AccountTab::Account);
     let html_start = render_app(&app);
-    assert!(html_start.contains(r#"data-form="mfa-rotate-start""#));
-    assert!(html_start.contains(r#"id="mfa-rotate-current-code""#));
-    assert!(html_start.contains(r#"id="mfa-rotate-current-recovery""#));
+    assert!(html_start.contains(r#"data-action="mfa-rotate-start""#));
+    assert!(html_start.contains("Trocar autenticador"));
 
     let resp = parse_mfa_rotate_response(
         r#"{
@@ -692,10 +704,10 @@ fn regressao_rev_i2_401_trusted_device_e_ownership_revoga_sessao() {
     assert!(app
         .password_change_notice
         .as_deref()
-        .is_some_and(|m| m.contains("confi")));
+        .is_some_and(|m| m.contains("sessões foram encerradas")));
 
     app.auth_trusted_device = true;
-    app.ownership_transferred("u-admin", "u-partner");
+    app.ownership_transferred("u-partner");
     assert!(!app.is_authenticated());
     assert!(app.csrf_token.is_none());
     assert!(!app.auth_trusted_device);
@@ -703,7 +715,7 @@ fn regressao_rev_i2_401_trusted_device_e_ownership_revoga_sessao() {
     assert!(app
         .auth_notice
         .as_deref()
-        .is_some_and(|m| m.contains("encerrada")));
+        .is_some_and(|m| m.contains("Entre novamente")));
 }
 
 #[test]
@@ -749,22 +761,28 @@ fn regressao_rev_i3_e_s1_s2_s3_s4() {
     app.auth_signed_in(admin_user(), Some("csrf-s3".to_string()));
     app.open_step_up_modal("account:mfa");
     let modal_html = render_app(&app);
-    assert!(modal_html.contains("Senha atual (obrigatória)"));
+    assert!(modal_html.contains(r#"<label for="step-up-password">Senha</label>"#));
     assert!(modal_html.contains(r#"class="app-shell" inert>"#));
     assert!(modal_html.contains(r#"aria-label="Navegação rápida" inert>"#));
-    assert!(modal_html.contains(r#"value="admin:users""#));
-    assert!(modal_html.contains(r#"value="backup:create""#));
+    // O escopo vai em campo oculto e nunca aparece como escolha.
+    assert!(!modal_html.contains("<select id=\"step-up-scope\""));
+    for scope in atrium_ui::api::STEP_UP_SCOPES {
+        app.open_step_up_modal_for(scope, "Confirme sua identidade para continuar.");
+        assert!(render_app(&app).contains(&format!(
+            r#"<input type="hidden" id="step-up-scope" name="scope" value="{scope}">"#
+        )));
+    }
 
     // Classe 4: escopos admin:users e backup:create aceitos e prompt natural renderizado.
     assert!(StepUpRequest::new("admin:users", "SenhaForte#1", "", "").is_ok());
     assert!(StepUpRequest::new("backup:create", "SenhaForte#1", "", "").is_ok());
     app.open_step_up_modal_for(
         "admin:users",
-        "Confirme sua identidade para alterar o papel deste usuário.",
+        "Confirme sua identidade para alterar o papel do usuário.",
     );
     let prompt_html = render_app(&app);
-    assert!(prompt_html.contains("Confirme sua identidade para alterar o papel deste usuário."));
-    assert!(prompt_html.contains(r#"value="admin:users" selected"#));
+    assert!(prompt_html.contains("Confirme sua identidade para alterar o papel do usuário."));
+    assert!(prompt_html.contains(r#"value="admin:users""#));
 
     // S-4: ResetPasswordRequest serializa newPassword.
     let reset = ResetPasswordRequest {
