@@ -1,7 +1,7 @@
 # API e integração — `atrium-storage`
 
 Este documento descreve a API pública, o layout de dados, os formatos
-compatíveis com o ATRIUM Senda (main `d1b2aa7`, v3.5.1, schema 12), a matriz
+compatíveis com o ATRIUM Senda (v3.5.1, schema 12), a matriz
 de migrações e as limitações conhecidas.
 
 - **Dependências:** `atrium-core`, `atrium-security`, `serde`, `serde_json`,

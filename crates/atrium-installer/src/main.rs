@@ -8,7 +8,7 @@ use std::process::ExitCode;
 
 use atrium_installer::{
     apply_update, build_install_plan, check_for_update, default_binary_health_probe,
-    generate_release_keypair, install, load_install_state, pack_release_bundle_with_version,
+    generate_release_keypair, install, load_install_state, pack_release_bundle_with_files,
     resolve_local_bundle_sha256, rollback_to_previous, sign_manifest, uninstall,
     verify_signed_manifest, with_embedded_release_keys, InstallConfig, InstallSource,
     InstallerError, ReleaseManifest, Result, SignedReleaseManifest, TargetPlatform,
@@ -192,6 +192,9 @@ struct ReleasePackArgs {
     version: Option<String>,
     #[arg(long)]
     out: PathBuf,
+    /// Arquivo adicional copiado para a raiz do pacote, como LICENSE (pode ser repetido).
+    #[arg(long = "include-file")]
+    include_files: Vec<PathBuf>,
     #[arg(long)]
     json: bool,
 }
@@ -556,12 +559,13 @@ fn cmd_release_keygen(args: ReleaseKeygenArgs) -> Result<()> {
 
 fn cmd_release_pack(args: ReleasePackArgs) -> Result<()> {
     let platform: TargetPlatform = args.platform.parse()?;
-    let packed = pack_release_bundle_with_version(
+    let packed = pack_release_bundle_with_files(
         &args.binary,
         &args.ui_dist,
         &args.out,
         platform,
         args.version.as_deref(),
+        &args.include_files,
     )?;
     if args.json {
         print_json(&packed)?;

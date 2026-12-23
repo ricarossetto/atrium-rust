@@ -3,8 +3,9 @@ name = "atrium-qa"
 description = "Testes de propriedades, fuzz determinístico e benchmarks de QA do workspace ATRIUM"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
+homepage.workspace = true
 repository.workspace = true
 publish = false
 

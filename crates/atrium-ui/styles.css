@@ -1,7 +1,6 @@
 /*
- * ATRIUM UI V2 — Interface Beta padrão (Steps + Densidade + Motion @disarto_max).
- * Tokens semânticos, raios concêntricos e primitivos de densidade portados de
- * atrium-pro (main @ 55df1655, v6.186.26).
+ * ATRIUM UI V2 — Interface Beta padrão (Steps + Densidade + Motion).
+ * Tokens semânticos, raios concêntricos e primitivos de densidade.
  * Fontes locais (Inter/Playfair Display, OFL) em assets/fonts; sem rede.
  */
 
@@ -2647,8 +2646,8 @@ textarea.is-invalid {
 }
 
 /* ============================================================================
-   UI Beta (Steps + Densidade + Motion @disarto_max) — Primitivos & Animações
-   Portado integralmente de atrium-pro (55df1655) como UI padrão do atrium-rust.
+   UI Beta (Steps + Densidade + Motion) — Primitivos & Animações
+   Interface padrão do ATRIUM.
    ============================================================================ */
 
 @keyframes atrium-steps-enter {

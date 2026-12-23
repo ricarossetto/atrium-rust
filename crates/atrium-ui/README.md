@@ -1,6 +1,6 @@
 # atrium-ui — interface Rust/WASM do ATRIUM (escopo Basic)
 
-Interface do ATRIUM em Rust para `wasm32-unknown-unknown`, sem Node e sem JavaScript próprio no produto. O escopo **Basic** cobre as oito telas: Visão geral, Processos, Publicações, Tarefas (Lista e Kanban), Agenda, Contatos, Cálculos e Integrações/Fontes. A etapa **UI real** acrescenta a tela de **Acesso** (sessão, MFA, step-up e troca de senha, com as abas administrativas internas **Administração** — usuários, convites, papéis e titularidade — e **Backups** — snapshots e restauração com confirmação, preservando as 10 variantes públicas de `Screen`), a tela administrativa de **Credenciais judiciais** (com leitura/colagem local de imagem QR em Rust puro, com `rqrr`) e a importação CNIS (XLSX/PDF/CSV/texto) + execução de cálculos no servidor na aba **Cálculos**, alimentando as telas com as coleções reais de `GET /api/state` quando há sessão e mantendo a demonstração sintética identificada como fallback quando não há backend, sessão ou estado.
+Interface do ATRIUM em Rust para `wasm32-unknown-unknown`, sem Node e sem JavaScript próprio no produto. O escopo **Basic** cobre as oito telas: Visão geral, Processos, Publicações, Tarefas (Lista e Kanban), Agenda, Contatos, Cálculos e Integrações/Fontes. Fora do escopo básico, há a tela de **Acesso** (sessão, MFA, step-up e troca de senha, com as abas administrativas internas **Administração** — usuários, convites, papéis e titularidade — e **Backups** — snapshots e restauração com confirmação, preservando as 10 variantes públicas de `Screen`), a tela administrativa de **Credenciais judiciais** (com leitura/colagem local de imagem QR em Rust puro, com `rqrr`) e a importação CNIS (XLSX/PDF/CSV/texto) + execução de cálculos no servidor na aba **Cálculos**, alimentando as telas com as coleções reais de `GET /api/state` quando há sessão e mantendo a demonstração sintética identificada como fallback quando não há backend, sessão ou estado.
 
 ## Stack escolhida
 
@@ -18,7 +18,7 @@ Interface do ATRIUM em Rust para `wasm32-unknown-unknown`, sem Node e sem JavaSc
 | `src/model.rs` | Entidades (processo, publicação, tarefa, agenda, contato, fonte, cálculo salvo), formatação pt-BR/CNJ/moeda/data, cálculo demonstrativo em centavos (rejeita overflow e entradas inválidas) e dados sintéticos. Textos são próprios (`String`) para receber demo ou backend. |
 | `src/state.rs` | Store único `App`, fluxo unidirecional, filtros/busca, privacidade da demonstração (particular/segredo também na busca de Processos), tema/densidade locais, 409/422/423/erro/401/403/429 e sondagem da API (`storeStatus`/`stateStatus`). Guarda sessão, CSRF, dispositivo confiável, desafio de setup em duas etapas e recoveryCodes apenas em memória, snapshots otimistas de `/api/state` para reversão em falha, rascunho de nova tarefa, gate administrativo, estado do cofre/verificação TOTP e diagnóstico dos coletores. |
 | `src/render.rs` | Função pura `render_app(&App) -> String` com shell V2 e as 8 telas Basic + Acesso (setup em duas etapas, desafio TOTP, código/`skipMfa`, `trustBrowser`/revogação de dispositivo confiável, códigos de recuperação) + Credenciais (cofre, verificação TOTP e diagnóstico somente leitura dos coletores); escape HTML em todo texto dinâmico; QR só como data URL raster validada; ícones do sprite próprio; nenhuma regra de permissão/prazo duplicada; drawer móvel com `role="dialog"`, `aria-modal` e `inert` no fundo. |
-| `src/api.rs` | DTOs serde tolerantes de `/api/health`, `/api/auth/status`, setup em duas etapas (`SetupRequest` com `bootstrapToken` opcional, `SetupChallenge` e `SetupVerifyRequest`), login (`trustBrowser`), revogação de dispositivo confiável, logout, `GET|POST /api/state` (schema 12, `If-Match`/ETag, `expectedRevision`, mutações JSON preservando campos brutos), cofre judicial (`tjrs`/`eproc`/`pje`/`domicilio`, `holderName`, `oabNumber`/`hasCertificate`, `totp/verify`) e diagnóstico somente leitura dos coletores; mapeamento honesto de 400/401/403/404/409/422/423/429/5xx; payloads e desafios com `Debug` redigido; contrato documentado abaixo. |
+| `src/api.rs` | DTOs serde tolerantes de `/api/health`, `/api/auth/status`, setup em duas etapas (`SetupRequest` com `bootstrapToken` opcional, `SetupChallenge` e `SetupVerifyRequest`), login (`trustBrowser`), revogação de dispositivo confiável, logout, `GET|POST /api/state` (schema 12, `If-Match`/ETag, `expectedRevision`, mutações JSON preservando campos brutos), cofre judicial (`tjrs`/`eproc`/`pje`/`domicilio`, `holderName`, `oabNumber`/`hasCertificate`, `totp/verify`) e diagnóstico somente leitura dos coletores; mapeamento de 400/401/403/404/409/422/423/429/5xx; payloads e desafios com `Debug` redigido; contrato documentado abaixo. |
 | `src/wasm.rs` | Entrada `#[wasm_bindgen(start)]`, aplicação do HTML em `#app`, delegação de eventos, restauração de foco/seleção, trap de foco do drawer (`Tab`/`Shift+Tab`) e `Escape`, tema em `localStorage` (`atrium_theme`), `<meta name="theme-color">` e `fetch` com `credentials: same-origin`, `cache: no-store`, `X-CSRF-Token` nas mutações autenticadas e `If-Match` em `POST /api/state`. |
 | `index.html` | Documento estático com `lang="pt-BR"`, viewport mobile, sprite SVG inline (sem `<script>` inline e sem handlers `on*`), links de favicon e links Trunk. |
 | `styles.css` | Tokens semânticos V2 (`--v2-color-*`, `--v2-*`) light/dark, shell, primitivas, telas, acesso/cofre, responsivo 390 → desktop, foco visível e alvos ≥ 44px no mobile. |
@@ -32,16 +32,16 @@ Interface do ATRIUM em Rust para `wasm32-unknown-unknown`, sem Node e sem JavaSc
 - Sem backend, as telas mostram **dados sintéticos de demonstração** (`Advogada Teste`, `Cliente Teste`, `teste@example.test`, `OAB/RS 000000`, sufixo `.test`), sempre rotulados `Modo demonstração`.
 - Com sessão autenticada e `GET /api/state` disponível, as telas exibem as coleções reais (`processes`, `intimations`/`publications`, `tasks`, `agenda`, `contacts`, `calculations`, `sources`) convertidas em view models. O aviso de demonstração desaparece.
 - O parser aceita o envelope `{ revision, state }` e o estado direto, campos ausentes, nomes legados (`processNumber`, `publications`, `type`, `summary`, `role`…) e itens malformados (omitidos sem derrubar a coleção). Nenhum caminho de produção usa `unwrap`/`expect` para dados do backend.
-- O **backend é a autoridade** de ACL, escopo particular, segredo de justiça, prazo e revisão. O cliente não duplica essas regras: com dados reais, exibe o que o backend devolveu (a UI não replica a projeção por usuário/papel) e mascara nomes sob segredo declarado na apresentação. Busca e filtros são apenas de apresentação sobre o que o backend devolveu.
-  - **Lacuna do servidor de referência:** o `atrium-server` deste repositório ainda devolve o estado bruto em `GET /api/state` (sem projeção por principal, escopo `private` ou `captureSuppressed`). A UI não inventa essa filtragem no cliente; a projeção por sessão/papel/equipe deve ser implementada no servidor (`atrium-storage`/`atrium-core`/`atrium-security`) antes de uso com dados reais de terceiros.
-- Em falha de rede, 401, 403, 404, 409, 429, estado ausente ou `stateStatus` de recuperação/versão incompatível, a mensagem é durável e a demonstração sintética volta **identificada**; nunca há sucesso fictício. Instalação nova (`NEW_INSTALL`) mostra telas vazias honestas, sem inventar registros.
+- O **backend é a autoridade** de ACL, escopo particular, segredo de justiça, prazo e revisão. O cliente não duplica essas regras: com dados reais, exibe o que o backend devolveu, já projetado para a sessão, e mascara nomes sob segredo declarado na apresentação. Busca e filtros são apenas de apresentação sobre o que o backend devolveu.
+  - **Projeção no servidor:** `GET /api/state` devolve somente o que o usuário da sessão pode ver. O `atrium-server` remove registros particulares de outras pessoas, publicações com captura suprimida, dados financeiros sem permissão e itens fora do escopo da equipe, e mascara nomes em segredo de justiça (`atrium-core::projection`). `POST /api/state` aplica a mesma regra na escrita e preserva os registros que o usuário não vê.
+- Em falha de rede, 401, 403, 404, 409, 429, estado ausente ou `stateStatus` de recuperação/versão incompatível, a mensagem é durável e a demonstração sintética volta **identificada**; nunca há sucesso fictício. Instalação nova (`NEW_INSTALL`) mostra telas vazias, sem inventar registros.
 - O tema (`atrium_theme`) e a densidade Basic são preferências locais de apresentação; não disparam `Store`, request ou gravação. Sessão, CSRF, senha e segredos nunca vão para `localStorage`.
 - Leitura (`Lida`/`Não lida`) é distinta de tratamento (`Não tratada`/`Em revisão`/`Tratada`/`Descartada`) e de ciência judicial; nenhum prazo é inferido de texto (só datas declaradas).
 - Ações de leitura/tratamento de publicação e status/criação rápida de tarefa persistem via `POST /api/state` quando há backend conectado (`Content-Type: application/json`, `X-CSRF-Token`, cabeçalho `If-Match` com o `ETag`/revisão atual e `expectedRevision` no JSON, preservando os campos brutos do estado recebido em `GET /api/state`). No modo demonstração, as mesmas ações operam apenas em memória local, sem requisições. Em `200`, `revision`/`etag` são atualizados; em `409 REVISION_CONFLICT`, a alteração otimista é revertida e o aviso exibe um botão para recarregar os dados sem sobrescrever silenciosamente; em `422 FUTURE_SCHEMA`, `423 RECOVERY_REQUIRED`, `401`, `403`, `429` ou `5xx`, o estado otimista é revertido e o erro permanece visível em pt-BR (em `401`, a sessão local é encerrada).
 
 ## Contrato de autenticação
 
-Rotas implementadas hoje pelo `atrium-server` deste repositório: `GET /api/auth/status`, `POST /api/auth/setup`, `POST /api/auth/setup/verify`, `POST /api/auth/login`, `POST /api/auth/logout` e `POST /api/auth/trusted-device/revoke`. O cliente também cobre os contratos abaixo; rota ausente no servidor é exibida como **404 honesto**, nunca como sucesso.
+O `atrium-server` deste repositório implementa todas as rotas abaixo. A redefinição de senha não envia e-mail, porque ainda não há transporte SMTP. Se a interface for usada com um servidor sem alguma rota, o `404` é exibido como indisponibilidade, nunca como sucesso.
 
 | Rota | Corpo enviado | Resposta usada pela UI |
 |---|---|---|
@@ -49,12 +49,15 @@ Rotas implementadas hoje pelo `atrium-server` deste repositório: `GET /api/auth
 | `POST /api/auth/setup` | `{username, displayName, email, password, confirmPassword?, oab?, oabUf?, enableMonitoring, bootstrapToken?}` | Servidor real: `{setupToken, manualSecret, otpauthUrl, expiresAt, qrDataUrl?}` (desafio em duas etapas, **sem** cookie/sessão). Resposta legada/adaptador de referência: `{authenticated, csrfToken, user, recoveryCodes?}` + cookie de sessão. |
 | `POST /api/auth/setup/verify` | `{setupToken, code}` (TOTP) ou `{setupToken, skipMfa: true}` | `{authenticated: true, csrfToken, user, mfaRequired: false, trustedDevice, recoveryCodes?}` + cookie de sessão; `recoveryCodes` só quando MFA foi ativado e exibidos uma única vez |
 | `POST /api/auth/login` | `{username, password, code?, trustBrowser?}` (`code` = TOTP quando exigido; `trustBrowser` enviado como `true` quando o checkbox está marcado) | `{authenticated, csrfToken, user, mfaRequired?, trustedDevice?}` + cookie; `401 {code:"MFA_REQUIRED", mfaRequired:true}` abre a etapa TOTP preservando `trustBrowser` |
-| `POST /api/auth/trusted-device/revoke` | `{}` + `X-CSRF-Token` (`same-origin`, `no-store`) | `{ok, revoked?}`; trata `200`/`401`/`403`/`500` de forma honesta e só limpa o indicador local quando confirmado |
+| `POST /api/auth/trusted-device/revoke` | `{}` + `X-CSRF-Token` (`same-origin`, `no-store`) | `{ok, revoked?}`; só limpa o indicador local quando confirmado |
+| `GET /api/auth/trusted-devices` | sessão | Lista os dispositivos confiáveis da própria conta |
+| `DELETE /api/auth/trusted-devices/{id}` | `X-CSRF-Token` | Revoga um dispositivo da própria conta |
+| `POST /api/auth/trusted-devices/revoke-all` | `{}` + `X-CSRF-Token` | Revoga todos os dispositivos da própria conta |
 | `POST /api/auth/logout` | `{}` + `X-CSRF-Token` | `{ok, user}`; cookie de sessão expirado |
-| `POST /api/auth/password/forgot` | `{identifier}` | `{ok, message?}` (documentado; 404 no servidor atual) |
-| `POST /api/auth/password/reset` | `{token, newPassword}` | `{ok, message?}` (documentado; 404 no servidor atual) |
-| `POST /api/auth/invite/accept` | `{inviteToken, username, displayName, password, email?}` (público, sem CSRF) | `201 {ok: true, user}` (redireciona para login; `401` = convite inválido/expirado, `409` = conta já existente/limite, `404`/`501` honestos, `429` preserva `Retry-After`; segredos zeroizados e redigidos em `Debug`) |
-| `POST /api/auth/mfa/enroll` | `{}` + `X-CSRF-Token` | `{enrollToken, manualSecret, otpauthUrl, expiresAt, qrDataUrl?}` (QR apenas raster validado; 404 honesto se ausente) |
+| `POST /api/auth/password/forgot` | `{identifier}` | `{ok, message?}` |
+| `POST /api/auth/password/reset` | `{token, newPassword}` | `{ok, message?}` |
+| `POST /api/auth/invite/accept` | `{inviteToken, username, displayName, password, email?}` (público, sem CSRF) | `201 {ok: true, user}` (redireciona para login; `401` = convite inválido/expirado, `409` = conta já existente/limite, `404`/`501` indicam rota ausente, `429` preserva `Retry-After`; segredos zeroizados e redigidos em `Debug`) |
+| `POST /api/auth/mfa/enroll` | `{}` + `X-CSRF-Token` | `{enrollToken, manualSecret, otpauthUrl, expiresAt, qrDataUrl?}` (QR apenas raster validado) |
 | `POST /api/auth/mfa/verify` | `{enrollToken, code}` + `X-CSRF-Token` | `{ok, mfaEnabled, recoveryCodes}` (confirma ativação inicial **ou** desafio de rotação TOTP; `recoveryCodes` exibidos uma única vez até dispensar/logout) |
 | `POST /api/auth/mfa/disable` | `{password, code?, recoveryCode?}` + `X-CSRF-Token` | `{ok, mfaEnabled}` (campos limpos imediatamente no envio) |
 | `POST /api/auth/mfa/rotate` | `{action, code?, recoveryCode?}` + `X-CSRF-Token` + `X-Step-Up-Token` (`account:mfa`) | `{ok, recoveryCodes?, enrollToken?, manualSecret?, otpauthUrl?, expiresAt?, qrDataUrl?}`; ações alinhadas ao servidor: `"totp"` (exige `code` ou `recoveryCode` atual para iniciar novo desafio TOTP, confirmado em `POST /api/auth/mfa/verify` com `{enrollToken, code}`) e `"recovery_codes"` (regenera códigos de recuperação) |
@@ -63,7 +66,7 @@ Rotas implementadas hoje pelo `atrium-server` deste repositório: `GET /api/auth
 
 ## Contratos de Administração, Backups e Cálculos CNIS/Servidor
 
-Rotas ainda opcionais no `atrium-server` atual: a UI trata `404` como indisponibilidade explícita e nunca finge sucesso. Telas **Administração** e **Backups** só aparecem na navegação e só enviam requisições quando `AuthUser::is_admin()` é verdadeiro.
+O `atrium-server` implementa estas rotas. Telas **Administração** e **Backups** só aparecem na navegação e só enviam requisições quando `AuthUser::is_admin()` é verdadeiro.
 
 | Rota | Corpo / Cabeçalhos | Resposta usada pela UI |
 |---|---|---|
@@ -79,10 +82,13 @@ Rotas ainda opcionais no `atrium-server` atual: a UI trata `404` como indisponib
 | `POST /api/system/backups/restore` | `{name}` + `X-CSRF-Token` + `X-Step-Up-Token` (`backup:restore`) | `{ok, restoredFrom, revision}` (exige confirmação: seleção + checkbox) |
 | `POST /api/calculations/cnis/import` | `{format: "xlsx"|"pdf"|"csv"|"text", contentBase64?, text?}` + `X-CSRF-Token` | `{ok, source, links, warnings}` (teto de 10 MiB validado em bytes e base64 antes do envio; `Debug` redige `links`; saída escapada contra XSS; limpa nome do arquivo selecionado em falha/envio) |
 | `POST /api/calculations/run` | `{kind, payload}` + `X-CSRF-Token` | `{ok, kind, result}` (saída escapada em `<pre>`) |
+| `POST /api/calculations/memorial` | `X-CSRF-Token` | Memorial em JSON e HTML seguro, oferecido como download |
+| `GET /api/system/updates` | sessão admin | Versão instalada, canal, frequência e estado da atualização |
+| `POST /api/system/updates/{check,apply,rollback,settings}` | `X-CSRF-Token` | Verificar, aplicar, reverter e configurar atualizações |
 
-## Contratos da Onda 3B-3 (Busca Global, Fila de Coleta, Comunicações, Documentos e Workspaces)
+## Contratos de busca global, fila de coleta, comunicações, documentos e workspaces
 
-Novas seções entram como abas internas (`ProcessesTab`, `PublicationsTab`, `IntegrationsTab`) e barra de busca no `topbar`, preservando intactas as 10 variantes públicas de `Screen`. Rotas ausentes (`404`/`501`) degradam com aviso claro em pt-BR sem travar a interface.
+Estas seções são abas internas (`ProcessesTab`, `PublicationsTab`, `IntegrationsTab`) e barra de busca no `topbar`, preservando intactas as 10 variantes públicas de `Screen`. Rotas ausentes (`404`/`501`) degradam com aviso claro em pt-BR sem travar a interface.
 
 | Rota | Corpo / Cabeçalhos | Resposta usada pela UI |
 |---|---|---|
@@ -110,7 +116,7 @@ Observação de expiração de sessão: respostas `401` com `code: "NOT_AUTHENTI
 1. A UI envia o formulário de cadastro para `POST /api/auth/setup` com `Content-Type: application/json` e `credentials: same-origin`. O `atrium-server` real responde `200` com o desafio `{setupToken, manualSecret, otpauthUrl, expiresAt}` (expiração em ms Unix; TTL de 10 min no servidor) e **não** abre sessão nem devolve `user`.
 2. A tela de Acesso exibe o segredo manual e a URI `otpauth://` (o QR só é renderizado se a API devolver `qrDataUrl`/`qrCode` como data URL de imagem raster `png/jpeg/gif/webp` validada, como no cofre) e a validade do desafio. A UI então chama `POST /api/auth/setup/verify` com `{setupToken, code}` ou `{setupToken, skipMfa:true}`.
 3. No sucesso, a UI aplica o perfil público, o CSRF e o cookie `HttpOnly` da sessão; `recoveryCodes`, quando presentes, são exibidos uma única vez (até dispensar/logout) e nunca persistidos. Respostas legadas já autenticadas (`authenticated:true` + `user`) continuam aceitas na primeira etapa.
-4. Erros `400`/`401`/`403`/`409`/`422`/`429`/`5xx` são duráveis e honestos: `400` validação; `401` código inválido mantém o desafio para reenvio e `401` de `setupToken` expirado/adulterado (ou `429` de tentativas esgotadas no verify) volta ao formulário de cadastro para recomeçar; `409 ALREADY_CONFIGURED` leva ao login com a mensagem do servidor; `403` de bootstrap mantém o formulário para corrigir o token; `429` do setup respeita `Retry-After`; `5xx` nunca viram sucesso. `Recomeçar cadastro` limpa o desafio e mantém apenas campos não sensíveis.
+4. Erros `400`/`401`/`403`/`409`/`422`/`429`/`5xx` permanecem visíveis: `400` validação; `401` código inválido mantém o desafio para reenvio e `401` de `setupToken` expirado/adulterado (ou `429` de tentativas esgotadas no verify) volta ao formulário de cadastro para recomeçar; `409 ALREADY_CONFIGURED` leva ao login com a mensagem do servidor; `403` de bootstrap mantém o formulário para corrigir o token; `429` do setup respeita `Retry-After`; `5xx` nunca viram sucesso. `Recomeçar cadastro` limpa o desafio e mantém apenas campos não sensíveis.
 5. Sem backend, a tela permite pré-visualizar o desafio em duas etapas de forma **identificada como demonstração** (`DEMO-NAO-USAR`), sem enviar requisição nem criar sessão fictícia; o envio real só ocorre com servidor.
 
 ### `bootstrapToken` e `ATRIUM_BOOT_TOKEN` (contratos distintos)
@@ -127,7 +133,7 @@ Observação de expiração de sessão: respostas `401` com `code: "NOT_AUTHENTI
 
 ## Contrato do cofre judicial e diagnóstico dos coletores
 
-O `atrium-server` atual **ainda não expõe** rotas de cofre judicial nem de diagnóstico de coletores: ao receber `404`, a tela mostra `Cofre não disponível neste servidor` ou `Rota ainda não habilitada neste servidor` (nunca fingindo sucesso). O contrato esperado (cliente já implementado):
+O `atrium-server` implementa estas rotas:
 
 | Rota | Função |
 |---|---|
@@ -153,7 +159,7 @@ O `atrium-server` atual **ainda não expõe** rotas de cofre judicial nem de dia
 - **Contatos**: busca, filtro por papel com contagens e cartões com e-mail/telefone.
 - **Cálculos**: lista somente leitura dos cálculos salvos vindos do backend e formulário declaratório em centavos (sem ponto flutuante), com validação e memória de cálculo.
 - **Integrações e fontes**: cartão da API com saúde real (`storeStatus`/`storeIntegrity`), sessão, `stateStatus`, origem das telas (demo x API), fontes do estado, botão “Verificar API novamente”, pré-visualização local de 409 e atalhos para Acesso/Credenciais.
-- **Acesso**: setup do primeiro responsável em duas etapas (desafio TOTP com segredo/URI/QR validado, código ou `skipMfa`, `bootstrapToken` opcional, expiração/reenvio, pré-visualização demo sem servidor), login (usuário/senha, etapa TOTP e checkbox `trustBrowser`), sessão ativa com indicador e revogação de dispositivo confiável (`POST /api/auth/trusted-device/revoke`), logout, recuperação de senha (quando o servidor tiver a rota) e exibição única dos códigos de recuperação.
+- **Acesso**: setup do primeiro responsável em duas etapas (desafio TOTP com segredo/URI/QR validado, código ou `skipMfa`, `bootstrapToken` opcional, expiração/reenvio, pré-visualização demo sem servidor), login (usuário/senha, etapa TOTP e checkbox `trustBrowser`), sessão ativa com indicador e revogação de dispositivo confiável (`POST /api/auth/trusted-device/revoke`), logout, recuperação de senha, lista de dispositivos confiáveis e exibição única dos códigos de recuperação.
 - **Credenciais judiciais**: administrativa (papel admin quando há sessão; pré-visualização identificada sem sessão), cadastro de A1/PFX + senha + titular + OAB/UF + TOTP/QR (`tjrs`/`eproc`/`pje`/`domicilio`), lista de metadados, teste de código TOTP (`POST /api/judicial/credentials/{id}/totp/verify`), remoção em duas etapas e painel de **diagnóstico somente leitura dos coletores** (`POST /api/judicial/collectors/diagnose`).
 - Estados: carregando a API (`aria-busy`), vazio por recorte, erro, conflito 409, 401, 403, 404, 429, aviso durável dispensável. Empty/erro/409/429 nunca são mascarados como sucesso.
 - Shell: sidebar no desktop, drawer com scrim, `role="dialog"`/`aria-modal`, foco contido (`Tab`/`Shift+Tab`), `inert` no fundo e botão “Mais” até 860px, navegação inferior (Hoje, Tarefas, Publicações, Agenda, Mais), skip-link, chip `Basic`, alternância de tema claro/escuro, ícones SVG próprios sem emojis, foco visível e `prefers-reduced-motion`.
@@ -177,8 +183,6 @@ cargo fmt --all -- --check
 cargo check -p atrium-ui --target wasm32-unknown-unknown --locked
 ```
 
-Observação sobre a VPS: o alvo `wasm32` não usa linker C no `check`, mas o Cargo compila scripts de build/proc macros para o host. Se o linker global configurado em `~/.cargo/config.toml` falhar nesses scripts (ex.: wrapper `rust-lld-cc` recebendo `-fuse-ld=lld`), use um linker compatível local para o alvo host, por exemplo `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=<script-compat> cargo check -p atrium-ui --target wasm32-unknown-unknown --locked`, sem alterar o crate.
-
 ### Build WASM
 
 Via Trunk (preferido):
@@ -200,7 +204,7 @@ cd crates/atrium-ui
 ./build-wasm.sh              # confere versão do CLI contra Cargo.lock; cargo build wasm32; wasm-bindgen --target web; loader externo bootstrap.js; copia index/styles/assets
 ```
 
-O `build-wasm.sh` usa `bootstrap.js` externo (`import init from "./atrium_ui.js"; init();`) referenciado por `<script type="module" src="./bootstrap.js"></script>` — sem script inline e sem `\n` literal — e falha com instruções claras se `trunk`/`wasm-bindgen` não existirem ou se a versão do CLI divergir do `Cargo.lock`. O script também copia `assets/favicon.ico` para a raiz de `dist/` (e o Trunk faz o mesmo via `copy-file`), e o `index.html` declara `assets/favicon.svg`/`assets/favicon.ico`, eliminando o 404 de `/favicon.ico` no console. Os estilos inline dos símbolos SVG (acento `--atrium-icon-accent`) dependem de `style-src 'self' 'unsafe-inline'`, como na CSP vigente do Senda; o container do sprite usa classe CSS. O build final pode ser feito no Colab.
+O `build-wasm.sh` usa `bootstrap.js` externo (`import init from "./atrium_ui.js"; init();`) referenciado por `<script type="module" src="./bootstrap.js"></script>` — sem script inline e sem `\n` literal — e falha com instruções claras se `trunk`/`wasm-bindgen` não existirem ou se a versão do CLI divergir do `Cargo.lock`. O script também copia `assets/favicon.ico` para a raiz de `dist/` (e o Trunk faz o mesmo via `copy-file`), e o `index.html` declara `assets/favicon.svg`/`assets/favicon.ico`, eliminando o 404 de `/favicon.ico` no console. Os estilos inline dos símbolos SVG (acento `--atrium-icon-accent`) dependem de `style-src 'self' 'unsafe-inline'`, como na CSP do servidor; o container do sprite usa classe CSS.
 
 ## Testes
 
@@ -208,19 +212,19 @@ O `build-wasm.sh` usa `bootstrap.js` externo (`import init from "./atrium_ui.js"
 - `tests/basic_scope.rs` cobre as 8 telas, navegação, filtros, privacidade/segredo (inclusive busca de Processos por nome mascarado), leitura x tratamento, cálculo válido/inválido/overflow, 401/403/409/5xx, `storeStatus`/`stateStatus` (fixtures `READY`, `NEW_INSTALL` com `storeIntegrity=ok` como sucesso sem `role="alert"`, `NEW_INSTALL` degradado, `RECOVERY_REQUIRED`/`RECOVERY`/`FUTURE_SCHEMA_ERROR` como erro), sondagem da API e integridade de `index.html`/`assets/icons.svg`/favicons/licenças/build script (sprite completo, um `h1` por tela, sem script inline, `.table-link` ≥ 44px no mobile, bootstrap externo sem `\n` literal, favicon.ico emitido no dist).
 - `tests/real_ui.rs` cobre o estado real rico (todas as coleções, segredo mascarado, particular autorizada), as 10 telas em tema claro/escuro, sessão/CSRF sem vazamento, gate administrativo do cofre, 404 do cofre, falhas 401/403/404/409/429 duráveis com fallback identificado, instalação nova vazia e os marcadores de CSS/sprite.
 - `tests/wave3b_polish.rs` cobre preservação das 10 variantes de `Screen`, remoção de `"secretary"` de `ADMIN_ASSIGNABLE_ROLES`, aceite de convite (validação estrita, erros contextuais `401`/`409`/`404`/`501`/`429`, redação `Debug`), busca global (7 tipos + entidades de `SearchResult`, `results`, `404`/`501`, anti-stale, XSS), fila de coleta (`CollectorJob` incluindo `failed_permanent`), comunicações (`CommunicationRecord`), documentos (`UploadDocumentRequest` 5 MiB, limpeza explícita, preservação em falha de `DELETE`, redação `Debug`) e workspaces (`WorkspaceRecord` `displayName`/`isDefault`).
-- Testes de DOM/navegador real não rodam no `cargo test`; a validação em Chromium contra o `atrium-server` real foi executada localmente. A rodada do setup em duas etapas (`ui-setup-browser.json`) cobriu: (a) servidor com `ATRIUM_BOOT_TOKEN`/`bootToken` no health e sem `SETUP_BOOTSTRAP_TOKEN` — setup por loopback com `skipMfa`, login/logout e confirmação de que o `bootToken` não foi encaminhado; (b) servidor com `SETUP_BOOTSTRAP_TOKEN` — `403` sem token, `403` com token inválido, desafio com token correto, `401` de código TOTP inválido mantendo o desafio, código correto com 8 `recoveryCodes` exibidos/dispensados, segredos fora do DOM e MFA exigido no login seguinte. A rodada anterior da UI real (24 passos) tem evidências em `ui-real-browser.json` e `ui-real-screenshots/`. A cobertura HTTP completa sob CSP no CI permanece pendente.
+- `tests/account_calc.rs`, `tests/qr_ux_polish.rs`, `tests/wave5_memorial_qr_audit.rs` e `tests/ui_beta_parity.rs` cobrem conta, cálculos, leitura de QR, memorial, auditoria, links diretos e os componentes visuais.
+- `tests/diretrizes.rs` protege as regras permanentes de texto e hierarquia da interface.
+- O DOM real não é testado pelo `cargo test`. Ele é coberto por `scripts/run-e2e-browser.sh`, que controla o Chromium contra o `atrium-server` real, sem respostas simuladas. Veja [`docs/TESTING.md`](../../docs/TESTING.md).
 
 ## Licenças e proveniência
 
 - Fontes locais sob SIL Open Font License 1.1: textos integrais em `assets/fonts/OFL-Inter.txt` (Copyright 2020 The Inter Project Authors) e `assets/fonts/OFL-PlayfairDisplay.txt` (Copyright 2017 The Playfair Display Project Authors, com Reserved Font Name "Playfair Display").
 - `NOTICE.md` registra as atribuições das fontes e a proveniência do sprite (`Atrium-Senda/assets/icons/atrium-ui-icons.svg` + `atrium-icon-emblem` próprio).
-- O repositório mantém a licença raiz FSL-1.1-ALv2; o `NOTICE.md` raiz não foi alterado (escopo do crate).
+- O crate segue a licença do repositório: FSL-1.1 — ATRIUM Senda Edition, no arquivo `LICENSE` da raiz.
 
 ## Lacunas conhecidas
 
-- O `atrium-server` atual ainda não expõe as rotas do cofre judicial (`/api/judicial/credentials`), verificação TOTP (`/totp/verify`) nem o diagnóstico dos coletores (`/api/judicial/collectors/diagnose`); a UI já implementa o cliente e trata `404` de forma honesta até o servidor integrar as rotas.
-- Mutações operacionais já enviam `POST /api/state` com `If-Match`/ETag, `expectedRevision` e `X-CSRF-Token` (com reversão otimista em `409`/`422`/`423`/`401`/`403`/`5xx`), mas rotas granulares de domínio (tratamento/tarefa/agenda) continuam fora do `atrium-server` atual.
-- Rotas de MFA/recuperação/gestão de conta do servidor ainda não existem neste repositório: o cliente cobre o contrato documentado e mostra 404/erro honesto quando a rota não está integrada. O primeiro acesso já usa o setup real em duas etapas (`/api/auth/setup` + `/api/auth/setup/verify`) com `bootstrapToken`, e o login/sessão já suportam `trustBrowser` e `/api/auth/trusted-device/revoke`.
-- `atrium-server` devolve hoje o estado bruto em `GET /api/state`: projeção por usuário/papel/equipe, escopo `private` e `captureSuppressed` ainda não existem no servidor de referência. A UI não duplica essa regra; até a projeção existir, não use a interface com dados reais de terceiros.
-- Rotas/URL/deep-link (`history.pushState`/`popstate`/`hashchange`), grupos de navegação recolhíveis e a cobertura HTTP completa sob CSP em CI ficam para a etapa seguinte; o fluxo principal do wasm real (eventos, foco, fetch, localStorage, mobile) já foi validado em Chromium local.
-- Divergência documental sobre Cálculos no Basic: a spec do Senda oculta Cálculos na densidade Basic, enquanto `ARCHITECTURE.md` e o enunciado do crate incluem Cálculos nas 8 telas; a branch segue `ARCHITECTURE.md`/enunciado e registra a pendência de decisão de produto.
+- A criação e a situação de tarefas e o tratamento de publicações são gravados por `POST /api/state`. Não há rotas próprias para cada operação.
+- A redefinição de senha depende de um transporte de e-mail que o servidor ainda não oferece.
+- As sessões usam o workspace `ws-default`; a interface mostra os workspaces, mas não alterna entre eles.
+- O teste em navegador ainda não roda no GitHub Actions.

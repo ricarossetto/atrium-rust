@@ -435,7 +435,11 @@ pub fn install(config: &InstallConfig) -> Result<InstallReport> {
 
     // Passo 4: gerar configuração inicial em `data_dir/atrium.env` sem jamais sobrescrever existente!
     let env_file_path = config.paths.data_dir.join(INITIAL_ENV_FILE);
-    let env_file_created = ensure_initial_env_file(&env_file_path, &config.paths.data_dir)?;
+    let env_file_created = ensure_initial_env_file(
+        &env_file_path,
+        &config.paths.install_dir,
+        &config.paths.data_dir,
+    )?;
 
     // Passo 5: instalar integração nativa do SO.
     let integration_spec = IntegrationSpec {
@@ -593,7 +597,7 @@ pub fn uninstall(install_dir: &Path, purge_data: bool) -> Result<UninstallReport
     })
 }
 
-fn ensure_initial_env_file(env_path: &Path, data_dir: &Path) -> Result<bool> {
+fn ensure_initial_env_file(env_path: &Path, install_dir: &Path, data_dir: &Path) -> Result<bool> {
     if let Ok(meta) = fs::symlink_metadata(env_path) {
         if meta.file_type().is_symlink() {
             return Err(InstallerError::UnsafePath {
@@ -605,16 +609,30 @@ fn ensure_initial_env_file(env_path: &Path, data_dir: &Path) -> Result<bool> {
         return Ok(false);
     }
 
+    let install_dir_str = install_dir.display().to_string();
+    let data_dir_str = data_dir.display().to_string();
+    for (label, value) in [
+        ("install_dir", &install_dir_str),
+        ("data_dir", &data_dir_str),
+    ] {
+        if value.chars().any(|c| c.is_control()) {
+            return Err(InstallerError::UnsafePath {
+                path: value.clone(),
+                reason: format!("caracteres de controle não são permitidos em {label}"),
+            });
+        }
+    }
+
     let encryption_key = random_hex(32)?;
     let session_secret = random_hex(32)?;
     let content = format!(
         "# Configuração local gerada automaticamente pelo instalador ATRIUM\n\
          # NÃO compartilhe este arquivo nem o versione no git.\n\
          ATRIUM_HOST=127.0.0.1\n\
-         ATRIUM_DATA_DIR={}\n\
+         ATRIUM_INSTALL_DIR={install_dir_str}\n\
+         ATRIUM_DATA_DIR={data_dir_str}\n\
          ATRIUM_ENCRYPTION_KEY={encryption_key}\n\
-         ATRIUM_SESSION_SECRET={session_secret}\n",
-        data_dir.display()
+         ATRIUM_SESSION_SECRET={session_secret}\n"
     );
     write_file_atomic(env_path, content.as_bytes(), Some(0o600))?;
     Ok(true)

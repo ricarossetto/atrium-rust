@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Sobe ou limpa um ambiente local 100% isolado do atrium-server para testes do
-# cofre judicial (Item 43), mantendo dados e chaves fora do repositório git.
+# cofre judicial, mantendo dados e chaves fora do repositório git.
 #
 # Uso:
 #   bash scripts/start-test-env.sh [opções]

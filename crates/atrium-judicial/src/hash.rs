@@ -4,7 +4,7 @@
 //!
 //! Implementações diretas do FIPS 180-4 e do FIPS 180-1/2, verificadas pelos
 //! vetores oficiais nos testes. Mantidas locais para não exigir compilador C
-//! na VPS.
+//! no ambiente de build.
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,

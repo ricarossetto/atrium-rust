@@ -18,7 +18,7 @@ Este arquivo registra a origem dos dados e do oráculo usados pelo crate. O
   Interministerial MPS/MF 13/2026, a Lei 15.191/2025, a Lei 15.270/2025 e as
   tabelas do IRPF 2026.
 - Os arquivos foram portados de `lib/calc/dados/*.mjs` e `lib/calc/tabelas.mjs`
-  do ATRIUM Senda (main `d1b2aa7`, v3.5.1), mesma titularidade do projeto;
+  do ATRIUM Senda (v3.5.1), mesma titularidade do projeto;
   os números são fatos oficiais públicos e as fontes textuais acompanham cada
   constante.
 
@@ -63,7 +63,7 @@ A constante de fontes da vigência fiscal de 2026 em `src/tabelas.rs` cita
 `CaniveteMEI/tabelas-mei-clt (MIT)` apenas como referência funcional cruzada,
 texto preservado do Senda; os valores das tabelas fiscais vêm das leis,
 portarias e tabelas oficiais listadas ao lado. Nenhuma tabela ou trecho
-substancial foi copiado dessa origem. Se uma frente futura passar a derivar
+substancial foi copiado dessa origem. Se uma mudança futura passar a derivar
 dados dela, o texto integral da licença MIT aplicável deverá ser incluído aqui.
 
 ## Dependências

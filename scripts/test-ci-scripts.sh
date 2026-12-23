@@ -100,7 +100,7 @@ fi
 assert_output_contains "$TMP_DIR/out" "upload -s sessao-teste" "run-colab --dry-run mostra upload"
 assert_output_contains "$TMP_DIR/out" "exec -s sessao-teste --file" "run-colab --dry-run mostra exec"
 assert_output_contains "$TMP_DIR/out" "download -s sessao-teste" "run-colab --dry-run mostra download"
-assert_output_contains "$TMP_DIR/out" "<workspace>/bateria/atrium-rust-" "run-colab --dry-run mostra destino do resultado"
+assert_output_contains "$TMP_DIR/out" "${TMPDIR:-/tmp}/atrium-colab-ci/atrium-rust-" "run-colab --dry-run mostra destino do resultado"
 
 # Dry-run deve funcionar mesmo sem o CLI do Colab instalado/caminho válido.
 rm -f "$FAKE_COLAB_LOG"
@@ -581,6 +581,47 @@ run_hygiene_fail_case "diretório node_modules versionado" \
   "mkdir -p node_modules/pkg && printf 'x\n' > node_modules/pkg/index.js" \
   "git rm -q -f node_modules/pkg/index.js; rmdir node_modules/pkg node_modules 2>/dev/null || true"
 
+# Caminho interno e identificadores bloqueados. Os números são sintéticos e só
+# entram na lista por ATRIUM_HYGIENE_EXTRA_HASHES, como prefixo de SHA-256.
+run_hygiene_fail_case "caminho interno da máquina de desenvolvimento" \
+  "printf '/home/%s/projeto\n' or''ca > caminho.txt" \
+  "git rm -q -f caminho.txt"
+run_hygiene_ok_case "outro diretório home" \
+  "printf '/home/usuario/projeto\n' > caminho.txt" \
+  "git rm -q -f caminho.txt"
+
+synthetic_hash() {
+  printf '%s:%s' "${#1}" "$(python3 -c 'import hashlib,sys; print(hashlib.sha256(sys.argv[1].encode()).hexdigest()[:int(sys.argv[2])])' "$1" "$2")"
+}
+export ATRIUM_HYGIENE_EXTRA_HASHES
+ATRIUM_HYGIENE_EXTRA_HASHES="$(synthetic_hash 00001021120268210001 64) $(synthetic_hash 00001031120268210 12) $(synthetic_hash 000042 64)"
+run_hygiene_fail_case "número de processo bloqueado com pontuação" \
+  "printf 'proc 0000102-11.2026.8.21.0001.\n' > id.txt" "git rm -q -f id.txt"
+run_hygiene_fail_case "número de processo bloqueado sem pontuação" \
+  "printf 'x00001021120268210001y\n' > id.txt" "git rm -q -f id.txt"
+run_hygiene_fail_case "prefixo de 17 dígitos dentro de número completo" \
+  "printf 'id:0000103-11.2026.8.21.0999\n' > id.txt" "git rm -q -f id.txt"
+run_hygiene_fail_case "registro profissional bloqueado" \
+  "printf 'OAB/RS 000.042\n' > id.txt" "git rm -q -f id.txt"
+run_hygiene_fail_case "identificador bloqueado no nome do arquivo" \
+  "printf 'x\n' > 0000102-11.2026.8.21.0001.txt" "git rm -q -f 0000102-11.2026.8.21.0001.txt"
+run_hygiene_ok_case "identificadores sintéticos fora da lista" \
+  "printf '0000101-11.2026.8.21.0001 OAB/RS 000000 1000042 0000421\n' > id.txt" "git rm -q -f id.txt"
+(
+  cd "$TMP_REPO"
+  printf 'OAB 000042\n' > indexado.txt
+  git add indexado.txt
+  printf 'limpo\n' > indexado.txt
+  rc=0
+  bash scripts/check-hygiene.sh >"$TMP_DIR/out" 2>"$TMP_DIR/err" || rc=$?
+  git rm -q -f indexado.txt
+  [[ "$rc" -eq 1 ]] && ! grep -Fq "000042" "$TMP_DIR/out" "$TMP_DIR/err"
+) && pass "check-hygiene detecta identificador no índice sem imprimir o valor" \
+  || fail_test "check-hygiene não detectou identificador no índice ou imprimiu o valor"
+ATRIUM_HYGIENE_EXTRA_HASHES="6:invalido"
+assert_exit 2 "check-hygiene recusa lista de hashes inválida" bash "$TMP_REPO/scripts/check-hygiene.sh"
+unset ATRIUM_HYGIENE_EXTRA_HASHES
+
 # Segredo no índice mesmo com working tree limpo (git grep --cached).
 (
   cd "$TMP_REPO"
@@ -661,13 +702,13 @@ if [[ -f "$RELEASE_WF" ]]; then
   # Executa o comando real de SHA256SUMS.txt do workflow sobre arquivos sintéticos.
   SUMS_ROOT="$TMP_DIR/sums"
   mkdir -p "$SUMS_ROOT/final-release"
-  for name in atrium-linux-x64.zip atrium-installer-linux-x64 artifact-linux-x64.json manifest.json manifest.signed.json; do
+  for name in atrium-linux-x64.zip atrium-installer-linux-x64 artifact-linux-x64.json LICENSE NOTICE.md manifest.json manifest.signed.json; do
     printf '%s\n' "$name" >"$SUMS_ROOT/final-release/$name"
   done
   sed -n '/^          ($/,/^          )$/p' "$RELEASE_WF" >"$SUMS_ROOT/sums.sh"
   assert_exit 0 "release-installers.yml gera SHA256SUMS.txt" \
     env -C "$SUMS_ROOT" bash -euo pipefail sums.sh
-  for name in atrium-linux-x64.zip atrium-installer-linux-x64 artifact-linux-x64.json manifest.json manifest.signed.json; do
+  for name in atrium-linux-x64.zip atrium-installer-linux-x64 artifact-linux-x64.json LICENSE NOTICE.md manifest.json manifest.signed.json; do
     assert_output_contains "$SUMS_ROOT/final-release/SHA256SUMS.txt" "  $name" \
       "SHA256SUMS.txt cobre $name"
   done

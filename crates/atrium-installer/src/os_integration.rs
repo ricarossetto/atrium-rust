@@ -145,6 +145,7 @@ fn render_linux_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegrationF
          fi\n\
          ACTIVE_VER=\"$(tr -d '\\r\\n' < \"$INSTALL_DIR/current-version.txt\")\"\n\
          BIN=\"$INSTALL_DIR/releases/$ACTIVE_VER/bin/atrium\"\n\
+         export ATRIUM_INSTALL_DIR=\"$INSTALL_DIR\"\n\
          export ATRIUM_DATA_DIR=\"$DATA_DIR\"\n\
          export ATRIUM_STATIC_DIR=\"$INSTALL_DIR/releases/$ACTIVE_VER/ui-dist\"\n\
          {env_loader}\
@@ -187,6 +188,7 @@ fn render_linux_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegrationF
     }
 
     if spec.install_service {
+        let env_install_dir = systemd_quote(&format!("ATRIUM_INSTALL_DIR={install_dir_str}"));
         let env_data_dir = systemd_quote(&format!("ATRIUM_DATA_DIR={data_dir_str}"));
         let env_file = systemd_quote(&format!("{data_dir_str}/atrium.env"));
         let exec_start = systemd_quote(&wrapper_path_str);
@@ -198,6 +200,7 @@ fn render_linux_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegrationF
              [Service]\n\
              Type=simple\n\
              Environment=ATRIUM_HOST=127.0.0.1\n\
+             Environment={env_install_dir}\n\
              Environment={env_data_dir}\n\
              EnvironmentFile=-{env_file}\n\
              ExecStart={exec_start} serve\n\
@@ -237,6 +240,7 @@ fn render_macos_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegrationF
          fi\n\
          ACTIVE_VER=\"$(tr -d '\\r\\n' < \"$INSTALL_DIR/current-version.txt\")\"\n\
          BIN=\"$INSTALL_DIR/releases/$ACTIVE_VER/bin/atrium\"\n\
+         export ATRIUM_INSTALL_DIR=\"$INSTALL_DIR\"\n\
          export ATRIUM_DATA_DIR=\"$DATA_DIR\"\n\
          export ATRIUM_STATIC_DIR=\"$INSTALL_DIR/releases/$ACTIVE_VER/ui-dist\"\n\
          {env_loader}",
@@ -338,6 +342,8 @@ fn render_macos_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegrationF
                <dict>\n\
                  <key>ATRIUM_HOST</key>\n\
                  <string>127.0.0.1</string>\n\
+                 <key>ATRIUM_INSTALL_DIR</key>\n\
+                 <string>{install_dir_xml}</string>\n\
                  <key>ATRIUM_DATA_DIR</key>\n\
                  <string>{data_dir_xml}</string>\n\
                </dict>\n\
@@ -351,6 +357,7 @@ fn render_macos_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegrationF
              </dict>\n\
              </plist>\n",
             launcher = xml_escape(&wrapper_path.display().to_string()),
+            install_dir_xml = xml_escape(&install_dir_str),
             data_dir_xml = xml_escape(&data_dir_str),
         );
         out.push(GeneratedIntegrationFile {
@@ -384,6 +391,7 @@ fn render_windows_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegratio
            exit /b 1\r\n\
          )\r\n\
          set /p ACTIVE_VER=<\"%INSTALL_DIR%\\current-version.txt\"\r\n\
+         set \"ATRIUM_INSTALL_DIR=%INSTALL_DIR%\"\r\n\
          set \"ATRIUM_DATA_DIR=%DATA_DIR%\"\r\n\
          set \"ATRIUM_STATIC_DIR=%INSTALL_DIR%\\releases\\%ACTIVE_VER%\\ui-dist\"\r\n\
          if exist \"%DATA_DIR%\\atrium.env\" (\r\n\

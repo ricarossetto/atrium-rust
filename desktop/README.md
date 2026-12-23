@@ -1,7 +1,7 @@
 # desktop — casca Tauri 2 do atrium-rust
 
 Casca desktop do ATRIUM (reescrita em Rust), adaptada de
-`Atrium-Senda/desktop/src-tauri` (somente leitura). Usa **Tauri 2** com
+`Atrium-Senda/desktop/src-tauri`. Usa **Tauri 2** com
 single-instance, prepara um diretório de dados **isolado do Senda**
 (`atrium-rust`), faz bootstrap seguro e atômico das chaves locais
 (`runtime.env`, `0700`/`0600`), sobe o servidor local **Rust**
@@ -13,7 +13,7 @@ em `desktop/src-tauri/Cargo.toml`; por isso não entra no CI básico do workspac
 
 ## Estado atual
 
-- `atrium-server` e `atrium-ui` já estão implementados na `main` (o servidor
+- `atrium-server` e `atrium-ui` já estão implementados (o servidor
   integra `atrium-storage`, `atrium-security` e `atrium-core`, exige
   `ATRIUM_ENCRYPTION_KEY` de 32 bytes e falha fechado sem ela; expõe
   `bootToken` somente em `GET /api/health`, omitindo-o em `GET /api/version`;
@@ -23,12 +23,12 @@ em `desktop/src-tauri/Cargo.toml`; por isso não entra no CI básico do workspac
   o isolamento de diretórios em relação ao Atrium-Senda, a validação em tempo
   constante de `bootToken`, a redação defensiva de segredos em logs e a
   resolução automática de `ATRIUM_STATIC_DIR`.
-- **O crate Tauri completo ainda não foi compilado nem executado na VPS**
-  porque faltam `pkg-config`, compilador C do sistema e `libwebkit2gtk-4.1-dev`
-  (ver [Validação](#validação)). Os módulos puros sem Tauri
-  (`runtime_env.rs`, `startup.rs` e `process_guard.rs`) são validados com
-  testes executáveis; o build/testes do crate desktop completo e os
-  instaladores precisam rodar no Colab/runner com as bibliotecas de sistema.
+- **O aplicativo completo ainda não tem instaladores publicados.** A compilação
+  exige as bibliotecas nativas de cada sistema (ver
+  [Pré-requisitos de build](#pré-requisitos-de-build)). Os módulos sem Tauri
+  (`runtime_env.rs`, `startup.rs` e `process_guard.rs`) têm testes que rodam sem
+  elas. Para instalar o ATRIUM hoje, use o
+  [`atrium-installer`](../docs/INSTALL.md).
 
 ## Estrutura
 
@@ -50,7 +50,7 @@ desktop/
     ├── build.rs              tauri_build::build()
     ├── tauri.conf.json       productName ATRIUM, identifier br.adv.atrium.rust
     ├── capabilities/default.json
-    ├── icons/                ícones herdados do Atrium-Senda (mesmo projeto ATRIUM/FSL)
+    ├── icons/                ícones herdados do Atrium-Senda (mesmo projeto ATRIUM)
     └── src/
         ├── main.rs           ponto de entrada do binário
         ├── lib.rs            janela, single-instance, ciclo do servidor, comandos
@@ -59,7 +59,7 @@ desktop/
         └── process_guard.rs  Job Object/BCryptGenRandom (Windows), sinais/órfãos e imagem
 ```
 
-## Isolamento de diretórios (coexistência com Senda/Pro)
+## Isolamento de diretórios
 
 O `atrium-rust` usa pasta própria **`atrium-rust`** (diferente de
 `ATRIUM`/`atrium` usada pelo Atrium-Senda, inclusive em sistemas de arquivos
@@ -242,7 +242,7 @@ cargo build --release --locked --manifest-path desktop/src-tauri/Cargo.toml
 ATRIUM_SERVER_BIN="$PWD/target/release/atrium-server" \
   cargo run --manifest-path desktop/src-tauri/Cargo.toml
 
-# instaladores (Windows NSIS/MSI, Linux deb/AppImage, macOS dmg) no Colab/runner
+# instaladores (Windows NSIS/MSI, Linux deb/AppImage, macOS dmg), em cada sistema
 cd desktop/src-tauri
 cargo tauri build --config '{"bundle":{"resources":{"../resources/bin":"bin","../ui-dist":"ui-dist"}}}'
 ```
@@ -340,7 +340,7 @@ rustc --edition 2021 --test desktop/src-tauri/src/process_guard.rs -o /tmp/test_
 
 Para rodar também os testes de `startup.rs` (que usa `serde`/`serde_json`) sem
 GTK, compile-o em um harness temporário fora do repositório ou rode a suíte
-completa no Colab/runner com as bibliotecas de sistema:
+completa em uma máquina com as bibliotecas de sistema:
 
 ```bash
 cargo check --manifest-path desktop/src-tauri/Cargo.toml
@@ -350,14 +350,13 @@ cargo test --manifest-path desktop/src-tauri/Cargo.toml
 ## Pendências restantes
 
 - [ ] Rodar `cargo check`, `cargo test`, `cargo build --release --locked` e
-  `cargo tauri build` no Colab/runner com as libs GTK/WebKit2GTK (Linux),
+  `cargo tauri build` em máquinas com as bibliotecas GTK/WebKit2GTK (Linux),
   MSVC/WebView2 (Windows) e Xcode (macOS) para validar compilação ponta a ponta
   do crate Tauri completo e geração dos instaladores.
 - [ ] Validar em Windows e macOS reais `BCryptGenRandom`, `taskkill`/Job Object
   e `proc_pidpath`.
-- [ ] Avaliar empacotamento automático de `ui-dist` no CI de release e updater
-  próprio (novo par Ed25519 e endpoint do `atrium-rust`) + assinatura de
-  instaladores (Authenticode/notarização).
+- [ ] Avaliar empacotamento automático de `ui-dist` no CI de release, atualização pelo
+  `atrium-installer` e assinatura de instaladores (Authenticode/notarização).
 - [ ] Decidir se `productName` deve ganhar sufixo próprio (ex.: `ATRIUM Rust`)
   para diferenciar atalhos de menu durante a coexistência com o Senda (os
   diretórios de dados, `identifier` e `upgradeCode` já estão separados).
@@ -368,6 +367,5 @@ cargo test --manifest-path desktop/src-tauri/Cargo.toml
 
 - Somente dados sintéticos em desenvolvimento/testes; nunca versionar `.env`,
   `runtime.env`, `secrets.env`, chaves, certificados, PFX ou dados reais.
-- Ícones e tela local foram herdados do `Atrium-Senda` (mesmo projeto ATRIUM,
-  FSL-1.1-ALv2); ver `desktop/NOTICE.md`.
-- Sem push automático; trabalho em branch local.
+- Ícones e tela local foram herdados do `Atrium-Senda` (mesmo projeto e mesma
+  licença); ver `desktop/NOTICE.md`.

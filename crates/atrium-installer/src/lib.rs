@@ -12,9 +12,9 @@ pub mod updater;
 
 pub use archive::{
     extract_bundle_unchecked_hash, extract_bundle_with_limits, extract_verified_bundle,
-    pack_release_bundle, pack_release_bundle_with_version, sha256_hex, verify_sha256_bytes,
-    BundleMetadata, ExtractedBundle, PackedArtifact, BUNDLE_META_FILE, MAX_ARCHIVE_ENTRIES,
-    MAX_EXTRACTED_BYTES,
+    pack_release_bundle, pack_release_bundle_with_files, pack_release_bundle_with_version,
+    sha256_hex, verify_sha256_bytes, BundleMetadata, ExtractedBundle, PackedArtifact,
+    BUNDLE_META_FILE, MAX_ARCHIVE_ENTRIES, MAX_EXTRACTED_BYTES,
 };
 pub use error::{InstallerError, Result};
 pub use install::{

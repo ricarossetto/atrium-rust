@@ -10,6 +10,12 @@ Cargo.lock.bak
 *.key
 *.pfx
 *.p12
+*.p8
+*.pkcs8
+*.jks
+*.keystore
+*.atrium-backup
+!crates/**/fixtures/*.atrium-backup
 data/
 /data/
 workspaces/

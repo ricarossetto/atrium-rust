@@ -1,0 +1,50 @@
+# Changelog
+
+Mudanças relevantes para quem usa ou compila o ATRIUM Senda em Rust. As versões seguem o [SemVer](https://semver.org/lang/pt-BR/).
+
+## [0.1.0-beta.2]
+
+### Adicionado
+- Lista de dispositivos confiáveis na tela de acesso, com revogação individual ou de todos. Cada conta pode ter até cinco.
+- Limites de conexão no servidor: 15 s para cabeçalhos, 30 s para o corpo, 60 s de ociosidade e 256 conexões simultâneas.
+- `atrium-installer release-verify --use-embedded-keys`, que confere um manifesto com a chave oficial embutida.
+- `LICENSE` e `NOTICE.md` nos pacotes `.zip` e nos anexos da release.
+- Guias públicos de instalação, segurança e contribuição.
+
+### Alterado
+- Interface mais enxuta: vocabulário único, um aviso por erro, linhas inteiras clicáveis e abas e filtros preservados na URL. O texto da busca nunca vai para a URL.
+- A confirmação de identidade retoma sozinha a ação que a pediu.
+- Lançamentos financeiros e leads passam por validação estrita. Dados antigos são adequados ao abrir, migrar ou restaurar.
+- Metadados dos pacotes Rust apontam para o arquivo `LICENSE`. Os termos de uso não mudaram.
+
+### Segurança
+- Quem não tem permissão financeira não consegue excluir registros com conteúdo financeiro.
+- Sessão, CSRF e papel são conferidos de novo imediatamente antes de gravar o estado.
+- Redefinir a senha também apaga os cookies de sessão e de dispositivo confiável.
+- O encerramento de sessão é refletido nas outras abas abertas.
+- A verificação de higiene do repositório bloqueia identificadores reais e caminhos internos.
+
+### Testes
+- Fuzz e carga sobre HTTP real, incluindo reinício do servidor.
+- Ciclo completo de atualização da beta.1 para a beta.2, com tentativas de adulteração e rollback, conferindo que os dados não mudam.
+- Teste de ponta a ponta em navegador para dispositivos confiáveis e logout entre abas.
+
+## [0.1.0-beta.1] — 2026-12-22
+
+Primeira versão publicada.
+
+### Adicionado
+- Servidor local, linha de comando `atrium` e interface em Rust/WebAssembly, sem Node.js no produto.
+- Cofre cifrado com AES-256-GCM, backups `.atrium-backup`, migrações do formato do Senda e recuperação de estado corrompido.
+- Contas com papéis, convites, autenticação em duas etapas, códigos de recuperação e confirmação de identidade para ações sensíveis.
+- Projeção do estado por usuário, com filtro de registros particulares, segredo de justiça e dados financeiros.
+- Cálculos cíveis, trabalhistas e previdenciários, LC 142, importação de CNIS e memorial em HTML.
+- Consultas judiciais somente leitura, certificado A1 (PKCS#12) e importação de QR do autenticador.
+- Instalador para Windows, macOS e Linux, em x64 e ARM64.
+- Atualizador com manifesto assinado em Ed25519, conferência de SHA-256, bloqueio de downgrade e rollback.
+
+### Segurança
+- Proteção contra SSRF em conexões externas, limites contra arquivos e cálculos abusivos e limpeza da memória da interface ao sair.
+
+[0.1.0-beta.2]: https://github.com/ricarossetto/atrium-rust/releases/tag/v0.1.0-beta.2
+[0.1.0-beta.1]: https://github.com/ricarossetto/atrium-rust/releases/tag/v0.1.0-beta.1

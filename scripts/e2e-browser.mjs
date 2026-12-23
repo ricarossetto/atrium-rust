@@ -48,8 +48,6 @@ function loadPlaywright() {
   candidates.push(
     path.join(repoRoot, "node_modules", "playwright"),
     "playwright",
-    path.join(os.homedir(), "projetos", "atrium-pro", "node_modules", "playwright"),
-    path.join(os.homedir(), "bateria", "base-6185-3", "node_modules", "playwright"),
   );
   for (const candidate of candidates) {
     try {

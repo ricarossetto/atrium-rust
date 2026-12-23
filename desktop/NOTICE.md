@@ -1,7 +1,8 @@
 # NOTICE — desktop (casca Tauri 2)
 
 Este diretório adapta material do repositório `Atrium-Senda` (mesmo projeto
-ATRIUM, licença FSL-1.1-ALv2 — ver `LICENSE` na raiz do `atrium-rust`).
+ATRIUM, licença FSL-1.1 — ATRIUM Senda Edition, no
+arquivo `LICENSE` da raiz).
 
 - `src-tauri/icons/*`: ícones do ATRIUM copiados de
   `Atrium-Senda/desktop/src-tauri/icons/` (arquivos idênticos verificados por
