@@ -180,7 +180,7 @@ fn chave_oficial_embutida_e_ed25519_valida_e_confere_com_o_key_id() {
     let raw: [u8; 32] = STANDARD.decode(public_key).unwrap().try_into().unwrap();
     let key = ed25519_dalek::VerifyingKey::from_bytes(&raw).unwrap();
     assert!(!key.is_weak());
-    assert_eq!(key_id, "5e433486b0139dde");
+    assert_eq!(key_id, "8db4df2b017c9837");
     assert_eq!(compute_key_id(&raw), key_id);
 }
 

@@ -64,8 +64,8 @@ O SHA-256 detecta download corrompido. Ele não prova a autoria, porque o `SHA25
 
 O `manifest.signed.json` contém o SHA-256 dos seis pacotes `.zip` e é assinado pela chave oficial:
 
-- `key_id`: `5e433486b0139dde`
-- chave pública: `xWF7cBA8vhRGcb+xWp0ItJ6g503zpPENT56pZEPfhTs=`
+- `key_id`: `8db4df2b017c9837`
+- chave pública: `Bi962fvdA5ZqQbsJhfT0EEIunBl2xQweK1kk95o8WUk=`
 
 > Se a chave for trocada em uma nova cerimônia de assinatura, estes valores serão atualizados aqui e em [SECURITY.md](../SECURITY.md).
 
@@ -85,7 +85,7 @@ import base64, json
 s = json.load(open("manifest.signed.json"))
 open("msg.bin", "wb").write(b"atrium-release-manifest-v1\n" + s["manifest_json"].encode())
 open("sig.bin", "wb").write(base64.b64decode(s["signature_base64"]))
-key = base64.b64decode("xWF7cBA8vhRGcb+xWp0ItJ6g503zpPENT56pZEPfhTs=")
+key = base64.b64decode("Bi962fvdA5ZqQbsJhfT0EEIunBl2xQweK1kk95o8WUk=")
 open("pub.der", "wb").write(bytes.fromhex("302a300506032b6570032100") + key)
 print("key_id:", s["key_id"])
 for name, item in json.loads(s["manifest_json"])["artifacts"].items():

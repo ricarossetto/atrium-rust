@@ -31,8 +31,8 @@ pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 /// Cada entrada é `(key_id, chave pública bruta em Base64)`; a privada existe só
 /// nos segredos do CI. Feed assinado por outra chave continua recusado.
 pub const EMBEDDED_RELEASE_PUBLIC_KEYS: &[(&str, &str)] = &[(
-    "5e433486b0139dde",
-    "xWF7cBA8vhRGcb+xWp0ItJ6g503zpPENT56pZEPfhTs=",
+    "8db4df2b017c9837",
+    "Bi962fvdA5ZqQbsJhfT0EEIunBl2xQweK1kk95o8WUk=",
 )];
 
 /// Acrescenta a `keys` as chaves oficiais embutidas cujo `key_id` ainda não consta.

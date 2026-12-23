@@ -58,7 +58,7 @@ Quando uma verificação de segurança falha, a operação é recusada.
 ## Chave de assinatura das releases
 
 - Algoritmo: Ed25519
-- `key_id`: `5e433486b0139dde`
-- Chave pública (Base64): `xWF7cBA8vhRGcb+xWp0ItJ6g503zpPENT56pZEPfhTs=`
+- `key_id`: `8db4df2b017c9837`
+- Chave pública (Base64): `Bi962fvdA5ZqQbsJhfT0EEIunBl2xQweK1kk95o8WUk=`
 
 Se a chave for trocada, este arquivo, o [guia de instalação](docs/INSTALL.md) e as notas da release serão atualizados. A chave privada nunca é publicada.
