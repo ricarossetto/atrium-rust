@@ -849,6 +849,9 @@ fn b4_and_i7_os_integration_escapes_metacharacters_and_rejects_control_chars() {
                 assert!(wrapper
                     .content
                     .contains("INSTALL_DIR='/tmp/dir with spaces $HOME `id` '\\''q'\\''"));
+                assert!(wrapper
+                    .content
+                    .contains("export ATRIUM_INSTALL_DIR=\"$INSTALL_DIR\""));
                 assert!(!wrapper.content.contains(". \"$DATA_DIR/atrium.env\""));
 
                 let desktop = files
@@ -861,6 +864,7 @@ fn b4_and_i7_os_integration_escapes_metacharacters_and_rejects_control_chars() {
                     .iter()
                     .find(|f| f.kind == IntegrationKind::UserService)
                     .unwrap();
+                assert!(unit.content.contains("Environment=\"ATRIUM_INSTALL_DIR="));
                 assert!(unit.content.contains("Environment=\"ATRIUM_DATA_DIR="));
                 assert!(unit.content.contains("%%"));
                 assert!(unit.content.contains("\\\"dq\\\""));
@@ -870,6 +874,9 @@ fn b4_and_i7_os_integration_escapes_metacharacters_and_rejects_control_chars() {
                     .iter()
                     .find(|f| f.path.ends_with("atrium-launcher"))
                     .unwrap();
+                assert!(app_launcher
+                    .content
+                    .contains("export ATRIUM_INSTALL_DIR=\"$INSTALL_DIR\""));
                 assert!(app_launcher.content.contains("if [ \"$#\" -eq 0 ]; then"));
                 assert!(app_launcher.content.contains("exec \"$BIN\" serve"));
 
@@ -886,10 +893,22 @@ fn b4_and_i7_os_integration_escapes_metacharacters_and_rejects_control_chars() {
                     .iter()
                     .find(|f| f.kind == IntegrationKind::UserService)
                     .unwrap();
+                assert!(plist.content.contains("<key>ATRIUM_INSTALL_DIR</key>"));
                 assert!(plist.content.contains("/bin/atrium</string>"));
                 assert!(!plist.content.contains("atrium-launcher"));
             }
             TargetPlatform::WindowsX64 | TargetPlatform::WindowsArm64 => {
+                let start_cmd = files
+                    .iter()
+                    .find(|f| f.kind == IntegrationKind::CliWrapper)
+                    .unwrap();
+                assert!(start_cmd
+                    .content
+                    .contains("set \"ATRIUM_INSTALL_DIR=%INSTALL_DIR%\""));
+                assert!(start_cmd.content.contains("^&"));
+                assert!(start_cmd.content.contains("^|"));
+                assert!(start_cmd.content.contains("%%"));
+
                 let uninstall_cmd = files
                     .iter()
                     .find(|f| f.kind == IntegrationKind::Uninstaller)
@@ -931,7 +950,7 @@ fn b3_posix_wrapper_executes_cleanly_with_spaces_in_data_dir_and_no_shell_eval()
     // Binário de teste que imprime variáveis carregadas e argumentos.
     fs::write(
         &rel_bin,
-        "#!/bin/sh\nprintf 'DATA=%s|CUSTOM=%s|ARG1=%s' \"$ATRIUM_DATA_DIR\" \"${ATRIUM_CUSTOM:-}\" \"${1:-}\"\n",
+        "#!/bin/sh\nprintf 'INSTALL=%s|DATA=%s|CUSTOM=%s|ARG1=%s' \"${ATRIUM_INSTALL_DIR:-}\" \"$ATRIUM_DATA_DIR\" \"${ATRIUM_CUSTOM:-}\" \"${1:-}\"\n",
     )
     .unwrap();
     {
@@ -989,7 +1008,8 @@ fn b3_posix_wrapper_executes_cleanly_with_spaces_in_data_dir_and_no_shell_eval()
     assert_eq!(
         stdout,
         format!(
-            "DATA={}|CUSTOM=$(touch {})|ARG1=--version",
+            "INSTALL={}|DATA={}|CUSTOM=$(touch {})|ARG1=--version",
+            install_dir.display(),
             data_dir.display(),
             sentinel_pwn.display()
         )
@@ -1140,4 +1160,93 @@ fn i4_prerelease_on_stable_min_updater_remote_and_duplicate_key_id_rejected() {
     };
     let err = install(&cfg).unwrap_err();
     assert!(matches!(err, InstallerError::InvalidManifest(_)));
+}
+
+#[test]
+fn install_configures_atrium_install_dir_in_env_and_wrapper_with_spaces() {
+    let tmp = TempDir::new().unwrap();
+    let platform = TargetPlatform::current().unwrap();
+    let ui_src = sample_ui_dist(tmp.path());
+    let zip_path = tmp.path().join("atrium-bundle.zip");
+    let packed = pack_release_bundle_with_version(
+        &real_compiled_binary(),
+        &ui_src,
+        &zip_path,
+        platform,
+        Some("0.1.0-beta.2"),
+    )
+    .unwrap();
+
+    let install_dir = tmp.path().join("ATRIUM App Dir").join("app");
+    let data_dir = tmp.path().join("ATRIUM Data Dir").join("data");
+    let bin_dir = tmp.path().join("ATRIUM Bin Dir");
+    let paths = PlatformPaths {
+        install_dir: install_dir.clone(),
+        data_dir: data_dir.clone(),
+        bin_dir: bin_dir.clone(),
+        applications_dir: tmp.path().join("apps"),
+        service_dir: tmp.path().join("services"),
+    };
+
+    let report = install(&InstallConfig {
+        platform,
+        source: InstallSource::LocalBundle {
+            zip_path,
+            expected_sha256: Some(packed.sha256),
+            allow_unverified: false,
+            version: Some("0.1.0-beta.2".to_string()),
+        },
+        paths,
+        channel: "beta".to_string(),
+        auto_update_enabled: true,
+        update_feed_url: None,
+        trusted_public_keys: Vec::new(),
+        check_interval_minutes: 360,
+        create_shortcuts: false,
+        install_service: false,
+    })
+    .unwrap();
+
+    assert!(report.env_file_created);
+    let env_content = fs::read_to_string(&report.env_file_path).unwrap();
+    assert!(
+        env_content
+            .lines()
+            .any(|line| line == format!("ATRIUM_INSTALL_DIR={}", install_dir.display())),
+        "atrium.env deve conter ATRIUM_INSTALL_DIR exato:\n{env_content}"
+    );
+    assert!(
+        env_content
+            .lines()
+            .any(|line| line == format!("ATRIUM_DATA_DIR={}", data_dir.display())),
+        "atrium.env deve conter ATRIUM_DATA_DIR exato:\n{env_content}"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+
+        let wrapper_path = bin_dir.join("atrium");
+        let wrapper_content = fs::read_to_string(&wrapper_path).unwrap();
+        assert!(wrapper_content.contains("export ATRIUM_INSTALL_DIR=\"$INSTALL_DIR\""));
+
+        fs::write(
+            &report.binary_path,
+            "#!/bin/sh\nprintf '%s|%s' \"$ATRIUM_INSTALL_DIR\" \"$ATRIUM_DATA_DIR\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&report.binary_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out = Command::new("sh").arg(&wrapper_path).output().unwrap();
+        assert!(
+            out.status.success(),
+            "wrapper falhou: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("{}|{}", install_dir.display(), data_dir.display())
+        );
+    }
 }

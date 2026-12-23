@@ -4,7 +4,7 @@ Esta lista mostra a direção do projeto depois da `0.1.0-beta.2`. A ordem refle
 
 ## Antes da versão estável
 
-1. **Atualização automática completa.** Endereço fixo de manifesto para o canal beta e configuração automática de `ATRIUM_INSTALL_DIR` pelo instalador.
+1. **Atualização automática completa.** Endereço fixo de manifesto para o canal beta (o instalador já configura `ATRIUM_INSTALL_DIR` automaticamente).
 2. **Assinatura do sistema operacional.** Authenticode no Windows e notarização no macOS.
 3. **Cadeia de publicação.** Fixar as GitHub Actions por SHA e exigir aprovação manual para usar a chave de assinatura.
 4. **Teste em navegador no GitHub Actions.** Hoje ele roda localmente.

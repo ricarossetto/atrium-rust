@@ -241,15 +241,9 @@ O instalador faz o mesmo com `check-update` e `update`. **Quem está na `0.1.0-b
 
 ### Automática
 
-O servidor pode verificar e aplicar atualizações em segundo plano, a cada seis horas por padrão. Para isso, ele precisa saber onde o aplicativo está instalado. Acrescente ao `atrium.env`, com o caminho completo e sem aspas:
+O servidor pode verificar e aplicar atualizações em segundo plano, a cada seis horas por padrão. O instalador já grava `ATRIUM_INSTALL_DIR` no `atrium.env` e nos lançadores/serviços do sistema, então a tela de administração mostra automaticamente a versão, o canal, a frequência e os botões de verificar, atualizar e reverter. Uma atualização aplicada só entra em uso depois de reiniciar.
 
-```text
-ATRIUM_INSTALL_DIR=/home/usuario/.local/share/atrium/app
-```
-
-Reinicie o servidor. A tela de administração passa a mostrar a versão, o canal, a frequência e os botões de verificar, atualizar e reverter. Uma atualização aplicada só entra em uso depois de reiniciar.
-
-**Limite da fase beta:** o endereço gravado na instalação aponta para uma versão específica. A verificação automática só encontra uma versão nova se `ATRIUM_UPDATE_FEED_URL`, no mesmo arquivo, apontar para um manifesto que seja atualizado. Enquanto não houver um endereço fixo para o canal beta, use a linha de comando.
+**Limite da fase beta:** o endereço gravado na instalação aponta para uma versão específica por tag. A verificação automática só encontra uma versão nova se `ATRIUM_UPDATE_FEED_URL`, no `atrium.env`, apontar para um manifesto que seja atualizado (no canal estável, o endereço fixo é `/releases/latest/download/manifest.signed.json`). Enquanto não houver um endereço fixo para o canal beta, use a linha de comando.
 
 Para desativar, desmarque a opção na tela de administração ou instale com `--auto-update off`.
 
@@ -283,7 +277,7 @@ No Linux, se você ativou o serviço, execute antes `systemctl --user disable --
 | `[ATRIUM_INSTANCE_LOCKED]` | Já existe um ATRIUM usando esses dados. Feche-o antes de continuar. |
 | `[ATRIUM_PORT_IN_USE]` | Outra aplicação usa a porta 4173. Inicie com `atrium serve --port 4180`. |
 | `ATRIUM_ENCRYPTION_KEY ausente` | Inicie pelo comando `atrium` instalado, que lê o `atrium.env`. |
-| A tela informa que as atualizações não estão configuradas | Defina `ATRIUM_INSTALL_DIR`, como na seção 6. |
+| A tela informa que as atualizações não estão configuradas | Inicie pelo comando `atrium` instalado ou confira `ATRIUM_INSTALL_DIR` no `atrium.env`. |
 | `canal do manifesto ... diverge` | Selecione o canal `beta` na tela de administração ou reinstale com `--channel beta`. |
 
 Para um diagnóstico geral, execute `atrium doctor`. Ao pedir ajuda, não envie o `atrium.env`, backups ou dados reais.
