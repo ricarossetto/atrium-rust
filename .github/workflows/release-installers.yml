@@ -139,6 +139,8 @@ jobs:
             --platform "${{ matrix.platform }}" \
             --version "$RELEASE_VERSION" \
             --out "release-out/atrium-${{ matrix.platform }}.zip" \
+            --include-file LICENSE \
+            --include-file NOTICE.md \
             --json > "release-out/artifact-${{ matrix.platform }}.json"
           cp "target/${{ matrix.target }}/release/atrium-installer${{ matrix.exe_ext }}" \
             "release-out/atrium-installer-${{ matrix.platform }}${{ matrix.exe_ext }}"
@@ -193,6 +195,7 @@ jobs:
           for f in downloaded-artifacts/release-*/*; do
             cp "$f" final-release/
           done
+          cp LICENSE NOTICE.md final-release/
 
           if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
             VERSION="$INPUT_VERSION"
@@ -284,7 +287,7 @@ jobs:
 
           (
             cd final-release
-            sha256sum atrium-*.zip atrium-installer-* artifact-*.json manifest.json \
+            sha256sum atrium-*.zip atrium-installer-* artifact-*.json LICENSE NOTICE.md manifest.json \
               $(test -f manifest.signed.json && echo manifest.signed.json) > SHA256SUMS.txt
           )
 

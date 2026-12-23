@@ -1,7 +1,8 @@
 # Avisos e proveniência — `atrium-ui`
 
-Este crate pertence ao projeto ATRIUM (licença FSL-1.1-ALv2, ver licença raiz) e
-contém os seguintes materiais de terceiros/same-project:
+Este crate pertence ao projeto ATRIUM (licença FSL-1.1 — ATRIUM Senda Edition, no
+arquivo `LICENSE` da raiz) e
+contém os seguintes materiais de terceiros e do mesmo projeto:
 
 ## Fontes
 

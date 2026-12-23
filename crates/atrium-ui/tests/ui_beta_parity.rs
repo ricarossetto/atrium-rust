@@ -1,5 +1,5 @@
-//! Testes de paridade da UI Beta (Steps + Densidade + Motion @disarto_max)
-//! adotada como interface padrão completa do `atrium-rust` (Item 108).
+//! Testes de paridade da UI Beta (Steps + Densidade + Motion)
+//! adotada como interface padrão completa do `atrium-rust`.
 
 use atrium_ui::model::{Priority, Task, TaskStatus};
 use atrium_ui::render::render_app;

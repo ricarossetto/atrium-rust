@@ -87,12 +87,12 @@ SOFTWARE.
   `startup.rs`) adaptados da casca do Senda para o binário `atrium-server`, sem
   Node e sem dados reais. Detalhes: `desktop/NOTICE.md`.
 
-## Dependências adicionais de pacotes Rust (Ondas 1 a 5)
+## Dependências Rust
 
-As entregas das Ondas 1 e 2 adicionaram apenas pacotes Rust públicos do
-registro crates.io (todos sob licenças permissivas MIT ou Apache-2.0, sem
-código-fonte de terceiros copiado para o repositório e conferidos contra
-`Cargo.lock`):
+O projeto usa pacotes públicos do registro crates.io, sob licenças
+permissivas e sem código-fonte de terceiros copiado para o repositório. A lista
+completa e as versões exatas estão em `Cargo.lock`. Principais dependências de
+cálculo e de integração judicial:
 
 - `crates/atrium-calculos`: `base64` (`0.23.1`, MIT OR Apache-2.0), `calamine`
   (`0.24.0`, MIT), `chrono` (`0.4.46`, MIT OR Apache-2.0), `flate2` (`1.1.11`,
@@ -110,19 +110,12 @@ código-fonte de terceiros copiado para o repositório e conferidos contra
   Apache-2.0 OR MIT), `spki` (`0.8.1`, Apache-2.0 OR MIT) e `getrandom`
   (`0.4.4`, MIT OR Apache-2.0).
 
-As entregas das **Ondas 3 a 5** (`main` `a7d0ac1`) **não adicionaram novas
-dependências de terceiros** ao `Cargo.lock`: apenas arestas internas do
-workspace (`atrium-calculos` em `atrium-server`; `atrium-security` e
-`atrium-storage` em `atrium-cli`). As implementações de SHA-256 FIPS 180-4
-(`crates/atrium-calculos/src/sha256.rs`), decodificador protobuf
-`otpauth-migration://` (`crates/atrium-security/src/otpauth_migration.rs`) e
-suporte BER PKCS#12 RFC 7292 (`crates/atrium-judicial/src/a1.rs`) são próprias
-em pure Rust.
+São próprias, em Rust puro, as implementações de SHA-256 para memoriais
+(`crates/atrium-calculos/src/sha256.rs`), do leitor `otpauth-migration://`
+(`crates/atrium-security/src/otpauth_migration.rs`) e do suporte a PKCS#12 em BER
+(`crates/atrium-judicial/src/a1.rs`).
 
-A entrega **Item 99** (`atrium-ui` — leitor QR pure-Rust/WASM e QR SVG no
-setup 2FA) adicionou apenas pacotes pure-Rust do registro crates.io em
-`crates/atrium-ui` (conferidos contra `Cargo.lock` e `cargo tree -p atrium-ui`,
-sem crate `image`, sem `rayon` e sem dependências C):
+Para gerar e ler QR Code, `crates/atrium-ui` usa:
 
 - `qrcodegen` (`1.8.0`, MIT, zero dependências, `#![forbid(unsafe_code)]`) —
   geração SVG inline do QR Code no setup 2FA.
@@ -136,14 +129,14 @@ sem crate `image`, sem `rayon` e sem dependências C):
 Na árvore normal Linux (`cargo tree --workspace --locked -e normal --target
 x86_64-unknown-linux-gnu`), não há presença ativa de `cc`, `ring`,
 `aws-lc-sys`, `openssl-sys`, `rayon`, `rayon-core`, `crossbeam-deque`,
-`crossbeam-epoch` ou `either`. No `Cargo.lock` completo (355 pacotes) — incluindo o crate interno
-`atrium-installer` adicionado no Item 124 sem novas dependências externas na
-Fase 2 —, `aws-lc-sys`, `openssl-sys`, `rayon`, `rayon-core`, `crossbeam-deque`, `crossbeam-epoch` e `either` estão ausentes;
+`crossbeam-epoch` ou `either`. No `Cargo.lock` completo (355 pacotes), `aws-lc-sys`, `openssl-sys`,
+`rayon`, `rayon-core`, `crossbeam-deque`, `crossbeam-epoch` e `either` estão ausentes;
 `cc` (`1.2.8`) e `ring` (`0.17.14`) constam apenas como entradas opcionais/de
 alvo inativas (`iana-time-zone-haiku` e a feature opcional `ring` de
 `rustls-webpki`).
 
 ## Licença do produto
 
-- O ATRIUM Senda e este port `atrium-rust` são licenciados sob
-  **Functional Source License 1.1 (FSL-1.1-ALv2)**. Ver `LICENSE` na raiz.
+- O ATRIUM Senda é distribuído com código-fonte disponível sob a **FSL-1.1 —
+  ATRIUM Senda Edition**, sem conversão futura para outra licença. O texto que
+  vale é o do arquivo `LICENSE`, na raiz.

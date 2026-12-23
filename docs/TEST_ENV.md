@@ -1,6 +1,6 @@
-# Ambiente Isolado de Testes do Cofre Judicial (Item 43)
+# Ambiente isolado para o cofre judicial
 
-Este guia descreve como subir uma instância local isolada em `127.0.0.1`, cadastrar OAB, certificado digital A1 (PFX) + senha e QR/TOTP (mínimo TJRS: `tjrs`, `eproc`, `pje`, `domicilio`), executar diagnósticos **estritamente somente leitura** e apagar tudo ao final sem expor segredos.
+Este guia descreve como subir uma instância local isolada em `127.0.0.1`, cadastrar OAB, certificado digital A1 (PFX) + senha e QR/TOTP (`tjrs`, `eproc`, `pje`, `domicilio`), executar diagnósticos **estritamente somente leitura** e apagar tudo ao final sem expor segredos.
 
 > **Segurança**: nunca grave chaves, arquivos `.pfx`/`.p12`, senhas, segredos TOTP ou URIs `otpauth://` dentro do repositório git, em logs ou em linhas de comando visíveis (`ps` / histórico do shell).
 
@@ -77,7 +77,7 @@ read -r -s -p "CSRF token: " CSRF && echo
 Os dados ficam cifrados com AES-256-GCM em:
 `<DIR>/data/workspaces/ws-default/judicial-credentials.json` (permissão `0600`, gravação atômica).
 
-Ao enviar `pfxBase64` (ou `--pfx-file` na CLI), o servidor valida imediatamente o envelope PKCS#12 em pure Rust (`atrium-judicial::a1`, suporte DER e BER RFC 7292 incluindo comprimento indefinido `0x80` + terminador `EOC`, `OCTET STRING` construída `0x24` e `[0] IMPLICIT OCTET STRING` construída `0xa0`, teto de 1 MiB e orçamento `PfxBudget`) fora da thread async (`spawn_blocking`):
+Ao enviar `pfxBase64` (ou `--pfx-file` na CLI), o servidor valida imediatamente o envelope PKCS#12 em Rust puro (`atrium-judicial::a1`, suporte DER e BER RFC 7292 incluindo comprimento indefinido `0x80` + terminador `EOC`, `OCTET STRING` construída `0x24` e `[0] IMPLICIT OCTET STRING` construída `0xa0`, teto de 1 MiB e orçamento `PfxBudget`) fora da thread async (`spawn_blocking`):
 - confere a senha, a integridade do PFX, a presença e correspondência matemática da chave privada e do certificado folha, e a vigência (UTC);
 - preenche automaticamente os metadados reais mascarados em `certificate` (`algorithm`, `notBefore`, `notAfter`, `holderMasked`, `issuer`, `fingerprintSha256Masked`, `hasPrivateKey`), ignorando metadados arbitrários enviados pelo cliente;
 - recusa com `400 INVALID_CREDENTIAL` (sem ecoar senha, chave nem PFX) se a senha estiver errada, o arquivo estiver corrompido, sem chave privada ou se o certificado estiver **expirado** ou **ainda não vigente**.
@@ -191,12 +191,12 @@ Portais suportados: `tjrs`, `eproc`, `pje`, `djen`, `datajud`, `domicilio`.
 
 Comportamento ativo neste ambiente em `127.0.0.1`:
 - **`tjrs` / `eproc` (autenticado com `credentialId`)**:
-  - em `dryRun: true`, valida cofre, decodificação pure-Rust do PFX, vigência e TOTP (se informado, sem consumir o passo) sem acessar a rede (`ok` se válido; `auth_required` se expirado ou TOTP inválido);
+  - em `dryRun: true`, valida cofre, decodificação em Rust puro do PFX, vigência e TOTP (se informado, sem consumir o passo) sem acessar a rede (`ok` se válido; `auth_required` se expirado ou TOTP inválido);
   - em `dryRun: false`, monta `ConcreteHttpClient` com mTLS a partir do A1/PFX em memória, usa o `totpCode` informado (ou gera o código em memória a partir do segredo TOTP do cofre, sem jamais expô-lo) e executa `diagnose_eproc_tjrs_read_only`;
   - inclui metadados mascarados do A1 em `credentialSummary.certificate` (zero senha, PFX, chave privada ou código TOTP).
 - **`djen`**: executa `collect_djen_workspace_terms` (janela inicial de 60 dias / rotina de 2 dias sem marca d'água global, deduplicação e orçamento limitado de páginas/itens).
 - **`datajud`**: executa `run_datajud_batch_collection` (teto de 250 processos por execução e refresh opcional único da chave pública em `401`/`403` quando `DATAJUD_API_KEY` está configurada).
-- **`pje` e `domicilio`**: diagnóstico somente leitura com classificação honesta (`auth_required` quando exigir SSO/PJeOffice ou sessão em memória ausente).
+- **`pje` e `domicilio`**: diagnóstico somente leitura com classificação (`auth_required` quando exigir SSO/PJeOffice ou sessão em memória ausente).
 
 ### Via HTTP (`POST /api/judicial/collectors/diagnose`)
 
@@ -262,12 +262,11 @@ curl -sS -b "$COOKIES" -X POST "$BASE/api/judicial/jobs/<JOB_ID>/run" \
 
 Em `dryRun: true`, a fila não reserva lease, não conclui o job nem avança o marcador de janela de captura (`queueMutated: false`, `watermarkAdvanced: false`).
 
-### Resultado de validação real (ambiente isolado) e bloqueio GeoIP
+### Acesso de fora do Brasil
 
-- **Certificado A1 ICP-Brasil + QR TOTP (local, `dryRun: true`):** os decodificadores pure-Rust BER PKCS#12 (RFC 7292 — envelopes com comprimento indefinido `0x80` + terminador `EOC`, `0x24` e `[0] IMPLICIT` `0xa0` em `crates/atrium-judicial/src/a1.rs`) e protobuf `otpauth-migration://` (`crates/atrium-security/src/otpauth_migration.rs`) foram validados em ambiente isolado com certificado A1 ICP-Brasil real e TOTP real no `dryRun: true` local. Nenhum dado pessoal, CPF, número de OAB, senha, segredo Base32, certificado ou caminho de cofre privado é registrado neste repositório.
-- **Bloqueio GeoIP em VPS fora do Brasil:** chamadas ao vivo para TJRS (`eproc1g.tjrs.jus.br`) e DJEN (`comunicaapi.pje.jus.br`) originadas de VPS fora do Brasil retornam bloqueio GeoIP (`403` Cloudflare/CloudFront). A validação ao vivo estritamente somente leitura desses dois portais exige execução a partir de IP brasileiro. O DataJud CNJ responde normalmente.
+O TJRS (`eproc1g.tjrs.jus.br`) e o DJEN (`comunicaapi.pje.jus.br`) recusam conexões de fora do Brasil com `403`. O diagnóstico ao vivo desses portais precisa sair de um endereço brasileiro. O DataJud não tem essa restrição. O modo `dryRun: true` funciona em qualquer lugar, porque não acessa a rede.
 
-### Interpretação honesta dos status
+### Significado dos status
 - `ok`: validação/consulta somente leitura concluída com sucesso;
 - `config_missing`: faltam parâmetros obrigatórios (ex.: `DATAJUD_API_KEY`, CNJ, OAB/UF, credencial ausente ou credencial sem PFX para mTLS);
 - `auth_required`: certificado A1 expirado/inválido, código TOTP ausente/inválido/rejeitado pelo portal, ou portal exigindo sessão autenticada (ex.: Domicílio sem Bearer/tenantId ou PJe SSO);

@@ -146,6 +146,8 @@ echo "[3/4] Empacotando ${BUNDLE_ZIP}..."
   --platform "$PLATFORM" \
   --version "$VERSION" \
   --out "$BUNDLE_ZIP" \
+  --include-file "$REPO_ROOT/LICENSE" \
+  --include-file "$REPO_ROOT/NOTICE.md" \
   --json > "$ARTIFACT_JSON"
 
 cp "$INSTALLER_BIN" "$INSTALLER_OUT"

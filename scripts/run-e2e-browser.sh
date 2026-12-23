@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Orquestrador E2E full-stack real em Chromium headless para atrium-rust (Item 96).
+# Orquestrador E2E full-stack real em Chromium headless para atrium-rust.
 #
 # Compila o bundle WASM (crates/atrium-ui/dist) e o binário atrium (atrium-cli),
 # sobe uma instância efêmera isolada em 127.0.0.1 com mktemp -d e chave sintética
@@ -94,10 +94,6 @@ resolve_playwright_module() {
       candidates+=("$global_root/playwright")
     fi
   fi
-  candidates+=(
-    "$HOME/projetos/atrium-pro/node_modules/playwright"
-    "$HOME/bateria/base-6185-3/node_modules/playwright"
-  )
 
   local candidate
   for candidate in "${candidates[@]}"; do

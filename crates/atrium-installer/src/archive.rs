@@ -118,6 +118,26 @@ pub fn pack_release_bundle_with_version(
     platform: TargetPlatform,
     version: Option<&str>,
 ) -> Result<PackedArtifact> {
+    pack_release_bundle_with_files(
+        binary_path,
+        ui_dist_dir,
+        out_zip_path,
+        platform,
+        version,
+        &[],
+    )
+}
+
+/// Variante de `pack_release_bundle_with_version` que copia `root_files` (ex.: `LICENSE`
+/// e `NOTICE.md`) para a raiz do pacote, sem sobrescrever entradas existentes.
+pub fn pack_release_bundle_with_files(
+    binary_path: &Path,
+    ui_dist_dir: &Path,
+    out_zip_path: &Path,
+    platform: TargetPlatform,
+    version: Option<&str>,
+    root_files: &[PathBuf],
+) -> Result<PackedArtifact> {
     reject_symlinks_in_path(binary_path)?;
     reject_symlinks_in_path(ui_dist_dir)?;
     let bin_meta =
@@ -160,6 +180,23 @@ pub fn pack_release_bundle_with_version(
     let meta_json = serde_json::to_vec_pretty(&bundle_meta)
         .map_err(|e| InstallerError::json("bundle-meta.json", e))?;
     entries.insert(BUNDLE_META_FILE.to_string(), (meta_json, 0o644));
+
+    for file in root_files {
+        reject_symlinks_in_path(file)?;
+        let name = file.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+            InstallerError::UnsafePath {
+                path: file.display().to_string(),
+                reason: "nome de arquivo adicional inválido".to_string(),
+            }
+        })?;
+        validate_safe_rel_path(name)?;
+        let bytes = fs::read(file).map_err(|e| InstallerError::io(file, e))?;
+        if entries.insert(name.to_string(), (bytes, 0o644)).is_some() {
+            return Err(InstallerError::Archive(format!(
+                "arquivo adicional repetido ou reservado no pacote: '{name}'"
+            )));
+        }
+    }
 
     if entries.len() > MAX_ARCHIVE_ENTRIES {
         return Err(InstallerError::Archive(format!(

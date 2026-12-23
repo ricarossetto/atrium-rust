@@ -3,8 +3,9 @@ name = "atrium-ui"
 description = "UI do ATRIUM em Rust compilada para WebAssembly"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+license-file.workspace = true
 authors.workspace = true
+homepage.workspace = true
 repository.workspace = true
 
 [lints]

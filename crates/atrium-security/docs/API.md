@@ -1,7 +1,7 @@
 # API e integração — `atrium-security`
 
 Este documento descreve a API pública do crate, os formatos compatíveis com o
-ATRIUM Senda (main `d1b2aa7`, v3.5.1) e o encaixe previsto em `atrium-storage`
+ATRIUM Senda (v3.5.1) e o encaixe previsto em `atrium-storage`
 e `atrium-server`. Ele não substitui os specs do Senda; registra o que já está
 pronto e o que pertence a outras camadas.
 
@@ -45,8 +45,7 @@ pronto e o que pertence a outras camadas.
 Nada neste crate abre rotas HTTP, lê cookies/headers, grava ledger de
 auditoria, migra schema de estado ou entrega e-mails de redefinição/convite.
 As primitivas puras de gestão de conta, MFA, step-up, convites e snapshot de
-sessões estão prontas e revisadas (`7267c2c`, `REV-SECURITY-ACCOUNT-R2`); a
-ligação HTTP/disco no `atrium-server` fica em “O que falta”.
+sessões ficam aqui; o `atrium-server` as liga às rotas HTTP e ao disco.
 
 ## Formatos compatíveis com o Senda
 
@@ -542,8 +541,7 @@ quando `officeRoles` mudar.
 
 ### 14. Credenciais judiciais (`judicial_credentials`)
 
-Cofre de credenciais judiciais por workspace para o ambiente de testes com
-credenciais reais (item 43): certificado A1/PFX + senha, OAB/UF, nome do
+Cofre de credenciais judiciais por workspace: certificado A1/PFX + senha, OAB/UF, nome do
 titular opcional, segredo TOTP e/ou URI `otpauth://`/payload de QR, com
 metadados não sensíveis do certificado. Nenhum certificado, senha ou segredo
 real é embutido no crate: testes usam apenas PFX/senhas/segredos sintéticos.
@@ -871,7 +869,7 @@ desativação e verificação de segundo fator por conta:
     `AccountRecord::from_persisted` valida `office_role_id`, overrides,
     coerência de titularidade, tamanhos base64 de salt (16 B) e hash (64 B),
     `updated_at_ms >= created_at_ms` e `Zeroizing` em campos transitórios.
-    Nota menor registrada em `REV-SECURITY-ACCOUNT-R2` (`S-R2-1`):
+    Observação:
     `InviteRecord::from_persisted` checa `office_role_id != "office_principal"`
     sem chamar `validate_identifier` (a validação completa do papel ocorre em
     `accept_invite` via `RoleCatalog`).

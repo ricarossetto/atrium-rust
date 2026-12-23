@@ -13,7 +13,7 @@
 #   4. executa scripts/colab-rust-ci.py com `colab exec -s <sessao> --file ...`
 #      (com --env ATRIUM_CI_EXPECTED_REF=<ref> quando --expected-ref é usado);
 #   5. baixa /tmp/atrium-rust-ci-result.json para
-#      <workspace>/bateria/atrium-rust-<timestamp>.json;
+#      <ATRIUM_CI_OUT_DIR>/atrium-rust-<timestamp>.json;
 #   6. valida o JSON baixado (existência, JSON objeto, `ok: true`,
 #      `exit_code: 0`, `stages` não vazio e coerente) e imprime um resumo;
 #   7. termina com o código de saída da CI (ou 1 em falha de validação ou
@@ -22,7 +22,7 @@
 #
 # IMPORTANTE: este script NÃO cria e NÃO encerra sessões Colab; também não usa
 # `colab stop --all`. A sessão informada deve ser uma sessão própria já aberta
-# pelo orquestrador, que continua responsável por encerrá-la ao final.
+# por quem executa o script, que continua responsável por encerrá-la ao final.
 #
 # Opções:
 #   --dry-run                valida argumentos/arquivos locais e imprime os
@@ -37,7 +37,7 @@
 #   COLAB_EXEC_TIMEOUT   timeout de inatividade do `colab exec` em segundos
 #                        (padrão: 3600; 0 = sem limite)
 #   ATRIUM_CI_OUT_DIR    diretório local do JSON baixado
-#                        (padrão: <workspace>/bateria)
+#                        (padrão: ${TMPDIR:-/tmp}/atrium-colab-ci)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -45,7 +45,7 @@ COLAB_BIN="${COLAB_BIN:-$HOME/.local/bin/colab}"
 REMOTE_BUNDLE="/tmp/atrium-rust.bundle"
 REMOTE_SCRIPT="/tmp/colab-rust-ci.py"
 REMOTE_RESULT="/tmp/atrium-rust-ci-result.json"
-OUT_DIR="${ATRIUM_CI_OUT_DIR:-<workspace>/bateria}"
+OUT_DIR="${ATRIUM_CI_OUT_DIR:-${TMPDIR:-/tmp}/atrium-colab-ci}"
 COLAB_EXEC_TIMEOUT="${COLAB_EXEC_TIMEOUT:-3600}"
 
 usage() {

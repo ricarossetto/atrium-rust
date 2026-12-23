@@ -9,7 +9,9 @@ name = "atrium-rust-desktop"
 version = "0.1.0"
 description = "Aplicativo desktop do ATRIUM (reescrita em Rust) para Windows, Linux e macOS"
 authors = ["ATRIUM"]
-license = "FSL-1.1-ALv2"
+license-file = "../../LICENSE"
+homepage = "https://atrium.adv.br"
+repository = "https://github.com/ricarossetto/atrium-rust"
 edition = "2021"
 # Tauri 2.13.1 / tauri-build 2.8.1 (travados em Cargo.lock) exigem Rust 1.92.
 rust-version = "1.92"
