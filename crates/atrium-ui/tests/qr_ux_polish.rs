@@ -8,7 +8,7 @@
 //! - `render_qr_svg`: `<svg`, `viewBox`, `<path`, `class="qr-svg"`, CSP estrita
 //!   (sem `<script`, `javascript:`, `style=`, payload cru).
 //! - Setup 2FA (`SetupVerify`): QR SVG inline, chave manual em `<details>`,
-//!   botão de 1 clique `"Continuar sem 2FA"` sem checkbox redundante.
+//!   botão de 1 clique `"Continuar sem verificação em duas etapas"` sem checkbox redundante.
 //! - `Screen::Credenciais`: 10 variantes de `Screen` preservadas, 4 abas
 //!   (`Vault`/`Create`/`Diagnose`/`Audit`), deep-link fail-closed, validação
 //!   com `aria-invalid`/erro inline/alerta próximo ao submit, badge de `.pfx`
@@ -208,11 +208,11 @@ fn setup_verify_exibe_qr_svg_details_e_continuar_sem_2fa_um_clique() {
     assert!(html.contains("id=\"setup-qr-svg-wrap\""));
     assert!(html.contains("<svg "));
     assert!(html.contains("class=\"qr-svg\""));
-    assert!(html.contains("<details class=\"setup-manual-details\">"));
+    assert!(html.contains("<details id=\"setup-manual-details\""));
     assert!(html.contains("id=\"setup-manual-secret\""));
     assert!(html.contains("id=\"setup-skip-mfa\""));
     assert!(html.contains("data-action=\"setup-skip-mfa\""));
-    assert!(html.contains("Continuar sem 2FA"));
+    assert!(html.contains("Continuar sem verificação em duas etapas"));
     assert!(!html.contains("id=\"auth-skip-mfa\""));
     assert!(!html.contains("SETUP-TOKEN-OCULTO"));
     assert!(!html.contains("<script"));
@@ -268,11 +268,12 @@ fn credenciais_quatro_abas_e_deep_link_fail_closed() {
         screen: Screen::Credenciais,
         account_tab: None,
         credentials_tab: Some(CredentialsTab::Diagnose),
+        ..DeepLink::new(Screen::Credenciais)
     });
     assert_eq!(app.screen, Screen::Credenciais);
     assert_eq!(app.credentials_tab, CredentialsTab::Diagnose);
 
-    // Aba padrão é Cofre com botão rápido "+ Nova credencial".
+    // Aba padrão é Cofre com botão rápido "Nova credencial".
     app.navigate(Screen::Credenciais);
     let html_vault = render_app(&app);
     assert!(html_vault.contains("id=\"credentials-tab-vault\""));
@@ -280,7 +281,7 @@ fn credenciais_quatro_abas_e_deep_link_fail_closed() {
     assert!(html_vault.contains("id=\"credentials-tab-diagnose\""));
     assert!(html_vault.contains("id=\"credentials-tab-audit\""));
     assert!(html_vault.contains("id=\"credentials-go-create\""));
-    assert!(html_vault.contains("+ Nova credencial"));
+    assert!(html_vault.contains(">Nova credencial</button>"));
     assert!(html_vault.contains("credentials-tab-vault\" class=\"segmented-button is-active\""));
     assert!(!html_vault.contains("data-form=\"credential\""));
 }
@@ -304,7 +305,8 @@ fn validacao_de_rotulo_vazio_destaca_campo_inline_e_perto_do_submit() {
     assert!(html.contains("aria-invalid=\"true\""));
     assert!(html.contains("id=\"credential-label-error\" role=\"alert\""));
     assert!(html.contains("id=\"credential-submit-error\" role=\"alert\""));
-    assert!(html.contains("id=\"credential-feedback-error\""));
+    // Sem repetir o mesmo erro em um terceiro aviso no topo da aba.
+    assert!(!html.contains("id=\"credential-feedback-error\""));
     assert!(html.contains("Informe um rótulo para a credencial."));
 
     // Limpar campo inválido remove aria-invalid.
@@ -320,19 +322,17 @@ fn pfx_carregado_exibe_badge_escapado_tamanho_kib_e_limpa_ao_remover_ou_logout()
     app.open_credentials_tab(CredentialsTab::Create);
     app.set_credential_pfx_loaded("cert<script>x</script>.pfx".to_string(), 2_560);
     let html = render_app(&app);
-    assert!(html.contains("pfx-loaded-badge"));
-    assert!(html.contains("Certificado A1 carregado em memória"));
+    assert!(html.contains("id=\"credential-pfx-status\""));
     assert!(html.contains("cert&lt;script&gt;x&lt;/script&gt;.pfx"));
     assert!(!html.contains("<script>x</script>"));
     assert!(html.contains("2,5 KiB"));
     assert!(html.contains("id=\"credential-pfx-clear\""));
-    assert!(html.contains("Remover / trocar .pfx"));
 
     // Remover PFX limpa nome e tamanho.
     app.clear_credential_pfx();
     let html_after_clear = render_app(&app);
-    assert!(!html_after_clear.contains("pfx-loaded-badge"));
-    assert!(html_after_clear.contains("Nenhum arquivo .pfx/.p12 carregado."));
+    assert!(!html_after_clear.contains("id=\"credential-pfx-clear\""));
+    assert!(!html_after_clear.contains("cert&lt;script&gt;"));
 
     // Salvar com sucesso limpa badge e muda para Cofre.
     app.set_credential_pfx_loaded("ok.pfx".to_string(), 1_536);
@@ -369,19 +369,19 @@ fn diagnostico_diferencia_simulacao_local_de_ao_vivo_somente_leitura() {
     // Padrão: simulação local (sem consulta externa).
     assert!(app.diagnose_draft.dry_run);
     let html_dry = render_app(&app);
-    assert!(html_dry.contains("Simulação local (sem consulta externa)"));
-    assert!(html_dry.contains("Diagnóstico ao vivo (somente leitura)"));
+    assert!(html_dry.contains("Simulação"));
+    assert!(html_dry.contains("Ao vivo"));
     assert!(html_dry.contains("id=\"diagnose-mode-dry-run\""));
     assert!(html_dry.contains("id=\"diagnose-mode-live\""));
-    assert!(html_dry.contains("Executar simulação local"));
-    assert!(html_dry.contains("Sem rede externa"));
+    assert!(html_dry.contains("Simular diagnóstico"));
+    assert!(html_dry.contains("Não consulta o portal."));
 
     // Ao vivo somente leitura (dryRun: false).
     app.diagnose_draft.dry_run = false;
     let html_live = render_app(&app);
-    assert!(html_live.contains("Executar diagnóstico ao vivo (somente leitura)"));
-    assert!(html_live.contains("Somente leitura ao vivo"));
-    assert!(html_live.contains("sem ciência ou peticionamento"));
+    assert!(html_live.contains("Executar diagnóstico ao vivo"));
+    assert!(html_live.contains("Só leitura. Não registra ciência nem peticiona."));
+    assert!(!html_live.contains("Não consulta o portal."));
 }
 
 #[test]
@@ -397,7 +397,7 @@ fn regressao_b1_setup_verify_impede_downgrade_silencioso_de_2fa() {
         demo_preview: false,
     });
 
-    // 1. Clique explícito em "Continuar sem 2FA" retorna skip_mfa=true sem grudar no estado.
+    // 1. Clique explícito em "Continuar sem verificação em duas etapas" retorna skip_mfa=true sem grudar no estado.
     let skip_action = app.resolve_setup_verify_submit("", true, 1_700_000_000_000);
     assert_eq!(
         skip_action,
@@ -427,11 +427,11 @@ fn regressao_b1_setup_verify_impede_downgrade_silencioso_de_2fa() {
     );
     assert!(!app.auth_form.skip_mfa);
 
-    // 4. Código vazio sem clique explícito cita o botão "Continuar sem 2FA".
+    // 4. Código vazio sem clique explícito cita o botão "Continuar sem verificação em duas etapas".
     let empty_action = app.resolve_setup_verify_submit("   ", false, 1_700_000_000_000);
     match empty_action {
         SetupVerifyAction::Failed(msg) => {
-            assert!(msg.contains("Continuar sem 2FA"));
+            assert!(msg.contains("Continuar sem verificação em duas etapas"));
             assert!(!msg.contains("marque a opção"));
         }
         other => panic!("esperado Failed, obtido {other:?}"),
@@ -485,7 +485,7 @@ fn regressao_i1_i2_i3_i4_e_s1_s2_s3() {
     app.navigate(Screen::Credenciais);
     app.credential_failed_on_field(
         "credential-pfx",
-        "Anexe o certificado A1 ou informe o segredo TOTP/URI otpauth.",
+        "Anexe o certificado A1 ou informe o código do autenticador.",
     );
     assert!(app.clear_missing_factor_pfx_invalid());
     assert_eq!(app.credential_invalid_field, None);
@@ -521,9 +521,8 @@ fn regressao_i1_i2_i3_i4_e_s1_s2_s3() {
     assert!(!wasm_src.contains("app.auth_form.skip_mfa"));
     assert!(!wasm_src.contains("\"diagnose-dry-run\""));
     assert!(wasm_src.contains("resolve_setup_verify_submit"));
-    assert!(wasm_compact.contains(
-        "replace_deep_link( Screen::Credenciais, AccountTab::Account, CredentialsTab::Vault, )"
-    ));
+    assert!(wasm_compact.contains("app.screen == Screen::Credenciais"));
+    assert!(wasm_src.contains("replace_deep_link();"));
     assert!(wasm_src.contains("async fn decode_qr_image_blob(blob: web_sys::Blob) -> bool"));
     assert!(wasm_src.contains("if decode_qr_image_blob(blob).await"));
     assert!(wasm_src.contains("bytes.fill(0);"));

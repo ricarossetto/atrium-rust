@@ -22,7 +22,7 @@ use crate::api::{
     LoadedState, MfaEnrollChallenge, QrInspectResponse, QrTotpKind, SetupChallenge,
     StateSaveRequest, StateSaveResponse, StateSummary, StepUpResponse, SystemUpdateStatus,
     TrustedDeviceItem, WorkspaceItem, WorkspacesResponse, ADMIN_ASSIGNABLE_ROLES,
-    CALCULATION_KINDS, DIAGNOSE_PORTALS, STATE_SCHEMA_VERSION, STEP_UP_SCOPES,
+    CALCULATION_KINDS, DIAGNOSE_PORTALS, HEALTH_PROBLEM, STATE_SCHEMA_VERSION, STEP_UP_SCOPES,
 };
 use crate::model::{
     calculate, demo_data, format_brl, format_percent_hundredths, parse_calc_form, AgendaEvent,
@@ -51,7 +51,7 @@ pub enum Screen {
 impl Screen {
     pub fn label(self) -> &'static str {
         match self {
-            Screen::Dashboard => "Dashboard",
+            Screen::Dashboard => "Visão geral",
             Screen::Processos => "Processos",
             Screen::Publicacoes => "Publicações",
             Screen::Tarefas => "Tarefas",
@@ -61,22 +61,6 @@ impl Screen {
             Screen::Integracoes => "Integrações e fontes",
             Screen::Acesso => "Acesso",
             Screen::Credenciais => "Credenciais judiciais",
-        }
-    }
-
-    /// Rota de caminho equivalente à do Senda (apresentação apenas).
-    pub fn path(self) -> &'static str {
-        match self {
-            Screen::Dashboard => "/visao-geral",
-            Screen::Processos => "/trabalho/processos",
-            Screen::Publicacoes => "/trabalho/publicacoes",
-            Screen::Tarefas => "/trabalho/tarefas",
-            Screen::Agenda => "/trabalho/agenda",
-            Screen::Contatos => "/relacionamento/contatos",
-            Screen::Calculos => "/gestao/calculos",
-            Screen::Integracoes => "/sistema/integracoes",
-            Screen::Acesso => "/acesso",
-            Screen::Credenciais => "/sistema/credenciais-judiciais",
         }
     }
 
@@ -140,12 +124,37 @@ impl Screen {
     }
 }
 
-/// Deep-link SPA tipado para query string (`?screen=<slug>[&tab=<aba>]`).
+/// Deep-link SPA tipado para query string (`?screen=<slug>[&tab=<aba>][&filter=…]`).
+///
+/// Nunca carrega texto de busca, nome ou número de processo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeepLink {
     pub screen: Screen,
     pub account_tab: Option<AccountTab>,
     pub credentials_tab: Option<CredentialsTab>,
+    pub processes_tab: Option<ProcessesTab>,
+    pub publications_tab: Option<PublicationsTab>,
+    pub integrations_tab: Option<IntegrationsTab>,
+    pub publication_filter: Option<PublicationFilter>,
+    pub task_mode: Option<TaskViewMode>,
+    pub contact_role: Option<ContactRole>,
+}
+
+impl DeepLink {
+    /// Link para a tela, sem aba nem filtro explícitos.
+    pub fn new(screen: Screen) -> Self {
+        Self {
+            screen,
+            account_tab: None,
+            credentials_tab: None,
+            processes_tab: None,
+            publications_tab: None,
+            integrations_tab: None,
+            publication_filter: None,
+            task_mode: None,
+            contact_role: None,
+        }
+    }
 }
 
 /// Serializa uma tela (e aba de `Acesso`) em query string segura para `history.pushState`.
@@ -172,72 +181,97 @@ pub fn format_deep_link_query_full(
 }
 
 /// Parse estritamente fail-closed de `window.location.search`.
-/// Aceita apenas `?screen=<slug>` e opcionalmente:
-/// - `&tab=<account|admin|backups>` quando `screen=acesso`;
-/// - `&tab=<vault|create|diagnose|audit>` quando `screen=credenciais`.
+/// Aceita apenas `?screen=<slug>` e, conforme a tela:
+/// - `tab` em `acesso`, `credenciais`, `processos`, `publicacoes` e `integracoes`;
+/// - `filter` em `publicacoes` (só na aba de publicações);
+/// - `mode` em `tarefas`;
+/// - `role` em `contatos`.
 ///
-/// Valores desconhecidos, parâmetros extras, duplicatas ou caracteres de controle retornam `None`.
+/// Valores desconhecidos, parâmetros extras ou em tela errada, duplicatas e
+/// caracteres de controle retornam `None`.
 pub fn parse_deep_link(search: &str) -> Option<DeepLink> {
     let raw = search.strip_prefix('?').unwrap_or(search);
     if raw.is_empty() || raw.len() > 512 || raw.chars().any(char::is_control) {
         return None;
     }
-    let mut screen: Option<Screen> = None;
-    let mut raw_tab: Option<&str> = None;
+    let (mut screen, mut tab, mut filter, mut mode, mut role) = (None, None, None, None, None);
     for pair in raw.split('&') {
         let (key, value) = pair.split_once('=')?;
-        match key {
-            "screen" => {
-                if screen.is_some() {
-                    return None;
-                }
-                screen = Some(Screen::from_slug(value)?);
+        let slot = match key {
+            "screen" => &mut screen,
+            "tab" => &mut tab,
+            "filter" => &mut filter,
+            "mode" => &mut mode,
+            "role" => &mut role,
+            _ => return None,
+        };
+        if slot.replace(value).is_some() {
+            return None;
+        }
+    }
+    let screen = Screen::from_slug(screen?)?;
+    let allowed_here = (filter.is_none() || screen == Screen::Publicacoes)
+        && (mode.is_none() || screen == Screen::Tarefas)
+        && (role.is_none() || screen == Screen::Contatos);
+    if !allowed_here {
+        return None;
+    }
+    let mut link = DeepLink::new(screen);
+    if let Some(value) = tab {
+        match screen {
+            Screen::Acesso => {
+                link.account_tab = Some(exact_key(value, AccountTab::from_key, AccountTab::key)?);
             }
-            "tab" => {
-                if raw_tab.is_some() {
-                    return None;
-                }
-                raw_tab = Some(value);
+            Screen::Credenciais => {
+                link.credentials_tab = Some(exact_key(
+                    value,
+                    CredentialsTab::from_key,
+                    CredentialsTab::key,
+                )?);
+            }
+            Screen::Processos => {
+                link.processes_tab =
+                    Some(exact_key(value, ProcessesTab::from_key, ProcessesTab::key)?);
+            }
+            Screen::Publicacoes => {
+                link.publications_tab = Some(exact_key(
+                    value,
+                    PublicationsTab::from_key,
+                    PublicationsTab::key,
+                )?);
+            }
+            Screen::Integracoes => {
+                link.integrations_tab = Some(exact_key(
+                    value,
+                    IntegrationsTab::from_key,
+                    IntegrationsTab::key,
+                )?);
             }
             _ => return None,
         }
     }
-    let screen = screen?;
-    match (screen, raw_tab) {
-        (Screen::Acesso, Some(value)) => {
-            let parsed = match value {
-                "account" => AccountTab::Account,
-                "admin" => AccountTab::Admin,
-                "backups" => AccountTab::Backups,
-                _ => return None,
-            };
-            Some(DeepLink {
-                screen,
-                account_tab: Some(parsed),
-                credentials_tab: None,
-            })
+    if let Some(value) = filter {
+        if link.publications_tab == Some(PublicationsTab::Communications) {
+            return None;
         }
-        (Screen::Credenciais, Some(value)) => {
-            let parsed = match value {
-                "vault" => CredentialsTab::Vault,
-                "create" => CredentialsTab::Create,
-                "diagnose" => CredentialsTab::Diagnose,
-                "audit" => CredentialsTab::Audit,
-                _ => return None,
-            };
-            Some(DeepLink {
-                screen,
-                account_tab: None,
-                credentials_tab: Some(parsed),
-            })
-        }
-        (_, None) => Some(DeepLink {
-            screen,
-            account_tab: None,
-            credentials_tab: None,
-        }),
-        (_, Some(_)) => None,
+        link.publication_filter = Some(PublicationFilter::from_key(value)?);
     }
+    if let Some(value) = mode {
+        link.task_mode = Some(TaskViewMode::from_key(value)?);
+    }
+    if let Some(value) = role {
+        link.contact_role = Some(ContactRole::from_key(value)?);
+    }
+    Some(link)
+}
+
+/// Aceita na URL só a chave principal, nunca os sinônimos usados internamente.
+fn exact_key<T: Copy>(
+    value: &str,
+    parse: impl Fn(&str) -> Option<T>,
+    key: impl Fn(T) -> &'static str,
+) -> Option<T> {
+    parse(value).filter(|parsed| key(*parsed) == value)
 }
 
 /// Aba interna da tela `Credenciais` (preserva exatamente 10 variantes de `Screen`).
@@ -412,15 +446,6 @@ pub enum DataSource {
     Api,
 }
 
-impl DataSource {
-    pub fn label(self) -> &'static str {
-        match self {
-            DataSource::Demo => "Demonstração (dados sintéticos)",
-            DataSource::Api => "Backend (API)",
-        }
-    }
-}
-
 /// Estado de carregamento honesto. Nunca sucesso fictício.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadState {
@@ -465,6 +490,32 @@ pub enum PublicationFilter {
 }
 
 impl PublicationFilter {
+    /// Ordem de exibição dos filtros.
+    pub const ALL: [PublicationFilter; 6] = [
+        PublicationFilter::All,
+        PublicationFilter::Untreated,
+        PublicationFilter::InReview,
+        PublicationFilter::Treated,
+        PublicationFilter::Discarded,
+        PublicationFilter::Unread,
+    ];
+
+    /// Chave usada em `data-value` e na URL.
+    pub fn key(self) -> &'static str {
+        match self {
+            PublicationFilter::All => "all",
+            PublicationFilter::Untreated => "untreated",
+            PublicationFilter::InReview => "in-review",
+            PublicationFilter::Treated => "treated",
+            PublicationFilter::Discarded => "discarded",
+            PublicationFilter::Unread => "unread",
+        }
+    }
+
+    pub fn from_key(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|filter| filter.key() == value)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             PublicationFilter::All => "Todas",
@@ -493,6 +544,24 @@ impl PublicationFilter {
 pub enum TaskViewMode {
     List,
     Kanban,
+}
+
+impl TaskViewMode {
+    /// Chave usada em `data-value` e na URL.
+    pub fn key(self) -> &'static str {
+        match self {
+            TaskViewMode::List => "list",
+            TaskViewMode::Kanban => "kanban",
+        }
+    }
+
+    pub fn from_key(value: &str) -> Option<Self> {
+        match value {
+            "list" => Some(TaskViewMode::List),
+            "kanban" => Some(TaskViewMode::Kanban),
+            _ => None,
+        }
+    }
 }
 
 /// Campos textuais do formulário de cálculo (preservados mesmo se inválidos).
@@ -546,9 +615,9 @@ impl AuthMode {
     pub fn label(self) -> &'static str {
         match self {
             AuthMode::Login => "Entrar",
-            AuthMode::Setup => "Criar o primeiro acesso",
-            AuthMode::SetupVerify => "Confirmar configuração",
-            AuthMode::Totp => "Confirmar código TOTP",
+            AuthMode::Setup => "Criar primeiro acesso",
+            AuthMode::SetupVerify => "Ativar verificação em duas etapas",
+            AuthMode::Totp => "Confirmar código",
             AuthMode::Forgot => "Recuperar senha",
             AuthMode::Reset => "Definir nova senha",
             AuthMode::InviteAccept => "Aceitar convite",
@@ -818,11 +887,6 @@ impl StepUpGrant {
 
     pub fn matches_scope(&self, scope: &str) -> bool {
         self.scope == scope.trim()
-    }
-
-    pub fn expires_label(&self) -> Option<String> {
-        self.expires_at_ms
-            .map(|ms| format!("{} (UTC)", crate::api::format_timestamp_ms_utc(ms)))
     }
 }
 
@@ -1177,6 +1241,7 @@ pub struct App {
     pub documents: RemoteListState<DocumentItem>,
     pub document_upload_name: Option<String>,
     pub document_upload_mime: String,
+    pub document_upload_size: Option<usize>,
     pub document_upload_process_id: String,
     pub document_busy: bool,
     pub document_error: Option<String>,
@@ -1340,6 +1405,7 @@ impl Default for App {
             documents: RemoteListState::default(),
             document_upload_name: None,
             document_upload_mime: String::new(),
+            document_upload_size: None,
             document_upload_process_id: String::new(),
             document_busy: false,
             document_error: None,
@@ -1610,20 +1676,11 @@ impl App {
         }
     }
 
-    /// OAB exibida no shell.
-    pub fn displayed_oab(&self) -> String {
-        self.auth_user
-            .as_ref()
-            .and_then(AuthUser::oab_label)
-            .unwrap_or_else(|| DEMO_OAB.to_string())
-    }
-
-    /// E-mail exibido no shell (nunca um segredo).
-    pub fn displayed_email(&self) -> String {
+    /// OAB exibida no shell; ausente quando a conta não a informou.
+    pub fn displayed_oab(&self) -> Option<String> {
         match &self.auth_user {
-            Some(user) if !user.email.trim().is_empty() => user.email.clone(),
-            Some(_) => "e-mail não informado".to_string(),
-            None => "teste@example.test".to_string(),
+            Some(user) => user.oab_label(),
+            None => Some(DEMO_OAB.to_string()),
         }
     }
 
@@ -1665,11 +1722,8 @@ impl App {
             } else {
                 self.auth_user = None;
                 self.auth_trusted_device = false;
-                self.auth_error = Some(
-                    "O backend informou sessão autenticada sem devolver o perfil público. \
-                     Recarregue o status antes de continuar."
-                        .to_string(),
-                );
+                self.auth_error =
+                    Some("Não foi possível carregar seu perfil. Verifique a conexão.".to_string());
             }
             if let Some(csrf) = status.csrf_token {
                 self.csrf_token = Some(csrf);
@@ -1865,6 +1919,7 @@ impl App {
         self.communications = RemoteListState::NotLoaded;
         self.documents = RemoteListState::NotLoaded;
         self.document_upload_name = None;
+        self.document_upload_size = None;
         self.document_upload_mime.clear();
         self.document_upload_process_id.clear();
         self.document_busy = false;
@@ -1946,7 +2001,8 @@ impl App {
 
     pub fn trusted_devices_load_failed(&mut self, err: &ApiError) {
         if self.is_authenticated() {
-            self.trusted_devices = map_remote_list_failure("Dispositivos confiáveis", err);
+            self.trusted_devices =
+                map_remote_list_failure("Os dispositivos confiáveis não estão disponíveis", err);
         }
     }
 
@@ -1973,7 +2029,7 @@ impl App {
             if id.is_some() {
                 "Dispositivo revogado."
             } else {
-                "Todos os dispositivos confiáveis foram revogados."
+                "Dispositivos confiáveis revogados."
             }
             .to_string(),
         );
@@ -2000,12 +2056,9 @@ impl App {
             items.retain(|item| !item.is_current);
         }
         self.auth_notice = Some(if revoked == Some(false) {
-            "Nenhum vínculo de dispositivo confiável ativo estava registrado neste servidor; o \
-             indicador local foi limpo."
-                .to_string()
+            "Este navegador já não era confiável.".to_string()
         } else {
-            "Dispositivo confiável revogado. O próximo acesso exigirá segundo fator quando ativo."
-                .to_string()
+            "Dispositivo revogado.".to_string()
         });
     }
 
@@ -2070,8 +2123,7 @@ impl App {
         self.auth_mode = AuthMode::Setup;
         self.auth_busy = false;
         self.auth_error = None;
-        self.auth_notice =
-            Some("Recomece o cadastro para gerar um novo desafio de configuração.".to_string());
+        self.auth_notice = Some("Preencha o cadastro novamente.".to_string());
         self.auth_form.clear_secrets();
         self.auth_form.skip_mfa = false;
     }
@@ -2086,11 +2138,7 @@ impl App {
         self.recovery_codes.clear();
         self.auth_busy = false;
         self.auth_error = None;
-        self.auth_notice = Some(
-            "Pré-visualização local (demonstração): nenhum desafio real foi emitido e nada será \
-             enviado ao servidor."
-                .to_string(),
-        );
+        self.auth_notice = None;
         self.auth_form.clear_secrets();
         self.auth_form.skip_mfa = false;
     }
@@ -2145,23 +2193,23 @@ impl App {
         self.auth_form.skip_mfa = false;
         self.begin_auth_submit();
         if demo {
-            let msg = "Pré-visualização (demonstração): nenhum cadastro foi enviado ao servidor.";
+            let msg = "Pré-visualização (demonstração): nada foi enviado ao servidor.";
             self.auth_failed(msg);
             return SetupVerifyAction::Failed(msg);
         }
         if expired {
-            let msg = "O desafio de configuração expirou. Recomece o cadastro para gerar um novo.";
+            let msg = "O prazo para confirmar expirou. Recomece o cadastro.";
             self.auth_setup_expired(msg);
             return SetupVerifyAction::Expired(msg);
         }
         if setup_token.trim().is_empty() {
-            let msg = "Desafio sem setupToken; recomece o cadastro.";
+            let msg = "Não foi possível confirmar o cadastro. Recomece.";
             self.auth_failed(msg);
             return SetupVerifyAction::Failed(msg);
         }
         if !explicit_skip_mfa && setup_code.trim().is_empty() {
             let msg =
-                "Informe o código do autenticador (6 dígitos) ou clique em “Continuar sem 2FA”.";
+                "Informe o código do autenticador (6 dígitos) ou use \"Continuar sem verificação em duas etapas\".";
             self.auth_failed(msg);
             return SetupVerifyAction::Failed(msg);
         }
@@ -2204,18 +2252,9 @@ impl App {
     /// Códigos de recuperação devolvidos uma única vez pelo setup.
     pub fn set_recovery_codes(&mut self, codes: Vec<String>) {
         self.recovery_codes = codes;
-        if !self.recovery_codes.is_empty() {
-            self.auth_notice = Some(
-                "Guarde os códigos de recuperação agora: eles não são exibidos novamente."
-                    .to_string(),
-            );
-        }
     }
 
     pub fn dismiss_recovery_codes(&mut self) {
-        if !self.recovery_codes.is_empty() {
-            self.auth_notice = None;
-        }
         self.clear_recovery_codes();
     }
 
@@ -2268,20 +2307,21 @@ impl App {
     /// resumo e os estados de recuperação/instalação nova.
     pub fn api_state_loaded(&mut self, summary: StateSummary) {
         let status = summary.normalized_status();
-        let message = summary.message.clone();
+        let server_message = summary
+            .message
+            .clone()
+            .filter(|message| !message.trim().is_empty());
         self.api.authenticated = Some(true);
         self.api.state = Some(summary);
         match status.as_deref() {
             Some("RECOVERY_REQUIRED") | Some("RECOVERY") | Some("FUTURE_SCHEMA_ERROR") => {
-                let label = status.as_deref().unwrap_or("estado indisponível");
-                let message = message
-                    .unwrap_or_else(|| "sem mensagem detalhada".to_string())
-                    .trim_end_matches('.')
-                    .to_string();
-                let detail = format!(
-                    "O backend respondeu /api/state com {label}: {message}. \
-                     Nada foi sobrescrito; o backend é a autoridade."
-                );
+                let detail = match status.as_deref() {
+                    Some("FUTURE_SCHEMA_ERROR") => {
+                        "Os dados foram salvos por uma versão mais nova. Atualize o ATRIUM."
+                            .to_string()
+                    }
+                    _ => server_message.unwrap_or_else(|| HEALTH_PROBLEM.to_string()),
+                };
                 self.api.detail = Some(detail.clone());
                 self.source = DataSource::Demo;
                 self.data = demo_data();
@@ -2608,6 +2648,35 @@ impl App {
     }
 
     /// Seleciona uma publicação visível pelo id (particulares alheias recusam).
+    /// Abre a publicação na lista, tirando a aba ou o filtro que a esconderia.
+    pub fn open_publication(&mut self, id: &str) -> bool {
+        if !self.select_publication(id) {
+            return false;
+        }
+        self.navigate(Screen::Publicacoes);
+        self.publications_tab = PublicationsTab::Publications;
+        if !self
+            .filtered_publications()
+            .iter()
+            .any(|item| item.id == id)
+        {
+            self.publication_filter = PublicationFilter::All;
+            self.publication_query.clear();
+        }
+        true
+    }
+
+    /// Abre Tarefas em lista com a tarefa visível.
+    pub fn open_task(&mut self, id: &str) -> bool {
+        if !self.data.tasks.iter().any(|item| item.id == id) {
+            return false;
+        }
+        self.navigate(Screen::Tarefas);
+        self.task_mode = TaskViewMode::List;
+        self.task_query.clear();
+        true
+    }
+
     pub fn select_publication(&mut self, id: &str) -> bool {
         match self
             .visible_publications()
@@ -2633,18 +2702,12 @@ impl App {
         if let Some(item) = found {
             item.read = read;
             self.notice = Some(if self.source == DataSource::Api {
-                format!(
-                    "Leitura alterada apenas nesta visualização ({}). Nenhuma gravação no \
-                         servidor foi feita; o backend é a autoridade.",
-                    if read { "lida" } else { "não lida" }
-                )
+                "Leitura alterada só nesta tela. Nenhuma gravação foi feita.".to_string()
             } else if read {
-                "Marcação local de leitura aplicada na demonstração. Tratar não é ciência \
-                     judicial; no servidor, a autoridade é o backend."
+                "Publicação marcada como lida na demonstração. Nenhuma gravação foi feita."
                     .to_string()
             } else {
-                "Publicação marcada como não lida na demonstração. A leitura é apenas um \
-                     estado local; nenhuma gravação no servidor foi feita."
+                "Publicação marcada como não lida na demonstração. Nenhuma gravação foi feita."
                     .to_string()
             });
         }
@@ -2669,15 +2732,12 @@ impl App {
         if let Some(item) = found {
             item.treatment = treatment;
             self.notice = Some(match self.source {
-                DataSource::Demo => "Alteração local de demonstração. Nenhuma gravação no \
-                     servidor foi feita; o backend é a autoridade."
-                    .to_string(),
-                DataSource::Api => format!(
-                    "Tratamento atualizado apenas nesta visualização para {}: {}. A confirmação \
-                     definitiva depende da resposta do servidor.",
-                    item.id,
-                    treatment.label()
-                ),
+                DataSource::Demo => {
+                    "Tratamento alterado na demonstração. Nenhuma gravação foi feita.".to_string()
+                }
+                DataSource::Api => {
+                    "Tratamento alterado só nesta tela. Nenhuma gravação foi feita.".to_string()
+                }
             });
         }
     }
@@ -2693,7 +2753,7 @@ impl App {
         if let Some(item) = self.data.tasks.iter_mut().find(|item| item.id == id) {
             item.status = status;
             self.notice = Some(format!(
-                "Tarefa movida para {} apenas nesta visualização. Sem gravação no servidor.",
+                "Situação alterada para {} na demonstração. Nenhuma gravação foi feita.",
                 status.label()
             ));
         }
@@ -2720,13 +2780,10 @@ impl App {
         self.task_seq = self.task_seq.saturating_add(1);
         self.notice = Some(match self.source {
             DataSource::Demo => {
-                "Tarefa adicionada apenas em memória local (demonstração). Nenhuma requisição foi \
-                 enviada ao servidor."
-                    .to_string()
+                "Tarefa criada na demonstração. Nenhuma gravação foi feita.".to_string()
             }
             DataSource::Api => {
-                "Tarefa adicionada localmente. A confirmação definitiva depende de POST /api/state."
-                    .to_string()
+                "Tarefa criada só nesta tela. Nenhuma gravação foi feita.".to_string()
             }
         });
         Ok(task)
@@ -2745,14 +2802,10 @@ impl App {
 
     fn ensure_can_persist_state(&self) -> Result<(), String> {
         if self.source != DataSource::Api {
-            return Err(
-                "A interface está em modo demonstração; nada foi enviado ao servidor.".into(),
-            );
+            return Err("Modo demonstração: nada foi gravado.".into());
         }
         if self.state_save_busy {
-            return Err(
-                "Aguarde a conclusão da gravação anterior antes de enviar nova alteração.".into(),
-            );
+            return Err("Aguarde a gravação anterior terminar.".into());
         }
         Ok(())
     }
@@ -2783,7 +2836,7 @@ impl App {
     ) -> Result<StateSaveRequestPlan, String> {
         self.ensure_can_persist_state()?;
         if !self.data.publications.iter().any(|item| item.id == id) {
-            return Err("Publicação não encontrada no estado atual.".to_string());
+            return Err("Este item mudou. Recarregue os dados.".to_string());
         }
         let schema = self
             .api
@@ -2792,17 +2845,14 @@ impl App {
             .and_then(|summary| summary.schema_version);
         let mut next_raw = ensure_state_object(self.raw_state.as_ref(), schema);
         if !apply_publication_read_to_json(&mut next_raw, id, read) {
-            return Err(
-                "Publicação não localizada no envelope bruto de /api/state; recarregue o estado."
-                    .to_string(),
-            );
+            return Err("Este item mudou. Recarregue os dados.".to_string());
         }
         self.snapshot_for_state_save();
         if let Some(item) = self.data.publications.iter_mut().find(|item| item.id == id) {
             item.read = read;
         }
         self.state_save_busy = true;
-        self.notice = Some("Salvando alteração de leitura no servidor…".to_string());
+        self.notice = Some("Salvando…".to_string());
         Ok(self.build_state_save_plan(next_raw))
     }
 
@@ -2814,7 +2864,7 @@ impl App {
     ) -> Result<StateSaveRequestPlan, String> {
         self.ensure_can_persist_state()?;
         if !self.data.publications.iter().any(|item| item.id == id) {
-            return Err("Publicação não encontrada no estado atual.".to_string());
+            return Err("Este item mudou. Recarregue os dados.".to_string());
         }
         let schema = self
             .api
@@ -2823,17 +2873,14 @@ impl App {
             .and_then(|summary| summary.schema_version);
         let mut next_raw = ensure_state_object(self.raw_state.as_ref(), schema);
         if !apply_publication_treatment_to_json(&mut next_raw, id, treatment) {
-            return Err(
-                "Publicação não localizada no envelope bruto de /api/state; recarregue o estado."
-                    .to_string(),
-            );
+            return Err("Este item mudou. Recarregue os dados.".to_string());
         }
         self.snapshot_for_state_save();
         if let Some(item) = self.data.publications.iter_mut().find(|item| item.id == id) {
             item.treatment = treatment;
         }
         self.state_save_busy = true;
-        self.notice = Some("Salvando alteração de tratamento no servidor…".to_string());
+        self.notice = Some("Salvando…".to_string());
         Ok(self.build_state_save_plan(next_raw))
     }
 
@@ -2845,7 +2892,7 @@ impl App {
     ) -> Result<StateSaveRequestPlan, String> {
         self.ensure_can_persist_state()?;
         if !self.data.tasks.iter().any(|item| item.id == id) {
-            return Err("Tarefa não encontrada no estado atual.".to_string());
+            return Err("Este item mudou. Recarregue os dados.".to_string());
         }
         let schema = self
             .api
@@ -2854,17 +2901,14 @@ impl App {
             .and_then(|summary| summary.schema_version);
         let mut next_raw = ensure_state_object(self.raw_state.as_ref(), schema);
         if !apply_task_status_to_json(&mut next_raw, id, status) {
-            return Err(
-                "Tarefa não localizada no envelope bruto de /api/state; recarregue o estado."
-                    .to_string(),
-            );
+            return Err("Este item mudou. Recarregue os dados.".to_string());
         }
         self.snapshot_for_state_save();
         if let Some(item) = self.data.tasks.iter_mut().find(|item| item.id == id) {
             item.status = status;
         }
         self.state_save_busy = true;
-        self.notice = Some("Salvando alteração da tarefa no servidor…".to_string());
+        self.notice = Some("Salvando…".to_string());
         Ok(self.build_state_save_plan(next_raw))
     }
 
@@ -2883,10 +2927,7 @@ impl App {
             .and_then(|summary| summary.schema_version);
         let mut next_raw = ensure_state_object(self.raw_state.as_ref(), schema);
         if !append_task_to_json(&mut next_raw, &task) {
-            return Err(
-                "A coleção tasks no estado atual não é uma lista válida; recarregue o estado."
-                    .to_string(),
-            );
+            return Err("Não foi possível criar a tarefa. Recarregue os dados.".to_string());
         }
         self.snapshot_for_state_save();
         self.data.tasks.push(task);
@@ -2894,7 +2935,7 @@ impl App {
         self.task_form_error = None;
         self.task_seq = self.task_seq.saturating_add(1);
         self.state_save_busy = true;
-        self.notice = Some("Salvando nova tarefa no servidor…".to_string());
+        self.notice = Some("Salvando…".to_string());
         Ok(self.build_state_save_plan(next_raw))
     }
 
@@ -2934,7 +2975,7 @@ impl App {
             sources: self.data.sources.len(),
         });
         self.load = LoadState::ApiReady;
-        self.notice = Some("Alteração salva no servidor.".to_string());
+        self.notice = Some("Alteração salva.".to_string());
     }
 
     /// Falha em `POST /api/state`: reverte o estado otimista e exibe o erro
@@ -2952,7 +2993,7 @@ impl App {
         self.notice = None;
         if expire_session {
             self.auth_signed_out(Some(
-                "A sessão expirou ao salvar o estado. Entre novamente para continuar.".to_string(),
+                "Sua sessão expirou antes de salvar. Entre novamente.".to_string(),
             ));
             self.api_unauthenticated(error.message());
             return;
@@ -3044,20 +3085,18 @@ impl App {
     }
 
     /// Mapeia falha do cofre para estado durável. O 404 vira indisponibilidade
-    /// explícita ("disponível quando o servidor integrar o cofre").
+    /// explícita ("rota ausente no servidor").
     pub fn credentials_failed(&mut self, error: &ApiError) {
         self.credential_busy = false;
         let message = error.message();
         self.credential_error = Some(message.clone());
         self.credentials = match error {
-            ApiError::NotFound(_) => CredentialsState::Unavailable(format!(
-                "O servidor ainda não expõe o cofre judicial ({message}). Disponível quando o \
-                 servidor integrar o cofre."
-            )),
-            ApiError::Forbidden { .. } => CredentialsState::Forbidden(message),
-            ApiError::Unauthorized { .. } => CredentialsState::Forbidden(format!(
-                "{message} Entre novamente como administrador."
-            )),
+            ApiError::NotFound(_) => CredentialsState::Unavailable(
+                "As credenciais não estão disponíveis neste servidor (404).".to_string(),
+            ),
+            ApiError::Forbidden { .. } | ApiError::Unauthorized { .. } => {
+                CredentialsState::Forbidden(message)
+            }
             ApiError::Conflict(_) => CredentialsState::Conflict(message),
             ApiError::Throttled { .. } => CredentialsState::Throttled(message),
             _ => CredentialsState::Error(message),
@@ -3092,7 +3131,7 @@ impl App {
     pub fn clear_missing_factor_pfx_invalid(&mut self) -> bool {
         if self.credential_invalid_field == Some("credential-pfx")
             && self.credential_error.as_deref()
-                == Some("Anexe o certificado A1 ou informe o segredo TOTP/URI otpauth.")
+                == Some("Anexe o certificado A1 ou informe o código do autenticador.")
         {
             self.credential_invalid_field = None;
             true
@@ -3127,10 +3166,7 @@ impl App {
             .as_ref()
             .map(CredentialMetadata::label_with_portal)
             .unwrap_or_else(|| "Credencial judicial".to_string());
-        self.credential_notice = Some(format!(
-            "{label} cadastrada. Os campos sensíveis foram limpos; a senha e o PFX nunca são \
-             reexibidos."
-        ));
+        self.credential_notice = Some(format!("{label} salva."));
         if let Some(metadata) = metadata {
             if let CredentialsState::Loaded(items) = &mut self.credentials {
                 items.retain(|item| item.id != metadata.id);
@@ -3200,7 +3236,7 @@ impl App {
         if let CredentialsState::Loaded(items) = &mut self.credentials {
             items.retain(|item| item.id != id);
         }
-        self.credential_notice = Some("Credencial removida no servidor.".to_string());
+        self.credential_notice = Some("Credencial removida.".to_string());
     }
 
     pub fn dismiss_credential_feedback(&mut self) {
@@ -3260,7 +3296,7 @@ impl App {
         self.credential_totp_error = Some(match error {
             ApiError::NotFound(_) if code == Some("CREDENTIAL_NOT_FOUND") => error.message(),
             ApiError::NotFound(_) if code.is_none() || code == Some("NOT_FOUND") => {
-                "Rota de verificação TOTP ainda não habilitada neste servidor (404).".to_string()
+                "O teste do autenticador não está disponível neste servidor (404).".to_string()
             }
             _ => error.message(),
         });
@@ -3279,9 +3315,7 @@ impl App {
     pub fn collector_diagnose_failed(&mut self, error: &ApiError) {
         self.diagnose_state = match error {
             ApiError::NotFound(_) => DiagnoseState::Unavailable(
-                "Rota ainda não habilitada neste servidor (POST /api/judicial/collectors/diagnose \
-                 respondeu 404). Nenhum diagnóstico foi executado."
-                    .to_string(),
+                "O diagnóstico não está disponível neste servidor (404).".to_string(),
             ),
             _ => DiagnoseState::Error(error.message()),
         };
@@ -3291,11 +3325,7 @@ impl App {
 
     pub fn set_qr_totp_loaded(&mut self, kind: QrTotpKind) {
         self.credential_qr_loaded_kind = Some(kind);
-        self.credential_qr_status = Some(format!(
-            "{}. O conteúdo não foi gravado no navegador nem exibido no DOM; será enviado e \
-             limpo ao salvar.",
-            kind.label()
-        ));
+        self.credential_qr_status = Some("QR Code lido.".to_string());
         self.credential_qr_error = None;
     }
 
@@ -3344,29 +3374,19 @@ impl App {
 
     pub fn step_up_succeeded(&mut self, response: StepUpResponse, requested_scope: &str) {
         let grant = StepUpGrant::from_response(response, requested_scope);
-        let scope_label = crate::api::step_up_scope_label(&grant.scope);
-        let expires = grant
-            .expires_label()
-            .map(|e| format!(" Válido até {e}."))
-            .unwrap_or_default();
         self.step_up_grant = Some(grant);
         self.step_up_busy = false;
         self.step_up_error = None;
         self.step_up_modal_open = false;
         self.step_up_modal_prompt = None;
-        self.step_up_notice = Some(format!(
-            "Identidade confirmada para {scope_label}.{expires} A confirmação vale apenas uma vez \
-             e é limpa após o uso ou ao sair."
-        ));
+        self.step_up_notice = Some("Identidade confirmada.".to_string());
     }
 
     pub fn step_up_failed(&mut self, error: &ApiError) {
         self.step_up_busy = false;
         self.step_up_error = Some(match error {
             ApiError::NotFound(_) => {
-                "Rota de reautenticação (POST /api/auth/step-up) ainda não habilitada neste \
-                 servidor (404)."
-                    .to_string()
+                "A confirmação de identidade não está disponível neste servidor (404).".to_string()
             }
             _ => error.message(),
         });
@@ -3407,13 +3427,9 @@ impl App {
         self.mfa_busy = false;
         self.mfa_error = None;
         self.mfa_notice = Some(if challenge.is_rotation {
-            "Rotação de MFA iniciada. Adicione o novo segredo/QR ao autenticador e confirme com \
-             o código de 6 dígitos."
-                .to_string()
+            "Leia o novo QR Code e informe o código.".to_string()
         } else {
-            "Ativação de MFA iniciada. Adicione o segredo/QR ao autenticador e confirme com o \
-             código de 6 dígitos."
-                .to_string()
+            "Leia o QR Code e informe o código.".to_string()
         });
         self.mfa_enroll_challenge = Some(challenge);
     }
@@ -3433,10 +3449,9 @@ impl App {
             self.set_recovery_codes(recovery_codes);
         }
         self.mfa_notice = Some(if mfa_enabled {
-            "Segundo fator (MFA) confirmado e ativo. Guarde os códigos de recuperação agora."
-                .to_string()
+            "Verificação em duas etapas ativada.".to_string()
         } else {
-            "Operação MFA concluída sem ativação confirmada pelo servidor.".to_string()
+            "A verificação em duas etapas não foi ativada.".to_string()
         });
     }
 
@@ -3451,9 +3466,9 @@ impl App {
             self.forget_trusted_devices();
         }
         self.mfa_notice = Some(if !mfa_enabled {
-            "Segundo fator (MFA) desativado na conta.".to_string()
+            "Verificação em duas etapas desativada.".to_string()
         } else {
-            "O servidor informou que o MFA permanece ativo.".to_string()
+            "A verificação em duas etapas continua ativa.".to_string()
         });
     }
 
@@ -3463,23 +3478,20 @@ impl App {
         self.mfa_enroll_challenge = None;
         if !codes.is_empty() {
             self.set_recovery_codes(codes);
-            self.mfa_notice = Some(
-                "Códigos de recuperação rotacionados. Guarde-os agora; os anteriores foram \
-                 invalidados."
-                    .to_string(),
-            );
+            self.mfa_notice =
+                Some("Novos códigos gerados. Os anteriores deixaram de valer.".to_string());
         } else {
             self.mfa_notice =
-                Some("Rotação confirmada pelo servidor, sem novos códigos devolvidos.".to_string());
+                Some("Os códigos anteriores deixaram de valer, mas nenhum código novo foi gerado. Gere novamente.".to_string());
         }
     }
 
-    pub fn mfa_action_failed(&mut self, endpoint: &str, error: &ApiError) {
+    pub fn mfa_action_failed(&mut self, error: &ApiError) {
         self.mfa_busy = false;
         self.mfa_notice = None;
         self.mfa_error = Some(match error {
             ApiError::NotFound(_) => {
-                format!("Rota ainda não habilitada neste servidor ({endpoint} respondeu 404).")
+                "A verificação em duas etapas não está disponível neste servidor (404).".to_string()
             }
             _ => error.message(),
         });
@@ -3503,10 +3515,11 @@ impl App {
         self.password_change_busy = false;
         self.password_change_error = None;
         self.forget_trusted_devices();
-        self.password_change_notice = Some(format!(
-            "Senha alterada com sucesso. Sessões revogadas pelo servidor: {sessions_revoked}. \
-             Dispositivos confiáveis foram revogados."
-        ));
+        self.password_change_notice = Some(if sessions_revoked > 0 {
+            "Senha alterada. As outras sessões foram encerradas.".to_string()
+        } else {
+            "Senha alterada.".to_string()
+        });
     }
 
     pub fn password_change_failed(&mut self, error: &ApiError) {
@@ -3514,9 +3527,7 @@ impl App {
         self.password_change_notice = None;
         self.password_change_error = Some(match error {
             ApiError::NotFound(_) => {
-                "Rota de troca de senha (POST /api/auth/password/change) ainda não habilitada \
-                 neste servidor (404)."
-                    .to_string()
+                "A troca de senha não está disponível neste servidor (404).".to_string()
             }
             _ => error.message(),
         });
@@ -3535,7 +3546,7 @@ impl App {
     pub fn admin_users_failed(&mut self, error: &ApiError) {
         self.admin_users = match error {
             ApiError::NotFound(_) => RemoteListState::Unavailable(
-                "Rota GET /api/admin/users ainda não habilitada neste servidor (404).".to_string(),
+                "A lista de usuários não está disponível neste servidor (404).".to_string(),
             ),
             ApiError::Forbidden { .. } | ApiError::Unauthorized { .. } => {
                 RemoteListState::Forbidden(error.message())
@@ -3555,8 +3566,7 @@ impl App {
     pub fn admin_invites_failed(&mut self, error: &ApiError) {
         self.admin_invites = match error {
             ApiError::NotFound(_) => RemoteListState::Unavailable(
-                "Rota GET /api/admin/invites ainda não habilitada neste servidor (404)."
-                    .to_string(),
+                "Os convites não estão disponíveis neste servidor (404).".to_string(),
             ),
             ApiError::Forbidden { .. } | ApiError::Unauthorized { .. } => {
                 RemoteListState::Forbidden(error.message())
@@ -3586,14 +3596,14 @@ impl App {
             self.pending_invite_token = None;
             self.pending_invite_email = None;
             self.admin_notice = Some(format!(
-                "Convite criado para {email} (o servidor não retornou inviteToken)."
+                "Convite criado para {email}, mas sem código. Revogue e crie outro."
             ));
         } else {
             self.pending_invite_token = Some(invite_token);
             self.pending_invite_email = Some(email.clone());
-            self.admin_notice = Some(format!(
-                "Convite criado para {email}. Copie o inviteToken agora: ele é exibido uma única vez."
-            ));
+            self.admin_notice = Some(
+                "Convite criado. Copie o código agora: ele aparece uma única vez.".to_string(),
+            );
         }
     }
 
@@ -3608,7 +3618,7 @@ impl App {
         if let RemoteListState::Loaded(items) = &mut self.admin_invites {
             items.retain(|item| item.id != id);
         }
-        self.admin_notice = Some("Convite revogado no servidor.".to_string());
+        self.admin_notice = Some("Convite revogado.".to_string());
     }
 
     pub fn admin_user_updated(&mut self, user: AdminUserItem, message: impl Into<String>) {
@@ -3627,8 +3637,7 @@ impl App {
     pub fn request_ownership_transfer(&mut self, target_user_id: &str) {
         let trimmed = target_user_id.trim();
         if trimmed.is_empty() {
-            self.admin_error =
-                Some("Selecione o usuário destinatário antes de transferir a titularidade.".into());
+            self.admin_error = Some("Selecione o novo titular.".into());
             return;
         }
         self.pending_ownership_target = Some(trimmed.to_string());
@@ -3639,22 +3648,32 @@ impl App {
         self.pending_ownership_target = None;
     }
 
-    pub fn ownership_transferred(&mut self, previous_owner_id: &str, new_owner_id: &str) {
+    /// Nome do usuário na lista administrativa, para confirmações.
+    pub fn admin_user_name(&self, id: &str) -> String {
+        self.admin_users
+            .items()
+            .iter()
+            .find(|user| user.id == id)
+            .map(|user| user.label())
+            .unwrap_or_else(|| "o usuário selecionado".to_string())
+    }
+
+    pub fn ownership_transferred(&mut self, new_owner_id: &str) {
         let message = format!(
-            "Titularidade transferida de {previous_owner_id} para {new_owner_id}. \
-             A sessão anterior foi encerrada pelo servidor; entre novamente para continuar."
+            "Titularidade transferida para {}. Entre novamente.",
+            self.admin_user_name(new_owner_id)
         );
         self.auth_signed_out(Some(message.clone()));
         self.api.authenticated = Some(false);
         self.api.detail = Some(message);
     }
 
-    pub fn admin_mutation_failed(&mut self, endpoint: &str, error: &ApiError) {
+    pub fn admin_mutation_failed(&mut self, error: &ApiError) {
         self.admin_busy = false;
         self.admin_notice = None;
         self.admin_error = Some(match error {
             ApiError::NotFound(_) => {
-                format!("Rota ainda não habilitada neste servidor ({endpoint} respondeu 404).")
+                "Esta ação não está disponível neste servidor (404).".to_string()
             }
             _ => error.message(),
         });
@@ -3673,8 +3692,7 @@ impl App {
     pub fn backups_failed(&mut self, error: &ApiError) {
         self.backups = match error {
             ApiError::NotFound(_) => RemoteListState::Unavailable(
-                "Rota GET /api/system/backups ainda não habilitada neste servidor (404)."
-                    .to_string(),
+                "Os backups não estão disponíveis neste servidor (404).".to_string(),
             ),
             ApiError::Forbidden { .. } | ApiError::Unauthorized { .. } => {
                 RemoteListState::Forbidden(error.message())
@@ -3700,9 +3718,9 @@ impl App {
             } else {
                 self.backups = RemoteListState::Loaded(vec![entry]);
             }
-            self.backups_notice = Some(format!("Backup criado no servidor: {name}."));
+            self.backups_notice = Some(format!("Backup criado: {name}."));
         } else {
-            self.backups_notice = Some("Backup criado no servidor.".to_string());
+            self.backups_notice = Some("Backup criado.".to_string());
         }
     }
 
@@ -3721,28 +3739,20 @@ impl App {
         self.backup_restore_confirmed = confirmed;
     }
 
-    pub fn backup_restored(&mut self, restored_from: &str, revision: &str) {
+    pub fn backup_restored(&mut self) {
         self.backups_busy = false;
         self.backups_error = None;
         self.backup_pending_restore = None;
         self.backup_restore_confirmed = false;
-        let rev = if revision.trim().is_empty() {
-            "atualizada"
-        } else {
-            revision.trim()
-        };
-        self.backups_notice = Some(format!(
-            "Backup restaurado a partir de {restored_from} (revisão {rev}). Recarregue o estado \
-             em /api/state."
-        ));
+        self.backups_notice = Some("Backup restaurado. Recarregue os dados.".to_string());
     }
 
-    pub fn backup_mutation_failed(&mut self, endpoint: &str, error: &ApiError) {
+    pub fn backup_mutation_failed(&mut self, error: &ApiError) {
         self.backups_busy = false;
         self.backups_notice = None;
         self.backups_error = Some(match error {
             ApiError::NotFound(_) => {
-                format!("Rota ainda não habilitada neste servidor ({endpoint} respondeu 404).")
+                "Os backups não estão disponíveis neste servidor (404).".to_string()
             }
             _ => error.message(),
         });
@@ -3775,9 +3785,7 @@ impl App {
         self.cnis_file_format = None;
         self.cnis_state = match error {
             ApiError::NotFound(_) => CnisImportState::Unavailable(
-                "Rota de importação CNIS ainda não habilitada neste servidor \
-                 (POST /api/calculations/cnis/import respondeu 404)."
-                    .to_string(),
+                "A importação do CNIS não está disponível neste servidor (404).".to_string(),
             ),
             _ => CnisImportState::Error(error.message()),
         };
@@ -3794,9 +3802,7 @@ impl App {
     pub fn calc_run_failed(&mut self, error: &ApiError) {
         self.calc_run_state = match error {
             ApiError::NotFound(_) => CalcRunState::Unavailable(
-                "Rota de execução de cálculo ainda não habilitada neste servidor \
-                 (POST /api/calculations/run respondeu 404)."
-                    .to_string(),
+                "Este cálculo não está disponível neste servidor (404).".to_string(),
             ),
             _ => CalcRunState::Error(error.message()),
         };
@@ -3815,9 +3821,7 @@ impl App {
     pub fn calc_memorial_failed(&mut self, error: &ApiError) {
         self.calc_memorial_state = if is_route_unavailable(error) {
             CalcMemorialState::Unavailable(
-                "Rota de memorial de cálculo ainda não habilitada neste servidor \
-                 (POST /api/calculations/memorial)."
-                    .to_string(),
+                "O memorial não está disponível neste servidor.".to_string(),
             )
         } else if let ApiError::Server(413, detail) = error {
             let suffix = if detail.trim().is_empty() {
@@ -3825,9 +3829,7 @@ impl App {
             } else {
                 format!(" {}", detail.trim())
             };
-            CalcMemorialState::Error(format!(
-                "O payload ou memorial excedeu o limite permitido pelo servidor (413).{suffix}"
-            ))
+            CalcMemorialState::Error(format!("O memorial é grande demais (413).{suffix}"))
         } else {
             CalcMemorialState::Error(error.message())
         };
@@ -3881,9 +3883,7 @@ impl App {
         self.credential_draft.qr_account_index = None;
         self.qr_inspect_state = if is_route_unavailable(error) {
             QrInspectState::Unavailable(
-                "Rota de inspeção de QR ainda não habilitada neste servidor \
-                 (POST /api/judicial/credentials/inspect-qr)."
-                    .to_string(),
+                "A leitura do QR Code não está disponível neste servidor.".to_string(),
             )
         } else {
             QrInspectState::Error(error.message())
@@ -3934,13 +3934,11 @@ impl App {
 
     pub fn credential_audit_failed(&mut self, error: &ApiError) {
         self.credential_audit = match error {
-            ApiError::Forbidden { .. } => CredentialAuditState::Forbidden(
-                "Acesso restrito a administradores do escritório.".to_string(),
-            ),
+            ApiError::Forbidden { .. } => {
+                CredentialAuditState::Forbidden("Acesso restrito a administradores.".to_string())
+            }
             _ if is_route_unavailable(error) => CredentialAuditState::Unavailable(
-                "Trilha de auditoria do cofre ainda não está habilitada neste servidor \
-                 (GET /api/judicial/credentials/audit)."
-                    .to_string(),
+                "O histórico não está disponível neste servidor.".to_string(),
             ),
             _ => CredentialAuditState::Error(error.message()),
         };
@@ -3964,7 +3962,58 @@ impl App {
             Screen::Credenciais => {
                 self.open_credentials_tab(link.credentials_tab.unwrap_or(CredentialsTab::Vault));
             }
-            screen => self.navigate(screen),
+            screen => {
+                self.navigate(screen);
+                match screen {
+                    Screen::Processos => {
+                        self.processes_tab = link.processes_tab.unwrap_or_default();
+                    }
+                    Screen::Publicacoes => {
+                        self.publications_tab = link.publications_tab.unwrap_or_default();
+                        if self.publications_tab == PublicationsTab::Publications {
+                            self.publication_filter =
+                                link.publication_filter.unwrap_or(PublicationFilter::All);
+                        }
+                    }
+                    Screen::Integracoes => {
+                        self.integrations_tab = link.integrations_tab.unwrap_or_default();
+                    }
+                    Screen::Tarefas => {
+                        self.task_mode = link.task_mode.unwrap_or(TaskViewMode::List);
+                    }
+                    Screen::Contatos => self.contact_role = link.contact_role,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Endereço da visualização atual, sempre derivado do estado. O valor
+    /// padrão fica fora da URL e o texto de busca nunca entra nela.
+    pub fn deep_link_query(&self) -> String {
+        let base = format_deep_link_query_full(self.screen, self.account_tab, self.credentials_tab);
+        let extra = match self.screen {
+            Screen::Processos if self.processes_tab != ProcessesTab::default() => {
+                Some(("tab", self.processes_tab.key()))
+            }
+            Screen::Publicacoes if self.publications_tab != PublicationsTab::default() => {
+                Some(("tab", self.publications_tab.key()))
+            }
+            Screen::Publicacoes if self.publication_filter != PublicationFilter::All => {
+                Some(("filter", self.publication_filter.key()))
+            }
+            Screen::Integracoes if self.integrations_tab != IntegrationsTab::default() => {
+                Some(("tab", self.integrations_tab.key()))
+            }
+            Screen::Tarefas if self.task_mode != TaskViewMode::List => {
+                Some(("mode", self.task_mode.key()))
+            }
+            Screen::Contatos => self.contact_role.map(|role| ("role", role.key())),
+            _ => None,
+        };
+        match extra {
+            Some((key, value)) => format!("{base}&{key}={value}"),
+            None => base,
         }
     }
 
@@ -4038,7 +4087,7 @@ fn build_task_from_draft(id: String, draft: &TaskDraft) -> Result<Task, &'static
     }
     let due_on = draft.due_on.trim();
     if !due_on.is_empty() && !is_valid_iso_date(due_on) {
-        return Err("Data de vencimento deve estar no formato AAAA-MM-DD.");
+        return Err("Informe uma data de vencimento válida.");
     }
     let task_id = if id.trim().is_empty() {
         "task-local".to_string()
@@ -4119,10 +4168,9 @@ impl App {
         }
         self.global_search_open = true;
         self.global_search_state = if is_route_unavailable(err) {
-            GlobalSearchState::Unavailable(format!(
-                "Busca global ainda não está disponível neste servidor. {}",
-                err.message()
-            ))
+            GlobalSearchState::Unavailable(
+                "A busca não está disponível neste servidor.".to_string(),
+            )
         } else {
             GlobalSearchState::Error(err.message())
         };
@@ -4188,7 +4236,7 @@ impl App {
     }
 
     pub fn judicial_jobs_load_failed(&mut self, err: &ApiError) {
-        self.judicial_jobs = map_remote_list_failure("Fila de coleta", err);
+        self.judicial_jobs = map_remote_list_failure("As coletas não estão disponíveis", err);
     }
 
     pub fn begin_judicial_job_create(&mut self) {
@@ -4200,12 +4248,7 @@ impl App {
     pub fn judicial_job_created(&mut self, job: JudicialJobItem) {
         self.judicial_job_busy = false;
         self.judicial_job_error = None;
-        self.judicial_job_notice = Some(format!(
-            "Job {} agendado ({}, {}).",
-            job.id,
-            job.portal,
-            job.mode_label()
-        ));
+        self.judicial_job_notice = Some("Coleta agendada.".to_string());
         upsert_job(&mut self.judicial_jobs, job);
     }
 
@@ -4218,11 +4261,7 @@ impl App {
     pub fn judicial_job_ran(&mut self, job: JudicialJobItem) {
         self.judicial_job_running_id = None;
         self.judicial_job_error = None;
-        self.judicial_job_notice = Some(format!(
-            "Execução solicitada para {} (status: {}).",
-            job.id,
-            job.status_label()
-        ));
+        self.judicial_job_notice = Some("Coleta iniciada.".to_string());
         upsert_job(&mut self.judicial_jobs, job);
     }
 
@@ -4230,10 +4269,7 @@ impl App {
         self.judicial_job_busy = false;
         self.judicial_job_running_id = None;
         self.judicial_job_error = Some(if is_route_unavailable(err) {
-            format!(
-                "Fila de coleta ainda não está disponível neste servidor. {}",
-                err.message()
-            )
+            "As coletas não estão disponíveis neste servidor.".to_string()
         } else {
             err.message()
         });
@@ -4250,7 +4286,7 @@ impl App {
     }
 
     pub fn communications_load_failed(&mut self, err: &ApiError) {
-        self.communications = map_remote_list_failure("Comunicações", err);
+        self.communications = map_remote_list_failure("As comunicações não estão disponíveis", err);
     }
 
     // ----- Documentos cifrados -----
@@ -4265,12 +4301,13 @@ impl App {
     }
 
     pub fn documents_load_failed(&mut self, err: &ApiError) {
-        self.documents = map_remote_list_failure("Documentos", err);
+        self.documents = map_remote_list_failure("Os documentos não estão disponíveis", err);
     }
 
     pub fn begin_document_upload(&mut self) {
         self.document_busy = true;
         self.document_upload_name = None;
+        self.document_upload_size = None;
         self.document_upload_mime.clear();
         self.document_error = None;
         self.document_notice = None;
@@ -4278,6 +4315,7 @@ impl App {
 
     pub fn clear_document_selection(&mut self) {
         self.document_upload_name = None;
+        self.document_upload_size = None;
         self.document_upload_mime.clear();
         self.document_error = None;
     }
@@ -4286,12 +4324,10 @@ impl App {
         self.document_busy = false;
         self.document_error = None;
         self.document_upload_name = None;
+        self.document_upload_size = None;
         self.document_upload_mime.clear();
         self.document_upload_process_id.clear();
-        self.document_notice = Some(format!(
-            "Documento \"{}\" armazenado com sucesso.",
-            doc.name
-        ));
+        self.document_notice = Some(format!("Documento {} adicionado.", doc.name));
         match &mut self.documents {
             RemoteListState::Loaded(items) => {
                 items.retain(|existing| existing.id != doc.id);
@@ -4307,6 +4343,7 @@ impl App {
         self.document_busy = false;
         self.document_pending_delete = None;
         self.document_upload_name = None;
+        self.document_upload_size = None;
         self.document_upload_mime.clear();
         self.document_error = Some(document_error_message(err));
     }
@@ -4331,7 +4368,7 @@ impl App {
         self.document_busy = false;
         self.document_pending_delete = None;
         self.document_error = None;
-        self.document_notice = Some("Documento removido com sucesso.".to_string());
+        self.document_notice = Some("Documento removido.".to_string());
         if let RemoteListState::Loaded(items) = &mut self.documents {
             items.retain(|item| item.id != id);
         }
@@ -4353,7 +4390,7 @@ impl App {
 
     pub fn workspaces_load_failed(&mut self, err: &ApiError) {
         self.active_workspace_id = None;
-        self.workspaces = map_remote_list_failure("Workspaces", err);
+        self.workspaces = map_remote_list_failure("Os escritórios não estão disponíveis", err);
     }
 
     pub fn active_workspace(&self) -> Option<&WorkspaceItem> {
@@ -4375,10 +4412,7 @@ impl App {
 
 fn document_error_message(err: &ApiError) -> String {
     if is_route_unavailable(err) {
-        format!(
-            "Documentos cifrados ainda não estão disponíveis neste servidor. {}",
-            err.message()
-        )
+        "Os documentos não estão disponíveis neste servidor.".to_string()
     } else {
         err.message()
     }
@@ -4386,10 +4420,7 @@ fn document_error_message(err: &ApiError) -> String {
 
 fn map_remote_list_failure<T>(label: &str, err: &ApiError) -> RemoteListState<T> {
     if is_route_unavailable(err) {
-        RemoteListState::Unavailable(format!(
-            "{label} ainda não está disponível neste servidor. {}",
-            err.message()
-        ))
+        RemoteListState::Unavailable(format!("{label} neste servidor."))
     } else if matches!(err, ApiError::Forbidden { .. }) {
         RemoteListState::Forbidden(err.message())
     } else {
@@ -4793,7 +4824,7 @@ mod tests {
             .detail
             .as_deref()
             .expect("detalhe")
-            .contains("RECOVERY_REQUIRED"));
+            .contains("encontrou um problema"));
         assert!(!app.api.detail.as_deref().expect("detalhe").contains(".."));
 
         app.apply_api_error(&ApiError::Conflict("revisão 3 x 4".to_string()));
@@ -4974,7 +5005,7 @@ mod tests {
             .credential_notice
             .as_deref()
             .expect("aviso")
-            .contains("campos sensíveis foram limpos"));
+            .contains("Nova (TJRS) salva"));
         app.request_credential_delete("cred-2");
         assert_eq!(app.credential_pending_delete.as_deref(), Some("cred-2"));
         app.credential_deleted("cred-2");
@@ -5110,11 +5141,6 @@ mod tests {
         assert_eq!(app.csrf_token.as_deref(), Some("csrf-sintetico"));
         app.set_recovery_codes(vec!["11111-22222".to_string()]);
         assert_eq!(app.recovery_codes.len(), 1);
-        assert!(app
-            .auth_notice
-            .as_deref()
-            .expect("aviso")
-            .contains("não são exibidos novamente"));
         app.dismiss_recovery_codes();
         assert!(app.recovery_codes.is_empty());
         assert!(app.auth_notice.is_none());
@@ -5161,7 +5187,7 @@ mod tests {
             .auth_notice
             .as_deref()
             .expect("aviso")
-            .contains("Recomece"));
+            .contains("Preencha o cadastro novamente"));
         assert_eq!(app.auth_form.username, "ana");
     }
 
@@ -5173,11 +5199,8 @@ mod tests {
         assert_eq!(app.auth_mode, AuthMode::SetupVerify);
         assert!(app.is_setup_demo_preview());
         assert!(!app.is_authenticated());
-        assert!(app
-            .auth_notice
-            .as_deref()
-            .expect("aviso")
-            .contains("demonstração"));
+        app.navigate(Screen::Acesso);
+        assert!(crate::render::render_app(&app).contains("Nada é enviado ao servidor."));
         let challenge = app.setup_challenge.as_ref().expect("desafio demo");
         assert!(challenge.demo_preview);
         assert!(challenge.setup_token.is_empty());
@@ -5359,7 +5382,7 @@ mod tests {
             app.api.state.as_ref().and_then(|s| s.revision.as_deref()),
             Some("rev-2")
         );
-        assert_eq!(app.notice.as_deref(), Some("Alteração salva no servidor."));
+        assert_eq!(app.notice.as_deref(), Some("Alteração salva."));
 
         // 409 reverte edição otimista.
         let plan_conflict = app
@@ -5493,8 +5516,8 @@ mod tests {
             Some("CREDENTIAL_NOT_FOUND"),
         );
         let msg = app.credential_totp_error.as_deref().expect("erro");
-        assert!(msg.contains("Credencial judicial não encontrada."));
-        assert!(!msg.contains("ainda não habilitada"));
+        assert!(msg.contains("Credencial judicial não encontrada"));
+        assert!(!msg.contains("não está disponível neste servidor"));
 
         // S-2: erro de mutação não apaga CredentialsState::Loaded.
         app.credential_mutation_failed(

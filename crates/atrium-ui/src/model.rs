@@ -123,7 +123,7 @@ impl Process {
             return formatted;
         }
         if self.number.trim().is_empty() {
-            "número não informado".to_string()
+            "Número não informado".to_string()
         } else {
             self.number.trim().to_string()
         }
@@ -249,11 +249,21 @@ pub enum TaskStatus {
 impl TaskStatus {
     pub fn label(self) -> &'static str {
         match self {
-            TaskStatus::Pending => "Pendentes",
+            TaskStatus::Pending => "Pendente",
             TaskStatus::InProgress => "Em andamento",
             TaskStatus::Review => "Em revisão",
+            TaskStatus::Done => "Concluída",
+            TaskStatus::Archived => "Arquivada",
+        }
+    }
+
+    /// Título da coluna do Kanban.
+    pub fn column_label(self) -> &'static str {
+        match self {
+            TaskStatus::Pending => "Pendentes",
             TaskStatus::Done => "Concluídas",
             TaskStatus::Archived => "Arquivadas",
+            other => other.label(),
         }
     }
 
@@ -395,6 +405,47 @@ pub enum ContactRole {
 }
 
 impl ContactRole {
+    /// Ordem de exibição dos filtros.
+    pub const ALL: [ContactRole; 7] = [
+        ContactRole::Cliente,
+        ContactRole::Testemunha,
+        ContactRole::Perito,
+        ContactRole::Adverso,
+        ContactRole::Correspondente,
+        ContactRole::Preposto,
+        ContactRole::Outro,
+    ];
+
+    /// Chave usada em `data-value` e na URL.
+    pub fn key(self) -> &'static str {
+        match self {
+            ContactRole::Cliente => "cliente",
+            ContactRole::Testemunha => "testemunha",
+            ContactRole::Perito => "perito",
+            ContactRole::Adverso => "adverso",
+            ContactRole::Correspondente => "correspondente",
+            ContactRole::Preposto => "preposto",
+            ContactRole::Outro => "outro",
+        }
+    }
+
+    pub fn from_key(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|role| role.key() == value)
+    }
+
+    /// Rótulo do filtro de contatos.
+    pub fn plural_label(self) -> &'static str {
+        match self {
+            ContactRole::Cliente => "Clientes",
+            ContactRole::Testemunha => "Testemunhas",
+            ContactRole::Perito => "Peritos",
+            ContactRole::Adverso => "Adversos",
+            ContactRole::Correspondente => "Correspondentes",
+            ContactRole::Preposto => "Prepostos",
+            ContactRole::Outro => "Outros",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             ContactRole::Cliente => "Cliente",
@@ -493,6 +544,27 @@ pub struct IntegrationSource {
     pub detail: String,
 }
 
+impl IntegrationSource {
+    /// Verdadeiro só quando a fonte se declara fora do ar ou com falha.
+    pub fn is_unavailable(&self) -> bool {
+        !self.healthy
+            && matches!(
+                self.status_label.trim().to_lowercase().as_str(),
+                "offline"
+                    | "down"
+                    | "error"
+                    | "erro"
+                    | "falha"
+                    | "failed"
+                    | "unavailable"
+                    | "indisponível"
+                    | "indisponivel"
+                    | "disconnected"
+                    | "desconectado"
+            )
+    }
+}
+
 /// Cálculo salvo no estado do backend (somente leitura nesta entrega).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SavedCalculation {
@@ -506,16 +578,9 @@ pub struct SavedCalculation {
 }
 
 impl SavedCalculation {
-    /// Rótulo curto e honesto: título ou tipo, com a data quando houver.
+    /// Título; sem ele, o tipo.
     pub fn label(&self) -> String {
-        let title = first_non_empty([self.title.as_str(), self.kind.as_str()]);
-        let date = part_date(&self.created_at);
-        match (title.is_empty(), date.is_empty()) {
-            (true, true) => "Cálculo salvo".to_string(),
-            (true, false) => format!("Cálculo salvo · {date}"),
-            (false, true) => title,
-            (false, false) => format!("{title} · {date}"),
-        }
+        first_non_empty([self.title.as_str(), self.kind.as_str(), "Cálculo salvo"])
     }
 }
 
@@ -583,9 +648,7 @@ pub fn calculate(input: CalcInput) -> Result<CalcResult, CalcError> {
         return Err(CalcError("Informe um valor principal maior que zero."));
     }
     if input.months == 0 || input.months > 600 {
-        return Err(CalcError(
-            "Informe um prazo entre 1 e 600 meses, declarado por você.",
-        ));
+        return Err(CalcError("Informe um prazo entre 1 e 600 meses."));
     }
     if input.monthly_rate_hundredths < 0 || input.fine_hundredths < 0 || input.fees_hundredths < 0 {
         return Err(CalcError("Taxas e percentuais não podem ser negativos."));
@@ -612,15 +675,15 @@ pub fn calculate(input: CalcInput) -> Result<CalcResult, CalcError> {
                 cents: input.principal_cents,
             },
             CalcLine {
-                label: "Juros de mora declarados",
+                label: "Juros de mora",
                 cents: interest,
             },
             CalcLine {
-                label: "Multa declarada",
+                label: "Multa",
                 cents: fine,
             },
             CalcLine {
-                label: "Honorários declarados",
+                label: "Honorários",
                 cents: fees,
             },
         ],
@@ -910,9 +973,7 @@ pub fn demo_data() -> DemoData {
                 secrecy: true,
                 area: "Família".to_string(),
                 last_movement: "Movimentação sob sigilo (demonstração)".to_string(),
-                movements: vec![
-                    "01/06/2026 — Movimentação sob sigilo (demonstração)".to_string()
-                ],
+                movements: vec!["01/06/2026 — Movimentação sob sigilo (demonstração)".to_string()],
             },
         ],
         publications: vec![
@@ -921,7 +982,8 @@ pub fn demo_data() -> DemoData {
                 court: "TJRS — Comarca de Demonstração".to_string(),
                 process_number: "00012345620268210001".to_string(),
                 client: "Cliente Teste".to_string(),
-                summary: "Intimação de demonstração para apresentação de contrarrazões.".to_string(),
+                summary: "Intimação de demonstração para apresentação de contrarrazões."
+                    .to_string(),
                 published_on: "2026-06-16".to_string(),
                 read: false,
                 treatment: Treatment::Untreated,
@@ -1107,32 +1169,27 @@ pub fn demo_data() -> DemoData {
         sources: vec![
             IntegrationSource {
                 id: "src-djen".to_string(),
-                name: "DJEN — Comunicações".to_string(),
+                name: "DJEN".to_string(),
                 kind: "Publicações oficiais".to_string(),
                 status_label: "Somente leitura".to_string(),
                 healthy: false,
-                detail:
-                    "No modo demonstração, nenhuma consulta externa é feita. O backend é a autoridade."
-                        .to_string(),
+                detail: "Sem consulta externa na demonstração.".to_string(),
             },
             IntegrationSource {
                 id: "src-datajud".to_string(),
-                name: "DataJud — Metadados".to_string(),
+                name: "DataJud".to_string(),
                 kind: "Consulta processual".to_string(),
                 status_label: "Somente leitura".to_string(),
                 healthy: false,
-                detail:
-                    "No modo demonstração, nenhuma consulta externa é feita. O backend é a autoridade."
-                        .to_string(),
+                detail: "Sem consulta externa na demonstração.".to_string(),
             },
             IntegrationSource {
                 id: "src-api".to_string(),
-                name: "API do ATRIUM".to_string(),
-                kind: "Backend local".to_string(),
+                name: "Servidor local".to_string(),
+                kind: "Servidor".to_string(),
                 status_label: "Verificando".to_string(),
                 healthy: false,
-                detail: "A saúde da API é verificada em /api/health quando servida pelo backend."
-                    .to_string(),
+                detail: String::new(),
             },
         ],
         calculations: Vec::new(),

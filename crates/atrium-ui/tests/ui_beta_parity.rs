@@ -72,8 +72,8 @@ fn tarefas_vencidas_e_vence_hoje_sempre_primeiro() {
     let html = render_app(&app);
     assert!(html.contains("Vencida"));
     assert!(html.contains("Vence hoje"));
-    assert!(html.contains("task-card is-overdue"));
-    assert!(html.contains("task-card is-due-today"));
+    assert!(html.contains("<span class=\"badge is-danger\">Vencida</span>"));
+    assert!(html.contains("<span class=\"badge is-warning\">Vence hoje</span>"));
     let pos_overdue = html.find("Tarefa vencida").expect("vencida presente");
     let pos_today = html.find("Tarefa vence hoje").expect("vence hoje presente");
     let pos_future = html.find("Tarefa futura").expect("futura presente");
@@ -95,7 +95,8 @@ fn telas_de_lista_usam_largura_estendida_1920_e_demais_1560() {
         };
         let html = render_app(&app);
         assert!(
-            html.contains("class=\"app-main app-main-wide\""),
+            html.contains(&format!("data-screen=\"{}\"", screen.slug()))
+                && STYLES_CSS.contains(&format!(".app-main[data-screen=\"{}\"]", screen.slug())),
             "tela de lista {screen:?} deve habilitar largura estendida (até 1920px)"
         );
     }
@@ -115,7 +116,8 @@ fn telas_de_lista_usam_largura_estendida_1920_e_demais_1560() {
         };
         let html = render_app(&app);
         assert!(
-            !html.contains("app-main-wide"),
+            !STYLES_CSS.contains(&format!(".app-main[data-screen=\"{}\"]", screen.slug()))
+                && html.contains("class=\"app-main\""),
             "tela {screen:?} deve permanecer na largura máxima padrão de 1560px"
         );
     }
@@ -123,36 +125,27 @@ fn telas_de_lista_usam_largura_estendida_1920_e_demais_1560() {
 
 #[test]
 fn primitivos_beta_presentes_no_dom_e_no_css() {
-    // Dashboard: progresso e hairline list
+    // Visão geral: listas em cartões
     let dash_html = render_app(&App {
         screen: Screen::Dashboard,
         ..App::default()
     });
-    assert!(dash_html.contains("v2-progress"));
-    assert!(dash_html.contains("v2-hairline-list"));
+    assert!(dash_html.contains("class=\"card"));
 
-    // Processos e Publicações: facts grid e tag group
+    // Processos e Publicações: campos de detalhe
     let proc_html = render_app(&App {
         screen: Screen::Processos,
         ..App::default()
     });
-    assert!(proc_html.contains("v2-facts-grid"));
+    assert!(proc_html.contains("class=\"facts"));
 
     let pub_html = render_app(&App {
         screen: Screen::Publicacoes,
         ..App::default()
     });
-    assert!(pub_html.contains("v2-facts-grid"));
-    assert!(pub_html.contains("v2-tag-group"));
+    assert!(pub_html.contains("class=\"facts"));
 
-    // Contatos: avatar stack
-    let contacts_html = render_app(&App {
-        screen: Screen::Contatos,
-        ..App::default()
-    });
-    assert!(contacts_html.contains("v2-avatar-stack"));
-
-    // Acesso: #authTabs sem borda dupla e modal Step-up com sheet header/footer
+    // Acesso: #authTabs sem borda dupla e confirmação de identidade em diálogo modal
     let access_html = render_app(&App {
         screen: Screen::Acesso,
         step_up_modal_open: true,
@@ -160,8 +153,8 @@ fn primitivos_beta_presentes_no_dom_e_no_css() {
         ..App::default()
     });
     assert!(access_html.contains("id=\"authTabs\" class=\"segmented auth-tabs\""));
-    assert!(access_html.contains("v2-sheet-header"));
-    assert!(access_html.contains("v2-sheet-footer"));
+    assert!(access_html.contains("class=\"modal-dialog\" role=\"dialog\""));
+    assert!(access_html.contains("id=\"step-up-modal-title\""));
 
     // Tokens Steps, primitivos de densidade e motion em styles.css e index.html
     assert!(INDEX_HTML.contains("content=\"#F5F5F7\""));
@@ -170,17 +163,10 @@ fn primitivos_beta_presentes_no_dom_e_no_css() {
         "--v2-color-background: #F5F5F7;",
         "--v2-action-primary-bg: #141416;",
         "--v2-action-primary-bg: #F4F4F6;",
-        "--v2-radius-tray: 22px;",
         "--v2-ease-steps: cubic-bezier(.22, 1, .36, 1);",
-        ".v2-facts-grid",
-        ".v2-hairline-list",
-        ".v2-more-menu",
-        ".v2-sheet-header",
-        ".v2-sheet-footer",
-        ".v2-avatar-stack",
-        ".v2-tag-group",
-        ".v2-progress",
-        ".v2-tick-meter",
+        ".facts",
+        ".segmented",
+        ".modal-dialog",
         "@keyframes atrium-steps-enter",
         "@media (prefers-reduced-motion: reduce)",
         "max-width: 1920px;",

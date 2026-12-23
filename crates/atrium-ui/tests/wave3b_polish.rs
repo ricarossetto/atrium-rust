@@ -79,7 +79,7 @@ fn remove_secretary_e_mantem_papeis_validos_de_fabrica() {
     }
     assert_eq!(ADMIN_ASSIGNABLE_ROLES.len(), 10);
     assert_eq!(ADMIN_ASSIGNABLE_ROLES[3], "associate");
-    assert_eq!(role_display_label("secretary"), "Secretaria (legado)");
+    assert_eq!(role_display_label("secretary"), "Secretaria");
 
     let user = AuthUser {
         role: "collaborator".to_string(),
@@ -298,7 +298,7 @@ fn busca_global_parseia_sete_tipos_escapa_xss_e_degrada_404_501() {
         GlobalSearchState::Unavailable(_)
     ));
     let html = render_app(&app);
-    assert!(html.contains("Busca global ainda não está disponível neste servidor"));
+    assert!(html.contains("A busca não está disponível neste servidor"));
 
     app.open_global_search_item("document", "doc-1");
     assert_eq!(app.screen, Screen::Processos);
@@ -352,7 +352,7 @@ fn fila_de_coleta_comunicacoes_documentos_e_workspaces_com_xss_escapado() {
     .expect("jobs válidos");
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].attempts_label(), "2/3");
-    assert_eq!(jobs[0].mode_label(), "Somente leitura (dry-run)");
+    assert_eq!(jobs[0].mode_label(), "Simulação");
 
     let ran = parse_judicial_job_response(
         r#"{"ok":true,"job":{"id":"job-1","portal":"djen","status":"running","dryRun":false,"attempts":1}}"#,
@@ -463,7 +463,8 @@ fn fila_de_coleta_comunicacoes_documentos_e_workspaces_com_xss_escapado() {
     app.request_document_delete("doc-1");
     let html_docs = render_app(&app);
     assert!(html_docs.contains("id=\"documents-panel\""));
-    assert!(html_docs.contains("Cifrado"));
+    // Só a exceção (documento sem cifra) recebe selo.
+    assert!(!html_docs.contains("Não cifrado"));
     assert!(html_docs.contains("Confirmar remoção"));
     assert!(!html_docs.contains("<svg onload=alert(7)>"));
     assert!(html_docs.contains("&lt;svg onload=alert(7)&gt;"));
@@ -703,9 +704,11 @@ fn regressao_r2_invite_erros_validacao_e_docs_buffer_ux() {
     assert!(!msg_409.contains("recarregue"));
 
     let err_404 = ApiError::NotFound("rota ausente".to_string());
-    assert!(format_invite_accept_error(&err_404).contains("Aceite de convite indisponível"));
+    assert!(format_invite_accept_error(&err_404)
+        .contains("Os convites não estão disponíveis neste servidor."));
     let err_501 = ApiError::Server(501, "não implementado".to_string());
-    assert!(format_invite_accept_error(&err_501).contains("Aceite de convite indisponível"));
+    assert!(format_invite_accept_error(&err_501)
+        .contains("Os convites não estão disponíveis neste servidor."));
 
     let err_429 =
         map_status_with_retry_after(429, r#"{"message":"Muitas tentativas."}"#, Some("45"))
@@ -767,14 +770,14 @@ fn regressao_r2_invite_erros_validacao_e_docs_buffer_ux() {
     );
     assert!(!err_limit.contains("5 MiB"));
 
-    // I-2 / S-2: falha de DELETE não apaga seleção pendente de upload; botão "Limpar arquivo" aparece.
+    // I-2 / S-2: falha de DELETE não apaga seleção pendente de upload; botão "Remover arquivo" aparece.
     let mut app = authenticated_app();
     app.open_processes_tab(ProcessesTab::Documents);
     app.document_upload_name = Some("peticao.pdf".to_string());
     app.document_upload_mime = "application/pdf".to_string();
     let html_with_file = render_app(&app);
     assert!(html_with_file.contains("id=\"document-clear-file\""));
-    assert!(html_with_file.contains("Limpar arquivo"));
+    assert!(html_with_file.contains("Remover arquivo"));
 
     app.document_delete_failed(&ApiError::Server(500, "erro ao excluir".to_string()));
     assert_eq!(app.document_upload_name.as_deref(), Some("peticao.pdf"));
@@ -783,7 +786,7 @@ fn regressao_r2_invite_erros_validacao_e_docs_buffer_ux() {
         .document_error
         .as_deref()
         .unwrap_or("")
-        .contains("erro ao excluir"));
+        .contains("O servidor falhou (500)"));
 
     app.begin_document_upload();
     assert!(app.document_upload_name.is_none());

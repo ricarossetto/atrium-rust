@@ -81,8 +81,6 @@ fn rotas_e_chaves_correspondem_ao_senda() {
     assert_eq!(parse_screen_key("calculos"), Some(Screen::Calculos));
     assert_eq!(parse_screen_key("integracoes"), Some(Screen::Integracoes));
     assert_eq!(parse_screen_key("desconhecida"), None);
-    assert_eq!(Screen::Publicacoes.path(), "/trabalho/publicacoes");
-    assert_eq!(Screen::Dashboard.path(), "/visao-geral");
     assert_eq!(
         parse_publication_filter("in-review"),
         Some(PublicationFilter::InReview)
@@ -118,7 +116,7 @@ fn filtros_busca_e_mudanca_de_modo_funcionam() {
     assert_eq!(app.filtered_processes().len(), 1);
 
     app.process_query = "sem-resultado-xyz".to_string();
-    assert!(render_app(&app).contains("Nenhum processo neste filtro"));
+    assert!(render_app(&app).contains("Nenhum processo encontrado."));
 
     let mut app = App::default();
     app.navigate(Screen::Tarefas);
@@ -136,7 +134,7 @@ fn busca_de_processos_respeita_segredo_de_justica() {
     app.process_query = "Nome Protegido".to_string();
     assert!(app.filtered_processes().is_empty());
     let html = render_app(&app);
-    assert!(html.contains("Nenhum processo neste filtro"));
+    assert!(html.contains("Nenhum processo encontrado."));
     assert!(!html.contains("2005555-55.2026.8.21.8000"));
 
     app.process_query = "nome".to_string();
@@ -230,7 +228,7 @@ fn erro_e_409_ficam_visiveis_e_duram_entre_telas() {
     app.report_conflict("revisão 7 recebida, servidor em 8");
     app.navigate(Screen::Integracoes);
     let html = render_app(&app);
-    assert!(html.contains("Conflito de atualização"));
+    assert!(html.contains("Outra pessoa salvou antes de você."));
     assert!(html.contains("revisão 7 recebida, servidor em 8"));
     assert!(html.contains("role=\"alert\""));
     assert!(matches!(app.load, LoadState::Conflict(_)));
@@ -244,7 +242,7 @@ fn erro_e_409_ficam_visiveis_e_duram_entre_telas() {
     let mut app = App::default();
     app.api_unauthenticated("sessão ausente em /api/auth/status");
     let html = render_app(&app);
-    assert!(html.contains("Sessão não autenticada"));
+    assert!(html.contains("Entre na sua conta para acessar os dados"));
     assert!(html.contains("Modo demonstração"));
 }
 
@@ -255,7 +253,10 @@ fn falha_5xx_fica_duravel_e_nao_vira_sucesso() {
     app.apply_api_error(&ApiError::Server(500, "falha interna".to_string()));
     let html = render_app(&app);
     assert!(html.contains("500"));
-    assert!(html.contains("falha interna"));
+    assert!(
+        !html.contains("falha interna"),
+        "detalhe interno do servidor fica fora da tela"
+    );
     assert!(html.contains("role=\"alert\""));
     assert!(html.contains("Modo demonstração"));
     assert!(matches!(app.load, LoadState::Error(_)));
@@ -268,16 +269,16 @@ fn calculo_preserva_entrada_invalida_e_exibe_resultado() {
     app.calc_form.principal = "valor inválido".to_string();
     app.submit_current_calc_form();
     let html = render_app(&app);
-    assert!(html.contains("Verifique o formulário"));
+    assert!(html.contains("role=\"alert\""));
     assert!(html.contains("value=\"valor inválido\""));
-    assert!(!html.contains("Total simulado"));
+    assert!(!html.contains("class=\"total-row\""));
 
     app.submit_calculation("10.000,00", "12", "1,00", "2,00", "10,00");
     let html = render_app(&app);
-    assert!(html.contains("Memória de cálculo (resumo)"));
+    assert!(html.contains("Memória de cálculo"));
     assert!(html.contains("Valor principal"));
     assert!(html.contains("R$ 10.000,00"));
-    assert!(html.contains("Total simulado"));
+    assert!(html.contains("class=\"total-row\""));
     let result = app
         .calc_result
         .as_ref()
@@ -303,8 +304,9 @@ fn sondagem_api_percorre_estados_sem_fingir_dados_do_servidor() {
 
     app.api_fallback_demo("fetch recusado em /api/health");
     let html = render_app(&app);
-    assert!(html.contains("fetch recusado em /api/health"));
+    assert!(!html.contains("/api/health"));
     assert!(html.contains("Modo demonstração"));
+    assert!(html.contains("Sem conexão"));
     assert_eq!(app.source, atrium_ui::state::DataSource::Demo);
 
     let mut app = App::default();
@@ -326,10 +328,10 @@ fn sondagem_api_percorre_estados_sem_fingir_dados_do_servidor() {
     assert_eq!(summary.schema_version, Some(12));
     app.api_state_loaded(summary);
     let html = render_app(&app);
-    assert!(html.contains("Conectado e autenticado"));
-    assert!(html.contains("revisão 12"));
-    assert!(html.contains("2 processo(s)"));
-    assert!(html.contains("Demonstração sintética"));
+    assert!(html.contains("Conectado"));
+    assert!(!html.contains("revisão 12"));
+    assert!(!html.contains("processo(s)"));
+    assert!(html.contains("Modo demonstração"));
 
     app.apply_api_error(&ApiError::Forbidden { detail: None });
     assert!(matches!(app.load, LoadState::Error(_)));
@@ -356,9 +358,10 @@ fn api_exibe_state_status_e_store_status_honestos() {
     );
     app.api_state_loaded(new_install);
     let html = render_app(&app);
-    assert!(html.contains("stateStatus=NEW_INSTALL (instalação nova"));
-    assert!(html.contains("storeStatus=READY"));
-    assert!(html.contains("Conectado e autenticado"));
+    assert!(html.contains("Conectado, instalação nova"));
+    assert!(!html.contains("NEW_INSTALL"));
+    assert!(!html.contains("storeStatus"));
+    assert!(!html.contains("role=\"alert\""));
 
     let recovery = parse_state_summary(
         r#"{"stateStatus":"RECOVERY_REQUIRED","state":null,"recoveryDetails":{"message":"backup íntegro disponível"},"message":"Problema ao abrir os dados"}"#,
@@ -373,9 +376,9 @@ fn api_exibe_state_status_e_store_status_honestos() {
     );
     app.api_state_loaded(recovery);
     let html = render_app(&app);
-    assert!(html.contains("stateStatus=RECOVERY_REQUIRED"));
+    assert!(!html.contains("RECOVERY_REQUIRED"));
     assert!(html.contains("Problema ao abrir os dados"));
-    assert!(html.contains("storeIntegrity=degraded"));
+    assert!(!html.contains("storeIntegrity"));
     assert!(html.contains("role=\"alert\""));
 
     let future = parse_state_summary(
@@ -422,11 +425,19 @@ fn instalacao_nova_no_health_e_sucesso_sem_banner_de_erro() {
     assert_eq!(app.load, LoadState::ApiReady);
     assert!(app.api.connected());
     let html = render_app(&app);
-    assert!(html.contains("Conectado e autenticado"));
-    assert!(html.contains("stateStatus=NEW_INSTALL (instalação nova"));
-    assert!(html.contains("storeStatus=NEW_INSTALL"));
-    assert!(html.contains("storeIntegrity=ok"));
-    assert!(html.contains("ok=true (instalação nova)"));
+    assert!(html.contains("Conectado, instalação nova"));
+    for internal in [
+        "NEW_INSTALL",
+        "stateStatus",
+        "storeStatus",
+        "storeIntegrity",
+        "ok=true",
+    ] {
+        assert!(
+            !html.contains(internal),
+            "detalhe interno na tela: {internal}"
+        );
+    }
     assert!(!html.contains("Não foi possível carregar os dados do escritório"));
     assert!(!html.contains("saúde degradada"));
     assert!(!html.contains("role=\"alert\""));
@@ -472,10 +483,10 @@ fn tema_densidade_e_dados_sinteticos_identificados() {
     app.toggle_theme();
     let html = render_app(&app);
     assert!(html.contains("data-theme=\"dark\""));
-    assert!(html.contains("brand-density-chip"));
+    assert!(!html.contains("brand-density-chip"));
     assert!(html.contains("Advogada Teste"));
     assert!(html.contains("OAB/RS 000000"));
-    assert!(html.contains("teste@example.test"));
+    assert!(!html.contains("teste@example.test"));
     assert!(html.contains("Dados sintéticos para avaliação local"));
     assert!(!html.contains("🔥"));
 }

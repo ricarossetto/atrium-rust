@@ -520,7 +520,7 @@ async function main() {
         timeout: 15000,
       });
 
-      // Verifica QR Code SVG pure-Rust inline (CSP estrita) e botão de 1 clique "Continuar sem 2FA".
+      // Verifica QR Code SVG pure-Rust inline (CSP estrita) e botão de 1 clique "Continuar sem verificação em duas etapas".
       await page.waitForSelector("#setup-qr-svg-wrap svg.qr-svg", { timeout: 10000 });
       const qrSvgInfo = await page.evaluate(() => {
         const svg = document.querySelector("#setup-qr-svg-wrap svg.qr-svg");
@@ -538,8 +538,8 @@ async function main() {
       assert(!qrSvgInfo.hasScript, "QR SVG não pode conter script ou javascript:.");
       assert((await page.locator("#auth-skip-mfa").count()) === 0, "Checkbox redundante #auth-skip-mfa ainda presente.");
       assert(
-        ((await page.locator("#setup-skip-mfa").textContent()) || "").includes("Continuar sem 2FA"),
-        "Botão de 1 clique 'Continuar sem 2FA' ausente no setup 2FA.",
+        ((await page.locator("#setup-skip-mfa").textContent()) || "").includes("Continuar sem verificação em duas etapas"),
+        "Botão de 1 clique 'Continuar sem verificação em duas etapas' ausente no setup 2FA.",
       );
 
       // Exporta o QR SVG real gerado por qrcodegen para PNG real via data URL (respeitando img-src 'self' data:)
@@ -567,7 +567,7 @@ async function main() {
       fs.writeFileSync(setupQrPngPath, Buffer.from(setupQrPngBase64, "base64"));
 
       // Abre o <details> manual para ler o segredo RFC 6238 e validar o fallback.
-      await page.click(".setup-manual-details summary");
+      await page.click("#setup-manual-details > summary");
       await page.waitForSelector("#setup-manual-secret", { state: "visible", timeout: 10000 });
       const manualSecret = (await page.locator("#setup-manual-secret").textContent())?.trim() || "";
       assert(manualSecret.length >= 16, "Segredo TOTP manual ausente ou curto no setup.");
@@ -634,6 +634,8 @@ async function main() {
       await page.waitForSelector("#cnis-import-result", { timeout: 10000 });
 
       await page.selectOption("#calc-run-kind", "previdenciario");
+      await page.click("#calc-advanced > summary");
+      await page.waitForSelector("#calc-run-payload", { state: "visible", timeout: 10000 });
 
       // Masculino: alfa 0.31 sem +5 anos.
       const payloadMasc = {
@@ -843,9 +845,7 @@ async function main() {
       await page.setInputFiles("#credential-qr-file", globalThis.__e2eSetupQrPngPath);
       await page.waitForFunction(
         () =>
-          (document.querySelector("#credential-qr-status")?.textContent || "").includes(
-            "URI otpauth:// carregada em memória",
-          ),
+          (document.querySelector("#credential-qr-status")?.textContent || "").includes("QR Code lido."),
         { timeout: 15000 },
       );
       const leaksAfterWasmQr = await checkNoSecretInDomAndStorage(page, sensitiveStrings);
@@ -858,9 +858,7 @@ async function main() {
       await page.click('button[data-action="credential-submit"]');
       await page.waitForSelector("#credential-label-error", { timeout: 10000 });
       const qrPreserved = await page.evaluate(() =>
-        (document.querySelector("#credential-qr-status")?.textContent || "").includes(
-          "URI otpauth:// carregada em memória",
-        ),
+        (document.querySelector("#credential-qr-status")?.textContent || "").includes("QR Code lido."),
       );
       assert(qrPreserved, "I-3: QR carregado em memória foi descartado após erro em #credential-label.");
 
@@ -868,9 +866,7 @@ async function main() {
       await page.click("#credential-qr-clear-btn");
       await page.waitForFunction(
         () =>
-          (document.querySelector("#credential-qr-status")?.textContent || "").includes(
-            "Nenhuma imagem QR lida.",
-          ),
+          document.querySelector("#credential-qr-status")?.textContent?.trim() === "",
         { timeout: 10000 },
       );
 
@@ -912,7 +908,7 @@ async function main() {
         () => {
           const text = document.querySelector("#credential-pfx-status")?.textContent || "";
           return (
-            text.includes("Certificado A1 carregado em memória") &&
+            text.includes(".pfx") &&
             (text.includes("KiB") || text.includes(" B")) &&
             Boolean(document.querySelector("#credential-pfx-clear"))
           );
@@ -932,6 +928,7 @@ async function main() {
       await page.fill("#step-up-password", adminPassword);
       const vaultRecovery = globalThis.__e2eAdminRecoveryCodes?.shift();
       if (vaultRecovery) {
+        await page.click("#step-up-recovery-details > summary");
         await page.fill("#step-up-recovery", vaultRecovery);
       } else {
         const freshCode = await computeFreshTotp(globalThis.__e2eAdminTotpSecret);
@@ -1147,6 +1144,7 @@ async function main() {
       await page.fill("#step-up-password", adminPassword);
       const bkpRecovery = globalThis.__e2eAdminRecoveryCodes?.shift();
       if (bkpRecovery) {
+        await page.click("#step-up-recovery-details > summary");
         await page.fill("#step-up-recovery", bkpRecovery);
       } else {
         const freshCode = await computeFreshTotp(globalThis.__e2eAdminTotpSecret);
@@ -1178,6 +1176,44 @@ async function main() {
         backupListed: true,
         backupHasExpectedExtension: backupName.endsWith(".atrium-backup"),
       };
+    });
+
+    // 5b. Gerar novos códigos: a confirmação de identidade abre sem erro e a ação continua sozinha.
+    await step("identity_confirmation_resumes_action", async () => {
+      await page.click("#nav-acesso");
+      await page.waitForSelector("#mfa-rotate-codes:not([disabled])", { timeout: 10000 });
+      await page.click("#mfa-rotate-codes");
+      await page.waitForSelector("#step-up-modal", { state: "visible", timeout: 10000 });
+      assert(
+        (await page.locator("#step-up-scope").inputValue()) === "account:mfa",
+        "Confirmação deveria abrir em account:mfa.",
+      );
+      assert(
+        (await page.locator("#step-up-modal [role=alert]").count()) === 0,
+        "A confirmação de identidade não pode abrir com erro.",
+      );
+      await page.fill("#step-up-password", adminPassword);
+      await page.click("#step-up-recovery-details > summary");
+      await page.fill("#step-up-recovery", globalThis.__e2eAdminRecoveryCodes.shift());
+      const [stepUpResp, rotateResp] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/auth/step-up"),
+        waitForResponseMatching(page, "POST", "/api/auth/mfa/rotate"),
+        page.click("#step-up-submit"),
+      ]);
+      assert(stepUpResp.ok(), `POST /api/auth/step-up (account:mfa) retornou HTTP ${stepUpResp.status()}`);
+      assert(rotateResp.ok(), `POST /api/auth/mfa/rotate retornou HTTP ${rotateResp.status()}`);
+      const newCodes = (await rotateResp.json())?.recoveryCodes || [];
+      assert(newCodes.length > 0, "Novos códigos de recuperação ausentes na resposta.");
+      await page.waitForSelector(".recovery-codes", { timeout: 10000 });
+      await page.click('[data-action="dismiss-recovery"]');
+      await page.waitForSelector(".recovery-codes", { state: "detached", timeout: 10000 });
+      sensitiveStrings.push(...newCodes.map(String));
+      globalThis.__e2eAdminRecoveryCodes = newCodes.map(String);
+      await page.click("#nav-backups");
+      await page.waitForFunction(() => window.location.search === "?screen=acesso&tab=backups", null, {
+        timeout: 10000,
+      });
+      return { openedWithoutError: true, resumedAfterConfirmation: true };
     });
 
     // 6. Deep-link SPA (pushState / popstate)
@@ -1212,9 +1248,28 @@ async function main() {
         { timeout: 10000 },
       );
 
+      // Aba, filtro e modo voltam iguais ao recarregar; o texto da busca nunca vai para a URL.
+      await page.click("#nav-publicacoes");
+      await page.fill("#publication-query", "Busca Sigilosa E2E");
+      await page.click("#pub-filter-unread");
+      await page.waitForFunction(
+        () => window.location.search === "?screen=publicacoes&filter=unread",
+        { timeout: 10000 },
+      );
+      await page.reload({ waitUntil: "networkidle" });
+      await page.waitForFunction(
+        () =>
+          window.location.search === "?screen=publicacoes&filter=unread" &&
+          document
+            .querySelector("#pub-filter-unread")
+            ?.getAttribute("aria-pressed") === "true",
+        { timeout: 15000 },
+      );
+
       return {
         backToCalculos: true,
         backToBackups: true,
+        filterSurvivesReload: true,
       };
     });
 
