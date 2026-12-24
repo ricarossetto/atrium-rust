@@ -144,9 +144,11 @@ Deixe o `.zip` e o `SHA256SUMS.txt` na mesma pasta. O instalador usa a lista par
 
 | Sistema | Aplicativo | Dados e chave |
 |---|---|---|
-| Windows | `%LOCALAPPDATA%\ATRIUM\app` | `%LOCALAPPDATA%\ATRIUM\data` |
-| macOS | `~/Library/Application Support/ATRIUM/app` | `~/Library/Application Support/ATRIUM/data` |
-| Linux | `~/.local/share/atrium/app` | `~/.local/share/atrium/data` |
+| Windows | `%LOCALAPPDATA%\atrium-rust\app` | `%LOCALAPPDATA%\atrium-rust\data` |
+| macOS | `~/Library/Application Support/atrium-rust/app` | `~/Library/Application Support/atrium-rust/data` |
+| Linux | `~/.local/share/atrium-rust/app` | `~/.local/share/atrium-rust/data` |
+
+O instalador usa identidade própria (`ATRIUM Senda` / `br.adv.atrium.rust`) e não altera nem remove atalhos, registro ou arquivos do ATRIUM antigo em `%LOCALAPPDATA%\ATRIUM` (ou equivalentes em macOS/Linux). Quem já instalou a beta.1 ou a beta.2 tem a instalação e o cofre migrados automaticamente para a pasta própria na primeira atualização pelo instalador.
 
 As opções `--install-dir`, `--data-dir`, `--no-shortcuts` e `--no-service` mudam o padrão. Use `install --help` para ver todas.
 
@@ -155,33 +157,33 @@ As opções `--install-dir`, `--data-dir`, `--no-shortcuts` e `--no-service` mud
 **Linux**
 
 ```bash
-~/.local/bin/atrium serve
+~/.local/share/atrium-rust/bin/atrium serve
 ```
 
-O instalador cria um atalho no menu e um serviço de usuário, mas não ativa o serviço. Para iniciar junto com a sessão:
+O instalador cria um atalho no menu (`atrium-senda.desktop`) e um serviço de usuário (`atrium-senda.service`), mas não ativa o serviço. Para iniciar junto com a sessão:
 
 ```bash
 systemctl --user daemon-reload
-systemctl --user enable --now atrium.service
+systemctl --user enable --now atrium-senda.service
 ```
 
 **macOS**
 
-Execute `~/.local/bin/atrium serve` ou abra `~/Applications/ATRIUM.app`. O arquivo `~/Library/LaunchAgents/br.adv.atrium.rust.plist` inicia o servidor no próximo login. Use `--no-service` na instalação se não quiser isso.
+Execute `~/Library/Application Support/atrium-rust/bin/atrium serve` ou abra `~/Applications/ATRIUM Senda.app`. O arquivo `~/Library/LaunchAgents/br.adv.atrium.rust.plist` inicia o servidor no próximo login. Use `--no-service` na instalação se não quiser isso.
 
 **Windows (PowerShell)**
 
 ```powershell
-& "$env:LOCALAPPDATA\ATRIUM\app\atrium-start.cmd" serve
+& "$env:LOCALAPPDATA\atrium-rust\app\atrium-start.cmd" serve
 ```
 
 O instalador grava dois scripts opcionais na pasta do aplicativo e não os executa:
 
 ```powershell
 # Atalho no Menu Iniciar e registro em Aplicativos
-powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\ATRIUM\app\register-windows-integration.ps1"
+powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\atrium-rust\app\register-windows-integration.ps1"
 # Início automático com o Windows
-powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\ATRIUM\app\register-windows-autostart.ps1"
+powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\atrium-rust\app\register-windows-autostart.ps1"
 ```
 
 ## 4. Primeiro acesso
@@ -201,22 +203,22 @@ Há dois níveis. Antes de atualizar, faça a cópia completa.
 ```bash
 # Linux, com o servidor parado
 umask 077
-tar -C ~/.local/share/atrium -czf ~/atrium-dados-$(date +%F).tar.gz data
+tar -C ~/.local/share/atrium-rust -czf ~/atrium-dados-$(date +%F).tar.gz data
 ```
 
 **Backup do estado.** Gera um arquivo cifrado `.atrium-backup` em `data/backups`. Contém processos, tarefas, publicações, agenda, contatos e os demais registros. **Não inclui** arquivos de documentos nem credenciais judiciais.
 
 ```bash
-~/.local/bin/atrium backup create
-~/.local/bin/atrium backup list
+~/.local/share/atrium-rust/bin/atrium backup create
+~/.local/share/atrium-rust/bin/atrium backup list
 ```
 
-No Windows, troque `~/.local/bin/atrium` por `& "$env:LOCALAPPDATA\ATRIUM\app\atrium-start.cmd"`. O backup do estado também pode ser criado e restaurado pela tela de administração.
+No Windows, troque `~/.local/share/atrium-rust/bin/atrium` por `& "$env:LOCALAPPDATA\atrium-rust\app\atrium-start.cmd"`. O backup do estado também pode ser criado e restaurado pela tela Acesso, na aba Backups.
 
 Para restaurar um arquivo da pasta de backups, com o servidor parado:
 
 ```bash
-~/.local/bin/atrium backup restore --file <nome-do-arquivo>.atrium-backup
+~/.local/share/atrium-rust/bin/atrium backup restore --file <nome-do-arquivo>.atrium-backup
 ```
 
 O ATRIUM grava uma cópia de segurança do estado atual antes de restaurar. O arquivo só abre com a mesma chave que o criou.
@@ -231,8 +233,8 @@ Durante a fase beta, cada versão tem o próprio endereço de manifesto. Copie o
 
 ```bash
 FEED=https://github.com/ricarossetto/atrium-rust/releases/download/v<VERSÃO>/manifest.signed.json
-~/.local/bin/atrium update check --feed-url "$FEED"
-~/.local/bin/atrium update apply --feed-url "$FEED"
+~/.local/share/atrium-rust/bin/atrium update check --feed-url "$FEED"
+~/.local/share/atrium-rust/bin/atrium update apply --feed-url "$FEED"
 ```
 
 Reinicie o servidor para usar a versão nova. O atualizador recusa versões iguais ou anteriores à instalada e manifestos de outro canal.
@@ -241,18 +243,18 @@ O instalador faz o mesmo com `check-update` e `update`. **Quem está na `0.1.0-b
 
 ### Automática
 
-O servidor pode verificar e aplicar atualizações em segundo plano, a cada seis horas por padrão. O instalador já grava `ATRIUM_INSTALL_DIR` no `atrium.env` e nos lançadores/serviços do sistema, então a tela de administração mostra automaticamente a versão, o canal, a frequência e os botões de verificar, atualizar e reverter. Uma atualização aplicada só entra em uso depois de reiniciar.
+O servidor pode verificar e aplicar atualizações em segundo plano, a cada seis horas por padrão. O instalador grava `ATRIUM_INSTALL_DIR` no `atrium.env` e nos lançadores/serviços do sistema, e uma instalação feita pelos comandos oficiais da release já fica com um manifesto assinado configurado, inclusive quando instalada com `--bundle` sem `--feed-url` (na beta, o manifesto da tag instalada; no canal estável, `releases/latest/download/manifest.signed.json`). A tela **Integrações e fontes**, no cartão **Atualizações do aplicativo**, mostra a versão, o canal, a frequência e os botões de verificar, atualizar e reverter. Uma atualização aplicada só entra em uso depois de reiniciar. A assinatura Ed25519 do manifesto continua obrigatória.
 
 **Limite da fase beta:** o endereço gravado na instalação aponta para uma versão específica por tag. A verificação automática só encontra uma versão nova se `ATRIUM_UPDATE_FEED_URL`, no `atrium.env`, apontar para um manifesto que seja atualizado (no canal estável, o endereço fixo é `/releases/latest/download/manifest.signed.json`). Enquanto não houver um endereço fixo para o canal beta, use a linha de comando.
 
-Para desativar, desmarque a opção na tela de administração ou instale com `--auto-update off`.
+Para desativar, desmarque a opção na tela **Integrações e fontes** (cartão **Atualizações do aplicativo**) ou instale com `--auto-update off`.
 
 ## 7. Rollback
 
 A versão anterior permanece instalada. Para voltar a ela:
 
 ```bash
-~/.local/bin/atrium update rollback --reason "motivo opcional"
+~/.local/share/atrium-rust/bin/atrium update rollback --reason "motivo opcional"
 ```
 
 Reinicie o servidor. O rollback troca o aplicativo, não os dados. Se a versão nova já tiver gravado dados que a anterior não reconhece, pare o servidor e restaure a cópia completa feita antes da atualização.
@@ -267,7 +269,9 @@ Pare o servidor e execute o instalador:
 
 Os dados são preservados. A opção `--purge-data` apaga também o cofre e a chave, **sem possibilidade de recuperação**.
 
-No Linux, se você ativou o serviço, execute antes `systemctl --user disable --now atrium.service`.
+No Linux, se você ativou o serviço, execute antes `systemctl --user disable --now atrium-senda.service`.
+
+A desinstalação remove apenas arquivos, atalhos e chaves de registro pertencentes à instalação em `atrium-rust`; o ATRIUM antigo em `%LOCALAPPDATA%\ATRIUM` (ou equivalentes) é preservado.
 
 ## 9. Problemas comuns
 
@@ -277,7 +281,8 @@ No Linux, se você ativou o serviço, execute antes `systemctl --user disable --
 | `[ATRIUM_INSTANCE_LOCKED]` | Já existe um ATRIUM usando esses dados. Feche-o antes de continuar. |
 | `[ATRIUM_PORT_IN_USE]` | Outra aplicação usa a porta 4173. Inicie com `atrium serve --port 4180`. |
 | `ATRIUM_ENCRYPTION_KEY ausente` | Inicie pelo comando `atrium` instalado, que lê o `atrium.env`. |
-| A tela informa que as atualizações não estão configuradas | Inicie pelo comando `atrium` instalado ou confira `ATRIUM_INSTALL_DIR` no `atrium.env`. |
-| `canal do manifesto ... diverge` | Selecione o canal `beta` na tela de administração ou reinstale com `--channel beta`. |
+| A tela informa que a instalação não tem um endereço de atualizações | Reinstale pelo instalador oficial da release; o instalador configura o feed assinado. |
+| `nenhuma instalação do ATRIUM encontrada` | Execute o instalador antes de usar `status`/`update` ou informe `--install-dir`. |
+| `canal do manifesto ... diverge` | Selecione o canal `beta` em **Integrações e fontes** (cartão **Atualizações do aplicativo**) ou reinstale com `--channel beta`. |
 
 Para um diagnóstico geral, execute `atrium doctor`. Ao pedir ajuda, não envie o `atrium.env`, backups ou dados reais.

@@ -8,11 +8,12 @@ use std::process::ExitCode;
 
 use atrium_installer::{
     apply_update, build_install_plan, check_for_update, default_binary_health_probe,
-    generate_release_keypair, install, load_install_state, pack_release_bundle_with_files,
-    resolve_local_bundle_sha256, rollback_to_previous, sign_manifest, uninstall,
-    verify_signed_manifest, with_embedded_release_keys, InstallConfig, InstallSource,
-    InstallerError, ReleaseManifest, Result, SignedReleaseManifest, TargetPlatform,
-    TrustedPublicKey, UpdateCheckResult, UpdaterConfig, DEFAULT_CHECK_INTERVAL_MINUTES,
+    generate_release_keypair, install, load_install_state, migrate_legacy_installation,
+    pack_release_bundle_with_files, resolve_default_install_dir, resolve_local_bundle_sha256,
+    rollback_to_previous, sign_manifest, uninstall, verify_signed_manifest,
+    with_embedded_release_keys, InstallConfig, InstallSource, InstallerError, ReleaseManifest,
+    Result, SignedReleaseManifest, TargetPlatform, TrustedPublicKey, UpdateCheckResult,
+    UpdaterConfig, DEFAULT_CHECK_INTERVAL_MINUTES, INSTALL_STATE_FILE,
 };
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -264,17 +265,6 @@ fn run(cli: Cli) -> Result<()> {
 
 fn cmd_install(args: InstallArgs) -> Result<()> {
     let platform = TargetPlatform::current()?;
-    let mut paths = platform.default_paths()?;
-    if let Some(dir) = args.install_dir {
-        paths.install_dir = dir;
-    }
-    if let Some(dir) = args.data_dir {
-        paths.data_dir = dir;
-    }
-    if let Some(dir) = args.bin_dir {
-        paths.bin_dir = dir;
-    }
-
     let trusted_public_keys = parse_trusted_keys(&args.trusted_keys)?;
 
     let source = match (args.bundle, args.feed_url.clone()) {
@@ -297,6 +287,47 @@ fn cmd_install(args: InstallArgs) -> Result<()> {
         }
     };
 
+    // Valida o pacote local antes de qualquer migração de diretórios.
+    if let InstallSource::LocalBundle {
+        zip_path,
+        expected_sha256,
+        allow_unverified,
+        ..
+    } = &source
+    {
+        let resolved =
+            resolve_local_bundle_sha256(zip_path, expected_sha256.as_deref(), *allow_unverified)?;
+        if *allow_unverified && resolved.is_none() {
+            eprintln!(
+                "AVISO: instalando pacote local sem verificação de SHA-256 \
+                 (--allow-unverified-bundle)."
+            );
+        }
+    }
+
+    let mut paths = platform.default_paths()?;
+    // Instalações beta.1/beta.2 no layout antigo são migradas para a raiz
+    // própria somente quando o usuário não escolheu diretórios explícitos.
+    if args.install_dir.is_none()
+        && args.data_dir.is_none()
+        && !paths.install_dir.join(INSTALL_STATE_FILE).is_file()
+    {
+        if let Ok(legacy) = platform.legacy_paths() {
+            if legacy.install_dir.join(INSTALL_STATE_FILE).is_file() {
+                migrate_legacy_installation(platform, &legacy, &paths)?;
+            }
+        }
+    }
+    if let Some(dir) = args.install_dir {
+        paths.install_dir = dir;
+    }
+    if let Some(dir) = args.data_dir {
+        paths.data_dir = dir;
+    }
+    if let Some(dir) = args.bin_dir {
+        paths.bin_dir = dir;
+    }
+
     let config = InstallConfig {
         platform,
         source,
@@ -309,21 +340,6 @@ fn cmd_install(args: InstallArgs) -> Result<()> {
         create_shortcuts: !args.no_shortcuts,
         install_service: !args.no_service,
     };
-
-    if let InstallSource::LocalBundle {
-        zip_path,
-        expected_sha256,
-        allow_unverified: true,
-        ..
-    } = &config.source
-    {
-        if resolve_local_bundle_sha256(zip_path, expected_sha256.as_deref(), true)?.is_none() {
-            eprintln!(
-                "AVISO: instalando pacote local sem verificação de SHA-256 \
-                 (--allow-unverified-bundle)."
-            );
-        }
-    }
 
     let plan = build_install_plan(&config);
     if !args.yes && !args.json {
@@ -668,7 +684,7 @@ fn resolve_install_dir(explicit: Option<PathBuf>) -> Result<PathBuf> {
         return Ok(dir);
     }
     let platform = TargetPlatform::current()?;
-    Ok(platform.default_paths()?.install_dir)
+    resolve_default_install_dir(platform)
 }
 
 fn build_updater_config(

@@ -552,8 +552,12 @@ fn os_integration_renders_deterministically_for_all_six_platforms() {
         match platform {
             TargetPlatform::LinuxX64 | TargetPlatform::LinuxArm64 => {
                 assert!(rendered_names.iter().any(|p| p.ends_with("/atrium")));
-                assert!(rendered_names.iter().any(|p| p.ends_with("atrium.desktop")));
-                assert!(rendered_names.iter().any(|p| p.ends_with("atrium.service")));
+                assert!(rendered_names
+                    .iter()
+                    .any(|p| p.ends_with("atrium-senda.desktop")));
+                assert!(rendered_names
+                    .iter()
+                    .any(|p| p.ends_with("atrium-senda.service")));
                 assert!(all_content.contains("[Desktop Entry]"));
                 assert!(all_content.contains("Restart=on-failure"));
                 assert!(all_content.contains("127.0.0.1"));
@@ -921,7 +925,9 @@ fn b4_and_i7_os_integration_escapes_metacharacters_and_rejects_control_chars() {
                     .iter()
                     .find(|f| f.kind == IntegrationKind::DesktopShortcut)
                     .unwrap();
-                assert!(ps.content.contains("\\\"dq\\\""));
+                assert!(ps.content.contains("\"dq\""));
+                assert!(ps.content.contains("''q''"));
+                assert!(!ps.content.contains("\\\"dq\\\""));
             }
         }
     }

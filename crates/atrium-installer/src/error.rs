@@ -54,6 +54,12 @@ pub enum InstallerError {
     #[error("estado de instalação inválido: {0}")]
     InvalidState(String),
 
+    /// Nenhuma instalação do ATRIUM encontrada no diretório informado.
+    #[error(
+        "Nenhuma instalação do ATRIUM encontrada em {0}. Instale o ATRIUM antes de continuar."
+    )]
+    NotInstalled(PathBuf),
+
     /// Falha na sonda de saúde (health-probe) da nova versão antes da promoção.
     #[error("sonda de saúde da versão {version} falhou: {reason}")]
     HealthProbeFailed { version: String, reason: String },

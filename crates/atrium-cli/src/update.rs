@@ -5,8 +5,9 @@ use std::process::ExitCode;
 
 use atrium_installer::{
     apply_update, check_for_update, clamp_check_interval_minutes, default_binary_health_probe,
-    load_install_state, rollback_to_previous, with_embedded_release_keys, InstallerError,
-    TargetPlatform, TrustedPublicKey, UpdateCheckResult, UpdaterConfig,
+    load_install_state, resolve_default_install_dir, rollback_to_previous,
+    with_embedded_release_keys, InstallerError, TargetPlatform, TrustedPublicKey,
+    UpdateCheckResult, UpdaterConfig,
 };
 use atrium_server::update_env_config_from_env;
 use clap::{Args, Subcommand};
@@ -116,7 +117,7 @@ fn resolve_install_dir(explicit: Option<PathBuf>) -> Result<PathBuf, InstallerEr
         }
     }
     let platform = TargetPlatform::current()?;
-    Ok(platform.default_paths()?.install_dir)
+    resolve_default_install_dir(platform)
 }
 
 fn env_update_config() -> Result<(Option<String>, Vec<TrustedPublicKey>, bool), InstallerError> {

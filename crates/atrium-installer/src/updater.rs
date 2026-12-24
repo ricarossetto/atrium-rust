@@ -35,6 +35,30 @@ pub const MAX_CHECK_INTERVAL_MINUTES: u64 = 10_080;
 /// Intervalo padrão de verificação automática (6 horas = 360 minutos).
 pub const DEFAULT_CHECK_INTERVAL_MINUTES: u64 = 360;
 
+/// Feed fixo do canal estável (aponta para o último release estável publicado).
+pub const DEFAULT_STABLE_UPDATE_FEED_URL: &str =
+    "https://github.com/ricarossetto/atrium-rust/releases/latest/download/manifest.signed.json";
+
+/// Feed oficial da versão/canal instalado. No canal beta (pré-release), o
+/// manifesto fica preso à tag da versão; no estável, usa o endereço fixo
+/// `releases/latest`. A verificação continua exigindo assinatura Ed25519 válida.
+pub fn default_update_feed_url(channel: &str, version: &str) -> Option<String> {
+    match channel {
+        "stable" => Some(DEFAULT_STABLE_UPDATE_FEED_URL.to_string()),
+        "beta" => {
+            let parsed = Version::parse(version).ok()?;
+            if parsed.pre.is_empty() {
+                Some(DEFAULT_STABLE_UPDATE_FEED_URL.to_string())
+            } else {
+                Some(format!(
+                    "https://github.com/ricarossetto/atrium-rust/releases/download/v{version}/manifest.signed.json"
+                ))
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Timeout de conexão HTTP/HTTPS (10 segundos).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 

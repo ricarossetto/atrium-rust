@@ -13,11 +13,13 @@ use crate::fs_safe::{
     validate_safe_rel_path, write_file_atomic,
 };
 use crate::manifest::{validate_sha256_hex, TrustedPublicKey, EMBEDDED_RELEASE_PUBLIC_KEYS};
-use crate::os_integration::{apply_os_integration, IntegrationSpec};
+use crate::os_integration::{
+    apply_os_integration_with_owned, existing_file_belongs_to_install, IntegrationSpec,
+};
 use crate::platform::{PlatformPaths, TargetPlatform};
 use crate::updater::{
-    clamp_check_interval_minutes, download_artifact_bytes, fetch_and_verify_manifest,
-    DEFAULT_CHECK_INTERVAL_MINUTES,
+    clamp_check_interval_minutes, default_update_feed_url, download_artifact_bytes,
+    fetch_and_verify_manifest, DEFAULT_CHECK_INTERVAL_MINUTES,
 };
 
 /// Versão atual do schema do arquivo `install-state.json`.
@@ -72,6 +74,8 @@ pub struct InstallConfig {
     /// Habilita verificação automática de atualizações no estado persistido.
     pub auto_update_enabled: bool,
     /// URL do feed de atualizações salva no estado (para o auto-updater futuro).
+    /// Quando ausente em instalação local (`--bundle`), o instalador usa o feed
+    /// oficial da versão/canal para manter a verificação Ed25519 ativa.
     pub update_feed_url: Option<String>,
     /// Chaves públicas Ed25519 confiáveis salvas no estado.
     pub trusted_public_keys: Vec<TrustedPublicKey>,
@@ -168,8 +172,14 @@ pub fn build_install_plan(config: &InstallConfig) -> InstallPlan {
 pub fn load_install_state(install_dir: &Path) -> Result<InstallState> {
     let state_path = install_dir.join(INSTALL_STATE_FILE);
     reject_symlinks_in_path(&state_path)?;
-    let bytes = fs::read(&state_path).map_err(|e| InstallerError::io(&state_path, e))?;
-    let state: InstallState = serde_json::from_slice(&bytes)
+    let bytes = match fs::read(&state_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(InstallerError::NotInstalled(install_dir.to_path_buf()));
+        }
+        Err(error) => return Err(InstallerError::io(&state_path, error)),
+    };
+    let mut state: InstallState = serde_json::from_slice(&bytes)
         .map_err(|e| InstallerError::json("install-state.json", e))?;
     if state.schema_version != INSTALL_STATE_SCHEMA_VERSION {
         return Err(InstallerError::InvalidState(format!(
@@ -177,7 +187,56 @@ pub fn load_install_state(install_dir: &Path) -> Result<InstallState> {
             state.schema_version
         )));
     }
+    // Corrige timestamps inválidos deixados por versões antigas (ex.: milissegundos
+    // gravados como segundos, ano 58950) antes de expor o estado.
+    state.installed_at = sanitize_state_timestamp(&state.installed_at, None);
+    state.updated_at = sanitize_state_timestamp(&state.updated_at, Some(&state.installed_at));
     Ok(state)
+}
+
+fn sanitize_state_timestamp(value: &str, fallback: Option<&str>) -> String {
+    if is_plausible_utc_timestamp(value) {
+        return value.to_string();
+    }
+    if let Some(fallback) = fallback.filter(|candidate| is_plausible_utc_timestamp(candidate)) {
+        return fallback.to_string();
+    }
+    utc_now_iso8601()
+}
+
+fn is_plausible_utc_timestamp(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 20 {
+        return false;
+    }
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[19] != b'Z'
+    {
+        return false;
+    }
+    let digit_ranges = [(0, 4), (5, 7), (8, 10), (11, 13), (14, 16), (17, 19)];
+    if digit_ranges
+        .iter()
+        .any(|(start, end)| !bytes[*start..*end].iter().all(u8::is_ascii_digit))
+    {
+        return false;
+    }
+    let year: i32 = value[0..4].parse().unwrap_or(0);
+    let month: u32 = value[5..7].parse().unwrap_or(0);
+    let day: u32 = value[8..10].parse().unwrap_or(0);
+    let hour: u32 = value[11..13].parse().unwrap_or(99);
+    let minute: u32 = value[14..16].parse().unwrap_or(99);
+    let second: u32 = value[17..19].parse().unwrap_or(99);
+    (1970..=9999).contains(&year)
+        && (1..=12).contains(&month)
+        && (1..=31).contains(&day)
+        && hour <= 23
+        && minute <= 59
+        && second <= 59
 }
 
 /// Persiste `InstallState` e o ponteiro `current-version.txt` atomicamente.
@@ -291,7 +350,6 @@ pub fn install(config: &InstallConfig) -> Result<InstallReport> {
         InstallSource::RemoteManifest { .. } => None,
     };
 
-    // Passo 1: validar e criar diretórios com proteção anti-symlink e permissões estritas em data_dir.
     ensure_dir_no_symlink(&config.paths.install_dir, None)?;
     ensure_dir_no_symlink(&config.paths.install_dir.join("releases"), None)?;
     ensure_dir_no_symlink(&config.paths.install_dir.join("updates"), None)?;
@@ -449,7 +507,13 @@ pub fn install(config: &InstallConfig) -> Result<InstallReport> {
         create_shortcuts: config.create_shortcuts,
         install_service: config.install_service,
     };
-    let managed_files = apply_os_integration(&integration_spec)?;
+    let managed_files = apply_os_integration_with_owned(
+        &integration_spec,
+        existing_state
+            .as_ref()
+            .map(|prev| prev.managed_files.as_slice())
+            .unwrap_or(&[]),
+    )?;
 
     // Passo 3 + estado: trocar ponteiro de versão ativa atomicamente.
     let now = utc_now_iso8601();
@@ -473,7 +537,8 @@ pub fn install(config: &InstallConfig) -> Result<InstallReport> {
             InstallSource::LocalBundle { .. } => existing_state
                 .as_ref()
                 .and_then(|s| s.update_feed_url.clone()),
-        });
+        })
+        .or_else(|| default_update_feed_url(&config.channel, &version));
     let trusted_keys = if !config.trusted_public_keys.is_empty() {
         config.trusted_public_keys.clone()
     } else if let InstallSource::RemoteManifest {
@@ -547,23 +612,41 @@ pub fn install(config: &InstallConfig) -> Result<InstallReport> {
 
 /// Remove a instalação do ATRIUM. Preserva `data_dir` (cofre e banco do usuário) por padrão;
 /// só remove `data_dir` quando `purge_data == true` for informado explicitamente.
+/// Arquivos registrados como gerenciados só são apagados se pertencerem a esta instalação.
 pub fn uninstall(install_dir: &Path, purge_data: bool) -> Result<UninstallReport> {
     reject_symlinks_in_path(install_dir)?;
-    let state = load_install_state(install_dir).ok();
+    let state = load_install_state(install_dir)?;
+    if state.install_dir != install_dir {
+        return Err(InstallerError::InvalidState(format!(
+            "estado de instalação aponta para outro diretório ('{}')",
+            state.install_dir.display()
+        )));
+    }
     let mut removed_managed = Vec::new();
 
-    if let Some(ref st) = state {
-        for managed in &st.managed_files {
-            if let Ok(meta) = fs::symlink_metadata(managed) {
-                if meta.is_dir() && !meta.file_type().is_symlink() {
-                    reject_symlinks_in_path(managed)?;
-                    let _ = fs::remove_dir_all(managed);
-                } else {
-                    if let Some(parent) = managed.parent() {
-                        reject_symlinks_in_path(parent)?;
-                    }
-                    let _ = fs::remove_file(managed);
+    for managed in &state.managed_files {
+        let Ok(meta) = fs::symlink_metadata(managed) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let inside_install_dir = managed.starts_with(install_dir);
+        if !inside_install_dir && !existing_file_belongs_to_install(managed, &state.install_dir) {
+            continue;
+        }
+        if meta.is_dir() {
+            if inside_install_dir {
+                reject_symlinks_in_path(managed)?;
+                if fs::remove_dir_all(managed).is_ok() {
+                    removed_managed.push(managed.clone());
                 }
+            }
+        } else {
+            if let Some(parent) = managed.parent() {
+                reject_symlinks_in_path(parent)?;
+            }
+            if fs::remove_file(managed).is_ok() {
                 removed_managed.push(managed.clone());
             }
         }
@@ -576,16 +659,17 @@ pub fn uninstall(install_dir: &Path, purge_data: bool) -> Result<UninstallReport
         false
     };
 
-    let data_dir = state.as_ref().map(|s| s.data_dir.clone());
+    let data_dir = Some(state.data_dir.clone());
     let mut data_purged = false;
-    if purge_data {
-        if let Some(ref dir) = data_dir {
-            if dir.exists() {
-                reject_symlinks_in_path(dir)?;
-                fs::remove_dir_all(dir).map_err(|e| InstallerError::io(dir, e))?;
-                data_purged = true;
-            }
+    if purge_data && state.data_dir.exists() {
+        if state.data_dir == install_dir {
+            return Err(InstallerError::InvalidState(
+                "diretório de dados não pode ser o mesmo da instalação".to_string(),
+            ));
         }
+        reject_symlinks_in_path(&state.data_dir)?;
+        fs::remove_dir_all(&state.data_dir).map_err(|e| InstallerError::io(&state.data_dir, e))?;
+        data_purged = true;
     }
 
     Ok(UninstallReport {
@@ -595,6 +679,146 @@ pub fn uninstall(install_dir: &Path, purge_data: bool) -> Result<UninstallReport
         removed_managed_files: removed_managed,
         removed_install_dir,
     })
+}
+
+/// Migra uma instalação legada (beta.1/beta.2) do layout antigo para os
+/// caminhos próprios, preservando cofre, chave e versão ativa. Só age quando o
+/// `install-state.json` legado pertence a esta plataforma e aponta para os
+/// diretórios legados; nunca toca em arquivos vizinhos de outra instalação.
+pub fn migrate_legacy_installation(
+    platform: TargetPlatform,
+    legacy: &PlatformPaths,
+    target: &PlatformPaths,
+) -> Result<bool> {
+    let legacy_state_path = legacy.install_dir.join(INSTALL_STATE_FILE);
+    if !legacy_state_path.is_file() {
+        return Ok(false);
+    }
+    let state = load_install_state(&legacy.install_dir)?;
+    if state.platform != platform
+        || state.install_dir != legacy.install_dir
+        || state.data_dir != legacy.data_dir
+    {
+        return Ok(false);
+    }
+    if target.install_dir.exists() || target.data_dir.exists() {
+        return Ok(false);
+    }
+    if target.install_dir == target.data_dir {
+        return Err(InstallerError::Config(
+            "destino de migração inválido: instalação e dados no mesmo diretório".to_string(),
+        ));
+    }
+
+    let target_root = target
+        .install_dir
+        .parent()
+        .ok_or_else(|| InstallerError::Config("destino de migração sem diretório raiz".into()))?;
+    ensure_dir_no_symlink(target_root, None)?;
+    if let Some(data_parent) = target.data_dir.parent() {
+        ensure_dir_no_symlink(data_parent, None)?;
+    }
+
+    let moved_data = if legacy.data_dir.exists() {
+        fs::rename(&legacy.data_dir, &target.data_dir)
+            .map_err(|e| InstallerError::io(&target.data_dir, e))?;
+        true
+    } else {
+        false
+    };
+    if let Err(error) = fs::rename(&legacy.install_dir, &target.install_dir) {
+        if moved_data {
+            let _ = fs::rename(&target.data_dir, &legacy.data_dir);
+        }
+        return Err(InstallerError::io(&target.install_dir, error));
+    }
+
+    if moved_data {
+        rewrite_env_paths(
+            &target.data_dir.join(INITIAL_ENV_FILE),
+            &target.install_dir,
+            &target.data_dir,
+        )?;
+    }
+
+    // Remove apenas os artefatos de integração gerados pela instalação legada
+    // (comprovados pelo conteúdo/estado), para não deixar unit/atalho quebrado ou
+    // duplicado apontando para o diretório antigo.
+    for managed in &state.managed_files {
+        let candidate = if let Ok(relative) = managed.strip_prefix(&legacy.install_dir) {
+            target.install_dir.join(relative)
+        } else {
+            managed.clone()
+        };
+        let belongs = existing_file_belongs_to_install(&candidate, &legacy.install_dir);
+        if !belongs {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&candidate) {
+            if meta.file_type().is_file() {
+                let _ = fs::remove_file(&candidate);
+            }
+        }
+    }
+
+    Ok(true)
+}
+
+/// Reescreve apenas `ATRIUM_INSTALL_DIR`/`ATRIUM_DATA_DIR` no `atrium.env`
+/// durante a migração, preservando chaves, segredos e demais linhas.
+fn rewrite_env_paths(env_path: &Path, install_dir: &Path, data_dir: &Path) -> Result<()> {
+    reject_symlinks_in_path(env_path)?;
+    let Ok(existing) = fs::read_to_string(env_path) else {
+        return Ok(());
+    };
+    let install_value = install_dir.display().to_string();
+    let data_value = data_dir.display().to_string();
+    for (label, value) in [("install_dir", &install_value), ("data_dir", &data_value)] {
+        if value.chars().any(|c| c.is_control()) {
+            return Err(InstallerError::UnsafePath {
+                path: value.clone(),
+                reason: format!("caracteres de controle não são permitidos em {label}"),
+            });
+        }
+    }
+    let mut seen_install = false;
+    let mut seen_data = false;
+    let mut out = String::new();
+    for line in existing.lines() {
+        let replacement = if line.starts_with("ATRIUM_INSTALL_DIR=") {
+            seen_install = true;
+            Some(format!("ATRIUM_INSTALL_DIR={install_value}"))
+        } else if line.starts_with("ATRIUM_DATA_DIR=") {
+            seen_data = true;
+            Some(format!("ATRIUM_DATA_DIR={data_value}"))
+        } else {
+            None
+        };
+        out.push_str(replacement.as_deref().unwrap_or(line));
+        out.push('\n');
+    }
+    if !seen_install {
+        out.push_str(&format!("ATRIUM_INSTALL_DIR={install_value}\n"));
+    }
+    if !seen_data {
+        out.push_str(&format!("ATRIUM_DATA_DIR={data_value}\n"));
+    }
+    write_file_atomic(env_path, out.as_bytes(), Some(0o600))
+}
+
+/// Resolve o diretório padrão de instalação aceitando também uma instalação
+/// legada (beta.1/beta.2) no layout antigo quando o novo ainda não existe.
+pub fn resolve_default_install_dir(platform: TargetPlatform) -> Result<PathBuf> {
+    let new_dir = platform.default_paths()?.install_dir;
+    if new_dir.join(INSTALL_STATE_FILE).is_file() {
+        return Ok(new_dir);
+    }
+    if let Ok(legacy) = platform.legacy_paths() {
+        if legacy.install_dir.join(INSTALL_STATE_FILE).is_file() {
+            return Ok(legacy.install_dir);
+        }
+    }
+    Ok(new_dir)
 }
 
 fn ensure_initial_env_file(env_path: &Path, install_dir: &Path, data_dir: &Path) -> Result<bool> {
