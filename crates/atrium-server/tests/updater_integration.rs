@@ -74,6 +74,37 @@ async fn spawn_release_server(
     (addr, state, handle)
 }
 
+/// Segundos Unix de `AAAA-MM-DDTHH:MM:SS[.mmm]Z`, independente do código testado.
+fn unix_from_iso8601(text: &str) -> i64 {
+    let number = |range: std::ops::Range<usize>| -> i64 {
+        text.get(range)
+            .and_then(|part| part.parse().ok())
+            .unwrap_or_else(|| panic!("data inválida: {text}"))
+    };
+    assert!(text.ends_with('Z') && text.as_bytes()[10] == b'T', "{text}");
+    let (year, month, day) = (number(0..4), number(5..7), number(8..10));
+    let leap = |y: i64| (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let lengths = [
+        31,
+        28 + i64::from(leap(year)),
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    let days = (1970..year).map(|y| 365 + i64::from(leap(y))).sum::<i64>()
+        + lengths[..month as usize - 1].iter().sum::<i64>()
+        + day
+        - 1;
+    days * 86_400 + number(11..13) * 3600 + number(14..16) * 60 + number(17..19)
+}
+
 fn create_fake_executable(path: &Path, _version_label: &str) {
     let real_bin = Path::new(env!("CARGO_BIN_EXE_atrium-server"));
     fs::copy(real_bin, path).expect("copy compiled atrium-server binary");
@@ -365,13 +396,14 @@ async fn updater_rbac_csrf_e_fluxo_completo_apply_rollback_settings() {
     let checked_at = check_json["lastCheckedAt"]
         .as_str()
         .expect("lastCheckedAt string");
-    let year: i32 = checked_at
-        .get(..4)
-        .and_then(|y| y.parse().ok())
-        .unwrap_or_default();
+    let checked_unix = unix_from_iso8601(checked_at);
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("relógio")
+        .as_secs() as i64;
     assert!(
-        (2024..=2100).contains(&year),
-        "lastCheckedAt com ano inválido (milissegundos tratados como segundos?): {checked_at}"
+        (now_unix - checked_unix).abs() <= 120,
+        "lastCheckedAt deve ser o instante da verificação: {checked_at}"
     );
 
     // 6. POST /api/system/updates/apply -> promove 0.2.0, preserva data_dir.
@@ -445,6 +477,40 @@ async fn updater_rbac_csrf_e_fluxo_completo_apply_rollback_settings() {
     assert!(!persisted.auto_update_enabled);
     assert_eq!(persisted.check_interval_minutes, 1440);
     assert_eq!(persisted.channel, "beta");
+    assert_eq!(
+        persisted.update_feed_url.as_deref(),
+        Some(feed_url.as_str()),
+        "trocar o canal não pode mexer em feed escolhido pelo usuário"
+    );
+
+    // Com o feed oficial, a troca de canal leva junto o endereço.
+    const STABLE_FEED: &str =
+        "https://github.com/ricarossetto/atrium-rust/releases/latest/download/manifest.signed.json";
+    let mut official = persisted.clone();
+    official.active_version = "0.1.0-beta.3".to_string();
+    official.update_feed_url = Some(
+        "https://github.com/ricarossetto/atrium-rust/releases/download/v0.1.0-beta.3/manifest.signed.json"
+            .to_string(),
+    );
+    let beta_feed = official.update_feed_url.clone();
+    atrium_installer::save_install_state_atomic(&install_dir, &official).expect("feed oficial");
+    for (channel, expected) in [
+        ("stable", Some(STABLE_FEED.to_string())),
+        ("beta", beta_feed),
+    ] {
+        let resp = post_json(
+            &router,
+            "/api/system/updates/settings",
+            Some(&admin.cookie),
+            Some(&admin.csrf),
+            &json!({ "channel": channel }),
+        )
+        .await;
+        assert_eq!(resp.status, StatusCode::OK, "{}", resp.text());
+        let state = load_install_state(&install_dir).expect("estado");
+        assert_eq!(state.channel, channel);
+        assert_eq!(state.update_feed_url, expected);
+    }
 
     // 9. I-2: last_error persistido com caminho absoluto do servidor nunca vaza no JSON.
     let mut polluted = persisted;

@@ -909,17 +909,27 @@ fn b4_and_i7_os_integration_escapes_metacharacters_and_rejects_control_chars() {
                 assert!(start_cmd
                     .content
                     .contains("set \"ATRIUM_INSTALL_DIR=%INSTALL_DIR%\""));
-                assert!(start_cmd.content.contains("^&"));
-                assert!(start_cmd.content.contains("^|"));
-                assert!(start_cmd.content.contains("%%"));
-
-                let uninstall_cmd = files
+                // Entre aspas só `%` é especial; `^` viraria parte do caminho.
+                assert!(start_cmd.content.contains(
+                    "set \"DATA_DIR=\\tmp\\dir with spaces $HOME `id` 'q' \"dq\" & | %% ;\\Application Support"
+                ));
+                for file in files
                     .iter()
-                    .find(|f| f.kind == IntegrationKind::Uninstaller)
-                    .unwrap();
-                assert!(uninstall_cmd.content.contains("^&"));
-                assert!(uninstall_cmd.content.contains("^|"));
-                assert!(uninstall_cmd.content.contains("%%"));
+                    .filter(|f| f.path.extension().unwrap() == "cmd")
+                {
+                    assert!(!file.content.contains('^'), "{}", file.content);
+                    let ascii_head = file.content.split("chcp 65001").next().unwrap();
+                    assert!(ascii_head.is_ascii() && !file.content.starts_with('\u{feff}'));
+                }
+                for file in files
+                    .iter()
+                    .filter(|f| f.path.extension().unwrap() == "ps1")
+                {
+                    assert!(
+                        file.content.starts_with('\u{feff}'),
+                        "PowerShell 5.1 exige BOM"
+                    );
+                }
 
                 let ps = files
                     .iter()

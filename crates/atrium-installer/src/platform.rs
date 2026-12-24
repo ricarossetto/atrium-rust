@@ -279,6 +279,26 @@ impl FromStr for TargetPlatform {
     }
 }
 
+/// Texto normalizado de um caminho, para comparar e identificar instalações. No
+/// Windows ignora caixa, tipo de barra, barra final e o prefixo `\\\\?\\`.
+pub fn normalized_path_text(platform: TargetPlatform, path: &Path) -> String {
+    if platform.os_family() == OsFamily::Windows {
+        let text = path.display().to_string().replace('/', "\\");
+        let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+        return text.trim_end_matches('\\').to_lowercase();
+    }
+    // `components()` descarta barras repetidas, `.` e a barra final.
+    path.components()
+        .collect::<PathBuf>()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Compara dois caminhos segundo as regras da plataforma.
+pub fn same_path(platform: TargetPlatform, left: &Path, right: &Path) -> bool {
+    normalized_path_text(platform, left) == normalized_path_text(platform, right)
+}
+
 fn local_app_data_dir(home_dir: &Path, local_app_data: Option<&Path>) -> PathBuf {
     local_app_data
         .map(PathBuf::from)
@@ -327,6 +347,19 @@ mod tests {
                 Some(platform)
             );
         }
+    }
+
+    #[test]
+    fn comparacao_de_caminhos_segue_a_plataforma() {
+        let same = |platform, left: &str, right: &str| {
+            same_path(platform, Path::new(left), Path::new(right))
+        };
+        let windows = TargetPlatform::WindowsX64;
+        assert!(same(windows, r"C:\Users\João\app", r"c:/users/JOÃO/App/"));
+        assert!(same(windows, r"\\?\C:\x\app", r"C:\x\app"));
+        assert!(!same(windows, r"C:\x\app", r"C:\x\app2"));
+        assert!(same(TargetPlatform::LinuxX64, "/a//b/./c/", "/a/b/c"));
+        assert!(!same(TargetPlatform::LinuxX64, "/a/B", "/a/b"));
     }
 
     #[test]

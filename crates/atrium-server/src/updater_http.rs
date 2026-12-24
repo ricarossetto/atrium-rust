@@ -4,7 +4,7 @@
 //! - Rotas HTTP protegidas (`/api/system/updates*`) com autenticação, RBAC de
 //!   administrador (`office.manage`), validação de origem e CSRF.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,10 +12,10 @@ use std::time::Duration;
 pub use atrium_installer::EMBEDDED_RELEASE_PUBLIC_KEYS;
 use atrium_installer::{
     apply_update, check_for_update, clamp_check_interval_minutes, default_binary_health_probe,
-    load_install_state, rollback_to_previous, save_install_state_atomic, validate_release_url,
-    InstallState, InstallerError, TargetPlatform, TrustedPublicKey, UpdateCheckResult,
-    UpdaterConfig, DEFAULT_CHECK_INTERVAL_MINUTES, MAX_CHECK_INTERVAL_MINUTES,
-    MIN_CHECK_INTERVAL_MINUTES,
+    load_install_state, refresh_installed_scripts, rollback_to_previous, save_install_state_atomic,
+    update_feed_for_channel, validate_release_url, InstallState, InstallerError, TargetPlatform,
+    TrustedPublicKey, UpdateCheckResult, UpdaterConfig, DEFAULT_CHECK_INTERVAL_MINUTES,
+    INSTALL_STATE_FILE, MAX_CHECK_INTERVAL_MINUTES, MIN_CHECK_INTERVAL_MINUTES,
 };
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -425,6 +425,36 @@ impl UpdateManager {
             }
         }))
     }
+}
+
+/// Depois de uma atualização feita por versão antiga, renova os scripts da instalação
+/// que contém este executável (`<install>/releases/<versão>/bin/atrium`). Falha aqui não
+/// impede o servidor de iniciar.
+pub(crate) fn refresh_scripts_of_running_install(running_version: &str) {
+    let Some(install_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| managed_install_dir_of(&exe, running_version))
+    else {
+        return;
+    };
+    match refresh_installed_scripts(&install_dir, running_version) {
+        Ok(warnings) => {
+            for warning in warnings {
+                eprintln!("[atrium-updater] {warning}");
+            }
+        }
+        Err(error) => {
+            eprintln!("[atrium-updater] scripts da instalação não renovados: {error}");
+        }
+    }
+}
+
+fn managed_install_dir_of(exe: &Path, version: &str) -> Option<PathBuf> {
+    let release = exe.parent()?.parent()?;
+    let releases = release.parent()?;
+    (release.file_name()? == version && releases.file_name()? == "releases")
+        .then(|| releases.parent().map(Path::to_path_buf))?
+        .filter(|dir| dir.join(INSTALL_STATE_FILE).is_file())
 }
 
 fn current_utc_iso() -> String {
@@ -862,7 +892,14 @@ pub(crate) async fn save_system_update_settings(
             st.check_interval_minutes = clamp_check_interval_minutes(minutes);
         }
         if let Some(channel) = body.channel {
-            st.channel = channel;
+            if channel != st.channel {
+                st.update_feed_url = update_feed_for_channel(
+                    st.update_feed_url.as_deref(),
+                    &channel,
+                    &st.active_version,
+                );
+                st.channel = channel;
+            }
         }
         st.updated_at = current_utc_iso();
         save_install_state_atomic(&install_dir, &st)
@@ -877,4 +914,28 @@ pub(crate) async fn save_system_update_settings(
         .await
         .map_err(|_| ApiError::internal())?;
     Ok(json_no_store(dto))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::managed_install_dir_of;
+    use std::fs;
+
+    #[test]
+    fn pasta_da_instalacao_e_deduzida_do_executavel_da_versao() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let install = temp.path().join("app");
+        let exe = install.join("releases/0.1.0-beta.3/bin/atrium");
+        assert_eq!(managed_install_dir_of(&exe, "0.1.0-beta.3"), None);
+        fs::create_dir_all(&install).expect("app");
+        fs::write(install.join("install-state.json"), "{}").expect("estado");
+        assert_eq!(
+            managed_install_dir_of(&exe, "0.1.0-beta.3"),
+            Some(install.clone())
+        );
+        assert_eq!(managed_install_dir_of(&exe, "0.1.0-beta.2"), None);
+        // Compilação local, fora de uma instalação.
+        let build = install.join("target/debug/atrium");
+        assert_eq!(managed_install_dir_of(&build, "0.1.0-beta.3"), None);
+    }
 }

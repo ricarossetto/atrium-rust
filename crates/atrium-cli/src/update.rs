@@ -248,6 +248,9 @@ fn cmd_apply(args: UpdateApplyArgs) -> Result<(), InstallerError> {
         return Ok(());
     }
     let report = apply_update(&checked, &cfg, default_binary_health_probe)?;
+    for warning in &report.warnings {
+        eprintln!("AVISO: {warning}");
+    }
     if args.json {
         print_json_str(serde_json::to_string_pretty(&report))?;
     } else {

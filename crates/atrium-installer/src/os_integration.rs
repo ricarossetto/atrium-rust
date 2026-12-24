@@ -5,17 +5,21 @@
 //!   de atalho no Menu Iniciar/Desktop, registro per-user `HKCU\...\Uninstall\br.adv.atrium.rust` e autostart opcional.
 //!
 //! Todos os artefatos usam identidade própria (`atrium-rust` / `br.adv.atrium.rust` / `ATRIUM Senda`)
-//! e carregam o marcador `ATRIUM-MANAGED` com o diretório da instalação. Arquivos existentes que
-//! não pertençam a esta instalação nunca são sobrescritos nem removidos.
+//! e carregam o marcador `ATRIUM-MANAGED: <id>`, em que o ID é derivado do diretório de instalação
+//! normalizado ([`installation_id`]). A posse é decidida só por esse ID; os artefatos da beta.1 e da
+//! beta.2, que não têm ID, são reconhecidos em [`crate::ownership`]. Arquivo sem posse comprovada
+//! nunca é sobrescrito nem removido.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::archive::sha256_hex;
 use crate::error::{InstallerError, Result};
 use crate::fs_safe::write_file_atomic;
-use crate::platform::{OsFamily, PlatformPaths, TargetPlatform};
+use crate::ownership::{Owner, Ownership};
+use crate::platform::{normalized_path_text, OsFamily, PlatformPaths, TargetPlatform};
 
 /// Prefixo do marcador de dono gravado nos arquivos gerados.
 pub const MANAGED_MARKER_PREFIX: &str = "ATRIUM-MANAGED";
@@ -80,116 +84,121 @@ pub fn render_os_integration(spec: &IntegrationSpec) -> Result<Vec<GeneratedInte
 }
 
 /// Grava em disco todos os arquivos de integração gerados e devolve os caminhos gravados.
-/// Recusa sobrescrever arquivo existente que não tenha o marcador desta instalação.
+/// Recusa, sem escrever nada, se algum destino existir e não for desta instalação.
 pub fn apply_os_integration(spec: &IntegrationSpec) -> Result<Vec<PathBuf>> {
-    apply_os_integration_with_owned(spec, &[])
+    let owner = Owner::new(spec.platform, &spec.paths.install_dir, &[]);
+    let plan = plan_integration(render_os_integration(spec)?, &owner);
+    if let Some(conflict) = plan.conflicts.into_iter().next() {
+        return Err(conflict.into_error());
+    }
+    let paths = plan.writes.iter().map(|file| file.path.clone()).collect();
+    let _ = commit_integration(&plan.writes)?;
+    Ok(paths)
 }
 
-/// Variante usada pela instalação: arquivos listados em `owned_existing` (do estado
-/// persistido desta instalação) podem ser atualizados mesmo que tenham sido gerados
-/// por uma versão anterior sem marcador.
-pub(crate) fn apply_os_integration_with_owned(
-    spec: &IntegrationSpec,
-    owned_existing: &[PathBuf],
-) -> Result<Vec<PathBuf>> {
-    let files = render_os_integration(spec)?;
+/// Destino ocupado por algo que não é desta instalação.
+#[derive(Debug, Clone)]
+pub(crate) struct Conflict {
+    pub path: PathBuf,
+    pub reason: &'static str,
+}
 
-    // Pré-valida todos os destinos antes de escrever qualquer um deles.
-    for file in &files {
-        match fs::symlink_metadata(&file.path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(InstallerError::UnsafePath {
-                        path: file.path.display().to_string(),
-                        reason: "destino de integração é um link simbólico".to_string(),
-                    });
-                }
-                if !meta.is_file() {
-                    return Err(InstallerError::UnsafePath {
-                        path: file.path.display().to_string(),
-                        reason: "destino de integração existe e não é arquivo regular".to_string(),
-                    });
-                }
-                if owned_existing.iter().any(|owned| owned == &file.path) {
-                    continue;
-                }
-                let content = fs::read_to_string(&file.path).unwrap_or_default();
-                if !integration_content_belongs_to_install(&content, &spec.paths.install_dir) {
-                    return Err(InstallerError::UnsafePath {
-                        path: file.path.display().to_string(),
-                        reason: "arquivo já existe e não pertence a esta instalação".to_string(),
-                    });
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(InstallerError::io(&file.path, error)),
+impl Conflict {
+    pub fn into_error(self) -> InstallerError {
+        InstallerError::UnsafePath {
+            path: self.path.display().to_string(),
+            reason: self.reason.to_string(),
         }
     }
 
-    let mut written = Vec::with_capacity(files.len());
+    pub fn into_warning(self) -> String {
+        format!(
+            "arquivo preservado, não foi alterado ({}): {}",
+            self.reason,
+            self.path.display()
+        )
+    }
+}
+
+/// O que pode ser gravado e o que precisa ser preservado, sem tocar no disco.
+pub(crate) struct IntegrationPlan {
+    pub writes: Vec<GeneratedIntegrationFile>,
+    pub conflicts: Vec<Conflict>,
+}
+
+pub(crate) fn plan_integration(
+    files: Vec<GeneratedIntegrationFile>,
+    owner: &Owner<'_>,
+) -> IntegrationPlan {
+    let mut plan = IntegrationPlan {
+        writes: Vec::new(),
+        conflicts: Vec::new(),
+    };
     for file in files {
-        write_file_atomic(&file.path, file.content.as_bytes(), Some(file.unix_mode))?;
-        written.push(file.path);
+        match owner.check(&file.path) {
+            Ownership::Absent | Ownership::Ours => plan.writes.push(file),
+            Ownership::Foreign(reason) => plan.conflicts.push(Conflict {
+                path: file.path,
+                reason,
+            }),
+        }
     }
-    Ok(written)
+    plan
 }
 
-/// Verifica se o conteúdo de um arquivo gerado pertence à instalação indicada
-/// (marcador novo ou marcadores conhecidos das betas.1/beta.2).
-pub(crate) fn integration_content_belongs_to_install(content: &str, install_dir: &Path) -> bool {
-    let raw = install_dir.display().to_string();
-    let windows = path_windows_display(install_dir);
-    let cmd_windows = cmd_escape(&windows);
-    let xml_raw = xml_escape(&raw);
-    let xml_windows = xml_escape(&windows);
-    if content.contains(MANAGED_MARKER_PREFIX)
-        && (content.contains(&raw)
-            || content.contains(&windows)
-            || content.contains(&cmd_windows)
-            || content.contains(&xml_raw)
-            || content.contains(&xml_windows))
-    {
-        return true;
+/// Conteúdo anterior dos artefatos gravados, para desfazer se um passo seguinte falhar.
+#[must_use]
+pub(crate) struct IntegrationUndo(Vec<(GeneratedIntegrationFile, Option<Vec<u8>>)>);
+
+impl IntegrationUndo {
+    pub fn rollback(self) {
+        for (file, previous) in self.0.into_iter().rev() {
+            let _ = match previous {
+                Some(bytes) => write_file_atomic(&file.path, &bytes, Some(file.unix_mode)),
+                None => fs::remove_file(&file.path).map_err(|e| InstallerError::io(&file.path, e)),
+            };
+        }
     }
-    // Compatibilidade com betas.1/beta.2 (antes do marcador): o conteúdo
-    // gerado citava o diretório de instalação ou tinha cabeçalho característico.
-    if content.contains("ATRIUM") && (content.contains(&raw) || content.contains(&windows)) {
-        return true;
-    }
-    const LEGACY_MARKERS: &[&str] = &[
-        "# Wrapper oficial ATRIUM",
-        "# Launcher oficial ATRIUM",
-        "[Desktop Entry]\nType=Application\nVersion=1.0\nName=ATRIUM\n",
-        "Description=ATRIUM Servidor Local",
-        "CFBundleIdentifier</key>\n<string>br.adv.atrium.rust</string>",
-        "<key>Label</key>\n<string>br.adv.atrium.rust</string>",
-        "REM Launcher oficial ATRIUM",
-        "REM Desinstalador per-user ATRIUM",
-        "# Registro per-user ATRIUM",
-        "# Autostart per-user ATRIUM",
-    ];
-    if LEGACY_MARKERS.iter().any(|marker| content.contains(marker)) {
-        return true;
-    }
-    content.starts_with("ATRIUM ") && content.contains('(')
 }
 
-/// Verifica no disco se um arquivo pertence a uma instalação antes de removê-lo.
-pub(crate) fn existing_file_belongs_to_install(path: &Path, install_dir: &Path) -> bool {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        return false;
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 1024 * 1024 {
-        return false;
+/// Grava os artefatos planejados. Em falha, restaura os que já tinham sido trocados.
+pub(crate) fn commit_integration(files: &[GeneratedIntegrationFile]) -> Result<IntegrationUndo> {
+    let mut undo = IntegrationUndo(Vec::new());
+    for file in files {
+        let previous = match fs::read(&file.path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                undo.rollback();
+                return Err(InstallerError::io(&file.path, error));
+            }
+        };
+        if previous.as_deref() == Some(file.content.as_bytes()) {
+            continue;
+        }
+        undo.0.push((file.clone(), previous));
+        if let Err(error) =
+            write_file_atomic(&file.path, file.content.as_bytes(), Some(file.unix_mode))
+        {
+            undo.rollback();
+            return Err(error);
+        }
     }
-    let Ok(content) = fs::read_to_string(path) else {
-        return false;
-    };
-    integration_content_belongs_to_install(&content, install_dir)
+    Ok(undo)
 }
 
-fn managed_marker(install_dir: &str) -> String {
-    format!("{MANAGED_MARKER_PREFIX}: {install_dir}")
+/// ID estável da instalação: SHA-256 (32 hex) do `install_dir` normalizado.
+pub fn installation_id(platform: TargetPlatform, install_dir: &Path) -> String {
+    let normalized = normalized_path_text(platform, install_dir);
+    sha256_hex(normalized.as_bytes())[..32].to_string()
+}
+
+/// Linha de marcador gravada em todos os artefatos desta instalação.
+pub(crate) fn managed_marker(platform: TargetPlatform, install_dir: &Path) -> String {
+    format!(
+        "{MANAGED_MARKER_PREFIX}: {}",
+        installation_id(platform, install_dir)
+    )
 }
 
 fn validate_no_control_chars(value: &str, label: &str) -> Result<()> {
@@ -253,7 +262,7 @@ fn render_linux_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegrationF
     let mut out = Vec::new();
     let install_dir_str = spec.paths.install_dir.display().to_string();
     let data_dir_str = spec.paths.data_dir.display().to_string();
-    let marker = managed_marker(&install_dir_str);
+    let marker = managed_marker(spec.platform, &spec.paths.install_dir);
     let wrapper_path = spec.paths.bin_dir.join("atrium");
     let wrapper_path_str = wrapper_path.display().to_string();
 
@@ -270,10 +279,10 @@ fn render_linux_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegrationF
          fi\n\
          ACTIVE_VER=\"$(tr -d '\\r\\n' < \"$INSTALL_DIR/current-version.txt\")\"\n\
          BIN=\"$INSTALL_DIR/releases/$ACTIVE_VER/bin/atrium\"\n\
-         export ATRIUM_INSTALL_DIR=\"$INSTALL_DIR\"\n\
-         export ATRIUM_DATA_DIR=\"$DATA_DIR\"\n\
          export ATRIUM_STATIC_DIR=\"$INSTALL_DIR/releases/$ACTIVE_VER/ui-dist\"\n\
          {env_loader}\
+         export ATRIUM_INSTALL_DIR=\"$INSTALL_DIR\"\n\
+         export ATRIUM_DATA_DIR=\"$DATA_DIR\"\n\
          exec \"$BIN\" \"$@\"\n",
         marker = marker,
         platform = spec.platform.id(),
@@ -316,9 +325,10 @@ fn render_linux_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegrationF
     }
 
     if spec.install_service {
+        // O wrapper lê o `atrium.env`. `EnvironmentFile=` não aceita aspas e faria
+        // uma segunda leitura, com regras diferentes.
         let env_install_dir = systemd_quote(&format!("ATRIUM_INSTALL_DIR={install_dir_str}"));
         let env_data_dir = systemd_quote(&format!("ATRIUM_DATA_DIR={data_dir_str}"));
-        let env_file = systemd_quote(&format!("{data_dir_str}/atrium.env"));
         let exec_start = systemd_quote(&wrapper_path_str);
         let unit = format!(
             "# {marker}\n\
@@ -331,7 +341,6 @@ fn render_linux_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegrationF
              Environment=ATRIUM_HOST=127.0.0.1\n\
              Environment={env_install_dir}\n\
              Environment={env_data_dir}\n\
-             EnvironmentFile=-{env_file}\n\
              ExecStart={exec_start} serve\n\
              Restart=on-failure\n\
              RestartSec=5\n\
@@ -356,7 +365,7 @@ fn render_macos_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegrationF
     let mut out = Vec::new();
     let install_dir_str = spec.paths.install_dir.display().to_string();
     let data_dir_str = spec.paths.data_dir.display().to_string();
-    let marker = managed_marker(&install_dir_str);
+    let marker = managed_marker(spec.platform, &spec.paths.install_dir);
     let marker_xml = xml_escape(&marker);
     let wrapper_path = spec.paths.bin_dir.join("atrium");
 
@@ -373,10 +382,10 @@ fn render_macos_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegrationF
          fi\n\
          ACTIVE_VER=\"$(tr -d '\\r\\n' < \"$INSTALL_DIR/current-version.txt\")\"\n\
          BIN=\"$INSTALL_DIR/releases/$ACTIVE_VER/bin/atrium\"\n\
-         export ATRIUM_INSTALL_DIR=\"$INSTALL_DIR\"\n\
-         export ATRIUM_DATA_DIR=\"$DATA_DIR\"\n\
          export ATRIUM_STATIC_DIR=\"$INSTALL_DIR/releases/$ACTIVE_VER/ui-dist\"\n\
-         {env_loader}",
+         {env_loader}\
+         export ATRIUM_INSTALL_DIR=\"$INSTALL_DIR\"\n\
+         export ATRIUM_DATA_DIR=\"$DATA_DIR\"\n",
         marker = marker,
         platform = spec.platform.id(),
         install_dir_sh = sh_single_quote(&install_dir_str),
@@ -515,304 +524,285 @@ fn render_macos_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegrationF
     out
 }
 
+/// Scripts do Windows gravados em `install_dir`.
+pub(crate) const WINDOWS_START_CMD: &str = "atrium-start.cmd";
+pub(crate) const WINDOWS_UNINSTALL_CMD: &str = "uninstall-atrium.cmd";
+pub(crate) const WINDOWS_UNINSTALL_PS1: &str = "uninstall-atrium.ps1";
+pub(crate) const WINDOWS_REGISTER_PS1: &str = "register-windows-integration.ps1";
+pub(crate) const WINDOWS_AUTOSTART_PS1: &str = "register-windows-autostart.ps1";
+
 fn render_windows_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegrationFile> {
     let mut out = Vec::new();
-    let install_dir = path_windows_display(&spec.paths.install_dir);
-    let data_dir = path_windows_display(&spec.paths.data_dir);
-    let start_menu = path_windows_display(&spec.paths.applications_dir);
-    let startup = path_windows_display(&spec.paths.service_dir);
-    let marker = managed_marker(&install_dir);
-    let cmd_marker = cmd_escape(&marker);
-    let start_cmd_path = spec.paths.install_dir.join("atrium-start.cmd");
-    let uninstall_cmd_path = spec.paths.install_dir.join("uninstall-atrium.cmd");
-    let uninstall_ps1_path = spec.paths.install_dir.join("uninstall-atrium.ps1");
-    let start_cmd_display = path_windows_display(&start_cmd_path);
-    let uninstall_cmd_display = path_windows_display(&uninstall_cmd_path);
+    let mut push = |name: &str, content: String, unix_mode: u32, kind: IntegrationKind| {
+        out.push(GeneratedIntegrationFile {
+            path: spec.paths.install_dir.join(name),
+            content,
+            unix_mode,
+            kind,
+        });
+    };
 
-    let start_cmd = crlf(
-        &WINDOWS_START_CMD_TEMPLATE
-            .replace("__MARKER__", &cmd_marker)
-            .replace("__PLATFORM__", spec.platform.id())
-            .replace("__INSTALL_DIR__", &cmd_escape(&install_dir))
-            .replace("__DATA_DIR__", &cmd_escape(&data_dir)),
+    push(
+        WINDOWS_START_CMD,
+        windows_cmd(WINDOWS_START_CMD_TEMPLATE, spec),
+        0o755,
+        IntegrationKind::CliWrapper,
     );
-    out.push(GeneratedIntegrationFile {
-        path: start_cmd_path.clone(),
-        content: start_cmd,
-        unix_mode: 0o755,
-        kind: IntegrationKind::CliWrapper,
-    });
-
-    let uninstall_cmd = crlf(
-        &WINDOWS_UNINSTALL_CMD_TEMPLATE
-            .replace("__MARKER__", &cmd_marker)
-            .replace("__PLATFORM__", spec.platform.id())
-            .replace("__INSTALL_DIR__", &cmd_escape(&install_dir))
-            .replace("__DATA_DIR__", &cmd_escape(&data_dir)),
+    push(
+        WINDOWS_UNINSTALL_CMD,
+        windows_cmd(WINDOWS_UNINSTALL_CMD_TEMPLATE, spec),
+        0o755,
+        IntegrationKind::Uninstaller,
     );
-    out.push(GeneratedIntegrationFile {
-        path: uninstall_cmd_path.clone(),
-        content: uninstall_cmd,
-        unix_mode: 0o755,
-        kind: IntegrationKind::Uninstaller,
-    });
-
-    let uninstall_ps1 = crlf(
-        &WINDOWS_UNINSTALL_PS1_TEMPLATE
-            .replace("__MARKER__", &marker)
-            .replace("__PLATFORM__", spec.platform.id())
-            .replace("__INSTALL_DIR__", &ps_single_quote_escape(&install_dir))
-            .replace("__START_MENU__", &ps_single_quote_escape(&start_menu))
-            .replace("__STARTUP__", &ps_single_quote_escape(&startup))
-            .replace("__SHORTCUT__", WINDOWS_SHORTCUT_NAME),
+    push(
+        WINDOWS_UNINSTALL_PS1,
+        windows_ps1(WINDOWS_UNINSTALL_PS1_TEMPLATE, spec),
+        0o644,
+        IntegrationKind::Uninstaller,
     );
-    out.push(GeneratedIntegrationFile {
-        path: uninstall_ps1_path,
-        content: uninstall_ps1,
-        unix_mode: 0o644,
-        kind: IntegrationKind::Uninstaller,
-    });
-
     if spec.create_shortcuts {
-        let ps_register = crlf(
-            &WINDOWS_REGISTER_PS1_TEMPLATE
-                .replace("__MARKER__", &marker)
-                .replace("__PLATFORM__", spec.platform.id())
-                .replace("__VERSION__", &ps_single_quote_escape(&spec.version))
-                .replace("__START_MENU__", &ps_single_quote_escape(&start_menu))
-                .replace(
-                    "__SHORTCUT__",
-                    &ps_single_quote_escape(WINDOWS_SHORTCUT_NAME),
-                )
-                .replace("__START_CMD__", &ps_single_quote_escape(&start_cmd_display))
-                .replace("__INSTALL_DIR__", &ps_single_quote_escape(&install_dir))
-                .replace(
-                    "__UNINSTALL_CMD__",
-                    &ps_single_quote_escape(&uninstall_cmd_display),
-                ),
+        push(
+            WINDOWS_REGISTER_PS1,
+            windows_ps1(WINDOWS_REGISTER_PS1_TEMPLATE, spec),
+            0o644,
+            IntegrationKind::DesktopShortcut,
         );
-        out.push(GeneratedIntegrationFile {
-            path: spec
-                .paths
-                .install_dir
-                .join("register-windows-integration.ps1"),
-            content: ps_register,
-            unix_mode: 0o644,
-            kind: IntegrationKind::DesktopShortcut,
-        });
     }
-
     if spec.install_service {
-        let ps_autostart = crlf(
-            &WINDOWS_AUTOSTART_PS1_TEMPLATE
-                .replace("__MARKER__", &marker)
-                .replace("__PLATFORM__", spec.platform.id())
-                .replace("__STARTUP__", &ps_single_quote_escape(&startup))
-                .replace(
-                    "__SHORTCUT__",
-                    &ps_single_quote_escape(WINDOWS_SHORTCUT_NAME),
-                )
-                .replace("__START_CMD__", &ps_single_quote_escape(&start_cmd_display))
-                .replace("__INSTALL_DIR__", &ps_single_quote_escape(&install_dir)),
+        push(
+            WINDOWS_AUTOSTART_PS1,
+            windows_ps1(WINDOWS_AUTOSTART_PS1_TEMPLATE, spec),
+            0o644,
+            IntegrationKind::UserService,
         );
-        out.push(GeneratedIntegrationFile {
-            path: spec
-                .paths
-                .install_dir
-                .join("register-windows-autostart.ps1"),
-            content: ps_autostart,
-            unix_mode: 0o644,
-            kind: IntegrationKind::UserService,
-        });
     }
-
     out
+}
+
+/// `.cmd`: UTF-8 sem BOM (o cmd.exe não aceita BOM). O modelo só usa ASCII antes do
+/// `chcp 65001`, e o caminho da instalação vem de `%~dp0`, não do texto do arquivo.
+fn windows_cmd(template: &str, spec: &IntegrationSpec) -> String {
+    let data_dir = path_windows_display(&spec.paths.data_dir);
+    crlf(
+        &template
+            .replace(
+                "__MARKER__",
+                &managed_marker(spec.platform, &spec.paths.install_dir),
+            )
+            .replace("__PLATFORM__", spec.platform.id())
+            .replace("__DATA_DIR__", &cmd_quoted_escape(&data_dir)),
+    )
+}
+
+/// `.ps1`: UTF-8 com BOM, sem o qual o Windows PowerShell 5.1 lê o arquivo em ANSI.
+fn windows_ps1(template: &str, spec: &IntegrationSpec) -> String {
+    let marker = managed_marker(spec.platform, &spec.paths.install_dir);
+    let quoted = |path: &Path| ps_single_quote_escape(&path_windows_display(path));
+    let body = template
+        .replace("__COMMON__", WINDOWS_PS1_COMMON)
+        .replace("__MARKER__", &marker)
+        .replace("__PLATFORM__", spec.platform.id())
+        .replace("__VERSION__", &ps_single_quote_escape(&spec.version))
+        .replace("__SHORTCUT__", WINDOWS_SHORTCUT_NAME)
+        .replace("__REG_KEY__", WINDOWS_UNINSTALL_KEY)
+        .replace("__START_MENU__", &quoted(&spec.paths.applications_dir))
+        .replace("__STARTUP__", &quoted(&spec.paths.service_dir))
+        .replace("__DATA_DIR__", &quoted(&spec.paths.data_dir))
+        .replace("__INSTALL_DIR__", &quoted(&spec.paths.install_dir));
+    format!("\u{feff}{}", crlf(&body))
 }
 
 fn crlf(text: &str) -> String {
     text.replace('\n', "\r\n")
 }
 
-const WINDOWS_START_CMD_TEMPLATE: &str = "\
-@echo off
+// A última linha termina com `& exit /b`: o cmd.exe relê o .cmd pela posição a cada
+// linha, então o arquivo pode ser trocado com segurança enquanto o servidor roda.
+const WINDOWS_START_CMD_TEMPLATE: &str = r#"@echo off
 REM __MARKER__
 REM Launcher oficial ATRIUM Senda (__PLATFORM__)
 setlocal
-set INSTALL_DIR=__INSTALL_DIR__
-set DATA_DIR=__DATA_DIR__
-if not exist \"%INSTALL_DIR%\\current-version.txt\" (
-  echo ATRIUM: current-version.txt nao encontrado em \"%INSTALL_DIR%\"
+chcp 65001 >nul
+for %%I in ("%~dp0.") do set "INSTALL_DIR=%%~fI"
+set "DATA_DIR=__DATA_DIR__"
+if not exist "%INSTALL_DIR%\current-version.txt" (
+  echo ATRIUM: current-version.txt nao encontrado em "%INSTALL_DIR%"
   exit /b 1
 )
-set /p ACTIVE_VER=<\"%INSTALL_DIR%\\current-version.txt\"
-set \"ATRIUM_INSTALL_DIR=%INSTALL_DIR%\"
-set \"ATRIUM_DATA_DIR=%DATA_DIR%\"
-set \"ATRIUM_STATIC_DIR=%INSTALL_DIR%\\releases\\%ACTIVE_VER%\\ui-dist\"
-if exist \"%DATA_DIR%\\atrium.env\" (
-  for /f \"usebackq eol=# tokens=1,* delims==\" %%A in (\"%DATA_DIR%\\atrium.env\") do (
-    if not \"%%A\"==\"\" set \"%%A=%%B\"
+set /p ACTIVE_VER=<"%INSTALL_DIR%\current-version.txt"
+set "ATRIUM_STATIC_DIR=%INSTALL_DIR%\releases\%ACTIVE_VER%\ui-dist"
+if exist "%DATA_DIR%\atrium.env" (
+  for /f "usebackq eol=# tokens=1,* delims==" %%A in ("%DATA_DIR%\atrium.env") do (
+    if not "%%A"=="" set "%%A=%%B"
   )
 )
-\"%INSTALL_DIR%\\releases\\%ACTIVE_VER%\\bin\\atrium.exe\" %*
-";
+set "ATRIUM_INSTALL_DIR=%INSTALL_DIR%"
+set "ATRIUM_DATA_DIR=%DATA_DIR%"
+"%INSTALL_DIR%\releases\%ACTIVE_VER%\bin\atrium.exe" %* & exit /b
+"#;
 
-const WINDOWS_UNINSTALL_CMD_TEMPLATE: &str = "\
-@echo off
+// O PowerShell remove tudo menos este .cmd; a última linha encerra o lote com
+// `(goto)` e só então apaga o próprio arquivo e a pasta, se ela ficou vazia.
+// Sem `setlocal`, que devolveria o diretório atual para dentro da pasta apagada.
+const WINDOWS_UNINSTALL_CMD_TEMPLATE: &str = r#"@echo off
 REM __MARKER__
-REM Desinstalador per-user ATRIUM Senda (__PLATFORM__) - preserva dados e so remove o que pertence a esta instalacao
-setlocal
-set \"INSTALL_DIR=__INSTALL_DIR__\"
-if not exist \"%INSTALL_DIR%\\uninstall-atrium.ps1\" (
-  echo ATRIUM: uninstall-atrium.ps1 nao encontrado em \"%INSTALL_DIR%\"
+REM Desinstalador per-user ATRIUM Senda (__PLATFORM__) - preserva os dados
+if not exist "%~dp0uninstall-atrium.ps1" (
+  echo ATRIUM: uninstall-atrium.ps1 nao encontrado em "%~dp0"
   exit /b 1
 )
-powershell -NoProfile -ExecutionPolicy Bypass -File \"%INSTALL_DIR%\\uninstall-atrium.ps1\"
-if errorlevel 1 exit /b %errorlevel%
-echo ATRIUM removido. Seus dados do cofre em __DATA_DIR__ foram preservados.
-";
+cd /d "%SystemRoot%"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0uninstall-atrium.ps1" -FromCmd
+if errorlevel 1 exit /b 1
+(goto) 2>nul & del /f /q "%~f0" & rmdir "%~dp0." 2>nul
+"#;
 
-const WINDOWS_UNINSTALL_PS1_TEMPLATE: &str = "\
-# __MARKER__
-# Desinstalador per-user ATRIUM Senda (__PLATFORM__) - remove so o que pertence a esta instalacao
-$ErrorActionPreference = 'Stop'
-$InstallDir = '__INSTALL_DIR__'
+/// Trecho comum aos `.ps1`: posse de atalho pelo destino exato e do registro pelo
+/// `InstallLocation` exato, inclusive nos nomes usados pela beta.1 e pela beta.2.
+const WINDOWS_PS1_COMMON: &str = r#"$ErrorActionPreference = 'Stop'
+$InstallDir = [IO.Path]::GetFullPath('__INSTALL_DIR__').TrimEnd('\')
+$StartCmd = Join-Path $InstallDir 'atrium-start.cmd'
 $StartMenuDir = '__START_MENU__'
 $StartupDir = '__STARTUP__'
 $ShortcutName = '__SHORTCUT__'
-$RegPath = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\br.adv.atrium.rust'
-$StartCmd = Join-Path $InstallDir 'atrium-start.cmd'
-$UninstallCmd = Join-Path $InstallDir 'uninstall-atrium.cmd'
-$ExpectedInstall = [IO.Path]::GetFullPath($InstallDir)
-$ExpectedStart = [IO.Path]::GetFullPath($StartCmd)
+$RegPath = 'HKCU:\__REG_KEY__'
+$LegacyRegPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\ATRIUM'
+$LegacyMenuDir = Join-Path (Split-Path -Parent $StartMenuDir) 'ATRIUM'
 $WshShell = New-Object -ComObject WScript.Shell
 
-function Remove-AtriumShortcut([string]$Dir) {
-  if (-not $Dir) { return }
-  $Path = Join-Path $Dir $ShortcutName
+function Test-SamePath([string]$Left, [string]$Right) {
+  if (-not $Left -or -not $Right) { return $false }
+  try {
+    return [IO.Path]::GetFullPath($Left).TrimEnd('\') -ieq [IO.Path]::GetFullPath($Right).TrimEnd('\')
+  } catch { return $false }
+}
+function Test-OwnShortcut([string]$Path) {
+  try { return Test-SamePath ($WshShell.CreateShortcut($Path).TargetPath) $StartCmd } catch { return $false }
+}
+function Test-OwnRegistry([string]$Path) {
+  $Props = Get-ItemProperty -LiteralPath $Path -ErrorAction SilentlyContinue
+  return [bool]($Props -and (Test-SamePath $Props.InstallLocation $InstallDir))
+}
+function Remove-OwnShortcut([string]$Dir, [string]$Name) {
+  $Path = Join-Path $Dir $Name
   if (-not (Test-Path -LiteralPath $Path)) { return }
-  $Target = ''
-  try {
-    $Shortcut = $WshShell.CreateShortcut($Path)
-    if ($Shortcut.TargetPath) { $Target = [IO.Path]::GetFullPath($Shortcut.TargetPath) }
-  } catch { return }
-  if ($Target -ieq $ExpectedStart) {
+  if (Test-OwnShortcut $Path) {
     Remove-Item -LiteralPath $Path -Force
+  } else {
+    Write-Warning "Atalho de outro programa preservado: $Path"
   }
 }
-Remove-AtriumShortcut $StartMenuDir
-Remove-AtriumShortcut $StartupDir
-
-if (Test-Path -LiteralPath $RegPath) {
-  $Props = Get-ItemProperty -LiteralPath $RegPath -ErrorAction SilentlyContinue
-  $Owned = $false
-  if ($Props -and $Props.InstallLocation) {
-    try {
-      if ([IO.Path]::GetFullPath($Props.InstallLocation) -ieq $ExpectedInstall) { $Owned = $true }
-    } catch {}
-  }
-  if ($Props -and $Props.UninstallString) {
-    if ($Props.UninstallString.ToLowerInvariant().Contains($UninstallCmd.ToLowerInvariant())) { $Owned = $true }
-  }
-  if ($Owned) {
-    Remove-Item -LiteralPath $RegPath -Recurse -Force
+function Remove-OwnRegistry([string]$Path) {
+  if ((Test-Path -LiteralPath $Path) -and (Test-OwnRegistry $Path)) {
+    Remove-Item -LiteralPath $Path -Recurse -Force
   }
 }
-";
+function New-OwnShortcut([string]$Dir) {
+  $Path = Join-Path $Dir $ShortcutName
+  if ((Test-Path -LiteralPath $Path) -and -not (Test-OwnShortcut $Path)) {
+    throw "Atalho existente nao pertence a esta instalacao: $Path"
+  }
+  New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+  $Shortcut = $WshShell.CreateShortcut($Path)
+  $Shortcut.TargetPath = $StartCmd
+  $Shortcut.Arguments = 'serve'
+  $Shortcut.WorkingDirectory = $InstallDir
+  $Shortcut.Description = 'ATRIUM Senda __VERSION__'
+  $Shortcut.Save()
+}
+"#;
 
-const WINDOWS_REGISTER_PS1_TEMPLATE: &str = "\
-# __MARKER__
+const WINDOWS_UNINSTALL_PS1_TEMPLATE: &str = r#"# __MARKER__
+# Desinstalador per-user ATRIUM Senda (__PLATFORM__) - remove so o que pertence a esta instalacao
+param([switch]$IntegrationOnly, [switch]$FromCmd)
+__COMMON__
+$DataDir = '__DATA_DIR__'
+$Releases = Join-Path $InstallDir 'releases'
+$Removing = Join-Path $InstallDir ('releases.removing-' + [Guid]::NewGuid().ToString('N'))
+
+# Com o ATRIUM aberto o Windows recusa renomear a pasta: para antes de mudar algo.
+if (-not $IntegrationOnly -and (Test-Path -LiteralPath $Releases)) {
+  try { [IO.Directory]::Move($Releases, $Removing) } catch {
+    [Console]::Error.WriteLine('Feche o ATRIUM e tente de novo. Nada foi removido.')
+    exit 1
+  }
+}
+
+foreach ($Dir in @($StartMenuDir, $LegacyMenuDir, $StartupDir)) {
+  Remove-OwnShortcut $Dir $ShortcutName
+  Remove-OwnShortcut $Dir 'ATRIUM.lnk'
+}
+foreach ($Dir in @($StartMenuDir, $LegacyMenuDir)) {
+  if ((Test-Path -LiteralPath $Dir) -and -not (Get-ChildItem -LiteralPath $Dir -Force)) {
+    Remove-Item -LiteralPath $Dir -Force
+  }
+}
+Remove-OwnRegistry $RegPath
+Remove-OwnRegistry $LegacyRegPath
+if ($IntegrationOnly) { exit 0 }
+
+Get-ChildItem -LiteralPath $InstallDir -Directory -Force |
+  Where-Object { $_.Name -like 'releases.removing-*' -or $_.Name -eq 'updates' } |
+  ForEach-Object { [IO.Directory]::Delete($_.FullName, $true) }
+$Scripts = @('atrium-start.cmd', 'register-windows-integration.ps1', 'register-windows-autostart.ps1', 'uninstall-atrium.ps1')
+if (-not $FromCmd) { $Scripts += 'uninstall-atrium.cmd' }
+foreach ($Name in $Scripts) {
+  $Path = Join-Path $InstallDir $Name
+  if (-not (Test-Path -LiteralPath $Path)) { continue }
+  $Text = [IO.File]::ReadAllText($Path)
+  if ($Text.Contains('__MARKER__') -or $Text.StartsWith("@echo off`r`nREM Launcher oficial ATRIUM (")) {
+    Remove-Item -LiteralPath $Path -Force
+  } else {
+    Write-Warning "Arquivo alterado preservado: $Path"
+  }
+}
+foreach ($Name in @('current-version.txt', 'install-state.json')) {
+  $Path = Join-Path $InstallDir $Name
+  if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force }
+}
+$Left = @(Get-ChildItem -LiteralPath $InstallDir -Force | Where-Object { -not ($FromCmd -and $_.Name -eq 'uninstall-atrium.cmd') })
+if ($Left.Count -gt 0) {
+  Write-Warning "Arquivos que nao sao do ATRIUM foram preservados em $InstallDir"
+} elseif (-not $FromCmd) {
+  Set-Location -LiteralPath $env:SystemRoot
+  try { [IO.Directory]::Delete($InstallDir) } catch { Write-Warning "Pasta vazia nao removida: $InstallDir" }
+}
+Write-Host "ATRIUM removido. Seus dados foram preservados em $DataDir"
+exit 0
+"#;
+
+const WINDOWS_REGISTER_PS1_TEMPLATE: &str = r#"# __MARKER__
 # Registro per-user ATRIUM Senda (__PLATFORM__) - sem privilegios de Administrador
-$ErrorActionPreference = 'Stop'
-$StartMenuDir = '__START_MENU__'
-$ShortcutPath = Join-Path $StartMenuDir '__SHORTCUT__'
-$StartCmd = '__START_CMD__'
-$InstallDir = '__INSTALL_DIR__'
-$UninstallCmd = '__UNINSTALL_CMD__'
-$RegPath = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\br.adv.atrium.rust'
-$ExpectedStart = [IO.Path]::GetFullPath($StartCmd)
-$ExpectedInstall = [IO.Path]::GetFullPath($InstallDir)
-$WshShell = New-Object -ComObject WScript.Shell
-
-if (Test-Path -LiteralPath $ShortcutPath) {
-  $Existing = $WshShell.CreateShortcut($ShortcutPath)
-  $ExistingTarget = ''
-  try {
-    if ($Existing.TargetPath) { $ExistingTarget = [IO.Path]::GetFullPath($Existing.TargetPath) }
-  } catch { $ExistingTarget = '' }
-  if ($ExistingTarget -ine $ExpectedStart) {
-    throw \"Atalho existente nao pertence a esta instalacao: $ShortcutPath\"
-  }
+__COMMON__
+if ((Test-Path -LiteralPath $RegPath) -and -not (Test-OwnRegistry $RegPath)) {
+  throw "Registro existente nao pertence a esta instalacao: $RegPath"
 }
-
-if (Test-Path -LiteralPath $RegPath) {
-  $Props = Get-ItemProperty -LiteralPath $RegPath -ErrorAction SilentlyContinue
-  $Owned = $false
-  if ($Props -and $Props.InstallLocation) {
-    try {
-      if ([IO.Path]::GetFullPath($Props.InstallLocation) -ieq $ExpectedInstall) { $Owned = $true }
-    } catch {}
-  }
-  if ($Props -and $Props.UninstallString) {
-    if ($Props.UninstallString.ToLowerInvariant().Contains($UninstallCmd.ToLowerInvariant())) { $Owned = $true }
-  }
-  if (-not $Owned) {
-    throw \"Registro existente nao pertence a esta instalacao: $RegPath\"
-  }
-}
-
-New-Item -ItemType Directory -Force -Path $StartMenuDir | Out-Null
-$Shortcut = $WshShell.CreateShortcut($ShortcutPath)
-$Shortcut.TargetPath = $StartCmd
-$Shortcut.Arguments = 'serve'
-$Shortcut.WorkingDirectory = $InstallDir
-$Shortcut.Description = 'ATRIUM Senda __VERSION__'
-$Shortcut.Save()
-
+New-OwnShortcut $StartMenuDir
 New-Item -Path $RegPath -Force | Out-Null
 Set-ItemProperty -Path $RegPath -Name 'DisplayName' -Value 'ATRIUM Senda'
 Set-ItemProperty -Path $RegPath -Name 'DisplayVersion' -Value '__VERSION__'
 Set-ItemProperty -Path $RegPath -Name 'Publisher' -Value 'ATRIUM Senda'
 Set-ItemProperty -Path $RegPath -Name 'InstallLocation' -Value $InstallDir
-Set-ItemProperty -Path $RegPath -Name 'UninstallString' -Value ('\"' + $UninstallCmd + '\"')
+Set-ItemProperty -Path $RegPath -Name 'UninstallString' -Value ('"' + (Join-Path $InstallDir 'uninstall-atrium.cmd') + '"')
 Set-ItemProperty -Path $RegPath -Name 'NoModify' -Value 1 -Type DWord
 Set-ItemProperty -Path $RegPath -Name 'NoRepair' -Value 1 -Type DWord
-";
+# Troca a entrada criada pela beta.1/beta.2 para esta mesma instalacao, se houver.
+Remove-OwnShortcut $StartMenuDir 'ATRIUM.lnk'
+Remove-OwnRegistry $LegacyRegPath
+"#;
 
-const WINDOWS_AUTOSTART_PS1_TEMPLATE: &str = "\
-# __MARKER__
+const WINDOWS_AUTOSTART_PS1_TEMPLATE: &str = r#"# __MARKER__
 # Autostart per-user ATRIUM Senda (__PLATFORM__)
-$ErrorActionPreference = 'Stop'
-$StartupDir = '__STARTUP__'
-$ShortcutPath = Join-Path $StartupDir '__SHORTCUT__'
-$StartCmd = '__START_CMD__'
-$InstallDir = '__INSTALL_DIR__'
-$ExpectedStart = [IO.Path]::GetFullPath($StartCmd)
-$WshShell = New-Object -ComObject WScript.Shell
+__COMMON__
+New-OwnShortcut $StartupDir
+Remove-OwnShortcut $StartupDir 'ATRIUM.lnk'
+"#;
 
-if (Test-Path -LiteralPath $ShortcutPath) {
-  $Existing = $WshShell.CreateShortcut($ShortcutPath)
-  $ExistingTarget = ''
-  try {
-    if ($Existing.TargetPath) { $ExistingTarget = [IO.Path]::GetFullPath($Existing.TargetPath) }
-  } catch { $ExistingTarget = '' }
-  if ($ExistingTarget -ine $ExpectedStart) {
-    throw \"Atalho de inicio automatico existente nao pertence a esta instalacao: $ShortcutPath\"
-  }
-}
-
-New-Item -ItemType Directory -Force -Path $StartupDir | Out-Null
-$Shortcut = $WshShell.CreateShortcut($ShortcutPath)
-$Shortcut.TargetPath = $StartCmd
-$Shortcut.Arguments = 'serve'
-$Shortcut.WorkingDirectory = $InstallDir
-$Shortcut.Save()
-";
-
-fn sh_single_quote(input: &str) -> String {
+pub(crate) fn sh_single_quote(input: &str) -> String {
     format!("'{}'", input.replace('\'', "'\\''"))
 }
 
-fn xdg_desktop_exec_quote(input: &str) -> String {
+pub(crate) fn xdg_desktop_exec_quote(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 8);
     out.push('"');
     for ch in input.chars() {
@@ -829,6 +819,9 @@ fn xdg_desktop_exec_quote(input: &str) -> String {
     out
 }
 
+/// Aspas do systemd. `$` fica literal de propósito: em `Environment=` ele não é
+/// especial e, no caminho do executável, `$$` viraria um arquivo inexistente
+/// (conferido com `systemd-analyze verify`).
 fn systemd_quote(input: &str) -> String {
     let escaped = input
         .replace('\\', "\\\\")
@@ -837,33 +830,30 @@ fn systemd_quote(input: &str) -> String {
     format!("\"{escaped}\"")
 }
 
-fn cmd_escape(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 8);
+/// Valor dentro de `set "X=..."`: entre aspas só `%` é especial para o cmd.exe
+/// (`^` viraria parte do caminho). Aspas não existem em caminhos do Windows.
+fn cmd_quoted_escape(input: &str) -> String {
+    input.replace('%', "%%")
+}
+
+pub(crate) fn path_windows_display(path: &Path) -> String {
+    path.display().to_string().replace('/', "\\")
+}
+
+/// Texto entre aspas simples no PowerShell, que também trata as aspas tipográficas
+/// (`‘ ’ ‚ ‛`) como delimitador.
+fn ps_single_quote_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
-        match ch {
-            '^' => out.push_str("^^"),
-            '%' => out.push_str("%%"),
-            '&' => out.push_str("^&"),
-            '|' => out.push_str("^|"),
-            '<' => out.push_str("^<"),
-            '>' => out.push_str("^>"),
-            '!' => out.push_str("^!"),
-            '"' => out.push_str("^\""),
-            _ => out.push(ch),
+        if matches!(ch, '\'' | '\u{2018}'..='\u{201b}') {
+            out.push(ch);
         }
+        out.push(ch);
     }
     out
 }
 
-fn path_windows_display(path: &Path) -> String {
-    path.display().to_string().replace('/', "\\")
-}
-
-fn ps_single_quote_escape(input: &str) -> String {
-    input.replace('\'', "''")
-}
-
-fn xml_escape(input: &str) -> String {
+pub(crate) fn xml_escape(input: &str) -> String {
     input
         .replace('&', "&amp;")
         .replace('<', "&lt;")

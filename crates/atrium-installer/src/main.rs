@@ -8,12 +8,12 @@ use std::process::ExitCode;
 
 use atrium_installer::{
     apply_update, build_install_plan, check_for_update, default_binary_health_probe,
-    generate_release_keypair, install, load_install_state, migrate_legacy_installation,
-    pack_release_bundle_with_files, resolve_default_install_dir, resolve_local_bundle_sha256,
-    rollback_to_previous, sign_manifest, uninstall, verify_signed_manifest,
-    with_embedded_release_keys, InstallConfig, InstallSource, InstallerError, ReleaseManifest,
-    Result, SignedReleaseManifest, TargetPlatform, TrustedPublicKey, UpdateCheckResult,
-    UpdaterConfig, DEFAULT_CHECK_INTERVAL_MINUTES, INSTALL_STATE_FILE,
+    generate_release_keypair, install, load_install_state, orphan_legacy_data_dir,
+    pack_release_bundle_with_files, resolve_default_install_dir, resolve_install_paths,
+    resolve_local_bundle_sha256, rollback_to_previous, sign_manifest, uninstall,
+    verify_signed_manifest, with_embedded_release_keys, InstallConfig, InstallSource,
+    InstallerError, ReleaseManifest, Result, SignedReleaseManifest, TargetPlatform,
+    TrustedPublicKey, UpdateCheckResult, UpdaterConfig, DEFAULT_CHECK_INTERVAL_MINUTES,
 };
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -83,13 +83,13 @@ struct InstallArgs {
     /// Chave pública confiável no formato `key_id:base64` (pode ser repetida).
     #[arg(long = "trusted-key")]
     trusted_keys: Vec<String>,
-    /// Canal de atualizações (`stable` ou `beta`).
-    #[arg(long, default_value = "stable")]
-    channel: String,
-    /// Diretório de instalação customizado.
+    /// Canal de atualizações (`stable` ou `beta`). Padrão: o da instalação existente ou `stable`.
+    #[arg(long)]
+    channel: Option<String>,
+    /// Diretório de instalação. Obrigatório para atualizar uma instalação personalizada.
     #[arg(long)]
     install_dir: Option<PathBuf>,
-    /// Diretório de dados/cofre customizado.
+    /// Diretório de dados/cofre. Em instalação existente, precisa ser o mesmo dela.
     #[arg(long)]
     data_dir: Option<PathBuf>,
     /// Diretório customizado para o wrapper CLI (`atrium`).
@@ -101,12 +101,12 @@ struct InstallArgs {
     /// Não instalar serviço/daemon de usuário.
     #[arg(long)]
     no_service: bool,
-    /// Ativa ou desativa auto-update automático (`on` ou `off`).
-    #[arg(long, value_enum, default_value = "on")]
-    auto_update: AutoUpdateToggle,
-    /// Intervalo de verificação de auto-update em minutos.
-    #[arg(long, default_value_t = DEFAULT_CHECK_INTERVAL_MINUTES)]
-    check_interval_minutes: u64,
+    /// Ativa ou desativa auto-update automático. Padrão: o da instalação existente ou `on`.
+    #[arg(long, value_enum)]
+    auto_update: Option<AutoUpdateToggle>,
+    /// Intervalo de verificação em minutos. Padrão: o da instalação existente ou 360.
+    #[arg(long)]
+    check_interval_minutes: Option<u64>,
     /// Confirma sem prompt interativo.
     #[arg(long, short = 'y')]
     yes: bool,
@@ -287,7 +287,6 @@ fn cmd_install(args: InstallArgs) -> Result<()> {
         }
     };
 
-    // Valida o pacote local antes de qualquer migração de diretórios.
     if let InstallSource::LocalBundle {
         zip_path,
         expected_sha256,
@@ -305,38 +304,51 @@ fn cmd_install(args: InstallArgs) -> Result<()> {
         }
     }
 
-    let mut paths = platform.default_paths()?;
-    // Instalações beta.1/beta.2 no layout antigo são migradas para a raiz
-    // própria somente quando o usuário não escolheu diretórios explícitos.
-    if args.install_dir.is_none()
-        && args.data_dir.is_none()
-        && !paths.install_dir.join(INSTALL_STATE_FILE).is_file()
-    {
-        if let Ok(legacy) = platform.legacy_paths() {
-            if legacy.install_dir.join(INSTALL_STATE_FILE).is_file() {
-                migrate_legacy_installation(platform, &legacy, &paths)?;
-            }
+    let install_dir = args.install_dir.map(absolute).transpose()?;
+    let mut paths = resolve_install_paths(platform, install_dir.as_deref())?;
+    let existing = match load_install_state(&paths.install_dir) {
+        Ok(state) => Some(state),
+        Err(InstallerError::NotInstalled(_)) => None,
+        Err(error) => return Err(error),
+    };
+    if existing.is_none() && args.data_dir.is_none() {
+        if let Some(old) = orphan_legacy_data_dir(platform)? {
+            return Err(InstallerError::Config(format!(
+                "há dados de uma instalação anterior em '{old}'. Para usá-los, repita com \
+                 --data-dir '{old}'. Para começar um cofre novo, informe outro --data-dir, por \
+                 exemplo '{new}'",
+                old = old.display(),
+                new = paths.data_dir.display()
+            )));
         }
     }
-    if let Some(dir) = args.install_dir {
-        paths.install_dir = dir;
-    }
     if let Some(dir) = args.data_dir {
-        paths.data_dir = dir;
+        paths.data_dir = absolute(dir)?;
     }
     if let Some(dir) = args.bin_dir {
-        paths.bin_dir = dir;
+        paths.bin_dir = absolute(dir)?;
     }
 
     let config = InstallConfig {
         platform,
         source,
         paths,
-        channel: args.channel,
-        auto_update_enabled: matches!(args.auto_update, AutoUpdateToggle::On),
+        channel: args
+            .channel
+            .or_else(|| existing.as_ref().map(|state| state.channel.clone()))
+            .unwrap_or_else(|| "stable".to_string()),
+        auto_update_enabled: match args.auto_update {
+            Some(toggle) => matches!(toggle, AutoUpdateToggle::On),
+            None => existing
+                .as_ref()
+                .is_none_or(|state| state.auto_update_enabled),
+        },
         update_feed_url: args.feed_url,
         trusted_public_keys,
-        check_interval_minutes: args.check_interval_minutes,
+        check_interval_minutes: args
+            .check_interval_minutes
+            .or_else(|| existing.as_ref().map(|state| state.check_interval_minutes))
+            .unwrap_or(DEFAULT_CHECK_INTERVAL_MINUTES),
         create_shortcuts: !args.no_shortcuts,
         install_service: !args.no_service,
     };
@@ -344,6 +356,9 @@ fn cmd_install(args: InstallArgs) -> Result<()> {
     let plan = build_install_plan(&config);
     if !args.yes && !args.json {
         println!("Plano de instalação do ATRIUM ({}):", plan.platform);
+        if plan.existing_installation {
+            println!("  Instalação existente: será atualizada no mesmo lugar");
+        }
         println!("  Aplicativo : {}", plan.install_dir.display());
         println!("  Dados/Cofre: {}", plan.data_dir.display());
         println!("  Canal      : {}", plan.channel);
@@ -362,6 +377,7 @@ fn cmd_install(args: InstallArgs) -> Result<()> {
     }
 
     let report = install(&config)?;
+    print_warnings(&report.warnings);
     if args.json {
         print_json(&report)?;
     } else {
@@ -478,6 +494,7 @@ fn cmd_update(args: UpdateArgs) -> Result<()> {
     }
 
     let report = apply_update(&check, &updater_cfg, default_binary_health_probe)?;
+    print_warnings(&report.warnings);
     if args.json {
         print_json(&report)?;
     } else {
@@ -518,6 +535,7 @@ fn cmd_uninstall(args: UninstallArgs) -> Result<()> {
     }
 
     let report = uninstall(&install_dir, args.purge_data)?;
+    print_warnings(&report.warnings);
     if args.json {
         print_json(&report)?;
     } else {
@@ -679,9 +697,20 @@ fn cmd_release_verify(args: ReleaseVerifyArgs) -> Result<()> {
     Ok(())
 }
 
+/// Caminho absoluto: ele é gravado nos lançadores e no estado.
+fn absolute(path: PathBuf) -> Result<PathBuf> {
+    std::path::absolute(&path).map_err(|source| InstallerError::Io { path, source })
+}
+
+fn print_warnings(warnings: &[String]) {
+    for warning in warnings {
+        eprintln!("AVISO: {warning}");
+    }
+}
+
 fn resolve_install_dir(explicit: Option<PathBuf>) -> Result<PathBuf> {
     if let Some(dir) = explicit {
-        return Ok(dir);
+        return absolute(dir);
     }
     let platform = TargetPlatform::current()?;
     resolve_default_install_dir(platform)

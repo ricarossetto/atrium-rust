@@ -17,13 +17,15 @@ use crate::fs_safe::{
     ensure_dir_no_symlink, random_hex, reject_symlinks_in_path, utc_now_iso8601, write_file_atomic,
 };
 use crate::install::{
-    load_install_state, release_dir_for, save_install_state_atomic, InstallState,
+    load_install_state, plan_script_refresh, release_dir_for, save_install_state_atomic,
+    InstallState,
 };
 use crate::manifest::{
     extract_url_host_and_port, is_forbidden_ip, validate_release_url,
     verify_signed_manifest_with_options, ArtifactEntry, ReleaseManifest, SignedReleaseManifest,
     TrustedPublicKey, VerifyOptions, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES,
 };
+use crate::os_integration::commit_integration;
 use crate::platform::TargetPlatform;
 
 /// Intervalo mínimo permitido entre verificações automáticas (15 minutos).
@@ -56,6 +58,28 @@ pub fn default_update_feed_url(channel: &str, version: &str) -> Option<String> {
             }
         }
         _ => None,
+    }
+}
+
+/// Indica se o endereço é um feed oficial do projeto (e não um escolhido pelo usuário).
+pub fn is_official_update_feed_url(url: &str) -> bool {
+    url == DEFAULT_STABLE_UPDATE_FEED_URL
+        || url
+            .strip_prefix("https://github.com/ricarossetto/atrium-rust/releases/download/v")
+            .and_then(|rest| rest.strip_suffix("/manifest.signed.json"))
+            .is_some_and(|version| Version::parse(version).is_ok())
+}
+
+/// Feed a usar em `channel`: um feed próprio do usuário é mantido; um feed oficial (ou
+/// ausente) passa a ser o oficial do canal.
+pub fn update_feed_for_channel(
+    current: Option<&str>,
+    channel: &str,
+    version: &str,
+) -> Option<String> {
+    match current.map(str::trim).filter(|url| !url.is_empty()) {
+        Some(url) if !is_official_update_feed_url(url) => Some(url.to_string()),
+        _ => default_update_feed_url(channel, version),
     }
 }
 
@@ -138,6 +162,8 @@ pub struct UpdateApplyReport {
     pub release_dir: PathBuf,
     pub binary_path: PathBuf,
     pub pruned_versions: Vec<String>,
+    /// Arquivos de terceiros preservados e outros avisos para o usuário.
+    pub warnings: Vec<String>,
 }
 
 /// Relatório de um rollback explícito para a versão anterior.
@@ -241,7 +267,11 @@ pub fn check_for_update(
         &config.allowed_release_hosts,
     )?;
 
-    if !config.channel.is_empty() && manifest.channel != config.channel {
+    // Quem está no canal beta também recebe versões estáveis. O contrário é recusado.
+    let channel_matches = config.channel.is_empty()
+        || manifest.channel == config.channel
+        || (config.channel == "beta" && manifest.channel == "stable");
+    if !channel_matches {
         return Err(InstallerError::InvalidManifest(format!(
             "canal do manifesto ('{}') diverge do canal configurado ('{}')",
             manifest.channel, config.channel
@@ -304,7 +334,9 @@ pub fn check_for_update(
 
 /// Baixa, verifica SHA-256, extrai em `releases/<new_version>`, executa `health_probe`
 /// e promove atomicamente. Em caso de falha na sonda de saúde, mantém a versão atual
-/// ativa (rollback automático) e registra o erro em `install-state.json`.
+/// ativa (rollback automático) e registra o erro em `install-state.json`. No Windows, os
+/// scripts da pasta do aplicativo são renovados só depois da sonda, com reversão se a
+/// promoção falhar.
 /// **Nunca** toca em `data_dir`.
 pub fn apply_update<F>(
     check_result: &UpdateCheckResult,
@@ -416,7 +448,18 @@ where
         });
     }
 
-    // 5. Promoção atômica (nunca toca em data_dir!).
+    // 5. Scripts do Windows e promoção atômica (nunca toca em data_dir!).
+    let committed = plan_script_refresh(&state, new_version)
+        .and_then(|plan| commit_integration(&plan.writes).map(|undo| (plan, undo)));
+    let (plan, undo) = match committed {
+        Ok(done) => done,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&release_dir);
+            return Err(error);
+        }
+    };
+    let before = state.clone();
+    state.track_managed(&plan.writes);
     let previous = state.active_version.clone();
     state.previous_version = Some(previous.clone());
     state.active_version = new_version.clone();
@@ -428,13 +471,15 @@ where
     state.update_feed_url = Some(config.feed_url.clone());
 
     if let Err(save_err) = save_install_state_atomic(&config.install_dir, &state) {
-        // Se a promoção falhar, tenta restaurar estado anterior atomicamente.
-        state.active_version = previous.clone();
+        // Se a promoção falhar, desfaz os scripts e restaura o estado anterior.
+        undo.rollback();
+        state = before;
         state.last_error = Some(format!(
             "Falha ao promover a versão {new_version}; estado anterior restaurado."
         ));
         state.rolled_back_from = Some(new_version.clone());
         let _ = save_install_state_atomic(&config.install_dir, &state);
+        let _ = fs::remove_dir_all(&release_dir);
         return Err(save_err);
     }
 
@@ -446,6 +491,11 @@ where
         release_dir,
         binary_path: new_binary_path,
         pruned_versions,
+        warnings: plan
+            .conflicts
+            .into_iter()
+            .map(|conflict| conflict.into_warning())
+            .collect(),
     })
 }
 
