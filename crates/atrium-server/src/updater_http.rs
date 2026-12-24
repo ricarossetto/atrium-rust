@@ -31,7 +31,7 @@ use crate::app::{
 use crate::config::ServerConfig;
 use crate::error::ApiError;
 use crate::ports::{AuthService, SessionInfo};
-use crate::timefmt::format_iso8601_utc;
+use crate::timefmt::{format_iso8601_utc, now_unix, sanitize_iso8601_utc};
 
 /// Comprimento máximo de mensagem de erro sanitizada exposta na API JSON de atualizações.
 const MAX_PUBLIC_ERROR_LEN: usize = 200;
@@ -262,7 +262,7 @@ impl UpdateManager {
                 feed_configured,
                 keys_configured,
                 update_in_progress: in_progress,
-                last_checked_at: rt.last_checked_at,
+                last_checked_at: rt.last_checked_at.as_deref().and_then(sanitize_iso8601_utc),
                 available_version: rt.available_version,
                 release_notes: rt.release_notes,
                 restart_required,
@@ -287,7 +287,7 @@ impl UpdateManager {
                 feed_configured,
                 keys_configured,
                 update_in_progress: in_progress,
-                last_checked_at: rt.last_checked_at,
+                last_checked_at: rt.last_checked_at.as_deref().and_then(sanitize_iso8601_utc),
                 available_version: None,
                 release_notes: None,
                 restart_required: false,
@@ -428,11 +428,7 @@ impl UpdateManager {
 }
 
 fn current_utc_iso() -> String {
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    format_iso8601_utc(now_ms)
+    format_iso8601_utc(now_unix())
 }
 
 fn is_office_admin(auth: &dyn AuthService, session: &SessionInfo) -> bool {

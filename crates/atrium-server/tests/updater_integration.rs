@@ -362,7 +362,17 @@ async fn updater_rbac_csrf_e_fluxo_completo_apply_rollback_settings() {
     assert_eq!(check_resp.status, StatusCode::OK, "{}", check_resp.text());
     let check_json = check_resp.json();
     assert_eq!(check_json["availableVersion"], "0.2.0");
-    assert!(check_json["lastCheckedAt"].is_string());
+    let checked_at = check_json["lastCheckedAt"]
+        .as_str()
+        .expect("lastCheckedAt string");
+    let year: i32 = checked_at
+        .get(..4)
+        .and_then(|y| y.parse().ok())
+        .unwrap_or_default();
+    assert!(
+        (2024..=2100).contains(&year),
+        "lastCheckedAt com ano inválido (milissegundos tratados como segundos?): {checked_at}"
+    );
 
     // 6. POST /api/system/updates/apply -> promove 0.2.0, preserva data_dir.
     let apply_resp = post_json(
