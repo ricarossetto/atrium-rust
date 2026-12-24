@@ -355,9 +355,11 @@ auditoria registrado em `RestoreOutcome::legacy_v1_warning`:
 
 - `WorkspaceLock::acquire(data_directory)` / `acquire_with_options(...)`
   usam o arquivo em `temp_dir()/atrium-instance-<16 hex do sha256 do caminho
-  absoluto do diretório raiz>.lock` (0600, conteúdo = PID decimal), com
-  recuperação de lock órfão por PID morto via diretório `.takeover` e
-  falha fechada (`InstanceLockUnverifiable`, `InstanceLockUnavailable`,
+  absoluto do diretório raiz>.lock` (0600, primeira linha = PID decimal e
+  formato v2 com token), o arquivo persistente `.guard` com trava exclusiva
+  do SO (liberada no encerramento forçado) e recuperação de lock órfão segura
+  contra reutilização de PID via diretório `.takeover`, com falha fechada
+  (`InstanceLockUnverifiable`, `InstanceLockUnavailable`,
   `InstanceLocked { holder_pid }`) conforme a política do crate de segurança.
 - `StateStore::acquire_instance_lock()` delega usando `data_directory()` (raiz
   de dados, compartilhada por todos os workspaces). Segundo store/processo no
@@ -365,7 +367,7 @@ auditoria registrado em `RestoreOutcome::legacy_v1_warning`:
   `release()`/`release_with_token(...)`; `Debug` redige o token.
 - O servidor deve adquirir o lock antes de abrir sockets, registrar
   `[ATRIUM_INSTANCE_LOCKED]` e liberar em SIGINT/SIGTERM. Riscos operacionais
-  herdados (zumbi no Linux, takeover órfão, Windows fail-closed) estão
+  (zumbi no Linux, takeover órfão, checagem legada no Windows) estão
   documentados em `crates/atrium-security/docs/API.md`.
 
 ## 8. Erros tipados (`StorageError`)

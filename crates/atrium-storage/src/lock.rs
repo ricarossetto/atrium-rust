@@ -1,10 +1,12 @@
 //! Integração com o lock de instância única do `atrium-security`.
 //!
 //! O lock fica FORA do diretório de dados (em `temp_dir()`, com hash do
-//! caminho absoluto do diretório raiz), no mesmo formato do Senda: arquivo
-//! `0600` contendo apenas o PID decimal. A política completa (takeover,
-//! recuperação de lock órfão por PID morto, fail-closed para conteúdo sem PID
-//! verificável, riscos de zumbi/Windows) está em `atrium-security`.
+//! caminho absoluto do diretório raiz), no arquivo `0600` `.lock` cuja primeira
+//! linha é o PID decimal (formato v2 inclui token local) e usa também um
+//! arquivo persistente `.guard` com trava exclusiva do SO, liberada
+//! automaticamente quando o processo morre. A política completa (takeover,
+//! recuperação de lock órfão segura contra reutilização de PID, fail-closed
+//! para conteúdo inválido) está em `atrium-security`.
 //!
 //! O armazenamento apenas reexporta um guard fino [`WorkspaceLock`] e métodos
 //! de conveniência em [`crate::StateStore::acquire_instance_lock`]; o servidor

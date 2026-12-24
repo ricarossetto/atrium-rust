@@ -141,7 +141,7 @@ if [[ "$MODE" == "wipe" ]]; then
   fi
   LOCK_FILE="$(compute_lock_file "$TARGET_ABS/data")"
   if [[ -n "$LOCK_FILE" && -f "$LOCK_FILE" ]]; then
-    LOCK_PID="$(tr -d '[:space:]' < "$LOCK_FILE" 2>/dev/null || true)"
+    LOCK_PID="$(head -n 1 "$LOCK_FILE" 2>/dev/null | tr -d '[:space:]' || true)"
     if [[ "$LOCK_PID" =~ ^[0-9]+$ ]] && (( 10#$LOCK_PID > 0 )); then
       if [[ -d "/proc/$LOCK_PID" ]] || kill -0 "$LOCK_PID" 2>/dev/null; then
         die "recusando remover '$TARGET_ABS': instância ativa (PID $LOCK_PID) detectada em $LOCK_FILE. Encerre o servidor antes."
