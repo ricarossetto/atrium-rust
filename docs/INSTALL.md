@@ -148,7 +148,13 @@ Deixe o `.zip` e o `SHA256SUMS.txt` na mesma pasta. O instalador usa a lista par
 | macOS | `~/Library/Application Support/atrium-rust/app` | `~/Library/Application Support/atrium-rust/data` |
 | Linux | `~/.local/share/atrium-rust/app` | `~/.local/share/atrium-rust/data` |
 
-O instalador usa identidade própria (`ATRIUM Senda` / `br.adv.atrium.rust`) e não altera nem remove atalhos, registro ou arquivos do ATRIUM antigo em `%LOCALAPPDATA%\ATRIUM` (ou equivalentes em macOS/Linux). Quem já instalou a beta.1 ou a beta.2 tem a instalação e o cofre migrados automaticamente para a pasta própria na primeira atualização pelo instalador.
+O instalador usa identidade própria (`ATRIUM Senda` / `br.adv.atrium.rust`). Cada atalho, script, serviço e registro que ele cria leva o identificador da instalação. Antes de sobrescrever ou apagar um desses itens, ele confere se o item é desta instalação; na dúvida, preserva e avisa. Uma instalação nova para sem alterar nada se encontrar no lugar um arquivo que não é dela.
+
+**Quem já tem a beta.1 ou a beta.2:** nada muda de pasta. O instalador atualiza o aplicativo onde ele está, e o cofre nunca é movido.
+
+- No caminho padrão antigo (`%LOCALAPPDATA%\ATRIUM\app`, por exemplo), a instalação é encontrada sozinha.
+- Em pasta personalizada, o instalador não tem como descobri-la. Informe `--install-dir` e `--data-dir` com os caminhos usados na primeira instalação; sem isso ele criaria uma instalação nova, com cofre vazio.
+- Se só o cofre antigo existir, porque o aplicativo foi desinstalado, o instalador para e mostra o `--data-dir` a usar para continuar com ele.
 
 As opções `--install-dir`, `--data-dir`, `--no-shortcuts` e `--no-service` mudam o padrão. Use `install --help` para ver todas.
 
@@ -237,15 +243,19 @@ FEED=https://github.com/ricarossetto/atrium-rust/releases/download/v<VERSÃO>/ma
 ~/.local/share/atrium-rust/bin/atrium update apply --feed-url "$FEED"
 ```
 
-Reinicie o servidor para usar a versão nova. O atualizador recusa versões iguais ou anteriores à instalada e manifestos de outro canal.
+Reinicie o servidor para usar a versão nova. O atualizador recusa versões iguais ou anteriores à instalada e, no canal estável, manifestos da beta.
 
 O instalador faz o mesmo com `check-update` e `update`. **Quem está na `0.1.0-beta.1` deve fazer backup e seguir este mesmo procedimento.**
+
+No Windows, a atualização também renova o desinstalador e os scripts de registro. Se ela for feita pelo atualizador da beta.1 ou da beta.2, isso acontece no primeiro início da versão nova. Até lá, **não execute o `uninstall-atrium.cmd` antigo**: ele pode apagar atalhos e registro de outro ATRIUM. O `atrium-start.cmd` só é trocado quando se executa `install` de novo, porque pode estar em uso.
 
 ### Automática
 
 O servidor pode verificar e aplicar atualizações em segundo plano, a cada seis horas por padrão. O instalador grava `ATRIUM_INSTALL_DIR` no `atrium.env` e nos lançadores/serviços do sistema, e uma instalação feita pelos comandos oficiais da release já fica com um manifesto assinado configurado, inclusive quando instalada com `--bundle` sem `--feed-url` (na beta, o manifesto da tag instalada; no canal estável, `releases/latest/download/manifest.signed.json`). A tela **Integrações e fontes**, no cartão **Atualizações do aplicativo**, mostra a versão, o canal, a frequência e os botões de verificar, atualizar e reverter. Uma atualização aplicada só entra em uso depois de reiniciar. A assinatura Ed25519 do manifesto continua obrigatória.
 
 **Limite da fase beta:** o endereço gravado na instalação aponta para uma versão específica por tag. A verificação automática só encontra uma versão nova se `ATRIUM_UPDATE_FEED_URL`, no `atrium.env`, apontar para um manifesto que seja atualizado (no canal estável, o endereço fixo é `/releases/latest/download/manifest.signed.json`). Enquanto não houver um endereço fixo para o canal beta, use a linha de comando.
+
+Trocar o canal na tela ou com `install --channel` troca também o endereço oficial. Um endereço escolhido por você é mantido. O canal beta aceita ainda versões estáveis; o canal estável não aceita betas.
 
 Para desativar, desmarque a opção na tela **Integrações e fontes** (cartão **Atualizações do aplicativo**) ou instale com `--auto-update off`.
 
@@ -267,18 +277,20 @@ Pare o servidor e execute o instalador:
 ./atrium-installer-linux-x64 uninstall
 ```
 
-Os dados são preservados. A opção `--purge-data` apaga também o cofre e a chave, **sem possibilidade de recuperação**.
+Informe `--install-dir` se a instalação estiver em pasta personalizada. No Windows há um segundo caminho, com o mesmo resultado: **Aplicativos instalados**, se você registrou o ATRIUM, ou o `uninstall-atrium.cmd` na pasta do aplicativo.
 
-No Linux, se você ativou o serviço, execute antes `systemctl --user disable --now atrium-senda.service`.
+Os dois removem o aplicativo, os atalhos, o início automático e o registro desta instalação. Arquivos desconhecidos na pasta e itens de outro ATRIUM ficam onde estão, com aviso. Se o ATRIUM estiver aberto no Windows, o instalador para e pede que ele seja fechado.
 
-A desinstalação remove apenas arquivos, atalhos e chaves de registro pertencentes à instalação em `atrium-rust`; o ATRIUM antigo em `%LOCALAPPDATA%\ATRIUM` (ou equivalentes) é preservado.
+Os dados são preservados. Só o instalador tem a opção `--purge-data`, que apaga também o cofre e a chave, **sem possibilidade de recuperação**.
+
+No Linux, se você ativou o serviço, execute antes `systemctl --user disable --now atrium-senda.service` (`atrium.service` em instalações vindas da beta.1 ou da beta.2).
 
 ## 9. Problemas comuns
 
 | Mensagem ou sintoma | O que fazer |
 |---|---|
 | `pacote local sem SHA-256` | Coloque o `SHA256SUMS.txt` oficial ao lado do `.zip` ou informe `--sha256`. |
-| `[ATRIUM_INSTANCE_LOCKED]` | Já existe um ATRIUM usando esses dados. Feche-o antes de continuar. |
+| `[ATRIUM_INSTANCE_LOCKED]` | Já existe um ATRIUM usando esses dados. Feche-o antes de continuar. A trava (`atrium-instance.lock`, no diretório de dados) é solta pelo sistema quando o processo termina; não é preciso apagar o arquivo. |
 | `[ATRIUM_PORT_IN_USE]` | Outra aplicação usa a porta 4173. Inicie com `atrium serve --port 4180`. |
 | `ATRIUM_ENCRYPTION_KEY ausente` | Inicie pelo comando `atrium` instalado, que lê o `atrium.env`. |
 | A tela informa que a instalação não tem um endereço de atualizações | Reinstale pelo instalador oficial da release; o instalador configura o feed assinado. |
