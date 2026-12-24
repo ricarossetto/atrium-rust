@@ -1,53 +1,52 @@
-//! Lock de instância única por diretório de dados, portado de `server.mjs`.
+//! Lock de instância única por diretório de dados.
 //!
-//! O arquivo fica FORA do diretório de dados, em `os.tmpdir()`
-//! (`std::env::temp_dir()`), com nome
-//! `atrium-instance-<16 primeiros hex de sha256(caminho absoluto do data dir)>.lock`.
-//! A primeira linha continua sendo o PID decimal do processo dono (compatível
-//! com o formato lido pelo Senda); a partir do formato v2, linhas seguintes
-//! registram `atrium-instance-lock-v2` e o token local do guard. O lock usa
-//! ainda um arquivo `<lock>.guard` persistente com trava exclusiva do SO
-//! (`File::try_lock`): o SO libera a trava automaticamente quando o processo
-//! morre, inclusive em encerramento forçado no Windows, sem depender do PID
-//! (que pode ser reutilizado).
+//! A trava principal fica **dentro do diretório de dados**, em
+//! [`INSTANCE_DATA_LOCK_FILE`], com trava exclusiva do SO (`File::try_lock`). Ela
+//! não depende de `%TEMP%`, é liberada pelo SO quando o processo morre (inclusive em
+//! encerramento forçado) e o arquivo nunca é apagado. Para que remover o arquivo não
+//! abra caminho a uma segunda instância:
+//! - no Unix, o próprio diretório de dados também é travado;
+//! - no Windows, o arquivo é aberto sem `FILE_SHARE_DELETE`, e o SO recusa apagá-lo.
 //!
-//! Aquisição: `create_new`/vínculo atômico do arquivo `.lock` com o conteúdo
-//! v2, serializado pelo diretório `<lock>.takeover` (tentativas com espera,
-//! como os 40 × 50 ms do Senda). Se o `.lock` já existe:
-//! - trava do SO no `.guard` ocupada => há instância viva (recusa com
-//!   [`SecurityError::InstanceLocked`] e o PID gravado);
-//! - `.guard` livre: formato v2 significa dono novo morto (o SO soltou a
-//!   trava), recupera mesmo que o PID tenha sido reutilizado; formato legado
-//!   (só PID) só recupera se o PID não estiver vivo; conteúdo inválido falha
-//!   fechado ([`SecurityError::InstanceLockUnverifiable`]).
+//! [`INSTANCE_DATA_PID_FILE`] guarda o PID do dono, só para a mensagem de erro: no
+//! Windows o conteúdo de um arquivo travado não pode ser lido por outro processo.
 //!
-//! O guard mantém `owner`, `token` local e `pid`; a liberação segura só remove
-//! o arquivo se ele ainda contiver o próprio PID e token, e
-//! [`InstanceLock::release_with_token`] exige o token do guard.
+//! # Compatibilidade com a beta.1, a beta.2 e o Senda
 //!
-//! Diferenças documentadas: o Senda lê o PID com `Number()` (aceita `0x10`,
-//! `1e3`, negativo); aqui só inteiro decimal positivo é aceito na primeira
-//! linha. Um lock com o PID do próprio processo é tratado como vivo
-//! (exclusividade também entre chamadas no mesmo processo). No Linux a vida
-//! do PID legado é verificada por `/proc/<pid>`; em outros Unix há fallback
-//! `kill -0`; no Windows a verificação do PID legado usa `tasklist /FI "PID eq"`
-//! e falha fechada se a consulta não puder ser feita (o lock v2 não depende
-//! dela).
+//! Essas versões só conhecem `atrium-instance-<hash>.lock` no diretório temporário,
+//! com o PID decimal. Depois da trava principal, o mesmo arquivo é criado aqui para que
+//! elas reconheçam esta instância e para que esta as reconheça:
+//! - PID vivo gravado por elas => [`SecurityError::InstanceLocked`];
+//! - PID morto => sobra recuperada, sob o diretório `<lock>.takeover` que elas usam;
+//! - conteúdo sem PID, symlink ou takeover ocupado => falha fechada.
+//!
+//! O arquivo criado por esta versão tem, depois do PID, um sufixo só de espaços
+//! ([`COMPAT_SIGNATURE`]) que as versões antigas ignoram (`trim`). Com a trava principal
+//! livre, uma sobra assim é de um processo morto e é recuperada mesmo que o PID já
+//! pertença a outro programa. Uma versão antiga que use outro `%TEMP%` não pode ser
+//! detectada; é a limitação que motivou a trava no diretório de dados.
+//!
+//! A vida de um PID antigo é verificada por `/proc/<pid>` no Linux, `kill -0` em outros
+//! Unix e `tasklist` no Windows; consulta que falha conta como vivo.
 
 use crate::encoding::hex_lower;
 use crate::error::{Result, SecurityError};
 use crate::fs_hardening::read_bytes_limited_no_symlink;
 use crate::tokens::{constant_time_eq_str, random_bytes, random_token_base64url, sha256_hex};
 use std::fmt;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-/// Teto seguro de leitura do arquivo de lock (PID + formato v2 + token).
-const MAX_INSTANCE_LOCK_BYTES: usize = 512;
-/// Marca do formato novo (PID, identificador e token local do guard).
-pub const INSTANCE_LOCK_FORMAT_V2: &str = "atrium-instance-lock-v2";
+/// Teto de leitura dos arquivos de PID, igual ao da beta.2.
+const MAX_INSTANCE_LOCK_BYTES: usize = 64;
+/// Arquivo da trava do SO dentro do diretório de dados.
+pub const INSTANCE_DATA_LOCK_FILE: &str = "atrium-instance.lock";
+/// PID do dono da trava, informativo, dentro do diretório de dados.
+pub const INSTANCE_DATA_PID_FILE: &str = "atrium-instance.pid";
+/// Sufixo invisível para as versões antigas que identifica o lock desta versão.
+const COMPAT_SIGNATURE: &str = "\n \n\t\n";
 
 /// Prefixo do arquivo de lock no diretório temporário.
 pub const INSTANCE_LOCK_PREFIX: &str = "atrium-instance-";
@@ -55,8 +54,6 @@ pub const INSTANCE_LOCK_PREFIX: &str = "atrium-instance-";
 pub const INSTANCE_LOCK_SUFFIX: &str = ".lock";
 /// Sufixo do diretório de serialização da recuperação.
 pub const INSTANCE_TAKEOVER_SUFFIX: &str = ".takeover";
-/// Sufixo do arquivo persistente de trava exclusiva do SO.
-pub const INSTANCE_GUARD_SUFFIX: &str = ".guard";
 /// Rótulo de dono padrão do guard.
 pub const DEFAULT_OWNER: &str = "atrium-server";
 /// Tentativas padrão para adquirir o diretório de takeover.
@@ -189,7 +186,7 @@ pub fn instance_lock_hash(data_directory: &Path) -> String {
     instance_lock_hash_text(&path_text, cfg!(windows))
 }
 
-/// Caminho do arquivo de lock no diretório temporário do sistema.
+/// Caminho do lock compatível com versões antigas, no diretório temporário do sistema.
 pub fn instance_lock_path(data_directory: &Path) -> PathBuf {
     std::env::temp_dir().join(format!(
         "{INSTANCE_LOCK_PREFIX}{}{INSTANCE_LOCK_SUFFIX}",
@@ -205,12 +202,9 @@ pub fn instance_takeover_path(data_directory: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Caminho do arquivo persistente que carrega a trava exclusiva do SO.
-pub fn instance_guard_path(data_directory: &Path) -> PathBuf {
-    let lock = instance_lock_path(data_directory);
-    let mut name = lock.as_os_str().to_os_string();
-    name.push(INSTANCE_GUARD_SUFFIX);
-    PathBuf::from(name)
+/// Caminho da trava principal, dentro do diretório de dados.
+pub fn instance_data_lock_path(data_directory: &Path) -> PathBuf {
+    data_directory.join(INSTANCE_DATA_LOCK_FILE)
 }
 
 /// Opções do lock (dono lógico e ajustes de espera do takeover).
@@ -261,11 +255,73 @@ impl InstanceLockOptions {
 pub struct InstanceLock {
     lock_path: PathBuf,
     takeover_path: PathBuf,
+    pid_path: PathBuf,
     pid: i64,
     owner: String,
     token: String,
-    guard_file: Option<File>,
-    active: bool,
+    /// Travas do SO; `None` depois de liberar. Soltas por último.
+    data_lock: Option<DataDirLock>,
+}
+
+/// Arquivos abertos com a trava exclusiva do SO sobre o diretório de dados.
+struct DataDirLock {
+    files: Vec<File>,
+}
+
+impl Drop for DataDirLock {
+    /// Destrava explicitamente: no Unix, um processo filho em criação herda o descritor
+    /// até o `exec`, e só fechar o arquivo aqui deixaria a trava presa a ele.
+    fn drop(&mut self) {
+        for file in self.files.iter().rev() {
+            let _ = file.unlock();
+        }
+    }
+}
+
+impl DataDirLock {
+    /// `Ok(None)` quando outro dono já segura a trava.
+    fn try_acquire(data_directory: &Path) -> Result<Option<Self>> {
+        let mut held = Self {
+            files: Vec::with_capacity(2),
+        };
+        // Sistemas de arquivos que não travam diretórios (ex.: NFS) ficam só com a
+        // trava do arquivo.
+        #[cfg(unix)]
+        if let Ok(directory) = File::open(data_directory) {
+            match directory.try_lock() {
+                Ok(()) => held.files.push(directory),
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(_)) => {}
+            }
+        }
+        let path = instance_data_lock_path(data_directory);
+        ensure_lock_path_is_regular_or_absent(&path)?;
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 0x1;
+            const FILE_SHARE_WRITE: u32 = 0x2;
+            options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
+        }
+        let file = options
+            .open(&path)
+            .map_err(|error| SecurityError::SecurityIo(error.to_string()))?;
+        match file.try_lock() {
+            Ok(()) => held.files.push(file),
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(error)) => {
+                return Err(SecurityError::SecurityIo(error.to_string()))
+            }
+        }
+        Ok(Some(held))
+    }
 }
 
 impl fmt::Debug for InstanceLock {
@@ -277,8 +333,7 @@ impl fmt::Debug for InstanceLock {
             .field("pid", &self.pid)
             .field("owner", &self.owner)
             .field("token", &"<redigido>")
-            .field("guard_locked", &self.guard_file.is_some())
-            .field("active", &self.active)
+            .field("held", &self.is_held())
             .finish()
     }
 }
@@ -348,50 +403,15 @@ fn parse_pid(content: &str) -> Option<i64> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum LockRecord {
-    Legacy { pid: i64 },
-    Current { pid: i64, token: String },
+fn compat_lock_content(pid: i64) -> String {
+    format!("{pid}{COMPAT_SIGNATURE}")
 }
 
-impl LockRecord {
-    fn pid(&self) -> i64 {
-        match self {
-            Self::Legacy { pid } | Self::Current { pid, .. } => *pid,
-        }
-    }
-}
-
-fn valid_lock_token(token: &str) -> bool {
-    !token.is_empty()
-        && token.len() <= 128
-        && token
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-}
-
-fn parse_lock_record(content: &str) -> Option<LockRecord> {
-    let mut lines = content.lines();
-    let first = lines.next()?.trim();
-    let pid = parse_pid(first)?;
-    let rest: Vec<&str> = lines
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    if rest.is_empty() {
-        return Some(LockRecord::Legacy { pid });
-    }
-    if rest.len() == 2 && rest[0] == INSTANCE_LOCK_FORMAT_V2 && valid_lock_token(rest[1]) {
-        return Some(LockRecord::Current {
-            pid,
-            token: rest[1].to_string(),
-        });
-    }
-    None
-}
-
-fn format_lock_content(pid: i64, token: &str) -> String {
-    format!("{pid}\n{INSTANCE_LOCK_FORMAT_V2}\n{token}\n")
+/// Sobra do lock compatível deixada por esta versão (nunca por uma antiga).
+fn is_own_format(content: &str) -> bool {
+    content
+        .strip_suffix(COMPAT_SIGNATURE)
+        .is_some_and(|pid| parse_pid(pid).is_some())
 }
 
 fn read_lock_content_limited(lock_path: &Path) -> std::io::Result<String> {
@@ -477,37 +497,6 @@ fn try_create_lock(lock_path: &Path, content: &str) -> std::io::Result<()> {
     Ok(())
 }
 
-fn open_or_create_guard(guard_path: &Path) -> std::io::Result<File> {
-    if let Ok(meta) = fs::symlink_metadata(guard_path) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(std::io::Error::new(
-                ErrorKind::InvalidInput,
-                "arquivo de guarda do lock não é arquivo regular",
-            ));
-        }
-    }
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = options.open(guard_path)?;
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        return Err(std::io::Error::new(
-            ErrorKind::InvalidInput,
-            "arquivo de guarda do lock não é arquivo regular",
-        ));
-    }
-    Ok(file)
-}
-
-fn lock_is_contended(error: &std::fs::TryLockError) -> bool {
-    matches!(error, std::fs::TryLockError::WouldBlock)
-}
-
 fn ensure_lock_path_is_regular_or_absent(lock_path: &Path) -> Result<()> {
     match fs::symlink_metadata(lock_path) {
         Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => {
@@ -519,20 +508,14 @@ fn ensure_lock_path_is_regular_or_absent(lock_path: &Path) -> Result<()> {
     }
 }
 
-fn read_lock_record_retry(lock_path: &Path) -> Result<LockRecord> {
-    let content = read_lock_content_with_retry(lock_path).unwrap_or_default();
-    parse_lock_record(&content).ok_or(SecurityError::InstanceLockUnverifiable)
-}
-
 /// Verifica se o PID está vivo.
 ///
 /// Linux: existência de `/proc/<pid>` (permissão negada conta como vivo;
 /// qualquer erro inesperado falha fechado como vivo). Outros Unix: `kill -0`
 /// (falha só é "morto" quando o stderr indica processo inexistente). Windows:
 /// consulta `tasklist /FI "PID eq <pid>" /FO CSV /NH`; se a consulta falhar,
-/// falha fechado (vivo). Observação: esta checagem por PID é usada apenas para
-/// locks legados (sem marcador v2); locks novos usam a trava do SO no `.guard`,
-/// imune a reutilização de PID.
+/// falha fechado (vivo). Só é usada para locks de versões antigas; a trava
+/// principal é do SO e não depende de PID.
 pub fn process_is_alive(pid: i64) -> bool {
     if pid <= 0 {
         return false;
@@ -642,104 +625,31 @@ impl InstanceLock {
     ) -> Result<Self> {
         let lock_path = instance_lock_path(data_directory);
         let takeover_path = instance_takeover_path(data_directory);
-        let guard_path = instance_guard_path(data_directory);
+        let pid_path = data_directory.join(INSTANCE_DATA_PID_FILE);
         let pid = current_pid();
         let token = random_token_base64url(16)?;
-        let lock_content = format_lock_content(pid, &token);
 
-        ensure_lock_path_is_regular_or_absent(&lock_path)?;
-
-        // A trava exclusiva do SO fica num arquivo `.guard` persistente; o SO
-        // solta essa trava quando o processo morre (inclusive encerramento
-        // forçado no Windows), então ela é a fonte de verdade sobre existir
-        // outra instância viva, sem depender do PID gravado no `.lock`.
-        let guard_file = open_or_create_guard(&guard_path).map_err(|error| {
-            if error.kind() == ErrorKind::InvalidInput {
-                SecurityError::InstanceLockUnverifiable
-            } else {
-                SecurityError::SecurityIo(error.to_string())
-            }
-        })?;
-        match guard_file.try_lock() {
-            Ok(()) => {}
-            Err(error) if lock_is_contended(&error) => {
-                let content = read_lock_content_with_retry(&lock_path).unwrap_or_default();
-                return match parse_lock_record(&content) {
-                    Some(record @ LockRecord::Current { .. }) => {
-                        Err(SecurityError::InstanceLocked {
-                            holder_pid: record.pid(),
-                        })
-                    }
-                    Some(record @ LockRecord::Legacy { .. }) if process_is_alive(record.pid()) => {
-                        Err(SecurityError::InstanceLocked {
-                            holder_pid: record.pid(),
-                        })
-                    }
-                    _ => Err(SecurityError::InstanceLockUnavailable(
-                        "outra instância está mantendo a trava".into(),
-                    )),
-                };
-            }
-            Err(error) => return Err(SecurityError::SecurityIo(error.to_string())),
-        }
-
-        // Serializa a inspeção/recuperação do arquivo `.lock` com versões
-        // antigas que também usam este diretório de takeover.
-        let _takeover = TakeoverGuard::acquire(&takeover_path, options)?;
-
-        let mut creation_attempts = 0usize;
-        loop {
-            creation_attempts += 1;
-            ensure_lock_path_is_regular_or_absent(&lock_path)?;
-            match fs::symlink_metadata(&lock_path) {
-                Ok(_) => {
-                    let record = read_lock_record_retry(&lock_path)?;
-                    let can_recover = match &record {
-                        // Formato v2: a trava do SO no `.guard` está livre,
-                        // logo o dono novo morreu (mesmo que o PID tenha sido
-                        // reutilizado por outro processo).
-                        LockRecord::Current { .. } => true,
-                        // Formato legado (beta.1/beta.2/Senda): só recupera
-                        // quando é seguro afirmar que o PID não está vivo.
-                        LockRecord::Legacy { pid: holder_pid } => !process_is_alive(*holder_pid),
-                    };
-                    if !can_recover {
-                        return Err(SecurityError::InstanceLocked {
-                            holder_pid: record.pid(),
-                        });
-                    }
-                    match fs::remove_file(&lock_path) {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == ErrorKind::NotFound => {}
-                        Err(error) => {
-                            return Err(SecurityError::SecurityIo(error.to_string()));
-                        }
-                    }
-                }
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(SecurityError::SecurityIo(error.to_string())),
-            }
-            match try_create_lock(&lock_path, &lock_content) {
-                Ok(()) => break,
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-                    if creation_attempts >= 3 {
-                        return Err(SecurityError::InstanceLockUnavailable(
-                            "outro processo recriou a trava durante a recuperação".into(),
-                        ));
-                    }
-                }
-                Err(error) => return Err(SecurityError::SecurityIo(error.to_string())),
-            }
-        }
+        let Some(data_lock) = DataDirLock::try_acquire(data_directory)? else {
+            let holder = live_holder_pid(&[&pid_path, &lock_path]);
+            return Err(match holder {
+                Some(holder_pid) => SecurityError::InstanceLocked { holder_pid },
+                None => SecurityError::InstanceLockUnavailable(
+                    "outra instância está mantendo a trava".into(),
+                ),
+            });
+        };
+        acquire_compat_lock(&lock_path, &takeover_path, pid, options)?;
+        // Informativo: sem ele a recusa só perde o PID na mensagem.
+        let _ = replace_pid_file(&pid_path, pid);
 
         Ok(Self {
             lock_path,
             takeover_path,
+            pid_path,
             pid,
             owner: options.owner.clone(),
             token,
-            guard_file: Some(guard_file),
-            active: true,
+            data_lock: Some(data_lock),
         })
     }
 
@@ -758,7 +668,7 @@ impl InstanceLock {
         &self.token
     }
 
-    /// Caminho do arquivo de lock.
+    /// Caminho do lock compatível com versões antigas.
     pub fn lock_path(&self) -> &Path {
         &self.lock_path
     }
@@ -770,11 +680,11 @@ impl InstanceLock {
 
     /// `true` enquanto este guard ainda detém o lock.
     pub fn is_held(&self) -> bool {
-        self.active
+        self.data_lock.is_some()
     }
 
-    /// Libera o lock de forma segura: só remove o arquivo se ele ainda contiver
-    /// o próprio PID. Idempotente; devolve `true` se removeu agora.
+    /// Libera a trava. O lock compatível só é removido se ainda for o deste processo.
+    /// Idempotente; devolve `true` se o removeu agora.
     pub fn release(&mut self) -> Result<bool> {
         self.release_inner(None)
     }
@@ -786,7 +696,7 @@ impl InstanceLock {
     }
 
     fn release_inner(&mut self, token: Option<&str>) -> Result<bool> {
-        if !self.active {
+        if !self.is_held() {
             return Ok(false);
         }
         if let Some(token) = token {
@@ -794,41 +704,89 @@ impl InstanceLock {
                 return Ok(false);
             }
         }
-        let content = match read_lock_content_limited(&self.lock_path) {
-            Ok(content) => content,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                self.active = false;
-                self.guard_file.take();
-                return Ok(false);
-            }
-            Err(error) => return Err(SecurityError::SecurityIo(error.to_string())),
-        };
-        let matches_guard = matches!(
-            parse_lock_record(&content),
-            Some(LockRecord::Current { pid, token: file_token })
-                if pid == self.pid && constant_time_eq_str(&file_token, &self.token)
-        );
-        if !matches_guard {
-            // O arquivo foi substituído por outra instância: não tocar nele,
-            // mas soltar a trava de guarda deste guard.
-            self.active = false;
-            self.guard_file.take();
-            return Ok(false);
+        // As remoções acontecem com a trava ainda presa; ela sai de escopo no fim.
+        let _data_lock = self.data_lock.take();
+        let _ = fs::remove_file(&self.pid_path);
+        match read_lock_content_limited(&self.lock_path) {
+            Ok(content) if content == compat_lock_content(self.pid) => {}
+            // Ausente ou substituído por outra versão: não tocar nele.
+            _ => return Ok(false),
         }
         match fs::remove_file(&self.lock_path) {
-            Ok(()) => {
-                self.active = false;
-                self.guard_file.take();
-                Ok(true)
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                self.active = false;
-                self.guard_file.take();
-                Ok(false)
-            }
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
             Err(error) => Err(SecurityError::SecurityIo(error.to_string())),
         }
     }
+}
+
+/// Cria o lock compatível, recusando se uma versão antiga viva o detém. A trava
+/// principal já está presa, então outra instância desta versão não concorre aqui.
+fn acquire_compat_lock(
+    lock_path: &Path,
+    takeover_path: &Path,
+    pid: i64,
+    options: &InstanceLockOptions,
+) -> Result<()> {
+    ensure_lock_path_is_regular_or_absent(lock_path)?;
+    let content = compat_lock_content(pid);
+    let io_error = |error: std::io::Error| SecurityError::SecurityIo(error.to_string());
+    match try_create_lock(lock_path, &content) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+        // Diretório temporário ausente ou sem escrita: uma versão antiga também não
+        // conseguiria criar o lock dela ali, e a trava principal já protege os dados.
+        Err(_) => return Ok(()),
+    }
+
+    let _takeover = TakeoverGuard::acquire(takeover_path, options)?;
+    ensure_lock_path_is_regular_or_absent(lock_path)?;
+    let existing = read_lock_content_with_retry(lock_path).unwrap_or_default();
+    let holder_pid = parse_pid(&existing).ok_or(SecurityError::InstanceLockUnverifiable)?;
+    if !is_own_format(&existing) && process_is_alive(holder_pid) {
+        return Err(SecurityError::InstanceLocked { holder_pid });
+    }
+    match fs::remove_file(lock_path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error(error)),
+    }
+    // Uma versão antiga cria o arquivo sem passar pelo takeover e pode vencer aqui.
+    try_create_lock(lock_path, &content).map_err(|error| {
+        if error.kind() == ErrorKind::AlreadyExists {
+            SecurityError::InstanceLockUnavailable(
+                "outro processo recriou a trava durante a recuperação".into(),
+            )
+        } else {
+            io_error(error)
+        }
+    })
+}
+
+/// PID vivo de quem segura a trava. O dono grava o PID logo depois de travar; até lá os
+/// arquivos podem ter a sobra de um processo morto, que não deve ir para a mensagem.
+fn live_holder_pid(paths: &[&Path]) -> Option<i64> {
+    for attempt in 0..10 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let holder = paths
+            .iter()
+            .filter_map(|path| parse_pid(&read_lock_content_limited(path).ok()?))
+            .find(|pid| process_is_alive(*pid));
+        if holder.is_some() {
+            return holder;
+        }
+    }
+    None
+}
+
+fn replace_pid_file(pid_path: &Path, pid: i64) -> std::io::Result<()> {
+    match fs::remove_file(pid_path) {
+        Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    try_create_lock(pid_path, &pid.to_string())
 }
 
 impl Drop for InstanceLock {
@@ -846,10 +804,6 @@ mod tests {
     fn cleanup(lock_path: &Path, takeover_path: &Path) {
         let _ = fs::remove_file(lock_path);
         let _ = fs::remove_dir(takeover_path);
-        if let Some(name) = lock_path.file_name().and_then(|n| n.to_str()) {
-            let _ =
-                fs::remove_file(lock_path.with_file_name(format!("{name}{INSTANCE_GUARD_SUFFIX}")));
-        }
     }
 
     #[test]
@@ -900,7 +854,7 @@ mod tests {
             written.lines().next().map(str::trim),
             Some(pid_text.as_str())
         );
-        assert!(written.contains(INSTANCE_LOCK_FORMAT_V2));
+        assert_eq!(written, compat_lock_content(current_pid()));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -973,7 +927,7 @@ mod tests {
             written.lines().next().map(str::trim),
             Some(pid_text.as_str())
         );
-        assert!(written.contains(INSTANCE_LOCK_FORMAT_V2));
+        assert_eq!(written, compat_lock_content(current_pid()));
         assert!(
             !takeover_path.exists(),
             "takeover deve ser removido ao final"
@@ -1029,6 +983,22 @@ mod tests {
         let _ = child.wait();
         // Depois de colhido e reaped, o PID deixa de existir.
         assert!(!process_is_alive(pid));
+    }
+
+    #[test]
+    fn recusa_nao_informa_pid_de_processo_morto() {
+        let directory = tempdir().unwrap();
+        let lock_path = instance_lock_path(directory.path());
+        // Outro dono já travou, mas só há sobras de um processo morto.
+        let _held = DataDirLock::try_acquire(directory.path()).unwrap().unwrap();
+        fs::write(&lock_path, "4294967295").unwrap();
+        fs::write(directory.path().join(INSTANCE_DATA_PID_FILE), "4294967295").unwrap();
+        let error = InstanceLock::acquire(directory.path()).unwrap_err();
+        assert!(
+            matches!(error, SecurityError::InstanceLockUnavailable(_)),
+            "{error:?}"
+        );
+        cleanup(&lock_path, &instance_takeover_path(directory.path()));
     }
 
     #[test]
@@ -1163,7 +1133,7 @@ mod tests {
         let threads = 8usize;
         let barrier = Barrier::new(threads);
         let pid = current_pid();
-        let content = format_lock_content(pid, "token-de-teste-0123456789");
+        let content = compat_lock_content(pid);
         let results: Vec<std::io::Result<()>> = std::thread::scope(|scope| {
             let mut handles = Vec::new();
             for _ in 0..threads {
@@ -1196,8 +1166,7 @@ mod tests {
             content.lines().next().map(str::trim),
             Some(pid.to_string().as_str())
         );
-        assert!(content.contains(INSTANCE_LOCK_FORMAT_V2));
-        assert!(!content.is_empty());
+        assert_eq!(content, compat_lock_content(pid));
         let lock_name = lock_path
             .file_name()
             .unwrap()
@@ -1250,31 +1219,34 @@ mod tests {
     }
 
     #[test]
-    fn lock_v2_de_dono_morto_recupera_mesmo_com_pid_reutilizado() {
-        let directory = tempdir().unwrap();
-        let lock_path = instance_lock_path(directory.path());
-        let takeover_path = instance_takeover_path(directory.path());
-        cleanup(&lock_path, &takeover_path);
+    fn so_o_sufixo_exato_identifica_o_lock_desta_versao() {
+        assert!(is_own_format(&compat_lock_content(4321)));
+        for legacy in ["4321", "4321\n", " 4321 ", "abc\n \n\t\n", "\n \n\t\n"] {
+            assert!(!is_own_format(legacy), "{legacy:?}");
+        }
+        assert_eq!(parse_pid(&compat_lock_content(4321)), Some(4321));
+    }
 
-        // Formato v2 deixado por um dono novo que morreu; o PID gravado agora
-        // pertence a outro processo vivo (reutilização de PID). O lock de SO
-        // está livre, então é seguro afirmar que o dono morreu e recuperar.
-        let reused_pid = std::process::id();
-        fs::write(
-            &lock_path,
-            format!("{reused_pid}\natrium-instance-lock-v2\ntoken-antigo-0123456789\n"),
-        )
-        .unwrap();
-        let mut lock = InstanceLock::acquire(directory.path()).unwrap();
-        assert_eq!(lock.pid(), i64::from(std::process::id()));
-        let content = fs::read_to_string(&lock_path).unwrap();
-        assert!(content.starts_with(&format!("{reused_pid}\n")));
-        assert!(content.contains("atrium-instance-lock-v2"));
-        assert!(!content.contains("token-antigo-0123456789"));
-        assert!(!takeover_path.exists());
-        assert!(lock.release().unwrap());
-        assert!(!lock_path.exists());
-        cleanup(&lock_path, &takeover_path);
+    #[test]
+    fn arquivos_no_diretorio_de_dados_sao_privados_e_a_trava_persiste() {
+        let directory = tempdir().unwrap();
+        let lock = InstanceLock::acquire(directory.path()).unwrap();
+        let data_lock = instance_data_lock_path(directory.path());
+        let pid_file = directory.path().join(INSTANCE_DATA_PID_FILE);
+        assert_eq!(
+            parse_pid(&fs::read_to_string(&pid_file).unwrap()),
+            Some(current_pid())
+        );
+        #[cfg(unix)]
+        for file in [&data_lock, &pid_file] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(file).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        drop(lock);
+        assert!(data_lock.exists() && !pid_file.exists());
     }
 
     #[test]

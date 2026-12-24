@@ -1,8 +1,7 @@
 //! Testes de integração do lock de instância única por diretório de dados.
 
 use atrium_security::{
-    instance_guard_path, instance_lock_path, instance_takeover_path, InstanceLockOptions,
-    SecurityError,
+    instance_lock_path, instance_takeover_path, InstanceLockOptions, SecurityError,
 };
 use atrium_storage::{FixedClock, StateStore, WorkspaceLock, WorkspacePaths};
 use std::fs;
@@ -28,10 +27,8 @@ fn store(directory: &Path, workspace_id: &str) -> StateStore {
 
 fn cleanup(data_directory: &Path) {
     let lock = instance_lock_path(data_directory);
-    let guard = instance_guard_path(data_directory);
     let takeover = instance_takeover_path(data_directory);
     let _ = fs::remove_file(lock);
-    let _ = fs::remove_file(guard);
     let _ = fs::remove_dir_all(takeover);
 }
 
@@ -58,9 +55,6 @@ fn segundo_store_no_mesmo_diretorio_falha_com_pid_vivo() {
     assert_eq!(lock.lock_path(), lock_path.as_path());
     assert!(lock.is_held());
     assert_eq!(lock_first_line(&lock_path), std::process::id().to_string());
-    assert!(fs::read_to_string(&lock_path)
-        .expect("lock")
-        .contains("atrium-instance-lock-v2"));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -145,9 +139,6 @@ fn lock_orfao_e_recuperado_e_takeover_ocupado_falha_fechado() {
     .expect("recuperar órfão");
     assert_eq!(lock.owner(), "teste-sintetico");
     assert_eq!(lock_first_line(&lock_path), std::process::id().to_string());
-    assert!(fs::read_to_string(&lock_path)
-        .expect("lock")
-        .contains("atrium-instance-lock-v2"));
     assert!(!takeover.exists());
     assert!(lock.release().expect("liberar"));
 

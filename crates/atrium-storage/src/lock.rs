@@ -1,12 +1,8 @@
 //! Integração com o lock de instância única do `atrium-security`.
 //!
-//! O lock fica FORA do diretório de dados (em `temp_dir()`, com hash do
-//! caminho absoluto do diretório raiz), no arquivo `0600` `.lock` cuja primeira
-//! linha é o PID decimal (formato v2 inclui token local) e usa também um
-//! arquivo persistente `.guard` com trava exclusiva do SO, liberada
-//! automaticamente quando o processo morre. A política completa (takeover,
-//! recuperação de lock órfão segura contra reutilização de PID, fail-closed
-//! para conteúdo inválido) está em `atrium-security`.
+//! A trava principal é do SO e fica em `atrium-instance.lock`, dentro do diretório
+//! de dados; um segundo arquivo em `temp_dir()` mantém a exclusão com a beta.1, a
+//! beta.2 e o Senda. A política completa está em `atrium_security::instance_lock`.
 //!
 //! O armazenamento apenas reexporta um guard fino [`WorkspaceLock`] e métodos
 //! de conveniência em [`crate::StateStore::acquire_instance_lock`]; o servidor
@@ -53,7 +49,7 @@ impl WorkspaceLock {
         self.inner.token()
     }
 
-    /// Caminho do arquivo de lock em `temp_dir()`.
+    /// Caminho do lock compatível em `temp_dir()`.
     pub fn lock_path(&self) -> &Path {
         self.inner.lock_path()
     }
@@ -92,7 +88,7 @@ impl WorkspaceLock {
 /// Prefixo dos arquivos de lock do Senda (`atrium-instance-`).
 pub const LOCK_FILE_PREFIX: &str = INSTANCE_LOCK_PREFIX;
 
-/// Caminho do lock para um diretório de dados (reexportação de conveniência).
+/// Caminho do lock compatível de um diretório de dados (reexportação de conveniência).
 pub fn lock_path(data_directory: &Path) -> PathBuf {
     atrium_security::instance_lock_path(data_directory)
 }
