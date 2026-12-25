@@ -352,6 +352,7 @@ dependencies = [
  "atrium-judicial",
  "atrium-security",
  "atrium-storage",
+ "atrium-ui",
  "axum",
  "base64 0.22.1",
  "rand 0.9.5",

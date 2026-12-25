@@ -957,6 +957,12 @@ fn push_collection_matches(
             if let Some(val) = clean_text_opt(obj.get(k)) {
                 fields.push((k, val));
             }
+            // Anotações de processo são uma lista de itens com texto.
+            for item in obj.get(k).and_then(Value::as_array).into_iter().flatten() {
+                if let Some(val) = clean_text_opt(item.get("text")) {
+                    fields.push((k, val));
+                }
+            }
         }
         if let Some((matched_field, rank)) = match_tokens_in_fields(tokens, &fields, primary_count)
         {

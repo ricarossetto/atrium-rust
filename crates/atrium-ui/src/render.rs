@@ -998,10 +998,10 @@ fn processes_list_region(app: &App) -> String {
             format!("<h3>Andamentos</h3><ul class=\"movement-list\">{movements}</ul>")
         };
         let mut facts = String::new();
-        let opposing = if selected.secrecy {
-            ""
+        let (opposing, notes) = if selected.secrecy {
+            ("", "")
         } else {
-            selected.opposing.as_str()
+            (selected.opposing.as_str(), selected.notes.as_str())
         };
         for (label, value) in [
             ("Cliente", selected.display_client().as_str()),
@@ -1009,6 +1009,7 @@ fn processes_list_region(app: &App) -> String {
             ("Órgão", selected.court.as_str()),
             ("Área", selected.area.as_str()),
             ("Tipo de ação", selected.action_type.as_str()),
+            ("Anotações", notes),
         ] {
             push_fact(&mut facts, label, value);
         }

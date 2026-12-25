@@ -7,7 +7,7 @@ use crate::model::{format_brl, parse_reais_to_cents, ContactRole};
 use atrium_core::calendar::is_valid_date_only;
 use atrium_core::cnj::{clean_cnj, format_cnj, is_valid_cnj};
 use atrium_core::links::{count_links, process_link_count, unlink_all, LinkTarget};
-use atrium_core::record_rules::{finance_amount_cents, MAX_FINANCE_AMOUNT_CENTS};
+use atrium_core::record_rules::{finance_amount_cents, form_note_id, MAX_FINANCE_AMOUNT_CENTS};
 use serde_json::{json, Map, Value};
 
 /// Erro de formulário: o campo que a pessoa precisa corrigir e a mensagem.
@@ -960,9 +960,11 @@ pub fn upsert_process(
         ("process-court", "court"),
         ("process-area", "area"),
         ("process-action-type", "actionType"),
-        ("process-notes", "notes"),
     ] {
         edit.text(draft, field, key);
+    }
+    if edit.changed(draft, "process-notes") {
+        set_form_note(&mut edit.map, id, draft.notes.trim());
     }
     if edit.changed(draft, "process-number") {
         let digits = clean_cnj(&draft.number);
@@ -1424,7 +1426,7 @@ pub fn process_draft_from_state(state: &Value, id: &str) -> Option<ProcessDraft>
         court: text_field(item, "court"),
         area: text_field(item, "area"),
         action_type: first_text(item, &["actionType", "subject"]),
-        notes: text_field(item, "notes"),
+        notes: form_note(item, id),
         secrecy: item
             .get("secrecy")
             .and_then(Value::as_bool)
@@ -1644,6 +1646,36 @@ fn apply_scope(map: &mut Map<String, Value>, private_scope: bool, owner_user_id:
     } else {
         map.insert("scope".into(), json!("office"));
         map.remove("privateOwnerUserId");
+    }
+}
+
+/// Anotação do formulário, guardada como um item da lista `notes` do processo.
+fn form_note(process: &Value, id: &str) -> String {
+    let note_id = form_note_id(id);
+    collection(process, "notes")
+        .iter()
+        .find(|note| text_field(note, "id") == note_id)
+        .map(|note| text_field(note, "text"))
+        .unwrap_or_default()
+}
+
+/// Grava só a anotação do formulário; as demais ficam como estão.
+fn set_form_note(process: &mut Map<String, Value>, id: &str, text: &str) {
+    let note_id = form_note_id(id);
+    let entry = process.entry("notes").or_insert_with(|| json!([]));
+    let Some(notes) = entry.as_array_mut() else {
+        return;
+    };
+    let position = notes
+        .iter()
+        .position(|note| text_field(note, "id") == note_id);
+    match position {
+        Some(index) if text.is_empty() => {
+            notes.remove(index);
+        }
+        Some(index) => notes[index]["text"] = json!(text),
+        None if text.is_empty() => {}
+        None => notes.push(json!({ "id": note_id, "text": text })),
     }
 }
 

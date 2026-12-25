@@ -7,7 +7,7 @@
 //! gravações seguintes. O valor original nunca é descartado em silêncio.
 
 use crate::calendar::{is_valid_date_only, parse_iso_timestamp_ms};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 /// Máximo de subitens em `expenses`, `feeInstallments` e `receipts`.
 pub const MAX_FINANCE_SUBITEMS: usize = 500;
@@ -353,7 +353,9 @@ pub(crate) fn check_records(state: &Map<String, Value>) -> Check {
 ///   convertidos sem perda;
 /// - o que não tem conversão segura sai do campo e o original é preservado: em
 ///   `legacy<Campo>` no próprio item, ou em `feeNotes` quando o campo é do
-///   processo/contato, pois `feeNotes` já é restrito a quem vê o financeiro.
+///   processo/contato, pois `feeNotes` já é restrito a quem vê o financeiro;
+/// - anotação de processo em texto corrido vira o item da lista que o
+///   formulário edita.
 ///
 /// Lista aninhada acima de [`MAX_FINANCE_SUBITEMS`] não é alterada, porque
 /// cortá-la mudaria totais; ela continua sendo recusada pela validação.
@@ -385,6 +387,11 @@ pub fn normalize_legacy_records(state: &mut Value) {
             }
         }
     }
+    for process in list_mut(state, "processes") {
+        if let Some(map) = process.as_object_mut() {
+            fix_process_notes(map);
+        }
+    }
     for lead in list_mut(state, "leads") {
         fix_lead(lead);
     }
@@ -396,6 +403,27 @@ pub fn normalize_legacy_records(state: &mut Value) {
             stash(settings, "documentNamingTemplate");
         }
     }
+}
+
+/// Identificador, na lista `notes` do processo, da anotação que o formulário
+/// de cadastro edita. As outras anotações da lista não são tocadas por ele.
+pub fn form_note_id(process_id: &str) -> String {
+    format!("anotacoes-{}", process_id.trim())
+}
+
+fn fix_process_notes(map: &mut Map<String, Value>) {
+    let text = match map.get("notes") {
+        None | Some(Value::Array(_)) => return,
+        Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.trim().to_string(),
+        Some(_) => return stash(map, "notes"),
+    };
+    if text.is_empty() {
+        map.remove("notes");
+        return;
+    }
+    let id = form_note_id(map.get("id").and_then(Value::as_str).unwrap_or_default());
+    map.insert("notes".into(), json!([{ "id": id, "text": text }]));
 }
 
 fn list_mut<'a>(map: &'a mut Map<String, Value>, name: &str) -> &'a mut [Value] {

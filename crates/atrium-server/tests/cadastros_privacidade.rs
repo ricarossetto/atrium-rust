@@ -1,6 +1,10 @@
 //! Servidor real: privacidade financeira entre dois usuários e recusa direta.
 mod support;
 
+use atrium_ui::cadastros::{
+    upsert_contact, upsert_finance, upsert_process, ContactDraft, Draft, FinanceDraft, FormResult,
+    ProcessDraft,
+};
 use axum::http::StatusCode;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
@@ -441,4 +445,210 @@ async fn excluir_pai_particular_nao_mostra_registro_nem_arquivo_ao_escritorio() 
         assert_eq!(mine[name].as_array().unwrap().len(), 2, "{name}");
     }
     assert!(files(&other).await.contains("arquivo-comum"));
+}
+
+type Upsert<D> = fn(&mut Value, &D, &str, Option<&str>, &str) -> FormResult;
+
+/// Preenche o formulário inteiro, salva no servidor, reabre e compara campo a
+/// campo; depois faz o mesmo editando. Campo novo sem valor aqui reprova.
+async fn fill_save_reopen<D: Draft + Default>(
+    router: &axum::Router,
+    who: &Session,
+    id: &str,
+    upsert: Upsert<D>,
+    blank: &[&str],
+    values: &[(&str, &str, &str)],
+) {
+    for (field, _) in D::FIELDS {
+        assert!(
+            blank.contains(field) || values.iter().any(|(name, _, _)| name == field),
+            "{field} não tem valor no teste"
+        );
+    }
+    for editing in [false, true] {
+        let (mut state, revision) = read_state(router, who).await;
+        let mut draft = if editing {
+            D::from_state(&state, id).expect("registro salvo")
+        } else {
+            D::default()
+        };
+        for (field, first, second) in values {
+            draft.set(field, if editing { second } else { first });
+        }
+        upsert(&mut state, &draft, id, None, "2026-12-25T12:00:00Z")
+            .unwrap_or_else(|error| panic!("{id}: {error:?}"));
+        let saved = save_state(router, who, state, revision.as_deref()).await;
+        assert_eq!(saved.status, StatusCode::OK, "{id}: {}", saved.text());
+        let (state, _) = read_state(router, who).await;
+        let reopened = D::from_state(&state, id).expect("registro reaberto");
+        for (field, first, second) in values {
+            let expected = if editing { second } else { first };
+            assert_eq!(&reopened.get(field), expected, "{id}: {field}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn todos_os_campos_dos_tres_formularios_salvam_e_voltam_iguais() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let data_dir = temp.path().join("data");
+    std::fs::create_dir_all(&data_dir).expect("data");
+    let router = atrium_server::build_router(test_config(&data_dir, &temp.path().join("ui")))
+        .expect("router");
+    let admin = setup_admin(&router).await;
+    let (_, revision) = read_state(&router, &admin).await;
+    let empty = json!({ "schemaVersion": 12, "contacts": [], "processes": [] });
+    write_state(&router, &admin, empty, revision.as_deref()).await;
+
+    for (id, private) in [("c-1", "false"), ("c-2", "true")] {
+        fill_save_reopen::<ContactDraft>(
+            &router,
+            &admin,
+            id,
+            upsert_contact,
+            &[],
+            &[
+                ("contact-name", "Contato Teste", "Contato Editado"),
+                ("contact-document", "529.982.247-25", "11.222.333/0001-81"),
+                ("contact-email", "um@example.test", "dois@example.test"),
+                ("contact-phone", "(51) 99999-0000", "(51) 98888-0000"),
+                ("contact-city", "Porto Alegre", "Canoas"),
+                ("contact-state", "RS", "SC"),
+                ("contact-address", "Rua Um, 1", "Rua Dois, 2"),
+                ("contact-role-draft", "perito", "testemunha"),
+                ("contact-notes", "Linha um\nLinha dois", "Outra\nnota"),
+                ("contact-private", private, private),
+            ],
+        )
+        .await;
+    }
+    // Número e motivo se excluem: um processo com cada.
+    for (id, private, number, reason) in [
+        (
+            "p-1",
+            "false",
+            Some((
+                "process-number",
+                "5000001-79.2026.8.21.0016",
+                "5000001-79.2026.8.21.0016",
+            )),
+            None,
+        ),
+        (
+            "p-2",
+            "true",
+            None,
+            Some((
+                "process-no-number-reason",
+                "Ainda não distribuído",
+                "Aguardando protocolo",
+            )),
+        ),
+    ] {
+        let mut values = vec![
+            ("process-contact", "c-1", "c-2"),
+            ("process-client", "Cliente Teste", "Cliente Editado"),
+            ("process-opposing", "Parte Um", "Parte Dois"),
+            ("process-court", "Vara Um", "Vara Dois"),
+            ("process-area", "Cível", "Trabalhista"),
+            ("process-action-type", "Cobrança", "Reclamação"),
+            ("process-notes", "Linha um\nLinha dois", "Outra\nnota"),
+            ("process-secrecy", "true", "false"),
+            ("process-private", private, private),
+        ];
+        let blank = if number.is_some() {
+            ["process-no-number-reason"]
+        } else {
+            ["process-number"]
+        };
+        values.extend(number.into_iter().chain(reason));
+        fill_save_reopen::<ProcessDraft>(&router, &admin, id, upsert_process, &blank, &values)
+            .await;
+    }
+    for (id, kind, owner, status, private) in [
+        (
+            "f-1",
+            "despesa",
+            ["office", "p-1"],
+            ["pendente", "reembolsado"],
+            "false",
+        ),
+        (
+            "f-2",
+            "parcela",
+            ["p-1", "contact:c-1"],
+            ["pendente", "pago"],
+            "false",
+        ),
+        (
+            "f-3",
+            "recebimento",
+            ["contact:c-1", "p-1"],
+            ["recebido", "estornado"],
+            "true",
+        ),
+    ] {
+        fill_save_reopen::<FinanceDraft>(
+            &router,
+            &admin,
+            id,
+            upsert_finance,
+            &[],
+            &[
+                ("finance-kind", kind, kind),
+                ("finance-owner", owner[0], owner[1]),
+                ("finance-amount", "1234,56", "0,07"),
+                ("finance-description", "Lançamento", "Lançamento editado"),
+                ("finance-date", "2026-12-24", "2027-01-31"),
+                ("finance-status", status[0], status[1]),
+                ("finance-notes", "Linha um\nLinha dois", "Outra\nnota"),
+                ("finance-private", private, private),
+            ],
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn anotacao_do_formulario_nao_apaga_a_de_outra_pessoa() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (router, admin, other) = two_people(&temp).await;
+    let (_, revision) = read_state(&router, &admin).await;
+    let process = json!({
+        "id": "p-1", "client": "Cliente", "noNumberReason": "Teste",
+        "notes": [{ "id": "n-antiga", "text": "Nota antiga", "createdAt": "2026-01-02" }]
+    });
+    let state = json!({ "schemaVersion": 12, "processes": [process] });
+    write_state(&router, &admin, state, revision.as_deref()).await;
+    let (mut state, revision) = read_state(&router, &other).await;
+    state["processes"][0]["notes"]
+        .as_array_mut()
+        .expect("lista")
+        .push(json!({ "id": "n-outra", "text": "Nota da outra pessoa" }));
+    write_state(&router, &other, state, revision.as_deref()).await;
+    let (before, _) = read_state(&router, &admin).await;
+    let listed = before["processes"][0]["notes"].as_array().unwrap().clone();
+    assert_eq!(listed.len(), 2);
+
+    for text in ["Do formulário", "Do formulário, editada", ""] {
+        let (mut state, revision) = read_state(&router, &admin).await;
+        let mut draft = ProcessDraft::from_state(&state, "p-1").expect("processo");
+        draft.set("process-notes", text);
+        draft.set("process-court", &format!("Vara {text}"));
+        upsert_process(&mut state, &draft, "p-1", None, "2026-12-25T12:00:00Z").expect("edição");
+        write_state(&router, &admin, state, revision.as_deref()).await;
+        let (seen, _) = read_state(&router, &other).await;
+        let notes = seen["processes"][0]["notes"].as_array().expect("lista");
+        assert_eq!(notes[..2], listed[..], "nota existente mudou");
+        assert_eq!(notes.len(), if text.is_empty() { 2 } else { 3 });
+        let reopened = ProcessDraft::from_state(&seen, "p-1").expect("processo");
+        assert_eq!(reopened.get("process-notes"), text);
+        let found = get(
+            &router,
+            "/api/search?q=formul%C3%A1rio",
+            Some(&other.cookie),
+        )
+        .await;
+        assert_eq!(found.text().contains("p-1"), !text.is_empty(), "busca");
+    }
 }

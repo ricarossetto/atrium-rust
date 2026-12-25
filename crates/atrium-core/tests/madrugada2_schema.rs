@@ -3,7 +3,13 @@
 
 use atrium_core::entities::{Contato, Processo};
 use atrium_core::office_insights::finance_portfolio;
-use atrium_core::record_rules::{normalize_legacy_records, FINANCE_STATUSES, LEAD_STATUSES};
+use atrium_core::projection::{
+    merge_projected_write, project_state_for_principal, PrincipalContext, PrincipalRole,
+    WriteMergePolicy,
+};
+use atrium_core::record_rules::{
+    form_note_id, normalize_legacy_records, FINANCE_STATUSES, LEAD_STATUSES,
+};
 use atrium_core::roles::UserAccess;
 use atrium_core::search::{search_state, SearchOptions};
 use atrium_core::state::{validate_state, AppState, CURRENT_SCHEMA_VERSION};
@@ -446,4 +452,39 @@ fn busca_nao_mostra_zero_para_valor_antigo_ilegivel() {
     assert_eq!(hits.len(), 1);
     assert!(hits[0].snippet.contains("Valor ilegível"), "{hits:?}");
     assert!(search_state(&state, "0.00", &SearchOptions::default()).is_empty());
+}
+
+#[test]
+fn anotacao_antiga_em_texto_vira_item_da_lista_e_o_processo_volta_a_salvar() {
+    let mut state = json!({
+        "schemaVersion": 12,
+        "processes": [
+            { "id": "p-1", "client": "Cliente", "notes": " Linha um\nLinha dois " },
+            { "id": "p-2", "client": "Cliente", "notes": [{ "id": "n-1", "text": "Fica" }] },
+            { "id": "p-3", "client": "Cliente", "notes": "" },
+            { "id": "p-4", "client": "Cliente", "notes": { "a": 1 } }
+        ]
+    });
+    let who = PrincipalContext::from_role("u-1", "um", PrincipalRole::OfficeManager);
+    let save = |state: &Value| {
+        let view = project_state_for_principal(state, &who).unwrap().state;
+        merge_projected_write(state, &view, &who, &WriteMergePolicy::default())
+    };
+    assert!(save(&state).is_err(), "texto corrido trava toda gravação");
+    normalize_legacy_records(&mut state);
+    let once = state.clone();
+    normalize_legacy_records(&mut state);
+    assert_eq!(state, once);
+    let processes = &state["processes"];
+    assert_eq!(
+        processes[0]["notes"],
+        json!([{ "id": form_note_id("p-1"), "text": "Linha um\nLinha dois" }])
+    );
+    assert_eq!(
+        processes[1]["notes"],
+        json!([{ "id": "n-1", "text": "Fica" }])
+    );
+    assert!(processes[2].get("notes").is_none());
+    assert_eq!(processes[3]["legacyNotes"], json!({ "a": 1 }));
+    save(&state).expect("grava depois de adequar");
 }

@@ -1873,6 +1873,8 @@ pub struct ProcessDto {
     pub last_movement: String,
     #[serde(default, deserialize_with = "de_lenient_vec")]
     pub movements: Vec<Value>,
+    #[serde(default, deserialize_with = "de_lenient_vec")]
+    pub notes: Vec<Value>,
     #[serde(default, deserialize_with = "de_string")]
     pub status: String,
     #[serde(default, deserialize_with = "de_opt_string")]
@@ -1959,6 +1961,13 @@ impl ProcessDto {
             action_type: self.action_type.trim().to_string(),
             last_movement,
             movements,
+            notes: self
+                .notes
+                .iter()
+                .map(movement_text)
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n"),
         }
     }
 }

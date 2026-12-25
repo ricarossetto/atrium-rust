@@ -102,6 +102,8 @@ pub struct Process {
     /// Resumo do último movimento oficial declarado.
     pub last_movement: String,
     pub movements: Vec<String>,
+    /// Todas as anotações visíveis, uma por linha.
+    pub notes: String,
 }
 
 impl Process {
@@ -977,6 +979,7 @@ pub fn demo_data() -> DemoData {
                     "12/06/2026 — Juntada de petição (demonstração)".to_string(),
                     "28/05/2026 — Despacho de demonstração".to_string(),
                 ],
+                notes: String::new(),
             },
             Process {
                 id: "proc-2".to_string(),
@@ -989,6 +992,7 @@ pub fn demo_data() -> DemoData {
                 action_type: String::new(),
                 last_movement: "Audiência de demonstração designada".to_string(),
                 movements: vec!["03/06/2026 — Audiência designada (demonstração)".to_string()],
+                notes: String::new(),
             },
             Process {
                 id: "proc-3".to_string(),
@@ -1001,6 +1005,7 @@ pub fn demo_data() -> DemoData {
                 action_type: String::new(),
                 last_movement: "Movimentação sob sigilo (demonstração)".to_string(),
                 movements: vec!["01/06/2026 — Movimentação sob sigilo (demonstração)".to_string()],
+                notes: String::new(),
             },
         ],
         publications: vec![

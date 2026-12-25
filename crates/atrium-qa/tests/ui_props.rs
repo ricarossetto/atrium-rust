@@ -202,6 +202,7 @@ fn render_escapa_html_de_valores_sinteticos() {
                 action_type: PAYLOAD.to_string(),
                 last_movement: PAYLOAD.to_string(),
                 movements: Vec::new(),
+                notes: PAYLOAD.to_string(),
             }],
             publications: vec![Publication {
                 id: "pub-x".to_string(),

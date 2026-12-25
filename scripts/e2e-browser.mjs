@@ -1482,14 +1482,61 @@ async function main() {
       await page.fill("#process-court", "Vara Sintetica");
       await page.fill("#process-area", "Cível");
       await page.fill("#process-action-type", "Ação Especial");
+      await page.fill("#process-opposing", "Parte Sintetica");
+      await page.fill("#process-notes", "Nota um\nNota dois");
       await saveWith(page, "#process-save");
       await page.reload({ waitUntil: "networkidle" });
       await seesText(page, "Vara Sintetica");
       await seesText(page, "Cível");
       await seesText(page, "Ação Especial");
+      await seesText(page, "Nota um\nNota dois");
+      // Outra pessoa acrescenta uma anotação; editar pela tela não a apaga.
+      const createdProcess = (await readState(page)).processes[0];
+      await changeOutside(page, [
+        {
+          list: "processes",
+          name: "Cliente Teste Editado",
+          set: { notes: [...createdProcess.notes, { id: "n-outra", text: "Nota de outra pessoa" }] },
+        },
+      ]);
+      await page.reload({ waitUntil: "networkidle" });
+      await seesText(page, "Nota de outra pessoa");
       await page.click("#cadastro-edit");
+      const reopened = {};
+      for (const id of [
+        "number",
+        "no-number-reason",
+        "client",
+        "opposing",
+        "court",
+        "area",
+        "action-type",
+        "notes",
+      ]) {
+        reopened[id] = await page.inputValue(`#process-${id}`);
+      }
+      assert(
+        JSON.stringify(Object.values(reopened)) ===
+          JSON.stringify([
+            "",
+            "Ainda nao distribuido",
+            "Cliente Teste Editado",
+            "Parte Sintetica",
+            "Vara Sintetica",
+            "Cível",
+            "Ação Especial",
+            "Nota um\nNota dois",
+          ]),
+        `processo reaberto diferente do salvo: ${JSON.stringify(reopened)}`,
+      );
       await page.fill("#process-court", "Vara Sintetica Editada");
+      await page.fill("#process-notes", "Nota editada");
       await saveWith(page, "#process-save");
+      const editedNotes = (await readState(page)).processes[0].notes.map((note) => note.text);
+      assert(
+        editedNotes.join("; ") === "Nota editada; Nota de outra pessoa",
+        `anotações depois de editar: ${editedNotes.join("; ")}`,
+      );
       await shot(page, "processos", "Ação Especial");
 
       // Lançamento do escritório: criar, editar e aviso antes de excluir.

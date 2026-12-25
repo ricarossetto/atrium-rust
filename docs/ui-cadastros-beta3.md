@@ -24,6 +24,8 @@ A tela cobre lista, detalhe, formulário e exclusão.
 
 Campos principais: número CNJ, motivo quando não há número, contato vinculado, cliente (obrigatório), posição do cliente, parte contrária, tipo de ação, classe, assunto, fase, órgão, comarca, vara, responsáveis, datas, último andamento, segredo de justiça, visibilidade no escritório e anotações. Honorários e requisição no mesmo formulário dependem de permissão financeira; a secretaria não vê esses campos. Área e tipo de ação são campos distintos.
 
+As anotações do processo são uma lista (`notes`). O formulário edita um item só dela, identificado pelo processo; o detalhe mostra todas, e salvar não toca nas outras. Anotação antiga em texto corrido vira esse item ao abrir os dados. O núcleo continua aceitando só lista.
+
 Validações: cliente obrigatório; parte contrária diferente do cliente; sem número e sem protocolo, o motivo é obrigatório; CNJ com 20 dígitos confere o dígito verificador e recusa duplicata; valores financeiros não negativos e percentual entre 0 e 100.
 
 Fluxo: Cadastrar processo, editar pelo detalhe, excluir com confirmação. A confirmação diz quantos registros ficam sem processo e para onde vão os lançamentos. Aviso, contagem e desvinculação usam a mesma regra do núcleo (`atrium-core::links`), inclusive número só com dígitos. Tarefas, publicações, documentos e agenda permanecem.

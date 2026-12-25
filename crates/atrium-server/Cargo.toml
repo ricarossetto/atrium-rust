@@ -34,4 +34,5 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal
 tower = { version = "0.5", features = ["util", "limit"] }
 
 [dev-dependencies]
+atrium-ui = { path = "../atrium-ui" }
 tempfile = "3"
