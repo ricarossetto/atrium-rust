@@ -653,6 +653,16 @@ async fn anotacao_do_formulario_nao_apaga_a_de_outra_pessoa() {
     }
 }
 
+/// Grava direto no cofre, como dado antigo com item interno particular.
+fn seed_old_state(temp: &tempfile::TempDir, state: &Value) {
+    let key = atrium_server::EncryptionKey::from_base64(support::TEST_ENCRYPTION_KEY);
+    let paths = atrium_storage::WorkspacePaths::default_workspace(temp.path().join("data"));
+    atrium_storage::StateStore::new(paths.expect("pasta"), key.expect("chave"), "0.1.0-beta.2")
+        .expect("cofre")
+        .save(state, None)
+        .expect("estado antigo");
+}
+
 /// Duas pessoas no servidor real; o mesmo id de anotação existe em dois processos.
 #[tokio::test]
 async fn exclusao_nao_esconde_item_comum_nem_apaga_item_particular_alheio() {
@@ -680,13 +690,7 @@ async fn exclusao_nao_esconde_item_comum_nem_apaga_item_particular_alheio() {
             { "id": "c-sai", "name": "Sai" }
         ]
     });
-    // Só dado antigo tem item interno particular: a API não o cria.
-    let key = atrium_server::EncryptionKey::from_base64(support::TEST_ENCRYPTION_KEY);
-    let paths = atrium_storage::WorkspacePaths::default_workspace(temp.path().join("data"));
-    atrium_storage::StateStore::new(paths.expect("pasta"), key.expect("chave"), "0.1.0-beta.2")
-        .expect("cofre")
-        .save(&state, None)
-        .expect("estado antigo");
+    seed_old_state(&temp, &state);
 
     // Quem não vê o item não apaga o pai; a recusa é a mesma do financeiro.
     for ids in [
@@ -749,4 +753,104 @@ async fn exclusao_nao_esconde_item_comum_nem_apaga_item_particular_alheio() {
     mine["processes"] = json!([]);
     mine["contacts"] = json!([]);
     write_state(&router, &other, mine, revision.as_deref()).await;
+}
+
+#[tokio::test]
+async fn item_particular_dentro_do_contato_so_chega_ao_dono() {
+    const LISTS: [&str; 8] = [
+        "movements",
+        "notes",
+        "deadlines",
+        "events",
+        "documents",
+        "tasks",
+        "publications",
+        "intimations",
+    ];
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (router, admin, other) = two_people(&temp).await;
+    let status = get(&router, "/api/auth/status", Some(&other.cookie)).await;
+    let other_id = status.json()["user"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    let mut parent = json!({ "id": "c-1", "name": "Contato Comum" });
+    for list in LISTS {
+        parent[list] = json!([
+            { "id": format!("a-{list}"), "text": "Aberto", "title": "Aberto" },
+            { "id": format!("oculto-{list}"), "text": "Sigiloso", "title": "Sigiloso",
+              "scope": "private", "privateOwnerUserId": other_id }
+        ]);
+    }
+    let mut process = parent.clone();
+    process["id"] = json!("p-1");
+    process["client"] = json!("Contato Comum");
+    let state = json!({ "schemaVersion": 12, "contacts": [parent], "processes": [process] });
+    seed_old_state(&temp, &state);
+
+    let clean = |place: &str, text: String| {
+        for leak in ["Sigiloso", "oculto-", other_id.as_str()] {
+            assert!(!text.contains(leak), "{place} mostrou {leak}: {text}");
+        }
+    };
+    let search = |who: &Session| {
+        let cookie = who.cookie.clone();
+        let router = router.clone();
+        async move {
+            let found = get(&router, "/api/search?q=sigiloso", Some(&cookie)).await;
+            assert_eq!(found.status, StatusCode::OK, "{}", found.text());
+            found
+        }
+    };
+    let routes = [
+        "/api/state",
+        "/api/search?q=contato",
+        "/api/search?q=aberto",
+        "/api/documents",
+        "/api/communications",
+    ];
+    for route in routes {
+        let response = get(&router, route, Some(&admin.cookie)).await;
+        assert_eq!(response.status, StatusCode::OK, "{route}");
+        clean(route, response.text());
+    }
+    assert_eq!(search(&admin).await.json()["total"], 0, "busca");
+    let own = search(&other).await.text();
+    assert!(own.contains("c-1") && own.contains("p-1"), "{own}");
+
+    // Edita o contato sem ver o oculto: salva, não perde e não é informada.
+    let (mut state, revision) = read_state(&router, &admin).await;
+    let stale = state.clone();
+    state["contacts"][0]["phone"] = json!("51999990000");
+    state["contacts"][0]["tasks"] = json!([]);
+    let saved = save_state(&router, &admin, state, revision.as_deref()).await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.text());
+    clean("gravação", saved.text());
+
+    let conflict = save_state(&router, &admin, stale, revision.as_deref()).await;
+    assert_eq!(conflict.status, StatusCode::CONFLICT);
+    clean("conflito", conflict.text());
+
+    // Reusar o id oculto ou trocar a lista por texto falha sem dizer o que há.
+    for value in [
+        json!([{ "id": "oculto-notes", "text": "x" }]),
+        json!("texto"),
+    ] {
+        let (mut state, revision) = read_state(&router, &admin).await;
+        state["contacts"][0]["notes"] = value;
+        let refused = save_state(&router, &admin, state, revision.as_deref()).await;
+        assert!(refused.status.is_client_error(), "{}", refused.status);
+        clean("recusa", refused.text());
+    }
+
+    let (seen, _) = read_state(&router, &admin).await;
+    clean("depois", seen.to_string());
+    let (mine, _) = read_state(&router, &other).await;
+    let contact = &mine["contacts"][0];
+    assert_eq!(contact["phone"], "51999990000");
+    for list in LISTS {
+        let items = contact[list].as_array().expect("lista").iter();
+        let hidden = items.filter(|item| item["text"] == "Sigiloso").count();
+        assert_eq!(hidden, 1, "{list} do dono");
+    }
 }

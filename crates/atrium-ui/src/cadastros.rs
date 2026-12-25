@@ -894,9 +894,13 @@ pub fn upsert_contact(
         ("contact-city", "city"),
         ("contact-state", "state"),
         ("contact-address", "address"),
-        ("contact-notes", "notes"),
     ] {
         edit.text(draft, field, key);
+    }
+    if !edit.map.get("notes").is_some_and(Value::is_array) {
+        edit.text(draft, "contact-notes", "notes");
+    } else if edit.changed(draft, "contact-notes") {
+        set_form_note(&mut edit.map, id, draft.notes.trim());
     }
     if edit.changed(draft, "contact-role-draft") {
         edit.map
@@ -1409,7 +1413,10 @@ pub fn contact_draft_from_state(state: &Value, id: &str) -> Option<ContactDraft>
         city: text_field(item, "city"),
         state: text_field(item, "state"),
         address: text_field(item, "address"),
-        notes: first_text(item, &["notes", "note"]),
+        notes: match item.get("notes") {
+            Some(Value::Array(_)) => form_note(item, id),
+            _ => first_text(item, &["notes", "note"]),
+        },
         private_scope: item.get("scope").and_then(Value::as_str) == Some("private"),
     })
 }
@@ -1650,9 +1657,9 @@ fn apply_scope(map: &mut Map<String, Value>, private_scope: bool, owner_user_id:
 }
 
 /// Anotação do formulário, guardada como um item da lista `notes` do processo.
-fn form_note(process: &Value, id: &str) -> String {
+fn form_note(record: &Value, id: &str) -> String {
     let note_id = form_note_id(id);
-    collection(process, "notes")
+    collection(record, "notes")
         .iter()
         .find(|note| text_field(note, "id") == note_id)
         .map(|note| text_field(note, "text"))
@@ -1660,9 +1667,9 @@ fn form_note(process: &Value, id: &str) -> String {
 }
 
 /// Grava só a anotação do formulário; as demais ficam como estão.
-fn set_form_note(process: &mut Map<String, Value>, id: &str, text: &str) {
+fn set_form_note(record: &mut Map<String, Value>, id: &str, text: &str) {
     let note_id = form_note_id(id);
-    let entry = process.entry("notes").or_insert_with(|| json!([]));
+    let entry = record.entry("notes").or_insert_with(|| json!([]));
     let Some(notes) = entry.as_array_mut() else {
         return;
     };

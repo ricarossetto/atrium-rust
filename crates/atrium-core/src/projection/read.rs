@@ -45,19 +45,10 @@ fn redact_process_for_read(
         }
         if NESTED_PROCESS_COLLECTIONS.contains(&key.as_str()) {
             if let Some(items) = value.as_array() {
-                let mut kept = Vec::with_capacity(items.len());
-                for item in items {
-                    let reason = ctx.eval_nested_subitem(key, item);
-                    if reason == HideReason::Visible {
-                        let (clean, stripped) = strip_credential_secrets(item, false);
-                        stats.redacted_secret_keys += stripped;
-                        kept.push(clean);
-                    } else {
-                        stats.hidden_nested_items += 1;
-                        reason.record_in(stats, false);
-                    }
-                }
-                out.insert(key.clone(), Value::Array(kept));
+                out.insert(
+                    key.clone(),
+                    Value::Array(filter_nested_subitems(key, items, ctx, stats)),
+                );
                 continue;
             }
         }
@@ -105,6 +96,15 @@ fn redact_contact_for_read(
                 continue;
             }
         }
+        if NESTED_PROCESS_COLLECTIONS.contains(&key.as_str()) {
+            if let Some(items) = value.as_array() {
+                out.insert(
+                    key.clone(),
+                    Value::Array(filter_nested_subitems(key, items, ctx, stats)),
+                );
+                continue;
+            }
+        }
         // Remove referências diretas a processos inacessíveis (ex.: finance vendo cliente de outra equipe, I-3).
         if matches!(key.as_str(), "processId" | "process" | "processNumber")
             && value
@@ -141,6 +141,27 @@ fn redact_contact_for_read(
         out.insert(key.clone(), clean);
     }
     Value::Object(out)
+}
+
+fn filter_nested_subitems(
+    field_name: &str,
+    items: &[Value],
+    ctx: &AccessContext<'_>,
+    stats: &mut ProjectionStats,
+) -> Vec<Value> {
+    let mut kept = Vec::with_capacity(items.len());
+    for item in items {
+        let reason = ctx.eval_nested_subitem(field_name, item);
+        if reason == HideReason::Visible {
+            let (clean, stripped) = strip_credential_secrets(item, false);
+            stats.redacted_secret_keys += stripped;
+            kept.push(clean);
+        } else {
+            stats.hidden_nested_items += 1;
+            reason.record_in(stats, false);
+        }
+    }
+    kept
 }
 
 fn filter_nested_finance(

@@ -567,3 +567,85 @@ fn item_suprimido_ou_unificado_nao_prende_a_exclusao() {
         }
     }
 }
+
+fn inner_state(kind: &str, list: &str) -> Value {
+    let item = |id: &str, text: &str| json!({ "id": id, "text": text, "title": text, "description": text, "amount": 1, "status": "pendente" });
+    json!({ "schemaVersion": 12, kind: [{ "id": "x-1", "name": "Cliente", "client": "Cliente",
+        list: [item("i-a", "Comum"), private_of("u-b", item("i-b", "Segredo"))] }] })
+}
+
+#[test]
+fn item_particular_dentro_do_cadastro_so_aparece_para_o_dono() {
+    let (a, b) = (person("u-a"), person("u-b"));
+    for kind in ["processes", "contacts", "leads"] {
+        for list in INNER
+            .iter()
+            .chain(&["expenses", "feeInstallments", "receipts"])
+        {
+            if (kind, *list) == ("leads", "notes") {
+                continue; // Em lead, anotação é texto.
+            }
+            let state = inner_state(kind, list);
+            let mut seen = view(&state, &a);
+            assert!(!seen.to_string().contains("i-b"), "{kind}.{list}: {seen}");
+            assert!(!seen.to_string().contains("Segredo"), "{kind}.{list}");
+            assert!(seen.to_string().contains("Comum"), "{kind}.{list}");
+            assert!(view(&state, &b).to_string().contains("Segredo"));
+
+            // Editar o cadastro, a lista visível ou omiti-la não apaga o oculto.
+            seen[kind][0]["title"] = json!("Editado");
+            let mut emptied = seen.clone();
+            emptied[kind][0][*list] = json!([]);
+            let mut omitted = seen.clone();
+            omitted[kind][0].as_object_mut().unwrap().remove(*list);
+            for incoming in [seen, emptied, omitted] {
+                let after = save(&state, &incoming, &a);
+                assert!(!view(&after, &a).to_string().contains("Segredo"));
+                let mine = view(&after, &b);
+                assert_eq!(mine[kind][0]["title"], "Editado");
+                let kept = mine[kind][0][*list].as_array().unwrap();
+                let kept = kept.iter().find(|item| item["id"] == "i-b");
+                assert_eq!(kept, Some(&state[kind][0][*list][1]), "{kind}.{list}");
+            }
+        }
+    }
+}
+
+#[test]
+fn contato_com_anotacao_em_texto_continua_editavel() {
+    let a = person("u-a");
+    let state = json!({ "schemaVersion": 12,
+        "contacts": [{ "id": "c-1", "name": "Um", "notes": "Texto" }, { "id": "c-2", "name": "Dois" }] });
+    let mut incoming = view(&state, &a);
+    assert_eq!(incoming["contacts"][0]["notes"], "Texto");
+    incoming["contacts"][0]["notes"] = json!("Texto novo");
+    incoming["contacts"][1]["notes"] = json!("Primeiro");
+    incoming["contacts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({ "id": "c-3", "name": "Três", "notes": "Criado" }));
+    let after = save(&state, &incoming, &a);
+    for (index, text) in ["Texto novo", "Primeiro", "Criado"].iter().enumerate() {
+        assert_eq!(after["contacts"][index]["notes"], *text);
+    }
+}
+
+#[test]
+fn trocar_lista_do_contato_por_texto_e_recusado_com_e_sem_item_oculto() {
+    let a = person("u-a");
+    let with = inner_state("contacts", "notes");
+    let mut without = with.clone();
+    without["contacts"][0]["notes"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
+    let errors = [with, without].map(|state| {
+        let mut incoming = view(&state, &a);
+        incoming["contacts"][0]["notes"] = json!("Texto");
+        format!(
+            "{:?}",
+            merge_projected_write(&state, &incoming, &a, &policy()).unwrap_err()
+        )
+    });
+    assert_eq!(errors[0], errors[1]);
+}

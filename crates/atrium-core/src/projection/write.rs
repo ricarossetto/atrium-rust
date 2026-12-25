@@ -440,15 +440,22 @@ fn preserve_and_guard_nested_subitems(
     ctx: &AccessContext<'_>,
     policy: &WriteMergePolicy,
     restored: &mut ProjectionStats,
+    collection: &str,
 ) -> Result<(), ProjectionError> {
     // Sempre valida TODAS as sub-coleções aninhadas, mesmo em processo novo ou
     // quando não havia sub-itens ocultos prévios (B-3).
     for sub_name in NESTED_PROCESS_COLLECTIONS {
-        let prev_items = previous
+        let prev_list = previous
             .and_then(|p| p.get(sub_name))
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+            .and_then(Value::as_array);
+        // Em contato e lead, o campo que não é lista (anotação em texto) fica como está.
+        if collection != "processes"
+            && prev_list.is_none()
+            && !incoming.get(sub_name).is_some_and(Value::is_array)
+        {
+            continue;
+        }
+        let prev_items = prev_list.map(Vec::as_slice).unwrap_or(&[]);
 
         let mut hidden_sub: Vec<Value> = Vec::new();
         let mut hidden_ids: BTreeSet<String> = BTreeSet::new();
@@ -477,7 +484,7 @@ fn preserve_and_guard_nested_subitems(
         };
         let Some(inc_items) = inc_val.as_array() else {
             return Err(ProjectionError::InvalidState(format!(
-                "Sub-coleção 'processes.{sub_name}' deve ser um array JSON."
+                "Sub-coleção '{collection}.{sub_name}' deve ser um array JSON."
             )));
         };
 
@@ -488,7 +495,7 @@ fn preserve_and_guard_nested_subitems(
                 for key in record_lookup_keys(item, false) {
                     if hidden_ids.contains(&normalize_collision_key(&key)) {
                         return Err(ProjectionError::HiddenRecordCollision {
-                            collection: format!("processes.{sub_name}"),
+                            collection: format!("{collection}.{sub_name}"),
                             record_id: key,
                         });
                     }
@@ -496,7 +503,7 @@ fn preserve_and_guard_nested_subitems(
             }
             if !inc_items.is_empty() {
                 return Err(ProjectionError::unauthorized(
-                    format!("processes.{sub_name}"),
+                    format!("{collection}.{sub_name}"),
                     "este papel não pode gravar sub-itens nesta sub-coleção.",
                 ));
             }
@@ -512,7 +519,7 @@ fn preserve_and_guard_nested_subitems(
             for key in record_lookup_keys(item, false) {
                 if hidden_ids.contains(&normalize_collision_key(&key)) {
                     return Err(ProjectionError::HiddenRecordCollision {
-                        collection: format!("processes.{sub_name}"),
+                        collection: format!("{collection}.{sub_name}"),
                         record_id: key,
                     });
                 }
@@ -521,7 +528,7 @@ fn preserve_and_guard_nested_subitems(
                 merged_sub.push(item.clone());
                 continue;
             }
-            let sub_col = format!("processes.{sub_name}");
+            let sub_col = format!("{collection}.{sub_name}");
             let keys = record_lookup_keys(item, false);
             let prev_item = keys
                 .iter()
@@ -563,7 +570,7 @@ fn preserve_and_guard_nested_subitems(
         }
         if merged_sub.len() > MAX_SANITIZE_ARRAY_ITEMS {
             return Err(ProjectionError::InvalidState(format!(
-                "Sub-coleção 'processes.{sub_name}' excede o limite de {MAX_SANITIZE_ARRAY_ITEMS} itens."
+                "Sub-coleção '{collection}.{sub_name}' excede o limite de {MAX_SANITIZE_ARRAY_ITEMS} itens."
             )));
         }
         if !hidden_sub.is_empty() {
@@ -628,7 +635,7 @@ fn preserve_and_guard_process_fields(
     }
 
     preserve_and_guard_nested_finance(incoming, previous, ctx, policy, restored, "processes")?;
-    preserve_and_guard_nested_subitems(incoming, previous, ctx, policy, restored)?;
+    preserve_and_guard_nested_subitems(incoming, previous, ctx, policy, restored, "processes")?;
     Ok(())
 }
 
@@ -688,6 +695,8 @@ fn preserve_and_guard_contact_fields(
     if ctx.principal.can_write_finance() {
         preserve_and_guard_nested_finance(incoming, previous, ctx, policy, restored, collection)?;
     }
+
+    preserve_and_guard_nested_subitems(incoming, previous, ctx, policy, restored, collection)?;
 
     // Restaura campos diretos de processo omitidos na projeção (ex.: finance, I-3).
     if let Some(prev) = previous {

@@ -34,6 +34,8 @@ Os lançamentos do processo vão para o contato vinculado, com o mesmo tipo e a 
 
 Vínculos em registros que a pessoa não pode ver não entram na contagem, no aviso nem na resposta. O servidor os desfaz ao gravar a exclusão, para que o dono continue vendo e editando o que é dele. Registro comum que só estava oculto por estar ligado a processo ou contato particular passa a ser particular de quem excluiu; o que já é particular de outra pessoa continua dela. O mesmo vale para os arquivos do processo. Quando o processo excluído é do escritório, o registro comum passa a seguir a regra de leitura da própria coleção.
 
+Item particular guardado dentro de processo ou contato só é enviado ao dono, em qualquer das listas internas. Quem não o vê pode editar o cadastro: o servidor preserva o item. Contato cuja anotação antiga é uma lista continua com a lista; o formulário grava nela só a própria anotação.
+
 Se o processo ou contato guarda dentro dele um item que outra pessoa vê e quem exclui não vê (anotação, andamento, prazo, evento, documento, tarefa, publicação ou lançamento), a exclusão é recusada com a mensagem comum de permissão, sem dizer o que há. O cadastro continua como estava. O dono do item pode excluir. Item suprimido ou unificado dessas listas não impede; lançamento oculto impede sempre.
 
 Permissão: criar e editar processo segue o papel. Campos e lançamentos financeiros exigem `finance.write`. Processo particular (`scope: private`) só aparece para o dono. O processo criado pela tela grava o contato pelo identificador.
