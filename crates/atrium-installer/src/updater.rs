@@ -14,11 +14,11 @@ use serde::{Deserialize, Serialize};
 use crate::archive::extract_verified_bundle;
 use crate::error::{InstallerError, Result};
 use crate::fs_safe::{
-    ensure_dir_no_symlink, random_hex, reject_symlinks_in_path, utc_now_iso8601, write_file_atomic,
+    ensure_dir_no_symlink, reject_symlinks_in_path, utc_now_iso8601, write_file_atomic,
 };
+use crate::guard;
 use crate::install::{
-    check_anchor, load_install_state, plan_script_refresh, release_dir_for,
-    save_install_state_atomic, InstallState,
+    load_install_state, plan_script_refresh, release_dir_for, write_install_state, InstallState,
 };
 use crate::manifest::{
     extract_url_host_and_port, is_forbidden_ip, validate_release_url,
@@ -27,7 +27,7 @@ use crate::manifest::{
 };
 use crate::os_integration::commit_integration;
 use crate::platform::TargetPlatform;
-use crate::recovery::{self, OperationLock};
+use crate::recovery::{self, OperationLock, Workdir};
 
 /// Intervalo mínimo permitido entre verificações automáticas (15 minutos).
 pub const MIN_CHECK_INTERVAL_MINUTES: u64 = 15;
@@ -377,9 +377,9 @@ where
     };
 
     let mut state = load_install_state(&config.install_dir)?;
-    check_anchor(&state, &config.install_dir)?;
-    let _lock = OperationLock::acquire(&config.install_dir)?;
-    recovery::recover(&config.install_dir)?;
+    let checked = guard::check_installation(&state, &config.install_dir)?;
+    let _lock = OperationLock::acquire(&checked)?;
+    recovery::recover(&checked)?;
     if state.active_version != *current_version {
         return Err(InstallerError::InvalidState(format!(
             "versão ativa em disco ('{}') diverge da versão verificada ('{current_version}')",
@@ -387,10 +387,7 @@ where
         )));
     }
 
-    let staging_dir = config
-        .install_dir
-        .join("updates")
-        .join(format!("staging-{new_version}-{}", random_hex(4)?));
+    let staging_dir = Workdir::Update(new_version).create(&checked)?;
     let extract_dir = staging_dir.join("extracted");
     ensure_dir_no_symlink(&extract_dir, None)?;
     recovery::step();
@@ -404,20 +401,20 @@ where
     ) {
         Ok(b) => b,
         Err(err) => {
-            let _ = fs::remove_dir_all(&staging_dir);
+            recovery::remove_workdir(&staging_dir);
             return Err(err);
         }
     };
 
     let staged_zip = staging_dir.join("bundle.zip");
     if let Err(err) = write_file_atomic(&staged_zip, &zip_bytes, Some(0o600)) {
-        let _ = fs::remove_dir_all(&staging_dir);
+        recovery::remove_workdir(&staging_dir);
         return Err(err);
     }
 
     // 2. Extração verificada (SHA-256 em tempo constante antes de gravar qualquer byte).
     if let Err(err) = extract_verified_bundle(&zip_bytes, &artifact.sha256, &extract_dir) {
-        let _ = fs::remove_dir_all(&staging_dir);
+        recovery::remove_workdir(&staging_dir);
         return Err(err);
     }
 
@@ -427,7 +424,7 @@ where
         .join(&artifact.ui_dir_rel_path)
         .join("index.html");
     if !staged_binary.is_file() || !staged_ui_index.is_file() {
-        let _ = fs::remove_dir_all(&staging_dir);
+        recovery::remove_workdir(&staging_dir);
         return Err(InstallerError::Archive(format!(
             "bundle da versão {new_version} incompleto (binário ou ui-dist/index.html ausente)"
         )));
@@ -444,11 +441,11 @@ where
     recovery::step();
     ensure_dir_no_symlink(&config.install_dir.join("releases"), None)?;
     if let Err(err) = fs::rename(&extract_dir, &release_dir) {
-        let _ = fs::remove_dir_all(&staging_dir);
+        recovery::remove_workdir(&staging_dir);
         return Err(InstallerError::io(&release_dir, err));
     }
     recovery::step();
-    recovery::clean_updates(&config.install_dir);
+    recovery::clean_updates(&checked);
 
     let new_binary_path = release_dir.join(&artifact.binary_rel_path);
     if let Err(probe_err) = health_probe(&new_binary_path) {
@@ -464,7 +461,7 @@ where
         state.last_error = Some(sanitized_reason);
         state.rolled_back_from = Some(new_version.clone());
         state.updated_at = utc_now_iso8601();
-        let _ = save_install_state_atomic(&config.install_dir, &state);
+        let _ = write_install_state(&config.install_dir, &state);
         return Err(InstallerError::HealthProbeFailed {
             version: new_version.clone(),
             reason: probe_detail,
@@ -493,7 +490,7 @@ where
     state.check_interval_minutes = clamp_check_interval_minutes(config.check_interval_minutes);
     state.update_feed_url = Some(config.feed_url.clone());
 
-    if let Err(save_err) = save_install_state_atomic(&config.install_dir, &state) {
+    if let Err(save_err) = write_install_state(&config.install_dir, &state) {
         // Se a promoção falhar, desfaz os scripts e restaura o estado anterior.
         undo.rollback();
         state = before;
@@ -501,7 +498,7 @@ where
             "Falha ao promover a versão {new_version}; estado anterior restaurado."
         ));
         state.rolled_back_from = Some(new_version.clone());
-        let _ = save_install_state_atomic(&config.install_dir, &state);
+        let _ = write_install_state(&config.install_dir, &state);
         let _ = fs::remove_dir_all(&release_dir);
         return Err(save_err);
     }
@@ -525,8 +522,9 @@ where
 /// Restaura atomicamente a versão anterior registrada em `install-state.json`.
 pub fn rollback_to_previous(install_dir: &Path, reason: Option<&str>) -> Result<RollbackReport> {
     let mut state = load_install_state(install_dir)?;
-    let _lock = OperationLock::acquire(install_dir)?;
-    recovery::recover(install_dir)?;
+    let checked = guard::check_installation(&state, install_dir)?;
+    let _lock = OperationLock::acquire(&checked)?;
+    recovery::recover(&checked)?;
     let previous = state.previous_version.clone().ok_or_else(|| {
         InstallerError::InvalidState("não há versão anterior registrada para rollback".to_string())
     })?;
@@ -546,7 +544,7 @@ pub fn rollback_to_previous(install_dir: &Path, reason: Option<&str>) -> Result<
     state.last_error = reason.map(ToOwned::to_owned);
     state.updated_at = utc_now_iso8601();
 
-    save_install_state_atomic(install_dir, &state)?;
+    write_install_state(install_dir, &state)?;
 
     Ok(RollbackReport {
         rolled_back_from: failed_version,

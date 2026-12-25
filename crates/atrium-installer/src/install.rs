@@ -9,10 +9,10 @@ use serde::{Deserialize, Serialize};
 use crate::archive::{extract_bundle_unchecked_hash, extract_verified_bundle};
 use crate::error::{InstallerError, Result};
 use crate::fs_safe::{
-    ensure_dir_no_symlink, random_hex, reject_symlinks_in_path, set_unix_permissions,
-    utc_now_iso8601, validate_safe_rel_path, write_file_atomic,
+    ensure_dir_no_symlink, random_hex, reject_symlinks_in_path, utc_now_iso8601,
+    validate_safe_rel_path, write_file_atomic,
 };
-use crate::guard;
+use crate::guard::{self, Checked};
 use crate::manifest::{validate_sha256_hex, TrustedPublicKey, EMBEDDED_RELEASE_PUBLIC_KEYS};
 use crate::os_integration::{
     commit_integration, plan_integration, render_os_integration, GeneratedIntegrationFile,
@@ -22,15 +22,15 @@ use crate::os_integration::{
 use crate::ownership::{Owner, Ownership};
 use crate::platform::{same_path, OsFamily, PlatformPaths, TargetPlatform};
 use crate::recovery::{
-    self, clean_updates, is_release_dir, missing_dirs, removing_path, replaced_path, same_tree,
-    step, temps_of, OperationLock,
+    self, clean_updates, is_release_dir, missing_dirs, remove_workdir, removing_path, same_tree,
+    step, temps_of, OperationLock, Workdir, REPLACED_RELEASE,
 };
 use crate::timestamp::sanitize_iso8601_utc;
 use crate::updater::{
     clamp_check_interval_minutes, default_binary_health_probe, download_artifact_bytes,
     fetch_and_verify_manifest, update_feed_for_channel, DEFAULT_CHECK_INTERVAL_MINUTES,
 };
-use crate::vault_files;
+use crate::vault_files::{self, DataDir, VaultOwner};
 
 /// Versão atual do schema do arquivo `install-state.json`.
 pub const INSTALL_STATE_SCHEMA_VERSION: u32 = 1;
@@ -261,7 +261,7 @@ fn interrupted_state(install_dir: &Path) -> Option<InstallState> {
 pub(crate) fn restore_interrupted_state(install_dir: &Path) -> Result<()> {
     if !install_dir.join(INSTALL_STATE_FILE).exists() && has_installation(install_dir) {
         let state = load_install_state(install_dir)?;
-        save_install_state_atomic(install_dir, &state)?;
+        write_install_state(install_dir, &state)?;
     }
     Ok(())
 }
@@ -299,7 +299,7 @@ fn anchor_relative_paths(state: &mut InstallState, found: &Path) {
     if !state.data_dir.is_absolute() && !state.data_dir.as_os_str().is_empty() {
         let candidate = match &base {
             Some(base) => {
-                Some(join_lexical(base, &state.data_dir)).filter(|dir| vault_files::has_vault(dir))
+                Some(join_lexical(base, &state.data_dir)).filter(|dir| vault_files::is_vault(dir))
             }
             // Aplicativo absoluto e cofre relativo: só com a confirmação do `atrium.env`.
             None => found
@@ -382,6 +382,12 @@ pub(crate) fn check_anchor(state: &InstallState, install_dir: &Path) -> Result<(
 /// Persiste o ponteiro `current-version.txt` e o `InstallState`, cada um atomicamente e
 /// nessa ordem: o ponteiro decide a versão ativa (ver [`load_install_state`]).
 pub fn save_install_state_atomic(install_dir: &Path, state: &InstallState) -> Result<()> {
+    let checked = guard::check_installation(state, install_dir)?;
+    write_install_state(checked.dir(), state)
+}
+
+/// [`save_install_state_atomic`] para quem já verificou a pasta.
+pub(crate) fn write_install_state(install_dir: &Path, state: &InstallState) -> Result<()> {
     ensure_dir_no_symlink(install_dir, None)?;
     let pointer_path = install_dir.join(CURRENT_VERSION_FILE);
     write_file_atomic(
@@ -478,22 +484,23 @@ pub fn install(config: &InstallConfig) -> Result<InstallReport> {
             config.channel
         )));
     }
-    guard::check_dir(
-        config.platform,
-        "o diretório do aplicativo",
-        &config.paths.install_dir,
-    )?;
-
     // Estado ilegível interrompe: tratá-lo como instalação nova perderia o histórico.
     let existing_state = load_existing(&config.paths.install_dir)?;
     let mut paths = config.paths.clone();
-    if let Some(state) = &existing_state {
-        check_anchor(state, &paths.install_dir)?;
-        paths.install_dir.clone_from(&state.install_dir);
-        paths.data_dir = existing_data_dir(state, &config.paths.data_dir)?;
-    }
-    guard::check_dir(config.platform, "o diretório de dados", &paths.data_dir)?;
-    guard::check_pair(config.platform, &paths.install_dir, &paths.data_dir)?;
+    let checked = match &existing_state {
+        Some(state) => {
+            let mut state = state.clone();
+            guard::check_installation(&state, &paths.install_dir)?;
+            state.data_dir = existing_data_dir(&state, &config.paths.data_dir)?;
+            // De novo, com o cofre informado agora.
+            let checked = guard::check_installation(&state, &paths.install_dir)?;
+            guard::check_vault(&state.data_dir)?;
+            paths.install_dir = state.install_dir;
+            paths.data_dir = state.data_dir;
+            checked
+        }
+        None => guard::check_new(config.platform, &paths)?,
+    };
 
     // Pacote local sem digest é recusado antes de tocar o disco.
     let local_sha256 = match &config.source {
@@ -522,11 +529,17 @@ pub fn install(config: &InstallConfig) -> Result<InstallReport> {
     created.sort_by_key(|dir| std::cmp::Reverse(dir.components().count()));
 
     let result = ensure_dir_no_symlink(&paths.install_dir, None).and_then(|()| {
-        let _lock = OperationLock::acquire(&paths.install_dir)?;
-        recovery::recover(&paths.install_dir)?;
+        let _lock = OperationLock::acquire(&checked)?;
+        recovery::recover(&checked)?;
         let existing_state = load_existing(&paths.install_dir)?;
-        let result = install_verified(config, &paths, existing_state.as_ref(), local_sha256);
-        clean_updates(&paths.install_dir);
+        let result = install_verified(
+            config,
+            &checked,
+            &paths,
+            existing_state.as_ref(),
+            local_sha256,
+        );
+        clean_updates(&checked);
         result
     });
     if result.is_err() {
@@ -559,7 +572,7 @@ fn existing_data_dir(state: &InstallState, requested: &Path) -> Result<PathBuf> 
             state.data_dir.display()
         )));
     }
-    if requested.is_absolute() && vault_files::has_vault(requested) {
+    if requested.is_absolute() && vault_files::is_vault(requested) {
         return Ok(requested.to_path_buf());
     }
     Err(InstallerError::Config(format!(
@@ -573,6 +586,7 @@ fn existing_data_dir(state: &InstallState, requested: &Path) -> Result<PathBuf> 
 
 fn install_verified(
     config: &InstallConfig,
+    checked: &Checked,
     paths: &PlatformPaths,
     existing_state: Option<&InstallState>,
     local_sha256: Option<String>,
@@ -643,9 +657,7 @@ fn install_verified(
         };
 
     // 2. Extrair e verificar em uma área de preparo isolada.
-    let updates_dir = paths.install_dir.join("updates");
-    ensure_dir_no_symlink(&updates_dir, None)?;
-    let staging_dir = &updates_dir.join(format!("install-staging-{}", random_hex(6)?));
+    let staging_dir = &Workdir::Install.create(checked)?.join("extracted");
     ensure_dir_no_symlink(staging_dir, None)?;
     step();
 
@@ -730,6 +742,7 @@ fn install_verified(
         .collect();
     finish_install(Finish {
         config,
+        checked,
         paths,
         existing_state,
         staging_dir,
@@ -748,6 +761,7 @@ fn install_verified(
 /// Dados já verificados para a etapa que altera a instalação.
 struct Finish<'a> {
     config: &'a InstallConfig,
+    checked: &'a Checked,
     paths: &'a PlatformPaths,
     existing_state: Option<&'a InstallState>,
     staging_dir: &'a Path,
@@ -762,6 +776,7 @@ struct Finish<'a> {
 fn finish_install(finish: Finish<'_>) -> Result<InstallReport> {
     let Finish {
         config,
+        checked,
         paths,
         existing_state,
         staging_dir,
@@ -779,13 +794,17 @@ fn finish_install(finish: Finish<'_>) -> Result<InstallReport> {
     let release_dir = release_dir_for(&paths.install_dir, &version);
     // Uma queda entre os dois `rename` é desfeita por `recovery::recover`. Reinstalar o
     // mesmo conteúdo nem passa por eles.
-    let replaced = replaced_path(&paths.install_dir, &version)?;
     let exists = release_dir.exists();
     let unchanged = exists && same_tree(staging_dir, &release_dir);
     let had_release = exists && !unchanged;
+    let mut replaced = None;
     if had_release {
         reject_symlinks_in_path(&release_dir)?;
-        fs::rename(&release_dir, &replaced).map_err(|e| InstallerError::io(&release_dir, e))?;
+        let saved = Workdir::Replaced(&version)
+            .create(checked)?
+            .join(REPLACED_RELEASE);
+        fs::rename(&release_dir, &saved).map_err(|e| InstallerError::io(&release_dir, e))?;
+        replaced = Some(saved);
     }
     step();
     let restore_release = || {
@@ -793,8 +812,8 @@ fn finish_install(finish: Finish<'_>) -> Result<InstallReport> {
             return;
         }
         let _ = fs::remove_dir_all(&release_dir);
-        if had_release {
-            let _ = fs::rename(&replaced, &release_dir);
+        if let Some(saved) = &replaced {
+            let _ = fs::rename(saved, &release_dir);
         }
     };
     if !unchanged {
@@ -807,20 +826,20 @@ fn finish_install(finish: Finish<'_>) -> Result<InstallReport> {
 
     // 5. Configuração inicial, integração e, por último, o estado que ativa a versão.
     let env_file_path = paths.data_dir.join(INITIAL_ENV_FILE);
-    let data_dir_existed = paths.data_dir.exists();
+    let mut data = DataChanges::new(&paths.data_dir);
     let mut env_file_created = false;
     let outcome = (|| {
-        ensure_dir_no_symlink(&paths.data_dir, (!data_dir_existed).then_some(0o700))?;
+        warnings.extend(data.claim(config.platform, &paths.install_dir)?);
         env_file_created =
             ensure_initial_env_file(&env_file_path, &paths.install_dir, &paths.data_dir)?;
         let undo = commit_integration(&writes)?;
-        let saved = save_install_state_atomic(&paths.install_dir, &state)
+        let saved = write_install_state(&paths.install_dir, &state)
             .and_then(|()| load_install_state(&paths.install_dir).map(|_| ()));
         if saved.is_err() {
             undo.rollback();
             match existing_state {
                 Some(previous) => {
-                    let _ = save_install_state_atomic(&paths.install_dir, previous);
+                    let _ = write_install_state(&paths.install_dir, previous);
                 }
                 None => {
                     for name in [INSTALL_STATE_FILE, CURRENT_VERSION_FILE, "current"] {
@@ -836,13 +855,8 @@ fn finish_install(finish: Finish<'_>) -> Result<InstallReport> {
         if env_file_created {
             let _ = fs::remove_file(&env_file_path);
         }
-        if !data_dir_existed {
-            let _ = fs::remove_dir(&paths.data_dir);
-        }
+        data.undo();
         return Err(error);
-    }
-    if data_dir_existed {
-        warnings.extend(restrict_data_dir(&paths.data_dir)?);
     }
     remove_stale_temps(paths, &state);
 
@@ -862,26 +876,102 @@ fn finish_install(finish: Finish<'_>) -> Result<InstallReport> {
     })
 }
 
-/// Fecha a pasta de dados para outros usuários, a menos que ela já existisse com
-/// conteúdo de terceiros: aí a permissão é escolha do usuário e só há um aviso.
-fn restrict_data_dir(dir: &Path) -> Result<Option<String>> {
-    if vault_files::is_exclusive(dir) {
-        set_unix_permissions(dir, 0o700)?;
-        return Ok(None);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let open = fs::metadata(dir).is_ok_and(|meta| meta.permissions().mode() & 0o077 != 0);
-        if open {
-            return Ok(Some(format!(
-                "a pasta de dados '{}' já tinha outros arquivos; a permissão dela não foi \
-                 alterada e outros usuários do computador podem ver os nomes dos arquivos",
-                dir.display()
-            )));
+/// O que a instalação mudou na pasta de dados, para uma falha posterior desfazer.
+struct DataChanges<'a> {
+    dir: &'a Path,
+    existed: bool,
+    /// Marcador trocado por esta execução, com o conteúdo anterior.
+    marker: Option<Option<Vec<u8>>>,
+    /// Permissões de uma pasta vazia que já existia.
+    permissions: Option<fs::Permissions>,
+}
+
+impl<'a> DataChanges<'a> {
+    fn new(dir: &'a Path) -> Self {
+        Self {
+            dir,
+            existed: dir.exists(),
+            marker: None,
+            permissions: None,
         }
     }
-    Ok(None)
+
+    /// Cria a pasta ou assume uma vazia, fechada a outros usuários, e grava o marcador
+    /// de posse. Em um cofre que já existia a permissão não muda. Devolve um aviso.
+    fn claim(&mut self, platform: TargetPlatform, install_dir: &Path) -> Result<Vec<String>> {
+        let mut warnings = Vec::new();
+        reject_symlinks_in_path(self.dir)?;
+        if guard::check_data_content(self.dir)? == DataDir::Free {
+            if self.existed {
+                self.permissions = fs::metadata(self.dir).map(|meta| meta.permissions()).ok();
+            }
+            ensure_dir_no_symlink(self.dir, Some(0o700))?;
+            step();
+        } else {
+            warnings.extend(open_permissions_warning(self.dir));
+            match vault_files::owner(platform, install_dir, self.dir) {
+                VaultOwner::Unclaimed | VaultOwner::Abandoned => {}
+                VaultOwner::Marked => return Ok(warnings),
+                VaultOwner::Other(other) => {
+                    warnings.push(format!(
+                        "o cofre em '{}' também é usado pela instalação em '{}', que continua \
+                         registrada como dona dele",
+                        self.dir.display(),
+                        other.display()
+                    ));
+                    return Ok(warnings);
+                }
+                VaultOwner::Unproven => {
+                    warnings.push(format!(
+                        "o arquivo '{}' não é do ATRIUM e foi preservado; sem o marcador, \
+                         --purge-data não apagará este cofre",
+                        self.dir.join(vault_files::DATA_MARKER_FILE).display()
+                    ));
+                    return Ok(warnings);
+                }
+            }
+        }
+        self.marker = Some(fs::read(self.dir.join(vault_files::DATA_MARKER_FILE)).ok());
+        vault_files::write_marker(platform, install_dir, self.dir)?;
+        Ok(warnings)
+    }
+
+    fn undo(self) {
+        let marker = self.dir.join(vault_files::DATA_MARKER_FILE);
+        match self.marker {
+            Some(Some(previous)) => {
+                let _ = write_file_atomic(&marker, &previous, Some(0o600));
+            }
+            Some(None) => {
+                let _ = fs::remove_file(marker);
+            }
+            None => {}
+        }
+        if let Some(permissions) = self.permissions {
+            let _ = fs::set_permissions(self.dir, permissions);
+        }
+        if !self.existed {
+            let _ = fs::remove_dir(self.dir);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn open_permissions_warning(dir: &Path) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let open = fs::metadata(dir).is_ok_and(|meta| meta.permissions().mode() & 0o077 != 0);
+    open.then(|| {
+        format!(
+            "a pasta de dados '{}' já existia; a permissão dela não foi alterada e outros \
+             usuários do computador podem ver os nomes dos arquivos",
+            dir.display()
+        )
+    })
+}
+
+#[cfg(not(unix))]
+fn open_permissions_warning(_dir: &Path) -> Option<String> {
+    None
 }
 
 /// Temporários de gravações interrompidas fora de `install_dir`. Em pastas
@@ -893,9 +983,7 @@ fn remove_stale_temps(paths: &PlatformPaths, state: &InstallState) {
             let _ = fs::remove_file(path);
         }
     }
-    for path in temps_of(&paths.data_dir.join(INITIAL_ENV_FILE)) {
-        let _ = fs::remove_file(path);
-    }
+    vault_files::remove_own_temps(&paths.data_dir);
 }
 
 fn next_state(
@@ -1071,20 +1159,20 @@ pub fn refresh_installed_scripts(install_dir: &Path, running_version: &str) -> R
     if state.active_version != running_version {
         return Ok(Vec::new());
     }
-    check_anchor(&state, install_dir)?;
-    let _lock = OperationLock::acquire(install_dir)?;
+    let checked = guard::check_installation(&state, install_dir)?;
+    let _lock = OperationLock::acquire(&checked)?;
     let plan = plan_script_refresh(&state, running_version)?;
     let undo = commit_integration(&plan.writes)?;
     state.track_managed(&plan.writes);
     // Grava também o que `load_install_state` acertou depois de uma interrupção.
     if fs::read(install_dir.join(INSTALL_STATE_FILE)).ok() != serde_json::to_vec_pretty(&state).ok()
     {
-        if let Err(error) = save_install_state_atomic(install_dir, &state) {
+        if let Err(error) = write_install_state(install_dir, &state) {
             undo.rollback();
             return Err(error);
         }
     }
-    recovery::recover(install_dir)?;
+    recovery::recover(&checked)?;
     Ok(plan
         .conflicts
         .into_iter()
@@ -1111,19 +1199,9 @@ impl InstallState {
 pub fn uninstall(install_dir: &Path, purge_data: bool) -> Result<UninstallReport> {
     reject_symlinks_in_path(install_dir)?;
     let mut state = load_install_state(install_dir)?;
-    check_anchor(&state, install_dir)?;
-    let install_dir = state.install_dir.clone();
-    let install_dir = install_dir.as_path();
-    guard::check_dir(state.platform, "o diretório do aplicativo", install_dir)?;
-    if state.data_dir.is_absolute() {
-        // Mesmo sem `purge_data`: um cofre em `releases/` sairia junto com o aplicativo.
-        for name in ["releases", "updates"] {
-            guard::check_outside(state.platform, &install_dir.join(name), &state.data_dir)?;
-        }
-    }
+    let checked = guard::check_uninstall(&state, install_dir, purge_data)?;
+    let install_dir = checked.dir();
     if purge_data {
-        guard::check_dir(state.platform, "o diretório de dados", &state.data_dir)?;
-        guard::check_pair(state.platform, install_dir, &state.data_dir)?;
         reject_symlinks_in_path(&state.data_dir)?;
         if vault_files::in_use(&state.data_dir) {
             return Err(InstallerError::InvalidState(
@@ -1132,9 +1210,10 @@ pub fn uninstall(install_dir: &Path, purge_data: bool) -> Result<UninstallReport
             ));
         }
     }
-    let lock = OperationLock::acquire(install_dir)?;
+    let vault_owner = vault_files::owner(state.platform, install_dir, &state.data_dir);
+    let lock = OperationLock::acquire(&checked)?;
     // Uma desinstalação interrompida pode ter deixado as versões com o nome provisório.
-    recovery::recover(install_dir)?;
+    recovery::recover(&checked)?;
 
     // Artefatos gravados por uma execução que caiu antes de registrá-los no estado.
     let expected = render_os_integration(&IntegrationSpec {
@@ -1184,7 +1263,7 @@ pub fn uninstall(install_dir: &Path, purge_data: bool) -> Result<UninstallReport
     }
     step();
     if cfg!(windows) && state.platform.os_family() == OsFamily::Windows {
-        if let Err(error) = remove_windows_integration(&state) {
+        if let Err(error) = remove_windows_integration(&checked, &state) {
             if renamed {
                 let _ = fs::rename(&removing, &releases);
             }
@@ -1207,17 +1286,36 @@ pub fn uninstall(install_dir: &Path, purge_data: bool) -> Result<UninstallReport
     if renamed && !recovery::remove_releases(&removing)? {
         fs::rename(&removing, &releases).map_err(|e| InstallerError::io(&removing, e))?;
     }
-    recovery::recover(install_dir)?;
+    recovery::recover(&checked)?;
     step();
 
     let mut data_purged = false;
-    if purge_data && state.data_dir.exists() {
+    let refused = match vault_owner {
+        VaultOwner::Marked | VaultOwner::Unclaimed => None,
+        VaultOwner::Other(dir) => Some(format!(
+            "também é usada pela instalação em '{}'",
+            dir.display()
+        )),
+        VaultOwner::Abandoned => Some("tem o marcador de outra instalação".to_string()),
+        VaultOwner::Unproven => Some(
+            "não tem o marcador desta instalação nem o atrium.env com a chave do cofre".to_string(),
+        ),
+    };
+    // Uma pasta já vazia sai sem prova: é o que resta de um purge interrompido.
+    if purge_data && state.data_dir.exists() && fs::remove_dir(&state.data_dir).is_ok() {
+        data_purged = true;
+    } else if let (true, true, Some(reason)) = (purge_data, state.data_dir.exists(), &refused) {
+        warnings.push(format!(
+            "a posse da pasta de dados '{}' não foi comprovada ({reason}); nada foi apagado nela",
+            state.data_dir.display()
+        ));
+    } else if purge_data && state.data_dir.exists() {
         let kept = vault_files::purge(&state.data_dir)?;
         data_purged = !state.data_dir.exists();
         if !data_purged {
             warnings.push(format!(
-                "a pasta de dados '{}' tem arquivos que não são do ATRIUM e foi preservada; só o \
-                 cofre foi apagado",
+                "a pasta de dados '{}' tem arquivos que não são comprovadamente do ATRIUM e foi \
+                 preservada com eles; só o cofre foi apagado",
                 state.data_dir.display()
             ));
         }
@@ -1233,6 +1331,9 @@ pub fn uninstall(install_dir: &Path, purge_data: bool) -> Result<UninstallReport
 
     // O estado sai por último: se algo falhar antes, a desinstalação pode ser repetida.
     for name in ["current", CURRENT_VERSION_FILE, INSTALL_STATE_FILE] {
+        if name == "current" && !guard::is_current_link(install_dir) {
+            continue;
+        }
         let path = install_dir.join(name);
         match fs::remove_file(&path) {
             Ok(()) => {}
@@ -1285,7 +1386,7 @@ fn remove_empty_app_bundle_dirs(file: &Path) {
 /// Remove atalhos, início automático e registro desta instalação com o mesmo
 /// `uninstall-atrium.ps1` do desinstalador `.cmd`, gerado agora: a cópia em disco pode
 /// ser de uma versão antiga.
-fn remove_windows_integration(state: &InstallState) -> Result<()> {
+fn remove_windows_integration(checked: &Checked, state: &InstallState) -> Result<()> {
     let script = render_os_integration(&IntegrationSpec {
         platform: state.platform,
         version: state.active_version.clone(),
@@ -1296,10 +1397,8 @@ fn remove_windows_integration(state: &InstallState) -> Result<()> {
     .into_iter()
     .find(|file| file.path.ends_with(WINDOWS_UNINSTALL_PS1))
     .ok_or_else(|| InstallerError::InvalidState("desinstalador não gerado".to_string()))?;
-    let path = state
-        .install_dir
-        .join("updates")
-        .join(format!("uninstall-{}.ps1", random_hex(6)?));
+    let workdir = Workdir::Uninstall.create(checked)?;
+    let path = workdir.join(WINDOWS_UNINSTALL_PS1);
     write_file_atomic(&path, script.content.as_bytes(), Some(0o600))?;
     let powershell = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
@@ -1310,7 +1409,7 @@ fn remove_windows_integration(state: &InstallState) -> Result<()> {
         .arg(&path)
         .arg("-IntegrationOnly")
         .output();
-    let _ = fs::remove_file(&path);
+    remove_workdir(&workdir);
     let output = output.map_err(|e| InstallerError::io(powershell, e))?;
     if output.status.success() {
         return Ok(());
@@ -1362,7 +1461,7 @@ pub fn resolve_install_paths(
 pub fn orphan_legacy_data_dir(platform: TargetPlatform) -> Result<Option<PathBuf>> {
     let new = platform.default_paths()?.data_dir;
     let old = platform.legacy_paths()?.data_dir;
-    let found = !new.join(INITIAL_ENV_FILE).exists() && old.join(INITIAL_ENV_FILE).exists();
+    let found = !new.join(INITIAL_ENV_FILE).exists() && vault_files::is_vault(&old);
     Ok(found.then_some(old))
 }
 
@@ -1395,13 +1494,14 @@ fn ensure_initial_env_file(env_path: &Path, install_dir: &Path, data_dir: &Path)
     let encryption_key = random_hex(32)?;
     let session_secret = random_hex(32)?;
     let content = format!(
-        "# Configuração local gerada automaticamente pelo instalador ATRIUM\n\
+        "{}\
          # NÃO compartilhe este arquivo nem o versione no git.\n\
          ATRIUM_HOST=127.0.0.1\n\
          ATRIUM_INSTALL_DIR={install_dir_str}\n\
          ATRIUM_DATA_DIR={data_dir_str}\n\
          ATRIUM_ENCRYPTION_KEY={encryption_key}\n\
-         ATRIUM_SESSION_SECRET={session_secret}\n"
+         ATRIUM_SESSION_SECRET={session_secret}\n",
+        vault_files::ENV_HEADER
     );
     write_file_atomic(env_path, content.as_bytes(), Some(0o600))?;
     Ok(true)

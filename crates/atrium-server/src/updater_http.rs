@@ -537,6 +537,10 @@ fn sanitize_updater_error(err: &InstallerError) -> String {
         }
         InstallerError::InvalidState(msg) => sanitize_public_error_text(msg)
             .unwrap_or_else(|| "Estado de instalação inválido para esta operação.".to_string()),
+        InstallerError::ProtectedInstallation { .. } => {
+            "O ATRIUM está instalado, ou guarda os dados, em uma pasta que as atualizações não alteram, como a pasta do usuário. Nada foi mudado e ele continua funcionando nesta versão. Para atualizar, instale em uma pasta própria; o passo a passo está no guia de instalação (INSTALL.md)."
+                .to_string()
+        }
         InstallerError::Archive(_) => {
             "A verificação de integridade do pacote de atualização falhou ou o arquivo está corrompido."
                 .to_string()
@@ -567,6 +571,9 @@ fn map_updater_error(err: &InstallerError) -> ApiError {
         }
         InstallerError::Network { .. } => {
             ApiError::new(StatusCode::BAD_GATEWAY, message).with_code("UPDATE_NETWORK_ERROR")
+        }
+        InstallerError::ProtectedInstallation { .. } => {
+            ApiError::conflict(message).with_code("UPDATE_FOLDER_NOT_ALLOWED")
         }
         InstallerError::InvalidState(_) => ApiError::conflict(message).with_code("UPDATE_CONFLICT"),
         InstallerError::Config(_) => {

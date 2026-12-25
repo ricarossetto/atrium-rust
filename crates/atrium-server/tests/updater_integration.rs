@@ -280,10 +280,6 @@ async fn updater_rbac_csrf_e_fluxo_completo_apply_rollback_settings() {
     let static_dir = temp.path().join("ui");
     fs::create_dir_all(&static_dir).expect("static_dir");
 
-    // Sentinela no cofre de dados: nunca pode ser modificada ou removida!
-    let vault_sentinel = data_dir.join("vault-sentinel.txt");
-    fs::write(&vault_sentinel, "cofre-intocavel-atrium").expect("write sentinel");
-
     let platform = TargetPlatform::current().expect("current platform");
     let keypair = generate_release_keypair().expect("keygen");
     let trusted_key = TrustedPublicKey {
@@ -320,6 +316,9 @@ async fn updater_rbac_csrf_e_fluxo_completo_apply_rollback_settings() {
         &feed_url,
         trusted_key.clone(),
     );
+    // Sentinela no cofre de dados: nunca pode ser modificada ou removida!
+    let vault_sentinel = data_dir.join("vault-sentinel.txt");
+    fs::write(&vault_sentinel, "cofre-intocavel-atrium").expect("write sentinel");
 
     let mut config = test_config(&data_dir, &static_dir)
         .with_install_dir(&install_dir)
@@ -510,6 +509,33 @@ async fn updater_rbac_csrf_e_fluxo_completo_apply_rollback_settings() {
         let state = load_install_state(&install_dir).expect("estado");
         assert_eq!(state.channel, channel);
         assert_eq!(state.update_feed_url, expected);
+    }
+
+    // Beta antiga com os dados na pasta de uma conta: nada é gravado, e a tela explica.
+    #[cfg(unix)]
+    {
+        let mut unsafe_state = persisted.clone();
+        unsafe_state.data_dir = "/home/conta-sintetica".into();
+        let raw = serde_json::to_vec_pretty(&unsafe_state).expect("json");
+        fs::write(install_dir.join("install-state.json"), &raw).expect("estado");
+        let pointer = fs::read(install_dir.join("current-version.txt")).expect("ponteiro");
+        for (path, body) in [
+            (
+                "/api/system/updates/settings",
+                json!({ "channel": "stable" }),
+            ),
+            ("/api/system/updates/rollback", json!({})),
+        ] {
+            let resp =
+                post_json(&router, path, Some(&admin.cookie), Some(&admin.csrf), &body).await;
+            assert_eq!(resp.status, StatusCode::CONFLICT, "{path}: {}", resp.text());
+            assert!(resp.text().contains("UPDATE_FOLDER_NOT_ALLOWED"));
+            assert!(resp.text().contains("pasta própria") && !resp.text().contains("/home"));
+        }
+        let now = |name: &str| fs::read(install_dir.join(name)).expect("arquivo");
+        assert_eq!(now("install-state.json"), raw);
+        assert_eq!(now("current-version.txt"), pointer);
+        atrium_installer::save_install_state_atomic(&install_dir, &persisted).expect("volta");
     }
 
     // 9. I-2: last_error persistido com caminho absoluto do servidor nunca vaza no JSON.

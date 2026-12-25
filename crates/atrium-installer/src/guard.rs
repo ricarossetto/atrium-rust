@@ -1,10 +1,167 @@
-//! Pastas que nunca podem ser o aplicativo nem o cofre: raiz de disco, pasta do
-//! usuário e tudo acima dela. Vale antes de instalar e antes de apagar.
+//! Verificação única de pasta segura e de posse. Toda operação que grava começa aqui: a
+//! trava e a recuperação só aceitam uma pasta que passou por uma destas funções.
+//!
+//! Raiz de disco, pasta de usuário e tudo acima dela nunca podem ser o aplicativo nem o
+//! cofre.
 
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use crate::error::{InstallerError, Result};
-use crate::platform::{normalized_path_text, same_path, OsFamily, TargetPlatform};
+use crate::install::{check_anchor, release_dir_for, InstallState, CURRENT_VERSION_FILE};
+use crate::platform::{normalized_path_text, same_path, OsFamily, PlatformPaths, TargetPlatform};
+use crate::recovery::is_release_dir;
+use crate::vault_files::{self, DataDir};
+
+const APP_LABEL: &str = "o diretório do aplicativo";
+const DATA_LABEL: &str = "o diretório de dados";
+
+/// Pasta de aplicativo em que o instalador pode gravar. Só este módulo cria um valor.
+pub(crate) struct Checked {
+    install_dir: PathBuf,
+}
+
+impl Checked {
+    pub fn dir(&self) -> &Path {
+        &self.install_dir
+    }
+}
+
+/// Instalação existente que será alterada: o estado é da pasta em que foi achado, e nem o
+/// aplicativo nem o cofre estão em uma pasta perigosa. Uma beta antiga pode estar; ela
+/// continua abrindo, mas não é tocada.
+pub(crate) fn check_installation(state: &InstallState, found: &Path) -> Result<Checked> {
+    check_anchor(state, found)?;
+    check_dir(state.platform, APP_LABEL, &state.install_dir)
+        .and_then(|()| {
+            // Um caminho relativo que não se confirmou não diz onde o cofre está; quem
+            // depende dele recusa.
+            if state.data_dir.is_absolute() {
+                check_dir(state.platform, DATA_LABEL, &state.data_dir)?;
+                check_pair(state.platform, &state.install_dir, &state.data_dir)?;
+            }
+            Ok(())
+        })
+        .map_err(|error| InstallerError::ProtectedInstallation {
+            reason: error.to_string(),
+        })?;
+    Ok(Checked {
+        install_dir: state.install_dir.clone(),
+    })
+}
+
+/// Cofre de uma instalação existente que será reinstalada: sem ele, seria criado outro,
+/// vazio, no lugar.
+pub(crate) fn check_vault(data_dir: &Path) -> Result<()> {
+    if vault_files::is_vault(data_dir) {
+        return Ok(());
+    }
+    Err(InstallerError::InvalidState(format!(
+        "a instalação usa os dados de '{}', mas o atrium.env com a chave do cofre não está lá. \
+         Devolva a pasta de dados ao lugar e tente de novo; para começar do zero, desinstale \
+         antes. Nenhum cofre novo foi criado",
+        data_dir.display()
+    )))
+}
+
+/// Instalação nova: pasta de dados livre ou cofre comprovado, e nada na pasta do
+/// aplicativo que o instalador fosse sobrescrever.
+pub(crate) fn check_new(platform: TargetPlatform, paths: &PlatformPaths) -> Result<Checked> {
+    check_dir(platform, APP_LABEL, &paths.install_dir)?;
+    check_dir(platform, DATA_LABEL, &paths.data_dir)?;
+    check_pair(platform, &paths.install_dir, &paths.data_dir)?;
+    check_data_content(&paths.data_dir)?;
+    check_app_content(&paths.install_dir)?;
+    Ok(Checked {
+        install_dir: paths.install_dir.clone(),
+    })
+}
+
+/// Pasta com conteúdo que não é comprovadamente um cofre do ATRIUM é recusada.
+pub(crate) fn check_data_content(data_dir: &Path) -> Result<DataDir> {
+    let found = vault_files::inspect(data_dir)?;
+    if found == DataDir::Foreign {
+        return Err(refuse(
+            DATA_LABEL,
+            data_dir,
+            &format!(
+                "já tem arquivos e não foi reconhecido como cofre do ATRIUM, que tem um \
+                 atrium.env com a chave; escolha uma subpasta vazia, por exemplo '{}'",
+                data_dir.join("atrium-dados").display()
+            ),
+        ));
+    }
+    Ok(found)
+}
+
+fn check_app_content(install_dir: &Path) -> Result<()> {
+    let is_link = |path: &Path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink());
+    let taken = |name: &str| {
+        refuse(
+            APP_LABEL,
+            install_dir,
+            &format!("já tem um item '{name}' que não é do ATRIUM; escolha uma subpasta vazia"),
+        )
+    };
+    let pointer = install_dir.join(CURRENT_VERSION_FILE);
+    if fs::symlink_metadata(&pointer).is_ok() {
+        // Uma instalação nova interrompida grava o ponteiro depois da versão.
+        let ours = fs::read_to_string(&pointer).is_ok_and(|text| {
+            !is_link(&pointer) && is_release_dir(&release_dir_for(install_dir, text.trim()))
+        });
+        if !ours {
+            return Err(taken(CURRENT_VERSION_FILE));
+        }
+    }
+    if fs::symlink_metadata(install_dir.join("current")).is_ok() && !is_current_link(install_dir) {
+        return Err(taken("current"));
+    }
+    let releases = install_dir.join("releases");
+    for entry in fs::read_dir(&releases).into_iter().flatten().flatten() {
+        if is_release_dir(&entry.path()) && !entry.path().join("bin").is_dir() {
+            return Err(taken("releases"));
+        }
+    }
+    Ok(())
+}
+
+/// `current` é o link que o instalador cria para `releases/<versão>`.
+pub(crate) fn is_current_link(install_dir: &Path) -> bool {
+    fs::read_link(install_dir.join("current")).is_ok_and(|target| {
+        target.parent() == Some(Path::new("releases"))
+            && target
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| semver::Version::parse(name).is_ok())
+    })
+}
+
+/// Desinstalação. Sem `purge_data` o cofre não é tocado, e basta que ele não esteja em uma
+/// pasta que sai junto com o aplicativo.
+pub(crate) fn check_uninstall(
+    state: &InstallState,
+    found: &Path,
+    purge_data: bool,
+) -> Result<Checked> {
+    check_anchor(state, found)?;
+    check_dir(state.platform, APP_LABEL, &state.install_dir)?;
+    if state.data_dir.is_absolute() {
+        for name in ["releases", "updates"] {
+            check_outside(
+                state.platform,
+                &state.install_dir.join(name),
+                &state.data_dir,
+            )?;
+        }
+    }
+    if purge_data {
+        check_dir(state.platform, DATA_LABEL, &state.data_dir)?;
+        check_pair(state.platform, &state.install_dir, &state.data_dir)?;
+    }
+    Ok(Checked {
+        install_dir: state.install_dir.clone(),
+    })
+}
 
 fn refuse(label: &str, dir: &Path, reason: &str) -> InstallerError {
     InstallerError::UnsafePath {
@@ -15,7 +172,7 @@ fn refuse(label: &str, dir: &Path, reason: &str) -> InstallerError {
 
 /// Recusa um diretório vazio, relativo, com `..`, na raiz ou que contenha a pasta do
 /// usuário.
-pub(crate) fn check_dir(platform: TargetPlatform, label: &str, dir: &Path) -> Result<()> {
+fn check_dir(platform: TargetPlatform, label: &str, dir: &Path) -> Result<()> {
     check_dir_with_homes(platform, label, dir, &user_homes())
 }
 
@@ -38,7 +195,7 @@ fn check_dir_with_homes(
     if dir.parent().is_none() || is_root {
         return Err(refuse(label, dir, "não pode ser a raiz do disco"));
     }
-    if homes.iter().any(|home| contains(platform, dir, home)) {
+    if is_account_folder(platform, dir) || homes.iter().any(|home| contains(platform, dir, home)) {
         return Err(refuse(
             label,
             dir,
@@ -49,8 +206,34 @@ fn check_dir_with_homes(
     Ok(())
 }
 
+/// `/home`, `/Users`, `C:\Users` e as pastas logo abaixo, de qualquer usuário: `HOME` pode
+/// ter sido trocada (sudo, serviço, script).
+fn is_account_folder(platform: TargetPlatform, dir: &Path) -> bool {
+    let text = normalized_path_text(platform, dir);
+    let below_or_same = |base: &str| {
+        text.strip_prefix(base).is_some_and(|rest| {
+            let rest = rest.trim_start_matches(['/', '\\']);
+            !rest.contains(['/', '\\'])
+                && (rest.is_empty() || text[base.len()..].starts_with(['/', '\\']))
+        })
+    };
+    if platform.os_family() == OsFamily::Windows {
+        return text
+            .get(1..)
+            .is_some_and(|rest| rest.starts_with(":\\users") && below_or_same(&text[..8]));
+    }
+    text == "/root"
+        || ["/home", "/Users", "/users"].into_iter().any(below_or_same)
+        // Pelo disco: um link para a pasta de outra conta.
+        || (cfg!(unix)
+            && ["/home", "/Users"].iter().any(|base| {
+                identity(Path::new(base))
+                    .is_some_and(|id| identity(&dir.join("..")) == Some(id))
+            }))
+}
+
 /// Recusa cofre que é, contém ou seria apagado junto com o aplicativo.
-pub(crate) fn check_pair(platform: TargetPlatform, install_dir: &Path, data: &Path) -> Result<()> {
+fn check_pair(platform: TargetPlatform, install_dir: &Path, data: &Path) -> Result<()> {
     for name in ["releases", "updates"] {
         check_outside(platform, &install_dir.join(name), data)?;
     }
@@ -65,7 +248,7 @@ pub(crate) fn check_pair(platform: TargetPlatform, install_dir: &Path, data: &Pa
 }
 
 /// Recusa cofre dentro de uma pasta que o instalador esvazia.
-pub(crate) fn check_outside(platform: TargetPlatform, dir: &Path, data: &Path) -> Result<()> {
+fn check_outside(platform: TargetPlatform, dir: &Path, data: &Path) -> Result<()> {
     if contains(platform, dir, data) {
         return Err(refuse(
             "o diretório de dados",
@@ -191,6 +374,30 @@ mod tests {
         }
         for good in ["/nao-existe/ana/atrium", "/nao-existe/anabela", "/srv/x"] {
             assert!(ok(good), "recusou {good:?}");
+        }
+    }
+
+    #[test]
+    fn pasta_de_qualquer_conta_e_recusada_sem_depender_de_home() {
+        for (platform, dir, refused) in [
+            (TargetPlatform::LinuxX64, "/home", true),
+            (TargetPlatform::LinuxX64, "/home/ana", true),
+            (TargetPlatform::LinuxX64, "/home/ana/", true),
+            (TargetPlatform::LinuxX64, "/root", true),
+            (TargetPlatform::LinuxX64, "/home/ana/atrium", false),
+            (TargetPlatform::LinuxX64, "/homes/ana", false),
+            (TargetPlatform::MacosArm64, "/Users/ana", true),
+            (TargetPlatform::MacosArm64, "/Users/ana/atrium", false),
+            (TargetPlatform::WindowsX64, r"C:\Users", true),
+            (TargetPlatform::WindowsX64, r"d:\USERS\Ana\", true),
+            (TargetPlatform::WindowsX64, r"C:\Users\Ana\ATRIUM", false),
+            (TargetPlatform::WindowsX64, r"C:\Usuarios\x", false),
+        ] {
+            assert_eq!(
+                is_account_folder(platform, Path::new(dir)),
+                refused,
+                "{dir}"
+            );
         }
     }
 

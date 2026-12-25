@@ -757,7 +757,7 @@ Remove-OwnRegistry $LegacyRegPath
 if ($IntegrationOnly) { exit 0 }
 
 # So versoes e sobras do instalador; o que mais houver e preservado.
-foreach ($Dir in @(Get-ChildItem -LiteralPath $InstallDir -Directory -Force | Where-Object { $_.Name -like 'releases.removing-*' })) {
+foreach ($Dir in @(Get-ChildItem -LiteralPath $InstallDir -Directory -Force | Where-Object { $_.Name -match '^releases\.removing-([0-9a-f]{12}|[0-9a-f]{32})$' })) {
   if (-not (Test-RealDir $Dir.FullName)) { continue }
   Get-ChildItem -LiteralPath $Dir.FullName -Directory -Force |
     Where-Object { $_.Name -match '^\d+\.\d+\.\d+([-+][0-9A-Za-z.+-]+)?$' -and (Test-RealDir $_.FullName) } |
@@ -769,8 +769,10 @@ foreach ($Dir in @(Get-ChildItem -LiteralPath $InstallDir -Directory -Force | Wh
   }
 }
 if (Test-RealDir $Updates) {
+  $Version = '\d+\.\d+\.\d+([-+][0-9A-Za-z.+-]+)?'
   Get-ChildItem -LiteralPath $Updates -Directory -Force |
-    Where-Object { $_.Name -match '^(staging|install-staging|replaced)-' -and (Test-RealDir $_.FullName) } |
+    Where-Object { $_.Name -match "^((install-staging|uninstall|replaced-$Version)-[0-9a-f]{12}|staging-$Version-[0-9a-f]{8})`$" -and (Test-RealDir $_.FullName) } |
+    Where-Object { [IO.File]::Exists((Join-Path $_.FullName '.atrium-instalador')) -or @(Get-ChildItem -LiteralPath $_.FullName -Force).Count -eq 0 } |
     ForEach-Object { [IO.Directory]::Delete($_.FullName, $true) }
   if (@(Get-ChildItem -LiteralPath $Updates -Force).Count -eq 0) { [IO.Directory]::Delete($Updates) }
 }

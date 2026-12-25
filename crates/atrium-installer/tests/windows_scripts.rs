@@ -223,6 +223,9 @@ fn desinstalador_preserva_atalhos_registro_e_arquivos_de_terceiros() {
     let mine = [
         app.join("releases/fotos/ferias.jpg"),
         app.join("updates/rascunho.txt"),
+        app.join("updates/staging-relatorios/contrato.txt"),
+        app.join("updates/install-staging-ffffffffffff/contrato.txt"),
+        app.join("releases.removing-fotos/1.2.3/ferias.jpg"),
         outside.join("importante.txt"),
     ];
     for path in &mine {
@@ -230,7 +233,19 @@ fn desinstalador_preserva_atalhos_registro_e_arquivos_de_terceiros() {
         fs::write(path, "do usuario").unwrap();
     }
     std::os::unix::fs::symlink(&outside, app.join("releases/0.0.9")).unwrap();
-    fs::create_dir_all(app.join("updates/install-staging-0123456789ab")).unwrap();
+    // Só o nome exato com a marca do instalador, ou a pasta vazia, autoriza a limpeza.
+    let ours = [
+        "updates/install-staging-0123456789ab",
+        "updates/staging-0.1.0-beta.3-01234567",
+        "updates/replaced-0.1.0-beta.3-0123456789ab",
+        "updates/uninstall-0123456789ab",
+    ];
+    for name in ours {
+        fs::create_dir_all(app.join(name)).unwrap();
+        fs::write(app.join(name).join(".atrium-instalador"), "").unwrap();
+        fs::write(app.join(name).join("x"), "x").unwrap();
+    }
+    fs::create_dir_all(app.join("updates/install-staging-ba9876543210")).unwrap();
     let output = fixture.run(&registry("($App + '2')"), "uninstall-atrium.ps1", "");
     assert!(output.status.success(), "{}", text(&output));
     assert_eq!(
@@ -247,7 +262,10 @@ fn desinstalador_preserva_atalhos_registro_e_arquivos_de_terceiros() {
         assert!(path.exists(), "apagou {}", path.display());
     }
     assert!(!app.join("releases/0.1.0").exists() && !app.join("install-state.json").exists());
-    assert!(!app.join("updates/install-staging-0123456789ab").exists());
+    for name in ours {
+        assert!(!app.join(name).exists(), "sobrou {name}");
+    }
+    assert!(!app.join("updates/install-staging-ba9876543210").exists());
 }
 
 #[test]

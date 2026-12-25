@@ -298,23 +298,8 @@ fn purge_apaga_so_o_que_o_atrium_criou() {
     install(&config(tmp.path(), current(), &paths)).unwrap();
     let data = &paths.data_dir;
     let workspace = "workspaces/ws-12345678-1234-1234-1234-123456789012";
-    let ours = [
-        "app-state.json",
-        "security.json",
-        "sessions.enc.json",
-        "app-state.json.tmp-0123456789ab",
-        "atrium-instance.lock",
-        "judicial-credentials-audit.jsonl",
-        "domicilio-sync.identidade_1.json",
-        "backups/atrium-backup-2026.atrium-backup",
-        "migrations/pre-migration/pre-migration-2026.atrium-backup",
-        "recovery/app-state-corrupt-2026.json",
-        "recovery/key-rotate-journal/0001.orig",
-        "documents/documents-index.enc.json",
-        "documents/doc-1.0123456789abcdef.doc.enc.json",
-        "documents/orphan-blobs/doc-1.0123456789abcdef.doc.enc.json.01234567",
-        &format!("{workspace}/app-state.json"),
-    ];
+    let ours = vault_files();
+    write_all(data, &ours);
     let theirs = [
         "contrato.docx",
         "documents/peticao.pdf",
@@ -322,7 +307,7 @@ fn purge_apaga_so_o_que_o_atrium_criou() {
         "projetos/app-state.json",
         &format!("{workspace}/nota.txt"),
     ];
-    for name in ours.iter().chain(&theirs) {
+    for name in &theirs {
         let path = data.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, "x").unwrap();
@@ -336,7 +321,7 @@ fn purge_apaga_so_o_que_o_atrium_criou() {
         outside
     };
     let report = uninstall(&paths.install_dir, true).unwrap();
-    for name in ours {
+    for (name, _) in &ours {
         assert!(!data.join(name).exists(), "sobrou {name}");
     }
     assert!(!data.join("atrium.env").exists());
@@ -366,15 +351,11 @@ fn purge_apaga_so_o_que_o_atrium_criou() {
 
 #[cfg(unix)]
 #[test]
-fn instalar_nao_muda_permissao_de_pasta_com_conteudo_alheio() {
+fn permissao_so_muda_em_pasta_nova_ou_vazia() {
     use std::os::unix::fs::PermissionsExt;
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
     let tmp = TempDir::new().unwrap();
-    for (name, file, expected) in [
-        ("a", Some("planilha.ods"), 0o755),
-        ("b", None, 0o700),
-        ("c", Some("app-state.json"), 0o700),
-    ] {
+    for (name, vault, expected) in [("a", true, 0o755), ("b", false, 0o700)] {
         let mut paths = shared_paths(tmp.path(), name);
         paths.bin_dir = tmp.path().join(name).join("bin");
         let mut cfg = config(tmp.path(), current(), &paths);
@@ -382,17 +363,80 @@ fn instalar_nao_muda_permissao_de_pasta_com_conteudo_alheio() {
         cfg.install_service = false;
         fs::create_dir_all(&paths.data_dir).unwrap();
         fs::set_permissions(&paths.data_dir, fs::Permissions::from_mode(0o755)).unwrap();
-        if let Some(file) = file {
-            fs::write(paths.data_dir.join(file), "x").unwrap();
+        if vault {
+            // Cofre de uma instalação removida, com um arquivo do usuário ao lado.
+            let env = format!("{OLD_KEY}\n");
+            write_all(&paths.data_dir, &[("atrium.env", &*env), ("nota.txt", "x")]);
         }
         let report = install(&cfg).unwrap();
         assert_eq!(mode(&paths.data_dir), expected, "{name}");
-        assert_eq!(mode(&paths.data_dir.join("atrium.env")), 0o600);
         assert_eq!(
             report.warnings.iter().any(|line| line.contains("permiss")),
             expected == 0o755
         );
     }
+}
+
+/// Uma falha depois de assumir a pasta vazia devolve a permissão e não deixa marcador.
+#[cfg(unix)]
+#[test]
+fn falha_na_instalacao_devolve_a_pasta_vazia_como_estava() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = TempDir::new().unwrap();
+    let paths = shared_paths(tmp.path(), "a");
+    fs::create_dir_all(&paths.data_dir).unwrap();
+    fs::set_permissions(&paths.data_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    // `Applications` como arquivo: a integração falha depois da pasta de dados.
+    fs::write(tmp.path().join("shared-services"), "x").unwrap();
+    let cfg = config(tmp.path(), current(), &paths);
+    let before = tree(tmp.path());
+    assert!(install(&cfg).is_err());
+    assert_eq!(before, tree(tmp.path()));
+    let mode = fs::metadata(&paths.data_dir).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o755);
+}
+
+/// O cofre que outra instalação ainda usa não muda de dono nem é apagado.
+#[test]
+fn cofre_de_outra_instalacao_existente_nao_e_apagado() {
+    for marked in [true, false] {
+        let tmp = TempDir::new().unwrap();
+        let first = shared_paths(tmp.path(), "a");
+        if marked {
+            install(&config(tmp.path(), current(), &first)).unwrap();
+        } else {
+            plant_beta2(current(), &first);
+        }
+        let mut second = shared_paths(tmp.path(), "b");
+        second.data_dir.clone_from(&first.data_dir);
+        second.bin_dir = tmp.path().join("b/bin");
+        second.applications_dir = tmp.path().join("b/ATRIUM Senda.app");
+        second.service_dir = tmp.path().join("b/svc");
+        let before = tree(&first.data_dir);
+        let report = install(&config(tmp.path(), current(), &second)).unwrap();
+        assert!(report.warnings.iter().any(|line| line.contains("dona")));
+        let report = uninstall(&second.install_dir, true).unwrap();
+        assert!(!report.data_purged);
+        assert!(report.warnings.iter().any(|line| line.contains("posse")));
+        assert_eq!(before, tree(&first.data_dir));
+        assert!(!second.install_dir.exists());
+        assert!(uninstall(&first.install_dir, true).is_ok());
+        assert_eq!(first.data_dir.exists(), !marked, "vault.enc sintético");
+    }
+}
+
+/// Reinstalar sem a pasta de dados criaria um cofre vazio no lugar do verdadeiro.
+#[test]
+fn reinstalar_com_o_cofre_ausente_recusa_sem_criar_outro() {
+    let tmp = TempDir::new().unwrap();
+    let paths = shared_paths(tmp.path(), "a");
+    let cfg = config(tmp.path(), current(), &paths);
+    install(&cfg).unwrap();
+    fs::rename(&paths.data_dir, tmp.path().join("desmontado")).unwrap();
+    let before = tree(tmp.path());
+    let error = install(&cfg).unwrap_err().to_string();
+    assert!(error.contains("Nenhum cofre novo"), "{error}");
+    assert_eq!(before, tree(tmp.path()));
 }
 
 #[test]
@@ -483,10 +527,13 @@ fn reinstalacao_recupera_a_versao_guardada_e_limpa_as_sobras() {
     install(&cfg).unwrap();
     let updates = paths.install_dir.join("updates");
     fs::create_dir_all(updates.join("install-staging-0123456789ab")).unwrap();
-    fs::create_dir_all(updates.join("staging-0.1.0-beta.3-01234567/extracted")).unwrap();
+    let staging = updates.join("staging-0.1.0-beta.3-01234567");
+    write_all(&staging, &[(WORK_MARKER, ""), ("extracted/x", "x")]);
+    let replaced = updates.join(format!("replaced-{BETA3}-0123456789ab"));
+    write_all(&replaced, &[(WORK_MARKER, "")]);
     fs::rename(
         paths.install_dir.join("releases").join(BETA3),
-        updates.join(format!("replaced-{BETA3}-0123456789ab")),
+        replaced.join("release"),
     )
     .unwrap();
     // Basta a execução seguinte, mesmo que ela não chegue a instalar.
@@ -601,10 +648,9 @@ impl Op {
             install(&config(root, platform, &paths)).unwrap();
         }
         if self == Self::Purge {
-            fs::create_dir_all(paths.data_dir.join("documents")).unwrap();
-            for name in ["app-state.json", "documents/documents-index.enc.json"] {
-                fs::write(paths.data_dir.join(name), "x").unwrap();
-            }
+            // Só com arquivos do ATRIUM, o purge retomado precisa terminar o serviço.
+            fs::remove_file(paths.data_dir.join("vault.enc")).unwrap();
+            write_all(&paths.data_dir, &vault_files());
         }
         if self == Self::Reinstall {
             let page = paths.install_dir.join("releases").join(BETA3);
@@ -622,7 +668,11 @@ impl Op {
                 let (check, updater) = update_to_beta3(root, platform, &paths);
                 atrium_installer::apply_update(&check, &updater, |_| Ok(())).map(drop)
             }
-            Self::Refresh => refresh_installed_scripts(&paths.install_dir, BETA3).map(drop),
+            Self::Refresh => {
+                let version = std::env::var("ATRIUM_SWEEP_VERSION");
+                let version = version.as_deref().unwrap_or(BETA3);
+                refresh_installed_scripts(&paths.install_dir, version).map(drop)
+            }
             Self::Rollback => {
                 atrium_installer::rollback_to_previous(&paths.install_dir, None).map(drop)
             }
@@ -709,6 +759,15 @@ fn sweep(op: Op, platform: TargetPlatform, expected_steps: u32) {
         }
         if matches!(op, Op::OverBeta2 | Op::Reinstall | Op::Update | Op::Refresh) {
             load_install_state(&paths.install_dir).unwrap();
+        }
+        // Em três de cada quatro etapas, a retomada também cai, em um dos primeiros passos.
+        let resumes = match op {
+            Op::Fresh | Op::OverBeta2 | Op::Reinstall => true,
+            Op::Uninstall | Op::Purge => load_install_state(&paths.install_dir).is_ok(),
+            Op::Update | Op::Refresh | Op::Rollback => false,
+        };
+        if resumes && step % 4 != 0 {
+            crash_at(op, platform, tmp.path(), step % 4);
         }
         op.retry(tmp.path(), platform);
         let mut after = relative_paths(tmp.path());
@@ -938,5 +997,394 @@ fn exec_do_desktop_chega_ao_caminho_exato_nas_duas_etapas() {
                 argv.join("\n")
             );
         }
+    }
+}
+
+// --- B2: posse da pasta antes de qualquer gravação ---------------------------------
+
+const DATA_MARKER: &str = ".atrium-dados";
+const WORK_MARKER: &str = ".atrium-instalador";
+
+fn payload() -> serde_json::Value {
+    serde_json::json!({
+        "iv": "AAAAAAAAAAAAAAAA",
+        "tag": "AAAAAAAAAAAAAAAAAAAAAA==",
+        "ciphertext": "c2ludGV0aWNv",
+    })
+}
+
+fn envelope(schema: &str) -> String {
+    serde_json::json!({
+        "version": 1, "schema": schema, "algorithm": "aes-256-gcm",
+        "workspaceId": "ws-default", "updatedAt": "2026-12-24T00:00:00.000Z",
+        "encrypted": payload(),
+    })
+    .to_string()
+}
+
+/// Um exemplar de cada arquivo que o ATRIUM grava, no formato real.
+fn vault_files() -> Vec<(String, String)> {
+    use sha2::{Digest, Sha256};
+    let state = serde_json::json!({
+        "version": 1, "schemaVersion": 12, "appVersion": "0.1.0", "algorithm": "aes-256-gcm",
+        "revision": "x", "updatedAt": "2026-12-24T00:00:00.000Z", "encrypted": payload(),
+    })
+    .to_string();
+    let security = serde_json::json!({
+        "configured": true, "username": "ana", "users": [],
+        "defaultWorkspaceId": "ws-default", "loginAttempts": {},
+    })
+    .to_string();
+    let backup = serde_json::json!({
+        "format": "atrium-encrypted-backup-v2", "workspaceId": "ws-default",
+        "encryptedState": payload(),
+    })
+    .to_string();
+    let runtime = serde_json::json!({
+        "version": 1, "algorithm": "aes-256-gcm", "encrypted": payload(),
+    })
+    .to_string();
+    let hash = |text: &str| {
+        Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let journal = serde_json::json!({
+        "version": 1, "startedAt": "2026-12-24T00:00:00.000Z", "status": "in_progress",
+        "entries": [{ "index": 0, "backupFile": "0000.orig", "originalSha256": hash(&state) }],
+    })
+    .to_string();
+    let registry = serde_json::json!({
+        "version": 1, "updatedAt": "2026-12-24T00:00:00.000Z",
+        "workspaces": [{ "workspaceId": "ws-default", "displayName": "A", "status": "active", "isDefault": true }],
+    })
+    .to_string();
+    let audit =
+        "{\"action\":\"create\",\"actor\":\"ana\",\"portal\":\"eproc\",\"timestamp\":\"2026\"}\n";
+    let sync = "{\"version\":1,\"captures\":0,\"lastRecebidas\":0,\"lastNormalizadas\":0}";
+    let workspace = "workspaces/ws-12345678-1234-1234-1234-123456789012";
+    let blob = envelope("atrium-document-blob-v1");
+    [
+        ("app-state.json", state.clone()),
+        ("app-state.json.tmp-0123456789ab", state.clone()),
+        ("runtime.json", runtime),
+        ("security.json", security),
+        ("sessions.enc.json", envelope("atrium-sessions-snapshot-v1")),
+        (
+            "collector-queue.enc.json",
+            envelope("atrium-collector-queue-v1"),
+        ),
+        (
+            "communications.enc.json",
+            envelope("atrium-communications-v1"),
+        ),
+        (
+            "judicial-credentials.json",
+            envelope("atrium-judicial-credentials-v1"),
+        ),
+        ("judicial-credentials-audit.jsonl", audit.to_string()),
+        (
+            "judicial-credentials-totp.json",
+            "{\"cred-1\":57}".to_string(),
+        ),
+        ("domicilio-sync.identidade_1.json", sync.to_string()),
+        ("workspaces-registry.json", registry),
+        ("atrium-instance.lock", String::new()),
+        ("atrium-instance.pid", "4294967295".to_string()),
+        ("backups/atrium-backup-2026.atrium-backup", backup.clone()),
+        (
+            "migrations/pre-migration/pre-migration-2026.atrium-backup",
+            backup,
+        ),
+        (
+            "recovery/app-state-corrupt-2026-12-24T00-00-00-000Z.json",
+            "ilegível".to_string(),
+        ),
+        (
+            &format!("recovery/security-corrupt-{}.json", &hash("lixo")[..16]),
+            "lixo".to_string(),
+        ),
+        ("recovery/key-rotate-journal/0000.orig", state.clone()),
+        ("recovery/key-rotate-journal/manifest.json", journal),
+        (
+            "documents/documents-index.enc.json",
+            envelope("atrium-documents-index-v1"),
+        ),
+        (
+            "documents/doc-1.0123456789abcdef.doc.enc.json",
+            blob.clone(),
+        ),
+        (
+            "documents/orphan-blobs/doc-1.0123456789abcdef.doc.enc.json.01234567",
+            blob,
+        ),
+        (&format!("{workspace}/app-state.json"), state),
+    ]
+    .into_iter()
+    .map(|(name, content)| (name.to_string(), content))
+    .collect()
+}
+
+fn write_all(dir: &Path, files: &[(impl AsRef<str>, impl AsRef<str>)]) {
+    for (name, content) in files {
+        let path = dir.join(name.as_ref());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content.as_ref()).unwrap();
+    }
+}
+
+/// Uma beta antiga instalada na pasta do usuário, ou com os dados nela, não é tocada.
+#[cfg(unix)]
+#[test]
+fn instalacao_em_pasta_perigosa_nao_e_alterada_e_continua_abrindo() {
+    use std::os::unix::fs::PermissionsExt;
+    for op in [
+        Op::OverBeta2,
+        Op::Update,
+        Op::Refresh,
+        Op::Rollback,
+        Op::Uninstall,
+    ] {
+        for home_is_app in [true, false] {
+            if op == Op::Uninstall && !home_is_app {
+                // Sem `--purge-data` a pasta de dados não é tocada: continua permitido.
+                continue;
+            }
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path();
+            let paths = shared_paths(root, "a");
+            plant_beta2(current(), &paths);
+            let binary = paths.install_dir.join("releases").join(BETA2);
+            let binary = binary.join("bin").join(current().binary_name());
+            fs::write(&binary, "#!/bin/sh\necho aberto\n").unwrap();
+            fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+            set_state(&paths.install_dir, |state| {
+                state["previous_version"] = BETA2.into();
+                if op == Op::Refresh {
+                    state["active_version"] = BETA2.into();
+                }
+            });
+            let home = if home_is_app {
+                &paths.install_dir
+            } else {
+                &paths.data_dir
+            };
+            write_all(
+                &paths.install_dir,
+                &[
+                    ("documento.txt", "do usuario"),
+                    ("updates/staging-relatorios/contrato.txt", "do usuario"),
+                ],
+            );
+            // O pacote é montado aqui para a comparação só ver a instalação.
+            config(root, current(), &paths);
+            let before = tree(&root.join("a"));
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "filho_da_varredura", "--nocapture"])
+                .env("HOME", home)
+                .env(SWEEP_OP, format!("{op:?} {}", current().id()))
+                .env(SWEEP_ROOT, root)
+                .env("ATRIUM_SWEEP_VERSION", BETA2)
+                .output()
+                .unwrap();
+            let text = combined(&output);
+            assert!(!output.status.success(), "{op:?} {home_is_app}: aceitou");
+            assert!(text.contains("pasta do usuário"), "{op:?}: {text}");
+            assert_eq!(before, tree(&root.join("a")), "{op:?} {home_is_app}");
+            let opened = Command::new(paths.bin_dir.join("atrium")).output().unwrap();
+            assert!(combined(&opened).contains("aberto"), "{op:?}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn instalacao_nova_recusa_pasta_de_dados_com_conteudo_alheio() {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let tmp = TempDir::new().unwrap();
+    for (index, file) in [
+        "planilha.ods",
+        "documents/contrato.docx",
+        "backups/foto.jpg",
+        "workspaces/meu-projeto/security.json",
+        "security.json",
+        "app-state.json",
+        "atrium.env",
+        ".atrium-dados",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let paths = shared_paths(tmp.path(), &index.to_string());
+        write_all(&paths.data_dir, &[(file, "do usuario")]);
+        fs::set_permissions(&paths.data_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg = config(tmp.path(), current(), &paths);
+        let before = tree(tmp.path());
+        let error = install(&cfg).expect_err(file).to_string();
+        assert!(error.contains("subpasta vazia"), "{file}: {error}");
+        assert_eq!(before, tree(tmp.path()), "{file}");
+        assert_eq!(mode(&paths.data_dir), 0o755, "{file}");
+    }
+}
+
+#[test]
+fn pasta_de_dados_propria_recebe_marcador_com_o_id_da_instalacao() {
+    let tmp = TempDir::new().unwrap();
+    for (name, exists) in [("nova", false), ("vazia", true)] {
+        let mut paths = shared_paths(tmp.path(), name);
+        paths.bin_dir = tmp.path().join(name).join("bin");
+        paths.applications_dir = tmp.path().join(name).join("ATRIUM Senda.app");
+        paths.service_dir = tmp.path().join(name).join("svc");
+        if exists {
+            fs::create_dir_all(&paths.data_dir).unwrap();
+        }
+        install(&config(tmp.path(), current(), &paths)).unwrap();
+        let id = atrium_installer::installation_id(current(), &paths.install_dir);
+        let marker = fs::read_to_string(paths.data_dir.join(DATA_MARKER)).unwrap();
+        assert!(marker.contains(&id), "{marker}");
+
+        // Desinstalada sem apagar os dados, outra pasta de aplicativo pode usá-los.
+        uninstall(&paths.install_dir, false).unwrap();
+        paths.install_dir = tmp.path().join(name).join("app2");
+        install(&config(tmp.path(), current(), &paths)).unwrap();
+        let id = atrium_installer::installation_id(current(), &paths.install_dir);
+        let marker = fs::read_to_string(paths.data_dir.join(DATA_MARKER)).unwrap();
+        assert!(marker.contains(&id), "{marker}");
+        assert!(uninstall(&paths.install_dir, true).unwrap().data_purged);
+        assert!(!paths.data_dir.exists());
+    }
+}
+
+/// Cofre da beta.2, sem marcador, dividindo a pasta com arquivos de nome igual.
+#[test]
+fn purge_preserva_arquivo_do_usuario_com_nome_do_atrium() {
+    for upgraded in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        let paths = shared_paths(tmp.path(), "a");
+        plant_beta2(current(), &paths);
+        if upgraded {
+            install(&config(tmp.path(), current(), &paths)).unwrap();
+        }
+        let ours = vault_files();
+        write_all(&paths.data_dir, &ours);
+        // O mesmo nome, em outro escritório e com conteúdo de outro programa.
+        let other = "workspaces/ws-aaaaaaaa-1234-1234-1234-123456789012";
+        let theirs: Vec<(String, String)> = ours
+            .iter()
+            .filter(|(name, _)| !name.contains('/'))
+            .map(|(name, _)| format!("{other}/{name}"))
+            .chain(
+                [
+                    "workspaces/meu-projeto/security.json",
+                    "documents/contrato.docx",
+                    "documents/meu.doc.enc.json",
+                    "backups/atrium-backup-meu.atrium-backup",
+                    "recovery/security-corrupt-0123456789abcdef.json",
+                    "recovery/app-state-corrupt-minha-nota.json",
+                    "recovery/key-rotate-journal/0001.orig",
+                    "nota.txt",
+                ]
+                .map(str::to_string),
+            )
+            .map(|name| (name, "{\"config\": \"de outro programa\"}".to_string()))
+            .collect();
+        write_all(&paths.data_dir, &theirs);
+        let report = uninstall(&paths.install_dir, true).unwrap();
+        for (name, content) in &theirs {
+            let kept = fs::read_to_string(paths.data_dir.join(name));
+            assert_eq!(kept.as_ref().ok(), Some(content), "apagou {name}");
+        }
+        for (name, _) in &ours {
+            assert!(!paths.data_dir.join(name).exists(), "sobrou {name}");
+        }
+        for name in ["atrium.env", DATA_MARKER] {
+            assert!(!paths.data_dir.join(name).exists(), "sobrou {name}");
+        }
+        assert!(!report.data_purged && !report.warnings.is_empty());
+    }
+}
+
+/// Sem marcador desta instalação nem `atrium.env`, nada é apagado.
+#[test]
+fn purge_sem_prova_de_posse_nao_apaga_nada() {
+    let tmp = TempDir::new().unwrap();
+    for (name, marker) in [
+        ("a", None),
+        (
+            "b",
+            Some("ATRIUM-MANAGED: 0123456789abcdef0123456789abcdef\n"),
+        ),
+    ] {
+        let mut paths = shared_paths(tmp.path(), name);
+        paths.bin_dir = tmp.path().join(name).join("bin");
+        paths.applications_dir = tmp.path().join(name).join("ATRIUM Senda.app");
+        paths.service_dir = tmp.path().join(name).join("svc");
+        install(&config(tmp.path(), current(), &paths)).unwrap();
+        write_all(&paths.data_dir, &vault_files());
+        match marker {
+            Some(text) => fs::write(paths.data_dir.join(DATA_MARKER), text).unwrap(),
+            None => {
+                fs::remove_file(paths.data_dir.join(DATA_MARKER)).unwrap();
+                fs::remove_file(paths.data_dir.join("atrium.env")).unwrap();
+            }
+        }
+        let before = tree(&paths.data_dir);
+        let report = uninstall(&paths.install_dir, true).unwrap();
+        assert_eq!(before, tree(&paths.data_dir), "{name}");
+        assert!(!report.data_purged);
+        assert!(report.warnings.iter().any(|line| line.contains("posse")));
+        assert!(!paths.install_dir.exists());
+    }
+}
+
+/// `updates/` só perde pastas com o nome exato e a marca do instalador.
+#[test]
+fn sobra_sem_a_marca_do_instalador_e_preservada() {
+    let tmp = TempDir::new().unwrap();
+    let paths = shared_paths(tmp.path(), "a");
+    let cfg = config(tmp.path(), current(), &paths);
+    install(&cfg).unwrap();
+    let updates = paths.install_dir.join("updates");
+    let theirs = [
+        "staging-relatorios/contrato.txt",
+        "staging-0.1.0-beta.3-01234567/contrato.txt",
+        "install-staging-0123456789ab/contrato.txt",
+        "replaced-fotos/ferias.jpg",
+        "uninstall-notas.ps1",
+    ]
+    .map(|name| (name, "do usuario"));
+    write_all(&updates, &theirs);
+    let ours = [
+        "install-staging-ba9876543210",
+        "staging-0.1.0-beta.3-76543210",
+    ];
+    for name in ours {
+        write_all(
+            &updates.join(name),
+            &[(WORK_MARKER, ""), ("extracted/x", "x")],
+        );
+    }
+    install(&cfg).unwrap();
+    for name in ours {
+        assert!(!updates.join(name).exists(), "sobrou {name}");
+    }
+    uninstall(&paths.install_dir, false).unwrap();
+    for (name, _) in theirs {
+        assert!(updates.join(name).exists(), "apagou {name}");
+    }
+}
+
+#[test]
+fn instalacao_nova_nao_sobrescreve_arquivos_do_usuario_na_pasta_do_aplicativo() {
+    let tmp = TempDir::new().unwrap();
+    for name in ["current-version.txt", "current"] {
+        let paths = shared_paths(tmp.path(), name);
+        write_all(&paths.install_dir, &[(name, "do usuario")]);
+        let cfg = config(tmp.path(), current(), &paths);
+        let before = tree(tmp.path());
+        assert!(install(&cfg).is_err(), "sobrescreveu {name}");
+        assert_eq!(before, tree(tmp.path()));
     }
 }

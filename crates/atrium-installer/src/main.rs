@@ -546,7 +546,7 @@ fn cmd_uninstall(args: UninstallArgs) -> Result<()> {
                 println!("Diretório de dados removido: {}", data_dir.display());
             } else if args.purge_data {
                 println!(
-                    "Arquivos do ATRIUM removidos de {}. O que não é do ATRIUM ficou na pasta.",
+                    "A pasta de dados {} não foi removida por inteiro; os avisos explicam o motivo.",
                     data_dir.display()
                 );
             } else {

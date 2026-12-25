@@ -64,6 +64,15 @@ pub enum InstallerError {
     #[error("sonda de saúde da versão {version} falhou: {reason}")]
     HealthProbeFailed { version: String, reason: String },
 
+    /// Instalação antiga em uma pasta em que o instalador não grava. Nada foi alterado.
+    #[error(
+        "{reason}. Esta instalação não será alterada: nada foi mudado e o ATRIUM continua \
+         abrindo na versão atual. Para voltar a atualizar, feche o ATRIUM, copie os arquivos do \
+         cofre, inclusive o atrium.env, para uma pasta própria e instale em outra pasta própria, \
+         informando as duas com --data-dir e --install-dir"
+    )]
+    ProtectedInstallation { reason: String },
+
     /// Falha de configuração ou argumentos inválidos.
     #[error("configuração inválida: {0}")]
     Config(String),
