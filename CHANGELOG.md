@@ -21,6 +21,7 @@ Mudanças relevantes para quem usa ou compila o ATRIUM Senda em Rust. As versõe
 - Itens antigos sem identificador, ou com identificador repetido na mesma lista, recebem um ao abrir os dados. Cada item é reconhecido só por ele: o particular continua particular e o comum continua comum. Se o servidor não consegue saber de qual item se trata, pede para recarregar os dados.
 - O financeiro geral segue a mesma regra: item particular reenviado sem identificador não vira comum, e identificador repetido não apaga lançamento.
 - Identificadores que só mudam a caixa ou os espaços das pontas são o mesmo em todo o sistema. Excluir processo não perde lançamento por isso, e registro antigo com espaços no identificador pode ser editado e excluído.
+- Tarefa, publicação e compromisso de processo em segredo de justiça ficam ocultos também quando o identificador do processo só muda na caixa. A lista de documentos mostra o processo nesse caso.
 - Trocar a chave do cofre não muda identificadores.
 - Quando outra pessoa salvou antes, o aviso continua na tela também nas ações feitas direto na lista de tarefas e publicações.
 - Depois de excluir um processo ou contato, a tela lê os dados de novo, e a gravação seguinte não é mais recusada.

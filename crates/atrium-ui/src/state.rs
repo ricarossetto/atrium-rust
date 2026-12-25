@@ -38,6 +38,7 @@ use crate::model::{
     CalcError, CalcInput, CalcResult, Contact, ContactRole, DemoData, Priority, Process,
     Publication, Task, TaskStatus, Treatment, DEMO_OAB, DEMO_USER, DEMO_USER_NAME,
 };
+use atrium_core::item_ids::same_id;
 use serde_json::Value;
 
 /// Telas da navegação principal, inclusive Financeiro.
@@ -3295,7 +3296,11 @@ impl App {
                 true
             }
             "process-contact" => {
-                let contact = self.data.contacts.iter().find(|item| item.id == value);
+                let contact = self
+                    .data
+                    .contacts
+                    .iter()
+                    .find(|item| same_id(&item.id, value));
                 if let Some(name) = contact.map(|item| item.name.clone()) {
                     self.edit_cadastro_field("process-client", &name);
                 }
@@ -4844,8 +4849,11 @@ impl App {
         match normalized.as_str() {
             "process" | "movement" => {
                 self.open_processes_tab(ProcessesTab::Processes);
-                if normalized == "process" && self.data.processes.iter().any(|p| p.id == id) {
-                    self.selected_process = Some(id.to_string());
+                let mut processes = self.data.processes.iter();
+                if let Some(found) =
+                    processes.find(|p| normalized == "process" && same_id(&p.id, id))
+                {
+                    self.selected_process = Some(found.id.clone());
                 }
             }
             "document" => {
@@ -4853,9 +4861,11 @@ impl App {
             }
             "publication" | "note" => {
                 self.open_publications_tab(PublicationsTab::Publications);
-                if normalized == "publication" && self.data.publications.iter().any(|p| p.id == id)
+                let mut publications = self.data.publications.iter();
+                if let Some(found) =
+                    publications.find(|p| normalized == "publication" && same_id(&p.id, id))
                 {
-                    self.selected_publication = Some(id.to_string());
+                    self.selected_publication = Some(found.id.clone());
                 }
             }
             "communication" => {

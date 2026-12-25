@@ -45,6 +45,7 @@
 
 use std::collections::HashSet;
 
+use atrium_core::item_ids::id_key;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -2494,7 +2495,7 @@ impl StateDto {
         for proc_view in &processes {
             if proc_view.secrecy {
                 if !proc_view.id.trim().is_empty() {
-                    secret_process_ids.insert(proc_view.id.trim().to_string());
+                    secret_process_ids.insert(id_key(&proc_view.id));
                 }
                 if let Some(key) = normalize_process_key(&proc_view.number) {
                     secret_process_numbers.insert(key);
@@ -2509,7 +2510,7 @@ impl StateDto {
                 let mut view = item.to_view(index);
                 if !view.secrecy {
                     let by_id = !item.process_id.trim().is_empty()
-                        && secret_process_ids.contains(item.process_id.trim());
+                        && secret_process_ids.contains(&id_key(&item.process_id));
                     let by_number = normalize_process_key(&item.process)
                         .is_some_and(|key| secret_process_numbers.contains(&key));
                     if by_id || by_number {
@@ -2528,7 +2529,7 @@ impl StateDto {
                 let mut view = item.to_view(index);
                 if !view.secrecy {
                     let by_id = !item.process_id.trim().is_empty()
-                        && secret_process_ids.contains(item.process_id.trim());
+                        && secret_process_ids.contains(&id_key(&item.process_id));
                     let by_number = normalize_process_key(&item.process)
                         .is_some_and(|key| secret_process_numbers.contains(&key));
                     if by_id || by_number {
@@ -2547,7 +2548,7 @@ impl StateDto {
                 let mut view = item.to_view(index);
                 if !view.secrecy {
                     let by_id = !item.process_id.trim().is_empty()
-                        && secret_process_ids.contains(item.process_id.trim());
+                        && secret_process_ids.contains(&id_key(&item.process_id));
                     let by_number = normalize_process_key(&item.process)
                         .is_some_and(|key| secret_process_numbers.contains(&key));
                     if by_id || by_number {

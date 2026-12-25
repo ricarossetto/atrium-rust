@@ -28,6 +28,7 @@ use crate::state::{
     PublicationsTab, QrInspectState, RemoteListState, Screen, SystemUpdateLoadState, TaskUrgency,
     TaskViewMode, Theme,
 };
+use atrium_core::item_ids::same_id;
 
 pub use crate::model::{parse_calc_form, parse_percent_hundredths, parse_reais_to_cents};
 
@@ -842,7 +843,7 @@ fn documents_panel(app: &App) -> String {
     };
     let mut process_options = String::from("<option value=\"\">Nenhum</option>");
     for proc_item in &app.data.processes {
-        let selected = if app.document_upload_process_id == proc_item.id {
+        let selected = if same_id(&app.document_upload_process_id, &proc_item.id) {
             " selected"
         } else {
             ""
@@ -866,7 +867,7 @@ fn documents_panel(app: &App) -> String {
                 let process_number = doc
                     .process_id
                     .as_deref()
-                    .and_then(|id| app.data.processes.iter().find(|item| item.id == id))
+                    .and_then(|id| app.data.processes.iter().find(|item| same_id(&item.id, id)))
                     .map(|item| item.display_number())
                     .unwrap_or_default();
                 let id = escape_html(&doc.id);
@@ -2021,7 +2022,7 @@ fn process_form(app: &App) -> String {
     let mut contacts = select_option("", "Sem contato vinculado", draft.contact_id.is_empty());
     let mut listed = draft.contact_id.is_empty();
     for contact in &app.data.contacts {
-        let selected = atrium_core::item_ids::same_id(&draft.contact_id, &contact.id);
+        let selected = same_id(&draft.contact_id, &contact.id);
         listed |= selected;
         contacts.push_str(&select_option(
             &contact.id,

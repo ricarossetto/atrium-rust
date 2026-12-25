@@ -476,3 +476,76 @@ fn conflito_em_acao_da_lista_continua_visivel_depois_da_releitura() {
         assert!(!render_app(&app).contains(MESSAGE));
     }
 }
+
+/// Processo `P-1`, contato `C-1` e publicação `I-1`; quem aponta usa minúsculas.
+fn app_with_links() -> App {
+    let mut app = api_app();
+    let body = json!({ "stateStatus": "READY", "revision": "r", "state": {
+        "schemaVersion": 12,
+        "processes": [
+            { "id": "P-0", "number": "5000002-61.2026.8.21.0016", "client": "Outro" },
+            { "id": "P-1", "number": "5000001-79.2026.8.21.0016", "client": "Sigiloso", "secrecy": true }
+        ],
+        "contacts": [{ "id": "C-1", "name": "Contato" }],
+        "tasks": [{ "id": "t-1", "title": "Tarefa", "processId": " p-1 " }],
+        "intimations": [
+            { "id": "I-0", "summary": "Outra", "processId": "p-0" },
+            { "id": "I-1", "summary": "Publicação", "processId": "p-1" }
+        ],
+        "agenda": [{ "id": "a-1", "title": "Evento", "date": "2026-12-25", "processId": "p-1" }]
+    } })
+    .to_string();
+    app.api_loaded_state(atrium_ui::api::parse_state(&body).expect("estado"));
+    app
+}
+
+#[test]
+fn segredo_do_processo_vale_para_vinculo_em_outra_caixa() {
+    let data = app_with_links().data;
+    assert!(data.tasks[0].secrecy, "tarefa");
+    assert!(data.publications[1].secrecy, "publicação");
+    assert!(data.agenda[0].secrecy, "agenda");
+    assert!(!data.publications[0].secrecy, "processo sem segredo");
+}
+
+fn documents_html(app: &mut App) -> String {
+    app.navigate(Screen::Processos);
+    app.processes_tab = atrium_ui::state::ProcessesTab::Documents;
+    render_app(app)
+}
+
+#[test]
+fn documento_mostra_o_processo_com_o_id_em_outra_caixa() {
+    let mut app = app_with_links();
+    let body = json!({ "ok": true, "documents": [{ "id": "d-1", "name": "arquivo.txt",
+        "mimeType": "text/plain", "sizeBytes": 1, "processId": "p-0" }] });
+    app.documents_loaded(atrium_ui::api::parse_documents(&body.to_string()).expect("lista"));
+    let html = documents_html(&mut app);
+    let row = html.split("arquivo.txt").nth(1).expect("linha");
+    assert!(row.contains("5000002-61.2026.8.21.0016"), "{row}");
+}
+
+#[test]
+fn envio_de_documento_mantem_o_processo_escolhido_em_outra_caixa() {
+    let mut app = app_with_links();
+    app.document_upload_process_id = "p-0".into();
+    let html = documents_html(&mut app);
+    assert!(html.contains("<option value=\"P-0\" selected>"));
+}
+
+#[test]
+fn busca_abre_processo_e_publicacao_com_o_id_em_outra_caixa() {
+    let mut app = app_with_links();
+    app.open_global_search_item("process", "p-1");
+    assert_eq!(app.selected_process.as_deref(), Some("P-1"));
+    app.open_global_search_item("publication", "i-1");
+    assert_eq!(app.selected_publication.as_deref(), Some("I-1"));
+}
+
+#[test]
+fn escolher_contato_em_outra_caixa_preenche_o_cliente() {
+    let mut app = app_with_links();
+    app.open_process_create();
+    app.edit_cadastro_field("process-contact", "c-1");
+    assert_eq!(app.process_draft.client, "Contato");
+}
