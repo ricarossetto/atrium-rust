@@ -5,17 +5,20 @@ Mudanças relevantes para quem usa ou compila o ATRIUM Senda em Rust. As versõe
 ## [Não lançado]
 
 ### Alterado
-- Instalações novas usam pastas e nomes próprios (`atrium-rust`, `ATRIUM Senda`). Uma beta.1 ou beta.2 já instalada é atualizada onde está; o cofre nunca é movido. Instalação em pasta personalizada precisa de `--install-dir` e `--data-dir`.
+- Instalações novas usam pastas e nomes próprios (`atrium-rust`, `ATRIUM Senda`). Uma beta.1 ou beta.2 já instalada é atualizada onde está; o cofre nunca é movido. Em pasta personalizada, informe `--install-dir`; o diretório de dados registrado é usado.
 - O instalador avisa e para quando encontra um cofre antigo sem aplicativo, em vez de criar um cofre vazio.
-- Trocar o canal de atualização troca também o endereço oficial. Endereço escolhido pelo usuário é mantido. O canal beta aceita versões estáveis assinadas.
+- `uninstall --purge-data` apaga só os arquivos que o ATRIUM cria. O que ele não reconhece fica, com aviso.
+- O instalador recusa como destino a raiz do disco, a pasta do usuário e as pastas acima dela, e uma pasta de dados que contenha o aplicativo. Também não muda a permissão de uma pasta que já tenha outros arquivos.
+- Trocar o canal de atualização troca também o endereço oficial. Endereço escolhido pelo usuário é mantido, inclusive o de `ATRIUM_UPDATE_FEED_URL`. O canal beta aceita versões estáveis assinadas.
 
 ### Corrigido
 - Instalar, atualizar e desinstalar só mexem em atalhos, scripts, serviços e registro com posse comprovada pela identidade da instalação. O que é de outro ATRIUM é preservado, com aviso.
 - O `uninstall-atrium.cmd` da beta.1 e da beta.2, que podia apagar itens de outro ATRIUM, é substituído na atualização ou no primeiro início da versão nova.
 - No Windows, o instalador e o `uninstall-atrium.cmd` removem aplicativo, atalhos, início automático e registro desta instalação e preservam os dados.
-- Pacote, assinatura e teste de inicialização são conferidos antes de qualquer mudança. Uma falha posterior desfaz o que foi alterado.
-- A trava de instância única fica no diretório de dados e é solta pelo sistema quando o processo termina, mesmo à força.
-- Acentos, `&`, `%`, `$` e aspas em caminhos funcionam nos scripts gerados para Windows, macOS e Linux.
+- Pacote, assinatura e teste de inicialização são conferidos antes de trocar a versão. Uma falha posterior desfaz o que foi alterado. Depois de uma queda no meio, a próxima execução recupera a instalação e limpa as sobras.
+- Instalação de beta antiga feita com caminho relativo é atualizada no lugar certo, com o mesmo cofre.
+- A trava de instância única fica no diretório de dados e é solta pelo sistema quando o processo termina, mesmo à força. Trocar a pasta de dados com o ATRIUM aberto não permite abrir uma segunda instância.
+- Acentos, `&`, `%`, `!`, `$` e aspas em caminhos funcionam nos scripts gerados para Windows, macOS e Linux.
 - A data da última verificação de atualização é gravada corretamente, e datas erradas de versões anteriores são reparadas.
 
 ## [0.1.0-beta.2]

@@ -148,12 +148,15 @@ Deixe o `.zip` e o `SHA256SUMS.txt` na mesma pasta. O instalador usa a lista par
 | macOS | `~/Library/Application Support/atrium-rust/app` | `~/Library/Application Support/atrium-rust/data` |
 | Linux | `~/.local/share/atrium-rust/app` | `~/.local/share/atrium-rust/data` |
 
-O instalador usa identidade própria (`ATRIUM Senda` / `br.adv.atrium.rust`). Cada atalho, script, serviço e registro que ele cria leva o identificador da instalação. Antes de sobrescrever ou apagar um desses itens, ele confere se o item é desta instalação; na dúvida, preserva e avisa. Uma instalação nova para sem alterar nada se encontrar no lugar um arquivo que não é dela.
+O instalador usa identidade própria (`ATRIUM Senda` / `br.adv.atrium.rust`). Cada atalho, script, serviço e registro que ele cria leva o identificador da instalação. Antes de sobrescrever ou apagar um desses itens, ele confere se o item é desta instalação; na dúvida, preserva e avisa. Uma instalação nova para, sem deixar pastas ou arquivos, se encontrar no lugar um arquivo que não é dela.
+
+O instalador recusa a raiz do disco, a pasta do usuário e as pastas acima dela, tanto para o aplicativo quanto para os dados. A pasta de dados também não pode conter a do aplicativo nem ficar dentro de `releases` ou `updates`. Se a pasta de dados escolhida já tiver outros arquivos, a permissão dela não é alterada e um aviso é mostrado; o `atrium.env` continua restrito ao seu usuário.
 
 **Quem já tem a beta.1 ou a beta.2:** nada muda de pasta. O instalador atualiza o aplicativo onde ele está, e o cofre nunca é movido.
 
 - No caminho padrão antigo (`%LOCALAPPDATA%\ATRIUM\app`, por exemplo), a instalação é encontrada sozinha.
-- Em pasta personalizada, o instalador não tem como descobri-la. Informe `--install-dir` e `--data-dir` com os caminhos usados na primeira instalação; sem isso ele criaria uma instalação nova, com cofre vazio.
+- Em pasta personalizada, o instalador não tem como descobri-la. Informe `--install-dir` com a pasta do aplicativo usada na primeira instalação; sem isso ele criaria uma instalação nova, com cofre vazio. O diretório de dados registrado é usado; se você informar `--data-dir`, precisa ser o mesmo.
+- Se a primeira instalação usou caminhos relativos, eles são entendidos a partir da pasta onde a instalação foi encontrada. Se o cofre não puder ser localizado com certeza, o instalador para e pede o `--data-dir`, sem criar outro.
 - Se só o cofre antigo existir, porque o aplicativo foi desinstalado, o instalador para e mostra o `--data-dir` a usar para continuar com ele.
 
 As opções `--install-dir`, `--data-dir`, `--no-shortcuts` e `--no-service` mudam o padrão. Use `install --help` para ver todas.
@@ -231,7 +234,7 @@ O ATRIUM grava uma cópia de segurança do estado atual antes de restaurar. O ar
 
 ## 6. Atualizar
 
-A atualização instala a versão nova ao lado da atual, executa um teste de inicialização e só então a ativa. O diretório de dados não é alterado pelo atualizador. Se a assinatura, o SHA-256 ou o teste falhar, a versão atual continua ativa.
+A atualização instala a versão nova ao lado da atual, executa um teste de inicialização e só então a ativa. O diretório de dados não é alterado pelo atualizador. Se a assinatura, o SHA-256 ou o teste falhar, a versão atual continua ativa. Se o computador desligar no meio, a versão registrada em `current-version.txt` é a que vale, e a próxima execução do instalador, do atualizador ou da versão nova termina o que faltou e limpa as sobras.
 
 ### Pela linha de comando
 
@@ -255,7 +258,7 @@ O servidor pode verificar e aplicar atualizações em segundo plano, a cada seis
 
 **Limite da fase beta:** o endereço gravado na instalação aponta para uma versão específica por tag. A verificação automática só encontra uma versão nova se `ATRIUM_UPDATE_FEED_URL`, no `atrium.env`, apontar para um manifesto que seja atualizado (no canal estável, o endereço fixo é `/releases/latest/download/manifest.signed.json`). Enquanto não houver um endereço fixo para o canal beta, use a linha de comando.
 
-Trocar o canal na tela ou com `install --channel` troca também o endereço oficial. Um endereço escolhido por você é mantido. O canal beta aceita ainda versões estáveis; o canal estável não aceita betas.
+Trocar o canal na tela ou com `install --channel` troca também o endereço oficial. Um endereço escolhido por você é mantido. `ATRIUM_UPDATE_FEED_URL`, quando definido, vale sempre, mesmo depois de trocar o canal: remova-o para voltar ao endereço oficial. O canal beta aceita ainda versões estáveis; o canal estável não aceita betas.
 
 Para desativar, desmarque a opção na tela **Integrações e fontes** (cartão **Atualizações do aplicativo**) ou instale com `--auto-update off`.
 
@@ -281,7 +284,9 @@ Informe `--install-dir` se a instalação estiver em pasta personalizada. No Win
 
 Os dois removem o aplicativo, os atalhos, o início automático e o registro desta instalação. Arquivos desconhecidos na pasta e itens de outro ATRIUM ficam onde estão, com aviso. Se o ATRIUM estiver aberto no Windows, o instalador para e pede que ele seja fechado.
 
-Os dados são preservados. Só o instalador tem a opção `--purge-data`, que apaga também o cofre e a chave, **sem possibilidade de recuperação**.
+Os dados são preservados. Só o instalador tem a opção `--purge-data`, que apaga também o cofre, a chave, os documentos e os backups guardados no diretório de dados, **sem possibilidade de recuperação**. Ela apaga só o que o ATRIUM cria: outros arquivos e links ficam, e a pasta só some se ficar vazia. É recusada enquanto o ATRIUM estiver aberto e quando o diretório de dados for uma das pastas proibidas do passo 3. Nesse caso, desinstale sem `--purge-data`; nada nos dados é alterado.
+
+Se a desinstalação for interrompida, repita o mesmo comando.
 
 No Linux, se você ativou o serviço, execute antes `systemctl --user disable --now atrium-senda.service` (`atrium.service` em instalações vindas da beta.1 ou da beta.2).
 
