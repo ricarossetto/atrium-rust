@@ -7,7 +7,7 @@ Mudanças relevantes para quem usa ou compila o ATRIUM Senda em Rust. As versõe
 ### Alterado
 - Instalações novas usam pastas e nomes próprios (`atrium-rust`, `ATRIUM Senda`). Uma beta.1 ou beta.2 já instalada é atualizada onde está; o cofre nunca é movido. Em pasta personalizada, informe `--install-dir`; o diretório de dados registrado é usado.
 - O instalador avisa e para quando encontra um cofre antigo sem aplicativo, em vez de criar um cofre vazio.
-- `uninstall --purge-data` só age em cofre criado pela própria instalação ou usado por ela desde a beta.1 ou a beta.2, e nunca enquanto outra instalação existente o usar. Apaga só os arquivos cujo conteúdo ou formato mostra que são do ATRIUM. O resto fica, com aviso, mesmo que tenha nome igual.
+- `uninstall --purge-data` só age em cofre criado pela própria instalação ou usado por ela desde a beta.1 ou a beta.2, e nunca enquanto outra instalação existente o usar: nesse caso, para sem remover nada e explica como continuar. Apaga só os arquivos cujo conteúdo ou formato mostra que são do ATRIUM. O resto fica, com aviso, mesmo que tenha nome igual.
 - O instalador recusa como destino a raiz do disco, a pasta de qualquer usuário e as pastas acima dela, e uma pasta de dados que contenha o aplicativo.
 - Uma instalação nova só aceita pasta de dados inexistente, vazia ou que já seja um cofre do ATRIUM. Outra pasta é recusada sem ser alterada. A pasta recebe o arquivo `.atrium-dados`, que lista as instalações que usam o cofre.
 - Uma versão antiga instalada em pasta hoje recusada continua abrindo, mas não é atualizada, revertida nem reconfigurada. O ATRIUM explica como mudar para uma pasta própria.

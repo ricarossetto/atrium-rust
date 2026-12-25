@@ -156,7 +156,7 @@ A pasta de dados de uma instalação nova precisa não existir, estar vazia ou j
 
 Instalar sobre um cofre que já existe funciona, mas com aviso: sem prova de que ele é desta mesma instalação, o `--purge-data` dela não o apaga (passo 8). Isso vale para cofre de outra instalação, copiado de outro computador, restaurado de cópia ou deixado por uma instalação já removida, mesmo que você reinstale na mesma pasta. Atualizar ou reinstalar no lugar mantém a posse, inclusive a partir da beta.1 e da beta.2.
 
-Se o `.atrium-dados` estiver ilegível, o instalador o preserva, avisa e não registra a instalação. O ATRIUM funciona normalmente. Para voltar a registrar, apague esse arquivo e reinstale cada ATRIUM que usa o cofre, na mesma pasta. Depois disso, o `--purge-data` continua recusado para toda instalação que este instalador já tenha feito ou atualizado.
+Se o `.atrium-dados` estiver ilegível, o instalador o preserva, avisa e não registra a instalação. O ATRIUM funciona normalmente. Para voltar a registrar, confira antes se nenhuma outra instalação usa esta pasta de dados. O arquivo é o que avisa o instalador sobre as outras: sem ele, o `--purge-data` de uma beta antiga pode apagar um cofre que outra instalação ainda usa. Só então apague o arquivo e reinstale o ATRIUM na mesma pasta. Se outra instalação usa a pasta, não apague o arquivo: tudo continua funcionando sem o registro. Depois de apagá-lo, o `--purge-data` continua recusado para toda instalação que este instalador já tenha feito ou atualizado.
 
 **Quem já tem a beta.1 ou a beta.2:** nada muda de pasta. O instalador atualiza o aplicativo onde ele está, e o cofre nunca é movido.
 
@@ -297,13 +297,24 @@ Informe `--install-dir` se a instalação estiver em pasta personalizada. No Win
 
 Os dois removem o aplicativo, os atalhos, o início automático e o registro desta instalação. Arquivos desconhecidos na pasta e itens de outro ATRIUM ficam onde estão, com aviso. Se o ATRIUM estiver aberto no Windows, o instalador para e pede que ele seja fechado.
 
-Os dados são preservados. Só o instalador tem a opção `--purge-data`, que apaga também o cofre, a chave, os documentos e os backups guardados no diretório de dados, **sem possibilidade de recuperação**. Se for apagar os dados, use-a já nesta desinstalação: depois de desinstalar sem ela, uma nova instalação não poderá mais apagá-los. Ela só age se o cofre tiver sido criado por esta instalação, ou se já era usado por ela na beta.1 ou na beta.2. Nada nos dados é apagado, e um aviso explica o motivo, quando:
+Os dados são preservados. Só o instalador tem a opção `--purge-data`, que apaga também o cofre, a chave, os documentos e os backups guardados no diretório de dados, **sem possibilidade de recuperação**. Se for apagar os dados, use-a já nesta desinstalação: depois de desinstalar sem ela, uma nova instalação não poderá mais apagá-los. Ela só age se o cofre tiver sido criado por esta instalação, ou se já era usado por ela na beta.1 ou na beta.2. O aplicativo é removido, mas nada nos dados é apagado, e um aviso explica o motivo, quando:
 
-- outra instalação que ainda existe usa o mesmo cofre, seja qual for a que o criou;
 - o cofre já existia quando esta instalação passou a usá-lo;
 - o `.atrium-dados` está ilegível ou perdeu o registro desta instalação.
 
-Uma instalação removida, ou cuja pasta foi apagada à mão, deixa de bloquear. Se o estado dela estiver ilegível, ela continua contando como existente.
+Se outra instalação que ainda existe usa o mesmo cofre, seja qual for a que o criou, o comando para sem remover nada, nem o aplicativo, e mostra a pasta dela. Desinstale a outra sem `--purge-data` e repita o comando. Uma instalação com o `install-state.json` ilegível ou perdido continua contando enquanto houver aplicativo na pasta. Nesse caso, há duas saídas:
+
+- reinstale-a na mesma pasta, com o mesmo `--data-dir`, e desinstale-a;
+- se a reinstalação for recusada, ou se preferir, apague a pasta dela, depois de conferir que não há dados seus lá.
+
+Uma instalação removida, ou cuja pasta foi apagada à mão, deixa de bloquear, mesmo que a pasta ainda tenha arquivos seus.
+
+Limites conhecidos do `--purge-data`:
+
+- Duas betas antigas (beta.1 ou beta.2) no mesmo cofre só passam a ser vistas uma pela outra depois de atualizadas; antes de apagar os dados, confira você mesmo se há outra.
+- Duas instalações executadas ao mesmo tempo sobre o mesmo cofre podem deixar uma delas sem registro; execute uma por vez.
+- No Linux e no macOS, uma instalação em disco desmontado parece apagada e não bloqueia; monte o disco antes de apagar os dados.
+- Uma beta instalada com `--install-dir` absoluto e `--data-dir` relativo perde o direito de apagar o cofre ao ser atualizada; os dados ficam intactos e podem ser apagados à mão.
 
 Para apagar um cofre recusado, faça à mão: confirme que nenhum ATRIUM instalado o usa, feche o ATRIUM e apague os arquivos do cofre na pasta de dados. Se a pasta só tiver o cofre, apague-a inteira.
 
