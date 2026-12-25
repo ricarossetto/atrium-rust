@@ -1925,3 +1925,37 @@ fn estado_da_beta2_com_valor_fora_da_regra_nova_abre_e_guarda_o_original() {
     assert_eq!(process["receipts"][0]["legacyAmount"], json!(7.125));
     assert_eq!(state["officeRecurringExpenses"][0]["amount"], json!(33.333));
 }
+
+#[test]
+fn backup_listagem_e_restauracao_ignoram_os_arquivos_da_trava() {
+    let temp = TempDir::new().expect("tempdir");
+    let store = make_store(temp.path());
+    let lock = store.acquire_instance_lock().expect("trava");
+    let lock_files = ["atrium-instance.lock", "atrium-instance.pid"];
+    for name in lock_files {
+        assert!(temp.path().join(name).is_file(), "{name}");
+    }
+
+    store.save(&synthetic_state("Antes"), None).expect("save");
+    let record = store.create_backup("tester").expect("backup");
+    let listed = store.list_backups().expect("lista");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].file_name, record.file_name);
+    assert!(store
+        .list_pre_migration_backups()
+        .expect("lista")
+        .is_empty());
+    let text = fs::read_to_string(&record.path).expect("texto do backup");
+    assert!(!text.contains("atrium-instance"));
+
+    store
+        .restore_backup_file(&record.file_name, "tester")
+        .expect("restauração com a trava ativa");
+    for name in lock_files {
+        assert!(temp.path().join(name).is_file(), "{name} sumiu");
+    }
+    // A restauração não solta a trava.
+    assert!(store.acquire_instance_lock().is_err());
+    drop(lock);
+    store.acquire_instance_lock().expect("trava livre de novo");
+}

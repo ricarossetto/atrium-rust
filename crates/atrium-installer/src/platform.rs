@@ -41,7 +41,7 @@ pub struct PlatformPaths {
     pub install_dir: PathBuf,
     /// Diretório isolado de dados e cofre do usuário (nunca tocado em updates; preservado no uninstall padrão).
     pub data_dir: PathBuf,
-    /// Diretório onde wrappers/atalhos executáveis de CLI são colocados (ex.: `~/.local/bin`).
+    /// Diretório onde wrappers/atalhos executáveis de CLI são colocados (ex.: `<raiz>/bin`).
     pub bin_dir: PathBuf,
     /// Diretório para atalhos de desktop/menu ou bundle `.app`.
     pub applications_dir: PathBuf,
@@ -149,8 +149,8 @@ impl TargetPlatform {
         format!("bin/{}", self.binary_name())
     }
 
-    /// Resolve os diretórios padrão a partir de um diretório home/base explícito
-    /// (função pura determinística, testável em qualquer host).
+    /// Diretórios padrão da instalação (identidade própria `atrium-rust`, separada
+    /// da raiz `ATRIUM`/`atrium` usada pelo ATRIUM antigo em Electron).
     pub fn default_paths_from_home(
         self,
         home_dir: &Path,
@@ -158,17 +158,56 @@ impl TargetPlatform {
     ) -> PlatformPaths {
         match self.os_family() {
             OsFamily::Windows => {
-                let base = local_app_data
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| home_dir.join("AppData").join("Local"));
+                let base = local_app_data_dir(home_dir, local_app_data);
+                let root = base.join("atrium-rust");
+                let start_menu = windows_start_menu_dir(home_dir);
+                PlatformPaths {
+                    install_dir: root.join("app"),
+                    data_dir: root.join("data"),
+                    bin_dir: root.join("bin"),
+                    applications_dir: start_menu.join("ATRIUM Senda"),
+                    service_dir: start_menu.join("Startup"),
+                }
+            }
+            OsFamily::Macos => {
+                let app_support = home_dir
+                    .join("Library")
+                    .join("Application Support")
+                    .join("atrium-rust");
+                PlatformPaths {
+                    install_dir: app_support.join("app"),
+                    data_dir: app_support.join("data"),
+                    bin_dir: app_support.join("bin"),
+                    applications_dir: home_dir.join("Applications").join("ATRIUM Senda.app"),
+                    service_dir: home_dir.join("Library").join("LaunchAgents"),
+                }
+            }
+            OsFamily::Linux => {
+                let root = home_dir.join(".local").join("share").join("atrium-rust");
+                PlatformPaths {
+                    install_dir: root.join("app"),
+                    data_dir: root.join("data"),
+                    bin_dir: root.join("bin"),
+                    applications_dir: home_dir.join(".local").join("share").join("applications"),
+                    service_dir: home_dir.join(".config").join("systemd").join("user"),
+                }
+            }
+        }
+    }
+
+    /// Diretórios padrão das versões beta.1/beta.2 (layout antigo, dentro de
+    /// `%LOCALAPPDATA%\ATRIUM` / `Application Support/ATRIUM` / `share/atrium`).
+    /// Usados apenas para reconhecer e preservar instalações legadas na atualização.
+    pub fn legacy_paths_from_home(
+        self,
+        home_dir: &Path,
+        local_app_data: Option<&Path>,
+    ) -> PlatformPaths {
+        match self.os_family() {
+            OsFamily::Windows => {
+                let base = local_app_data_dir(home_dir, local_app_data);
                 let root = base.join("ATRIUM");
-                let start_menu = home_dir
-                    .join("AppData")
-                    .join("Roaming")
-                    .join("Microsoft")
-                    .join("Windows")
-                    .join("Start Menu")
-                    .join("Programs");
+                let start_menu = windows_start_menu_dir(home_dir);
                 PlatformPaths {
                     install_dir: root.join("app"),
                     data_dir: root.join("data"),
@@ -191,13 +230,12 @@ impl TargetPlatform {
                 }
             }
             OsFamily::Linux => {
-                let share = home_dir.join(".local").join("share");
-                let root = share.join("atrium");
+                let root = home_dir.join(".local").join("share").join("atrium");
                 PlatformPaths {
                     install_dir: root.join("app"),
                     data_dir: root.join("data"),
                     bin_dir: home_dir.join(".local").join("bin"),
-                    applications_dir: share.join("applications"),
+                    applications_dir: home_dir.join(".local").join("share").join("applications"),
                     service_dir: home_dir.join(".config").join("systemd").join("user"),
                 }
             }
@@ -207,10 +245,15 @@ impl TargetPlatform {
     /// Resolve os diretórios padrão usando as variáveis de ambiente do usuário atual.
     pub fn default_paths(self) -> Result<PlatformPaths> {
         let home = resolve_user_home()?;
-        let local_app_data = std::env::var_os("LOCALAPPDATA")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from);
+        let local_app_data = resolve_local_app_data();
         Ok(self.default_paths_from_home(&home, local_app_data.as_deref()))
+    }
+
+    /// Resolve os diretórios legados (beta.1/beta.2) usando o ambiente atual.
+    pub fn legacy_paths(self) -> Result<PlatformPaths> {
+        let home = resolve_user_home()?;
+        let local_app_data = resolve_local_app_data();
+        Ok(self.legacy_paths_from_home(&home, local_app_data.as_deref()))
     }
 }
 
@@ -234,6 +277,62 @@ impl FromStr for TargetPlatform {
             other => Err(InstallerError::UnsupportedPlatform(other.to_string())),
         }
     }
+}
+
+/// Texto normalizado de um caminho, para comparar e identificar instalações. No
+/// Windows ignora caixa, tipo de barra, barras sobrando, `.` e o prefixo `\\\\?\\`.
+pub fn normalized_path_text(platform: TargetPlatform, path: &Path) -> String {
+    if platform.os_family() == OsFamily::Windows {
+        let text = path.display().to_string().replace('/', "\\");
+        let (root, rest) = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            (r"\\", rest)
+        } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+            ("", rest)
+        } else if let Some(rest) = text.strip_prefix(r"\\") {
+            (r"\\", rest)
+        } else if let Some(rest) = text.strip_prefix('\\') {
+            ("\\", rest)
+        } else {
+            ("", text.as_str())
+        };
+        let parts: Vec<&str> = rest
+            .split('\\')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .collect();
+        return format!("{root}{}", parts.join("\\")).to_lowercase();
+    }
+    // `components()` descarta barras repetidas, `.` e a barra final.
+    path.components()
+        .collect::<PathBuf>()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Compara dois caminhos segundo as regras da plataforma.
+pub fn same_path(platform: TargetPlatform, left: &Path, right: &Path) -> bool {
+    normalized_path_text(platform, left) == normalized_path_text(platform, right)
+}
+
+fn local_app_data_dir(home_dir: &Path, local_app_data: Option<&Path>) -> PathBuf {
+    local_app_data
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir.join("AppData").join("Local"))
+}
+
+fn windows_start_menu_dir(home_dir: &Path) -> PathBuf {
+    home_dir
+        .join("AppData")
+        .join("Roaming")
+        .join("Microsoft")
+        .join("Windows")
+        .join("Start Menu")
+        .join("Programs")
+}
+
+fn resolve_local_app_data() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 fn resolve_user_home() -> Result<PathBuf> {
@@ -265,6 +364,19 @@ mod tests {
     }
 
     #[test]
+    fn comparacao_de_caminhos_segue_a_plataforma() {
+        let same = |platform, left: &str, right: &str| {
+            same_path(platform, Path::new(left), Path::new(right))
+        };
+        let windows = TargetPlatform::WindowsX64;
+        assert!(same(windows, r"C:\Users\João\app", r"c:/users/JOÃO/App/"));
+        assert!(same(windows, r"\\?\C:\x\app", r"C:\x\app"));
+        assert!(!same(windows, r"C:\x\app", r"C:\x\app2"));
+        assert!(same(TargetPlatform::LinuxX64, "/a//b/./c/", "/a/b/c"));
+        assert!(!same(TargetPlatform::LinuxX64, "/a/B", "/a/b"));
+    }
+
+    #[test]
     fn default_paths_separate_install_and_data_dirs_for_all_platforms() {
         let home = Path::new("/tmp/fake-home");
         let local = Path::new("/tmp/fake-local");
@@ -274,5 +386,21 @@ mod tests {
             assert!(paths.install_dir.starts_with(home) || paths.install_dir.starts_with(local));
             assert!(paths.data_dir.starts_with(home) || paths.data_dir.starts_with(local));
         }
+    }
+
+    #[test]
+    fn caminho_do_windows_ignora_barras_repetidas_e_ponto() {
+        let same = |left: &str, right: &str| {
+            same_path(
+                TargetPlatform::WindowsX64,
+                Path::new(left),
+                Path::new(right),
+            )
+        };
+        assert!(same(r"C:\Apps\\ATRIUM\.\", r"c:/apps/atrium"));
+        assert!(same(r"\\?\C:\Apps", r"C:\Apps"));
+        assert!(same(r"\\?\UNC\srv\pasta", r"\\srv\pasta"));
+        assert!(!same(r"\\srv\pasta", r"srv\pasta"));
+        assert!(!same(r"\Apps", r"Apps"));
     }
 }

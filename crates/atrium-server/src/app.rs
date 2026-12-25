@@ -510,6 +510,7 @@ pub async fn serve(config: ServerConfig) -> Result<(), ServeError> {
             return Err(ServeError::Io(error));
         }
     };
+    crate::updater_http::refresh_scripts_of_running_install(&version);
     let auto_update_task = updater_for_loop.spawn_auto_update_loop();
     let local_addr = listener.local_addr().unwrap_or(bind_addr);
     println!("ATRIUM {version} — servidor em http://{local_addr} (schema {SCHEMA_VERSION})");

@@ -74,6 +74,37 @@ async fn spawn_release_server(
     (addr, state, handle)
 }
 
+/// Segundos Unix de `AAAA-MM-DDTHH:MM:SS[.mmm]Z`, independente do código testado.
+fn unix_from_iso8601(text: &str) -> i64 {
+    let number = |range: std::ops::Range<usize>| -> i64 {
+        text.get(range)
+            .and_then(|part| part.parse().ok())
+            .unwrap_or_else(|| panic!("data inválida: {text}"))
+    };
+    assert!(text.ends_with('Z') && text.as_bytes()[10] == b'T', "{text}");
+    let (year, month, day) = (number(0..4), number(5..7), number(8..10));
+    let leap = |y: i64| (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let lengths = [
+        31,
+        28 + i64::from(leap(year)),
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    let days = (1970..year).map(|y| 365 + i64::from(leap(y))).sum::<i64>()
+        + lengths[..month as usize - 1].iter().sum::<i64>()
+        + day
+        - 1;
+    days * 86_400 + number(11..13) * 3600 + number(14..16) * 60 + number(17..19)
+}
+
 fn create_fake_executable(path: &Path, _version_label: &str) {
     let real_bin = Path::new(env!("CARGO_BIN_EXE_atrium-server"));
     fs::copy(real_bin, path).expect("copy compiled atrium-server binary");
@@ -249,10 +280,6 @@ async fn updater_rbac_csrf_e_fluxo_completo_apply_rollback_settings() {
     let static_dir = temp.path().join("ui");
     fs::create_dir_all(&static_dir).expect("static_dir");
 
-    // Sentinela no cofre de dados: nunca pode ser modificada ou removida!
-    let vault_sentinel = data_dir.join("vault-sentinel.txt");
-    fs::write(&vault_sentinel, "cofre-intocavel-atrium").expect("write sentinel");
-
     let platform = TargetPlatform::current().expect("current platform");
     let keypair = generate_release_keypair().expect("keygen");
     let trusted_key = TrustedPublicKey {
@@ -289,6 +316,9 @@ async fn updater_rbac_csrf_e_fluxo_completo_apply_rollback_settings() {
         &feed_url,
         trusted_key.clone(),
     );
+    // Sentinela no cofre de dados: nunca pode ser modificada ou removida!
+    let vault_sentinel = data_dir.join("vault-sentinel.txt");
+    fs::write(&vault_sentinel, "cofre-intocavel-atrium").expect("write sentinel");
 
     let mut config = test_config(&data_dir, &static_dir)
         .with_install_dir(&install_dir)
@@ -362,7 +392,18 @@ async fn updater_rbac_csrf_e_fluxo_completo_apply_rollback_settings() {
     assert_eq!(check_resp.status, StatusCode::OK, "{}", check_resp.text());
     let check_json = check_resp.json();
     assert_eq!(check_json["availableVersion"], "0.2.0");
-    assert!(check_json["lastCheckedAt"].is_string());
+    let checked_at = check_json["lastCheckedAt"]
+        .as_str()
+        .expect("lastCheckedAt string");
+    let checked_unix = unix_from_iso8601(checked_at);
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("relógio")
+        .as_secs() as i64;
+    assert!(
+        (now_unix - checked_unix).abs() <= 120,
+        "lastCheckedAt deve ser o instante da verificação: {checked_at}"
+    );
 
     // 6. POST /api/system/updates/apply -> promove 0.2.0, preserva data_dir.
     let apply_resp = post_json(
@@ -435,6 +476,67 @@ async fn updater_rbac_csrf_e_fluxo_completo_apply_rollback_settings() {
     assert!(!persisted.auto_update_enabled);
     assert_eq!(persisted.check_interval_minutes, 1440);
     assert_eq!(persisted.channel, "beta");
+    assert_eq!(
+        persisted.update_feed_url.as_deref(),
+        Some(feed_url.as_str()),
+        "trocar o canal não pode mexer em feed escolhido pelo usuário"
+    );
+
+    // Com o feed oficial, a troca de canal leva junto o endereço.
+    const STABLE_FEED: &str =
+        "https://github.com/ricarossetto/atrium-rust/releases/latest/download/manifest.signed.json";
+    let mut official = persisted.clone();
+    official.active_version = "0.1.0-beta.3".to_string();
+    official.update_feed_url = Some(
+        "https://github.com/ricarossetto/atrium-rust/releases/download/v0.1.0-beta.3/manifest.signed.json"
+            .to_string(),
+    );
+    let beta_feed = official.update_feed_url.clone();
+    atrium_installer::save_install_state_atomic(&install_dir, &official).expect("feed oficial");
+    for (channel, expected) in [
+        ("stable", Some(STABLE_FEED.to_string())),
+        ("beta", beta_feed),
+    ] {
+        let resp = post_json(
+            &router,
+            "/api/system/updates/settings",
+            Some(&admin.cookie),
+            Some(&admin.csrf),
+            &json!({ "channel": channel }),
+        )
+        .await;
+        assert_eq!(resp.status, StatusCode::OK, "{}", resp.text());
+        let state = load_install_state(&install_dir).expect("estado");
+        assert_eq!(state.channel, channel);
+        assert_eq!(state.update_feed_url, expected);
+    }
+
+    // Beta antiga com os dados na pasta de uma conta: nada é gravado, e a tela explica.
+    #[cfg(unix)]
+    {
+        let mut unsafe_state = persisted.clone();
+        unsafe_state.data_dir = "/home/conta-sintetica".into();
+        let raw = serde_json::to_vec_pretty(&unsafe_state).expect("json");
+        fs::write(install_dir.join("install-state.json"), &raw).expect("estado");
+        let pointer = fs::read(install_dir.join("current-version.txt")).expect("ponteiro");
+        for (path, body) in [
+            (
+                "/api/system/updates/settings",
+                json!({ "channel": "stable" }),
+            ),
+            ("/api/system/updates/rollback", json!({})),
+        ] {
+            let resp =
+                post_json(&router, path, Some(&admin.cookie), Some(&admin.csrf), &body).await;
+            assert_eq!(resp.status, StatusCode::CONFLICT, "{path}: {}", resp.text());
+            assert!(resp.text().contains("UPDATE_FOLDER_NOT_ALLOWED"));
+            assert!(resp.text().contains("pasta própria") && !resp.text().contains("/home"));
+        }
+        let now = |name: &str| fs::read(install_dir.join(name)).expect("arquivo");
+        assert_eq!(now("install-state.json"), raw);
+        assert_eq!(now("current-version.txt"), pointer);
+        atrium_installer::save_install_state_atomic(&install_dir, &persisted).expect("volta");
+    }
 
     // 9. I-2: last_error persistido com caminho absoluto do servidor nunca vaza no JSON.
     let mut polluted = persisted;

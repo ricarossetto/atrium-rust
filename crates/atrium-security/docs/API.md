@@ -32,7 +32,7 @@ pronto e o que pertence a outras camadas.
 | TOTP RFC 6238 | `totp` | Pronto: HMAC-SHA1, 6 dígitos, 30 s, janela ±1, `TotpReplayGuard` monotônico |
 | RBAC | `rbac` | Pronto: 26 permissões, 9 papéis de fábrica, papéis próprios por workspace, titularidade, escalonamento, Secretaria legada |
 | Throttle persistente | `throttle` | Pronto: 3 barreiras, backoff progressivo, hidratação/serialização e leitura/escrita de `security.json` |
-| Lock de instância | `instance_lock` | Pronto: caminho por hash do data dir, exclusivo, takeover, PID órfão, liberação segura por PID/token; riscos operacionais documentados |
+| Lock de instância | `instance_lock` | Pronto: trava exclusiva do SO no diretório de dados, lock compatível com beta.1/beta.2/Senda no temporário, recuperação segura contra reutilização de PID, takeover e liberação segura |
 | Credenciais judiciais | `judicial_credentials` | Pronto: modelo A1/PFX + senha + OAB/UF + TOTP/otpauth/otpauth-migration, envelope AES-256-GCM vinculado a schema/workspace, cofre por workspace, rotação por re-encrypt, QR SVG puro, redação de segredos |
 | Migração Google Authenticator | `otpauth_migration` | Pronto: decodificador pure-Rust do protobuf `MigrationPayload` (`otpauth-migration://offline?data=...`), sem novas dependências, limites anti-DoS, `Zeroizing` e redação completa |
 | Tokens com domínio (interno) | `domain_token` | Pronto (privado ao crate): HMAC-SHA256 com prefixo de domínio `<domínio>.<base64url(JSON)>.<base64url(MAC)>`, segredo ≥ 32 B, teto de tamanho, comparação em tempo constante e `Zeroizing` |
@@ -497,47 +497,53 @@ quando `officeRoles` mudar.
 
 ### 13. Lock de instância (`instance_lock`)
 
-- `instance_lock_path(data_directory)`: `temp_dir()/atrium-instance-<16 hex>.lock`,
-  onde os 16 hex são os primeiros dígitos de `sha256(caminho absoluto
-  normalizado lexicalmente)`; `instance_takeover_path` acrescenta `.takeover`.
+- `instance_data_lock_path(data_directory)`: `<dados>/atrium-instance.lock`, a trava
+  principal, exclusiva do SO (`File::try_lock`). Não depende de `%TEMP%`, é liberada
+  quando o processo morre e o arquivo nunca é apagado. Para que apagá-lo não permita
+  uma segunda instância, no Unix o próprio diretório também é travado e no Windows o
+  arquivo é aberto sem `FILE_SHARE_DELETE`.
+- `<dados>/atrium-instance.pid` guarda o PID do dono só para a mensagem de recusa.
+- `instance_lock_path(data_directory)`: `temp_dir()/atrium-instance-<16 hex>.lock`, com os
+  primeiros dígitos do SHA-256 do caminho absoluto, com links simbólicos resolvidos e, no
+  Windows, em minúsculas. É o único arquivo que a beta.1, a
+  beta.2 e o Senda conhecem. `instance_takeover_path` acrescenta `.takeover`.
 - `InstanceLock::acquire(data_directory)` / `acquire_with_options`:
-  1. tenta `create_new` (0600) gravando o PID decimal; sucesso = lock obtido;
-  2. se existe, cria o diretório `.takeover` (0700) com até 40 tentativas de
-     50 ms para serializar a recuperação; takeover ocupado após as tentativas
-     = `InstanceLockUnavailable` (falha fechada);
-  3. lê o PID; conteúdo sem inteiro decimal positivo =
-     `InstanceLockUnverifiable`;
-  4. PID vivo = `InstanceLocked { holder_pid }` com a mensagem
-     `ATRIUM já está em execução neste diretório de dados (PID <pid>).
-     Encerrando para evitar perda de dados.`; PID morto = remove o lock órfão
-     e recria exclusivamente.
-- Vida do PID: Linux `/proc/<pid>` (permissão negada/erro inesperado = vivo);
-  outros Unix `kill -0`; demais plataformas falham fechadas. O PID do próprio
-  processo conta como vivo (exclusividade também dentro do mesmo processo).
-- Guard: `pid()`, `owner()`, `token()` (16 bytes base64url), `lock_path()`,
-  `takeover_path()`, `is_held()`, `release()`, `release_with_token(token)`.
-  O arquivo grava **apenas o PID** para compatibilidade com o Senda; o token é
-  uma capacidade local do guard que impede liberação por token errado (e é
-  redigido em `Debug`). A liberação só remove o arquivo se o conteúdo ainda for
-  o PID do guard e é idempotente; `Drop` libera automaticamente. O servidor
-  deve chamar `release()` em SIGINT/SIGTERM/exit antes de encerrar.
-- Riscos operacionais herdados do Senda (fail-closed, documentados):
-  - **Zumbi no Linux:** `/proc/<pid>` existe para processo zumbi e é tratado
-    como vivo, como `process.kill(pid, 0)` no Senda; exige limpeza manual do
-    lock depois de colher o zumbi.
-  - **Takeover órfão:** queda entre criar `<lock>.takeover` e removê-lo deixa o
-    diretório para sempre e os próximos boots falham fechados
-    (`InstanceLockUnavailable`) após as 40 tentativas (mesmo comportamento do
-    Senda); a recuperação é manual (`rm -rf <lock>.takeover`) depois de
-    confirmar que não há instância recuperando.
-  - **Windows:** `process_is_alive` é fail-closed para PID positivo; lock órfão
-    não é recuperado no Windows (o Senda usa `process.kill`, que não é
-    portável sem `unsafe`/dependência extra).
-  - **Unix não-Linux:** o fallback usa o comando externo `kill -0` do `PATH`;
-    binário ausente ou mensagem localizada é tratado como vivo.
-  - **`/proc` com `hidepid=2`:** PID de outro usuário pode aparecer como
-    inexistente; o lock 0600 normalmente impede a leitura e o resultado é
-    `InstanceLockUnverifiable` (fail-closed).
+  1. adquire a trava principal; ocupada = `InstanceLocked { holder_pid }` (ou
+     `InstanceLockUnavailable` se não houver PID vivo gravado);
+  2. cria o lock compatível (0600), com o PID seguido de um sufixo de espaços que as
+     versões antigas ignoram;
+  3. se ele já existir, decide sob o diretório `.takeover` (0700, até 40 tentativas de
+     50 ms): sobra com o sufixo desta versão é recuperada mesmo com PID reutilizado, a
+     menos que no Unix ainda esteja travada (`InstanceLocked`); PID
+     antigo vivo = `InstanceLocked`; PID antigo morto = recuperado; conteúdo sem PID ou
+     link = `InstanceLockUnverifiable`; takeover ocupado = `InstanceLockUnavailable`.
+  Se o diretório temporário não aceitar gravação, vale só a trava principal.
+- A vida de um PID antigo é verificada por `/proc/<pid>` no Linux, `kill -0` em outros
+  Unix e `tasklist /FI "PID eq <pid>" /FO CSV /NH` no Windows; consulta que falha, sem
+  resposta ou com qualquer linha de processo conta como vivo.
+- Guard: `pid()`, `owner()`, `token()` (16 bytes base64url, redigido em `Debug`),
+  `lock_path()`, `takeover_path()`, `is_held()`, `release()`,
+  `release_with_token(token)`. A liberação só remove o lock compatível se ele ainda for o
+  deste processo, é idempotente e destrava explicitamente a trava principal, para que um
+  processo filho em criação não a mantenha presa. `Drop` libera automaticamente. O
+  servidor deve chamar `release()` em SIGINT/SIGTERM antes de encerrar.
+- Backup, restauração e listagens acessam arquivos por nome e não incluem os da trava.
+- Trocar o diretório de dados por outro com o servidor ativo (restauração de cópia) não
+  libera uma segunda instância: no Unix o dono mantém também o lock compatível travado; no
+  Windows o arquivo aberto sem `FILE_SHARE_DELETE` deve impedir a troca (não verificado em
+  Windows real).
+- Limites conhecidos:
+  - **Versão antiga com outro `%TEMP%`:** não é detectada, porque ela não conhece a trava
+    do diretório de dados.
+  - **Sistema de arquivos que não trava diretórios (ex.: NFS):** fica só a trava do
+    arquivo; apagá-lo com o servidor ativo abriria caminho a outra instância.
+  - **Zumbi no Linux:** `/proc/<pid>` existe para processo zumbi, que conta como vivo em
+    lock antigo.
+  - **Takeover órfão:** queda entre criar e remover `<lock>.takeover` faz os próximos
+    inícios falharem com `InstanceLockUnavailable`, como no Senda, se houver um lock a
+    recuperar. Remova o diretório depois de confirmar que não há instância ativa.
+  - **`/proc` com `hidepid=2`:** PID de outro usuário pode parecer inexistente em lock
+    antigo; o modo 0600 normalmente impede a leitura e a aquisição falha fechada.
 
 ### 14. Credenciais judiciais (`judicial_credentials`)
 

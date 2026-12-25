@@ -10,6 +10,8 @@ use crate::error::{InstallerError, Result};
 
 /// Verifica que nenhum componente de `path` é travessia `..` (`Component::ParentDir`)
 /// e que nenhum prefixo existente de `path` (inclusive o próprio `path`) é um link simbólico.
+/// No Windows, `is_symlink` da biblioteca padrão também é verdadeiro para junctions
+/// (qualquer reparse tag com o bit *name surrogate*).
 pub fn reject_symlinks_in_path(path: &Path) -> Result<()> {
     for component in path.components() {
         if matches!(component, Component::ParentDir) {
@@ -140,17 +142,14 @@ pub fn write_file_atomic(dest: &Path, bytes: &[u8], unix_mode: Option<u32>) -> R
         }
     }
 
-    #[cfg(windows)]
-    {
-        if dest.exists() {
-            fs::remove_file(dest).map_err(|e| InstallerError::io(dest, e))?;
-        }
-    }
-
+    // Também no Windows o rename substitui o destino. Apagá-lo antes, como a beta.2
+    // fazia, perderia o arquivo em uma queda entre os dois passos.
+    crate::recovery::step();
     if let Err(err) = fs::rename(&tmp_path, dest) {
         let _ = fs::remove_file(&tmp_path);
         return Err(InstallerError::io(dest, err));
     }
+    crate::recovery::step();
     Ok(())
 }
 
@@ -221,25 +220,7 @@ pub fn utc_now_iso8601() -> String {
 
 /// Converte segundos desde `1970-01-01T00:00:00Z` em `YYYY-MM-DDTHH:MM:SSZ`.
 pub(crate) fn format_unix_seconds_iso8601(secs: u64) -> String {
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let hour = rem / 3_600;
-    let minute = (rem % 3_600) / 60;
-    let second = rem % 60;
-
-    // Algoritmo civil_from_days (Howard Hinnant), válido para todo o calendário gregoriano.
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-
-    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+    crate::timestamp::format_iso8601_utc(i64::try_from(secs).unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -263,5 +244,32 @@ mod tests {
         assert!(validate_safe_rel_path("/etc/passwd").is_err());
         assert!(validate_safe_rel_path("C:foo").is_err());
         assert!(validate_safe_rel_path("bin\\atrium.exe").is_err());
+    }
+
+    /// Junction de verdade, criada sem privilégio de administrador.
+    #[cfg(windows)]
+    #[test]
+    fn junction_e_recusada_e_nunca_seguida_ao_apagar() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("alvo");
+        let link = tmp.path().join("link");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("importante.txt"), "x").unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(reject_symlinks_in_path(&link).is_err());
+        assert!(reject_symlinks_in_path(&link.join("dentro")).is_err());
+        assert!(write_file_atomic(&link.join("novo.txt"), b"x", None).is_err());
+        fs::remove_dir_all(&link).unwrap();
+        assert!(target.join("importante.txt").exists());
     }
 }

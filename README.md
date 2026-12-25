@@ -32,7 +32,7 @@ sha256sum --ignore-missing -c SHA256SUMS.txt
 chmod +x atrium-installer-linux-x64
 ./atrium-installer-linux-x64 install --channel beta \
   --feed-url https://github.com/ricarossetto/atrium-rust/releases/download/v0.1.0-beta.2/manifest.signed.json
-~/.local/bin/atrium serve
+~/.local/share/atrium-rust/bin/atrium serve
 ```
 
 Abra `http://127.0.0.1:4173` no navegador e crie a conta do responsável.

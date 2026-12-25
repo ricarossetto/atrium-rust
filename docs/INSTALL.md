@@ -144,9 +144,27 @@ Deixe o `.zip` e o `SHA256SUMS.txt` na mesma pasta. O instalador usa a lista par
 
 | Sistema | Aplicativo | Dados e chave |
 |---|---|---|
-| Windows | `%LOCALAPPDATA%\ATRIUM\app` | `%LOCALAPPDATA%\ATRIUM\data` |
-| macOS | `~/Library/Application Support/ATRIUM/app` | `~/Library/Application Support/ATRIUM/data` |
-| Linux | `~/.local/share/atrium/app` | `~/.local/share/atrium/data` |
+| Windows | `%LOCALAPPDATA%\atrium-rust\app` | `%LOCALAPPDATA%\atrium-rust\data` |
+| macOS | `~/Library/Application Support/atrium-rust/app` | `~/Library/Application Support/atrium-rust/data` |
+| Linux | `~/.local/share/atrium-rust/app` | `~/.local/share/atrium-rust/data` |
+
+O instalador usa identidade própria (`ATRIUM Senda` / `br.adv.atrium.rust`). Cada atalho, script, serviço e registro que ele cria leva o identificador da instalação. Antes de sobrescrever ou apagar um desses itens, ele confere se o item é desta instalação; na dúvida, preserva e avisa. Uma instalação nova para, sem deixar pastas ou arquivos, se o lugar de um item que ela precisa gravar já estiver ocupado por algo que não é dela: um atalho, script ou serviço ou, na pasta do aplicativo, `current-version.txt`, `current` ou, em `releases`, uma pasta com número de versão que não seja do ATRIUM. Outros arquivos que já estejam na pasta do aplicativo ficam onde estão, sem aviso.
+
+O instalador recusa a raiz do disco, a pasta de qualquer usuário do computador e as pastas acima dela, tanto para o aplicativo quanto para os dados. A pasta de dados também não pode conter a do aplicativo nem ficar dentro de `releases` ou `updates`.
+
+A pasta de dados de uma instalação nova precisa não existir, estar vazia ou já ser um cofre do ATRIUM, reconhecido pelo `atrium.env` com a chave. Com qualquer outro conteúdo ela é recusada, sem que nada nela mude; escolha uma subpasta vazia. A pasta nova ou vazia fica restrita ao seu usuário (Linux e macOS). Em um cofre que já existia a permissão não é alterada; se outros usuários puderem ver a pasta, um aviso é mostrado. O instalador grava nela o arquivo `.atrium-dados`, com a lista das instalações que usam o cofre e a origem dele para cada uma. Não o apague nem edite.
+
+Instalar sobre um cofre que já existe funciona, mas com aviso: sem prova de que ele é desta mesma instalação, o `--purge-data` dela não o apaga (passo 8). Isso vale para cofre de outra instalação, copiado de outro computador, restaurado de cópia ou deixado por uma instalação já removida, mesmo que você reinstale na mesma pasta. Atualizar ou reinstalar no lugar mantém a posse, inclusive a partir da beta.1 e da beta.2.
+
+Se o `.atrium-dados` estiver ilegível, o instalador o preserva, avisa e não registra a instalação. O ATRIUM funciona normalmente. Para voltar a registrar, confira antes se nenhuma outra instalação usa esta pasta de dados. O arquivo é o que avisa o instalador sobre as outras: sem ele, o `--purge-data` de uma beta antiga pode apagar um cofre que outra instalação ainda usa. Só então apague o arquivo e reinstale o ATRIUM na mesma pasta. Se outra instalação usa a pasta, não apague o arquivo: tudo continua funcionando sem o registro. Depois de apagá-lo, o `--purge-data` continua recusado para toda instalação que este instalador já tenha feito ou atualizado.
+
+**Quem já tem a beta.1 ou a beta.2:** nada muda de pasta. O instalador atualiza o aplicativo onde ele está, e o cofre nunca é movido.
+
+- No caminho padrão antigo (`%LOCALAPPDATA%\ATRIUM\app`, por exemplo), a instalação é encontrada sozinha.
+- Em pasta personalizada, o instalador não tem como descobri-la. Informe `--install-dir` com a pasta do aplicativo usada na primeira instalação; sem isso ele criaria uma instalação nova, com cofre vazio. O diretório de dados registrado é usado; se você informar `--data-dir`, precisa ser o mesmo.
+- Se a primeira instalação usou caminhos relativos, eles são entendidos a partir da pasta onde a instalação foi encontrada. Se o cofre não puder ser localizado com certeza, o instalador para e pede o `--data-dir`, sem criar outro.
+- Se a pasta de dados registrada não estiver no lugar, ou estiver sem o `atrium.env`, a reinstalação para em vez de criar um cofre vazio. Devolva a pasta ao lugar e tente de novo. Se você moveu o cofre, execute `uninstall` sem `--purge-data` e depois `install` com `--data-dir` e o caminho novo; o cofre volta a ser usado, mas o `--purge-data` não o apagará. Se quiser começar do zero, execute `uninstall` e instale de novo.
+- Se só o cofre antigo existir, porque o aplicativo foi desinstalado, o instalador para e mostra o `--data-dir` a usar para continuar com ele.
 
 As opções `--install-dir`, `--data-dir`, `--no-shortcuts` e `--no-service` mudam o padrão. Use `install --help` para ver todas.
 
@@ -155,33 +173,33 @@ As opções `--install-dir`, `--data-dir`, `--no-shortcuts` e `--no-service` mud
 **Linux**
 
 ```bash
-~/.local/bin/atrium serve
+~/.local/share/atrium-rust/bin/atrium serve
 ```
 
-O instalador cria um atalho no menu e um serviço de usuário, mas não ativa o serviço. Para iniciar junto com a sessão:
+O instalador cria um atalho no menu (`atrium-senda.desktop`) e um serviço de usuário (`atrium-senda.service`), mas não ativa o serviço. Para iniciar junto com a sessão:
 
 ```bash
 systemctl --user daemon-reload
-systemctl --user enable --now atrium.service
+systemctl --user enable --now atrium-senda.service
 ```
 
 **macOS**
 
-Execute `~/.local/bin/atrium serve` ou abra `~/Applications/ATRIUM.app`. O arquivo `~/Library/LaunchAgents/br.adv.atrium.rust.plist` inicia o servidor no próximo login. Use `--no-service` na instalação se não quiser isso.
+Execute `~/Library/Application Support/atrium-rust/bin/atrium serve` ou abra `~/Applications/ATRIUM Senda.app`. O arquivo `~/Library/LaunchAgents/br.adv.atrium.rust.plist` inicia o servidor no próximo login. Use `--no-service` na instalação se não quiser isso.
 
 **Windows (PowerShell)**
 
 ```powershell
-& "$env:LOCALAPPDATA\ATRIUM\app\atrium-start.cmd" serve
+& "$env:LOCALAPPDATA\atrium-rust\app\atrium-start.cmd" serve
 ```
 
 O instalador grava dois scripts opcionais na pasta do aplicativo e não os executa:
 
 ```powershell
 # Atalho no Menu Iniciar e registro em Aplicativos
-powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\ATRIUM\app\register-windows-integration.ps1"
+powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\atrium-rust\app\register-windows-integration.ps1"
 # Início automático com o Windows
-powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\ATRIUM\app\register-windows-autostart.ps1"
+powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\atrium-rust\app\register-windows-autostart.ps1"
 ```
 
 ## 4. Primeiro acesso
@@ -201,29 +219,35 @@ Há dois níveis. Antes de atualizar, faça a cópia completa.
 ```bash
 # Linux, com o servidor parado
 umask 077
-tar -C ~/.local/share/atrium -czf ~/atrium-dados-$(date +%F).tar.gz data
+tar -C ~/.local/share/atrium-rust -czf ~/atrium-dados-$(date +%F).tar.gz data
 ```
 
 **Backup do estado.** Gera um arquivo cifrado `.atrium-backup` em `data/backups`. Contém processos, tarefas, publicações, agenda, contatos e os demais registros. **Não inclui** arquivos de documentos nem credenciais judiciais.
 
 ```bash
-~/.local/bin/atrium backup create
-~/.local/bin/atrium backup list
+~/.local/share/atrium-rust/bin/atrium backup create
+~/.local/share/atrium-rust/bin/atrium backup list
 ```
 
-No Windows, troque `~/.local/bin/atrium` por `& "$env:LOCALAPPDATA\ATRIUM\app\atrium-start.cmd"`. O backup do estado também pode ser criado e restaurado pela tela de administração.
+No Windows, troque `~/.local/share/atrium-rust/bin/atrium` por `& "$env:LOCALAPPDATA\atrium-rust\app\atrium-start.cmd"`. O backup do estado também pode ser criado e restaurado pela tela Acesso, na aba Backups.
 
 Para restaurar um arquivo da pasta de backups, com o servidor parado:
 
 ```bash
-~/.local/bin/atrium backup restore --file <nome-do-arquivo>.atrium-backup
+~/.local/share/atrium-rust/bin/atrium backup restore --file <nome-do-arquivo>.atrium-backup
 ```
 
 O ATRIUM grava uma cópia de segurança do estado atual antes de restaurar. O arquivo só abre com a mesma chave que o criou.
 
 ## 6. Atualizar
 
-A atualização instala a versão nova ao lado da atual, executa um teste de inicialização e só então a ativa. O diretório de dados não é alterado pelo atualizador. Se a assinatura, o SHA-256 ou o teste falhar, a versão atual continua ativa.
+A atualização instala a versão nova ao lado da atual, executa um teste de inicialização e só então a ativa. O diretório de dados não é alterado pelo atualizador. Se a assinatura, o SHA-256 ou o teste falhar, a versão atual continua ativa. Se o computador desligar no meio, a versão registrada em `current-version.txt` é a que vale, e a próxima execução do instalador, do atualizador ou da versão nova termina o que faltou e limpa as sobras. Em `updates`, só saem as pastas com o nome exato que o próprio instalador gera e que tenham a marca `.atrium-instalador` ou estejam vazias. Sobras com conteúdo deixadas pela beta.1 ou pela beta.2 não têm a marca e ficam; com o ATRIUM fechado, você pode apagá-las.
+
+Uma versão antiga pode ter sido instalada, ou guardar os dados, em uma pasta que hoje é recusada (passo 3), como a pasta do usuário. Ela continua abrindo, mas não é atualizada, revertida nem reconfigurada: o ATRIUM explica o motivo e não altera nada. Para voltar a atualizar:
+
+1. Feche o ATRIUM.
+2. Se os dados estiverem na pasta recusada, copie os arquivos do cofre, inclusive o `atrium.env`, para uma pasta própria e vazia: `app-state.json`, `security.json`, os demais arquivos `*.json` e `*.jsonl` do ATRIUM e as pastas `workspaces`, `documents`, `backups`, `migrations` e `recovery`, as que existirem. Não apague os originais antes de conferir a cópia.
+3. Instale em outra pasta própria, com `--install-dir` e com `--data-dir` apontando para a pasta dos dados.
 
 ### Pela linha de comando
 
@@ -231,28 +255,32 @@ Durante a fase beta, cada versão tem o próprio endereço de manifesto. Copie o
 
 ```bash
 FEED=https://github.com/ricarossetto/atrium-rust/releases/download/v<VERSÃO>/manifest.signed.json
-~/.local/bin/atrium update check --feed-url "$FEED"
-~/.local/bin/atrium update apply --feed-url "$FEED"
+~/.local/share/atrium-rust/bin/atrium update check --feed-url "$FEED"
+~/.local/share/atrium-rust/bin/atrium update apply --feed-url "$FEED"
 ```
 
-Reinicie o servidor para usar a versão nova. O atualizador recusa versões iguais ou anteriores à instalada e manifestos de outro canal.
+Reinicie o servidor para usar a versão nova. O atualizador recusa versões iguais ou anteriores à instalada e, no canal estável, manifestos da beta.
 
 O instalador faz o mesmo com `check-update` e `update`. **Quem está na `0.1.0-beta.1` deve fazer backup e seguir este mesmo procedimento.**
 
+No Windows, a atualização também renova o desinstalador e os scripts de registro. Se ela for feita pelo atualizador da beta.1 ou da beta.2, isso acontece no primeiro início da versão nova. Até lá, **não execute o `uninstall-atrium.cmd` antigo**: ele pode apagar atalhos e registro de outro ATRIUM. O `atrium-start.cmd` só é trocado quando se executa `install` de novo, porque pode estar em uso.
+
 ### Automática
 
-O servidor pode verificar e aplicar atualizações em segundo plano, a cada seis horas por padrão. O instalador já grava `ATRIUM_INSTALL_DIR` no `atrium.env` e nos lançadores/serviços do sistema, então a tela de administração mostra automaticamente a versão, o canal, a frequência e os botões de verificar, atualizar e reverter. Uma atualização aplicada só entra em uso depois de reiniciar.
+O servidor pode verificar e aplicar atualizações em segundo plano, a cada seis horas por padrão. O instalador grava `ATRIUM_INSTALL_DIR` no `atrium.env` e nos lançadores/serviços do sistema, e uma instalação feita pelos comandos oficiais da release já fica com um manifesto assinado configurado, inclusive quando instalada com `--bundle` sem `--feed-url` (na beta, o manifesto da tag instalada; no canal estável, `releases/latest/download/manifest.signed.json`). A tela **Integrações e fontes**, no cartão **Atualizações do aplicativo**, mostra a versão, o canal, a frequência e os botões de verificar, atualizar e reverter. Uma atualização aplicada só entra em uso depois de reiniciar. A assinatura Ed25519 do manifesto continua obrigatória.
 
 **Limite da fase beta:** o endereço gravado na instalação aponta para uma versão específica por tag. A verificação automática só encontra uma versão nova se `ATRIUM_UPDATE_FEED_URL`, no `atrium.env`, apontar para um manifesto que seja atualizado (no canal estável, o endereço fixo é `/releases/latest/download/manifest.signed.json`). Enquanto não houver um endereço fixo para o canal beta, use a linha de comando.
 
-Para desativar, desmarque a opção na tela de administração ou instale com `--auto-update off`.
+Trocar o canal na tela ou com `install --channel` troca também o endereço oficial. Um endereço escolhido por você é mantido. `ATRIUM_UPDATE_FEED_URL`, quando definido, vale sempre, mesmo depois de trocar o canal: remova-o para voltar ao endereço oficial. O canal beta aceita ainda versões estáveis; o canal estável não aceita betas.
+
+Para desativar, desmarque a opção na tela **Integrações e fontes** (cartão **Atualizações do aplicativo**) ou instale com `--auto-update off`.
 
 ## 7. Rollback
 
 A versão anterior permanece instalada. Para voltar a ela:
 
 ```bash
-~/.local/bin/atrium update rollback --reason "motivo opcional"
+~/.local/share/atrium-rust/bin/atrium update rollback --reason "motivo opcional"
 ```
 
 Reinicie o servidor. O rollback troca o aplicativo, não os dados. Se a versão nova já tiver gravado dados que a anterior não reconhece, pare o servidor e restaure a cópia completa feita antes da atualização.
@@ -265,19 +293,49 @@ Pare o servidor e execute o instalador:
 ./atrium-installer-linux-x64 uninstall
 ```
 
-Os dados são preservados. A opção `--purge-data` apaga também o cofre e a chave, **sem possibilidade de recuperação**.
+Informe `--install-dir` se a instalação estiver em pasta personalizada. No Windows há um segundo caminho, com o mesmo resultado: **Aplicativos instalados**, se você registrou o ATRIUM, ou o `uninstall-atrium.cmd` na pasta do aplicativo.
 
-No Linux, se você ativou o serviço, execute antes `systemctl --user disable --now atrium.service`.
+Os dois removem o aplicativo, os atalhos, o início automático e o registro desta instalação. Arquivos desconhecidos na pasta e itens de outro ATRIUM ficam onde estão, com aviso. Se o ATRIUM estiver aberto no Windows, o instalador para e pede que ele seja fechado.
+
+Os dados são preservados. Só o instalador tem a opção `--purge-data`, que apaga também o cofre, a chave, os documentos e os backups guardados no diretório de dados, **sem possibilidade de recuperação**. Se for apagar os dados, use-a já nesta desinstalação: depois de desinstalar sem ela, uma nova instalação não poderá mais apagá-los. Ela só age se o cofre tiver sido criado por esta instalação, ou se já era usado por ela na beta.1 ou na beta.2. O aplicativo é removido, mas nada nos dados é apagado, e um aviso explica o motivo, quando:
+
+- o cofre já existia quando esta instalação passou a usá-lo;
+- o `.atrium-dados` está ilegível ou perdeu o registro desta instalação.
+
+Se outra instalação que ainda existe usa o mesmo cofre, seja qual for a que o criou, o comando para sem remover nada, nem o aplicativo, e mostra a pasta dela. Desinstale a outra sem `--purge-data` e repita o comando. Uma instalação com o `install-state.json` ilegível ou perdido continua contando enquanto houver aplicativo na pasta. Nesse caso, há duas saídas:
+
+- reinstale-a na mesma pasta, com o mesmo `--data-dir`, e desinstale-a;
+- se a reinstalação for recusada, ou se preferir, apague a pasta dela, depois de conferir que não há dados seus lá.
+
+Uma instalação removida, ou cuja pasta foi apagada à mão, deixa de bloquear, mesmo que a pasta ainda tenha arquivos seus.
+
+Limites conhecidos do `--purge-data`:
+
+- Duas betas antigas (beta.1 ou beta.2) no mesmo cofre só passam a ser vistas uma pela outra depois de atualizadas; antes de apagar os dados, confira você mesmo se há outra.
+- Duas instalações executadas ao mesmo tempo sobre o mesmo cofre podem deixar uma delas sem registro; execute uma por vez.
+- No Linux e no macOS, uma instalação em disco desmontado parece apagada e não bloqueia; monte o disco antes de apagar os dados.
+- Uma beta instalada com `--install-dir` absoluto e `--data-dir` relativo perde o direito de apagar o cofre ao ser atualizada; os dados ficam intactos e podem ser apagados à mão.
+
+Para apagar um cofre recusado, faça à mão: confirme que nenhum ATRIUM instalado o usa, feche o ATRIUM e apague os arquivos do cofre na pasta de dados. Se a pasta só tiver o cofre, apague-a inteira.
+
+Mesmo com a posse comprovada, cada arquivo só é apagado se o conteúdo ou o formato mostrar que é do ATRIUM. A exceção é `recovery/app-state-corrupt-<data e hora>.json`, a cópia de um estado ilegível: como o conteúdo não tem formato, ela é reconhecida só pelo nome completo, com data, hora e milissegundos, e apagada. Um arquivo seu com nome igual, como `security.json`, fica. Também ficam links, arquivos desconhecidos e os demais arquivos do ATRIUM que estejam corrompidos; todos aparecem no aviso. A pasta só some se ficar vazia.
+
+A opção é recusada enquanto o ATRIUM estiver aberto e quando o diretório de dados for uma das pastas proibidas do passo 3. Nesse caso, desinstale sem `--purge-data`; nada nos dados é alterado.
+
+Se a desinstalação for interrompida, repita o mesmo comando.
+
+No Linux, se você ativou o serviço, execute antes `systemctl --user disable --now atrium-senda.service` (`atrium.service` em instalações vindas da beta.1 ou da beta.2).
 
 ## 9. Problemas comuns
 
 | Mensagem ou sintoma | O que fazer |
 |---|---|
 | `pacote local sem SHA-256` | Coloque o `SHA256SUMS.txt` oficial ao lado do `.zip` ou informe `--sha256`. |
-| `[ATRIUM_INSTANCE_LOCKED]` | Já existe um ATRIUM usando esses dados. Feche-o antes de continuar. |
+| `[ATRIUM_INSTANCE_LOCKED]` | Já existe um ATRIUM usando esses dados. Feche-o antes de continuar. A trava (`atrium-instance.lock`, no diretório de dados) é solta pelo sistema quando o processo termina; não é preciso apagar o arquivo. |
 | `[ATRIUM_PORT_IN_USE]` | Outra aplicação usa a porta 4173. Inicie com `atrium serve --port 4180`. |
 | `ATRIUM_ENCRYPTION_KEY ausente` | Inicie pelo comando `atrium` instalado, que lê o `atrium.env`. |
-| A tela informa que as atualizações não estão configuradas | Inicie pelo comando `atrium` instalado ou confira `ATRIUM_INSTALL_DIR` no `atrium.env`. |
-| `canal do manifesto ... diverge` | Selecione o canal `beta` na tela de administração ou reinstale com `--channel beta`. |
+| A tela informa que a instalação não tem um endereço de atualizações | Reinstale pelo instalador oficial da release; o instalador configura o feed assinado. |
+| `nenhuma instalação do ATRIUM encontrada` | Execute o instalador antes de usar `status`/`update` ou informe `--install-dir`. |
+| `canal do manifesto ... diverge` | Selecione o canal `beta` em **Integrações e fontes** (cartão **Atualizações do aplicativo**) ou reinstale com `--channel beta`. |
 
 Para um diagnóstico geral, execute `atrium doctor`. Ao pedir ajuda, não envie o `atrium.env`, backups ou dados reais.

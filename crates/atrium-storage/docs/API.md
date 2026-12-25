@@ -354,18 +354,19 @@ auditoria registrado em `RestoreOutcome::legacy_v1_warning`:
 `WorkspaceLock` encapsula `atrium_security::InstanceLock`:
 
 - `WorkspaceLock::acquire(data_directory)` / `acquire_with_options(...)`
-  usam o arquivo em `temp_dir()/atrium-instance-<16 hex do sha256 do caminho
-  absoluto do diretório raiz>.lock` (0600, conteúdo = PID decimal), com
-  recuperação de lock órfão por PID morto via diretório `.takeover` e
-  falha fechada (`InstanceLockUnverifiable`, `InstanceLockUnavailable`,
-  `InstanceLocked { holder_pid }`) conforme a política do crate de segurança.
+  usam a trava exclusiva do SO em `<raiz de dados>/atrium-instance.lock`, liberada no
+  encerramento forçado, e mantêm `temp_dir()/atrium-instance-<16 hex>.lock` para a
+  exclusão com a beta.1, a beta.2 e o Senda. Falha fechada com
+  `InstanceLockUnverifiable`, `InstanceLockUnavailable` ou
+  `InstanceLocked { holder_pid }`, conforme a política do crate de segurança. Backup,
+  restauração e listagens ignoram os arquivos da trava.
 - `StateStore::acquire_instance_lock()` delega usando `data_directory()` (raiz
   de dados, compartilhada por todos os workspaces). Segundo store/processo no
   mesmo diretório falha com `InstanceLocked`; o guard libera no `Drop` ou por
   `release()`/`release_with_token(...)`; `Debug` redige o token.
 - O servidor deve adquirir o lock antes de abrir sockets, registrar
   `[ATRIUM_INSTANCE_LOCKED]` e liberar em SIGINT/SIGTERM. Riscos operacionais
-  herdados (zumbi no Linux, takeover órfão, Windows fail-closed) estão
+  (zumbi no Linux, takeover órfão, versão antiga com outro `%TEMP%`) estão
   documentados em `crates/atrium-security/docs/API.md`.
 
 ## 8. Erros tipados (`StorageError`)
@@ -451,6 +452,6 @@ Senda); rotas de processo podem usar `atrium_security::REVISION_CONFLICT_CODE`.
   negativos/fora do calendário gregoriano usual.
 - **Lock:** o `StateStore` não adquire o lock automaticamente; o servidor deve
   chamar `acquire_instance_lock()` no boot e manter o guard durante a vida do
-  processo. O arquivo de lock fica fora do diretório de dados (em temp), como
-  no Senda. Testes cobrem mesmo processo, lock órfão, takeover e **processo
+  processo. A trava principal fica no diretório de dados; o lock em temp existe só
+  para as versões antigas. Testes cobrem mesmo processo, lock órfão, takeover e **processo
   real** (`Command` do binário de teste segurando o lock).

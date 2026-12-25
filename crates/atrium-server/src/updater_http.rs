@@ -4,7 +4,7 @@
 //! - Rotas HTTP protegidas (`/api/system/updates*`) com autenticação, RBAC de
 //!   administrador (`office.manage`), validação de origem e CSRF.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -12,10 +12,10 @@ use std::time::Duration;
 pub use atrium_installer::EMBEDDED_RELEASE_PUBLIC_KEYS;
 use atrium_installer::{
     apply_update, check_for_update, clamp_check_interval_minutes, default_binary_health_probe,
-    load_install_state, rollback_to_previous, save_install_state_atomic, validate_release_url,
-    InstallState, InstallerError, TargetPlatform, TrustedPublicKey, UpdateCheckResult,
-    UpdaterConfig, DEFAULT_CHECK_INTERVAL_MINUTES, MAX_CHECK_INTERVAL_MINUTES,
-    MIN_CHECK_INTERVAL_MINUTES,
+    has_installation, load_install_state, refresh_installed_scripts, rollback_to_previous,
+    save_install_state_atomic, update_feed_for_channel, validate_release_url, InstallState,
+    InstallerError, TargetPlatform, TrustedPublicKey, UpdateCheckResult, UpdaterConfig,
+    DEFAULT_CHECK_INTERVAL_MINUTES, MAX_CHECK_INTERVAL_MINUTES, MIN_CHECK_INTERVAL_MINUTES,
 };
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -31,7 +31,7 @@ use crate::app::{
 use crate::config::ServerConfig;
 use crate::error::ApiError;
 use crate::ports::{AuthService, SessionInfo};
-use crate::timefmt::format_iso8601_utc;
+use crate::timefmt::{format_iso8601_utc, now_unix, sanitize_iso8601_utc};
 
 /// Comprimento máximo de mensagem de erro sanitizada exposta na API JSON de atualizações.
 const MAX_PUBLIC_ERROR_LEN: usize = 200;
@@ -262,7 +262,7 @@ impl UpdateManager {
                 feed_configured,
                 keys_configured,
                 update_in_progress: in_progress,
-                last_checked_at: rt.last_checked_at,
+                last_checked_at: rt.last_checked_at.as_deref().and_then(sanitize_iso8601_utc),
                 available_version: rt.available_version,
                 release_notes: rt.release_notes,
                 restart_required,
@@ -287,7 +287,7 @@ impl UpdateManager {
                 feed_configured,
                 keys_configured,
                 update_in_progress: in_progress,
-                last_checked_at: rt.last_checked_at,
+                last_checked_at: rt.last_checked_at.as_deref().and_then(sanitize_iso8601_utc),
                 available_version: None,
                 release_notes: None,
                 restart_required: false,
@@ -427,12 +427,38 @@ impl UpdateManager {
     }
 }
 
+/// Depois de uma atualização feita por versão antiga, renova os scripts da instalação
+/// que contém este executável (`<install>/releases/<versão>/bin/atrium`). Falha aqui não
+/// impede o servidor de iniciar.
+pub(crate) fn refresh_scripts_of_running_install(running_version: &str) {
+    let Some(install_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| managed_install_dir_of(&exe, running_version))
+    else {
+        return;
+    };
+    match refresh_installed_scripts(&install_dir, running_version) {
+        Ok(warnings) => {
+            for warning in warnings {
+                eprintln!("[atrium-updater] {warning}");
+            }
+        }
+        Err(error) => {
+            eprintln!("[atrium-updater] scripts da instalação não renovados: {error}");
+        }
+    }
+}
+
+fn managed_install_dir_of(exe: &Path, version: &str) -> Option<PathBuf> {
+    let release = exe.parent()?.parent()?;
+    let releases = release.parent()?;
+    (release.file_name()? == version && releases.file_name()? == "releases")
+        .then(|| releases.parent().map(Path::to_path_buf))?
+        .filter(|dir| has_installation(dir))
+}
+
 fn current_utc_iso() -> String {
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    format_iso8601_utc(now_ms)
+    format_iso8601_utc(now_unix())
 }
 
 fn is_office_admin(auth: &dyn AuthService, session: &SessionInfo) -> bool {
@@ -511,6 +537,10 @@ fn sanitize_updater_error(err: &InstallerError) -> String {
         }
         InstallerError::InvalidState(msg) => sanitize_public_error_text(msg)
             .unwrap_or_else(|| "Estado de instalação inválido para esta operação.".to_string()),
+        InstallerError::ProtectedInstallation { .. } => {
+            "O ATRIUM está instalado, ou guarda os dados, em uma pasta que as atualizações não alteram, como a pasta do usuário. Nada foi mudado e ele continua funcionando nesta versão. Para atualizar, instale em uma pasta própria; o passo a passo está no guia de instalação (INSTALL.md)."
+                .to_string()
+        }
         InstallerError::Archive(_) => {
             "A verificação de integridade do pacote de atualização falhou ou o arquivo está corrompido."
                 .to_string()
@@ -541,6 +571,9 @@ fn map_updater_error(err: &InstallerError) -> ApiError {
         }
         InstallerError::Network { .. } => {
             ApiError::new(StatusCode::BAD_GATEWAY, message).with_code("UPDATE_NETWORK_ERROR")
+        }
+        InstallerError::ProtectedInstallation { .. } => {
+            ApiError::conflict(message).with_code("UPDATE_FOLDER_NOT_ALLOWED")
         }
         InstallerError::InvalidState(_) => ApiError::conflict(message).with_code("UPDATE_CONFLICT"),
         InstallerError::Config(_) => {
@@ -866,7 +899,14 @@ pub(crate) async fn save_system_update_settings(
             st.check_interval_minutes = clamp_check_interval_minutes(minutes);
         }
         if let Some(channel) = body.channel {
-            st.channel = channel;
+            if channel != st.channel {
+                st.update_feed_url = update_feed_for_channel(
+                    st.update_feed_url.as_deref(),
+                    &channel,
+                    &st.active_version,
+                );
+                st.channel = channel;
+            }
         }
         st.updated_at = current_utc_iso();
         save_install_state_atomic(&install_dir, &st)
@@ -881,4 +921,28 @@ pub(crate) async fn save_system_update_settings(
         .await
         .map_err(|_| ApiError::internal())?;
     Ok(json_no_store(dto))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::managed_install_dir_of;
+    use std::fs;
+
+    #[test]
+    fn pasta_da_instalacao_e_deduzida_do_executavel_da_versao() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let install = temp.path().join("app");
+        let exe = install.join("releases/0.1.0-beta.3/bin/atrium");
+        assert_eq!(managed_install_dir_of(&exe, "0.1.0-beta.3"), None);
+        fs::create_dir_all(&install).expect("app");
+        fs::write(install.join("install-state.json"), "{}").expect("estado");
+        assert_eq!(
+            managed_install_dir_of(&exe, "0.1.0-beta.3"),
+            Some(install.clone())
+        );
+        assert_eq!(managed_install_dir_of(&exe, "0.1.0-beta.2"), None);
+        // Compilação local, fora de uma instalação.
+        let build = install.join("target/debug/atrium");
+        assert_eq!(managed_install_dir_of(&build, "0.1.0-beta.3"), None);
+    }
 }

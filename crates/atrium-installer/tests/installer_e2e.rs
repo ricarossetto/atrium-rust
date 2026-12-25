@@ -516,13 +516,17 @@ fn end_to_end_install_reinstall_autoupdate_rollback_and_uninstall() {
     assert!(paths.data_dir.exists());
     assert!(vault_sentinel.is_file());
 
-    // Cenário 4b: reinstala e depois faz uninstall COM --purge-data -> remove tudo.
-    let _ = install(&cfg).unwrap();
+    // Cenário 4b: a reinstalação usa o cofre que ficou, mas o estado que provava a posse
+    // saiu com o aplicativo: `--purge-data` é recusado e nada é apagado.
+    let reinstalled = install(&cfg).unwrap();
+    assert!(!reinstalled.env_file_created);
     let uninst_purge = uninstall(&paths.install_dir, true).unwrap();
-    assert!(uninst_purge.removed_install_dir);
-    assert!(uninst_purge.data_purged);
-    assert!(!paths.install_dir.exists());
-    assert!(!paths.data_dir.exists());
+    assert!(uninst_purge.removed_install_dir && !uninst_purge.data_purged);
+    assert!(uninst_purge
+        .warnings
+        .iter()
+        .any(|line| line.contains("posse")));
+    assert!(vault_sentinel.is_file() && paths.data_dir.join("atrium.env").is_file());
 }
 
 #[test]
@@ -552,8 +556,12 @@ fn os_integration_renders_deterministically_for_all_six_platforms() {
         match platform {
             TargetPlatform::LinuxX64 | TargetPlatform::LinuxArm64 => {
                 assert!(rendered_names.iter().any(|p| p.ends_with("/atrium")));
-                assert!(rendered_names.iter().any(|p| p.ends_with("atrium.desktop")));
-                assert!(rendered_names.iter().any(|p| p.ends_with("atrium.service")));
+                assert!(rendered_names
+                    .iter()
+                    .any(|p| p.ends_with("atrium-senda.desktop")));
+                assert!(rendered_names
+                    .iter()
+                    .any(|p| p.ends_with("atrium-senda.service")));
                 assert!(all_content.contains("[Desktop Entry]"));
                 assert!(all_content.contains("Restart=on-failure"));
                 assert!(all_content.contains("127.0.0.1"));
@@ -905,23 +913,35 @@ fn b4_and_i7_os_integration_escapes_metacharacters_and_rejects_control_chars() {
                 assert!(start_cmd
                     .content
                     .contains("set \"ATRIUM_INSTALL_DIR=%INSTALL_DIR%\""));
-                assert!(start_cmd.content.contains("^&"));
-                assert!(start_cmd.content.contains("^|"));
-                assert!(start_cmd.content.contains("%%"));
-
-                let uninstall_cmd = files
+                // Entre aspas só `%` é especial; `^` viraria parte do caminho.
+                assert!(start_cmd.content.contains(
+                    "set \"DATA_DIR=\\tmp\\dir with spaces $HOME `id` 'q' \"dq\" & | %% ;\\Application Support"
+                ));
+                for file in files
                     .iter()
-                    .find(|f| f.kind == IntegrationKind::Uninstaller)
-                    .unwrap();
-                assert!(uninstall_cmd.content.contains("^&"));
-                assert!(uninstall_cmd.content.contains("^|"));
-                assert!(uninstall_cmd.content.contains("%%"));
+                    .filter(|f| f.path.extension().unwrap() == "cmd")
+                {
+                    assert!(!file.content.contains('^'), "{}", file.content);
+                    let ascii_head = file.content.split("chcp 65001").next().unwrap();
+                    assert!(ascii_head.is_ascii() && !file.content.starts_with('\u{feff}'));
+                }
+                for file in files
+                    .iter()
+                    .filter(|f| f.path.extension().unwrap() == "ps1")
+                {
+                    assert!(
+                        file.content.starts_with('\u{feff}'),
+                        "PowerShell 5.1 exige BOM"
+                    );
+                }
 
                 let ps = files
                     .iter()
                     .find(|f| f.kind == IntegrationKind::DesktopShortcut)
                     .unwrap();
-                assert!(ps.content.contains("\\\"dq\\\""));
+                assert!(ps.content.contains("\"dq\""));
+                assert!(ps.content.contains("''q''"));
+                assert!(!ps.content.contains("\\\"dq\\\""));
             }
         }
     }

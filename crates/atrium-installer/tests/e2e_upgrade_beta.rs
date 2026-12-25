@@ -510,8 +510,12 @@ fn cliente_atualiza_de_beta_1_para_beta_2_e_reverte_sem_tocar_no_cofre() {
             installed,
             "{name}: releases intactas"
         );
-        let staging = fs::read_dir(customer.install_dir.join("updates")).unwrap();
-        assert_eq!(staging.count(), 0, "{name}: sobras em updates/");
+        let staging = fs::read_dir(customer.install_dir.join("updates"));
+        assert_eq!(
+            staging.map_or(0, Iterator::count),
+            0,
+            "{name}: sobras em updates/"
+        );
         assert_eq!(snapshot(&customer.data_dir), vault, "{name}: cofre");
     }
 

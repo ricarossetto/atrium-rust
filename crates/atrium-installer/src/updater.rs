@@ -14,17 +14,20 @@ use serde::{Deserialize, Serialize};
 use crate::archive::extract_verified_bundle;
 use crate::error::{InstallerError, Result};
 use crate::fs_safe::{
-    ensure_dir_no_symlink, random_hex, reject_symlinks_in_path, utc_now_iso8601, write_file_atomic,
+    ensure_dir_no_symlink, reject_symlinks_in_path, utc_now_iso8601, write_file_atomic,
 };
+use crate::guard;
 use crate::install::{
-    load_install_state, release_dir_for, save_install_state_atomic, InstallState,
+    load_install_state, plan_script_refresh, release_dir_for, write_install_state, InstallState,
 };
 use crate::manifest::{
     extract_url_host_and_port, is_forbidden_ip, validate_release_url,
     verify_signed_manifest_with_options, ArtifactEntry, ReleaseManifest, SignedReleaseManifest,
     TrustedPublicKey, VerifyOptions, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES,
 };
+use crate::os_integration::commit_integration;
 use crate::platform::TargetPlatform;
+use crate::recovery::{self, OperationLock, Workdir};
 
 /// Intervalo mínimo permitido entre verificações automáticas (15 minutos).
 pub const MIN_CHECK_INTERVAL_MINUTES: u64 = 15;
@@ -34,6 +37,52 @@ pub const MAX_CHECK_INTERVAL_MINUTES: u64 = 10_080;
 
 /// Intervalo padrão de verificação automática (6 horas = 360 minutos).
 pub const DEFAULT_CHECK_INTERVAL_MINUTES: u64 = 360;
+
+/// Feed fixo do canal estável (aponta para o último release estável publicado).
+pub const DEFAULT_STABLE_UPDATE_FEED_URL: &str =
+    "https://github.com/ricarossetto/atrium-rust/releases/latest/download/manifest.signed.json";
+
+/// Feed oficial da versão/canal instalado. No canal beta (pré-release), o
+/// manifesto fica preso à tag da versão; no estável, usa o endereço fixo
+/// `releases/latest`. A verificação continua exigindo assinatura Ed25519 válida.
+pub fn default_update_feed_url(channel: &str, version: &str) -> Option<String> {
+    match channel {
+        "stable" => Some(DEFAULT_STABLE_UPDATE_FEED_URL.to_string()),
+        "beta" => {
+            let parsed = Version::parse(version).ok()?;
+            if parsed.pre.is_empty() {
+                Some(DEFAULT_STABLE_UPDATE_FEED_URL.to_string())
+            } else {
+                Some(format!(
+                    "https://github.com/ricarossetto/atrium-rust/releases/download/v{version}/manifest.signed.json"
+                ))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Indica se o endereço é um feed oficial do projeto (e não um escolhido pelo usuário).
+pub fn is_official_update_feed_url(url: &str) -> bool {
+    url == DEFAULT_STABLE_UPDATE_FEED_URL
+        || url
+            .strip_prefix("https://github.com/ricarossetto/atrium-rust/releases/download/v")
+            .and_then(|rest| rest.strip_suffix("/manifest.signed.json"))
+            .is_some_and(|version| Version::parse(version).is_ok())
+}
+
+/// Feed a usar em `channel`: um feed próprio do usuário é mantido; um feed oficial (ou
+/// ausente) passa a ser o oficial do canal.
+pub fn update_feed_for_channel(
+    current: Option<&str>,
+    channel: &str,
+    version: &str,
+) -> Option<String> {
+    match current.map(str::trim).filter(|url| !url.is_empty()) {
+        Some(url) if !is_official_update_feed_url(url) => Some(url.to_string()),
+        _ => default_update_feed_url(channel, version),
+    }
+}
 
 /// Timeout de conexão HTTP/HTTPS (10 segundos).
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -114,6 +163,8 @@ pub struct UpdateApplyReport {
     pub release_dir: PathBuf,
     pub binary_path: PathBuf,
     pub pruned_versions: Vec<String>,
+    /// Arquivos de terceiros preservados e outros avisos para o usuário.
+    pub warnings: Vec<String>,
 }
 
 /// Relatório de um rollback explícito para a versão anterior.
@@ -154,10 +205,23 @@ pub fn default_binary_health_probe(binary_path: &Path) -> Result<()> {
         }
     }
 
-    let mut child = cmd.spawn().map_err(|e| InstallerError::HealthProbeFailed {
-        version: "binário".to_string(),
-        reason: format!("não foi possível iniciar o binário ({})", e.kind()),
-    })?;
+    // Outro processo em criação neste instante pode ter herdado o arquivo recém-gravado
+    // ainda aberto; ele o solta em seguida.
+    let mut attempts = 0;
+    let mut child = loop {
+        match cmd.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 50 => {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => {
+                break result.map_err(|e| InstallerError::HealthProbeFailed {
+                    version: "binário".to_string(),
+                    reason: format!("não foi possível iniciar o binário ({})", e.kind()),
+                })?
+            }
+        }
+    };
 
     let deadline = Instant::now() + HEALTH_PROBE_TIMEOUT;
     loop {
@@ -217,7 +281,11 @@ pub fn check_for_update(
         &config.allowed_release_hosts,
     )?;
 
-    if !config.channel.is_empty() && manifest.channel != config.channel {
+    // Quem está no canal beta também recebe versões estáveis. O contrário é recusado.
+    let channel_matches = config.channel.is_empty()
+        || manifest.channel == config.channel
+        || (config.channel == "beta" && manifest.channel == "stable");
+    if !channel_matches {
         return Err(InstallerError::InvalidManifest(format!(
             "canal do manifesto ('{}') diverge do canal configurado ('{}')",
             manifest.channel, config.channel
@@ -280,7 +348,9 @@ pub fn check_for_update(
 
 /// Baixa, verifica SHA-256, extrai em `releases/<new_version>`, executa `health_probe`
 /// e promove atomicamente. Em caso de falha na sonda de saúde, mantém a versão atual
-/// ativa (rollback automático) e registra o erro em `install-state.json`.
+/// ativa (rollback automático) e registra o erro em `install-state.json`. No Windows, os
+/// scripts da pasta do aplicativo são renovados só depois da sonda, com reversão se a
+/// promoção falhar.
 /// **Nunca** toca em `data_dir`.
 pub fn apply_update<F>(
     check_result: &UpdateCheckResult,
@@ -307,6 +377,9 @@ where
     };
 
     let mut state = load_install_state(&config.install_dir)?;
+    let checked = guard::check_installation(&state, &config.install_dir)?;
+    let _lock = OperationLock::acquire(&checked)?;
+    recovery::recover(&checked)?;
     if state.active_version != *current_version {
         return Err(InstallerError::InvalidState(format!(
             "versão ativa em disco ('{}') diverge da versão verificada ('{current_version}')",
@@ -314,12 +387,10 @@ where
         )));
     }
 
-    let staging_dir = config
-        .install_dir
-        .join("updates")
-        .join(format!("staging-{new_version}-{}", random_hex(4)?));
+    let staging_dir = Workdir::Update(new_version).create(&checked)?;
     let extract_dir = staging_dir.join("extracted");
     ensure_dir_no_symlink(&extract_dir, None)?;
+    recovery::step();
 
     // 1. Download seguro com teto MAX_ARTIFACT_BYTES e validação exata de tamanho.
     let zip_bytes = match download_artifact_bytes_with_hosts(
@@ -330,20 +401,20 @@ where
     ) {
         Ok(b) => b,
         Err(err) => {
-            let _ = fs::remove_dir_all(&staging_dir);
+            recovery::remove_workdir(&staging_dir);
             return Err(err);
         }
     };
 
     let staged_zip = staging_dir.join("bundle.zip");
     if let Err(err) = write_file_atomic(&staged_zip, &zip_bytes, Some(0o600)) {
-        let _ = fs::remove_dir_all(&staging_dir);
+        recovery::remove_workdir(&staging_dir);
         return Err(err);
     }
 
     // 2. Extração verificada (SHA-256 em tempo constante antes de gravar qualquer byte).
     if let Err(err) = extract_verified_bundle(&zip_bytes, &artifact.sha256, &extract_dir) {
-        let _ = fs::remove_dir_all(&staging_dir);
+        recovery::remove_workdir(&staging_dir);
         return Err(err);
     }
 
@@ -353,7 +424,7 @@ where
         .join(&artifact.ui_dir_rel_path)
         .join("index.html");
     if !staged_binary.is_file() || !staged_ui_index.is_file() {
-        let _ = fs::remove_dir_all(&staging_dir);
+        recovery::remove_workdir(&staging_dir);
         return Err(InstallerError::Archive(format!(
             "bundle da versão {new_version} incompleto (binário ou ui-dist/index.html ausente)"
         )));
@@ -363,13 +434,18 @@ where
     let release_dir = release_dir_for(&config.install_dir, new_version);
     if release_dir.exists() {
         reject_symlinks_in_path(&release_dir)?;
-        fs::remove_dir_all(&release_dir).map_err(|e| InstallerError::io(&release_dir, e))?;
+        // Sai inteira, por `rename`: ela pode ser a versão anterior, usada no rollback.
+        let discarded = staging_dir.join("substituida");
+        fs::rename(&release_dir, &discarded).map_err(|e| InstallerError::io(&release_dir, e))?;
     }
+    recovery::step();
+    ensure_dir_no_symlink(&config.install_dir.join("releases"), None)?;
     if let Err(err) = fs::rename(&extract_dir, &release_dir) {
-        let _ = fs::remove_dir_all(&staging_dir);
+        recovery::remove_workdir(&staging_dir);
         return Err(InstallerError::io(&release_dir, err));
     }
-    let _ = fs::remove_dir_all(&staging_dir);
+    recovery::step();
+    recovery::clean_updates(&checked);
 
     let new_binary_path = release_dir.join(&artifact.binary_rel_path);
     if let Err(probe_err) = health_probe(&new_binary_path) {
@@ -385,14 +461,25 @@ where
         state.last_error = Some(sanitized_reason);
         state.rolled_back_from = Some(new_version.clone());
         state.updated_at = utc_now_iso8601();
-        let _ = save_install_state_atomic(&config.install_dir, &state);
+        let _ = write_install_state(&config.install_dir, &state);
         return Err(InstallerError::HealthProbeFailed {
             version: new_version.clone(),
             reason: probe_detail,
         });
     }
 
-    // 5. Promoção atômica (nunca toca em data_dir!).
+    // 5. Scripts do Windows e promoção atômica (nunca toca em data_dir!).
+    let committed = plan_script_refresh(&state, new_version)
+        .and_then(|plan| commit_integration(&plan.writes).map(|undo| (plan, undo)));
+    let (plan, undo) = match committed {
+        Ok(done) => done,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&release_dir);
+            return Err(error);
+        }
+    };
+    let before = state.clone();
+    state.track_managed(&plan.writes);
     let previous = state.active_version.clone();
     state.previous_version = Some(previous.clone());
     state.active_version = new_version.clone();
@@ -403,14 +490,16 @@ where
     state.check_interval_minutes = clamp_check_interval_minutes(config.check_interval_minutes);
     state.update_feed_url = Some(config.feed_url.clone());
 
-    if let Err(save_err) = save_install_state_atomic(&config.install_dir, &state) {
-        // Se a promoção falhar, tenta restaurar estado anterior atomicamente.
-        state.active_version = previous.clone();
+    if let Err(save_err) = write_install_state(&config.install_dir, &state) {
+        // Se a promoção falhar, desfaz os scripts e restaura o estado anterior.
+        undo.rollback();
+        state = before;
         state.last_error = Some(format!(
             "Falha ao promover a versão {new_version}; estado anterior restaurado."
         ));
         state.rolled_back_from = Some(new_version.clone());
-        let _ = save_install_state_atomic(&config.install_dir, &state);
+        let _ = write_install_state(&config.install_dir, &state);
+        let _ = fs::remove_dir_all(&release_dir);
         return Err(save_err);
     }
 
@@ -422,12 +511,20 @@ where
         release_dir,
         binary_path: new_binary_path,
         pruned_versions,
+        warnings: plan
+            .conflicts
+            .into_iter()
+            .map(|conflict| conflict.into_warning())
+            .collect(),
     })
 }
 
 /// Restaura atomicamente a versão anterior registrada em `install-state.json`.
 pub fn rollback_to_previous(install_dir: &Path, reason: Option<&str>) -> Result<RollbackReport> {
     let mut state = load_install_state(install_dir)?;
+    let checked = guard::check_installation(&state, install_dir)?;
+    let _lock = OperationLock::acquire(&checked)?;
+    recovery::recover(&checked)?;
     let previous = state.previous_version.clone().ok_or_else(|| {
         InstallerError::InvalidState("não há versão anterior registrada para rollback".to_string())
     })?;
@@ -447,7 +544,7 @@ pub fn rollback_to_previous(install_dir: &Path, reason: Option<&str>) -> Result<
     state.last_error = reason.map(ToOwned::to_owned);
     state.updated_at = utc_now_iso8601();
 
-    save_install_state_atomic(install_dir, &state)?;
+    write_install_state(install_dir, &state)?;
 
     Ok(RollbackReport {
         rolled_back_from: failed_version,
@@ -479,14 +576,12 @@ pub fn prune_old_releases(install_dir: &Path, state: &InstallState) -> Result<Ve
         if state.previous_version.as_deref() == Some(name.as_str()) {
             continue;
         }
-        let meta = fs::symlink_metadata(&path).map_err(|e| InstallerError::io(&path, e))?;
-        if meta.file_type().is_symlink() {
-            fs::remove_file(&path).map_err(|e| InstallerError::io(&path, e))?;
-        } else if meta.is_dir() {
-            fs::remove_dir_all(&path).map_err(|e| InstallerError::io(&path, e))?;
-        } else {
-            fs::remove_file(&path).map_err(|e| InstallerError::io(&path, e))?;
+        // Só pastas de versão; qualquer outra coisa não foi criada aqui.
+        if !recovery::is_release_dir(&path) {
+            continue;
         }
+        recovery::step();
+        fs::remove_dir_all(&path).map_err(|e| InstallerError::io(&path, e))?;
         pruned.push(name);
     }
     pruned.sort();

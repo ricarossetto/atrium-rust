@@ -600,3 +600,22 @@ fn backup_restore_sem_origem_e_falha_clara() {
     assert!(list.status.success());
     assert!(String::from_utf8_lossy(&list.stdout).contains("Nenhum backup encontrado."));
 }
+
+#[test]
+fn update_status_sem_instalacao_explica_em_vez_de_erro_cru() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let install_dir = temp.path().join("sem-instalacao");
+    let output = clean_command()
+        .args(["update", "status", "--install-dir"])
+        .arg(&install_dir)
+        .output()
+        .expect("executa update status sem instalação");
+    assert!(!output.status.success());
+    let text = combined(&output);
+    assert!(
+        text.contains("Nenhuma instalação do ATRIUM encontrada"),
+        "mensagem clara ausente: {text}"
+    );
+    assert!(!text.contains("erro de E/S"), "erro cru vazou: {text}");
+    assert!(!text.contains("os error"), "erro cru vazou: {text}");
+}

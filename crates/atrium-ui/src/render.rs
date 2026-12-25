@@ -2923,6 +2923,21 @@ fn system_updates_card(app: &App) -> String {
                 }
             }
 
+            if !status.feed_configured {
+                body.push_str(
+                    "<p id=\"updates-feed-missing\" class=\"banner is-warning\" role=\"status\">\
+                     Esta instalação não tem um endereço de atualizações. \
+                     Reinstale pelo instalador oficial para verificar atualizações.</p>",
+                );
+            }
+            if !status.keys_configured {
+                body.push_str(
+                    "<p id=\"updates-keys-missing\" class=\"banner is-warning\" role=\"status\">\
+                     Faltam as chaves de verificação das atualizações. \
+                     Reinstale pelo instalador oficial.</p>",
+                );
+            }
+
             if !status.managed_install {
                 let _ = write!(
                     body,
@@ -6113,6 +6128,41 @@ mod tests {
                 "filtered_contacts não deve casar '{q}'"
             );
         }
+    }
+
+    #[test]
+    fn atualizacoes_sem_feed_explicam_o_motivo_na_tela_de_integracoes() {
+        let mut app = App::default();
+        app.navigate(Screen::Integracoes);
+        app.auth_signed_in(
+            crate::api::AuthUser {
+                username: "admin".to_string(),
+                role: "admin".to_string(),
+                ..crate::api::AuthUser::default()
+            },
+            Some("csrf-updates".to_string()),
+        );
+        app.system_updates_loaded(crate::api::SystemUpdateStatus {
+            current_version: "0.1.0-beta.2".to_string(),
+            platform: "windows-x64".to_string(),
+            managed_install: true,
+            channel: "beta".to_string(),
+            auto_update_enabled: true,
+            check_interval_minutes: 360,
+            feed_configured: false,
+            keys_configured: true,
+            ..crate::api::SystemUpdateStatus::default()
+        });
+        let html = render_app(&app);
+        assert!(html.contains("Atualizações do aplicativo"));
+        assert!(
+            html.contains("não tem um endereço de atualizações"),
+            "a tela deve explicar por que a verificação está indisponível: {html}"
+        );
+        assert!(
+            html.contains("Reinstale pelo instalador oficial"),
+            "a orientação deve dizer como resolver"
+        );
     }
 
     #[test]
