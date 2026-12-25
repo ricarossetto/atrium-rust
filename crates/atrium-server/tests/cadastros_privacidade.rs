@@ -7,13 +7,19 @@ use support::{get, post_json, save_state, setup_admin, test_config, Session};
 
 const OTHER_PASSWORD: &str = "Senha-Leitura-2026!";
 
-async fn invite_finance_reader(router: &axum::Router, admin: &Session) -> Session {
+/// Convida e entra. `overrides` acrescenta permissões às do papel.
+async fn invite_and_login(
+    router: &axum::Router,
+    admin: &Session,
+    role: &str,
+    overrides: &[&str],
+) -> Session {
     let invite = support::post_json_step_up(
         router,
         "/api/admin/invites",
         admin,
         "admin:users",
-        &json!({ "email": "leitura@example.test", "role": "finance" }),
+        &json!({ "email": "leitura@example.test", "role": role, "permissionOverrides": overrides }),
     )
     .await;
     assert_eq!(invite.status, StatusCode::CREATED, "{}", invite.text());
@@ -54,15 +60,27 @@ async fn invite_finance_reader(router: &axum::Router, admin: &Session) -> Sessio
     }
 }
 
+/// Papel `finance`: lê e escreve o financeiro.
 #[tokio::test]
-async fn dois_usuarios_nao_compartilham_lancamento_privado_aninhado() {
+async fn quem_escreve_o_financeiro_nao_ve_nem_apaga_lancamento_privado_alheio() {
+    outra_pessoa_nao_ve_nem_apaga("finance", &["processes.read_all"]).await;
+}
+
+/// Só `finance.read`, sem escrita.
+#[tokio::test]
+async fn quem_so_le_o_financeiro_nao_ve_nem_apaga_lancamento_privado_alheio() {
+    let overrides = ["finance.read", "processes.read_all", "clients.read_all"];
+    outra_pessoa_nao_ve_nem_apaga("associate", &overrides).await;
+}
+
+async fn outra_pessoa_nao_ve_nem_apaga(role: &str, overrides: &[&str]) {
     let temp = tempfile::tempdir().expect("tempdir");
     let data_dir = temp.path().join("data");
     std::fs::create_dir_all(&data_dir).expect("data");
     let router = atrium_server::build_router(test_config(&data_dir, &temp.path().join("ui")))
         .expect("router");
     let admin = setup_admin(&router).await;
-    let reader = invite_finance_reader(&router, &admin).await;
+    let reader = invite_and_login(&router, &admin, role, overrides).await;
 
     let current = get(&router, "/api/state", Some(&admin.cookie)).await;
     assert_eq!(current.status, StatusCode::OK, "{}", current.text());
@@ -91,6 +109,11 @@ async fn dois_usuarios_nao_compartilham_lancamento_privado_aninhado() {
             "client": "Cliente Teste",
             "scope": "office",
             "expenses": [{
+                "id": "exp-proc-publica",
+                "description": "Despesa do processo",
+                "amount": 5,
+                "status": "pendente"
+            }, {
                 "id": "exp-proc-privada",
                 "description": "Despesa privada processo",
                 "amount": 77.77,
@@ -120,6 +143,10 @@ async fn dois_usuarios_nao_compartilham_lancamento_privado_aninhado() {
     let leaked = get(&router, "/api/state", Some(&reader.cookie)).await;
     assert_eq!(leaked.status, StatusCode::OK, "{}", leaked.text());
     let body = leaked.text();
+    assert!(
+        body.contains("exp-proc-publica"),
+        "a pessoa precisa ler o financeiro comum: {body}"
+    );
     assert!(
         !body.contains("exp-proc-privada") && !body.contains("77.77"),
         "leitor não pode receber lançamento privado do processo"
@@ -159,27 +186,17 @@ async fn dois_usuarios_nao_compartilham_lancamento_privado_aninhado() {
         }
     }
     let preserved = save_state(&router, &reader, reader_write, reader_revision.as_deref()).await;
-    if preserved.status == StatusCode::OK {
-        let admin_after = get(&router, "/api/state", Some(&admin.cookie)).await;
-        assert!(
-            admin_after.text().contains("exp-proc-privada"),
-            "salvar o processo visível não pode apagar o lançamento oculto"
-        );
-        assert!(
-            admin_after.text().contains("exp-contact-privada"),
-            "salvar o contato visível não pode apagar o lançamento oculto"
-        );
-    } else {
-        assert_eq!(
-            preserved.status,
-            StatusCode::FORBIDDEN,
-            "{}",
-            preserved.text()
-        );
-        let admin_after = get(&router, "/api/state", Some(&admin.cookie)).await;
-        assert!(admin_after.text().contains("exp-proc-privada"));
-        assert!(admin_after.text().contains("exp-contact-privada"));
-    }
+    assert_eq!(preserved.status, StatusCode::OK, "{}", preserved.text());
+    let admin_after = get(&router, "/api/state", Some(&admin.cookie)).await;
+    assert!(
+        admin_after.text().contains("exp-proc-privada"),
+        "salvar o processo visível não pode apagar o lançamento oculto"
+    );
+    assert!(admin_after.text().contains("Cliente Teste Editado"));
+    assert!(
+        admin_after.text().contains("exp-contact-privada"),
+        "salvar o contato visível não pode apagar o lançamento oculto"
+    );
 
     let current_reader = get(&router, "/api/state", Some(&reader.cookie)).await;
     assert_eq!(

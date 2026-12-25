@@ -289,7 +289,7 @@ if ! kill -0 "$SERVER_PID" 2>/dev/null; then
   die "processo atrium encerrou inesperadamente durante a inicialização."
 fi
 
-NODE_ARGS=(--base-url "$BASE_URL")
+NODE_ARGS=(--base-url "$BASE_URL" --atrium-bin "$ATRIUM_BIN" --static-dir "$UI_DIST_DIR")
 if [[ -n "$OUT_PATH" ]]; then
   NODE_ARGS+=(--out "$OUT_PATH")
 fi

@@ -7,6 +7,12 @@ Mudanças relevantes para quem usa ou compila o ATRIUM Senda em Rust. As versõe
 ### Adicionado
 - Cadastro, edição e exclusão de contatos e processos na interface. Contato com vínculo é arquivado.
 - Tela Financeiro, com lista, formulário e exclusão de despesas, parcelas e recebimentos. Valores entram em centavos inteiros.
+- Quando duas pessoas editam o mesmo cadastro, cada uma mantém o que mudou. No mesmo campo, a tela mostra os dois valores e pede a escolha.
+- Aviso na tela quando um registro não pode ser lido.
+
+### Alterado
+- Excluir processo leva os lançamentos para o contato vinculado, com o tipo e a situação preservados. Sem contato, processo com parcela ou recebimento não é excluído.
+- Valor antigo com mais de dois decimais ou acima do limite não impede a abertura. O original fica guardado e o lançamento pede correção.
 
 ## [0.1.0-beta.2]
 

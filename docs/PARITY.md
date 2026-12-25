@@ -24,7 +24,7 @@ Esta matriz compara o ATRIUM Senda em Rust (`0.1.0-beta.2`) com o [Atrium-Senda]
 |---|---|---|
 | Validação, sanitização e entidades | `atrium-core`: `state.rs`, `entities.rs`, `record_rules.rs` | Portado, com esquema estrito para finanças e leads |
 | Tarefas, contatos e recorrência | `atrium-core`: `tasks.rs`, `contacts.rs`, `recurrence.rs`, `task_*.rs` | Portado; a interface cria e edita tarefas, contatos e processos |
-| Financeiro do escritório | `atrium-core`: `record_rules.rs`; projeção `finance.read`/`finance.write` | Portado; a interface lista, cria, edita e exclui despesas, parcelas e recebimentos |
+| Financeiro do escritório | `atrium-core`: `record_rules.rs`; projeção `finance.read`/`finance.write` | Portado; a interface lista, cria, edita e exclui despesas, parcelas e recebimentos. `financialEntries` é guardado e protegido, sem tela |
 | Publicações: leitura, tratamento e deduplicação | `atrium-core`: `merge.rs`, `publication_*.rs`, `duplicate_review.rs` | Portado |
 | Prazos e calendário | `atrium-core`: `deadline.rs`, `calendar.rs` | Portado, sem dedução por texto |
 | Busca | `atrium-core`: `search.rs`; `GET /api/search` | Portado, com projeção e máscara |

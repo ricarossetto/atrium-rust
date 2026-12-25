@@ -70,7 +70,7 @@ bash scripts/run-e2e-browser.sh --out ./out/e2e-browser-result.json
 
 O script compila a interface e o servidor, sobe uma instância temporária em `127.0.0.1` com chave descartável e controla o Chromium. Nenhuma resposta HTTP é simulada, a CSP é a do servidor e o acesso externo é bloqueado.
 
-São doze etapas:
+São treze etapas:
 
 1. cadastro inicial, link direto e duas etapas;
 2. CNIS, fator previdenciário e memorial;
@@ -79,11 +79,12 @@ São doze etapas:
 5. criação e lista de backups;
 6. confirmação de identidade e retomada da ação;
 7. navegação e histórico do navegador;
-8. criar, editar e recarregar contato, processo e lançamento financeiro, inclusive conflito 409 e exclusão com vínculo;
+8. criar, editar e recarregar contato, processo e lançamento financeiro, com reenvio após 409, escolha no mesmo campo e exclusão de processo com parcela e recebimento;
 9. logout e limpeza da sessão;
 10. dispositivos confiáveis;
 11. usuário sem permissão financeira não vê lançamentos, inclusive por requisição direta;
-12. lançamento privado aninhado não aparece para outro usuário com leitura financeira.
+12. lançamento privado aninhado não aparece para outro usuário com leitura financeira;
+13. estado da beta.2 com valor de três decimais abre, pede correção e preserva o original.
 
 O teste falha se houver erro de página, violação de CSP, resposta 5xx, requisição externa ou segredo exposto. Ele não baixa nada: se o Playwright não estiver em `node_modules` ou instalado globalmente, informe o caminho em `PLAYWRIGHT_MODULE`.
 

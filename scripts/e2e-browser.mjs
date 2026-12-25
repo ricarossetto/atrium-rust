@@ -4,24 +4,29 @@
 // Todos os dados, certificados e segredos são 100% sintéticos e efêmeros; nenhum segredo é logado.
 
 import crypto from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 
 const require = createRequire(import.meta.url);
 
 function parseArgs(argv) {
-  const args = { baseUrl: "", outPath: "" };
+  const args = { baseUrl: "", outPath: "", atriumBin: "", staticDir: "" };
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i];
     if (token === "--base-url") {
       args.baseUrl = argv[++i] || "";
     } else if (token === "--out") {
       args.outPath = argv[++i] || "";
+    } else if (token === "--atrium-bin") {
+      args.atriumBin = argv[++i] || "";
+    } else if (token === "--static-dir") {
+      args.staticDir = argv[++i] || "";
     } else if (token === "-h" || token === "--help") {
-      console.log("Uso: node scripts/e2e-browser.mjs --base-url http://127.0.0.1:<porta> [--out <json>]");
+      console.log("Uso: node scripts/e2e-browser.mjs --base-url http://127.0.0.1:<porta> --atrium-bin <binário> --static-dir <bundle> [--out <json>]");
       process.exit(0);
     } else {
       throw new Error(`Argumento desconhecido: ${token}`);
@@ -1279,104 +1284,217 @@ async function main() {
       };
     });
 
-    await step("cadastros_contato_processo_financeiro", async () => {
-      const shotDir = process.env.ATRIUM_SHOT_DIR || "";
-      const shot = async (name, expectedText) => {
-        if (!shotDir) return;
-        fs.mkdirSync(shotDir, { recursive: true });
-        for (const [width, height] of [
-          [1366, 768],
-          [1440, 900],
-          [360, 800],
-        ]) {
-          await page.setViewportSize({ width, height });
-          await page.waitForFunction(
-            (text) => {
-              const root = document.querySelector("#app");
-              const body = root?.innerText || "";
-              const values = Array.from(root?.querySelectorAll("input, textarea, select") || [])
-                .map((el) => el.value || "")
-                .join(" ");
-              if (!`${body} ${values}`.includes(text)) return false;
-              if (window.innerWidth > 860) return true;
-              const sidebar = document.querySelector("#sidebar");
-              return Boolean(sidebar) && getComputedStyle(sidebar).visibility === "hidden";
-            },
-            expectedText,
-            { timeout: 10000 },
-          );
-          await page.screenshot({
-            path: path.join(shotDir, `${name}-${width}x${height}.png`),
-            fullPage: true,
-          });
+    const shotDir = process.env.ATRIUM_SHOT_DIR || "";
+    const shot = async (tab, name, expectedText, fullPage = true) => {
+      if (!shotDir) return;
+      fs.mkdirSync(shotDir, { recursive: true });
+      for (const [width, height] of [
+        [1366, 768],
+        [1440, 900],
+        [360, 800],
+      ]) {
+        await tab.setViewportSize({ width, height });
+        await tab.waitForFunction(
+          (text) => {
+            const root = document.querySelector("#app");
+            const body = root?.innerText || "";
+            const values = Array.from(root?.querySelectorAll("input, textarea, select") || [])
+              .map((el) => el.value || "")
+              .join(" ");
+            if (!`${body} ${values}`.includes(text)) return false;
+            if (window.innerWidth > 860) return true;
+            const sidebar = document.querySelector("#sidebar");
+            return Boolean(sidebar) && getComputedStyle(sidebar).visibility === "hidden";
+          },
+          expectedText,
+          { timeout: 10000 },
+        );
+        await tab.screenshot({
+          path: path.join(shotDir, `${name}-${width}x${height}.png`),
+          fullPage,
+        });
+      }
+      await tab.setViewportSize({ width: 1440, height: 900 });
+    };
+    const readState = (tab) =>
+      tab.evaluate(async () => {
+        const current = await (await fetch("/api/state", { credentials: "same-origin" })).json();
+        return current.state || current;
+      });
+    // Gravação de "outra pessoa": altera o estado no servidor por fora da tela.
+    const changeOutside = async (tab, changes) => {
+      const status = await tab.evaluate(async (edits) => {
+        const auth = await (await fetch("/api/auth/status", { credentials: "same-origin" })).json();
+        const resp = await fetch("/api/state", { credentials: "same-origin" });
+        const etag = resp.headers.get("etag");
+        const current = await resp.json();
+        const state = current.state || current;
+        for (const { list, name, set, add } of edits) {
+          if (add) {
+            state[list] = [...(state[list] || []), add];
+          } else {
+            Object.assign(state[list].find((item) => (item.name || item.client) === name), set);
+          }
         }
-        await page.setViewportSize({ width: 1440, height: 900 });
-      };
-
-      await page.click("#nav-contatos");
-      await page.waitForSelector("#contact-create", { timeout: 10000 });
-      await page.click("#contact-create");
-      await page.waitForSelector("#contact-name", { timeout: 10000 });
-      await shot("contatos-formulario", "Novo contato");
-      await page.click("#contact-save");
-      await page.waitForFunction(
-        () => (document.querySelector("#app")?.innerText || "").includes("Informe o nome."),
+        const saved = await fetch("/api/state", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "content-type": "application/json",
+            "x-csrf-token": auth.csrfToken,
+            ...(etag ? { "if-match": etag } : {}),
+          },
+          body: JSON.stringify({ state, expectedRevision: current.revision }),
+        });
+        return saved.status;
+      }, changes);
+      assert(status === 200, `gravação paralela retornou HTTP ${status}`);
+    };
+    const saveWith = async (tab, selector, expected = 200) => {
+      if (expected !== 200) expectedHttpConsole.push({ path: "/api/state", status: expected });
+      const [resp] = await Promise.all([
+        waitForResponseMatching(tab, "POST", "/api/state"),
+        tab.click(selector),
+      ]);
+      assert(
+        resp.status() === expected,
+        `POST /api/state por ${selector}: esperado ${expected}, veio ${resp.status()}`,
+      );
+      await tab.waitForFunction(
+        () => !(document.querySelector("#app")?.innerText || "").includes("Salvando…"),
         { timeout: 10000 },
       );
-      await shot("contatos-erro", "Informe o nome.");
+    };
+    const seesText = (tab, text) =>
+      tab.waitForFunction(
+        (value) => (document.querySelector("#app")?.innerText || "").includes(value),
+        text,
+        { timeout: 15000 },
+      );
+    const focusedId = (tab) => tab.evaluate(() => document.activeElement?.id || "");
+    const titleTop = (tab) =>
+      tab.evaluate(
+        () => document.querySelector("#page-title").getBoundingClientRect().top + window.scrollY,
+      );
+
+    await step("cadastros_contato_processo_financeiro", async () => {
+      const openCreate = async (nav, button, field) => {
+        await page.click(nav);
+        await page.click(button);
+        await page.waitForSelector(field, { timeout: 10000 });
+      };
+      const contactOf = async (name) =>
+        (await readState(page)).contacts.find((item) => item.name === name);
+
+      // Contato: erro no campo certo, sem deslocar a página, e gravação.
+      await openCreate("#nav-contatos", "#contact-create", "#contact-name");
+      await shot(page, "contatos-formulario", "Novo contato");
+      const top = await titleTop(page);
+      await page.click("#contact-save");
+      await seesText(page, "Informe o nome.");
+      assert((await focusedId(page)) === "contact-name", "o foco precisa ir ao campo errado");
       await page.fill("#contact-name", "Cliente Teste");
+      await page.fill("#contact-email", "email-invalido");
+      await page.click("#contact-save");
+      await seesText(page, "Confira o e-mail.");
+      const marked = await page.evaluate(() =>
+        Array.from(document.querySelectorAll("[aria-invalid='true']")).map((el) => el.id),
+      );
+      assert(marked.join() === "contact-email", `campo marcado errado: ${marked.join()}`);
+      assert((await focusedId(page)) === "contact-email", "o foco precisa ir ao e-mail");
+      assert((await titleTop(page)) === top, "a mensagem de erro não pode deslocar a página");
+      await shot(page, "contatos-erro-email", "Confira o e-mail.", false);
       await page.fill("#contact-email", "teste@example.test");
       await page.fill("#contact-phone", "51999990000");
-      const [contactCreate] = await Promise.all([
-        waitForResponseMatching(page, "POST", "/api/state"),
-        page.click("#contact-save"),
-      ]);
-      assert(contactCreate.ok(), `POST /api/state (contato) retornou HTTP ${contactCreate.status()}`);
-      await page.waitForFunction(
-        () => (document.querySelector("#app")?.innerHTML || "").includes("Cliente Teste"),
-        { timeout: 10000 },
-      );
-      await page.waitForSelector("#cadastro-edit", { timeout: 10000 });
+      await saveWith(page, "#contact-save");
+      await seesText(page, "Cliente Teste");
       await page.click("#cadastro-edit");
-      await page.waitForSelector("#contact-name", { timeout: 10000 });
       await page.fill("#contact-name", "Cliente Teste Editado");
-      const [contactEdit] = await Promise.all([
-        waitForResponseMatching(page, "POST", "/api/state"),
-        page.click("#contact-save"),
-      ]);
-      assert(contactEdit.ok(), `POST /api/state (editar contato) retornou HTTP ${contactEdit.status()}`);
-      await shot("contatos", "Cliente Teste Editado");
+      await page.fill("#contact-notes", "Primeira linha\nSegunda linha");
+      await saveWith(page, "#contact-save");
+      assert(
+        (await contactOf("Cliente Teste Editado")).notes === "Primeira linha\nSegunda linha",
+        "a quebra de linha das anotações precisa ser mantida",
+      );
+      await shot(page, "contatos", "Cliente Teste Editado");
 
-      await page.click("#nav-processos");
-      await page.waitForSelector("#process-create", { timeout: 10000 });
-      await page.click("#process-create");
-      await page.waitForSelector("#process-client", { timeout: 10000 });
-      await shot("processos-formulario", "Cadastrar processo");
+      // Reenvio após 409: o que a outra pessoa mudou continua, o que eu mudei entra.
+      await page.click("#cadastro-edit");
+      await page.fill("#contact-phone", "51911112222");
+      await changeOutside(page, [
+        { list: "contacts", name: "Cliente Teste Editado", set: { email: "outra@example.test" } },
+      ]);
+      const topBefore = await titleTop(page);
+      await saveWith(page, "#contact-save", 409);
+      await seesText(page, "Outra pessoa salvou antes de você.");
+      assert((await page.inputValue("#contact-phone")) === "51911112222", "texto digitado perdido");
+      assert(
+        (await page.inputValue("#contact-email")) === "outra@example.test",
+        "o formulário precisa mostrar o e-mail salvo pela outra pessoa",
+      );
+      assert((await titleTop(page)) === topBefore, "o conflito não pode deslocar a página");
+      await shot(page, "contatos-conflito", "Outra pessoa salvou antes de você.", false);
+      await saveWith(page, "#contact-save");
+      const resent = await contactOf("Cliente Teste Editado");
+      assert(
+        resent.phone === "51911112222" && resent.email === "outra@example.test",
+        "o reenvio apagou a alteração da outra pessoa",
+      );
+
+      // Mesmo campo mudado pelos dois: mostra os valores e só grava com escolha.
+      await page.click("#cadastro-edit");
+      await page.fill("#contact-phone", "51933334444");
+      await changeOutside(page, [
+        { list: "contacts", name: "Cliente Teste Editado", set: { phone: "51955556666" } },
+      ]);
+      await saveWith(page, "#contact-save", 409);
+      await page.waitForSelector("#conflict-contact-phone-mine", { timeout: 10000 });
+      assert(
+        (await page.locator("[data-conflict]:checked").count()) === 0,
+        "nenhum valor pode vir escolhido",
+      );
+      assert((await focusedId(page)) === "conflict-contact-phone-mine", "o foco precisa ir à escolha");
+      await shot(page, "contatos-escolha", "O que a outra pessoa salvou");
+      await page.click("#contact-save");
+      await seesText(page, "Escolha qual valor fica.");
+      assert((await contactOf("Cliente Teste Editado")).phone === "51955556666", "gravou sem escolha");
+      await page.locator("#contact-phone").press("End");
+      await page.keyboard.type("55");
+      assert(
+        (await page.isChecked("#conflict-contact-phone-mine")) &&
+          (await page.inputValue("#contact-phone")) === "5193333444455",
+        "digitar de novo precisa escolher o próprio valor sem mover o cursor",
+      );
+      await page.click("#conflict-contact-phone-theirs");
+      assert((await page.inputValue("#contact-phone")) === "51955556666", "a escolha não foi aplicada");
+      await saveWith(page, "#contact-save");
+      assert((await contactOf("Cliente Teste Editado")).phone === "51955556666", "escolha não gravada");
+
+      // Processo com área e tipo de ação continua na lista.
+      await openCreate("#nav-processos", "#process-create", "#process-client");
+      await shot(page, "processos-formulario", "Cadastrar processo");
       await page.selectOption("#process-contact", { label: "Cliente Teste Editado" });
-      await page.fill("#process-client", "Cliente Teste Editado");
+      assert(
+        (await page.inputValue("#process-client")) === "Cliente Teste Editado",
+        "escolher o contato precisa preencher o cliente",
+      );
       await page.fill("#process-no-number-reason", "Ainda nao distribuido");
       await page.fill("#process-court", "Vara Sintetica");
-      const [processCreate] = await Promise.all([
-        waitForResponseMatching(page, "POST", "/api/state"),
-        page.click("#process-save"),
-      ]);
-      assert(processCreate.ok(), `POST /api/state (processo) retornou HTTP ${processCreate.status()}`);
-      await page.waitForSelector("#cadastro-edit", { timeout: 10000 });
+      await page.fill("#process-area", "Cível");
+      await page.fill("#process-action-type", "Ação Especial");
+      await saveWith(page, "#process-save");
+      await page.reload({ waitUntil: "networkidle" });
+      await seesText(page, "Vara Sintetica");
+      await seesText(page, "Cível");
+      await seesText(page, "Ação Especial");
       await page.click("#cadastro-edit");
-      await page.waitForSelector("#process-court", { timeout: 10000 });
       await page.fill("#process-court", "Vara Sintetica Editada");
-      const [processEdit] = await Promise.all([
-        waitForResponseMatching(page, "POST", "/api/state"),
-        page.click("#process-save"),
-      ]);
-      assert(processEdit.ok(), `POST /api/state (editar processo) retornou HTTP ${processEdit.status()}`);
-      await shot("processos", "Vara Sintetica Editada");
+      await saveWith(page, "#process-save");
+      await shot(page, "processos", "Ação Especial");
 
-      await page.click("#nav-financeiro");
-      await page.waitForSelector("#finance-create", { timeout: 10000 });
-      await page.click("#finance-create");
-      await page.waitForSelector("#finance-amount", { timeout: 10000 });
-      await shot("financeiro-formulario", "Novo lançamento");
+      // Lançamento do escritório: criar, editar e aviso antes de excluir.
+      await openCreate("#nav-financeiro", "#finance-create", "#finance-amount");
+      await shot(page, "financeiro-formulario", "Novo lançamento");
       await page.setViewportSize({ width: 360, height: 800 });
       await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
       const financeSaveCovered = await page.evaluate(() => {
@@ -1388,115 +1506,95 @@ async function main() {
         return buttonBox.bottom > navBox.top + 1 || buttonBox.top < 0;
       });
       assert(!financeSaveCovered, "a barra inferior não pode cobrir o botão de salvar o lançamento");
-      if (shotDir) {
-        await page.screenshot({
-          path: path.join(shotDir, "financeiro-formulario-botoes-360x800.png"),
-          fullPage: false,
-        });
-      }
       await page.setViewportSize({ width: 1440, height: 900 });
       await page.fill("#finance-amount", "50,00");
       await page.fill("#finance-description", "Custas sinteticas");
       await page.fill("#finance-date", "2026-12-24");
-      const [financeCreate] = await Promise.all([
-        waitForResponseMatching(page, "POST", "/api/state"),
-        page.click("#finance-save"),
-      ]);
-      assert(financeCreate.ok(), `POST /api/state (lancamento) retornou HTTP ${financeCreate.status()}`);
-      await page.waitForFunction(
-        () => (document.querySelector("#app")?.innerHTML || "").includes("Custas sinteticas"),
-        { timeout: 10000 },
-      );
-      await page.click("[data-action='finance-edit']");
+      await saveWith(page, "#finance-save");
+      await page.click("td:has-text('Escritório')");
       await page.waitForSelector("#finance-description", { timeout: 10000 });
       await page.fill("#finance-description", "Custas sinteticas editadas");
-      const [financeEdit] = await Promise.all([
-        waitForResponseMatching(page, "POST", "/api/state"),
-        page.click("#finance-save"),
-      ]);
-      assert(financeEdit.ok(), `POST /api/state (editar lancamento) retornou HTTP ${financeEdit.status()}`);
-      await shot("financeiro", "Custas sinteticas editadas");
-
-      await page.click("#nav-processos");
-      await page.waitForSelector("#cadastro-delete", { timeout: 10000 });
-      await page.click("#cadastro-delete");
-      await page.waitForSelector("#cadastro-delete-confirm", { timeout: 10000 });
-      await shot("processos-excluir", "Confirmar exclusão");
+      await saveWith(page, "#finance-save");
+      await shot(page, "financeiro", "Custas sinteticas editadas");
+      await page.click("[data-action='finance-edit']");
+      await page.click("#finance-delete");
+      await seesText(page, "Custas sinteticas editadas, R$ 50,00, vínculo Escritório.");
+      assert((await focusedId(page)) === "cadastro-delete-confirm", "foco na confirmação");
+      await shot(page, "financeiro-excluir", "será excluído em definitivo");
       await page.click("#cadastro-delete-cancel");
+      assert((await focusedId(page)) === "finance-delete", "o foco precisa voltar ao botão");
+      await page.click("#finance-cancel");
 
-      const conflict = await page.evaluate(async () => {
-        const status = await (await fetch("/api/auth/status", { credentials: "same-origin" })).json();
-        const currentResp = await fetch("/api/state", { credentials: "same-origin" });
-        const current = await currentResp.json();
-        const etag = currentResp.headers.get("etag");
-        const state = current.state || current;
-        state.contacts = state.contacts || [];
-        state.contacts.push({
-          id: "c-conflito-e2e",
-          name: "Contato Conflito E2E",
-          scope: "office",
-        });
-        const saved = await fetch("/api/state", {
-          method: "POST",
-          credentials: "same-origin",
-          headers: {
-            "content-type": "application/json",
-            "x-csrf-token": status.csrfToken,
-            ...(etag ? { "if-match": etag } : {}),
-          },
-          body: JSON.stringify({ state, expectedRevision: current.revision }),
-        });
-        return { status: saved.status, csrf: Boolean(status.csrfToken) };
-      });
-      assert(conflict.status === 200, `gravação paralela do conflito retornou HTTP ${conflict.status}`);
-      await page.click("#nav-contatos");
-      await page.waitForSelector("#contact-create", { timeout: 10000 });
-      await page.click("#contact-create");
-      await page.waitForSelector("#contact-name", { timeout: 10000 });
-      await page.fill("#contact-name", "Digitado no Conflito");
-      expectedHttpConsole.push({ path: "/api/state", status: 409 });
-      const [conflictResp] = await Promise.all([
-        waitForResponseMatching(page, "POST", "/api/state"),
-        page.click("#contact-save"),
-      ]);
-      assert(conflictResp.status() === 409, `conflito esperado 409, veio ${conflictResp.status()}`);
-      await page.waitForSelector("#contact-name", { timeout: 10000 });
-      const typed = await page.inputValue("#contact-name");
-      assert(typed === "Digitado no Conflito", "o texto digitado precisa continuar no formulário");
-      await shot("contatos-conflito", "Digitado no Conflito");
-      await page.click("#contact-cancel");
-
-      await page.click("#nav-financeiro");
-      await page.waitForSelector("#finance-create", { timeout: 10000 });
-      await page.click("#finance-create");
-      await page.waitForSelector("#finance-owner", { timeout: 10000 });
-      const processOption = await page.locator("#finance-owner option").nth(1).getAttribute("value");
-      if (processOption) {
-        await page.selectOption("#finance-owner", processOption);
+      // Processo com despesa, parcela e recebimento: tudo vai para o contato.
+      for (const [kind, description] of [
+        ["despesa", "Custas do processo"],
+        ["parcela", "Parcela do processo"],
+        ["recebimento", "Recebimento do processo"],
+      ]) {
+        await openCreate("#nav-financeiro", "#finance-create", "#finance-owner");
+        await page.selectOption("#finance-kind", kind);
+        const owner = await page.locator("#finance-owner option").nth(1).getAttribute("value");
+        await page.selectOption("#finance-owner", owner);
+        await page.fill("#finance-amount", "12,00");
+        await page.fill("#finance-description", description);
+        await page.fill("#finance-date", "2026-12-24");
+        await saveWith(page, "#finance-save");
       }
-      await page.fill("#finance-amount", "12,00");
-      await page.fill("#finance-description", "Custas do processo");
-      await page.fill("#finance-date", "2026-12-24");
-      const [linkedFinance] = await Promise.all([
-        waitForResponseMatching(page, "POST", "/api/state"),
-        page.click("#finance-save"),
-      ]);
-      assert(linkedFinance.ok(), `lançamento vinculado retornou HTTP ${linkedFinance.status()}`);
       await page.click("#nav-processos");
-      await page.waitForSelector("#cadastro-delete", { timeout: 10000 });
       await page.click("#cadastro-delete");
-      await page.waitForSelector("#cadastro-delete-confirm", { timeout: 10000 });
-      await shot("processos-excluir-vinculo", "lançamento");
-      const [deleted] = await Promise.all([
-        waitForResponseMatching(page, "POST", "/api/state"),
-        page.click("#cadastro-delete-confirm"),
+      await seesText(page, "3 lançamentos vão para o contato Cliente Teste Editado.");
+      await shot(page, "processos-excluir-vinculo", "3 lançamentos vão para o contato");
+      await saveWith(page, "#cadastro-delete-confirm");
+      const kept = await contactOf("Cliente Teste Editado");
+      const keptKinds = ["expenses", "feeInstallments", "receipts"].map(
+        (list) => `${kept[list]?.[0]?.description}: ${kept[list]?.[0]?.status}`,
+      );
+      assert(
+        keptKinds.join("; ") ===
+          "Custas do processo: pendente; Parcela do processo: pendente; Recebimento do processo: recebido",
+        `lançamentos perderam tipo ou situação: ${keptKinds.join("; ")}`,
+      );
+      await page.click("#nav-financeiro");
+      await seesText(page, "Recebimento do processo");
+      await shot(page, "financeiro-depois-de-excluir-processo", "Parcela do processo");
+
+      // Sem contato não há lugar para recebimento: recusa e explica.
+      await changeOutside(page, [
+        {
+          list: "processes",
+          add: {
+            id: "p-sem-contato-e2e",
+            client: "Cliente Sem Cadastro",
+            noNumberReason: "Ainda nao distribuido",
+            receipts: [{ id: "r-e2e", description: "Honorarios", amount: "3", status: "recebido" }],
+          },
+        },
       ]);
-      assert(deleted.ok(), `exclusão com vínculo retornou HTTP ${deleted.status()}`);
-      const afterDelete = await page.evaluate(async () => {
-        const current = await (await fetch("/api/state", { credentials: "same-origin" })).json();
-        return JSON.stringify(current.state || current);
-      });
-      assert(afterDelete.includes("Custas do processo"), "o lançamento vinculado precisa ser preservado");
+      await page.click("#nav-processos");
+      await page.reload({ waitUntil: "networkidle" });
+      await seesText(page, "Cliente Sem Cadastro");
+      await page.click("#cadastro-delete");
+      await seesText(page, "Vincule um contato ao processo");
+      assert(
+        (await page.locator("#cadastro-delete-confirm").count()) === 0,
+        "exclusão recusada não pode oferecer confirmação",
+      );
+      await shot(page, "processos-excluir-recusado", "Vincule um contato ao processo");
+      await page.click("#cadastro-delete-cancel");
+      await page.click("#cadastro-edit");
+      await page.selectOption("#process-contact", { label: "Cliente Teste Editado" });
+      await saveWith(page, "#process-save");
+      await page.click("#cadastro-delete");
+      await seesText(page, "1 lançamento vai para o contato Cliente Teste Editado.");
+      await saveWith(page, "#cadastro-delete-confirm");
+
+      // Contato com lançamentos é arquivado, não excluído.
+      await page.click("#nav-contatos");
+      await page.click(".contact-open:has-text('Cliente Teste Editado')");
+      await page.click("#cadastro-delete");
+      await seesText(page, "Ele será arquivado e os vínculos continuam.");
+      await shot(page, "contatos-arquivar", "Ele será arquivado");
+      await page.click("#cadastro-delete-cancel");
 
       expectedHttpConsole.push({ path: "/api/state", status: 403 });
       const noCsrf = await page.evaluate(async () => {
@@ -1512,25 +1610,13 @@ async function main() {
       assert(noCsrf === 403, `POST sem CSRF deveria ser 403, veio ${noCsrf}`);
 
       await page.reload({ waitUntil: "networkidle" });
-      await page.click("#nav-contatos");
-      await page.waitForFunction(
-        () => (document.querySelector("#app")?.innerHTML || "").includes("Cliente Teste Editado"),
-        { timeout: 15000 },
-      );
+      await seesText(page, "Cliente Teste Editado");
       await page.click("#nav-processos");
-      await page.waitForFunction(
-        () => (document.querySelector("#app")?.innerHTML || "").includes("Nenhum processo encontrado."),
-        { timeout: 15000 },
-      );
+      await seesText(page, "Nenhum processo encontrado.");
       await page.click("#nav-financeiro");
-      await page.waitForFunction(
-        () => {
-          const html = document.querySelector("#app")?.innerHTML || "";
-          return html.includes("Custas sinteticas editadas") && html.includes("Custas do processo");
-        },
-        { timeout: 15000 },
-      );
-      return { created: true, edited: true, reloaded: true };
+      await seesText(page, "Custas sinteticas editadas");
+      await seesText(page, "Custas do processo");
+      return { created: true, edited: true, resentAfterConflict: true, deletedWithFinance: true };
     });
 
     // 7. Logout + Scrub completo de RAM/DOM + Sincronização cross-tab (Classe 7)
@@ -1997,6 +2083,146 @@ async function main() {
         "leitor financeiro não pode receber lançamento privado de outro usuário",
       );
       return { hidden: true };
+    });
+
+    // Escritório gravado pela beta.2, com valores que a regra atual não aceita.
+    await step("estado_antigo_beta2_abre_e_pede_correcao", async () => {
+      assert(args.atriumBin && args.staticDir, "--atrium-bin e --static-dir são obrigatórios.");
+      const dataDir = path.join(tmpDir, "estado-antigo");
+      fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+      const key = crypto.randomBytes(32);
+      sensitiveStrings.push(key.toString("hex"));
+      const oldState = {
+        schemaVersion: 12,
+        contacts: [],
+        processes: [
+          {
+            id: "p-antigo",
+            client: "Cliente Antigo",
+            noNumberReason: "Ainda nao distribuido",
+            scope: "particular",
+            expenses: [{ description: "Sem identificador", amount: 1, status: "pendente" }],
+          },
+        ],
+        officeExpenses: [
+          { id: "e-antiga", description: "Conta antiga", amount: 12.345, status: "pendente", date: "2026-12-01" },
+          { id: "e-boa", description: "Conta em ordem", amount: 1234.56, status: "pago", date: "2026-12-02" },
+        ],
+      };
+      const iv = crypto.randomBytes(12);
+      const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+      const ciphertext = Buffer.concat([cipher.update(JSON.stringify(oldState), "utf8"), cipher.final()]);
+      fs.writeFileSync(
+        path.join(dataDir, "app-state.json"),
+        JSON.stringify({
+          version: 1,
+          schemaVersion: 12,
+          appVersion: "0.1.0-beta.2",
+          algorithm: "aes-256-gcm",
+          revision: crypto.randomBytes(18).toString("base64url"),
+          encrypted: {
+            iv: iv.toString("base64"),
+            tag: cipher.getAuthTag().toString("base64"),
+            ciphertext: ciphertext.toString("base64"),
+          },
+          updatedAt: "2026-12-01T00:00:00.000Z",
+        }),
+        { mode: 0o600 },
+      );
+      const port = await new Promise((resolve, reject) => {
+        const probe = net.createServer();
+        probe.on("error", reject);
+        probe.listen(0, "127.0.0.1", () => {
+          const { port: free } = probe.address();
+          probe.close(() => resolve(free));
+        });
+      });
+      const oldUrl = `http://127.0.0.1:${port}`;
+      const server = spawn(
+        args.atriumBin,
+        ["serve", "--host", "127.0.0.1", "--port", String(port), "--data-dir", dataDir, "--static-dir", args.staticDir],
+        {
+          stdio: "ignore",
+          env: {
+            PATH: process.env.PATH,
+            HOME: tmpDir,
+            ATRIUM_ENV: "local-e2e",
+            ATRIUM_ENCRYPTION_KEY: key.toString("hex"),
+            ATRIUM_SESSION_SECRET: crypto.randomBytes(48).toString("base64url"),
+          },
+        },
+      );
+      const oldContext = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      try {
+        const deadline = Date.now() + 20000;
+        for (;;) {
+          const ready = await fetch(`${oldUrl}/api/auth/status`).then((resp) => resp.ok, () => false);
+          if (ready) break;
+          assert(Date.now() < deadline, "o servidor do estado antigo não respondeu");
+          await new Promise((resolve) => setTimeout(resolve, 150));
+        }
+        const tab = await oldContext.newPage();
+        tab.on("pageerror", (err) =>
+          report.diagnostics.pageErrors.push({
+            step: currentStep,
+            message: sanitizeText(err?.message || String(err), sensitiveStrings),
+          }),
+        );
+        await tab.goto(`${oldUrl}/?screen=financeiro`, { waitUntil: "networkidle" });
+        await tab.fill("#auth-display-name", "Advogada Sintetica");
+        await tab.fill("#auth-username", "admin.antigo");
+        await tab.fill("#auth-email", "admin.antigo@example.test");
+        await tab.fill("#auth-password", adminPassword);
+        await tab.fill("#auth-confirm-password", adminPassword);
+        await tab.click('button[data-action="auth-submit"]');
+        await tab.click("#setup-skip-mfa");
+        await tab.waitForSelector("#logout", { timeout: 15000 });
+        await tab.click("#nav-financeiro");
+        await seesText(tab, "Valor ilegível: 12.345");
+        await seesText(tab, "R$ 1.234,56");
+        await seesText(tab, "1 registro não pôde ser lido");
+        await shot(tab, "financeiro-estado-antigo", "Valor ilegível: 12.345");
+
+        await tab.click("tr:has-text('Conta antiga')");
+        await tab.waitForSelector("#finance-amount", { timeout: 10000 });
+        assert((await tab.inputValue("#finance-amount")) === "", "valor ilegível precisa abrir vazio");
+        await seesText(tab, "Valor gravado: 12.345. Digite o valor correto.");
+        await shot(tab, "financeiro-corrigir-valor", "Valor gravado: 12.345");
+        await tab.fill("#finance-description", "Conta antiga revista");
+        await saveWith(tab, "#finance-save");
+        const readOld = async () =>
+          (await readState(tab)).officeExpenses.find((item) => item.id === "e-antiga");
+        let saved = await readOld();
+        assert(
+          saved.amount === null && saved.legacyAmount === 12.345,
+          "editar outro campo não pode mexer no valor original",
+        );
+        await tab.click("tr:has-text('Conta antiga revista')");
+        await tab.fill("#finance-amount", "12,35");
+        await saveWith(tab, "#finance-save");
+        saved = await readOld();
+        assert(saved.amount === "12.35" && saved.legacyAmount === 12.345, "valor corrigido não gravado");
+        await seesText(tab, "R$ 12,35");
+
+        // Escopo fora do padrão que a pessoa já vê: edita sem tocar no escopo.
+        await tab.click("#nav-processos");
+        await tab.click("#cadastro-edit");
+        await tab.fill("#process-court", "Vara Nova");
+        await saveWith(tab, "#process-save");
+        const process0 = (await readState(tab)).processes[0];
+        assert(
+          process0.court === "Vara Nova" && process0.scope === "particular",
+          "editar não pode mudar o escopo antigo",
+        );
+      } finally {
+        await oldContext.close();
+        const closed = new Promise((resolve) => server.once("exit", resolve));
+        if (server.exitCode === null) {
+          server.kill("SIGTERM");
+          await closed;
+        }
+      }
+      return { opened: true, corrected: true };
     });
 
     await collectCsp(page);

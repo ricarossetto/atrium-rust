@@ -12,7 +12,7 @@ Campos do formulário: nome (obrigatório), papel, origem, CPF/CNPJ, RG, nascime
 
 Validações: nome obrigatório; e-mail e telefone só quando preenchidos; CPF/CNPJ com dígitos verificadores. Documento antigo inalterado na edição não é recusado de novo. O servidor continua sendo a autoridade.
 
-Fluxo: Novo contato abre o formulário. A linha da lista abre o detalhe. Editar reabre o formulário. Excluir só vale sem vínculo (processo, tarefa, publicação, documento ou lançamento). Vínculo só pelo nome do cliente também conta. Com vínculo, o contato é arquivado. Arquivar marca `archivedAt` e tira o contato das listas.
+Fluxo: Novo contato abre o formulário. A linha da lista abre o detalhe. Editar reabre o formulário. Excluir só vale sem vínculo. Conta todo vínculo que o núcleo reconhece (identificador, dono, elo, entrada e nome do cliente) e os lançamentos guardados no contato. Com vínculo, o contato é arquivado, e a confirmação diz quantos registros estão ligados. Arquivar marca `archivedAt` e tira o contato das listas.
 
 Permissão: o cadastro segue o acesso a clientes e o escopo particular. Lançamentos ligados ao contato exigem permissão financeira na escrita. Telefone é formatado só na exibição.
 
@@ -26,7 +26,9 @@ Campos principais: número CNJ, motivo quando não há número, contato vinculad
 
 Validações: cliente obrigatório; parte contrária diferente do cliente; sem número e sem protocolo, o motivo é obrigatório; CNJ com 20 dígitos confere o dígito verificador e recusa duplicata; valores financeiros não negativos e percentual entre 0 e 100.
 
-Fluxo: Cadastrar processo, editar pelo detalhe, excluir com confirmação. A confirmação mostra os vínculos. A exclusão preserva lançamentos financeiros e desfaz vínculos por identificador, dono e número. Tarefas, publicações, documentos e agenda permanecem.
+Fluxo: Cadastrar processo, editar pelo detalhe, excluir com confirmação. A confirmação diz quantos registros ficam sem processo e para onde vão os lançamentos. Aviso, contagem e desvinculação usam a mesma regra do núcleo (`atrium-core::links`), inclusive número só com dígitos. Tarefas, publicações, documentos e agenda permanecem.
+
+Os lançamentos do processo vão para o contato vinculado, com o mesmo tipo e a mesma situação. Sem contato, só despesa pode ir para o escritório. Se houver parcela ou recebimento sem contato, a exclusão é recusada com a explicação; a tela não converte tipo. Lançamento de processo particular continua particular. Honorários e valores gravados no próprio processo saem com ele, e a confirmação avisa. Vínculos em registros que a pessoa não pode ver não entram na contagem.
 
 Permissão: criar e editar processo segue o papel. Campos e lançamentos financeiros exigem `finance.write`. Processo particular (`scope: private`) só aparece para o dono. O processo criado pela tela grava o contato pelo identificador.
 
@@ -42,7 +44,13 @@ Campos: vínculo, tipo, valor, percentual quando couber, descrição, data, situ
 
 Validações: valor não negativo e dentro do teto; percentual entre 0 e 100; data válida no calendário; despesa com descrição; parcela com vencimento; situação compatível com o tipo; escritório sem vínculo só aceita despesa.
 
-Fluxo: Novo lançamento, clique na linha para editar, exclusão com confirmação. A edição parte do registro original e altera só os campos do formulário. Valores entram em centavos inteiros; o estado grava o texto decimal de reais e continua lendo o número antigo. Valor ilegível aparece como tal, nunca como zero.
+Fluxo: Novo lançamento, clique na linha para editar, exclusão com confirmação. A edição parte do registro original e altera só os campos do formulário. Valores entram em centavos inteiros; o estado grava o texto decimal de reais e continua lendo o número antigo. Número gravado tem sempre ponto decimal; vírgula e separador de milhar só valem no texto digitado. Valor ilegível aparece como tal, nunca como zero: o campo abre vazio, mostra o valor gravado e só muda se a pessoa digitar outro.
+
+Valor da beta.2 com mais de dois decimais ou acima do teto não impede o escritório de abrir. O original vai inteiro para `legacyAmount`, sem arredondar, e o lançamento pede correção. Despesa recorrente antiga continua aceita como estava, porque não tem tela.
+
+`financialEntries` continua guardado, validado e protegido, mas não aparece na tela Financeiro, como na referência: a tela reúne despesas do escritório e lançamentos de processos e contatos.
+
+A exclusão mostra descrição, valor e vínculo antes de confirmar.
 
 Permissões: `finance.read` para ver; `finance.write` para criar, editar e excluir. Sem `finance.read`, o servidor omite o financeiro na leitura. Sem `finance.write`, a gravação financeira é recusada. A tela não substitui essa regra. Lançamento particular segue o mesmo critério no topo e no aninhado: o dono vê; outra pessoa com leitura financeira não vê, não altera e não apaga o item oculto ao salvar o processo ou o contato.
 
@@ -52,7 +60,10 @@ No atrium-rust, o núcleo já valida `officeExpenses`, `expenses`, `feeInstallme
 
 - Contatos e Processos passam a criar, editar e excluir (contato com vínculo é arquivado).
 - Financeiro entra na navegação, com lista, formulário e exclusão.
-- A gravação reutiliza `POST /api/state`, CSRF e `If-Match`. Falha de gravação mantém o formulário e o texto. Conflito 409 mostra a versão atual e não sobrescreve.
+- A gravação reutiliza `POST /api/state`, CSRF e `If-Match`. Falha de gravação mantém o formulário e o texto. Conflito 409 mantém o formulário e traz para ele o que a outra pessoa mudou. Ao salvar de novo, só vão os campos que a pessoa alterou. Se as duas mudaram o mesmo campo, a tela mostra os dois valores e só grava depois da escolha.
+- Registro que não pôde ser lido gera aviso na tela, com a quantidade.
+- O escopo é definido na criação. Na edição ele aparece bloqueado e não vai no envio. Registro com escopo malformado ou dono inexistente continua oculto.
+- A mensagem de erro não desloca a página, e só o campo errado é marcado e recebe o foco.
 - Formulários usam os componentes atuais da interface Rust. A lista financeira não replica gráficos, indicadores nem importação: isso ficou de fora de propósito.
 - Consulta de CPF/CNPJ, revisão de duplicatas, preenchimento assistido e recorrências também ficaram de fora.
 
