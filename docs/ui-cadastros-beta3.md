@@ -12,7 +12,7 @@ Campos do formulário: nome (obrigatório), papel, origem, CPF/CNPJ, RG, nascime
 
 Validações: nome obrigatório; e-mail e telefone só quando preenchidos; CPF/CNPJ com dígitos verificadores. Documento antigo inalterado na edição não é recusado de novo. O servidor continua sendo a autoridade.
 
-Fluxo: Novo contato abre o formulário. A linha da lista abre o detalhe. Editar reabre o formulário. Excluir só vale sem vínculo. Conta todo vínculo que o núcleo reconhece (identificador, dono, elo, entrada e nome do cliente) e os lançamentos guardados no contato. Com vínculo, o contato é arquivado, e a confirmação diz quantos registros estão ligados. Arquivar marca `archivedAt` e tira o contato das listas.
+Fluxo: Novo contato abre o formulário. A linha da lista abre o detalhe. Editar reabre o formulário. Excluir só vale sem vínculo. Conta todo vínculo que o núcleo reconhece (identificador, dono, elo, entrada e nome do cliente) e os lançamentos guardados no contato. O nome do cliente só vale em processo antigo sem identificador de contato, e só quando nenhum outro contato visível tem o mesmo nome. Com vínculo, o contato é arquivado, e a confirmação diz quantos registros estão ligados. Arquivar marca `archivedAt` e tira o contato das listas.
 
 Permissão: o cadastro segue o acesso a clientes e o escopo particular. Lançamentos ligados ao contato exigem permissão financeira na escrita. Telefone é formatado só na exibição.
 
@@ -28,7 +28,9 @@ Validações: cliente obrigatório; parte contrária diferente do cliente; sem n
 
 Fluxo: Cadastrar processo, editar pelo detalhe, excluir com confirmação. A confirmação diz quantos registros ficam sem processo e para onde vão os lançamentos. Aviso, contagem e desvinculação usam a mesma regra do núcleo (`atrium-core::links`), inclusive número só com dígitos. Tarefas, publicações, documentos e agenda permanecem.
 
-Os lançamentos do processo vão para o contato vinculado, com o mesmo tipo e a mesma situação. Sem contato, só despesa pode ir para o escritório. Se houver parcela ou recebimento sem contato, a exclusão é recusada com a explicação; a tela não converte tipo. Lançamento de processo particular continua particular. Honorários e valores gravados no próprio processo saem com ele, e a confirmação avisa. Vínculos em registros que a pessoa não pode ver não entram na contagem.
+Os lançamentos do processo vão para o contato vinculado, com o mesmo tipo e a mesma situação. Sem contato, só despesa pode ir para o escritório. Se houver parcela ou recebimento sem contato, a exclusão é recusada com a explicação; a tela não converte tipo. Lançamento de processo particular continua particular. Honorários e valores gravados no próprio processo saem com ele, e a confirmação avisa.
+
+Vínculos em registros que a pessoa não pode ver não entram na contagem, no aviso nem na resposta. O servidor os desfaz ao gravar a exclusão, para que o dono continue vendo e editando o que é dele. Registro comum que só estava oculto por estar ligado a processo ou contato particular passa a ser particular de quem excluiu; o que já é particular de outra pessoa continua dela. O mesmo vale para os arquivos do processo. Quando o processo excluído é do escritório, o registro comum passa a seguir a regra de leitura da própria coleção.
 
 Permissão: criar e editar processo segue o papel. Campos e lançamentos financeiros exigem `finance.write`. Processo particular (`scope: private`) só aparece para o dono. O processo criado pela tela grava o contato pelo identificador.
 

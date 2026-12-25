@@ -2926,6 +2926,7 @@ async fn post_state(State(state): State<AppState>, request: Request) -> Result<R
         })
         .unwrap_or_default();
 
+    let mut removed_private_ids = std::collections::HashSet::new();
     let state_to_save = match current_envelope.and_then(|envelope| envelope.state) {
         Some(persisted_state) => {
             let merge_principal = principal.clone();
@@ -2944,8 +2945,11 @@ async fn post_state(State(state): State<AppState>, request: Request) -> Result<R
             })
             .await
             .map_err(|_| ApiError::internal())?
-            .map_err(map_projection_error)?
-            .state
+            .map_err(map_projection_error)
+            .map(|result| {
+                removed_private_ids.extend(result.removed_private_process_ids);
+                result.state
+            })?
         }
         None => {
             if principal.is_unknown() || principal.is_secretary_restricted() {
@@ -3014,6 +3018,22 @@ async fn post_state(State(state): State<AppState>, request: Request) -> Result<R
         .cloned()
         .collect();
 
+    // Antes de gravar: arquivo de processo particular não pode aparecer para o
+    // escritório nem por um instante. Se a gravação falhar, nada muda para o dono.
+    if !removed_private_ids.is_empty() {
+        if let Ok(key) = state.inner.config.encryption_key() {
+            let data_dir = state.inner.config.data_dir.clone();
+            let workspace_id = session_workspace(&session);
+            let owner = principal.identity().to_string();
+            tokio::task::spawn_blocking(move || {
+                atrium_storage::DocumentsStore::for_workspace(&data_dir, &workspace_id, key)?
+                    .restrict_process_documents(&removed_private_ids, &owner, authorized_at_ms)
+            })
+            .await
+            .map_err(|_| ApiError::internal())?
+            .map_err(|_| ApiError::internal())?;
+        }
+    }
     let saved = save_state_revalidated(
         &state,
         ctx,

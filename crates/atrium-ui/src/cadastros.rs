@@ -938,7 +938,7 @@ pub fn contact_link_count(state: &Value, id: &str) -> usize {
     let Some(contact) = find_record(state, "contacts", id) else {
         return 0;
     };
-    count_links(state, &LinkTarget::contact(contact))
+    count_links(state, &LinkTarget::contact(state, contact))
         + nested_finance(contact).count()
         + process_link_count(contact)
 }

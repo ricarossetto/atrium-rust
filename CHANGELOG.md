@@ -14,6 +14,10 @@ Mudanças relevantes para quem usa ou compila o ATRIUM Senda em Rust. As versõe
 - Excluir processo leva os lançamentos para o contato vinculado, com o tipo e a situação preservados. Sem contato, processo com parcela ou recebimento não é excluído.
 - Valor antigo com mais de dois decimais ou acima do limite não impede a abertura. O original fica guardado e o lançamento pede correção.
 
+### Corrigido
+- Excluir processo ou contato não some mais com o registro particular de outra pessoa ligado a ele, nem mostra ao escritório o que estava oculto por causa de um processo ou contato particular.
+- Contato com o mesmo nome de outro não conta nem altera os processos do outro.
+
 ## [0.1.0-beta.2]
 
 ### Adicionado

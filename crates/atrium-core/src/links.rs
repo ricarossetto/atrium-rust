@@ -12,7 +12,8 @@ use std::collections::BTreeSet;
 pub const RELATED_PROCESS_FIELDS: [&str; 2] = ["relatedProcessNumbers", "linkedProcessIds"];
 
 /// Coleções de histórico: registram o que aconteceu e não são desvinculadas.
-const HISTORY_COLLECTIONS: [&str; 2] = ["audit", "migrationHistory"];
+pub(crate) const HISTORY_COLLECTIONS: [&str; 3] =
+    ["audit", "migrationHistory", "contactMergeHistory"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkKind {
@@ -120,6 +121,15 @@ fn number_keys(record: &Value) -> BTreeSet<String> {
         .collect()
 }
 
+fn names_contact_by_id(record: &Value) -> bool {
+    [Some(record), record.get("entrada")]
+        .into_iter()
+        .flatten()
+        .any(|obj| {
+            !object_links(obj, LinkKind::Contact).is_empty() || text(obj, "clientId").is_some()
+        })
+}
+
 fn records<'a>(state: &'a Value, name: &str) -> &'a [Value] {
     state
         .get(name)
@@ -150,15 +160,28 @@ impl LinkTarget {
         }
     }
 
-    pub fn contact(contact: &Value) -> Self {
+    /// Nome repetido em outro contato não identifica este: só o id vale.
+    pub fn contact(state: &Value, contact: &Value) -> Self {
+        let id = text(contact, "id").map(key);
+        let name = text(contact, "name")
+            .map(str::to_lowercase)
+            .unwrap_or_default();
+        let shared = records(state, "contacts").iter().any(|other| {
+            text(other, "id").map(key) != id
+                && text(other, "name").is_some_and(|value| value.to_lowercase() == name)
+        });
         Self {
             kind: LinkKind::Contact,
-            ids: text(contact, "id").map(key).into_iter().collect(),
+            ids: id.into_iter().collect(),
             numbers: BTreeSet::new(),
-            name: text(contact, "name")
-                .map(str::to_lowercase)
-                .unwrap_or_default(),
+            name: if shared { String::new() } else { name },
         }
+    }
+
+    /// Ignora o nome: ele é texto do processo e não some com o contato.
+    pub(crate) fn without_name(mut self) -> Self {
+        self.name.clear();
+        self
     }
 
     fn own_collection(&self) -> &'static str {
@@ -200,6 +223,7 @@ impl LinkTarget {
                 }
                 if collection == "processes"
                     && !self.name.is_empty()
+                    && !names_contact_by_id(obj)
                     && text(obj, "client").is_some_and(|name| name.to_lowercase() == self.name)
                 {
                     out.push(LinkSlot::Field("client"));

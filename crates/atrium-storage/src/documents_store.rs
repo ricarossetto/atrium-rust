@@ -962,7 +962,40 @@ impl DocumentsStore {
         removed_process_ids: &std::collections::HashSet<String>,
         now_ms: i64,
     ) -> Result<usize> {
-        if removed_process_ids.is_empty() {
+        self.update_process_documents(removed_process_ids, now_ms, |doc| {
+            doc.process_id = None;
+            true
+        })
+    }
+
+    /// Torna particulares de `owner_user_id` os documentos comuns ligados a
+    /// `process_ids`. Usado antes de excluir processo particular, para que o
+    /// desvínculo não os mostre ao escritório. Retorna quantos mudaram.
+    pub fn restrict_process_documents(
+        &self,
+        process_ids: &std::collections::HashSet<String>,
+        owner_user_id: &str,
+        now_ms: i64,
+    ) -> Result<usize> {
+        self.update_process_documents(process_ids, now_ms, |doc| {
+            if doc.visibility_scope == VisibilityScope::Private {
+                return false;
+            }
+            doc.visibility_scope = VisibilityScope::Private;
+            doc.owner_user_id = Some(owner_user_id.to_string());
+            true
+        })
+    }
+
+    /// Altera os metadados dos documentos ligados a `process_ids`. `change`
+    /// devolve se mudou algo.
+    fn update_process_documents(
+        &self,
+        process_ids: &std::collections::HashSet<String>,
+        now_ms: i64,
+        change: impl Fn(&mut DocumentMetadata) -> bool,
+    ) -> Result<usize> {
+        if process_ids.is_empty() {
             return Ok(0);
         }
         with_shared_path_lock(&self.index_file_path(), || {
@@ -970,25 +1003,24 @@ impl DocumentsStore {
                 return Ok(0);
             }
             let mut index = self.load_index_locked()?;
-            let mut unlinked = 0usize;
+            let mut changed = 0usize;
             for doc in &mut index.documents {
-                if doc
+                let linked = doc
                     .process_id
                     .as_deref()
-                    .is_some_and(|pid| removed_process_ids.contains(pid))
-                {
-                    doc.process_id = None;
+                    .is_some_and(|pid| process_ids.contains(pid));
+                if linked && change(doc) {
                     doc.updated_at_ms = Some(now_ms);
-                    unlinked += 1;
+                    changed += 1;
                 }
             }
-            if unlinked > 0 {
+            if changed > 0 {
                 let now_iso = format_iso8601_ms(now_ms);
                 let index_encoded = self.seal_index(&index, &now_iso)?;
                 self.paths.ensure_documents_dir()?;
                 atomic_write_bytes(&self.index_file_path(), &index_encoded)?;
             }
-            Ok(unlinked)
+            Ok(changed)
         })
     }
 

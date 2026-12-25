@@ -431,3 +431,19 @@ fn lancamento_tipado_le_o_texto_gravado_pelo_cadastro() {
         assert_eq!(entry.amount, expected);
     }
 }
+
+#[test]
+fn busca_nao_mostra_zero_para_valor_antigo_ilegivel() {
+    let state = AppState::from_value(&json!({
+        "schemaVersion": 12,
+        "officeExpenses": [{
+            "id": "e-1", "description": "Conta antiga", "status": "pendente",
+            "amount": null, "legacyAmount": 12.345
+        }]
+    }))
+    .expect("estado");
+    let hits = search_state(&state, "ilegível", &SearchOptions::default());
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].snippet.contains("Valor ilegível"), "{hits:?}");
+    assert!(search_state(&state, "0.00", &SearchOptions::default()).is_empty());
+}

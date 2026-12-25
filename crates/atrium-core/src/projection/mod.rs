@@ -395,6 +395,10 @@ pub struct WriteMergeResult {
     pub modified_collections: Vec<String>,
     /// Quantidade de chaves de segredos residuais descartadas na gravação.
     pub stripped_secret_keys: usize,
+    /// Processos excluídos que só quem excluiu via: o que estava ligado a eles
+    /// fora do estado também não pode passar a aparecer. Nunca sai em resposta.
+    #[serde(skip)]
+    pub removed_private_process_ids: BTreeSet<String>,
 }
 
 /// Erros tipados da projeção de leitura e da guarda de escrita.

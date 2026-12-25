@@ -1996,9 +1996,14 @@ pub fn build_search_entries(state: &AppState, options: &SearchOptions<'_>) -> Ve
                 ],
                 " · ",
             );
+            let amount = if entry.amount == 0.0 && entry.extra.contains_key("legacyAmount") {
+                "Valor ilegível".to_string()
+            } else {
+                format!("{:.2}", entry.amount)
+            };
             let raw_fields = vec![
                 RawField::new("description", "Descrição", redact(&entry.description), 8),
-                RawField::new("amount", "Valor", format!("{:.2}", entry.amount), 3),
+                RawField::new("amount", "Valor", amount, 3),
                 RawField::new("status", "Status", entry.status.clone(), 5),
                 RawField::new("tags", "Etiquetas", entry.tags.join(", "), 4),
                 RawField::new("notes", "Observações", redact(&entry.notes), 2),

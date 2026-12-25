@@ -7,7 +7,7 @@ use super::access::{
     record_lookup_keys, record_primary_id, record_private_info, stable_json_string, str_field,
     strip_credential_secrets, trimmed_field, AccessContext, HideReason,
 };
-use super::principal::PrincipalContext;
+use super::principal::{PrincipalContext, PrincipalRole};
 use super::{
     ProjectionError, ProjectionStats, WriteMergePolicy, WriteMergeResult, INSIGHT_BLOCK_KEYS,
     NESTED_FINANCE_COLLECTIONS, NESTED_PROCESS_COLLECTIONS, NON_ADMIN_READABLE_SETTINGS_KEYS,
@@ -16,7 +16,7 @@ use super::{
 };
 use crate::calculations::MAX_CALCULATIONS;
 use crate::cnj::clean_cnj;
-use crate::links::RELATED_PROCESS_FIELDS;
+use crate::links::{LinkTarget, HISTORY_COLLECTIONS, RELATED_PROCESS_FIELDS};
 use crate::state::{
     find_dangerous_key, sanitize_state, validate_state, CURRENT_SCHEMA_VERSION,
     MAX_SANITIZE_ARRAY_ITEMS,
@@ -1830,6 +1830,173 @@ fn check_version_metadata(
     Ok(())
 }
 
+/// Registros persistidos que não estão mais no estado mesclado.
+fn removed_records<'a>(
+    persisted: &'a Map<String, Value>,
+    merged: &Map<String, Value>,
+    collection: &str,
+) -> Vec<&'a Value> {
+    let keys = |item: &Value| -> Vec<String> {
+        record_lookup_keys(item, collection == "processes")
+            .iter()
+            .map(|key| normalize_collision_key(key))
+            .collect()
+    };
+    let kept: BTreeSet<String> = merged
+        .get(collection)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .flat_map(&keys)
+        .collect();
+    persisted
+        .get(collection)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|item| {
+            let own = keys(item);
+            !own.is_empty() && !own.iter().any(|key| kept.contains(key))
+        })
+        .collect()
+}
+
+/// Itens da coleção e, em processo e contato, os guardados dentro deles.
+/// O segundo valor é o nome da lista interna, vazio no próprio registro.
+fn each_linkable(state: &mut Map<String, Value>, visit: &mut dyn FnMut(&str, &str, &mut Value)) {
+    for (name, value) in state.iter_mut() {
+        if HISTORY_COLLECTIONS.contains(&name.as_str()) {
+            continue;
+        }
+        for item in value.as_array_mut().into_iter().flatten() {
+            visit(name, "", item);
+            if !matches!(name.as_str(), "processes" | "contacts" | "leads") {
+                continue;
+            }
+            for nested in NESTED_PROCESS_COLLECTIONS
+                .iter()
+                .chain(&NESTED_FINANCE_COLLECTIONS)
+            {
+                let items = item.get_mut(*nested).and_then(Value::as_array_mut);
+                for child in items.into_iter().flatten() {
+                    visit(name, nested, child);
+                }
+            }
+        }
+    }
+}
+
+fn eval_linkable(
+    ctx: &AccessContext<'_>,
+    collection: &str,
+    nested: &str,
+    item: &Value,
+) -> HideReason {
+    if nested.is_empty() {
+        ctx.eval_collection_item(collection, item)
+    } else if NESTED_FINANCE_COLLECTIONS.contains(&nested) {
+        ctx.eval_financial_entry_access(item)
+    } else {
+        ctx.eval_nested_subitem(nested, item)
+    }
+}
+
+/// Exclusão autorizada de processo ou contato: desfaz os vínculos em todos os
+/// registros, inclusive nos que quem exclui não vê, para que o dono continue
+/// vendo e editando o que é dele.
+///
+/// O registro comum que só estava oculto por causa do pai passa a ser
+/// particular de quem excluiu; registro já particular não troca de dono.
+/// Nada disto entra em contagem, aviso ou resposta. Devolve os processos
+/// excluídos que o escritório não via.
+fn settle_removed_parents(
+    persisted: &Map<String, Value>,
+    merged: &mut Map<String, Value>,
+    principal: &PrincipalContext,
+) -> BTreeSet<String> {
+    let processes = removed_records(persisted, merged, "processes");
+    let contacts = removed_records(persisted, merged, "contacts");
+    if processes.is_empty() && contacts.is_empty() {
+        return BTreeSet::new();
+    }
+
+    // Colega com leitura ampla: mede o que o escritório via antes e veria depois.
+    let mut colleague = PrincipalContext::from_role("\u{0}", "", PrincipalRole::OfficeManager);
+    colleague.workspace_id = principal.workspace_id.clone();
+    colleague.now_ms = principal.now_ms;
+    let before = AccessContext::build(persisted, &colleague);
+
+    let state = Value::Object(std::mem::take(merged));
+    let targets: Vec<LinkTarget> = processes
+        .iter()
+        .map(|process| LinkTarget::process(&state, process))
+        .chain(
+            contacts
+                .iter()
+                .map(|contact| LinkTarget::contact(&state, contact).without_name()),
+        )
+        .collect();
+    if let Value::Object(map) = state {
+        *merged = map;
+    }
+
+    let mut previous: BTreeMap<(String, String, String), &Value> = BTreeMap::new();
+    for (name, value) in persisted {
+        for item in value.as_array().into_iter().flatten() {
+            if let Some(id) = record_primary_id(item) {
+                previous.insert((name.clone(), String::new(), id), item);
+            }
+            for nested in NESTED_PROCESS_COLLECTIONS
+                .iter()
+                .chain(&NESTED_FINANCE_COLLECTIONS)
+            {
+                let children = item.get(*nested).and_then(Value::as_array);
+                for child in children.into_iter().flatten() {
+                    if let Some(id) = record_primary_id(child) {
+                        previous.insert((name.clone(), (*nested).to_string(), id), child);
+                    }
+                }
+            }
+        }
+    }
+    let mut hidden_before = Vec::new();
+    each_linkable(merged, &mut |name, nested, item| {
+        let old = record_primary_id(item)
+            .and_then(|id| previous.get(&(name.to_string(), nested.to_string(), id)))
+            .copied()
+            .unwrap_or(item);
+        hidden_before.push(eval_linkable(&before, name, nested, old) != HideReason::Visible);
+        for target in &targets {
+            target.unlink(if nested.is_empty() { name } else { "" }, item);
+        }
+    });
+
+    let snapshot = merged.clone();
+    let after = AccessContext::build(&snapshot, &colleague);
+    let mut index = 0;
+    each_linkable(merged, &mut |name, nested, item| {
+        let was_hidden = hidden_before[index];
+        index += 1;
+        if !was_hidden || eval_linkable(&after, name, nested, item) != HideReason::Visible {
+            return;
+        }
+        if let Some(map) = item.as_object_mut() {
+            map.insert("scope".into(), Value::String("private".into()));
+            map.insert(
+                "privateOwnerUserId".into(),
+                Value::String(principal.identity().to_string()),
+            );
+            map.remove("ownerUserId");
+        }
+    });
+
+    processes
+        .into_iter()
+        .filter(|process| before.eval_process(process) != HideReason::Visible)
+        .flat_map(|process| record_lookup_keys(process, true))
+        .collect()
+}
+
 /// Mescla de forma segura um estado enviado por um principal com visão projetada
 /// sobre o estado persistido no servidor (simulando `POST /api/state`).
 pub fn merge_projected_write(
@@ -2299,6 +2466,8 @@ pub fn merge_projected_write(
         out.insert(k.clone(), iv.clone());
     }
 
+    let removed_private_process_ids = settle_removed_parents(persisted_obj, &mut out, principal);
+    let calculations_before = out.get("calculations").cloned();
     let merged = sanitize_state(&Value::Object(out));
 
     // Invariante pós-sanitização (B-1 e B-R2-2): nenhum cálculo oculto pode ser
@@ -2329,8 +2498,8 @@ pub fn merge_projected_write(
             "linkedIntimationId",
             "intimationKey",
         ];
-        let before_by_key: BTreeMap<String, &Value> = persisted_obj
-            .get("calculations")
+        let before_by_key: BTreeMap<String, &Value> = calculations_before
+            .as_ref()
             .and_then(Value::as_array)
             .map(|arr| {
                 let mut map = BTreeMap::new();
@@ -2420,5 +2589,6 @@ pub fn merge_projected_write(
         restored,
         modified_collections: modified,
         stripped_secret_keys: stripped_secrets,
+        removed_private_process_ids,
     })
 }

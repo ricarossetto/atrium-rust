@@ -220,6 +220,24 @@ fn classes8_e_10_documents_bidi_unlink_e_gc_de_blobs_orfaos() {
     let meta2 = store.get_metadata("doc-p2").expect("get 2").expect("some");
     assert_eq!(meta2.process_id.as_deref(), Some("proc-2"));
 
+    // Documento comum de processo particular fica do dono; o já particular não troca.
+    let owned = HashSet::from(["proc-2".to_string()]);
+    assert_eq!(
+        store
+            .restrict_process_documents(&owned, "u-dono", 6_000)
+            .expect("restringe"),
+        1
+    );
+    assert_eq!(
+        store
+            .restrict_process_documents(&owned, "u-outro", 7_000)
+            .expect("restringe de novo"),
+        0
+    );
+    let meta2 = store.get_metadata("doc-p2").expect("get 2").expect("some");
+    assert_eq!(meta2.visibility_scope, VisibilityScope::Private);
+    assert_eq!(meta2.owner_user_id.as_deref(), Some("u-dono"));
+
     // Classe 10: GC remove blob órfão regular, preserva referenciado e ignora symlink.
     let docs_dir = WorkspacePaths::default_workspace(dir.path())
         .expect("paths")

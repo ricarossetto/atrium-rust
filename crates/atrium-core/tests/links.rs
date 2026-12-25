@@ -69,6 +69,39 @@ fn numero_repetido_em_outro_processo_nao_e_desvinculado() {
 #[test]
 fn contato_ligado_por_qualquer_forma_e_contado() {
     let state = state();
-    let target = LinkTarget::contact(&state["contacts"][0]);
+    let target = LinkTarget::contact(&state, &state["contacts"][0]);
     assert_eq!(count_links(&state, &target), 5);
+}
+
+#[test]
+fn homonimo_nao_conta_nem_perde_o_nome_do_cliente() {
+    let contacts = json!([
+        { "id": "c-1", "name": "Joana Teste" },
+        { "id": "c-2", "name": " joana teste " },
+        { "id": "c-3", "name": "Nome Único" }
+    ]);
+    let mut state = json!({
+        "contacts": contacts,
+        "processes": [
+            { "id": "p-id", "contactId": "c-2", "client": "Joana Teste" },
+            { "id": "p-nome", "client": "Joana Teste" },
+            { "id": "p-unico", "client": "nome único" },
+            { "id": "p-entrada", "client": "Nome Único", "entrada": { "contactId": "c-2" } },
+            { "id": "p-antigo", "client": "Nome Único", "clientId": "c-2" }
+        ]
+    });
+    let before = state.clone();
+    let first = LinkTarget::contact(&state, &state["contacts"][0]);
+    assert_eq!(count_links(&state, &first), 0);
+    assert_eq!(unlink_all(&mut state, &first), 0);
+    assert_eq!(state, before);
+    assert_eq!(
+        count_links(&state, &LinkTarget::contact(&state, &state["contacts"][1])),
+        3
+    );
+    assert_eq!(
+        count_links(&state, &LinkTarget::contact(&state, &state["contacts"][2])),
+        1,
+        "processo antigo só com nome ainda conta quando o nome é de um contato só"
+    );
 }
