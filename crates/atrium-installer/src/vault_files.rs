@@ -12,8 +12,8 @@ use serde_json::Value;
 use crate::archive::sha256_hex;
 use crate::error::{InstallerError, Result};
 use crate::fs_safe::write_file_atomic;
-use crate::guard::same_dir;
-use crate::install::{load_install_state, InstallState, INITIAL_ENV_FILE};
+use crate::guard::{is_current_link, same_dir};
+use crate::install::{load_install_state, InstallState, CURRENT_VERSION_FILE, INITIAL_ENV_FILE};
 use crate::os_integration::{managed_marker, MANAGED_MARKER_PREFIX};
 use crate::platform::TargetPlatform;
 use crate::recovery::{step, temp_target};
@@ -313,7 +313,7 @@ fn still_uses(platform: TargetPlatform, install_dir: &Path, data_dir: &Path) -> 
     }
     match load_install_state(install_dir) {
         Ok(state) => !state.data_dir.is_absolute() || same_dir(platform, &state.data_dir, data_dir),
-        Err(InstallerError::NotInstalled(_)) => false,
+        Err(InstallerError::NotInstalled(_)) => has_app_signs(install_dir),
         // Um arquivo no lugar da pasta.
         Err(InstallerError::Io { source, .. })
             if source.kind() == std::io::ErrorKind::NotADirectory =>
@@ -324,18 +324,31 @@ fn still_uses(platform: TargetPlatform, install_dir: &Path, data_dir: &Path) -> 
     }
 }
 
+/// Sem o `install-state.json`, ainda há aplicativo na pasta? Arquivos da pessoa não contam.
+fn has_app_signs(install_dir: &Path) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let is_version = |text: &str| semver::Version::parse(text).is_ok();
+    let has_release = match fs::read_dir(install_dir.join("releases")) {
+        Ok(entries) => entries.into_iter().any(|entry| {
+            entry.map_or(true, |entry| {
+                entry.file_name().to_str().is_some_and(is_version) && entry.path().is_dir()
+            })
+        }),
+        Err(error) => !matches!(error.kind(), NotFound | NotADirectory),
+    };
+    let names_version = match fs::read(install_dir.join(CURRENT_VERSION_FILE)) {
+        Ok(bytes) => std::str::from_utf8(&bytes).is_ok_and(|text| is_version(text.trim())),
+        Err(error) => error.kind() == std::io::ErrorKind::PermissionDenied,
+    };
+    has_release || names_version || is_current_link(install_dir)
+}
+
 /// Por que esta instalação não pode apagar o cofre, ou `None` se pode.
 pub(crate) fn purge_refusal(state: &InstallState) -> Option<String> {
     let (platform, install_dir, data_dir) = (state.platform, &state.install_dir, &state.data_dir);
     let Some(users) = read_marker(data_dir) else {
         return Some(format!("o arquivo {DATA_MARKER_FILE} dela está ilegível"));
     };
-    if let Some(other) = other_user(platform, install_dir, data_dir) {
-        return Some(format!(
-            "ela também é usada pela instalação em '{}'",
-            other.display()
-        ));
-    }
     if origin(platform, install_dir, data_dir, Some(state)) != VaultOrigin::Own {
         return Some("não há registro de que o cofre foi criado por esta instalação".to_string());
     }

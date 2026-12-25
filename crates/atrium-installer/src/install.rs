@@ -1236,6 +1236,24 @@ pub fn uninstall(install_dir: &Path, purge_data: bool) -> Result<UninstallReport
                     .to_string(),
             ));
         }
+        // Para antes de mudar algo: sem esta instalação, o cofre não poderia mais ser
+        // apagado pelo instalador depois que a outra saísse.
+        let other = state
+            .data_dir
+            .exists()
+            .then(|| vault_files::other_user(state.platform, install_dir, &state.data_dir))
+            .flatten();
+        if let Some(other) = other {
+            return Err(InstallerError::InvalidState(format!(
+                "a pasta de dados '{}' também é usada pela instalação em '{}'. Desinstale primeiro \
+                 a outra, sem --purge-data, e repita este comando. Se ela não abre mais ou não \
+                 consta como instalada, reinstale-a na mesma pasta, com o mesmo --data-dir, e \
+                 desinstale-a; ou, se não houver dados seus lá, apague a pasta dela. Para manter os \
+                 dados, desinstale sem --purge-data. Nada foi removido",
+                state.data_dir.display(),
+                other.display()
+            )));
+        }
     }
     let refused = purge_data
         .then(|| vault_files::purge_refusal(&state))

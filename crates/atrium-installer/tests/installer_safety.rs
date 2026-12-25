@@ -1449,6 +1449,26 @@ fn assert_refused(paths: &PlatformPaths, label: &str) {
     assert!(!paths.install_dir.exists(), "{label}");
 }
 
+/// Recusa por outra instalação: para antes de mudar qualquer coisa, para A poder repetir.
+fn assert_blocked(paths: &PlatformPaths, other: &PlatformPaths, label: &str) {
+    let trees = || {
+        let dirs = [&paths.install_dir, &paths.data_dir, &other.install_dir];
+        dirs.map(|dir| tree(dir))
+    };
+    let (before, cofre) = (trees(), vault(paths));
+    let result = uninstall(&paths.install_dir, true);
+    assert_eq!(cofre, vault(paths), "{label}: o cofre mudou");
+    assert_eq!(before, trees(), "{label}: algo mudou");
+    let text = result.expect_err(label).to_string();
+    for part in ["reinstale-a", "apague a pasta dela", "Nada foi removido"] {
+        assert!(text.contains(part), "{label}: {text}");
+    }
+    assert!(
+        text.contains(other.install_dir.to_str().unwrap()),
+        "{label}: {text}"
+    );
+}
+
 fn assert_purged(paths: &PlatformPaths, label: &str) {
     let report = uninstall(&paths.install_dir, true).unwrap();
     assert!(report.data_purged, "{label}: {:?}", report.warnings);
@@ -1463,7 +1483,8 @@ fn purge_da_dona_e_recusado_enquanto_outra_usa_o_cofre() {
         let first = plant(era, tmp.path());
         let second = joined(tmp.path());
         install(&config(tmp.path(), current(), &second)).unwrap();
-        assert_refused(&first, &label);
+        assert_blocked(&first, &second, &label);
+        uninstall(&first.install_dir, false).unwrap();
         // A que sobrou nunca foi a dona.
         assert_refused(&second, &label);
     }
@@ -1480,8 +1501,74 @@ fn purge_de_quem_chegou_depois_e_recusado_e_o_da_dona_volta_a_valer() {
         let text = report.warnings.join("\n");
         assert!(text.contains("--purge-data"), "{label} sem aviso: {text}");
         assert_eq!(text.contains("também é usado"), era != Era::Beta1, "{text}");
-        assert_refused(&second, &label);
+        if era == Era::Beta1 {
+            // A beta.1 não deixa rastro, mas a origem é desconhecida.
+            assert_refused(&second, &label);
+        } else {
+            assert_blocked(&second, &first, &label);
+            uninstall(&second.install_dir, false).unwrap();
+        }
         assert_purged(&first, &label);
+    }
+}
+
+/// `b` perdeu só o `install-state.json`: o aplicativo dela ainda abre com o cofre.
+#[test]
+fn outra_instalacao_sem_estado_bloqueia_e_a_recusa_tem_saida() {
+    for exit in ["reinstalar", "apagar a pasta"] {
+        for left in ["tudo", "releases", "current", "current-version.txt"] {
+            let label = format!("{exit}, sobrou {left}");
+            if left == "current" && cfg!(windows) {
+                continue;
+            }
+            let tmp = TempDir::new().unwrap();
+            let first = plant(Era::Now, tmp.path());
+            let second = joined(tmp.path());
+            let cfg = config(tmp.path(), current(), &second);
+            install(&cfg).unwrap();
+            let app = &second.install_dir;
+            fs::remove_file(app.join("install-state.json")).unwrap();
+            for name in ["releases", "current", "current-version.txt"] {
+                if left != "tudo" && left != name {
+                    let _ = fs::remove_file(app.join(name));
+                    let _ = fs::remove_dir_all(app.join(name));
+                }
+            }
+            assert_blocked(&first, &second, &label);
+            if exit == "apagar a pasta" {
+                fs::remove_dir_all(app).unwrap();
+            } else if left == "current-version.txt" {
+                // Sem a versão que ele cita, o arquivo não é aceito: resta apagar a pasta.
+                assert!(install(&cfg).is_err(), "{label}");
+                continue;
+            } else {
+                install(&cfg).unwrap();
+                assert_blocked(&first, &second, &label);
+                uninstall(app, false).unwrap();
+            }
+            assert_purged(&first, &label);
+        }
+    }
+}
+
+/// O que sobra na pasta de `b` depois de removida pode ser só da pessoa.
+#[test]
+fn pasta_da_outra_so_com_arquivos_da_pessoa_nao_bloqueia() {
+    let tmp = TempDir::new().unwrap();
+    let first = plant(Era::Now, tmp.path());
+    let second = joined(tmp.path());
+    install(&config(tmp.path(), current(), &second)).unwrap();
+    fs::remove_dir_all(&second.install_dir).unwrap();
+    let theirs = [
+        ("notas.txt", "x"),
+        ("releases/fotos/ferias.jpg", "x"),
+        ("current-version.txt", "minhas notas"),
+        ("current/rascunho.txt", "x"),
+    ];
+    write_all(&second.install_dir, &theirs);
+    assert_purged(&first, "arquivos da pessoa");
+    for (name, _) in theirs {
+        assert!(second.install_dir.join(name).exists(), "{name}");
     }
 }
 
@@ -1522,7 +1609,9 @@ fn outra_instalacao_apagada_a_mao_nao_bloqueia_e_ilegivel_bloqueia() {
     let second = joined(tmp.path());
     install(&config(tmp.path(), current(), &second)).unwrap();
     fs::write(second.install_dir.join("install-state.json"), "{").unwrap();
-    assert_refused(&first, "ilegível");
+    assert_blocked(&first, &second, "ilegível");
+    fs::remove_dir_all(&second.install_dir).unwrap();
+    assert_purged(&first, "ilegível e depois apagada");
 }
 
 #[test]
@@ -1634,13 +1723,20 @@ fn queda_no_registro_nao_apaga_nem_prende_o_cofre() {
                 if retry && (op == Op::Join || exists) {
                     op.run(tmp.path(), current()).unwrap();
                 }
-                let exists = atrium_installer::has_installation(&second.install_dir);
+                // Registrada e com uma versão na pasta, `b` já conta, mesmo sem estado.
+                let marker = fs::read_to_string(first.data_dir.join(DATA_MARKER)).unwrap();
+                let exists = marker.contains(text(&second.install_dir))
+                    && (atrium_installer::has_installation(&second.install_dir)
+                        || second.install_dir.join("releases").join(BETA3).exists());
                 if op == Op::Join && retry {
                     assert_eq!(before, vault(&first), "{label}: sobra");
-                    assert_refused(&second, &label);
+                    assert_blocked(&second, &first, &label);
+                    uninstall(&second.install_dir, false).unwrap();
                     assert_purged(&first, &label);
                 } else if exists {
-                    assert_refused(&first, &label);
+                    assert_blocked(&first, &second, &label);
+                    fs::remove_dir_all(&second.install_dir).unwrap();
+                    assert_purged(&first, &label);
                 } else {
                     assert_purged(&first, &label);
                 }
