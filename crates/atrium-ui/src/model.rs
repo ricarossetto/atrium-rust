@@ -518,7 +518,7 @@ impl Contact {
         if self.secrecy {
             String::new()
         } else {
-            self.phone.clone()
+            format_phone_display(&self.phone)
         }
     }
 
@@ -689,6 +689,16 @@ pub fn calculate(input: CalcInput) -> Result<CalcResult, CalcError> {
         ],
         total_cents: total,
     })
+}
+
+/// Formata telefone só para exibição. O valor gravado permanece o texto digitado.
+pub fn format_phone_display(raw: &str) -> String {
+    let digits: String = raw.chars().filter(|ch| ch.is_ascii_digit()).collect();
+    match digits.len() {
+        11 => format!("({}) {}-{}", &digits[0..2], &digits[2..7], &digits[7..11]),
+        10 => format!("({}) {}-{}", &digits[0..2], &digits[2..6], &digits[6..10]),
+        _ => raw.trim().to_string(),
+    }
 }
 
 /// Formata centavos em real brasileiro: `R$ 1.234,56`.

@@ -8,8 +8,9 @@ use super::access::{
 use super::principal::PrincipalContext;
 use super::{
     ProjectionError, ProjectionResult, ProjectionStats, INSIGHT_BLOCK_KEYS,
-    NESTED_PROCESS_COLLECTIONS, NON_ADMIN_READABLE_SETTINGS_KEYS, NON_ADMIN_WRITABLE_SETTINGS_KEYS,
-    PUBLIC_SOURCE_KEYS, TOP_LEVEL_FINANCIAL_BLOCKS, VERSION_METADATA_KEYS,
+    NESTED_FINANCE_COLLECTIONS, NESTED_PROCESS_COLLECTIONS, NON_ADMIN_READABLE_SETTINGS_KEYS,
+    NON_ADMIN_WRITABLE_SETTINGS_KEYS, PUBLIC_SOURCE_KEYS, TOP_LEVEL_FINANCIAL_BLOCKS,
+    VERSION_METADATA_KEYS,
 };
 use crate::state::{sanitize_state, validate_state};
 use serde_json::{Map, Value};
@@ -32,6 +33,15 @@ fn redact_process_for_read(
         if strip_finance && is_process_financial_key(key) {
             stats.redacted_financial_fields += 1;
             continue;
+        }
+        if NESTED_FINANCE_COLLECTIONS.contains(&key.as_str()) {
+            if let Some(items) = value.as_array() {
+                out.insert(
+                    key.clone(),
+                    Value::Array(filter_nested_finance(items, ctx, stats)),
+                );
+                continue;
+            }
         }
         if NESTED_PROCESS_COLLECTIONS.contains(&key.as_str()) {
             if let Some(items) = value.as_array() {
@@ -86,6 +96,15 @@ fn redact_contact_for_read(
             stats.redacted_financial_fields += 1;
             continue;
         }
+        if NESTED_FINANCE_COLLECTIONS.contains(&key.as_str()) {
+            if let Some(items) = value.as_array() {
+                out.insert(
+                    key.clone(),
+                    Value::Array(filter_nested_finance(items, ctx, stats)),
+                );
+                continue;
+            }
+        }
         // Remove referências diretas a processos inacessíveis (ex.: finance vendo cliente de outra equipe, I-3).
         if matches!(key.as_str(), "processId" | "process" | "processNumber")
             && value
@@ -122,6 +141,26 @@ fn redact_contact_for_read(
         out.insert(key.clone(), clean);
     }
     Value::Object(out)
+}
+
+fn filter_nested_finance(
+    items: &[Value],
+    ctx: &AccessContext<'_>,
+    stats: &mut ProjectionStats,
+) -> Vec<Value> {
+    let mut kept = Vec::with_capacity(items.len());
+    for item in items {
+        let reason = ctx.eval_financial_entry_access(item);
+        if reason == HideReason::Visible {
+            let (clean, stripped) = strip_credential_secrets(item, false);
+            stats.redacted_secret_keys += stripped;
+            kept.push(clean);
+        } else {
+            stats.hidden_financial_records += 1;
+            reason.record_in(stats, false);
+        }
+    }
+    kept
 }
 
 fn redact_settings_for_read(

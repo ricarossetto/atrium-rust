@@ -8,7 +8,7 @@ Este repositório contém a reescrita do Senda em Rust: servidor local, interfac
 
 ## O que ele faz
 
-- **Gestão do escritório:** processos, publicações, tarefas (lista e quadro), agenda, contatos, documentos e busca global.
+- **Gestão do escritório:** processos, publicações, tarefas (lista e quadro), agenda, contatos, financeiro, documentos e busca global.
 - **Cálculos:** cível e financeiro, trabalhista, previdenciário (com importação de CNIS em XLSX, PDF, CSV ou texto) e aposentadoria da pessoa com deficiência (LC 142). Gera memorial em HTML para impressão.
 - **Consultas judiciais somente leitura:** DJEN, DataJud, eproc, PJe e Domicílio Judicial Eletrônico, com cofre para certificado A1 e TOTP. A disponibilidade varia por portal; veja [limitações](#limitações-conhecidas).
 - **Várias pessoas no mesmo escritório:** contas, papéis, convites, autenticação em duas etapas e dispositivos confiáveis.

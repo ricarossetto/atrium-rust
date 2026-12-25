@@ -1818,6 +1818,7 @@ pub struct ProcessDto {
     pub secrecy_flags: SecrecyFlagsDto,
     #[serde(
         default,
+        alias = "actionType",
         alias = "areaJuridica",
         alias = "legalArea",
         deserialize_with = "de_string"

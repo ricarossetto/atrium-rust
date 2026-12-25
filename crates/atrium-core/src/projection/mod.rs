@@ -96,6 +96,11 @@ pub(crate) const NESTED_PROCESS_COLLECTIONS: [&str; 8] = [
     "intimations",
 ];
 
+/// Lançamentos aninhados em processo ou contato. Privacidade vale item a item,
+/// no mesmo critério das coleções financeiras de topo.
+pub(crate) const NESTED_FINANCE_COLLECTIONS: [&str; 3] =
+    ["expenses", "feeInstallments", "receipts"];
+
 pub(crate) const EXTRA_PROCESS_FINANCIAL_KEYS: [&str; 8] = [
     "financialSummary",
     "honorarios",

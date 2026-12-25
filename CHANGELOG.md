@@ -2,6 +2,12 @@
 
 Mudanças relevantes para quem usa ou compila o ATRIUM Senda em Rust. As versões seguem o [SemVer](https://semver.org/lang/pt-BR/).
 
+## [Não publicado]
+
+### Adicionado
+- Cadastro, edição e exclusão de contatos e processos na interface. Contato com vínculo é arquivado.
+- Tela Financeiro, com lista, formulário e exclusão de despesas, parcelas e recebimentos. Valores entram em centavos inteiros.
+
 ## [0.1.0-beta.2]
 
 ### Adicionado

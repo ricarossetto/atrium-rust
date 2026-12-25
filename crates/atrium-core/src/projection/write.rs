@@ -10,9 +10,9 @@ use super::access::{
 use super::principal::PrincipalContext;
 use super::{
     ProjectionError, ProjectionStats, WriteMergePolicy, WriteMergeResult, INSIGHT_BLOCK_KEYS,
-    NESTED_PROCESS_COLLECTIONS, NON_ADMIN_READABLE_SETTINGS_KEYS, NON_ADMIN_WRITABLE_SETTINGS_KEYS,
-    PUBLIC_SOURCE_KEYS, SECRETARY_RESTRICTED_COLLECTIONS, TOP_LEVEL_FINANCIAL_BLOCKS,
-    VERSION_METADATA_KEYS,
+    NESTED_FINANCE_COLLECTIONS, NESTED_PROCESS_COLLECTIONS, NON_ADMIN_READABLE_SETTINGS_KEYS,
+    NON_ADMIN_WRITABLE_SETTINGS_KEYS, PUBLIC_SOURCE_KEYS, SECRETARY_RESTRICTED_COLLECTIONS,
+    TOP_LEVEL_FINANCIAL_BLOCKS, VERSION_METADATA_KEYS,
 };
 use crate::calculations::MAX_CALCULATIONS;
 use crate::cnj::clean_cnj;
@@ -141,7 +141,11 @@ fn validate_new_record_scope_and_links(
             }
         }
         let can_create_private = if is_finance {
-            false
+            // Mesmo critério no topo e no aninhado: quem grava o financeiro
+            // pode marcar o próprio lançamento como privado.
+            policy.allow_private_creation
+                && ctx.principal.can_write_finance()
+                && !ctx.principal.identity().is_empty()
         } else if collection == "terms" {
             policy.allow_private_term_creation && ctx.principal.can_create_private_terms()
         } else {
@@ -312,6 +316,120 @@ fn check_immutable_access_fields(
         }
     }
 
+    Ok(())
+}
+
+fn comparable_finance_value(
+    key: &str,
+    previous: Option<&Value>,
+    ctx: &AccessContext<'_>,
+) -> Option<Value> {
+    let previous = previous?;
+    if !NESTED_FINANCE_COLLECTIONS.contains(&key) {
+        return Some(previous.clone());
+    }
+    let Some(items) = previous.as_array() else {
+        return Some(previous.clone());
+    };
+    Some(Value::Array(
+        items
+            .iter()
+            .filter(|item| ctx.eval_financial_entry_access(item) == HideReason::Visible)
+            .cloned()
+            .collect(),
+    ))
+}
+
+fn preserve_and_guard_nested_finance(
+    incoming: &mut Map<String, Value>,
+    previous: Option<&Map<String, Value>>,
+    ctx: &AccessContext<'_>,
+    policy: &WriteMergePolicy,
+    restored: &mut ProjectionStats,
+    owner: &str,
+) -> Result<(), ProjectionError> {
+    if !ctx.principal.can_write_finance() {
+        return Ok(());
+    }
+    for sub_name in NESTED_FINANCE_COLLECTIONS {
+        let prev_items = previous
+            .and_then(|p| p.get(sub_name))
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut hidden = Vec::new();
+        let mut hidden_ids = BTreeSet::new();
+        let mut visible_by_id: BTreeMap<String, &Value> = BTreeMap::new();
+        for item in prev_items {
+            if ctx.eval_financial_entry_access(item) == HideReason::Visible {
+                for key in record_lookup_keys(item, false) {
+                    visible_by_id.insert(normalize_collision_key(&key), item);
+                }
+            } else {
+                for key in record_lookup_keys(item, false) {
+                    hidden_ids.insert(normalize_collision_key(&key));
+                }
+                hidden.push(item.clone());
+            }
+        }
+        let Some(inc_val) = incoming.get(sub_name) else {
+            if !hidden.is_empty() {
+                restored.hidden_financial_records += hidden.len();
+                incoming.insert(sub_name.into(), Value::Array(prev_items.to_vec()));
+            }
+            continue;
+        };
+        let Some(inc_items) = inc_val.as_array() else {
+            return Err(ProjectionError::InvalidState(format!(
+                "Sub-coleção '{owner}.{sub_name}' deve ser um array JSON."
+            )));
+        };
+        let mut merged = hidden.clone();
+        for item in inc_items {
+            for key in record_lookup_keys(item, false) {
+                if hidden_ids.contains(&normalize_collision_key(&key)) {
+                    return Err(ProjectionError::HiddenRecordCollision {
+                        collection: format!("{owner}.{sub_name}"),
+                        record_id: key,
+                    });
+                }
+            }
+            if !item.is_object() {
+                return Err(ProjectionError::InvalidState(format!(
+                    "Lançamento inválido em '{owner}.{sub_name}'."
+                )));
+            }
+            reject_if_secret(item, &format!("{owner}.{sub_name}"), false)?;
+            let keys = record_lookup_keys(item, false);
+            let prev_item = keys
+                .iter()
+                .find_map(|k| visible_by_id.get(&normalize_collision_key(k)).copied());
+            let target = format!("{owner}.{sub_name}");
+            match prev_item {
+                None => {
+                    let created =
+                        validate_new_record_scope_and_links(&target, item, ctx, policy, true)?;
+                    merged.push(created);
+                }
+                Some(prev) => {
+                    let mut updated = item.as_object().cloned().unwrap_or_default();
+                    if let Some(prev_map) = prev.as_object() {
+                        check_immutable_access_fields(
+                            &target,
+                            &mut updated,
+                            prev_map,
+                            ctx.principal,
+                        )?;
+                    }
+                    merged.push(Value::Object(updated));
+                }
+            }
+        }
+        if !hidden.is_empty() {
+            restored.hidden_financial_records += hidden.len();
+        }
+        incoming.insert(sub_name.into(), Value::Array(merged));
+    }
     Ok(())
 }
 
@@ -488,13 +606,18 @@ fn preserve_and_guard_process_fields(
                     ));
                 }
                 let prev_val = previous.and_then(|p| p.get(&key));
-                let unchanged =
-                    prev_val.is_some_and(|p| stable_json_string(p) == stable_json_string(inc_val));
+                let comparable = comparable_finance_value(&key, prev_val, ctx);
+                let unchanged = comparable
+                    .as_ref()
+                    .is_some_and(|p| stable_json_string(p) == stable_json_string(inc_val));
                 if !unchanged {
                     return Err(ProjectionError::unauthorized(
                         format!("processes.{key}"),
                         "escrita financeira no processo exige a permissão finance.write.",
                     ));
+                }
+                if let Some(prev_val) = prev_val {
+                    incoming.insert(key.clone(), prev_val.clone());
                 }
             } else if let Some(prev_val) = previous.and_then(|p| p.get(&key)) {
                 incoming.insert(key, prev_val.clone());
@@ -503,6 +626,7 @@ fn preserve_and_guard_process_fields(
         }
     }
 
+    preserve_and_guard_nested_finance(incoming, previous, ctx, policy, restored, "processes")?;
     preserve_and_guard_nested_subitems(incoming, previous, ctx, policy, restored)?;
     Ok(())
 }
@@ -512,6 +636,7 @@ fn preserve_and_guard_contact_fields(
     incoming: &mut Map<String, Value>,
     previous: Option<&Map<String, Value>>,
     ctx: &AccessContext<'_>,
+    policy: &WriteMergePolicy,
     restored: &mut ProjectionStats,
 ) -> Result<(), ProjectionError> {
     let can_read_finance = ctx.principal.can_read_finance();
@@ -539,19 +664,28 @@ fn preserve_and_guard_contact_fields(
                     ));
                 }
                 let prev_val = previous.and_then(|p| p.get(&key));
-                let unchanged =
-                    prev_val.is_some_and(|p| stable_json_string(p) == stable_json_string(inc_val));
+                let comparable = comparable_finance_value(&key, prev_val, ctx);
+                let unchanged = comparable
+                    .as_ref()
+                    .is_some_and(|p| stable_json_string(p) == stable_json_string(inc_val));
                 if !unchanged {
                     return Err(ProjectionError::unauthorized(
                         format!("{collection}.{key}"),
                         "escrita financeira no contato exige a permissão finance.write.",
                     ));
                 }
+                if let Some(prev_val) = prev_val {
+                    incoming.insert(key.clone(), prev_val.clone());
+                }
             } else if let Some(prev_val) = previous.and_then(|p| p.get(&key)) {
                 incoming.insert(key, prev_val.clone());
                 restored.redacted_financial_fields += 1;
             }
         }
+    }
+
+    if ctx.principal.can_write_finance() {
+        preserve_and_guard_nested_finance(incoming, previous, ctx, policy, restored, collection)?;
     }
 
     // Restaura campos diretos de processo omitidos na projeção (ex.: finance, I-3).
@@ -754,6 +888,45 @@ fn guard_financial_record_removal(
     Ok(())
 }
 
+fn record_has_hidden_nested_finance(record: &Value, ctx: &AccessContext<'_>) -> bool {
+    // Sem finance.read o guarda antigo já recusa exclusão com conteúdo financeiro.
+    // Placeholder vazio (`[{}]`) continua sem conteúdo e pode ser omitido.
+    if !ctx.principal.can_read_finance() {
+        return false;
+    }
+    NESTED_FINANCE_COLLECTIONS.iter().any(|sub_name| {
+        record
+            .get(*sub_name)
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| ctx.eval_financial_entry_access(item) != HideReason::Visible)
+            })
+    })
+}
+
+fn guard_hidden_nested_finance_removal(
+    collection: &str,
+    visible_persisted: &[Value],
+    kept: &BTreeSet<usize>,
+    ctx: &AccessContext<'_>,
+) -> Result<(), ProjectionError> {
+    if !matches!(collection, "processes" | "contacts" | "leads") {
+        return Ok(());
+    }
+    let blocked = visible_persisted.iter().enumerate().any(|(index, record)| {
+        !kept.contains(&index) && record_has_hidden_nested_finance(record, ctx)
+    });
+    if blocked {
+        return Err(ProjectionError::unauthorized(
+            collection,
+            "Operação não permitida para o seu perfil.",
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn merge_domain_collection(
     collection: &str,
@@ -920,7 +1093,9 @@ fn merge_domain_collection(
                             map.insert("accessGrants".into(), Value::Array(Vec::new()));
                         }
                     } else if matches!(collection, "contacts" | "leads") {
-                        preserve_and_guard_contact_fields(collection, map, None, ctx, restored)?;
+                        preserve_and_guard_contact_fields(
+                            collection, map, None, ctx, policy, restored,
+                        )?;
                     } else if matches!(collection, "intimations" | "publications") {
                         guard_publication_treatment_fields(collection, map, None, ctx.principal)?;
                     }
@@ -960,6 +1135,7 @@ fn merge_domain_collection(
                         &mut updated,
                         prev_map,
                         ctx,
+                        policy,
                         restored,
                     )?;
                 } else if matches!(collection, "intimations" | "publications") {
@@ -1023,6 +1199,7 @@ fn merge_domain_collection(
     // A3: a exclusão não pode contornar `finance.write`.
     let kept: BTreeSet<usize> = incoming_sources.into_iter().flatten().collect();
     guard_financial_record_removal(collection, &visible_persisted, &kept, ctx.principal)?;
+    guard_hidden_nested_finance_removal(collection, &visible_persisted, &kept, ctx)?;
 
     // B-1: impede truncamento silencioso de registros ocultos em calculations ou arrays grandes.
     let total = hidden.len() + incoming_visible.len();
@@ -1099,11 +1276,13 @@ fn guard_publication_treatment_fields(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn merge_finance_collection(
     collection: &str,
     persisted_items: &[Value],
     incoming_val: Option<&Value>,
     ctx: &AccessContext<'_>,
+    policy: &WriteMergePolicy,
     restored: &mut ProjectionStats,
     stripped_secrets: &mut usize,
     modified: &mut Vec<String>,
@@ -1171,7 +1350,6 @@ fn merge_finance_collection(
         return Ok(Value::Array(out));
     }
 
-    let policy = WriteMergePolicy::default();
     let mut incoming_visible = Vec::with_capacity(inc_items.len());
     let mut seen_ids: BTreeMap<String, usize> = BTreeMap::new();
     for raw_item in inc_items {
@@ -1189,7 +1367,7 @@ fn merge_finance_collection(
         let entry = match previous {
             None => {
                 let mut created =
-                    validate_new_record_scope_and_links(collection, raw_item, ctx, &policy, true)?;
+                    validate_new_record_scope_and_links(collection, raw_item, ctx, policy, true)?;
                 if let Some(map) = created.as_object_mut() {
                     let actor = ctx.principal.identity();
                     if !actor.is_empty() {
@@ -1756,6 +1934,7 @@ pub fn merge_projected_write(
             p_items,
             incoming_obj.get(name),
             &ctx,
+            policy,
             &mut restored,
             &mut stripped_secrets,
             &mut modified,

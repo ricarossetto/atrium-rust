@@ -13,6 +13,7 @@ use crate::api::{
     summarize_cnis_link, user_status_label, ADMIN_ASSIGNABLE_ROLES, ADMIN_USER_STATUSES,
     CALCULATION_KINDS, CREDENTIAL_PORTALS, DIAGNOSE_PORTALS,
 };
+use crate::cadastros::{FinanceFilter, FinanceKind};
 use crate::model::{
     format_brl, format_date_br, month_name_pt, ContactRole, Priority, TaskStatus, Treatment,
 };
@@ -204,7 +205,7 @@ fn sidebar(app: &App) -> String {
         <nav class=\"side-nav\" aria-label=\"Áreas do escritório\">\
           <div class=\"nav-group\">{dashboard}</div>\
           <div class=\"nav-group\">{processes}{publications}{tasks}{agenda}</div>\
-          <div class=\"nav-group\">{contacts}{calculations}</div>\
+          <div class=\"nav-group\">{contacts}{finance}{calculations}</div>\
           <div class=\"nav-group\">{integrations}{credentials}{admin_nav}{access}</div>\
         </nav>\
         <div class=\"sidebar-user\"><p><strong>{user}</strong></p>{oab}</div>\
@@ -215,6 +216,7 @@ fn sidebar(app: &App) -> String {
         tasks = nav_button(app, Screen::Tarefas, None),
         agenda = nav_button(app, Screen::Agenda, None),
         contacts = nav_button(app, Screen::Contatos, None),
+        finance = nav_button(app, Screen::Financeiro, None),
         calculations = nav_button(app, Screen::Calculos, None),
         integrations = nav_button(app, Screen::Integracoes, None),
         credentials = credentials_nav,
@@ -416,7 +418,7 @@ fn banners(app: &App) -> String {
     }
     if let Some(notice) = &app.notice {
         html.push_str(&format!(
-            "<div class=\"banner is-notice\" role=\"status\"><span>{}</span>\
+            "<div class=\"banner is-notice is-toast\" role=\"status\"><span>{}</span>\
              <button type=\"button\" id=\"dismiss-notice\" class=\"banner-dismiss\" data-action=\"dismiss-notice\" \
              aria-label=\"Dispensar aviso\">{}</button></div>",
             escape_html(notice),
@@ -451,6 +453,7 @@ fn mobile_nav(app: &App) -> String {
         app.screen,
         Screen::Processos
             | Screen::Contatos
+            | Screen::Financeiro
             | Screen::Calculos
             | Screen::Integracoes
             | Screen::Acesso
@@ -973,11 +976,12 @@ fn processes_list_region(app: &App) -> String {
         ] {
             push_fact(&mut facts, label, value);
         }
+        let actions = process_detail_actions(app, &selected.id);
         let _ = write!(
             html,
             "<aside class=\"detail-panel\" aria-labelledby=\"process-detail-title\">\
             <h2 id=\"process-detail-title\" class=\"tabular\" tabindex=\"-1\">{number}</h2>\
-            <dl class=\"facts\">{facts}</dl>{movements_html}</aside>",
+            <dl class=\"facts\">{facts}</dl>{movements_html}{actions}</aside>",
             number = escape_html(&selected.display_number()),
         );
     }
@@ -992,9 +996,19 @@ fn processes(app: &App) -> String {
         html.push_str(&documents_panel(app));
         return html;
     }
+    if app.process_form_open {
+        html.push_str(&process_form(app));
+    }
+    let create = if app.process_form_open || app.pending_delete.is_some() {
+        String::new()
+    } else {
+        "<button type=\"button\" id=\"process-create\" class=\"button button-primary\" \
+         data-action=\"process-create\">Cadastrar processo</button>"
+            .to_string()
+    };
     let _ = write!(
         html,
-        "<div class=\"toolbar\">{search}</div>\
+        "<div class=\"toolbar\">{search}{create}</div>\
          <div id=\"list-region\" data-list-region=\"processes\">{region}</div>",
         search = search_field(
             "process-query",
@@ -1606,46 +1620,58 @@ fn contacts_list_region(app: &App) -> String {
     let total = filtered.len();
     let shown = total.min(app.contact_limit);
     let mut html = String::with_capacity(shown * 320 + 256);
-    html.push_str("<ul class=\"contact-grid\">");
+    html.push_str(
+        "<div class=\"split-layout\"><div class=\"list-column\"><ul class=\"contact-grid\">",
+    );
     for item in &filtered[..shown] {
-        html.push_str("<li class=\"contact-card\"><h2>");
+        let selected = app.selected_contact.as_deref() == Some(item.id.as_str());
+        html.push_str(if selected {
+            "<li class=\"contact-card is-selected\">"
+        } else {
+            "<li class=\"contact-card\">"
+        });
+        html.push_str("<button type=\"button\" id=\"contact-row-");
+        push_escaped(&mut html, &item.id);
+        html.push_str("\" class=\"contact-open\" data-action=\"select-contact\" data-id=\"");
+        push_escaped(&mut html, &item.id);
+        html.push_str("\" aria-pressed=\"");
+        html.push_str(if selected { "true" } else { "false" });
+        html.push_str("\"><span class=\"record-title\">");
         push_escaped(&mut html, &item.display_name());
-        html.push_str("</h2><p class=\"muted\">");
+        html.push_str("</span><span class=\"muted\">");
         push_escaped(&mut html, item.role.label());
-        html.push_str("</p>");
+        html.push_str("</span>");
         if !item.secrecy {
             let email = item.display_email();
             if !email.trim().is_empty() {
-                html.push_str("<p><a href=\"mailto:");
+                html.push_str("<span>");
                 push_escaped(&mut html, &email);
-                html.push_str("\">");
-                push_escaped(&mut html, &email);
-                html.push_str("</a></p>");
+                html.push_str("</span>");
             }
             let phone = item.display_phone();
             if !phone.trim().is_empty() {
-                html.push_str("<p><a href=\"tel:");
-                push_escaped(&mut html, &phone.replace(' ', ""));
-                html.push_str("\">");
+                html.push_str("<span>");
                 push_escaped(&mut html, &phone);
-                html.push_str("</a></p>");
-            }
-            let note = item.display_note();
-            if !note.trim().is_empty() {
-                html.push_str("<p class=\"muted\">");
-                push_escaped(&mut html, &note);
-                html.push_str("</p>");
+                html.push_str("</span>");
             }
         }
-        html.push_str("</li>");
+        html.push_str("</button></li>");
     }
     html.push_str("</ul>");
     push_pagination_bar(&mut html, "contacts", shown, total);
+    html.push_str("</div>");
+    if let Some(selected) = app.selected_contact_item() {
+        html.push_str(&contact_detail(app, selected));
+    }
+    html.push_str("</div>");
     html
 }
 
 fn contacts(app: &App) -> String {
     let mut html = page_head("Contatos");
+    if app.contact_form_open {
+        html.push_str(&contact_form(app));
+    }
     let chip = |role: Option<ContactRole>, value: &str, label: &str| {
         let active = app.contact_role == role;
         format!(
@@ -1661,9 +1687,16 @@ fn contacts(app: &App) -> String {
             chips.push_str(&chip(Some(role), role.key(), role.plural_label()));
         }
     }
+    let create = if app.contact_form_open || app.pending_delete.is_some() {
+        String::new()
+    } else {
+        "<button type=\"button\" id=\"contact-create\" class=\"button button-primary\" \
+         data-action=\"contact-create\">Novo contato</button>"
+            .to_string()
+    };
     let _ = write!(
         html,
-        "<div class=\"toolbar\">{search}<div class=\"chip-row\" role=\"group\" \
+        "<div class=\"toolbar\">{search}{create}<div class=\"chip-row\" role=\"group\" \
          aria-label=\"Filtrar contatos por papel\">{chips}</div></div>\
          <div id=\"list-region\" data-list-region=\"contacts\">{region}</div>",
         search = search_field(
@@ -1675,6 +1708,559 @@ fn contacts(app: &App) -> String {
         region = contacts_list_region(app),
     );
     html
+}
+
+fn contact_detail(app: &App, selected: &crate::model::Contact) -> String {
+    let mut facts = String::new();
+    push_fact(&mut facts, "Papel", selected.role.label());
+    if !selected.secrecy {
+        push_fact(&mut facts, "E-mail", &selected.display_email());
+        push_fact(&mut facts, "Telefone", &selected.display_phone());
+        push_fact(&mut facts, "Anotações", &selected.display_note());
+    }
+    let actions = contact_detail_actions(app, &selected.id);
+    format!(
+        "<aside class=\"detail-panel\" aria-labelledby=\"contact-detail-title\">\
+         <h2 id=\"contact-detail-title\" class=\"record-heading\" tabindex=\"-1\">{name}</h2>\
+         <dl class=\"facts\">{facts}</dl>{actions}</aside>",
+        name = escape_html(&selected.display_name()),
+    )
+}
+
+fn contact_detail_actions(app: &App, id: &str) -> String {
+    cadastro_detail_actions(app, "contact", id, "Editar contato", "Excluir contato")
+}
+
+fn process_detail_actions(app: &App, id: &str) -> String {
+    cadastro_detail_actions(app, "process", id, "Editar processo", "Excluir processo")
+}
+
+fn cadastro_detail_actions(
+    app: &App,
+    kind: &str,
+    id: &str,
+    edit_label: &str,
+    delete_label: &str,
+) -> String {
+    if app.contact_form_open || app.process_form_open || app.finance_form_open {
+        return String::new();
+    }
+    let disabled = if app.state_save_busy { " disabled" } else { "" };
+    let id_html = escape_html(id);
+    if app.pending_delete.as_ref() == Some(&(kind.to_string(), id.to_string())) {
+        let confirm = if kind == "contact" && contact_delete_will_archive(app, id) {
+            "Arquivar contato"
+        } else {
+            "Confirmar exclusão"
+        };
+        let warning = delete_warning(app, kind, id);
+        return format!(
+            "<div class=\"delete-confirm\" id=\"cadastro-delete-confirm-box\" tabindex=\"-1\">\
+             <p class=\"banner is-warning\" role=\"alert\">{warning}</p>\
+             <div class=\"button-row\">\
+             <button type=\"button\" id=\"cadastro-delete-confirm\" class=\"button button-primary\" \
+             data-action=\"cadastro-delete-confirm\"{disabled}>{confirm}</button>\
+             <button type=\"button\" id=\"cadastro-delete-cancel\" class=\"button button-secondary\" \
+             data-action=\"cadastro-delete-cancel\">Cancelar</button></div></div>",
+            warning = escape_html(&warning),
+        );
+    }
+    let delete_text = if kind == "contact" && contact_delete_will_archive(app, id) {
+        "Arquivar contato"
+    } else {
+        delete_label
+    };
+    format!(
+        "<div class=\"button-row\">\
+         <button type=\"button\" id=\"cadastro-edit\" class=\"button button-secondary\" \
+         data-action=\"cadastro-edit\" data-kind=\"{kind}\" data-id=\"{id_html}\"{disabled}>{edit_label}</button>\
+         <button type=\"button\" id=\"cadastro-delete\" class=\"button button-secondary\" \
+         data-action=\"cadastro-delete\" data-kind=\"{kind}\" data-id=\"{id_html}\"{disabled}>{delete_text}</button>\
+         </div>"
+    )
+}
+
+fn contact_delete_will_archive(app: &App, id: &str) -> bool {
+    app.raw_state
+        .as_ref()
+        .is_some_and(|state| crate::cadastros::contact_has_links(state, id))
+}
+
+fn delete_warning(app: &App, kind: &str, id: &str) -> String {
+    match kind {
+        "process" => app
+            .raw_state
+            .as_ref()
+            .map(|state| crate::cadastros::process_link_summary(state, id))
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| {
+                "A exclusão remove o processo e desfaz os vínculos.".to_string()
+            }),
+        "contact" if contact_delete_will_archive(app, id) => {
+            "Este contato tem vínculos, inclusive processos ligados só pelo nome. Ele será arquivado para não deixar referência órfã.".to_string()
+        }
+        "contact" => "A exclusão remove o contato.".to_string(),
+        _ => "Confirme a exclusão.".to_string(),
+    }
+}
+
+fn field_text_input(id: &str, name: &str, label: &str, value: &str, input_type: &str) -> String {
+    cadastro_field(id, name, label, value, input_type, false)
+}
+
+fn cadastro_feedback(error: Option<&str>) -> String {
+    match error {
+        Some(text) => format!(
+            "<p class=\"banner is-error\" id=\"cadastro-form-error\" role=\"alert\">{}</p>",
+            escape_html(text)
+        ),
+        None => String::new(),
+    }
+}
+
+fn cadastro_field(
+    id: &str,
+    name: &str,
+    label: &str,
+    value: &str,
+    input_type: &str,
+    invalid: bool,
+) -> String {
+    let aria = if invalid {
+        " aria-invalid=\"true\" aria-describedby=\"cadastro-form-error\""
+    } else {
+        ""
+    };
+    format!(
+        "<div class=\"field\"><label for=\"{id}\">{label}</label>\
+         <input id=\"{id}\" name=\"{name}\" type=\"{input_type}\" data-input=\"{id}\" \
+         value=\"{value}\" autocomplete=\"off\"{aria}></div>",
+        label = escape_html(label),
+        value = escape_html(value),
+    )
+}
+
+fn contact_form(app: &App) -> String {
+    let draft = &app.contact_draft;
+    let disabled = if app.state_save_busy { " disabled" } else { "" };
+    let title = if draft.id.is_some() {
+        "Editar contato"
+    } else {
+        "Novo contato"
+    };
+    let roles: String = ContactRole::ALL
+        .iter()
+        .map(|role| {
+            let selected = if draft.role == *role { " selected" } else { "" };
+            format!(
+                "<option value=\"{key}\"{selected}>{label}</option>",
+                key = role.key(),
+                label = escape_html(role.label()),
+            )
+        })
+        .collect();
+    let private_checked = if draft.private_scope { " checked" } else { "" };
+    format!(
+        "<section class=\"card\" aria-labelledby=\"contact-form-title\">\
+         <h2 id=\"contact-form-title\">{title}</h2>{error}\
+         <form class=\"cadastro-form\" data-form=\"contact-save\" novalidate>\
+         <div class=\"form-grid\">\
+           {name}{document}{email}{phone}{city}{state}{address}\
+           <div class=\"field\"><label for=\"contact-role-draft\">Papel</label>\
+             <select id=\"contact-role-draft\" name=\"role\" data-change=\"contact-role-draft\">{roles}</select></div>\
+           {notes}\
+           <label class=\"field-check\"><input type=\"checkbox\" id=\"contact-private\" \
+             data-input=\"contact-private\"{private_checked}> Só eu vejo este contato</label>\
+         </div>\
+         <div class=\"button-row\">\
+           <button type=\"submit\" id=\"contact-save\" class=\"button button-primary\" \
+           data-action=\"contact-save\"{disabled}>Salvar contato</button>\
+           <button type=\"button\" id=\"contact-cancel\" class=\"button button-secondary\" \
+           data-action=\"cadastro-cancel\">Cancelar</button>\
+         </div></form></section>",
+        error = cadastro_feedback(app.cadastro_form_error.as_deref()),
+        name = cadastro_field(
+            "contact-name",
+            "name",
+            "Nome",
+            &draft.name,
+            "text",
+            app.cadastro_form_error.is_some()
+        ),
+        document = field_text_input(
+            "contact-document",
+            "document",
+            "CPF ou CNPJ",
+            &draft.document,
+            "text"
+        ),
+        email = field_text_input("contact-email", "email", "E-mail", &draft.email, "email"),
+        phone = field_text_input("contact-phone", "phone", "Telefone", &draft.phone, "text"),
+        city = field_text_input("contact-city", "city", "Cidade", &draft.city, "text"),
+        state = field_text_input("contact-state", "state", "UF", &draft.state, "text"),
+        address = field_text_input("contact-address", "address", "Endereço", &draft.address, "text"),
+        notes = field_text_input("contact-notes", "notes", "Anotações", &draft.notes, "text"),
+    )
+}
+
+fn process_contact_select(app: &App, draft: &crate::cadastros::ProcessDraft) -> String {
+    let mut options = String::from("<option value=\"\">Sem contato vinculado</option>");
+    let mut seen = false;
+    for contact in &app.data.contacts {
+        let selected = if draft.contact_id == contact.id {
+            seen = true;
+            " selected"
+        } else {
+            ""
+        };
+        options.push_str(&format!(
+            "<option value=\"{id}\"{selected}>{label}</option>",
+            id = escape_html(&contact.id),
+            label = escape_html(&contact.display_name()),
+        ));
+    }
+    if !draft.contact_id.is_empty() && !seen {
+        options.push_str(&format!(
+            "<option value=\"{id}\" selected>{label}</option>",
+            id = escape_html(&draft.contact_id),
+            label = escape_html(&draft.client),
+        ));
+    }
+    format!(
+        "<div class=\"field\"><label for=\"process-contact\">Contato</label>\
+         <select id=\"process-contact\" name=\"contact\" data-change=\"process-contact\">{options}</select></div>"
+    )
+}
+
+fn process_form(app: &App) -> String {
+    let draft = &app.process_draft;
+    let disabled = if app.state_save_busy { " disabled" } else { "" };
+    let title = if draft.id.is_some() {
+        "Editar processo"
+    } else {
+        "Cadastrar processo"
+    };
+    let secrecy_checked = if draft.secrecy { " checked" } else { "" };
+    let private_checked = if draft.private_scope { " checked" } else { "" };
+    format!(
+        "<section class=\"card\" aria-labelledby=\"process-form-title\">\
+         <h2 id=\"process-form-title\">{title}</h2>{error}\
+         <form class=\"cadastro-form\" data-form=\"process-save\" novalidate>\
+         <div class=\"form-grid\">\
+           {number}{reason}{contact}{client}{opposing}{court}{area}{action}{notes}\
+           <label class=\"field-check\"><input type=\"checkbox\" id=\"process-secrecy\" \
+             data-input=\"process-secrecy\"{secrecy_checked}> Segredo de justiça</label>\
+           <label class=\"field-check\"><input type=\"checkbox\" id=\"process-private\" \
+             data-input=\"process-private\"{private_checked}> Só eu vejo este processo</label>\
+         </div>\
+         <div class=\"button-row\">\
+           <button type=\"submit\" id=\"process-save\" class=\"button button-primary\" \
+           data-action=\"process-save\"{disabled}>Salvar processo</button>\
+           <button type=\"button\" id=\"process-cancel\" class=\"button button-secondary\" \
+           data-action=\"cadastro-cancel\">Cancelar</button>\
+         </div></form></section>",
+        error = cadastro_feedback(app.cadastro_form_error.as_deref()),
+        number = field_text_input("process-number", "number", "Número", &draft.number, "text"),
+        reason = field_text_input(
+            "process-no-number-reason",
+            "no-number-reason",
+            "Motivo se ainda não houver número",
+            &draft.no_number_reason,
+            "text"
+        ),
+        contact = process_contact_select(app, draft),
+        client = cadastro_field(
+            "process-client",
+            "client",
+            "Cliente",
+            &draft.client,
+            "text",
+            app.cadastro_form_error.is_some()
+        ),
+        opposing = field_text_input(
+            "process-opposing",
+            "opposing",
+            "Parte contrária",
+            &draft.opposing,
+            "text"
+        ),
+        court = field_text_input("process-court", "court", "Órgão", &draft.court, "text"),
+        area = field_text_input("process-area", "area", "Área", &draft.area, "text"),
+        action = field_text_input(
+            "process-action-type",
+            "action-type",
+            "Tipo de ação",
+            &draft.action_type,
+            "text"
+        ),
+        notes = field_text_input("process-notes", "notes", "Anotações", &draft.notes, "text"),
+    )
+}
+
+fn finance_list_region(app: &App) -> String {
+    if !app.can_read_finance() {
+        return empty_state("Você não tem acesso ao financeiro.");
+    }
+    let filtered = app.filtered_finance_entries();
+    if filtered.is_empty() {
+        return empty_state("Nenhum lançamento encontrado.");
+    }
+    let total = filtered.len();
+    let shown = total.min(app.finance_limit);
+    let mut html = String::with_capacity(shown * 360 + 512);
+    html.push_str(
+        "<div class=\"table-wrap\" role=\"region\" aria-label=\"Tabela de lançamentos\" tabindex=\"0\">\
+         <table class=\"data-table is-clickable\"><caption class=\"sr-only\">Lançamentos</caption>\
+         <thead><tr><th scope=\"col\">Descrição</th><th scope=\"col\">Tipo</th>\
+         <th scope=\"col\">Vínculo</th><th scope=\"col\">Valor</th>\
+         <th scope=\"col\">Situação</th><th scope=\"col\">Data</th></tr></thead><tbody>",
+    );
+    let can_write = app.can_write_finance();
+    for item in &filtered[..shown] {
+        if can_write {
+            html.push_str("<tr data-action=\"finance-edit\" data-id=\"");
+            push_escaped(&mut html, &item.id);
+            html.push_str("\">");
+        } else {
+            html.push_str("<tr>");
+        }
+        html.push_str("<td data-label=\"Descrição\">");
+        if can_write {
+            html.push_str("<button type=\"button\" id=\"finance-row-");
+            push_escaped(&mut html, &item.id);
+            html.push_str("\" class=\"table-link\" data-action=\"finance-edit\" data-id=\"");
+            push_escaped(&mut html, &item.id);
+            html.push_str("\">");
+            push_escaped(&mut html, &item.description);
+            html.push_str("</button>");
+        } else {
+            push_escaped(&mut html, &item.description);
+        }
+        html.push_str("</td><td data-label=\"Tipo\">");
+        push_escaped(&mut html, item.kind.label());
+        html.push_str("</td><td data-label=\"Vínculo\">");
+        push_escaped(&mut html, &item.owner_label);
+        html.push_str("</td><td class=\"cell-nowrap\" data-label=\"Valor\">");
+        push_escaped(&mut html, &item.amount_label());
+        html.push_str("</td><td data-label=\"Situação\">");
+        push_escaped(&mut html, item.status_label());
+        html.push_str("</td><td class=\"cell-go\" data-label=\"Data\">");
+        push_escaped(&mut html, &format_date_br(&item.date));
+        html.push_str("</td></tr>");
+    }
+    html.push_str("</tbody></table></div>");
+    push_pagination_bar(&mut html, "finance", shown, total);
+    html
+}
+
+fn financeiro(app: &App) -> String {
+    let mut html = page_head("Financeiro");
+    if !app.can_read_finance() {
+        html.push_str(&empty_state("Você não tem acesso ao financeiro."));
+        return html;
+    }
+    if app.finance_form_open && app.can_write_finance() {
+        html.push_str(&finance_form(app));
+    }
+    let filter_buttons: String = [
+        FinanceFilter::All,
+        FinanceFilter::Despesa,
+        FinanceFilter::Parcela,
+        FinanceFilter::Recebimento,
+    ]
+    .iter()
+    .map(|filter| {
+        let active = app.finance_filter == *filter;
+        format!(
+            "<button type=\"button\" id=\"finance-filter-{value}\" class=\"chip{cls}\" \
+             data-action=\"finance-filter\" data-value=\"{value}\" aria-pressed=\"{active}\">{label}</button>",
+            cls = if active { " is-active" } else { "" },
+            value = filter.key(),
+            label = escape_html(filter.label()),
+        )
+    })
+    .collect();
+    let create = if app.can_write_finance() && !app.finance_form_open {
+        "<button type=\"button\" id=\"finance-create\" class=\"button button-primary\" \
+         data-action=\"finance-create\">Novo lançamento</button>"
+            .to_string()
+    } else {
+        String::new()
+    };
+    let _ = write!(
+        html,
+        "<div class=\"toolbar\">{search}{create}<div class=\"chip-row\" role=\"group\" \
+         aria-label=\"Filtrar lançamentos\">{filter_buttons}</div></div>\
+         <div id=\"list-region\" data-list-region=\"finance\">{region}</div>",
+        search = search_field(
+            "finance-query",
+            "Buscar em lançamentos",
+            &app.finance_query,
+            "Descrição, vínculo ou tipo",
+        ),
+        region = finance_list_region(app),
+    );
+    html
+}
+
+fn finance_form(app: &App) -> String {
+    let draft = &app.finance_draft;
+    let disabled = if app.state_save_busy { " disabled" } else { "" };
+    let title = if draft.id.is_some() {
+        "Editar lançamento"
+    } else {
+        "Novo lançamento"
+    };
+    let kinds: String = FinanceKind::ALL
+        .iter()
+        .map(|kind| {
+            let selected = if draft.kind == *kind { " selected" } else { "" };
+            format!(
+                "<option value=\"{key}\"{selected}>{label}</option>",
+                key = kind.key(),
+                label = escape_html(kind.label()),
+            )
+        })
+        .collect();
+    let statuses: String = draft
+        .kind
+        .statuses()
+        .iter()
+        .map(|status| {
+            let selected = if draft.status == *status {
+                " selected"
+            } else {
+                ""
+            };
+            let label = match *status {
+                "pendente" => "Pendente",
+                "pago" => "Pago",
+                "reembolsado" => "Reembolsado",
+                "recebido" => "Recebido",
+                "estornado" => "Estornado",
+                other => other,
+            };
+            format!("<option value=\"{status}\"{selected}>{label}</option>")
+        })
+        .collect();
+    let mut owners = String::from("<option value=\"office\">Escritório</option>");
+    for process in &app.data.processes {
+        let selected = if draft.owner == process.id {
+            " selected"
+        } else {
+            ""
+        };
+        owners.push_str(&format!(
+            "<option value=\"{id}\"{selected}>{label}</option>",
+            id = escape_html(&process.id),
+            label = escape_html(&format!(
+                "{} {}",
+                process.display_number(),
+                process.display_client()
+            )),
+        ));
+    }
+    let mut seen_contacts = std::collections::BTreeSet::new();
+    for contact in &app.data.contacts {
+        seen_contacts.insert(contact.id.clone());
+        let value = format!("contact:{}", contact.id);
+        let selected = if draft.owner == value {
+            " selected"
+        } else {
+            ""
+        };
+        owners.push_str(&format!(
+            "<option value=\"{id}\"{selected}>{label}</option>",
+            id = escape_html(&value),
+            label = escape_html(&contact.display_name()),
+        ));
+    }
+    if let Some(contact_id) = draft.owner.strip_prefix("contact:") {
+        if !seen_contacts.contains(contact_id) {
+            owners.push_str(&format!(
+                "<option value=\"{id}\" selected>{label}</option>",
+                id = escape_html(&draft.owner),
+                label = escape_html(contact_id),
+            ));
+        }
+    }
+    if !draft.owner.is_empty()
+        && draft.owner != "office"
+        && !draft.owner.starts_with("contact:")
+        && !app
+            .data
+            .processes
+            .iter()
+            .any(|process| process.id == draft.owner)
+    {
+        owners.push_str(&format!(
+            "<option value=\"{id}\" selected>{label}</option>",
+            id = escape_html(&draft.owner),
+            label = escape_html(&draft.owner),
+        ));
+    }
+    let private_checked = if draft.private_scope { " checked" } else { "" };
+    let delete = if draft.id.is_some() {
+        if app
+            .pending_delete
+            .as_ref()
+            .is_some_and(|(kind, id)| kind == "finance" && draft.id.as_deref() == Some(id.as_str()))
+        {
+            "<button type=\"button\" id=\"cadastro-delete-confirm\" class=\"button button-secondary\" \
+             data-action=\"cadastro-delete-confirm\">Confirmar exclusão</button>"
+                .to_string()
+        } else {
+            format!(
+                "<button type=\"button\" id=\"finance-delete\" class=\"button button-secondary\" \
+                 data-action=\"cadastro-delete\" data-kind=\"finance\" data-id=\"{}\">Excluir lançamento</button>",
+                escape_html(draft.id.as_deref().unwrap_or(""))
+            )
+        }
+    } else {
+        String::new()
+    };
+    format!(
+        "<section class=\"card\" aria-labelledby=\"finance-form-title\">\
+         <h2 id=\"finance-form-title\">{title}</h2>{error}\
+         <form class=\"cadastro-form\" data-form=\"finance-save\" novalidate>\
+         <div class=\"form-grid\">\
+           <div class=\"field\"><label for=\"finance-kind\">Tipo</label>\
+             <select id=\"finance-kind\" name=\"kind\" data-change=\"finance-kind\">{kinds}</select></div>\
+           <div class=\"field\"><label for=\"finance-owner\">Vínculo</label>\
+             <select id=\"finance-owner\" name=\"owner\" data-change=\"finance-owner\">{owners}</select></div>\
+           {amount}{description}{date}\
+           <div class=\"field\"><label for=\"finance-status\">Situação</label>\
+             <select id=\"finance-status\" name=\"status\" data-change=\"finance-status\">{statuses}</select></div>\
+           {notes}\
+           <label class=\"field-check\"><input type=\"checkbox\" id=\"finance-private\" \
+             data-input=\"finance-private\"{private_checked}> Só eu vejo este lançamento</label>\
+         </div>\
+         <div class=\"button-row\">\
+           <button type=\"submit\" id=\"finance-save\" class=\"button button-primary\" \
+           data-action=\"finance-save\"{disabled}>Salvar lançamento</button>\
+           {delete}\
+           <button type=\"button\" id=\"finance-cancel\" class=\"button button-secondary\" \
+           data-action=\"cadastro-cancel\">Cancelar</button>\
+         </div></form></section>",
+        error = cadastro_feedback(app.cadastro_form_error.as_deref()),
+        amount = cadastro_field(
+            "finance-amount",
+            "amount",
+            "Valor",
+            &draft.amount_text,
+            "text",
+            app.cadastro_form_error.is_some()
+        ),
+        description = field_text_input(
+            "finance-description",
+            "description",
+            "Descrição",
+            &draft.description,
+            "text"
+        ),
+        date = field_text_input("finance-date", "date", "Data", &draft.date, "date"),
+        notes = field_text_input("finance-notes", "notes", "Observações", &draft.notes, "text"),
+    )
 }
 
 /// Renderiza apenas o conteúdo interno da região `#list-region` da tela ativa,
@@ -1693,6 +2279,7 @@ pub fn render_list_region(app: &App) -> Option<String> {
         Screen::Tarefas => Some(tasks_list_region(app)),
         Screen::Agenda => Some(agenda_list_region(app)),
         Screen::Contatos => Some(contacts_list_region(app)),
+        Screen::Financeiro => Some(finance_list_region(app)),
         _ => None,
     }
 }
@@ -4397,6 +4984,7 @@ fn screen_content(app: &App) -> String {
         Screen::Tarefas => tasks(app),
         Screen::Agenda => agenda(app),
         Screen::Contatos => contacts(app),
+        Screen::Financeiro => financeiro(app),
         Screen::Calculos => calculations(app),
         Screen::Integracoes => integrations(app),
         Screen::Acesso => access(app),
@@ -4645,6 +5233,7 @@ mod tests {
             (Screen::Tarefas, "Modo de exibição"),
             (Screen::Agenda, "agenda-list"),
             (Screen::Contatos, "contact-grid"),
+            (Screen::Financeiro, "Filtrar lançamentos"),
             (Screen::Calculos, "data-form=\"calculation\""),
             (Screen::Integracoes, "Conexão com o escritório"),
             (Screen::Acesso, "data-form=\"auth\""),

@@ -21,6 +21,8 @@ pub const MAX_LEAD_NOTES_CHARS: usize = 5_000;
 pub const MAX_NAMING_TEMPLATE_CHARS: usize = 240;
 /// Máximo de marcadores em `settings.documentNamingTemplate`.
 pub const MAX_NAMING_TEMPLATE_MARKERS: usize = 10;
+/// Teto de valor financeiro em centavos: R$ 999.999.999,99.
+pub const MAX_FINANCE_AMOUNT_CENTS: i64 = 99_999_999_999;
 
 /// Situações aceitas em atendimentos.
 pub const LEAD_STATUSES: [&str; 5] = ["novo", "em_analise", "proposta", "fechado", "declinado"];
@@ -86,6 +88,56 @@ type Check = std::result::Result<(), String>;
 
 /// Número finito em `0..=max`. Texto numérico (`"2500"`) é aceito porque o
 /// Senda grava assim em registros antigos; qualquer outro texto é recusado.
+/// Converte reais gravados (número antigo ou texto novo) em centavos, sem conta em ponto flutuante.
+pub fn finance_amount_cents(value: &Value) -> Option<i64> {
+    let text = match value {
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => text.trim().to_string(),
+        _ => return None,
+    };
+    parse_reais_text_to_cents(&text)
+}
+
+fn parse_reais_text_to_cents(raw: &str) -> Option<i64> {
+    let text = raw.trim();
+    if text.is_empty() || text.contains(['e', 'E', '-']) {
+        return None;
+    }
+    let (reais_text, frac_text) = match text.split_once('.') {
+        Some((reais, frac))
+            if (1..=2).contains(&frac.len()) && frac.chars().all(|ch| ch.is_ascii_digit()) =>
+        {
+            (reais, frac)
+        }
+        None if text.chars().all(|ch| ch.is_ascii_digit()) => (text, ""),
+        _ => return None,
+    };
+    if reais_text.is_empty() || !reais_text.chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    let reais: i64 = reais_text.parse().ok()?;
+    let mut frac = frac_text.to_string();
+    while frac.len() < 2 {
+        frac.push('0');
+    }
+    let centavos: i64 = if frac.is_empty() {
+        0
+    } else {
+        frac.parse().ok()?
+    };
+    reais.checked_mul(100)?.checked_add(centavos)
+}
+
+/// Valor financeiro ausente, ou reais dentro do teto, em número antigo ou texto.
+pub fn valid_finance_amount(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => true,
+        Some(Value::String(text)) if text.trim().is_empty() => true,
+        Some(value) => finance_amount_cents(value)
+            .is_some_and(|cents| (0..=MAX_FINANCE_AMOUNT_CENTS).contains(&cents)),
+    }
+}
+
 fn valid_number(value: Option<&Value>, max: f64) -> bool {
     let number = match value {
         None | Some(Value::Null) => return true,
@@ -167,7 +219,7 @@ fn check_finance_item(item: &Value, place: &str) -> Check {
     let Some(map) = item.as_object() else {
         return Err(format!("Item inválido em {place} (esperado objeto JSON)."));
     };
-    require(valid_number(map.get("amount"), f64::MAX), place, "amount")?;
+    require(valid_finance_amount(map.get("amount")), place, "amount")?;
     require(
         valid_status(map.get("status"), &FINANCE_STATUSES),
         place,
@@ -469,8 +521,14 @@ fn fix_finance_item(item: &mut Value) {
     let Some(map) = item.as_object_mut() else {
         return;
     };
-    if !fix_number(map, "amount", f64::MAX) {
+    if !valid_finance_amount(map.get("amount"))
+        && !fix_number(map, "amount", MAX_FINANCE_AMOUNT_CENTS as f64 / 100.0)
+    {
         stash(map, "amount");
+    } else if let Some(cents) = map.get("amount").and_then(finance_amount_cents) {
+        if cents > MAX_FINANCE_AMOUNT_CENTS {
+            stash(map, "amount");
+        }
     }
     fix_status(map, &FINANCE_STATUSES, None);
     fix_dates(map, &DATE_FIELDS);

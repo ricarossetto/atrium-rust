@@ -74,7 +74,8 @@ use crate::api::{
     SYSTEM_UPDATES_CHECK_PATH, SYSTEM_UPDATES_PATH, SYSTEM_UPDATES_ROLLBACK_PATH,
     SYSTEM_UPDATES_SETTINGS_PATH, WORKSPACES_PATH,
 };
-use crate::model::{Priority, Treatment};
+use crate::cadastros::FinanceKind;
+use crate::model::{ContactRole, Priority, Treatment};
 use crate::qr::decode_qr_from_rgba_scrubbing;
 use crate::render::{
     parse_auth_mode, parse_contact_role, parse_priority, parse_publication_filter,
@@ -368,6 +369,7 @@ fn screen_list_region_id(app: &App) -> Option<&'static str> {
         Screen::Tarefas => Some("tasks"),
         Screen::Agenda => Some("agenda"),
         Screen::Contatos => Some("contacts"),
+        Screen::Financeiro => Some("finance"),
         _ => None,
     }
 }
@@ -1220,6 +1222,19 @@ fn now_ms() -> u64 {
     }
 }
 
+fn new_record_id(prefix: &str) -> String {
+    let mut bytes = [0u8; 8];
+    let filled = web_sys::window()
+        .and_then(|window| window.crypto().ok())
+        .and_then(|crypto| crypto.get_random_values_with_u8_array(&mut bytes).ok())
+        .is_some();
+    if !filled {
+        bytes = now_ms().to_le_bytes();
+    }
+    let suffix: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{prefix}-{}-{suffix}", now_ms())
+}
+
 /// Aplica uma resposta de sessão autenticada (login ou setup/verify), sem
 /// duplicar segredos: CSRF e códigos de recuperação ficam só em memória.
 fn apply_session_success(session: AuthSessionResponse) -> bool {
@@ -1274,6 +1289,34 @@ async fn load_state() {
         }
         Err(_) => with_app(|app| app.api_fallback_demo(CONNECTION_FAILED)),
     }
+}
+
+async fn reload_state_keeping_cadastro_form() {
+    let kept = with_app(|app| {
+        (
+            app.contact_form_open,
+            app.process_form_open,
+            app.finance_form_open,
+            app.contact_draft.clone(),
+            app.process_draft.clone(),
+            app.finance_draft.clone(),
+            app.cadastro_form_error.clone(),
+            app.pending_delete.clone(),
+            app.load.clone(),
+        )
+    });
+    load_state().await;
+    with_app(|app| {
+        app.contact_form_open = kept.0;
+        app.process_form_open = kept.1;
+        app.finance_form_open = kept.2;
+        app.contact_draft = kept.3;
+        app.process_draft = kept.4;
+        app.finance_draft = kept.5;
+        app.cadastro_form_error = kept.6;
+        app.pending_delete = kept.7;
+        app.load = kept.8;
+    });
 }
 
 async fn run_reload_state() {
@@ -1342,6 +1385,8 @@ async fn run_save_state(plan: StateSaveRequestPlan) {
             with_app(|app| app.state_mutation_failed(&error, expired));
             if expired {
                 emit_cross_tab_logout();
+            } else if matches!(error, ApiError::Conflict(_)) {
+                reload_state_keeping_cadastro_form().await;
             }
         }
         Err(detail) => {
@@ -1349,6 +1394,13 @@ async fn run_save_state(plan: StateSaveRequestPlan) {
         }
     }
     finish_async();
+    if with_app(|app| app.cadastro_form_error.is_some()) {
+        focus_id_or_title("page-title");
+    } else if with_app(|app| {
+        !app.contact_form_open && !app.process_form_open && !app.finance_form_open
+    }) {
+        focus_id_or_title("page-title");
+    }
     if let Some(msg) = announced {
         announce(msg);
     }
@@ -2639,6 +2691,110 @@ fn submit_collector_diagnose(form: &Element) {
     }
 }
 
+fn now_iso() -> String {
+    let now = js_sys::Date::new_0();
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        now.get_utc_full_year(),
+        now.get_utc_month() + 1,
+        now.get_utc_date(),
+        now.get_utc_hours(),
+        now.get_utc_minutes(),
+        now.get_utc_seconds()
+    )
+}
+
+fn focus_id_or_title(id: &str) {
+    let Some(doc) = document() else { return };
+    if !focus_id(&doc, id) {
+        focus_id(&doc, "page-title");
+    }
+}
+
+fn persist_cadastro(
+    save: impl FnOnce(
+        &mut crate::state::App,
+        &str,
+    ) -> Result<Option<crate::state::StateSaveRequestPlan>, String>,
+) {
+    let now = now_iso();
+    match with_app(|app| save(app, &now)) {
+        Ok(Some(plan)) => spawn_state_mutation(plan),
+        Ok(None) => {
+            render_preserving_focus();
+            announce("Alteração feita só nesta tela.");
+        }
+        Err(message) => {
+            with_app(|app| app.cadastro_form_error = Some(message));
+            render_preserving_focus();
+            focus_id_or_title("page-title");
+        }
+    }
+}
+
+fn select_value(form: &Element, selector: &str) -> String {
+    form.query_selector(selector)
+        .ok()
+        .flatten()
+        .and_then(|el| el.dyn_into::<HtmlSelectElement>().ok())
+        .map(|select| select.value())
+        .unwrap_or_default()
+}
+
+fn submit_contact_save(form: &Element) {
+    with_app(|app| {
+        app.contact_draft.name = input_value(form, "input[name=\"name\"]");
+        app.contact_draft.document = input_value(form, "input[name=\"document\"]");
+        app.contact_draft.email = input_value(form, "input[name=\"email\"]");
+        app.contact_draft.phone = input_value(form, "input[name=\"phone\"]");
+        app.contact_draft.city = input_value(form, "input[name=\"city\"]");
+        app.contact_draft.state = input_value(form, "input[name=\"state\"]");
+        app.contact_draft.address = input_value(form, "input[name=\"address\"]");
+        app.contact_draft.notes = input_value(form, "input[name=\"notes\"]");
+        if let Some(role) = ContactRole::from_key(&select_value(form, "select[name=\"role\"]")) {
+            app.contact_draft.role = role;
+        }
+        app.contact_draft.private_scope = input_checked(form, "#contact-private");
+    });
+    let id = new_record_id("contact");
+    persist_cadastro(|app, now| app.save_contact_draft(id, now));
+}
+
+fn submit_process_save(form: &Element) {
+    with_app(|app| {
+        app.process_draft.number = input_value(form, "input[name=\"number\"]");
+        app.process_draft.no_number_reason = input_value(form, "input[name=\"no-number-reason\"]");
+        app.process_draft.contact_id = select_value(form, "select[name=\"contact\"]");
+        app.process_draft.client = input_value(form, "input[name=\"client\"]");
+        app.process_draft.opposing = input_value(form, "input[name=\"opposing\"]");
+        app.process_draft.court = input_value(form, "input[name=\"court\"]");
+        app.process_draft.area = input_value(form, "input[name=\"area\"]");
+        app.process_draft.action_type = input_value(form, "input[name=\"action-type\"]");
+        app.process_draft.notes = input_value(form, "input[name=\"notes\"]");
+        app.process_draft.secrecy = input_checked(form, "#process-secrecy");
+        app.process_draft.private_scope = input_checked(form, "#process-private");
+    });
+    let id = new_record_id("process");
+    persist_cadastro(|app, now| app.save_process_draft(id, now));
+}
+
+fn submit_finance_save(form: &Element) {
+    with_app(|app| {
+        if let Some(kind) = FinanceKind::from_key(&select_value(form, "select[name=\"kind\"]")) {
+            app.finance_draft.kind = kind;
+        }
+        app.finance_draft.owner = select_value(form, "select[name=\"owner\"]");
+        app.finance_draft.amount_text = input_value(form, "input[name=\"amount\"]");
+        app.finance_draft.description = input_value(form, "input[name=\"description\"]");
+        app.finance_draft.date = input_value(form, "input[name=\"date\"]");
+        app.finance_draft.status = select_value(form, "select[name=\"status\"]");
+        app.finance_draft.notes = input_value(form, "input[name=\"notes\"]");
+        app.finance_draft.private_scope = input_checked(form, "#finance-private");
+    });
+    let id = new_record_id("fin");
+    persist_cadastro(|app, now| app.save_finance_draft(id, now));
+}
+
 fn submit_task_add(form: &Element) {
     let title = input_value(form, "input[name=\"title\"]");
     let client = input_value(form, "input[name=\"client\"]");
@@ -2812,6 +2968,87 @@ fn handle_action(element: &Element, action: &str) {
             if changed {
                 render_preserving_focus();
                 announce("Processo selecionado.");
+            }
+        }
+        "select-contact" => {
+            let changed = with_app(|app| app.select_contact(&id));
+            if changed {
+                render_preserving_focus();
+                announce("Contato selecionado.");
+            }
+        }
+        "contact-create" => {
+            with_app(|app| app.open_contact_create());
+            render_preserving_focus();
+            focus_id_or_title("contact-name");
+        }
+        "process-create" => {
+            with_app(|app| app.open_process_create());
+            render_preserving_focus();
+            focus_id_or_title("process-client");
+        }
+        "finance-create" => {
+            if with_app(|app| app.can_write_finance()) {
+                with_app(|app| app.open_finance_create());
+                render_preserving_focus();
+                focus_id_or_title("finance-amount");
+            }
+        }
+        "finance-edit" => {
+            if with_app(|app| app.can_write_finance()) {
+                with_app(|app| app.open_finance_edit(&id));
+                render_preserving_focus();
+                focus_id_or_title("finance-amount");
+            }
+        }
+        "cadastro-edit" => {
+            let kind = element.get_attribute("data-kind").unwrap_or_default();
+            match kind.as_str() {
+                "contact" => with_app(|app| app.open_contact_edit(&id)),
+                "process" => with_app(|app| app.open_process_edit(&id)),
+                _ => {}
+            }
+            render_preserving_focus();
+            match kind.as_str() {
+                "contact" => focus_id_or_title("contact-name"),
+                "process" => focus_id_or_title("process-client"),
+                _ => focus_id_or_title("page-title"),
+            }
+        }
+        "cadastro-delete" => {
+            let kind = element.get_attribute("data-kind").unwrap_or_default();
+            with_app(|app| app.ask_delete_cadastro(&kind, &id));
+            render_preserving_focus();
+            focus_id_or_title("cadastro-delete-confirm");
+        }
+        "cadastro-delete-cancel" => {
+            with_app(|app| app.cancel_delete_cadastro());
+            render_preserving_focus();
+            focus_id_or_title("cadastro-delete");
+        }
+        "cadastro-delete-confirm" => {
+            persist_cadastro(|app, now| app.confirm_delete_cadastro(now));
+        }
+        "cadastro-cancel" => {
+            let screen = with_app(|app| app.screen);
+            with_app(|app| app.close_cadastro_forms());
+            render_preserving_focus();
+            match screen {
+                Screen::Contatos => focus_id_or_title("contact-create"),
+                Screen::Processos => focus_id_or_title("process-create"),
+                Screen::Financeiro => focus_id_or_title("finance-create"),
+                _ => focus_id_or_title("page-title"),
+            }
+        }
+        "finance-filter" => {
+            if let Some(filter) = crate::cadastros::FinanceFilter::from_key(&value) {
+                cancel_list_debounce();
+                with_app(|app| {
+                    app.finance_filter = filter;
+                    app.reset_region_limit("finance");
+                });
+                replace_deep_link();
+                render_preserving_focus();
             }
         }
         "select-publication" => {
@@ -3330,7 +3567,12 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
         let checked = input.checked();
         let is_list_query = matches!(
             key.as_str(),
-            "process-query" | "publication-query" | "task-query" | "agenda-query" | "contact-query"
+            "process-query"
+                | "publication-query"
+                | "task-query"
+                | "agenda-query"
+                | "contact-query"
+                | "finance-query"
         );
         if is_list_query {
             let cleared = value.trim().is_empty();
@@ -3354,6 +3596,10 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
                 "contact-query" => {
                     app.contact_query = value;
                     app.reset_region_limit("contacts");
+                }
+                "finance-query" => {
+                    app.finance_query = value;
+                    app.reset_region_limit("finance");
                 }
                 _ => {}
             });
@@ -3469,6 +3715,102 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
             }
             "task-new-fatal" => {
                 app.task_draft.fatal = checked;
+                false
+            }
+            "contact-name" => {
+                app.contact_draft.name = value;
+                false
+            }
+            "contact-document" => {
+                app.contact_draft.document = value;
+                false
+            }
+            "contact-email" => {
+                app.contact_draft.email = value;
+                false
+            }
+            "contact-phone" => {
+                app.contact_draft.phone = value;
+                false
+            }
+            "contact-city" => {
+                app.contact_draft.city = value;
+                false
+            }
+            "contact-state" => {
+                app.contact_draft.state = value;
+                false
+            }
+            "contact-address" => {
+                app.contact_draft.address = value;
+                false
+            }
+            "contact-notes" => {
+                app.contact_draft.notes = value;
+                false
+            }
+            "contact-private" => {
+                app.contact_draft.private_scope = checked;
+                false
+            }
+            "process-number" => {
+                app.process_draft.number = value;
+                false
+            }
+            "process-no-number-reason" => {
+                app.process_draft.no_number_reason = value;
+                false
+            }
+            "process-client" => {
+                app.process_draft.client = value;
+                false
+            }
+            "process-opposing" => {
+                app.process_draft.opposing = value;
+                false
+            }
+            "process-court" => {
+                app.process_draft.court = value;
+                false
+            }
+            "process-area" => {
+                app.process_draft.area = value;
+                false
+            }
+            "process-action-type" => {
+                app.process_draft.action_type = value;
+                false
+            }
+            "process-notes" => {
+                app.process_draft.notes = value;
+                false
+            }
+            "process-secrecy" => {
+                app.process_draft.secrecy = checked;
+                false
+            }
+            "process-private" => {
+                app.process_draft.private_scope = checked;
+                false
+            }
+            "finance-amount" => {
+                app.finance_draft.amount_text = value;
+                false
+            }
+            "finance-description" => {
+                app.finance_draft.description = value;
+                false
+            }
+            "finance-date" => {
+                app.finance_draft.date = value;
+                false
+            }
+            "finance-notes" => {
+                app.finance_draft.notes = value;
+                false
+            }
+            "finance-private" => {
+                app.finance_draft.private_scope = checked;
                 false
             }
             "credential-label" => {
@@ -3716,6 +4058,53 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
             }
             return;
         }
+        if let Ok(Some(select)) = target.closest("[data-change=\"contact-role-draft\"]") {
+            if let Ok(select) = select.dyn_into::<HtmlSelectElement>() {
+                if let Some(role) = ContactRole::from_key(&select.value()) {
+                    with_app(|app| app.contact_draft.role = role);
+                }
+            }
+            return;
+        }
+        if let Ok(Some(select)) = target.closest("[data-change=\"finance-kind\"]") {
+            if let Ok(select) = select.dyn_into::<HtmlSelectElement>() {
+                if let Some(kind) = FinanceKind::from_key(&select.value()) {
+                    with_app(|app| {
+                        app.finance_draft.kind = kind;
+                        app.finance_draft.status = kind.default_status().to_string();
+                    });
+                    render_preserving_focus();
+                }
+            }
+            return;
+        }
+        if let Ok(Some(select)) = target.closest("[data-change=\"process-contact\"]") {
+            if let Ok(select) = select.dyn_into::<HtmlSelectElement>() {
+                let contact_id = select.value();
+                with_app(|app| {
+                    app.process_draft.contact_id = contact_id.clone();
+                    if let Some(contact) =
+                        app.data.contacts.iter().find(|item| item.id == contact_id)
+                    {
+                        app.process_draft.client = contact.name.clone();
+                    }
+                });
+                render_preserving_focus();
+            }
+            return;
+        }
+        if let Ok(Some(select)) = target.closest("[data-change=\"finance-owner\"]") {
+            if let Ok(select) = select.dyn_into::<HtmlSelectElement>() {
+                with_app(|app| app.finance_draft.owner = select.value());
+            }
+            return;
+        }
+        if let Ok(Some(select)) = target.closest("[data-change=\"finance-status\"]") {
+            if let Ok(select) = select.dyn_into::<HtmlSelectElement>() {
+                with_app(|app| app.finance_draft.status = select.value());
+            }
+            return;
+        }
         let Ok(Some(select)) = target.closest("[data-change=\"task-status\"]") else {
             return;
         };
@@ -3776,6 +4165,18 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
             Some("task-add") => {
                 event.prevent_default();
                 submit_task_add(&form);
+            }
+            Some("contact-save") => {
+                event.prevent_default();
+                submit_contact_save(&form);
+            }
+            Some("process-save") => {
+                event.prevent_default();
+                submit_process_save(&form);
+            }
+            Some("finance-save") => {
+                event.prevent_default();
+                submit_finance_save(&form);
             }
             Some("credential-totp-verify") => {
                 event.prevent_default();

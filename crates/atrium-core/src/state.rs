@@ -614,10 +614,8 @@ fn valid_recurring_expense(rule: &Value) -> bool {
         .get("description")
         .and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 160);
-    let amount_ok = obj
-        .get("amount")
-        .and_then(Value::as_f64)
-        .is_some_and(|a| a.is_finite() && a >= 0.0);
+    let amount_ok =
+        obj.get("amount").is_some() && crate::record_rules::valid_finance_amount(obj.get("amount"));
     let day_ok = obj
         .get("dayOfMonth")
         .and_then(Value::as_u64)
@@ -799,10 +797,8 @@ pub fn validate_state(state: &Value, expected: Option<u32>) -> Result<ValidatedS
                     .get("description")
                     .and_then(Value::as_str)
                     .is_some_and(|s| !s.trim().is_empty())
-                && expense
-                    .get("amount")
-                    .and_then(Value::as_f64)
-                    .is_some_and(|a| a.is_finite() && a >= 0.0)
+                && crate::record_rules::valid_finance_amount(expense.get("amount"))
+                && expense.get("amount").is_some()
                 && expense
                     .get("status")
                     .and_then(Value::as_str)

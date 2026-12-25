@@ -581,6 +581,16 @@ h3 {
   border-color: var(--v2-color-border-strong);
 }
 
+.banner.is-toast {
+  position: fixed;
+  right: var(--v2-space-4);
+  bottom: calc(var(--v2-space-4) + var(--atrium-safe-bottom, 0px));
+  z-index: 80;
+  margin: 0;
+  max-width: min(420px, calc(100vw - 32px));
+  box-shadow: var(--v2-shadow-elevated);
+}
+
 .banner.is-error {
   color: var(--v2-status-error-fg);
   background: var(--v2-status-error-bg);
@@ -653,7 +663,8 @@ h3 {
 .app-main[data-screen="processos"],
 .app-main[data-screen="publicacoes"],
 .app-main[data-screen="tarefas"],
-.app-main[data-screen="contatos"] {
+.app-main[data-screen="contatos"],
+.app-main[data-screen="financeiro"] {
   max-width: 1920px;
 }
 
@@ -913,9 +924,9 @@ h3 {
 }
 
 .chip.is-active {
-  color: var(--v2-action-primary-text);
-  background: var(--v2-action-primary-bg);
-  border-color: var(--v2-action-primary-border);
+  color: var(--v2-color-foreground);
+  background: var(--v2-color-surface-secondary);
+  border-color: var(--v2-color-border-strong);
 }
 
 .chip.is-active .count-chip {
@@ -1509,6 +1520,25 @@ h3 {
   display: inline-block;
   min-height: 28px;
   line-height: 28px;
+}
+
+.contact-card.is-selected {
+  border-color: var(--v2-color-foreground);
+}
+
+.contact-open {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--v2-space-1);
+  width: 100%;
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
 }
 
 /* ----- Cálculos ----- */
@@ -2172,6 +2202,14 @@ h3 {
 
   .app-main {
     padding: var(--v2-space-4) var(--v2-space-3) calc(96px + var(--atrium-safe-bottom));
+  }
+
+  .cadastro-form {
+    padding-bottom: calc(88px + var(--atrium-safe-bottom));
+  }
+
+  .banner.is-toast {
+    bottom: calc(80px + var(--atrium-safe-bottom));
   }
 
   .page-head {

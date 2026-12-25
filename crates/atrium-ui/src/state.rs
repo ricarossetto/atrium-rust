@@ -15,14 +15,20 @@
 use crate::api::{
     append_task_to_json, apply_publication_read_to_json, apply_publication_treatment_to_json,
     apply_task_status_to_json, ensure_state_object, if_match_header_value, is_route_unavailable,
-    scrub_string, AdminInviteItem, AdminUserItem, ApiError, ApiInfo, AuthStatus, AuthUser,
-    BackupEntry, CalculationMemorialResponse, CalculationRunResponse, CnisImportResponse,
+    parse_state, scrub_string, AdminInviteItem, AdminUserItem, ApiError, ApiInfo, AuthStatus,
+    AuthUser, BackupEntry, CalculationMemorialResponse, CalculationRunResponse, CnisImportResponse,
     CollectorDiagnoseResponse, CommunicationItem, CredentialAuditResponse, CredentialDraft,
     CredentialMetadata, DiagnoseDraft, DocumentItem, GlobalSearchResponse, JudicialJobItem,
     LoadedState, MfaEnrollChallenge, QrInspectResponse, QrTotpKind, SetupChallenge,
     StateSaveRequest, StateSaveResponse, StateSummary, StepUpResponse, SystemUpdateStatus,
     TrustedDeviceItem, WorkspaceItem, WorkspacesResponse, ADMIN_ASSIGNABLE_ROLES,
     CALCULATION_KINDS, DIAGNOSE_PORTALS, HEALTH_PROBLEM, STATE_SCHEMA_VERSION, STEP_UP_SCOPES,
+};
+use crate::cadastros::{
+    archive_contact, contact_draft_from_state, contact_has_links, delete_contact, delete_finance,
+    delete_process, finance_draft_from_entry, list_finance_entries, process_draft_from_state,
+    upsert_contact, upsert_finance, upsert_process, ContactDraft, FinanceDraft, FinanceEntry,
+    FinanceFilter, FinanceKind, ProcessDraft,
 };
 use crate::model::{
     calculate, demo_data, format_brl, format_percent_hundredths, parse_calc_form, AgendaEvent,
@@ -31,7 +37,7 @@ use crate::model::{
 };
 use serde_json::Value;
 
-/// As 8 telas do escopo Basic (navegação principal).
+/// Telas da navegação principal, inclusive Financeiro.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Dashboard,
@@ -40,6 +46,7 @@ pub enum Screen {
     Tarefas,
     Agenda,
     Contatos,
+    Financeiro,
     Calculos,
     Integracoes,
     /// Entrada, cadastro do primeiro acesso, conta/MFA e recuperação (fora do escopo Basic).
@@ -57,6 +64,7 @@ impl Screen {
             Screen::Tarefas => "Tarefas",
             Screen::Agenda => "Agenda",
             Screen::Contatos => "Contatos",
+            Screen::Financeiro => "Financeiro",
             Screen::Calculos => "Cálculos",
             Screen::Integracoes => "Integrações e fontes",
             Screen::Acesso => "Acesso",
@@ -73,6 +81,7 @@ impl Screen {
             Screen::Tarefas => "tasks",
             Screen::Agenda => "agenda",
             Screen::Contatos => "contacts",
+            Screen::Financeiro => "calculations",
             Screen::Calculos => "calculations",
             Screen::Integracoes => "integrations",
             Screen::Acesso => "login",
@@ -80,8 +89,8 @@ impl Screen {
         }
     }
 
-    /// As 8 telas do escopo Basic.
-    pub fn all() -> [Screen; 8] {
+    /// Telas da navegação principal.
+    pub fn all() -> [Screen; 9] {
         [
             Screen::Dashboard,
             Screen::Processos,
@@ -89,6 +98,7 @@ impl Screen {
             Screen::Tarefas,
             Screen::Agenda,
             Screen::Contatos,
+            Screen::Financeiro,
             Screen::Calculos,
             Screen::Integracoes,
         ]
@@ -108,6 +118,7 @@ impl Screen {
             Screen::Tarefas => "tarefas",
             Screen::Agenda => "agenda",
             Screen::Contatos => "contatos",
+            Screen::Financeiro => "financeiro",
             Screen::Calculos => "calculos",
             Screen::Integracoes => "integracoes",
             Screen::Acesso => "acesso",
@@ -138,6 +149,7 @@ pub struct DeepLink {
     pub publication_filter: Option<PublicationFilter>,
     pub task_mode: Option<TaskViewMode>,
     pub contact_role: Option<ContactRole>,
+    pub finance_filter: Option<FinanceFilter>,
 }
 
 impl DeepLink {
@@ -153,6 +165,7 @@ impl DeepLink {
             publication_filter: None,
             task_mode: None,
             contact_role: None,
+            finance_filter: None,
         }
     }
 }
@@ -185,7 +198,8 @@ pub fn format_deep_link_query_full(
 /// - `tab` em `acesso`, `credenciais`, `processos`, `publicacoes` e `integracoes`;
 /// - `filter` em `publicacoes` (só na aba de publicações);
 /// - `mode` em `tarefas`;
-/// - `role` em `contatos`.
+/// - `role` em `contatos`;
+/// - `filter` em `financeiro`.
 ///
 /// Valores desconhecidos, parâmetros extras ou em tela errada, duplicatas e
 /// caracteres de controle retornam `None`.
@@ -210,9 +224,10 @@ pub fn parse_deep_link(search: &str) -> Option<DeepLink> {
         }
     }
     let screen = Screen::from_slug(screen?)?;
-    let allowed_here = (filter.is_none() || screen == Screen::Publicacoes)
-        && (mode.is_none() || screen == Screen::Tarefas)
-        && (role.is_none() || screen == Screen::Contatos);
+    let allowed_here =
+        (filter.is_none() || screen == Screen::Publicacoes || screen == Screen::Financeiro)
+            && (mode.is_none() || screen == Screen::Tarefas)
+            && (role.is_none() || screen == Screen::Contatos);
     if !allowed_here {
         return None;
     }
@@ -254,7 +269,11 @@ pub fn parse_deep_link(search: &str) -> Option<DeepLink> {
         if link.publications_tab == Some(PublicationsTab::Communications) {
             return None;
         }
-        link.publication_filter = Some(PublicationFilter::from_key(value)?);
+        if screen == Screen::Financeiro {
+            link.finance_filter = Some(FinanceFilter::from_key(value)?);
+        } else {
+            link.publication_filter = Some(PublicationFilter::from_key(value)?);
+        }
     }
     if let Some(value) = mode {
         link.task_mode = Some(TaskViewMode::from_key(value)?);
@@ -1081,6 +1100,19 @@ pub struct App {
     pub contact_query: String,
     pub contact_limit: usize,
     pub contact_role: Option<ContactRole>,
+    pub selected_contact: Option<String>,
+    pub finance_query: String,
+    pub finance_limit: usize,
+    pub finance_filter: FinanceFilter,
+    pub finance_entries: Vec<FinanceEntry>,
+    pub contact_draft: ContactDraft,
+    pub process_draft: ProcessDraft,
+    pub finance_draft: FinanceDraft,
+    pub contact_form_open: bool,
+    pub process_form_open: bool,
+    pub finance_form_open: bool,
+    pub cadastro_form_error: Option<String>,
+    pub pending_delete: Option<(String, String)>,
     pub calc_input: CalcInput,
     pub calc_form: CalcForm,
     pub calc_result: Option<Result<CalcResult, CalcError>>,
@@ -1293,6 +1325,19 @@ impl Default for App {
             contact_query: String::new(),
             contact_limit: DEFAULT_PAGE_LIMIT,
             contact_role: None,
+            selected_contact: None,
+            finance_query: String::new(),
+            finance_limit: DEFAULT_PAGE_LIMIT,
+            finance_filter: FinanceFilter::All,
+            finance_entries: Vec::new(),
+            contact_draft: ContactDraft::default(),
+            process_draft: ProcessDraft::default(),
+            finance_draft: FinanceDraft::default(),
+            contact_form_open: false,
+            process_form_open: false,
+            finance_form_open: false,
+            cadastro_form_error: None,
+            pending_delete: None,
             calc_input: CalcInput::default(),
             calc_form: CalcForm::default(),
             calc_result: None,
@@ -1512,6 +1557,48 @@ fn fold_latin_char(ch: char) -> char {
     }
 }
 
+fn demo_state_from_views(data: &DemoData) -> Value {
+    let contacts: Vec<Value> = data
+        .contacts
+        .iter()
+        .map(|contact| {
+            serde_json::json!({
+                "id": contact.id,
+                "name": contact.name,
+                "contactRole": contact.role.key(),
+                "type": contact.role.key(),
+                "email": contact.email,
+                "phone": contact.phone,
+                "notes": contact.note,
+            })
+        })
+        .collect();
+    let processes: Vec<Value> = data
+        .processes
+        .iter()
+        .map(|process| {
+            serde_json::json!({
+                "id": process.id,
+                "number": process.number,
+                "client": process.client,
+                "opposingParty": process.opposing,
+                "court": process.court,
+                "actionType": process.area,
+                "secrecy": process.secrecy,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "schemaVersion": 12,
+        "contacts": contacts,
+        "processes": processes,
+        "officeExpenses": [],
+        "tasks": [],
+        "intimations": [],
+        "agenda": [],
+    })
+}
+
 fn normalize_query(value: &str) -> String {
     let trimmed = value.trim();
     if trimmed.is_empty() {
@@ -1560,6 +1647,7 @@ impl App {
         } else if screen == Screen::Credenciais {
             self.credentials_tab = CredentialsTab::Vault;
         }
+        self.close_cadastro_forms();
         self.sidebar_open = false;
         self.mobile_search_open = false;
     }
@@ -1593,6 +1681,7 @@ impl App {
         self.task_limit = DEFAULT_PAGE_LIMIT;
         self.agenda_limit = DEFAULT_PAGE_LIMIT;
         self.contact_limit = DEFAULT_PAGE_LIMIT;
+        self.finance_limit = DEFAULT_PAGE_LIMIT;
     }
 
     /// Reseta o limite de paginação de uma região específica para 50.
@@ -1603,6 +1692,7 @@ impl App {
             "tasks" => self.task_limit = DEFAULT_PAGE_LIMIT,
             "agenda" => self.agenda_limit = DEFAULT_PAGE_LIMIT,
             "contacts" => self.contact_limit = DEFAULT_PAGE_LIMIT,
+            "finance" => self.finance_limit = DEFAULT_PAGE_LIMIT,
             _ => {}
         }
     }
@@ -1628,6 +1718,10 @@ impl App {
             }
             "contacts" => {
                 self.contact_limit = self.contact_limit.saturating_add(DEFAULT_PAGE_LIMIT);
+                true
+            }
+            "finance" => {
+                self.finance_limit = self.finance_limit.saturating_add(DEFAULT_PAGE_LIMIT);
                 true
             }
             _ => false,
@@ -1791,8 +1885,18 @@ impl App {
         scrub_string(&mut self.task_query);
         scrub_string(&mut self.agenda_query);
         scrub_string(&mut self.contact_query);
+        scrub_string(&mut self.finance_query);
+        self.finance_filter = FinanceFilter::All;
+        self.finance_entries.clear();
+        self.scrub_cadastro_drafts();
+        self.contact_form_open = false;
+        self.process_form_open = false;
+        self.finance_form_open = false;
+        self.cadastro_form_error = None;
+        self.pending_delete = None;
         self.reset_list_limits();
         self.selected_process = None;
+        self.selected_contact = None;
         self.selected_publication = None;
         self.publication_filter = PublicationFilter::All;
         self.contact_role = None;
@@ -2344,6 +2448,7 @@ impl App {
         if is_ready {
             self.data = loaded.data;
             self.raw_state = loaded.raw_state;
+            self.refresh_finance_entries();
             self.state_etag = loaded.etag;
             self.state_save_busy = false;
             self.pending_state_snapshot = None;
@@ -2608,6 +2713,7 @@ impl App {
             .data
             .contacts
             .iter()
+            .filter(|item| !self.contact_is_archived(&item.id))
             .filter(|item| self.contact_role.is_none_or(|role| item.role == role));
         if query.is_empty() {
             return role_filtered.collect();
@@ -2632,6 +2738,28 @@ impl App {
     pub fn selected_publication_item(&self) -> Option<&Publication> {
         let selected = self.selected_publication.as_deref()?;
         self.visible_publications()
+            .into_iter()
+            .find(|item| item.id == selected)
+    }
+
+    /// Seleciona um contato pelo id estável.
+    pub fn select_contact(&mut self, id: &str) -> bool {
+        match self
+            .filtered_contacts()
+            .into_iter()
+            .find(|item| item.id == id)
+        {
+            Some(found) => {
+                self.selected_contact = Some(found.id.clone());
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn selected_contact_item(&self) -> Option<&Contact> {
+        let selected = self.selected_contact.as_deref()?;
+        self.filtered_contacts()
             .into_iter()
             .find(|item| item.id == selected)
     }
@@ -2939,6 +3067,404 @@ impl App {
         Ok(self.build_state_save_plan(next_raw))
     }
 
+    /// Verdadeiro quando a sessão pode ver o financeiro. O servidor continua
+    /// sendo a autoridade: sem permissão, o estado já chega sem esses valores.
+    pub fn can_read_finance(&self) -> bool {
+        if self.source != DataSource::Api {
+            return true;
+        }
+        self.auth_user.as_ref().is_some_and(|user| {
+            user.is_admin()
+                || user.permissions.iter().any(|permission| {
+                    matches!(
+                        permission.trim(),
+                        "finance.read" | "finance.write" | "office.manage" | "office.principal"
+                    )
+                })
+        })
+    }
+
+    /// Verdadeiro quando a sessão pode alterar lançamentos. A tela só esconde
+    /// o formulário; a recusa definitiva vem do servidor.
+    pub fn can_write_finance(&self) -> bool {
+        if self.source != DataSource::Api {
+            return true;
+        }
+        self.auth_user.as_ref().is_some_and(|user| {
+            user.is_admin()
+                || user.permissions.iter().any(|permission| {
+                    matches!(
+                        permission.trim(),
+                        "finance.write" | "office.manage" | "office.principal"
+                    )
+                })
+        })
+    }
+
+    pub fn filtered_finance_entries(&self) -> Vec<&FinanceEntry> {
+        let query = normalize_query(&self.finance_query);
+        self.finance_entries
+            .iter()
+            .filter(|entry| match self.finance_filter {
+                FinanceFilter::All => true,
+                FinanceFilter::Despesa => entry.kind == FinanceKind::Despesa,
+                FinanceFilter::Parcela => entry.kind == FinanceKind::Parcela,
+                FinanceFilter::Recebimento => entry.kind == FinanceKind::Recebimento,
+            })
+            .filter(|entry| {
+                query.is_empty()
+                    || matches_query(&entry.description, &query)
+                    || matches_query(&entry.owner_label, &query)
+                    || matches_query(entry.kind.label(), &query)
+            })
+            .collect()
+    }
+
+    pub fn open_contact_create(&mut self) {
+        self.contact_draft = ContactDraft::default();
+        self.contact_form_open = true;
+        self.cadastro_form_error = None;
+        self.pending_delete = None;
+    }
+
+    pub fn open_contact_edit(&mut self, id: &str) {
+        if let Some(raw) = self.raw_state.as_ref() {
+            if let Some(draft) = contact_draft_from_state(raw, id) {
+                self.contact_draft = draft;
+                self.contact_form_open = true;
+                self.cadastro_form_error = None;
+                self.pending_delete = None;
+                return;
+            }
+        }
+        if let Some(contact) = self.data.contacts.iter().find(|item| item.id == id) {
+            self.contact_draft = ContactDraft {
+                id: Some(contact.id.clone()),
+                name: contact.name.clone(),
+                role: contact.role,
+                email: contact.email.clone(),
+                phone: contact.phone.clone(),
+                notes: contact.note.clone(),
+                ..ContactDraft::default()
+            };
+            self.contact_form_open = true;
+            self.cadastro_form_error = None;
+            self.pending_delete = None;
+        }
+    }
+
+    pub fn open_process_create(&mut self) {
+        self.process_draft = ProcessDraft::default();
+        self.process_form_open = true;
+        self.cadastro_form_error = None;
+        self.pending_delete = None;
+    }
+
+    pub fn open_process_edit(&mut self, id: &str) {
+        if let Some(raw) = self.raw_state.as_ref() {
+            if let Some(draft) = process_draft_from_state(raw, id) {
+                self.process_draft = draft;
+                self.process_form_open = true;
+                self.cadastro_form_error = None;
+                self.pending_delete = None;
+                self.selected_process = Some(id.to_string());
+                return;
+            }
+        }
+        if let Some(process) = self.data.processes.iter().find(|item| item.id == id) {
+            self.process_draft = ProcessDraft {
+                id: Some(process.id.clone()),
+                number: process.number.clone(),
+                client: process.client.clone(),
+                opposing: process.opposing.clone(),
+                court: process.court.clone(),
+                area: process.area.clone(),
+                secrecy: process.secrecy,
+                ..ProcessDraft::default()
+            };
+            self.process_form_open = true;
+            self.cadastro_form_error = None;
+            self.pending_delete = None;
+            self.selected_process = Some(id.to_string());
+        }
+    }
+
+    pub fn open_finance_create(&mut self) {
+        self.finance_draft = FinanceDraft {
+            date: self.today_iso.clone(),
+            ..FinanceDraft::default()
+        };
+        self.finance_form_open = true;
+        self.cadastro_form_error = None;
+        self.pending_delete = None;
+    }
+
+    pub fn open_finance_edit(&mut self, id: &str) {
+        if let Some(entry) = self.finance_entries.iter().find(|item| item.id == id) {
+            self.finance_draft = finance_draft_from_entry(entry);
+            self.finance_form_open = true;
+            self.cadastro_form_error = None;
+            self.pending_delete = None;
+        }
+    }
+
+    pub fn close_cadastro_forms(&mut self) {
+        self.contact_form_open = false;
+        self.process_form_open = false;
+        self.finance_form_open = false;
+        self.cadastro_form_error = None;
+        self.pending_delete = None;
+    }
+
+    fn scrub_cadastro_drafts(&mut self) {
+        scrub_string(&mut self.contact_draft.name);
+        scrub_string(&mut self.contact_draft.document);
+        scrub_string(&mut self.contact_draft.phone);
+        scrub_string(&mut self.contact_draft.email);
+        scrub_string(&mut self.contact_draft.city);
+        scrub_string(&mut self.contact_draft.state);
+        scrub_string(&mut self.contact_draft.address);
+        scrub_string(&mut self.contact_draft.notes);
+        self.contact_draft = ContactDraft::default();
+        scrub_string(&mut self.process_draft.number);
+        scrub_string(&mut self.process_draft.no_number_reason);
+        scrub_string(&mut self.process_draft.client);
+        scrub_string(&mut self.process_draft.opposing);
+        scrub_string(&mut self.process_draft.court);
+        scrub_string(&mut self.process_draft.area);
+        scrub_string(&mut self.process_draft.notes);
+        self.process_draft = ProcessDraft::default();
+        scrub_string(&mut self.finance_draft.owner);
+        scrub_string(&mut self.finance_draft.amount_text);
+        scrub_string(&mut self.finance_draft.description);
+        scrub_string(&mut self.finance_draft.date);
+        scrub_string(&mut self.finance_draft.status);
+        scrub_string(&mut self.finance_draft.notes);
+        self.finance_draft = FinanceDraft::default();
+        self.finance_entries.clear();
+    }
+
+    pub fn ask_delete_cadastro(&mut self, kind: &str, id: &str) {
+        self.pending_delete = Some((kind.to_string(), id.to_string()));
+        self.cadastro_form_error = None;
+    }
+
+    pub fn cancel_delete_cadastro(&mut self) {
+        self.pending_delete = None;
+    }
+
+    /// Grava contato em memória (demonstração) ou prepara o `POST /api/state`.
+    pub fn save_contact_draft(
+        &mut self,
+        id: String,
+        now_iso: &str,
+    ) -> Result<Option<StateSaveRequestPlan>, String> {
+        let owner = self.auth_user.as_ref().map(|user| user.id.clone());
+        let draft = self.contact_draft.clone();
+        let record_id = draft.id.clone().unwrap_or(id);
+        self.apply_cadastro_mutation(now_iso, |state| {
+            upsert_contact(state, &draft, &record_id, owner.as_deref(), now_iso)
+        })?;
+        self.selected_contact = Some(record_id);
+        if self.source != DataSource::Api {
+            self.contact_form_open = false;
+            self.contact_draft = ContactDraft::default();
+        }
+        self.finish_cadastro_save()
+    }
+
+    pub fn save_process_draft(
+        &mut self,
+        id: String,
+        now_iso: &str,
+    ) -> Result<Option<StateSaveRequestPlan>, String> {
+        let owner = self.auth_user.as_ref().map(|user| user.id.clone());
+        let draft = self.process_draft.clone();
+        let record_id = draft.id.clone().unwrap_or(id);
+        self.apply_cadastro_mutation(now_iso, |state| {
+            upsert_process(state, &draft, &record_id, owner.as_deref(), now_iso)
+        })?;
+        self.selected_process = Some(record_id);
+        if self.source != DataSource::Api {
+            self.process_form_open = false;
+            self.process_draft = ProcessDraft::default();
+        }
+        self.finish_cadastro_save()
+    }
+
+    pub fn save_finance_draft(
+        &mut self,
+        id: String,
+        now_iso: &str,
+    ) -> Result<Option<StateSaveRequestPlan>, String> {
+        if !self.can_write_finance() {
+            let message = "Você não pode alterar lançamentos financeiros.".to_string();
+            self.cadastro_form_error = Some(message.clone());
+            return Err(message);
+        }
+        let owner = self.auth_user.as_ref().map(|user| user.id.clone());
+        let draft = self.finance_draft.clone();
+        let record_id = draft.id.clone().unwrap_or(id);
+        self.apply_cadastro_mutation(now_iso, |state| {
+            upsert_finance(state, &draft, &record_id, owner.as_deref(), now_iso)
+        })?;
+        if self.source != DataSource::Api {
+            self.finance_form_open = false;
+            self.finance_draft = FinanceDraft::default();
+        }
+        self.finish_cadastro_save()
+    }
+
+    pub fn confirm_delete_cadastro(
+        &mut self,
+        now_iso: &str,
+    ) -> Result<Option<StateSaveRequestPlan>, String> {
+        let Some((kind, id)) = self.pending_delete.clone() else {
+            return Err("Nada para excluir.".to_string());
+        };
+        match kind.as_str() {
+            "contact" => {
+                let linked = self
+                    .raw_state
+                    .as_ref()
+                    .is_some_and(|state| contact_has_links(state, &id))
+                    || self.contact_has_local_links(&id);
+                self.apply_cadastro_mutation(now_iso, |state| {
+                    if linked {
+                        archive_contact(state, &id, now_iso)
+                    } else {
+                        delete_contact(state, &id)
+                    }
+                })?;
+            }
+            "process" => {
+                self.apply_cadastro_mutation(now_iso, |state| delete_process(state, &id))?;
+                if self.selected_process.as_deref() == Some(id.as_str()) {
+                    self.selected_process = None;
+                }
+            }
+            "finance" => {
+                if !self.can_write_finance() {
+                    return Err("Você não pode alterar lançamentos financeiros.".to_string());
+                }
+                self.apply_cadastro_mutation(now_iso, |state| delete_finance(state, &id))?;
+            }
+            _ => return Err("Nada para excluir.".to_string()),
+        }
+        if self.source != DataSource::Api {
+            self.pending_delete = None;
+            self.close_cadastro_forms();
+        }
+        self.finish_cadastro_save()
+    }
+
+    fn contact_is_archived(&self, id: &str) -> bool {
+        self.raw_state.as_ref().is_some_and(|state| {
+            state
+                .get("contacts")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .any(|item| {
+                    item.get("id").and_then(Value::as_str) == Some(id)
+                        && (item.get("archivedAt").is_some()
+                            || item.get("archived").and_then(Value::as_bool) == Some(true))
+                })
+        })
+    }
+
+    fn contact_has_local_links(&self, id: &str) -> bool {
+        self.data
+            .processes
+            .iter()
+            .any(|process| process.client == self.contact_name(id))
+            && self
+                .data
+                .contacts
+                .iter()
+                .any(|contact| contact.id == id && !contact.name.is_empty())
+            && self.raw_state.is_none()
+    }
+
+    fn contact_name(&self, id: &str) -> String {
+        self.data
+            .contacts
+            .iter()
+            .find(|contact| contact.id == id)
+            .map(|contact| contact.name.clone())
+            .unwrap_or_default()
+    }
+
+    fn apply_cadastro_mutation(
+        &mut self,
+        _now_iso: &str,
+        mutate: impl FnOnce(&mut Value) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let schema = self
+            .api
+            .state
+            .as_ref()
+            .and_then(|summary| summary.schema_version);
+        let mut next_raw = if self.raw_state.is_some() {
+            ensure_state_object(self.raw_state.as_ref(), schema)
+        } else {
+            demo_state_from_views(&self.data)
+        };
+        if self.source == DataSource::Api {
+            self.ensure_can_persist_state()?;
+            self.snapshot_for_state_save();
+        }
+        if let Err(message) = mutate(&mut next_raw) {
+            if self.source == DataSource::Api {
+                self.pending_state_snapshot = None;
+            }
+            self.cadastro_form_error = Some(message.clone());
+            return Err(message);
+        }
+        if self.source == DataSource::Api {
+            self.state_save_busy = true;
+            self.notice = Some("Salvando…".to_string());
+        }
+        self.raw_state = Some(next_raw);
+        self.refresh_views_from_raw_state();
+        self.cadastro_form_error = None;
+        Ok(())
+    }
+
+    fn finish_cadastro_save(&mut self) -> Result<Option<StateSaveRequestPlan>, String> {
+        if self.source != DataSource::Api {
+            self.notice =
+                Some("Alteração feita só nesta tela. Nenhuma gravação foi feita.".to_string());
+            return Ok(None);
+        }
+        let next_raw = self
+            .raw_state
+            .clone()
+            .ok_or_else(|| "Não foi possível gravar. Recarregue os dados.".to_string())?;
+        Ok(Some(self.build_state_save_plan(next_raw)))
+    }
+
+    fn refresh_finance_entries(&mut self) {
+        self.finance_entries = self
+            .raw_state
+            .as_ref()
+            .map(list_finance_entries)
+            .unwrap_or_default();
+    }
+
+    fn refresh_views_from_raw_state(&mut self) {
+        if let Some(raw) = self.raw_state.as_ref() {
+            if let Ok(body) = serde_json::to_string(raw) {
+                if let Ok(loaded) = parse_state(&body) {
+                    self.data.processes = loaded.data.processes;
+                    self.data.contacts = loaded.data.contacts;
+                }
+            }
+        }
+        self.refresh_finance_entries();
+        self.normalize_selection();
+    }
+
     /// Confirmação `200` de `POST /api/state`: atualiza revisão, `ETag` e aviso.
     pub fn state_mutation_saved(
         &mut self,
@@ -2949,6 +3475,7 @@ impl App {
         self.pending_state_snapshot = None;
         self.state_save_busy = false;
         self.raw_state = Some(next_raw_state);
+        self.refresh_views_from_raw_state();
         self.state_etag = etag
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
@@ -2975,6 +3502,9 @@ impl App {
             sources: self.data.sources.len(),
         });
         self.load = LoadState::ApiReady;
+        self.close_cadastro_forms();
+        self.scrub_cadastro_drafts();
+        self.refresh_finance_entries();
         self.notice = Some("Alteração salva.".to_string());
     }
 
@@ -2988,6 +3518,7 @@ impl App {
             self.state_etag = snapshot.state_etag;
             self.selected_publication = snapshot.selected_publication;
             self.task_draft = snapshot.task_draft;
+            self.refresh_views_from_raw_state();
         }
         self.state_save_busy = false;
         self.notice = None;
@@ -2999,9 +3530,20 @@ impl App {
             return;
         }
         match error {
-            ApiError::Conflict(detail) => self.report_conflict(detail),
-            ApiError::Throttled { .. } => self.report_throttled(&error.message()),
-            _ => self.report_error(&error.message()),
+            ApiError::Conflict(detail) => {
+                self.cadastro_form_error = Some(
+                    "Outra pessoa salvou antes de você. Sua alteração não foi gravada.".to_string(),
+                );
+                self.report_conflict(detail);
+            }
+            ApiError::Throttled { .. } => {
+                self.cadastro_form_error = Some(error.message());
+                self.report_throttled(&error.message());
+            }
+            _ => {
+                self.cadastro_form_error = Some(error.message());
+                self.report_error(&error.message());
+            }
         }
     }
 
@@ -3982,6 +4524,9 @@ impl App {
                         self.task_mode = link.task_mode.unwrap_or(TaskViewMode::List);
                     }
                     Screen::Contatos => self.contact_role = link.contact_role,
+                    Screen::Financeiro => {
+                        self.finance_filter = link.finance_filter.unwrap_or(FinanceFilter::All);
+                    }
                     _ => {}
                 }
             }
@@ -4009,6 +4554,9 @@ impl App {
                 Some(("mode", self.task_mode.key()))
             }
             Screen::Contatos => self.contact_role.map(|role| ("role", role.key())),
+            Screen::Financeiro if self.finance_filter != FinanceFilter::All => {
+                Some(("filter", self.finance_filter.key()))
+            }
             _ => None,
         };
         match extra {
