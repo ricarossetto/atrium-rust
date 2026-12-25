@@ -2061,6 +2061,20 @@ async function main() {
           scope: "private",
           privateOwnerUserId: owner,
         });
+        state.contacts.push({
+          id: "c-recusa-e2e",
+          name: "Contato Recusa E2E",
+          expenses: [
+            {
+              id: "exp-recusa-e2e",
+              description: "Despesa privada E2E",
+              amount: "77.77",
+              status: "pendente",
+              scope: "private",
+              privateOwnerUserId: owner,
+            },
+          ],
+        });
         const saved = await fetch("/api/state", {
           method: "POST",
           credentials: "same-origin",
@@ -2128,6 +2142,27 @@ async function main() {
       assert(
         !readerView.body.includes("exp-privada-e2e") && !readerView.body.includes("77.77"),
         "leitor financeiro não pode receber lançamento privado de outro usuário",
+      );
+
+      // Excluir o pai apagaria um item que a pessoa não vê: recusa simples, sem detalhe.
+      await page.click("#nav-contatos");
+      await page.locator("#app a, #app button", { hasText: "Contato Recusa E2E" }).first().click();
+      await page.click("#cadastro-delete");
+      await page.waitForSelector("#cadastro-delete-confirm", { timeout: 10000 });
+      expectedHttpConsole.push({ path: "/api/state", status: 403 });
+      const [refused] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/state"),
+        page.click("#cadastro-delete-confirm"),
+      ]);
+      assert(refused.status() === 403, `exclusão deveria ser recusada, veio ${refused.status()}`);
+      await page.waitForSelector("#cadastro-form-error", { timeout: 10000 });
+      const refusal = (await page.locator("#cadastro-form-error").innerText()).trim();
+      assert(refusal === "Você não tem permissão para excluir este cadastro.", `recusa: ${refusal}`);
+      await shot(page, "contatos-exclusao-recusada", "Contato Recusa E2E");
+      await page.click("#cadastro-delete-cancel");
+      assert(
+        (await page.locator("#app").innerText()).includes("Contato Recusa E2E"),
+        "o contato precisa continuar na tela",
       );
       return { hidden: true };
     });

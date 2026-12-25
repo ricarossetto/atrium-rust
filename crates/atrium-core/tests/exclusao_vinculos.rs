@@ -324,3 +324,246 @@ fn financeiro_oculto_dentro_do_pai_continua_recusando_a_exclusao() {
     let error = merge_projected_write(&state, &incoming, &a, &policy()).unwrap_err();
     assert!(!format!("{error:?}").contains("e-1"));
 }
+
+const INNER: [&str; 8] = [
+    "movements",
+    "notes",
+    "deadlines",
+    "events",
+    "documents",
+    "tasks",
+    "publications",
+    "intimations",
+];
+
+fn private_of(owner: &str, mut item: Value) -> Value {
+    item["scope"] = json!("private");
+    item["privateOwnerUserId"] = json!(owner);
+    item
+}
+
+/// Exclui os registros indicados e devolve o resultado da gravação.
+fn delete(
+    state: &Value,
+    who: &PrincipalContext,
+    ids: &[&str],
+) -> Result<Value, atrium_core::ProjectionError> {
+    let mut incoming = view(state, who);
+    for name in ["processes", "contacts", "leads"] {
+        if let Some(items) = incoming.get_mut(name).and_then(Value::as_array_mut) {
+            items.retain(|item| !ids.iter().any(|id| item["id"] == *id));
+        }
+    }
+    merge_projected_write(state, &incoming, who, &policy()).map(|result| result.state)
+}
+
+#[test]
+fn id_repetido_em_outro_pai_nao_torna_particular_o_item_comum() {
+    let (a, b) = (person("u-a"), person("u-b"));
+    for list in INNER.iter().chain(&["expenses", "receipts"]) {
+        for hidden_first in [false, true] {
+            let item = |text: &str| json!({ "id": "dup", "text": text, "description": text, "amount": 1, "status": "pendente" });
+            let mut parents = vec![
+                json!({ "id": "p-comum", "client": "Um", *list: [item("Comum")] }),
+                json!({ "id": "p-oculto", "client": "Dois", *list: [private_of("u-b", item("De B"))] }),
+            ];
+            if hidden_first {
+                parents.reverse();
+            }
+            parents.push(json!({ "id": "p-sai", "client": "Sai" }));
+            let state = json!({ "schemaVersion": 12, "processes": parents,
+                "contacts": [{ "id": "c-sai", "name": "Sai" }] });
+            for gone in [&["p-sai"][..], &["c-sai"], &["p-sai", "c-sai"]] {
+                let after = delete(&state, &a, gone).expect("exclusão");
+                for id in ["p-comum", "p-oculto"] {
+                    assert_eq!(
+                        find(&after, "processes", id).unwrap()[*list],
+                        find(&state, "processes", id).unwrap()[*list],
+                        "{list} de {id}"
+                    );
+                }
+                assert!(view(&after, &b).to_string().contains("Comum"), "{list}");
+            }
+        }
+    }
+}
+
+#[test]
+fn item_repetido_ou_sem_id_so_muda_quando_dependia_do_pai_excluido() {
+    let (a, b) = (person("u-a"), person("u-b"));
+    let parent = private_of("u-a", json!({ "id": "p-pai", "client": "Particular" }));
+    let linked = |id: &str| json!({ "id": id, "title": "Ligada", "processId": "p-pai" });
+    let no_id = |title: &str| json!({ "title": title });
+    let state = json!({
+        "schemaVersion": 12,
+        "processes": [
+            parent,
+            { "id": "p-1", "client": "Um", "tasks": [
+                { "id": "dup", "title": "Comum" }, linked("dup"),
+                no_id("Sem id comum"),
+                { "title": "Sem id ligada", "processId": "p-pai" }
+            ] },
+            { "id": "p-2", "client": "Dois", "tasks": [{ "id": "dup", "title": "Comum dois" }] }
+        ],
+        "tasks": [no_id("Topo comum"), { "title": "Topo ligada", "processId": "p-pai" }]
+    });
+    for ui_unlinks in [false, true] {
+        let mut incoming = view(&state, &a);
+        remove(&mut incoming, "processes", "p-pai");
+        if ui_unlinks {
+            let lists = ["/processes/0/tasks/1", "/processes/0/tasks/3", "/tasks/1"];
+            for path in lists {
+                let item = incoming.pointer_mut(path).unwrap().as_object_mut().unwrap();
+                assert!(item.remove("processId").is_some(), "{path}");
+            }
+        }
+        let after = save(&state, &incoming, &a);
+        let others = view(&after, &b).to_string();
+        for title in ["\"Comum\"", "Comum dois", "Sem id comum", "Topo comum"] {
+            assert!(others.contains(title), "{title} sumiu: {after}");
+        }
+        for title in ["\"Ligada\"", "Sem id ligada", "Topo ligada"] {
+            assert!(!others.contains(title), "{title} apareceu: {after}");
+            assert!(view(&after, &a).to_string().contains(title), "{title}");
+        }
+    }
+}
+
+#[test]
+fn pai_com_id_repetido_nao_torna_particular_o_item_comum() {
+    let a = person("u-a");
+    let state = json!({
+        "schemaVersion": 12,
+        "processes": [
+            { "id": "p-sai", "client": "Sai" },
+            { "id": "p-dup", "client": "Um", "scope": "private", "privateOwnerUserId": "u-b",
+              "notes": [private_of("u-b", json!({ "id": "n", "text": "De B" }))] },
+            { "id": "p-outro", "client": "Dois", "notes": [{ "id": "n", "text": "Comum" }] }
+        ],
+        "contacts": [
+            { "id": "p-outro", "name": "Mesmo id", "notes": [
+                private_of("u-b", json!({ "id": "n", "text": "De B" }))] }
+        ]
+    });
+    let after = delete(&state, &a, &["p-sai"]).expect("exclusão");
+    assert_eq!(
+        find(&after, "processes", "p-outro"),
+        find(&state, "processes", "p-outro")
+    );
+
+    let state = json!({
+        "schemaVersion": 12,
+        "processes": [
+            { "id": "p-sai", "client": "Sai" },
+            { "id": "p-dup", "client": "Um", "tasks": [
+                { "id": "n", "title": "Quebrada", "processId": "p-inexistente", "captureSuppressed": true }] },
+            { "id": "p-dup", "client": "Dois", "tasks": [{ "id": "n", "title": "Comum" }] }
+        ]
+    });
+    let after = delete(&state, &a, &["p-sai"]).expect("exclusão");
+    let task = &find(&after, "processes", "p-dup").unwrap()["tasks"][0];
+    assert_eq!(task, &json!({ "id": "n", "title": "Comum" }));
+}
+
+#[test]
+fn mudanca_de_escopo_na_mesma_gravacao_nao_e_desfeita_pela_exclusao() {
+    let a = person("u-a");
+    let state = json!({
+        "schemaVersion": 12,
+        "processes": [
+            { "id": "p-sai", "client": "Sai" },
+            private_of("u-a", json!({ "id": "p-meu", "client": "Meu" })),
+            { "id": "p-comum", "client": "Comum" }
+        ],
+        "tasks": [{ "id": "t", "title": "Tarefa", "processId": "p-meu" }]
+    });
+    let mut incoming = view(&state, &a);
+    remove(&mut incoming, "processes", "p-sai");
+    // Escolha explícita, sem relação com o processo excluído.
+    incoming["tasks"][0]["processId"] = json!("p-comum");
+    let after = save(&state, &incoming, &a);
+    assert!(after["tasks"][0].get("privateOwnerUserId").is_none());
+}
+
+#[test]
+fn item_particular_alheio_dentro_do_pai_recusa_a_exclusao() {
+    let (a, b) = (person("u-a"), person("u-b"));
+    for (kind, id) in [("processes", "x-1"), ("contacts", "x-1"), ("leads", "x-1")] {
+        for list in INNER {
+            if (kind, list) == ("leads", "notes") {
+                continue; // Em lead, anotação é texto.
+            }
+            let hidden = private_of(
+                "u-b",
+                json!({ "id": "i-b", "text": "Segredo", "title": "Segredo" }),
+            );
+            let parent = json!({ "id": id, "client": "Cliente", "name": "Cliente",
+                list: [{ "id": "i-a", "text": "Comum", "title": "Comum" }, hidden] });
+            let state =
+                json!({ "schemaVersion": 12, kind: [parent, { "id": "x-2", "name": "Outro" }] });
+            // Sozinho ou junto de outro pai, na mesma gravação.
+            for ids in [&["x-1"][..], &["x-2", "x-1"]] {
+                let error = delete(&state, &a, ids).expect_err(list);
+                let expected = {
+                    let expense = private_of("u-b", json!({ "id": "e", "amount": 1 }));
+                    let state = json!({ "schemaVersion": 12,
+                        kind: [{ "id": "x-1", "name": "Cliente", "expenses": [expense] }] });
+                    delete(&state, &a, &["x-1"]).expect_err("financeiro")
+                };
+                assert_eq!(
+                    format!("{error:?}"),
+                    format!("{expected:?}"),
+                    "mesma recusa do financeiro"
+                );
+            }
+            assert!(delete(&state, &a, &["x-2"]).is_ok(), "{list}");
+            let after = delete(&state, &b, &["x-1"]).expect("o dono pode excluir");
+            assert!(find(&after, kind, "x-1").is_none());
+        }
+    }
+}
+
+#[test]
+fn item_ligado_a_processo_particular_alheio_recusa_a_exclusao() {
+    let a = person("u-a");
+    let state = json!({
+        "schemaVersion": 12,
+        "processes": [
+            { "id": "p-1", "client": "Cliente",
+              "tasks": [{ "id": "t", "title": "Tarefa", "processId": "p-b" }] },
+            private_of("u-b", json!({ "id": "p-b", "client": "De B" }))
+        ]
+    });
+    assert!(delete(&state, &a, &["p-1"]).is_err());
+}
+
+#[test]
+fn item_suprimido_ou_unificado_nao_prende_a_exclusao() {
+    let a = person("u-a");
+    let private = |item| private_of("u-b", item);
+    let items = [
+        json!({ "id": "i", "captureSuppressed": true }),
+        private(json!({ "id": "i", "captureSuppressed": true })),
+        json!({ "id": "i", "mergedInto": "outro" }),
+        private(json!({ "id": "i", "mergedInto": "outro" })),
+        json!({ "id": "i", "title": "Tarefa", "sourceIntimationId": "pub" }),
+        json!({ "id": "i", "title": "Tarefa", "entrada": { "publicationId": "pub" } }),
+        json!({ "id": "i", "title": "Tarefa", "processId": "p-suprimido" }),
+        private_of("u-a", json!({ "id": "i", "title": "Minha" })),
+        json!({ "id": "i", "title": "Comum", "processId": "p-1" }),
+    ];
+    for item in items {
+        for list in INNER {
+            let state = json!({
+                "schemaVersion": 12,
+                "processes": [
+                    { "id": "p-1", "client": "Cliente", list: [item] },
+                    { "id": "p-suprimido", "client": "Fora", "captureSuppressed": true }
+                ],
+                "intimations": [{ "id": "pub", "title": "Fora", "captureSuppressed": true }]
+            });
+            let after = delete(&state, &a, &["p-1"]);
+            assert!(after.is_ok(), "{list}: {item}: {after:?}");
+        }
+    }
+}

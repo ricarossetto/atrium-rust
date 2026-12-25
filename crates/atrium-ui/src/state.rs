@@ -3623,6 +3623,14 @@ impl App {
                 ApiError::Conflict(_) => {
                     "Outra pessoa salvou antes de você. Confira e salve de novo.".to_string()
                 }
+                ApiError::Forbidden { detail }
+                    if self.pending_delete.is_some()
+                        && detail
+                            .as_deref()
+                            .is_none_or(|text| text.contains("permissão")) =>
+                {
+                    "Você não tem permissão para excluir este cadastro.".to_string()
+                }
                 _ => error.message(),
             };
             self.cadastro_form_error = Some(message.into());

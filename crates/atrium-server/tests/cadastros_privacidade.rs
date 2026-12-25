@@ -652,3 +652,101 @@ async fn anotacao_do_formulario_nao_apaga_a_de_outra_pessoa() {
         assert_eq!(found.text().contains("p-1"), !text.is_empty(), "busca");
     }
 }
+
+/// Duas pessoas no servidor real; o mesmo id de anotação existe em dois processos.
+#[tokio::test]
+async fn exclusao_nao_esconde_item_comum_nem_apaga_item_particular_alheio() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (router, admin, other) = two_people(&temp).await;
+    let status = get(&router, "/api/auth/status", Some(&other.cookie)).await;
+    let other_id = status.json()["user"]["id"]
+        .as_str()
+        .expect("id")
+        .to_string();
+    let hidden = |id: &str| {
+        json!({ "id": id, "text": "Segredo da outra pessoa", "title": "Segredo da outra pessoa",
+            "scope": "private", "privateOwnerUserId": other_id })
+    };
+    let state = json!({
+        "schemaVersion": 12,
+        "processes": [
+            { "id": "p-comum", "client": "Um", "notes": [{ "id": "dup", "text": "Nota comum" }] },
+            { "id": "p-oculto", "client": "Dois", "notes": [hidden("dup")] },
+            { "id": "p-tarefa", "client": "Três", "tasks": [hidden("t-1")] },
+            { "id": "p-sai", "client": "Sai" }
+        ],
+        "contacts": [
+            { "id": "c-oculto", "name": "Contato", "deadlines": [hidden("d-1")] },
+            { "id": "c-sai", "name": "Sai" }
+        ]
+    });
+    // Só dado antigo tem item interno particular: a API não o cria.
+    let key = atrium_server::EncryptionKey::from_base64(support::TEST_ENCRYPTION_KEY);
+    let paths = atrium_storage::WorkspacePaths::default_workspace(temp.path().join("data"));
+    atrium_storage::StateStore::new(paths.expect("pasta"), key.expect("chave"), "0.1.0-beta.2")
+        .expect("cofre")
+        .save(&state, None)
+        .expect("estado antigo");
+
+    // Quem não vê o item não apaga o pai; a recusa é a mesma do financeiro.
+    for ids in [
+        &["p-oculto"][..],
+        &["p-tarefa"],
+        &["c-oculto"],
+        &["p-sai", "c-sai", "p-tarefa"],
+    ] {
+        let (mut state, revision) = read_state(&router, &admin).await;
+        for name in ["processes", "contacts"] {
+            let items = state[name].as_array_mut().expect("lista");
+            items.retain(|item| !ids.iter().any(|id| item["id"] == *id));
+        }
+        let refused = save_state(&router, &admin, state, revision.as_deref()).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN, "{ids:?}");
+        let body = refused.json();
+        assert_eq!(body["code"], "FORBIDDEN", "{body}");
+        for leak in [
+            "Segredo",
+            "dup",
+            "t-1",
+            "d-1",
+            "notes",
+            "tasks",
+            "particular",
+        ] {
+            assert!(!refused.text().contains(leak), "{leak}: {body}");
+        }
+        let (kept, same) = read_state(&router, &admin).await;
+        assert_eq!(same, revision, "nada foi gravado");
+        assert_eq!(kept["processes"].as_array().unwrap().len(), 4);
+        assert_eq!(kept["contacts"].as_array().unwrap().len(), 2);
+    }
+
+    // Excluir processo e contato sem relação não muda a nota de ninguém.
+    let (mut state, revision) = read_state(&router, &admin).await;
+    for name in ["processes", "contacts"] {
+        let items = state[name].as_array_mut().expect("lista");
+        items.retain(|item| item["id"] != "p-sai" && item["id"] != "c-sai");
+    }
+    write_state(&router, &admin, state, revision.as_deref()).await;
+    let (mine, revision) = read_state(&router, &other).await;
+    assert_eq!(mine["processes"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        mine.to_string().matches("\"text\":\"Segredo").count(),
+        3,
+        "{mine}"
+    );
+    for who in [&admin, &other] {
+        let (seen, _) = read_state(&router, who).await;
+        let process = seen["processes"].as_array().unwrap().iter();
+        let process = process.clone().find(|item| item["id"] == "p-comum");
+        let note = &process.unwrap()["notes"][0];
+        assert_eq!(note["text"], "Nota comum");
+        assert!(note.get("privateOwnerUserId").is_none(), "{note}");
+    }
+
+    // O dono do item exclui normalmente.
+    let mut mine = mine;
+    mine["processes"] = json!([]);
+    mine["contacts"] = json!([]);
+    write_state(&router, &other, mine, revision.as_deref()).await;
+}

@@ -907,7 +907,20 @@ fn record_has_hidden_nested_finance(record: &Value, ctx: &AccessContext<'_>) -> 
     })
 }
 
-fn guard_hidden_nested_finance_removal(
+fn record_has_hidden_nested_item(record: &Value, ctx: &AccessContext<'_>) -> bool {
+    NESTED_PROCESS_COLLECTIONS.iter().any(|sub_name| {
+        record
+            .get(*sub_name)
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| ctx.hides_nested_item_of_others(sub_name, item))
+            })
+    })
+}
+
+fn guard_hidden_nested_removal(
     collection: &str,
     visible_persisted: &[Value],
     kept: &BTreeSet<usize>,
@@ -917,7 +930,9 @@ fn guard_hidden_nested_finance_removal(
         return Ok(());
     }
     let blocked = visible_persisted.iter().enumerate().any(|(index, record)| {
-        !kept.contains(&index) && record_has_hidden_nested_finance(record, ctx)
+        !kept.contains(&index)
+            && (record_has_hidden_nested_finance(record, ctx)
+                || record_has_hidden_nested_item(record, ctx))
     });
     if blocked {
         return Err(ProjectionError::unauthorized(
@@ -1200,7 +1215,7 @@ fn merge_domain_collection(
     // A3: a exclusão não pode contornar `finance.write`.
     let kept: BTreeSet<usize> = incoming_sources.into_iter().flatten().collect();
     guard_financial_record_removal(collection, &visible_persisted, &kept, ctx.principal)?;
-    guard_hidden_nested_finance_removal(collection, &visible_persisted, &kept, ctx)?;
+    guard_hidden_nested_removal(collection, &visible_persisted, &kept, ctx)?;
 
     // B-1: impede truncamento silencioso de registros ocultos em calculations ou arrays grandes.
     let total = hidden.len() + incoming_visible.len();
@@ -1886,6 +1901,77 @@ fn each_linkable(state: &mut Map<String, Value>, visit: &mut dyn FnMut(&str, &st
     }
 }
 
+/// Mesmos registros e mesma ordem de [`each_linkable`], com o id do pai.
+fn linkables(state: &Map<String, Value>) -> Vec<Linkable<'_>> {
+    let mut out = Vec::new();
+    for (name, value) in state {
+        if HISTORY_COLLECTIONS.contains(&name.as_str()) {
+            continue;
+        }
+        for item in value.as_array().into_iter().flatten() {
+            out.push(Linkable {
+                place: (name, None, "", record_primary_id(item)),
+                item,
+            });
+            if !matches!(name.as_str(), "processes" | "contacts" | "leads") {
+                continue;
+            }
+            for nested in NESTED_PROCESS_COLLECTIONS
+                .iter()
+                .chain(&NESTED_FINANCE_COLLECTIONS)
+            {
+                let items = item.get(*nested).and_then(Value::as_array);
+                for child in items.into_iter().flatten() {
+                    out.push(Linkable {
+                        place: (
+                            name,
+                            record_primary_id(item),
+                            nested,
+                            record_primary_id(child),
+                        ),
+                        item: child,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Item sem id volta da gravação como novo, com `scope: office` escrito.
+fn same_content(a: &Value, b: &Value) -> bool {
+    let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else {
+        return a == b;
+    };
+    let fields = |map| {
+        let map: &Map<String, Value> = map;
+        map.iter()
+            .filter(|(key, value)| key.as_str() != "scope" || *value != "office")
+            .collect::<BTreeMap<_, _>>()
+    };
+    fields(a) == fields(b)
+}
+
+struct Linkable<'a> {
+    /// Coleção, id do pai, lista interna e id do próprio registro.
+    place: (&'a str, Option<String>, &'a str, Option<String>),
+    item: &'a Value,
+}
+
+/// Desfaz os vínculos com os alvos. Devolve, na ordem de [`linkables`], quem tinha algum.
+fn unlink_targets(state: &mut Map<String, Value>, targets: &[LinkTarget]) -> Vec<bool> {
+    let mut linked = Vec::new();
+    each_linkable(state, &mut |name, nested, item| {
+        let collection = if nested.is_empty() { name } else { "" };
+        let mut any = false;
+        for target in targets {
+            any |= target.unlink(collection, item);
+        }
+        linked.push(any);
+    });
+    linked
+}
+
 fn eval_linkable(
     ctx: &AccessContext<'_>,
     collection: &str,
@@ -1940,44 +2026,78 @@ fn settle_removed_parents(
         *merged = map;
     }
 
-    let mut previous: BTreeMap<(String, String, String), &Value> = BTreeMap::new();
-    for (name, value) in persisted {
-        for item in value.as_array().into_iter().flatten() {
-            if let Some(id) = record_primary_id(item) {
-                previous.insert((name.clone(), String::new(), id), item);
-            }
-            for nested in NESTED_PROCESS_COLLECTIONS
-                .iter()
-                .chain(&NESTED_FINANCE_COLLECTIONS)
-            {
-                let children = item.get(*nested).and_then(Value::as_array);
-                for child in children.into_iter().flatten() {
-                    if let Some(id) = record_primary_id(child) {
-                        previous.insert((name.clone(), (*nested).to_string(), id), child);
-                    }
-                }
-            }
+    // Só a exclusão, sem as outras mudanças da gravação: diz quais registros
+    // estavam ocultos por causa do pai, diretamente ou em cadeia.
+    let mut settled = persisted.clone();
+    let linked = unlink_targets(&mut settled, &targets);
+    let mut without_parents = settled.clone();
+    for (name, removed) in [("processes", &processes), ("contacts", &contacts)] {
+        let kept = persisted.get(name).and_then(Value::as_array);
+        let mut kept = kept
+            .into_iter()
+            .flatten()
+            .map(|item| !removed.iter().any(|gone| std::ptr::eq(*gone, item)));
+        if let Some(items) = without_parents.get_mut(name).and_then(Value::as_array_mut) {
+            items.retain(|_| kept.next().unwrap_or(true));
         }
     }
-    let mut hidden_before = Vec::new();
-    each_linkable(merged, &mut |name, nested, item| {
-        let old = record_primary_id(item)
-            .and_then(|id| previous.get(&(name.to_string(), nested.to_string(), id)))
-            .copied()
-            .unwrap_or(item);
-        hidden_before.push(eval_linkable(&before, name, nested, old) != HideReason::Visible);
-        for target in &targets {
-            target.unlink(if nested.is_empty() { name } else { "" }, item);
-        }
-    });
+    let alone = AccessContext::build(&without_parents, &colleague);
+    let old = linkables(persisted);
+    let old_settled = linkables(&settled);
+    let mut previous: BTreeMap<_, Vec<usize>> = BTreeMap::new();
+    let mut depended = Vec::with_capacity(old.len());
+    for (index, entry) in old.iter().enumerate() {
+        let (name, _, nested, _) = &entry.place;
+        depended.push(
+            eval_linkable(&before, name, nested, entry.item) != HideReason::Visible
+                && (linked[index]
+                    || eval_linkable(&alone, name, nested, old_settled[index].item)
+                        == HideReason::Visible),
+        );
+        previous.entry(&entry.place).or_default().push(index);
+    }
 
+    let raw = merged.clone();
+    let still_linked = unlink_targets(merged, &targets);
     let snapshot = merged.clone();
     let after = AccessContext::build(&snapshot, &colleague);
-    let mut index = 0;
-    each_linkable(merged, &mut |name, nested, item| {
-        let was_hidden = hidden_before[index];
-        index += 1;
-        if !was_hidden || eval_linkable(&after, name, nested, item) != HideReason::Visible {
+    let restrict: Vec<bool> = linkables(&raw)
+        .iter()
+        .zip(linkables(&snapshot))
+        .zip(still_linked)
+        .map(|((sent, now), still_linked)| {
+            let (name, _, nested, id) = &sent.place;
+            if eval_linkable(&after, name, nested, now.item) != HideReason::Visible {
+                return false;
+            }
+            if still_linked
+                && eval_linkable(&before, name, nested, sent.item) != HideReason::Visible
+            {
+                return true;
+            }
+            let same = previous.get(&sent.place).map_or(&[][..], Vec::as_slice);
+            if !same.iter().any(|index| depended[*index]) {
+                return false;
+            }
+            if let ([index], Some(_)) = (same, id) {
+                return depended[*index];
+            }
+            // Id repetido ou ausente: vale o conteúdo; na dúvida, o escopo não muda.
+            let equal = |old: &[Linkable<'_>], item: &Value| -> Vec<usize> {
+                let same = same.iter().copied();
+                same.filter(|index| same_content(old[*index].item, item))
+                    .collect()
+            };
+            let mut matches = equal(&old, sent.item);
+            if matches.is_empty() {
+                matches = equal(&old_settled, now.item);
+            }
+            !matches.is_empty() && matches.iter().all(|index| depended[*index])
+        })
+        .collect();
+    let mut restrict = restrict.into_iter();
+    each_linkable(merged, &mut |_, _, item| {
+        if !restrict.next().unwrap_or(false) {
             return;
         }
         if let Some(map) = item.as_object_mut() {

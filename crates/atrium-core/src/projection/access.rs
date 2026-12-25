@@ -515,6 +515,14 @@ impl<'a> ContactIndex<'a> {
     }
 }
 
+const PUBLICATION_LINK_FIELDS: [&str; 5] = [
+    "publicationId",
+    "intimationId",
+    "sourceIntimationId",
+    "linkedIntimationId",
+    "intimationKey",
+];
+
 pub(crate) enum EntityLink<'a> {
     MissingExplicit,
     Found(&'a Value),
@@ -533,6 +541,7 @@ pub(crate) struct AccessContext<'a> {
     /// Nunca subtrai CNJs visíveis (protege contra hijacking de CNJ em B-4).
     pub(crate) protected_process_numbers: BTreeSet<String>,
     hidden_publication_ids: BTreeSet<String>,
+    suppressed_publication_ids: BTreeSet<String>,
     strict_hidden_contact_ids: BTreeSet<String>,
     hidden_task_ids: BTreeSet<String>,
     hidden_agenda_ids: BTreeSet<String>,
@@ -659,6 +668,7 @@ impl<'a> AccessContext<'a> {
             hidden_process_numbers,
             protected_process_numbers,
             hidden_publication_ids: BTreeSet::new(),
+            suppressed_publication_ids: BTreeSet::new(),
             strict_hidden_contact_ids: BTreeSet::new(),
             hidden_task_ids: BTreeSet::new(),
             hidden_agenda_ids: BTreeSet::new(),
@@ -687,8 +697,11 @@ impl<'a> AccessContext<'a> {
             let reason = ctx.eval_publication_access(pub_item);
             if reason != HideReason::Visible && reason != HideReason::Alias {
                 for key in record_lookup_keys(pub_item, false) {
-                    ctx.hidden_publication_ids
-                        .insert(normalize_collision_key(&key));
+                    let key = normalize_collision_key(&key);
+                    if reason == HideReason::Suppressed {
+                        ctx.suppressed_publication_ids.insert(key.clone());
+                    }
+                    ctx.hidden_publication_ids.insert(key);
                 }
             }
         }
@@ -809,13 +822,7 @@ impl<'a> AccessContext<'a> {
         if !obj.is_object() {
             return false;
         }
-        for field in [
-            "publicationId",
-            "intimationId",
-            "sourceIntimationId",
-            "linkedIntimationId",
-            "intimationKey",
-        ] {
+        for field in PUBLICATION_LINK_FIELDS {
             let Some(raw) = trimmed_field(obj, field) else {
                 continue;
             };
@@ -835,6 +842,47 @@ impl<'a> AccessContext<'a> {
             || record
                 .get("entrada")
                 .is_some_and(|e| self.obj_references_hidden_publication(e))
+    }
+
+    /// Apagar o pai apagaria um item que outra pessoa vê e esta não?
+    /// Item suprimido ou unificado, ou oculto só por publicação suprimida, não conta.
+    pub(crate) fn hides_nested_item_of_others(&self, field_name: &str, item: &Value) -> bool {
+        if !item.is_object() || is_suppressed(item) || is_alias(item) {
+            return false;
+        }
+        if check_private_access(item, self.principal).is_some() {
+            return true;
+        }
+        if record_private_info(item).0 {
+            return false;
+        }
+        let mut item = item.clone();
+        self.drop_suppressed_publication_links(&mut item);
+        if let Some(entrada) = item.get_mut("entrada") {
+            self.drop_suppressed_publication_links(entrada);
+        }
+        match self.eval_nested_subitem(field_name, &item) {
+            HideReason::Private | HideReason::Cascade => true,
+            // Lista vedada ao papel não é item de outra pessoa.
+            HideReason::Unauthorized => !self.principal.workspace_allows(&item),
+            HideReason::Visible | HideReason::Suppressed | HideReason::Alias => false,
+        }
+    }
+
+    fn drop_suppressed_publication_links(&self, obj: &mut Value) {
+        let Some(map) = obj.as_object_mut() else {
+            return;
+        };
+        for field in PUBLICATION_LINK_FIELDS {
+            let suppressed = map.get(field).and_then(Value::as_str).is_some_and(|raw| {
+                [normalize_collision_key(raw), self.resolve_alias_target(raw)]
+                    .iter()
+                    .any(|id| self.suppressed_publication_ids.contains(id))
+            });
+            if suppressed {
+                map.remove(field);
+            }
+        }
     }
 
     pub(crate) fn is_hidden_process_ref(&self, raw: &str) -> bool {

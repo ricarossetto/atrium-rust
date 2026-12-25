@@ -516,3 +516,25 @@ fn demonstracao_avisa_antes_de_arquivar_contato_ligado() {
     app.select_contact(&id);
     assert!(render_app(&app).contains("Arquivar contato"));
 }
+
+#[test]
+fn recusa_da_exclusao_e_simples_e_mantem_o_cadastro() {
+    for (kind, id, target) in [
+        ("contact", "c-1", Screen::Contatos),
+        ("process", "p-1", Screen::Processos),
+    ] {
+        let mut app = app_with(three_records());
+        app.navigate(target);
+        let before = app.raw_state.clone();
+        app.selected_contact = Some("c-1".into());
+        app.ask_delete_cadastro(kind, id);
+        assert!(app.confirm_delete_cadastro(NOW).unwrap().is_some());
+        let detail = Some("Você não tem permissão para realizar esta alteração.".into());
+        app.state_mutation_failed(&ApiError::Forbidden { detail }, false);
+        assert_eq!(app.raw_state, before, "o cadastro continua");
+        let html = render_app(&app);
+        assert!(html.contains("Você não tem permissão para excluir este cadastro."));
+        assert!(!html.contains("(403)"));
+        assert!(html.contains("cadastro-delete-cancel"));
+    }
+}

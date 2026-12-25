@@ -16,6 +16,7 @@ Mudanças relevantes para quem usa ou compila o ATRIUM Senda em Rust. As versõe
 
 ### Corrigido
 - Excluir processo ou contato não some mais com o registro particular de outra pessoa ligado a ele, nem mostra ao escritório o que estava oculto por causa de um processo ou contato particular.
+- Excluir processo ou contato não torna particular a anotação comum de outro cadastro e é recusado quando apagaria item particular de outra pessoa.
 - Processo com anotações volta a salvar, e as anotações aparecem no detalhe. Dados antigos com anotação em texto são adequados ao abrir.
 - Contato com o mesmo nome de outro não conta nem altera os processos do outro.
 
