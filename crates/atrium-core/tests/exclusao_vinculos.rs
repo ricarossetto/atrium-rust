@@ -1,9 +1,10 @@
 //! Exclusão de processo ou contato: o vínculo é desfeito também no que quem
 //! exclui não vê, sem ampliar quem vê cada registro.
 
+use atrium_core::item_ids::ensure_item_ids;
 use atrium_core::{
     merge_projected_write, project_state_for_principal, PrincipalContext, PrincipalRole,
-    WriteMergePolicy,
+    ProjectionError, WriteMergePolicy,
 };
 use serde_json::{json, Value};
 
@@ -32,6 +33,12 @@ fn policy() -> WriteMergePolicy {
         allow_private_creation: true,
         ..WriteMergePolicy::default()
     }
+}
+
+/// Estado como o servidor o abre: todo item com id.
+fn opened(mut state: Value) -> Value {
+    ensure_item_ids(&mut state, &[7; 32]);
+    state
 }
 
 fn view(state: &Value, who: &PrincipalContext) -> Value {
@@ -396,7 +403,7 @@ fn item_repetido_ou_sem_id_so_muda_quando_dependia_do_pai_excluido() {
     let parent = private_of("u-a", json!({ "id": "p-pai", "client": "Particular" }));
     let linked = |id: &str| json!({ "id": id, "title": "Ligada", "processId": "p-pai" });
     let no_id = |title: &str| json!({ "title": title });
-    let state = json!({
+    let state = opened(json!({
         "schemaVersion": 12,
         "processes": [
             parent,
@@ -408,7 +415,7 @@ fn item_repetido_ou_sem_id_so_muda_quando_dependia_do_pai_excluido() {
             { "id": "p-2", "client": "Dois", "tasks": [{ "id": "dup", "title": "Comum dois" }] }
         ],
         "tasks": [no_id("Topo comum"), { "title": "Topo ligada", "processId": "p-pai" }]
-    });
+    }));
     for ui_unlinks in [false, true] {
         let mut incoming = view(&state, &a);
         remove(&mut incoming, "processes", "p-pai");
@@ -453,7 +460,7 @@ fn pai_com_id_repetido_nao_torna_particular_o_item_comum() {
         find(&state, "processes", "p-outro")
     );
 
-    let state = json!({
+    let state = opened(json!({
         "schemaVersion": 12,
         "processes": [
             { "id": "p-sai", "client": "Sai" },
@@ -461,9 +468,10 @@ fn pai_com_id_repetido_nao_torna_particular_o_item_comum() {
                 { "id": "n", "title": "Quebrada", "processId": "p-inexistente", "captureSuppressed": true }] },
             { "id": "p-dup", "client": "Dois", "tasks": [{ "id": "n", "title": "Comum" }] }
         ]
-    });
+    }));
     let after = delete(&state, &a, &["p-sai"]).expect("exclusão");
-    let task = &find(&after, "processes", "p-dup").unwrap()["tasks"][0];
+    assert_eq!(after["processes"][0], state["processes"][1]);
+    let task = &after["processes"][1]["tasks"][0];
     assert_eq!(task, &json!({ "id": "n", "title": "Comum" }));
 }
 
@@ -652,18 +660,23 @@ fn trocar_lista_do_contato_por_texto_e_recusado_com_e_sem_item_oculto() {
     assert_eq!(errors[0], errors[1]);
 }
 
-/// Exclui `p-pai` (particular de u-a) enviando `sent` como a lista de `p-1`, que
-/// antes era `old`. Devolve a lista gravada e os títulos que outra pessoa vê.
-fn save_list(list: &str, old: &Value, sent: &Value) -> (Vec<Value>, Vec<String>) {
+/// Exclui `p-pai` (particular de u-a) enviando a lista do caso em `p-1`. Devolve
+/// a lista gravada e os títulos que outra pessoa vê, ou a recusa.
+fn save_case(
+    list: &str,
+    case: &casos_exclusao::Case,
+    with_ids: bool,
+) -> Result<(Vec<Value>, Vec<String>), ProjectionError> {
     let (a, b) = (person("u-a"), person("u-b"));
-    let state = json!({ "schemaVersion": 12, "processes": [
+    let state = opened(json!({ "schemaVersion": 12, "processes": [
         private_of("u-a", json!({ "id": "p-pai", "client": "Particular" })),
-        { "id": "p-1", "client": "Comum", list: old }
-    ] });
+        { "id": "p-1", "client": "Comum", list: case.old }
+    ] }));
+    let sent = case.sent(&state["processes"][1][list], with_ids);
     let mut incoming = view(&state, &a);
     remove(&mut incoming, "processes", "p-pai");
     incoming["processes"][0][list] = sent.clone();
-    let after = save(&state, &incoming, &a);
+    let after = merge_projected_write(&state, &incoming, &a, &policy())?.state;
     let titles = |state: &Value| -> Vec<String> {
         let items = state["processes"][0][list].as_array().expect("lista");
         items
@@ -674,33 +687,41 @@ fn save_list(list: &str, old: &Value, sent: &Value) -> (Vec<Value>, Vec<String>)
     let mine = titles(&view(&after, &a));
     assert_eq!(mine.len(), sent.as_array().unwrap().len(), "nada se perde");
     let stored = after["processes"][0][list].as_array().unwrap().clone();
-    (stored, titles(&view(&after, &b)))
+    Ok((stored, titles(&view(&after, &b))))
 }
 
 #[test]
-fn item_sem_id_sem_origem_certa_fica_particular_de_quem_grava() {
-    let cases = casos_exclusao::cases();
+fn item_que_dependia_do_excluido_nunca_aparece_com_ou_sem_id_no_envio() {
     for list in ["tasks", "notes", "documents"] {
-        for (name, old, sent, others) in &cases {
-            let (stored, seen) = save_list(list, old, sent);
-            assert_eq!(&seen, others, "{list}, {name}: {stored:?}");
-            for item in &stored {
-                let private = item["scope"] == "private";
-                assert_eq!(item["privateOwnerUserId"] == "u-a", private, "{name}");
+        for case in casos_exclusao::cases() {
+            for (with_ids, expected) in [(true, &case.others), (false, &case.others_without_ids)] {
+                let context = format!("{list}, {}, ids {with_ids}", case.name);
+                let result = save_case(list, &case, with_ids);
+                let Some(others) = expected else {
+                    assert_eq!(result, Err(ProjectionError::OutdatedItems), "{context}");
+                    continue;
+                };
+                let (stored, seen) = result.expect(&context);
+                assert_eq!(&seen, others, "{context}: {stored:?}");
+                for item in &stored {
+                    let private = item["scope"] == "private";
+                    assert_eq!(item["privateOwnerUserId"] == "u-a", private, "{context}");
+                }
             }
         }
     }
 }
 
 #[test]
-fn item_sem_id_da_colecao_segue_a_mesma_regra() {
+fn item_da_colecao_segue_a_mesma_regra() {
     let (a, b) = (person("u-a"), person("u-b"));
-    let state = json!({ "schemaVersion": 12,
+    let state = opened(json!({ "schemaVersion": 12,
         "processes": [private_of("u-a", json!({ "id": "p-pai", "client": "Particular" }))],
-        "tasks": [{ "title": "Comum" }, { "title": "Ligada", "processId": "p-pai" }] });
+        "tasks": [{ "title": "Comum" }, { "title": "Ligada", "processId": "p-pai" }] }));
     let mut incoming = view(&state, &a);
     remove(&mut incoming, "processes", "p-pai");
-    incoming["tasks"] = json!([{ "title": "Editada" }, { "title": "Comum" }]);
+    let id = state["tasks"][1]["id"].clone();
+    incoming["tasks"] = json!([{ "id": id, "title": "Editada" }, { "title": "Comum" }]);
     let after = save(&state, &incoming, &a);
     let others = view(&after, &b).to_string();
     assert!(
@@ -708,4 +729,8 @@ fn item_sem_id_da_colecao_segue_a_mesma_regra() {
         "{others}"
     );
     assert!(view(&after, &a).to_string().contains("Editada"));
+
+    incoming["tasks"][0].as_object_mut().unwrap().remove("id");
+    let refused = merge_projected_write(&state, &incoming, &a, &policy());
+    assert_eq!(refused.unwrap_err(), ProjectionError::OutdatedItems);
 }

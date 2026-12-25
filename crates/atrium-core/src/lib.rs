@@ -85,6 +85,7 @@ pub mod duplicate_review;
 pub mod entities;
 pub mod error;
 pub mod financial_triage_suggestions;
+pub mod item_ids;
 pub mod links;
 pub mod merge;
 pub mod monitoring_scope;

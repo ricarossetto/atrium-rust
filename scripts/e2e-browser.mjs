@@ -2225,6 +2225,8 @@ async function main() {
             noNumberReason: "Ainda nao distribuido",
             scope: "particular",
             expenses: [{ description: "Sem identificador", amount: 1, status: "pendente" }],
+            notes: [{ text: "Nota um" }, { id: "rep", text: "Nota dois" }, { id: "rep", text: "Nota tres" }],
+            tasks: [{ title: "Igual" }, { title: "Igual" }],
           },
         ],
         officeExpenses: [
@@ -2261,7 +2263,7 @@ async function main() {
         });
       });
       const oldUrl = `http://127.0.0.1:${port}`;
-      const server = spawn(
+      const startOld = () => spawn(
         args.atriumBin,
         ["serve", "--host", "127.0.0.1", "--port", String(port), "--data-dir", dataDir, "--static-dir", args.staticDir],
         {
@@ -2275,8 +2277,8 @@ async function main() {
           },
         },
       );
-      const oldContext = await browser.newContext({ viewport: { width: 1440, height: 900 } });
-      try {
+      let server = startOld();
+      const oldReady = async () => {
         const deadline = Date.now() + 20000;
         for (;;) {
           const ready = await fetch(`${oldUrl}/api/auth/status`).then((resp) => resp.ok, () => false);
@@ -2284,6 +2286,17 @@ async function main() {
           assert(Date.now() < deadline, "o servidor do estado antigo não respondeu");
           await new Promise((resolve) => setTimeout(resolve, 150));
         }
+      };
+      const stopOld = async () => {
+        const closed = new Promise((resolve) => server.once("exit", resolve));
+        if (server.exitCode === null) {
+          server.kill("SIGTERM");
+          await closed;
+        }
+      };
+      const oldContext = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+      try {
+        await oldReady();
         const tab = await oldContext.newPage();
         tab.on("pageerror", (err) =>
           report.diagnostics.pageErrors.push({
@@ -2303,7 +2316,26 @@ async function main() {
         await tab.click("#nav-financeiro");
         await seesText(tab, "Valor ilegível: 12.345");
         await seesText(tab, "R$ 1.234,56");
-        await seesText(tab, "1 registro não pôde ser lido");
+        // Item antigo sem id recebe um ao abrir e aparece como os outros.
+        await seesText(tab, "Sem identificador");
+        assert(
+          !(await tab.locator("#app").innerText()).includes("não pôde ser lido"),
+          "nenhum lançamento antigo pode ficar ilegível por falta de id",
+        );
+        const listIds = async (list) => {
+          const items = (await readState(tab)).processes[0][list];
+          const ids = items.map((item) => item.id);
+          assert(ids.every(Boolean) && new Set(ids).size === ids.length, `ids de ${list}: ${ids}`);
+          return ids;
+        };
+        const allIds = async () =>
+          Promise.all(["notes", "tasks", "expenses"].map(listIds)).then((ids) => JSON.stringify(ids));
+        const firstIds = await allIds();
+        assert(firstIds === (await allIds()), "ler de novo mudou os ids");
+        await stopOld();
+        server = startOld();
+        await oldReady();
+        assert(firstIds === (await allIds()), "reiniciar mudou os ids");
         await shot(tab, "financeiro-estado-antigo", "Valor ilegível: 12.345");
 
         await tab.click("tr:has-text('Conta antiga')");
@@ -2337,13 +2369,32 @@ async function main() {
           process0.court === "Vara Nova" && process0.scope === "particular",
           "editar não pode mudar o escopo antigo",
         );
+
+        // Lançamento e anotação editados duas vezes seguidas, sem recarregar.
+        for (const text of ["Primeira nota", "Segunda nota"]) {
+          await tab.click("#cadastro-edit");
+          await tab.fill("#process-notes", text);
+          await saveWith(tab, "#process-save");
+        }
+        await tab.click("#nav-financeiro");
+        await tab.click("tr:has-text('Sem identificador')");
+        await tab.fill("#finance-description", "Agora com nome");
+        await saveWith(tab, "#finance-save");
+        await tab.click("tr:has-text('Agora com nome')");
+        await tab.fill("#finance-description", "Agora com outro nome");
+        await saveWith(tab, "#finance-save");
+        const texts = (await readState(tab)).processes[0].notes.map((note) => note.text);
+        assert(texts.length === 4 && texts.includes("Segunda nota"), `anotações: ${texts}`);
+        const [notes, tasks, expenses] = JSON.parse(await allIds());
+        const [oldNotes, oldTasks, oldExpenses] = JSON.parse(firstIds);
+        assert(
+          oldNotes.every((id) => notes.includes(id)) &&
+            String(tasks) === String(oldTasks) && String(expenses) === String(oldExpenses),
+          "editar pela tela não pode trocar os ids antigos",
+        );
       } finally {
         await oldContext.close();
-        const closed = new Promise((resolve) => server.once("exit", resolve));
-        if (server.exitCode === null) {
-          server.kill("SIGTERM");
-          await closed;
-        }
+        await stopOld();
       }
       return { opened: true, corrected: true };
     });

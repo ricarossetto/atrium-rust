@@ -22,6 +22,7 @@ use crate::state::{
     MAX_SANITIZE_ARRAY_ITEMS,
 };
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 fn reject_if_secret(value: &Value, path: &str, in_headers: bool) -> Result<(), ProjectionError> {
@@ -341,135 +342,115 @@ fn comparable_finance_value(
     ))
 }
 
-/// Para cada item enviado, qual registro visível já gravado ele é.
+/// Id do item na forma em que ids são comparados.
+fn item_id(item: &Value) -> Option<String> {
+    record_primary_id(item).map(|id| normalize_collision_key(&id))
+}
+
+/// Item enviado, já com o id do registro que ele é, e a posição desse registro
+/// entre os visíveis. `None` é item novo.
+type Recognized<'a> = (Cow<'a, Value>, Option<usize>);
+
+/// Liga cada item enviado ao registro gravado, só pelo id.
 ///
-/// O id decide; com id repetido, cada registro responde por um só item. Sem id
-/// decide o conteúdo e, para o item editado, o escopo: um particular que não
-/// reapareceu continua particular, e não sobram particulares além dos que
-/// existiam. `None` é item novo.
-fn recognize_items(
+/// Item sem id só é um registro existente quando é idêntico a um que não veio
+/// por id, um para um. Fora disso é novo; e, se da mesma lista falta um
+/// particular, a gravação é recusada, porque ele poderia virar comum.
+fn recognize_items<'a>(
     visible: &[&Value],
-    sent: &[Value],
-    include_process_id: bool,
-) -> Vec<Option<usize>> {
-    let keys = |item: &Value| -> Vec<String> {
-        let keys = record_lookup_keys(item, include_process_id);
-        keys.iter().map(|k| normalize_collision_key(k)).collect()
-    };
-    let private = |item: &Value| record_private_info(item).0;
-    let mut by_key: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    sent: &'a [Value],
+    principal: &PrincipalContext,
+) -> Result<Vec<Recognized<'a>>, ProjectionError> {
+    let mut by_id: BTreeMap<String, usize> = BTreeMap::new();
+    for (index, item) in visible.iter().enumerate() {
+        if let Some(id) = item_id(item) {
+            by_id.entry(id).or_insert(index);
+        }
+    }
+    let mut missing: BTreeSet<usize> = (0..visible.len()).collect();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut unnamed = Vec::new();
+    let mut out: Vec<Recognized> = Vec::with_capacity(sent.len());
+    for (index, item) in sent.iter().enumerate() {
+        let mut origin = None;
+        if let Some(id) = item_id(item) {
+            origin = by_id.get(&id).copied();
+            if !seen.insert(id) {
+                return Err(ProjectionError::OutdatedItems);
+            }
+        } else if item.is_object() {
+            unnamed.push(index);
+        }
+        if let Some(origin) = origin {
+            missing.remove(&origin);
+        }
+        out.push((Cow::Borrowed(item), origin));
+    }
+    if unnamed.is_empty() {
+        return Ok(out);
+    }
+
     let mut by_content: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-    let mut free: BTreeSet<usize> = BTreeSet::new();
-    for (index, item) in visible.iter().enumerate().filter(|(_, v)| v.is_object()) {
-        for key in keys(item) {
-            by_key.entry(key).or_default().push(index);
-        }
-        by_content.entry(content_key(item)).or_default().push(index);
-        free.insert(index);
+    for index in missing.iter().rev() {
+        let key = content_key(visible[*index]);
+        by_content.entry(key).or_default().push(*index);
     }
-
-    // Intacto.
-    let mut out = vec![None; sent.len()];
-    let mut pending = Vec::new();
-    for (index, item) in sent.iter().enumerate().filter(|(_, v)| v.is_object()) {
-        out[index] = by_content.get_mut(&content_key(item)).and_then(Vec::pop);
-        match out[index] {
-            Some(origin) => {
-                free.remove(&origin);
-            }
-            None => pending.push(index),
-        }
-    }
-    // Mesmo id.
-    pending.retain(|index| {
-        let same: Vec<usize> = keys(&sent[*index])
-            .iter()
-            .filter_map(|key| by_key.get(key))
-            .flatten()
-            .copied()
-            .collect();
-        let left = same.iter().filter(|origin| free.contains(origin));
-        out[*index] = closest(visible, left, &sent[*index]).or_else(|| {
-            // Cópia a mais do mesmo id: não cria outro particular.
-            let last = same.last().copied();
-            last.filter(|origin| !(private(visible[*origin]) && private(&sent[*index])))
-        });
-        if let Some(origin) = out[*index] {
-            free.remove(&origin);
-        }
-        same.is_empty()
-    });
-    // Particular sem id, editado.
-    let mut gone: BTreeSet<usize> = free
-        .iter()
-        .copied()
-        .filter(|origin| private(visible[*origin]) && keys(visible[*origin]).is_empty())
-        .collect();
-    if gone.is_empty() {
-        return out;
-    }
-    pending.retain(|index| {
-        if private(&sent[*index]) {
-            out[*index] = closest(visible, gone.iter(), &sent[*index]);
-            if let Some(origin) = out[*index] {
-                gone.remove(&origin);
-            }
-            return false;
-        }
-        true
-    });
-    // Enviado sem a marca de particular: se não pode ser um comum editado, é o
-    // particular que sumiu, e o escopo dele não muda.
-    pending.retain(|index| {
-        let text = without_scope(&sent[*index]);
-        let same = gone.iter().find(|o| without_scope(visible[**o]) == text);
-        out[*index] = same.copied();
-        if let Some(origin) = out[*index] {
-            gone.remove(&origin);
-        }
-        out[*index].is_none()
-    });
-    let mut commons = free.iter().filter(|o| !private(visible[**o])).count();
-    let declared = |index: &usize| trimmed_field(&sent[*index], "scope").is_some();
-    let (declared, silent): (Vec<usize>, Vec<usize>) = pending.into_iter().partition(declared);
-    for group in [declared, silent] {
-        if group.len() <= commons {
-            commons -= group.len();
+    let mut has_new = false;
+    for index in unnamed {
+        let same = by_content.get_mut(&content_key(&sent[index]));
+        let Some(origin) = same.and_then(Vec::pop) else {
+            has_new = true;
             continue;
+        };
+        missing.remove(&origin);
+        let mut item = sent[index].clone();
+        if let (Some(map), Some(id)) = (item.as_object_mut(), visible[origin].get("id")) {
+            map.insert("id".into(), id.clone());
         }
-        for index in group {
-            out[index] = closest(visible, gone.iter(), &sent[index]);
-        }
+        out[index] = (Cow::Owned(item), Some(origin));
     }
-    out
-}
-
-/// O registro com os mesmos campos de acesso e mais campos iguais aos de `item`.
-fn closest<'a>(
-    visible: &[&Value],
-    options: impl Iterator<Item = &'a usize>,
-    item: &Value,
-) -> Option<usize> {
-    let likeness = |origin: &usize| {
-        let old = visible[*origin];
-        let access = ["scope", "privateOwnerUserId", "ownerUserId", "workspaceId"]
+    if has_new
+        && missing
             .iter()
-            .all(|key| optional_trimmed_eq(old.get(*key), item.get(*key)));
-        let fields = old.as_object().into_iter().flatten();
-        let equal = fields.filter(|(key, value)| item.get(*key) == Some(*value));
-        (access, equal.count(), std::cmp::Reverse(*origin))
-    };
-    options.copied().max_by_key(likeness)
+            .any(|index| holds_own_private(visible[*index], principal))
+    {
+        return Err(ProjectionError::OutdatedItems);
+    }
+    Ok(out)
 }
 
-fn without_scope(item: &Value) -> String {
-    let mut item = item.clone();
+/// O registro é um particular de quem grava ou guarda algum.
+fn holds_own_private(record: &Value, principal: &PrincipalContext) -> bool {
+    let own = |item: &Value| {
+        let (private, owner) = record_private_info(item);
+        private && owner.is_some_and(|owner| principal.matches_identity(&owner))
+    };
+    let nested = NESTED_PROCESS_COLLECTIONS
+        .iter()
+        .chain(&NESTED_FINANCE_COLLECTIONS);
+    own(record)
+        || nested
+            .filter_map(|list| record.get(*list).and_then(Value::as_array))
+            .flatten()
+            .any(own)
+}
+
+/// Conteúdo comparável, sem o id. O servidor tira os segredos e escreve
+/// `scope: office` no lugar dos campos de escopo vazios.
+fn content_key(item: &Value) -> String {
+    let (mut item, _) = strip_credential_secrets(item, false);
     if let Some(map) = item.as_object_mut() {
+        map.remove("id");
         for key in ["scope", "privateOwnerUserId", "ownerUserId"] {
-            map.remove(key);
+            let common = map.get(key).is_some_and(|value| {
+                value.is_null() || value == "" || (key == "scope" && value == "office")
+            });
+            if common {
+                map.remove(key);
+            }
         }
     }
-    content_key(&item)
+    stable_json_string(&item)
 }
 
 /// Id do item que pertence a um registro oculto, e não ao que ele já era.
@@ -529,8 +510,8 @@ fn preserve_and_guard_nested_finance(
             )));
         };
         let mut merged = hidden.clone();
-        let origins = recognize_items(&visible, inc_items, false);
-        for (item, origin) in inc_items.iter().zip(origins) {
+        for (item, origin) in recognize_items(&visible, inc_items, ctx.principal)? {
+            let item = item.as_ref();
             let prev_item = origin.map(|index| visible[index]);
             if let Some(record_id) = hidden_key(item, prev_item, &hidden_ids) {
                 return Err(ProjectionError::HiddenRecordCollision {
@@ -650,8 +631,8 @@ fn preserve_and_guard_nested_subitems(
         }
 
         let mut merged_sub = hidden_sub.clone();
-        let origins = recognize_items(&visible, inc_items, false);
-        for (item, origin) in inc_items.iter().zip(origins) {
+        for (item, origin) in recognize_items(&visible, inc_items, ctx.principal)? {
+            let item = item.as_ref();
             let prev_item = origin.map(|index| visible[index]);
             if let Some(record_id) = hidden_key(item, prev_item, &hidden_ids) {
                 return Err(ProjectionError::HiddenRecordCollision {
@@ -1189,11 +1170,10 @@ fn merge_domain_collection(
     let mut incoming_visible: Vec<Value> = Vec::with_capacity(inc_items.len());
     // Origem persistida de cada item de `incoming_visible` (mesma posição).
     let mut incoming_sources: Vec<Option<usize>> = Vec::with_capacity(inc_items.len());
-    let mut seen_incoming_ids: BTreeMap<String, usize> = BTreeMap::new();
 
     let known: Vec<&Value> = visible_persisted.iter().collect();
-    let origins = recognize_items(&known, inc_items, is_process_col);
-    for (raw_item, source) in inc_items.iter().zip(origins) {
+    for (raw_item, source) in recognize_items(&known, inc_items, ctx.principal)? {
+        let raw_item = raw_item.as_ref();
         if !raw_item.is_object() {
             return Err(ProjectionError::InvalidState(format!(
                 "Registro inválido na coleção '{collection}': esperado objeto JSON."
@@ -1328,19 +1308,8 @@ fn merge_domain_collection(
             }
         };
 
-        if let Some(id) = record_primary_id(&final_item) {
-            if let Some(&pos) = seen_incoming_ids.get(&id) {
-                incoming_visible[pos] = final_item;
-                incoming_sources[pos] = source;
-            } else {
-                seen_incoming_ids.insert(id, incoming_visible.len());
-                incoming_visible.push(final_item);
-                incoming_sources.push(source);
-            }
-        } else {
-            incoming_visible.push(final_item);
-            incoming_sources.push(source);
-        }
+        incoming_visible.push(final_item);
+        incoming_sources.push(source);
     }
 
     // A3: a exclusão não pode contornar `finance.write`.
@@ -2041,7 +2010,7 @@ fn linkables(state: &Map<String, Value>) -> Vec<Linkable<'_>> {
         }
         for item in value.as_array().into_iter().flatten() {
             out.push(Linkable {
-                place: (name, None, "", record_primary_id(item)),
+                place: (name, None, "", item_id(item)),
                 item,
             });
             if !matches!(name.as_str(), "processes" | "contacts" | "leads") {
@@ -2054,12 +2023,7 @@ fn linkables(state: &Map<String, Value>) -> Vec<Linkable<'_>> {
                 let items = item.get(*nested).and_then(Value::as_array);
                 for child in items.into_iter().flatten() {
                     out.push(Linkable {
-                        place: (
-                            name,
-                            record_primary_id(item),
-                            nested,
-                            record_primary_id(child),
-                        ),
+                        place: (name, item_id(item), nested, item_id(child)),
                         item: child,
                     });
                 }
@@ -2069,103 +2033,11 @@ fn linkables(state: &Map<String, Value>) -> Vec<Linkable<'_>> {
     out
 }
 
-/// Conteúdo comparável. Item sem id volta da gravação como novo: sem segredo e
-/// com `scope: office` escrito no lugar dos campos de escopo vazios.
-fn content_key(item: &Value) -> String {
-    let (mut item, _) = strip_credential_secrets(item, false);
-    if let Some(map) = item.as_object_mut() {
-        for key in ["scope", "privateOwnerUserId", "ownerUserId"] {
-            let common = map.get(key).is_some_and(|value| {
-                value.is_null() || value == "" || (key == "scope" && value == "office")
-            });
-            if common {
-                map.remove(key);
-            }
-        }
-    }
-    stable_json_string(&item)
-}
-
-/// Para cada registro de `sent`, se ele vem de um que dependia do pai excluído.
-///
-/// O id único na lista decide. Com id repetido ou ausente decide o conteúdo, e
-/// cada registro antigo responde por um só. Se um afetado não reaparece, o item
-/// sem correspondência pode ser ele: conta como afetado, para nada aparecer.
-fn came_from_affected(
-    old: &[Linkable<'_>],
-    old_settled: &[Linkable<'_>],
-    depended: &[bool],
-    sent: &[Linkable<'_>],
-    now: &[Linkable<'_>],
-) -> Vec<bool> {
-    type List<'a> = (&'a str, &'a Option<String>, &'a str);
-    fn by_list<'a>(items: &'a [Linkable<'_>]) -> BTreeMap<List<'a>, Vec<usize>> {
-        let mut out: BTreeMap<List<'a>, Vec<usize>> = BTreeMap::new();
-        for (index, entry) in items.iter().enumerate() {
-            let (name, parent, nested, _) = &entry.place;
-            out.entry((*name, parent, *nested)).or_default().push(index);
-        }
-        out
-    }
-
-    let mut out = vec![false; sent.len()];
-    let sent_lists = by_list(sent);
-    for (list, olds) in by_list(old) {
-        if !olds.iter().any(|index| depended[*index]) {
-            continue;
-        }
-        let mut by_id: BTreeMap<&String, Vec<usize>> = BTreeMap::new();
-        for index in &olds {
-            if let Some(id) = &old[*index].place.3 {
-                by_id.entry(id).or_default().push(*index);
-            }
-        }
-        let mut free: BTreeSet<usize> = olds.iter().copied().collect();
-        let mut pending = Vec::new();
-        for index in sent_lists.get(&list).into_iter().flatten() {
-            let same = sent[*index].place.3.as_ref().and_then(|id| by_id.get(id));
-            if let Some([origin]) = same.map(Vec::as_slice) {
-                out[*index] = depended[*origin];
-                free.remove(origin);
-            } else {
-                pending.push(*index);
-            }
-        }
-        for (before, after) in [(old, sent), (old_settled, now)] {
-            let mut by_content: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-            for index in &free {
-                let key = content_key(before[*index].item);
-                by_content.entry(key).or_default().push(*index);
-            }
-            pending.retain(|index| {
-                let same = by_content.get_mut(&content_key(after[*index].item));
-                let Some(origin) = same.and_then(Vec::pop) else {
-                    return true;
-                };
-                out[*index] = depended[origin];
-                free.remove(&origin);
-                false
-            });
-        }
-        // Afetado que sumiu: com id próprio, só pode ser um item que perdeu o id.
-        let own_id = |index: &usize| {
-            let id = old[*index].place.3.as_ref();
-            id.is_some_and(|id| by_id[id].len() == 1)
-        };
-        let gone = free.iter().filter(|index| depended[**index]);
-        let (gone_with_id, gone_unsure): (Vec<&usize>, Vec<&usize>) =
-            gone.partition(|index| own_id(index));
-        for index in pending {
-            let no_id = sent[index].place.3.is_none();
-            out[index] = !gone_unsure.is_empty() || (no_id && !gone_with_id.is_empty());
-        }
-    }
-    out
-}
+/// Coleção, id do pai, lista interna e id do próprio registro.
+type Place<'a> = (&'a str, Option<String>, &'a str, Option<String>);
 
 struct Linkable<'a> {
-    /// Coleção, id do pai, lista interna e id do próprio registro.
-    place: (&'a str, Option<String>, &'a str, Option<String>),
+    place: Place<'a>,
     item: &'a Value,
 }
 
@@ -2210,11 +2082,11 @@ fn settle_removed_parents(
     persisted: &Map<String, Value>,
     merged: &mut Map<String, Value>,
     principal: &PrincipalContext,
-) -> BTreeSet<String> {
+) -> Result<BTreeSet<String>, ProjectionError> {
     let processes = removed_records(persisted, merged, "processes");
     let contacts = removed_records(persisted, merged, "contacts");
     if processes.is_empty() && contacts.is_empty() {
-        return BTreeSet::new();
+        return Ok(BTreeSet::new());
     }
 
     // Colega com leitura ampla: mede o que o escritório via antes e veria depois.
@@ -2272,7 +2144,34 @@ fn settle_removed_parents(
     let after = AccessContext::build(&snapshot, &colleague);
     let sent = linkables(&raw);
     let now = linkables(&snapshot);
-    let affected = came_from_affected(&old, &old_settled, &depended, &sent, &now);
+    // Quem dependia do pai é reconhecido pelo id. Se um deles falta e a mesma
+    // lista recebeu item novo, o novo pode ser ele sem o id: recusa.
+    let known: BTreeSet<&Place> = old.iter().map(|entry| &entry.place).collect();
+    let mut affected: BTreeSet<&Place> = BTreeSet::new();
+    for (entry, depended) in old.iter().zip(depended) {
+        if depended {
+            affected.insert(&entry.place);
+        }
+    }
+    let present: BTreeSet<&Place> = sent.iter().map(|entry| &entry.place).collect();
+    fn list<'p>(place: &&'p Place<'p>) -> (&'p str, &'p Option<String>, &'p str) {
+        (place.0, &place.1, place.2)
+    }
+    let gone: BTreeSet<_> = affected
+        .iter()
+        .filter(|place| place.3.is_none() || !present.contains(*place))
+        .map(list)
+        .collect();
+    for (index, entry) in sent.iter().enumerate() {
+        let (name, _, nested, id) = &entry.place;
+        let new = id.is_none() || !known.contains(&entry.place);
+        if new
+            && gone.contains(&list(&&entry.place))
+            && eval_linkable(&after, name, nested, now[index].item) == HideReason::Visible
+        {
+            return Err(ProjectionError::OutdatedItems);
+        }
+    }
     let restrict: Vec<bool> = (0..sent.len())
         .map(|index| {
             let (name, _, nested, _) = &sent[index].place;
@@ -2280,7 +2179,8 @@ fn settle_removed_parents(
                 eval_linkable(ctx, name, nested, item) != HideReason::Visible
             };
             !hidden(&after, now[index].item)
-                && (affected[index] || (still_linked[index] && hidden(&before, sent[index].item)))
+                && (affected.contains(&sent[index].place)
+                    || (still_linked[index] && hidden(&before, sent[index].item)))
         })
         .collect();
     let mut restrict = restrict.into_iter();
@@ -2298,11 +2198,11 @@ fn settle_removed_parents(
         }
     });
 
-    processes
+    Ok(processes
         .into_iter()
         .filter(|process| before.eval_process(process) != HideReason::Visible)
         .flat_map(|process| record_lookup_keys(process, true))
-        .collect()
+        .collect())
 }
 
 /// Mescla de forma segura um estado enviado por um principal com visão projetada
@@ -2774,7 +2674,7 @@ pub fn merge_projected_write(
         out.insert(k.clone(), iv.clone());
     }
 
-    let removed_private_process_ids = settle_removed_parents(persisted_obj, &mut out, principal);
+    let removed_private_process_ids = settle_removed_parents(persisted_obj, &mut out, principal)?;
     let calculations_before = out.get("calculations").cloned();
     let merged = sanitize_state(&Value::Object(out));
 

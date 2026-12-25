@@ -1006,6 +1006,9 @@ fn map_projection_error(error: ProjectionError) -> ApiError {
             "Estado da aplicação inválido ou incompatível com as regras do servidor.",
         )
         .with_code("INVALID_STATE"),
+        ProjectionError::OutdatedItems => {
+            ApiError::unprocessable(error.to_string()).with_code("RELOAD_REQUIRED")
+        }
     }
 }
 
@@ -1019,7 +1022,8 @@ fn etag_for(revision: &str, session: &SessionInfo, principal: &PrincipalContext)
         &session.team_ids,
         &session.permissions,
     );
-    let combined = format!("{security_tag}|{}", principal.principal_tag());
+    // `ids`: página aberta antes de todo item ter id lê de novo antes de gravar.
+    let combined = format!("{security_tag}|ids|{}", principal.principal_tag());
     state_etag(revision, &combined)
 }
 

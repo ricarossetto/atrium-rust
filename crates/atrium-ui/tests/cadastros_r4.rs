@@ -2,7 +2,8 @@
 
 use atrium_ui::api::parse_state;
 use atrium_ui::cadastros::{
-    contact_link_count, delete_contact, upsert_contact, ContactDraft, Draft,
+    contact_link_count, delete_contact, delete_process, upsert_contact, upsert_finance,
+    upsert_process, ContactDraft, Draft, FinanceDraft, ProcessDraft,
 };
 use atrium_ui::render::render_app;
 use atrium_ui::state::{App, Screen};
@@ -75,4 +76,56 @@ fn detalhe_do_contato_mostra_o_texto_das_anotacoes_em_lista() {
     }
     let text = contact_detail(json!("Texto simples"));
     assert!(text.contains("<dt>Anotações</dt><dd>Texto simples</dd>"));
+}
+
+#[test]
+fn lancamento_que_vai_para_o_contato_nao_repete_o_id_que_ja_esta_la() {
+    let expense = |id: &str, text: &str| json!({ "id": id, "description": text, "amount": "1", "status": "pago" });
+    let mut state = json!({
+        "contacts": [{ "id": "c-1", "name": "Joana Teste", "expenses": [expense("e-1", "Do contato")] }],
+        "processes": [{ "id": "p-1", "contactId": "c-1", "client": "Joana Teste",
+            "expenses": [expense("e-1", "Do processo"), expense("e-2", "Outra")] }]
+    });
+    delete_process(&mut state, "p-1").expect("exclusão");
+    let expenses = state["contacts"][0]["expenses"].as_array().unwrap();
+    let ids: Vec<&str> = expenses.iter().map(|e| e["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["e-1", "e-1-2", "e-2"]);
+    assert_eq!(expenses[0]["description"], "Do contato");
+}
+
+/// Duas edições seguidas, sem ler de novo: a tela já tem o id de tudo o que cria.
+#[test]
+fn todo_item_criado_pela_tela_sai_com_id_e_a_segunda_edicao_e_o_mesmo_item() {
+    let mut state = json!({ "schemaVersion": 12, "contacts": [], "processes": [],
+        "officeExpenses": [] });
+    let now = "2026-12-25T12:00:00Z";
+    for text in ["Primeira", "Segunda"] {
+        let mut contact = ContactDraft::from_state(&state, "c-1").unwrap_or_default();
+        contact.set("contact-name", "Joana Teste");
+        contact.set("contact-notes", text);
+        upsert_contact(&mut state, &contact, "c-1", None, now).expect("contato");
+        let mut process = ProcessDraft::from_state(&state, "p-1").unwrap_or_default();
+        process.set("process-client", "Joana Teste");
+        process.set("process-no-number-reason", "Sem número");
+        process.set("process-notes", text);
+        upsert_process(&mut state, &process, "p-1", None, now).expect("processo");
+        for owner in ["office", "p-1", "contact:c-1"] {
+            let id = format!("e-{owner}");
+            let mut finance = FinanceDraft::from_state(&state, &id).unwrap_or_default();
+            finance.set("finance-owner", owner);
+            finance.set("finance-amount", "10,00");
+            finance.set("finance-description", text);
+            finance.set("finance-date", "2026-12-25");
+            upsert_finance(&mut state, &finance, &id, None, now).expect("lançamento");
+        }
+        let mut with_ids = state.clone();
+        atrium_core::item_ids::ensure_item_ids(&mut with_ids, &[7; 32]);
+        assert_eq!(with_ids, state, "algum item saiu sem id ou repetido");
+        assert_eq!(state["processes"][0]["notes"].as_array().unwrap().len(), 1);
+        assert_eq!(state["processes"][0]["notes"][0]["text"], text);
+        assert_eq!(
+            state["contacts"][0]["expenses"].as_array().unwrap().len(),
+            1
+        );
+    }
 }

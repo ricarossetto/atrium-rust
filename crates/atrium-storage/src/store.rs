@@ -14,6 +14,7 @@ use crate::migrations::{
 };
 use crate::time::{now_iso8601, StorageClock, SystemClock};
 use crate::workspace::WorkspacePaths;
+use atrium_core::item_ids::ensure_item_ids;
 use atrium_core::record_rules::normalize_legacy_records;
 use atrium_core::state::validate_state;
 use atrium_core::CoreError;
@@ -632,12 +633,23 @@ impl StateStore {
         let mut state = envelope
             .decrypt_value(&self.key)
             .map_err(|_| StorageError::StateUnreadable)?;
-        normalize_legacy_records(&mut state);
+        self.adapt_stored_state(&mut state, envelope.revision_or_updated_at());
         Ok(Some(CurrentEnvelopeData {
             state,
             revision: envelope.revision_or_updated_at().to_string(),
             updated_at: envelope.updated_at().to_string(),
         }))
+    }
+
+    /// Adequa o estado lido do disco. A leitura não grava, então os ids que
+    /// faltam dependem da revisão do arquivo: abrir de novo dá os mesmos.
+    fn adapt_stored_state(&self, state: &mut Value, revision: &str) {
+        normalize_legacy_records(state);
+        ensure_item_ids(state, &self.item_id_seed(revision));
+    }
+
+    fn item_id_seed(&self, revision: &str) -> [u8; 32] {
+        self.key.derive_secret(&format!("item-ids:{revision}"))
     }
 
     /// Estado inicial vazio para backup (espelho de estado vazio de backup oficial do Senda).
@@ -867,7 +879,7 @@ impl StateStore {
                 }
             }
         } else {
-            normalize_legacy_records(&mut decrypted);
+            self.adapt_stored_state(&mut decrypted, envelope.revision_or_updated_at());
             if let Err(error) = validate_state(&decrypted, Some(CURRENT_SCHEMA_VERSION)) {
                 if let CoreError::FutureSchema { found, current } = &error {
                     let details = future_schema_recovery(*found, *current, &now_iso);
@@ -1171,6 +1183,8 @@ impl StateStore {
             }
         }
 
+        let revision = Revision::generate();
+        ensure_item_ids(&mut value, &self.item_id_seed(revision.as_str()));
         let plaintext = serde_json::to_vec(&value).map_err(|error| {
             StorageError::InvalidState(format!("Falha ao serializar o estado: {error}"))
         })?;
@@ -1180,7 +1194,6 @@ impl StateStore {
             });
         }
 
-        let revision = Revision::generate();
         let updated_at = now_iso8601(self.clock.as_ref());
         let envelope = StateEnvelope::encrypt(
             &self.key,

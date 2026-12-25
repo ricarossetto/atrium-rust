@@ -653,14 +653,22 @@ async fn anotacao_do_formulario_nao_apaga_a_de_outra_pessoa() {
     }
 }
 
-/// Grava direto no cofre, como dado antigo com item interno particular.
+/// Escreve o arquivo do cofre como a beta.2 deixou, com itens sem id.
 fn seed_old_state(temp: &tempfile::TempDir, state: &Value) {
     let key = atrium_server::EncryptionKey::from_base64(support::TEST_ENCRYPTION_KEY);
+    let envelope = atrium_security::StateEnvelope::encrypt(
+        &key.expect("chave"),
+        &serde_json::to_vec(state).expect("json"),
+        12,
+        "0.1.0-beta.2",
+        atrium_security::Revision::generate(),
+        "2026-12-20T12:00:00.000Z",
+    );
     let paths = atrium_storage::WorkspacePaths::default_workspace(temp.path().join("data"));
-    atrium_storage::StateStore::new(paths.expect("pasta"), key.expect("chave"), "0.1.0-beta.2")
-        .expect("cofre")
-        .save(state, None)
-        .expect("estado antigo");
+    let file = paths.expect("pasta").app_state_file();
+    std::fs::create_dir_all(file.parent().unwrap()).expect("pasta");
+    let bytes = serde_json::to_vec(&envelope.expect("envelope")).expect("json");
+    std::fs::write(file, bytes).expect("estado antigo");
 }
 
 /// Duas pessoas no servidor real; o mesmo id de anotação existe em dois processos.
@@ -981,4 +989,195 @@ async fn depois_de_excluir_o_particular_as_duas_pessoas_continuam_gravando() {
         assert_eq!(mine.to_string().contains("Alterada"), text.is_some());
         assert_eq!(titles(&read_state(&router, &admin).await.0), common);
     }
+}
+
+async fn user_id(router: &axum::Router, who: &Session) -> String {
+    let status = get(router, "/api/auth/status", Some(&who.cookie)).await;
+    let id = status.json()["user"]["id"].as_str().map(str::to_string);
+    id.expect("id")
+}
+
+/// Dado da beta.2 com itens sem id e ids repetidos, com as duas pessoas: ler
+/// duas vezes, reiniciar, editar, excluir o pai e restaurar um backup.
+#[tokio::test]
+async fn dado_antigo_sem_id_segue_editavel_e_o_particular_nao_vira_comum() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (router, admin, owner) = two_people(&temp).await;
+    let (owner_id, admin_id) = (
+        user_id(&router, &owner).await,
+        user_id(&router, &admin).await,
+    );
+    let private = |title: &str, id: &str| json!({ "title": title, "scope": "private", "privateOwnerUserId": id });
+    let list = json!([
+        { "title": "Comum" }, { "title": "Comum" }, private("Minha", &owner_id),
+        private("Do administrador", &admin_id),
+        { "title": "Ligada", "processId": "p-meu" },
+        { "id": "rep", "title": "Repetida um" }, { "id": "rep", "title": "Repetida dois" }
+    ]);
+    let mut parent = private("", &owner_id);
+    parent["id"] = json!("p-meu");
+    parent["client"] = json!("Particular");
+    seed_old_state(
+        &temp,
+        &json!({ "schemaVersion": 12, "tasks": list,
+            "processes": [parent, { "id": "p-1", "client": "Um", "tasks": list }],
+            "contacts": [{ "id": "c-1", "name": "Contato", "notes": list }] }),
+    );
+    let open = || {
+        let data_dir = temp.path().join("data");
+        atrium_server::build_router(test_config(&data_dir, &temp.path().join("ui")))
+            .expect("router")
+    };
+
+    let first = read_state(&router, &owner).await;
+    assert_eq!(first, read_state(&router, &owner).await);
+    drop(router);
+    let router = open();
+    assert_eq!(first, read_state(&router, &owner).await, "reiniciar");
+
+    fn lists(state: &mut Value) -> Vec<&mut Vec<Value>> {
+        let state = state.as_object_mut().unwrap();
+        let mut out = Vec::new();
+        for (name, value) in state.iter_mut() {
+            match name.as_str() {
+                "tasks" => out.push(value.as_array_mut().unwrap()),
+                "processes" | "contacts" => {
+                    for record in value.as_array_mut().unwrap() {
+                        for (name, list) in record.as_object_mut().unwrap() {
+                            if name == "tasks" || name == "notes" {
+                                out.extend(list.as_array_mut());
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+    let titles = |mut state: Value| -> Vec<Vec<String>> {
+        let lists = lists(&mut state).into_iter();
+        lists
+            .map(|list| {
+                let ids: std::collections::BTreeSet<_> = list
+                    .iter()
+                    .map(|item| item["id"].as_str().unwrap())
+                    .collect();
+                assert_eq!(ids.len(), list.len(), "id único em cada lista");
+                let titles = list
+                    .iter()
+                    .map(|item| item["title"].as_str().unwrap().into());
+                let mut titles: Vec<String> = titles.collect();
+                titles.sort();
+                titles
+            })
+            .collect()
+    };
+    let three = |titles: &[&str]| vec![titles.iter().map(|t| t.to_string()).collect::<Vec<_>>(); 3];
+    let admin_sees = [
+        "Comum",
+        "Comum",
+        "Do administrador",
+        "Repetida dois",
+        "Repetida um",
+    ];
+    assert_eq!(
+        titles(read_state(&router, &admin).await.0),
+        three(&admin_sees)
+    );
+
+    let backup = support::post_json_step_up(
+        &router,
+        "/api/system/backups",
+        &admin,
+        "backup:create",
+        &json!({}),
+    )
+    .await;
+
+    // Sem id e editado junto com um comum: recusa, com e sem `office`.
+    for scope in [None, Some("office")] {
+        let (mut state, revision) = read_state(&router, &owner).await;
+        for list in lists(&mut state) {
+            for item in list.iter_mut() {
+                if item["title"] == "Minha" || item["title"] == "Comum" {
+                    let title = format!("{} sem id", item["title"].as_str().unwrap());
+                    *item = json!({ "title": title });
+                    if let Some(scope) = scope {
+                        item["scope"] = json!(scope);
+                    }
+                }
+            }
+        }
+        let refused = save_state(&router, &owner, state, revision.as_deref()).await;
+        assert_eq!(refused.status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            refused.json()["message"],
+            "Recarregue os dados e tente de novo."
+        );
+    }
+
+    // Com os ids lidos, o dono edita tudo e exclui o pai na mesma gravação.
+    let (mut state, revision) = read_state(&router, &owner).await;
+    let processes = state["processes"].as_array_mut().unwrap();
+    processes.retain(|process| process["id"] != "p-meu");
+    for list in lists(&mut state) {
+        for item in list.iter_mut() {
+            let title = format!("{} *", item["title"].as_str().unwrap());
+            item["title"] = json!(title);
+            let item = item.as_object_mut().unwrap();
+            item.remove("processId");
+            item.remove("scope");
+            item.remove("privateOwnerUserId");
+        }
+        list.push(json!({ "title": "Novo" }));
+    }
+    write_state(&router, &owner, state, revision.as_deref()).await;
+    let admin_sees = [
+        "Comum *",
+        "Comum *",
+        "Do administrador",
+        "Novo",
+        "Repetida dois *",
+        "Repetida um *",
+    ];
+    let owner_sees = [
+        "Comum *",
+        "Comum *",
+        "Ligada *",
+        "Minha *",
+        "Novo",
+        "Repetida dois *",
+        "Repetida um *",
+    ];
+    drop(router);
+    let router = open();
+    for who in [&owner, &admin, &owner] {
+        assert_eq!(
+            titles(read_state(&router, &admin).await.0),
+            three(&admin_sees)
+        );
+        assert_eq!(
+            titles(read_state(&router, &owner).await.0),
+            three(&owner_sees)
+        );
+        let (state, revision) = read_state(&router, who).await;
+        write_state(&router, who, state, revision.as_deref()).await;
+    }
+
+    // O backup feito antes volta com os itens e os ids em ordem.
+    assert!(backup.status.is_success(), "{}", backup.text());
+    let name = backup.json()["backup"]["name"].clone();
+    let restored = support::post_json_step_up(
+        &router,
+        "/api/system/backups/restore",
+        &admin,
+        "backup:restore",
+        &json!({ "name": name }),
+    )
+    .await;
+    assert_eq!(restored.status, StatusCode::OK, "{}", restored.text());
+    let (state, revision) = read_state(&router, &owner).await;
+    assert_eq!(state["tasks"], first.0["tasks"]);
+    write_state(&router, &owner, state, revision.as_deref()).await;
 }

@@ -421,6 +421,8 @@ pub enum ProjectionError {
         /// Motivo legível em português do Brasil.
         reason: String,
     },
+    /// Item sem id, ou com id repetido, que não dá para ligar ao já gravado.
+    OutdatedItems,
 }
 
 impl ProjectionError {
@@ -430,6 +432,7 @@ impl ProjectionError {
             ProjectionError::InvalidState(_) => 400,
             ProjectionError::HiddenRecordCollision { .. } => 409,
             ProjectionError::UnauthorizedMutation { .. } => 403,
+            ProjectionError::OutdatedItems => 422,
         }
     }
 
@@ -445,6 +448,7 @@ impl fmt::Display for ProjectionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ProjectionError::InvalidState(msg) => write!(f, "{msg}"),
+            ProjectionError::OutdatedItems => f.write_str("Recarregue os dados e tente de novo."),
             ProjectionError::HiddenRecordCollision {
                 collection,
                 record_id,

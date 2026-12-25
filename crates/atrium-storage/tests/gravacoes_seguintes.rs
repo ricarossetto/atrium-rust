@@ -4,13 +4,15 @@
 #[path = "../../atrium-core/tests/casos_exclusao/mod.rs"]
 mod casos_exclusao;
 
+use atrium_core::item_ids::ensure_item_ids;
 use atrium_core::{
     merge_projected_write, project_state_for_principal, PrincipalContext, PrincipalRole,
     ProjectionError, WriteMergePolicy,
 };
-use atrium_security::EncryptionKey;
+use atrium_security::{EncryptionKey, Revision, StateEnvelope};
 use atrium_storage::{StateStore, WorkspacePaths};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 const INNER: [&str; 8] = [
     "movements",
@@ -25,6 +27,15 @@ const INNER: [&str; 8] = [
 const FINANCE: [&str; 3] = ["expenses", "feeInstallments", "receipts"];
 const TOP: [&str; 5] = ["tasks", "agenda", "documents", "events", "intimations"];
 
+fn key() -> EncryptionKey {
+    EncryptionKey::from_base64("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=").expect("chave")
+}
+
+fn open(dir: &std::path::Path) -> StateStore {
+    let paths = WorkspacePaths::default_workspace(dir).expect("pasta");
+    StateStore::new(paths, key(), "0.1.0-beta.3").expect("cofre")
+}
+
 fn person(id: &str) -> PrincipalContext {
     PrincipalContext::from_role(id, format!("{id}.teste"), PrincipalRole::OfficeManager)
 }
@@ -35,12 +46,18 @@ fn view(state: &Value, who: &PrincipalContext) -> Value {
         .state
 }
 
+/// Estado como o servidor o abre e grava: todo item com id.
+fn opened(mut state: Value) -> Value {
+    ensure_item_ids(&mut state, &[7; 32]);
+    state
+}
+
 fn try_save(state: &Value, sent: &Value, who: &PrincipalContext) -> Result<Value, ProjectionError> {
     let policy = WriteMergePolicy {
         allow_private_creation: true,
         ..WriteMergePolicy::default()
     };
-    merge_projected_write(state, sent, who, &policy).map(|result| result.state)
+    merge_projected_write(state, sent, who, &policy).map(|result| opened(result.state))
 }
 
 /// Onde a lista fica: no topo (`kind` vazio) ou dentro do cadastro `x-1`.
@@ -82,7 +99,7 @@ impl Place {
                 .push(record);
         }
         *self.items(&mut state) = list.clone();
-        state
+        opened(state)
     }
 }
 
@@ -191,17 +208,12 @@ depois_da_exclusao_todos_continuam_gravando! {
 
 fn todos_continuam_gravando_sem_mudar_quem_ve(kind: &str) {
     let dir = tempfile::tempdir().expect("pasta");
-    let open = || {
-        let key = EncryptionKey::from_base64("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=");
-        let paths = WorkspacePaths::default_workspace(dir.path()).expect("pasta");
-        StateStore::new(paths, key.expect("chave"), "0.1.0-beta.3").expect("cofre")
-    };
+    let open = || open(dir.path());
     let (a, b) = (person("u-a"), person("u-b"));
     let mut revision = None;
     for place in places().into_iter().filter(|place| place.0 == kind) {
-        for (case, old, sent, _) in casos_exclusao::cases() {
-            let complete = |list: &Value| {
-                let mut list = list.clone();
+        for case in casos_exclusao::cases() {
+            let complete = |mut list: Value| {
                 for item in list.as_array_mut().expect("lista") {
                     item["date"] = json!("2026-12-28");
                     if FINANCE.contains(&place.1) {
@@ -211,21 +223,33 @@ fn todos_continuam_gravando_sem_mudar_quem_ve(kind: &str) {
                 }
                 list
             };
-            let state = place.state(&complete(&old));
-            let mut incoming = view(&state, &a);
-            let processes = incoming["processes"].as_array_mut().expect("processos");
-            processes.retain(|item| item["id"] != "p-pai");
-            *place.items(&mut incoming) = complete(&sent);
-            let after = try_save(&state, &incoming, &a).expect("exclusão");
-            let others = place.titles(&after, &b);
+            let mut state = place.state(&complete(case.old.clone()));
+            for (with_ids, expected) in [(false, &case.others_without_ids), (true, &case.others)] {
+                let sent = complete(case.sent(place.items(&mut state), with_ids));
+                let mut incoming = view(&state, &a);
+                let processes = incoming["processes"].as_array_mut().expect("processos");
+                processes.retain(|item| item["id"] != "p-pai");
+                *place.items(&mut incoming) = sent;
+                let after = try_save(&state, &incoming, &a);
+                let Some(expected) = expected else {
+                    let error = after.expect_err(case.name);
+                    assert_eq!(error, ProjectionError::OutdatedItems, "{place:?}");
+                    continue;
+                };
+                let after = after.expect(case.name);
+                let others = place.titles(&after, &b);
+                let mut expected = expected.clone();
+                expected.sort();
+                assert_eq!(others, expected, "{place:?}, {}", case.name);
 
-            let after = next_saves(place, &after, &others, case);
+                let after = next_saves(place, &after, &others, case.name);
 
-            // Salvar, reabrir o cofre e repetir.
-            let info = open().save(&after, revision.as_deref()).expect("salvar");
-            revision = Some(info.revision);
-            let reopened = open().load().expect("abrir").expect("estado").state;
-            next_saves(place, &reopened, &others, case);
+                // Salvar, reabrir o cofre e repetir.
+                let info = open().save(&after, revision.as_deref()).expect("salvar");
+                revision = Some(info.revision);
+                let reopened = open().load().expect("abrir").expect("estado").state;
+                next_saves(place, &reopened, &others, case.name);
+            }
         }
     }
 }
@@ -341,13 +365,29 @@ fn reconhecer_o_item_sem_id_nao_abre_criacao_nem_troca_de_dono_ou_escopo() {
             items[index]["title"] = json!(SECRET);
             items[index]["privateOwnerUserId"] = json!("u-b");
         });
-        // Existente não vira comum, com ou sem mudança no texto.
+        // Existente não vira comum, com ou sem mudança no texto, com ou sem id.
         for title in ["Só minha", "Editada"] {
-            refused(&|items| {
-                let index = last(items);
-                items[index] = json!({ "title": title, "scope": "office" });
-            });
+            for with_id in [true, false] {
+                for scope in [json!("office"), Value::Null] {
+                    if with_id && scope.is_null() {
+                        continue; // Escopo omitido é restaurado, não recusado.
+                    }
+                    refused(&|items| {
+                        let index = last(items);
+                        let id = items[index]["id"].clone();
+                        items[index] = json!({ "title": title, "scope": scope });
+                        if with_id {
+                            items[index]["id"] = id;
+                        }
+                    });
+                }
+            }
         }
+        // Id repetido no envio.
+        refused(&|items| {
+            let copy = items[0].clone();
+            items.push(copy);
+        });
         // Comum não vira particular.
         refused(&|items| {
             let index = items.iter().position(|item| !is_private(item));
@@ -356,4 +396,100 @@ fn reconhecer_o_item_sem_id_nao_abre_criacao_nem_troca_de_dono_ou_escopo() {
             item["privateOwnerUserId"] = json!("u-a");
         });
     }
+}
+
+/// Grava o envelope como a beta.2 deixou, sem passar pela gravação atual.
+fn write_beta2(dir: &std::path::Path, state: &Value) {
+    let envelope = StateEnvelope::encrypt(
+        &key(),
+        &serde_json::to_vec(state).expect("json"),
+        12,
+        "0.1.0-beta.2",
+        Revision::generate(),
+        "2026-12-20T12:00:00.000Z",
+    );
+    let paths = WorkspacePaths::default_workspace(dir).expect("pasta");
+    std::fs::create_dir_all(paths.app_state_file().parent().unwrap()).expect("pasta");
+    let bytes = serde_json::to_vec(&envelope.expect("envelope")).expect("json");
+    std::fs::write(paths.app_state_file(), bytes).expect("gravar");
+}
+
+/// Ids e demais campos de cada lista, na ordem.
+fn lists(state: &mut Value) -> Vec<Vec<Value>> {
+    let mut all = Vec::new();
+    for place in places() {
+        let list = place.items(state).as_array().cloned();
+        all.push(list.unwrap_or_default());
+    }
+    all
+}
+
+#[test]
+fn dado_da_beta2_recebe_ids_estaveis_ao_abrir_e_ao_restaurar_backup() {
+    let mut old = json!({ "schemaVersion": 12, "dataVersion": 12 });
+    for kind in ["processes", "contacts", "leads"] {
+        old[kind] = json!([{ "id": "x-1", "name": "Comum", "client": "Comum" }]);
+    }
+    for place in places() {
+        let mut list = json!([
+            { "title": "Igual" }, { "title": "Igual" },
+            { "id": "rep", "title": "Primeira" }, { "id": "REP ", "title": "Segunda" },
+            { "id": 7, "title": "Número" }, { "id": "", "title": "Vazio" },
+            { "title": "Minha", "scope": "private", "privateOwnerUserId": "u-a" },
+            { "title": SECRET, "scope": "private", "privateOwnerUserId": "u-b" }
+        ]);
+        if FINANCE.contains(&place.1) {
+            for item in list.as_array_mut().unwrap() {
+                item["amount"] = json!(10);
+                item["status"] = json!("pendente");
+            }
+        }
+        *place.items(&mut old) = list;
+    }
+    let before = lists(&mut old.clone());
+
+    let dir = tempfile::tempdir().expect("pasta");
+    write_beta2(dir.path(), &old);
+    let file = WorkspacePaths::default_workspace(dir.path()).unwrap();
+    let bytes = std::fs::read(file.app_state_file()).expect("arquivo");
+    let first = open(dir.path()).load().expect("abrir").expect("estado");
+    let second = open(dir.path()).load().expect("abrir").expect("estado");
+    assert_eq!(first.state, second.state, "reiniciar dá os mesmos ids");
+    assert_eq!(first.revision, second.revision);
+    let untouched = std::fs::read(file.app_state_file()).expect("arquivo");
+    assert_eq!(bytes, untouched, "ler não grava");
+
+    let check = |state: &mut Value| {
+        for (old, new) in before.iter().zip(lists(state)) {
+            let ids: BTreeSet<&str> = new.iter().map(|i| i["id"].as_str().unwrap()).collect();
+            assert_eq!(ids.len(), old.len(), "{new:?}");
+            assert_eq!([&new[2]["id"], &new[4]["id"]], [&json!("rep"), &json!("7")]);
+            for (old, new) in old.iter().zip(&new) {
+                let without_id = |item: &Value| {
+                    let mut item = item.clone();
+                    item.as_object_mut().unwrap().remove("id");
+                    item
+                };
+                assert_eq!(without_id(old), without_id(new), "só o id muda");
+            }
+        }
+    };
+    check(&mut first.state.clone());
+
+    // Gravar mantém os ids, e o backup da beta.2 também os recebe.
+    let store = open(dir.path());
+    let backup = store.build_backup_payload(&old, "teste", None, None);
+    let backup = serde_json::to_string(&backup.expect("backup")).expect("json");
+    store
+        .save(&first.state, Some(&first.revision))
+        .expect("salvar");
+    let mut saved = open(dir.path()).load().expect("abrir").expect("estado");
+    assert_eq!(lists(&mut saved.state), lists(&mut first.state.clone()));
+    store
+        .restore_backup_text(&backup, "teste")
+        .expect("restaurar");
+    let mut restored = open(dir.path()).load().expect("abrir").expect("estado");
+    check(&mut restored.state);
+    let again = open(dir.path()).load().expect("abrir").expect("estado");
+    assert_eq!(restored.state, again.state);
 }

@@ -1531,12 +1531,23 @@ fn process_label(process: &Value) -> String {
     }
 }
 
+/// Acrescenta o lançamento. O que veio de outra lista ganha outro id se o dele
+/// já existe nesta.
+fn push_unique(items: &mut Vec<Value>, mut record: Value) {
+    let mut id = text_field(&record, "id");
+    while items.iter().any(|item| text_field(item, "id") == id) {
+        id.push_str("-2");
+        record["id"] = json!(id);
+    }
+    items.push(record);
+}
+
 fn push_office_expense(state: &mut Value, record: Value) -> Result<(), String> {
     let map = state
         .as_object_mut()
         .ok_or_else(|| "Estado inválido.".to_string())?;
     match map.get_mut("officeExpenses") {
-        Some(Value::Array(items)) => items.push(record),
+        Some(Value::Array(items)) => push_unique(items, record),
         Some(_) => return Err("Lista de despesas inválida.".to_string()),
         None => {
             map.insert("officeExpenses".into(), Value::Array(vec![record]));
@@ -1559,7 +1570,7 @@ fn push_nested_entry(
         .as_object_mut()
         .ok_or_else(|| "Vínculo inválido.".to_string())?;
     match map.get_mut(nested) {
-        Some(Value::Array(items)) => items.push(record),
+        Some(Value::Array(items)) => push_unique(items, record),
         Some(_) => return Err("Lista financeira inválida.".to_string()),
         None => {
             map.insert(nested.to_string(), Value::Array(vec![record]));

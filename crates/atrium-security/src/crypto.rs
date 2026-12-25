@@ -229,6 +229,14 @@ impl EncryptionKey {
         Ok(decoded)
     }
 
+    /// Segredo derivado para outro uso interno. Não pode sair do servidor.
+    pub fn derive_secret(&self, purpose: &str) -> [u8; 32] {
+        let mut hash = Sha256::new();
+        hash.update(self.as_bytes());
+        hash.update(purpose.as_bytes());
+        hash.finalize().into()
+    }
+
     fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
