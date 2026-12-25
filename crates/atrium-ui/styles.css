@@ -784,6 +784,61 @@ h3 {
   grid-template-columns: minmax(0, 1fr);
 }
 
+.cadastro-card {
+  margin-bottom: var(--v2-space-4);
+}
+
+.form-grid textarea {
+  resize: vertical;
+}
+
+.field [aria-invalid="true"] {
+  border-color: var(--v2-color-danger);
+}
+
+.field-hint {
+  margin: var(--v2-space-1) 0 0;
+  color: var(--v2-color-foreground-secondary);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.delete-confirm {
+  margin-top: var(--v2-space-4);
+}
+
+.delete-confirm p {
+  max-width: 68ch;
+  margin: 0;
+  color: var(--v2-color-foreground);
+  overflow-wrap: anywhere;
+}
+
+/* Escolha entre dois valores quando duas pessoas mudaram o mesmo campo. */
+.conflict-list {
+  display: grid;
+  gap: var(--v2-space-3);
+  margin-top: var(--v2-space-4);
+}
+
+.conflict-choice {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.conflict-choice legend {
+  padding: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.conflict-choice span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 /* ----- Botões, chips e segmentados (Steps: pílula 999px, zero borda dupla) ----- */
 
 .button {
@@ -2024,6 +2079,7 @@ h3 {
 
 .fact dd {
   margin: 0;
+  white-space: pre-line;
   font-size: 13px;
   line-height: 1.45;
   overflow-wrap: anywhere;
@@ -2204,10 +2260,6 @@ h3 {
     padding: var(--v2-space-4) var(--v2-space-3) calc(96px + var(--atrium-safe-bottom));
   }
 
-  .cadastro-form {
-    padding-bottom: calc(88px + var(--atrium-safe-bottom));
-  }
-
   .banner.is-toast {
     bottom: calc(80px + var(--atrium-safe-bottom));
   }
@@ -2368,7 +2420,7 @@ h3 {
     width: 100%;
   }
 
-  .banner {
+  .banner:not(.is-toast) {
     flex-wrap: wrap;
   }
 

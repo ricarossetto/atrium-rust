@@ -12,6 +12,9 @@
 //! - Senhas, tokens CSRF e segredos existem apenas em memória: nunca em
 //!   `localStorage`, log ou HTML re-renderizado.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
+
 use crate::api::{
     append_task_to_json, apply_publication_read_to_json, apply_publication_treatment_to_json,
     apply_task_status_to_json, ensure_state_object, if_match_header_value, is_route_unavailable,
@@ -25,10 +28,10 @@ use crate::api::{
     CALCULATION_KINDS, DIAGNOSE_PORTALS, HEALTH_PROBLEM, STATE_SCHEMA_VERSION, STEP_UP_SCOPES,
 };
 use crate::cadastros::{
-    archive_contact, contact_draft_from_state, contact_has_links, delete_contact, delete_finance,
-    delete_process, finance_draft_from_entry, list_finance_entries, process_draft_from_state,
-    upsert_contact, upsert_finance, upsert_process, ContactDraft, FinanceDraft, FinanceEntry,
-    FinanceFilter, FinanceKind, ProcessDraft,
+    archive_contact, contact_link_count, delete_contact, delete_finance, delete_process,
+    list_finance_entries, record_exists, settle, shown_value, upsert_contact, upsert_finance,
+    upsert_process, ContactDraft, Draft, FieldConflict, FieldError, FinanceDraft, FinanceEntry,
+    FinanceFilter, FinanceKind, FormResult, ProcessDraft, GONE,
 };
 use crate::model::{
     calculate, demo_data, format_brl, format_percent_hundredths, parse_calc_form, AgendaEvent,
@@ -81,7 +84,7 @@ impl Screen {
             Screen::Tarefas => "tasks",
             Screen::Agenda => "agenda",
             Screen::Contatos => "contacts",
-            Screen::Financeiro => "calculations",
+            Screen::Financeiro => "finance",
             Screen::Calculos => "calculations",
             Screen::Integracoes => "integrations",
             Screen::Acesso => "login",
@@ -835,6 +838,8 @@ impl TaskDraft {
     }
 }
 
+const NO_FINANCE_WRITE: &str = "Você não pode alterar lançamentos financeiros.";
+
 /// Snapshot local usado para reverter mutações otimistas se `POST /api/state` falhar.
 #[derive(Debug, Clone)]
 pub struct StateSnapshot {
@@ -1108,10 +1113,16 @@ pub struct App {
     pub contact_draft: ContactDraft,
     pub process_draft: ProcessDraft,
     pub finance_draft: FinanceDraft,
+    /// Registro como estava quando o formulário abriu, para saber o que mudou.
+    pub contact_original: Option<ContactDraft>,
+    pub process_original: Option<ProcessDraft>,
+    pub finance_original: Option<FinanceDraft>,
+    /// Campos que a pessoa e outra pessoa mudaram ao mesmo tempo.
+    pub cadastro_conflicts: Vec<FieldConflict>,
     pub contact_form_open: bool,
     pub process_form_open: bool,
     pub finance_form_open: bool,
-    pub cadastro_form_error: Option<String>,
+    pub cadastro_form_error: Option<FieldError>,
     pub pending_delete: Option<(String, String)>,
     pub calc_input: CalcInput,
     pub calc_form: CalcForm,
@@ -1333,6 +1344,10 @@ impl Default for App {
             contact_draft: ContactDraft::default(),
             process_draft: ProcessDraft::default(),
             finance_draft: FinanceDraft::default(),
+            contact_original: None,
+            process_original: None,
+            finance_original: None,
+            cadastro_conflicts: Vec::new(),
             contact_form_open: false,
             process_form_open: false,
             finance_form_open: false,
@@ -1583,7 +1598,8 @@ fn demo_state_from_views(data: &DemoData) -> Value {
                 "client": process.client,
                 "opposingParty": process.opposing,
                 "court": process.court,
-                "actionType": process.area,
+                "area": process.area,
+                "actionType": process.action_type,
                 "secrecy": process.secrecy,
             })
         })
@@ -2455,6 +2471,7 @@ impl App {
             self.source = DataSource::Api;
             self.load = LoadState::ApiReady;
             self.normalize_selection();
+            self.refresh_open_cadastro();
         } else {
             self.raw_state = None;
             self.state_etag = None;
@@ -2709,11 +2726,12 @@ impl App {
 
     pub fn filtered_contacts(&self) -> Vec<&Contact> {
         let query = normalize_query(&self.contact_query);
+        let archived = self.archived_contacts();
         let role_filtered = self
             .data
             .contacts
             .iter()
-            .filter(|item| !self.contact_is_archived(&item.id))
+            .filter(|item| !archived.contains(item.id.as_str()))
             .filter(|item| self.contact_role.is_none_or(|role| item.role == role));
         if query.is_empty() {
             return role_filtered.collect();
@@ -3120,92 +3138,76 @@ impl App {
             .collect()
     }
 
+    /// Estado que os cadastros leem: o do servidor ou o da demonstração.
+    pub fn cadastro_state(&self) -> Cow<'_, Value> {
+        match self.raw_state.as_ref() {
+            Some(state) => Cow::Borrowed(state),
+            None => Cow::Owned(demo_state_from_views(&self.data)),
+        }
+    }
+
+    /// Fecha o que estava aberto e o aviso da ação anterior.
+    fn start_cadastro(&mut self) {
+        self.close_cadastro_forms();
+        self.notice = None;
+    }
+
     pub fn open_contact_create(&mut self) {
-        self.contact_draft = ContactDraft::default();
+        self.start_cadastro();
         self.contact_form_open = true;
-        self.cadastro_form_error = None;
-        self.pending_delete = None;
     }
 
     pub fn open_contact_edit(&mut self, id: &str) {
-        if let Some(raw) = self.raw_state.as_ref() {
-            if let Some(draft) = contact_draft_from_state(raw, id) {
-                self.contact_draft = draft;
-                self.contact_form_open = true;
-                self.cadastro_form_error = None;
-                self.pending_delete = None;
-                return;
-            }
-        }
-        if let Some(contact) = self.data.contacts.iter().find(|item| item.id == id) {
-            self.contact_draft = ContactDraft {
-                id: Some(contact.id.clone()),
-                name: contact.name.clone(),
-                role: contact.role,
-                email: contact.email.clone(),
-                phone: contact.phone.clone(),
-                notes: contact.note.clone(),
-                ..ContactDraft::default()
-            };
+        let draft = ContactDraft::from_state(&self.cadastro_state(), id);
+        self.start_cadastro();
+        if let Some(draft) = self.found_or_gone(draft) {
+            self.contact_original = Some(draft.clone());
+            self.contact_draft = draft;
             self.contact_form_open = true;
-            self.cadastro_form_error = None;
-            self.pending_delete = None;
         }
     }
 
     pub fn open_process_create(&mut self) {
-        self.process_draft = ProcessDraft::default();
+        self.start_cadastro();
         self.process_form_open = true;
-        self.cadastro_form_error = None;
-        self.pending_delete = None;
     }
 
     pub fn open_process_edit(&mut self, id: &str) {
-        if let Some(raw) = self.raw_state.as_ref() {
-            if let Some(draft) = process_draft_from_state(raw, id) {
-                self.process_draft = draft;
-                self.process_form_open = true;
-                self.cadastro_form_error = None;
-                self.pending_delete = None;
-                self.selected_process = Some(id.to_string());
-                return;
-            }
-        }
-        if let Some(process) = self.data.processes.iter().find(|item| item.id == id) {
-            self.process_draft = ProcessDraft {
-                id: Some(process.id.clone()),
-                number: process.number.clone(),
-                client: process.client.clone(),
-                opposing: process.opposing.clone(),
-                court: process.court.clone(),
-                area: process.area.clone(),
-                secrecy: process.secrecy,
-                ..ProcessDraft::default()
-            };
+        let draft = ProcessDraft::from_state(&self.cadastro_state(), id);
+        self.start_cadastro();
+        if let Some(draft) = self.found_or_gone(draft) {
+            self.process_original = Some(draft.clone());
+            self.process_draft = draft;
             self.process_form_open = true;
-            self.cadastro_form_error = None;
-            self.pending_delete = None;
             self.selected_process = Some(id.to_string());
         }
     }
 
     pub fn open_finance_create(&mut self) {
-        self.finance_draft = FinanceDraft {
-            date: self.today_iso.clone(),
-            ..FinanceDraft::default()
-        };
+        self.start_cadastro();
+        self.finance_draft.date = self.today_iso.clone();
         self.finance_form_open = true;
-        self.cadastro_form_error = None;
-        self.pending_delete = None;
     }
 
     pub fn open_finance_edit(&mut self, id: &str) {
-        if let Some(entry) = self.finance_entries.iter().find(|item| item.id == id) {
-            self.finance_draft = finance_draft_from_entry(entry);
+        let draft = FinanceDraft::from_state(&self.cadastro_state(), id);
+        self.start_cadastro();
+        if let Some(draft) = self.found_or_gone(draft) {
+            self.finance_original = Some(draft.clone());
+            self.finance_draft = draft;
             self.finance_form_open = true;
-            self.cadastro_form_error = None;
-            self.pending_delete = None;
         }
+    }
+
+    fn found_or_gone<D>(&mut self, draft: Option<D>) -> Option<D> {
+        if draft.is_none() {
+            self.cadastro_form_error = Some(GONE.into());
+        }
+        draft
+    }
+
+    pub fn cadastro_form_open(&self) -> bool {
+        self.contact_form_open || self.process_form_open || self.finance_form_open
     }
 
     pub fn close_cadastro_forms(&mut self) {
@@ -3214,43 +3216,173 @@ impl App {
         self.finance_form_open = false;
         self.cadastro_form_error = None;
         self.pending_delete = None;
+        self.scrub_cadastro_drafts();
     }
 
     fn scrub_cadastro_drafts(&mut self) {
-        scrub_string(&mut self.contact_draft.name);
-        scrub_string(&mut self.contact_draft.document);
-        scrub_string(&mut self.contact_draft.phone);
-        scrub_string(&mut self.contact_draft.email);
-        scrub_string(&mut self.contact_draft.city);
-        scrub_string(&mut self.contact_draft.state);
-        scrub_string(&mut self.contact_draft.address);
-        scrub_string(&mut self.contact_draft.notes);
+        fn scrub<D: Draft>(draft: &mut D) {
+            draft.texts().into_iter().for_each(scrub_string);
+        }
+        scrub(&mut self.contact_draft);
+        scrub(&mut self.process_draft);
+        scrub(&mut self.finance_draft);
+        self.contact_original.iter_mut().for_each(scrub);
+        self.process_original.iter_mut().for_each(scrub);
+        self.finance_original.iter_mut().for_each(scrub);
+        for conflict in &mut self.cadastro_conflicts {
+            scrub_string(&mut conflict.mine);
+            scrub_string(&mut conflict.mine_shown);
+            scrub_string(&mut conflict.theirs);
+            scrub_string(&mut conflict.theirs_shown);
+        }
         self.contact_draft = ContactDraft::default();
-        scrub_string(&mut self.process_draft.number);
-        scrub_string(&mut self.process_draft.no_number_reason);
-        scrub_string(&mut self.process_draft.client);
-        scrub_string(&mut self.process_draft.opposing);
-        scrub_string(&mut self.process_draft.court);
-        scrub_string(&mut self.process_draft.area);
-        scrub_string(&mut self.process_draft.notes);
         self.process_draft = ProcessDraft::default();
-        scrub_string(&mut self.finance_draft.owner);
-        scrub_string(&mut self.finance_draft.amount_text);
-        scrub_string(&mut self.finance_draft.description);
-        scrub_string(&mut self.finance_draft.date);
-        scrub_string(&mut self.finance_draft.status);
-        scrub_string(&mut self.finance_draft.notes);
         self.finance_draft = FinanceDraft::default();
-        self.finance_entries.clear();
+        self.contact_original = None;
+        self.process_original = None;
+        self.finance_original = None;
+        self.cadastro_conflicts.clear();
+    }
+
+    fn set_cadastro_field(&mut self, field: &str, value: &str) {
+        match field.split('-').next() {
+            Some("contact") => self.contact_draft.set(field, value),
+            Some("process") => self.process_draft.set(field, value),
+            Some("finance") => self.finance_draft.set(field, value),
+            _ => {}
+        }
+    }
+
+    fn shown_cadastro_value(&self, field: &str) -> String {
+        let state = self.cadastro_state();
+        match field.split('-').next() {
+            Some("contact") => shown_value(&self.contact_draft, &state, field),
+            Some("process") => shown_value(&self.process_draft, &state, field),
+            _ => shown_value(&self.finance_draft, &state, field),
+        }
+    }
+
+    /// Guarda o que a pessoa digitou. Devolve `true` se outro campo mudou junto
+    /// e o formulário precisa ser redesenhado.
+    pub fn edit_cadastro_field(&mut self, field: &str, value: &str) -> bool {
+        self.set_cadastro_field(field, value);
+        let index = self
+            .cadastro_conflicts
+            .iter()
+            .position(|item| item.field == field);
+        if let Some(index) = index {
+            // Digitar de novo no campo é escolher o próprio valor.
+            let shown = self.shown_cadastro_value(field);
+            let conflict = &mut self.cadastro_conflicts[index];
+            conflict.mine = value.to_string();
+            conflict.mine_shown = shown;
+            conflict.keep_mine = Some(true);
+        }
+        match field {
+            "finance-kind" => {
+                let status = self.finance_draft.kind.default_status();
+                self.edit_cadastro_field("finance-status", status);
+                true
+            }
+            "process-contact" => {
+                let contact = self.data.contacts.iter().find(|item| item.id == value);
+                if let Some(name) = contact.map(|item| item.name.clone()) {
+                    self.edit_cadastro_field("process-client", &name);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Resolve um campo que as duas pessoas mudaram.
+    pub fn choose_cadastro_value(&mut self, field: &str, keep_mine: bool) {
+        let Some(conflict) = self
+            .cadastro_conflicts
+            .iter_mut()
+            .find(|item| item.field == field)
+        else {
+            return;
+        };
+        conflict.keep_mine = Some(keep_mine);
+        let value = if keep_mine {
+            conflict.mine.clone()
+        } else {
+            conflict.theirs.clone()
+        };
+        self.set_cadastro_field(field, &value);
+        if self
+            .cadastro_form_error
+            .as_ref()
+            .is_some_and(|error| error.field == field)
+        {
+            self.cadastro_form_error = None;
+        }
     }
 
     pub fn ask_delete_cadastro(&mut self, kind: &str, id: &str) {
         self.pending_delete = Some((kind.to_string(), id.to_string()));
         self.cadastro_form_error = None;
+        self.notice = None;
     }
 
     pub fn cancel_delete_cadastro(&mut self) {
         self.pending_delete = None;
+        self.cadastro_form_error = None;
+    }
+
+    fn fail_cadastro<T>(&mut self, error: FieldError) -> Result<T, String> {
+        let message = error.message.clone();
+        self.notice = None;
+        self.cadastro_form_error = Some(error);
+        Err(message)
+    }
+
+    /// Junta ao rascunho aberto o que mudou no servidor desde a abertura.
+    fn settle_open_form(&mut self) -> FormResult {
+        let state = match self.raw_state.as_ref() {
+            Some(state) => Cow::Borrowed(state),
+            None => Cow::Owned(demo_state_from_views(&self.data)),
+        };
+        let conflicts = &mut self.cadastro_conflicts;
+        if self.contact_form_open {
+            settle(
+                &mut self.contact_draft,
+                &mut self.contact_original,
+                conflicts,
+                &state,
+            )
+        } else if self.process_form_open {
+            settle(
+                &mut self.process_draft,
+                &mut self.process_original,
+                conflicts,
+                &state,
+            )
+        } else if self.finance_form_open {
+            settle(
+                &mut self.finance_draft,
+                &mut self.finance_original,
+                conflicts,
+                &state,
+            )
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Estado novo com um cadastro aberto: mostra na hora o que mudou.
+    fn refresh_open_cadastro(&mut self) {
+        if let Err(error) = self.settle_open_form() {
+            self.cadastro_form_error = Some(error);
+        }
+        let Some((kind, id)) = &self.pending_delete else {
+            return;
+        };
+        if !record_exists(&self.cadastro_state(), kind, id) {
+            self.pending_delete = None;
+            self.cadastro_form_error = Some(GONE.into());
+        }
     }
 
     /// Grava contato em memória (demonstração) ou prepara o `POST /api/state`.
@@ -3259,18 +3391,12 @@ impl App {
         id: String,
         now_iso: &str,
     ) -> Result<Option<StateSaveRequestPlan>, String> {
-        let owner = self.auth_user.as_ref().map(|user| user.id.clone());
-        let draft = self.contact_draft.clone();
-        let record_id = draft.id.clone().unwrap_or(id);
-        self.apply_cadastro_mutation(now_iso, |state| {
-            upsert_contact(state, &draft, &record_id, owner.as_deref(), now_iso)
+        let id = self.contact_draft.id.clone().unwrap_or(id);
+        let plan = self.save_open_form(|app, state, owner| {
+            upsert_contact(state, &app.contact_draft, &id, owner, now_iso)
         })?;
-        self.selected_contact = Some(record_id);
-        if self.source != DataSource::Api {
-            self.contact_form_open = false;
-            self.contact_draft = ContactDraft::default();
-        }
-        self.finish_cadastro_save()
+        self.selected_contact = Some(id);
+        Ok(plan)
     }
 
     pub fn save_process_draft(
@@ -3278,18 +3404,12 @@ impl App {
         id: String,
         now_iso: &str,
     ) -> Result<Option<StateSaveRequestPlan>, String> {
-        let owner = self.auth_user.as_ref().map(|user| user.id.clone());
-        let draft = self.process_draft.clone();
-        let record_id = draft.id.clone().unwrap_or(id);
-        self.apply_cadastro_mutation(now_iso, |state| {
-            upsert_process(state, &draft, &record_id, owner.as_deref(), now_iso)
+        let id = self.process_draft.id.clone().unwrap_or(id);
+        let plan = self.save_open_form(|app, state, owner| {
+            upsert_process(state, &app.process_draft, &id, owner, now_iso)
         })?;
-        self.selected_process = Some(record_id);
-        if self.source != DataSource::Api {
-            self.process_form_open = false;
-            self.process_draft = ProcessDraft::default();
-        }
-        self.finish_cadastro_save()
+        self.selected_process = Some(id);
+        Ok(plan)
     }
 
     pub fn save_finance_draft(
@@ -3298,21 +3418,27 @@ impl App {
         now_iso: &str,
     ) -> Result<Option<StateSaveRequestPlan>, String> {
         if !self.can_write_finance() {
-            let message = "Você não pode alterar lançamentos financeiros.".to_string();
-            self.cadastro_form_error = Some(message.clone());
-            return Err(message);
+            return self.fail_cadastro(NO_FINANCE_WRITE.into());
         }
-        let owner = self.auth_user.as_ref().map(|user| user.id.clone());
-        let draft = self.finance_draft.clone();
-        let record_id = draft.id.clone().unwrap_or(id);
-        self.apply_cadastro_mutation(now_iso, |state| {
-            upsert_finance(state, &draft, &record_id, owner.as_deref(), now_iso)
+        let id = self.finance_draft.id.clone().unwrap_or(id);
+        self.save_open_form(|app, state, owner| {
+            upsert_finance(state, &app.finance_draft, &id, owner, now_iso)
+        })
+    }
+
+    fn save_open_form(
+        &mut self,
+        upsert: impl FnOnce(&App, &mut Value, Option<&str>) -> FormResult,
+    ) -> Result<Option<StateSaveRequestPlan>, String> {
+        if let Err(error) = self.settle_open_form() {
+            return self.fail_cadastro(error);
+        }
+        let plan = self.apply_cadastro_mutation(|app, state| {
+            let owner = app.auth_user.as_ref().map(|user| user.id.as_str());
+            upsert(app, state, owner)
         })?;
-        if self.source != DataSource::Api {
-            self.finance_form_open = false;
-            self.finance_draft = FinanceDraft::default();
-        }
-        self.finish_cadastro_save()
+        self.cadastro_conflicts.clear();
+        Ok(plan)
     }
 
     pub fn confirm_delete_cadastro(
@@ -3322,125 +3448,81 @@ impl App {
         let Some((kind, id)) = self.pending_delete.clone() else {
             return Err("Nada para excluir.".to_string());
         };
-        match kind.as_str() {
-            "contact" => {
-                let linked = self
-                    .raw_state
-                    .as_ref()
-                    .is_some_and(|state| contact_has_links(state, &id))
-                    || self.contact_has_local_links(&id);
-                self.apply_cadastro_mutation(now_iso, |state| {
-                    if linked {
-                        archive_contact(state, &id, now_iso)
-                    } else {
-                        delete_contact(state, &id)
-                    }
-                })?;
-            }
-            "process" => {
-                self.apply_cadastro_mutation(now_iso, |state| delete_process(state, &id))?;
-                if self.selected_process.as_deref() == Some(id.as_str()) {
-                    self.selected_process = None;
-                }
-            }
-            "finance" => {
-                if !self.can_write_finance() {
-                    return Err("Você não pode alterar lançamentos financeiros.".to_string());
-                }
-                self.apply_cadastro_mutation(now_iso, |state| delete_finance(state, &id))?;
-            }
-            _ => return Err("Nada para excluir.".to_string()),
+        if kind == "finance" && !self.can_write_finance() {
+            return self.fail_cadastro(NO_FINANCE_WRITE.into());
         }
-        if self.source != DataSource::Api {
-            self.pending_delete = None;
-            self.close_cadastro_forms();
-        }
-        self.finish_cadastro_save()
+        let plan = self.apply_cadastro_mutation(|_, state| {
+            match kind.as_str() {
+                "contact" if contact_link_count(state, &id) > 0 => {
+                    archive_contact(state, &id, now_iso)
+                }
+                "contact" => delete_contact(state, &id),
+                "process" => delete_process(state, &id),
+                "finance" => delete_finance(state, &id),
+                _ => Err("Nada para excluir.".to_string()),
+            }?;
+            Ok(())
+        })?;
+        Ok(plan)
     }
 
-    fn contact_is_archived(&self, id: &str) -> bool {
-        self.raw_state.as_ref().is_some_and(|state| {
-            state
-                .get("contacts")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .any(|item| {
-                    item.get("id").and_then(Value::as_str) == Some(id)
-                        && (item.get("archivedAt").is_some()
-                            || item.get("archived").and_then(Value::as_bool) == Some(true))
-                })
-        })
+    fn archived_contacts(&self) -> HashSet<&str> {
+        self.raw_state
+            .as_ref()
+            .and_then(|state| state.get("contacts"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|item| {
+                item.get("archived").and_then(Value::as_bool) == Some(true)
+                    || item
+                        .get("archivedAt")
+                        .and_then(Value::as_str)
+                        .is_some_and(|date| !date.trim().is_empty())
+            })
+            .filter_map(|item| item.get("id").and_then(Value::as_str))
+            .collect()
     }
 
-    fn contact_has_local_links(&self, id: &str) -> bool {
-        self.data
-            .processes
-            .iter()
-            .any(|process| process.client == self.contact_name(id))
-            && self
-                .data
-                .contacts
-                .iter()
-                .any(|contact| contact.id == id && !contact.name.is_empty())
-            && self.raw_state.is_none()
-    }
-
-    fn contact_name(&self, id: &str) -> String {
-        self.data
-            .contacts
-            .iter()
-            .find(|contact| contact.id == id)
-            .map(|contact| contact.name.clone())
-            .unwrap_or_default()
-    }
-
+    /// Aplica a mudança na tela. Com servidor, devolve o plano de gravação; na
+    /// demonstração, encerra o formulário.
     fn apply_cadastro_mutation(
         &mut self,
-        _now_iso: &str,
-        mutate: impl FnOnce(&mut Value) -> Result<(), String>,
-    ) -> Result<(), String> {
-        let schema = self
-            .api
-            .state
-            .as_ref()
-            .and_then(|summary| summary.schema_version);
+        mutate: impl FnOnce(&App, &mut Value) -> FormResult,
+    ) -> Result<Option<StateSaveRequestPlan>, String> {
+        let online = self.source == DataSource::Api;
+        if online {
+            if let Err(message) = self.ensure_can_persist_state() {
+                return self.fail_cadastro(message.into());
+            }
+        }
         let mut next_raw = if self.raw_state.is_some() {
+            let schema = self
+                .api
+                .state
+                .as_ref()
+                .and_then(|summary| summary.schema_version);
             ensure_state_object(self.raw_state.as_ref(), schema)
         } else {
             demo_state_from_views(&self.data)
         };
-        if self.source == DataSource::Api {
-            self.ensure_can_persist_state()?;
+        if let Err(error) = mutate(self, &mut next_raw) {
+            return self.fail_cadastro(error);
+        }
+        if online {
             self.snapshot_for_state_save();
         }
-        if let Err(message) = mutate(&mut next_raw) {
-            if self.source == DataSource::Api {
-                self.pending_state_snapshot = None;
-            }
-            self.cadastro_form_error = Some(message.clone());
-            return Err(message);
-        }
-        if self.source == DataSource::Api {
-            self.state_save_busy = true;
-            self.notice = Some("Salvando…".to_string());
-        }
-        self.raw_state = Some(next_raw);
+        self.raw_state = Some(next_raw.clone());
         self.refresh_views_from_raw_state();
         self.cadastro_form_error = None;
-        Ok(())
-    }
-
-    fn finish_cadastro_save(&mut self) -> Result<Option<StateSaveRequestPlan>, String> {
-        if self.source != DataSource::Api {
+        if !online {
+            self.close_cadastro_forms();
             self.notice =
                 Some("Alteração feita só nesta tela. Nenhuma gravação foi feita.".to_string());
             return Ok(None);
         }
-        let next_raw = self
-            .raw_state
-            .clone()
-            .ok_or_else(|| "Não foi possível gravar. Recarregue os dados.".to_string())?;
+        self.state_save_busy = true;
+        self.notice = Some("Salvando…".to_string());
         Ok(Some(self.build_state_save_plan(next_raw)))
     }
 
@@ -3456,8 +3538,12 @@ impl App {
         if let Some(raw) = self.raw_state.as_ref() {
             if let Ok(body) = serde_json::to_string(raw) {
                 if let Ok(loaded) = parse_state(&body) {
-                    self.data.processes = loaded.data.processes;
-                    self.data.contacts = loaded.data.contacts;
+                    if self.source == DataSource::Api {
+                        self.data = loaded.data;
+                    } else {
+                        self.data.processes = loaded.data.processes;
+                        self.data.contacts = loaded.data.contacts;
+                    }
                 }
             }
         }
@@ -3503,8 +3589,6 @@ impl App {
         });
         self.load = LoadState::ApiReady;
         self.close_cadastro_forms();
-        self.scrub_cadastro_drafts();
-        self.refresh_finance_entries();
         self.notice = Some("Alteração salva.".to_string());
     }
 
@@ -3529,21 +3613,25 @@ impl App {
             self.api_unauthenticated(error.message());
             return;
         }
+        if self.cadastro_form_open() || self.pending_delete.is_some() {
+            // O formulário continua aberto: a mensagem fica nele, sem faixa de carga.
+            self.load = LoadState::ApiReady;
+            let message = match error {
+                ApiError::Conflict(_) if self.pending_delete.is_some() => {
+                    "Outra pessoa salvou antes de você. Confira e confirme de novo.".to_string()
+                }
+                ApiError::Conflict(_) => {
+                    "Outra pessoa salvou antes de você. Confira e salve de novo.".to_string()
+                }
+                _ => error.message(),
+            };
+            self.cadastro_form_error = Some(message.into());
+            return;
+        }
         match error {
-            ApiError::Conflict(detail) => {
-                self.cadastro_form_error = Some(
-                    "Outra pessoa salvou antes de você. Sua alteração não foi gravada.".to_string(),
-                );
-                self.report_conflict(detail);
-            }
-            ApiError::Throttled { .. } => {
-                self.cadastro_form_error = Some(error.message());
-                self.report_throttled(&error.message());
-            }
-            _ => {
-                self.cadastro_form_error = Some(error.message());
-                self.report_error(&error.message());
-            }
+            ApiError::Conflict(detail) => self.report_conflict(detail),
+            ApiError::Throttled { .. } => self.report_throttled(&error.message()),
+            _ => self.report_error(&error.message()),
         }
     }
 

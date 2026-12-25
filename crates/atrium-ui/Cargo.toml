@@ -15,7 +15,9 @@ workspace = true
 crate-type = ["cdylib", "rlib"]
 
 # Dependências do cliente HTTP/JSON e QR Code (puras, sem compilador C).
+# `atrium-core` traz as regras de vínculo, valor e data, para não repeti-las aqui.
 [dependencies]
+atrium-core = { path = "../atrium-core" }
 qrcodegen = "1.8"
 rqrr = { version = "0.11", default-features = false }
 serde = { version = "1", features = ["derive"] }

@@ -171,6 +171,77 @@ fn every_view() -> Vec<(String, App)> {
 }
 
 /// Listas vindas do servidor e falhas, com os dados que o servidor manda.
+/// Formulários, confirmações, erros e conflitos dos três cadastros.
+fn cadastro_views() -> Vec<(String, App)> {
+    let state = |phone: &str| {
+        let body = serde_json::json!({ "revision": "1", "state": {
+            "schemaVersion": 12,
+            "contacts": [{ "id": "c-1", "name": "Contato", "phone": phone }, 42],
+            "processes": [
+                { "id": "p-1", "client": "Contato", "noNumberReason": "Sem protocolo",
+                  "receipts": [{ "id": "r-1", "amount": "3", "status": "recebido" }] },
+                { "id": "p-2", "client": "Outro", "noNumberReason": "Sem protocolo" }
+            ],
+            "officeExpenses": [{ "id": "e-1", "description": "Custas", "amount": null,
+                "legacyAmount": 12.345, "status": "pendente" }]
+        } });
+        atrium_ui::api::parse_state(&body.to_string()).expect("estado")
+    };
+    let base = |screen| {
+        let mut app = signed_in("master_admin", Some(true), DemoData::default());
+        app.api_loaded_state(state("51911110000"));
+        app.navigate(screen);
+        app
+    };
+    let mut views = Vec::new();
+    let mut add = |name: &str, screen, act: &dyn Fn(&mut App)| {
+        let mut app = base(screen);
+        act(&mut app);
+        views.push((format!("cadastro, {name}"), app));
+    };
+    add("contato novo", Screen::Contatos, &|app| {
+        app.open_contact_create();
+        app.save_contact_draft("x".into(), "2026-12-25T12:00:00Z")
+            .unwrap_err();
+    });
+    add("contato em conflito", Screen::Contatos, &|app| {
+        app.open_contact_edit("c-1");
+        app.edit_cadastro_field("contact-phone", "51922220000");
+        app.api_loaded_state(state("51933330000"));
+        assert_eq!(app.cadastro_conflicts.len(), 1);
+    });
+    add("arquivar contato", Screen::Contatos, &|app| {
+        app.select_contact("c-1");
+        app.ask_delete_cadastro("contact", "c-1");
+    });
+    add(
+        "processo novo",
+        Screen::Processos,
+        &App::open_process_create,
+    );
+    add("exclusão recusada", Screen::Processos, &|app| {
+        app.select_process("p-1");
+        app.ask_delete_cadastro("process", "p-1");
+    });
+    add("excluir processo", Screen::Processos, &|app| {
+        app.select_process("p-2");
+        app.ask_delete_cadastro("process", "p-2");
+    });
+    add(
+        "lançamento novo",
+        Screen::Financeiro,
+        &App::open_finance_create,
+    );
+    add("valor ilegível", Screen::Financeiro, &|app| {
+        app.open_finance_edit("e-1");
+    });
+    add("excluir lançamento", Screen::Financeiro, &|app| {
+        app.open_finance_edit("e-1");
+        app.ask_delete_cadastro("finance", "e-1");
+    });
+    views
+}
+
 fn filled_views() -> Vec<(String, App)> {
     let admin = || signed_in("master_admin", Some(true), demo_data());
     let mut views = Vec::new();
@@ -248,6 +319,7 @@ fn filled_views() -> Vec<(String, App)> {
         view.collector_diagnose_failed(&error);
         views.push((format!("{label} no diagnóstico"), view));
     }
+    views.extend(cadastro_views());
     for scope in STEP_UP_SCOPES {
         let mut view = admin();
         view.open_account_tab(AccountTab::Account);

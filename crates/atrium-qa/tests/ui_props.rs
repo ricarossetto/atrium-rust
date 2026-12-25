@@ -199,6 +199,7 @@ fn render_escapa_html_de_valores_sinteticos() {
                 opposing: PAYLOAD.to_string(),
                 secrecy: false,
                 area: PAYLOAD.to_string(),
+                action_type: PAYLOAD.to_string(),
                 last_movement: PAYLOAD.to_string(),
                 movements: Vec::new(),
             }],

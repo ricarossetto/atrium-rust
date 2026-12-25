@@ -52,7 +52,7 @@ use serde_json::Value;
 use crate::model::{
     date_only, first_non_empty, format_date_br, time_from_iso, truncate_chars, AgendaEvent,
     Contact, ContactRole, DemoData, IntegrationSource, Priority, Process, Publication,
-    SavedCalculation, Task, TaskStatus, Treatment, SUMMARY_MAX_CHARS,
+    SavedCalculation, Task, TaskStatus, Treatment, Unreadable, SUMMARY_MAX_CHARS,
 };
 
 /// Caminho do estado da aplicação.
@@ -1775,40 +1775,89 @@ impl SecrecyFlagsDto {
 // DTOs do estado (schema 12, tolerantes a campos ausentes/legados)
 // ---------------------------------------------------------------------------
 
+/// Nomes antigos aceitos para cada campo.
+type Aliases = &'static [(&'static str, &'static [&'static str])];
+
+/// Registro de uma coleção do estado. Os nomes antigos são resolvidos antes da
+/// leitura: com `alias` do serde, um registro que trouxesse os dois nomes seria
+/// recusado por campo repetido.
+trait StateRecord: DeserializeOwned {
+    const ALIASES: Aliases = &[];
+
+    fn read(mut item: Value) -> Option<Self> {
+        let map = item.as_object_mut()?;
+        for (field, aliases) in Self::ALIASES {
+            for alias in *aliases {
+                let old = map.remove(*alias);
+                if map.get(*field).is_none_or(is_blank) {
+                    if let Some(old) = old {
+                        map.insert((*field).to_string(), old);
+                    }
+                }
+            }
+        }
+        serde_json::from_value(item).ok()
+    }
+}
+
+fn is_blank(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(text) => text.trim().is_empty(),
+        _ => false,
+    }
+}
+
+/// Coleção do estado: o que não pôde ser lido é contado, para a tela avisar.
+#[derive(Debug, Clone)]
+pub struct Records<T> {
+    pub items: Vec<T>,
+    pub unreadable: usize,
+}
+
+impl<T> Default for Records<T> {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            unreadable: 0,
+        }
+    }
+}
+
+fn de_records<'de, D, T>(deserializer: D) -> Result<Records<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: StateRecord,
+{
+    let mut records = Records::default();
+    match Value::deserialize(deserializer)? {
+        Value::Null => {}
+        Value::Array(items) => {
+            for item in items {
+                match T::read(item) {
+                    Some(record) => records.items.push(record),
+                    None => records.unreadable += 1,
+                }
+            }
+        }
+        _ => records.unreadable = 1,
+    }
+    Ok(records)
+}
+
 /// Processo de `/api/state` (`processes[]`).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProcessDto {
     #[serde(default, deserialize_with = "de_string")]
     pub id: String,
-    #[serde(
-        default,
-        alias = "processNumber",
-        alias = "numero",
-        deserialize_with = "de_string"
-    )]
+    #[serde(default, deserialize_with = "de_string")]
     pub number: String,
-    #[serde(
-        default,
-        alias = "clientName",
-        alias = "author",
-        deserialize_with = "de_string"
-    )]
+    #[serde(default, deserialize_with = "de_string")]
     pub client: String,
-    #[serde(
-        default,
-        alias = "courtName",
-        alias = "tribunal",
-        alias = "orgao",
-        deserialize_with = "de_string"
-    )]
+    #[serde(default, deserialize_with = "de_string")]
     pub court: String,
-    #[serde(
-        default,
-        alias = "opposingParty",
-        alias = "parteContraria",
-        deserialize_with = "de_string"
-    )]
+    #[serde(default, deserialize_with = "de_string")]
     pub opposing: String,
     #[serde(default, deserialize_with = "de_bool")]
     pub secrecy: bool,
@@ -1816,22 +1865,13 @@ pub struct ProcessDto {
     pub restricted: bool,
     #[serde(flatten)]
     pub secrecy_flags: SecrecyFlagsDto,
-    #[serde(
-        default,
-        alias = "actionType",
-        alias = "areaJuridica",
-        alias = "legalArea",
-        deserialize_with = "de_string"
-    )]
+    #[serde(default, deserialize_with = "de_string")]
     pub area: String,
-    #[serde(
-        default,
-        alias = "lastMovement",
-        alias = "ultimoMovimento",
-        deserialize_with = "de_string"
-    )]
+    #[serde(default, deserialize_with = "de_string")]
+    pub action_type: String,
+    #[serde(default, deserialize_with = "de_string")]
     pub last_movement: String,
-    #[serde(default, alias = "movimentacoes", deserialize_with = "de_lenient_vec")]
+    #[serde(default, deserialize_with = "de_lenient_vec")]
     pub movements: Vec<Value>,
     #[serde(default, deserialize_with = "de_string")]
     pub status: String,
@@ -1843,6 +1883,18 @@ pub struct ProcessDto {
     pub owner_user_id: Option<String>,
     #[serde(default, deserialize_with = "de_bool")]
     pub capture_suppressed: bool,
+}
+
+impl StateRecord for ProcessDto {
+    const ALIASES: Aliases = &[
+        ("number", &["processNumber", "numero"]),
+        ("client", &["clientName", "author"]),
+        ("court", &["courtName", "tribunal", "orgao"]),
+        ("opposing", &["opposingParty", "parteContraria"]),
+        ("area", &["areaJuridica", "legalArea"]),
+        ("lastMovement", &["ultimoMovimento"]),
+        ("movements", &["movimentacoes"]),
+    ];
 }
 
 fn movement_text(value: &Value) -> String {
@@ -1904,6 +1956,7 @@ impl ProcessDto {
             opposing: self.opposing.trim().to_string(),
             secrecy: self.secrecy || self.restricted || self.secrecy_flags.is_secret(),
             area: self.area.trim().to_string(),
+            action_type: self.action_type.trim().to_string(),
             last_movement,
             movements,
         }
@@ -1915,46 +1968,29 @@ impl ProcessDto {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublicationDto {
-    #[serde(default, alias = "key", deserialize_with = "de_string")]
+    #[serde(default, deserialize_with = "de_string")]
     pub id: String,
     #[serde(default, deserialize_with = "de_string")]
     pub external_id: String,
     #[serde(default, deserialize_with = "de_string")]
     pub title: String,
-    #[serde(default, alias = "summary", deserialize_with = "de_string")]
+    #[serde(default, deserialize_with = "de_string")]
     pub description: String,
     #[serde(default, deserialize_with = "de_string")]
     pub text: String,
-    #[serde(
-        default,
-        alias = "processNumber",
-        alias = "numeroProcesso",
-        deserialize_with = "de_string"
-    )]
+    #[serde(default, deserialize_with = "de_string")]
     pub process: String,
-    #[serde(default, alias = "process_id", deserialize_with = "de_string")]
+    #[serde(default, deserialize_with = "de_string")]
     pub process_id: String,
-    #[serde(default, alias = "clientName", deserialize_with = "de_string")]
+    #[serde(default, deserialize_with = "de_string")]
     pub client: String,
-    #[serde(
-        default,
-        alias = "court",
-        alias = "tribunal",
-        alias = "origin",
-        deserialize_with = "de_string"
-    )]
+    #[serde(default, deserialize_with = "de_string")]
     pub court_name: String,
     #[serde(default, deserialize_with = "de_string")]
     pub source: String,
     #[serde(default, rename = "type", deserialize_with = "de_string")]
     pub pub_type: String,
-    #[serde(
-        default,
-        alias = "publicationDate",
-        alias = "data",
-        alias = "date",
-        deserialize_with = "de_string"
-    )]
+    #[serde(default, deserialize_with = "de_string")]
     pub published_at: String,
     #[serde(default, deserialize_with = "de_opt_string")]
     pub disponibilizado_em: Option<String>,
@@ -1986,6 +2022,18 @@ pub struct PublicationDto {
     pub fatal_deadline: Option<String>,
     #[serde(default, deserialize_with = "de_opt_string")]
     pub created_at: Option<String>,
+}
+
+impl StateRecord for PublicationDto {
+    const ALIASES: Aliases = &[
+        ("id", &["key"]),
+        ("description", &["summary"]),
+        ("process", &["processNumber", "numeroProcesso"]),
+        ("processId", &["process_id"]),
+        ("client", &["clientName"]),
+        ("courtName", &["court", "tribunal", "origin"]),
+        ("publishedAt", &["publicationDate", "data", "date"]),
+    ];
 }
 
 impl PublicationDto {
@@ -2065,26 +2113,15 @@ pub struct TaskDto {
     pub priority: String,
     #[serde(default, deserialize_with = "de_opt_string")]
     pub deadline: Option<String>,
-    #[serde(
-        default,
-        alias = "dueOn",
-        alias = "dueDate",
-        alias = "due",
-        deserialize_with = "de_opt_string"
-    )]
+    #[serde(default, deserialize_with = "de_opt_string")]
     pub due_date: Option<String>,
     #[serde(default, deserialize_with = "de_opt_string")]
     pub fatal_deadline: Option<String>,
     #[serde(default, deserialize_with = "de_string")]
     pub client: String,
-    #[serde(
-        default,
-        alias = "processNumber",
-        alias = "numeroProcesso",
-        deserialize_with = "de_string"
-    )]
+    #[serde(default, deserialize_with = "de_string")]
     pub process: String,
-    #[serde(default, alias = "process_id", deserialize_with = "de_string")]
+    #[serde(default, deserialize_with = "de_string")]
     pub process_id: String,
     #[serde(default, deserialize_with = "de_bool")]
     pub fatal: bool,
@@ -2098,6 +2135,14 @@ pub struct TaskDto {
     pub restricted: bool,
     #[serde(flatten)]
     pub secrecy_flags: SecrecyFlagsDto,
+}
+
+impl StateRecord for TaskDto {
+    const ALIASES: Aliases = &[
+        ("dueDate", &["dueOn", "due"]),
+        ("process", &["processNumber", "numeroProcesso"]),
+        ("processId", &["process_id"]),
+    ];
 }
 
 impl TaskDto {
@@ -2148,29 +2193,19 @@ pub struct AgendaDto {
     pub id: String,
     #[serde(default, deserialize_with = "de_string")]
     pub title: String,
-    #[serde(
-        default,
-        alias = "start",
-        alias = "dateTime",
-        deserialize_with = "de_string"
-    )]
+    #[serde(default, deserialize_with = "de_string")]
     pub date: String,
     #[serde(default, deserialize_with = "de_opt_string")]
     pub time: Option<String>,
     #[serde(default, deserialize_with = "de_string")]
     pub status: String,
-    #[serde(default, alias = "description", deserialize_with = "de_string")]
+    #[serde(default, deserialize_with = "de_string")]
     pub notes: String,
     #[serde(default, deserialize_with = "de_string")]
     pub client: String,
-    #[serde(
-        default,
-        alias = "processNumber",
-        alias = "numeroProcesso",
-        deserialize_with = "de_string"
-    )]
+    #[serde(default, deserialize_with = "de_string")]
     pub process: String,
-    #[serde(default, alias = "process_id", deserialize_with = "de_string")]
+    #[serde(default, deserialize_with = "de_string")]
     pub process_id: String,
     #[serde(default, deserialize_with = "de_bool")]
     pub secrecy: bool,
@@ -2178,6 +2213,15 @@ pub struct AgendaDto {
     pub restricted: bool,
     #[serde(flatten)]
     pub secrecy_flags: SecrecyFlagsDto,
+}
+
+impl StateRecord for AgendaDto {
+    const ALIASES: Aliases = &[
+        ("date", &["start", "dateTime"]),
+        ("notes", &["description"]),
+        ("process", &["processNumber", "numeroProcesso"]),
+        ("processId", &["process_id"]),
+    ];
 }
 
 impl AgendaDto {
@@ -2233,19 +2277,13 @@ pub struct ContactDto {
     pub name: String,
     #[serde(default, deserialize_with = "de_string")]
     pub email: String,
-    #[serde(default, alias = "telephone", deserialize_with = "de_string")]
+    #[serde(default, deserialize_with = "de_string")]
     pub phone: String,
-    #[serde(
-        default,
-        rename = "type",
-        alias = "role",
-        alias = "contactType",
-        deserialize_with = "de_string"
-    )]
+    #[serde(default, rename = "type", deserialize_with = "de_string")]
     pub contact_type: String,
     #[serde(default, deserialize_with = "de_lenient_vec")]
     pub related_process_numbers: Vec<String>,
-    #[serde(default, alias = "notes", deserialize_with = "de_string")]
+    #[serde(default, deserialize_with = "de_string")]
     pub note: String,
     #[serde(default, deserialize_with = "de_bool")]
     pub secrecy: bool,
@@ -2253,6 +2291,14 @@ pub struct ContactDto {
     pub restricted: bool,
     #[serde(flatten)]
     pub secrecy_flags: SecrecyFlagsDto,
+}
+
+impl StateRecord for ContactDto {
+    const ALIASES: Aliases = &[
+        ("phone", &["telephone"]),
+        ("type", &["role", "contactType"]),
+        ("note", &["notes"]),
+    ];
 }
 
 impl ContactDto {
@@ -2299,6 +2345,8 @@ pub struct SourceDto {
     pub last_check: Option<String>,
 }
 
+impl StateRecord for SourceDto {}
+
 impl SourceDto {
     pub fn to_view(&self, index: usize) -> IntegrationSource {
         let id = if self.id.trim().is_empty() {
@@ -2342,7 +2390,7 @@ pub struct CalculationDto {
     pub id: String,
     #[serde(default, deserialize_with = "de_string")]
     pub tipo: String,
-    #[serde(default, alias = "title", deserialize_with = "de_string")]
+    #[serde(default, deserialize_with = "de_string")]
     pub titulo: String,
     #[serde(default, deserialize_with = "de_opt_string")]
     pub status: Option<String>,
@@ -2350,6 +2398,10 @@ pub struct CalculationDto {
     pub created_at: Option<String>,
     #[serde(default)]
     pub resultado: Value,
+}
+
+impl StateRecord for CalculationDto {
+    const ALIASES: Aliases = &[("titulo", &["title"])];
 }
 
 impl CalculationDto {
@@ -2387,35 +2439,36 @@ pub struct StateDto {
     pub data_version: Option<u64>,
     #[serde(default)]
     pub app_version: Option<String>,
-    #[serde(default, deserialize_with = "de_lenient_vec")]
-    pub processes: Vec<ProcessDto>,
-    #[serde(default, deserialize_with = "de_lenient_vec")]
-    pub intimations: Vec<PublicationDto>,
+    #[serde(default, deserialize_with = "de_records")]
+    pub processes: Records<ProcessDto>,
+    #[serde(default, deserialize_with = "de_records")]
+    pub intimations: Records<PublicationDto>,
     /// Nome legado aceito quando `intimations` não existe.
-    #[serde(default, deserialize_with = "de_lenient_vec")]
-    pub publications: Vec<PublicationDto>,
-    #[serde(default, deserialize_with = "de_lenient_vec")]
-    pub tasks: Vec<TaskDto>,
-    #[serde(default, deserialize_with = "de_lenient_vec")]
-    pub agenda: Vec<AgendaDto>,
-    #[serde(default, deserialize_with = "de_lenient_vec")]
-    pub contacts: Vec<ContactDto>,
-    #[serde(default, deserialize_with = "de_lenient_vec")]
-    pub calculations: Vec<CalculationDto>,
-    #[serde(default, deserialize_with = "de_lenient_vec")]
-    pub sources: Vec<SourceDto>,
+    #[serde(default, deserialize_with = "de_records")]
+    pub publications: Records<PublicationDto>,
+    #[serde(default, deserialize_with = "de_records")]
+    pub tasks: Records<TaskDto>,
+    #[serde(default, deserialize_with = "de_records")]
+    pub agenda: Records<AgendaDto>,
+    #[serde(default, deserialize_with = "de_records")]
+    pub contacts: Records<ContactDto>,
+    #[serde(default, deserialize_with = "de_records")]
+    pub calculations: Records<CalculationDto>,
+    #[serde(default, deserialize_with = "de_records")]
+    pub sources: Records<SourceDto>,
 }
 
 impl StateDto {
     /// Normaliza as coleções em view models das telas.
     pub fn to_view_data(&self) -> DemoData {
-        let publications_dto = if self.intimations.is_empty() {
+        let publications_dto = if self.intimations.items.is_empty() {
             &self.publications
         } else {
             &self.intimations
         };
         let processes: Vec<Process> = self
             .processes
+            .items
             .iter()
             .enumerate()
             .map(|(index, item)| item.to_view(index))
@@ -2433,6 +2486,7 @@ impl StateDto {
             }
         }
         let publications = publications_dto
+            .items
             .iter()
             .enumerate()
             .map(|(index, item)| {
@@ -2451,6 +2505,7 @@ impl StateDto {
             .collect();
         let tasks = self
             .tasks
+            .items
             .iter()
             .enumerate()
             .map(|(index, item)| {
@@ -2469,6 +2524,7 @@ impl StateDto {
             .collect();
         let agenda = self
             .agenda
+            .items
             .iter()
             .enumerate()
             .map(|(index, item)| {
@@ -2487,6 +2543,7 @@ impl StateDto {
             .collect();
         let contacts = self
             .contacts
+            .items
             .iter()
             .enumerate()
             .map(|(index, item)| {
@@ -2504,6 +2561,15 @@ impl StateDto {
             })
             .collect();
         DemoData {
+            unreadable: Unreadable {
+                processes: self.processes.unreadable,
+                publications: self.intimations.unreadable + self.publications.unreadable,
+                tasks: self.tasks.unreadable,
+                agenda: self.agenda.unreadable,
+                contacts: self.contacts.unreadable,
+                sources: self.sources.unreadable,
+                calculations: self.calculations.unreadable,
+            },
             processes,
             publications,
             tasks,
@@ -2511,12 +2577,14 @@ impl StateDto {
             contacts,
             sources: self
                 .sources
+                .items
                 .iter()
                 .enumerate()
                 .map(|(index, item)| item.to_view(index))
                 .collect(),
             calculations: self
                 .calculations
+                .items
                 .iter()
                 .enumerate()
                 .map(|(index, item)| item.to_view(index))

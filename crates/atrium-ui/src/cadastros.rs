@@ -4,7 +4,193 @@
 //! prepara o pedido; o servidor decide permissão, privacidade e revisão.
 
 use crate::model::{format_brl, parse_reais_to_cents, ContactRole};
+use atrium_core::calendar::is_valid_date_only;
+use atrium_core::cnj::{clean_cnj, format_cnj, is_valid_cnj};
+use atrium_core::links::{count_links, process_link_count, unlink_all, LinkTarget};
+use atrium_core::record_rules::{finance_amount_cents, MAX_FINANCE_AMOUNT_CENTS};
 use serde_json::{json, Map, Value};
+
+/// Erro de formulário: o campo que a pessoa precisa corrigir e a mensagem.
+/// `field` vazio indica falha que não é de um campo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldError {
+    pub field: &'static str,
+    pub message: String,
+}
+
+impl FieldError {
+    pub fn general(message: impl Into<String>) -> Self {
+        Self {
+            field: "",
+            message: message.into(),
+        }
+    }
+}
+
+impl From<String> for FieldError {
+    fn from(message: String) -> Self {
+        Self::general(message)
+    }
+}
+
+impl From<&str> for FieldError {
+    fn from(message: &str) -> Self {
+        Self::general(message)
+    }
+}
+
+pub type FormResult<T = ()> = Result<T, FieldError>;
+
+/// Rascunho de cadastro visto como lista de campos. As chaves são os `id` dos
+/// controles na tela, para que erro, conflito e foco apontem o mesmo lugar.
+pub trait Draft: Clone {
+    /// Campos editáveis e seus rótulos, na ordem do formulário.
+    const FIELDS: &'static [(&'static str, &'static str)];
+
+    fn id(&self) -> Option<&str>;
+    fn get(&self, field: &str) -> String;
+    fn set(&mut self, field: &str, value: &str);
+    /// Todos os textos, para apagar da memória ao fechar.
+    fn texts(&mut self) -> Vec<&mut String>;
+    /// Rascunho que o formulário mostraria para o registro atual.
+    fn from_state(state: &Value, id: &str) -> Option<Self>;
+
+    /// Texto do valor para a escolha de conflito.
+    fn shown(&self, field: &str) -> String {
+        self.get(field)
+    }
+
+    /// Verdadeiro para registro novo ou campo diferente do registro atual.
+    fn changed(&self, current: Option<&Self>, field: &str) -> bool {
+        current.is_none_or(|current| current.get(field) != self.get(field))
+    }
+}
+
+/// Campo que a pessoa e outra pessoa mudaram ao mesmo tempo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldConflict {
+    pub field: &'static str,
+    pub label: &'static str,
+    pub mine: String,
+    pub mine_shown: String,
+    pub theirs: String,
+    pub theirs_shown: String,
+    /// `Some(true)` mantém o valor digitado; `Some(false)` fica com o outro.
+    pub keep_mine: Option<bool>,
+}
+
+/// Traz para o rascunho o que outra pessoa mudou desde `original`. Campo que
+/// só um lado mudou é resolvido; o que os dois mudaram volta como conflito.
+fn rebase<D: Draft>(
+    draft: &mut D,
+    original: &mut D,
+    current: &D,
+    state: &Value,
+) -> Vec<FieldConflict> {
+    let mut conflicts = Vec::new();
+    for (field, label) in D::FIELDS {
+        let (mine, base, theirs) = (draft.get(field), original.get(field), current.get(field));
+        if theirs == base || theirs == mine {
+            continue;
+        }
+        if mine == base {
+            draft.set(field, &theirs);
+            continue;
+        }
+        conflicts.push(FieldConflict {
+            field,
+            label,
+            mine_shown: shown_value(draft, state, field),
+            theirs_shown: shown_value(current, state, field),
+            mine,
+            theirs,
+            keep_mine: None,
+        });
+    }
+    *original = current.clone();
+    conflicts
+}
+
+/// Põe o rascunho em dia com o estado atual antes de gravar. Falha enquanto
+/// houver campo que os dois lados mudaram sem escolha da pessoa.
+pub fn settle<D: Draft>(
+    draft: &mut D,
+    original: &mut Option<D>,
+    conflicts: &mut Vec<FieldConflict>,
+    state: &Value,
+) -> FormResult {
+    let Some(id) = draft.id() else {
+        return Ok(());
+    };
+    let current = D::from_state(state, id).ok_or(GONE)?;
+    let base = original.get_or_insert_with(|| current.clone());
+    for conflict in rebase(draft, base, &current, state) {
+        conflicts.retain(|old| old.field != conflict.field);
+        conflicts.push(conflict);
+    }
+    match conflicts.iter().find(|item| item.keep_mine.is_none()) {
+        Some(open) => Err(FieldError {
+            field: open.field,
+            message: "Outra pessoa mudou o mesmo campo. Escolha qual valor fica.".to_string(),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Texto do campo para a escolha de conflito.
+pub fn shown_value<D: Draft>(draft: &D, state: &Value, field: &str) -> String {
+    link_name(state, field, &draft.get(field)).unwrap_or_else(|| draft.shown(field))
+}
+
+/// Verdadeiro se o registro (`contact`, `process` ou `finance`) existe.
+pub fn record_exists(state: &Value, kind: &str, id: &str) -> bool {
+    match kind {
+        "contact" => find_record(state, "contacts", id).is_some(),
+        "process" => find_record(state, "processes", id).is_some(),
+        _ => FinanceDraft::from_state(state, id).is_some(),
+    }
+}
+
+/// Nome de quem o campo de vínculo aponta, em vez do identificador.
+fn link_name(state: &Value, field: &str, value: &str) -> Option<String> {
+    let contact_name =
+        |id: &str| find_record(state, "contacts", id).map(|contact| text_field(contact, "name"));
+    match (field, value) {
+        ("process-contact", id) => contact_name(id),
+        ("finance-owner", "office") => Some("Escritório".to_string()),
+        ("finance-owner", owner) => match owner.strip_prefix("contact:") {
+            Some(id) => contact_name(id),
+            None => find_record(state, "processes", owner).map(process_label),
+        },
+        _ => None,
+    }
+}
+
+/// Regra de validação: o campo a marcar e os campos de que ela depende. Dado
+/// antigo que a pessoa não mudou não impede salvar o resto.
+fn check<D: Draft>(
+    draft: &D,
+    current: Option<&D>,
+    failed: bool,
+    depends: &[&'static str],
+    message: &str,
+) -> FormResult {
+    if failed && depends.iter().any(|field| draft.changed(current, field)) {
+        return Err(FieldError {
+            field: depends[0],
+            message: message.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn flag(value: bool) -> String {
+    value.to_string()
+}
+
+fn shown_flag(value: &str) -> String {
+    if value == "true" { "Sim" } else { "Não" }.to_string()
+}
 
 /// Rascunho do formulário de contato.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +243,239 @@ pub struct ProcessDraft {
     pub private_scope: bool,
 }
 
+impl Draft for ContactDraft {
+    const FIELDS: &'static [(&'static str, &'static str)] = &[
+        ("contact-name", "Nome"),
+        ("contact-document", "CPF ou CNPJ"),
+        ("contact-email", "E-mail"),
+        ("contact-phone", "Telefone"),
+        ("contact-city", "Cidade"),
+        ("contact-state", "UF"),
+        ("contact-address", "Endereço"),
+        ("contact-role-draft", "Papel"),
+        ("contact-notes", "Anotações"),
+        ("contact-private", "Só eu vejo este contato"),
+    ];
+
+    fn id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+
+    fn get(&self, field: &str) -> String {
+        match field {
+            "contact-name" => self.name.clone(),
+            "contact-document" => self.document.clone(),
+            "contact-email" => self.email.clone(),
+            "contact-phone" => self.phone.clone(),
+            "contact-city" => self.city.clone(),
+            "contact-state" => self.state.clone(),
+            "contact-address" => self.address.clone(),
+            "contact-role-draft" => self.role.key().to_string(),
+            "contact-notes" => self.notes.clone(),
+            "contact-private" => flag(self.private_scope),
+            _ => String::new(),
+        }
+    }
+
+    fn set(&mut self, field: &str, value: &str) {
+        match field {
+            "contact-name" => self.name = value.into(),
+            "contact-document" => self.document = value.into(),
+            "contact-email" => self.email = value.into(),
+            "contact-phone" => self.phone = value.into(),
+            "contact-city" => self.city = value.into(),
+            "contact-state" => self.state = value.into(),
+            "contact-address" => self.address = value.into(),
+            "contact-role-draft" => self.role = ContactRole::from_key(value).unwrap_or(self.role),
+            "contact-notes" => self.notes = value.into(),
+            "contact-private" => self.private_scope = value == "true",
+            _ => {}
+        }
+    }
+
+    fn texts(&mut self) -> Vec<&mut String> {
+        vec![
+            &mut self.name,
+            &mut self.document,
+            &mut self.phone,
+            &mut self.email,
+            &mut self.city,
+            &mut self.state,
+            &mut self.address,
+            &mut self.notes,
+        ]
+    }
+
+    fn from_state(state: &Value, id: &str) -> Option<Self> {
+        contact_draft_from_state(state, id)
+    }
+
+    fn shown(&self, field: &str) -> String {
+        match field {
+            "contact-role-draft" => self.role.label().to_string(),
+            "contact-private" => shown_flag(&self.get(field)),
+            _ => self.get(field),
+        }
+    }
+}
+
+impl Draft for ProcessDraft {
+    const FIELDS: &'static [(&'static str, &'static str)] = &[
+        ("process-number", "Número"),
+        (
+            "process-no-number-reason",
+            "Motivo se ainda não houver número",
+        ),
+        ("process-contact", "Contato"),
+        ("process-client", "Cliente"),
+        ("process-opposing", "Parte contrária"),
+        ("process-court", "Órgão"),
+        ("process-area", "Área"),
+        ("process-action-type", "Tipo de ação"),
+        ("process-notes", "Anotações"),
+        ("process-secrecy", "Segredo de justiça"),
+        ("process-private", "Só eu vejo este processo"),
+    ];
+
+    fn id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+
+    fn get(&self, field: &str) -> String {
+        match field {
+            "process-number" => self.number.clone(),
+            "process-no-number-reason" => self.no_number_reason.clone(),
+            "process-contact" => self.contact_id.clone(),
+            "process-client" => self.client.clone(),
+            "process-opposing" => self.opposing.clone(),
+            "process-court" => self.court.clone(),
+            "process-area" => self.area.clone(),
+            "process-action-type" => self.action_type.clone(),
+            "process-notes" => self.notes.clone(),
+            "process-secrecy" => flag(self.secrecy),
+            "process-private" => flag(self.private_scope),
+            _ => String::new(),
+        }
+    }
+
+    fn set(&mut self, field: &str, value: &str) {
+        match field {
+            "process-number" => self.number = value.into(),
+            "process-no-number-reason" => self.no_number_reason = value.into(),
+            "process-contact" => self.contact_id = value.into(),
+            "process-client" => self.client = value.into(),
+            "process-opposing" => self.opposing = value.into(),
+            "process-court" => self.court = value.into(),
+            "process-area" => self.area = value.into(),
+            "process-action-type" => self.action_type = value.into(),
+            "process-notes" => self.notes = value.into(),
+            "process-secrecy" => self.secrecy = value == "true",
+            "process-private" => self.private_scope = value == "true",
+            _ => {}
+        }
+    }
+
+    fn texts(&mut self) -> Vec<&mut String> {
+        vec![
+            &mut self.number,
+            &mut self.no_number_reason,
+            &mut self.client,
+            &mut self.contact_id,
+            &mut self.opposing,
+            &mut self.court,
+            &mut self.area,
+            &mut self.action_type,
+            &mut self.notes,
+        ]
+    }
+
+    fn from_state(state: &Value, id: &str) -> Option<Self> {
+        process_draft_from_state(state, id)
+    }
+
+    fn shown(&self, field: &str) -> String {
+        match field {
+            "process-secrecy" | "process-private" => shown_flag(&self.get(field)),
+            _ => self.get(field),
+        }
+    }
+}
+
+impl Draft for FinanceDraft {
+    const FIELDS: &'static [(&'static str, &'static str)] = &[
+        ("finance-kind", "Tipo"),
+        ("finance-owner", "Vínculo"),
+        ("finance-amount", "Valor"),
+        ("finance-description", "Descrição"),
+        ("finance-date", "Data"),
+        ("finance-status", "Situação"),
+        ("finance-notes", "Observações"),
+        ("finance-private", "Só eu vejo este lançamento"),
+    ];
+
+    fn id(&self) -> Option<&str> {
+        self.id.as_deref()
+    }
+
+    fn get(&self, field: &str) -> String {
+        match field {
+            "finance-kind" => self.kind.key().to_string(),
+            "finance-owner" => self.owner.clone(),
+            "finance-amount" => self.amount_text.clone(),
+            "finance-description" => self.description.clone(),
+            "finance-date" => self.date.clone(),
+            "finance-status" => self.status.clone(),
+            "finance-notes" => self.notes.clone(),
+            "finance-private" => flag(self.private_scope),
+            _ => String::new(),
+        }
+    }
+
+    fn set(&mut self, field: &str, value: &str) {
+        match field {
+            "finance-kind" => self.kind = FinanceKind::from_key(value).unwrap_or(self.kind),
+            "finance-owner" => self.owner = value.into(),
+            "finance-amount" => self.amount_text = value.into(),
+            "finance-description" => self.description = value.into(),
+            "finance-date" => self.date = value.into(),
+            "finance-status" => self.status = value.into(),
+            "finance-notes" => self.notes = value.into(),
+            "finance-private" => self.private_scope = value == "true",
+            _ => {}
+        }
+    }
+
+    fn texts(&mut self) -> Vec<&mut String> {
+        vec![
+            &mut self.owner,
+            &mut self.amount_text,
+            &mut self.amount_original,
+            &mut self.description,
+            &mut self.date,
+            &mut self.status,
+            &mut self.notes,
+        ]
+    }
+
+    fn from_state(state: &Value, id: &str) -> Option<Self> {
+        list_finance_entries(state)
+            .iter()
+            .find(|entry| entry.id == id)
+            .map(finance_draft_from_entry)
+    }
+
+    fn shown(&self, field: &str) -> String {
+        match field {
+            "finance-kind" => self.kind.label().to_string(),
+            "finance-status" => status_label(&self.status),
+            "finance-date" => crate::model::format_date_br(&self.date),
+            "finance-private" => shown_flag(&self.get(field)),
+            "finance-amount" if self.amount_text.is_empty() => self.amount_original.clone(),
+            _ => self.get(field),
+        }
+    }
+}
+
 /// Tipo de lançamento aceito no formulário.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FinanceKind {
@@ -97,6 +516,20 @@ impl FinanceKind {
             FinanceKind::Despesa => "expenses",
             FinanceKind::Parcela => "feeInstallments",
             FinanceKind::Recebimento => "receipts",
+        }
+    }
+
+    pub fn date_key(self) -> &'static str {
+        match self {
+            FinanceKind::Parcela => "dueDate",
+            FinanceKind::Despesa | FinanceKind::Recebimento => "date",
+        }
+    }
+
+    fn other_date_key(self) -> &'static str {
+        match self {
+            FinanceKind::Parcela => "date",
+            FinanceKind::Despesa | FinanceKind::Recebimento => "dueDate",
         }
     }
 
@@ -164,6 +597,8 @@ pub struct FinanceDraft {
     pub kind: FinanceKind,
     pub owner: String,
     pub amount_text: String,
+    /// Valor gravado que não pôde ser lido, mostrado para correção.
+    pub amount_original: String,
     pub description: String,
     pub date: String,
     pub status: String,
@@ -178,6 +613,7 @@ impl Default for FinanceDraft {
             kind: FinanceKind::Despesa,
             owner: "office".to_string(),
             amount_text: String::new(),
+            amount_original: String::new(),
             description: String::new(),
             date: String::new(),
             status: FinanceKind::Despesa.default_status().to_string(),
@@ -187,9 +623,6 @@ impl Default for FinanceDraft {
     }
 }
 
-/// Teto de valor aceito na tela e no servidor: R$ 999.999.999,99.
-pub const MAX_AMOUNT_CENTS: i64 = 99_999_999_999;
-
 /// Lançamento já projetado para a lista.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FinanceEntry {
@@ -198,8 +631,9 @@ pub struct FinanceEntry {
     pub owner: String,
     pub owner_label: String,
     pub description: String,
-    pub amount_cents: i64,
-    pub amount_ok: bool,
+    /// `None` quando o valor gravado falta ou não pôde ser lido.
+    pub amount_cents: Option<i64>,
+    pub amount_original: String,
     pub status: String,
     pub date: String,
     pub notes: String,
@@ -208,121 +642,238 @@ pub struct FinanceEntry {
 
 impl FinanceEntry {
     pub fn amount_label(&self) -> String {
-        if self.amount_ok {
-            format_brl(self.amount_cents)
-        } else {
-            "Valor ilegível".to_string()
-        }
-    }
-
-    pub fn status_label(&self) -> &'static str {
-        match self.status.as_str() {
-            "pendente" => "Pendente",
-            "pago" => "Pago",
-            "reembolsado" => "Reembolsado",
-            "recebido" => "Recebido",
-            "estornado" => "Estornado",
-            _ => "Situação não informada",
+        match self.amount_cents {
+            Some(cents) => format_brl(cents),
+            None if self.amount_original.is_empty() => "Sem valor".to_string(),
+            None => format!("Valor ilegível: {}", self.amount_original),
         }
     }
 }
 
-/// Confere o formulário de contato. Devolve a primeira mensagem em português.
-pub fn validate_contact(
-    draft: &ContactDraft,
-    previous_document: Option<&str>,
-) -> Result<(), String> {
-    if draft.name.trim().is_empty() {
-        return Err("Informe o nome.".to_string());
+/// Situação para leitura. A que não é do formulário aparece como foi gravada.
+pub fn status_label(status: &str) -> String {
+    let text = status.trim().replace('_', " ");
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => "Situação não informada".to_string(),
     }
-    if draft.name.trim().chars().count() > 200 {
-        return Err("O nome está longo demais.".to_string());
-    }
-    if !draft.email.trim().is_empty() && !looks_like_email(draft.email.trim()) {
-        return Err("Confira o e-mail.".to_string());
-    }
-    if !draft.phone.trim().is_empty() && !looks_like_phone(draft.phone.trim()) {
-        return Err("Confira o telefone.".to_string());
-    }
+}
+
+/// Confere o contato. `current` é o registro gravado; `None` ao criar.
+pub fn validate_contact(draft: &ContactDraft, current: Option<&ContactDraft>) -> FormResult {
+    let check =
+        |failed, depends: &[&'static str], message| check(draft, current, failed, depends, message);
+    let name = draft.name.trim();
+    let email = draft.email.trim();
+    let phone = draft.phone.trim();
     let document = draft.document.trim();
-    if !document.is_empty() {
-        let unchanged = previous_document
-            .map(|prev| normalize_document(prev) == normalize_document(document))
-            .unwrap_or(false);
-        if !unchanged && !document_is_valid(document) {
-            return Err("Documento inválido. Confira os dígitos do CPF ou CNPJ.".to_string());
-        }
-    }
-    if draft.notes.chars().count() > 2_000 {
-        return Err("As anotações estão longas demais.".to_string());
-    }
-    Ok(())
+    check(name.is_empty(), &["contact-name"], "Informe o nome.")?;
+    check(
+        name.chars().count() > 200,
+        &["contact-name"],
+        "O nome está longo demais.",
+    )?;
+    check(
+        !document.is_empty() && !document_is_valid(document),
+        &["contact-document"],
+        "Documento inválido. Confira os dígitos do CPF ou CNPJ.",
+    )?;
+    check(
+        !email.is_empty() && !looks_like_email(email),
+        &["contact-email"],
+        "Confira o e-mail.",
+    )?;
+    check(
+        !phone.is_empty() && !looks_like_phone(phone),
+        &["contact-phone"],
+        "Confira o telefone.",
+    )?;
+    check(
+        draft.notes.chars().count() > 2_000,
+        &["contact-notes"],
+        "As anotações estão longas demais.",
+    )
 }
 
-/// Confere o formulário de processo.
+/// Confere o processo contra os outros já cadastrados em `state`.
 pub fn validate_process(
     draft: &ProcessDraft,
-    existing_numbers: &[(String, String)],
-) -> Result<(), String> {
-    if draft.client.trim().is_empty() {
-        return Err("Informe o cliente.".to_string());
+    current: Option<&ProcessDraft>,
+    state: &Value,
+) -> FormResult {
+    let check =
+        |failed, depends: &[&'static str], message| check(draft, current, failed, depends, message);
+    let digits = clean_cnj(&draft.number);
+    check(
+        digits.is_empty() && draft.no_number_reason.trim().is_empty(),
+        &["process-no-number-reason", "process-number"],
+        "Processo sem número: informe o motivo.",
+    )?;
+    if digits.len() == 20 {
+        check(
+            !is_valid_cnj(&digits),
+            &["process-number"],
+            "O dígito verificador do número CNJ não confere.",
+        )?;
+        let repeated = collection(state, "processes").iter().any(|item| {
+            item.get("id").and_then(Value::as_str) != draft.id()
+                && clean_cnj(&text_field(item, "number")) == digits
+        });
+        check(
+            repeated,
+            &["process-number"],
+            "Este número CNJ já está cadastrado.",
+        )?;
     }
     let client = normalize_party(&draft.client);
-    let opposing = normalize_party(&draft.opposing);
-    if !client.is_empty() && client == opposing {
-        return Err("A parte contrária não pode ser igual ao cliente.".to_string());
-    }
-    let digits = digits_only(&draft.number);
-    if digits.is_empty() && draft.no_number_reason.trim().is_empty() {
-        return Err("Processo sem número: informe o motivo.".to_string());
-    }
-    if digits.len() == 20 {
-        if !cnj_is_valid(&digits) {
-            return Err("O dígito verificador do número CNJ não confere.".to_string());
-        }
-        let current_id = draft.id.as_deref().unwrap_or("");
-        if existing_numbers
-            .iter()
-            .any(|(id, number)| id != current_id && digits_only(number) == digits)
-        {
-            return Err("Este número CNJ já está cadastrado.".to_string());
-        }
-    }
-    Ok(())
+    check(client.is_empty(), &["process-client"], "Informe o cliente.")?;
+    check(
+        !client.is_empty() && client == normalize_party(&draft.opposing),
+        &["process-opposing", "process-client"],
+        "A parte contrária não pode ser igual ao cliente.",
+    )
 }
 
-/// Confere o formulário financeiro e devolve o valor em centavos.
-pub fn validate_finance(draft: &FinanceDraft) -> Result<i64, String> {
-    let cents = parse_reais_to_cents(draft.amount_text.trim())
-        .ok_or_else(|| "Informe um valor válido.".to_string())?;
-    if cents < 0 {
-        return Err("O valor não pode ser negativo.".to_string());
+/// Confere o lançamento. Devolve os centavos quando a pessoa digitou o valor.
+pub fn validate_finance(
+    draft: &FinanceDraft,
+    current: Option<&FinanceDraft>,
+) -> FormResult<Option<i64>> {
+    let check =
+        |failed, depends: &[&'static str], message| check(draft, current, failed, depends, message);
+    let amount = draft.amount_text.trim();
+    let cents = parse_reais_to_cents(amount);
+    let date = draft.date.trim();
+    check(
+        amount.starts_with('-'),
+        &["finance-amount"],
+        "O valor não pode ser negativo.",
+    )?;
+    check(
+        cents.is_none(),
+        &["finance-amount"],
+        "Informe um valor válido.",
+    )?;
+    check(
+        cents.is_some_and(|cents| cents > MAX_FINANCE_AMOUNT_CENTS),
+        &["finance-amount"],
+        "O valor ultrapassa o limite permitido.",
+    )?;
+    check(
+        draft.owner.trim().is_empty(),
+        &["finance-owner"],
+        "Escolha o escritório, um processo ou um contato.",
+    )?;
+    check(
+        draft.owner == "office" && draft.kind != FinanceKind::Despesa,
+        &["finance-owner", "finance-kind"],
+        "Sem vínculo, só é possível lançar despesa.",
+    )?;
+    check(
+        draft.kind == FinanceKind::Despesa && draft.description.trim().is_empty(),
+        &["finance-description", "finance-kind"],
+        "Descreva a despesa.",
+    )?;
+    check(
+        draft.kind == FinanceKind::Parcela && date.is_empty(),
+        &["finance-date", "finance-kind"],
+        "Informe o vencimento da parcela.",
+    )?;
+    check(
+        !date.is_empty() && !is_valid_date_only(date),
+        &["finance-date"],
+        "Informe uma data válida.",
+    )?;
+    check(
+        !draft.kind.statuses().contains(&draft.status.as_str()),
+        &["finance-status", "finance-kind"],
+        "Escolha uma situação compatível com o tipo.",
+    )?;
+    check(
+        draft.notes.chars().count() > 2_000,
+        &["finance-notes"],
+        "As observações estão longas demais.",
+    )?;
+    Ok(cents.filter(|_| draft.changed(current, "finance-amount")))
+}
+
+/// Registro em edição: o objeto a gravar e o rascunho do que está gravado.
+/// Cada cadastro escreve nele só os campos que mudaram.
+struct Editing<D> {
+    map: Map<String, Value>,
+    current: Option<D>,
+    now_iso: String,
+}
+
+impl<D: Draft> Editing<D> {
+    fn open(
+        found: Option<&Value>,
+        current: Option<D>,
+        draft: &D,
+        now_iso: &str,
+    ) -> FormResult<Self> {
+        let map = match (draft.id(), found) {
+            (None, None) => Map::new(),
+            (None, Some(_)) => return Err("Este identificador já existe.".into()),
+            (Some(_), Some(Value::Object(map))) if current.is_some() => map.clone(),
+            (Some(_), _) => return Err(GONE.into()),
+        };
+        Ok(Self {
+            map,
+            current,
+            now_iso: now_iso.to_string(),
+        })
     }
-    if cents > MAX_AMOUNT_CENTS {
-        return Err("O valor ultrapassa o limite permitido.".to_string());
+
+    fn in_collection(
+        state: &Value,
+        collection_name: &str,
+        draft: &D,
+        id: &str,
+        now_iso: &str,
+    ) -> FormResult<Self> {
+        let current = draft.id().and_then(|id| D::from_state(state, id));
+        Self::open(
+            find_record(state, collection_name, id),
+            current,
+            draft,
+            now_iso,
+        )
     }
-    if draft.kind == FinanceKind::Despesa && draft.description.trim().is_empty() {
-        return Err("Descreva a despesa.".to_string());
+
+    fn changed(&self, draft: &D, field: &str) -> bool {
+        draft.changed(self.current.as_ref(), field)
     }
-    if draft.kind == FinanceKind::Parcela && draft.date.trim().is_empty() {
-        return Err("Informe o vencimento da parcela.".to_string());
+
+    /// Grava o texto do campo se ele mudou; vazio remove.
+    fn text(&mut self, draft: &D, field: &str, key: &str) {
+        if self.changed(draft, field) {
+            set_optional(&mut self.map, key, draft.get(field).trim());
+        }
     }
-    if !draft.date.trim().is_empty() && !is_date_only(draft.date.trim()) {
-        return Err("Informe a data como ano-mês-dia.".to_string());
+
+    /// O escopo só vai no envio quando a pessoa o mudou.
+    fn scope(&mut self, draft: &D, field: &str, owner_user_id: Option<&str>) {
+        if self.changed(draft, field) {
+            let private = draft.get(field) == "true";
+            apply_scope(&mut self.map, private, owner_user_id);
+        }
     }
-    if !draft.kind.statuses().contains(&draft.status.as_str()) {
-        return Err("Escolha uma situação compatível com o tipo.".to_string());
+
+    fn finish(mut self, id: &str) -> Value {
+        if self.current.is_none() {
+            self.map.insert("id".into(), json!(id));
+        }
+        self.map.insert("updatedAt".into(), json!(self.now_iso));
+        Value::Object(self.map)
     }
-    if draft.owner == "office" && draft.kind != FinanceKind::Despesa {
-        return Err("Sem vínculo, só é possível lançar despesa.".to_string());
-    }
-    if draft.owner.trim().is_empty() {
-        return Err("Escolha o escritório, um processo ou um contato.".to_string());
-    }
-    if draft.notes.chars().count() > 2_000 {
-        return Err("As observações estão longas demais.".to_string());
-    }
-    Ok(cents)
+}
+
+pub const GONE: &str = "Este registro foi excluído ou não está mais disponível para você.";
+
+fn date_part(iso: &str) -> &str {
+    iso.get(..10).unwrap_or(iso)
 }
 
 /// Inclui ou atualiza um contato no JSON do estado.
@@ -332,43 +883,33 @@ pub fn upsert_contact(
     id: &str,
     owner_user_id: Option<&str>,
     now_iso: &str,
-) -> Result<(), String> {
-    let previous = find_record(state, "contacts", draft.id.as_deref().unwrap_or(id))
-        .and_then(|item| item.get("document"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    validate_contact(draft, previous.as_deref())?;
-    if draft.id.is_none() && find_record(state, "contacts", id).is_some() {
-        return Err("Este identificador já existe.".to_string());
+) -> FormResult {
+    let mut edit = Editing::in_collection(state, "contacts", draft, id, now_iso)?;
+    validate_contact(draft, edit.current.as_ref())?;
+    for (field, key) in [
+        ("contact-name", "name"),
+        ("contact-document", "document"),
+        ("contact-phone", "phone"),
+        ("contact-email", "email"),
+        ("contact-city", "city"),
+        ("contact-state", "state"),
+        ("contact-address", "address"),
+        ("contact-notes", "notes"),
+    ] {
+        edit.text(draft, field, key);
     }
-    let mut record = find_record(state, "contacts", draft.id.as_deref().unwrap_or(""))
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let map = record
-        .as_object_mut()
-        .ok_or_else(|| "Não foi possível gravar o contato.".to_string())?;
-    map.insert("id".into(), json!(id));
-    map.insert("name".into(), json!(draft.name.trim()));
-    map.insert("contactRole".into(), json!(draft.role.key()));
-    map.insert("type".into(), json!(draft.role.key()));
-    set_optional(map, "document", draft.document.trim());
-    set_optional(map, "phone", draft.phone.trim());
-    set_optional(map, "email", draft.email.trim());
-    set_optional(map, "city", draft.city.trim());
-    set_optional(map, "state", draft.state.trim());
-    set_optional(map, "address", draft.address.trim());
-    set_optional(map, "notes", draft.notes.trim());
-    apply_scope(map, draft.private_scope, owner_user_id);
-    map.insert("updatedAt".into(), json!(now_iso));
-    if draft.id.is_none() {
-        map.insert(
-            "registeredAt".into(),
-            json!(&now_iso[..now_iso.len().min(10)]),
-        );
-        map.remove("archivedAt");
-        map.remove("archived");
+    if edit.changed(draft, "contact-role-draft") {
+        edit.map
+            .insert("contactRole".into(), json!(draft.role.key()));
+        edit.map.insert("type".into(), json!(draft.role.key()));
     }
-    upsert_in_collection(state, "contacts", id, record)
+    edit.scope(draft, "contact-private", owner_user_id);
+    if edit.current.is_none() {
+        edit.map
+            .insert("registeredAt".into(), json!(date_part(now_iso)));
+    }
+    let record = edit.finish(id);
+    Ok(upsert_in_collection(state, "contacts", id, record)?)
 }
 
 /// Arquiva o contato, preservando vínculos.
@@ -385,35 +926,21 @@ pub fn archive_contact(state: &mut Value, id: &str, now_iso: &str) -> Result<(),
 
 /// Remove o contato quando não há vínculo.
 pub fn delete_contact(state: &mut Value, id: &str) -> Result<(), String> {
-    if contact_has_links(state, id) {
+    if contact_link_count(state, id) > 0 {
         return Err("Este contato tem vínculos. Arquive em vez de excluir.".to_string());
     }
     remove_from_collection(state, "contacts", id)
 }
 
-/// Verdadeiro quando processo, tarefa, publicação, documento ou lançamento cita o contato.
-pub fn contact_has_links(state: &Value, id: &str) -> bool {
+/// Registros ligados ao contato: os que apontam para ele, os lançamentos
+/// guardados nele e os processos que ele mesmo relaciona.
+pub fn contact_link_count(state: &Value, id: &str) -> usize {
     let Some(contact) = find_record(state, "contacts", id) else {
-        return false;
+        return 0;
     };
-    if nested_finance_present(contact) {
-        return true;
-    }
-    let contact_name = text_field(contact, "name");
-    collection(state, "processes").iter().any(|item| {
-        field_eq(item, "contactId", id)
-            || field_eq(item, "clientId", id)
-            || (!contact_name.is_empty() && field_eq(item, "client", &contact_name))
-    }) || collection(state, "tasks")
-        .iter()
-        .any(|item| field_eq(item, "contactId", id) || field_eq(item, "clientId", id))
-        || collection(state, "intimations")
-            .iter()
-            .chain(collection(state, "publications").iter())
-            .any(|item| field_eq(item, "contactId", id))
-        || collection(state, "documents")
-            .iter()
-            .any(|item| field_eq(item, "contactId", id))
+    count_links(state, &LinkTarget::contact(contact))
+        + nested_finance(contact).count()
+        + process_link_count(contact)
 }
 
 /// Inclui ou atualiza um processo.
@@ -423,101 +950,199 @@ pub fn upsert_process(
     id: &str,
     owner_user_id: Option<&str>,
     now_iso: &str,
-) -> Result<(), String> {
-    let existing: Vec<(String, String)> = collection(state, "processes")
-        .iter()
-        .filter_map(|item| {
-            Some((
-                item.get("id")?.as_str()?.to_string(),
-                item.get("number")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string(),
-            ))
-        })
-        .collect();
-    validate_process(draft, &existing)?;
-    if draft.id.is_none() && find_record(state, "processes", id).is_some() {
-        return Err("Este identificador já existe.".to_string());
+) -> FormResult {
+    let mut edit = Editing::in_collection(state, "processes", draft, id, now_iso)?;
+    validate_process(draft, edit.current.as_ref(), state)?;
+    for (field, key) in [
+        ("process-no-number-reason", "noNumberReason"),
+        ("process-client", "client"),
+        ("process-opposing", "opposingParty"),
+        ("process-court", "court"),
+        ("process-area", "area"),
+        ("process-action-type", "actionType"),
+        ("process-notes", "notes"),
+    ] {
+        edit.text(draft, field, key);
     }
-    let mut record = find_record(state, "processes", draft.id.as_deref().unwrap_or(""))
-        .cloned()
-        .unwrap_or_else(|| json!({ "movements": [] }));
-    let map = record
-        .as_object_mut()
-        .ok_or_else(|| "Não foi possível gravar o processo.".to_string())?;
-    let digits = digits_only(&draft.number);
-    let stored_number = if digits.len() == 20 {
-        format_cnj(&digits)
-    } else {
-        draft.number.trim().to_string()
-    };
-    map.insert("id".into(), json!(id));
-    set_optional(map, "number", &stored_number);
-    if digits.is_empty() {
-        map.insert(
-            "noNumberReason".into(),
-            json!(draft.no_number_reason.trim()),
-        );
-    } else {
-        map.remove("noNumberReason");
+    if edit.changed(draft, "process-number") {
+        let digits = clean_cnj(&draft.number);
+        let number = if digits.len() == 20 {
+            format_cnj(&digits)
+        } else {
+            draft.number.trim().to_string()
+        };
+        set_optional(&mut edit.map, "number", &number);
+        if !digits.is_empty() {
+            edit.map.remove("noNumberReason");
+        }
     }
-    map.insert("client".into(), json!(draft.client.trim()));
-    let contact_id = resolve_contact_id(state, draft);
-    set_optional(map, "contactId", &contact_id);
-    set_optional(map, "opposingParty", draft.opposing.trim());
-    set_optional(map, "court", draft.court.trim());
-    set_optional(map, "actionType", draft.action_type.trim());
-    set_optional(map, "area", draft.area.trim());
-    set_optional(map, "notes", draft.notes.trim());
-    map.insert("secrecy".into(), json!(draft.secrecy));
-    apply_scope(map, draft.private_scope, owner_user_id);
-    map.insert("updatedAt".into(), json!(now_iso));
-    if draft.id.is_none() {
-        map.insert(
-            "registeredAt".into(),
-            json!(&now_iso[..now_iso.len().min(10)]),
+    let chosen = draft.contact_id.trim();
+    let creating = edit.current.is_none();
+    if edit.changed(draft, "process-contact") && !(creating && chosen.is_empty()) {
+        set_optional(&mut edit.map, "contactId", chosen);
+        edit.map.remove("clientId");
+    } else if chosen.is_empty() && edit.changed(draft, "process-client") {
+        set_optional(
+            &mut edit.map,
+            "contactId",
+            &contact_named(state, &draft.client),
         );
     }
-    upsert_in_collection(state, "processes", id, record)
+    if edit.changed(draft, "process-secrecy") {
+        edit.map.insert("secrecy".into(), json!(draft.secrecy));
+    }
+    edit.scope(draft, "process-private", owner_user_id);
+    if edit.current.is_none() {
+        edit.map
+            .insert("registeredAt".into(), json!(date_part(now_iso)));
+        edit.map.insert("movements".into(), json!([]));
+    }
+    let record = edit.finish(id);
+    Ok(upsert_in_collection(state, "processes", id, record)?)
 }
 
-/// Resume o que está ligado ao processo, para o aviso de exclusão.
-pub fn process_link_summary(state: &Value, id: &str) -> String {
-    let Some(process) = find_record(state, "processes", id) else {
-        return String::new();
-    };
-    let number = text_field(process, "number");
-    let mut parts = Vec::new();
-    let finance = nested_finance_count(process);
-    if finance > 0 {
-        parts.push(format!("{finance} lançamento(s) financeiro(s)"));
+/// Para onde vão os lançamentos do processo excluído. O contato do processo
+/// aceita os três tipos; o escritório só recebe despesa. `None` recusa.
+enum FinanceDestination {
+    Contact(String),
+    Office,
+}
+
+fn finance_destination(state: &Value, process: &Value) -> Option<FinanceDestination> {
+    let contact_id = first_text(process, &["contactId", "clientId"]);
+    if let Some(contact) = find_record(state, "contacts", &contact_id) {
+        // Contato particular esconderia do escritório o lançamento do escritório.
+        if !is_private(contact) || is_private(process) {
+            return Some(FinanceDestination::Contact(contact_id));
+        }
     }
-    let linked = count_process_links(state, id, &number);
+    nested_finance(process)
+        .all(|(kind, item)| {
+            kind == FinanceKind::Despesa
+                && !text_field(item, "id").is_empty()
+                && (text_field(item, "status").is_empty()
+                    || kind
+                        .statuses()
+                        .contains(&text_field(item, "status").as_str()))
+        })
+        .then_some(FinanceDestination::Office)
+}
+
+fn plural(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+fn has_fee_contract(process: &Value) -> bool {
+    [
+        "feeAmount",
+        "feeMonthly",
+        "feePercentage",
+        "requisitionAmount",
+        "rpvAmount",
+    ]
+    .iter()
+    .any(|field| match process.get(*field) {
+        Some(Value::Number(number)) => number.as_f64().is_some_and(|value| value > 0.0),
+        Some(Value::String(text)) => !text.trim().is_empty(),
+        _ => false,
+    })
+}
+
+/// O que acontece ao confirmar a exclusão. `Err` explica por que não dá.
+pub fn process_delete_effect(state: &Value, id: &str) -> Result<String, String> {
+    let process = find_record(state, "processes", id).ok_or(GONE)?;
+    let finance = nested_finance(process).count();
+    let linked = count_links(state, &LinkTarget::process(state, process));
+    let mut parts = Vec::new();
+    if finance > 0 {
+        let destination = match finance_destination(state, process) {
+            Some(FinanceDestination::Contact(contact_id)) => find_record(state, "contacts", &contact_id)
+                .map(|contact| format!("para o contato {}", text_field(contact, "name")))
+                .unwrap_or_default(),
+            Some(FinanceDestination::Office) => "para o escritório".to_string(),
+            None => {
+                return Err("Este processo tem lançamentos que só podem ficar em processo ou contato. Vincule um contato ao processo ou mude o vínculo dos lançamentos antes de excluir.".to_string())
+            }
+        };
+        parts.push(format!(
+            "{} {destination}.",
+            plural(finance, "lançamento vai", "lançamentos vão")
+        ));
+    }
     if linked > 0 {
-        parts.push(format!("{linked} registro(s) vinculado(s)"));
+        parts.push(format!(
+            "{} {} sem processo.",
+            plural(linked, "registro vinculado", "registros vinculados"),
+            if linked == 1 { "fica" } else { "ficam" }
+        ));
+    }
+    if has_fee_contract(process) {
+        parts
+            .push("Os honorários e valores registrados no processo também serão excluídos.".into());
     }
     if parts.is_empty() {
-        "Nenhum vínculo encontrado. A exclusão remove só o processo.".to_string()
-    } else {
-        format!(
-            "Este processo tem {}. Os lançamentos serão preservados e os demais vínculos serão desfeitos.",
-            parts.join(" e ")
-        )
+        parts.push("Nenhum registro vinculado.".into());
+    }
+    Ok(parts.join(" "))
+}
+
+/// Remove o processo, leva os lançamentos para o destino e desfaz os vínculos.
+pub fn delete_process(state: &mut Value, id: &str) -> Result<(), String> {
+    process_delete_effect(state, id)?;
+    let process = find_record(state, "processes", id).cloned().ok_or(GONE)?;
+    let target = LinkTarget::process(state, &process);
+    if let Some(destination) = finance_destination(state, &process) {
+        for (kind, item) in nested_finance(&process) {
+            let mut record = item.clone();
+            target.unlink("", &mut record);
+            keep_privacy(&mut record, &process);
+            match &destination {
+                FinanceDestination::Contact(contact_id) => {
+                    push_nested_entry(state, "contacts", contact_id, kind.collection(), record)?;
+                }
+                FinanceDestination::Office => {
+                    fill_office_expense(&mut record);
+                    push_office_expense(state, record)?;
+                }
+            }
+        }
+    }
+    remove_from_collection(state, "processes", id)?;
+    unlink_all(state, &target);
+    Ok(())
+}
+
+/// O que era particular por estar em processo particular continua particular.
+fn keep_privacy(entry: &mut Value, process: &Value) {
+    if !is_private(process) || is_private(entry) {
+        return;
+    }
+    if let Some(map) = entry.as_object_mut() {
+        map.insert("scope".into(), json!("private"));
+        for key in ["privateOwnerUserId", "ownerUserId"] {
+            if let Some(owner) = process.get(key) {
+                map.insert(key.into(), owner.clone());
+            }
+        }
     }
 }
 
-/// Remove o processo, preserva lançamentos e desfaz todas as formas de vínculo.
-pub fn delete_process(state: &mut Value, id: &str) -> Result<(), String> {
-    let Some(process) = find_record(state, "processes", id).cloned() else {
-        return Err("Registro não encontrado.".to_string());
-    };
-    let number = text_field(&process, "number");
-    unlink_process_references(state, id, &number);
-    preserve_nested_finance(state, &process)?;
-    unlink_process_references(state, id, &number);
-    remove_from_collection(state, "processes", id)?;
-    Ok(())
+/// Campos que o escritório exige, com o que a lista já mostrava na falta deles.
+fn fill_office_expense(entry: &mut Value) {
+    let kind = FinanceKind::Despesa;
+    let (no_status, no_description) = (
+        text_field(entry, "status").is_empty(),
+        text_field(entry, "description").is_empty(),
+    );
+    if let Some(map) = entry.as_object_mut() {
+        map.entry("amount").or_insert(Value::Null);
+        if no_status {
+            map.insert("status".into(), json!(kind.default_status()));
+        }
+        if no_description {
+            map.insert("description".into(), json!(kind.label()));
+        }
+    }
 }
 
 /// Lista lançamentos visíveis no JSON já projetado pelo servidor.
@@ -560,6 +1185,19 @@ pub fn list_finance_entries(state: &Value) -> Vec<FinanceEntry> {
     out
 }
 
+/// Lançamentos que a lista não consegue mostrar, por falta de identificador.
+pub fn unreadable_finance_count(state: &Value) -> usize {
+    let owners = collection(state, "processes")
+        .iter()
+        .chain(collection(state, "contacts"));
+    let nested = owners.flat_map(nested_finance).map(|(_, item)| item);
+    collection(state, "officeExpenses")
+        .iter()
+        .chain(nested)
+        .filter(|item| text_field(item, "id").is_empty())
+        .count()
+}
+
 /// Inclui ou atualiza despesa, parcela ou recebimento.
 pub fn upsert_finance(
     state: &mut Value,
@@ -567,71 +1205,147 @@ pub fn upsert_finance(
     id: &str,
     owner_user_id: Option<&str>,
     now_iso: &str,
-) -> Result<(), String> {
-    let cents = validate_finance(draft)?;
-    if draft.id.is_none() && finance_id_exists(state, id) {
-        return Err("Este identificador já existe.".to_string());
+) -> FormResult {
+    let place = finance_place(state, id)?;
+    let current = draft
+        .id()
+        .and_then(|id| FinanceDraft::from_state(state, id));
+    let found = place.as_ref().map(|place| &place.record);
+    let mut edit = Editing::open(found, current, draft, now_iso)?;
+    let cents = validate_finance(draft, edit.current.as_ref())?;
+    if edit.changed(draft, "finance-description") {
+        let description = match draft.description.trim() {
+            "" => draft.kind.label(),
+            text => text,
+        };
+        edit.map.insert("description".into(), json!(description));
     }
-    let previous = draft
-        .id
-        .as_deref()
-        .and_then(|existing_id| find_finance_entry(state, existing_id).cloned());
-    if let Some(existing_id) = draft.id.as_deref() {
-        remove_finance_entry(state, existing_id)?;
+    if let Some(cents) = cents {
+        edit.map
+            .insert("amount".into(), cents_to_amount_json(cents));
     }
-    let mut entry = previous
-        .and_then(|value| value.as_object().cloned())
-        .unwrap_or_default();
-    entry.insert("id".into(), json!(id));
-    entry.insert(
-        "description".into(),
-        json!(if draft.description.trim().is_empty() {
-            draft.kind.label()
-        } else {
-            draft.description.trim()
-        }),
-    );
-    entry.insert("amount".into(), cents_to_amount_json(cents));
-    entry.insert("status".into(), json!(draft.status));
-    if draft.kind == FinanceKind::Parcela {
-        set_optional(&mut entry, "dueDate", draft.date.trim());
-        if draft.status == "pago" {
-            set_optional(&mut entry, "paidAt", draft.date.trim());
-        }
+    let kind_changed = edit.changed(draft, "finance-kind");
+    if kind_changed || edit.changed(draft, "finance-status") {
+        edit.map.insert("status".into(), json!(draft.status));
+    }
+    if kind_changed || edit.changed(draft, "finance-date") {
+        edit.map.remove(draft.kind.other_date_key());
+        set_optional(&mut edit.map, draft.kind.date_key(), draft.date.trim());
+    }
+    if kind_changed || edit.changed(draft, "finance-status") {
+        let paid = draft.kind == FinanceKind::Parcela && draft.status == "pago";
+        let paid_at = if paid { draft.date.trim() } else { "" };
+        set_optional(&mut edit.map, "paidAt", paid_at);
+    }
+    edit.text(draft, "finance-notes", "notes");
+    edit.scope(draft, "finance-private", owner_user_id);
+    if edit.current.is_none() {
+        edit.map.insert("createdAt".into(), json!(now_iso));
+    }
+    let moved = kind_changed || edit.changed(draft, "finance-owner");
+    let record = edit.finish(id);
+    if let (Some(place), false) = (&place, moved) {
+        return Ok(place.replace(state, Some(record))?);
+    }
+    if let Some(place) = place {
+        place.replace(state, None)?;
+    }
+    let nested = draft.kind.collection();
+    let pushed = if draft.owner == "office" {
+        push_office_expense(state, record)
+    } else if let Some(contact_id) = draft.owner.strip_prefix("contact:") {
+        push_nested_entry(state, "contacts", contact_id, nested, record)
     } else {
-        set_optional(&mut entry, "date", draft.date.trim());
-    }
-    set_optional(&mut entry, "notes", draft.notes.trim());
-    apply_scope(&mut entry, draft.private_scope, owner_user_id);
-    entry.insert("updatedAt".into(), json!(now_iso));
-    if draft.id.is_none() || !entry.contains_key("createdAt") {
-        entry.insert("createdAt".into(), json!(now_iso));
-    }
-    let record = Value::Object(entry);
-    if draft.owner == "office" {
-        return push_office_expense(state, record);
-    }
-    if let Some(contact_id) = draft.owner.strip_prefix("contact:") {
-        return push_nested_entry(
-            state,
-            "contacts",
-            contact_id,
-            draft.kind.collection(),
-            record,
-        );
-    }
-    push_nested_entry(
-        state,
-        "processes",
-        &draft.owner,
-        draft.kind.collection(),
-        record,
-    )
+        push_nested_entry(state, "processes", &draft.owner, nested, record)
+    };
+    pushed.map_err(|message| FieldError {
+        field: "finance-owner",
+        message,
+    })
+}
+
+/// O que sai ao confirmar a exclusão do lançamento.
+pub fn finance_delete_effect(state: &Value, id: &str) -> Result<String, String> {
+    let entries = list_finance_entries(state);
+    let entry = entries.iter().find(|entry| entry.id == id).ok_or(GONE)?;
+    let description = if entry.description.is_empty() {
+        entry.kind.label()
+    } else {
+        &entry.description
+    };
+    Ok(format!(
+        "{description}, {}, vínculo {}. O lançamento será excluído em definitivo.",
+        entry.amount_label(),
+        entry.owner_label
+    ))
 }
 
 /// Remove o lançamento pelo identificador, em qualquer coleção financeira.
 pub fn delete_finance(state: &mut Value, id: &str) -> Result<(), String> {
-    remove_finance_entry(state, id)
+    finance_place(state, id)?.ok_or(GONE)?.replace(state, None)
+}
+
+/// Endereço de um lançamento no estado.
+struct FinancePlace {
+    /// Coleção e identificador de quem guarda; `None` é o escritório.
+    owner: Option<(&'static str, String)>,
+    list: &'static str,
+    record: Value,
+}
+
+impl FinancePlace {
+    /// Troca o registro no mesmo lugar, ou remove com `None`.
+    fn replace(&self, state: &mut Value, record: Option<Value>) -> Result<(), String> {
+        let holder = match &self.owner {
+            Some((name, id)) => find_record_mut(state, name, id).ok_or(GONE)?,
+            None => state,
+        };
+        let items = holder
+            .get_mut(self.list)
+            .and_then(Value::as_array_mut)
+            .ok_or(GONE)?;
+        let index = items
+            .iter()
+            .position(|item| *item == self.record)
+            .ok_or(GONE)?;
+        match record {
+            Some(record) => items[index] = record,
+            None => {
+                items.remove(index);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Acha o lançamento. Identificador repetido é recusado: alterar o primeiro
+/// que aparecesse poderia atingir o lançamento errado.
+fn finance_place(state: &Value, id: &str) -> Result<Option<FinancePlace>, String> {
+    let same_id = |item: &&Value| item.get("id").and_then(Value::as_str) == Some(id);
+    let mut places: Vec<FinancePlace> = collection(state, "officeExpenses")
+        .iter()
+        .filter(same_id)
+        .map(|item| FinancePlace {
+            owner: None,
+            list: "officeExpenses",
+            record: item.clone(),
+        })
+        .collect();
+    for name in ["processes", "contacts"] {
+        for owner in collection(state, name) {
+            places.extend(nested_finance(owner).filter(|(_, item)| same_id(item)).map(
+                |(kind, item)| FinancePlace {
+                    owner: Some((name, text_field(owner, "id"))),
+                    list: kind.collection(),
+                    record: item.clone(),
+                },
+            ));
+        }
+    }
+    if places.len() > 1 {
+        return Err("Há mais de um lançamento com este identificador. Nada foi alterado.".into());
+    }
+    Ok(places.pop())
 }
 
 /// Converte centavos inteiros no texto decimal de reais, sem ponto flutuante.
@@ -656,50 +1370,29 @@ fn cents_to_reais_text(cents: i64) -> String {
     }
 }
 
-/// Lê o valor gravado e devolve centavos inteiros. Aceita texto novo e número antigo.
+/// Lê o valor gravado em centavos. Número e texto decimal usam ponto; a vírgula
+/// só aparece em texto antigo no formato brasileiro.
 pub fn amount_value_to_cents(value: &Value) -> Option<i64> {
-    match value {
-        Value::Number(number) => parse_stored_reais(&number.to_string()),
-        Value::String(text) => parse_stored_reais(text),
-        _ => None,
-    }
+    finance_amount_cents(value).or_else(|| {
+        value
+            .as_str()
+            .filter(|text| text.contains(','))
+            .and_then(parse_reais_to_cents)
+    })
 }
 
-fn parse_stored_reais(raw: &str) -> Option<i64> {
-    let text = raw.trim();
-    if text.is_empty() || text.contains(['e', 'E']) {
-        return None;
-    }
-    parse_reais_to_cents(text).or_else(|| parse_plain_decimal_cents(text))
-}
-
-fn parse_plain_decimal_cents(text: &str) -> Option<i64> {
-    let negative = text.starts_with('-');
-    let body = text.strip_prefix('-').unwrap_or(text);
-    let (reais_text, frac_text) = match body.split_once('.') {
-        Some((reais, frac))
-            if (1..=2).contains(&frac.len()) && frac.chars().all(|ch| ch.is_ascii_digit()) =>
-        {
-            (reais, frac)
-        }
-        None => (body, ""),
-        _ => return None,
-    };
-    if reais_text.is_empty() || !reais_text.chars().all(|ch| ch.is_ascii_digit()) {
-        return None;
-    }
-    let reais: i64 = reais_text.parse().ok()?;
-    let mut frac = frac_text.to_string();
-    while frac.len() < 2 {
-        frac.push('0');
-    }
-    let centavos: i64 = if frac.is_empty() {
-        0
-    } else {
-        frac.parse().ok()?
-    };
-    let cents = reais.checked_mul(100)?.checked_add(centavos)?;
-    Some(if negative { -cents } else { cents })
+/// Valor gravado que não pôde ser lido, como texto para a pessoa corrigir.
+fn unreadable_amount(item: &Value) -> String {
+    ["amount", "legacyAmount"]
+        .iter()
+        .filter_map(|key| item.get(*key))
+        .map(|value| match value {
+            Value::Null => String::new(),
+            Value::String(text) => text.trim().to_string(),
+            other => other.to_string(),
+        })
+        .find(|text| !text.is_empty())
+        .unwrap_or_default()
 }
 
 pub fn contact_draft_from_state(state: &Value, id: &str) -> Option<ContactDraft> {
@@ -745,7 +1438,8 @@ pub fn finance_draft_from_entry(entry: &FinanceEntry) -> FinanceDraft {
         id: Some(entry.id.clone()),
         kind: entry.kind,
         owner: entry.owner.clone(),
-        amount_text: cents_to_input(entry.amount_cents),
+        amount_text: entry.amount_cents.map(cents_to_input).unwrap_or_default(),
+        amount_original: entry.amount_original.clone(),
         description: entry.description.clone(),
         date: entry.date.clone(),
         status: entry.status.clone(),
@@ -759,20 +1453,20 @@ fn cents_to_input(cents: i64) -> String {
     format!("{},{:02}", abs / 100, abs % 100)
 }
 
+/// Lançamentos guardados dentro de um processo ou contato, com o tipo.
+fn nested_finance(owner: &Value) -> impl Iterator<Item = (FinanceKind, &Value)> {
+    FinanceKind::ALL.into_iter().flat_map(move |kind| {
+        collection(owner, kind.collection())
+            .iter()
+            .map(move |item| (kind, item))
+    })
+}
+
 fn push_nested(out: &mut Vec<FinanceEntry>, owner: &Value, owner_key: &str, label: &str) {
-    for (kind, collection_name) in [
-        (FinanceKind::Despesa, "expenses"),
-        (FinanceKind::Parcela, "feeInstallments"),
-        (FinanceKind::Recebimento, "receipts"),
-    ] {
-        if let Some(Value::Array(items)) = owner.get(collection_name) {
-            for item in items {
-                if let Some(entry) = finance_from_item(item, kind, owner_key, label) {
-                    out.push(entry);
-                }
-            }
-        }
-    }
+    out.extend(
+        nested_finance(owner)
+            .filter_map(|(kind, item)| finance_from_item(item, kind, owner_key, label)),
+    );
 }
 
 fn finance_from_item(
@@ -785,10 +1479,8 @@ fn finance_from_item(
     if id.is_empty() {
         return None;
     }
-    let parsed_amount = item.get("amount").and_then(amount_value_to_cents);
-    let amount_ok = parsed_amount.is_some();
-    let amount_cents = parsed_amount.unwrap_or(0);
-    let date = first_text(item, &["date", "dueDate"]);
+    let amount_cents = item.get("amount").and_then(amount_value_to_cents);
+    let date = first_text(item, &[kind.date_key(), kind.other_date_key()]);
     Some(FinanceEntry {
         id: id.to_string(),
         kind,
@@ -796,7 +1488,11 @@ fn finance_from_item(
         owner_label: owner_label.to_string(),
         description: first_text(item, &["description", "title"]),
         amount_cents,
-        amount_ok,
+        amount_original: if amount_cents.is_some() {
+            String::new()
+        } else {
+            unreadable_amount(item)
+        },
         status: {
             let status = text_field(item, "status");
             if status.is_empty() {
@@ -805,7 +1501,8 @@ fn finance_from_item(
                 status
             }
         },
-        date,
+        // Data com hora aparece como dia; sem mudança, o original fica.
+        date: date_part(&date).to_string(),
         notes: text_field(item, "notes"),
         private_scope: item.get("scope").and_then(Value::as_str) == Some("private"),
     })
@@ -823,17 +1520,6 @@ fn process_label(process: &Value) -> String {
     } else {
         "Processo".to_string()
     }
-}
-
-fn nested_finance_present(contact: &Value) -> bool {
-    ["expenses", "feeInstallments", "receipts"]
-        .iter()
-        .any(|key| {
-            contact
-                .get(*key)
-                .and_then(Value::as_array)
-                .is_some_and(|items| !items.is_empty())
-        })
 }
 
 fn push_office_expense(state: &mut Value, record: Value) -> Result<(), String> {
@@ -871,28 +1557,6 @@ fn push_nested_entry(
         }
     }
     Ok(())
-}
-
-fn remove_finance_entry(state: &mut Value, id: &str) -> Result<(), String> {
-    if remove_from_collection(state, "officeExpenses", id).is_ok() {
-        return Ok(());
-    }
-    for collection_name in ["processes", "contacts"] {
-        if let Some(Value::Array(owners)) = state.get_mut(collection_name) {
-            for owner in owners {
-                for nested in ["expenses", "feeInstallments", "receipts"] {
-                    if let Some(Value::Array(items)) = owner.get_mut(nested) {
-                        let before = items.len();
-                        items.retain(|item| item.get("id").and_then(Value::as_str) != Some(id));
-                        if items.len() != before {
-                            return Ok(());
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Err("Lançamento não encontrado.".to_string())
 }
 
 fn upsert_in_collection(
@@ -991,8 +1655,11 @@ fn set_optional(map: &mut Map<String, Value>, key: &str, value: &str) {
     }
 }
 
-fn field_eq(item: &Value, key: &str, expected: &str) -> bool {
-    item.get(key).and_then(Value::as_str) == Some(expected)
+fn is_private(record: &Value) -> bool {
+    text_field(record, "scope").eq_ignore_ascii_case("private")
+        || ["privateOwnerUserId", "ownerUserId"]
+            .iter()
+            .any(|key| !text_field(record, key).is_empty())
 }
 
 fn text_field(item: &Value, key: &str) -> String {
@@ -1018,7 +1685,7 @@ fn looks_like_email(value: &str) -> bool {
 }
 
 fn looks_like_phone(value: &str) -> bool {
-    let digits = digits_only(value);
+    let digits = clean_cnj(value);
     (8..=13).contains(&digits.len())
 }
 
@@ -1102,40 +1769,6 @@ fn cnpj_digit(value: &str, weights: &[u32]) -> u32 {
     }
 }
 
-fn cnj_is_valid(digits: &str) -> bool {
-    if digits.len() != 20 || digits.chars().all(|ch| ch == '0') {
-        return false;
-    }
-    let mut base = String::with_capacity(18);
-    base.push_str(&digits[0..7]);
-    base.push_str(&digits[9..20]);
-    let mut rem: u32 = 0;
-    for ch in base.chars() {
-        let Some(digit) = ch.to_digit(10) else {
-            return false;
-        };
-        rem = (rem * 10 + digit) % 97;
-    }
-    let dd = 98u32.saturating_sub(rem * 100 % 97);
-    format!("{dd:02}") == digits[7..9]
-}
-
-fn format_cnj(digits: &str) -> String {
-    format!(
-        "{}-{}.{}.{}.{}.{}",
-        &digits[0..7],
-        &digits[7..9],
-        &digits[9..13],
-        &digits[13..14],
-        &digits[14..16],
-        &digits[16..20]
-    )
-}
-
-fn digits_only(value: &str) -> String {
-    value.chars().filter(|ch| ch.is_ascii_digit()).collect()
-}
-
 fn normalize_document(value: &str) -> String {
     value
         .chars()
@@ -1152,200 +1785,16 @@ fn normalize_party(value: &str) -> String {
         .to_lowercase()
 }
 
-fn is_date_only(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    if bytes.len() != 10 || bytes[4] != b'-' || bytes[7] != b'-' {
-        return false;
-    }
-    if !bytes
+/// Identificador do contato com este nome, quando só há um.
+fn contact_named(state: &Value, name: &str) -> String {
+    let name = name.trim();
+    let mut matches = collection(state, "contacts")
         .iter()
-        .enumerate()
-        .all(|(index, byte)| index == 4 || index == 7 || byte.is_ascii_digit())
-    {
-        return false;
+        .filter(|item| !name.is_empty() && text_field(item, "name") == name);
+    match (matches.next(), matches.next()) {
+        (Some(contact), None) => text_field(contact, "id"),
+        _ => String::new(),
     }
-    let year: i32 = value[0..4].parse().unwrap_or(0);
-    let month: u32 = value[5..7].parse().unwrap_or(0);
-    let day: u32 = value[8..10].parse().unwrap_or(0);
-    if !(1..=9999).contains(&year) || !(1..=12).contains(&month) || day == 0 {
-        return false;
-    }
-    day <= days_in_month(year, month)
-}
-
-fn days_in_month(year: i32, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
-        2 => 28,
-        _ => 0,
-    }
-}
-
-fn resolve_contact_id(state: &Value, draft: &ProcessDraft) -> String {
-    let chosen = draft.contact_id.trim();
-    if !chosen.is_empty() && find_record(state, "contacts", chosen).is_some() {
-        return chosen.to_string();
-    }
-    let name = draft.client.trim();
-    if name.is_empty() {
-        return String::new();
-    }
-    let matches: Vec<&str> = collection(state, "contacts")
-        .iter()
-        .filter(|item| text_field(item, "name") == name)
-        .filter_map(|item| item.get("id").and_then(Value::as_str))
-        .collect();
-    if matches.len() == 1 {
-        matches[0].to_string()
-    } else {
-        String::new()
-    }
-}
-
-fn nested_finance_count(record: &Value) -> usize {
-    ["expenses", "feeInstallments", "receipts"]
-        .iter()
-        .map(|key| {
-            record
-                .get(*key)
-                .and_then(Value::as_array)
-                .map(Vec::len)
-                .unwrap_or(0)
-        })
-        .sum()
-}
-
-fn count_process_links(state: &Value, id: &str, number: &str) -> usize {
-    let mut count = 0;
-    for collection_name in [
-        "tasks",
-        "intimations",
-        "publications",
-        "documents",
-        "agenda",
-        "contacts",
-    ] {
-        for item in collection(state, collection_name) {
-            if process_ref_matches(item, id, number) {
-                count += 1;
-            }
-        }
-    }
-    count
-}
-
-fn process_ref_matches(item: &Value, id: &str, number: &str) -> bool {
-    field_eq(item, "processId", id)
-        || field_eq(item, "process", id)
-        || (!number.is_empty()
-            && (field_eq(item, "process", number) || field_eq(item, "processNumber", number)))
-        || (field_eq(item, "ownerType", "process") && field_eq(item, "ownerId", id))
-}
-
-fn preserve_nested_finance(state: &mut Value, process: &Value) -> Result<(), String> {
-    for nested in ["expenses", "feeInstallments", "receipts"] {
-        let Some(items) = process.get(nested).and_then(Value::as_array) else {
-            continue;
-        };
-        for item in items {
-            let mut kept = item.clone();
-            if let Some(map) = kept.as_object_mut() {
-                map.remove("processId");
-                if !map.contains_key("status") {
-                    map.insert("status".into(), json!("pendente"));
-                }
-                if map
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim()
-                    .is_empty()
-                {
-                    map.insert("description".into(), json!("Lançamento preservado"));
-                }
-            }
-            push_office_expense(state, kept)?;
-        }
-    }
-    Ok(())
-}
-
-fn unlink_process_references(state: &mut Value, id: &str, number: &str) {
-    for collection_name in [
-        "tasks",
-        "intimations",
-        "publications",
-        "documents",
-        "agenda",
-        "contacts",
-        "officeExpenses",
-        "financialEntries",
-    ] {
-        if let Some(Value::Array(items)) = state.get_mut(collection_name) {
-            for item in items {
-                unlink_process_fields(item, id, number);
-            }
-        }
-    }
-}
-
-fn unlink_process_fields(item: &mut Value, id: &str, number: &str) {
-    let Some(map) = item.as_object_mut() else {
-        return;
-    };
-    if map.get("processId").and_then(Value::as_str) == Some(id) {
-        map.remove("processId");
-    }
-    if map.get("ownerType").and_then(Value::as_str) == Some("process")
-        && map.get("ownerId").and_then(Value::as_str) == Some(id)
-    {
-        map.remove("ownerType");
-        map.remove("ownerId");
-    }
-    for key in ["process", "processNumber"] {
-        let current = map.get(key).and_then(Value::as_str).unwrap_or("");
-        if current == id || (!number.is_empty() && current == number) {
-            map.remove(key);
-        }
-    }
-    for key in ["relatedProcessNumbers", "linkedProcessIds"] {
-        if let Some(Value::Array(values)) = map.get_mut(key) {
-            values.retain(|value| {
-                let text = value.as_str().unwrap_or("");
-                text != id && (number.is_empty() || text != number)
-            });
-        }
-    }
-}
-
-fn finance_id_exists(state: &Value, id: &str) -> bool {
-    find_finance_entry(state, id).is_some()
-}
-
-fn find_finance_entry<'a>(state: &'a Value, id: &str) -> Option<&'a Value> {
-    if let Some(found) = find_record(state, "officeExpenses", id) {
-        return Some(found);
-    }
-    if let Some(found) = find_record(state, "financialEntries", id) {
-        return Some(found);
-    }
-    for collection_name in ["processes", "contacts"] {
-        for owner in collection(state, collection_name) {
-            for nested in ["expenses", "feeInstallments", "receipts"] {
-                if let Some(items) = owner.get(nested).and_then(Value::as_array) {
-                    if let Some(found) = items
-                        .iter()
-                        .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
-                    {
-                        return Some(found);
-                    }
-                }
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -1367,7 +1816,7 @@ mod tests {
         draft.name.clear();
         draft.document.clear();
         assert_eq!(
-            validate_contact(&draft, None).unwrap_err(),
+            validate_contact(&draft, None).unwrap_err().message,
             "Informe o nome."
         );
     }
@@ -1379,14 +1828,16 @@ mod tests {
             opposing: "Cliente Teste".into(),
             ..ProcessDraft::default()
         };
-        assert!(validate_process(&draft, &[]).is_err());
+        assert!(validate_process(&draft, None, &json!({})).is_err());
         draft.opposing = "Parte Contraria Teste".into();
         assert_eq!(
-            validate_process(&draft, &[]).unwrap_err(),
+            validate_process(&draft, None, &json!({}))
+                .unwrap_err()
+                .message,
             "Processo sem número: informe o motivo."
         );
         draft.no_number_reason = "Ainda nao distribuido".into();
-        assert!(validate_process(&draft, &[]).is_ok());
+        assert!(validate_process(&draft, None, &json!({})).is_ok());
     }
 
     #[test]
@@ -1397,7 +1848,7 @@ mod tests {
             date: "2026-12-24".into(),
             ..FinanceDraft::default()
         };
-        assert_eq!(validate_finance(&draft).unwrap(), 123_456);
+        assert_eq!(validate_finance(&draft, None).unwrap(), Some(123_456));
         assert_eq!(cents_to_amount_json(123_456), json!("1234.56"));
         assert!(!cents_to_amount_json(123_456).is_f64());
         assert_eq!(amount_value_to_cents(&json!(1234.56)), Some(123_456));
@@ -1410,12 +1861,12 @@ mod tests {
             "contacts": [{ "id": "c-1", "name": "Cliente Teste" }],
             "processes": [{ "id": "p-1", "client": "Cliente Teste", "contactId": "c-1" }]
         });
-        assert!(contact_has_links(&state, "c-1"));
+        assert!(contact_link_count(&state, "c-1") > 0);
         let nome_apenas = json!({
             "contacts": [{ "id": "c-1", "name": "Cliente Teste" }],
             "processes": [{ "id": "p-legado", "client": "Cliente Teste" }]
         });
-        assert!(contact_has_links(&nome_apenas, "c-1"));
+        assert!(contact_link_count(&nome_apenas, "c-1") > 0);
         assert!(delete_contact(&mut state, "c-1").is_err());
         archive_contact(&mut state, "c-1", "2026-12-24T12:00:00Z").unwrap();
         assert_eq!(state["contacts"][0]["archivedAt"], "2026-12-24T12:00:00Z");
@@ -1440,7 +1891,7 @@ mod tests {
         .unwrap();
         assert_eq!(state["officeExpenses"][0]["amount"], json!("50"));
         let listed = list_finance_entries(&state);
-        assert_eq!(listed[0].amount_cents, 5_000);
+        assert_eq!(listed[0].amount_cents, Some(5_000));
         delete_finance(&mut state, "fin-1").unwrap();
         assert!(state["officeExpenses"].as_array().unwrap().is_empty());
 
@@ -1450,20 +1901,20 @@ mod tests {
             date: "2026-12-24".into(),
             ..FinanceDraft::default()
         };
-        assert_eq!(validate_finance(&decimal).unwrap(), 123_456);
+        assert_eq!(validate_finance(&decimal, None).unwrap(), Some(123_456));
         let enorme = FinanceDraft {
             amount_text: "10000000000,00".into(),
             description: "Valor alto".into(),
             date: "2026-12-24".into(),
             ..FinanceDraft::default()
         };
-        assert!(validate_finance(&enorme).is_err());
+        assert!(validate_finance(&enorme, None).is_err());
         let data_ruim = FinanceDraft {
             amount_text: "10,00".into(),
             description: "Custas sinteticas".into(),
             date: "2026-02-30".into(),
             ..FinanceDraft::default()
         };
-        assert!(validate_finance(&data_ruim).is_err());
+        assert!(validate_finance(&data_ruim, None).is_err());
     }
 }

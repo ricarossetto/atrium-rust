@@ -98,6 +98,7 @@ pub struct Process {
     pub opposing: String,
     pub secrecy: bool,
     pub area: String,
+    pub action_type: String,
     /// Resumo do último movimento oficial declarado.
     pub last_movement: String,
     pub movements: Vec<String>,
@@ -936,6 +937,19 @@ pub struct DemoData {
     pub contacts: Vec<Contact>,
     pub sources: Vec<IntegrationSource>,
     pub calculations: Vec<SavedCalculation>,
+    pub unreadable: Unreadable,
+}
+
+/// Registros recebidos que não puderam ser lidos, por coleção.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Unreadable {
+    pub processes: usize,
+    pub publications: usize,
+    pub tasks: usize,
+    pub agenda: usize,
+    pub contacts: usize,
+    pub sources: usize,
+    pub calculations: usize,
 }
 
 impl DemoData {
@@ -957,6 +971,7 @@ pub fn demo_data() -> DemoData {
                 opposing: "Parte Contrária Teste".to_string(),
                 secrecy: false,
                 area: "Cível".to_string(),
+                action_type: "Indenização".to_string(),
                 last_movement: "Juntada de petição de demonstração".to_string(),
                 movements: vec![
                     "12/06/2026 — Juntada de petição (demonstração)".to_string(),
@@ -971,6 +986,7 @@ pub fn demo_data() -> DemoData {
                 opposing: "Empregador Teste".to_string(),
                 secrecy: false,
                 area: "Trabalhista".to_string(),
+                action_type: String::new(),
                 last_movement: "Audiência de demonstração designada".to_string(),
                 movements: vec!["03/06/2026 — Audiência designada (demonstração)".to_string()],
             },
@@ -982,6 +998,7 @@ pub fn demo_data() -> DemoData {
                 opposing: "Nome Protegido".to_string(),
                 secrecy: true,
                 area: "Família".to_string(),
+                action_type: String::new(),
                 last_movement: "Movimentação sob sigilo (demonstração)".to_string(),
                 movements: vec!["01/06/2026 — Movimentação sob sigilo (demonstração)".to_string()],
             },
@@ -1203,6 +1220,7 @@ pub fn demo_data() -> DemoData {
             },
         ],
         calculations: Vec::new(),
+        unreadable: Unreadable::default(),
     }
 }
 

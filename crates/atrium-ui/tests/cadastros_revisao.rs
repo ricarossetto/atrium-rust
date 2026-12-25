@@ -3,9 +3,9 @@
 
 use atrium_ui::api::{ApiError, AuthUser};
 use atrium_ui::cadastros::{
-    amount_value_to_cents, cents_to_amount_json, contact_has_links, delete_process, upsert_contact,
-    upsert_finance, upsert_process, validate_finance, ContactDraft, FinanceDraft, FinanceKind,
-    ProcessDraft,
+    amount_value_to_cents, cents_to_amount_json, contact_link_count, delete_process,
+    upsert_contact, upsert_finance, upsert_process, validate_finance, ContactDraft, FinanceDraft,
+    FinanceKind, ProcessDraft,
 };
 use atrium_ui::render::render_app;
 use atrium_ui::state::{App, DataSource, LoadState, Screen};
@@ -67,8 +67,8 @@ fn conflito_409_mantem_formulario_e_texto() {
     assert_eq!(app.contact_draft.email, "teste@example.test");
     assert!(
         app.cadastro_form_error
-            .as_deref()
-            .is_some_and(|text| text.contains("não foi gravada") || text.contains("salvou")),
+            .as_ref()
+            .is_some_and(|error| error.message.contains("salvou antes de você")),
         "a mensagem de conflito precisa aparecer no formulário"
     );
 }
@@ -178,8 +178,9 @@ fn processo_da_tela_grava_contact_id_e_nome_avisa_na_exclusao() {
         "contacts": [{ "id": "c-1", "name": "Cliente Teste" }],
         "processes": [{ "id": "p-legado", "client": "Cliente Teste" }]
     });
-    assert!(
-        contact_has_links(&legado, "c-1"),
+    assert_eq!(
+        contact_link_count(&legado, "c-1"),
+        1,
         "vínculo só pelo nome também impede exclusão silenciosa"
     );
 }
@@ -268,9 +269,9 @@ fn dinheiro_sem_float_com_teto_e_valor_ilegivel() {
         date: "2026-12-24".into(),
         ..FinanceDraft::default()
     };
-    assert!(validate_finance(&huge).is_err());
+    assert!(validate_finance(&huge, None).is_err());
 
-    let mut state = json!({
+    let state = json!({
         "officeExpenses": [{
             "id": "fin-ruim",
             "description": "Valor ilegivel",
@@ -281,7 +282,6 @@ fn dinheiro_sem_float_com_teto_e_valor_ilegivel() {
     let listed = atrium_ui::cadastros::list_finance_entries(&state);
     assert_eq!(listed.len(), 1);
     assert_ne!(listed[0].amount_label(), "R$ 0,00");
-    let _ = &mut state;
 }
 
 #[test]
@@ -301,7 +301,7 @@ fn criacao_recusa_id_existente() {
         "2026-12-24T12:00:00Z",
     )
     .unwrap_err();
-    assert!(err.contains("já existe") || err.contains("identificador"));
+    assert_eq!(err.message, "Este identificador já existe.");
     assert_eq!(state["contacts"].as_array().unwrap().len(), 1);
     assert_eq!(state["contacts"][0]["name"], "Cliente Teste");
 }
@@ -316,7 +316,7 @@ fn data_impossivel_e_recusada() {
             kind: FinanceKind::Despesa,
             ..FinanceDraft::default()
         };
-        assert!(validate_finance(&draft).is_err(), "{date}");
+        assert!(validate_finance(&draft, None).is_err(), "{date}");
     }
 }
 
@@ -327,7 +327,14 @@ fn select_financeiro_inclui_contato_arquivado() {
             "contacts": [{
                 "id": "c-arq",
                 "name": "Cliente Arquivado",
-                "archivedAt": "2026-12-01T00:00:00Z"
+                "archivedAt": "2026-12-01T00:00:00Z",
+                "expenses": [{
+                    "id": "fin-1",
+                    "description": "Custas sinteticas",
+                    "amount": "10",
+                    "status": "pendente",
+                    "date": "2026-12-24"
+                }]
             }],
             "processes": [],
             "officeExpenses": []
@@ -335,19 +342,6 @@ fn select_financeiro_inclui_contato_arquivado() {
         ..App::default()
     };
     app.data.contacts.clear();
-    app.finance_entries = vec![atrium_ui::cadastros::FinanceEntry {
-        id: "fin-1".into(),
-        kind: FinanceKind::Despesa,
-        owner: "contact:c-arq".into(),
-        owner_label: "Cliente Arquivado".into(),
-        description: "Custas sinteticas".into(),
-        amount_cents: 1000,
-        amount_ok: true,
-        status: "pendente".into(),
-        date: "2026-12-24".into(),
-        notes: String::new(),
-        private_scope: false,
-    }];
     app.navigate(Screen::Financeiro);
     app.open_finance_edit("fin-1");
     let html = render_app(&app);

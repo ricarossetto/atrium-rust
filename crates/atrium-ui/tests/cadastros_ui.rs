@@ -64,7 +64,7 @@ fn associado_sem_permissao_nao_ve_financeiro() {
 fn contato_exige_nome_no_formulario() {
     let draft = ContactDraft::default();
     assert_eq!(
-        validate_contact(&draft, None).unwrap_err(),
+        validate_contact(&draft, None).unwrap_err().message,
         "Informe o nome."
     );
 }
@@ -115,7 +115,7 @@ fn cria_processo_e_lancamento_em_centavos() {
     app.finance_draft.date = "2026-12-24".to_string();
     app.save_finance_draft("fin-teste".to_string(), "2026-12-24T12:02:00Z")
         .expect("lançamento válido");
-    assert_eq!(app.finance_entries[0].amount_cents, 5_000);
+    assert_eq!(app.finance_entries[0].amount_cents, Some(5_000));
     app.navigate(Screen::Financeiro);
     let html = render_app(&app);
     assert!(html.contains("R$ 50,00"));
