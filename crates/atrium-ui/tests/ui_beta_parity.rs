@@ -87,6 +87,7 @@ fn telas_de_lista_usam_largura_estendida_1920_e_demais_1560() {
         Screen::Publicacoes,
         Screen::Tarefas,
         Screen::Contatos,
+        Screen::Financeiro,
     ];
     for screen in wide_screens {
         let app = App {

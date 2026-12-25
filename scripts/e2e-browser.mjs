@@ -405,6 +405,7 @@ async function main() {
     });
 
     let expectedMfaChallenges = 0;
+    const expectedHttpConsole = [];
     const collectCsp = async (tab) => {
       report.diagnostics.cspViolations.push(...(await tab.evaluate(() => window.__e2eCspViolations || [])));
     };
@@ -422,6 +423,13 @@ async function main() {
           const from = msg.location()?.url || "";
           if (expectedMfaChallenges > 0 && from.endsWith("/api/auth/login") && msg.text().includes("401")) {
             expectedMfaChallenges -= 1;
+            return;
+          }
+          const expectedIdx = expectedHttpConsole.findIndex(
+            (item) => from.endsWith(item.path) && msg.text().includes(String(item.status)),
+          );
+          if (expectedIdx >= 0) {
+            expectedHttpConsole.splice(expectedIdx, 1);
             return;
           }
           report.diagnostics.consoleErrors.push({
@@ -1271,6 +1279,260 @@ async function main() {
       };
     });
 
+    await step("cadastros_contato_processo_financeiro", async () => {
+      const shotDir = process.env.ATRIUM_SHOT_DIR || "";
+      const shot = async (name, expectedText) => {
+        if (!shotDir) return;
+        fs.mkdirSync(shotDir, { recursive: true });
+        for (const [width, height] of [
+          [1366, 768],
+          [1440, 900],
+          [360, 800],
+        ]) {
+          await page.setViewportSize({ width, height });
+          await page.waitForFunction(
+            (text) => {
+              const root = document.querySelector("#app");
+              const body = root?.innerText || "";
+              const values = Array.from(root?.querySelectorAll("input, textarea, select") || [])
+                .map((el) => el.value || "")
+                .join(" ");
+              if (!`${body} ${values}`.includes(text)) return false;
+              if (window.innerWidth > 860) return true;
+              const sidebar = document.querySelector("#sidebar");
+              return Boolean(sidebar) && getComputedStyle(sidebar).visibility === "hidden";
+            },
+            expectedText,
+            { timeout: 10000 },
+          );
+          await page.screenshot({
+            path: path.join(shotDir, `${name}-${width}x${height}.png`),
+            fullPage: true,
+          });
+        }
+        await page.setViewportSize({ width: 1440, height: 900 });
+      };
+
+      await page.click("#nav-contatos");
+      await page.waitForSelector("#contact-create", { timeout: 10000 });
+      await page.click("#contact-create");
+      await page.waitForSelector("#contact-name", { timeout: 10000 });
+      await shot("contatos-formulario", "Novo contato");
+      await page.click("#contact-save");
+      await page.waitForFunction(
+        () => (document.querySelector("#app")?.innerText || "").includes("Informe o nome."),
+        { timeout: 10000 },
+      );
+      await shot("contatos-erro", "Informe o nome.");
+      await page.fill("#contact-name", "Cliente Teste");
+      await page.fill("#contact-email", "teste@example.test");
+      await page.fill("#contact-phone", "51999990000");
+      const [contactCreate] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/state"),
+        page.click("#contact-save"),
+      ]);
+      assert(contactCreate.ok(), `POST /api/state (contato) retornou HTTP ${contactCreate.status()}`);
+      await page.waitForFunction(
+        () => (document.querySelector("#app")?.innerHTML || "").includes("Cliente Teste"),
+        { timeout: 10000 },
+      );
+      await page.waitForSelector("#cadastro-edit", { timeout: 10000 });
+      await page.click("#cadastro-edit");
+      await page.waitForSelector("#contact-name", { timeout: 10000 });
+      await page.fill("#contact-name", "Cliente Teste Editado");
+      const [contactEdit] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/state"),
+        page.click("#contact-save"),
+      ]);
+      assert(contactEdit.ok(), `POST /api/state (editar contato) retornou HTTP ${contactEdit.status()}`);
+      await shot("contatos", "Cliente Teste Editado");
+
+      await page.click("#nav-processos");
+      await page.waitForSelector("#process-create", { timeout: 10000 });
+      await page.click("#process-create");
+      await page.waitForSelector("#process-client", { timeout: 10000 });
+      await shot("processos-formulario", "Cadastrar processo");
+      await page.selectOption("#process-contact", { label: "Cliente Teste Editado" });
+      await page.fill("#process-client", "Cliente Teste Editado");
+      await page.fill("#process-no-number-reason", "Ainda nao distribuido");
+      await page.fill("#process-court", "Vara Sintetica");
+      const [processCreate] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/state"),
+        page.click("#process-save"),
+      ]);
+      assert(processCreate.ok(), `POST /api/state (processo) retornou HTTP ${processCreate.status()}`);
+      await page.waitForSelector("#cadastro-edit", { timeout: 10000 });
+      await page.click("#cadastro-edit");
+      await page.waitForSelector("#process-court", { timeout: 10000 });
+      await page.fill("#process-court", "Vara Sintetica Editada");
+      const [processEdit] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/state"),
+        page.click("#process-save"),
+      ]);
+      assert(processEdit.ok(), `POST /api/state (editar processo) retornou HTTP ${processEdit.status()}`);
+      await shot("processos", "Vara Sintetica Editada");
+
+      await page.click("#nav-financeiro");
+      await page.waitForSelector("#finance-create", { timeout: 10000 });
+      await page.click("#finance-create");
+      await page.waitForSelector("#finance-amount", { timeout: 10000 });
+      await shot("financeiro-formulario", "Novo lançamento");
+      await page.setViewportSize({ width: 360, height: 800 });
+      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+      const financeSaveCovered = await page.evaluate(() => {
+        const button = document.querySelector("#finance-save");
+        const nav = document.querySelector(".mobile-nav");
+        if (!button || !nav) return true;
+        const buttonBox = button.getBoundingClientRect();
+        const navBox = nav.getBoundingClientRect();
+        return buttonBox.bottom > navBox.top + 1 || buttonBox.top < 0;
+      });
+      assert(!financeSaveCovered, "a barra inferior não pode cobrir o botão de salvar o lançamento");
+      if (shotDir) {
+        await page.screenshot({
+          path: path.join(shotDir, "financeiro-formulario-botoes-360x800.png"),
+          fullPage: false,
+        });
+      }
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.fill("#finance-amount", "50,00");
+      await page.fill("#finance-description", "Custas sinteticas");
+      await page.fill("#finance-date", "2026-12-24");
+      const [financeCreate] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/state"),
+        page.click("#finance-save"),
+      ]);
+      assert(financeCreate.ok(), `POST /api/state (lancamento) retornou HTTP ${financeCreate.status()}`);
+      await page.waitForFunction(
+        () => (document.querySelector("#app")?.innerHTML || "").includes("Custas sinteticas"),
+        { timeout: 10000 },
+      );
+      await page.click("[data-action='finance-edit']");
+      await page.waitForSelector("#finance-description", { timeout: 10000 });
+      await page.fill("#finance-description", "Custas sinteticas editadas");
+      const [financeEdit] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/state"),
+        page.click("#finance-save"),
+      ]);
+      assert(financeEdit.ok(), `POST /api/state (editar lancamento) retornou HTTP ${financeEdit.status()}`);
+      await shot("financeiro", "Custas sinteticas editadas");
+
+      await page.click("#nav-processos");
+      await page.waitForSelector("#cadastro-delete", { timeout: 10000 });
+      await page.click("#cadastro-delete");
+      await page.waitForSelector("#cadastro-delete-confirm", { timeout: 10000 });
+      await shot("processos-excluir", "Confirmar exclusão");
+      await page.click("#cadastro-delete-cancel");
+
+      const conflict = await page.evaluate(async () => {
+        const status = await (await fetch("/api/auth/status", { credentials: "same-origin" })).json();
+        const currentResp = await fetch("/api/state", { credentials: "same-origin" });
+        const current = await currentResp.json();
+        const etag = currentResp.headers.get("etag");
+        const state = current.state || current;
+        state.contacts = state.contacts || [];
+        state.contacts.push({
+          id: "c-conflito-e2e",
+          name: "Contato Conflito E2E",
+          scope: "office",
+        });
+        const saved = await fetch("/api/state", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "content-type": "application/json",
+            "x-csrf-token": status.csrfToken,
+            ...(etag ? { "if-match": etag } : {}),
+          },
+          body: JSON.stringify({ state, expectedRevision: current.revision }),
+        });
+        return { status: saved.status, csrf: Boolean(status.csrfToken) };
+      });
+      assert(conflict.status === 200, `gravação paralela do conflito retornou HTTP ${conflict.status}`);
+      await page.click("#nav-contatos");
+      await page.waitForSelector("#contact-create", { timeout: 10000 });
+      await page.click("#contact-create");
+      await page.waitForSelector("#contact-name", { timeout: 10000 });
+      await page.fill("#contact-name", "Digitado no Conflito");
+      expectedHttpConsole.push({ path: "/api/state", status: 409 });
+      const [conflictResp] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/state"),
+        page.click("#contact-save"),
+      ]);
+      assert(conflictResp.status() === 409, `conflito esperado 409, veio ${conflictResp.status()}`);
+      await page.waitForSelector("#contact-name", { timeout: 10000 });
+      const typed = await page.inputValue("#contact-name");
+      assert(typed === "Digitado no Conflito", "o texto digitado precisa continuar no formulário");
+      await shot("contatos-conflito", "Digitado no Conflito");
+      await page.click("#contact-cancel");
+
+      await page.click("#nav-financeiro");
+      await page.waitForSelector("#finance-create", { timeout: 10000 });
+      await page.click("#finance-create");
+      await page.waitForSelector("#finance-owner", { timeout: 10000 });
+      const processOption = await page.locator("#finance-owner option").nth(1).getAttribute("value");
+      if (processOption) {
+        await page.selectOption("#finance-owner", processOption);
+      }
+      await page.fill("#finance-amount", "12,00");
+      await page.fill("#finance-description", "Custas do processo");
+      await page.fill("#finance-date", "2026-12-24");
+      const [linkedFinance] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/state"),
+        page.click("#finance-save"),
+      ]);
+      assert(linkedFinance.ok(), `lançamento vinculado retornou HTTP ${linkedFinance.status()}`);
+      await page.click("#nav-processos");
+      await page.waitForSelector("#cadastro-delete", { timeout: 10000 });
+      await page.click("#cadastro-delete");
+      await page.waitForSelector("#cadastro-delete-confirm", { timeout: 10000 });
+      await shot("processos-excluir-vinculo", "lançamento");
+      const [deleted] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/state"),
+        page.click("#cadastro-delete-confirm"),
+      ]);
+      assert(deleted.ok(), `exclusão com vínculo retornou HTTP ${deleted.status()}`);
+      const afterDelete = await page.evaluate(async () => {
+        const current = await (await fetch("/api/state", { credentials: "same-origin" })).json();
+        return JSON.stringify(current.state || current);
+      });
+      assert(afterDelete.includes("Custas do processo"), "o lançamento vinculado precisa ser preservado");
+
+      expectedHttpConsole.push({ path: "/api/state", status: 403 });
+      const noCsrf = await page.evaluate(async () => {
+        const current = await (await fetch("/api/state", { credentials: "same-origin" })).json();
+        const resp = await fetch("/api/state", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ state: current.state || current, expectedRevision: current.revision }),
+        });
+        return resp.status;
+      });
+      assert(noCsrf === 403, `POST sem CSRF deveria ser 403, veio ${noCsrf}`);
+
+      await page.reload({ waitUntil: "networkidle" });
+      await page.click("#nav-contatos");
+      await page.waitForFunction(
+        () => (document.querySelector("#app")?.innerHTML || "").includes("Cliente Teste Editado"),
+        { timeout: 15000 },
+      );
+      await page.click("#nav-processos");
+      await page.waitForFunction(
+        () => (document.querySelector("#app")?.innerHTML || "").includes("Nenhum processo encontrado."),
+        { timeout: 15000 },
+      );
+      await page.click("#nav-financeiro");
+      await page.waitForFunction(
+        () => {
+          const html = document.querySelector("#app")?.innerHTML || "";
+          return html.includes("Custas sinteticas editadas") && html.includes("Custas do processo");
+        },
+        { timeout: 15000 },
+      );
+      return { created: true, edited: true, reloaded: true };
+    });
+
     // 7. Logout + Scrub completo de RAM/DOM + Sincronização cross-tab (Classe 7)
     await step("logout_and_post_session_hygiene", async () => {
       const sensitiveTaskTitle = "Peticao Confidencial Classe7 E2E";
@@ -1501,6 +1763,240 @@ async function main() {
         report.diagnostics.storageLeaks.push({ phase: "trusted-devices", ...storage });
       }
       return { mfaRequiredFirst: true, trustedSkipsTotp: true, listed: 1, revokedRequiresTotp: true };
+    });
+
+    await step("usuario_sem_permissao_financeira", async () => {
+      const submit = 'button[data-action="auth-submit"]';
+      await page.waitForSelector('form[data-form="auth"][data-mode="login"], form[data-form="auth"][data-mode="totp"]', {
+        timeout: 15000,
+      });
+      if ((await page.locator("#auth-totp").count()) === 0) {
+        await page.fill("#auth-username", "admin.e2e");
+        await page.fill("#auth-password", adminPassword);
+        expectedMfaChallenges = 1;
+        await page.click(submit);
+        await page.waitForSelector("#auth-totp", { timeout: 10000 });
+      }
+      let code = await computeFreshTotp(globalThis.__e2eAdminTotpSecret);
+      while (sensitiveStrings.includes(code)) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        code = await computeFreshTotp(globalThis.__e2eAdminTotpSecret);
+      }
+      sensitiveStrings.push(code);
+      await page.fill("#auth-password", adminPassword);
+      await page.fill("#auth-totp", code);
+      const [totpResp] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/auth/login"),
+        page.click(submit),
+      ]);
+      assert(totpResp.ok(), `Login administrativo retornou HTTP ${totpResp.status()}`);
+      await page.waitForSelector("#logout", { timeout: 15000 });
+
+      await page.click("#nav-administracao");
+      await page.waitForSelector("#invite-email", { timeout: 10000 });
+      await page.fill("#invite-email", "assoc.e2e@example.test");
+      await page.selectOption("#invite-role", "associate");
+      await page.click("#invite-create-submit");
+      await page.waitForSelector("#step-up-modal", { state: "visible", timeout: 10000 });
+      await page.fill("#step-up-password", adminPassword);
+      await page.click("#step-up-recovery-details > summary");
+      await page.fill("#step-up-recovery", globalThis.__e2eAdminRecoveryCodes.shift());
+      const [inviteResp] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/admin/invites"),
+        page.click("#step-up-submit"),
+      ]);
+      assert(inviteResp.ok(), `POST /api/admin/invites retornou HTTP ${inviteResp.status()}`);
+      await page.waitForSelector("#invite-token-once", { timeout: 10000 });
+      const inviteToken = (await page.locator("#invite-token-once").innerText()).trim();
+      sensitiveStrings.push(inviteToken);
+
+      await page.click("#logout");
+      await page.waitForSelector("#auth-tab-invite-accept", { timeout: 10000 });
+      await page.click("#auth-tab-invite-accept");
+      await page.waitForSelector("#auth-invite-token", { timeout: 10000 });
+      const associatePassword = `Assoc-E2E-${crypto.randomBytes(6).toString("hex")}!9`;
+      sensitiveStrings.push(associatePassword);
+      await page.fill("#auth-invite-token", inviteToken);
+      await page.fill("#auth-display-name", "Associado Sintetico E2E");
+      await page.fill("#auth-username", "assoc.e2e");
+      await page.fill("#auth-email", "assoc.e2e@example.test");
+      await page.fill("#auth-password", associatePassword);
+      await page.fill("#auth-confirm-password", associatePassword);
+      const [acceptResp] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/auth/invite/accept"),
+        page.click(submit),
+      ]);
+      assert(acceptResp.ok(), `POST /api/auth/invite/accept retornou HTTP ${acceptResp.status()}`);
+      await page.waitForSelector('form[data-form="auth"][data-mode="login"]', { timeout: 15000 });
+      await page.fill("#auth-username", "assoc.e2e");
+      await page.fill("#auth-password", associatePassword);
+      const [assocLogin] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/auth/login"),
+        page.click(submit),
+      ]);
+      assert(assocLogin.ok(), `Login do associado retornou HTTP ${assocLogin.status()}`);
+      await page.waitForSelector("#logout", { timeout: 15000 });
+
+      await page.click("#nav-financeiro");
+      await page.waitForFunction(
+        () =>
+          (document.querySelector("#page-title")?.textContent || "").includes("Financeiro") &&
+          (document.querySelector("#app")?.innerHTML || "").includes("Você não tem acesso ao financeiro."),
+        { timeout: 10000 },
+      );
+      assert((await page.locator("#finance-create").count()) === 0, "Associado não pode ver Novo lançamento.");
+      assert(
+        !(await page.locator("#app").innerHTML()).includes("Custas sinteticas"),
+        "Associado não pode ver lançamento financeiro.",
+      );
+      const associateState = await page.evaluate(async () => {
+        const resp = await fetch("/api/state", { credentials: "same-origin" });
+        return { status: resp.status, body: await resp.text() };
+      });
+      assert(associateState.status === 200, "associado precisa ler o estado projetado");
+      assert(
+        !associateState.body.includes("Custas sinteticas") && !associateState.body.includes("Custas do processo"),
+        "requisição direta do associado não pode devolver lançamento financeiro",
+      );
+      expectedHttpConsole.push({ path: "/api/state", status: 403 });
+      const associateWrite = await page.evaluate(async () => {
+        const status = await (await fetch("/api/auth/status", { credentials: "same-origin" })).json();
+        const currentResp = await fetch("/api/state", { credentials: "same-origin" });
+        const current = await currentResp.json();
+        const state = current.state || current;
+        state.officeExpenses = [{
+          id: "fin-associado",
+          description: "Tentativa associada",
+          amount: "10",
+          status: "pendente",
+        }];
+        const resp = await fetch("/api/state", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "content-type": "application/json",
+            "x-csrf-token": status.csrfToken || "",
+          },
+          body: JSON.stringify({ state, expectedRevision: current.revision }),
+        });
+        return resp.status;
+      });
+      assert(associateWrite === 403, `associado gravando financeiro deveria ser 403, veio ${associateWrite}`);
+      return { denied: true, direct: true };
+    });
+
+    await step("privacidade_financeira_dois_usuarios", async () => {
+      const submit = 'button[data-action="auth-submit"]';
+      await page.click("#logout");
+      await page.waitForSelector('form[data-form="auth"][data-mode="login"]', { timeout: 15000 });
+      await page.fill("#auth-username", "admin.e2e");
+      await page.fill("#auth-password", adminPassword);
+      expectedMfaChallenges = 1;
+      await page.click(submit);
+      await page.waitForSelector("#auth-totp", { timeout: 10000 });
+      let code = await computeFreshTotp(globalThis.__e2eAdminTotpSecret);
+      while (sensitiveStrings.includes(code)) {
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        code = await computeFreshTotp(globalThis.__e2eAdminTotpSecret);
+      }
+      sensitiveStrings.push(code);
+      await page.fill("#auth-password", adminPassword);
+      await page.fill("#auth-totp", code);
+      const [totpResp] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/auth/login"),
+        page.click(submit),
+      ]);
+      assert(totpResp.ok(), `Login administrativo retornou HTTP ${totpResp.status()}`);
+      await page.waitForSelector("#logout", { timeout: 15000 });
+
+      const planted = await page.evaluate(async () => {
+        const status = await (await fetch("/api/auth/status", { credentials: "same-origin" })).json();
+        const currentResp = await fetch("/api/state", { credentials: "same-origin" });
+        const current = await currentResp.json();
+        const etag = currentResp.headers.get("etag");
+        const state = current.state || current;
+        const owner = status.user && status.user.id;
+        state.contacts = state.contacts || [];
+        const contact = state.contacts.find((item) => item.name === "Cliente Teste Editado") || state.contacts[0];
+        if (!contact) return { ok: false, reason: "contato ausente" };
+        contact.expenses = contact.expenses || [];
+        contact.expenses.push({
+          id: "exp-privada-e2e",
+          description: "Despesa privada E2E",
+          amount: "77.77",
+          status: "pendente",
+          scope: "private",
+          privateOwnerUserId: owner,
+        });
+        const saved = await fetch("/api/state", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            "content-type": "application/json",
+            "x-csrf-token": status.csrfToken,
+            ...(etag ? { "if-match": etag } : {}),
+          },
+          body: JSON.stringify({ state, expectedRevision: current.revision }),
+        });
+        return { ok: saved.ok, status: saved.status, body: await saved.text() };
+      });
+      assert(planted.ok, `admin não gravou lançamento privado: HTTP ${planted.status} ${planted.body || ""}`);
+
+      await page.click("#nav-administracao");
+      await page.waitForSelector("#invite-email", { timeout: 10000 });
+      await page.fill("#invite-email", "leitura.e2e@example.test");
+      await page.selectOption("#invite-role", "finance");
+      await page.click("#invite-create-submit");
+      await page.waitForSelector("#step-up-modal", { state: "visible", timeout: 10000 });
+      await page.fill("#step-up-password", adminPassword);
+      await page.click("#step-up-recovery-details > summary");
+      await page.fill("#step-up-recovery", globalThis.__e2eAdminRecoveryCodes.shift());
+      const [inviteResp] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/admin/invites"),
+        page.click("#step-up-submit"),
+      ]);
+      assert(inviteResp.ok(), `convite financeiro retornou HTTP ${inviteResp.status()}`);
+      await page.waitForSelector("#invite-token-once", { timeout: 10000 });
+      const inviteToken = (await page.locator("#invite-token-once").innerText()).trim();
+      sensitiveStrings.push(inviteToken);
+
+      await page.click("#logout");
+      await page.waitForSelector("#auth-tab-invite-accept", { timeout: 10000 });
+      await page.click("#auth-tab-invite-accept");
+      await page.waitForSelector("#auth-invite-token", { timeout: 10000 });
+      const readerPassword = `Leitura-E2E-${crypto.randomBytes(6).toString("hex")}!9`;
+      sensitiveStrings.push(readerPassword);
+      await page.fill("#auth-invite-token", inviteToken);
+      await page.fill("#auth-display-name", "Leitura Sintetica E2E");
+      await page.fill("#auth-username", "leitura.e2e");
+      await page.fill("#auth-email", "leitura.e2e@example.test");
+      await page.fill("#auth-password", readerPassword);
+      await page.fill("#auth-confirm-password", readerPassword);
+      const [acceptResp] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/auth/invite/accept"),
+        page.click(submit),
+      ]);
+      assert(acceptResp.ok(), `aceite do leitor retornou HTTP ${acceptResp.status()}`);
+      await page.waitForSelector('form[data-form="auth"][data-mode="login"]', { timeout: 15000 });
+      await page.fill("#auth-username", "leitura.e2e");
+      await page.fill("#auth-password", readerPassword);
+      const [readerLogin] = await Promise.all([
+        waitForResponseMatching(page, "POST", "/api/auth/login"),
+        page.click(submit),
+      ]);
+      assert(readerLogin.ok(), `login do leitor retornou HTTP ${readerLogin.status()}`);
+      await page.waitForSelector("#logout", { timeout: 15000 });
+
+      const readerView = await page.evaluate(async () => {
+        const resp = await fetch("/api/state", { credentials: "same-origin" });
+        return { status: resp.status, body: await resp.text() };
+      });
+      assert(readerView.status === 200, "leitor precisa ler o estado");
+      assert(
+        !readerView.body.includes("exp-privada-e2e") && !readerView.body.includes("77.77"),
+        "leitor financeiro não pode receber lançamento privado de outro usuário",
+      );
+      return { hidden: true };
     });
 
     await collectCsp(page);

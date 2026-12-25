@@ -48,8 +48,8 @@ fn admin_app() -> App {
 }
 
 #[test]
-fn invariante_dez_variantes_de_screen_preservadas() {
-    assert_eq!(Screen::all().len(), 8);
+fn invariante_onze_variantes_de_screen_preservadas() {
+    assert_eq!(Screen::all().len(), 9);
     assert_eq!(Screen::extras().len(), 2);
 }
 

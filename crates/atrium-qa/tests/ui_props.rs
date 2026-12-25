@@ -49,7 +49,7 @@ proptest! {
     #[test]
     fn render_app_nunca_panica_e_escapa_texto_arbitrario(
         text in arb_text(),
-        screen_index in 0usize..10,
+        screen_index in 0usize..11,
         dark in any::<bool>(),
     ) {
         let app = App {
@@ -139,6 +139,7 @@ fn render_todas_as_telas_e_estados_sem_panico() {
                     Screen::Tarefas => "Tarefas",
                     Screen::Agenda => "Agenda",
                     Screen::Contatos => "Contatos",
+                    Screen::Financeiro => "Financeiro",
                     Screen::Calculos => "Cálculos",
                     Screen::Integracoes => "Integrações e fontes",
                     Screen::Acesso => "Acesso",

@@ -50,7 +50,7 @@ fn admin_app() -> App {
 
 #[test]
 fn preserva_invariante_de_10_variantes_de_screen() {
-    assert_eq!(Screen::all().len(), 8);
+    assert_eq!(Screen::all().len(), 9);
     assert_eq!(Screen::extras().len(), 2);
 }
 

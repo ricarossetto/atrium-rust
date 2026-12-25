@@ -384,6 +384,10 @@ fn enderecos_de_abas_e_filtros_vao_voltam_e_recusam_tela_errada() {
             app.contact_role = Some(role);
         });
     }
+    at(&|app| {
+        app.navigate(Screen::Financeiro);
+        app.finance_filter = atrium_ui::cadastros::FinanceFilter::Despesa;
+    });
 
     for mut app in views {
         // O texto digitado na busca nunca vai para o endereço.
@@ -406,6 +410,7 @@ fn enderecos_de_abas_e_filtros_vao_voltam_e_recusam_tela_errada() {
         );
         assert_eq!(restored.task_mode, app.task_mode, "{query}");
         assert_eq!(restored.contact_role, app.contact_role, "{query}");
+        assert_eq!(restored.finance_filter, app.finance_filter, "{query}");
         assert_eq!(restored.deep_link_query(), query);
 
         // O mesmo parâmetro em outra tela é recusado.

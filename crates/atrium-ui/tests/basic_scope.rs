@@ -78,6 +78,7 @@ fn rotas_e_chaves_correspondem_ao_senda() {
     assert_eq!(parse_screen_key("tarefas"), Some(Screen::Tarefas));
     assert_eq!(parse_screen_key("agenda"), Some(Screen::Agenda));
     assert_eq!(parse_screen_key("contatos"), Some(Screen::Contatos));
+    assert_eq!(parse_screen_key("financeiro"), Some(Screen::Financeiro));
     assert_eq!(parse_screen_key("calculos"), Some(Screen::Calculos));
     assert_eq!(parse_screen_key("integracoes"), Some(Screen::Integracoes));
     assert_eq!(parse_screen_key("desconhecida"), None);
@@ -663,6 +664,7 @@ impl ScreenKeyTest for Screen {
             Screen::Tarefas => "tarefas",
             Screen::Agenda => "agenda",
             Screen::Contatos => "contatos",
+            Screen::Financeiro => "financeiro",
             Screen::Calculos => "calculos",
             Screen::Integracoes => "integracoes",
             Screen::Acesso => "acesso",

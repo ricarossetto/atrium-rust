@@ -48,10 +48,10 @@ fn authenticated_app() -> App {
 }
 
 #[test]
-fn preserva_exatamente_dez_variantes_de_screen() {
-    assert_eq!(Screen::all().len(), 8);
+fn preserva_exatamente_onze_variantes_de_screen() {
+    assert_eq!(Screen::all().len(), 9);
     assert_eq!(Screen::extras().len(), 2);
-    assert_eq!(Screen::all().len() + Screen::extras().len(), 10);
+    assert_eq!(Screen::all().len() + Screen::extras().len(), 11);
 }
 
 #[test]

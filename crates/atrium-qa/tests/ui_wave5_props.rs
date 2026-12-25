@@ -36,7 +36,7 @@ fn arb_secret_marker(prefix: &'static str) -> impl Strategy<Value = String> {
 #[test]
 fn deep_link_roundtrip_todas_as_telas_e_account_tabs() {
     let screens = all_screens();
-    assert_eq!(screens.len(), 10);
+    assert_eq!(screens.len(), 11);
     let tabs = [AccountTab::Account, AccountTab::Admin, AccountTab::Backups];
 
     for screen in screens {
