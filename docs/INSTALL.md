@@ -150,13 +150,16 @@ Deixe o `.zip` e o `SHA256SUMS.txt` na mesma pasta. O instalador usa a lista par
 
 O instalador usa identidade própria (`ATRIUM Senda` / `br.adv.atrium.rust`). Cada atalho, script, serviço e registro que ele cria leva o identificador da instalação. Antes de sobrescrever ou apagar um desses itens, ele confere se o item é desta instalação; na dúvida, preserva e avisa. Uma instalação nova para, sem deixar pastas ou arquivos, se encontrar no lugar um arquivo que não é dela.
 
-O instalador recusa a raiz do disco, a pasta do usuário e as pastas acima dela, tanto para o aplicativo quanto para os dados. A pasta de dados também não pode conter a do aplicativo nem ficar dentro de `releases` ou `updates`. Se a pasta de dados escolhida já tiver outros arquivos, a permissão dela não é alterada e um aviso é mostrado; o `atrium.env` continua restrito ao seu usuário.
+O instalador recusa a raiz do disco, a pasta de qualquer usuário do computador e as pastas acima dela, tanto para o aplicativo quanto para os dados. A pasta de dados também não pode conter a do aplicativo nem ficar dentro de `releases` ou `updates`.
+
+A pasta de dados de uma instalação nova precisa não existir, estar vazia ou já ser um cofre do ATRIUM, reconhecido pelo `atrium.env` com a chave. Com qualquer outro conteúdo ela é recusada, sem que nada nela mude; escolha uma subpasta vazia. A pasta nova ou vazia fica restrita ao seu usuário (Linux e macOS). Em um cofre que já existia a permissão não é alterada; se outros usuários puderem ver a pasta, um aviso é mostrado. O instalador grava nela o arquivo `.atrium-dados`, com o identificador da instalação. Não o apague: é ele que comprova de quem são os dados.
 
 **Quem já tem a beta.1 ou a beta.2:** nada muda de pasta. O instalador atualiza o aplicativo onde ele está, e o cofre nunca é movido.
 
 - No caminho padrão antigo (`%LOCALAPPDATA%\ATRIUM\app`, por exemplo), a instalação é encontrada sozinha.
 - Em pasta personalizada, o instalador não tem como descobri-la. Informe `--install-dir` com a pasta do aplicativo usada na primeira instalação; sem isso ele criaria uma instalação nova, com cofre vazio. O diretório de dados registrado é usado; se você informar `--data-dir`, precisa ser o mesmo.
 - Se a primeira instalação usou caminhos relativos, eles são entendidos a partir da pasta onde a instalação foi encontrada. Se o cofre não puder ser localizado com certeza, o instalador para e pede o `--data-dir`, sem criar outro.
+- Se a pasta de dados registrada não estiver no lugar, ou estiver sem o `atrium.env`, a reinstalação para em vez de criar um cofre vazio.
 - Se só o cofre antigo existir, porque o aplicativo foi desinstalado, o instalador para e mostra o `--data-dir` a usar para continuar com ele.
 
 As opções `--install-dir`, `--data-dir`, `--no-shortcuts` e `--no-service` mudam o padrão. Use `install --help` para ver todas.
@@ -234,7 +237,13 @@ O ATRIUM grava uma cópia de segurança do estado atual antes de restaurar. O ar
 
 ## 6. Atualizar
 
-A atualização instala a versão nova ao lado da atual, executa um teste de inicialização e só então a ativa. O diretório de dados não é alterado pelo atualizador. Se a assinatura, o SHA-256 ou o teste falhar, a versão atual continua ativa. Se o computador desligar no meio, a versão registrada em `current-version.txt` é a que vale, e a próxima execução do instalador, do atualizador ou da versão nova termina o que faltou e limpa as sobras.
+A atualização instala a versão nova ao lado da atual, executa um teste de inicialização e só então a ativa. O diretório de dados não é alterado pelo atualizador. Se a assinatura, o SHA-256 ou o teste falhar, a versão atual continua ativa. Se o computador desligar no meio, a versão registrada em `current-version.txt` é a que vale, e a próxima execução do instalador, do atualizador ou da versão nova termina o que faltou e limpa as sobras. Em `updates`, só saem as pastas com o nome e a marca (`.atrium-instalador`) que o próprio instalador cria. Sobras deixadas pela beta.1 ou pela beta.2 não têm a marca e ficam; com o ATRIUM fechado, você pode apagá-las.
+
+Uma versão antiga pode ter sido instalada, ou guardar os dados, em uma pasta que hoje é recusada (passo 3), como a pasta do usuário. Ela continua abrindo, mas não é atualizada, revertida nem reconfigurada: o ATRIUM explica o motivo e não altera nada. Para voltar a atualizar:
+
+1. Feche o ATRIUM.
+2. Se os dados estiverem na pasta recusada, copie os arquivos do cofre, inclusive o `atrium.env`, para uma pasta própria e vazia: `app-state.json`, `security.json`, os demais arquivos `*.json` e `*.jsonl` do ATRIUM e as pastas `workspaces`, `documents`, `backups`, `migrations` e `recovery`, as que existirem. Não apague os originais antes de conferir a cópia.
+3. Instale em outra pasta própria, com `--install-dir` e com `--data-dir` apontando para a pasta dos dados.
 
 ### Pela linha de comando
 
@@ -284,7 +293,11 @@ Informe `--install-dir` se a instalação estiver em pasta personalizada. No Win
 
 Os dois removem o aplicativo, os atalhos, o início automático e o registro desta instalação. Arquivos desconhecidos na pasta e itens de outro ATRIUM ficam onde estão, com aviso. Se o ATRIUM estiver aberto no Windows, o instalador para e pede que ele seja fechado.
 
-Os dados são preservados. Só o instalador tem a opção `--purge-data`, que apaga também o cofre, a chave, os documentos e os backups guardados no diretório de dados, **sem possibilidade de recuperação**. Ela apaga só o que o ATRIUM cria: outros arquivos e links ficam, e a pasta só some se ficar vazia. É recusada enquanto o ATRIUM estiver aberto e quando o diretório de dados for uma das pastas proibidas do passo 3. Nesse caso, desinstale sem `--purge-data`; nada nos dados é alterado.
+Os dados são preservados. Só o instalador tem a opção `--purge-data`, que apaga também o cofre, a chave, os documentos e os backups guardados no diretório de dados, **sem possibilidade de recuperação**. Ela só age se a posse da pasta estiver comprovada: pelo `.atrium-dados` desta instalação ou, em cofre de beta anterior sem esse arquivo, pelo `atrium.env` com a chave. Sem essa prova, ou se outra instalação usar o mesmo cofre, nada nos dados é apagado e um aviso explica o motivo.
+
+Mesmo com a posse comprovada, cada arquivo só é apagado se o conteúdo ou o formato mostrar que é do ATRIUM. Um arquivo seu com nome igual, como `security.json`, fica. Também ficam links, arquivos desconhecidos e arquivos do próprio ATRIUM que estejam corrompidos; todos aparecem no aviso. A pasta só some se ficar vazia.
+
+A opção é recusada enquanto o ATRIUM estiver aberto e quando o diretório de dados for uma das pastas proibidas do passo 3. Nesse caso, desinstale sem `--purge-data`; nada nos dados é alterado.
 
 Se a desinstalação for interrompida, repita o mesmo comando.
 
