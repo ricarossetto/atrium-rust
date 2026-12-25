@@ -20,9 +20,12 @@
 //! - PID morto => sobra recuperada, sob o diretório `<lock>.takeover` que elas usam;
 //! - conteúdo sem PID, symlink ou takeover ocupado => falha fechada.
 //!
+//! No Unix, o arquivo compatível também fica travado pelo SO: a trava da pasta não cobre
+//! outra pasta colocada no mesmo caminho com o aplicativo aberto (restauração de cópia).
+//!
 //! O arquivo criado por esta versão tem, depois do PID, um sufixo só de espaços
 //! ([`COMPAT_SIGNATURE`]) que as versões antigas ignoram (`trim`). Com a trava principal
-//! livre, uma sobra assim é de um processo morto e é recuperada mesmo que o PID já
+//! livre, uma sobra assim, sem trava, é de um processo morto e é recuperada mesmo que o PID já
 //! pertença a outro programa. Uma versão antiga que use outro `%TEMP%` não pode ser
 //! detectada; é a limitação que motivou a trava no diretório de dados.
 //!
@@ -438,7 +441,16 @@ fn read_lock_content_with_retry(lock_path: &Path) -> std::io::Result<String> {
     read_lock_content_with_retry_impl(|| read_lock_content_limited(lock_path))
 }
 
-fn try_create_lock(lock_path: &Path, content: &str) -> std::io::Result<()> {
+/// Mantém o arquivo travado no Unix. No Windows ele é fechado: travado, as versões antigas
+/// não leriam o PID, e a pasta de dados já não pode ser trocada com o app aberto.
+fn hold(file: File) -> Option<File> {
+    #[cfg(unix)]
+    let _ = file.try_lock();
+    cfg!(unix).then_some(file)
+}
+
+/// Cria o arquivo com o conteúdo e o devolve se ele ficou travado (ver [`hold`]).
+fn try_create_lock(lock_path: &Path, content: &str) -> std::io::Result<Option<File>> {
     // Grava o conteúdo em arquivo temporário 0600 e vincula atomicamente via
     // `hard_link` para eliminar a micro-janela de arquivo com 0 bytes.
     let suffix = hex_lower(&random_bytes(6));
@@ -455,7 +467,8 @@ fn try_create_lock(lock_path: &Path, content: &str) -> std::io::Result<()> {
             let write_res = file
                 .write_all(content.as_bytes())
                 .and_then(|_| file.sync_all());
-            drop(file);
+            // Travado antes de aparecer com o nome final.
+            let file = hold(file);
             if let Err(error) = write_res {
                 let _ = fs::remove_file(&temporary);
                 return Err(error);
@@ -463,7 +476,7 @@ fn try_create_lock(lock_path: &Path, content: &str) -> std::io::Result<()> {
             let link_res = fs::hard_link(&temporary, lock_path);
             let _ = fs::remove_file(&temporary);
             match link_res {
-                Ok(()) => return Ok(()),
+                Ok(()) => return Ok(file),
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => return Err(error),
                 Err(error)
                     if matches!(
@@ -489,12 +502,12 @@ fn try_create_lock(lock_path: &Path, content: &str) -> std::io::Result<()> {
     let result = file
         .write_all(content.as_bytes())
         .and_then(|_| file.sync_all());
-    drop(file);
+    let file = hold(file);
     if let Err(error) = result {
         let _ = fs::remove_file(lock_path);
         return Err(error);
     }
-    Ok(())
+    Ok(file)
 }
 
 fn ensure_lock_path_is_regular_or_absent(lock_path: &Path) -> Result<()> {
@@ -586,30 +599,25 @@ fn windows_process_is_alive(pid: i64) -> bool {
     if !output.status.success() {
         return true;
     }
-    tasklist_output_contains_pid(&String::from_utf8_lossy(&output.stdout), pid)
+    // A mensagem de "nenhuma tarefa" pode sair em qualquer um dos dois fluxos.
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    tasklist_shows_process(&text, pid)
 }
 
-/// Interpreta a saída CSV do `tasklist` (`"imagem.exe","1234",...`).
-/// Sem linha correspondente ao PID => processo inexistente. Se a saída não
-/// tiver o formato esperado (por exemplo erro localizado), o comando já
-/// retornou código diferente de zero e o chamador falha fechado.
+/// Interpreta a saída do `tasklist` já filtrada pelo PID, sem depender do idioma nem do
+/// separador de lista: só uma mensagem, sem linha de processo nem o PID, prova que ele
+/// não existe. Saída vazia conta como vivo.
 #[cfg(any(windows, test))]
-fn tasklist_output_contains_pid(output: &str, pid: i64) -> bool {
-    for line in output.lines() {
-        let trimmed = line.trim();
-        if !trimmed.starts_with('"') {
-            continue;
-        }
-        let fields: Vec<&str> = trimmed.split("\",\"").collect();
-        if fields.len() < 2 {
-            continue;
-        }
-        let field = fields[1].trim_matches('"').trim();
-        if field.parse::<i64>().ok() == Some(pid) {
-            return true;
-        }
-    }
-    false
+fn tasklist_shows_process(output: &str, pid: i64) -> bool {
+    let pid = pid.to_string();
+    output.trim().is_empty()
+        || output.lines().any(|line| {
+            line.trim_start().starts_with('"')
+                || line
+                    .split(|ch: char| !ch.is_ascii_digit())
+                    .any(|number| number == pid)
+        })
 }
 
 impl InstanceLock {
@@ -629,7 +637,7 @@ impl InstanceLock {
         let pid = current_pid();
         let token = random_token_base64url(16)?;
 
-        let Some(data_lock) = DataDirLock::try_acquire(data_directory)? else {
+        let Some(mut data_lock) = DataDirLock::try_acquire(data_directory)? else {
             let holder = live_holder_pid(&[&pid_path, &lock_path]);
             return Err(match holder {
                 Some(holder_pid) => SecurityError::InstanceLocked { holder_pid },
@@ -638,7 +646,8 @@ impl InstanceLock {
                 ),
             });
         };
-        acquire_compat_lock(&lock_path, &takeover_path, pid, options)?;
+        let compat = acquire_compat_lock(&lock_path, &takeover_path, pid, options)?;
+        data_lock.files.extend(compat);
         // Informativo: sem ele a recusa só perde o PID na mensagem.
         let _ = replace_pid_file(&pid_path, pid);
 
@@ -727,23 +736,30 @@ fn acquire_compat_lock(
     takeover_path: &Path,
     pid: i64,
     options: &InstanceLockOptions,
-) -> Result<()> {
+) -> Result<Option<File>> {
     ensure_lock_path_is_regular_or_absent(lock_path)?;
     let content = compat_lock_content(pid);
     let io_error = |error: std::io::Error| SecurityError::SecurityIo(error.to_string());
     match try_create_lock(lock_path, &content) {
-        Ok(()) => return Ok(()),
+        Ok(file) => return Ok(file),
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
         // Diretório temporário ausente ou sem escrita: uma versão antiga também não
         // conseguiria criar o lock dela ali, e a trava principal já protege os dados.
-        Err(_) => return Ok(()),
+        Err(_) => return Ok(None),
     }
 
     let _takeover = TakeoverGuard::acquire(takeover_path, options)?;
     ensure_lock_path_is_regular_or_absent(lock_path)?;
     let existing = read_lock_content_with_retry(lock_path).unwrap_or_default();
     let holder_pid = parse_pid(&existing).ok_or(SecurityError::InstanceLockUnverifiable)?;
-    if !is_own_format(&existing) && process_is_alive(holder_pid) {
+    let alive = if is_own_format(&existing) {
+        // Ainda travado: o dono está vivo em uma pasta de dados que foi trocada por outra
+        // no mesmo caminho.
+        cfg!(unix) && is_locked(lock_path)
+    } else {
+        process_is_alive(holder_pid)
+    };
+    if alive {
         return Err(SecurityError::InstanceLocked { holder_pid });
     }
     match fs::remove_file(lock_path) {
@@ -761,6 +777,10 @@ fn acquire_compat_lock(
             io_error(error)
         }
     })
+}
+
+fn is_locked(path: &Path) -> bool {
+    File::open(path).is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
 }
 
 /// PID vivo de quem segura a trava. O dono grava o PID logo depois de travar; até lá os
@@ -786,7 +806,7 @@ fn replace_pid_file(pid_path: &Path, pid: i64) -> std::io::Result<()> {
         Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
         _ => {}
     }
-    try_create_lock(pid_path, &pid.to_string())
+    try_create_lock(pid_path, &pid.to_string()).map(drop)
 }
 
 impl Drop for InstanceLock {
@@ -1142,7 +1162,7 @@ mod tests {
                 let barrier = &barrier;
                 handles.push(scope.spawn(move || {
                     barrier.wait();
-                    try_create_lock(&lock_path, &content)
+                    try_create_lock(&lock_path, &content).map(drop)
                 }));
             }
             handles
@@ -1270,15 +1290,43 @@ mod tests {
     }
 
     #[test]
-    fn parser_do_tasklist_do_windows_confere_pid_csv() {
-        let output = "\"atrium.exe\",\"4321\",\"Console\",\"1\",\"12.345 K\"\r\n\
-                      \"outro.exe\",\"9999\",\"Console\",\"1\",\"4.000 K\"\r\n";
-        assert!(tasklist_output_contains_pid(output, 4321));
-        assert!(!tasklist_output_contains_pid(output, 1234));
-        assert!(!tasklist_output_contains_pid(
+    fn tasklist_so_conta_como_morto_com_mensagem_sem_linhas() {
+        // Processo listado, mesmo com separador ou formato localizado.
+        for listed in [
+            "\"atrium.exe\",\"4321\",\"Console\",\"1\",\"10.000 K\"",
+            "\"atrium.exe\";\"4321\";\"Console\";\"1\";\"10.000 K\"",
+            "atrium.exe   4321 Console   1   10.000 K",
+            "\"atrium.exe\",\"4.321\"",
+        ] {
+            assert!(tasklist_shows_process(listed, 4321), "{listed}");
+        }
+        // Consulta sem resposta alguma não prova que o processo morreu.
+        assert!(tasklist_shows_process(" \r\n", 4321));
+        for absent in [
             "INFO: No tasks are running which match the specified criteria.\r\n",
-            4321
-        ));
-        assert!(!tasklist_output_contains_pid("", 4321));
+            "INFORMAÇÕES: nenhuma tarefa em execução corresponde aos critérios especificados.\r\n",
+        ] {
+            assert!(!tasklist_shows_process(absent, 4321), "{absent}");
+        }
+    }
+
+    /// Restaurar um backup trocando a pasta de dados com o app aberto cria outro
+    /// diretório, que a trava de dentro da pasta não cobre.
+    #[cfg(unix)]
+    #[test]
+    fn pasta_de_dados_trocada_com_app_aberto_continua_recusada() {
+        let root = tempdir().unwrap();
+        let data = root.path().join("dados");
+        fs::create_dir(&data).unwrap();
+        let first = InstanceLock::acquire(&data).unwrap();
+        fs::rename(&data, root.path().join("dados.old")).unwrap();
+        fs::create_dir(&data).unwrap();
+        let error = InstanceLock::acquire(&data).unwrap_err();
+        assert!(
+            matches!(error, SecurityError::InstanceLocked { .. }),
+            "{error:?}"
+        );
+        drop(first);
+        InstanceLock::acquire(&data).unwrap();
     }
 }

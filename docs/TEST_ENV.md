@@ -323,4 +323,4 @@ unset CSRF
 bash scripts/start-test-env.sh --wipe --dir /tmp/atrium-test-env
 ```
 
-O script exige o marcador `.atrium-test-env`, recusa remover enquanto houver instância ativa (lock em `${TMPDIR:-/tmp}/atrium-instance-*.lock`) e bloqueia caminhos do sistema, o repositório git, subdiretórios ou ancestrais dele.
+O script exige o marcador `.atrium-test-env`, recusa remover enquanto houver instância ativa (PID em `data/atrium-instance.pid` ou lock em `${TMPDIR:-/tmp}/atrium-instance-*.lock`) e bloqueia caminhos do sistema, o repositório git, subdiretórios ou ancestrais dele.

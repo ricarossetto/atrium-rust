@@ -139,15 +139,17 @@ if [[ "$MODE" == "wipe" ]]; then
   if [[ ! -f "$TARGET_ABS/$MARKER_FILE" ]]; then
     die "recusando remover '$TARGET_ABS': marcador $MARKER_FILE ausente."
   fi
-  LOCK_FILE="$(compute_lock_file "$TARGET_ABS/data")"
-  if [[ -n "$LOCK_FILE" && -f "$LOCK_FILE" ]]; then
-    LOCK_PID="$(head -n 1 "$LOCK_FILE" 2>/dev/null | tr -d '[:space:]' || true)"
-    if [[ "$LOCK_PID" =~ ^[0-9]+$ ]] && (( 10#$LOCK_PID > 0 )); then
-      if [[ -d "/proc/$LOCK_PID" ]] || kill -0 "$LOCK_PID" 2>/dev/null; then
-        die "recusando remover '$TARGET_ABS': instância ativa (PID $LOCK_PID) detectada em $LOCK_FILE. Encerre o servidor antes."
+  # O lock temporário depende do TMPDIR do servidor; o PID dentro dos dados, não.
+  for LOCK_FILE in "$(compute_lock_file "$TARGET_ABS/data")" "$TARGET_ABS/data/atrium-instance.pid"; do
+    if [[ -n "$LOCK_FILE" && -f "$LOCK_FILE" ]]; then
+      LOCK_PID="$(head -n 1 "$LOCK_FILE" 2>/dev/null | tr -d '[:space:]' || true)"
+      if [[ "$LOCK_PID" =~ ^[0-9]+$ ]] && (( 10#$LOCK_PID > 0 )); then
+        if [[ -d "/proc/$LOCK_PID" ]] || kill -0 "$LOCK_PID" 2>/dev/null; then
+          die "recusando remover '$TARGET_ABS': instância ativa (PID $LOCK_PID) detectada em $LOCK_FILE. Encerre o servidor antes."
+        fi
       fi
     fi
-  fi
+  done
   rm -rf -- "$TARGET_ABS"
   echo "Ambiente isolado removido com segurança: $TARGET_ABS"
   exit 0

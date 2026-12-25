@@ -504,7 +504,8 @@ quando `officeRoles` mudar.
   arquivo é aberto sem `FILE_SHARE_DELETE`.
 - `<dados>/atrium-instance.pid` guarda o PID do dono só para a mensagem de recusa.
 - `instance_lock_path(data_directory)`: `temp_dir()/atrium-instance-<16 hex>.lock`, com os
-  primeiros dígitos do SHA-256 do caminho absoluto. É o único arquivo que a beta.1, a
+  primeiros dígitos do SHA-256 do caminho absoluto, com links simbólicos resolvidos e, no
+  Windows, em minúsculas. É o único arquivo que a beta.1, a
   beta.2 e o Senda conhecem. `instance_takeover_path` acrescenta `.takeover`.
 - `InstanceLock::acquire(data_directory)` / `acquire_with_options`:
   1. adquire a trava principal; ocupada = `InstanceLocked { holder_pid }` (ou
@@ -512,21 +513,25 @@ quando `officeRoles` mudar.
   2. cria o lock compatível (0600), com o PID seguido de um sufixo de espaços que as
      versões antigas ignoram;
   3. se ele já existir, decide sob o diretório `.takeover` (0700, até 40 tentativas de
-     50 ms): sobra com o sufixo desta versão é recuperada mesmo com PID reutilizado; PID
+     50 ms): sobra com o sufixo desta versão é recuperada mesmo com PID reutilizado, a
+     menos que no Unix ainda esteja travada (`InstanceLocked`); PID
      antigo vivo = `InstanceLocked`; PID antigo morto = recuperado; conteúdo sem PID ou
      link = `InstanceLockUnverifiable`; takeover ocupado = `InstanceLockUnavailable`.
   Se o diretório temporário não aceitar gravação, vale só a trava principal.
 - A vida de um PID antigo é verificada por `/proc/<pid>` no Linux, `kill -0` em outros
-  Unix e `tasklist /FI "PID eq <pid>" /FO CSV /NH` no Windows; consulta que falha conta
-  como vivo.
+  Unix e `tasklist /FI "PID eq <pid>" /FO CSV /NH` no Windows; consulta que falha, sem
+  resposta ou com qualquer linha de processo conta como vivo.
 - Guard: `pid()`, `owner()`, `token()` (16 bytes base64url, redigido em `Debug`),
   `lock_path()`, `takeover_path()`, `is_held()`, `release()`,
   `release_with_token(token)`. A liberação só remove o lock compatível se ele ainda for o
   deste processo, é idempotente e destrava explicitamente a trava principal, para que um
   processo filho em criação não a mantenha presa. `Drop` libera automaticamente. O
   servidor deve chamar `release()` em SIGINT/SIGTERM antes de encerrar.
-- Backup, restauração e listagens não leem a raiz do diretório de dados e ignoram esses
-  arquivos.
+- Backup, restauração e listagens acessam arquivos por nome e não incluem os da trava.
+- Trocar o diretório de dados por outro com o servidor ativo (restauração de cópia) não
+  libera uma segunda instância: no Unix o dono mantém também o lock compatível travado; no
+  Windows o arquivo aberto sem `FILE_SHARE_DELETE` deve impedir a troca (não verificado em
+  Windows real).
 - Limites conhecidos:
   - **Versão antiga com outro `%TEMP%`:** não é detectada, porque ela não conhece a trava
     do diretório de dados.

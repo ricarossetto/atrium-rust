@@ -686,6 +686,18 @@ assert_output_contains "$TMP_DIR/out" "Uso: bash scripts/build-release-bundle.sh
 assert_exit 2 "build-release-bundle.sh opção inválida" \
   bash scripts/build-release-bundle.sh --opcao-inexistente
 
+# A limpeza do ambiente de teste recusa um servidor vivo mesmo com outro TMPDIR.
+WIPE_DIR="$TMP_DIR/ambiente"
+mkdir -p "$WIPE_DIR/data" "$TMP_DIR/outro-tmp"
+touch "$WIPE_DIR/.atrium-test-env"
+echo "$$" >"$WIPE_DIR/data/atrium-instance.pid"
+assert_exit 1 "start-test-env.sh --wipe recusa instância viva" \
+  env TMPDIR="$TMP_DIR/outro-tmp" bash scripts/start-test-env.sh --wipe --dir "$WIPE_DIR"
+assert_output_contains "$TMP_DIR/err" "instância ativa" "start-test-env.sh informa a instância ativa"
+echo 4294967295 >"$WIPE_DIR/data/atrium-instance.pid"
+assert_exit 0 "start-test-env.sh --wipe limpa sem instância viva" \
+  env TMPDIR="$TMP_DIR/outro-tmp" bash scripts/start-test-env.sh --wipe --dir "$WIPE_DIR"
+
 RELEASE_WF=".github/workflows/release-installers.yml"
 if [[ -f "$RELEASE_WF" ]]; then
   pass "workflow release-installers.yml existe"
