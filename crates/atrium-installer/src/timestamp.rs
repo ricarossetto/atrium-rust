@@ -51,7 +51,8 @@ fn parse_iso8601_utc_to_unix(raw: &str) -> Option<(i64, i64)> {
         }
         (year, month, day)
     };
-    if !year_text.bytes().all(|b| b.is_ascii_digit()) {
+    // Seis dígitos cobrem 2100 com milissegundos lidos como segundos (ano ~132 mil).
+    if year_text.len() > 6 || !year_text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     let year: i64 = year_text.parse().ok()?;
@@ -124,6 +125,14 @@ fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::{format_iso8601_utc, sanitize_iso8601_utc};
+
+    #[test]
+    fn ano_absurdo_e_descartado_sem_estourar() {
+        for year in ["9223372036854775807", "99999999999", "10000000"] {
+            let raw = format!("{year}-01-01T00:00:00Z");
+            assert_eq!(sanitize_iso8601_utc(&raw), None, "{raw}");
+        }
+    }
 
     #[test]
     fn epoch_e_bissexto() {

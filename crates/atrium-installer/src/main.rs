@@ -163,7 +163,8 @@ struct RollbackArgs {
 struct UninstallArgs {
     #[arg(long)]
     install_dir: Option<PathBuf>,
-    /// Apaga também o diretório de dados/cofre do usuário (irreversível!).
+    /// Apaga também o cofre, os backups e os outros arquivos do ATRIUM no diretório de
+    /// dados (irreversível!). O que não é do ATRIUM fica.
     #[arg(long)]
     purge_data: bool,
     #[arg(long, short = 'y')]
@@ -524,7 +525,7 @@ fn cmd_uninstall(args: UninstallArgs) -> Result<()> {
     let install_dir = resolve_install_dir(args.install_dir)?;
     if !args.yes && !args.json {
         let warn = if args.purge_data {
-            "ATENÇÃO: --purge-data removerá permanentemente o cofre e os dados locais. Confirmar? [s/N]: "
+            "ATENÇÃO: --purge-data apaga para sempre o cofre, os backups e os outros arquivos do ATRIUM na pasta de dados. Confirmar? [s/N]: "
         } else {
             "Remover instalação do ATRIUM? (seus dados do cofre serão preservados) [s/N]: "
         };
@@ -543,6 +544,11 @@ fn cmd_uninstall(args: UninstallArgs) -> Result<()> {
         if let Some(data_dir) = &report.data_dir {
             if report.data_purged {
                 println!("Diretório de dados removido: {}", data_dir.display());
+            } else if args.purge_data {
+                println!(
+                    "Arquivos do ATRIUM removidos de {}. O que não é do ATRIUM ficou na pasta.",
+                    data_dir.display()
+                );
             } else {
                 println!("Dados do cofre preservados em: {}", data_dir.display());
             }

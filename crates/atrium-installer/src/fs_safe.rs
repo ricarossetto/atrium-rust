@@ -10,6 +10,8 @@ use crate::error::{InstallerError, Result};
 
 /// Verifica que nenhum componente de `path` é travessia `..` (`Component::ParentDir`)
 /// e que nenhum prefixo existente de `path` (inclusive o próprio `path`) é um link simbólico.
+/// No Windows, `is_symlink` da biblioteca padrão também é verdadeiro para junctions
+/// (qualquer reparse tag com o bit *name surrogate*).
 pub fn reject_symlinks_in_path(path: &Path) -> Result<()> {
     for component in path.components() {
         if matches!(component, Component::ParentDir) {
@@ -140,17 +142,14 @@ pub fn write_file_atomic(dest: &Path, bytes: &[u8], unix_mode: Option<u32>) -> R
         }
     }
 
-    #[cfg(windows)]
-    {
-        if dest.exists() {
-            fs::remove_file(dest).map_err(|e| InstallerError::io(dest, e))?;
-        }
-    }
-
+    // Também no Windows o rename substitui o destino. Apagá-lo antes, como a beta.2
+    // fazia, perderia o arquivo em uma queda entre os dois passos.
+    crate::recovery::step();
     if let Err(err) = fs::rename(&tmp_path, dest) {
         let _ = fs::remove_file(&tmp_path);
         return Err(InstallerError::io(dest, err));
     }
+    crate::recovery::step();
     Ok(())
 }
 
@@ -245,5 +244,32 @@ mod tests {
         assert!(validate_safe_rel_path("/etc/passwd").is_err());
         assert!(validate_safe_rel_path("C:foo").is_err());
         assert!(validate_safe_rel_path("bin\\atrium.exe").is_err());
+    }
+
+    /// Junction de verdade, criada sem privilégio de administrador.
+    #[cfg(windows)]
+    #[test]
+    fn junction_e_recusada_e_nunca_seguida_ao_apagar() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("alvo");
+        let link = tmp.path().join("link");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("importante.txt"), "x").unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(reject_symlinks_in_path(&link).is_err());
+        assert!(reject_symlinks_in_path(&link.join("dentro")).is_err());
+        assert!(write_file_atomic(&link.join("novo.txt"), b"x", None).is_err());
+        fs::remove_dir_all(&link).unwrap();
+        assert!(target.join("importante.txt").exists());
     }
 }

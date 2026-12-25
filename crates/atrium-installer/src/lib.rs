@@ -1,16 +1,22 @@
 //! Biblioteca `atrium-installer`: instalador personalizado multiplataforma em Rust
 //! e subsistema de auto-updater fail-closed (Ed25519 + SHA-256 + troca atômica + rollback).
 
+#[cfg(test)]
+extern crate self as atrium_installer;
+
 pub mod archive;
 pub mod error;
 pub mod fs_safe;
+mod guard;
 pub mod install;
 pub mod manifest;
 pub mod os_integration;
 mod ownership;
 pub mod platform;
+mod recovery;
 pub mod timestamp;
 pub mod updater;
+mod vault_files;
 
 pub use archive::{
     extract_bundle_unchecked_hash, extract_bundle_with_limits, extract_verified_bundle,
@@ -20,7 +26,7 @@ pub use archive::{
 };
 pub use error::{InstallerError, Result};
 pub use install::{
-    build_install_plan, install, load_install_state, orphan_legacy_data_dir,
+    build_install_plan, has_installation, install, load_install_state, orphan_legacy_data_dir,
     refresh_installed_scripts, release_dir_for, resolve_default_install_dir, resolve_install_paths,
     resolve_local_bundle_sha256, save_install_state_atomic, uninstall, InstallConfig, InstallPlan,
     InstallReport, InstallSource, InstallState, UninstallReport, CURRENT_VERSION_FILE,

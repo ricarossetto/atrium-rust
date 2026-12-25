@@ -7,11 +7,98 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::archive::sha256_hex;
 use crate::os_integration::{
     managed_marker, path_windows_display, sh_single_quote, xdg_desktop_exec_quote, xml_escape,
     WINDOWS_AUTOSTART_PS1, WINDOWS_REGISTER_PS1, WINDOWS_START_CMD, WINDOWS_UNINSTALL_CMD,
 };
 use crate::platform::{OsFamily, TargetPlatform};
+
+/// Linhas dos modelos antigos cujo valor muda de uma instalação para outra.
+const VARIABLE_LINES: [&str; 26] = [
+    "INSTALL_DIR=",
+    "DATA_DIR=",
+    "Exec=",
+    "Comment=ATRIUM ",
+    "Environment=\"ATRIUM_INSTALL_DIR=",
+    "Environment=\"ATRIUM_DATA_DIR=",
+    "EnvironmentFile=-",
+    "ExecStart=",
+    "<string>",
+    "<array><string>",
+    "ATRIUM ",
+    "set INSTALL_DIR=",
+    "set DATA_DIR=",
+    "set START_MENU=",
+    "set STARTUP=",
+    "echo ATRIUM removido.",
+    "$StartMenuDir = ",
+    "$StartupDir = ",
+    "$Shortcut.TargetPath = ",
+    "$Shortcut.WorkingDirectory = ",
+    "$Shortcut.Description = ",
+    "Set-ItemProperty -Path $RegPath -Name 'DisplayVersion'",
+    "Set-ItemProperty -Path $RegPath -Name 'InstallLocation'",
+    "Set-ItemProperty -Path $RegPath -Name 'UninstallString'",
+    "REM Launcher oficial ATRIUM (",
+    "REM Desinstalador per-user ATRIUM (",
+];
+
+/// Impressões digitais de todos os artefatos gerados pela beta.1 e pela beta.2.
+const LEGACY_TEMPLATES: [&str; 18] = [
+    "1fb78099f324cfa819f8d5c26c382dff",
+    "2acd1a1ea56ef772262d5e8d125b4040",
+    "4135308e042e935f21aedafc9024d0fd",
+    "54cc28aca583f9a7c33aa9913c8b8825",
+    "5eb000fe45a45e69677cd611fcf51e9c",
+    "61f6f9382a87a58cfebcd95c65cd8c16",
+    "76439a367e6fc23c946ed0843baf853e",
+    "8a79a0ca0c48066e21f3fdc4bf9cd59b",
+    "8c0b12264c252e4e019398fce9164351",
+    "95911894de2edd03c805cf6fb10107fd",
+    "aec32b52237291856ffec5b0a9d1ec07",
+    "af2d6100164a89e0b854b4418207fe53",
+    "c0d7cd82030e7b9d407f64549124caf1",
+    "c85e480deb8cf31661bca816c5b5f353",
+    "d42bf45fb5ea6f2ea036038f17e96f1a",
+    "d6a05561f45e7f15bf787d70e0099e3a",
+    "dec163986e2248b2ce4fae71afb04458",
+    "ff2e607ed5840c49a724b4ca4f1ee9c0",
+];
+
+/// Hash do modelo: as linhas variáveis entram só com o prefixo, e a plataforma entre
+/// parênteses é ignorada.
+fn template_fingerprint(content: &str) -> String {
+    let mut shape = String::with_capacity(content.len());
+    for line in content.lines() {
+        let line = match VARIABLE_LINES
+            .iter()
+            .find(|prefix| line.starts_with(**prefix))
+        {
+            Some(prefix) => prefix,
+            None => line,
+        };
+        match TargetPlatform::ALL
+            .iter()
+            .find_map(|platform| line.split_once(&format!("({})", platform.id())))
+        {
+            Some((before, after)) => {
+                shape.push_str(before);
+                shape.push_str(after);
+            }
+            None => shape.push_str(line),
+        }
+        shape.push('\n');
+    }
+    sha256_hex(shape.as_bytes())[..32].to_string()
+}
+
+fn is_relative_legacy_wrapper(content: &str) -> bool {
+    LEGACY_TEMPLATES.contains(&template_fingerprint(content).as_str())
+        && content
+            .lines()
+            .any(|line| line.starts_with("INSTALL_DIR='") && !line.starts_with("INSTALL_DIR='/"))
+}
 
 const MAX_ARTIFACT_TEXT_BYTES: u64 = 1024 * 1024;
 
@@ -60,6 +147,10 @@ impl<'a> Owner<'a> {
             Ok(content) if self.has_marker(&content) || self.is_legacy(path, &content) => {
                 Ownership::Ours
             }
+            Ok(content) if is_relative_legacy_wrapper(&content) => Ownership::Foreign(
+                "criado por uma beta com caminho relativo, pode ser de outra instalação; se for \
+                 desta, apague-o e repita a instalação para recriá-lo",
+            ),
             _ => Ownership::Foreign("arquivo já existe e não pertence a esta instalação"),
         }
     }
@@ -91,7 +182,14 @@ impl<'a> Owner<'a> {
         })
     }
 
+    /// Texto idêntico ao que a beta.1/beta.2 publicou, com os caminhos desta instalação.
+    /// Um arquivo editado depois disso é tratado como alheio.
     fn is_legacy(&self, path: &Path, content: &str) -> bool {
+        LEGACY_TEMPLATES.contains(&template_fingerprint(content).as_str())
+            && self.cites_this_install(path, content)
+    }
+
+    fn cites_this_install(&self, path: &Path, content: &str) -> bool {
         let has_line = |expected: &str| content.lines().any(|line| line == expected);
         let platform = self.platform.id();
         let install_dir = self.install_dir.display().to_string();
@@ -152,10 +250,13 @@ impl<'a> Owner<'a> {
                 }
                 let second = content.lines().nth(1).unwrap_or_default();
                 let first = content.lines().next().unwrap_or_default();
-                let working_dir = format!(
-                    "$Shortcut.WorkingDirectory = '{}'",
-                    path_windows_display(self.install_dir).replace('\'', "''")
-                );
+                let here = path_windows_display(self.install_dir).replace('\'', "''");
+                // Dentro da própria pasta, um caminho relativo só pode ser o dela.
+                let cites_here = content
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("$Shortcut.WorkingDirectory = '"))
+                    .filter_map(|rest| rest.strip_suffix('\''))
+                    .any(|dir| dir == here || !(dir.contains(':') || dir.starts_with('\\')));
                 match path.file_name().and_then(|name| name.to_str()) {
                     Some(WINDOWS_START_CMD) => {
                         second == format!("REM Launcher oficial ATRIUM ({platform})")
@@ -164,11 +265,10 @@ impl<'a> Owner<'a> {
                         .starts_with(&format!("REM Desinstalador per-user ATRIUM ({platform})")),
                     Some(WINDOWS_REGISTER_PS1) => {
                         first.starts_with(&format!("# Registro per-user ATRIUM ({platform})"))
-                            && has_line(&working_dir)
+                            && cites_here
                     }
                     Some(WINDOWS_AUTOSTART_PS1) => {
-                        first == format!("# Autostart per-user ATRIUM ({platform})")
-                            && has_line(&working_dir)
+                        first == format!("# Autostart per-user ATRIUM ({platform})") && cites_here
                     }
                     _ => false,
                 }
@@ -182,5 +282,75 @@ impl<'a> Owner<'a> {
             .iter()
             .find(|path| path.file_name().is_some_and(|name| name == "atrium") && self.owns(path))
             .map(|path| path.display().to_string())
+    }
+}
+
+#[cfg(test)]
+#[path = "../tests/support/beta2_integration.rs"]
+mod beta2;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::os_integration::{GeneratedIntegrationFile, IntegrationSpec};
+    use crate::platform::PlatformPaths;
+    use std::collections::BTreeSet;
+
+    fn published(platform: TargetPlatform, root: &str) -> Vec<GeneratedIntegrationFile> {
+        let root = Path::new(root);
+        beta2::render_os_integration(&IntegrationSpec {
+            platform,
+            version: "0.1.0-beta.2".into(),
+            paths: PlatformPaths {
+                install_dir: root.join("app"),
+                data_dir: root.join("dados"),
+                bin_dir: root.join("bin"),
+                applications_dir: root.join("apps"),
+                service_dir: root.join("svc"),
+            },
+            create_shortcuts: true,
+            install_service: true,
+        })
+        .unwrap()
+    }
+
+    /// A beta.1 só não citava `ATRIUM_INSTALL_DIR`.
+    fn as_beta1(content: &str) -> String {
+        let mut out = String::new();
+        let mut lines = content.split_inclusive('\n');
+        while let Some(line) = lines.next() {
+            if line.contains("<key>ATRIUM_INSTALL_DIR</key>") {
+                lines.next();
+            } else if !line.contains("ATRIUM_INSTALL_DIR=") {
+                out.push_str(line);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn modelos_antigos_sao_reconhecidos_em_qualquer_caminho() {
+        let mut seen = BTreeSet::new();
+        for platform in TargetPlatform::ALL {
+            for root in ["/r", "relativo", "/com espaço/d'água & <x>/100%$(id)!^"] {
+                for file in published(platform, root) {
+                    for content in [as_beta1(&file.content), file.content.clone()] {
+                        seen.insert(template_fingerprint(&content));
+                    }
+                }
+            }
+        }
+        let known: BTreeSet<String> = LEGACY_TEMPLATES.iter().map(|id| id.to_string()).collect();
+        assert_eq!(seen, known);
+    }
+
+    #[test]
+    fn artefato_antigo_editado_nao_e_reconhecido() {
+        for platform in TargetPlatform::ALL {
+            for file in published(platform, "/r") {
+                let edited = format!("{}minha linha\n", file.content);
+                assert!(!LEGACY_TEMPLATES.contains(&template_fingerprint(&edited).as_str()));
+            }
+        }
     }
 }

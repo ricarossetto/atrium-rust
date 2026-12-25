@@ -17,8 +17,8 @@ use crate::fs_safe::{
     ensure_dir_no_symlink, random_hex, reject_symlinks_in_path, utc_now_iso8601, write_file_atomic,
 };
 use crate::install::{
-    load_install_state, plan_script_refresh, release_dir_for, save_install_state_atomic,
-    InstallState,
+    check_anchor, load_install_state, plan_script_refresh, release_dir_for,
+    save_install_state_atomic, InstallState,
 };
 use crate::manifest::{
     extract_url_host_and_port, is_forbidden_ip, validate_release_url,
@@ -27,6 +27,7 @@ use crate::manifest::{
 };
 use crate::os_integration::commit_integration;
 use crate::platform::TargetPlatform;
+use crate::recovery::{self, OperationLock};
 
 /// Intervalo mínimo permitido entre verificações automáticas (15 minutos).
 pub const MIN_CHECK_INTERVAL_MINUTES: u64 = 15;
@@ -204,10 +205,23 @@ pub fn default_binary_health_probe(binary_path: &Path) -> Result<()> {
         }
     }
 
-    let mut child = cmd.spawn().map_err(|e| InstallerError::HealthProbeFailed {
-        version: "binário".to_string(),
-        reason: format!("não foi possível iniciar o binário ({})", e.kind()),
-    })?;
+    // Outro processo em criação neste instante pode ter herdado o arquivo recém-gravado
+    // ainda aberto; ele o solta em seguida.
+    let mut attempts = 0;
+    let mut child = loop {
+        match cmd.spawn() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempts < 50 => {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => {
+                break result.map_err(|e| InstallerError::HealthProbeFailed {
+                    version: "binário".to_string(),
+                    reason: format!("não foi possível iniciar o binário ({})", e.kind()),
+                })?
+            }
+        }
+    };
 
     let deadline = Instant::now() + HEALTH_PROBE_TIMEOUT;
     loop {
@@ -363,6 +377,9 @@ where
     };
 
     let mut state = load_install_state(&config.install_dir)?;
+    check_anchor(&state, &config.install_dir)?;
+    let _lock = OperationLock::acquire(&config.install_dir)?;
+    recovery::recover(&config.install_dir)?;
     if state.active_version != *current_version {
         return Err(InstallerError::InvalidState(format!(
             "versão ativa em disco ('{}') diverge da versão verificada ('{current_version}')",
@@ -376,6 +393,7 @@ where
         .join(format!("staging-{new_version}-{}", random_hex(4)?));
     let extract_dir = staging_dir.join("extracted");
     ensure_dir_no_symlink(&extract_dir, None)?;
+    recovery::step();
 
     // 1. Download seguro com teto MAX_ARTIFACT_BYTES e validação exata de tamanho.
     let zip_bytes = match download_artifact_bytes_with_hosts(
@@ -419,13 +437,18 @@ where
     let release_dir = release_dir_for(&config.install_dir, new_version);
     if release_dir.exists() {
         reject_symlinks_in_path(&release_dir)?;
-        fs::remove_dir_all(&release_dir).map_err(|e| InstallerError::io(&release_dir, e))?;
+        // Sai inteira, por `rename`: ela pode ser a versão anterior, usada no rollback.
+        let discarded = staging_dir.join("substituida");
+        fs::rename(&release_dir, &discarded).map_err(|e| InstallerError::io(&release_dir, e))?;
     }
+    recovery::step();
+    ensure_dir_no_symlink(&config.install_dir.join("releases"), None)?;
     if let Err(err) = fs::rename(&extract_dir, &release_dir) {
         let _ = fs::remove_dir_all(&staging_dir);
         return Err(InstallerError::io(&release_dir, err));
     }
-    let _ = fs::remove_dir_all(&staging_dir);
+    recovery::step();
+    recovery::clean_updates(&config.install_dir);
 
     let new_binary_path = release_dir.join(&artifact.binary_rel_path);
     if let Err(probe_err) = health_probe(&new_binary_path) {
@@ -502,6 +525,8 @@ where
 /// Restaura atomicamente a versão anterior registrada em `install-state.json`.
 pub fn rollback_to_previous(install_dir: &Path, reason: Option<&str>) -> Result<RollbackReport> {
     let mut state = load_install_state(install_dir)?;
+    let _lock = OperationLock::acquire(install_dir)?;
+    recovery::recover(install_dir)?;
     let previous = state.previous_version.clone().ok_or_else(|| {
         InstallerError::InvalidState("não há versão anterior registrada para rollback".to_string())
     })?;
@@ -553,14 +578,12 @@ pub fn prune_old_releases(install_dir: &Path, state: &InstallState) -> Result<Ve
         if state.previous_version.as_deref() == Some(name.as_str()) {
             continue;
         }
-        let meta = fs::symlink_metadata(&path).map_err(|e| InstallerError::io(&path, e))?;
-        if meta.file_type().is_symlink() {
-            fs::remove_file(&path).map_err(|e| InstallerError::io(&path, e))?;
-        } else if meta.is_dir() {
-            fs::remove_dir_all(&path).map_err(|e| InstallerError::io(&path, e))?;
-        } else {
-            fs::remove_file(&path).map_err(|e| InstallerError::io(&path, e))?;
+        // Só pastas de versão; qualquer outra coisa não foi criada aqui.
+        if !recovery::is_release_dir(&path) {
+            continue;
         }
+        recovery::step();
+        fs::remove_dir_all(&path).map_err(|e| InstallerError::io(&path, e))?;
         pruned.push(name);
     }
     pruned.sort();

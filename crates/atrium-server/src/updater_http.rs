@@ -12,10 +12,10 @@ use std::time::Duration;
 pub use atrium_installer::EMBEDDED_RELEASE_PUBLIC_KEYS;
 use atrium_installer::{
     apply_update, check_for_update, clamp_check_interval_minutes, default_binary_health_probe,
-    load_install_state, refresh_installed_scripts, rollback_to_previous, save_install_state_atomic,
-    update_feed_for_channel, validate_release_url, InstallState, InstallerError, TargetPlatform,
-    TrustedPublicKey, UpdateCheckResult, UpdaterConfig, DEFAULT_CHECK_INTERVAL_MINUTES,
-    INSTALL_STATE_FILE, MAX_CHECK_INTERVAL_MINUTES, MIN_CHECK_INTERVAL_MINUTES,
+    has_installation, load_install_state, refresh_installed_scripts, rollback_to_previous,
+    save_install_state_atomic, update_feed_for_channel, validate_release_url, InstallState,
+    InstallerError, TargetPlatform, TrustedPublicKey, UpdateCheckResult, UpdaterConfig,
+    DEFAULT_CHECK_INTERVAL_MINUTES, MAX_CHECK_INTERVAL_MINUTES, MIN_CHECK_INTERVAL_MINUTES,
 };
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -454,7 +454,7 @@ fn managed_install_dir_of(exe: &Path, version: &str) -> Option<PathBuf> {
     let releases = release.parent()?;
     (release.file_name()? == version && releases.file_name()? == "releases")
         .then(|| releases.parent().map(Path::to_path_buf))?
-        .filter(|dir| dir.join(INSTALL_STATE_FILE).is_file())
+        .filter(|dir| has_installation(dir))
 }
 
 fn current_utc_iso() -> String {

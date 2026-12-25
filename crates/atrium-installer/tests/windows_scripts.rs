@@ -219,6 +219,18 @@ fn desinstalador_preserva_atalhos_registro_e_arquivos_de_terceiros() {
     let app = &fixture.paths.install_dir;
     fs::write(app.join("anotacoes.txt"), "do usuario").unwrap();
     fs::write(app.join("atrium-start.cmd"), "@echo off\r\nREM meu\r\n").unwrap();
+    let outside = fixture.paths.data_dir.join("fora");
+    let mine = [
+        app.join("releases/fotos/ferias.jpg"),
+        app.join("updates/rascunho.txt"),
+        outside.join("importante.txt"),
+    ];
+    for path in &mine {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "do usuario").unwrap();
+    }
+    std::os::unix::fs::symlink(&outside, app.join("releases/0.0.9")).unwrap();
+    fs::create_dir_all(app.join("updates/install-staging-0123456789ab")).unwrap();
     let output = fixture.run(&registry("($App + '2')"), "uninstall-atrium.ps1", "");
     assert!(output.status.success(), "{}", text(&output));
     assert_eq!(
@@ -231,7 +243,11 @@ fn desinstalador_preserva_atalhos_registro_e_arquivos_de_terceiros() {
         assert!(link.exists(), "apagou {}", link.display());
     }
     assert!(app.join("anotacoes.txt").exists() && app.join("atrium-start.cmd").exists());
-    assert!(!app.join("releases").exists() && !app.join("install-state.json").exists());
+    for path in mine {
+        assert!(path.exists(), "apagou {}", path.display());
+    }
+    assert!(!app.join("releases/0.1.0").exists() && !app.join("install-state.json").exists());
+    assert!(!app.join("updates/install-staging-0123456789ab").exists());
 }
 
 #[test]
@@ -300,4 +316,30 @@ fn powershell_le_os_scripts_como_utf8() {
         assert!(!bytes[3..].starts_with(b"\xef\xbb\xbf"), "{name}");
     }
     assert!(Path::new(&fixture.start_cmd()).exists());
+}
+
+/// Com `cmd /V:ON` ou a chave `DelayedExpansion`, um `!` do caminho sumiria.
+#[test]
+fn cmd_desliga_a_expansao_atrasada_antes_de_ler_caminhos() {
+    let paths = TargetPlatform::WindowsX64.default_paths_from_home(Path::new("C:\\Ana!"), None);
+    let files = render_os_integration(&IntegrationSpec {
+        platform: TargetPlatform::WindowsX64,
+        version: "0.1.0".to_string(),
+        paths,
+        create_shortcuts: true,
+        install_service: true,
+    })
+    .unwrap();
+    let scripts: Vec<_> = files
+        .iter()
+        .filter(|file| file.path.extension().is_some_and(|ext| ext == "cmd"))
+        .collect();
+    assert_eq!(scripts.len(), 2);
+    for script in scripts {
+        let (before, _) = script
+            .content
+            .split_once("setlocal DisableDelayedExpansion\r\n")
+            .unwrap();
+        assert!(!before.contains("Ana") && !before.contains("set "));
+    }
 }

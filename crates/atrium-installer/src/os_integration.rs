@@ -530,6 +530,13 @@ pub(crate) const WINDOWS_UNINSTALL_CMD: &str = "uninstall-atrium.cmd";
 pub(crate) const WINDOWS_UNINSTALL_PS1: &str = "uninstall-atrium.ps1";
 pub(crate) const WINDOWS_REGISTER_PS1: &str = "register-windows-integration.ps1";
 pub(crate) const WINDOWS_AUTOSTART_PS1: &str = "register-windows-autostart.ps1";
+pub(crate) const WINDOWS_SCRIPTS: [&str; 5] = [
+    WINDOWS_START_CMD,
+    WINDOWS_UNINSTALL_CMD,
+    WINDOWS_UNINSTALL_PS1,
+    WINDOWS_REGISTER_PS1,
+    WINDOWS_AUTOSTART_PS1,
+];
 
 fn render_windows_integration(spec: &IntegrationSpec) -> Vec<GeneratedIntegrationFile> {
     let mut out = Vec::new();
@@ -621,7 +628,7 @@ fn crlf(text: &str) -> String {
 const WINDOWS_START_CMD_TEMPLATE: &str = r#"@echo off
 REM __MARKER__
 REM Launcher oficial ATRIUM Senda (__PLATFORM__)
-setlocal
+setlocal DisableDelayedExpansion
 chcp 65001 >nul
 for %%I in ("%~dp0.") do set "INSTALL_DIR=%%~fI"
 set "DATA_DIR=__DATA_DIR__"
@@ -643,15 +650,18 @@ set "ATRIUM_DATA_DIR=%DATA_DIR%"
 
 // O PowerShell remove tudo menos este .cmd; a última linha encerra o lote com
 // `(goto)` e só então apaga o próprio arquivo e a pasta, se ela ficou vazia.
-// Sem `setlocal`, que devolveria o diretório atual para dentro da pasta apagada.
+// O `cd` vem antes do `setlocal`: ao fim do lote ele devolve o diretório daquele
+// momento, que não pode ser a pasta apagada. Sem expansão atrasada, `!` no caminho é
+// preservado mesmo com `cmd /V:ON`.
 const WINDOWS_UNINSTALL_CMD_TEMPLATE: &str = r#"@echo off
 REM __MARKER__
 REM Desinstalador per-user ATRIUM Senda (__PLATFORM__) - preserva os dados
+cd /d "%SystemRoot%"
+setlocal DisableDelayedExpansion
 if not exist "%~dp0uninstall-atrium.ps1" (
   echo ATRIUM: uninstall-atrium.ps1 nao encontrado em "%~dp0"
   exit /b 1
 )
-cd /d "%SystemRoot%"
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "%~dp0uninstall-atrium.ps1" -FromCmd
 if errorlevel 1 exit /b 1
 (goto) 2>nul & del /f /q "%~f0" & rmdir "%~dp0." 2>nul
@@ -718,10 +728,15 @@ param([switch]$IntegrationOnly, [switch]$FromCmd)
 __COMMON__
 $DataDir = '__DATA_DIR__'
 $Releases = Join-Path $InstallDir 'releases'
+$Updates = Join-Path $InstallDir 'updates'
 $Removing = Join-Path $InstallDir ('releases.removing-' + [Guid]::NewGuid().ToString('N'))
 
 # Com o ATRIUM aberto o Windows recusa renomear a pasta: para antes de mudar algo.
-if (-not $IntegrationOnly -and (Test-Path -LiteralPath $Releases)) {
+# Pasta que e link ou junction pertence a outro lugar: fica como esta.
+function Test-RealDir([string]$Path) {
+  return [IO.Directory]::Exists($Path) -and -not ([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint)
+}
+if (-not $IntegrationOnly -and (Test-RealDir $Releases)) {
   try { [IO.Directory]::Move($Releases, $Removing) } catch {
     [Console]::Error.WriteLine('Feche o ATRIUM e tente de novo. Nada foi removido.')
     exit 1
@@ -741,9 +756,24 @@ Remove-OwnRegistry $RegPath
 Remove-OwnRegistry $LegacyRegPath
 if ($IntegrationOnly) { exit 0 }
 
-Get-ChildItem -LiteralPath $InstallDir -Directory -Force |
-  Where-Object { $_.Name -like 'releases.removing-*' -or $_.Name -eq 'updates' } |
-  ForEach-Object { [IO.Directory]::Delete($_.FullName, $true) }
+# So versoes e sobras do instalador; o que mais houver e preservado.
+foreach ($Dir in @(Get-ChildItem -LiteralPath $InstallDir -Directory -Force | Where-Object { $_.Name -like 'releases.removing-*' })) {
+  if (-not (Test-RealDir $Dir.FullName)) { continue }
+  Get-ChildItem -LiteralPath $Dir.FullName -Directory -Force |
+    Where-Object { $_.Name -match '^\d+\.\d+\.\d+([-+][0-9A-Za-z.+-]+)?$' -and (Test-RealDir $_.FullName) } |
+    ForEach-Object { [IO.Directory]::Delete($_.FullName, $true) }
+  if (@(Get-ChildItem -LiteralPath $Dir.FullName -Force).Count -eq 0) {
+    [IO.Directory]::Delete($Dir.FullName)
+  } elseif (-not (Test-Path -LiteralPath $Releases)) {
+    [IO.Directory]::Move($Dir.FullName, $Releases)
+  }
+}
+if (Test-RealDir $Updates) {
+  Get-ChildItem -LiteralPath $Updates -Directory -Force |
+    Where-Object { $_.Name -match '^(staging|install-staging|replaced)-' -and (Test-RealDir $_.FullName) } |
+    ForEach-Object { [IO.Directory]::Delete($_.FullName, $true) }
+  if (@(Get-ChildItem -LiteralPath $Updates -Force).Count -eq 0) { [IO.Directory]::Delete($Updates) }
+}
 $Scripts = @('atrium-start.cmd', 'register-windows-integration.ps1', 'register-windows-autostart.ps1', 'uninstall-atrium.ps1')
 if (-not $FromCmd) { $Scripts += 'uninstall-atrium.cmd' }
 foreach ($Name in $Scripts) {
@@ -802,6 +832,9 @@ pub(crate) fn sh_single_quote(input: &str) -> String {
     format!("'{}'", input.replace('\'', "'\\''"))
 }
 
+/// `Exec=` é lido em duas etapas: primeiro o escape geral de string (`\\` vira `\`), depois
+/// as aspas do próprio `Exec`. Por isso `$` é gravado como `\\$` e uma barra invertida como
+/// quatro (Desktop Entry Specification, "The Exec key").
 pub(crate) fn xdg_desktop_exec_quote(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 8);
     out.push('"');
@@ -820,8 +853,8 @@ pub(crate) fn xdg_desktop_exec_quote(input: &str) -> String {
 }
 
 /// Aspas do systemd. `$` fica literal de propósito: em `Environment=` ele não é
-/// especial e, no caminho do executável, `$$` viraria um arquivo inexistente
-/// (conferido com `systemd-analyze verify`).
+/// especial e, no caminho do executável, `$$` viraria um arquivo inexistente. Só nos
+/// argumentos depois do executável o systemd expande `$`, e não há caminho neles.
 fn systemd_quote(input: &str) -> String {
     let escaped = input
         .replace('\\', "\\\\")

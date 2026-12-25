@@ -520,9 +520,13 @@ fn end_to_end_install_reinstall_autoupdate_rollback_and_uninstall() {
     let _ = install(&cfg).unwrap();
     let uninst_purge = uninstall(&paths.install_dir, true).unwrap();
     assert!(uninst_purge.removed_install_dir);
-    assert!(uninst_purge.data_purged);
     assert!(!paths.install_dir.exists());
-    assert!(!paths.data_dir.exists());
+    // Só sobra o arquivo que o ATRIUM não reconhece.
+    let kept: Vec<_> = fs::read_dir(&paths.data_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(kept, [vault_sentinel]);
 }
 
 #[test]

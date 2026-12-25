@@ -280,12 +280,26 @@ impl FromStr for TargetPlatform {
 }
 
 /// Texto normalizado de um caminho, para comparar e identificar instalações. No
-/// Windows ignora caixa, tipo de barra, barra final e o prefixo `\\\\?\\`.
+/// Windows ignora caixa, tipo de barra, barras sobrando, `.` e o prefixo `\\\\?\\`.
 pub fn normalized_path_text(platform: TargetPlatform, path: &Path) -> String {
     if platform.os_family() == OsFamily::Windows {
         let text = path.display().to_string().replace('/', "\\");
-        let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
-        return text.trim_end_matches('\\').to_lowercase();
+        let (root, rest) = if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            (r"\\", rest)
+        } else if let Some(rest) = text.strip_prefix(r"\\?\") {
+            ("", rest)
+        } else if let Some(rest) = text.strip_prefix(r"\\") {
+            (r"\\", rest)
+        } else if let Some(rest) = text.strip_prefix('\\') {
+            ("\\", rest)
+        } else {
+            ("", text.as_str())
+        };
+        let parts: Vec<&str> = rest
+            .split('\\')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .collect();
+        return format!("{root}{}", parts.join("\\")).to_lowercase();
     }
     // `components()` descarta barras repetidas, `.` e a barra final.
     path.components()
@@ -372,5 +386,21 @@ mod tests {
             assert!(paths.install_dir.starts_with(home) || paths.install_dir.starts_with(local));
             assert!(paths.data_dir.starts_with(home) || paths.data_dir.starts_with(local));
         }
+    }
+
+    #[test]
+    fn caminho_do_windows_ignora_barras_repetidas_e_ponto() {
+        let same = |left: &str, right: &str| {
+            same_path(
+                TargetPlatform::WindowsX64,
+                Path::new(left),
+                Path::new(right),
+            )
+        };
+        assert!(same(r"C:\Apps\\ATRIUM\.\", r"c:/apps/atrium"));
+        assert!(same(r"\\?\C:\Apps", r"C:\Apps"));
+        assert!(same(r"\\?\UNC\srv\pasta", r"\\srv\pasta"));
+        assert!(!same(r"\\srv\pasta", r"srv\pasta"));
+        assert!(!same(r"\Apps", r"Apps"));
     }
 }

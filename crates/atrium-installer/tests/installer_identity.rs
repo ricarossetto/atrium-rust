@@ -224,6 +224,7 @@ fn integracao_unix_usa_nomes_proprios_e_marcador_de_dono() {
     }
 }
 
+#[cfg(unix)] // no Windows não há wrapper em bin_dir
 #[test]
 fn instalacao_recusa_sobrescrever_wrapper_externo_sem_tocar_nele() {
     let tmp = TempDir::new().unwrap();
@@ -231,7 +232,7 @@ fn instalacao_recusa_sobrescrever_wrapper_externo_sem_tocar_nele() {
     let (zip, packed) = pack(tmp.path(), "0.1.0-beta.2");
     let bin_dir = tmp.path().join("bin-compartilhado");
     fs::create_dir_all(&bin_dir).unwrap();
-    let wrapper = bin_dir.join(platform.binary_name().replace("atrium.exe", "atrium"));
+    let wrapper = bin_dir.join("atrium");
     let foreign = "#!/bin/sh\necho outro-app\n";
     fs::write(&wrapper, foreign).unwrap();
     #[cfg(unix)]
@@ -273,6 +274,7 @@ fn instalacao_recusa_sobrescrever_wrapper_externo_sem_tocar_nele() {
     );
 }
 
+#[cfg(unix)] // no Windows não há wrapper em bin_dir
 #[test]
 fn desinstalacao_preserva_arquivo_externo_colocado_no_lugar_do_wrapper() {
     let tmp = TempDir::new().unwrap();
