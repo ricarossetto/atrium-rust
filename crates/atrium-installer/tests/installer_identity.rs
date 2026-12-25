@@ -5,9 +5,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use atrium_installer::{
-    install, pack_release_bundle_with_version, render_os_integration, uninstall, InstallConfig,
-    InstallSource, InstallerError, IntegrationSpec, PlatformPaths, TargetPlatform,
+    install, pack_release_bundle_with_version, render_os_integration, InstallConfig, InstallSource,
+    IntegrationSpec, PlatformPaths, TargetPlatform,
 };
+#[cfg(unix)]
+use atrium_installer::{uninstall, InstallerError};
 use tempfile::TempDir;
 
 fn sample_ui(root: &Path) -> PathBuf {

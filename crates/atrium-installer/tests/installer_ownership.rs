@@ -5,6 +5,7 @@
 mod fixtures;
 
 use std::fs;
+#[cfg(unix)]
 use std::process::Command;
 
 use atrium_installer::{
