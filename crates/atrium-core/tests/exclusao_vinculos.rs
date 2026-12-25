@@ -649,3 +649,167 @@ fn trocar_lista_do_contato_por_texto_e_recusado_com_e_sem_item_oculto() {
     });
     assert_eq!(errors[0], errors[1]);
 }
+
+/// Exclui `p-pai` (particular de u-a) enviando `sent` como a lista de `p-1`, que
+/// antes era `old`. Devolve a lista gravada e os títulos que outra pessoa vê.
+fn save_list(list: &str, old: &Value, sent: &Value) -> (Vec<Value>, Vec<String>) {
+    let (a, b) = (person("u-a"), person("u-b"));
+    let state = json!({ "schemaVersion": 12, "processes": [
+        private_of("u-a", json!({ "id": "p-pai", "client": "Particular" })),
+        { "id": "p-1", "client": "Comum", list: old }
+    ] });
+    let mut incoming = view(&state, &a);
+    remove(&mut incoming, "processes", "p-pai");
+    incoming["processes"][0][list] = sent.clone();
+    let after = save(&state, &incoming, &a);
+    let titles = |state: &Value| -> Vec<String> {
+        let items = state["processes"][0][list].as_array().expect("lista");
+        items
+            .iter()
+            .map(|item| item["title"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let mine = titles(&view(&after, &a));
+    assert_eq!(mine.len(), sent.as_array().unwrap().len(), "nada se perde");
+    let stored = after["processes"][0][list].as_array().unwrap().clone();
+    (stored, titles(&view(&after, &b)))
+}
+
+#[test]
+fn item_sem_id_sem_origem_certa_fica_particular_de_quem_grava() {
+    let linked = |title: &str| json!({ "title": title, "processId": "p-pai" });
+    let free = |title: &str| json!({ "title": title });
+    // Nome, lista antiga, lista enviada, o que outra pessoa vê depois.
+    let cases = [
+        (
+            "editar e desvincular",
+            json!([linked("L")]),
+            json!([free("L2")]),
+            vec![],
+        ),
+        (
+            "só editar",
+            json!([linked("L")]),
+            json!([linked("L2")]),
+            vec![],
+        ),
+        (
+            "só desvincular",
+            json!([linked("L")]),
+            json!([free("L")]),
+            vec![],
+        ),
+        (
+            "reordenar",
+            json!([free("C"), linked("L"), free("D")]),
+            json!([free("D"), linked("L"), free("C")]),
+            vec!["D", "C"],
+        ),
+        (
+            "reordenar e desvincular",
+            json!([free("C"), linked("L")]),
+            json!([free("L"), free("C")]),
+            vec!["C"],
+        ),
+        (
+            "um comum intacto e um afetado editado",
+            json!([free("C"), linked("L")]),
+            json!([free("C"), free("L2")]),
+            vec!["C"],
+        ),
+        (
+            "comum editado e afetado intacto",
+            json!([free("C"), linked("L")]),
+            json!([free("C2"), free("L")]),
+            vec!["C2"],
+        ),
+        (
+            "comum editado e afetado ainda ligado",
+            json!([free("C"), linked("L")]),
+            json!([free("C2"), linked("L")]),
+            vec!["C2"],
+        ),
+        (
+            "novo com o afetado intacto",
+            json!([linked("L")]),
+            json!([free("L"), free("Novo")]),
+            vec!["Novo"],
+        ),
+        (
+            "novo com o afetado editado: ambíguo, os dois ficam particulares",
+            json!([linked("L")]),
+            json!([free("L2"), free("Novo")]),
+            vec![],
+        ),
+        (
+            "textos iguais: só um continua comum",
+            json!([free("X"), linked("X")]),
+            json!([free("X"), free("X")]),
+            vec!["X"],
+        ),
+        (
+            "afetado editado para o texto do comum",
+            json!([free("C"), linked("L")]),
+            json!([free("C"), free("C")]),
+            vec!["C"],
+        ),
+        (
+            "afetado ganha id ao ser editado",
+            json!([free("C"), linked("L")]),
+            json!([free("C"), { "id": "n", "title": "L2" }]),
+            vec!["C"],
+        ),
+        (
+            "lista que a exclusão não afeta",
+            json!([free("C")]),
+            json!([free("C2"), free("Novo")]),
+            vec!["C2", "Novo"],
+        ),
+        (
+            "id próprio identifica a origem",
+            json!([{ "id": "c", "title": "C" }, linked("L")]),
+            json!([{ "id": "c", "title": "C2" }, free("L2")]),
+            vec!["C2"],
+        ),
+        (
+            "id repetido, afetado editado",
+            json!([{ "id": "d", "title": "C" }, { "id": "d", "title": "L", "processId": "p-pai" }]),
+            json!([{ "id": "d", "title": "C" }, { "id": "d", "title": "L2" }]),
+            vec!["C"],
+        ),
+        (
+            "afetado com id perde o id",
+            json!([{ "id": "d", "title": "L", "processId": "p-pai" }]),
+            json!([free("L2")]),
+            vec![],
+        ),
+    ];
+    for list in ["tasks", "notes", "documents"] {
+        for (name, old, sent, others) in &cases {
+            let (stored, seen) = save_list(list, old, sent);
+            assert_eq!(&seen, others, "{list}, {name}: {stored:?}");
+            for item in &stored {
+                let private = item["scope"] == "private";
+                assert_eq!(item["privateOwnerUserId"] == "u-a", private, "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn item_sem_id_da_colecao_segue_a_mesma_regra() {
+    let (a, b) = (person("u-a"), person("u-b"));
+    let state = json!({ "schemaVersion": 12,
+        "processes": [private_of("u-a", json!({ "id": "p-pai", "client": "Particular" }))],
+        "tasks": [{ "title": "Comum" }, { "title": "Ligada", "processId": "p-pai" }] });
+    let mut incoming = view(&state, &a);
+    remove(&mut incoming, "processes", "p-pai");
+    incoming["tasks"] = json!([{ "title": "Editada" }, { "title": "Comum" }]);
+    let after = save(&state, &incoming, &a);
+    let others = view(&after, &b).to_string();
+    assert!(
+        others.contains("Comum") && !others.contains("Editada"),
+        "{others}"
+    );
+    assert!(view(&after, &a).to_string().contains("Editada"));
+}

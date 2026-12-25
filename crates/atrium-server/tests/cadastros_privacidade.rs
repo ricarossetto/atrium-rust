@@ -854,3 +854,42 @@ async fn item_particular_dentro_do_contato_so_chega_ao_dono() {
         assert_eq!(hidden, 1, "{list} do dono");
     }
 }
+
+/// Tudo por `POST /api/state`: item sem id, editado e desvinculado enquanto o
+/// processo particular é excluído, não aparece para o escritório.
+#[tokio::test]
+async fn item_sem_id_editado_na_exclusao_do_pai_nao_chega_a_outra_pessoa() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (router, admin, other) = two_people(&temp).await;
+    let (_, revision) = read_state(&router, &other).await;
+    let private = json!({ "id": "p-meu", "client": "Particular", "scope": "private" });
+    let state = json!({ "schemaVersion": 12, "processes": [private] });
+    write_state(&router, &other, state, revision.as_deref()).await;
+    let (mut state, revision) = read_state(&router, &other).await;
+    state["processes"].as_array_mut().unwrap().push(json!({
+        "id": "p-comum", "client": "Comum",
+        "tasks": [{ "title": "Aberta" }, { "title": "Reservada", "processId": "p-meu" }]
+    }));
+    write_state(&router, &other, state, revision.as_deref()).await;
+    let (seen, _) = read_state(&router, &admin).await;
+    assert!(seen.to_string().contains("Aberta"));
+    assert!(!seen.to_string().contains("Reservada"));
+
+    let (mut state, revision) = read_state(&router, &other).await;
+    let processes = state["processes"].as_array_mut().unwrap();
+    processes.retain(|process| process["id"] == "p-comum");
+    let task = processes[0]["tasks"].as_array_mut().unwrap().iter_mut();
+    let task = task.into_iter().find(|task| task["title"] == "Reservada");
+    let task = task.unwrap().as_object_mut().unwrap();
+    task.insert("title".into(), json!("Alterada"));
+    task.remove("processId");
+    write_state(&router, &other, state, revision.as_deref()).await;
+
+    let (seen, _) = read_state(&router, &admin).await;
+    assert!(seen.to_string().contains("Aberta"), "{seen}");
+    assert!(!seen.to_string().contains("Alterada"), "{seen}");
+    let found = get(&router, "/api/search?q=alterada", Some(&admin.cookie)).await;
+    assert!(!found.text().contains("p-comum"), "{}", found.text());
+    let (mine, _) = read_state(&router, &other).await;
+    assert!(mine.to_string().contains("Alterada"), "{mine}");
+}

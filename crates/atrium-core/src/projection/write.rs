@@ -1947,18 +1947,98 @@ fn linkables(state: &Map<String, Value>) -> Vec<Linkable<'_>> {
     out
 }
 
-/// Item sem id volta da gravação como novo, com `scope: office` escrito.
-fn same_content(a: &Value, b: &Value) -> bool {
-    let (Some(a), Some(b)) = (a.as_object(), b.as_object()) else {
-        return a == b;
-    };
-    let fields = |map| {
-        let map: &Map<String, Value> = map;
-        map.iter()
-            .filter(|(key, value)| key.as_str() != "scope" || *value != "office")
-            .collect::<BTreeMap<_, _>>()
-    };
-    fields(a) == fields(b)
+/// Conteúdo comparável. Item sem id volta da gravação como novo: sem segredo e
+/// com `scope: office` escrito no lugar dos campos de escopo vazios.
+fn content_key(item: &Value) -> String {
+    let (mut item, _) = strip_credential_secrets(item, false);
+    if let Some(map) = item.as_object_mut() {
+        for key in ["scope", "privateOwnerUserId", "ownerUserId"] {
+            let common = map.get(key).is_some_and(|value| {
+                value.is_null() || value == "" || (key == "scope" && value == "office")
+            });
+            if common {
+                map.remove(key);
+            }
+        }
+    }
+    stable_json_string(&item)
+}
+
+/// Para cada registro de `sent`, se ele vem de um que dependia do pai excluído.
+///
+/// O id único na lista decide. Com id repetido ou ausente decide o conteúdo, e
+/// cada registro antigo responde por um só. Se um afetado não reaparece, o item
+/// sem correspondência pode ser ele: conta como afetado, para nada aparecer.
+fn came_from_affected(
+    old: &[Linkable<'_>],
+    old_settled: &[Linkable<'_>],
+    depended: &[bool],
+    sent: &[Linkable<'_>],
+    now: &[Linkable<'_>],
+) -> Vec<bool> {
+    type List<'a> = (&'a str, &'a Option<String>, &'a str);
+    fn by_list<'a>(items: &'a [Linkable<'_>]) -> BTreeMap<List<'a>, Vec<usize>> {
+        let mut out: BTreeMap<List<'a>, Vec<usize>> = BTreeMap::new();
+        for (index, entry) in items.iter().enumerate() {
+            let (name, parent, nested, _) = &entry.place;
+            out.entry((*name, parent, *nested)).or_default().push(index);
+        }
+        out
+    }
+
+    let mut out = vec![false; sent.len()];
+    let sent_lists = by_list(sent);
+    for (list, olds) in by_list(old) {
+        if !olds.iter().any(|index| depended[*index]) {
+            continue;
+        }
+        let mut by_id: BTreeMap<&String, Vec<usize>> = BTreeMap::new();
+        for index in &olds {
+            if let Some(id) = &old[*index].place.3 {
+                by_id.entry(id).or_default().push(*index);
+            }
+        }
+        let mut free: BTreeSet<usize> = olds.iter().copied().collect();
+        let mut pending = Vec::new();
+        for index in sent_lists.get(&list).into_iter().flatten() {
+            let same = sent[*index].place.3.as_ref().and_then(|id| by_id.get(id));
+            if let Some([origin]) = same.map(Vec::as_slice) {
+                out[*index] = depended[*origin];
+                free.remove(origin);
+            } else {
+                pending.push(*index);
+            }
+        }
+        for (before, after) in [(old, sent), (old_settled, now)] {
+            let mut by_content: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+            for index in &free {
+                let key = content_key(before[*index].item);
+                by_content.entry(key).or_default().push(*index);
+            }
+            pending.retain(|index| {
+                let same = by_content.get_mut(&content_key(after[*index].item));
+                let Some(origin) = same.and_then(Vec::pop) else {
+                    return true;
+                };
+                out[*index] = depended[origin];
+                free.remove(&origin);
+                false
+            });
+        }
+        // Afetado que sumiu: com id próprio, só pode ser um item que perdeu o id.
+        let own_id = |index: &usize| {
+            let id = old[*index].place.3.as_ref();
+            id.is_some_and(|id| by_id[id].len() == 1)
+        };
+        let gone = free.iter().filter(|index| depended[**index]);
+        let (gone_with_id, gone_unsure): (Vec<&usize>, Vec<&usize>) =
+            gone.partition(|index| own_id(index));
+        for index in pending {
+            let no_id = sent[index].place.3.is_none();
+            out[index] = !gone_unsure.is_empty() || (no_id && !gone_with_id.is_empty());
+        }
+    }
+    out
 }
 
 struct Linkable<'a> {
@@ -2053,7 +2133,6 @@ fn settle_removed_parents(
     let alone = AccessContext::build(&without_parents, &colleague);
     let old = linkables(persisted);
     let old_settled = linkables(&settled);
-    let mut previous: BTreeMap<_, Vec<usize>> = BTreeMap::new();
     let mut depended = Vec::with_capacity(old.len());
     for (index, entry) in old.iter().enumerate() {
         let (name, _, nested, _) = &entry.place;
@@ -2063,45 +2142,23 @@ fn settle_removed_parents(
                     || eval_linkable(&alone, name, nested, old_settled[index].item)
                         == HideReason::Visible),
         );
-        previous.entry(&entry.place).or_default().push(index);
     }
 
     let raw = merged.clone();
     let still_linked = unlink_targets(merged, &targets);
     let snapshot = merged.clone();
     let after = AccessContext::build(&snapshot, &colleague);
-    let restrict: Vec<bool> = linkables(&raw)
-        .iter()
-        .zip(linkables(&snapshot))
-        .zip(still_linked)
-        .map(|((sent, now), still_linked)| {
-            let (name, _, nested, id) = &sent.place;
-            if eval_linkable(&after, name, nested, now.item) != HideReason::Visible {
-                return false;
-            }
-            if still_linked
-                && eval_linkable(&before, name, nested, sent.item) != HideReason::Visible
-            {
-                return true;
-            }
-            let same = previous.get(&sent.place).map_or(&[][..], Vec::as_slice);
-            if !same.iter().any(|index| depended[*index]) {
-                return false;
-            }
-            if let ([index], Some(_)) = (same, id) {
-                return depended[*index];
-            }
-            // Id repetido ou ausente: vale o conteúdo; na dúvida, o escopo não muda.
-            let equal = |old: &[Linkable<'_>], item: &Value| -> Vec<usize> {
-                let same = same.iter().copied();
-                same.filter(|index| same_content(old[*index].item, item))
-                    .collect()
+    let sent = linkables(&raw);
+    let now = linkables(&snapshot);
+    let affected = came_from_affected(&old, &old_settled, &depended, &sent, &now);
+    let restrict: Vec<bool> = (0..sent.len())
+        .map(|index| {
+            let (name, _, nested, _) = &sent[index].place;
+            let hidden = |ctx: &AccessContext<'_>, item: &Value| {
+                eval_linkable(ctx, name, nested, item) != HideReason::Visible
             };
-            let mut matches = equal(&old, sent.item);
-            if matches.is_empty() {
-                matches = equal(&old_settled, now.item);
-            }
-            !matches.is_empty() && matches.iter().all(|index| depended[*index])
+            !hidden(&after, now[index].item)
+                && (affected[index] || (still_linked[index] && hidden(&before, sent[index].item)))
         })
         .collect();
     let mut restrict = restrict.into_iter();

@@ -2064,6 +2064,7 @@ async function main() {
         state.contacts.push({
           id: "c-recusa-e2e",
           name: "Contato Recusa E2E",
+          notes: [{ id: "n-1", text: "Anotação um" }, { id: "n-2", text: "Anotação dois" }],
           expenses: [
             {
               id: "exp-recusa-e2e",
@@ -2147,6 +2148,8 @@ async function main() {
       // Excluir o pai apagaria um item que a pessoa não vê: recusa simples, sem detalhe.
       await page.click("#nav-contatos");
       await page.locator("#app a, #app button", { hasText: "Contato Recusa E2E" }).first().click();
+      const facts = await page.locator(".detail-panel .facts").innerText();
+      assert(facts.includes("Anotação um\nAnotação dois") && !facts.includes("n-1"), `anotações: ${facts}`);
       await page.click("#cadastro-delete");
       await page.waitForSelector("#cadastro-delete-confirm", { timeout: 10000 });
       expectedHttpConsole.push({ path: "/api/state", status: 403 });

@@ -1,9 +1,12 @@
 //! Quarta rodada: contatos homônimos.
 
+use atrium_ui::api::parse_state;
 use atrium_ui::cadastros::{
     contact_link_count, delete_contact, upsert_contact, ContactDraft, Draft,
 };
-use serde_json::json;
+use atrium_ui::render::render_app;
+use atrium_ui::state::{App, Screen};
+use serde_json::{json, Value};
 
 #[test]
 fn n2_homonimo_sem_vinculo_e_excluido_e_o_outro_processo_fica_intacto() {
@@ -44,4 +47,32 @@ fn contato_com_lista_de_anotacoes_guarda_a_do_formulario_sem_apagar_as_outras() 
         let reopened = ContactDraft::from_state(&state, "c-1").expect("contato");
         assert_eq!(reopened.get("contact-notes"), text);
     }
+}
+
+fn contact_detail(notes: Value) -> String {
+    let body = json!({ "revision": "1", "state": { "schemaVersion": 12, "contacts": [
+        { "id": "c-1", "name": "Joana Teste", "notes": notes, "relatedProcessNumbers": ["0001234"] }
+    ] } });
+    let mut app = App::default();
+    app.api_loaded_state(parse_state(&body.to_string()).expect("estado"));
+    app.selected_contact = Some("c-1".into());
+    app.navigate(Screen::Contatos);
+    render_app(&app)
+}
+
+#[test]
+fn detalhe_do_contato_mostra_o_texto_das_anotacoes_em_lista() {
+    let html = contact_detail(json!([
+        { "id": "n-1", "text": "Primeira" }, { "text": "<b>Segunda</b>" }, "Terceira"
+    ]));
+    assert!(
+        html.contains("<dt>Anotações</dt><dd>Primeira\n&lt;b&gt;Segunda&lt;/b&gt;\nTerceira</dd>"),
+        "{html}"
+    );
+    assert!(!html.contains("n-1"));
+    for empty in [json!([]), json!([{ "id": "n-1" }])] {
+        assert!(!contact_detail(empty).contains("<dt>Anotações</dt>"));
+    }
+    let text = contact_detail(json!("Texto simples"));
+    assert!(text.contains("<dt>Anotações</dt><dd>Texto simples</dd>"));
 }

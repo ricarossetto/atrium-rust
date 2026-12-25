@@ -1899,6 +1899,15 @@ impl StateRecord for ProcessDto {
     ];
 }
 
+fn notes_text(items: &[Value]) -> String {
+    items
+        .iter()
+        .map(movement_text)
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn movement_text(value: &Value) -> String {
     match value {
         Value::String(text) => text.trim().to_string(),
@@ -1961,13 +1970,7 @@ impl ProcessDto {
             action_type: self.action_type.trim().to_string(),
             last_movement,
             movements,
-            notes: self
-                .notes
-                .iter()
-                .map(movement_text)
-                .filter(|text| !text.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n"),
+            notes: notes_text(&self.notes),
         }
     }
 }
@@ -2292,8 +2295,9 @@ pub struct ContactDto {
     pub contact_type: String,
     #[serde(default, deserialize_with = "de_lenient_vec")]
     pub related_process_numbers: Vec<String>,
-    #[serde(default, deserialize_with = "de_string")]
-    pub note: String,
+    /// Texto ou, em dado antigo, lista de anotações.
+    #[serde(default)]
+    pub note: Value,
     #[serde(default, deserialize_with = "de_bool")]
     pub secrecy: bool,
     #[serde(default, deserialize_with = "de_bool")]
@@ -2328,7 +2332,10 @@ impl ContactDto {
             role: ContactRole::from_senda(&self.contact_type),
             email: self.email.trim().to_string(),
             phone: self.phone.trim().to_string(),
-            note: first_non_empty([self.note.as_str(), related.as_str()]),
+            note: match &self.note {
+                Value::Array(items) => notes_text(items),
+                note => first_non_empty([value_text(note).as_str(), related.as_str()]),
+            },
             secrecy: self.secrecy || self.restricted || self.secrecy_flags.is_secret(),
         }
     }
