@@ -1181,3 +1181,146 @@ async fn dado_antigo_sem_id_segue_editavel_e_o_particular_nao_vira_comum() {
     assert_eq!(state["tasks"], first.0["tasks"]);
     write_state(&router, &owner, state, revision.as_deref()).await;
 }
+
+/// A marca que a beta.2 calculava, sem `|ids|`, e a de agora, para conferir a conta.
+async fn beta2_etag(router: &axum::Router, who: &Session, revision: &str) -> (String, String) {
+    let status = get(router, "/api/auth/status", Some(&who.cookie)).await;
+    let user = status.json()["user"].clone();
+    let text = |name: &str| user[name].as_str().unwrap_or_default().to_string();
+    let list = |name: &str| -> Vec<String> {
+        serde_json::from_value(user[name].clone()).unwrap_or_default()
+    };
+    let is_principal = user["isPrincipal"] == true;
+    let account = atrium_server::AuthUser {
+        id: text("id"),
+        username: text("username"),
+        display_name: text("displayName"),
+        email: text("email"),
+        role: text("role"),
+        oab: None,
+        oab_uf: None,
+        judicial_monitoring_enabled: false,
+        workspace_id: text("workspaceId"),
+        office_role_id: text("officeRoleId"),
+        permissions: list("permissions"),
+        is_principal,
+        team_ids: list("teamIds"),
+        mfa_enabled: false,
+    };
+    let session = atrium_server::SessionInfo {
+        workspace_id: account.workspace_id.clone(),
+        access_mode: "shadow".into(),
+        office_role_id: account.office_role_id.clone(),
+        permissions: account.permissions.clone(),
+        is_principal,
+        team_ids: account.team_ids.clone(),
+        user: account,
+        csrf_token: String::new(),
+        expires_at_unix: 0,
+    };
+    let security = atrium_security::principal_tag(
+        &session.workspace_id,
+        &session.user.username,
+        &session.access_mode,
+        &session.office_role_id,
+        is_principal,
+        &session.team_ids,
+        &session.permissions,
+    );
+    let principal = atrium_server::app::principal_context_from_session(&session, 0).principal_tag();
+    (
+        atrium_security::state_etag(revision, &format!("{security}|{principal}")),
+        atrium_security::state_etag(revision, &format!("{security}|ids|{principal}")),
+    )
+}
+
+/// Página aberta antes de todo item ter id: lê tudo de novo e não grava por cima.
+#[tokio::test]
+async fn etag_da_beta2_faz_ler_de_novo_antes_de_gravar() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (router, admin, other) = two_people(&temp).await;
+    seed_old_state(
+        &temp,
+        &json!({ "schemaVersion": 12, "dataVersion": 12, "tasks": [{ "title": "Sem id" }] }),
+    );
+    let read = |who: &Session, etag: String| {
+        let (router, cookie) = (router.clone(), who.cookie.clone());
+        async move {
+            let headers = [
+                ("cookie", cookie.as_str()),
+                ("if-none-match", etag.as_str()),
+            ];
+            support::get_with_headers(&router, "/api/state", &headers).await
+        }
+    };
+    let first = read(&admin, String::new()).await;
+    assert_eq!(first.status, StatusCode::OK);
+    let current = first.header("etag").expect("etag").to_string();
+    let body = first.json();
+    let revision = body["revision"].as_str().expect("revisão");
+    let (old, expected) = beta2_etag(&router, &admin, revision).await;
+    assert_eq!(current, expected, "a conta do teste é a do servidor");
+
+    assert_eq!(
+        read(&admin, current.clone()).await.status,
+        StatusCode::NOT_MODIFIED
+    );
+    let again = read(&admin, old.clone()).await;
+    assert_eq!(again.status, StatusCode::OK);
+    assert!(again.json()["state"]["tasks"][0]["id"].is_string());
+    assert_eq!(read(&other, current.clone()).await.status, StatusCode::OK);
+
+    for (etag, status) in [(old, StatusCode::CONFLICT), (current, StatusCode::OK)] {
+        let headers = [
+            ("cookie".to_string(), admin.cookie.clone()),
+            ("x-csrf-token".to_string(), admin.csrf.clone()),
+            ("if-match".to_string(), etag),
+        ];
+        let sent = serde_json::to_vec(&json!({ "state": body["state"] })).expect("json");
+        let saved = support::send(&router, "POST", "/api/state", &headers, sent).await;
+        assert_eq!(saved.status, status, "{}", saved.text());
+    }
+}
+
+/// O arquivo segue o processo pelo id, sem distinguir caixa.
+#[tokio::test]
+async fn arquivo_segue_o_processo_mesmo_com_o_id_em_outra_caixa() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (router, admin, other) = two_people(&temp).await;
+    let (_, revision) = read_state(&router, &other).await;
+    let state = json!({ "schemaVersion": 12, "processes": [
+        { "id": "p-meu", "client": "Cliente", "scope": "private" },
+        { "id": "p-comum", "client": "Cliente" }
+    ] });
+    write_state(&router, &other, state, revision.as_deref()).await;
+    for id in ["P-MEU", "P-COMUM"] {
+        let upload = post_json(
+            &router,
+            "/api/documents",
+            Some(&other.cookie),
+            Some(&other.csrf),
+            &json!({
+                "name": format!("arquivo-{id}.txt"), "mimeType": "text/plain", "processId": id,
+                "contentBase64": STANDARD.encode(b"texto sintetico")
+            }),
+        )
+        .await;
+        assert_eq!(upload.status, StatusCode::CREATED, "{}", upload.text());
+    }
+    let seen = get(&router, "/api/documents", Some(&admin.cookie)).await;
+    assert!(!seen.text().contains("arquivo-P-MEU"), "{}", seen.text());
+
+    // Reenviar o processo com o id em outra caixa não é excluí-lo.
+    let (mut state, revision) = read_state(&router, &other).await;
+    for process in state["processes"].as_array_mut().unwrap() {
+        process["id"] = json!(process["id"].as_str().unwrap().to_uppercase());
+    }
+    write_state(&router, &other, state, revision.as_deref()).await;
+    let list = "/api/documents?processId=p-comum";
+    let linked = get(&router, list, Some(&other.cookie)).await;
+    assert!(
+        linked.text().contains("arquivo-P-COMUM"),
+        "{}",
+        linked.text()
+    );
+}

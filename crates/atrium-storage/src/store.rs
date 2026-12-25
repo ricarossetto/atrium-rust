@@ -182,6 +182,28 @@ impl StateEnvelopeKind {
     }
 }
 
+fn item_id_seed(key: &EncryptionKey, revision: &str) -> [u8; 32] {
+    key.derive_secret(&format!("item-ids:{revision}"))
+}
+
+/// Estado como a leitura o entrega com `key`, para gravar antes de trocar de
+/// chave: os ids dados na leitura dependem dela. `None` se nada muda ou se a
+/// migração, que grava os ids, ainda vai rodar.
+pub fn state_with_item_ids(
+    plaintext: &[u8],
+    key: &EncryptionKey,
+    revision_or_updated_at: &str,
+) -> Option<Vec<u8>> {
+    let state: Value = serde_json::from_slice(plaintext).ok()?;
+    if parse_state_schema_version(&state) != Ok(CURRENT_SCHEMA_VERSION) {
+        return None;
+    }
+    let mut adapted = state.clone();
+    normalize_legacy_records(&mut adapted);
+    ensure_item_ids(&mut adapted, &item_id_seed(key, revision_or_updated_at));
+    (adapted != state).then(|| serde_json::to_vec(&adapted).ok())?
+}
+
 /// Reconhece o shape de envelope do Senda (atual ou tenant legado).
 ///
 /// Preferência: [`StateEnvelope`] quando há `schemaVersion`/`algorithm`/
@@ -645,11 +667,7 @@ impl StateStore {
     /// faltam dependem da revisão do arquivo: abrir de novo dá os mesmos.
     fn adapt_stored_state(&self, state: &mut Value, revision: &str) {
         normalize_legacy_records(state);
-        ensure_item_ids(state, &self.item_id_seed(revision));
-    }
-
-    fn item_id_seed(&self, revision: &str) -> [u8; 32] {
-        self.key.derive_secret(&format!("item-ids:{revision}"))
+        ensure_item_ids(state, &item_id_seed(&self.key, revision));
     }
 
     /// Estado inicial vazio para backup (espelho de estado vazio de backup oficial do Senda).
@@ -1184,7 +1202,7 @@ impl StateStore {
         }
 
         let revision = Revision::generate();
-        ensure_item_ids(&mut value, &self.item_id_seed(revision.as_str()));
+        ensure_item_ids(&mut value, &item_id_seed(&self.key, revision.as_str()));
         let plaintext = serde_json::to_vec(&value).map_err(|error| {
             StorageError::InvalidState(format!("Falha ao serializar o estado: {error}"))
         })?;

@@ -89,8 +89,8 @@ pub use migrations::{
     CURRENT_DATA_VERSION, CURRENT_SCHEMA_VERSION, MERGE_ACTION,
 };
 pub use store::{
-    InitOutcome, LoadedState, MigrationSummary, SaveOutcome, StateStore, StorageLimits,
-    MAX_BACKUP_RESTORE_BYTES, MAX_STATE_PAYLOAD_BYTES, STATE_SCHEMA_VERSION,
+    state_with_item_ids, InitOutcome, LoadedState, MigrationSummary, SaveOutcome, StateStore,
+    StorageLimits, MAX_BACKUP_RESTORE_BYTES, MAX_STATE_PAYLOAD_BYTES, STATE_SCHEMA_VERSION,
 };
 pub use time::{
     format_iso8601_ms, now_iso8601, parse_iso8601_ms, timestamp_slug, FixedClock, StorageClock,

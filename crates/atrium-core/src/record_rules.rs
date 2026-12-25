@@ -7,6 +7,7 @@
 //! gravações seguintes. O valor original nunca é descartado em silêncio.
 
 use crate::calendar::{is_valid_date_only, parse_iso_timestamp_ms};
+use crate::item_ids::clean_ids;
 use serde_json::{json, Map, Value};
 
 /// Máximo de subitens em `expenses`, `feeInstallments` e `receipts`.
@@ -354,12 +355,14 @@ pub(crate) fn check_records(state: &Map<String, Value>) -> Check {
 /// - o que não tem conversão segura sai do campo e o original é preservado: em
 ///   `legacy<Campo>` no próprio item, ou em `feeNotes` quando o campo é do
 ///   processo/contato, pois `feeNotes` já é restrito a quem vê o financeiro;
+/// - id numérico vira texto, e ids e vínculos perdem os espaços das pontas;
 /// - anotação de processo em texto corrido vira o item da lista que o
 ///   formulário edita.
 ///
 /// Lista aninhada acima de [`MAX_FINANCE_SUBITEMS`] não é alterada, porque
 /// cortá-la mudaria totais; ela continua sendo recusada pela validação.
 pub fn normalize_legacy_records(state: &mut Value) {
+    clean_ids(state);
     let Some(state) = state.as_object_mut() else {
         return;
     };

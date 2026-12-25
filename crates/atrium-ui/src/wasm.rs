@@ -1267,8 +1267,9 @@ async fn load_state() {
     fetch_state(false).await;
 }
 
-/// `keep_on_failure` preserva o que está na tela quando a leitura falha: após
-/// um conflito, o texto digitado não pode ser trocado pela demonstração.
+/// `keep_on_failure` é a releitura após gravar. Preserva o que está na tela quando
+/// a leitura falha: após um conflito, o texto digitado não pode ser trocado pela
+/// demonstração.
 async fn fetch_state(keep_on_failure: bool) {
     let epoch = current_auth_epoch();
     let result = http_request("GET", STATE_PATH, None, None).await;
@@ -1279,7 +1280,13 @@ async fn fetch_state(keep_on_failure: bool) {
         Ok(outcome) if (200..300).contains(&outcome.status) => match parse_state(&outcome.body) {
             Ok(loaded) => {
                 let loaded = loaded.with_etag(outcome.etag);
-                with_app(|app| app.api_loaded_state(loaded));
+                with_app(|app| {
+                    if keep_on_failure {
+                        app.api_reread_state(loaded);
+                    } else {
+                        app.api_loaded_state(loaded);
+                    }
+                });
             }
             Err(_) if keep_on_failure => {}
             Err(error) => with_app(|app| app.state_load_failed(&error)),

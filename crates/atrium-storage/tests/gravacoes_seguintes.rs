@@ -400,10 +400,14 @@ fn reconhecer_o_item_sem_id_nao_abre_criacao_nem_troca_de_dono_ou_escopo() {
 
 /// Grava o envelope como a beta.2 deixou, sem passar pela gravação atual.
 fn write_beta2(dir: &std::path::Path, state: &Value) {
+    write_schema(dir, state, 12);
+}
+
+fn write_schema(dir: &std::path::Path, state: &Value, schema: u32) {
     let envelope = StateEnvelope::encrypt(
         &key(),
         &serde_json::to_vec(state).expect("json"),
-        12,
+        schema,
         "0.1.0-beta.2",
         Revision::generate(),
         "2026-12-20T12:00:00.000Z",
@@ -492,4 +496,88 @@ fn dado_da_beta2_recebe_ids_estaveis_ao_abrir_e_ao_restaurar_backup() {
     check(&mut restored.state);
     let again = open(dir.path()).load().expect("abrir").expect("estado");
     assert_eq!(restored.state, again.state);
+}
+
+/// Cada anotação leva o id final do seu processo.
+fn check_legacy_notes(state: &Value) {
+    let processes = state["processes"].as_array().expect("processos");
+    let mut ids = BTreeSet::new();
+    for process in processes {
+        let id = process["id"].as_str().expect("id");
+        assert_eq!(id, id.trim());
+        assert!(ids.insert(id.to_ascii_lowercase()), "{id} repetido");
+        let notes = process["notes"].as_array().expect("lista");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0]["id"], format!("anotacoes-{id}"));
+        assert_eq!(notes[0]["text"], process["client"]);
+    }
+    assert_eq!([&processes[0]["id"], &processes[2]["id"]], ["7", "rep"]);
+    assert_eq!(processes[4]["id"], "pad");
+    assert_eq!(state["tasks"][0]["processId"], "pad");
+    assert_eq!(state["officeExpenses"][0]["id"], "9");
+}
+
+#[test]
+fn anotacao_antiga_acompanha_o_id_final_em_todos_os_caminhos() {
+    let process = |id: Value, name: &str| json!({ "id": id, "client": name, "notes": name });
+    let mut old = json!({
+        "schemaVersion": 12, "dataVersion": 12, "contacts": [], "leads": [],
+        "processes": [
+            process(json!(7), "Numérico"), process(json!(""), "Ausente"),
+            process(json!("rep"), "Primeiro"), process(json!("REP"), "Repetido"),
+            process(json!(" pad "), "Com espaços")
+        ],
+        "tasks": [{ "id": "t-1", "title": "Tarefa", "processId": " pad" }],
+        "officeExpenses": [{ "id": 9, "description": "Despesa", "amount": 10,
+            "status": "pendente", "date": "2026-12-01" }]
+    });
+    // Leitura.
+    let read = tempfile::tempdir().expect("pasta");
+    write_beta2(read.path(), &old);
+    let store = open(read.path());
+    let loaded = store.load().expect("abrir").expect("estado");
+    check_legacy_notes(&loaded.state);
+
+    // Gravação do que foi lido, reaberta.
+    store
+        .save(&loaded.state, Some(&loaded.revision))
+        .expect("salvar");
+    let saved = open(read.path()).load().expect("abrir").expect("estado");
+    assert_eq!(saved.state["processes"], loaded.state["processes"]);
+
+    // Backup, inclusive com id numérico em lista de validação estrita.
+    let backup = store.build_backup_payload(&old, "teste", None, None);
+    let backup = serde_json::to_string(&backup.expect("backup")).expect("json");
+    store
+        .restore_backup_text(&backup, "teste")
+        .expect("restaurar");
+    let restored = store.load().expect("abrir").expect("estado");
+    check_legacy_notes(&restored.state);
+
+    // Migração.
+    old["schemaVersion"] = json!(11);
+    old["dataVersion"] = json!(11);
+    let migrated = tempfile::tempdir().expect("pasta");
+    write_schema(migrated.path(), &old, 11);
+    let migrated = open(migrated.path()).load().expect("migrar");
+    check_legacy_notes(&migrated.expect("estado").state);
+}
+
+#[test]
+fn gravar_id_com_espacos_guarda_sem_eles() {
+    let dir = tempfile::tempdir().expect("pasta");
+    let store = open(dir.path());
+    let state = json!({
+        "schemaVersion": 12, "dataVersion": 12,
+        "processes": [{ "id": " p-1 ", "client": "Cliente" }, { "id": "P-1", "client": "Outro" }],
+        "tasks": [{ "id": "t-1", "title": "Tarefa", "processId": "p-1 " }]
+    });
+    store.save(&state, None).expect("salvar");
+    let saved = store.load().expect("abrir").expect("estado").state;
+    assert_eq!(saved["processes"][0]["id"], "p-1");
+    assert!(saved["processes"][1]["id"]
+        .as_str()
+        .unwrap()
+        .starts_with("item-"));
+    assert_eq!(saved["tasks"][0]["processId"], "p-1");
 }

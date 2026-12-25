@@ -1726,6 +1726,44 @@ async function main() {
         sensitiveTaskTitle,
         { timeout: 10000 },
       );
+
+      // Conflito numa ação da lista: o aviso continua depois da releitura.
+      const conflictText = "Outra pessoa salvou antes de você.";
+      const actInConflict = async (act) => {
+        const reread = waitForResponseMatching(page, "GET", "/api/state");
+        expectedHttpConsole.push({ path: "/api/state", status: 409 });
+        const refused = waitForResponseMatching(page, "POST", "/api/state");
+        await act();
+        assert((await refused).status() === 409, "a ação na lista deveria ter conflito");
+        assert((await reread).ok(), "a tela precisa ler os dados de novo");
+        await page.waitForTimeout(500);
+        await seesText(page, conflictText);
+      };
+      const reloadClears = async () => {
+        await page.click("#reload-state");
+        await page.waitForSelector("#reload-state", { state: "detached", timeout: 10000 });
+      };
+      const summary = "Publicacao sintetica de conflito";
+      await changeOutside(page, [
+        { list: "intimations", add: { id: "pub-conflito", summary } },
+        { list: "tasks", add: { id: "tarefa-paralela", title: "Tarefa paralela" } },
+      ]);
+      const taskId = (await readState(page)).tasks.find((t) => t.title === sensitiveTaskTitle).id;
+      await actInConflict(() => page.selectOption(`[id="task-status-${taskId}"]`, "done"));
+      await seesText(page, "Tarefa paralela");
+      await shot(page, "tarefas-conflito", conflictText, false);
+      await reloadClears();
+      await page.click("#nav-publicacoes");
+      await seesText(page, summary);
+      for (const button of ["pub-read-toggle", "pub-treatment-treated"]) {
+        await changeOutside(page, [
+          { list: "tasks", add: { id: `paralela-${button}`, title: "Tarefa paralela" } },
+        ]);
+        await actInConflict(() => page.click(`#${button}`));
+        if (button !== "pub-read-toggle") await shot(page, "publicacoes-conflito", conflictText, false);
+        await reloadClears();
+      }
+      await page.click("#nav-tarefas");
       await page.fill("#task-query", "Classe7");
 
       // Abre segunda aba real no mesmo contexto para validar sincronização cross-tab de logout.

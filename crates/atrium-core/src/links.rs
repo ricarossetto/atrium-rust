@@ -5,6 +5,7 @@
 //! contar, avisar e desfazer exatamente os mesmos vínculos.
 
 use crate::cnj::clean_cnj;
+use crate::item_ids::id_key as key;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 
@@ -106,10 +107,6 @@ pub struct LinkTarget {
     numbers: BTreeSet<String>,
     /// Nome do contato: processos antigos só guardam o nome do cliente.
     name: String,
-}
-
-fn key(value: &str) -> String {
-    value.trim().to_ascii_lowercase()
 }
 
 fn number_keys(record: &Value) -> BTreeSet<String> {

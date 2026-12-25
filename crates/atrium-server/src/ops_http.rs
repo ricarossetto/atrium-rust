@@ -16,6 +16,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use atrium_core::entities::TreatmentStatus;
+use atrium_core::item_ids::id_key;
 use atrium_core::privacy::{
     extra_is_secret, is_private_scope, mask_secret_value, private_owner_of, SEGREDO_PLACEHOLDER,
 };
@@ -353,7 +354,7 @@ fn record_process_identifiers(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        ids.insert(id.to_string());
+        ids.insert(id_key(id));
     }
     for key in ["number", "cnj", "processNumber"] {
         if let Some(num) = process.get(key).and_then(Value::as_str) {
@@ -424,7 +425,7 @@ fn build_terms_index(raw_state: Option<&Value>) -> HashMap<String, &Value> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                index.insert(id.to_ascii_lowercase(), term);
+                index.insert(id_key(id), term);
             }
         }
     }
@@ -449,7 +450,7 @@ fn process_is_hidden_by_terms(
         let Some(id) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
             continue;
         };
-        let Some(term) = terms_by_id.get(&id.to_ascii_lowercase()).copied() else {
+        let Some(term) = terms_by_id.get(&id_key(id)).copied() else {
             continue;
         };
         if is_suppressed_value(term) {
@@ -546,7 +547,7 @@ fn value_links_secret_process(value: &Value, access: &ProcessAccessSets) -> bool
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if access.secret_process_ids.contains(pid) {
+        if access.secret_process_ids.contains(&id_key(pid)) {
             return true;
         }
         let norm = digits_only(pid);
@@ -561,7 +562,7 @@ fn value_links_secret_process(value: &Value, access: &ProcessAccessSets) -> bool
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if access.secret_process_ids.contains(oid) {
+            if access.secret_process_ids.contains(&id_key(oid)) {
                 return true;
             }
         }
@@ -596,7 +597,7 @@ fn doc_meta_is_secret(meta: &DocumentMetadata, access: &ProcessAccessSets) -> bo
     else {
         return false;
     };
-    if access.secret_process_ids.contains(pid) {
+    if access.secret_process_ids.contains(&id_key(pid)) {
         return true;
     }
     let norm = digits_only(pid);
@@ -607,7 +608,7 @@ fn comm_is_secret(process_number: Option<&str>, access: &ProcessAccessSets) -> b
     let Some(raw) = process_number.map(str::trim).filter(|s| !s.is_empty()) else {
         return false;
     };
-    if access.secret_process_ids.contains(raw) {
+    if access.secret_process_ids.contains(&id_key(raw)) {
         return true;
     }
     let norm = digits_only(raw);
@@ -629,7 +630,7 @@ fn can_view_document_meta(
         .filter(|s| !s.is_empty());
     // Cascata de privacidade/supressão antes de broad_read ou dono do documento (B-03).
     if let Some(pid) = process_id {
-        if access.hidden_private_ids.contains(pid) {
+        if access.hidden_private_ids.contains(&id_key(pid)) {
             return false;
         }
     }
@@ -647,7 +648,7 @@ fn can_view_document_meta(
                 return true;
             }
             match process_id {
-                Some(pid) => access.visible_ids.contains(pid),
+                Some(pid) => access.visible_ids.contains(&id_key(pid)),
                 None => false,
             }
         }
@@ -2702,9 +2703,9 @@ pub(crate) async fn upload_document(
     let mut linked_process_secret = false;
     if let Some(pid) = process_id.as_deref() {
         let access = load_process_access_sets(&state, &principal).await?;
-        if access.hidden_private_ids.contains(pid)
+        if access.hidden_private_ids.contains(&id_key(pid))
             || (!has_all_read_permission(&principal, "documents.read_all")
-                && !access.visible_ids.contains(pid))
+                && !access.visible_ids.contains(&id_key(pid)))
         {
             return Err(ApiError::forbidden(
                 "Processo vinculado não está acessível para esta conta.",
@@ -2712,7 +2713,7 @@ pub(crate) async fn upload_document(
             .with_code("FORBIDDEN"));
         }
         let norm = digits_only(pid);
-        linked_process_secret = access.secret_process_ids.contains(pid)
+        linked_process_secret = access.secret_process_ids.contains(&id_key(pid))
             || (!norm.is_empty() && access.secret_process_digits.contains(&norm));
     }
 

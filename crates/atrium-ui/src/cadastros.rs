@@ -6,6 +6,7 @@
 use crate::model::{format_brl, parse_reais_to_cents, ContactRole};
 use atrium_core::calendar::is_valid_date_only;
 use atrium_core::cnj::{clean_cnj, format_cnj, is_valid_cnj};
+use atrium_core::item_ids::same_id;
 use atrium_core::links::{count_links, process_link_count, unlink_all, LinkTarget};
 use atrium_core::record_rules::{finance_amount_cents, form_note_id, MAX_FINANCE_AMOUNT_CENTS};
 use serde_json::{json, Map, Value};
@@ -717,7 +718,7 @@ pub fn validate_process(
             "O dígito verificador do número CNJ não confere.",
         )?;
         let repeated = collection(state, "processes").iter().any(|item| {
-            item.get("id").and_then(Value::as_str) != draft.id()
+            !draft.id().is_some_and(|id| has_id(item, id))
                 && clean_cnj(&text_field(item, "number")) == digits
         });
         check(
@@ -1327,10 +1328,11 @@ impl FinancePlace {
 /// Acha o lançamento. Identificador repetido é recusado: alterar o primeiro
 /// que aparecesse poderia atingir o lançamento errado.
 fn finance_place(state: &Value, id: &str) -> Result<Option<FinancePlace>, String> {
-    let same_id = |item: &&Value| item.get("id").and_then(Value::as_str) == Some(id);
+    // Exato: ids que só mudam na caixa podem estar em listas diferentes.
+    let exact = |item: &&Value| item.get("id").and_then(Value::as_str) == Some(id);
     let mut places: Vec<FinancePlace> = collection(state, "officeExpenses")
         .iter()
-        .filter(same_id)
+        .filter(exact)
         .map(|item| FinancePlace {
             owner: None,
             list: "officeExpenses",
@@ -1339,7 +1341,7 @@ fn finance_place(state: &Value, id: &str) -> Result<Option<FinancePlace>, String
         .collect();
     for name in ["processes", "contacts"] {
         for owner in collection(state, name) {
-            places.extend(nested_finance(owner).filter(|(_, item)| same_id(item)).map(
+            places.extend(nested_finance(owner).filter(|(_, item)| exact(item)).map(
                 |(kind, item)| FinancePlace {
                     owner: Some((name, text_field(owner, "id"))),
                     list: kind.collection(),
@@ -1535,7 +1537,7 @@ fn process_label(process: &Value) -> String {
 /// já existe nesta.
 fn push_unique(items: &mut Vec<Value>, mut record: Value) {
     let mut id = text_field(&record, "id");
-    while items.iter().any(|item| text_field(item, "id") == id) {
+    while items.iter().any(|item| has_id(item, &id)) {
         id.push_str("-2");
         record["id"] = json!(id);
     }
@@ -1590,10 +1592,7 @@ fn upsert_in_collection(
         .ok_or_else(|| "Estado inválido.".to_string())?;
     match map.get_mut(collection_name) {
         Some(Value::Array(items)) => {
-            if let Some(existing) = items
-                .iter_mut()
-                .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
-            {
+            if let Some(existing) = items.iter_mut().find(|item| has_id(item, id)) {
                 *existing = record;
             } else {
                 items.push(record);
@@ -1617,12 +1616,17 @@ fn remove_from_collection(
         return Err("Registro não encontrado.".to_string());
     };
     let before = items.len();
-    items.retain(|item| item.get("id").and_then(Value::as_str) != Some(id));
+    items.retain(|item| !has_id(item, id));
     if items.len() == before {
         Err("Registro não encontrado.".to_string())
     } else {
         Ok(())
     }
+}
+
+/// Mesma comparação de id do servidor.
+fn has_id(item: &Value, id: &str) -> bool {
+    !id.trim().is_empty() && same_id(&text_field(item, "id"), id)
 }
 
 fn find_record<'a>(state: &'a Value, collection_name: &str, id: &str) -> Option<&'a Value> {
@@ -1631,7 +1635,7 @@ fn find_record<'a>(state: &'a Value, collection_name: &str, id: &str) -> Option<
     }
     collection(state, collection_name)
         .iter()
-        .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
+        .find(|item| has_id(item, id))
 }
 
 fn find_record_mut<'a>(
@@ -1642,9 +1646,7 @@ fn find_record_mut<'a>(
     let Value::Array(items) = state.get_mut(collection_name)? else {
         return None;
     };
-    items
-        .iter_mut()
-        .find(|item| item.get("id").and_then(Value::as_str) == Some(id))
+    items.iter_mut().find(|item| has_id(item, id))
 }
 
 fn collection<'a>(state: &'a Value, name: &str) -> &'a [Value] {
@@ -1672,7 +1674,7 @@ fn form_note(record: &Value, id: &str) -> String {
     let note_id = form_note_id(id);
     collection(record, "notes")
         .iter()
-        .find(|note| text_field(note, "id") == note_id)
+        .find(|note| has_id(note, &note_id))
         .map(|note| text_field(note, "text"))
         .unwrap_or_default()
 }
@@ -1684,9 +1686,7 @@ fn set_form_note(record: &mut Map<String, Value>, id: &str, text: &str) {
     let Some(notes) = entry.as_array_mut() else {
         return;
     };
-    let position = notes
-        .iter()
-        .position(|note| text_field(note, "id") == note_id);
+    let position = notes.iter().position(|note| has_id(note, &note_id));
     match position {
         Some(index) if text.is_empty() => {
             notes.remove(index);

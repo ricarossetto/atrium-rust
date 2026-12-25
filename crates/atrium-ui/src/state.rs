@@ -2480,6 +2480,16 @@ impl App {
         }
     }
 
+    /// Releitura logo após uma gravação. O aviso de que outra pessoa salvou
+    /// antes continua: a alteração feita na lista não foi gravada.
+    pub fn api_reread_state(&mut self, loaded: LoadedState) {
+        let before = self.load.clone();
+        self.api_loaded_state(loaded);
+        if matches!(before, LoadState::Conflict(_)) && self.load == LoadState::ApiReady {
+            self.load = before;
+        }
+    }
+
     /// Backend ativo, mas sem sessão autenticada (401 em auth ou state).
     pub fn api_unauthenticated(&mut self, detail: impl Into<String>) {
         self.api.authenticated = Some(false);

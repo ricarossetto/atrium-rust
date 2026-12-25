@@ -33,6 +33,7 @@ use crate::envelope::{
 use crate::error::{Result, StorageError};
 use crate::time::format_iso8601_ms;
 use crate::workspace::{resolve_child_file, WorkspacePaths};
+use atrium_core::item_ids::same_id;
 use atrium_security::{constant_time_eq_str, random_bytes, sha256_hex, EncryptionKey};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -914,7 +915,10 @@ impl DocumentsStore {
                 .documents
                 .into_iter()
                 .filter(|doc| {
-                    process_id_filter.is_none_or(|filter| doc.process_id.as_deref() == Some(filter))
+                    process_id_filter.is_none_or(|filter| {
+                        let process_id = doc.process_id.as_deref();
+                        process_id.is_some_and(|id| same_id(id, filter))
+                    })
                 })
                 .collect();
             docs.sort_by(|left, right| {
@@ -1008,7 +1012,7 @@ impl DocumentsStore {
                 let linked = doc
                     .process_id
                     .as_deref()
-                    .is_some_and(|pid| process_ids.contains(pid));
+                    .is_some_and(|pid| process_ids.iter().any(|id| same_id(id, pid)));
                 if linked && change(doc) {
                     doc.updated_at_ms = Some(now_ms);
                     changed += 1;

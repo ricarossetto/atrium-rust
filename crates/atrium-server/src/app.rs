@@ -2922,10 +2922,7 @@ async fn post_state(State(state): State<AppState>, request: Request) -> Result<R
         .map(|items| {
             items
                 .iter()
-                .filter_map(|item| item.get("id").and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(str::to_string)
+                .filter_map(atrium_core::item_ids::item_key)
                 .collect()
         })
         .unwrap_or_default();
@@ -3010,10 +3007,7 @@ async fn post_state(State(state): State<AppState>, request: Request) -> Result<R
         .map(|items| {
             items
                 .iter()
-                .filter_map(|item| item.get("id").and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(str::to_string)
+                .filter_map(atrium_core::item_ids::item_key)
                 .collect()
         })
         .unwrap_or_default();

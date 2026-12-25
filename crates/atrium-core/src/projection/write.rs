@@ -16,6 +16,7 @@ use super::{
 };
 use crate::calculations::MAX_CALCULATIONS;
 use crate::cnj::clean_cnj;
+use crate::item_ids::item_key;
 use crate::links::{LinkTarget, HISTORY_COLLECTIONS, RELATED_PROCESS_FIELDS};
 use crate::state::{
     find_dangerous_key, sanitize_state, validate_state, CURRENT_SCHEMA_VERSION,
@@ -342,11 +343,6 @@ fn comparable_finance_value(
     ))
 }
 
-/// Id do item na forma em que ids são comparados.
-fn item_id(item: &Value) -> Option<String> {
-    record_primary_id(item).map(|id| normalize_collision_key(&id))
-}
-
 /// Item enviado, já com o id do registro que ele é, e a posição desse registro
 /// entre os visíveis. `None` é item novo.
 type Recognized<'a> = (Cow<'a, Value>, Option<usize>);
@@ -363,7 +359,7 @@ fn recognize_items<'a>(
 ) -> Result<Vec<Recognized<'a>>, ProjectionError> {
     let mut by_id: BTreeMap<String, usize> = BTreeMap::new();
     for (index, item) in visible.iter().enumerate() {
-        if let Some(id) = item_id(item) {
+        if let Some(id) = item_key(item) {
             by_id.entry(id).or_insert(index);
         }
     }
@@ -373,7 +369,7 @@ fn recognize_items<'a>(
     let mut out: Vec<Recognized> = Vec::with_capacity(sent.len());
     for (index, item) in sent.iter().enumerate() {
         let mut origin = None;
-        if let Some(id) = item_id(item) {
+        if let Some(id) = item_key(item) {
             origin = by_id.get(&id).copied();
             if !seen.insert(id) {
                 return Err(ProjectionError::OutdatedItems);
@@ -381,10 +377,12 @@ fn recognize_items<'a>(
         } else if item.is_object() {
             unnamed.push(index);
         }
+        let mut item = Cow::Borrowed(item);
         if let Some(origin) = origin {
             missing.remove(&origin);
+            keep_id(&mut item, visible[origin]);
         }
-        out.push((Cow::Borrowed(item), origin));
+        out.push((item, origin));
     }
     if unnamed.is_empty() {
         return Ok(out);
@@ -403,11 +401,8 @@ fn recognize_items<'a>(
             continue;
         };
         missing.remove(&origin);
-        let mut item = sent[index].clone();
-        if let (Some(map), Some(id)) = (item.as_object_mut(), visible[origin].get("id")) {
-            map.insert("id".into(), id.clone());
-        }
-        out[index] = (Cow::Owned(item), Some(origin));
+        keep_id(&mut out[index].0, visible[origin]);
+        out[index].1 = Some(origin);
     }
     if has_new
         && missing
@@ -417,6 +412,13 @@ fn recognize_items<'a>(
         return Err(ProjectionError::OutdatedItems);
     }
     Ok(out)
+}
+
+/// O item reconhecido fica com o id como foi gravado: outros apontam para ele.
+fn keep_id(item: &mut Cow<'_, Value>, stored: &Value) {
+    if let (Some(id), true) = (stored.get("id"), item.get("id") != stored.get("id")) {
+        item.to_mut()["id"] = id.clone();
+    }
 }
 
 /// O registro é um particular de quem grava ou guarda algum.
@@ -1406,7 +1408,7 @@ fn merge_finance_collection(
     let mut hidden: Vec<Value> = Vec::new();
     let mut visible_persisted_clean: Vec<Value> = Vec::new();
     let mut hidden_ids: BTreeSet<String> = BTreeSet::new();
-    let mut visible_by_id: BTreeMap<String, Value> = BTreeMap::new();
+    let mut visible: Vec<&Value> = Vec::new();
 
     for item in persisted_items {
         let reason = ctx.eval_financial_entry_access(item);
@@ -1414,9 +1416,7 @@ fn merge_finance_collection(
             let (clean, count) = strip_credential_secrets(item, false);
             *stripped_secrets += count;
             visible_persisted_clean.push(clean);
-            for key in record_lookup_keys(item, false) {
-                visible_by_id.insert(normalize_collision_key(&key), item.clone());
-            }
+            visible.push(item);
         } else {
             for key in record_lookup_keys(item, false) {
                 hidden_ids.insert(normalize_collision_key(&key));
@@ -1467,20 +1467,15 @@ fn merge_finance_collection(
     }
 
     let mut incoming_visible = Vec::with_capacity(inc_items.len());
-    let mut seen_ids: BTreeMap<String, usize> = BTreeMap::new();
-    for raw_item in inc_items {
+    for (raw_item, source) in recognize_items(&visible, inc_items, ctx.principal)? {
+        let raw_item = raw_item.as_ref();
         if !raw_item.is_object() {
             return Err(ProjectionError::InvalidState(format!(
                 "Lançamento inválido em '{collection}': esperado objeto JSON."
             )));
         }
         reject_if_secret(raw_item, collection, false)?;
-        let keys = record_lookup_keys(raw_item, false);
-        let previous = keys
-            .iter()
-            .find_map(|k| visible_by_id.get(&normalize_collision_key(k)));
-
-        let entry = match previous {
+        let entry = match source.map(|index| visible[index]) {
             None => {
                 let mut created =
                     validate_new_record_scope_and_links(collection, raw_item, ctx, policy, true)?;
@@ -1517,16 +1512,7 @@ fn merge_finance_collection(
             }
         };
 
-        if let Some(id) = record_primary_id(&entry) {
-            if let Some(&pos) = seen_ids.get(&id) {
-                incoming_visible[pos] = entry;
-            } else {
-                seen_ids.insert(id, incoming_visible.len());
-                incoming_visible.push(entry);
-            }
-        } else {
-            incoming_visible.push(entry);
-        }
+        incoming_visible.push(entry);
     }
 
     let total = hidden.len() + incoming_visible.len();
@@ -2010,7 +1996,7 @@ fn linkables(state: &Map<String, Value>) -> Vec<Linkable<'_>> {
         }
         for item in value.as_array().into_iter().flatten() {
             out.push(Linkable {
-                place: (name, None, "", item_id(item)),
+                place: (name, None, "", item_key(item)),
                 item,
             });
             if !matches!(name.as_str(), "processes" | "contacts" | "leads") {
@@ -2023,7 +2009,7 @@ fn linkables(state: &Map<String, Value>) -> Vec<Linkable<'_>> {
                 let items = item.get(*nested).and_then(Value::as_array);
                 for child in items.into_iter().flatten() {
                     out.push(Linkable {
-                        place: (name, item_id(item), nested, item_id(child)),
+                        place: (name, item_key(item), nested, item_key(child)),
                         item: child,
                     });
                 }

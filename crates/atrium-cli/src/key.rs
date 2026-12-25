@@ -29,12 +29,13 @@ use atrium_storage::atomic::{
     validate_and_normalize_dir_no_symlink,
 };
 use atrium_storage::{
-    validate_workspace_id, StateStore, StorageError, WorkspacePaths, WorkspaceRegistry,
-    COLLECTOR_QUEUE_SCHEMA, COMMUNICATIONS_SCHEMA, DOCUMENTS_INDEX_SCHEMA, DOCUMENT_BLOB_SCHEMA,
-    DOCUMENT_FILE_SUFFIX, MAX_COMMUNICATIONS_ENVELOPE_BYTES, MAX_COMMUNICATIONS_PLAINTEXT_BYTES,
-    MAX_DOCUMENTS_INDEX_ENVELOPE_BYTES, MAX_DOCUMENTS_INDEX_PLAINTEXT_BYTES, MAX_DOCUMENT_BYTES,
-    MAX_DOCUMENT_ENVELOPE_BYTES, MAX_QUEUE_ENVELOPE_BYTES, MAX_QUEUE_PLAINTEXT_BYTES,
-    WORKSPACES_DIR_NAME, WORKSPACES_REGISTRY_FILE_NAME,
+    state_with_item_ids, validate_workspace_id, StateStore, StorageError, WorkspacePaths,
+    WorkspaceRegistry, COLLECTOR_QUEUE_SCHEMA, COMMUNICATIONS_SCHEMA, DOCUMENTS_INDEX_SCHEMA,
+    DOCUMENT_BLOB_SCHEMA, DOCUMENT_FILE_SUFFIX, MAX_COMMUNICATIONS_ENVELOPE_BYTES,
+    MAX_COMMUNICATIONS_PLAINTEXT_BYTES, MAX_DOCUMENTS_INDEX_ENVELOPE_BYTES,
+    MAX_DOCUMENTS_INDEX_PLAINTEXT_BYTES, MAX_DOCUMENT_BYTES, MAX_DOCUMENT_ENVELOPE_BYTES,
+    MAX_QUEUE_ENVELOPE_BYTES, MAX_QUEUE_PLAINTEXT_BYTES, WORKSPACES_DIR_NAME,
+    WORKSPACES_REGISTRY_FILE_NAME,
 };
 use clap::{Args, Subcommand};
 use serde_json::{json, Value};
@@ -367,6 +368,10 @@ fn plan_app_state(
         let _: Value = serde_json::from_slice(plaintext.expose_secret())
             .map_err(|_| format!("Conteúdo decifrado inválido em {}.", path.display()))?;
         if let Some(nk) = new_key {
+            // Os ids dados na leitura dependem da chave: ficam gravados antes da troca.
+            let revision = envelope.revision_or_updated_at();
+            let plaintext = state_with_item_ids(plaintext.expose_secret(), old_key, revision)
+                .map_or(plaintext, SecretBytes::new);
             envelope.encrypted = encrypt_bytes(nk, plaintext.expose_secret())
                 .map_err(|_| format!("Falha ao recifrar {} com a nova chave.", path.display()))?;
             let encoded = serde_json::to_vec_pretty(&envelope)
@@ -403,6 +408,10 @@ fn plan_app_state(
         let _: Value = serde_json::from_slice(plaintext.expose_secret())
             .map_err(|_| format!("Conteúdo decifrado inválido em {}.", path.display()))?;
         if let Some(nk) = new_key {
+            // Os ids dados na leitura dependem da chave: ficam gravados antes da troca.
+            let revision = legacy.revision_or_updated_at();
+            let plaintext = state_with_item_ids(plaintext.expose_secret(), old_key, revision)
+                .map_or(plaintext, SecretBytes::new);
             legacy.encrypted = encrypt_bytes(nk, plaintext.expose_secret())
                 .map_err(|_| format!("Falha ao recifrar {} com a nova chave.", path.display()))?;
             let encoded = serde_json::to_vec_pretty(&legacy)
@@ -2092,5 +2101,70 @@ mod tests {
         remove_rollback_journal(&journal_dir);
         assert!(!journal_dir.exists());
         Ok(())
+    }
+
+    /// Processo com itens sem id, como a beta.2 os gravava.
+    fn write_state_without_ids(dir: &Path, legacy: bool) {
+        let state = br#"{"schemaVersion":12,"processes":[{"id":7,"client":"Cliente",
+            "notes":"Texto","tasks":[{"title":"Sem id"}]}],"tasks":[{"title":"Sem id"}]}"#;
+        let envelope = StateEnvelope::encrypt(
+            &EncryptionKey::from_bytes([0x11; 32]),
+            state,
+            12,
+            "0.1.0-beta.2",
+            atrium_security::Revision::generate(),
+            "2026-12-20T12:00:00.000Z",
+        );
+        let mut envelope = serde_json::to_value(envelope.expect("envelope")).expect("json");
+        if legacy {
+            envelope.as_object_mut().expect("objeto").remove("revision");
+        }
+        let bytes = serde_json::to_vec(&envelope).expect("json");
+        atomic_write_bytes(&dir.join("app-state.json"), &bytes).expect("gravar");
+    }
+
+    #[test]
+    fn trocar_a_chave_nao_muda_ids_nem_se_parar_no_meio() {
+        let (old_byte, new_byte) = (0x11, 0x22);
+        let old_key = EncryptionKey::from_bytes([old_byte; 32]);
+        let new_key = EncryptionKey::from_bytes([new_byte; 32]);
+        for legacy in [false, true] {
+            let dir = tempfile::tempdir().expect("pasta");
+            let file = dir.path().join("app-state.json");
+            let load = |byte: u8| {
+                let paths = WorkspacePaths::default_workspace(dir.path()).expect("pasta");
+                let key = EncryptionKey::from_bytes([byte; 32]);
+                let store = StateStore::new(paths, key, "0.1.0-beta.3").expect("cofre");
+                store.load().expect("abrir").expect("estado")
+            };
+            write_state_without_ids(dir.path(), legacy);
+            let before = load(old_byte);
+            let plan = plan_app_state(DEFAULT_WORKSPACE_ID, &file, &old_key, Some(&new_key))
+                .expect("plano")
+                .expect("arquivo");
+            let other = dir.path().join("security.json");
+            fs::write(&other, b"antes").expect("gravar");
+            let plans = [plan, mk_plan(other, "security", b"antes", b"depois")];
+            let now = "2026-12-25T00:00:00.000Z";
+
+            // A segunda escrita falha: tudo volta, com a chave antiga.
+            let mut calls = 0;
+            let outcome = execute_rotation_commit(dir.path(), &plans, now, |path, bytes| {
+                calls += 1;
+                if calls == 2 {
+                    return Err("falha sintética".to_string());
+                }
+                atomic_write_bytes(path, bytes).map_err(|error| error.to_string())
+            });
+            assert!(!matches!(outcome, RotationCommitOutcome::Success(_)));
+            assert_eq!(load(old_byte).state, before.state);
+
+            // Parada depois do primeiro arquivo: ele já abre com a chave nova.
+            let rotated = plans[0].rotated_bytes.as_deref().expect("bytes");
+            atomic_write_bytes(&file, rotated).expect("gravar");
+            let after = load(new_byte);
+            assert_eq!(after.state, before.state);
+            assert_eq!(after.revision, before.revision, "a revisão não muda");
+        }
     }
 }

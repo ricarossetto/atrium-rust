@@ -2021,7 +2021,7 @@ fn process_form(app: &App) -> String {
     let mut contacts = select_option("", "Sem contato vinculado", draft.contact_id.is_empty());
     let mut listed = draft.contact_id.is_empty();
     for contact in &app.data.contacts {
-        let selected = draft.contact_id == contact.id;
+        let selected = atrium_core::item_ids::same_id(&draft.contact_id, &contact.id);
         listed |= selected;
         contacts.push_str(&select_option(
             &contact.id,

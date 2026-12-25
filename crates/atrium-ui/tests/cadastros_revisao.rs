@@ -4,8 +4,8 @@
 use atrium_ui::api::{ApiError, AuthUser};
 use atrium_ui::cadastros::{
     amount_value_to_cents, cents_to_amount_json, contact_link_count, delete_process,
-    upsert_contact, upsert_finance, upsert_process, validate_finance, ContactDraft, FinanceDraft,
-    FinanceKind, ProcessDraft,
+    upsert_contact, upsert_finance, upsert_process, validate_finance, ContactDraft, Draft,
+    FinanceDraft, FinanceKind, ProcessDraft,
 };
 use atrium_ui::render::render_app;
 use atrium_ui::state::{App, DataSource, LoadState, Screen};
@@ -365,4 +365,114 @@ fn filtro_ativo_nao_usa_classe_de_botao_primario() {
         !active.contains("--v2-action-primary-bg"),
         "o filtro ativo não pode repetir o botão primário"
     );
+}
+
+/// Estado como o servidor o entrega: todo item com id.
+fn opened(mut state: serde_json::Value) -> serde_json::Value {
+    atrium_core::record_rules::normalize_legacy_records(&mut state);
+    atrium_core::item_ids::ensure_item_ids(&mut state, &[7; 32]);
+    state
+}
+
+#[test]
+fn excluir_processo_nao_perde_nem_recusa_lancamento_de_id_igual_sem_caixa() {
+    use atrium_core::{
+        merge_projected_write, project_state_for_principal, PrincipalContext, PrincipalRole,
+        WriteMergePolicy,
+    };
+    let expense = |id: &str, text: &str| {
+        json!({ "id": id, "description": text, "amount": 10, "status": "pendente",
+            "date": "2026-12-01" })
+    };
+    let who = PrincipalContext::from_role("u-a", "a.teste", PrincipalRole::OfficeManager);
+    for contact in [true, false] {
+        let mut process = json!({ "id": "p-1", "client": "Cliente",
+            "expenses": [expense(" E-1 ", "Do processo")] });
+        // O primeiro sufixo também já existe, com outra caixa.
+        let existing = json!([expense("e-1", "Primeira"), expense("e-1-2", "Segunda")]);
+        let mut state =
+            json!({ "schemaVersion": 12, "contacts": [{ "id": "c-1", "name": "Cliente" }] });
+        if contact {
+            process["contactId"] = json!("c-1");
+            state["contacts"][0]["expenses"] = existing;
+        } else {
+            state["officeExpenses"] = existing;
+        }
+        state["processes"] = json!([process]);
+        let state = opened(state);
+        let mut sent = project_state_for_principal(&state, &who).unwrap().state;
+        delete_process(&mut sent, "p-1").expect("excluir");
+        let saved = merge_projected_write(&state, &sent, &who, &WriteMergePolicy::default());
+        let saved = saved.expect("a gravação precisa ser aceita").state;
+        let list = if contact {
+            &saved["contacts"][0]["expenses"]
+        } else {
+            &saved["officeExpenses"]
+        };
+        assert_eq!(list.as_array().unwrap().len(), 3, "{list}");
+        for text in ["Primeira", "Segunda", "Do processo"] {
+            assert!(list.to_string().contains(text), "{text} sumiu: {list}");
+        }
+    }
+}
+
+#[test]
+fn id_com_espacos_edita_e_exclui_pela_tela() {
+    let mut app = api_app();
+    let state = opened(json!({
+        "schemaVersion": 12,
+        "contacts": [{ "id": " c-1 ", "name": "Contato" }, { "id": "c-1", "name": "Repetido" }],
+        "processes": [{ "id": " p-1 ", "client": "Processo", "noNumberReason": "Sem número",
+            "contactId": "c-1 ", "notes": "Texto antigo" }]
+    }));
+    let body = json!({ "stateStatus": "READY", "state": state, "revision": "r" }).to_string();
+    app.api_loaded_state(atrium_ui::api::parse_state(&body).expect("estado"));
+    let mut state = app.raw_state.clone().expect("estado");
+    let process = app.data.processes[0].id.clone();
+    let mut draft = ProcessDraft::from_state(&state, &process).expect("abre para edição");
+    assert_eq!(draft.notes, "Texto antigo");
+    assert_eq!(draft.contact_id, app.data.contacts[0].id);
+    draft.client = "Editado".into();
+    upsert_process(&mut state, &draft, &process, None, "2026-12-25T00:00:00Z").expect("salvar");
+    assert_eq!(state["processes"][0]["client"], "Editado");
+    assert_eq!(state["processes"].as_array().unwrap().len(), 1);
+    for contact in &app.data.contacts {
+        assert!(ContactDraft::from_state(&state, &contact.id).is_some());
+    }
+    delete_process(&mut state, &process).expect("excluir");
+    assert_eq!(state["processes"], json!([]));
+}
+
+#[test]
+fn conflito_em_acao_da_lista_continua_visivel_depois_da_releitura() {
+    const MESSAGE: &str = "salvou antes de você.";
+    let body = json!({ "stateStatus": "READY", "revision": "r2", "state": {
+        "schemaVersion": 12,
+        "tasks": [{ "id": "t-1", "title": "Tarefa", "status": "triagem" }],
+        "intimations": [{ "id": "i-1", "summary": "Publicação" }]
+    } })
+    .to_string();
+    let read = || atrium_ui::api::parse_state(&body).expect("estado");
+    for action in 0..3 {
+        let mut app = api_app();
+        app.api_loaded_state(read());
+        app.state_etag = Some("rev-1".into());
+        let plan = match action {
+            0 => app.prepare_task_status_save("t-1", atrium_ui::model::TaskStatus::Done),
+            1 => app.prepare_publication_read_save("i-1", true),
+            _ => {
+                app.prepare_publication_treatment_save("i-1", atrium_ui::model::Treatment::Treated)
+            }
+        };
+        plan.expect("gravação preparada");
+        app.state_mutation_failed(&ApiError::Conflict("revisão".into()), false);
+        assert!(render_app(&app).contains(MESSAGE));
+        app.api_reread_state(read());
+        app.navigate(Screen::Publicacoes);
+        assert!(render_app(&app).contains(MESSAGE), "ação {action}");
+
+        // Recarregar os dados tira o aviso.
+        app.api_loaded_state(read());
+        assert!(!render_app(&app).contains(MESSAGE));
+    }
 }

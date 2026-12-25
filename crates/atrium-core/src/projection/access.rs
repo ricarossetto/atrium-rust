@@ -10,6 +10,7 @@ use super::{
 };
 use crate::calendar::{date_only_end_of_day_brt_ms, is_valid_date_only, parse_iso_timestamp_ms};
 use crate::cnj::clean_cnj;
+use crate::item_ids::same_id;
 use crate::links::{object_links, LinkKind, RELATED_PROCESS_FIELDS};
 use crate::office_insights::PROCESS_FINANCE_FIELDS;
 use crate::privacy::{is_private_scope, private_owner_of};
@@ -252,9 +253,7 @@ pub(crate) fn stable_json_string(value: &Value) -> String {
     serde_json::to_string(value).unwrap_or_default()
 }
 
-pub(crate) fn normalize_collision_key(raw: &str) -> String {
-    raw.trim().to_ascii_lowercase()
-}
+pub(crate) use crate::item_ids::id_key as normalize_collision_key;
 
 pub(crate) fn record_lookup_keys(record: &Value, include_process_id: bool) -> Vec<String> {
     let fields: &[&str] = if include_process_id {
@@ -1770,7 +1769,8 @@ fn eval_process_access_with_terms(
         return HideReason::Visible;
     }
     if let Some(pid) = trimmed_field(process, "id") {
-        if principal.allowed_process_ids.contains(pid) {
+        let mut allowed = principal.allowed_process_ids.iter();
+        if allowed.any(|id| same_id(id, pid)) {
             return HideReason::Visible;
         }
     }

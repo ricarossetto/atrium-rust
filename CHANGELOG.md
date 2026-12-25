@@ -19,6 +19,10 @@ Mudanças relevantes para quem usa ou compila o ATRIUM Senda em Rust. As versõe
 - Excluir processo ou contato não torna particular a anotação comum de outro cadastro e é recusado quando apagaria item particular de outra pessoa.
 - Anotação, tarefa, prazo e outros itens particulares guardados dentro de um contato não são mais enviados a outras pessoas.
 - Itens antigos sem identificador, ou com identificador repetido na mesma lista, recebem um ao abrir os dados. Cada item é reconhecido só por ele: o particular continua particular e o comum continua comum. Se o servidor não consegue saber de qual item se trata, pede para recarregar os dados.
+- O financeiro geral segue a mesma regra: item particular reenviado sem identificador não vira comum, e identificador repetido não apaga lançamento.
+- Identificadores que só mudam a caixa ou os espaços das pontas são o mesmo em todo o sistema. Excluir processo não perde lançamento por isso, e registro antigo com espaços no identificador pode ser editado e excluído.
+- Trocar a chave do cofre não muda identificadores.
+- Quando outra pessoa salvou antes, o aviso continua na tela também nas ações feitas direto na lista de tarefas e publicações.
 - Depois de excluir um processo ou contato, a tela lê os dados de novo, e a gravação seguinte não é mais recusada.
 - O detalhe do contato mostra o texto das anotações guardadas em lista, no lugar do conteúdo técnico.
 - Processo com anotações volta a salvar, e as anotações aparecem no detalhe. Dados antigos com anotação em texto são adequados ao abrir.
