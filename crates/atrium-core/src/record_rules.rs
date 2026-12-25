@@ -86,8 +86,6 @@ type Check = std::result::Result<(), String>;
 // Predicados (ausente, `null` e texto vazio são aceitos em campo opcional)
 // ---------------------------------------------------------------------------
 
-/// Número finito em `0..=max`. Texto numérico (`"2500"`) é aceito porque o
-/// Senda grava assim em registros antigos; qualquer outro texto é recusado.
 /// Converte reais gravados (número antigo ou texto novo) em centavos, sem conta em ponto flutuante.
 pub fn finance_amount_cents(value: &Value) -> Option<i64> {
     let text = match value {
@@ -138,6 +136,8 @@ pub fn valid_finance_amount(value: Option<&Value>) -> bool {
     }
 }
 
+/// Número finito em `0..=max`. Texto numérico (`"2500"`) é aceito porque o
+/// Senda grava assim em registros antigos; qualquer outro texto é recusado.
 fn valid_number(value: Option<&Value>, max: f64) -> bool {
     let number = match value {
         None | Some(Value::Null) => return true,
@@ -371,6 +371,10 @@ pub fn normalize_legacy_records(state: &mut Value) {
     }
     for expense in list_mut(state, "officeExpenses") {
         if let Some(map) = expense.as_object_mut() {
+            // Aqui o campo é obrigatório: sem conversão segura, fica `null`.
+            if map.contains_key("amount") && !fix_amount(map) {
+                map.insert("amount".to_string(), Value::Null);
+            }
             fix_dates(map, &DATE_FIELDS);
         }
     }
@@ -461,6 +465,33 @@ fn fix_number(map: &mut Map<String, Value>, field: &str, max: f64) -> bool {
     }
 }
 
+/// Valor de lançamento. Só converte texto brasileiro com até dois decimais; o
+/// resto vai inteiro para `legacyAmount`, sem arredondar, para a pessoa corrigir.
+/// Devolve `false` quando o valor saiu do campo.
+fn fix_amount(map: &mut Map<String, Value>) -> bool {
+    let amount = map.get("amount");
+    if valid_finance_amount(amount) {
+        return true;
+    }
+    // "1.500" tanto pode ser mil e quinhentos quanto um e meio: não adivinha.
+    let ambiguous = amount
+        .and_then(Value::as_str)
+        .is_some_and(|text| text.trim().parse::<f64>().is_ok());
+    let converted = parse_brazilian_money(amount)
+        .map(Value::from)
+        .filter(|value| !ambiguous && valid_finance_amount(Some(value)));
+    match converted {
+        Some(value) => {
+            map.insert("amount".to_string(), value);
+            true
+        }
+        None => {
+            stash(map, "amount");
+            false
+        }
+    }
+}
+
 fn fix_dates(map: &mut Map<String, Value>, fields: &[&str]) {
     for field in fields {
         if valid_date(map.get(*field)) {
@@ -521,15 +552,7 @@ fn fix_finance_item(item: &mut Value) {
     let Some(map) = item.as_object_mut() else {
         return;
     };
-    if !valid_finance_amount(map.get("amount"))
-        && !fix_number(map, "amount", MAX_FINANCE_AMOUNT_CENTS as f64 / 100.0)
-    {
-        stash(map, "amount");
-    } else if let Some(cents) = map.get("amount").and_then(finance_amount_cents) {
-        if cents > MAX_FINANCE_AMOUNT_CENTS {
-            stash(map, "amount");
-        }
-    }
+    fix_amount(map);
     fix_status(map, &FINANCE_STATUSES, None);
     fix_dates(map, &DATE_FIELDS);
     for field in FINANCE_TEXT_FIELDS {

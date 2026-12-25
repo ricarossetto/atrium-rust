@@ -16,6 +16,7 @@ use super::{
 };
 use crate::calculations::MAX_CALCULATIONS;
 use crate::cnj::clean_cnj;
+use crate::links::RELATED_PROCESS_FIELDS;
 use crate::state::{
     find_dangerous_key, sanitize_state, validate_state, CURRENT_SCHEMA_VERSION,
     MAX_SANITIZE_ARRAY_ITEMS,
@@ -738,7 +739,7 @@ fn preserve_and_guard_contact_fields(
     }
 
     // Fecha oráculo e impede adicionar referência a processo oculto em listas; restaura ocultas.
-    for field in ["relatedProcessNumbers", "linkedProcessIds"] {
+    for field in RELATED_PROCESS_FIELDS {
         let prev_hidden: Vec<Value> = previous
             .and_then(|p| p.get(field))
             .and_then(Value::as_array)

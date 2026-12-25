@@ -164,3 +164,59 @@ fn excluir_pai_nao_apaga_lancamento_privado_oculto() {
         }
     }
 }
+
+#[test]
+fn quem_escreve_o_financeiro_nao_apaga_o_que_nao_ve() {
+    let persisted = state_with_private_nested();
+    let writer = finance_writer();
+    let mut incoming = project_state_for_principal(&persisted, &writer)
+        .expect("projeção")
+        .state;
+    assert!(!incoming.to_string().contains("exp-proc-privada"));
+    incoming["processes"][0]["client"] = json!("Cliente Teste Editado");
+    let merged =
+        merge_projected_write(&persisted, &incoming, &writer, &WriteMergePolicy::default())
+            .expect("gravação de quem escreve")
+            .state;
+    assert_eq!(merged["processes"][0]["client"], "Cliente Teste Editado");
+    let text = merged.to_string();
+    for id in [
+        "exp-proc-privada",
+        "parc-privada",
+        "rec-privado",
+        "exp-contact-privada",
+    ] {
+        assert!(text.contains(id), "{id} sumiu");
+    }
+}
+
+#[test]
+fn escopo_antigo_visivel_edita_sem_mudar_e_escopo_malformado_continua_oculto() {
+    let persisted = json!({
+        "schemaVersion": 12,
+        "processes": [
+            { "id": "p-visivel", "client": "Cliente", "court": "Vara A", "scope": "particular" },
+            { "id": "p-malformado", "client": "Cliente", "scope": 123 },
+            { "id": "p-sem-dono", "client": "Cliente", "privateOwnerUserId": "u-inexistente" }
+        ]
+    });
+    let admin = owner();
+    let mut incoming = project_state_for_principal(&persisted, &admin)
+        .expect("projeção")
+        .state;
+    assert_eq!(incoming["processes"].as_array().unwrap().len(), 1);
+    incoming["processes"][0]["court"] = json!("Vara B");
+    let merged = merge_projected_write(&persisted, &incoming, &admin, &WriteMergePolicy::default())
+        .expect("edição sem mexer no escopo")
+        .state;
+    let processes = merged["processes"].as_array().unwrap();
+    assert_eq!(processes.len(), 3, "o que está oculto continua guardado");
+    let edited = processes
+        .iter()
+        .find(|item| item["id"] == "p-visivel")
+        .unwrap();
+    assert_eq!(
+        (&edited["court"], &edited["scope"]),
+        (&json!("Vara B"), &json!("particular"))
+    );
+}

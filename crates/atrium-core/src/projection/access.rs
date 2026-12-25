@@ -10,6 +10,7 @@ use super::{
 };
 use crate::calendar::{date_only_end_of_day_brt_ms, is_valid_date_only, parse_iso_timestamp_ms};
 use crate::cnj::clean_cnj;
+use crate::links::{object_links, LinkKind, RELATED_PROCESS_FIELDS};
 use crate::office_insights::PROCESS_FINANCE_FIELDS;
 use crate::privacy::{is_private_scope, private_owner_of};
 use crate::roles::{
@@ -877,49 +878,19 @@ impl<'a> AccessContext<'a> {
         include_number: bool,
         out: &mut Vec<EntityLink<'a>>,
     ) {
-        if !obj.is_object() {
-            return;
-        }
-        if let (Some(owner_type), Some(owner_id)) = (
-            trimmed_field(obj, "ownerType"),
-            trimmed_field(obj, "ownerId"),
-        ) {
-            if owner_type.eq_ignore_ascii_case("process") {
-                match self.process_index.by_explicit_id(owner_id) {
-                    Some(p) => out.push(EntityLink::Found(p)),
-                    None => out.push(EntityLink::MissingExplicit),
-                }
+        for link in object_links(obj, LinkKind::Process) {
+            if !include_number && !link.required {
+                continue;
             }
-        }
-        if let Some(pid) = trimmed_field(obj, "processId") {
-            match self
-                .process_index
-                .by_explicit_id(pid)
-                .or_else(|| self.process_index.by_number_or_digits(pid))
-            {
-                Some(p) => out.push(EntityLink::Found(p)),
-                None => out.push(EntityLink::MissingExplicit),
-            }
-        }
-        if include_number {
-            for field in ["process", "processNumber"] {
-                if let Some(raw) = trimmed_field(obj, field) {
-                    if let Some(p) = self
-                        .process_index
-                        .by_explicit_id(raw)
-                        .or_else(|| self.process_index.by_number_or_digits(raw))
-                    {
-                        out.push(EntityLink::Found(p));
-                    }
-                }
-            }
-        }
-        if let Some(link_id) = trimmed_field(obj, "linkId") {
-            if let Some(pid) = link_id.strip_prefix("process:") {
-                match self.process_index.by_explicit_id(pid) {
-                    Some(p) => out.push(EntityLink::Found(p)),
-                    None => out.push(EntityLink::MissingExplicit),
-                }
+            let found = self.process_index.by_explicit_id(link.value).or_else(|| {
+                link.accepts_number
+                    .then(|| self.process_index.by_number_or_digits(link.value))
+                    .flatten()
+            });
+            match found {
+                Some(process) => out.push(EntityLink::Found(process)),
+                None if link.required => out.push(EntityLink::MissingExplicit),
+                None => {}
             }
         }
     }
@@ -939,35 +910,11 @@ impl<'a> AccessContext<'a> {
     }
 
     fn push_contact_links_from_obj(&self, obj: &Value, out: &mut Vec<EntityLink<'a>>) {
-        if !obj.is_object() {
-            return;
-        }
-        if let (Some(owner_type), Some(owner_id)) = (
-            trimmed_field(obj, "ownerType"),
-            trimmed_field(obj, "ownerId"),
-        ) {
-            if owner_type.eq_ignore_ascii_case("contact") {
-                match self.contact_index.get(owner_id) {
-                    Some(c) => out.push(EntityLink::Found(c)),
-                    None => out.push(EntityLink::MissingExplicit),
-                }
-            }
-        }
-        for field in ["contactId", "clientContactId"] {
-            if let Some(cid) = trimmed_field(obj, field) {
-                match self.contact_index.get(cid) {
-                    Some(c) => out.push(EntityLink::Found(c)),
-                    None => out.push(EntityLink::MissingExplicit),
-                }
-            }
-        }
-        if let Some(link_id) = trimmed_field(obj, "linkId") {
-            if let Some(cid) = link_id.strip_prefix("contact:") {
-                match self.contact_index.get(cid) {
-                    Some(c) => out.push(EntityLink::Found(c)),
-                    None => out.push(EntityLink::MissingExplicit),
-                }
-            }
+        for link in object_links(obj, LinkKind::Contact) {
+            out.push(match self.contact_index.get(link.value) {
+                Some(contact) => EntityLink::Found(contact),
+                None => EntityLink::MissingExplicit,
+            });
         }
     }
 
@@ -1046,7 +993,7 @@ impl<'a> AccessContext<'a> {
         let mut visible = 0usize;
         let mut hidden = 0usize;
         let mut strict_hidden = 0usize;
-        for field in ["relatedProcessNumbers", "linkedProcessIds"] {
+        for field in RELATED_PROCESS_FIELDS {
             let Some(arr) = contact.get(field).and_then(Value::as_array) else {
                 continue;
             };

@@ -614,8 +614,13 @@ fn valid_recurring_expense(rule: &Value) -> bool {
         .get("description")
         .and_then(Value::as_str)
         .is_some_and(|s| !s.trim().is_empty() && s.chars().count() <= 160);
-    let amount_ok =
-        obj.get("amount").is_some() && crate::record_rules::valid_finance_amount(obj.get("amount"));
+    // Média de contas variáveis pode ter mais de dois decimais; a regra não tem
+    // tela de correção, então o número antigo continua aceito como estava.
+    let amount_ok = match obj.get("amount") {
+        None => false,
+        Some(Value::Number(number)) => number.as_f64().is_some_and(|n| n.is_finite() && n >= 0.0),
+        amount => crate::record_rules::valid_finance_amount(amount),
+    };
     let day_ok = obj
         .get("dayOfMonth")
         .and_then(Value::as_u64)

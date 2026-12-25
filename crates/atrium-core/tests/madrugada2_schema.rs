@@ -379,3 +379,55 @@ fn p3_busca_confere_contact_id_e_client_contact_id() {
         }
     }
 }
+
+#[test]
+fn valor_antigo_fora_da_regra_vira_pendencia_e_valor_enviado_continua_recusado() {
+    let with_amount = |amount: Value| {
+        json!({
+            "schemaVersion": CURRENT_SCHEMA_VERSION,
+            "officeExpenses": [
+                { "id": "e", "description": "Custas", "amount": amount, "status": "pendente" }
+            ]
+        })
+    };
+    for amount in [json!(12.345), json!(1_000_000_000), json!("12.345")] {
+        assert!(validate_state(&with_amount(amount.clone()), None).is_err());
+        let mut old = with_amount(amount.clone());
+        normalize_legacy_records(&mut old);
+        accepts(&old);
+        assert_eq!(old["officeExpenses"][0]["legacyAmount"], amount);
+        let again = old.clone();
+        normalize_legacy_records(&mut old);
+        assert_eq!(old, again);
+    }
+}
+
+#[test]
+fn recorrente_antiga_com_mais_de_dois_decimais_continua_aceita() {
+    let rule = |amount: Value| {
+        json!({
+            "schemaVersion": CURRENT_SCHEMA_VERSION,
+            "officeRecurringExpenses": [{ "id": "r", "description": "Luz", "amount": amount,
+                "dayOfMonth": 5, "startMonth": "2026-01", "active": true }]
+        })
+    };
+    for amount in [json!(33.333), json!("33.33"), json!(0)] {
+        accepts(&rule(amount));
+    }
+    for amount in [json!(-1), json!("33.333")] {
+        assert!(validate_state(&rule(amount), None).is_err());
+    }
+}
+
+#[test]
+fn lancamento_tipado_le_o_texto_gravado_pelo_cadastro() {
+    for (amount, expected) in [
+        (json!("1500.50"), 1500.5),
+        (json!(10), 10.0),
+        (Value::Null, 0.0),
+    ] {
+        let entry: atrium_core::entities::LancamentoFinanceiro =
+            serde_json::from_value(json!({ "id": "e", "amount": amount })).expect("lançamento");
+        assert_eq!(entry.amount, expected);
+    }
+}

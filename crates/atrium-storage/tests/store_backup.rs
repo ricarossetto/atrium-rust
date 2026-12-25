@@ -1866,3 +1866,62 @@ fn base_antiga_fora_do_esquema_financeiro_nao_vai_para_quarentena() {
         .expect("restauração");
     check(&store.load().expect("load").expect("estado").state);
 }
+
+/// Tudo que a beta.2 aceitava como valor financeiro precisa abrir. O que não
+/// cabe na regra nova sai do campo inteiro, sem arredondar.
+#[test]
+fn estado_da_beta2_com_valor_fora_da_regra_nova_abre_e_guarda_o_original() {
+    let directory = TempDir::new().expect("tempdir");
+    let store = make_store(directory.path());
+    let mut old = minimal_state();
+    let expense = |id: &str, amount: Value| json!({ "id": id, "description": "Custas sinteticas", "status": "pendente", "amount": amount });
+    old["officeExpenses"] = json!([
+        expense("e-ok", json!(1234.56)),
+        expense("e-3", json!(12.345)),
+        expense("e-artefato", json!(0.30000000000000004)),
+        expense("e-teto", json!(5_000_000_000.0)),
+        expense("e-min", json!(0.00001))
+    ]);
+    old["financialEntries"] =
+        json!([{ "id": "f-1", "amount": 12.345 }, { "id": "f-2", "amount": "1e3" }]);
+    old["officeRecurringExpenses"] = json!([{
+        "id": "r-1", "description": "Aluguel", "amount": 33.333, "dayOfMonth": 5,
+        "startMonth": "2026-01", "active": true
+    }]);
+    old["processes"] = json!([{
+        "id": "p-1", "client": "Cliente Teste",
+        "expenses": [{ "id": "n-1", "amount": 12.345 }, { "id": "n-2", "amount": "12.345" }],
+        "receipts": [{ "id": "n-3", "amount": 7.125 }]
+    }]);
+    // Grava como a versão antiga gravava, sem passar pela validação nova.
+    write_encrypted_state_file(
+        &directory.path().join("app-state.json"),
+        &key(),
+        &old,
+        12,
+        "0.1.0-beta.2",
+        NOW_ISO,
+    );
+
+    let outcome = store.init().expect("init");
+    assert_eq!(outcome.status, StoreStatus::Ready, "{outcome:?}");
+    let state = outcome.state.expect("estado");
+    let expenses = &state["officeExpenses"];
+    assert_eq!(expenses[0]["amount"], json!(1234.56));
+    for (index, original) in [
+        (1, json!(12.345)),
+        (2, json!(0.30000000000000004)),
+        (3, json!(5_000_000_000.0)),
+        (4, json!(0.00001)),
+    ] {
+        assert_eq!(expenses[index]["legacyAmount"], original);
+        assert!(expenses[index]["amount"].is_null());
+    }
+    assert_eq!(state["financialEntries"][0]["legacyAmount"], json!(12.345));
+    assert_eq!(state["financialEntries"][1]["legacyAmount"], json!("1e3"));
+    let process = &state["processes"][0];
+    assert_eq!(process["expenses"][0]["legacyAmount"], json!(12.345));
+    assert_eq!(process["expenses"][1]["legacyAmount"], json!("12.345"));
+    assert_eq!(process["receipts"][0]["legacyAmount"], json!(7.125));
+    assert_eq!(state["officeRecurringExpenses"][0]["amount"], json!(33.333));
+}

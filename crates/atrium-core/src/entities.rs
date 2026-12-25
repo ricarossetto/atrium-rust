@@ -34,6 +34,22 @@ fn present_str(s: &Option<String>) -> bool {
     matches!(s, Some(v) if !v.trim().is_empty())
 }
 
+/// Aceita número, o texto decimal gravado pelo cadastro (`"1500.50"`) e valor
+/// ausente (`null`), cujo original fica nos campos preservados.
+fn deserialize_amount<'de, D>(deserializer: D) -> std::result::Result<f64, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Value::deserialize(deserializer)? {
+        Value::Null => Some(0.0),
+        Value::Number(number) => number.as_f64(),
+        Value::String(text) if text.trim().is_empty() => Some(0.0),
+        Value::String(text) => text.trim().parse().ok(),
+        _ => None,
+    }
+    .ok_or_else(|| D::Error::custom("valor financeiro inválido"))
+}
+
 fn serialize_amount<S>(value: &f64, serializer: S) -> std::result::Result<S::Ok, S::Error>
 where
     S: Serializer,
@@ -841,7 +857,11 @@ pub struct LancamentoFinanceiro {
     pub description: String,
     /// Valor (número JSON; aritmética monetária exata é de `atrium-calculos`).
     /// Sempre serializado, inclusive `0`, para preservar o round-trip válido.
-    #[serde(default, serialize_with = "serialize_amount")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_amount",
+        serialize_with = "serialize_amount"
+    )]
     pub amount: f64,
     /// Situação: `pendente`, `pago` ou `reembolsado`.
     #[serde(default, skip_serializing_if = "is_empty_str")]
