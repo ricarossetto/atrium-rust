@@ -30,7 +30,7 @@ use crate::updater::{
     clamp_check_interval_minutes, default_binary_health_probe, download_artifact_bytes,
     fetch_and_verify_manifest, update_feed_for_channel, DEFAULT_CHECK_INTERVAL_MINUTES,
 };
-use crate::vault_files::{self, DataDir, VaultOwner};
+use crate::vault_files::{self, DataDir, VaultOrigin};
 
 /// Versão atual do schema do arquivo `install-state.json`.
 pub const INSTALL_STATE_SCHEMA_VERSION: u32 = 1;
@@ -130,6 +130,9 @@ pub struct InstallState {
     /// Pasta de serviço/início automático usada pela integração.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_dir: Option<PathBuf>,
+    /// Origem do cofre em `data_dir`. Ausente em estados da beta.1/beta.2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_origin: Option<VaultOrigin>,
 }
 
 fn null_as_empty<'de, D: serde::Deserializer<'de>>(
@@ -787,7 +790,7 @@ fn finish_install(finish: Finish<'_>) -> Result<InstallReport> {
         carried,
         mut warnings,
     } = finish;
-    let state = next_state(config, paths, existing_state, &version, &writes, carried);
+    let mut state = next_state(config, paths, existing_state, &version, &writes, carried);
 
     // 4. Trocar a versão. A pasta substituída (reinstalação) fica guardada até o fim.
     ensure_dir_no_symlink(&paths.install_dir.join("releases"), None)?;
@@ -829,7 +832,12 @@ fn finish_install(finish: Finish<'_>) -> Result<InstallReport> {
     let mut data = DataChanges::new(&paths.data_dir);
     let mut env_file_created = false;
     let outcome = (|| {
-        warnings.extend(data.claim(config.platform, &paths.install_dir)?);
+        let origin = data.claim(config.platform, &paths.install_dir, existing_state)?;
+        warnings.append(&mut data.warnings);
+        state.vault_origin = Some(match origin {
+            VaultOrigin::Unknown => VaultOrigin::Unknown,
+            VaultOrigin::Creating | VaultOrigin::Own => VaultOrigin::Own,
+        });
         env_file_created =
             ensure_initial_env_file(&env_file_path, &paths.install_dir, &paths.data_dir)?;
         let undo = commit_integration(&writes)?;
@@ -848,7 +856,16 @@ fn finish_install(finish: Finish<'_>) -> Result<InstallReport> {
                 }
             }
         }
-        saved
+        saved?;
+        // Troca "criando" pela origem definitiva e repõe o registro se outra instalação
+        // simultânea o sobrescreveu. Se falhar, o que `claim` gravou continua valendo.
+        let _ = vault_files::register(
+            config.platform,
+            &paths.install_dir,
+            &paths.data_dir,
+            state.vault_origin.unwrap_or(VaultOrigin::Unknown),
+        );
+        Ok(())
     })();
     if let Err(error) = outcome {
         restore_release();
@@ -884,6 +901,7 @@ struct DataChanges<'a> {
     marker: Option<Option<Vec<u8>>>,
     /// Permissões de uma pasta vazia que já existia.
     permissions: Option<fs::Permissions>,
+    warnings: Vec<String>,
 }
 
 impl<'a> DataChanges<'a> {
@@ -893,47 +911,55 @@ impl<'a> DataChanges<'a> {
             existed: dir.exists(),
             marker: None,
             permissions: None,
+            warnings: Vec::new(),
         }
     }
 
-    /// Cria a pasta ou assume uma vazia, fechada a outros usuários, e grava o marcador
-    /// de posse. Em um cofre que já existia a permissão não muda. Devolve um aviso.
-    fn claim(&mut self, platform: TargetPlatform, install_dir: &Path) -> Result<Vec<String>> {
-        let mut warnings = Vec::new();
+    /// Cria a pasta ou assume uma vazia, fechada a outros usuários, e registra a
+    /// instalação no marcador. Em um cofre que já existia a permissão não muda.
+    fn claim(
+        &mut self,
+        platform: TargetPlatform,
+        install_dir: &Path,
+        existing_state: Option<&InstallState>,
+    ) -> Result<VaultOrigin> {
         reject_symlinks_in_path(self.dir)?;
-        if guard::check_data_content(self.dir)? == DataDir::Free {
+        let origin = if guard::check_data_content(self.dir)? == DataDir::Free {
             if self.existed {
                 self.permissions = fs::metadata(self.dir).map(|meta| meta.permissions()).ok();
             }
             ensure_dir_no_symlink(self.dir, Some(0o700))?;
             step();
+            VaultOrigin::Creating
         } else {
-            warnings.extend(open_permissions_warning(self.dir));
-            match vault_files::owner(platform, install_dir, self.dir) {
-                VaultOwner::Unclaimed | VaultOwner::Abandoned => {}
-                VaultOwner::Marked => return Ok(warnings),
-                VaultOwner::Other(other) => {
-                    warnings.push(format!(
-                        "o cofre em '{}' também é usado pela instalação em '{}', que continua \
-                         registrada como dona dele",
-                        self.dir.display(),
-                        other.display()
-                    ));
-                    return Ok(warnings);
-                }
-                VaultOwner::Unproven => {
-                    warnings.push(format!(
-                        "o arquivo '{}' não é do ATRIUM e foi preservado; sem o marcador, \
-                         --purge-data não apagará este cofre",
-                        self.dir.join(vault_files::DATA_MARKER_FILE).display()
-                    ));
-                    return Ok(warnings);
-                }
-            }
+            self.warnings.extend(open_permissions_warning(self.dir));
+            vault_files::origin(platform, install_dir, self.dir, existing_state)
+        };
+        let dir = self.dir.display();
+        if let Some(other) = vault_files::other_user(platform, install_dir, self.dir) {
+            self.warnings.push(format!(
+                "o cofre em '{dir}' também é usado pela instalação em '{}'; enquanto ela existir, \
+                 --purge-data não o apaga",
+                other.display()
+            ));
         }
-        self.marker = Some(fs::read(self.dir.join(vault_files::DATA_MARKER_FILE)).ok());
-        vault_files::write_marker(platform, install_dir, self.dir)?;
-        Ok(warnings)
+        if origin == VaultOrigin::Unknown {
+            self.warnings.push(format!(
+                "não há registro de que o cofre em '{dir}' foi criado por esta instalação; ela vai \
+                 usá-lo, mas --purge-data não o apagará"
+            ));
+        }
+        let marker = self.dir.join(vault_files::DATA_MARKER_FILE);
+        self.marker = Some(fs::read(&marker).ok());
+        if !vault_files::register(platform, install_dir, self.dir, origin)? {
+            self.marker = None;
+            self.warnings.push(format!(
+                "o arquivo '{}' está ilegível e foi preservado; esta instalação não foi \
+                 registrada no cofre",
+                marker.display()
+            ));
+        }
+        Ok(origin)
     }
 
     fn undo(self) {
@@ -1062,6 +1088,7 @@ fn next_state(
             .map(|file| file.path.clone())
             .chain(carried)
             .collect(),
+        vault_origin: None,
         applications_dir: Some(paths.applications_dir.clone()),
         service_dir: Some(paths.service_dir.clone()),
     }
@@ -1210,7 +1237,9 @@ pub fn uninstall(install_dir: &Path, purge_data: bool) -> Result<UninstallReport
             ));
         }
     }
-    let vault_owner = vault_files::owner(state.platform, install_dir, &state.data_dir);
+    let refused = purge_data
+        .then(|| vault_files::purge_refusal(&state))
+        .flatten();
     let lock = OperationLock::acquire(&checked)?;
     // Uma desinstalação interrompida pode ter deixado as versões com o nome provisório.
     recovery::recover(&checked)?;
@@ -1290,23 +1319,14 @@ pub fn uninstall(install_dir: &Path, purge_data: bool) -> Result<UninstallReport
     step();
 
     let mut data_purged = false;
-    let refused = match vault_owner {
-        VaultOwner::Marked | VaultOwner::Unclaimed => None,
-        VaultOwner::Other(dir) => Some(format!(
-            "também é usada pela instalação em '{}'",
-            dir.display()
-        )),
-        VaultOwner::Abandoned => Some("tem o marcador de outra instalação".to_string()),
-        VaultOwner::Unproven => Some(
-            "não tem o marcador desta instalação nem o atrium.env com a chave do cofre".to_string(),
-        ),
-    };
     // Uma pasta já vazia sai sem prova: é o que resta de um purge interrompido.
     if purge_data && state.data_dir.exists() && fs::remove_dir(&state.data_dir).is_ok() {
         data_purged = true;
     } else if let (true, true, Some(reason)) = (purge_data, state.data_dir.exists(), &refused) {
         warnings.push(format!(
-            "a posse da pasta de dados '{}' não foi comprovada ({reason}); nada foi apagado nela",
+            "a posse da pasta de dados '{}' não foi comprovada: {reason}. Nada foi apagado nela. Para \
+             apagar à mão, confirme que nenhuma instalação do ATRIUM a usa e apague os arquivos do \
+             cofre",
             state.data_dir.display()
         ));
     } else if purge_data && state.data_dir.exists() {
@@ -1341,6 +1361,13 @@ pub fn uninstall(install_dir: &Path, purge_data: bool) -> Result<UninstallReport
             Err(error) => return Err(InstallerError::io(&path, error)),
         }
         step();
+    }
+    if state.data_dir.is_absolute() {
+        // Por último: enquanto o estado existir, o registro protege o cofre. Um que sobre
+        // depois de uma queda não bloqueia ninguém, porque a instalação já não existe.
+        if let Err(error) = vault_files::unregister(state.platform, install_dir, &state.data_dir) {
+            warnings.push(format!("o registro no cofre não foi retirado: {error}"));
+        }
     }
     drop(lock);
     let removed_install_dir = fs::remove_dir(install_dir).is_ok();

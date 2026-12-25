@@ -516,17 +516,17 @@ fn end_to_end_install_reinstall_autoupdate_rollback_and_uninstall() {
     assert!(paths.data_dir.exists());
     assert!(vault_sentinel.is_file());
 
-    // Cenário 4b: reinstala e depois faz uninstall COM --purge-data -> remove tudo.
-    let _ = install(&cfg).unwrap();
+    // Cenário 4b: a reinstalação usa o cofre que ficou, mas o estado que provava a posse
+    // saiu com o aplicativo: `--purge-data` é recusado e nada é apagado.
+    let reinstalled = install(&cfg).unwrap();
+    assert!(!reinstalled.env_file_created);
     let uninst_purge = uninstall(&paths.install_dir, true).unwrap();
-    assert!(uninst_purge.removed_install_dir);
-    assert!(!paths.install_dir.exists());
-    // Só sobra o arquivo que o ATRIUM não reconhece.
-    let kept: Vec<_> = fs::read_dir(&paths.data_dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .collect();
-    assert_eq!(kept, [vault_sentinel]);
+    assert!(uninst_purge.removed_install_dir && !uninst_purge.data_purged);
+    assert!(uninst_purge
+        .warnings
+        .iter()
+        .any(|line| line.contains("posse")));
+    assert!(vault_sentinel.is_file() && paths.data_dir.join("atrium.env").is_file());
 }
 
 #[test]

@@ -6,24 +6,24 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use base64::Engine;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::archive::sha256_hex;
 use crate::error::{InstallerError, Result};
 use crate::fs_safe::write_file_atomic;
 use crate::guard::same_dir;
-use crate::install::{has_installation, load_install_state, INITIAL_ENV_FILE};
+use crate::install::{load_install_state, InstallState, INITIAL_ENV_FILE};
 use crate::os_integration::{managed_marker, MANAGED_MARKER_PREFIX};
 use crate::platform::TargetPlatform;
 use crate::recovery::{step, temp_target};
 
-/// Marcador de posse gravado na pasta de dados, com o ID da instalação que a usa.
+/// Marcador gravado na pasta de dados, com todas as instalações que a usam.
 pub(crate) const DATA_MARKER_FILE: &str = ".atrium-dados";
 const DATA_MARKER_HEADER: &str = "# Pasta de dados do ATRIUM Senda. Não apague este arquivo.\n";
 /// Primeira linha do `atrium.env` que o instalador gera.
 pub(crate) const ENV_HEADER: &str =
     "# Configuração local gerada automaticamente pelo instalador ATRIUM\n";
-const MARKER_INSTALL_DIR: &str = "install_dir=";
 
 /// O que há na pasta escolhida para os dados.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -105,90 +105,246 @@ pub(crate) fn remove_own_temps(dir: &Path) {
     }
 }
 
-struct Marker {
-    line: String,
-    install_dir: Option<PathBuf>,
+/// De onde veio o cofre, para uma instalação. Só [`VaultOrigin::Own`] autoriza apagá-lo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultOrigin {
+    /// Criado por esta instalação, que ainda não terminou. Só aparece no marcador.
+    Creating,
+    /// Criado por esta instalação ou usado por ela desde uma beta anterior.
+    Own,
+    /// Já existia quando esta instalação passou a usá-lo.
+    Unknown,
 }
 
-fn read_marker(dir: &Path) -> Option<Marker> {
-    let text = read_text(&dir.join(DATA_MARKER_FILE))?;
-    let line = text.lines().find(|line| {
-        line.strip_prefix(MANAGED_MARKER_PREFIX)
-            .and_then(|rest| rest.strip_prefix(": "))
-            .is_some_and(|id| is_hex(id, 32))
-    })?;
-    Some(Marker {
-        line: line.to_string(),
-        install_dir: env_value(&text, MARKER_INSTALL_DIR).map(PathBuf::from),
+impl VaultOrigin {
+    const ALL: [Self; 3] = [Self::Creating, Self::Own, Self::Unknown];
+
+    fn word(self) -> &'static str {
+        match self {
+            Self::Creating => "criando",
+            Self::Own => "propria",
+            Self::Unknown => "desconhecida",
+        }
+    }
+}
+
+/// Linha do marcador: uma instalação que usa o cofre.
+/// `ATRIUM-MANAGED: <id> <origem> <pasta do aplicativo>`.
+#[derive(Clone, PartialEq)]
+struct User {
+    /// `ATRIUM-MANAGED: <id>`.
+    marker: String,
+    origin: VaultOrigin,
+    install_dir: PathBuf,
+}
+
+/// Instalações registradas no marcador; vazio se ele não existe, `None` se é inválido.
+fn read_marker(dir: &Path) -> Option<Vec<User>> {
+    let path = dir.join(DATA_MARKER_FILE);
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        _ => {}
+    }
+    let users = read_text(&path)?
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(parse_user)
+        .collect::<Option<Vec<_>>>()?;
+    (!users.is_empty()).then_some(users)
+}
+
+fn parse_user(line: &str) -> Option<User> {
+    let rest = line
+        .strip_prefix(MANAGED_MARKER_PREFIX)?
+        .strip_prefix(": ")?;
+    let mut parts = rest.splitn(3, ' ');
+    let id = parts.next().filter(|id| is_hex(id, 32))?;
+    let word = parts.next()?;
+    let origin = VaultOrigin::ALL
+        .into_iter()
+        .find(|origin| origin.word() == word)?;
+    let install_dir = PathBuf::from(parts.next()?);
+    install_dir.is_absolute().then(|| User {
+        marker: format!("{MANAGED_MARKER_PREFIX}: {id}"),
+        origin,
+        install_dir,
     })
 }
 
-pub(crate) fn write_marker(
+fn write_marker(data_dir: &Path, users: &[User]) -> Result<()> {
+    let mut content = DATA_MARKER_HEADER.to_string();
+    for user in users {
+        content.push_str(&format!(
+            "{} {} {}\n",
+            user.marker,
+            user.origin.word(),
+            user.install_dir.display()
+        ));
+    }
+    let path = data_dir.join(DATA_MARKER_FILE);
+    write_file_atomic(&path, content.as_bytes(), Some(0o600))
+}
+
+/// Registra a instalação no marcador, sem mexer nas outras. Um marcador inválido fica
+/// como está; devolve se o registro vale.
+pub(crate) fn register(
+    platform: TargetPlatform,
+    install_dir: &Path,
+    data_dir: &Path,
+    origin: VaultOrigin,
+) -> Result<bool> {
+    let Some(before) = read_marker(data_dir) else {
+        return Ok(false);
+    };
+    let ours = User {
+        marker: managed_marker(platform, install_dir),
+        origin,
+        install_dir: install_dir.to_path_buf(),
+    };
+    let mut users = before.clone();
+    match users.iter_mut().find(|user| user.marker == ours.marker) {
+        Some(user) => *user = ours,
+        None => users.push(ours),
+    }
+    if users != before {
+        write_marker(data_dir, &users)?;
+    }
+    Ok(true)
+}
+
+/// Tira a instalação do marcador, que sai junto com o último registro.
+pub(crate) fn unregister(
     platform: TargetPlatform,
     install_dir: &Path,
     data_dir: &Path,
 ) -> Result<()> {
-    let content = format!(
-        "{DATA_MARKER_HEADER}{}\n{MARKER_INSTALL_DIR}{}\n",
-        managed_marker(platform, install_dir),
-        install_dir.display()
-    );
-    write_file_atomic(
-        &data_dir.join(DATA_MARKER_FILE),
-        content.as_bytes(),
-        Some(0o600),
-    )
+    let before = read_marker(data_dir).unwrap_or_default();
+    let ours = managed_marker(platform, install_dir);
+    let users: Vec<_> = before
+        .iter()
+        .filter(|user| user.marker != ours)
+        .cloned()
+        .collect();
+    if users.len() == before.len() {
+        return Ok(());
+    }
+    if !users.is_empty() {
+        return write_marker(data_dir, &users);
+    }
+    crate::fs_safe::reject_symlinks_in_path(data_dir)?;
+    let path = data_dir.join(DATA_MARKER_FILE);
+    fs::remove_file(&path).map_err(|e| InstallerError::io(&path, e))
 }
 
-/// De quem é o cofre, para uma instalação que o registra no próprio estado.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum VaultOwner {
-    /// Marcador com o ID desta instalação.
-    Marked,
-    /// Cofre sem marcador, de uma beta anterior.
-    Unclaimed,
-    /// Marcador de uma instalação que não existe mais. A próxima instalação o assume, mas
-    /// ele não autoriza apagar.
-    Abandoned,
-    /// Outra instalação existente registra a mesma pasta.
-    Other(PathBuf),
-    Unproven,
+/// Origem do cofre para a instalação em `install_dir`. A prova é o estado dela, que
+/// precisa registrar esta pasta de dados; o marcador sozinho pode ter vindo em uma cópia.
+pub(crate) fn origin(
+    platform: TargetPlatform,
+    install_dir: &Path,
+    data_dir: &Path,
+    state: Option<&InstallState>,
+) -> VaultOrigin {
+    let Some(users) = read_marker(data_dir) else {
+        return VaultOrigin::Unknown;
+    };
+    let ours = managed_marker(platform, install_dir);
+    let recorded = users
+        .iter()
+        .find(|user| user.marker == ours)
+        .map(|user| user.origin);
+    let state = state.filter(|state| {
+        state.data_dir.is_absolute() && same_dir(platform, &state.data_dir, data_dir)
+    });
+    let is_own = match (state, recorded) {
+        // Primeira instalação interrompida antes de gravar o estado.
+        (None, Some(VaultOrigin::Creating)) => return VaultOrigin::Creating,
+        (None, _) | (_, Some(VaultOrigin::Unknown)) => false,
+        (Some(state), recorded) => match state.vault_origin {
+            Some(VaultOrigin::Unknown) => false,
+            Some(_) => recorded.is_some(),
+            // Estado de beta anterior: vale, salvo se o cofre cita outra criadora.
+            None => env_install_dir(data_dir)
+                .is_none_or(|dir| !dir.is_absolute() || same_dir(platform, &dir, install_dir)),
+        },
+    };
+    if is_own {
+        VaultOrigin::Own
+    } else {
+        VaultOrigin::Unknown
+    }
 }
 
-pub(crate) fn owner(platform: TargetPlatform, install_dir: &Path, data_dir: &Path) -> VaultOwner {
-    let marker = read_marker(data_dir);
-    if fs::symlink_metadata(data_dir.join(DATA_MARKER_FILE)).is_ok() && marker.is_none() {
-        return VaultOwner::Unproven;
-    }
-    if marker
-        .as_ref()
-        .is_some_and(|marker| marker.line == managed_marker(platform, install_dir))
-    {
-        return VaultOwner::Marked;
-    }
-    let env = read_text(&data_dir.join(INITIAL_ENV_FILE)).filter(|text| is_env(text));
-    let named_by_env = env
-        .as_deref()
-        .and_then(|text| env_value(text, "ATRIUM_INSTALL_DIR="))
-        .map(PathBuf::from);
-    let has_marker = marker.is_some();
-    let named_by_marker = marker.and_then(|marker| marker.install_dir);
-    let other = [named_by_marker, named_by_env]
+/// Pasta do aplicativo que criou o cofre. A beta.1 não a gravava.
+fn env_install_dir(data_dir: &Path) -> Option<PathBuf> {
+    let text = read_text(&data_dir.join(INITIAL_ENV_FILE))?;
+    env_value(&text, "ATRIUM_INSTALL_DIR=").map(PathBuf::from)
+}
+
+/// Outra instalação que ainda existe e usa este cofre: as registradas, a que o
+/// `atrium.env` cita e as dos caminhos padrão.
+pub(crate) fn other_user(
+    platform: TargetPlatform,
+    install_dir: &Path,
+    data_dir: &Path,
+) -> Option<PathBuf> {
+    let defaults = [platform.default_paths(), platform.legacy_paths()]
         .into_iter()
         .flatten()
+        .map(|paths| paths.install_dir);
+    read_marker(data_dir)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|user| user.install_dir)
+        .chain(env_install_dir(data_dir))
+        .chain(defaults)
         .find(|dir| {
             dir.is_absolute()
                 && !same_dir(platform, dir, install_dir)
-                && has_installation(dir)
-                && load_install_state(dir)
-                    .is_ok_and(|state| same_dir(platform, &state.data_dir, data_dir))
-        });
-    match (other, env) {
-        (Some(dir), _) => VaultOwner::Other(dir),
-        (None, _) if has_marker => VaultOwner::Abandoned,
-        (None, Some(_)) => VaultOwner::Unclaimed,
-        (None, None) => VaultOwner::Unproven,
+                && still_uses(platform, dir, data_dir)
+        })
+}
+
+/// Na dúvida, sim: estado ilegível ou disco desconectado não provam que ela saiu.
+fn still_uses(platform: TargetPlatform, install_dir: &Path, data_dir: &Path) -> bool {
+    let root = install_dir.ancestors().last();
+    if root.is_some_and(|root| !root.exists()) {
+        return true;
     }
+    match load_install_state(install_dir) {
+        Ok(state) => !state.data_dir.is_absolute() || same_dir(platform, &state.data_dir, data_dir),
+        Err(InstallerError::NotInstalled(_)) => false,
+        // Um arquivo no lugar da pasta.
+        Err(InstallerError::Io { source, .. })
+            if source.kind() == std::io::ErrorKind::NotADirectory =>
+        {
+            false
+        }
+        Err(_) => true,
+    }
+}
+
+/// Por que esta instalação não pode apagar o cofre, ou `None` se pode.
+pub(crate) fn purge_refusal(state: &InstallState) -> Option<String> {
+    let (platform, install_dir, data_dir) = (state.platform, &state.install_dir, &state.data_dir);
+    let Some(users) = read_marker(data_dir) else {
+        return Some(format!("o arquivo {DATA_MARKER_FILE} dela está ilegível"));
+    };
+    if let Some(other) = other_user(platform, install_dir, data_dir) {
+        return Some(format!(
+            "ela também é usada pela instalação em '{}'",
+            other.display()
+        ));
+    }
+    if origin(platform, install_dir, data_dir, Some(state)) != VaultOrigin::Own {
+        return Some("não há registro de que o cofre foi criado por esta instalação".to_string());
+    }
+    // Sem a chave, só o registro desta instalação mostra que a pasta é um cofre.
+    let ours = managed_marker(platform, install_dir);
+    if !is_vault(data_dir) && !users.iter().any(|user| user.marker == ours) {
+        return Some("falta o atrium.env com a chave do cofre".to_string());
+    }
+    None
 }
 
 /// Pasta conhecida do cofre; cada uma aceita só os próprios arquivos.

@@ -544,6 +544,8 @@ fn cmd_uninstall(args: UninstallArgs) -> Result<()> {
         if let Some(data_dir) = &report.data_dir {
             if report.data_purged {
                 println!("Diretório de dados removido: {}", data_dir.display());
+            } else if args.purge_data && !data_dir.exists() {
+                println!("A pasta de dados {} já não existia.", data_dir.display());
             } else if args.purge_data {
                 println!(
                     "A pasta de dados {} não foi removida por inteiro; os avisos explicam o motivo.",

@@ -396,35 +396,6 @@ fn falha_na_instalacao_devolve_a_pasta_vazia_como_estava() {
     assert_eq!(mode & 0o777, 0o755);
 }
 
-/// O cofre que outra instalação ainda usa não muda de dono nem é apagado.
-#[test]
-fn cofre_de_outra_instalacao_existente_nao_e_apagado() {
-    for marked in [true, false] {
-        let tmp = TempDir::new().unwrap();
-        let first = shared_paths(tmp.path(), "a");
-        if marked {
-            install(&config(tmp.path(), current(), &first)).unwrap();
-        } else {
-            plant_beta2(current(), &first);
-        }
-        let mut second = shared_paths(tmp.path(), "b");
-        second.data_dir.clone_from(&first.data_dir);
-        second.bin_dir = tmp.path().join("b/bin");
-        second.applications_dir = tmp.path().join("b/ATRIUM Senda.app");
-        second.service_dir = tmp.path().join("b/svc");
-        let before = tree(&first.data_dir);
-        let report = install(&config(tmp.path(), current(), &second)).unwrap();
-        assert!(report.warnings.iter().any(|line| line.contains("dona")));
-        let report = uninstall(&second.install_dir, true).unwrap();
-        assert!(!report.data_purged);
-        assert!(report.warnings.iter().any(|line| line.contains("posse")));
-        assert_eq!(before, tree(&first.data_dir));
-        assert!(!second.install_dir.exists());
-        assert!(uninstall(&first.install_dir, true).is_ok());
-        assert_eq!(first.data_dir.exists(), !marked, "vault.enc sintético");
-    }
-}
-
 /// Reinstalar sem a pasta de dados criaria um cofre vazio no lugar do verdadeiro.
 #[test]
 fn reinstalar_com_o_cofre_ausente_recusa_sem_criar_outro() {
@@ -614,10 +585,14 @@ enum Op {
     Rollback,
     Uninstall,
     Purge,
+    /// Outra instalação passa a usar o cofre de `a`.
+    Join,
+    /// Essa outra instalação sai.
+    Leave,
 }
 
 impl Op {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 10] = [
         Self::Fresh,
         Self::OverBeta2,
         Self::Reinstall,
@@ -626,11 +601,20 @@ impl Op {
         Self::Rollback,
         Self::Uninstall,
         Self::Purge,
+        Self::Join,
+        Self::Leave,
     ];
 
     fn prepare(self, root: &Path, platform: TargetPlatform) {
         let paths = shared_paths(root, "a");
         if self == Self::Fresh {
+            return;
+        }
+        if matches!(self, Self::Join | Self::Leave) {
+            install(&config(root, platform, &paths)).unwrap();
+            if self == Self::Leave {
+                install(&config(root, platform, &joined(root))).unwrap();
+            }
             return;
         }
         plant_beta2(platform, &paths);
@@ -679,6 +663,8 @@ impl Op {
             Self::Uninstall | Self::Purge => {
                 uninstall(&paths.install_dir, self == Self::Purge).map(drop)
             }
+            Self::Join => install(&config(root, platform, &joined(root))).map(drop),
+            Self::Leave => uninstall(&joined(root).install_dir, false).map(drop),
         }
     }
 
@@ -764,7 +750,7 @@ fn sweep(op: Op, platform: TargetPlatform, expected_steps: u32) {
         let resumes = match op {
             Op::Fresh | Op::OverBeta2 | Op::Reinstall => true,
             Op::Uninstall | Op::Purge => load_install_state(&paths.install_dir).is_ok(),
-            Op::Update | Op::Refresh | Op::Rollback => false,
+            _ => false,
         };
         if resumes && step % 4 != 0 {
             crash_at(op, platform, tmp.path(), step % 4);
@@ -774,6 +760,10 @@ fn sweep(op: Op, platform: TargetPlatform, expected_steps: u32) {
         if matches!(op, Op::Uninstall | Op::Purge) {
             // Na última etapa só falta apagar a pasta, já vazia.
             after.retain(|path| path != Path::new("a/app") || !tree(&paths.install_dir).is_empty());
+        }
+        if op == Op::Uninstall {
+            // O registro sai depois do estado; na última queda ele sobra, sem efeito.
+            after.retain(|path| !path.ends_with(DATA_MARKER));
         }
         assert_eq!(after, settled, "{label}");
         if matches!(op, Op::Uninstall | Op::Purge) {
@@ -1252,8 +1242,9 @@ fn pasta_de_dados_propria_recebe_marcador_com_o_id_da_instalacao() {
         let id = atrium_installer::installation_id(current(), &paths.install_dir);
         let marker = fs::read_to_string(paths.data_dir.join(DATA_MARKER)).unwrap();
         assert!(marker.contains(&id), "{marker}");
-        assert!(uninstall(&paths.install_dir, true).unwrap().data_purged);
-        assert!(!paths.data_dir.exists());
+        // O cofre já existia: a segunda instalação usa, mas não apaga.
+        assert!(!uninstall(&paths.install_dir, true).unwrap().data_purged);
+        assert!(paths.data_dir.join("atrium.env").exists());
     }
 }
 
@@ -1387,4 +1378,318 @@ fn instalacao_nova_nao_sobrescreve_arquivos_do_usuario_na_pasta_do_aplicativo() 
         assert!(install(&cfg).is_err(), "sobrescreveu {name}");
         assert_eq!(before, tree(tmp.path()));
     }
+}
+
+// --- Cofre usado por mais de uma instalação ---------------------------------------
+
+/// Instalação `name` com pastas próprias e o cofre `data_dir`.
+fn beside(root: &Path, name: &str, data_dir: &Path) -> PlatformPaths {
+    let dir = root.join(name);
+    PlatformPaths {
+        install_dir: dir.join("app"),
+        data_dir: data_dir.to_path_buf(),
+        bin_dir: dir.join("bin"),
+        applications_dir: dir.join("ATRIUM Senda.app"),
+        service_dir: dir.join("svc"),
+    }
+}
+
+/// `b`, sobre o cofre de `a`.
+fn joined(root: &Path) -> PlatformPaths {
+    beside(root, "b", &shared_paths(root, "a").data_dir)
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Era {
+    Beta1,
+    Beta2,
+    Now,
+}
+
+/// Instalação `a` da época, com um cofre completo e só com arquivos do ATRIUM.
+fn plant(era: Era, root: &Path) -> PlatformPaths {
+    let paths = shared_paths(root, "a");
+    if era == Era::Now {
+        install(&config(root, current(), &paths)).unwrap();
+    } else {
+        plant_beta2(current(), &paths);
+        fs::remove_file(paths.data_dir.join("vault.enc")).unwrap();
+    }
+    if era == Era::Beta1 {
+        // A beta.1 não gravava `ATRIUM_INSTALL_DIR`.
+        let env = paths.data_dir.join("atrium.env");
+        let text = fs::read_to_string(&env).unwrap();
+        let lines = text
+            .lines()
+            .filter(|line| !line.starts_with("ATRIUM_INSTALL_DIR="));
+        let text = lines.map(|line| format!("{line}\n")).collect::<String>();
+        fs::write(env, text).unwrap();
+    }
+    write_all(&paths.data_dir, &vault_files());
+    paths
+}
+
+/// O cofre, sem o marcador, que muda quando uma instalação entra ou sai.
+fn vault(paths: &PlatformPaths) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut files = tree(&paths.data_dir);
+    files.remove(&paths.data_dir.join(DATA_MARKER));
+    files
+}
+
+fn assert_refused(paths: &PlatformPaths, label: &str) {
+    let before = vault(paths);
+    let report = uninstall(&paths.install_dir, true).unwrap();
+    assert_eq!(before, vault(paths), "{label}: o cofre mudou");
+    assert!(!report.data_purged, "{label}");
+    let text = report.warnings.join("\n");
+    assert!(
+        text.contains("posse") && text.contains("apagar à mão"),
+        "{label}: {text}"
+    );
+    assert!(!paths.install_dir.exists(), "{label}");
+}
+
+fn assert_purged(paths: &PlatformPaths, label: &str) {
+    let report = uninstall(&paths.install_dir, true).unwrap();
+    assert!(report.data_purged, "{label}: {:?}", report.warnings);
+    assert!(!paths.data_dir.exists(), "{label}");
+}
+
+#[test]
+fn purge_da_dona_e_recusado_enquanto_outra_usa_o_cofre() {
+    for era in [Era::Now, Era::Beta1, Era::Beta2] {
+        let label = format!("{era:?}");
+        let tmp = TempDir::new().unwrap();
+        let first = plant(era, tmp.path());
+        let second = joined(tmp.path());
+        install(&config(tmp.path(), current(), &second)).unwrap();
+        assert_refused(&first, &label);
+        // A que sobrou nunca foi a dona.
+        assert_refused(&second, &label);
+    }
+}
+
+#[test]
+fn purge_de_quem_chegou_depois_e_recusado_e_o_da_dona_volta_a_valer() {
+    for era in [Era::Now, Era::Beta1, Era::Beta2] {
+        let label = format!("{era:?}");
+        let tmp = TempDir::new().unwrap();
+        let first = plant(era, tmp.path());
+        let second = joined(tmp.path());
+        let report = install(&config(tmp.path(), current(), &second)).unwrap();
+        let text = report.warnings.join("\n");
+        assert!(text.contains("--purge-data"), "{label} sem aviso: {text}");
+        assert_eq!(text.contains("também é usado"), era != Era::Beta1, "{text}");
+        assert_refused(&second, &label);
+        assert_purged(&first, &label);
+    }
+}
+
+/// Reinstalar quem chegou depois não a torna dona, nem se o marcador ou o campo do
+/// estado se perder.
+#[test]
+fn quem_chegou_depois_nunca_vira_dona() {
+    for lost in ["nada", "marcador", "estado"] {
+        let tmp = TempDir::new().unwrap();
+        plant(Era::Beta1, tmp.path());
+        let second = joined(tmp.path());
+        let cfg = config(tmp.path(), current(), &second);
+        install(&cfg).unwrap();
+        match lost {
+            "marcador" => fs::remove_file(second.data_dir.join(DATA_MARKER)).unwrap(),
+            // O que um servidor da beta.2 faz ao gravar o estado.
+            "estado" => set_state(&second.install_dir, |state| {
+                state.as_object_mut().unwrap().remove("vault_origin");
+            }),
+            _ => {}
+        }
+        install(&cfg).unwrap();
+        assert_refused(&second, lost);
+    }
+}
+
+#[test]
+fn outra_instalacao_apagada_a_mao_nao_bloqueia_e_ilegivel_bloqueia() {
+    let tmp = TempDir::new().unwrap();
+    let first = plant(Era::Now, tmp.path());
+    let second = joined(tmp.path());
+    install(&config(tmp.path(), current(), &second)).unwrap();
+    fs::remove_dir_all(&second.install_dir).unwrap();
+    assert_purged(&first, "apagada");
+
+    let tmp = TempDir::new().unwrap();
+    let first = plant(Era::Now, tmp.path());
+    let second = joined(tmp.path());
+    install(&config(tmp.path(), current(), &second)).unwrap();
+    fs::write(second.install_dir.join("install-state.json"), "{").unwrap();
+    assert_refused(&first, "ilegível");
+}
+
+#[test]
+fn beta_atualizada_no_lugar_continua_podendo_apagar_o_proprio_cofre() {
+    for era in [Era::Beta1, Era::Beta2] {
+        for way in [
+            "nenhuma",
+            "instalador",
+            "atualizador",
+            "os dois",
+            "duas vezes",
+        ] {
+            let label = format!("{era:?} {way}");
+            let tmp = TempDir::new().unwrap();
+            let paths = plant(era, tmp.path());
+            if ["atualizador", "os dois"].contains(&way) {
+                let (check, updater) = update_to_beta3(tmp.path(), current(), &paths);
+                atrium_installer::apply_update(&check, &updater, |_| Ok(())).unwrap();
+            }
+            let times = match way {
+                "instalador" | "os dois" => 1,
+                "duas vezes" => 2,
+                _ => 0,
+            };
+            for _ in 0..times {
+                let report = install(&config(tmp.path(), current(), &paths)).unwrap();
+                let text = report.warnings.join("\n");
+                assert!(!text.contains("--purge-data"), "{label}: {text}");
+            }
+            assert_purged(&paths, &label);
+        }
+    }
+}
+
+/// O marcador vai junto na cópia. Nem na mesma pasta de aplicativo ele vale como prova.
+#[test]
+fn cofre_copiado_de_outro_computador_e_usado_mas_nao_apagado() {
+    for era in [Era::Now, Era::Beta1, Era::Beta2] {
+        for same_path in [true, false] {
+            let label = format!("{era:?} {same_path}");
+            let tmp = TempDir::new().unwrap();
+            let first = plant(era, tmp.path());
+            fs::remove_dir_all(&first.install_dir).unwrap();
+            for name in ["shared-bin", "shared-apps", "shared-services"] {
+                let _ = fs::remove_dir_all(tmp.path().join(name));
+            }
+            let mut here = first;
+            if !same_path {
+                here.install_dir = tmp.path().join("c/app");
+            }
+            let before = vault(&here);
+            let report = install(&config(tmp.path(), current(), &here)).unwrap();
+            assert_eq!(before, vault(&here), "{label}");
+            assert!(
+                report.warnings.join("\n").contains("--purge-data"),
+                "{label}"
+            );
+            assert_refused(&here, &label);
+        }
+    }
+}
+
+/// Sem um marcador legível não se sabe quem mais usa o cofre.
+#[test]
+fn marcador_perdido_ou_ilegivel_nao_autoriza_apagar() {
+    for content in [None, Some(""), Some("minhas notas\n")] {
+        for reinstall in [false, true] {
+            let label = format!("{content:?} {reinstall}");
+            let tmp = TempDir::new().unwrap();
+            let paths = plant(Era::Now, tmp.path());
+            let marker = paths.data_dir.join(DATA_MARKER);
+            match content {
+                None => fs::remove_file(&marker).unwrap(),
+                Some(text) => fs::write(&marker, text).unwrap(),
+            }
+            if reinstall {
+                install(&config(tmp.path(), current(), &paths)).unwrap();
+                if let Some(text) = content {
+                    assert_eq!(fs::read_to_string(&marker).unwrap(), text);
+                }
+            }
+            assert_refused(&paths, &label);
+        }
+    }
+}
+
+/// Queda em cada etapa em que `b` entra no cofre de `a`, ou sai dele.
+#[test]
+fn queda_no_registro_nao_apaga_nem_prende_o_cofre() {
+    for op in [Op::Join, Op::Leave] {
+        for retry in [false, true] {
+            let mut step = 1;
+            loop {
+                let label = format!("{op:?} {retry} etapa {step}");
+                let tmp = TempDir::new().unwrap();
+                op.prepare(tmp.path(), current());
+                let first = shared_paths(tmp.path(), "a");
+                let second = joined(tmp.path());
+                write_all(&first.data_dir, &vault_files());
+                let before = vault(&first);
+                if !crash_at(op, current(), tmp.path(), step) {
+                    break;
+                }
+                let temporary = |path: &PathBuf| path.to_string_lossy().contains(".tmp-");
+                let mut after = vault(&first);
+                after.retain(|path, _| !temporary(path) || before.contains_key(path));
+                assert_eq!(before, after, "{label}");
+                let exists = atrium_installer::has_installation(&second.install_dir);
+                if retry && (op == Op::Join || exists) {
+                    op.run(tmp.path(), current()).unwrap();
+                }
+                let exists = atrium_installer::has_installation(&second.install_dir);
+                if op == Op::Join && retry {
+                    assert_eq!(before, vault(&first), "{label}: sobra");
+                    assert_refused(&second, &label);
+                    assert_purged(&first, &label);
+                } else if exists {
+                    assert_refused(&first, &label);
+                } else {
+                    assert_purged(&first, &label);
+                }
+                step += 1;
+            }
+            eprintln!("{op:?} retomada={retry}: {} etapas", step - 1);
+            assert!(step > 3, "{op:?}: só {} etapas", step - 1);
+        }
+    }
+}
+
+/// A instalação que caiu no meio e foi repetida continua dona do cofre.
+#[test]
+fn queda_no_registro_nao_tira_a_posse_de_quem_criou_o_cofre() {
+    for op in [Op::Fresh, Op::OverBeta2, Op::Reinstall] {
+        let mut step = 1;
+        loop {
+            let tmp = TempDir::new().unwrap();
+            let paths = shared_paths(tmp.path(), "a");
+            op.prepare(tmp.path(), current());
+            if !crash_at(op, current(), tmp.path(), step) {
+                break;
+            }
+            op.run(tmp.path(), current()).unwrap();
+            let _ = fs::remove_file(paths.data_dir.join("vault.enc"));
+            write_all(&paths.data_dir, &vault_files());
+            assert_purged(&paths, &format!("{op:?} etapa {step}"));
+            step += 1;
+        }
+    }
+}
+
+#[test]
+fn purge_com_a_pasta_de_dados_ausente_nao_cita_avisos() {
+    let tmp = TempDir::new().unwrap();
+    let paths = plant(Era::Now, tmp.path());
+    fs::remove_dir_all(&paths.data_dir).unwrap();
+    let home = tmp.path().join("casa");
+    fs::create_dir_all(&home).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_atrium-installer"))
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("LOCALAPPDATA", &home)
+        .args(["uninstall", "--purge-data", "--yes", "--install-dir"])
+        .arg(&paths.install_dir)
+        .output()
+        .unwrap();
+    let text = combined(&output);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("já não existia"), "{text}");
+    assert!(!text.contains("avisos"), "{text}");
 }
