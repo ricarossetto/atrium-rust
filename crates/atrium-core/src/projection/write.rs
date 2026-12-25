@@ -341,6 +341,151 @@ fn comparable_finance_value(
     ))
 }
 
+/// Para cada item enviado, qual registro visível já gravado ele é.
+///
+/// O id decide; com id repetido, cada registro responde por um só item. Sem id
+/// decide o conteúdo e, para o item editado, o escopo: um particular que não
+/// reapareceu continua particular, e não sobram particulares além dos que
+/// existiam. `None` é item novo.
+fn recognize_items(
+    visible: &[&Value],
+    sent: &[Value],
+    include_process_id: bool,
+) -> Vec<Option<usize>> {
+    let keys = |item: &Value| -> Vec<String> {
+        let keys = record_lookup_keys(item, include_process_id);
+        keys.iter().map(|k| normalize_collision_key(k)).collect()
+    };
+    let private = |item: &Value| record_private_info(item).0;
+    let mut by_key: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut by_content: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    let mut free: BTreeSet<usize> = BTreeSet::new();
+    for (index, item) in visible.iter().enumerate().filter(|(_, v)| v.is_object()) {
+        for key in keys(item) {
+            by_key.entry(key).or_default().push(index);
+        }
+        by_content.entry(content_key(item)).or_default().push(index);
+        free.insert(index);
+    }
+
+    // Intacto.
+    let mut out = vec![None; sent.len()];
+    let mut pending = Vec::new();
+    for (index, item) in sent.iter().enumerate().filter(|(_, v)| v.is_object()) {
+        out[index] = by_content.get_mut(&content_key(item)).and_then(Vec::pop);
+        match out[index] {
+            Some(origin) => {
+                free.remove(&origin);
+            }
+            None => pending.push(index),
+        }
+    }
+    // Mesmo id.
+    pending.retain(|index| {
+        let same: Vec<usize> = keys(&sent[*index])
+            .iter()
+            .filter_map(|key| by_key.get(key))
+            .flatten()
+            .copied()
+            .collect();
+        let left = same.iter().filter(|origin| free.contains(origin));
+        out[*index] = closest(visible, left, &sent[*index]).or_else(|| {
+            // Cópia a mais do mesmo id: não cria outro particular.
+            let last = same.last().copied();
+            last.filter(|origin| !(private(visible[*origin]) && private(&sent[*index])))
+        });
+        if let Some(origin) = out[*index] {
+            free.remove(&origin);
+        }
+        same.is_empty()
+    });
+    // Particular sem id, editado.
+    let mut gone: BTreeSet<usize> = free
+        .iter()
+        .copied()
+        .filter(|origin| private(visible[*origin]) && keys(visible[*origin]).is_empty())
+        .collect();
+    if gone.is_empty() {
+        return out;
+    }
+    pending.retain(|index| {
+        if private(&sent[*index]) {
+            out[*index] = closest(visible, gone.iter(), &sent[*index]);
+            if let Some(origin) = out[*index] {
+                gone.remove(&origin);
+            }
+            return false;
+        }
+        true
+    });
+    // Enviado sem a marca de particular: se não pode ser um comum editado, é o
+    // particular que sumiu, e o escopo dele não muda.
+    pending.retain(|index| {
+        let text = without_scope(&sent[*index]);
+        let same = gone.iter().find(|o| without_scope(visible[**o]) == text);
+        out[*index] = same.copied();
+        if let Some(origin) = out[*index] {
+            gone.remove(&origin);
+        }
+        out[*index].is_none()
+    });
+    let mut commons = free.iter().filter(|o| !private(visible[**o])).count();
+    let declared = |index: &usize| trimmed_field(&sent[*index], "scope").is_some();
+    let (declared, silent): (Vec<usize>, Vec<usize>) = pending.into_iter().partition(declared);
+    for group in [declared, silent] {
+        if group.len() <= commons {
+            commons -= group.len();
+            continue;
+        }
+        for index in group {
+            out[index] = closest(visible, gone.iter(), &sent[index]);
+        }
+    }
+    out
+}
+
+/// O registro com os mesmos campos de acesso e mais campos iguais aos de `item`.
+fn closest<'a>(
+    visible: &[&Value],
+    options: impl Iterator<Item = &'a usize>,
+    item: &Value,
+) -> Option<usize> {
+    let likeness = |origin: &usize| {
+        let old = visible[*origin];
+        let access = ["scope", "privateOwnerUserId", "ownerUserId", "workspaceId"]
+            .iter()
+            .all(|key| optional_trimmed_eq(old.get(*key), item.get(*key)));
+        let fields = old.as_object().into_iter().flatten();
+        let equal = fields.filter(|(key, value)| item.get(*key) == Some(*value));
+        (access, equal.count(), std::cmp::Reverse(*origin))
+    };
+    options.copied().max_by_key(likeness)
+}
+
+fn without_scope(item: &Value) -> String {
+    let mut item = item.clone();
+    if let Some(map) = item.as_object_mut() {
+        for key in ["scope", "privateOwnerUserId", "ownerUserId"] {
+            map.remove(key);
+        }
+    }
+    content_key(&item)
+}
+
+/// Id do item que pertence a um registro oculto, e não ao que ele já era.
+fn hidden_key(item: &Value, origin: Option<&Value>, hidden: &BTreeSet<String>) -> Option<String> {
+    let own = origin.map(|origin| record_lookup_keys(origin, false));
+    let own: Vec<String> = own
+        .iter()
+        .flatten()
+        .map(|k| normalize_collision_key(k))
+        .collect();
+    record_lookup_keys(item, false).into_iter().find(|key| {
+        let key = normalize_collision_key(key);
+        hidden.contains(&key) && !own.contains(&key)
+    })
+}
+
 fn preserve_and_guard_nested_finance(
     incoming: &mut Map<String, Value>,
     previous: Option<&Map<String, Value>>,
@@ -360,12 +505,10 @@ fn preserve_and_guard_nested_finance(
             .unwrap_or(&[]);
         let mut hidden = Vec::new();
         let mut hidden_ids = BTreeSet::new();
-        let mut visible_by_id: BTreeMap<String, &Value> = BTreeMap::new();
+        let mut visible: Vec<&Value> = Vec::new();
         for item in prev_items {
             if ctx.eval_financial_entry_access(item) == HideReason::Visible {
-                for key in record_lookup_keys(item, false) {
-                    visible_by_id.insert(normalize_collision_key(&key), item);
-                }
+                visible.push(item);
             } else {
                 for key in record_lookup_keys(item, false) {
                     hidden_ids.insert(normalize_collision_key(&key));
@@ -386,14 +529,14 @@ fn preserve_and_guard_nested_finance(
             )));
         };
         let mut merged = hidden.clone();
-        for item in inc_items {
-            for key in record_lookup_keys(item, false) {
-                if hidden_ids.contains(&normalize_collision_key(&key)) {
-                    return Err(ProjectionError::HiddenRecordCollision {
-                        collection: format!("{owner}.{sub_name}"),
-                        record_id: key,
-                    });
-                }
+        let origins = recognize_items(&visible, inc_items, false);
+        for (item, origin) in inc_items.iter().zip(origins) {
+            let prev_item = origin.map(|index| visible[index]);
+            if let Some(record_id) = hidden_key(item, prev_item, &hidden_ids) {
+                return Err(ProjectionError::HiddenRecordCollision {
+                    collection: format!("{owner}.{sub_name}"),
+                    record_id,
+                });
             }
             if !item.is_object() {
                 return Err(ProjectionError::InvalidState(format!(
@@ -401,10 +544,6 @@ fn preserve_and_guard_nested_finance(
                 )));
             }
             reject_if_secret(item, &format!("{owner}.{sub_name}"), false)?;
-            let keys = record_lookup_keys(item, false);
-            let prev_item = keys
-                .iter()
-                .find_map(|k| visible_by_id.get(&normalize_collision_key(k)).copied());
             let target = format!("{owner}.{sub_name}");
             match prev_item {
                 None => {
@@ -459,14 +598,10 @@ fn preserve_and_guard_nested_subitems(
 
         let mut hidden_sub: Vec<Value> = Vec::new();
         let mut hidden_ids: BTreeSet<String> = BTreeSet::new();
-        let mut visible_by_id: BTreeMap<String, &Value> = BTreeMap::new();
-        let mut visible_prev: Vec<Value> = Vec::new();
+        let mut visible: Vec<&Value> = Vec::new();
         for item in prev_items {
             if ctx.eval_nested_subitem(sub_name, item) == HideReason::Visible {
-                visible_prev.push(item.clone());
-                for key in record_lookup_keys(item, false) {
-                    visible_by_id.insert(normalize_collision_key(&key), item);
-                }
+                visible.push(item);
             } else {
                 for key in record_lookup_keys(item, false) {
                     hidden_ids.insert(normalize_collision_key(&key));
@@ -515,24 +650,20 @@ fn preserve_and_guard_nested_subitems(
         }
 
         let mut merged_sub = hidden_sub.clone();
-        for item in inc_items {
-            for key in record_lookup_keys(item, false) {
-                if hidden_ids.contains(&normalize_collision_key(&key)) {
-                    return Err(ProjectionError::HiddenRecordCollision {
-                        collection: format!("{collection}.{sub_name}"),
-                        record_id: key,
-                    });
-                }
+        let origins = recognize_items(&visible, inc_items, false);
+        for (item, origin) in inc_items.iter().zip(origins) {
+            let prev_item = origin.map(|index| visible[index]);
+            if let Some(record_id) = hidden_key(item, prev_item, &hidden_ids) {
+                return Err(ProjectionError::HiddenRecordCollision {
+                    collection: format!("{collection}.{sub_name}"),
+                    record_id,
+                });
             }
             if !item.is_object() {
                 merged_sub.push(item.clone());
                 continue;
             }
             let sub_col = format!("{collection}.{sub_name}");
-            let keys = record_lookup_keys(item, false);
-            let prev_item = keys
-                .iter()
-                .find_map(|k| visible_by_id.get(&normalize_collision_key(k)).copied());
             match prev_item {
                 None => {
                     let clean =
@@ -966,8 +1097,6 @@ fn merge_domain_collection(
 ) -> Result<Value, ProjectionError> {
     let is_process_col = collection == "processes";
     let mut hidden: Vec<Value> = Vec::new();
-    // Chave de busca -> índice em `visible_persisted`.
-    let mut visible_by_id: BTreeMap<String, usize> = BTreeMap::new();
     let mut hidden_ids: BTreeSet<String> = BTreeSet::new();
     let mut visible_persisted: Vec<Value> = Vec::new();
     let mut visible_persisted_clean: Vec<Value> = Vec::new();
@@ -977,12 +1106,8 @@ fn merge_domain_collection(
         if reason == HideReason::Visible {
             let (clean, count) = strip_credential_secrets(item, false);
             *stripped_secrets += count;
-            let index = visible_persisted.len();
             visible_persisted.push(item.clone());
             visible_persisted_clean.push(clean);
-            for key in record_lookup_keys(item, is_process_col) {
-                visible_by_id.insert(normalize_collision_key(&key), index);
-            }
         } else {
             for key in record_lookup_keys(item, is_process_col) {
                 let norm = normalize_collision_key(&key);
@@ -1066,18 +1191,15 @@ fn merge_domain_collection(
     let mut incoming_sources: Vec<Option<usize>> = Vec::with_capacity(inc_items.len());
     let mut seen_incoming_ids: BTreeMap<String, usize> = BTreeMap::new();
 
-    for raw_item in inc_items {
+    let known: Vec<&Value> = visible_persisted.iter().collect();
+    let origins = recognize_items(&known, inc_items, is_process_col);
+    for (raw_item, source) in inc_items.iter().zip(origins) {
         if !raw_item.is_object() {
             return Err(ProjectionError::InvalidState(format!(
                 "Registro inválido na coleção '{collection}': esperado objeto JSON."
             )));
         }
         reject_if_secret(raw_item, collection, false)?;
-        let keys = record_lookup_keys(raw_item, is_process_col);
-        let source = keys
-            .iter()
-            .find_map(|k| visible_by_id.get(&normalize_collision_key(k)).copied());
-
         let final_item = match source.and_then(|index| visible_persisted.get(index)) {
             None => {
                 // B-4: criar novo processo exige processes.create ou office.manage.

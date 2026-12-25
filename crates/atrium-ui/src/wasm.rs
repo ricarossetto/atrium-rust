@@ -1343,9 +1343,16 @@ async fn run_save_state(plan: StateSaveRequestPlan) {
         Ok(outcome) if (200..300).contains(&outcome.status) => {
             match parse_state_save_response(&outcome.body) {
                 Ok(saved) => {
-                    with_app(|app| {
-                        app.state_mutation_saved(plan.next_raw_state, &saved, outcome.etag)
+                    let deleted = with_app(|app| {
+                        let deleted = app.pending_delete.is_some();
+                        app.state_mutation_saved(plan.next_raw_state, &saved, outcome.etag);
+                        deleted
                     });
+                    // Excluir pode mudar o escopo do que estava ligado: sem ler
+                    // de novo, a próxima gravação enviaria o escopo antigo.
+                    if deleted {
+                        fetch_state(true).await;
+                    }
                     announced = Some("Alteração salva no servidor.");
                 }
                 Err(error) => {

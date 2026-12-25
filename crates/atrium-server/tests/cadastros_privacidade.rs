@@ -2,8 +2,8 @@
 mod support;
 
 use atrium_ui::cadastros::{
-    upsert_contact, upsert_finance, upsert_process, ContactDraft, Draft, FinanceDraft, FormResult,
-    ProcessDraft,
+    delete_process, upsert_contact, upsert_finance, upsert_process, ContactDraft, Draft,
+    FinanceDraft, FormResult, ProcessDraft,
 };
 use axum::http::StatusCode;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -892,4 +892,93 @@ async fn item_sem_id_editado_na_exclusao_do_pai_nao_chega_a_outra_pessoa() {
     assert!(!found.text().contains("p-comum"), "{}", found.text());
     let (mine, _) = read_state(&router, &other).await;
     assert!(mine.to_string().contains("Alterada"), "{mine}");
+}
+
+/// Pela tela: excluir o processo particular e seguir editando o processo comum
+/// que tinha tarefa e anotação sem id ligadas a ele.
+#[tokio::test]
+async fn depois_de_excluir_o_particular_as_duas_pessoas_continuam_gravando() {
+    const NOW: &str = "2026-12-25T12:00:00Z";
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (router, admin, owner) = two_people(&temp).await;
+    let (_, revision) = read_state(&router, &owner).await;
+    let state = json!({ "schemaVersion": 12, "processes": [
+        { "id": "p-meu", "client": "Particular", "scope": "private" }
+    ] });
+    write_state(&router, &owner, state, revision.as_deref()).await;
+    let (mut state, revision) = read_state(&router, &owner).await;
+    let linked = json!([{ "title": "Aberta" }, { "title": "Reservada", "processId": "p-meu" }]);
+    state["processes"].as_array_mut().unwrap().push(json!({
+        "id": "p-comum", "client": "Comum", "noNumberReason": "Sem número", "tasks": linked,
+        "movements": linked
+    }));
+    state["contacts"] = json!([{ "id": "c-1", "name": "Contato", "documents": linked }]);
+    write_state(&router, &owner, state, revision.as_deref()).await;
+
+    let (mut state, revision) = read_state(&router, &owner).await;
+    delete_process(&mut state, "p-meu").expect("exclusão");
+    write_state(&router, &owner, state, revision.as_deref()).await;
+
+    let titles = |state: &Value| -> Vec<Vec<String>> {
+        let process = state["processes"].as_array().unwrap();
+        let process = process.iter().find(|item| item["id"] == "p-comum");
+        let process = process.expect("processo");
+        [
+            &process["tasks"],
+            &process["movements"],
+            &state["contacts"][0]["documents"],
+        ]
+        .iter()
+        .map(|list| {
+            let items = list.as_array().unwrap().iter();
+            let mut titles: Vec<String> = items
+                .map(|item| item["title"].as_str().unwrap().into())
+                .collect();
+            titles.sort();
+            titles
+        })
+        .collect()
+    };
+    let both = vec![vec!["Aberta".to_string(), "Reservada".to_string()]; 3];
+    let common = vec![vec!["Aberta".to_string()]; 3];
+
+    // Reenvio igual e edição pela tela, uma pessoa depois da outra.
+    for who in [&owner, &admin, &owner] {
+        let (state, revision) = read_state(&router, who).await;
+        write_state(&router, who, state, revision.as_deref()).await;
+        let (mut state, revision) = read_state(&router, who).await;
+        let mut draft = ProcessDraft::from_state(&state, "p-comum").expect("processo");
+        draft.set("process-court", "Vara editada");
+        upsert_process(&mut state, &draft, "p-comum", None, NOW).expect("edição");
+        write_state(&router, who, state, revision.as_deref()).await;
+        assert_eq!(titles(&read_state(&router, &owner).await.0), both);
+        assert_eq!(titles(&read_state(&router, &admin).await.0), common);
+    }
+
+    // Cofre fechado e reaberto; o dono edita e remove os itens.
+    drop(router);
+    let data_dir = temp.path().join("data");
+    let router = atrium_server::build_router(test_config(&data_dir, &temp.path().join("ui")))
+        .expect("router");
+    for text in [Some("Alterada"), None] {
+        let (mut state, revision) = read_state(&router, &owner).await;
+        assert!(state.to_string().contains("private"), "{state}");
+        let processes = state["processes"].as_array_mut().unwrap();
+        let process = processes.iter_mut().find(|item| item["id"] == "p-comum");
+        let process = process.unwrap();
+        for list in ["tasks", "movements"] {
+            let items = process[list].as_array_mut().unwrap();
+            let index = items.iter().position(|item| item["scope"] == "private");
+            match text {
+                Some(text) => items[index.unwrap()]["title"] = json!(text),
+                None => {
+                    items.remove(index.unwrap());
+                }
+            }
+        }
+        write_state(&router, &owner, state, revision.as_deref()).await;
+        let (mine, _) = read_state(&router, &owner).await;
+        assert_eq!(mine.to_string().contains("Alterada"), text.is_some());
+        assert_eq!(titles(&read_state(&router, &admin).await.0), common);
+    }
 }

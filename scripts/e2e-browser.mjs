@@ -1635,6 +1635,44 @@ async function main() {
       await seesText(page, "1 lançamento vai para o contato Cliente Teste Editado.");
       await saveWith(page, "#cadastro-delete-confirm");
 
+      // Tarefa ligada ao particular excluído, com ou sem id, não impede de editar o comum.
+      await changeOutside(page, [
+        { list: "processes", add: { id: "p-part-e2e", client: "Cliente Particular", scope: "private" } },
+      ]);
+      await changeOutside(page, [
+        {
+          list: "processes",
+          add: {
+            id: "p-comum-e2e",
+            client: "Cliente Comum",
+            noNumberReason: "Ainda nao distribuido",
+            tasks: [
+              { title: "Tarefa sem id", processId: "p-part-e2e" },
+              { id: "t-e2e", title: "Tarefa com id", processId: "p-part-e2e" },
+            ],
+          },
+        },
+      ]);
+      await page.reload({ waitUntil: "networkidle" });
+      await page.click("tr:has-text('Cliente Particular') button");
+      await page.click("#cadastro-delete");
+      await saveWith(page, "#cadastro-delete-confirm");
+      await page.click("tr:has-text('Cliente Comum') button");
+      for (const court of ["Vara Um", "Vara Dois"]) {
+        await page.click("#cadastro-edit");
+        await page.fill("#process-court", court);
+        await saveWith(page, "#process-save");
+        await seesText(page, court);
+      }
+      const common = (await readState(page)).processes.find((item) => item.id === "p-comum-e2e");
+      assert(
+        common.tasks.length === 2 && common.tasks.every((task) => task.scope === "private"),
+        `tarefa depois de editar o processo: ${JSON.stringify(common.tasks)}`,
+      );
+      await shot(page, "processos-depois-de-excluir-particular", "Vara Dois");
+      await page.click("#cadastro-delete");
+      await saveWith(page, "#cadastro-delete-confirm");
+
       // Contato com lançamentos é arquivado, não excluído.
       await page.click("#nav-contatos");
       await page.click(".contact-open:has-text('Cliente Teste Editado')");

@@ -7,6 +7,8 @@ use atrium_core::{
 };
 use serde_json::{json, Value};
 
+mod casos_exclusao;
+
 const NUMBER: &str = "5000001-79.2026.8.21.0016";
 const DIGITS: &str = "50000017920268210016";
 const LINKED: [&str; 8] = [
@@ -677,113 +679,7 @@ fn save_list(list: &str, old: &Value, sent: &Value) -> (Vec<Value>, Vec<String>)
 
 #[test]
 fn item_sem_id_sem_origem_certa_fica_particular_de_quem_grava() {
-    let linked = |title: &str| json!({ "title": title, "processId": "p-pai" });
-    let free = |title: &str| json!({ "title": title });
-    // Nome, lista antiga, lista enviada, o que outra pessoa vê depois.
-    let cases = [
-        (
-            "editar e desvincular",
-            json!([linked("L")]),
-            json!([free("L2")]),
-            vec![],
-        ),
-        (
-            "só editar",
-            json!([linked("L")]),
-            json!([linked("L2")]),
-            vec![],
-        ),
-        (
-            "só desvincular",
-            json!([linked("L")]),
-            json!([free("L")]),
-            vec![],
-        ),
-        (
-            "reordenar",
-            json!([free("C"), linked("L"), free("D")]),
-            json!([free("D"), linked("L"), free("C")]),
-            vec!["D", "C"],
-        ),
-        (
-            "reordenar e desvincular",
-            json!([free("C"), linked("L")]),
-            json!([free("L"), free("C")]),
-            vec!["C"],
-        ),
-        (
-            "um comum intacto e um afetado editado",
-            json!([free("C"), linked("L")]),
-            json!([free("C"), free("L2")]),
-            vec!["C"],
-        ),
-        (
-            "comum editado e afetado intacto",
-            json!([free("C"), linked("L")]),
-            json!([free("C2"), free("L")]),
-            vec!["C2"],
-        ),
-        (
-            "comum editado e afetado ainda ligado",
-            json!([free("C"), linked("L")]),
-            json!([free("C2"), linked("L")]),
-            vec!["C2"],
-        ),
-        (
-            "novo com o afetado intacto",
-            json!([linked("L")]),
-            json!([free("L"), free("Novo")]),
-            vec!["Novo"],
-        ),
-        (
-            "novo com o afetado editado: ambíguo, os dois ficam particulares",
-            json!([linked("L")]),
-            json!([free("L2"), free("Novo")]),
-            vec![],
-        ),
-        (
-            "textos iguais: só um continua comum",
-            json!([free("X"), linked("X")]),
-            json!([free("X"), free("X")]),
-            vec!["X"],
-        ),
-        (
-            "afetado editado para o texto do comum",
-            json!([free("C"), linked("L")]),
-            json!([free("C"), free("C")]),
-            vec!["C"],
-        ),
-        (
-            "afetado ganha id ao ser editado",
-            json!([free("C"), linked("L")]),
-            json!([free("C"), { "id": "n", "title": "L2" }]),
-            vec!["C"],
-        ),
-        (
-            "lista que a exclusão não afeta",
-            json!([free("C")]),
-            json!([free("C2"), free("Novo")]),
-            vec!["C2", "Novo"],
-        ),
-        (
-            "id próprio identifica a origem",
-            json!([{ "id": "c", "title": "C" }, linked("L")]),
-            json!([{ "id": "c", "title": "C2" }, free("L2")]),
-            vec!["C2"],
-        ),
-        (
-            "id repetido, afetado editado",
-            json!([{ "id": "d", "title": "C" }, { "id": "d", "title": "L", "processId": "p-pai" }]),
-            json!([{ "id": "d", "title": "C" }, { "id": "d", "title": "L2" }]),
-            vec!["C"],
-        ),
-        (
-            "afetado com id perde o id",
-            json!([{ "id": "d", "title": "L", "processId": "p-pai" }]),
-            json!([free("L2")]),
-            vec![],
-        ),
-    ];
+    let cases = casos_exclusao::cases();
     for list in ["tasks", "notes", "documents"] {
         for (name, old, sent, others) in &cases {
             let (stored, seen) = save_list(list, old, sent);
