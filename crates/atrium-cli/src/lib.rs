@@ -316,6 +316,16 @@ fn print_check(label: &str, check: Check) -> bool {
     }
 }
 
+/// Arquivo vazio que o `doctor` cria e apaga para testar a gravação. Se ele for encerrado no
+/// meio, o arquivo fica; o `--purge-data` do instalador reconhece este nome.
+fn doctor_probe_name() -> String {
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    format!(".atrium-doctor-{}-{nonce}", std::process::id())
+}
+
 fn check_data_directory(path: &Path) -> Check {
     let normalized = match atrium_storage::atomic::validate_and_normalize_dir_no_symlink(
         path, "data_dir",
@@ -338,11 +348,7 @@ fn check_data_directory(path: &Path) -> Check {
             if !metadata.is_dir() {
                 return Check::Fail("existe, mas não é um diretório".to_string());
             }
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0);
-            let probe = normalized.join(format!(".atrium-doctor-{}-{nonce}", std::process::id()));
+            let probe = normalized.join(doctor_probe_name());
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
@@ -864,5 +870,17 @@ async fn run_serve(args: ServeArgs) -> ExitCode {
             eprintln!("Não foi possível executar o servidor: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Encerrado no meio, o `doctor` deixa a sonda na pasta de dados.
+    #[test]
+    fn sonda_do_doctor_e_reconhecida_pelo_instalador() {
+        let dir = tempfile::tempdir().expect("pasta");
+        std::fs::write(dir.path().join(super::doctor_probe_name()), "").expect("sonda");
+        let kept = atrium_installer::unrecognized_data_files(dir.path()).expect("lê");
+        assert!(kept.is_empty(), "{kept:?}");
     }
 }

@@ -360,6 +360,8 @@ pub(crate) fn purge_refusal(state: &InstallState) -> Option<String> {
     None
 }
 
+const REGISTRY_FILE: &str = "workspaces-registry.json";
+
 /// Pasta conhecida do cofre; cada uma aceita só os próprios arquivos.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Area {
@@ -383,7 +385,7 @@ fn known_dir(area: Area, name: &str) -> Option<Area> {
         (Area::Workspace, "recovery") => Area::Recovery,
         (Area::Recovery, "key-rotate-journal") => Area::RotationJournal,
         (Area::Workspace, "documents") => Area::Documents,
-        (Area::Documents, "orphan-blobs") => Area::OrphanBlobs,
+        (Area::Recovery, "orphan-blobs") => Area::OrphanBlobs,
         (Area::Workspaces, name) if is_workspace_id(name) => Area::Workspace,
         _ => return None,
     })
@@ -401,6 +403,52 @@ fn is_workspace_id(name: &str) -> bool {
                 && rest
                     .bytes()
                     .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        })
+}
+
+/// Nome livre de escritório, como `filial-sul`: a regra do registro de `atrium-storage`.
+fn is_workspace_slug(name: &str) -> bool {
+    (3..=64).contains(&name.len())
+        && !name.starts_with(['-', '_'])
+        && name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
+        })
+}
+
+/// Área da pasta `name`, que está em `dir`. O nome livre de um escritório não prova nada: a
+/// pasta precisa constar do registro ou guardar algum arquivo comprovado.
+fn area_of(dir: &Path, area: Area, name: &str) -> Option<Area> {
+    known_dir(area, name).or_else(|| {
+        (area == Area::Workspaces
+            && is_workspace_slug(name)
+            && (is_registered(dir, name) || has_proven_file(&dir.join(name), Area::Workspace)))
+        .then_some(Area::Workspace)
+    })
+}
+
+fn is_registered(workspaces_dir: &Path, id: &str) -> bool {
+    read_file(&workspaces_dir.with_file_name(REGISTRY_FILE))
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .filter(is_registry)
+        .and_then(|json| json["workspaces"].as_array().cloned())
+        .is_some_and(|items| items.iter().any(|item| item["workspaceId"] == id))
+}
+
+fn has_proven_file(dir: &Path, area: Area) -> bool {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            let (path, name) = (entry.path(), entry.file_name());
+            let name = name.to_string_lossy();
+            // Não segue links.
+            entry.file_type().is_ok_and(|kind| {
+                kind.is_file() && is_proven(area, &path, &name)
+                    || kind.is_dir()
+                        && area_of(dir, area, &name)
+                            .is_some_and(|inner| has_proven_file(&path, inner))
+            })
         })
 }
 
@@ -428,7 +476,8 @@ enum Format<'a> {
     AuditLog,
     /// O nome traz o início do SHA-256 do conteúdo.
     NamedByHash(&'a str),
-    /// Cópia cujo SHA-256 está no `manifest.json` ao lado.
+    /// Cópia cujo SHA-256 está no `manifest.json` ao lado ou, se a rotação de chave caiu
+    /// antes de gravá-lo, cujo formato é o de um arquivo que ela troca.
     Journaled,
     /// Só o nome, gerado com data, hora e milissegundos, identifica o arquivo: o conteúdo
     /// é um estado corrompido, sem formato.
@@ -451,12 +500,8 @@ fn known_file(area: Area, name: &str) -> Option<Format<'_>> {
             "runtime.json" => Format::Json(|json| {
                 json["algorithm"] == "aes-256-gcm" && is_payload(&json["encrypted"])
             }),
-            "security.json" => Format::Json(|json| {
-                json["configured"].is_boolean()
-                    && json["users"].is_array()
-                    && is_registered_id(&json["defaultWorkspaceId"])
-            }),
-            "workspaces-registry.json" => Format::Json(is_registry),
+            "security.json" => Format::Json(is_security),
+            REGISTRY_FILE => Format::Json(is_registry),
             "collector-queue.enc.json" => Format::Sealed("atrium-collector-queue-v1"),
             "communications.enc.json" => Format::Sealed("atrium-communications-v1"),
             "sessions.enc.json" => Format::Sealed("atrium-sessions-snapshot-v1"),
@@ -466,6 +511,7 @@ fn known_file(area: Area, name: &str) -> Option<Format<'_>> {
                 json.as_object()
                     .is_some_and(|map| map.values().all(Value::is_u64))
             }),
+            _ if between(".atrium-doctor-", "").is_some_and(is_probe_id) => Format::Empty,
             _ if name == "domicilio-sync.json" || between("domicilio-sync.", ".json").is_some() => {
                 Format::Json(|json| {
                     json["version"] == 1
@@ -476,6 +522,9 @@ fn known_file(area: Area, name: &str) -> Option<Format<'_>> {
             }
             _ => return None,
         },
+        Area::Backups if between("pre-rotate-raw-", ".json").is_some_and(is_raw_backup_id) => {
+            Format::Json(is_state)
+        }
         Area::Backups => {
             ["atrium-backup-", "safety-snapshot-", "pre-migration-"]
                 .iter()
@@ -540,6 +589,32 @@ fn is_state(json: &Value) -> bool {
     json["updatedAt"].is_string() && is_payload(&json["encrypted"])
 }
 
+fn is_security(json: &Value) -> bool {
+    json["configured"].is_boolean()
+        && json["users"].is_array()
+        && is_registered_id(&json["defaultWorkspaceId"])
+}
+
+fn is_sealed(json: &Value, schema: &str) -> bool {
+    json["schema"] == schema && is_payload(&json["encrypted"])
+}
+
+/// Formato de um dos arquivos que a rotação de chave regrava.
+fn is_rotated(json: &Value) -> bool {
+    is_state(json)
+        || is_security(json)
+        || [
+            "atrium-collector-queue-v1",
+            "atrium-communications-v1",
+            "atrium-sessions-snapshot-v1",
+            "atrium-judicial-credentials-v1",
+            "atrium-documents-index-v1",
+            "atrium-document-blob-v1",
+        ]
+        .iter()
+        .any(|schema| is_sealed(json, schema))
+}
+
 fn is_registry(json: &Value) -> bool {
     json["updatedAt"].is_string()
         && json["workspaces"].as_array().is_some_and(|items| {
@@ -571,6 +646,23 @@ fn is_timestamp_slug(slug: &str) -> bool {
     let (stamp, suffix) = slug.split_at(slug.find('Z').map_or(0, |end| end + 1));
     shape(stamp) == b"0000-00-00T00-00-00-000Z"
         && (suffix.is_empty() || suffix.strip_prefix('-').is_some_and(|hex| is_hex(hex, 8)))
+}
+
+/// `<escritório>-2026-12-24T00-00-00-000Z`, da cópia bruta que antecede a rotação de chave.
+fn is_raw_backup_id(text: &str) -> bool {
+    text.len()
+        .checked_sub(25)
+        .and_then(|end| Some((text.get(..end)?, text.get(end..)?.strip_prefix('-')?)))
+        .is_some_and(|(id, stamp)| {
+            (is_workspace_id(id) || is_workspace_slug(id)) && is_timestamp_slug(stamp)
+        })
+}
+
+/// `<pid>-<nanossegundos>`, da sonda de gravação do `atrium doctor`.
+fn is_probe_id(text: &str) -> bool {
+    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    text.split_once('-')
+        .is_some_and(|(pid, nonce)| is_number(pid) && is_number(nonce))
 }
 
 /// Nome final, se `name` é um temporário `X.tmp-<hex>` ou `.X.tmp-<hex>`.
@@ -608,9 +700,7 @@ fn is_proven(area: Area, path: &Path, name: &str) -> bool {
             text.len() <= 10 && text.bytes().all(|byte| byte.is_ascii_digit())
         }),
         Format::Json(accepts) => json().is_some_and(|json| accepts(&json)),
-        Format::Sealed(schema) => {
-            json().is_some_and(|json| json["schema"] == schema && is_payload(&json["encrypted"]))
-        }
+        Format::Sealed(schema) => json().is_some_and(|json| is_sealed(&json, schema)),
         Format::AuditLog => text().is_some_and(|text| {
             text.lines().all(|line| {
                 serde_json::from_str::<Value>(line).is_ok_and(|json| {
@@ -633,6 +723,7 @@ fn is_proven(area: Area, path: &Path, name: &str) -> bool {
                         entry["backupFile"] == name && entry["originalSha256"] == digest.as_str()
                     })
                 })
+                || json().is_some_and(|json| is_rotated(&json))
         }
         Format::NameOnly => true,
     }
@@ -648,19 +739,33 @@ pub(crate) fn in_use(dir: &Path) -> bool {
 /// seguidos. Devolve o que foi preservado. Quem chama já confirmou a posse da pasta.
 pub(crate) fn purge(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut kept = Vec::new();
-    purge_area(dir, Area::Workspace, &mut kept)?;
+    visit_area(dir, Area::Workspace, true, &mut kept)?;
     Ok(kept)
 }
 
-fn purge_area(dir: &Path, area: Area, kept: &mut Vec<PathBuf>) -> Result<()> {
+/// O que `--purge-data` deixaria na pasta de dados, sem apagar nada. Os testes de quem grava
+/// ali usam isto para acusar um arquivo novo que o instalador ainda não conhece.
+#[doc(hidden)]
+pub fn unrecognized_data_files(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut kept = Vec::new();
+    visit_area(dir, Area::Workspace, false, &mut kept)?;
+    Ok(kept)
+}
+
+fn visit_area(dir: &Path, area: Area, remove: bool, kept: &mut Vec<PathBuf>) -> Result<()> {
     let io = |path: &Path, error| InstallerError::io(path, error);
     let mut entries = fs::read_dir(dir)
         .and_then(Iterator::collect::<std::io::Result<Vec<_>>>)
         .map_err(|e| io(dir, e))?;
-    // O que prova a posse do resto sai por último, para uma queda poder ser retomada.
+    // O que prova o resto sai por último, para uma queda poder ser retomada.
     entries.sort_by_key(|entry| {
         let name = entry.file_name();
-        let last = ["manifest.json", INITIAL_ENV_FILE, DATA_MARKER_FILE];
+        let last = [
+            "manifest.json",
+            REGISTRY_FILE,
+            INITIAL_ENV_FILE,
+            DATA_MARKER_FILE,
+        ];
         last.iter()
             .position(|last| name == *last)
             .map_or(0, |index| index + 1)
@@ -672,15 +777,19 @@ fn purge_area(dir: &Path, area: Area, kept: &mut Vec<PathBuf>) -> Result<()> {
         let name = entry.file_name();
         let name = name.to_string_lossy();
         if kind.is_file() && is_proven(area, &path, &name) {
-            step();
-            fs::remove_file(&path).map_err(|e| io(&path, e))?;
-        } else if let (true, Some(inner)) = (kind.is_dir(), known_dir(area, &name)) {
-            purge_area(&path, inner, kept)?;
+            if remove {
+                step();
+                fs::remove_file(&path).map_err(|e| io(&path, e))?;
+            }
+        } else if let (true, Some(inner)) = (kind.is_dir(), area_of(dir, area, &name)) {
+            visit_area(&path, inner, remove, kept)?;
         } else {
             kept.push(path);
         }
     }
-    // Falha só quando sobrou algo, já listado em `kept`.
-    let _ = fs::remove_dir(dir);
+    if remove {
+        // Falha só quando sobrou algo, já listado em `kept`.
+        let _ = fs::remove_dir(dir);
+    }
     Ok(())
 }

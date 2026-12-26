@@ -1914,6 +1914,7 @@ mod tests {
             .map_err(|error| error.to_string())?;
         let security_json = json!({
             "configured": true,
+            "defaultWorkspaceId": DEFAULT_WORKSPACE_ID,
             "users": [{ "id": "u1", "username": "alice", "encryptedTotp": enc_totp }]
         });
         atomic_write_bytes(
@@ -2100,6 +2101,28 @@ mod tests {
         verify_rollback_journal(&journal_dir, &plans)?;
         remove_rollback_journal(&journal_dir);
         assert!(!journal_dir.exists());
+        Ok(())
+    }
+
+    /// O diário que uma queda deixa, com ou sem o manifesto, é reconhecido pelo
+    /// `--purge-data` do instalador.
+    #[test]
+    fn diario_interrompido_e_reconhecido_pelo_instalador() -> Result<(), String> {
+        let dir = tempfile::tempdir().map_err(|error| error.to_string())?;
+        let old_key = EncryptionKey::from_bytes([0x11; 32]);
+        let new_key = EncryptionKey::from_bytes([0x22; 32]);
+        let plans = rotation_plans_fixture(dir.path(), &old_key, &new_key, 1_760_000_000_000)?;
+        let journal = write_rollback_journal(dir.path(), &plans, "2026-01-01T00:00:00.000Z")?;
+        let unrecognized = || {
+            atrium_installer::unrecognized_data_files(dir.path()).map_err(|error| error.to_string())
+        };
+        assert_eq!(unrecognized()?, Vec::<PathBuf>::new());
+        fs::remove_file(journal.join("manifest.json")).map_err(|error| error.to_string())?;
+        assert_eq!(
+            fs::read_dir(&journal).map_err(|e| e.to_string())?.count(),
+            3
+        );
+        assert_eq!(unrecognized()?, Vec::<PathBuf>::new());
         Ok(())
     }
 

@@ -39,6 +39,7 @@ Mudanças relevantes para quem usa ou compila o ATRIUM Senda em Rust. As versõe
 - Contato com o mesmo nome de outro não conta nem altera os processos do outro.
 - Instalar, atualizar e desinstalar só mexem em atalhos, scripts, serviços e registro com posse comprovada pela identidade da instalação. O que é de outro ATRIUM é preservado, com aviso.
 - O `uninstall-atrium.cmd` da beta.1 e da beta.2, que podia apagar itens de outro ATRIUM, é substituído na atualização ou no primeiro início da versão nova.
+- `uninstall --purge-data` apaga também os documentos em quarentena (`recovery/orphan-blobs`), a cópia bruta e as sobras de uma troca de chave, a pasta de escritório com nome livre e a sonda de gravação do `atrium doctor`.
 - No Windows, o instalador e o `uninstall-atrium.cmd` removem aplicativo, atalhos, início automático e registro desta instalação e preservam os dados.
 - Pacote, assinatura e teste de inicialização são conferidos antes de trocar a versão. Uma falha posterior desfaz o que foi alterado. Depois de uma queda no meio, a próxima execução recupera a instalação e limpa as sobras que têm a marca do próprio instalador.
 - Instalação de beta antiga feita com caminho relativo é atualizada no lugar certo, com o mesmo cofre.

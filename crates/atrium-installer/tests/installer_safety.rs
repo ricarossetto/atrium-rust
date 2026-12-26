@@ -1106,7 +1106,7 @@ fn vault_files() -> Vec<(String, String)> {
             blob.clone(),
         ),
         (
-            "documents/orphan-blobs/doc-1.0123456789abcdef.doc.enc.json.01234567",
+            "recovery/orphan-blobs/doc-1.0123456789abcdef.doc.enc.json.01234567",
             blob,
         ),
         (&format!("{workspace}/app-state.json"), state),
@@ -1295,6 +1295,225 @@ fn purge_preserva_arquivo_do_usuario_com_nome_do_atrium() {
         }
         assert!(!report.data_purged && !report.warnings.is_empty());
     }
+}
+
+/// Instala, põe `ours` e `theirs` na pasta de dados, desinstala apagando os dados e exige que
+/// só `theirs` fique, com o mesmo conteúdo.
+fn assert_purge(ours: &[(String, String)], theirs: &[(String, String)]) {
+    let tmp = TempDir::new().unwrap();
+    let paths = shared_paths(tmp.path(), "a");
+    install(&config(tmp.path(), current(), &paths)).unwrap();
+    write_all(&paths.data_dir, ours);
+    write_all(&paths.data_dir, theirs);
+    let report = uninstall(&paths.install_dir, true).unwrap();
+    for (name, _) in ours {
+        assert!(!paths.data_dir.join(name).exists(), "sobrou {name}");
+    }
+    for (name, content) in theirs {
+        let kept = fs::read_to_string(paths.data_dir.join(name));
+        assert_eq!(kept.as_ref().ok(), Some(content), "apagou {name}");
+    }
+    assert_eq!(report.data_purged, theirs.is_empty());
+    assert_eq!(paths.data_dir.exists(), !theirs.is_empty());
+}
+
+/// Conteúdo real de um arquivo de [`vault_files`].
+fn sample(name: &str) -> String {
+    let files = vault_files();
+    let found = files.into_iter().find(|(found, _)| found == name);
+    found.unwrap_or_else(|| panic!("sem exemplo de {name}")).1
+}
+
+fn named(files: &[(&str, &str)]) -> Vec<(String, String)> {
+    files
+        .iter()
+        .map(|(name, content)| (name.to_string(), content.to_string()))
+        .collect()
+}
+
+const FOREIGN: &str = "{\"config\": \"de outro programa\"}";
+
+#[test]
+fn purge_apaga_a_quarentena_de_documentos_no_lugar_em_que_o_servidor_grava() {
+    let blob = envelope("atrium-document-blob-v1");
+    let ours = named(&[
+        (
+            "recovery/orphan-blobs/doc-1.0123456789abcdef.doc.enc.json",
+            &blob,
+        ),
+        (
+            "recovery/orphan-blobs/doc-1.0123456789abcdef.doc.enc.json.01234567",
+            &blob,
+        ),
+    ]);
+    assert_purge(&ours, &[]);
+    let theirs = named(&[
+        ("recovery/orphan-blobs/meu.doc.enc.json", FOREIGN),
+        ("recovery/orphan-blobs/foto.jpg", "x"),
+        // Nenhuma versão gravou aqui.
+        (
+            "documents/orphan-blobs/doc-1.0123456789abcdef.doc.enc.json",
+            &blob,
+        ),
+    ]);
+    assert_purge(&ours, &theirs);
+}
+
+#[test]
+fn purge_apaga_a_copia_bruta_da_rotacao_de_chave() {
+    let state = sample("app-state.json");
+    let ours = named(&[
+        ("backups/pre-rotate-raw-ws-default-2026-12-24T00-00-00-000Z.json", &state),
+        ("backups/pre-rotate-raw-filial-sul-2026-12-24T00-00-00-000Z.json", &state),
+        (
+            "backups/pre-rotate-raw-ws-12345678-1234-1234-1234-123456789012-2026-12-24T00-00-00-000Z.json",
+            &state,
+        ),
+    ]);
+    assert_purge(&ours, &[]);
+    let theirs = named(&[
+        (
+            "backups/pre-rotate-raw-ws-default-2026-12-25T00-00-00-000Z.json",
+            FOREIGN,
+        ),
+        (
+            "backups/pre-rotate-raw-ws-default-2026-12-25T00-00-00-000Z.txt",
+            &state,
+        ),
+        ("backups/pre-rotate-raw-ws-default.json", &state),
+        (
+            "backups/pre-rotate-raw-2026-12-25T00-00-00-000Z.json",
+            &state,
+        ),
+        (
+            "backups/pre-rotate-raw-Minha Cópia-2026-12-25T00-00-00-000Z.json",
+            &state,
+        ),
+        ("backups/pre-rotate-raw-é.json", &state),
+    ]);
+    assert_purge(&ours, &theirs);
+}
+
+/// A rotação caiu antes de gravar o `manifest.json`, ou enquanto apagava o diário.
+#[test]
+fn purge_apaga_o_diario_de_rotacao_sem_manifesto() {
+    let mut ours = Vec::new();
+    for (index, name) in [
+        "app-state.json",
+        "security.json",
+        "sessions.enc.json",
+        "judicial-credentials.json",
+        "collector-queue.enc.json",
+        "communications.enc.json",
+        "documents/documents-index.enc.json",
+        "documents/doc-1.0123456789abcdef.doc.enc.json",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let copy = format!("recovery/key-rotate-journal/{index:04}.orig");
+        ours.push((format!("{copy}.tmp-0123456789ab"), sample(name)));
+        ours.push((copy, sample(name)));
+    }
+    assert_purge(&ours, &[]);
+    let theirs = named(&[
+        ("recovery/key-rotate-journal/0100.orig", FOREIGN),
+        (
+            "recovery/key-rotate-journal/nota.orig",
+            &sample("app-state.json"),
+        ),
+    ]);
+    assert_purge(&ours, &theirs);
+}
+
+#[test]
+fn purge_apaga_escritorio_com_nome_livre() {
+    let registry = sample("workspaces-registry.json").replace("ws-default", "filial-sul");
+    let state = sample("app-state.json");
+    let queue = sample("collector-queue.enc.json");
+    let ours = named(&[
+        ("workspaces-registry.json", &registry),
+        ("workspaces/filial-sul/app-state.json", &state),
+        // Fora do registro: a linha de comando aceita `--workspace` com qualquer nome válido.
+        ("workspaces/avulso_2/collector-queue.enc.json", &queue),
+        (
+            "workspaces/avulso_3/recovery/app-state-corrupt-2026-12-24T00-00-00-000Z.json",
+            "x",
+        ),
+    ]);
+    assert_purge(&ours, &[]);
+    let theirs = named(&[
+        ("workspaces/filial-sul/nota.txt", "x"),
+        ("workspaces/meu-projeto/security.json", FOREIGN),
+        ("workspaces/meu-projeto/backups/foto.jpg", "x"),
+        ("workspaces/Meu Projeto/app-state.json", &state),
+    ]);
+    assert_purge(&ours, &theirs);
+}
+
+/// Uma pasta vazia da pessoa, com nome que serviria a um escritório, não é apagada.
+#[test]
+fn purge_preserva_pasta_vazia_que_nao_e_de_escritorio() {
+    let tmp = TempDir::new().unwrap();
+    let paths = shared_paths(tmp.path(), "a");
+    install(&config(tmp.path(), current(), &paths)).unwrap();
+    let folder = paths.data_dir.join("workspaces/meu-projeto/backups");
+    fs::create_dir_all(&folder).unwrap();
+    let report = uninstall(&paths.install_dir, true).unwrap();
+    assert!(folder.is_dir() && !report.data_purged);
+    assert!(report
+        .warnings
+        .iter()
+        .any(|line| line.contains("meu-projeto")));
+}
+
+#[test]
+fn purge_apaga_a_sonda_esquecida_do_doctor() {
+    let ours = named(&[(".atrium-doctor-4321-1766534400000000000", "")]);
+    assert_purge(&ours, &[]);
+    let theirs = named(&[
+        (".atrium-doctor-4321-1766534400000000001", "x"),
+        (".atrium-doctor-notas", ""),
+        (".atrium-doctor-4321-", ""),
+    ]);
+    assert_purge(&ours, &theirs);
+}
+
+/// As pastas novas também não são seguidas quando são links.
+#[cfg(unix)]
+#[test]
+fn purge_nao_segue_link_nas_pastas_de_quarentena_e_de_escritorio() {
+    let tmp = TempDir::new().unwrap();
+    let paths = shared_paths(tmp.path(), "a");
+    install(&config(tmp.path(), current(), &paths)).unwrap();
+    let outside = tmp.path().join("fora");
+    let files = named(&[
+        (
+            "quarentena/doc-1.0123456789abcdef.doc.enc.json",
+            &envelope("atrium-document-blob-v1"),
+        ),
+        ("escritorio/app-state.json", &sample("app-state.json")),
+        ("estado.json", &sample("app-state.json")),
+    ]);
+    write_all(&outside, &files);
+    let data = &paths.data_dir;
+    for (link, target) in [
+        ("recovery/orphan-blobs", "quarentena"),
+        ("workspaces/filial-sul", "escritorio"),
+        ("workspaces/filial-norte/recovery", "quarentena"),
+        (
+            "backups/pre-rotate-raw-ws-default-2026-12-24T00-00-00-000Z.json",
+            "estado.json",
+        ),
+    ] {
+        fs::create_dir_all(data.join(link).parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(outside.join(target), data.join(link)).unwrap();
+    }
+    let before = tree(&outside);
+    let report = uninstall(&paths.install_dir, true).unwrap();
+    assert_eq!(before, tree(&outside));
+    assert!(!report.data_purged);
+    assert!(data.join("recovery/orphan-blobs").is_symlink());
 }
 
 /// Sem marcador desta instalação nem `atrium.env`, nada é apagado.

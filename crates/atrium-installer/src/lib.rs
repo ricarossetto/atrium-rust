@@ -54,4 +54,4 @@ pub use updater::{
     DEFAULT_CHECK_INTERVAL_MINUTES, DEFAULT_STABLE_UPDATE_FEED_URL, MAX_CHECK_INTERVAL_MINUTES,
     MIN_CHECK_INTERVAL_MINUTES,
 };
-pub use vault_files::VaultOrigin;
+pub use vault_files::{unrecognized_data_files, VaultOrigin};

@@ -1,91 +1,31 @@
 //! `--purge-data` só apaga o que se prova ser do ATRIUM. Este teste confere o outro lado:
 //! os arquivos que o servidor grava de verdade passam nessa prova e nada sobra.
 
+#[path = "support/real_vault.rs"]
+mod real_vault;
 mod support;
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use atrium_installer::{
-    install, pack_release_bundle_with_version, uninstall, InstallConfig, InstallSource,
-    PlatformPaths, TargetPlatform,
-};
-use atrium_security::{generate_totp, totp_counter_at};
+use atrium_installer::{uninstall, unrecognized_data_files};
+use atrium_security::{generate_totp, totp_counter_at, InstanceLock};
 use atrium_server::{build_router, SCHEMA_VERSION};
-use atrium_storage::{
-    CollectorPortal, CollectorQueueStore, CommunicationSource, CommunicationsStore,
-    EnqueueJobRequest, NewCommunication, WorkspaceRegistry, DEFAULT_WORKSPACE_ID,
-};
 use axum::http::StatusCode;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use serde_json::json;
+use serde_json::{json, Value};
 
+use real_vault::{assert_storage_files, files, install_app, write_storage_files};
 use support::{post_json, post_json_step_up, save_state, setup_admin, test_config};
 
 const TOTP_SECRET: &str = "JBSWY3DPEHPK3PXP";
 
-fn files(dir: &Path, root: &Path, out: &mut Vec<String>) {
-    for entry in fs::read_dir(dir).expect("pasta") {
-        let path = entry.expect("item").path();
-        if path.is_dir() {
-            files(&path, root, out);
-        } else {
-            let name = path.strip_prefix(root).expect("dentro");
-            out.push(name.to_string_lossy().replace('\\', "/"));
-        }
-    }
-}
-
-fn install_app(root: &Path) -> PlatformPaths {
-    let platform = TargetPlatform::current().expect("plataforma");
-    let source = root.join("fonte");
-    let ui = source.join("ui");
-    fs::create_dir_all(&ui).expect("ui");
-    fs::write(ui.join("index.html"), "<!doctype html>").expect("index");
-    let zip_path = source.join("atrium.zip");
-    // Script leve no Unix; no Windows só um executável real passa na sonda de saúde.
-    let binary = if cfg!(windows) {
-        PathBuf::from(env!("CARGO_BIN_EXE_atrium-server"))
-    } else {
-        let script = source.join("atrium");
-        fs::write(&script, "#!/bin/sh\necho atrium\n").expect("script");
-        script
-    };
-    let packed = pack_release_bundle_with_version(&binary, &ui, &zip_path, platform, Some("0.1.0"))
-        .expect("pacote");
-    let paths = PlatformPaths {
-        install_dir: root.join("app"),
-        data_dir: root.join("dados"),
-        bin_dir: root.join("bin"),
-        applications_dir: root.join("apps"),
-        service_dir: root.join("servicos"),
-    };
-    install(&InstallConfig {
-        platform,
-        source: InstallSource::LocalBundle {
-            zip_path,
-            expected_sha256: Some(packed.sha256),
-            allow_unverified: false,
-            version: Some("0.1.0".to_string()),
-        },
-        paths: paths.clone(),
-        channel: "beta".to_string(),
-        auto_update_enabled: false,
-        update_feed_url: None,
-        trusted_public_keys: Vec::new(),
-        check_interval_minutes: 360,
-        create_shortcuts: false,
-        install_service: false,
-    })
-    .expect("instala");
-    paths
-}
-
 #[tokio::test]
 async fn purge_apaga_por_inteiro_um_cofre_gravado_pelo_servidor() {
     let temp = tempfile::tempdir().expect("tempdir");
-    let paths = install_app(temp.path());
+    let paths = install_app(temp.path(), Path::new(env!("CARGO_BIN_EXE_atrium-server")));
     let data = &paths.data_dir;
     let config = || test_config(data, &temp.path().join("ui-ausente"));
 
@@ -148,53 +88,38 @@ async fn purge_apaga_por_inteiro_um_cofre_gravado_pelo_servidor() {
     .await;
     assert_eq!(backup.status, StatusCode::CREATED, "{}", backup.text());
     drop(router);
-    let key = config().encryption_key().expect("chave");
-    CommunicationsStore::for_workspace(data, DEFAULT_WORKSPACE_ID, key)
-        .expect("comunicações")
-        .upsert_batch(
-            &[NewCommunication {
-                source: CommunicationSource::Djen,
-                external_id: Some("sintetica-1".to_string()),
-                process_number: None,
-                organ: Some("DJEN".to_string()),
-                published_at: Some("2026-05-01".to_string()),
-                summary: "Resumo sintético".to_string(),
-                body: None,
-                deadline_ref: None,
-            }],
-            now,
-        )
-        .expect("grava");
-    let key = config().encryption_key().expect("chave");
-    CollectorQueueStore::for_workspace(data, DEFAULT_WORKSPACE_ID, key)
-        .expect("fila")
-        .enqueue_job(&EnqueueJobRequest::for_portal(CollectorPortal::Djen), now)
-        .expect("grava");
-    WorkspaceRegistry::new(data)
-        .register("ws-outro-escritorio", "Outro", now)
-        .expect("registra");
+    let key = || config().encryption_key().expect("chave");
+    write_storage_files(data, &key, &Value::Null);
 
-    // Sessões ilegíveis são guardadas em `recovery/` na abertura seguinte.
-    let sessions = data.join("sessions.enc.json");
-    let original = fs::read(&sessions).expect("sessões");
-    fs::write(&sessions, "ilegível").expect("corrompe");
-    drop(build_router(config()));
-    fs::write(&sessions, original).expect("devolve");
+    // Arquivos ilegíveis são guardados em `recovery/` na abertura seguinte.
+    for name in ["sessions.enc.json", "security.json"] {
+        let path = data.join(name);
+        let original = fs::read(&path).expect("original");
+        fs::write(&path, "ilegível").expect("corrompe");
+        drop(build_router(config()));
+        fs::write(&path, original).expect("devolve");
+    }
+
+    // Um encerramento à força deixa o arquivo do PID.
+    let pid_file = data.join("atrium-instance.pid");
+    let mut lock = InstanceLock::acquire(data).expect("trava");
+    let pid = fs::read(&pid_file).expect("pid");
+    lock.release().expect("solta");
+    drop(lock);
+    fs::write(&pid_file, pid).expect("devolve o pid");
 
     let mut written = Vec::new();
     files(data, data, &mut written);
     written.sort();
     for expected in [
-        "app-state.json",
+        "atrium-instance.lock",
+        "atrium-instance.pid",
         "atrium.env",
         ".atrium-dados",
         "security.json",
-        "documents/documents-index.enc.json",
         "workspaces/ws-default/judicial-credentials.json",
         "workspaces/ws-default/judicial-credentials-audit.jsonl",
         "workspaces/ws-default/judicial-credentials-totp.json",
-        "communications.enc.json",
-        "collector-queue.enc.json",
         "workspaces-registry.json",
         "sessions.enc.json",
     ] {
@@ -204,14 +129,112 @@ async fn purge_apaga_por_inteiro_um_cofre_gravado_pelo_servidor() {
         );
     }
 
-    for prefix in ["recovery/sessions-corrupt-", "backups/", "documents/doc-"] {
+    for prefix in ["recovery/sessions-corrupt-", "recovery/security-corrupt-"] {
         assert!(
             written.iter().any(|name| name.starts_with(prefix)),
             "faltou {prefix}"
         );
     }
 
+    assert_storage_files(&written);
+
+    // Uma queda antes da troca de nome deixa o temporário já completo ao lado de cada um.
+    for name in &written {
+        if name != "atrium.env" && name != ".atrium-dados" {
+            let temp = data.join(format!("{name}.tmp-0123456789ab"));
+            fs::copy(data.join(name), temp).expect("temporário");
+        }
+    }
+
+    let unrecognized = unrecognized_data_files(data).expect("lê a pasta de dados");
+    assert!(unrecognized.is_empty(), "{unrecognized:#?}");
     let report = uninstall(&paths.install_dir, true).expect("desinstala");
     assert!(report.data_purged, "{:?}", report.warnings);
     assert!(!data.exists());
+}
+
+/// Chamadas que criam arquivo ou pasta.
+const WRITERS: [&str; 17] = [
+    "atomic_write_bytes",
+    "atomic_write_json_pretty(",
+    "atomic_write_json(",
+    "write_private_atomic",
+    "write_private_new(",
+    "create_new_durable",
+    "ensure_private_dir(",
+    "ensure_private_dir_no_symlink(",
+    "fs::write(",
+    "fs::copy(",
+    "fs::rename(",
+    "fs::hard_link(",
+    "fs::create_dir",
+    "File::create",
+    "OpenOptions::new(",
+    "DirBuilder::new(",
+    "tempfile::",
+];
+
+/// Conta as chamadas de [`WRITERS`] por arquivo, sem comentários nem módulos de teste.
+fn count_writers(dir: &Path, root: &Path, out: &mut BTreeMap<String, usize>) {
+    for entry in fs::read_dir(dir).expect("fontes") {
+        let path = entry.expect("item").path();
+        if path.is_dir() {
+            count_writers(&path, root, out);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            let text = fs::read_to_string(&path).expect("fonte").replace('\r', "");
+            let code = text.split("\n#[cfg(test)]\nmod ").next().unwrap_or("");
+            let count: usize = code
+                .lines()
+                .map(str::trim_start)
+                .filter(|line| !line.starts_with("//") && !line.contains("fn "))
+                .map(|line| WRITERS.iter().filter(|name| line.contains(**name)).count())
+                .sum();
+            if count > 0 {
+                let name = path.strip_prefix(root).expect("dentro").to_string_lossy();
+                out.insert(name.replace('\\', "/"), count);
+            }
+        }
+    }
+}
+
+/// Um ponto novo que grava em disco faz este teste falhar. Se ele grava na pasta de dados,
+/// ensine o arquivo a `atrium-installer/src/vault_files.rs`, faça o teste acima (ou
+/// `purge_real_vault` em `atrium-cli`) gerá-lo pelo código real e só então ajuste o número.
+#[test]
+fn todo_ponto_que_grava_em_disco_e_conhecido() {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let mut found = BTreeMap::new();
+    for name in [
+        "cli", "core", "judicial", "calculos", "security", "server", "storage",
+    ] {
+        let src = crates.join(format!("atrium-{name}")).join("src");
+        count_writers(&src, &crates, &mut found);
+    }
+    let known: BTreeMap<String, usize> = [
+        ("atrium-cli/src/common.rs", 1),
+        ("atrium-cli/src/key.rs", 7),
+        ("atrium-cli/src/lib.rs", 1),
+        ("atrium-cli/src/user.rs", 5),
+        ("atrium-security/src/fs_hardening.rs", 6),
+        ("atrium-security/src/instance_lock.rs", 5),
+        ("atrium-security/src/judicial_credentials.rs", 2),
+        ("atrium-security/src/throttle.rs", 2),
+        ("atrium-server/src/app.rs", 1),
+        ("atrium-server/src/judicial_vault.rs", 9),
+        ("atrium-server/src/reference.rs", 4),
+        ("atrium-server/src/security_account.rs", 4),
+        ("atrium-server/src/security_adapter.rs", 5),
+        ("atrium-storage/src/atomic.rs", 11),
+        ("atrium-storage/src/backup.rs", 2),
+        ("atrium-storage/src/collector_queue.rs", 2),
+        ("atrium-storage/src/communications_store.rs", 2),
+        ("atrium-storage/src/documents_store.rs", 6),
+        ("atrium-storage/src/store.rs", 3),
+        ("atrium-storage/src/workspace.rs", 9),
+        ("atrium-storage/src/workspace_registry.rs", 2),
+    ]
+    .into_iter()
+    .map(|(name, count)| (name.to_string(), count))
+    .collect();
+    assert_eq!(found, known);
 }
