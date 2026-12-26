@@ -13,6 +13,7 @@ Mudanças relevantes para quem usa ou compila o ATRIUM Senda em Rust. As versõe
 ### Alterado
 - Excluir processo leva os lançamentos para o contato vinculado, com o tipo e a situação preservados. Sem contato, processo com parcela ou recebimento não é excluído.
 - Valor antigo com mais de dois decimais ou acima do limite não impede a abertura. O original fica guardado e o lançamento pede correção.
+- Faça a cópia completa dos dados antes de atualizar. Depois de lançar uma despesa do escritório, ou de gravar qualquer mudança em um cofre que tinha despesa com mais de duas casas decimais, a beta.2 abre em modo de recuperação. Nada se perde, e instalar de novo a versão nova abre tudo. Para continuar na beta.2, restaure a cópia feita antes de atualizar.
 - Instalações novas usam pastas e nomes próprios (`atrium-rust`, `ATRIUM Senda`). Uma beta.1 ou beta.2 já instalada é atualizada onde está; o cofre nunca é movido. Em pasta personalizada, informe `--install-dir`; o diretório de dados registrado é usado.
 - O instalador avisa e para quando encontra um cofre antigo sem aplicativo, em vez de criar um cofre vazio.
 - `uninstall --purge-data` só age em cofre criado pela própria instalação ou usado por ela desde a beta.1 ou a beta.2, e nunca enquanto outra instalação existente o usar: nesse caso, para sem remover nada e explica como continuar. Apaga só os arquivos cujo conteúdo ou formato mostra que são do ATRIUM. O resto fica, com aviso, mesmo que tenha nome igual.

@@ -285,6 +285,13 @@ A versão anterior permanece instalada. Para voltar a ela:
 
 Reinicie o servidor. O rollback troca o aplicativo, não os dados. Se a versão nova já tiver gravado dados que a anterior não reconhece, pare o servidor e restaure a cópia completa feita antes da atualização.
 
+**Voltar para a beta.2.** Faça a [cópia completa](#5-backup) antes de atualizar. A beta.2 abre em modo de recuperação se, na versão nova, você:
+
+- lançou uma despesa do escritório; ou
+- gravou qualquer mudança em um cofre que tinha despesa com mais de duas casas decimais.
+
+Nada se perde: instale de novo a versão nova e tudo abre. Para continuar na beta.2, pare o servidor e restaure a cópia feita antes de atualizar. O que foi lançado depois dela não aparece na beta.2.
+
 ## 8. Desinstalar
 
 Pare o servidor e execute o instalador:
