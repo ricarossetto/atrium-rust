@@ -53,6 +53,7 @@ Mudanças relevantes para quem usa ou compila o ATRIUM Senda em Rust. As versõe
 - No Windows, `uninstall` tenta de novo por alguns instantes remover a pasta do aplicativo que ficou vazia quando antivírus ou indexador ainda a seguram, e o aviso passa a mostrar o erro real em vez de dizer que há itens do usuário com a lista vazia.
 - No Windows, instalação, atualização, rollback, recuperação e desinstalação repetem por até ~1,5 s erros transitórios de acesso/compartilhamento (antivírus/indexador) em renomear, criar e remover pastas ou arquivos, devolvendo o erro real se persistir.
 - O servidor encerra em até 3 s depois do sinal de parada (Ctrl+C) mesmo com conexões HTTP incompletas (cabeçalhos ou corpo parciais), em vez de ficar preso até 15 s ou 30 s; conexões em andamento têm esse prazo para terminar.
+- No Windows, o `atrium-start.cmd` gerado devolve o código de saída exato do `atrium.exe` (por exemplo, `1` quando outra instância já está aberta com `ATRIUM_INSTANCE_LOCKED`), em vez de sempre terminar com `0`; a troca do arquivo com o servidor em execução continua segura.
 
 ## [0.1.0-beta.2]
 

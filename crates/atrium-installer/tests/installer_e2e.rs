@@ -606,6 +606,68 @@ fn os_integration_renders_deterministically_for_all_six_platforms() {
     }
 }
 
+/// O launcher precisa devolver o código exato do `atrium.exe` (inclusive 1 da trava de
+/// instância) e continuar com a chamada e a saída na mesma linha, para poder ser trocado
+/// atomicamente enquanto o servidor roda. `exit /b` sem argumento zera o ERRORLEVEL.
+#[test]
+fn windows_start_cmd_preserva_codigo_de_saida_do_atrium() {
+    for platform in [TargetPlatform::WindowsX64, TargetPlatform::WindowsArm64] {
+        let paths = platform.default_paths_from_home(Path::new("C:\\Users\\Ana!"), None);
+        let files = render_os_integration(&IntegrationSpec {
+            platform,
+            version: "0.2.0".to_string(),
+            paths,
+            create_shortcuts: true,
+            install_service: true,
+        })
+        .unwrap();
+        let start = files
+            .iter()
+            .find(|file| file.path.ends_with("atrium-start.cmd"))
+            .expect("atrium-start.cmd gerado");
+        let content = &start.content;
+        assert!(content.contains("setlocal DisableDelayedExpansion\r\n"));
+        assert!(content.contains("Ana!"));
+        assert!(!content
+            .to_ascii_lowercase()
+            .contains("enabledelayedexpansion"));
+
+        // Chamada e saída na mesma linha, que é a última lida pelo cmd.exe.
+        let last = content.lines().last().expect("última linha");
+        assert!(
+            last.contains(r#"releases\%ACTIVE_VER%\bin\atrium.exe" %*"#),
+            "{last}"
+        );
+        assert!(
+            last.ends_with(" & call exit /b %%errorlevel%%"),
+            "código de saída deve vir da segunda expansão via call: {last}"
+        );
+        assert!(!last.contains("!errorlevel!"), "{last}");
+        assert_eq!(
+            content
+                .lines()
+                .filter(|line| line.contains("atrium.exe"))
+                .count(),
+            1,
+            "a chamada do executável não pode se espalhar em mais de uma linha"
+        );
+
+        // Nenhum `exit /b` pode ficar sem código: isso zera o ERRORLEVEL no cmd.exe.
+        for line in content.lines() {
+            let mut rest = line;
+            while let Some(pos) = rest.find("exit /b") {
+                let after = &rest[pos + "exit /b".len()..];
+                let next = after.trim_start().chars().next();
+                assert!(
+                    next.is_some_and(|c| !matches!(c, '&' | '|' | ')')),
+                    "`exit /b` sem código em: {line}"
+                );
+                rest = after;
+            }
+        }
+    }
+}
+
 /// Servidor HTTP loopback com suporte a respostas customizadas (ex.: 302 Redirect).
 enum TestHttpResponse {
     Ok(Vec<u8>),

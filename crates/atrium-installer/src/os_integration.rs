@@ -623,8 +623,12 @@ fn crlf(text: &str) -> String {
     text.replace('\n', "\r\n")
 }
 
-// A última linha termina com `& exit /b`: o cmd.exe relê o .cmd pela posição a cada
-// linha, então o arquivo pode ser trocado com segurança enquanto o servidor roda.
+// A última linha concentra a chamada do executável e a saída num único comando: o
+// cmd.exe relê o .cmd pela posição a cada linha, então o arquivo pode ser trocado com
+// segurança enquanto o servidor roda. `%%errorlevel%%` vira `%errorlevel%` na primeira
+// expansão e o `call` expande de novo depois que o atrium.exe termina, preservando o
+// código exato sem depender de expansão atrasada (que quebraria caminhos com `!`).
+// Não trocar por `exit /b` sem argumento: isso zera o ERRORLEVEL e devolve 0.
 const WINDOWS_START_CMD_TEMPLATE: &str = r#"@echo off
 REM __MARKER__
 REM Launcher oficial ATRIUM Senda (__PLATFORM__)
@@ -645,7 +649,7 @@ if exist "%DATA_DIR%\atrium.env" (
 )
 set "ATRIUM_INSTALL_DIR=%INSTALL_DIR%"
 set "ATRIUM_DATA_DIR=%DATA_DIR%"
-"%INSTALL_DIR%\releases\%ACTIVE_VER%\bin\atrium.exe" %* & exit /b
+"%INSTALL_DIR%\releases\%ACTIVE_VER%\bin\atrium.exe" %* & call exit /b %%errorlevel%%
 "#;
 
 // O PowerShell remove tudo menos este .cmd; a última linha encerra o lote com
