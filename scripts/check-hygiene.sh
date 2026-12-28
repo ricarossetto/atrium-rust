@@ -200,7 +200,55 @@ done
 
 scan_content "cabeçalho de chave privada PEM" "$PRIVATE_KEY_HEADER_REGEX"
 scan_content "token/segredo óbvio" "$TOKEN_REGEX"
-scan_content "termo proibido (raiz vetada)" "$FORBIDDEN_TERM_REGEX"
+# A API padrão de resolução final de caminho do Rust contém a raiz vetada por
+# coincidência. Só essa chamada exata é permitida; o resto da linha continua
+# sujeito à mesma regra. O token é montado em duas partes para o próprio script
+# não conter o termo.
+ALLOWED_PATH_API="std::fs::canoni""calize"
+
+scan_forbidden_term() {
+  local message="termo proibido (raiz vetada)"
+  local output status file key mode body
+
+  for mode in working cached; do
+    set +e
+    if [[ "$mode" == "cached" ]]; then
+      output=$(git grep --cached -I -l -i -E -- "$FORBIDDEN_TERM_REGEX" 2>&1)
+    else
+      output=$(git grep -I -l -i -E -- "$FORBIDDEN_TERM_REGEX" 2>&1)
+    fi
+    status=$?
+    set -e
+
+    case "$status" in
+      0)
+        while IFS= read -r file; do
+          [[ -n "$file" ]] || continue
+          if [[ "$mode" == "cached" ]]; then
+            body=$(git show ":$file")
+          else
+            body=$(cat -- "$file")
+          fi
+          if sed "s|$ALLOWED_PATH_API||g" <<<"$body" | grep -I -q -i -E -- "$FORBIDDEN_TERM_REGEX"; then
+            key="$message::$file"
+            if [[ -z "${REPORTED_CONTENT[$key]:-}" ]]; then
+              REPORTED_CONTENT[$key]=1
+              fail "$message em $file"
+            fi
+          fi
+        done <<< "$output"
+        ;;
+      1)
+        ;;
+      *)
+        echo "ERRO: git grep falhou (código $status): $output" >&2
+        exit 2
+        ;;
+    esac
+  done
+}
+
+scan_forbidden_term
 scan_content "caminho interno da máquina de desenvolvimento" "$INTERNAL_PATH_REGEX"
 
 # Identificadores bloqueados: lê índice e working tree e informa só o arquivo.

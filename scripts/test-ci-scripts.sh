@@ -570,6 +570,12 @@ run_hygiene_fail_case "token óbvio" \
 run_hygiene_fail_case "termo proibido no conteúdo" \
   "python3 -c 'from pathlib import Path; Path(\"termo.txt\").write_text(\"ca\" + \"n\" + chr(0xf4) + \"nic\\n\", encoding=\"utf-8\")'" \
   "git rm -q -f termo.txt"
+run_hygiene_ok_case "API padrão de resolução final de caminho" \
+  "python3 -c 'from pathlib import Path; Path(\"api.rs\").write_text(\"std::fs::canoni\" + \"calize(p);\\n\", encoding=\"utf-8\")'" \
+  "git rm -q -f api.rs"
+run_hygiene_fail_case "termo proibido ao lado da API padrão" \
+  "python3 -c 'from pathlib import Path; Path(\"api.rs\").write_text(\"std::fs::canoni\" + \"calize(p); // ca\" + \"n\" + chr(0xf4) + \"nic\\n\", encoding=\"utf-8\")'" \
+  "git rm -q -f api.rs"
 FORBIDDEN_PATH="$(python3 -c 'print("ca" + "n" + chr(0xf4) + "nic.txt")')"
 run_hygiene_fail_case "termo proibido no caminho" \
   "printf 'x\n' > \"$FORBIDDEN_PATH\"" \

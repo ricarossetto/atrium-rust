@@ -4,8 +4,8 @@ Branch: `ricarossetto/juncao-beta3`. Base: `660213e829d43d825477494aac27ae8f0249
 (`fix(installer): identidade estavel no Windows, trava morta e recusa no uninstall`).
 Commit local desta correção: filho imediato de `660213e` no topo da branch, sem push, PR,
 merge, tag, release, deploy ou publicação; `atrium-pro` e TryPost não foram tocados.
-Relatório revisado: `/home/orca/entregas/atrium-rust/juncao-beta3/REVISAO-WINDOWS-R1.md`
-(veredito REPROVADO). Dados usados nos testes: sintéticos em diretórios temporários.
+Relatório revisado: `REVISAO-WINDOWS-R1.md` (veredito REPROVADO). Dados usados nos
+testes: sintéticos em diretórios temporários.
 
 ## R1-1 — erro de `cleanup_dead_instance_lock` propagado em install e rollback
 
@@ -84,8 +84,8 @@ Relatório revisado: `/home/orca/entregas/atrium-rust/juncao-beta3/REVISAO-WINDO
   `cleanup_dead_instance_lock(data_directory) -> Result<bool>`,
   `instance_lock_is_live(data_directory) -> bool`, a semântica fail-closed (incluindo retry
   de conteúdo vazio e erros de trava/leitura/metadado) e o uso pelo instalador.
-- `CORRECAO-WINDOWS.md` na raiz foi alinhado à cópia versionada em
-  `/home/orca/entregas/atrium-rust/juncao-beta3/` (linha do commit com o hash completo).
+- `CORRECAO-WINDOWS.md` na raiz foi alinhado à cópia versionada do relatório
+  (linha do commit com o hash completo).
 - `CHANGELOG.md` registra a limpeza no uninstall e a falha fechada de install/rollback/uninstall.
 
 ## Testes rodados (Linux; um cargo/rustc por vez, `CARGO_BUILD_JOBS=2`)

@@ -6,18 +6,17 @@ Commit local desta correção: `660213e829d43d825477494aac27ae8f0249a788` (cabe�
 `fix(installer): identidade estavel no Windows, trava morta e recusa no uninstall` (sem push, sem
 tag, sem release; `main` e ATRIUM Pro não foram tocados).
 
-Prova usada: `RESULTADO-PARTE-B.md` e `RESULTADO-VM.md` em
-`/home/orca/entregas/atrium-rust/juncao-beta3/provas-windows-parte-b/`.
+Prova usada: `RESULTADO-PARTE-B.md` e `RESULTADO-VM.md` em `provas-windows-parte-b/`.
 
 ## O que mudou
 
 ### 1. Identidade estável de pasta no Windows (guard de caminho)
 
 `crates/atrium-installer/src/guard.rs`: `identity()` no Windows deixou de usar
-`(creation_time(), last_write_time())`. Agora usa `std::fs::canonicalize` em minúsculas
-(caminho final resolvido pelo sistema, que segue junctions e não muda ao alterar
-`LastWriteTime`). `same_dir()` passou a usar a identidade em disco nas duas plataformas,
-sem recorrer a datas.
+`(creation_time(), last_write_time())`. Agora usa a resolução final de caminho do sistema
+em minúsculas (caminho final resolvido pelo sistema, que segue junctions e não muda ao
+alterar `LastWriteTime`). `same_dir()` passou a usar a identidade em disco nas duas
+plataformas, sem recorrer a datas.
 
 Isso elimina as recusas falsas de `caminho inseguro rejeitado` — inclusive
 `não pode ser a raiz do disco`, `não pode ser nem conter a pasta do aplicativo` e

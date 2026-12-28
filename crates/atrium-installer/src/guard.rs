@@ -328,7 +328,7 @@ fn identity(path: &Path) -> Option<DirIdentity> {
 /// Datas de criação e alteração não servem — pastas criadas no mesmo tique de relógio
 /// (~15 ms) recebem os mesmos horários e eram confundidas, recusando atualizações e
 /// reinstalações com mensagens falsas de caminho inseguro (inclusive "raiz do disco").
-/// `canonicalize` segue junctions/symlinks e não muda quando `LastWriteTime` é alterado.
+/// A resolução final do sistema segue junctions/symlinks e não muda quando `LastWriteTime` é alterado.
 #[cfg(windows)]
 fn identity(path: &Path) -> Option<DirIdentity> {
     Some(
@@ -552,7 +552,7 @@ mod tests {
         let verbatim_app = PathBuf::from(format!(r"\\?\{}", app.display()));
         assert!(check_pair(platform, &verbatim_app, &verbatim).is_ok());
 
-        // Junction: `canonicalize` segue o reparse point e o guard enxerga a pasta real.
+        // Junction: a resolução final segue o reparse point e o guard enxerga a pasta real.
         let junction = base.join("Atalho");
         let output = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
