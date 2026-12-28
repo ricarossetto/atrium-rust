@@ -13,7 +13,7 @@
 //!
 //! Vencido o prazo, o socket falha com `TimedOut`, a conexão fecha e a vaga volta.
 
-use std::future::Future;
+use std::future::{Future, IntoFuture};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -41,6 +41,9 @@ pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 pub const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Prazo de conexão sem atividade entre requisições.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Prazo máximo de espera pelo encerramento gracioso depois que o sinal de
+/// `shutdown` resolve; conexões pendentes que não terminarem são abandonadas.
+pub const SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Limites aplicados por [`serve_with_limits`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -304,7 +307,8 @@ async fn track_request(mut request: Request, next: Next) -> Response {
     response
 }
 
-/// Serve `router` em `listener` com `limits` até `shutdown` terminar.
+/// Serve `router` em `listener` com `limits` até `shutdown` terminar, esperando
+/// no máximo [`SHUTDOWN_GRACE_TIMEOUT`] pelo fim das conexões em andamento.
 pub async fn serve_with_limits<F>(
     listener: TcpListener,
     router: Router,
@@ -321,10 +325,148 @@ where
         limits,
     };
     let router = router.layer(middleware::from_fn(track_request));
-    axum::serve(
+    let (shutdown_done_tx, shutdown_done_rx) = tokio::sync::oneshot::channel();
+    let signal = async move {
+        shutdown.await;
+        let _ = shutdown_done_tx.send(());
+    };
+    let server = axum::serve(
         listener,
         router.into_make_service_with_connect_info::<Connection>(),
     )
-    .with_graceful_shutdown(shutdown)
-    .await
+    .with_graceful_shutdown(signal)
+    .into_future();
+    tokio::pin!(server);
+    tokio::select! {
+        result = &mut server => result,
+        _ = async {
+            if shutdown_done_rx.await.is_ok() {
+                tokio::time::sleep(SHUTDOWN_GRACE_TIMEOUT).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        } => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn write_all(stream: &TcpStream, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            stream.writable().await.unwrap();
+            match stream.try_write(bytes) {
+                Ok(written) => bytes = &bytes[written..],
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("falha ao escrever no cliente de teste: {error}"),
+            }
+        }
+    }
+
+    async fn read_body(body: axum::body::Body) -> &'static str {
+        let _ = axum::body::to_bytes(body, 4096).await;
+        "ok"
+    }
+
+    fn test_router() -> Router {
+        Router::new()
+            .route("/", axum::routing::get(|| async { "ok" }))
+            .route("/api/state", axum::routing::post(read_body))
+    }
+
+    async fn shutdown_with_incomplete_connection(case: &str) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut server = tokio::spawn(serve_with_limits(
+            listener,
+            test_router(),
+            HttpLimits::default(),
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        ));
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        match case {
+            "headers" => {
+                write_all(&client, b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n").await;
+            }
+            "body" => {
+                write_all(
+                    &client,
+                    b"POST /api/state HTTP/1.1\r\n\
+                      Host: 127.0.0.1\r\n\
+                      Content-Type: application/json\r\n\
+                      Content-Length: 1000\r\n\
+                      Connection: keep-alive\r\n\r\n\
+                      {\"a\":1,\"b",
+                )
+                .await;
+            }
+            other => panic!("caso desconhecido: {other}"),
+        }
+
+        // Deixa o servidor aceitar e começar a ler a conexão incompleta.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(
+            !server.is_finished(),
+            "{case}: o servidor não pode encerrar antes do sinal de shutdown"
+        );
+
+        shutdown_tx.send(()).unwrap();
+        let started = Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(5), &mut server).await;
+        let elapsed = started.elapsed();
+        match result {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(error))) => panic!("{case}: serve_with_limits retornou erro: {error}"),
+            Ok(Err(error)) => panic!("{case}: tarefa do servidor falhou: {error}"),
+            Err(_) => {
+                server.abort();
+                drop(client);
+                panic!(
+                    "{case}: shutdown não terminou em 5s (conexão HTTP incompleta prendeu o servidor)"
+                );
+            }
+        }
+        drop(client);
+        assert!(
+            elapsed <= Duration::from_secs(5),
+            "{case}: encerrou fora do prazo ({elapsed:?})"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_com_cabecalhos_http_parciais_termina_no_prazo() {
+        shutdown_with_incomplete_connection("headers").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_com_corpo_http_parcial_termina_no_prazo() {
+        shutdown_with_incomplete_connection("body").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn shutdown_sem_conexoes_encerra_imediatamente() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut server = tokio::spawn(serve_with_limits(
+            listener,
+            test_router(),
+            HttpLimits::default(),
+            async move {
+                let _ = shutdown_rx.await;
+            },
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!server.is_finished());
+        shutdown_tx.send(()).unwrap();
+        let started = Instant::now();
+        let result = tokio::time::timeout(Duration::from_secs(1), &mut server).await;
+        assert!(result.is_ok(), "shutdown sem conexões demorou mais de 1s");
+        assert!(matches!(result.unwrap(), Ok(Ok(()))));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
 }
