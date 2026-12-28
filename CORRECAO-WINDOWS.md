@@ -2,7 +2,7 @@
 
 Branch: `ricarossetto/juncao-beta3`. HEAD conferido antes de qualquer mudança:
 `df8cb5a13af9081234ea9effcbba1801f3561cfb` (`fix(instalador): --purge-data reconhece tudo o que o ATRIUM grava nos dados`).
-Commit local desta correção: cabeça de `ricarossetto/juncao-beta3` (`git rev-parse HEAD`), mensagem
+Commit local desta correção: `660213e829d43d825477494aac27ae8f0249a788` (cabeça de `ricarossetto/juncao-beta3`), mensagem
 `fix(installer): identidade estavel no Windows, trava morta e recusa no uninstall` (sem push, sem
 tag, sem release; `main` e ATRIUM Pro não foram tocados).
 

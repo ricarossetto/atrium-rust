@@ -507,8 +507,9 @@ pub fn install(config: &InstallConfig) -> Result<InstallReport> {
 
     // Uma versão antiga (beta.2) não recupera trava de PID morto no Windows. Limpar no
     // início deixa o cofre pronto para ela abrir depois da instalação ou reinstalação,
-    // sem tocar em trava de processo vivo.
-    let _ = atrium_security::cleanup_dead_instance_lock(&paths.data_dir);
+    // sem tocar em trava de processo vivo. Falha fechada: conteúdo inválido, link ou
+    // takeover ocupado abortam antes de qualquer alteração.
+    vault_files::cleanup_dead_lock(&paths.data_dir)?;
 
     // Pacote local sem digest é recusado antes de tocar o disco.
     let local_sha256 = match &config.source {
@@ -1266,6 +1267,10 @@ pub fn uninstall(install_dir: &Path, purge_data: bool) -> Result<UninstallReport
     let refused = purge_data
         .then(|| vault_files::purge_refusal(&state))
         .flatten();
+    // A beta.2 oficial não limpa trava de PID morto no Windows: a desinstalação deixa o
+    // cofre pronto para ela abrir direto depois. Trava viva já foi recusada acima; a
+    // limpeza revalida sob o `.takeover` e não toca em PID vivo.
+    vault_files::cleanup_dead_lock(&state.data_dir)?;
     let lock = OperationLock::acquire(&checked)?;
     // Uma desinstalação interrompida pode ter deixado as versões com o nome provisório.
     recovery::recover(&checked)?;

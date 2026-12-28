@@ -47,8 +47,9 @@ Mudanças relevantes para quem usa ou compila o ATRIUM Senda em Rust. As versõe
 - Acentos, `&`, `%`, `!`, `$` e aspas em caminhos funcionam nos scripts gerados para Windows, macOS e Linux.
 - A data da última verificação de atualização é gravada corretamente, e datas erradas de versões anteriores são reparadas.
 - No Windows, a identidade de pasta do guard de caminho deixou de usar data de criação e alteração: pastas criadas no mesmo tique (como `releases`, `updates` e o cofre) não são mais confundidas, e atualizações ou reinstalações não são recusadas com mensagens falsas de caminho inseguro.
-- Instalar e reverter limpam trava de PID morto deixada por encerramento forçado, permitindo que a beta.2 abra depois do rollback ou da reinstalação; trava de processo vivo continua recusando a segunda abertura.
-- `uninstall` sem `--purge-data` também recusa antes de remover qualquer arquivo quando o ATRIUM está aberto, em vez de falhar no meio com `Acesso negado` e deixar `releases.removing-*` pela metade.
+- Instalar, reverter e desinstalar limpam trava de PID morto deixada por encerramento forçado, permitindo que a beta.2 abra depois do rollback, da reinstalação ou da desinstalação sem `--purge-data`; trava de processo vivo continua recusando a segunda abertura.
+- `install`, `rollback` e `uninstall` falham fechado, sem alterar versão ativa, instalação ou cofre, quando a trava compatível tem conteúdo inválido/vazio, é link/junction ou o `.takeover` está ocupado.
+- `uninstall` sem `--purge-data` também recusa antes de remover qualquer arquivo quando o ATRIUM está aberto (inclusive com trava vazia/inválida ou erro de leitura/metadado), em vez de falhar no meio com `Acesso negado` e deixar `releases.removing-*` pela metade.
 
 ## [0.1.0-beta.2]
 

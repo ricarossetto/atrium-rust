@@ -54,6 +54,10 @@ pub enum InstallerError {
     #[error("estado de instalação inválido: {0}")]
     InvalidState(String),
 
+    /// Trava de instância existente impediu a operação com segurança (falha fechada).
+    #[error("trava de instância em {data_dir}: {reason}. Nada foi alterado")]
+    InstanceLock { data_dir: PathBuf, reason: String },
+
     /// Nenhuma instalação do ATRIUM encontrada no diretório informado.
     #[error(
         "Nenhuma instalação do ATRIUM encontrada em {0}. Instale o ATRIUM antes de continuar."

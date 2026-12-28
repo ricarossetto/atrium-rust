@@ -497,14 +497,20 @@ mod tests {
         assert_ne!(id_dados, identity(tmp.path()).unwrap());
 
         let before = identity(&dados).unwrap();
-        let opened = fs::File::open(&dados).unwrap();
-        opened
-            .set_modified(std::time::SystemTime::UNIX_EPOCH)
-            .unwrap();
+        // Alterar o mtime de forma portátil: criar e remover um filho muda o mtime da
+        // pasta no Windows e no Unix (abrir diretório com `File::open` falha no Windows).
+        let child = dados.join("filho-temporario");
+        fs::write(&child, b"x").unwrap();
         assert_eq!(
             identity(&dados).unwrap(),
             before,
-            "alterar mtime mudou a identidade"
+            "criar filho mudou a identidade"
+        );
+        fs::remove_file(&child).unwrap();
+        assert_eq!(
+            identity(&dados).unwrap(),
+            before,
+            "remover filho mudou a identidade"
         );
 
         // Layout padrão: releases, updates e o cofre criados no mesmo tique são aceitos.
@@ -514,6 +520,77 @@ mod tests {
         assert!(check_pair(TargetPlatform::WindowsX64, &app, &dados).is_ok());
         for name in ["releases", "updates"] {
             assert!(check_outside(TargetPlatform::WindowsX64, &app.join(name), &dados).is_ok());
+        }
+    }
+
+    /// Cobertura do ramo Windows no próprio Windows: caixa, prefixo `\\?\`, junction e
+    /// nome curto 8.3 (quando o volume o fornecer) precisam cair na mesma pasta real.
+    #[cfg(windows)]
+    #[test]
+    fn identidade_no_windows_resolve_caixa_prefixo_junction_e_nome_curto() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let base = tmp.path().join("Base");
+        let app = base.join("App");
+        let dados = base.join("Dados");
+        fs::create_dir_all(app.join("releases")).unwrap();
+        fs::create_dir_all(&dados).unwrap();
+        let platform = TargetPlatform::WindowsX64;
+
+        // Caixa diferente na grafia do caminho.
+        let upper = PathBuf::from(dados.to_string_lossy().to_uppercase());
+        assert_eq!(identity(&dados), identity(&upper));
+        assert!(same_dir(platform, &dados, &upper));
+        assert_eq!(
+            normalized_path_text(platform, &dados),
+            normalized_path_text(platform, &upper)
+        );
+
+        // Prefixo verbatim `\\?\`.
+        let verbatim = PathBuf::from(format!(r"\\?\{}", dados.display()));
+        assert_eq!(identity(&dados), identity(&verbatim));
+        assert!(same_dir(platform, &dados, &verbatim));
+        let verbatim_app = PathBuf::from(format!(r"\\?\{}", app.display()));
+        assert!(check_pair(platform, &verbatim_app, &verbatim).is_ok());
+
+        // Junction: `canonicalize` segue o reparse point e o guard enxerga a pasta real.
+        let junction = base.join("Atalho");
+        let output = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&app)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "mklink /J falhou: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(identity(&junction), identity(&app));
+        assert!(same_dir(platform, &junction, &app));
+        assert!(contains(platform, &junction, &app.join("releases")));
+        // Cofre dentro de `releases`, visto pela junction, é recusado.
+        assert!(check_pair(
+            platform,
+            &junction,
+            &junction.join("releases").join("cofre")
+        )
+        .is_err());
+
+        // Nome curto 8.3, quando disponível no volume.
+        let full = dados.to_string_lossy().into_owned();
+        let command = format!(r#"for %I in ("{full}") do @echo %~sI"#);
+        if let Ok(short) = std::process::Command::new("cmd")
+            .args(["/C", &command])
+            .output()
+        {
+            let short = String::from_utf8_lossy(&short.stdout).trim().to_string();
+            if short.is_empty() {
+                // `cmd /C for` não devolve nada quando 8.3 está desativado.
+            } else if !short.eq_ignore_ascii_case(&full) {
+                let short_path = PathBuf::from(&short);
+                assert_eq!(identity(&dados), identity(&short_path));
+                assert!(same_dir(platform, &dados, &short_path));
+            }
         }
     }
 }

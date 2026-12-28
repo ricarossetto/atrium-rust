@@ -735,6 +735,18 @@ pub(crate) fn in_use(dir: &Path) -> bool {
     atrium_security::instance_lock_is_live(dir)
 }
 
+/// Remove a trava compatível deixada por um processo morto antes de instalar, reverter
+/// ou desinstalar, para a beta.2 oficial abrir o cofre direto depois. Falha fechada:
+/// conteúdo inválido, link ou takeover ocupado viram erro antes de qualquer alteração.
+pub(crate) fn cleanup_dead_lock(data_dir: &Path) -> Result<()> {
+    atrium_security::cleanup_dead_instance_lock(data_dir)
+        .map(drop)
+        .map_err(|error| InstallerError::InstanceLock {
+            data_dir: data_dir.to_path_buf(),
+            reason: error.to_string(),
+        })
+}
+
 /// Apaga os arquivos comprovados e as pastas que ficarem vazias. Links nunca são
 /// seguidos. Devolve o que foi preservado. Quem chama já confirmou a posse da pasta.
 pub(crate) fn purge(dir: &Path) -> Result<Vec<PathBuf>> {

@@ -779,13 +779,23 @@ fn acquire_compat_lock(
     })
 }
 
+/// `true` se o arquivo está travado pelo SO. Falha fechada: erro de abertura (que não
+/// seja ausência do arquivo) e erro ao tentar travar contam como travado; só `Ok(())`
+/// (conseguiu travar agora e o descritor será fechado) é "livre".
+fn file_lock_is_held(path: &Path) -> bool {
+    match File::open(path) {
+        Ok(file) => !matches!(file.try_lock(), Ok(())),
+        Err(error) if error.kind() == ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
 fn is_locked(path: &Path) -> bool {
-    File::open(path).is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+    file_lock_is_held(path)
 }
 
 fn is_data_dir_lock_held(data_directory: &Path) -> bool {
-    File::open(instance_data_lock_path(data_directory))
-        .is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+    file_lock_is_held(&instance_data_lock_path(data_directory))
 }
 
 /// Dono vivo da trava compatível. No formato desta versão, o dono mantém a trava do SO
@@ -842,21 +852,50 @@ pub fn cleanup_dead_instance_lock(data_directory: &Path) -> Result<bool> {
     }
 }
 
+/// Classifica um caminho sem seguir links: `Ok(true)` arquivo regular, `Ok(false)`
+/// ausente, `Err(())` erro de metadado ou tipo suspeito (link, diretório, etc.).
+fn regular_file_state(path: &Path) -> std::result::Result<bool, ()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => Ok(true),
+        Ok(_) => Err(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(()),
+    }
+}
+
 /// `true` se há uma instância do ATRIUM usando estes dados: trava do SO no diretório ou
-/// trava compatível de PID vivo. Sobra de PID morto não conta como aberta.
+/// trava compatível de PID vivo. Só devolve `false` quando há prova de ausência (arquivo
+/// realmente inexistente) ou de PID morto/formato desta versão sem trava do SO; erro de
+/// metadado/leitura, link, diretório no lugar do lock, conteúdo inválido ou vazio
+/// persistente contam como aberto (falha fechada).
 pub fn instance_lock_is_live(data_directory: &Path) -> bool {
-    if instance_data_lock_path(data_directory).is_file() && is_data_dir_lock_held(data_directory) {
-        return true;
+    let data_lock = instance_data_lock_path(data_directory);
+    match regular_file_state(&data_lock) {
+        Ok(true) => {
+            if is_data_dir_lock_held(data_directory) {
+                return true;
+            }
+        }
+        Ok(false) => {}
+        // Erro de metadado ou caminho não regular: não há prova de que está livre.
+        Err(()) => return true,
     }
+
     let lock_path = instance_lock_path(data_directory);
-    if !lock_path.is_file() {
-        return false;
+    match regular_file_state(&lock_path) {
+        Ok(true) => {}
+        Ok(false) => return false,
+        Err(()) => return true,
     }
-    match read_lock_content_limited(&lock_path) {
-        Ok(content) => parse_pid(&content).is_some_and(|pid| {
-            compat_lock_holder_is_alive(data_directory, &lock_path, &content, pid)
-        }),
-        // Arquivo ilegível ou suspeito: falha fechada.
+    // Uma versão antiga cria o arquivo compatível e só depois grava o PID; espera curta
+    // para não confundir essa janela com trava morta. Vazio persistente é falha fechada.
+    match read_lock_content_with_retry(&lock_path) {
+        Ok(content) => match parse_pid(&content) {
+            Some(pid) => compat_lock_holder_is_alive(data_directory, &lock_path, &content, pid),
+            None => true,
+        },
+        // Desapareceu entre a checagem e a leitura: realmente não existe.
+        Err(error) if error.kind() == ErrorKind::NotFound => false,
         Err(_) => true,
     }
 }
@@ -1407,6 +1446,85 @@ mod tests {
         assert!(matches!(err, SecurityError::InstanceLockUnavailable(_)));
         assert_eq!(fs::read_to_string(&lock_path).unwrap(), "4294967295");
         cleanup(&lock_path, &takeover_path);
+    }
+
+    #[test]
+    fn instance_lock_is_live_falha_fechado_em_conteudo_invalido_vazio_e_suspeito() {
+        let directory = tempdir().unwrap();
+        let lock_path = instance_lock_path(directory.path());
+        let takeover_path = instance_takeover_path(directory.path());
+        cleanup(&lock_path, &takeover_path);
+
+        // Conteúdo vazio persistente ou sem PID positivo: aberto (não há prova de morte).
+        for invalid in ["", "abc", "0", "-12"] {
+            fs::write(&lock_path, invalid).unwrap();
+            assert!(
+                instance_lock_is_live(directory.path()),
+                "tratou como livre conteúdo inválido {invalid:?}"
+            );
+            assert!(matches!(
+                cleanup_dead_instance_lock(directory.path()),
+                Err(SecurityError::InstanceLockUnverifiable)
+            ));
+            assert_eq!(fs::read_to_string(&lock_path).unwrap(), invalid);
+        }
+
+        // Caminho não regular (diretório no lugar do lock): aberto.
+        fs::remove_file(&lock_path).unwrap();
+        fs::create_dir(&lock_path).unwrap();
+        assert!(instance_lock_is_live(directory.path()));
+        assert!(matches!(
+            cleanup_dead_instance_lock(directory.path()),
+            Err(SecurityError::InstanceLockUnverifiable)
+        ));
+        fs::remove_dir(&lock_path).unwrap();
+
+        // Sobra comprovadamente morta continua livre.
+        fs::write(&lock_path, "4294967295").unwrap();
+        assert!(!instance_lock_is_live(directory.path()));
+        cleanup(&lock_path, &takeover_path);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // Symlink no lugar do lock: aberto e recusado pela limpeza.
+            let target = directory.path().join("alvo.lock");
+            fs::write(&target, "4294967295").unwrap();
+            std::os::unix::fs::symlink(&target, &lock_path).unwrap();
+            assert!(instance_lock_is_live(directory.path()));
+            assert!(matches!(
+                cleanup_dead_instance_lock(directory.path()),
+                Err(SecurityError::InstanceLockUnverifiable)
+            ));
+            fs::remove_file(&lock_path).unwrap();
+
+            // Erro de leitura do lock compatível (permissão negada): aberto.
+            fs::write(&lock_path, "4294967295").unwrap();
+            fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(instance_lock_is_live(directory.path()));
+            fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).unwrap();
+            cleanup(&lock_path, &takeover_path);
+
+            // Erro ao abrir a trava do SO dentro do diretório de dados: aberto.
+            let data_lock = instance_data_lock_path(directory.path());
+            fs::write(&data_lock, "").unwrap();
+            fs::set_permissions(&data_lock, fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(instance_lock_is_live(directory.path()));
+            fs::set_permissions(&data_lock, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::remove_file(&data_lock).unwrap();
+
+            // Erro de metadado (pasta sem permissão de busca) também não vira "livre".
+            let hidden = directory.path().join("sem-acesso");
+            fs::create_dir(&hidden).unwrap();
+            let hidden_file = hidden.join("lock");
+            fs::write(&hidden_file, "4294967295").unwrap();
+            fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+            assert!(regular_file_state(&hidden_file).is_err());
+            fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::remove_file(&hidden_file).unwrap();
+            fs::remove_dir(&hidden).unwrap();
+        }
     }
 
     #[test]

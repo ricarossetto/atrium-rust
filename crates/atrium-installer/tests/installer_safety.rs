@@ -2036,11 +2036,86 @@ fn uninstall_sem_purge_ve_trava_compativel_viva_e_ignora_pid_morto() {
     let err = uninstall(&paths.install_dir, false).unwrap_err();
     assert!(err.to_string().contains("o ATRIUM está aberto"), "{err}");
     assert_eq!(tree(&paths.install_dir), before);
+    assert_eq!(
+        fs::read_to_string(&compat).unwrap(),
+        std::process::id().to_string()
+    );
 
     fs::write(&compat, "4294967295").unwrap();
     let report = uninstall(&paths.install_dir, false).unwrap();
     assert!(!report.data_purged);
+    assert!(!compat.exists(), "uninstall deixou trava de PID morto");
     assert!(paths.data_dir.join("atrium.env").exists());
+}
+
+/// Trava compatível vazia ou sem PID positivo não é prova de processo morto: a
+/// desinstalação recusa antes de remover qualquer coisa e preserva cofre e atrium.env.
+#[test]
+fn uninstall_recusa_trava_invalida_ou_vazia_e_preserva_cofre_e_atrium_env() {
+    let tmp = TempDir::new().unwrap();
+    let paths = shared_paths(tmp.path(), "a");
+    install(&config(tmp.path(), current(), &paths)).unwrap();
+    let compat = atrium_security::instance_lock_path(&paths.data_dir);
+    let app_before = tree(&paths.install_dir);
+    let vault_before = vault(&paths);
+
+    for invalid in ["", "abc", "0"] {
+        fs::write(&compat, invalid).unwrap();
+        for purge in [false, true] {
+            let err = uninstall(&paths.install_dir, purge).unwrap_err();
+            let text = err.to_string();
+            assert!(
+                text.contains("o ATRIUM está aberto"),
+                "{invalid:?} purge={purge}: {text}"
+            );
+            assert_eq!(
+                tree(&paths.install_dir),
+                app_before,
+                "{invalid:?} purge={purge}: removeu algo antes de recusar"
+            );
+            assert_eq!(
+                vault(&paths),
+                vault_before,
+                "{invalid:?} purge={purge}: o cofre mudou"
+            );
+            assert!(paths.data_dir.join("atrium.env").exists());
+            assert_eq!(fs::read_to_string(&compat).unwrap(), invalid);
+        }
+        fs::remove_file(&compat).unwrap();
+    }
+
+    // Sem a trava inválida, a desinstalação sem purge preserva o cofre.
+    let report = uninstall(&paths.install_dir, false).unwrap();
+    assert!(!report.data_purged);
+    assert_eq!(vault(&paths), vault_before);
+    assert!(paths.data_dir.join("atrium.env").exists());
+}
+
+/// A desinstalação também remove a trava de PID morto (sem tocar em PID vivo), para
+/// a beta.2 oficial abrir o cofre direto depois sem passar por install/rollback.
+#[test]
+fn uninstall_limpa_trava_de_pid_morto_e_deixa_beta2_abrir_direto() {
+    for dead in ["4294967295", "4294967295\n \n\t\n"] {
+        let tmp = TempDir::new().unwrap();
+        let paths = shared_paths(tmp.path(), "a");
+        install(&config(tmp.path(), current(), &paths)).unwrap();
+        let compat = atrium_security::instance_lock_path(&paths.data_dir);
+        let takeover = atrium_security::instance_takeover_path(&paths.data_dir);
+        let vault_before = vault(&paths);
+
+        fs::write(&compat, dead).unwrap();
+        let report = uninstall(&paths.install_dir, false).unwrap();
+        assert!(!report.data_purged);
+        assert!(!compat.exists(), "uninstall deixou trava morta: {dead:?}");
+        assert!(!takeover.exists());
+        assert_eq!(vault(&paths), vault_before);
+        assert!(paths.data_dir.join("atrium.env").exists());
+        // A beta.2 consegue abrir o cofre direto depois da desinstalação.
+        let mut lock =
+            atrium_security::InstanceLock::acquire(&paths.data_dir).expect("beta.2 abre");
+        lock.release().unwrap();
+        drop(lock);
+    }
 }
 
 /// Regressão da trava velha depois de encerramento forçado e do rollback: instalar e
@@ -2101,6 +2176,156 @@ fn install_e_rollback_limpam_trava_de_pid_morto_e_preservam_a_de_pid_vivo() {
         std::process::id().to_string()
     );
     let _ = fs::remove_file(&compat);
+}
+
+/// Erro da limpeza da trava compatível não pode ser ignorado: install e rollback
+/// abortam sem trocar `active_version` nem tocar na instalação quando a trava tem
+/// conteúdo inválido/vazio, é link/junction ou o `.takeover` está ocupado.
+#[test]
+fn install_e_rollback_falham_fechado_em_trava_invalida_ou_takeover_ocupado() {
+    fn remove_lock_artifact(path: &Path) {
+        if fs::symlink_metadata(path).is_err() {
+            return;
+        }
+        if fs::remove_file(path).is_ok() {
+            return;
+        }
+        if fs::remove_dir(path).is_ok() {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            let _ = Command::new("cmd").args(["/C", "rmdir"]).arg(path).status();
+        }
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let paths = shared_paths(tmp.path(), "a");
+    let cfg = config(tmp.path(), current(), &paths);
+    plant_beta2(current(), &paths);
+    install(&cfg).unwrap();
+    assert_eq!(
+        load_install_state(&paths.install_dir)
+            .unwrap()
+            .active_version,
+        BETA3
+    );
+    let compat = atrium_security::instance_lock_path(&paths.data_dir);
+    let takeover = atrium_security::instance_takeover_path(&paths.data_dir);
+    let app_before = tree(&paths.install_dir);
+
+    for (label, content) in [
+        ("conteudo abc", "abc"),
+        ("vazio", ""),
+        ("zero", "0"),
+        ("link/junction", ""),
+    ] {
+        remove_lock_artifact(&takeover);
+        remove_lock_artifact(&compat);
+        if label == "link/junction" {
+            #[cfg(unix)]
+            {
+                let target = tmp.path().join("alvo-lock.txt");
+                fs::write(&target, "4294967295").unwrap();
+                std::os::unix::fs::symlink(&target, &compat).unwrap();
+            }
+            #[cfg(windows)]
+            {
+                let target = tmp.path().join("alvo-lock");
+                fs::create_dir_all(&target).unwrap();
+                let status = Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&compat)
+                    .arg(&target)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "falha ao criar junction para o teste");
+            }
+        } else {
+            fs::write(&compat, content).unwrap();
+        }
+        assert!(fs::symlink_metadata(&compat).is_ok());
+
+        let err = install(&cfg).expect_err(label);
+        assert!(
+            err.to_string().contains("trava de instância"),
+            "{label}: {err}"
+        );
+        assert_eq!(
+            tree(&paths.install_dir),
+            app_before,
+            "{label}: install alterou a instalação"
+        );
+        assert_eq!(
+            load_install_state(&paths.install_dir)
+                .unwrap()
+                .active_version,
+            BETA3,
+            "{label}: install mudou active_version"
+        );
+        assert!(
+            fs::symlink_metadata(&compat).is_ok(),
+            "{label}: install removeu a trava suspeita"
+        );
+
+        let err = atrium_installer::rollback_to_previous(&paths.install_dir, Some("teste"))
+            .expect_err(label);
+        assert!(
+            err.to_string().contains("trava de instância"),
+            "{label}: {err}"
+        );
+        assert_eq!(
+            tree(&paths.install_dir),
+            app_before,
+            "{label}: rollback alterou a instalação"
+        );
+        assert_eq!(
+            load_install_state(&paths.install_dir)
+                .unwrap()
+                .active_version,
+            BETA3,
+            "{label}: rollback mudou active_version"
+        );
+        assert!(
+            fs::symlink_metadata(&compat).is_ok(),
+            "{label}: rollback removeu a trava suspeita"
+        );
+    }
+
+    // `.takeover` ocupado: também falha fechado e preserva tudo.
+    remove_lock_artifact(&takeover);
+    remove_lock_artifact(&compat);
+    fs::write(&compat, "4294967295").unwrap();
+    fs::create_dir(&takeover).unwrap();
+    let err = install(&cfg).expect_err("takeover ocupado");
+    assert!(
+        err.to_string().contains("trava de instância"),
+        "install takeover: {err}"
+    );
+    assert_eq!(tree(&paths.install_dir), app_before);
+    assert_eq!(
+        load_install_state(&paths.install_dir)
+            .unwrap()
+            .active_version,
+        BETA3
+    );
+    assert_eq!(fs::read_to_string(&compat).unwrap(), "4294967295");
+    let err = atrium_installer::rollback_to_previous(&paths.install_dir, Some("teste"))
+        .expect_err("takeover ocupado");
+    assert!(
+        err.to_string().contains("trava de instância"),
+        "rollback takeover: {err}"
+    );
+    assert_eq!(tree(&paths.install_dir), app_before);
+    assert_eq!(
+        load_install_state(&paths.install_dir)
+            .unwrap()
+            .active_version,
+        BETA3
+    );
+    assert_eq!(fs::read_to_string(&compat).unwrap(), "4294967295");
+    remove_lock_artifact(&takeover);
+    remove_lock_artifact(&compat);
 }
 
 #[test]

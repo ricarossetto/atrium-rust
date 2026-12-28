@@ -521,6 +521,25 @@ quando `officeRoles` mudar.
 - A vida de um PID antigo é verificada por `/proc/<pid>` no Linux, `kill -0` em outros
   Unix e `tasklist /FI "PID eq <pid>" /FO CSV /NH` no Windows; consulta que falha, sem
   resposta ou com qualquer linha de processo conta como vivo.
+- `cleanup_dead_instance_lock(data_directory) -> Result<bool>`: remove a trava compatível
+  deixada por processo morto, sem tocar em PID vivo, sob o `.takeover` (relê o conteúdo
+  antes de apagar). Devolve `Ok(true)` se removeu e `Ok(false)` se não havia trava ou se
+  o dono está vivo. Falha fechada: conteúdo inválido/vazio, link/junction, takeover
+  ocupado ou erro de E/S retornam `Err` (`InstanceLockUnverifiable`,
+  `InstanceLockUnavailable` ou `SecurityIo`) e preservam o arquivo. O instalador chama
+  antes de instalar, reverter e desinstalar; erro aborta a operação antes de alterar
+  estado, versão ativa ou arquivos.
+- `instance_lock_is_live(data_directory) -> bool`: consulta falha fechada usada pelo
+  `uninstall` para não apagar dados com o ATRIUM aberto. Devolve `true` para trava do SO
+  no diretório de dados, PID compatível vivo, formato desta versão com trava do SO,
+  conteúdo vazio persistente ou sem PID positivo, link/diretório no lugar do lock e
+  erro de metadado/leitura; devolve `false` apenas quando o arquivo realmente não existe
+  ou quando há prova de PID morto/formato desta versão sem trava do SO. A leitura de
+  conteúdo vazio faz uma espera curta (3 tentativas de 10 ms) para cobrir a janela em
+  que a versão antiga cria o arquivo e só depois grava o PID.
+- As checagens de trava do SO (`is_locked`/`is_data_dir_lock_held`) também são falha
+  fechada: apenas `try_lock() == Ok(())` conta como livre; `WouldBlock`, erro de trava e
+  erro de abertura (fora `NotFound`) contam como travado.
 - Guard: `pid()`, `owner()`, `token()` (16 bytes base64url, redigido em `Debug`),
   `lock_path()`, `takeover_path()`, `is_held()`, `release()`,
   `release_with_token(token)`. A liberação só remove o lock compatível se ele ainda for o
