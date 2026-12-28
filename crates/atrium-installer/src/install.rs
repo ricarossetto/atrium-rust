@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::archive::{extract_bundle_unchecked_hash, extract_verified_bundle};
 use crate::error::{InstallerError, Result};
 use crate::fs_safe::{
-    ensure_dir_no_symlink, random_hex, reject_symlinks_in_path, utc_now_iso8601,
+    ensure_dir_no_symlink, random_hex, reject_symlinks_in_path, remove_dir_all_with_retry,
+    remove_dir_with_retry, remove_file_with_retry, rename_with_retry, utc_now_iso8601,
     validate_safe_rel_path, write_file_atomic,
 };
 use crate::guard::{self, Checked};
@@ -553,7 +554,7 @@ pub fn install(config: &InstallConfig) -> Result<InstallReport> {
     });
     if result.is_err() {
         for dir in created {
-            let _ = fs::remove_dir(dir);
+            let _ = remove_dir_with_retry(&dir);
         }
     }
     result
@@ -812,7 +813,7 @@ fn finish_install(finish: Finish<'_>) -> Result<InstallReport> {
         let saved = Workdir::Replaced(&version)
             .create(checked)?
             .join(REPLACED_RELEASE);
-        fs::rename(&release_dir, &saved).map_err(|e| InstallerError::io(&release_dir, e))?;
+        rename_with_retry(&release_dir, &saved).map_err(|e| InstallerError::io(&release_dir, e))?;
         replaced = Some(saved);
     }
     step();
@@ -820,13 +821,13 @@ fn finish_install(finish: Finish<'_>) -> Result<InstallReport> {
         if unchanged {
             return;
         }
-        let _ = fs::remove_dir_all(&release_dir);
+        let _ = remove_dir_all_with_retry(&release_dir);
         if let Some(saved) = &replaced {
-            let _ = fs::rename(saved, &release_dir);
+            let _ = rename_with_retry(saved, &release_dir);
         }
     };
     if !unchanged {
-        if let Err(error) = fs::rename(staging_dir, &release_dir) {
+        if let Err(error) = rename_with_retry(staging_dir, &release_dir) {
             restore_release();
             return Err(InstallerError::io(&release_dir, error));
         }
@@ -1313,7 +1314,7 @@ pub fn uninstall(install_dir: &Path, purge_data: bool) -> Result<UninstallReport
     let is_real_dir = |path: &Path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
     let renamed = is_real_dir(&releases);
     if renamed {
-        fs::rename(&releases, &removing).map_err(|error| {
+        rename_with_retry(&releases, &removing).map_err(|error| {
             InstallerError::InvalidState(format!(
                 "não foi possível remover '{}' ({error}); feche o ATRIUM e tente de novo. Nada \
                  foi removido",
@@ -1325,7 +1326,7 @@ pub fn uninstall(install_dir: &Path, purge_data: bool) -> Result<UninstallReport
     if cfg!(windows) && state.platform.os_family() == OsFamily::Windows {
         if let Err(error) = remove_windows_integration(&checked, &state) {
             if renamed {
-                let _ = fs::rename(&removing, &releases);
+                let _ = rename_with_retry(&removing, &releases);
             }
             return Err(error);
         }
@@ -1336,7 +1337,7 @@ pub fn uninstall(install_dir: &Path, purge_data: bool) -> Result<UninstallReport
         if let Some(parent) = path.parent() {
             reject_symlinks_in_path(parent)?;
         }
-        fs::remove_file(&path).map_err(|e| InstallerError::io(&path, e))?;
+        remove_file_with_retry(&path).map_err(|e| InstallerError::io(&path, e))?;
         remove_empty_app_bundle_dirs(&path);
         removed_managed.push(path);
         step();
@@ -1344,14 +1345,14 @@ pub fn uninstall(install_dir: &Path, purge_data: bool) -> Result<UninstallReport
 
     // Só versões e sobras do instalador; o que mais houver volta para `releases/`.
     if renamed && !recovery::remove_releases(&removing)? {
-        fs::rename(&removing, &releases).map_err(|e| InstallerError::io(&removing, e))?;
+        rename_with_retry(&removing, &releases).map_err(|e| InstallerError::io(&removing, e))?;
     }
     recovery::recover(&checked)?;
     step();
 
     let mut data_purged = false;
     // Uma pasta já vazia sai sem prova: é o que resta de um purge interrompido.
-    if purge_data && state.data_dir.exists() && fs::remove_dir(&state.data_dir).is_ok() {
+    if purge_data && state.data_dir.exists() && remove_dir_with_retry(&state.data_dir).is_ok() {
         data_purged = true;
     } else if let (true, true, Some(reason)) = (purge_data, state.data_dir.exists(), &refused) {
         warnings.push(format!(
@@ -1386,7 +1387,7 @@ pub fn uninstall(install_dir: &Path, purge_data: bool) -> Result<UninstallReport
             continue;
         }
         let path = install_dir.join(name);
-        match fs::remove_file(&path) {
+        match remove_file_with_retry(&path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(InstallerError::io(&path, error)),
@@ -1401,22 +1402,13 @@ pub fn uninstall(install_dir: &Path, purge_data: bool) -> Result<UninstallReport
         }
     }
     drop(lock);
-    let removed_install_dir = fs::remove_dir(install_dir).is_ok();
-    if !removed_install_dir {
-        let left: Vec<_> = fs::read_dir(install_dir)
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                    .collect()
-            })
-            .unwrap_or_default();
-        warnings.push(format!(
-            "a pasta '{}' tem itens que não são do ATRIUM e foi preservada: {}",
-            install_dir.display(),
-            left.join(", ")
-        ));
-    }
+    let removed_install_dir = match remove_install_dir(install_dir) {
+        Ok(()) => true,
+        Err(error) => {
+            warnings.push(preserved_install_dir_warning(install_dir, &error));
+            false
+        }
+    };
 
     Ok(UninstallReport {
         install_dir: install_dir.to_path_buf(),
@@ -1428,6 +1420,64 @@ pub fn uninstall(install_dir: &Path, purge_data: bool) -> Result<UninstallReport
     })
 }
 
+/// Remove a pasta do aplicativo já esvaziada. No Windows, antivírus e indexador podem
+/// segurar a pasta por instantes depois que os arquivos saem: tenta de novo antes de
+/// desistir. O erro final é devolvido para o aviso dizer o motivo real.
+fn remove_install_dir(install_dir: &Path) -> std::io::Result<()> {
+    const ATTEMPTS: u32 = 5;
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match fs::remove_dir(install_dir) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                // 5 = acesso negado; 32/33 = violação de compartilhamento/arquivo em uso.
+                let transient = cfg!(windows)
+                    && matches!(error.raw_os_error(), Some(5 | 32 | 33))
+                    && attempt < ATTEMPTS;
+                if transient {
+                    std::thread::sleep(std::time::Duration::from_millis(100 * u64::from(attempt)));
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+    }
+}
+
+/// Explica por que a pasta do aplicativo ficou: com itens alheios, lista-os; vazia,
+/// mostra o erro do sistema em vez de dizer que há itens inexistentes.
+fn preserved_install_dir_warning(install_dir: &Path, error: &std::io::Error) -> String {
+    match fs::read_dir(install_dir) {
+        Ok(entries) => {
+            let mut left: Vec<_> = entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect();
+            left.sort();
+            if left.is_empty() {
+                format!(
+                    "a pasta '{}' ficou vazia mas não pôde ser removida ({error}); feche outros \
+                     programas que a estejam usando e apague-a à mão",
+                    install_dir.display()
+                )
+            } else {
+                format!(
+                    "a pasta '{}' tem itens que não são do ATRIUM e foi preservada: {}",
+                    install_dir.display(),
+                    left.join(", ")
+                )
+            }
+        }
+        Err(read_error) => format!(
+            "a pasta '{}' não pôde ser removida ({error}) nem lida ({read_error}); confira à mão \
+             antes de apagar",
+            install_dir.display()
+        ),
+    }
+}
+
 /// Sobe a partir de um arquivo removido apagando só diretórios vazios, até a raiz `.app`.
 fn remove_empty_app_bundle_dirs(file: &Path) {
     let is_app = |dir: &Path| dir.extension().is_some_and(|ext| ext == "app");
@@ -1435,7 +1485,7 @@ fn remove_empty_app_bundle_dirs(file: &Path) {
         return;
     }
     for dir in file.ancestors().skip(1) {
-        if fs::remove_dir(dir).is_err() || is_app(dir) {
+        if remove_dir_with_retry(dir).is_err() || is_app(dir) {
             break;
         }
     }
@@ -1599,4 +1649,38 @@ pub(crate) fn update_current_link(install_dir: &Path, active_version: &str) -> R
 #[cfg(not(unix))]
 pub(crate) fn update_current_link(_install_dir: &Path, _active_version: &str) -> Result<()> {
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aviso_de_pasta_preservada_distingue_vazia_de_itens_alheios() {
+        let tmp = tempfile::tempdir().unwrap();
+        let error = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "acesso negado");
+
+        let vazia = preserved_install_dir_warning(tmp.path(), &error);
+        assert!(vazia.contains("ficou vazia"), "{vazia}");
+        assert!(vazia.contains("acesso negado"), "{vazia}");
+        assert!(!vazia.contains("tem itens"), "{vazia}");
+        assert!(!vazia.ends_with(": "), "{vazia}");
+
+        fs::write(tmp.path().join("notas.txt"), "do usuario").unwrap();
+        fs::write(tmp.path().join("foto.jpg"), "do usuario").unwrap();
+        let alheia = preserved_install_dir_warning(tmp.path(), &error);
+        assert!(
+            alheia.contains("tem itens que não são do ATRIUM"),
+            "{alheia}"
+        );
+        assert!(alheia.contains("foto.jpg, notas.txt"), "{alheia}");
+        assert!(!alheia.contains("ficou vazia"), "{alheia}");
+    }
+
+    #[test]
+    fn remover_pasta_ja_ausente_conta_como_removida() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ausente = tmp.path().join("ja-foi");
+        assert!(remove_install_dir(&ausente).is_ok());
+    }
 }

@@ -2,11 +2,86 @@
 //! permissões restritas (`0700`/`0600`/`0755`) e timestamp ISO-8601 UTC.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::error::{InstallerError, Result};
+
+/// Códigos de erro transitórios do Windows: o antivírus ou o indexador pode manter,
+/// por alguns milissegundos, um arquivo recém-criado aberto sem compartilhamento de
+/// exclusão. Renomear ou remover a pasta nesse intervalo devolve ACCESS_DENIED,
+/// SHARING_VIOLATION ou LOCK_VIOLATION, e a mesma operação funciona logo depois.
+#[cfg(windows)]
+fn is_transient_windows_io(error: &io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32 | 33))
+}
+
+#[cfg(not(windows))]
+fn is_transient_windows_io(_error: &io::Error) -> bool {
+    false
+}
+
+const TRANSIENT_IO_ATTEMPTS: usize = 5;
+const TRANSIENT_IO_INITIAL_DELAY: Duration = Duration::from_millis(100);
+const TRANSIENT_IO_MAX_DELAY: Duration = Duration::from_millis(800);
+
+fn retry_io_with<T>(
+    mut op: impl FnMut() -> io::Result<T>,
+    is_retryable: impl Fn(&io::Error) -> bool,
+    attempts: usize,
+    initial_delay: Duration,
+    max_delay: Duration,
+) -> io::Result<T> {
+    let mut delay = initial_delay;
+    let mut attempt = 1;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error) if attempt < attempts && is_retryable(&error) => {
+                std::thread::sleep(delay);
+                delay = (delay * 2).min(max_delay);
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn retry_io<T>(op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    retry_io_with(
+        op,
+        is_transient_windows_io,
+        TRANSIENT_IO_ATTEMPTS,
+        TRANSIENT_IO_INITIAL_DELAY,
+        TRANSIENT_IO_MAX_DELAY,
+    )
+}
+
+/// Renomeia arquivo ou diretório repetindo só erros transitórios do Windows.
+pub(crate) fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    retry_io(|| fs::rename(from, to))
+}
+
+/// Cria diretórios repetindo só erros transitórios do Windows.
+pub(crate) fn create_dir_all_with_retry(dir: &Path) -> io::Result<()> {
+    retry_io(|| fs::create_dir_all(dir))
+}
+
+/// Remove uma árvore repetindo só erros transitórios do Windows.
+pub(crate) fn remove_dir_all_with_retry(path: &Path) -> io::Result<()> {
+    retry_io(|| fs::remove_dir_all(path))
+}
+
+/// Remove um diretório vazio repetindo só erros transitórios do Windows.
+pub(crate) fn remove_dir_with_retry(path: &Path) -> io::Result<()> {
+    retry_io(|| fs::remove_dir(path))
+}
+
+/// Remove um arquivo repetindo só erros transitórios do Windows.
+pub(crate) fn remove_file_with_retry(path: &Path) -> io::Result<()> {
+    retry_io(|| fs::remove_file(path))
+}
 
 /// Verifica que nenhum componente de `path` é travessia `..` (`Component::ParentDir`)
 /// e que nenhum prefixo existente de `path` (inclusive o próprio `path`) é um link simbólico.
@@ -68,7 +143,7 @@ pub fn ensure_dir_no_symlink(dir: &Path, unix_mode: Option<u32>) -> Result<()> {
     }
     #[cfg(not(unix))]
     {
-        fs::create_dir_all(dir).map_err(|e| InstallerError::io(dir, e))?;
+        create_dir_all_with_retry(dir).map_err(|e| InstallerError::io(dir, e))?;
     }
     let meta = fs::symlink_metadata(dir).map_err(|e| InstallerError::io(dir, e))?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -145,7 +220,7 @@ pub fn write_file_atomic(dest: &Path, bytes: &[u8], unix_mode: Option<u32>) -> R
     // Também no Windows o rename substitui o destino. Apagá-lo antes, como a beta.2
     // fazia, perderia o arquivo em uma queda entre os dois passos.
     crate::recovery::step();
-    if let Err(err) = fs::rename(&tmp_path, dest) {
+    if let Err(err) = rename_with_retry(&tmp_path, dest) {
         let _ = fs::remove_file(&tmp_path);
         return Err(InstallerError::io(dest, err));
     }
@@ -244,6 +319,91 @@ mod tests {
         assert!(validate_safe_rel_path("/etc/passwd").is_err());
         assert!(validate_safe_rel_path("C:foo").is_err());
         assert!(validate_safe_rel_path("bin\\atrium.exe").is_err());
+    }
+
+    #[test]
+    fn retry_io_repete_transitorio_limitado_e_nao_mascara_erro_real() {
+        use std::cell::Cell;
+
+        let transitorio = |e: &io::Error| matches!(e.raw_os_error(), Some(5 | 32 | 33));
+        let chamadas = Cell::new(0);
+        let valor = retry_io_with(
+            || {
+                chamadas.set(chamadas.get() + 1);
+                if chamadas.get() < 3 {
+                    Err(io::Error::from_raw_os_error(5))
+                } else {
+                    Ok(42)
+                }
+            },
+            transitorio,
+            5,
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(valor, 42);
+        assert_eq!(chamadas.get(), 3);
+
+        // Esgota o limite e devolve o último erro, sem esconder a falha persistente.
+        let chamadas = Cell::new(0);
+        let erro = retry_io_with(
+            || {
+                chamadas.set(chamadas.get() + 1);
+                Err::<(), _>(io::Error::from_raw_os_error(32))
+            },
+            transitorio,
+            4,
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert_eq!(chamadas.get(), 4);
+        assert_eq!(erro.raw_os_error(), Some(32));
+
+        // Erro não transitório falha na primeira tentativa.
+        let chamadas = Cell::new(0);
+        let erro = retry_io_with(
+            || {
+                chamadas.set(chamadas.get() + 1);
+                Err::<(), _>(io::Error::from_raw_os_error(2))
+            },
+            transitorio,
+            4,
+            Duration::ZERO,
+            Duration::ZERO,
+        )
+        .unwrap_err();
+        assert_eq!(chamadas.get(), 1);
+        assert_eq!(erro.raw_os_error(), Some(2));
+    }
+
+    /// No Windows real, um arquivo aberto sem compartilhamento bloqueia o rename da
+    /// pasta com ACCESS_DENIED; o retry espera o handle soltar e conclui a troca.
+    #[cfg(windows)]
+    #[test]
+    fn rename_de_diretorio_espera_handle_soltar_no_windows() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let origem = tmp.path().join("origem");
+        let destino = tmp.path().join("destino");
+        fs::create_dir_all(&origem).unwrap();
+        let arquivo = origem.join("aberto.bin");
+        fs::write(&arquivo, b"x").unwrap();
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&arquivo)
+            .unwrap();
+        let liberador = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            drop(handle);
+        });
+        rename_with_retry(&origem, &destino).unwrap();
+        liberador.join().unwrap();
+        assert!(!origem.exists());
+        assert!(destino.join("aberto.bin").exists());
     }
 
     /// Junction de verdade, criada sem privilégio de administrador.

@@ -1865,6 +1865,43 @@ fn beta_atualizada_no_lugar_continua_podendo_apagar_o_proprio_cofre() {
     }
 }
 
+/// Regressão do Windows real: atualizar a beta.2 no mesmo install_dir reconhece o
+/// cofre legado como próprio (sem aviso e podendo purgar) e regrava os scripts com o
+/// marcador da instalação, incluso o desinstalador `.ps1` que a beta.2 não tinha.
+#[test]
+fn beta2_do_windows_atualizada_no_mesmo_install_dir_vira_dona_e_scripts_tem_marcador() {
+    let platform = TargetPlatform::WindowsX64;
+    let tmp = TempDir::new().unwrap();
+    let paths = shared_paths(tmp.path(), "a");
+    plant_beta2(platform, &paths);
+    // Como nas demais instalações da época: só arquivos que o ATRIUM reconhece no cofre.
+    fs::remove_file(paths.data_dir.join("vault.enc")).unwrap();
+
+    let report = install(&config(tmp.path(), platform, &paths)).unwrap();
+    let avisos = report.warnings.join("\n");
+    assert!(!avisos.contains("--purge-data"), "{avisos}");
+    assert!(!avisos.contains("não há registro"), "{avisos}");
+    assert_eq!(
+        report.state.vault_origin,
+        Some(atrium_installer::VaultOrigin::Own)
+    );
+    let marcador = format!(
+        "ATRIUM-MANAGED: {}",
+        atrium_installer::installation_id(platform, &paths.install_dir)
+    );
+    for name in [
+        "atrium-start.cmd",
+        "uninstall-atrium.cmd",
+        "uninstall-atrium.ps1",
+        "register-windows-integration.ps1",
+        "register-windows-autostart.ps1",
+    ] {
+        let content = fs::read_to_string(paths.install_dir.join(name)).unwrap();
+        assert!(content.contains(&marcador), "{name}: {content}");
+    }
+    assert_purged(&paths, "beta2 Windows");
+}
+
 /// O marcador vai junto na cópia. Nem na mesma pasta de aplicativo ele vale como prova.
 #[test]
 fn cofre_copiado_de_outro_computador_e_usado_mas_nao_apagado() {
@@ -2190,12 +2227,11 @@ fn install_e_rollback_falham_fechado_em_trava_invalida_ou_takeover_ocupado() {
         if fs::remove_file(path).is_ok() {
             return;
         }
-        if fs::remove_dir(path).is_ok() {
-            return;
-        }
-        #[cfg(windows)]
-        {
-            let _ = Command::new("cmd").args(["/C", "rmdir"]).arg(path).status();
+        if fs::remove_dir(path).is_err() {
+            #[cfg(windows)]
+            {
+                let _ = Command::new("cmd").args(["/C", "rmdir"]).arg(path).status();
+            }
         }
     }
 

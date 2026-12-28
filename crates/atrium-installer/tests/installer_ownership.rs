@@ -343,6 +343,9 @@ fn desinstalar_preserva_arquivos_desconhecidos_e_dados_dentro_da_pasta() {
     fs::write(paths.install_dir.join("anotacoes.txt"), "do usuario").unwrap();
     let report = uninstall(&paths.install_dir, false).unwrap();
     assert!(!report.removed_install_dir);
+    let aviso = report.warnings.join("\n");
+    assert!(aviso.contains("tem itens que não são do ATRIUM"), "{aviso}");
+    assert!(aviso.contains("anotacoes.txt"), "{aviso}");
     assert!(!paths.install_dir.join("releases").exists());
     assert!(!paths.install_dir.join("install-state.json").exists());
     assert_eq!(

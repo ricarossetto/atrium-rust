@@ -14,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use crate::archive::extract_verified_bundle;
 use crate::error::{InstallerError, Result};
 use crate::fs_safe::{
-    ensure_dir_no_symlink, reject_symlinks_in_path, utc_now_iso8601, write_file_atomic,
+    ensure_dir_no_symlink, reject_symlinks_in_path, remove_dir_all_with_retry, rename_with_retry,
+    utc_now_iso8601, write_file_atomic,
 };
 use crate::guard;
 use crate::install::{
@@ -436,11 +437,12 @@ where
         reject_symlinks_in_path(&release_dir)?;
         // Sai inteira, por `rename`: ela pode ser a versão anterior, usada no rollback.
         let discarded = staging_dir.join("substituida");
-        fs::rename(&release_dir, &discarded).map_err(|e| InstallerError::io(&release_dir, e))?;
+        rename_with_retry(&release_dir, &discarded)
+            .map_err(|e| InstallerError::io(&release_dir, e))?;
     }
     recovery::step();
     ensure_dir_no_symlink(&config.install_dir.join("releases"), None)?;
-    if let Err(err) = fs::rename(&extract_dir, &release_dir) {
+    if let Err(err) = rename_with_retry(&extract_dir, &release_dir) {
         recovery::remove_workdir(&staging_dir);
         return Err(InstallerError::io(&release_dir, err));
     }
@@ -450,7 +452,7 @@ where
     let new_binary_path = release_dir.join(&artifact.binary_rel_path);
     if let Err(probe_err) = health_probe(&new_binary_path) {
         // Rollback automático: mantém active_version anterior, remove release reprovada e registra motivo sanitizado.
-        let _ = fs::remove_dir_all(&release_dir);
+        let _ = remove_dir_all_with_retry(&release_dir);
         let sanitized_reason = format!(
             "A versão {new_version} não passou na verificação de inicialização; a versão anterior foi mantida."
         );
@@ -474,7 +476,7 @@ where
     let (plan, undo) = match committed {
         Ok(done) => done,
         Err(error) => {
-            let _ = fs::remove_dir_all(&release_dir);
+            let _ = remove_dir_all_with_retry(&release_dir);
             return Err(error);
         }
     };
@@ -499,7 +501,7 @@ where
         ));
         state.rolled_back_from = Some(new_version.clone());
         let _ = write_install_state(&config.install_dir, &state);
-        let _ = fs::remove_dir_all(&release_dir);
+        let _ = remove_dir_all_with_retry(&release_dir);
         return Err(save_err);
     }
 
@@ -586,7 +588,7 @@ pub fn prune_old_releases(install_dir: &Path, state: &InstallState) -> Result<Ve
             continue;
         }
         recovery::step();
-        fs::remove_dir_all(&path).map_err(|e| InstallerError::io(&path, e))?;
+        remove_dir_all_with_retry(&path).map_err(|e| InstallerError::io(&path, e))?;
         pruned.push(name);
     }
     pruned.sort();

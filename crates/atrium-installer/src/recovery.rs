@@ -11,7 +11,10 @@ use std::path::{Path, PathBuf};
 use semver::Version;
 
 use crate::error::{InstallerError, Result};
-use crate::fs_safe::{ensure_dir_no_symlink, random_hex};
+use crate::fs_safe::{
+    create_dir_all_with_retry, ensure_dir_no_symlink, random_hex, remove_dir_all_with_retry,
+    remove_dir_with_retry, remove_file_with_retry, rename_with_retry,
+};
 use crate::guard::Checked;
 use crate::install::{restore_interrupted_state, CURRENT_VERSION_FILE, INSTALL_STATE_FILE};
 use crate::os_integration::WINDOWS_SCRIPTS;
@@ -159,9 +162,9 @@ pub(crate) fn remove_workdir(dir: &Path) {
         if name_of(&path) != WORKDIR_MARKER {
             step();
             let _ = if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir()) {
-                fs::remove_dir_all(&path)
+                remove_dir_all_with_retry(&path)
             } else {
-                fs::remove_file(&path)
+                remove_file_with_retry(&path)
             };
         }
     }
@@ -169,8 +172,8 @@ pub(crate) fn remove_workdir(dir: &Path) {
         .iter()
         .all(|path| name_of(path) == WORKDIR_MARKER)
     {
-        let _ = fs::remove_file(dir.join(WORKDIR_MARKER));
-        let _ = fs::remove_dir(dir);
+        let _ = remove_file_with_retry(&dir.join(WORKDIR_MARKER));
+        let _ = remove_dir_with_retry(dir);
     }
 }
 
@@ -212,10 +215,10 @@ pub(crate) fn remove_releases(dir: &Path) -> Result<bool> {
     for path in children(dir) {
         if is_release_dir(&path) {
             step();
-            fs::remove_dir_all(&path).map_err(|e| InstallerError::io(&path, e))?;
+            remove_dir_all_with_retry(&path).map_err(|e| InstallerError::io(&path, e))?;
         }
     }
-    let _ = fs::remove_dir(dir);
+    let _ = remove_dir_with_retry(dir);
     Ok(fs::symlink_metadata(dir).is_err())
 }
 
@@ -237,7 +240,7 @@ pub(crate) fn recover(checked: &Checked) -> Result<()> {
     for path in children(install_dir) {
         if is_removing_dir(&path) {
             if fs::symlink_metadata(&releases).is_err() {
-                fs::rename(&path, &releases).map_err(|e| InstallerError::io(&path, e))?;
+                rename_with_retry(&path, &releases).map_err(|e| InstallerError::io(&path, e))?;
             } else {
                 remove_releases(&path)?;
             }
@@ -266,8 +269,8 @@ fn restore_replaced(install_dir: &Path) -> Result<()> {
         let release = install_dir.join("releases").join(version);
         if is_marked(&path) && is_saved && fs::symlink_metadata(&release).is_err() {
             let releases = install_dir.join("releases");
-            fs::create_dir_all(&releases).map_err(|e| InstallerError::io(&releases, e))?;
-            fs::rename(&saved, &release).map_err(|e| InstallerError::io(&saved, e))?;
+            create_dir_all_with_retry(&releases).map_err(|e| InstallerError::io(&releases, e))?;
+            rename_with_retry(&saved, &release).map_err(|e| InstallerError::io(&saved, e))?;
         }
     }
     Ok(())

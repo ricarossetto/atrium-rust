@@ -50,6 +50,8 @@ Mudanças relevantes para quem usa ou compila o ATRIUM Senda em Rust. As versõe
 - Instalar, reverter e desinstalar limpam trava de PID morto deixada por encerramento forçado, permitindo que a beta.2 abra depois do rollback, da reinstalação ou da desinstalação sem `--purge-data`; trava de processo vivo continua recusando a segunda abertura.
 - `install`, `rollback` e `uninstall` falham fechado, sem alterar versão ativa, instalação ou cofre, quando a trava compatível tem conteúdo inválido/vazio, é link/junction ou o `.takeover` está ocupado.
 - `uninstall` sem `--purge-data` também recusa antes de remover qualquer arquivo quando o ATRIUM está aberto (inclusive com trava vazia/inválida ou erro de leitura/metadado), em vez de falhar no meio com `Acesso negado` e deixar `releases.removing-*` pela metade.
+- No Windows, `uninstall` tenta de novo por alguns instantes remover a pasta do aplicativo que ficou vazia quando antivírus ou indexador ainda a seguram, e o aviso passa a mostrar o erro real em vez de dizer que há itens do usuário com a lista vazia.
+- No Windows, instalação, atualização, rollback, recuperação e desinstalação repetem por até ~1,5 s erros transitórios de acesso/compartilhamento (antivírus/indexador) em renomear, criar e remover pastas ou arquivos, devolvendo o erro real se persistir.
 - O servidor encerra em até 3 s depois do sinal de parada (Ctrl+C) mesmo com conexões HTTP incompletas (cabeçalhos ou corpo parciais), em vez de ficar preso até 15 s ou 30 s; conexões em andamento têm esse prazo para terminar.
 
 ## [0.1.0-beta.2]
