@@ -2,7 +2,7 @@
 
 Mudanças relevantes para quem usa ou compila o ATRIUM Senda em Rust. As versões seguem o [SemVer](https://semver.org/lang/pt-BR/).
 
-## [Não publicado]
+## [0.1.0-beta.3] — 2026-12-28
 
 ### Adicionado
 - Cadastro, edição e exclusão de contatos e processos na interface. Contato com vínculo é arquivado.
@@ -99,5 +99,6 @@ Primeira versão publicada.
 ### Segurança
 - Proteção contra SSRF em conexões externas, limites contra arquivos e cálculos abusivos e limpeza da memória da interface ao sair.
 
+[0.1.0-beta.3]: https://github.com/ricarossetto/atrium-rust/releases/tag/v0.1.0-beta.3
 [0.1.0-beta.2]: https://github.com/ricarossetto/atrium-rust/releases/tag/v0.1.0-beta.2
 [0.1.0-beta.1]: https://github.com/ricarossetto/atrium-rust/releases/tag/v0.1.0-beta.1

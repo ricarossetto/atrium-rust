@@ -1,6 +1,6 @@
 # Arquitetura
 
-Este documento descreve as camadas do ATRIUM Senda em Rust, os contratos entre elas e as regras que nenhuma mudança pode quebrar. Ele corresponde à versão `0.1.0-beta.2`.
+Este documento descreve as camadas do ATRIUM Senda em Rust, os contratos entre elas e as regras que nenhuma mudança pode quebrar. Ele corresponde à versão `0.1.0-beta.3`.
 
 O projeto é uma reescrita do [Atrium-Senda](https://github.com/ricarossetto/Atrium-Senda) original e mantém o formato de dados dele (schema 12).
 

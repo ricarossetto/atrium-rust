@@ -4,7 +4,7 @@ O **ATRIUM Senda** é um sistema de gestão jurídica que roda no computador do 
 
 Este repositório contém a reescrita do Senda em Rust: servidor local, interface web compilada para WebAssembly, linha de comando, instalador e atualizador.
 
-> **Versão atual: `0.1.0-beta.2`.** É uma versão beta. Faça backup antes de atualizar e confira prazos e cálculos por conta própria. O ATRIUM não substitui a consulta às fontes oficiais.
+> **Versão atual: `0.1.0-beta.3`.** É uma versão beta. Faça backup antes de atualizar e confira prazos e cálculos por conta própria. O ATRIUM não substitui a consulta às fontes oficiais.
 
 ## O que ele faz
 
@@ -31,7 +31,7 @@ Exemplo em Linux x64, depois de baixar o instalador e o `SHA256SUMS.txt`:
 sha256sum --ignore-missing -c SHA256SUMS.txt
 chmod +x atrium-installer-linux-x64
 ./atrium-installer-linux-x64 install --channel beta \
-  --feed-url https://github.com/ricarossetto/atrium-rust/releases/download/v0.1.0-beta.2/manifest.signed.json
+  --feed-url https://github.com/ricarossetto/atrium-rust/releases/download/v0.1.0-beta.3/manifest.signed.json
 ~/.local/share/atrium-rust/bin/atrium serve
 ```
 
@@ -109,6 +109,7 @@ Para relatar uma vulnerabilidade, siga [SECURITY.md](SECURITY.md). Não abra iss
 - PJe e Domicílio dependem de sessão ou de componente local e ainda têm suporte parcial.
 - O envio de e-mail para redefinir senha não está ligado a um servidor SMTP. Use `atrium user` para recuperação local.
 - Não há OCR: um PDF escaneado precisa ter camada de texto.
+- Ao voltar da beta.3 para a beta.2 depois de lançar uma despesa do escritório, ou de gravar mudanças em um cofre que tinha despesa com mais de duas casas decimais, a beta.2 abre em modo de recuperação. Faça a cópia completa antes de atualizar; veja [docs/INSTALL.md](docs/INSTALL.md#7-rollback).
 
 A lista completa está em [docs/PARITY.md](docs/PARITY.md), e os próximos passos em [docs/ROADMAP.md](docs/ROADMAP.md).
 
