@@ -729,10 +729,10 @@ fn is_proven(area: Area, path: &Path, name: &str) -> bool {
     }
 }
 
-/// O ATRIUM está aberto com estes dados.
+/// O ATRIUM está aberto com estes dados: trava do SO no diretório ou trava compatível
+/// de PID vivo (beta.1, beta.2 e Senda). Sobra de PID morto não conta como aberta.
 pub(crate) fn in_use(dir: &Path) -> bool {
-    fs::File::open(dir.join("atrium-instance.lock"))
-        .is_ok_and(|file| matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)))
+    atrium_security::instance_lock_is_live(dir)
 }
 
 /// Apaga os arquivos comprovados e as pastas que ficarem vazias. Links nunca são

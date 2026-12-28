@@ -523,6 +523,9 @@ where
 pub fn rollback_to_previous(install_dir: &Path, reason: Option<&str>) -> Result<RollbackReport> {
     let mut state = load_install_state(install_dir)?;
     let checked = guard::check_installation(&state, install_dir)?;
+    // A beta.2 não limpa trava de PID morto no Windows: depois de um encerramento
+    // forçado, o rollback precisa devolver o cofre sem essa sobra para que ela abra.
+    let _ = atrium_security::cleanup_dead_instance_lock(&state.data_dir);
     let _lock = OperationLock::acquire(&checked)?;
     recovery::recover(&checked)?;
     let previous = state.previous_version.clone().ok_or_else(|| {

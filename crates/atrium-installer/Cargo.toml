@@ -17,6 +17,7 @@ name = "atrium-installer"
 path = "src/main.rs"
 
 [dependencies]
+atrium-security = { path = "../atrium-security" }
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["pkcs8"] }

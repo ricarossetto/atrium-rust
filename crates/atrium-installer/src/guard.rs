@@ -311,30 +311,39 @@ fn split_existing(path: &Path) -> Option<(&Path, &Path)> {
         .and_then(|ancestor| Some((ancestor, path.strip_prefix(ancestor).ok()?)))
 }
 
+#[cfg(unix)]
+type DirIdentity = (u64, u64);
+#[cfg(windows)]
+type DirIdentity = String;
+
 /// O que distingue uma pasta em disco, seguindo links.
 #[cfg(unix)]
-fn identity(path: &Path) -> Option<(u64, u64)> {
+fn identity(path: &Path) -> Option<DirIdentity> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(path).ok()?;
     Some((meta.dev(), meta.ino()))
 }
 
-/// O índice do arquivo não está na biblioteca padrão estável. As datas em unidades de
-/// 100 ns bastam para recusar uma pasta, mas não provam que duas são a mesma: ver
-/// [`same_dir`].
+/// Identidade estável no Windows: o caminho final resolvido pelo sistema, em minúsculas.
+/// Datas de criação e alteração não servem — pastas criadas no mesmo tique de relógio
+/// (~15 ms) recebem os mesmos horários e eram confundidas, recusando atualizações e
+/// reinstalações com mensagens falsas de caminho inseguro (inclusive "raiz do disco").
+/// `canonicalize` segue junctions/symlinks e não muda quando `LastWriteTime` é alterado.
 #[cfg(windows)]
-fn identity(path: &Path) -> Option<(u64, u64)> {
-    use std::os::windows::fs::MetadataExt;
-    let meta = std::fs::metadata(path).ok()?;
-    Some((meta.creation_time(), meta.last_write_time()))
+fn identity(path: &Path) -> Option<DirIdentity> {
+    Some(
+        std::fs::canonicalize(path)
+            .ok()?
+            .to_string_lossy()
+            .to_lowercase(),
+    )
 }
 
-/// Mesmo diretório. No Unix também quando a grafia difere por link ou, em discos que
-/// ignoram caixa (padrão do macOS), por maiúsculas. No Windows vale o texto normalizado,
-/// porque uma cópia pode manter as datas da original.
+/// Mesmo diretório, também quando a grafia difere por link, nome curto ou caixa.
+/// A identidade em disco completa o texto normalizado sem usar datas: uma cópia pode
+/// manter os horários da original e não é a mesma pasta.
 pub(crate) fn same_dir(platform: TargetPlatform, left: &Path, right: &Path) -> bool {
-    same_path(platform, left, right)
-        || (cfg!(unix) && identity(left).is_some_and(|id| identity(right) == Some(id)))
+    same_path(platform, left, right) || identity(left).is_some_and(|id| identity(right) == Some(id))
 }
 
 fn user_homes() -> Vec<PathBuf> {
@@ -465,5 +474,46 @@ mod tests {
         assert!(check_pair(platform, &app, &link.join("ana/app/updates/dados")).is_err());
         assert!(check_pair(platform, &app, &link.join("ana")).is_err());
         assert!(same_dir(platform, &app, &link.join("ana/app")));
+    }
+
+    /// Regressão do guard de caminho no Windows: `releases`, `updates` e o cofre criados
+    /// no mesmo tique tinham `(creation_time, last_write_time)` iguais e eram tratados como
+    /// a mesma pasta. A identidade precisa distinguir irmãs e não mudar ao tocar o mtime.
+    #[test]
+    fn identidade_de_pastas_nao_depende_de_data_nem_de_horario_de_criacao() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let releases = tmp.path().join("releases");
+        let updates = tmp.path().join("updates");
+        let dados = tmp.path().join("dados");
+        for dir in [&releases, &updates, &dados] {
+            fs::create_dir(dir).unwrap();
+        }
+        let id_releases = identity(&releases).expect("identidade de releases");
+        let id_updates = identity(&updates).expect("identidade de updates");
+        let id_dados = identity(&dados).expect("identidade de dados");
+        assert_ne!(id_releases, id_updates);
+        assert_ne!(id_releases, id_dados);
+        assert_ne!(id_updates, id_dados);
+        assert_ne!(id_dados, identity(tmp.path()).unwrap());
+
+        let before = identity(&dados).unwrap();
+        let opened = fs::File::open(&dados).unwrap();
+        opened
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(
+            identity(&dados).unwrap(),
+            before,
+            "alterar mtime mudou a identidade"
+        );
+
+        // Layout padrão: releases, updates e o cofre criados no mesmo tique são aceitos.
+        let app = tmp.path().join("app");
+        fs::create_dir_all(app.join("releases")).unwrap();
+        fs::create_dir(app.join("updates")).unwrap();
+        assert!(check_pair(TargetPlatform::WindowsX64, &app, &dados).is_ok());
+        for name in ["releases", "updates"] {
+            assert!(check_outside(TargetPlatform::WindowsX64, &app.join(name), &dados).is_ok());
+        }
     }
 }

@@ -1988,6 +1988,121 @@ fn queda_no_registro_nao_tira_a_posse_de_quem_criou_o_cofre() {
     }
 }
 
+/// Regressão das etapas 8 e 10 no Windows: `uninstall` sem `--purge-data` precisa
+/// recusar antes de renomear `releases`, deixando `releases.removing-*` pela metade.
+#[test]
+fn uninstall_sem_purge_recusa_com_servidor_aberto_antes_de_apagar() {
+    let tmp = TempDir::new().unwrap();
+    let paths = shared_paths(tmp.path(), "a");
+    install(&config(tmp.path(), current(), &paths)).unwrap();
+    let mut lock = atrium_security::InstanceLock::acquire(&paths.data_dir).unwrap();
+    let before = tree(&paths.install_dir);
+
+    let err = uninstall(&paths.install_dir, false).unwrap_err();
+    assert!(err.to_string().contains("o ATRIUM está aberto"), "{err}");
+    assert_eq!(
+        tree(&paths.install_dir),
+        before,
+        "removeu algo antes de recusar"
+    );
+    assert!(
+        !fs::read_dir(&paths.install_dir).unwrap().any(|entry| entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("releases.removing-")),
+        "deixou releases.removing"
+    );
+    assert!(paths.data_dir.join("atrium.env").exists());
+
+    lock.release().unwrap();
+    drop(lock);
+    let report = uninstall(&paths.install_dir, false).unwrap();
+    assert!(!report.data_purged);
+    assert!(paths.data_dir.join("atrium.env").exists());
+}
+
+/// A beta.2 oficial só grava o lock compatível de PID no `%TEMP%`. Ele também precisa
+/// impedir a desinstalação sem apagar, mas uma sobra de PID morto não pode impedir.
+#[test]
+fn uninstall_sem_purge_ve_trava_compativel_viva_e_ignora_pid_morto() {
+    let tmp = TempDir::new().unwrap();
+    let paths = shared_paths(tmp.path(), "a");
+    install(&config(tmp.path(), current(), &paths)).unwrap();
+    let compat = atrium_security::instance_lock_path(&paths.data_dir);
+    let before = tree(&paths.install_dir);
+
+    fs::write(&compat, std::process::id().to_string()).unwrap();
+    let err = uninstall(&paths.install_dir, false).unwrap_err();
+    assert!(err.to_string().contains("o ATRIUM está aberto"), "{err}");
+    assert_eq!(tree(&paths.install_dir), before);
+
+    fs::write(&compat, "4294967295").unwrap();
+    let report = uninstall(&paths.install_dir, false).unwrap();
+    assert!(!report.data_purged);
+    assert!(paths.data_dir.join("atrium.env").exists());
+}
+
+/// Regressão da trava velha depois de encerramento forçado e do rollback: instalar e
+/// reverter limpam trava de PID morto (da beta.2 ou desta versão), deixando o cofre
+/// pronto para a beta.2 abrir, sem liberar trava de processo vivo.
+#[test]
+fn install_e_rollback_limpam_trava_de_pid_morto_e_preservam_a_de_pid_vivo() {
+    let tmp = TempDir::new().unwrap();
+    let paths = shared_paths(tmp.path(), "a");
+    plant_beta2(current(), &paths);
+    install(&config(tmp.path(), current(), &paths)).unwrap();
+    let compat = atrium_security::instance_lock_path(&paths.data_dir);
+    let takeover = atrium_security::instance_takeover_path(&paths.data_dir);
+    for dead in ["4294967295", "4294967295\n \n\t\n"] {
+        fs::write(&compat, dead).unwrap();
+        let report = atrium_installer::rollback_to_previous(&paths.install_dir, None).unwrap();
+        assert_eq!(report.restored_version, BETA2);
+        assert!(!compat.exists(), "rollback deixou trava morta: {dead:?}");
+        assert!(!takeover.exists());
+        // A beta.2 consegue abrir o cofre depois do rollback.
+        let mut beta2_lock =
+            atrium_security::InstanceLock::acquire(&paths.data_dir).expect("beta.2 abre");
+        beta2_lock.release().unwrap();
+        drop(beta2_lock);
+
+        assert_eq!(
+            load_install_state(&paths.install_dir)
+                .unwrap()
+                .active_version,
+            BETA2
+        );
+        fs::write(&compat, dead).unwrap();
+        install(&config(tmp.path(), current(), &paths)).unwrap();
+        assert_eq!(
+            load_install_state(&paths.install_dir)
+                .unwrap()
+                .active_version,
+            BETA3
+        );
+        assert!(!compat.exists(), "install deixou trava morta: {dead:?}");
+    }
+
+    // Trava de PID vivo continua recusando a segunda abertura e não é removida.
+    fs::write(&compat, std::process::id().to_string()).unwrap();
+    let err = atrium_security::InstanceLock::acquire(&paths.data_dir).unwrap_err();
+    assert!(matches!(
+        err,
+        atrium_security::SecurityError::InstanceLocked { .. }
+    ));
+    atrium_installer::rollback_to_previous(&paths.install_dir, None).unwrap();
+    assert_eq!(
+        fs::read_to_string(&compat).unwrap(),
+        std::process::id().to_string()
+    );
+    install(&config(tmp.path(), current(), &paths)).unwrap();
+    assert_eq!(
+        fs::read_to_string(&compat).unwrap(),
+        std::process::id().to_string()
+    );
+    let _ = fs::remove_file(&compat);
+}
+
 #[test]
 fn purge_com_a_pasta_de_dados_ausente_nao_cita_avisos() {
     let tmp = TempDir::new().unwrap();

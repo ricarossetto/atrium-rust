@@ -505,6 +505,11 @@ pub fn install(config: &InstallConfig) -> Result<InstallReport> {
         None => guard::check_new(config.platform, &paths)?,
     };
 
+    // Uma versão antiga (beta.2) não recupera trava de PID morto no Windows. Limpar no
+    // início deixa o cofre pronto para ela abrir depois da instalação ou reinstalação,
+    // sem tocar em trava de processo vivo.
+    let _ = atrium_security::cleanup_dead_instance_lock(&paths.data_dir);
+
     // Pacote local sem digest é recusado antes de tocar o disco.
     let local_sha256 = match &config.source {
         InstallSource::LocalBundle {
@@ -1228,14 +1233,17 @@ pub fn uninstall(install_dir: &Path, purge_data: bool) -> Result<UninstallReport
     let mut state = load_install_state(install_dir)?;
     let checked = guard::check_uninstall(&state, install_dir, purge_data)?;
     let install_dir = checked.dir();
+    // Com ou sem `--purge-data`, recusa antes de remover qualquer arquivo: no Windows,
+    // o servidor aberto impede renomear `releases` e deixava `releases.removing-*` pela
+    // metade.
+    if vault_files::in_use(&state.data_dir) {
+        return Err(InstallerError::InvalidState(
+            "o ATRIUM está aberto com estes dados; feche-o e tente de novo. Nada foi removido"
+                .to_string(),
+        ));
+    }
     if purge_data {
         reject_symlinks_in_path(&state.data_dir)?;
-        if vault_files::in_use(&state.data_dir) {
-            return Err(InstallerError::InvalidState(
-                "o ATRIUM está aberto com estes dados; feche-o e tente de novo. Nada foi removido"
-                    .to_string(),
-            ));
-        }
         // Para antes de mudar algo: sem esta instalação, o cofre não poderia mais ser
         // apagado pelo instalador depois que a outra saísse.
         let other = state

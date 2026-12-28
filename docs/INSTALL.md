@@ -327,7 +327,7 @@ Para apagar um cofre recusado, faça à mão: confirme que nenhum ATRIUM instala
 
 Mesmo com a posse comprovada, cada arquivo só é apagado se o conteúdo ou o formato mostrar que é do ATRIUM. A exceção é `recovery/app-state-corrupt-<data e hora>.json`, a cópia de um estado ilegível: como o conteúdo não tem formato, ela é reconhecida só pelo nome completo, com data, hora e milissegundos, e apagada. Um arquivo seu com nome igual, como `security.json`, fica. Também ficam links, arquivos desconhecidos e os demais arquivos do ATRIUM que estejam corrompidos; todos aparecem no aviso. A pasta só some se ficar vazia.
 
-A opção é recusada enquanto o ATRIUM estiver aberto e quando o diretório de dados for uma das pastas proibidas do passo 3. Nesse caso, desinstale sem `--purge-data`; nada nos dados é alterado.
+Toda desinstalação (com ou sem `--purge-data`) é recusada antes de remover qualquer arquivo enquanto o ATRIUM estiver aberto. Com `--purge-data`, ela também é recusada quando o diretório de dados for uma das pastas proibidas do passo 3.
 
 Se a desinstalação for interrompida, repita o mesmo comando.
 

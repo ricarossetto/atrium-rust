@@ -783,6 +783,84 @@ fn is_locked(path: &Path) -> bool {
     File::open(path).is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
 }
 
+fn is_data_dir_lock_held(data_directory: &Path) -> bool {
+    File::open(instance_data_lock_path(data_directory))
+        .is_ok_and(|file| matches!(file.try_lock(), Err(TryLockError::WouldBlock)))
+}
+
+/// Dono vivo da trava compatível. No formato desta versão, o dono mantém a trava do SO
+/// no diretório de dados (e no arquivo compatível no Unix); no formato legado (beta.2,
+/// beta.1 e Senda), a prova é o PID.
+fn compat_lock_holder_is_alive(
+    data_directory: &Path,
+    lock_path: &Path,
+    content: &str,
+    holder_pid: i64,
+) -> bool {
+    if is_own_format(content) {
+        is_data_dir_lock_held(data_directory) || is_locked(lock_path)
+    } else {
+        process_is_alive(holder_pid)
+    }
+}
+
+/// Limpa a trava compatível deixada por um processo morto, sem tocar na de um processo
+/// vivo. O instalador chama isto antes de iniciar ou restaurar uma versão antiga que não
+/// recupera sobra no Windows (a beta.2 oficial falha fechada nesse caso). A remoção é
+/// serializada pelo `.takeover`, como na aquisição; conteúdo sem PID verificável, link
+/// ou takeover ocupado são preservados (falha fechada).
+///
+/// Devolve `true` se removeu a trava.
+pub fn cleanup_dead_instance_lock(data_directory: &Path) -> Result<bool> {
+    let lock_path = instance_lock_path(data_directory);
+    ensure_lock_path_is_regular_or_absent(&lock_path)?;
+    let existing = match read_lock_content_with_retry(&lock_path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(SecurityError::SecurityIo(error.to_string())),
+    };
+    let holder_pid = parse_pid(&existing).ok_or(SecurityError::InstanceLockUnverifiable)?;
+    if compat_lock_holder_is_alive(data_directory, &lock_path, &existing, holder_pid) {
+        return Ok(false);
+    }
+    let takeover_path = instance_takeover_path(data_directory);
+    let _takeover = TakeoverGuard::acquire(&takeover_path, &InstanceLockOptions::default())?;
+    ensure_lock_path_is_regular_or_absent(&lock_path)?;
+    let current = match read_lock_content_with_retry(&lock_path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(SecurityError::SecurityIo(error.to_string())),
+    };
+    let current_pid = parse_pid(&current).ok_or(SecurityError::InstanceLockUnverifiable)?;
+    if compat_lock_holder_is_alive(data_directory, &lock_path, &current, current_pid) {
+        return Ok(false);
+    }
+    match fs::remove_file(&lock_path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(SecurityError::SecurityIo(error.to_string())),
+    }
+}
+
+/// `true` se há uma instância do ATRIUM usando estes dados: trava do SO no diretório ou
+/// trava compatível de PID vivo. Sobra de PID morto não conta como aberta.
+pub fn instance_lock_is_live(data_directory: &Path) -> bool {
+    if instance_data_lock_path(data_directory).is_file() && is_data_dir_lock_held(data_directory) {
+        return true;
+    }
+    let lock_path = instance_lock_path(data_directory);
+    if !lock_path.is_file() {
+        return false;
+    }
+    match read_lock_content_limited(&lock_path) {
+        Ok(content) => parse_pid(&content).is_some_and(|pid| {
+            compat_lock_holder_is_alive(data_directory, &lock_path, &content, pid)
+        }),
+        // Arquivo ilegível ou suspeito: falha fechada.
+        Err(_) => true,
+    }
+}
+
 /// PID vivo de quem segura a trava. O dono grava o PID logo depois de travar; até lá os
 /// arquivos podem ter a sobra de um processo morto, que não deve ir para a mensagem.
 fn live_holder_pid(paths: &[&Path]) -> Option<i64> {
@@ -1267,6 +1345,68 @@ mod tests {
         }
         drop(lock);
         assert!(data_lock.exists() && !pid_file.exists());
+    }
+
+    #[test]
+    fn limpeza_de_trava_de_pid_morto_preserva_a_de_pid_vivo() {
+        let directory = tempdir().unwrap();
+        let lock_path = instance_lock_path(directory.path());
+        let takeover_path = instance_takeover_path(directory.path());
+        cleanup(&lock_path, &takeover_path);
+
+        // Formato legado da beta.2: PID morto é limpo.
+        fs::write(&lock_path, "4294967295").unwrap();
+        assert!(!instance_lock_is_live(directory.path()));
+        assert!(cleanup_dead_instance_lock(directory.path()).unwrap());
+        assert!(!lock_path.exists());
+        assert!(!cleanup_dead_instance_lock(directory.path()).unwrap());
+
+        // Formato legado com PID vivo: nada é tocado.
+        let alive = current_pid().to_string();
+        fs::write(&lock_path, &alive).unwrap();
+        assert!(instance_lock_is_live(directory.path()));
+        assert!(!cleanup_dead_instance_lock(directory.path()).unwrap());
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), alive);
+
+        // Formato desta versão com PID reciclado, mas sem trava do SO: morto.
+        fs::write(&lock_path, compat_lock_content(4_294_967_295)).unwrap();
+        assert!(cleanup_dead_instance_lock(directory.path()).unwrap());
+        assert!(!lock_path.exists());
+
+        // Com instância viva, a limpeza não libera a trava.
+        let held = InstanceLock::acquire(directory.path()).unwrap();
+        assert!(instance_lock_is_live(directory.path()));
+        assert!(!cleanup_dead_instance_lock(directory.path()).unwrap());
+        assert_eq!(
+            fs::read_to_string(&lock_path).unwrap(),
+            compat_lock_content(current_pid())
+        );
+        drop(held);
+        cleanup(&lock_path, &takeover_path);
+    }
+
+    #[test]
+    fn limpeza_de_trava_fail_closed_em_conteudo_invalido_ou_takeover_ocupado() {
+        let directory = tempdir().unwrap();
+        let lock_path = instance_lock_path(directory.path());
+        let takeover_path = instance_takeover_path(directory.path());
+        cleanup(&lock_path, &takeover_path);
+
+        for invalid in ["", "abc", "0", "-12"] {
+            fs::write(&lock_path, invalid).unwrap();
+            assert!(matches!(
+                cleanup_dead_instance_lock(directory.path()),
+                Err(SecurityError::InstanceLockUnverifiable)
+            ));
+            assert_eq!(fs::read_to_string(&lock_path).unwrap(), invalid);
+        }
+
+        fs::write(&lock_path, "4294967295").unwrap();
+        fs::create_dir(&takeover_path).unwrap();
+        let err = cleanup_dead_instance_lock(directory.path()).unwrap_err();
+        assert!(matches!(err, SecurityError::InstanceLockUnavailable(_)));
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), "4294967295");
+        cleanup(&lock_path, &takeover_path);
     }
 
     #[test]

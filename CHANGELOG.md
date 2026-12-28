@@ -46,6 +46,9 @@ Mudanças relevantes para quem usa ou compila o ATRIUM Senda em Rust. As versõe
 - A trava de instância única fica no diretório de dados e é solta pelo sistema quando o processo termina, mesmo à força. Trocar a pasta de dados com o ATRIUM aberto não permite abrir uma segunda instância.
 - Acentos, `&`, `%`, `!`, `$` e aspas em caminhos funcionam nos scripts gerados para Windows, macOS e Linux.
 - A data da última verificação de atualização é gravada corretamente, e datas erradas de versões anteriores são reparadas.
+- No Windows, a identidade de pasta do guard de caminho deixou de usar data de criação e alteração: pastas criadas no mesmo tique (como `releases`, `updates` e o cofre) não são mais confundidas, e atualizações ou reinstalações não são recusadas com mensagens falsas de caminho inseguro.
+- Instalar e reverter limpam trava de PID morto deixada por encerramento forçado, permitindo que a beta.2 abra depois do rollback ou da reinstalação; trava de processo vivo continua recusando a segunda abertura.
+- `uninstall` sem `--purge-data` também recusa antes de remover qualquer arquivo quando o ATRIUM está aberto, em vez de falhar no meio com `Acesso negado` e deixar `releases.removing-*` pela metade.
 
 ## [0.1.0-beta.2]
 

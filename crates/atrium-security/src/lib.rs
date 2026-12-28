@@ -90,9 +90,9 @@ pub use encoding::{
 };
 pub use error::{Result, SecurityError, REVISION_CONFLICT_CODE};
 pub use instance_lock::{
-    instance_data_lock_path, instance_lock_hash, instance_lock_path, instance_takeover_path,
-    lexical_absolute_path, process_is_alive, InstanceLock, InstanceLockOptions,
-    INSTANCE_DATA_LOCK_FILE, INSTANCE_DATA_PID_FILE,
+    cleanup_dead_instance_lock, instance_data_lock_path, instance_lock_hash, instance_lock_is_live,
+    instance_lock_path, instance_takeover_path, lexical_absolute_path, process_is_alive,
+    InstanceLock, InstanceLockOptions, INSTANCE_DATA_LOCK_FILE, INSTANCE_DATA_PID_FILE,
 };
 pub use judicial_credentials::{
     build_otpauth_uri, generate_credential_id, load_credential_envelope_file,
