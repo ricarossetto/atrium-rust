@@ -197,6 +197,56 @@ pub fn format_deep_link_query_full(
     }
 }
 
+/// Chave local da UI alternativa Beta. Default desligado: só existe quando o
+/// valor é exatamente [`UI_MODE_BETA_VALUE`].
+pub const UI_MODE_STORAGE_KEY: &str = "atrium_ui_mode";
+/// Valor que ativa a UI alternativa Beta.
+pub const UI_MODE_BETA_VALUE: &str = "beta";
+
+/// Lê o parâmetro `ui` da URL: `?ui=beta` liga e `?ui=padrao` desliga.
+/// Qualquer outro valor é ignorado (a UI padrão continua valendo).
+pub fn parse_ui_beta_query(search: &str) -> Option<bool> {
+    let raw = search.strip_prefix('?').unwrap_or(search);
+    let mut mode = None;
+    for pair in raw.split('&').filter(|pair| !pair.is_empty()) {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if key == "ui" {
+            match value {
+                "beta" => mode = Some(true),
+                "padrao" | "default" | "off" | "v2" => mode = Some(false),
+                _ => {}
+            }
+        }
+    }
+    mode
+}
+
+/// Remove o parâmetro `ui` da query preservando os demais parâmetros e a
+/// ordem original. Devolve `None` quando não há o que remover.
+pub fn strip_ui_query_param(search: &str) -> Option<String> {
+    let raw = search.strip_prefix('?').unwrap_or(search);
+    let mut kept: Vec<&str> = Vec::new();
+    let mut removed = false;
+    for pair in raw.split('&').filter(|pair| !pair.is_empty()) {
+        let key = pair.split_once('=').map_or(pair, |(key, _)| key);
+        if key == "ui" {
+            removed = true;
+        } else {
+            kept.push(pair);
+        }
+    }
+    if !removed {
+        return None;
+    }
+    if kept.is_empty() {
+        Some(String::new())
+    } else {
+        Some(format!("?{}", kept.join("&")))
+    }
+}
+
 /// Parse estritamente fail-closed de `window.location.search`.
 /// Aceita apenas `?screen=<slug>` e, conforme a tela:
 /// - `tab` em `acesso`, `credenciais`, `processos`, `publicacoes` e `integracoes`;
@@ -1080,6 +1130,8 @@ pub struct App {
     pub screen: Screen,
     pub theme: Theme,
     pub density_basic: bool,
+    /// UI alternativa Beta (acabamento F): opt-in explícito, default desligado.
+    pub ui_beta: bool,
     pub today_iso: String,
     pub data: DemoData,
     pub source: DataSource,
@@ -1314,6 +1366,7 @@ impl Default for App {
             screen: Screen::Dashboard,
             theme: Theme::Light,
             density_basic: true,
+            ui_beta: false,
             today_iso: "2026-06-18".to_string(),
             data: demo_data(),
             source: DataSource::Demo,
@@ -1494,6 +1547,7 @@ impl std::fmt::Debug for App {
         f.debug_struct("App")
             .field("screen", &self.screen)
             .field("theme", &self.theme)
+            .field("ui_beta", &self.ui_beta)
             .field("source", &self.source)
             .field("load", &self.load)
             .field("api", &self.api)
@@ -1762,6 +1816,11 @@ impl App {
     /// Alterna o tema local (claro/escuro), sem tocar em dados.
     pub fn toggle_theme(&mut self) {
         self.theme = self.theme.toggled();
+    }
+
+    /// Liga/desliga a UI alternativa Beta (preferência local, sem tocar em dados).
+    pub fn toggle_ui_beta(&mut self) {
+        self.ui_beta = !self.ui_beta;
     }
 
     /// Descarta o aviso durável exibido no banner (erros/409 em `load` ficam).

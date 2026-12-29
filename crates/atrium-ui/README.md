@@ -2,6 +2,25 @@
 
 Interface do ATRIUM em Rust para `wasm32-unknown-unknown`, sem Node e sem JavaScript próprio no produto. O escopo **Basic** cobre as nove telas: Visão geral, Processos, Publicações, Tarefas (Lista e Kanban), Agenda, Contatos, Financeiro, Cálculos e Integrações/Fontes. Fora do escopo básico, há a tela de **Acesso** (sessão, MFA, step-up e troca de senha, com as abas administrativas internas **Administração** — usuários, convites, papéis e titularidade — e **Backups** — snapshots e restauração com confirmação, preservando as 10 variantes públicas de `Screen`), a tela administrativa de **Credenciais judiciais** (com leitura/colagem local de imagem QR em Rust puro, com `rqrr`) e a importação CNIS (XLSX/PDF/CSV/texto) + execução de cálculos no servidor na aba **Cálculos**, alimentando as telas com as coleções reais de `GET /api/state` quando há sessão e mantendo a demonstração sintética identificada como fallback quando não há backend, sessão ou estado.
 
+## UI alternativa Beta (acabamento do conceito F)
+
+A interface atual continua sendo a **padrão** e permanece 100% intacta por default. Existe uma **UI alternativa Beta** opt-in, desligada por padrão, que aplica somente a camada de acabamento/motion do conceito F (tokens da paleta escura/clara do AcertaPrev, Inter + Playfair já embutidas offline, revelação discreta de tema, números em odômetro com largura estável, estado ocupado dos botões, `<details>` em Fold, animação curta das abas existentes e atalho de busca `Ctrl/⌘ K` ou `/` no campo atual) sobre a mesma estrutura, navegação, telas, fluxos e textos do ATRIUM.
+
+### Como ativar
+
+- Abra a aplicação com `?ui=beta` na URL (ex.: `http://127.0.0.1:8080/?ui=beta`). O parâmetro é removido da URL e a preferência fica gravada em `localStorage` na chave `atrium_ui_mode` com o valor `beta`.
+- Também é possível definir manualmente `localStorage.setItem("atrium_ui_mode", "beta")` antes de carregar a página.
+- Na UI Beta aparece o botão **Voltar ao padrão** na barra superior; ele desliga o modo na hora.
+
+### Como desativar / reverter
+
+- Clique em **Voltar ao padrão** na barra superior da UI Beta.
+- Ou abra a aplicação com `?ui=padrao` (também aceitos `?ui=default`, `?ui=off` e `?ui=v2`): o parâmetro remove a chave `atrium_ui_mode` e volta à interface padrão.
+- Ou remova a chave manualmente (`localStorage.removeItem("atrium_ui_mode")`).
+- Reverter todo o recurso no código é apagar o bloco `UI alternativa Beta` no fim de `styles.css`, o campo `ui_beta`/`toggle_ui_beta` e este opt-in; a UI padrão não depende de nenhum desses elementos.
+
+A preferência é local, não dispara `Store` nem requisição, e não guarda segredos. Com `prefers-reduced-motion: reduce`, todas as animações da UI Beta (odômetro, Fold, abas, ThemeReveal e estado ocupado) são desligadas; a troca de tema cai para troca direta e o foco visível de 2 px continua em todos os controles, inclusive `<summary>`. O menu de acessibilidade e os fluxos existentes não mudam.
+
 ## Stack escolhida
 
 **`wasm-bindgen` + `web-sys` puro, com renderização pura `App -> HTML`.**
@@ -214,6 +233,7 @@ O `build-wasm.sh` usa `bootstrap.js` externo (`import init from "./atrium_ui.js"
 - `tests/wave3b_polish.rs` cobre preservação das 10 variantes de `Screen`, remoção de `"secretary"` de `ADMIN_ASSIGNABLE_ROLES`, aceite de convite (validação estrita, erros contextuais `401`/`409`/`404`/`501`/`429`, redação `Debug`), busca global (7 tipos + entidades de `SearchResult`, `results`, `404`/`501`, anti-stale, XSS), fila de coleta (`CollectorJob` incluindo `failed_permanent`), comunicações (`CommunicationRecord`), documentos (`UploadDocumentRequest` 5 MiB, limpeza explícita, preservação em falha de `DELETE`, redação `Debug`) e workspaces (`WorkspaceRecord` `displayName`/`isDefault`).
 - `tests/account_calc.rs`, `tests/qr_ux_polish.rs`, `tests/wave5_memorial_qr_audit.rs` e `tests/ui_beta_parity.rs` cobrem conta, cálculos, leitura de QR, memorial, auditoria, links diretos e os componentes visuais.
 - `tests/diretrizes.rs` protege as regras permanentes de texto e hierarquia da interface.
+- `tests/ui_alternativa_beta.rs` protege o modo Beta opt-in: default desligado, mesma estrutura/textos das telas, odômetro, atalho de busca, parâmetros `?ui=beta`/`?ui=padrao`, CSS escopado sem gradiente/roxo/caixa alta e `prefers-reduced-motion`.
 - O DOM real não é testado pelo `cargo test`. Ele é coberto por `scripts/run-e2e-browser.sh`, que controla o Chromium contra o `atrium-server` real, sem respostas simuladas. Veja [`docs/TESTING.md`](../../docs/TESTING.md).
 
 ## Licenças e proveniência

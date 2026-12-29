@@ -88,6 +88,19 @@ São treze etapas:
 
 O teste falha se houver erro de página, violação de CSP, resposta 5xx, requisição externa ou segredo exposto. Ele não baixa nada: se o Playwright não estiver em `node_modules` ou instalado globalmente, informe o caminho em `PLAYWRIGHT_MODULE`.
 
+### UI alternativa Beta (opt-in)
+
+A UI alternativa Beta (`?ui=beta`, default desligado) tem teste de navegador próprio em modo demonstração sintética, sem backend e sem rede externa. Ele cobre UI padrão intacta, tokens F, odômetro, ThemeReveal, Fold, abas, BusyButton, atalho de busca, `prefers-reduced-motion`, alternância por botão/`?ui=padrao`/`localStorage` e 390×844:
+
+```bash
+# compile o bundle antes (bash crates/atrium-ui/build-wasm.sh)
+PLAYWRIGHT_MODULE=/caminho/para/playwright \
+  node scripts/e2e-ui-beta-alt.mjs --dist crates/atrium-ui/dist \
+  --out ./out/e2e-ui-beta-alt.json --screenshots ./out/ui-beta-alt
+```
+
+Se necessário, aponte o Chromium instalado com `--chromium /caminho/chrome` ou `CHROMIUM_PATH`. O relatório JSON não inclui caminhos internos nem segredos.
+
 ## Higiene do repositório
 
 ```bash

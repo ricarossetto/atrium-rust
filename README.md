@@ -65,6 +65,8 @@ export ATRIUM_ENCRYPTION_KEY="$(cat ../atrium.key)"
 
 Mantenha a chave e os dados fora do repositório. Para gerar o pacote de instalação do seu sistema, use `bash scripts/build-release-bundle.sh --smoke-test`.
 
+A interface atual continua sendo a padrão. Para experimentar a UI alternativa Beta (acabamento do conceito F, opt-in e desligada por padrão), abra a aplicação com `?ui=beta`; para voltar ao padrão, clique em **Voltar ao padrão** ou use `?ui=padrao`. Veja os detalhes em [`crates/atrium-ui/README.md`](crates/atrium-ui/README.md#ui-alternativa-beta-acabamento-do-conceito-f).
+
 ## Arquitetura
 
 O servidor escuta em `127.0.0.1` por padrão e grava tudo em um diretório local. O navegador fala apenas com ele.

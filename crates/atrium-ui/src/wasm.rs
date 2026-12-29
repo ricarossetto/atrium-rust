@@ -82,13 +82,16 @@ use crate::render::{
     render_list_region,
 };
 use crate::state::{
-    parse_deep_link, should_preserve_qr_on_credential_error, AccountTab, AdminGate, App, AuthMode,
-    CalcMemorialState, CredentialAuditState, CredentialsState, CredentialsTab, DataSource,
-    IntegrationsTab, ProcessesTab, PublicationsTab, QrInspectState, RemoteListState, Screen,
-    SetupVerifyAction, StateSaveRequestPlan, SystemUpdateLoadState, TaskViewMode, Theme,
+    parse_deep_link, parse_ui_beta_query, should_preserve_qr_on_credential_error,
+    strip_ui_query_param, AccountTab, AdminGate, App, AuthMode, CalcMemorialState,
+    CredentialAuditState, CredentialsState, CredentialsTab, DataSource, IntegrationsTab,
+    ProcessesTab, PublicationsTab, QrInspectState, RemoteListState, Screen, SetupVerifyAction,
+    StateSaveRequestPlan, SystemUpdateLoadState, TaskViewMode, Theme, UI_MODE_BETA_VALUE,
+    UI_MODE_STORAGE_KEY,
 };
 
 type EventListener = Closure<dyn Fn(Event)>;
+type ListDebounce = (i32, Closure<dyn FnMut()>);
 
 thread_local! {
     static APP: RefCell<App> = RefCell::new(App::default());
@@ -112,8 +115,11 @@ thread_local! {
     static FOCUS_WAITING: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Última tela renderizada para acionar `atrium-steps-enter` somente na troca de tela.
     static LAST_RENDERED_SCREEN: RefCell<Option<Screen>> = const { RefCell::new(None) };
+    /// Últimos valores de odômetro vistos na UI alternativa Beta, para rolar
+    /// números também quando a pessoa volta para a tela.
+    static LAST_ODOMETERS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
     /// Timer de debounce (150 ms) para filtros de lista (`*-query`).
-    static LIST_DEBOUNCE_TIMER: RefCell<Option<(i32, Closure<dyn FnMut()>)>> = const { RefCell::new(None) };
+    static LIST_DEBOUNCE_TIMER: RefCell<Option<ListDebounce>> = const { RefCell::new(None) };
 }
 
 const LIST_QUERY_DEBOUNCE_MS: i32 = 150;
@@ -262,8 +268,95 @@ fn persist_theme(theme: Theme) {
     let _ = storage.set_item(THEME_KEY, theme.as_str());
 }
 
+fn read_ui_beta_preference() -> bool {
+    let Some(win) = window() else { return false };
+    let Ok(Some(storage)) = win.local_storage() else {
+        return false;
+    };
+    storage
+        .get_item(UI_MODE_STORAGE_KEY)
+        .ok()
+        .flatten()
+        .is_some_and(|value| value == UI_MODE_BETA_VALUE)
+}
+
+fn persist_ui_beta(enabled: bool) {
+    let Some(win) = window() else { return };
+    let Ok(Some(storage)) = win.local_storage() else {
+        return;
+    };
+    if enabled {
+        let _ = storage.set_item(UI_MODE_STORAGE_KEY, UI_MODE_BETA_VALUE);
+    } else {
+        let _ = storage.remove_item(UI_MODE_STORAGE_KEY);
+    }
+}
+
+fn replace_location_url(search: &str) {
+    let Some(win) = window() else { return };
+    let Ok(history) = js_sys::Reflect::get(win.as_ref(), &JsValue::from_str("history")) else {
+        return;
+    };
+    let Ok(fn_val) = js_sys::Reflect::get(&history, &JsValue::from_str("replaceState")) else {
+        return;
+    };
+    let Some(history_fn) = fn_val.dyn_ref::<js_sys::Function>() else {
+        return;
+    };
+    let pathname = read_location_prop("pathname").unwrap_or_default();
+    let hash = read_location_prop("hash").unwrap_or_default();
+    let url = format!("{pathname}{search}{hash}");
+    let _ = history_fn.call3(
+        &history,
+        &JsValue::NULL,
+        &JsValue::from_str(""),
+        &JsValue::from_str(&url),
+    );
+}
+
+/// Lê `?ui=beta`/`?ui=padrao` (persistido em `atrium_ui_mode`) e limpa o
+/// parâmetro da URL antes de interpretar links diretos.
+fn boot_ui_beta_mode() -> bool {
+    let mut enabled = read_ui_beta_preference();
+    if let Some(search) = read_location_search() {
+        if let Some(mode) = parse_ui_beta_query(&search) {
+            enabled = mode;
+            persist_ui_beta(enabled);
+            if let Some(cleaned) = strip_ui_query_param(&search) {
+                replace_location_url(&cleaned);
+            }
+        }
+    }
+    enabled
+}
+
+fn prefers_reduced_motion() -> bool {
+    let Some(win) = window() else { return false };
+    let Ok(match_media) = js_sys::Reflect::get(win.as_ref(), &JsValue::from_str("matchMedia"))
+    else {
+        return false;
+    };
+    let Some(func) = match_media.dyn_ref::<js_sys::Function>() else {
+        return false;
+    };
+    let Ok(list) = func.call1(&win, &JsValue::from_str("(prefers-reduced-motion: reduce)")) else {
+        return false;
+    };
+    js_sys::Reflect::get(&list, &JsValue::from_str("matches"))
+        .ok()
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
+}
+
+fn window_metric(prop: &str, fallback: f64) -> f64 {
+    window()
+        .and_then(|win| js_sys::Reflect::get(win.as_ref(), &JsValue::from_str(prop)).ok())
+        .and_then(|value| value.as_f64())
+        .unwrap_or(fallback)
+}
+
 fn apply_document_chrome(doc: &Document) {
-    let (theme, density) = APP.with(|cell| {
+    let (theme, density, ui_beta) = APP.with(|cell| {
         let app = cell.borrow();
         (
             app.theme.as_str().to_string(),
@@ -272,19 +365,31 @@ fn apply_document_chrome(doc: &Document) {
             } else {
                 "pro".to_string()
             },
+            app.ui_beta,
         )
     });
     if let Some(root) = doc.document_element() {
         let _ = root.set_attribute("data-ui", "v2");
         let _ = root.set_attribute("data-ui-density", &density);
         let _ = root.set_attribute("data-theme", &theme);
+        if ui_beta {
+            let _ = root.set_attribute("data-ui-variant", "beta");
+        } else {
+            let _ = root.remove_attribute("data-ui-variant");
+        }
     }
     if let Some(meta) = doc
         .query_selector("meta[name=\"theme-color\"]")
         .ok()
         .flatten()
     {
-        let color = if theme == "light" {
+        let color = if ui_beta {
+            if theme == "light" {
+                "#F7F4EC"
+            } else {
+                "#121417"
+            }
+        } else if theme == "light" {
             "#F5F5F7"
         } else {
             "#101014"
@@ -293,8 +398,172 @@ fn apply_document_chrome(doc: &Document) {
     }
 }
 
+#[derive(Default)]
+struct BetaSnapshot {
+    was_app: bool,
+    odometers: Vec<(String, String)>,
+    active_tabs: Vec<String>,
+}
+
+fn read_odometer_values(root: &Element) -> Vec<(String, String)> {
+    let mut values = Vec::new();
+    if let Ok(list) = root.query_selector_all("[data-odometer]") {
+        for index in 0..list.length() {
+            if let Some(element) = list
+                .item(index)
+                .and_then(|node| node.dyn_into::<Element>().ok())
+            {
+                if let (Some(key), Some(value)) = (
+                    element.get_attribute("data-odometer"),
+                    element.get_attribute("data-value"),
+                ) {
+                    values.push((key, value));
+                }
+            }
+        }
+    }
+    values
+}
+
+fn capture_beta_snapshot(root: &Element) -> BetaSnapshot {
+    let was_app = root.query_selector(".atrium-app").ok().flatten().is_some();
+    let odometers = read_odometer_values(root);
+    let mut active_tabs = Vec::new();
+    if let Ok(list) = root.query_selector_all(".segmented .segmented-button.is-active") {
+        for index in 0..list.length() {
+            if let Some(element) = list
+                .item(index)
+                .and_then(|node| node.dyn_into::<Element>().ok())
+            {
+                let id = element.id();
+                if !id.is_empty() {
+                    active_tabs.push(id);
+                }
+            }
+        }
+    }
+    BetaSnapshot {
+        was_app,
+        odometers,
+        active_tabs,
+    }
+}
+
+/// Aprimora somente a árvore recém-renderizada na UI alternativa Beta:
+/// odômetros que mudaram, estado ocupado dos botões e a aba recém-ativada.
+fn enhance_beta_tree(root: &Element, snapshot: &BetaSnapshot) {
+    let reduced = prefers_reduced_motion();
+    if !reduced {
+        if let Ok(list) = root.query_selector_all("[data-odometer]") {
+            for index in 0..list.length() {
+                let Some(element) = list
+                    .item(index)
+                    .and_then(|node| node.dyn_into::<Element>().ok())
+                else {
+                    continue;
+                };
+                let key = element.get_attribute("data-odometer").unwrap_or_default();
+                let new_value = element.get_attribute("data-value").unwrap_or_default();
+                let Some((_, old_value)) = snapshot
+                    .odometers
+                    .iter()
+                    .find(|(old_key, _)| *old_key == key)
+                else {
+                    continue;
+                };
+                if *old_value == new_value {
+                    continue;
+                }
+                let old_digits: Vec<u8> = old_value
+                    .chars()
+                    .filter_map(|ch| ch.to_digit(10))
+                    .map(|digit| digit as u8)
+                    .collect();
+                let new_digits: Vec<u8> = new_value
+                    .chars()
+                    .filter_map(|ch| ch.to_digit(10))
+                    .map(|digit| digit as u8)
+                    .collect();
+                let Ok(digit_nodes) = element.query_selector_all(".ui-odometer-digit") else {
+                    continue;
+                };
+                for digit_index in 0..digit_nodes.length() {
+                    let Some(node) = digit_nodes.item(digit_index) else {
+                        continue;
+                    };
+                    let Some(digit_el) = node.dyn_into::<Element>().ok() else {
+                        continue;
+                    };
+                    let Some(new_digit) = new_digits.get(digit_index as usize).copied() else {
+                        continue;
+                    };
+                    let Some(old_digit) = old_digits.get(digit_index as usize).copied() else {
+                        continue;
+                    };
+                    if old_digit == new_digit {
+                        continue;
+                    }
+                    let delta = (new_digit + 10 - old_digit) % 10;
+                    let to = old_digit + delta;
+                    let _ = digit_el.set_attribute(
+                        "style",
+                        &format!("--d:{new_digit};--from:{old_digit};--to:{to}"),
+                    );
+                    let class = digit_el.get_attribute("class").unwrap_or_default();
+                    let _ = digit_el.set_attribute("class", &format!("{class} is-rolling"));
+                }
+            }
+        }
+    }
+    if let Ok(list) = root.query_selector_all("[aria-busy=\"true\"]") {
+        for index in 0..list.length() {
+            let Some(element) = list
+                .item(index)
+                .and_then(|node| node.dyn_into::<Element>().ok())
+            else {
+                continue;
+            };
+            if element.tag_name().eq_ignore_ascii_case("BUTTON") {
+                continue;
+            }
+            let scope = element.closest("form").ok().flatten().unwrap_or(element);
+            if let Ok(Some(button)) = scope.query_selector(
+                ".button-primary:not([disabled]), button[type=\"submit\"]:not([disabled])",
+            ) {
+                if button.get_attribute("aria-busy").is_none() {
+                    let _ = button.set_attribute("aria-busy", "true");
+                }
+            }
+        }
+    }
+    if snapshot.was_app {
+        if let Ok(list) = root.query_selector_all(".segmented .segmented-button.is-active") {
+            for index in 0..list.length() {
+                let Some(element) = list
+                    .item(index)
+                    .and_then(|node| node.dyn_into::<Element>().ok())
+                else {
+                    continue;
+                };
+                let id = element.id();
+                if id.is_empty() || snapshot.active_tabs.contains(&id) {
+                    continue;
+                }
+                let class = element.get_attribute("class").unwrap_or_default();
+                let _ = element.set_attribute("class", &format!("{class} is-tab-expand"));
+            }
+        }
+    }
+}
+
 /// Troca o HTML mantendo abertos os `<details id>` que a pessoa abriu.
 fn set_html_keeping_details(doc: &Document, root: &Element, html: &str) {
+    let beta_now = with_app(|app| app.ui_beta);
+    let mut beta_snapshot = if beta_now {
+        Some(capture_beta_snapshot(root))
+    } else {
+        None
+    };
     let mut open_ids: Vec<String> = Vec::new();
     if let Ok(list) = root.query_selector_all("details[open][id]") {
         for index in 0..list.length() {
@@ -311,6 +580,23 @@ fn set_html_keeping_details(doc: &Document, root: &Element, html: &str) {
         if let Some(element) = doc.get_element_by_id(&id) {
             let _ = element.set_attribute("open", "");
         }
+    }
+    if beta_now {
+        let is_app_root = root.query_selector(".atrium-app").ok().flatten().is_some();
+        if let Some(snapshot) = beta_snapshot.as_mut() {
+            if is_app_root && snapshot.odometers.is_empty() {
+                snapshot.odometers = LAST_ODOMETERS.with(|cell| cell.borrow().clone());
+            }
+            enhance_beta_tree(root, snapshot);
+        }
+        if is_app_root {
+            let new_values = read_odometer_values(root);
+            if !new_values.is_empty() {
+                LAST_ODOMETERS.with(|cell| *cell.borrow_mut() = new_values);
+            }
+        }
+    } else {
+        LAST_ODOMETERS.with(|cell| cell.borrow_mut().clear());
     }
 }
 
@@ -582,6 +868,165 @@ fn announce(message: &str) {
     }
 }
 
+fn element_reveal_geometry(element: &Element) -> (f64, f64, f64) {
+    let vw = window_metric("innerWidth", 1440.0);
+    let vh = window_metric("innerHeight", 900.0);
+    let raw: &JsValue = element.unchecked_ref();
+    let rect = js_sys::Reflect::get(raw, &JsValue::from_str("getBoundingClientRect"))
+        .ok()
+        .and_then(|func| func.dyn_into::<js_sys::Function>().ok())
+        .and_then(|func| func.call0(raw).ok());
+    let read = |key: &str| {
+        rect.as_ref()
+            .and_then(|value| js_sys::Reflect::get(value, &JsValue::from_str(key)).ok())
+            .and_then(|value| value.as_f64())
+    };
+    let left = read("left").unwrap_or(vw / 2.0);
+    let right = read("right").unwrap_or(vw / 2.0);
+    let top = read("top").unwrap_or(vh / 2.0);
+    let bottom = read("bottom").unwrap_or(vh / 2.0);
+    let cx = (left + right) / 2.0;
+    let cy = (top + bottom) / 2.0;
+    let distance = |x: f64, y: f64| ((cx - x).powi(2) + (cy - y).powi(2)).sqrt();
+    let radius = [
+        distance(0.0, 0.0),
+        distance(vw, 0.0),
+        distance(0.0, vh),
+        distance(vw, vh),
+    ]
+    .into_iter()
+    .fold(0.0, f64::max);
+    (cx, cy, radius.max(1.0))
+}
+
+fn set_root_theme_reveal(root: &Element, geometry: Option<(f64, f64, f64)>) {
+    match geometry {
+        Some((x, y, radius)) => {
+            let _ = root.set_attribute(
+                "style",
+                &format!("--beta-reveal-x:{x}px;--beta-reveal-y:{y}px;--beta-reveal-r:{radius}px"),
+            );
+            let class = root.get_attribute("class").unwrap_or_default();
+            if !class
+                .split_whitespace()
+                .any(|token| token == "is-theme-revealing")
+            {
+                let next = if class.trim().is_empty() {
+                    "is-theme-revealing".to_string()
+                } else {
+                    format!("{class} is-theme-revealing")
+                };
+                let _ = root.set_attribute("class", &next);
+            }
+        }
+        None => {
+            let _ = root.remove_attribute("style");
+            let class = root.get_attribute("class").unwrap_or_default();
+            let kept: Vec<&str> = class
+                .split_whitespace()
+                .filter(|token| *token != "is-theme-revealing")
+                .collect();
+            if kept.is_empty() {
+                let _ = root.remove_attribute("class");
+            } else {
+                let _ = root.set_attribute("class", &kept.join(" "));
+            }
+        }
+    }
+}
+
+fn announce_theme(theme: Theme) {
+    announce(if theme == Theme::Dark {
+        "Tema escuro ativado."
+    } else {
+        "Tema claro ativado."
+    });
+}
+
+fn apply_theme_choice(theme: Theme) {
+    with_app(|app| app.theme = theme);
+    persist_theme(theme);
+    render_preserving_focus();
+    announce_theme(theme);
+}
+
+/// ThemeReveal (conceito F): círculo a partir do botão via View Transitions;
+/// troca direta sem suporte ou com movimento reduzido.
+fn toggle_theme_with_reveal(trigger: &Element) {
+    let next = with_app(|app| app.theme.toggled());
+    let ui_beta = with_app(|app| app.ui_beta);
+    if !ui_beta || prefers_reduced_motion() {
+        apply_theme_choice(next);
+        return;
+    }
+    let Some(doc) = document() else {
+        apply_theme_choice(next);
+        return;
+    };
+    let Some(root) = doc.document_element() else {
+        apply_theme_choice(next);
+        return;
+    };
+    let Some(start) = js_sys::Reflect::get(
+        doc.unchecked_ref::<JsValue>(),
+        &JsValue::from_str("startViewTransition"),
+    )
+    .ok()
+    .and_then(|value| value.dyn_into::<js_sys::Function>().ok()) else {
+        apply_theme_choice(next);
+        return;
+    };
+    set_root_theme_reveal(&root, Some(element_reveal_geometry(trigger)));
+    let callback = Closure::once_into_js(move || {
+        apply_theme_choice(next);
+    });
+    match start.call1(doc.unchecked_ref::<JsValue>(), &callback) {
+        Ok(transition) => {
+            let finished = js_sys::Reflect::get(&transition, &JsValue::from_str("finished"))
+                .ok()
+                .and_then(|value| value.dyn_into::<js_sys::Promise>().ok());
+            match finished {
+                Some(promise) => {
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let _ = JsFuture::from(promise).await;
+                        if let Some(root) = document().and_then(|doc| doc.document_element()) {
+                            set_root_theme_reveal(&root, None);
+                        }
+                    });
+                }
+                None => {
+                    if let Some(root) = document().and_then(|doc| doc.document_element()) {
+                        set_root_theme_reveal(&root, None);
+                    }
+                }
+            }
+        }
+        Err(_) => {
+            if let Some(root) = document().and_then(|doc| doc.document_element()) {
+                set_root_theme_reveal(&root, None);
+            }
+            apply_theme_choice(next);
+        }
+    }
+}
+
+fn focus_global_search_beta() {
+    let Some(doc) = document() else { return };
+    if window_metric("innerWidth", 1440.0) <= 860.0 && !with_app(|app| app.mobile_search_open) {
+        with_app(|app| app.mobile_search_open = true);
+        render_now();
+    }
+    let Some(input) = doc.get_element_by_id("global-search-input") else {
+        return;
+    };
+    focus_element(&input);
+    if let Ok(field) = input.clone().dyn_into::<HtmlInputElement>() {
+        field.select();
+    }
+    input.scroll_into_view();
+    announce("Busca focada.");
+}
+
 fn focus_page_title() {
     if let Some(doc) = document() {
         if !focus_id(&doc, "page-title") {
@@ -774,14 +1219,14 @@ fn maybe_load_screen_data() {
                 spawn_documents_load();
             }
         }
-        Screen::Publicacoes => {
+        Screen::Publicacoes
             if with_app(|app| {
                 app.publications_tab == PublicationsTab::Communications
                     && app.is_authenticated()
                     && matches!(app.communications, RemoteListState::NotLoaded)
-            }) {
-                spawn_communications_load();
-            }
+            }) =>
+        {
+            spawn_communications_load();
         }
         _ => {}
     }
@@ -2951,16 +3396,20 @@ fn handle_action(element: &Element, action: &str) {
             focus_page_title();
         }
         "toggle-theme" => {
-            let theme = with_app(|app| {
-                app.toggle_theme();
-                app.theme
+            toggle_theme_with_reveal(element);
+        }
+        "toggle-ui-beta" => {
+            let enabled = with_app(|app| {
+                app.toggle_ui_beta();
+                app.ui_beta
             });
-            persist_theme(theme);
-            render_preserving_focus();
-            announce(if theme == Theme::Dark {
-                "Tema escuro ativado."
+            persist_ui_beta(enabled);
+            render_now();
+            focus_page_title();
+            announce(if enabled {
+                "UI alternativa Beta ativada."
             } else {
-                "Tema claro ativado."
+                "Interface padrão ativada."
             });
         }
         "select-process" => {
@@ -4218,7 +4667,42 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
         let Some(key_event) = event.dyn_ref::<web_sys::KeyboardEvent>() else {
             return;
         };
-        let (open, modal_open) = with_app(|app| (app.sidebar_open, app.step_up_modal_open));
+        let (open, modal_open, ui_beta) =
+            with_app(|app| (app.sidebar_open, app.step_up_modal_open, app.ui_beta));
+        if ui_beta && !modal_open && !open {
+            let key = key_event.key();
+            let target = event
+                .target()
+                .and_then(|target| target.dyn_into::<Element>().ok());
+            let tag = target
+                .as_ref()
+                .map(|element| element.tag_name().to_ascii_uppercase())
+                .unwrap_or_default();
+            let editable = matches!(tag.as_str(), "INPUT" | "TEXTAREA" | "SELECT")
+                || target
+                    .as_ref()
+                    .is_some_and(|element| element.get_attribute("contenteditable").is_some());
+            let ctrl = key_event.ctrl_key() || key_event.meta_key();
+            if (ctrl && key.eq_ignore_ascii_case("k"))
+                || (!editable && !ctrl && !key_event.alt_key() && key == "/")
+            {
+                event.prevent_default();
+                focus_global_search_beta();
+                return;
+            }
+            if key == "Escape" {
+                if let Some(element) = target
+                    .as_ref()
+                    .filter(|element| element.id() == "global-search-input")
+                {
+                    event.prevent_default();
+                    if let Ok(html) = element.clone().dyn_into::<HtmlElement>() {
+                        let _ = html.blur();
+                    }
+                    return;
+                }
+            }
+        }
         if key_event.key() == "Escape" && modal_open {
             cancel_step_up();
             return;
@@ -6294,10 +6778,12 @@ fn current_local_iso_date() -> String {
 pub fn start() -> Result<(), JsValue> {
     let doc = document().ok_or_else(|| JsValue::from_str("documento indisponível"))?;
     let theme = Theme::from_str_or_light(read_theme_preference().as_deref());
+    let ui_beta = boot_ui_beta_mode();
     let initial_link = read_location_search().and_then(|s| parse_deep_link(&s));
     let today_iso = current_local_iso_date();
     with_app(|app| {
         app.theme = theme;
+        app.ui_beta = ui_beta;
         app.today_iso = today_iso;
         app.begin_api_check();
         if let Some(link) = initial_link {

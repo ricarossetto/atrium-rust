@@ -2778,3 +2778,447 @@ textarea.is-invalid {
     transform: none !important;
   }
 }
+
+/* ============================================================================
+   UI alternativa Beta — acabamento do conceito F (v2), opt-in (?ui=beta).
+   Escopo estrito: html[data-ui-variant="beta"] / .atrium-app[data-ui-variant="beta"].
+   A UI padrão continua sem nenhuma destas regras (default desligado).
+   ============================================================================ */
+
+html[data-ui-variant="beta"],
+.atrium-app[data-ui-variant="beta"] {
+  color-scheme: dark;
+  --v2-color-background: #121417;
+  --v2-color-background-subtle: #191C21;
+  --v2-color-surface: #191C21;
+  --v2-color-surface-secondary: #1F232A;
+  --v2-color-surface-hover: #262B33;
+  --v2-color-surface-elevated: #232830;
+  --v2-color-foreground: #ECEEF2;
+  --v2-color-foreground-secondary: #B5BBC6;
+  --v2-color-muted-foreground: #868D99;
+  --v2-color-primary: #8DB4E8;
+  --v2-color-primary-soft: rgba(141, 180, 232, 0.14);
+  --v2-color-primary-subtle: #1A2028;
+  --v2-color-gold: #E0B252;
+  --v2-color-gold-soft: rgba(224, 178, 82, 0.13);
+  --v2-color-warning: #E0B252;
+  --v2-color-warning-soft: rgba(224, 178, 82, 0.13);
+  --v2-color-danger: #F97066;
+  --v2-color-danger-soft: rgba(249, 112, 102, 0.14);
+  --v2-color-info: #8DB4E8;
+  --v2-color-info-soft: rgba(141, 180, 232, 0.14);
+  --v2-color-border: #2C313A;
+  --v2-color-border-subtle: #23272E;
+  --v2-color-border-strong: #3E4552;
+  --v2-color-focus: #8DB4E8;
+  --v2-color-scrim: rgb(8 10 14 / 76%);
+  --v2-status-error-fg: #F97066;
+  --v2-status-error-bg: rgba(249, 112, 102, 0.14);
+  --v2-status-error-border: rgba(249, 112, 102, 0.42);
+
+  --v2-action-primary-text: #0F1724;
+  --v2-action-primary-bg: #8DB4E8;
+  --v2-action-primary-hover: #A6C6F0;
+  --v2-action-primary-border: #8DB4E8;
+  --v2-action-primary-shadow: 0 1px 2px rgba(0, 0, 0, 0.28), 0 8px 22px -12px rgba(0, 0, 0, 0.46);
+  --v2-action-primary-shadow-pressed: 0 1px 2px rgba(0, 0, 0, 0.28);
+
+  --v2-shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.28);
+  --v2-shadow-elevated: 0 1px 2px rgba(0, 0, 0, 0.28), 0 14px 34px -10px rgba(0, 0, 0, 0.58);
+
+  --v2-radius-sm: 6px;
+  --v2-radius-md: 10px;
+  --v2-radius-lg: 12px;
+  --v2-radius-xl: 16px;
+  --v2-radius-round: 999px;
+
+  --v2-seg-active-bg: #232830;
+  --v2-seg-active-fg: #ECEEF2;
+  --v2-seg-active-border: #3E4552;
+  --v2-seg-active-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+
+  --v2-duration-fast: 150ms;
+  --v2-duration-steps: 200ms;
+  --v2-duration-slow: 240ms;
+  --v2-ease-standard: cubic-bezier(0.2, 0, 0, 1);
+  --v2-ease-steps: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+html[data-ui-variant="beta"][data-theme="light"],
+.atrium-app[data-ui-variant="beta"][data-theme="light"] {
+  color-scheme: light;
+  --v2-color-background: #F7F4EC;
+  --v2-color-background-subtle: #F0EDE3;
+  --v2-color-surface: #FFFDF8;
+  --v2-color-surface-secondary: #F0EDE3;
+  --v2-color-surface-hover: #EAE6DA;
+  --v2-color-surface-elevated: #FFFFFF;
+  --v2-color-foreground: #16201B;
+  --v2-color-foreground-secondary: #425049;
+  --v2-color-muted-foreground: #64736C;
+  --v2-color-primary: #1E4B39;
+  --v2-color-primary-soft: #E3EFE9;
+  --v2-color-primary-subtle: #EFF4F0;
+  --v2-color-gold: #8F5E00;
+  --v2-color-gold-soft: #FDF3DC;
+  --v2-color-warning: #8F5E00;
+  --v2-color-warning-soft: #FDF3DC;
+  --v2-color-danger: #B42318;
+  --v2-color-danger-soft: #FEE4E2;
+  --v2-color-info: #1E4B39;
+  --v2-color-info-soft: #E3EFE9;
+  --v2-color-border: #D6D1C4;
+  --v2-color-border-subtle: #E5E1D6;
+  --v2-color-border-strong: #B8B2A3;
+  --v2-color-focus: #1E4B39;
+  --v2-color-scrim: rgb(20 20 22 / 48%);
+  --v2-status-error-fg: #B42318;
+  --v2-status-error-bg: #FEE4E2;
+  --v2-status-error-border: #EFA39D;
+
+  --v2-action-primary-text: #FFFFFF;
+  --v2-action-primary-bg: #1E4B39;
+  --v2-action-primary-hover: #163A2B;
+  --v2-action-primary-border: #1E4B39;
+  --v2-action-primary-shadow: 0 1px 2px rgba(22, 32, 27, 0.06), 0 8px 20px -14px rgba(22, 32, 27, 0.14);
+  --v2-action-primary-shadow-pressed: 0 1px 2px rgba(22, 32, 27, 0.06);
+
+  --v2-shadow-xs: 0 1px 2px rgba(22, 32, 27, 0.06);
+  --v2-shadow-elevated: 0 1px 2px rgba(22, 32, 27, 0.06), 0 14px 34px -10px rgba(22, 32, 27, 0.18);
+
+  --v2-seg-active-bg: #FFFDF8;
+  --v2-seg-active-fg: #16201B;
+  --v2-seg-active-border: rgba(22, 32, 27, 0.10);
+  --v2-seg-active-shadow: 0 1px 3px rgba(22, 32, 27, 0.08);
+}
+
+/* Tipografia editorial nos títulos de painel (Playfair já embutida, offline). */
+html[data-ui-variant="beta"] .card-head h2,
+html[data-ui-variant="beta"] .card > h2,
+.atrium-app[data-ui-variant="beta"] .card-head h2,
+.atrium-app[data-ui-variant="beta"] .card > h2 {
+  font-family: var(--v2-font-editorial);
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+/* Foco visível também em summaries e controles de aba. */
+html[data-ui-variant="beta"] .atrium-app summary:focus-visible,
+html[data-ui-variant="beta"] .atrium-app [role="button"]:focus-visible,
+.atrium-app[data-ui-variant="beta"] summary:focus-visible,
+.atrium-app[data-ui-variant="beta"] [role="button"]:focus-visible {
+  outline: 2px solid var(--v2-color-focus);
+  outline-offset: 2px;
+}
+
+/* Toggle explícito para voltar à interface padrão (visível só na UI Beta). */
+.ui-beta-toggle {
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.ui-beta-toggle .atrium-icon {
+  width: 15px;
+  height: 15px;
+}
+
+/* ----- Odometer: dígitos com largura estável e rolagem discreta (420 ms) ----- */
+
+html[data-ui-variant="beta"] .ui-odometer,
+.atrium-app[data-ui-variant="beta"] .ui-odometer {
+  display: inline-flex;
+  align-items: baseline;
+  vertical-align: top;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+html[data-ui-variant="beta"] .ui-odometer-digits,
+.atrium-app[data-ui-variant="beta"] .ui-odometer-digits {
+  display: inline-flex;
+  align-items: baseline;
+}
+
+html[data-ui-variant="beta"] .ui-odometer-digit,
+.atrium-app[data-ui-variant="beta"] .ui-odometer-digit {
+  position: relative;
+  display: inline-block;
+  width: 1ch;
+  height: 1em;
+  overflow: hidden;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+html[data-ui-variant="beta"] .ui-odometer-digit::before,
+.atrium-app[data-ui-variant="beta"] .ui-odometer-digit::before {
+  content: "0\A 1\A 2\A 3\A 4\A 5\A 6\A 7\A 8\A 9\A 0\A 1\A 2\A 3\A 4\A 5\A 6\A 7\A 8\A 9";
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: block;
+  line-height: 1;
+  white-space: pre;
+  transform: translateY(calc(var(--d, 0) * -1em));
+}
+
+html[data-ui-variant="beta"] .ui-odometer-digit.is-rolling::before,
+.atrium-app[data-ui-variant="beta"] .ui-odometer-digit.is-rolling::before {
+  animation: atrium-beta-odometer-roll 420ms cubic-bezier(0.25, 1.12, 0.4, 1) both;
+}
+
+html[data-ui-variant="beta"] .ui-odometer-sep,
+.atrium-app[data-ui-variant="beta"] .ui-odometer-sep {
+  display: inline-block;
+}
+
+@keyframes atrium-beta-odometer-roll {
+  from {
+    transform: translateY(calc(var(--from, 0) * -1em));
+  }
+  to {
+    transform: translateY(calc(var(--to, 0) * -1em));
+  }
+}
+
+/* ----- BusyButton: estados de ação sem deslocar o layout ----- */
+
+html[data-ui-variant="beta"] .button,
+.atrium-app[data-ui-variant="beta"] .button {
+  transition: background-color 150ms var(--v2-ease-standard),
+    border-color 150ms var(--v2-ease-standard),
+    color 150ms var(--v2-ease-standard),
+    box-shadow 150ms var(--v2-ease-standard),
+    transform 120ms var(--v2-ease-standard);
+}
+
+html[data-ui-variant="beta"] .button[aria-busy="true"],
+.atrium-app[data-ui-variant="beta"] .button[aria-busy="true"] {
+  position: relative;
+  cursor: progress;
+}
+
+html[data-ui-variant="beta"] .button[aria-busy="true"]::after,
+.atrium-app[data-ui-variant="beta"] .button[aria-busy="true"]::after {
+  content: "";
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  width: 10px;
+  height: 10px;
+  background: var(--v2-color-surface-elevated);
+  border: 1.5px solid var(--v2-color-border-strong);
+  border-top-color: var(--v2-color-primary);
+  border-radius: 50%;
+  animation: atrium-beta-busy-spin 520ms linear infinite;
+  pointer-events: none;
+}
+
+@keyframes atrium-beta-busy-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ----- Fold: mesmos <details> de hoje, com chevron e abertura em 280 ms ----- */
+
+html[data-ui-variant="beta"] .atrium-app details > summary,
+.atrium-app[data-ui-variant="beta"] details > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--v2-space-2);
+  list-style: none;
+  transition: color 150ms var(--v2-ease-standard);
+}
+
+html[data-ui-variant="beta"] .atrium-app details > summary::-webkit-details-marker,
+.atrium-app[data-ui-variant="beta"] details > summary::-webkit-details-marker {
+  display: none;
+}
+
+html[data-ui-variant="beta"] .atrium-app details > summary::after,
+.atrium-app[data-ui-variant="beta"] details > summary::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  flex: 0 0 auto;
+  margin-right: 2px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  opacity: 0.72;
+  transform: rotate(45deg);
+  transition: transform 220ms var(--v2-ease-steps);
+}
+
+html[data-ui-variant="beta"] .atrium-app details[open] > summary::after,
+.atrium-app[data-ui-variant="beta"] details[open] > summary::after {
+  transform: rotate(-135deg);
+}
+
+html[data-ui-variant="beta"] .atrium-app details[open] > :not(summary),
+.atrium-app[data-ui-variant="beta"] details[open] > :not(summary) {
+  animation: atrium-beta-fold-in 280ms cubic-bezier(0.23, 1, 0.32, 1) both;
+}
+
+@keyframes atrium-beta-fold-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* ----- Abas existentes: ativação com mola curta (240 ms), sem mudar estrutura ----- */
+
+html[data-ui-variant="beta"] .segmented-button,
+.atrium-app[data-ui-variant="beta"] .segmented-button {
+  transition: background-color 180ms var(--v2-ease-standard),
+    color 180ms var(--v2-ease-standard),
+    border-color 180ms var(--v2-ease-standard),
+    box-shadow 180ms var(--v2-ease-standard),
+    transform 180ms var(--v2-ease-standard);
+}
+
+html[data-ui-variant="beta"] .segmented-button.is-tab-expand,
+.atrium-app[data-ui-variant="beta"] .segmented-button.is-tab-expand {
+  animation: atrium-beta-tab-expand 240ms cubic-bezier(0.34, 1.45, 0.64, 1) both;
+}
+
+@keyframes atrium-beta-tab-expand {
+  from {
+    opacity: 0.68;
+    transform: scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+/* ----- Entrada de tela e microinterações (90–550 ms) ----- */
+
+html[data-ui-variant="beta"] .app-main.is-screen-enter,
+.atrium-app[data-ui-variant="beta"] .app-main.is-screen-enter {
+  animation: atrium-beta-screen-enter 240ms var(--v2-ease-steps) both;
+}
+
+@keyframes atrium-beta-screen-enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+html[data-ui-variant="beta"] .nav-item,
+html[data-ui-variant="beta"] .metric-card,
+html[data-ui-variant="beta"] .row-link,
+html[data-ui-variant="beta"] .record-card,
+html[data-ui-variant="beta"] .chip,
+html[data-ui-variant="beta"] .icon-button,
+.atrium-app[data-ui-variant="beta"] .nav-item,
+.atrium-app[data-ui-variant="beta"] .metric-card,
+.atrium-app[data-ui-variant="beta"] .row-link,
+.atrium-app[data-ui-variant="beta"] .record-card,
+.atrium-app[data-ui-variant="beta"] .chip,
+.atrium-app[data-ui-variant="beta"] .icon-button {
+  transition-duration: 150ms;
+  transition-timing-function: var(--v2-ease-standard);
+}
+
+html[data-ui-variant="beta"] .metric-value,
+html[data-ui-variant="beta"] .count-chip,
+html[data-ui-variant="beta"] .nav-badge,
+.atrium-app[data-ui-variant="beta"] .metric-value,
+.atrium-app[data-ui-variant="beta"] .count-chip,
+.atrium-app[data-ui-variant="beta"] .nav-badge {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Detalhe estático mínimo de DotArt na marca (sem brilho, sem pulsação). */
+html[data-ui-variant="beta"] .brand-mark,
+.atrium-app[data-ui-variant="beta"] .brand-mark {
+  position: relative;
+}
+
+html[data-ui-variant="beta"] .brand-mark::after,
+.atrium-app[data-ui-variant="beta"] .brand-mark::after {
+  content: "";
+  position: absolute;
+  right: 5px;
+  bottom: 5px;
+  width: 2px;
+  height: 2px;
+  border-radius: 50%;
+  background: var(--v2-color-primary);
+  box-shadow: 4px 0 0 var(--v2-color-primary), 0 -4px 0 var(--v2-color-primary),
+    4px -4px 0 var(--v2-color-primary);
+  opacity: 0.55;
+  pointer-events: none;
+}
+
+/* ----- ThemeReveal: revelação circular discreta (420 ms) via View Transitions ----- */
+
+html[data-ui-variant="beta"]::view-transition-old(root),
+html[data-ui-variant="beta"]::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+html[data-ui-variant="beta"].is-theme-revealing::view-transition-new(root) {
+  animation: atrium-beta-theme-reveal 420ms cubic-bezier(0.65, 0, 0.35, 1) both;
+}
+
+@keyframes atrium-beta-theme-reveal {
+  from {
+    clip-path: circle(0 at var(--beta-reveal-x, 50%) var(--beta-reveal-y, 50%));
+  }
+  to {
+    clip-path: circle(var(--beta-reveal-r, 150vmax) at var(--beta-reveal-x, 50%) var(--beta-reveal-y, 50%));
+  }
+}
+
+@media (max-width: 860px) {
+  .ui-beta-toggle {
+    width: 44px;
+    min-height: 44px;
+    padding: 0;
+    flex-basis: 44px;
+  }
+
+  .ui-beta-toggle-label {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html[data-ui-variant="beta"] .ui-odometer-digit.is-rolling::before,
+  html[data-ui-variant="beta"] .button[aria-busy="true"]::after,
+  html[data-ui-variant="beta"] .segmented-button.is-tab-expand,
+  html[data-ui-variant="beta"] .app-main.is-screen-enter,
+  html[data-ui-variant="beta"] .atrium-app details[open] > :not(summary),
+  .atrium-app[data-ui-variant="beta"] .ui-odometer-digit.is-rolling::before,
+  .atrium-app[data-ui-variant="beta"] .button[aria-busy="true"]::after,
+  .atrium-app[data-ui-variant="beta"] .segmented-button.is-tab-expand,
+  .atrium-app[data-ui-variant="beta"] .app-main.is-screen-enter,
+  .atrium-app[data-ui-variant="beta"] details[open] > :not(summary) {
+    animation: none !important;
+  }
+
+  html[data-ui-variant="beta"] .ui-odometer-digit.is-rolling::before,
+  .atrium-app[data-ui-variant="beta"] .ui-odometer-digit.is-rolling::before {
+    transform: translateY(calc(var(--d, 0) * -1em));
+  }
+
+  html[data-ui-variant="beta"].is-theme-revealing::view-transition-new(root) {
+    animation: none !important;
+  }
+}

@@ -64,6 +64,45 @@ pub fn escape_html(value: &str) -> String {
     out
 }
 
+/// Número com largura estável e rolagem de odômetro (somente UI alternativa
+/// Beta). O valor completo fica em `.sr-only`; os dígitos são decorativos e
+/// usam `--d`/`--from`/`--to` para animar sem trocar a largura da coluna.
+fn beta_odometer(key: &str, value: &str) -> String {
+    let mut digits = String::new();
+    for ch in value.chars() {
+        if let Some(digit) = ch.to_digit(10) {
+            let _ = write!(
+                digits,
+                "<span class=\"ui-odometer-digit\" style=\"--d:{digit}\"></span>"
+            );
+        } else if ch == ' ' {
+            digits.push_str("<span class=\"ui-odometer-sep\">&nbsp;</span>");
+        } else {
+            let _ = write!(
+                digits,
+                "<span class=\"ui-odometer-sep\">{}</span>",
+                escape_html(&ch.to_string())
+            );
+        }
+    }
+    let key = escape_html(key);
+    let value = escape_html(value);
+    format!(
+        "<span class=\"ui-odometer\" data-odometer=\"{key}\" data-value=\"{value}\">\
+         <span class=\"sr-only\">{value}</span>\
+         <span class=\"ui-odometer-digits\" aria-hidden=\"true\">{digits}</span></span>"
+    )
+}
+
+/// `aria-busy` em botões de ação somente na UI alternativa Beta.
+fn beta_busy_attr(app: &App, busy: bool) -> &'static str {
+    if app.ui_beta && busy {
+        " aria-busy=\"true\""
+    } else {
+        ""
+    }
+}
+
 /// "Mostrar mais" só existe quando ainda há itens ocultos; a contagem fica
 /// disponível apenas para leitores de tela.
 fn push_pagination_bar(out: &mut String, region: &str, shown: usize, total: usize) {
@@ -255,10 +294,22 @@ fn topbar(app: &App) -> String {
          aria-label=\"{theme_label}\" title=\"{theme_label}\">{icon}</button>",
         icon = icon(theme_icon),
     );
+    let beta_toggle = if app.ui_beta {
+        format!(
+            "<button type=\"button\" id=\"ui-beta-toggle\" \
+             class=\"button button-ghost button-small ui-beta-toggle\" \
+             data-action=\"toggle-ui-beta\" aria-label=\"Voltar ao padrão\" \
+             title=\"Desativar UI Beta e voltar à interface padrão\">{icon}\
+             <span class=\"ui-beta-toggle-label\">Voltar ao padrão</span></button>",
+            icon = icon("refresh"),
+        )
+    } else {
+        String::new()
+    };
     if is_auth_locked(app) {
         return format!(
             "<header class=\"topbar\"><span class=\"topbar-spacer\"></span>\
-             {session_control}{theme_toggle}</header>"
+             {beta_toggle}{session_control}{theme_toggle}</header>"
         );
     }
     let workspace_chip = if app.is_authenticated() {
@@ -284,12 +335,18 @@ fn topbar(app: &App) -> String {
     } else {
         "Abrir busca"
     };
+    let search_shortcut = if app.ui_beta {
+        " aria-keyshortcuts=\"Control+K Meta+K /\""
+    } else {
+        ""
+    };
     let search_bar = format!(
         "<form class=\"topbar-search\" data-form=\"global-search\" role=\"search\" novalidate>\
          <label for=\"global-search-input\" class=\"sr-only\">Buscar no escritório</label>\
          <input id=\"global-search-input\" name=\"q\" type=\"search\" \
          data-input=\"global-search-query\" value=\"{query}\" \
-         placeholder=\"Buscar no escritório\" autocomplete=\"off\" spellcheck=\"false\"{boot_disabled}>\
+         placeholder=\"Buscar no escritório\" autocomplete=\"off\" spellcheck=\"false\"\
+         {search_shortcut}{boot_disabled}>\
          <button type=\"submit\" id=\"global-search-submit\" class=\"button button-secondary\" \
          data-action=\"global-search-submit\"{boot_disabled}>Buscar</button></form>",
         query = escape_html(&app.global_search_query),
@@ -305,6 +362,7 @@ fn topbar(app: &App) -> String {
           data-action=\"toggle-mobile-search\" aria-label=\"{search_toggle_label}\" \
           aria-expanded=\"{search_expanded}\"{boot_disabled}>{search_icon}</button>\
         {workspace_chip}\
+        {beta_toggle}\
         {session_control}\
         {theme_toggle}\
         </header>",
@@ -775,12 +833,17 @@ fn dashboard(app: &App) -> String {
     }
     html.push_str("</section>");
     let metric = |screen: Screen, label: &str, value: &str, cls: &str| {
+        let value_html =
+            if app.ui_beta && !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+                beta_odometer(&format!("metric-{}", screen_key(screen)), value)
+            } else {
+                escape_html(value)
+            };
         format!(
             "<button type=\"button\" class=\"metric-card\" data-action=\"navigate\" \
              data-screen=\"{key}\"><span class=\"metric-label\">{label}</span>\
-             <span class=\"metric-value{cls}\">{value}</span></button>",
+             <span class=\"metric-value{cls}\">{value_html}</span></button>",
             key = screen_key(screen),
-            value = escape_html(value),
         )
     };
     html.push_str(&format!(
@@ -1404,6 +1467,7 @@ fn task_add_form(app: &App) -> String {
     } else {
         ""
     };
+    let busy_attr = beta_busy_attr(app, app.state_save_busy);
     format!(
         "<details id=\"task-add-details\" class=\"card task-add-details\"{open_attr}>\
          <summary class=\"task-add-summary\">Nova tarefa</summary>\
@@ -1426,7 +1490,7 @@ fn task_add_form(app: &App) -> String {
          </div>\
          <div class=\"button-row\">\
            <button type=\"submit\" id=\"task-add-submit\" class=\"button button-primary\" \
-           data-action=\"task-add-submit\"{disabled}>Criar tarefa</button>{busy}\
+           data-action=\"task-add-submit\"{disabled}{busy_attr}>Criar tarefa</button>{busy}\
          </div></form></details>",
         error = feedback(app.task_form_error.as_deref(), None),
         title = escape_html(&draft.title),
@@ -3419,11 +3483,12 @@ fn auth_form(app: &App) -> String {
     } else {
         ""
     };
+    let busy_attr = beta_busy_attr(app, app.auth_busy);
     format!(
         "<form class=\"auth-form\" data-form=\"auth\" data-mode=\"{mode}\" novalidate>\
          <div class=\"form-grid is-2col\">{fields}</div>{extra}\
          <div class=\"button-row\"><button type=\"submit\" class=\"button button-primary\" \
-         data-action=\"auth-submit\">{submit_label}</button>{secondary_action}\
+         data-action=\"auth-submit\"{busy_attr}>{submit_label}</button>{secondary_action}\
          {busy}</div></form>",
         mode = mode.key(),
         busy = if app.auth_busy {
@@ -4106,7 +4171,7 @@ fn credential_form(app: &App) -> String {
          </div></fieldset>\
          {submit_error}\
          <div class=\"button-row\"><button type=\"submit\" id=\"credential-submit\" class=\"button button-primary\" \
-         data-action=\"credential-submit\">Salvar credencial</button>\
+         data-action=\"credential-submit\"{busy_attr}>Salvar credencial</button>\
          <button type=\"button\" class=\"button button-ghost\" \
          data-action=\"open-credentials-tab\" data-value=\"vault\">Cancelar</button>\
          {busy}</div></form>",
@@ -4150,6 +4215,7 @@ fn credential_form(app: &App) -> String {
         } else {
             ""
         },
+        busy_attr = beta_busy_attr(app, app.credential_busy),
     )
 }
 
@@ -5104,8 +5170,13 @@ pub fn render_app(app: &App) -> String {
     } else {
         global_search_panel(app)
     };
+    let variant_attr = if app.ui_beta {
+        " data-ui-variant=\"beta\""
+    } else {
+        ""
+    };
     format!(
-        "<div class=\"atrium-app theme-{theme}\" data-theme=\"{theme}\" data-density=\"{density}\">\
+        "<div class=\"atrium-app theme-{theme}\" data-theme=\"{theme}\" data-density=\"{density}\"{variant_attr}>\
         <a class=\"skip-link\" href=\"#appMain\">Pular para o conteúdo principal</a>\
         <div class=\"app-shell\"{shell_inert}>{sidebar}{scrim}\
         <div class=\"shell-main\"{main_inert}>{topbar}{banners}{search_panel}\
