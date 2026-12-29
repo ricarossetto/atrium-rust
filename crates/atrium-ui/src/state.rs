@@ -1905,6 +1905,9 @@ impl App {
                 ) {
                     self.auth_mode = AuthMode::Login;
                 }
+                if let Some(csrf) = status.csrf_token {
+                    self.csrf_token = Some(csrf);
+                }
             } else {
                 self.scrub_session_state();
                 session_reset = true;
@@ -1913,13 +1916,17 @@ impl App {
                 self.auth_error =
                     Some("Não foi possível carregar seu perfil. Verifique a conexão.".to_string());
             }
-            if let Some(csrf) = status.csrf_token {
-                self.csrf_token = Some(csrf);
-            }
         } else {
-            self.scrub_session_state();
-            session_reset = true;
+            let had_session = self.auth_user.is_some()
+                || self.csrf_token.is_some()
+                || !matches!(self.source, DataSource::Demo)
+                || self.raw_state.is_some();
+            if had_session {
+                self.scrub_session_state();
+                session_reset = true;
+            }
             self.auth_user = None;
+            self.csrf_token = None;
             self.auth_trusted_device = false;
             self.auth_revoke_busy = false;
             if !matches!(

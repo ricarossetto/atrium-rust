@@ -751,7 +751,10 @@ fn datajud_secrecy_level(record: &Value) -> u64 {
     if !nivel.is_finite() {
         return 1;
     }
-    if nivel <= 0.0 {
+    if nivel < 0.0 {
+        return 1;
+    }
+    if nivel == 0.0 {
         return 0;
     }
     nivel.ceil().min(u64::MAX as f64) as u64
@@ -2819,6 +2822,8 @@ mod test {
         assert!(datajud_secrecy_level(&json!({"nivelSigilo": true})) > 0);
         assert!(datajud_secrecy_level(&json!({"nivelSigilo": "desconhecido"})) > 0);
         assert!(datajud_secrecy_level(&json!({"nivelSigilo": {"nivel": 1}})) > 0);
+        assert!(datajud_secrecy_level(&json!({"nivelSigilo": -1})) > 0);
+        assert!(datajud_secrecy_level(&json!({"nivelSigilo": "-0.5"})) > 0);
         assert_eq!(datajud_secrecy_level(&json!({"nivelSigilo": 0})), 0);
         assert_eq!(datajud_secrecy_level(&json!({"nivelSigilo": "0"})), 0);
         assert_eq!(datajud_secrecy_level(&json!({"nivelSigilo": false})), 0);

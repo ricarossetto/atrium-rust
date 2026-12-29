@@ -2434,34 +2434,43 @@ fn external_id_domicilio(raw: &Value) -> String {
 
 fn nivel_sigilo(raw: &Value) -> Option<i64> {
     let valor = raw.get("nivelSigilo")?;
-    match valor {
-        Value::Number(n) => n.as_i64().or_else(|| {
-            n.as_f64()
-                .filter(|v| v.is_finite())
-                .map(|v| v.trunc() as i64)
-        }),
-        Value::String(s) => s
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|v| v.is_finite())
-            .map(|v| v.trunc() as i64),
-        Value::Bool(b) => Some(i64::from(*b)),
-        Value::Null => Some(0),
-        _ => None,
+    let nivel = match valor {
+        Value::Null => return Some(0),
+        Value::Bool(b) => return Some(i64::from(*b)),
+        Value::Number(n) => n.as_f64().unwrap_or(f64::NAN),
+        Value::String(s) => match s.trim().parse::<f64>() {
+            Ok(n) => n,
+            Err(_) => return Some(1),
+        },
+        _ => return Some(1),
+    };
+    if !nivel.is_finite() {
+        return Some(1);
     }
+    if nivel < 0.0 {
+        return Some(1);
+    }
+    if nivel == 0.0 {
+        return Some(0);
+    }
+    Some(nivel.ceil().min(i64::MAX as f64) as i64)
 }
 
 fn booleano_raw(raw: &Value, chave: &str) -> bool {
     match raw.get(chave) {
         Some(Value::Bool(valor)) => *valor,
-        Some(Value::Number(numero)) => numero.as_i64() == Some(1),
-        Some(Value::String(texto)) => match texto.trim().to_ascii_lowercase().as_str() {
-            "true" | "1" => true,
-            "false" | "0" => false,
-            _ => false,
+        Some(Value::Number(numero)) => match numero.as_f64() {
+            Some(v) if v == 1.0 => true,
+            Some(v) if v == 0.0 => false,
+            _ => chave == "segredoJustica",
         },
-        _ => false,
+        Some(Value::String(texto)) => match texto.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "1.0" => true,
+            "false" | "0" | "0.0" => false,
+            _ => chave == "segredoJustica",
+        },
+        Some(Value::Null) | None => false,
+        _ => chave == "segredoJustica",
     }
 }
 
@@ -3413,6 +3422,85 @@ mod test {
         assert!(booleano_raw(&json!({"x": 1}), "x"));
         assert!(!booleano_raw(&json!({"x": "false"}), "x"));
         assert!(!booleano_raw(&json!({"x": 0}), "x"));
+    }
+
+    #[test]
+    fn mapeamento_sigilo_numerico_fracionario_e_negativo_falha_fechado() {
+        for valor in [
+            json!(1.0),
+            json!("1.0"),
+            json!("1"),
+            json!(true),
+            json!("true"),
+        ] {
+            let item = json!({"numeroComunicacao": "x", "segredoJustica": valor});
+            let mapeado = map_domicilio_portal_item(&item);
+            let normalizado = normalize_domicilio_comunicacao(&mapeado, COLETADO).unwrap();
+            assert!(
+                normalizado.domicilio_meta.segredo_justica,
+                "segredoJustica deveria ser true para {valor}"
+            );
+        }
+        for valor in [
+            json!(0),
+            json!(0.0),
+            json!("0"),
+            json!("0.0"),
+            json!(false),
+            json!("false"),
+        ] {
+            let item = json!({"numeroComunicacao": "x", "segredoJustica": valor});
+            let mapeado = map_domicilio_portal_item(&item);
+            let normalizado = normalize_domicilio_comunicacao(&mapeado, COLETADO).unwrap();
+            assert!(
+                !normalizado.domicilio_meta.segredo_justica,
+                "segredoJustica deveria ser false para {valor}"
+            );
+        }
+        assert!(booleano_raw(
+            &json!({"segredoJustica": "desconhecido"}),
+            "segredoJustica"
+        ));
+
+        for valor in [
+            json!(0.5),
+            json!("0.5"),
+            json!(-1),
+            json!("-1"),
+            json!("invalido"),
+            json!(true),
+        ] {
+            let item = json!({"numeroComunicacao": "x", "nivelSigilo": valor});
+            let mapeado = map_domicilio_portal_item(&item);
+            let normalizado = normalize_domicilio_comunicacao(&mapeado, COLETADO).unwrap();
+            assert!(
+                normalizado
+                    .domicilio_meta
+                    .nivel_sigilo
+                    .is_some_and(|n| n > 0),
+                "nivelSigilo deveria ser restrito para {valor}"
+            );
+        }
+        for valor in [json!(0), json!("0"), json!(false), json!(null)] {
+            let item = json!({"numeroComunicacao": "x", "nivelSigilo": valor});
+            let mapeado = map_domicilio_portal_item(&item);
+            let normalizado = normalize_domicilio_comunicacao(&mapeado, COLETADO).unwrap();
+            assert!(
+                normalizado
+                    .domicilio_meta
+                    .nivel_sigilo
+                    .is_none_or(|n| n <= 0),
+                "nivelSigilo deveria ser público para {valor}"
+            );
+        }
+        let sem_nivel = normalize_domicilio_comunicacao(
+            &map_domicilio_portal_item(&json!({"numeroComunicacao": "x"})),
+            COLETADO,
+        )
+        .unwrap();
+        assert!(sem_nivel.domicilio_meta.nivel_sigilo.is_none_or(|n| n <= 0));
+        assert_eq!(nivel_sigilo(&json!({"nivelSigilo": 0.5})), Some(1));
+        assert_eq!(nivel_sigilo(&json!({"nivelSigilo": 2})), Some(2));
     }
 
     #[test]

@@ -4972,11 +4972,15 @@ async fn probe_api() {
         }
     };
     if !(200..300).contains(&outcome.status) {
-        apply_http_failure(
-            outcome.status,
-            &outcome.body,
-            outcome.retry_after.as_deref(),
-        );
+        if is_session_expired_401(outcome.status, &outcome.body, false) {
+            handle_session_401(SESSION_ENDED);
+        } else {
+            apply_http_failure(
+                outcome.status,
+                &outcome.body,
+                outcome.retry_after.as_deref(),
+            );
+        }
         with_app(|app| app.auth_status_failed("Não foi possível verificar sua sessão."));
         return;
     }
@@ -4993,7 +4997,9 @@ async fn probe_api() {
         clear_all_pending_secrets();
     }
     if !authenticated {
-        emit_cross_tab_logout();
+        if session_reset {
+            emit_cross_tab_logout();
+        }
         with_app(|app| app.api_unauthenticated(""));
         return;
     }

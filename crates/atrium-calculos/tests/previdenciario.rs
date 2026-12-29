@@ -1654,5 +1654,29 @@ fn projecao_limita_coeficiente_progressivo_a_100_por_cento() {
         .filter_map(|r| r.coeficiente.as_deref())
         .collect();
     assert!(!coeficientes.is_empty());
-    assert!(coeficientes.iter().all(|c| *c <= "100.00"));
+    let numericos: Vec<f64> = coeficientes
+        .iter()
+        .map(|c| c.parse::<f64>().unwrap())
+        .collect();
+    assert!(numericos.iter().all(|c| *c <= 100.0));
+    assert!(numericos.iter().any(|c| *c == 100.0));
+
+    let proj_menor = projetar_aposentadoria(&input(serde_json::json!({
+        "sexo": "masculino",
+        "dataNascimento": "1966-05-10",
+        "dataReferencia": "2026-10-09",
+        "competencias": serde_json::to_value(comps("1996-06", 360, "3000.00")).unwrap(),
+        "corrigirSalarios": false,
+        "descarte": false
+    })))
+    .unwrap();
+    let coeficientes_menor: Vec<f64> = proj_menor
+        .regras_elegiveis
+        .iter()
+        .filter_map(|r| r.coeficiente.as_deref())
+        .map(|c| c.parse::<f64>().unwrap())
+        .collect();
+    assert!(!coeficientes_menor.is_empty());
+    assert!(coeficientes_menor.iter().all(|c| *c <= 100.0));
+    assert!(coeficientes_menor.iter().any(|c| *c < 100.0));
 }

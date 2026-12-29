@@ -1,7 +1,7 @@
 //! Regressões dos itens 7 e 8 da auditoria Ponytail (sessão/arquivos na UI).
 
 use atrium_ui::api::{parse_state, ApiError, AuthStatus, AuthUser};
-use atrium_ui::state::{App, DataSource, LoadState, Screen};
+use atrium_ui::state::{App, AuthMode, DataSource, LoadState, Screen};
 
 fn user(id: &str, username: &str) -> AuthUser {
     AuthUser {
@@ -126,6 +126,45 @@ fn erro_unauthorized_da_api_tambem_expira_sessao() {
     assert!(app.data.processes.is_empty());
 }
 
+#[test]
+fn apply_auth_status_authenticated_sem_usuario_nao_deixa_csrf_residual() {
+    let mut app = sessao_com_dados();
+    app.apply_auth_status(AuthStatus {
+        authenticated: true,
+        configured: Some(true),
+        user: None,
+        csrf_token: Some("csrf-residual".to_string()),
+        mfa_required: Some(false),
+        trusted_device: None,
+    });
+    assert!(app.auth_user.is_none());
+    assert!(app.csrf_token.is_none());
+    assert!(app.data.processes.is_empty());
+    assert!(app.process_query.is_empty());
+}
+
+#[test]
+fn apply_auth_status_sondagem_inicial_sem_sessao_nao_avanca_epoca_nem_limpa_formulario() {
+    let mut app = App::default();
+    app.auth_form.username = "ana".to_string();
+    app.auth_form.password = "senha-sintetica".to_string();
+    let epoch = app.auth_epoch;
+    let reset = app.apply_auth_status(AuthStatus {
+        authenticated: false,
+        configured: Some(true),
+        user: None,
+        csrf_token: None,
+        mfa_required: Some(false),
+        trusted_device: None,
+    });
+    assert!(!reset);
+    assert_eq!(app.auth_epoch, epoch);
+    assert_eq!(app.auth_form.username, "ana");
+    assert_eq!(app.auth_form.password, "senha-sintetica");
+    assert_eq!(app.auth_mode, AuthMode::Login);
+    assert!(!app.is_authenticated());
+}
+
 fn function_body<'a>(src: &'a str, signature: &str) -> &'a str {
     let start = src
         .find(signature)
@@ -195,9 +234,15 @@ fn leitores_async_de_arquivo_exigem_mesma_epoca_e_permissao() {
 fn login_limpa_segredos_pendentes_e_probe_limpa_troca_sem_sessao() {
     let src = include_str!("../src/wasm.rs");
     let login = function_body(src, "fn apply_session_success(");
+    let clear_login = login
+        .find("clear_all_pending_secrets();")
+        .expect("login deve limpar segredos pendentes da sessão anterior");
+    let signed_in = login
+        .find("auth_signed_in(")
+        .expect("auth_signed_in no login");
     assert!(
-        login.contains("clear_all_pending_secrets();"),
-        "login deve limpar segredos pendentes da sessão anterior"
+        clear_login < signed_in,
+        "segredos pendentes devem ser limpos antes de aplicar a nova sessão"
     );
     let probe = function_body(src, "async fn probe_api()");
     let apply_pos = probe
@@ -214,4 +259,19 @@ fn login_limpa_segredos_pendentes_e_probe_limpa_troca_sem_sessao() {
         .find("emit_cross_tab_logout();")
         .expect("logout entre abas");
     assert!(unauthenticated < logout);
+    let non2xx = probe
+        .find("if !(200..300).contains(&outcome.status)")
+        .expect("ramo não-2xx do probe");
+    let non2xx_end = probe[non2xx..]
+        .find("let auth = match parse_auth_status")
+        .map(|offset| non2xx + offset)
+        .expect("fim do ramo não-2xx");
+    let branch = &probe[non2xx..non2xx_end];
+    assert!(
+        branch.contains("handle_session_401"),
+        "401/não-2xx de auth/status deve usar o fluxo de sessão expirada"
+    );
+    let handle = function_body(src, "fn handle_session_401(");
+    assert!(handle.contains("clear_all_pending_secrets();"));
+    assert!(handle.contains("emit_cross_tab_logout();"));
 }
