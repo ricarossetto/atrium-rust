@@ -339,6 +339,35 @@ fn regressao_multibyte_marcador_r_sem_panico() {
 }
 
 #[test]
+fn cnis_planilha_mescla_competencias_quando_cnpj_aparece_apos_nome() {
+    let csv = [
+        "Competência;Remuneração;CNPJ;Empregador",
+        "01/2024;1.000,00;11.111.111/0001-11;Empresa Alfa",
+        "02/2024;2.000,00;;Beta",
+        "03/2024;3.000,00;11.111.111/0001-11;Beta",
+    ]
+    .join("\n");
+    let extrato = parse_cnis_planilha(
+        &CnisPlanilhaInput {
+            content: Some(csv),
+            base64: None,
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(extrato.vinculos.len(), 1, "{:?}", extrato.vinculos);
+    let vinculo = &extrato.vinculos[0];
+    assert_eq!(vinculo.cnpj.as_deref(), Some("11111111000111"));
+    let competencias: Vec<&str> = vinculo
+        .competencias
+        .iter()
+        .map(|item| item.competencia.as_str())
+        .collect();
+    assert_eq!(competencias, vec!["2024-01", "2024-02", "2024-03"]);
+    assert_eq!(extrato.resumo.competencias, 3);
+}
+
+#[test]
 fn cnis_pdf_metricas_unicode_utf16() {
     let emoji = "😀".repeat(300);
     let qualidade = avaliar_qualidade_texto(Some(&emoji));

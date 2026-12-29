@@ -3789,6 +3789,16 @@ fn processar_stream_recursos<'a>(
                     .get(&nome)
                     .map_err(|_| CnisPdfError::new("PDF com /Do para XObject inexistente."))?;
                 let (id_stream, stream) = resolver_stream_recursos(doc, objeto)?;
+                cobrar_stream_xobject(tamanhos, estado, id_stream, stream)?;
+                let subtipo = stream
+                    .dict
+                    .get(b"Subtype")
+                    .ok()
+                    .and_then(|valor| objeto_resolvido(doc, valor))
+                    .and_then(|valor| valor.as_name().ok());
+                if subtipo != Some(b"Form".as_slice()) {
+                    continue;
+                }
                 if let Some(id) = id_stream {
                     if xobject_stack.contains(&id) {
                         return Err(CnisPdfError::new("PDF com ciclo de XObject."));
@@ -3797,7 +3807,6 @@ fn processar_stream_recursos<'a>(
                 if profundidade >= MAX_PROFUNDIDADE_RECURSOS_PDF {
                     return Err(CnisPdfError::new("PDF excede a profundidade de XObject."));
                 }
-                cobrar_stream_xobject(tamanhos, estado, id_stream, stream)?;
                 let conteudo_xf = conteudo_efetivo_stream(doc, id_stream, stream, conteudos);
                 let prox_recursos = recursos_do_form(doc, stream, Some(recursos));
                 if let Some(id) = id_stream {

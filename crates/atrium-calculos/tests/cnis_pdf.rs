@@ -2162,6 +2162,74 @@ fn pdf_objstm_id_duplicado_entre_containers_e_rejeitado() {
     );
 }
 
+fn montar_pdf_com_imagem(imagem_comprimida: &[u8]) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut mapa = HashMap::new();
+    mapa.insert(
+        1,
+        anexar_objeto(&mut pdf, 1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+    );
+    mapa.insert(
+        2,
+        anexar_objeto(&mut pdf, 2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+    );
+    mapa.insert(
+        3,
+        anexar_objeto(
+            &mut pdf,
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /Im1 6 0 R >> /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+        ),
+    );
+    mapa.insert(
+        4,
+        anexar_objeto(
+            &mut pdf,
+            4,
+            &corpo_stream_pdf(
+                "",
+                b"q 100 0 0 100 0 0 cm /Im1 Do Q\nBT /F1 12 Tf 72 720 Td (Extrato CNIS 01/2024 1.234,56) Tj ET",
+            ),
+        ),
+    );
+    mapa.insert(
+        5,
+        anexar_objeto(
+            &mut pdf,
+            5,
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        ),
+    );
+    mapa.insert(
+        6,
+        anexar_objeto(
+            &mut pdf,
+            6,
+            &corpo_stream_pdf(
+                "/Type /XObject /Subtype /Image /Width 1000 /Height 401 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+                imagem_comprimida,
+            ),
+        ),
+    );
+    let entradas: Vec<(u32, usize, u32)> =
+        mapa.iter().map(|(&id, &offset)| (id, offset, 0)).collect();
+    montar_xref_classica(&mut pdf, 7, &entradas, None, None, Some(1));
+    pdf
+}
+
+#[test]
+fn pdf_valido_com_imagem_xobject_e_aceito() {
+    // Pixels 1000x401 em tons de cinza (401.000 bytes), comprimidos em Flate.
+    // O conteúdo binário da imagem tem mais tokens que um stream de conteúdo
+    // e não pode ser decodificado como operadores PDF.
+    let imagem = zlib_compress(&b"A ".repeat(200_500));
+    let pdf = montar_pdf_com_imagem(&imagem);
+    let extraido = extrair_texto_pdf_base64(&STANDARD.encode(&pdf))
+        .expect("PDF legítimo com imagem deve ser aceito");
+    assert!(extraido.texto.contains("01/2024"));
+    assert!(extraido.texto.contains("1.234,56"));
+}
+
 #[test]
 fn pdf_xobject_recursivo_e_repetido_sao_rejeitados() {
     use std::time::{Duration, Instant};

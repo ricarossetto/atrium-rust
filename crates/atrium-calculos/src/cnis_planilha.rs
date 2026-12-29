@@ -371,7 +371,11 @@ pub fn parse_cnis_planilha(
                             competencias: Vec::new(),
                         });
                         movido.cnpj = Some(cnpj_bruto.clone());
-                        vinculos.insert(chave.clone(), movido);
+                        if let Some(destino) = vinculos.get_mut(&chave) {
+                            destino.competencias.extend(movido.competencias);
+                        } else {
+                            vinculos.insert(chave.clone(), movido);
+                        }
                     }
                 }
             }
