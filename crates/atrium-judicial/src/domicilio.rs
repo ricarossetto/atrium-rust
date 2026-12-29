@@ -2460,8 +2460,8 @@ fn booleano_raw(raw: &Value, chave: &str) -> bool {
     match raw.get(chave) {
         Some(Value::Bool(valor)) => *valor,
         Some(Value::Number(numero)) => match numero.as_f64() {
-            Some(v) if v == 1.0 => true,
-            Some(v) if v == 0.0 => false,
+            Some(1.0) => true,
+            Some(0.0) => false,
             _ => chave == "segredoJustica",
         },
         Some(Value::String(texto)) => match texto.trim().to_ascii_lowercase().as_str() {
