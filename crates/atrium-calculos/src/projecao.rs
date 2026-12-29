@@ -4,7 +4,7 @@
 
 use crate::calendar::{days_in_month_ym, parts_from_iso};
 use crate::decimal::{
-    add, div, max, mul, parse_dec, round_to, sub, to_fixed_string, Decimal, RoundingMode,
+    add, div, max, min, mul, parse_dec, round_to, sub, to_fixed_string, Decimal, RoundingMode,
 };
 use crate::plural::plural;
 use crate::previdenciario::{coeficiente_progressivo, CompetenciaInput};
@@ -401,8 +401,11 @@ fn rmi_da_regra(regra_id: &str, contexto: &ContextoRmi<'_>) -> Result<RmiAvaliad
         });
     }
     if ["pontos", "idade-progressiva", "idade-permanente"].contains(&regra_id) {
-        let coeficiente = coeficiente_progressivo(contexto.sexo, contexto.tempo_total_meses)
-            .map_err(|e| ProjecaoError::new(e.to_string()))?;
+        let coeficiente = min(
+            &coeficiente_progressivo(contexto.sexo, contexto.tempo_total_meses)
+                .map_err(|e| ProjecaoError::new(e.to_string()))?,
+            &Decimal::from_i64(100),
+        );
         let bruto = mul(
             contexto.salario_beneficio,
             &div(&coeficiente, &Decimal::from_i64(100))?,

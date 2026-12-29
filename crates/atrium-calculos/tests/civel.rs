@@ -528,6 +528,48 @@ fn civel_suite_matches_senda_vectors() {
     .unwrap();
     assert_eq!(tvm_pmt.tvm.unwrap().pmt, "8884.88");
 
+    let tvm_fv_com_pmt = solve_tvm(&TvmInput {
+        solve_for: Some("fv".into()),
+        capitalizacao: Some("composto".into()),
+        timing: Some("vencido".into()),
+        pv: Some("100000".into()),
+        pmt: Some("8884.88".into()),
+        rate_pct: Some("1".into()),
+        nper: Some("12".into()),
+        fv: None,
+    })
+    .unwrap();
+    let fv_quase_zero: f64 = tvm_fv_com_pmt.fv.parse().unwrap();
+    assert!(
+        fv_quase_zero.abs() < 0.02,
+        "FV com PMT deve descontar as parcelas, não somar: {}",
+        tvm_fv_com_pmt.fv
+    );
+    let tvm_fv_com_pmt_positivo = solve_tvm(&TvmInput {
+        solve_for: Some("fv".into()),
+        capitalizacao: Some("composto".into()),
+        timing: Some("vencido".into()),
+        pv: Some("100000".into()),
+        pmt: Some("5000".into()),
+        rate_pct: Some("1".into()),
+        nper: Some("12".into()),
+        fv: None,
+    })
+    .unwrap();
+    assert_eq!(tvm_fv_com_pmt_positivo.fv, "49269.99");
+    let tvm_fv_sem_juro = solve_tvm(&TvmInput {
+        solve_for: Some("fv".into()),
+        capitalizacao: Some("composto".into()),
+        timing: Some("vencido".into()),
+        pv: Some("10000".into()),
+        pmt: Some("500".into()),
+        rate_pct: Some("0".into()),
+        nper: Some("12".into()),
+        fv: None,
+    })
+    .unwrap();
+    assert_eq!(tvm_fv_sem_juro.fv, "4000.00");
+
     // 5. Reajuste com piso anti-deflação.
     let reaj = build_reajuste_calculation(
         &serde_json::from_value(serde_json::json!({

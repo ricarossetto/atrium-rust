@@ -205,6 +205,15 @@ fn from_centavos_para_decimal(value: &Value) -> Result<Decimal, Lc142Error> {
         .map_err(|e| Lc142Error::new(e.to_string()))
 }
 
+fn from_reais_para_decimal(value: &Value) -> Result<Decimal, Lc142Error> {
+    let text = match value {
+        Value::Number(number) => number.to_string(),
+        Value::String(s) => s.clone(),
+        _ => return Err(Lc142Error::new("Valor de contribuição inválido.")),
+    };
+    parse_dec(&text).map_err(|_| Lc142Error::new("Valor de contribuição inválido."))
+}
+
 fn parse_dib_value(value: Option<&Value>) -> Result<(DateParts, String), Lc142Error> {
     let Some(Value::String(text)) = value else {
         return Err(Lc142Error::new("Data ISO inválida."));
@@ -633,7 +642,7 @@ pub fn calculate_lc142(
                     "Salário duplicado exige consolidação documental.",
                 ));
             }
-            let valor = from_centavos_para_decimal(salary.get("amount").unwrap_or(&Value::Null))?;
+            let valor = from_reais_para_decimal(salary.get("amount").unwrap_or(&Value::Null))?;
             salarios.insert(
                 competence.to_string(),
                 SalarioOrigem {

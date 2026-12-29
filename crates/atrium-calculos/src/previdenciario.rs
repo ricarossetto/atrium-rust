@@ -517,9 +517,12 @@ pub fn build_previdenciario_calculation(
     let meses_restantes = (quantidade as i64) % 12;
     let base = anos_base(&validated.sexo);
     let excedente = (anos - base).max(0);
-    let coeficiente = add(
-        &Decimal::from_i64(60),
-        &mul(&Decimal::from_i64(2), &Decimal::from_i64(excedente)),
+    let coeficiente = min(
+        &Decimal::from_i64(100),
+        &add(
+            &Decimal::from_i64(60),
+            &mul(&Decimal::from_i64(2), &Decimal::from_i64(excedente)),
+        ),
     );
     let rmi_bruta = mul(
         &salario_beneficio,
@@ -725,9 +728,12 @@ pub fn coeficiente_progressivo(sexo: &str, meses: i64) -> Result<Decimal, Previd
     }
     let anos = meses / 12;
     let excedente = (anos - anos_base(sexo)).max(0);
-    Ok(add(
-        &Decimal::from_i64(60),
-        &mul(&Decimal::from_i64(2), &Decimal::from_i64(excedente)),
+    Ok(min(
+        &Decimal::from_i64(100),
+        &add(
+            &Decimal::from_i64(60),
+            &mul(&Decimal::from_i64(2), &Decimal::from_i64(excedente)),
+        ),
     ))
 }
 

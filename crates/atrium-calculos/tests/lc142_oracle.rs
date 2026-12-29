@@ -279,3 +279,76 @@ fn lc142_parity_34_cases() {
         semantic_outcome(&cases[0]["expected"]["value"])
     );
 }
+
+#[test]
+fn lc142_manual_salaries_em_reais_nao_em_centavos() {
+    let oracle: Value =
+        serde_json::from_str(include_str!("fixtures/lc142-rust-oracle.json")).expect("oráculo");
+    let mut calculation = oracle["cases"][0]["calculation"].clone();
+    let entries = calculation["cnis"]["salary_entries"]
+        .as_array()
+        .expect("salary_entries")
+        .clone();
+    let mut records = Vec::new();
+    let mut before = Vec::new();
+    let mut manual = Vec::new();
+    for entry in entries {
+        let idx = entry["source"]["index"].clone();
+        let comp = entry["competence"].clone();
+        let centavos = entry["amount_centavos"].as_i64().expect("centavos");
+        let amount = format!("{}.{:02}", centavos / 100, centavos % 100);
+        let key = format!("source:{}", idx.as_i64().expect("index"));
+        before.push(json!({
+            "key": key,
+            "competence": comp,
+            "amount": amount,
+            "currency": "unconfirmed",
+            "confirmed": false,
+            "excluded": false,
+            "evidence": "",
+            "indicators": "",
+            "source_indices": [idx],
+            "link_sequence": null
+        }));
+        let record = json!({
+            "key": key,
+            "competence": comp,
+            "amount": amount,
+            "currency": "BRL",
+            "confirmed": true,
+            "excluded": false,
+            "evidence": "revisão sintética",
+            "indicators": "",
+            "source_indices": [idx],
+            "link_sequence": null
+        });
+        records.push(record);
+        manual.push(json!({
+            "competence": comp,
+            "amount": amount,
+            "indicators": "",
+            "confirmed": true
+        }));
+    }
+    let review = json!({
+        "version": 1,
+        "source_sha256": null,
+        "applied": true,
+        "records": records,
+        "history": [{
+            "sequence": 1,
+            "action": "confirm",
+            "reason": "revisão sintética de teste",
+            "at": "2026-12-29T12:00:00Z",
+            "before": before,
+            "after": records
+        }]
+    });
+    calculation["manual_salaries"] = json!(manual);
+    calculation["contribution_review"] = review;
+    let out = calculate_case(&calculation).expect("envelope");
+    assert_eq!(out["status"], json!("experimental"));
+    let resumo = &out["data"]["native_result"]["resumo"];
+    assert_eq!(resumo["salario_beneficio"], json!("2550.00"));
+    assert_eq!(resumo["rmi"], json!("2550.00"));
+}

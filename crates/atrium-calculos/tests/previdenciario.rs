@@ -683,7 +683,26 @@ fn previdenciario_matches_senda_vectors() {
         "70.00"
     );
     assert!(coeficiente_progressivo("outro", 240).is_err());
+    assert_eq!(
+        to_fixed_string(
+            &coeficiente_progressivo("feminino", 480).unwrap(),
+            2,
+            RoundingMode::HalfUp
+        )
+        .unwrap(),
+        "100.00"
+    );
     assert!(media_salarios(&[]).is_err());
+
+    let mulher_40_anos = build_previdenciario_calculation(&PrevidenciarioInput {
+        sexo: Some("feminino".into()),
+        competencias: comps("1994-07", 480, "5000.00"),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(mulher_40_anos.resumo.salario_beneficio, "5000.00");
+    assert_eq!(mulher_40_anos.resumo.coeficiente, "100.00");
+    assert_eq!(mulher_40_anos.resumo.rmi, "5000.00");
 
     let desc = describe_previdenciario_input(&PrevidenciarioInput {
         sexo: Some("feminino".into()),
@@ -1615,4 +1634,25 @@ fn projecao_match_senda_vectors() {
     ));
     assert_eq!(LIMITE_SIMULACAO_MESES, 480);
     assert_eq!(REGRAS_PROJETAVEIS.len(), 5);
+}
+
+#[test]
+fn projecao_limita_coeficiente_progressivo_a_100_por_cento() {
+    let input = |v: serde_json::Value| -> ProjecaoInput { serde_json::from_value(v).unwrap() };
+    let proj = projetar_aposentadoria(&input(serde_json::json!({
+        "sexo": "feminino",
+        "dataNascimento": "1970-01-01",
+        "dataReferencia": "2026-01-01",
+        "competencias": [{"competencia": "1994-07", "salario": "5000.00"}],
+        "mesesContribuicaoAnteriores": 479
+    })))
+    .unwrap();
+    assert_eq!(proj.rmi.as_deref(), Some("5000.00"));
+    let coeficientes: Vec<&str> = proj
+        .regras_elegiveis
+        .iter()
+        .filter_map(|r| r.coeficiente.as_deref())
+        .collect();
+    assert!(!coeficientes.is_empty());
+    assert!(coeficientes.iter().all(|c| *c <= "100.00"));
 }

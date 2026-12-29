@@ -369,11 +369,11 @@ pub fn solve_tvm(input: &TvmInput) -> Result<TvmResult, JurosTvmCivelError> {
             if pmt.is_zero() {
                 fv = mul(&pv, &pow);
             } else if r.is_zero() {
-                fv = add(&pv, &mul(&pmt, &nper));
+                fv = sub(&pv, &mul(&pmt, &nper));
             } else {
                 let numerator = mul(&mul(&pmt, &due_factor(&r)), &sub(&pow, &one()));
                 let pmt_acc = div(&numerator, &r)?;
-                fv = add(&mul(&pv, &pow), &pmt_acc);
+                fv = sub(&mul(&pv, &pow), &pmt_acc);
             }
         }
         "pv" => {
