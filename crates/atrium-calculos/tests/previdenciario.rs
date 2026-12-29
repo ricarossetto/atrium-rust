@@ -1659,7 +1659,7 @@ fn projecao_limita_coeficiente_progressivo_a_100_por_cento() {
         .map(|c| c.parse::<f64>().unwrap())
         .collect();
     assert!(numericos.iter().all(|c| *c <= 100.0));
-    assert!(numericos.iter().any(|c| *c == 100.0));
+    assert!(numericos.contains(&100.0));
 
     let proj_menor = projetar_aposentadoria(&input(serde_json::json!({
         "sexo": "masculino",

@@ -211,19 +211,19 @@ fn assert_reader_guarded(src: &str, signature: &str, pending: &str, permission: 
 fn leitores_async_de_arquivo_exigem_mesma_epoca_e_permissao() {
     let src = include_str!("../src/wasm.rs");
     assert_reader_guarded(
-        &src,
+        src,
         "fn handle_pfx_file(",
         "PENDING_PFX.with",
         "admin_gate()",
     );
     assert_reader_guarded(
-        &src,
+        src,
         "fn handle_cnis_file(",
         "PENDING_CNIS_FILE.with",
         "is_authenticated()",
     );
     assert_reader_guarded(
-        &src,
+        src,
         "fn handle_document_file(",
         "PENDING_DOCUMENT.with",
         "is_authenticated()",
