@@ -2215,20 +2215,16 @@ pub fn interpret_eproc_key_search_response(
             .map(|re| re.is_match(html))
             .unwrap_or(false);
 
-    if RESTRICTION_RE
+    let restrito = RESTRICTION_RE
         .as_ref()
         .map(|re| re.is_match(html))
         .unwrap_or(false)
-    {
-        let has_open_document = documents
-            .iter()
-            .any(|doc| doc.availability == EprocDocumentAvailability::Available);
-        if !has_open_document && movements.is_empty() {
-            return Err(EprocSearchFailure::new(
-                EprocSearchFailureReason::DocumentRestricted,
-                "Processo ou documentos restritos na consulta pública.",
-            ));
-        }
+        || metadata.secrecy_level > 0;
+    if restrito {
+        return Err(EprocSearchFailure::new(
+            EprocSearchFailureReason::DocumentRestricted,
+            "Processo ou documentos restritos na consulta pública.",
+        ));
     }
 
     if !structure_recognized {
@@ -5763,6 +5759,20 @@ mod test {
                 .reason,
             EprocSearchFailureReason::PortalUnavailable
         );
+    }
+
+    #[test]
+    fn pagina_restrita_bloqueia_mesmo_com_tabela_e_nivel_sigilo() {
+        let com_tabela = RESP_OK.replace(
+            "<body>",
+            "<body><p>Processo em segredo de justiça. Acesso restrito às partes.</p>",
+        );
+        let falha = interpret_eproc_key_search_response(&com_tabela, CNJ, 200).unwrap_err();
+        assert_eq!(falha.reason, EprocSearchFailureReason::DocumentRestricted);
+
+        let com_nivel = RESP_OK.replace("<body>", r#"<body><input id="txtNivelSigilo" value="2">"#);
+        let falha = interpret_eproc_key_search_response(&com_nivel, CNJ, 200).unwrap_err();
+        assert_eq!(falha.reason, EprocSearchFailureReason::DocumentRestricted);
     }
 
     #[test]

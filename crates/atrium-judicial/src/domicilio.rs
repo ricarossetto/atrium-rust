@@ -2453,7 +2453,16 @@ fn nivel_sigilo(raw: &Value) -> Option<i64> {
 }
 
 fn booleano_raw(raw: &Value, chave: &str) -> bool {
-    raw.get(chave).and_then(Value::as_bool) == Some(true)
+    match raw.get(chave) {
+        Some(Value::Bool(valor)) => *valor,
+        Some(Value::Number(numero)) => numero.as_i64() == Some(1),
+        Some(Value::String(texto)) => match texto.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => true,
+            "false" | "0" => false,
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// Normaliza uma comunicação do Domicílio para o registro oficial.
@@ -2732,6 +2741,27 @@ pub fn map_domicilio_portal_item(item: &Value) -> Value {
             .cloned()
             .unwrap_or_else(|| json!([])),
     );
+    for chave in [
+        "segredoJustica",
+        "nivelSigilo",
+        "urgente",
+        "tutelaUrgencia",
+        "ciente",
+        "dataCiente",
+        "status",
+        "varaJudicial",
+        "orgaoLegal",
+        "orgaoJulgador",
+        "classe",
+        "assunto",
+        "magistrado",
+        "linksDocumentos",
+        "linksDocumentosAdicionais",
+    ] {
+        if let Some(valor) = item.get(chave) {
+            mapa.insert(chave.to_string(), valor.clone());
+        }
+    }
     Value::Object(mapa)
 }
 
@@ -3316,6 +3346,73 @@ mod test {
         assert!(!debug.contains("TOKEN-SECRETO-DEBUG"));
         assert!(!debug.contains("TENANT-SECRETO-DEBUG"));
         assert!(debug.contains("***"));
+    }
+
+    #[test]
+    fn mapeamento_preserva_sigilo_urgencia_ciencia_e_campos_da_central() {
+        let item = json!({
+            "numeroComunicacao": "777",
+            "numero_processo": CNJ_DIGITS,
+            "datadisponibilizacao": "2026-09-16",
+            "tipoDocumento": "Intimação",
+            "varaJudicial": "2ª Vara Cível",
+            "classe": "Procedimento Comum",
+            "assunto": "Obrigação de fazer",
+            "magistrado": "Juiz Teste",
+            "segredoJustica": "true",
+            "nivelSigilo": "2",
+            "urgente": 1,
+            "tutelaUrgencia": "false",
+            "ciente": 0,
+            "dataCiente": "2026-09-18",
+            "status": "CIENTE",
+            "link": "https://docs.exemplo.test/x.pdf",
+            "linksDocumentos": ["https://docs.exemplo.test/y.pdf"]
+        });
+        let mapeado = map_domicilio_portal_item(&item);
+        assert_eq!(mapeado["segredoJustica"], json!("true"));
+        assert_eq!(mapeado["nivelSigilo"], json!("2"));
+        assert_eq!(mapeado["urgente"], json!(1));
+        assert_eq!(mapeado["tutelaUrgencia"], json!("false"));
+        assert_eq!(mapeado["ciente"], json!(0));
+        assert_eq!(mapeado["dataCiente"], json!("2026-09-18"));
+        assert_eq!(mapeado["status"], json!("CIENTE"));
+        assert_eq!(mapeado["varaJudicial"], json!("2ª Vara Cível"));
+        assert_eq!(mapeado["classe"], json!("Procedimento Comum"));
+        assert_eq!(mapeado["assunto"], json!("Obrigação de fazer"));
+        assert_eq!(mapeado["magistrado"], json!("Juiz Teste"));
+        assert_eq!(
+            mapeado["linksDocumentos"],
+            json!(["https://docs.exemplo.test/y.pdf"])
+        );
+
+        let normalizado = normalize_domicilio_comunicacao(&mapeado, COLETADO).unwrap();
+        assert!(normalizado.domicilio_meta.segredo_justica);
+        assert_eq!(normalizado.domicilio_meta.nivel_sigilo, Some(2));
+        assert!(normalizado.domicilio_meta.urgente);
+        assert!(!normalizado.domicilio_meta.tutela_urgencia);
+        assert!(!normalizado.domicilio_meta.ciente);
+        assert_eq!(
+            normalizado.domicilio_meta.data_ciente.as_deref(),
+            Some("2026-09-18")
+        );
+        assert_eq!(
+            normalizado.domicilio_meta.status_fonte.as_deref(),
+            Some("CIENTE")
+        );
+        assert!(normalizado.text.contains("2ª Vara Cível"));
+        assert!(normalizado.text.contains("Procedimento Comum"));
+        assert!(normalizado.text.contains("Obrigação de fazer"));
+        assert!(normalizado.text.contains("Juiz Teste"));
+        let links = normalizado.source_documents.unwrap_or_default();
+        assert!(links.contains(&"https://docs.exemplo.test/y.pdf".to_string()));
+        assert!(links.contains(&"https://docs.exemplo.test/x.pdf".to_string()));
+
+        assert!(booleano_raw(&json!({"x": true}), "x"));
+        assert!(booleano_raw(&json!({"x": "true"}), "x"));
+        assert!(booleano_raw(&json!({"x": 1}), "x"));
+        assert!(!booleano_raw(&json!({"x": "false"}), "x"));
+        assert!(!booleano_raw(&json!({"x": 0}), "x"));
     }
 
     #[test]

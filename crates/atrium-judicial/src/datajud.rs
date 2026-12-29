@@ -734,14 +734,27 @@ pub fn datajud_filed_at(valor: &str) -> String {
 }
 
 fn datajud_secrecy_level(record: &Value) -> u64 {
-    match record.get("nivelSigilo") {
-        Some(Value::Number(n)) => n
-            .as_u64()
-            .or_else(|| n.as_f64().map(|v| v.max(0.0) as u64))
-            .unwrap_or(0),
-        Some(Value::String(s)) => s.trim().parse::<u64>().unwrap_or(0),
-        _ => 0,
+    let Some(valor) = record.get("nivelSigilo") else {
+        return 0;
+    };
+    let nivel = match valor {
+        Value::Null => return 0,
+        Value::Bool(true) => 1.0,
+        Value::Bool(false) => 0.0,
+        Value::Number(n) => n.as_f64().unwrap_or(f64::NAN),
+        Value::String(s) => match s.trim().parse::<f64>() {
+            Ok(n) => n,
+            Err(_) => return 1,
+        },
+        _ => return 1,
+    };
+    if !nivel.is_finite() {
+        return 1;
     }
+    if nivel <= 0.0 {
+        return 0;
+    }
+    nivel.ceil().min(u64::MAX as f64) as u64
 }
 
 fn unique_strings(valores: Vec<String>) -> Vec<String> {
@@ -2797,6 +2810,20 @@ mod test {
         assert_eq!(resultado.skipped_invalid, 2);
         assert!(parse_datajud_search_response(&json!({}), None).is_err());
         assert!(parse_datajud_search_response(&json!([]), None).is_err());
+    }
+
+    #[test]
+    fn nivel_de_sigilo_fracionario_texto_booleano_e_falha_fechada() {
+        assert!(datajud_secrecy_level(&json!({"nivelSigilo": 0.5})) > 0);
+        assert!(datajud_secrecy_level(&json!({"nivelSigilo": "2.0"})) > 0);
+        assert!(datajud_secrecy_level(&json!({"nivelSigilo": true})) > 0);
+        assert!(datajud_secrecy_level(&json!({"nivelSigilo": "desconhecido"})) > 0);
+        assert!(datajud_secrecy_level(&json!({"nivelSigilo": {"nivel": 1}})) > 0);
+        assert_eq!(datajud_secrecy_level(&json!({"nivelSigilo": 0})), 0);
+        assert_eq!(datajud_secrecy_level(&json!({"nivelSigilo": "0"})), 0);
+        assert_eq!(datajud_secrecy_level(&json!({"nivelSigilo": false})), 0);
+        assert_eq!(datajud_secrecy_level(&json!({"nivelSigilo": null})), 0);
+        assert_eq!(datajud_secrecy_level(&json!({})), 0);
     }
 
     #[test]
