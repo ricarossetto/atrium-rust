@@ -1748,6 +1748,7 @@ fn new_record_id(prefix: &str) -> String {
 /// Aplica uma resposta de sessão autenticada (login ou setup/verify), sem
 /// duplicar segredos: CSRF e códigos de recuperação ficam só em memória.
 fn apply_session_success(session: AuthSessionResponse) -> bool {
+    clear_all_pending_secrets();
     let Some(user) = session.user else {
         with_app(|app| app.auth_failed("Não foi possível entrar. Tente novamente."));
         return false;
@@ -2673,11 +2674,17 @@ fn handle_pfx_file(input: &HtmlInputElement) {
         render_preserving_focus();
         return;
     }
+    let epoch = current_auth_epoch();
     let promise = web_sys::Blob::array_buffer(file.unchecked_ref::<web_sys::Blob>());
     wasm_bindgen_futures::spawn_local(async move {
         match JsFuture::from(promise).await {
             Ok(buffer) => {
                 let mut bytes = js_sys::Uint8Array::new(&buffer).to_vec();
+                if current_auth_epoch() != epoch {
+                    bytes.fill(0);
+                    std::hint::black_box(&bytes);
+                    return;
+                }
                 if with_app(|app| app.admin_gate()) != AdminGate::Allowed {
                     bytes.fill(0);
                     std::hint::black_box(&bytes);
@@ -2709,6 +2716,9 @@ fn handle_pfx_file(input: &HtmlInputElement) {
                 announce("Certificado selecionado.");
             }
             Err(_) => {
+                if current_auth_epoch() != epoch {
+                    return;
+                }
                 if with_app(|app| app.admin_gate()) != AdminGate::Allowed {
                     clear_pending_pfx();
                     return;
@@ -4978,8 +4988,12 @@ async fn probe_api() {
         }
     };
     let authenticated = auth.authenticated;
-    with_app(|app| app.apply_auth_status(auth));
+    let session_reset = with_app(|app| app.apply_auth_status(auth));
+    if session_reset {
+        clear_all_pending_secrets();
+    }
     if !authenticated {
+        emit_cross_tab_logout();
         with_app(|app| app.api_unauthenticated(""));
         return;
     }
@@ -6373,12 +6387,26 @@ fn handle_cnis_file(input: &HtmlInputElement) {
         render_preserving_focus();
         return;
     }
+    let epoch = current_auth_epoch();
     let promise = web_sys::Blob::array_buffer(file.unchecked_ref::<web_sys::Blob>());
     wasm_bindgen_futures::spawn_local(async move {
         match JsFuture::from(promise).await {
             Ok(buffer) => {
-                let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
+                let mut bytes = js_sys::Uint8Array::new(&buffer).to_vec();
+                if current_auth_epoch() != epoch {
+                    bytes.fill(0);
+                    std::hint::black_box(&bytes);
+                    return;
+                }
+                if !with_app(|app| app.is_authenticated()) {
+                    bytes.fill(0);
+                    std::hint::black_box(&bytes);
+                    clear_pending_cnis();
+                    return;
+                }
                 if bytes.len() > MAX_CNIS_UPLOAD_BYTES {
+                    bytes.fill(0);
+                    std::hint::black_box(&bytes);
                     clear_pending_cnis();
                     with_app(|app| {
                         app.cnis_file_name = None;
@@ -6391,8 +6419,15 @@ fn handle_cnis_file(input: &HtmlInputElement) {
                     return;
                 }
                 let encoded = encode_base64(&bytes);
+                bytes.fill(0);
+                std::hint::black_box(&bytes);
                 PENDING_CNIS_FILE.with(|cell| {
-                    *cell.borrow_mut() = Some((name.clone(), format.to_string(), encoded))
+                    if let Some((_, _, mut old)) =
+                        cell.borrow_mut()
+                            .replace((name.clone(), format.to_string(), encoded))
+                    {
+                        scrub_string(&mut old);
+                    }
                 });
                 with_app(|app| {
                     app.cnis_file_name = Some(name);
@@ -6402,6 +6437,13 @@ fn handle_cnis_file(input: &HtmlInputElement) {
                 announce("Extrato selecionado.");
             }
             Err(_) => {
+                if current_auth_epoch() != epoch {
+                    return;
+                }
+                if !with_app(|app| app.is_authenticated()) {
+                    clear_pending_cnis();
+                    return;
+                }
                 clear_pending_cnis();
                 with_app(|app| {
                     app.cnis_import_failed(&ApiError::Validation(
@@ -7292,11 +7334,17 @@ fn handle_document_file(input: &HtmlInputElement) {
         render_preserving_focus();
         return;
     }
+    let epoch = current_auth_epoch();
     let promise = web_sys::Blob::array_buffer(file.unchecked_ref::<web_sys::Blob>());
     wasm_bindgen_futures::spawn_local(async move {
         match JsFuture::from(promise).await {
             Ok(buffer) => {
                 let mut bytes = js_sys::Uint8Array::new(&buffer).to_vec();
+                if current_auth_epoch() != epoch {
+                    bytes.fill(0);
+                    std::hint::black_box(&bytes);
+                    return;
+                }
                 if !with_app(|app| app.is_authenticated()) {
                     bytes.fill(0);
                     std::hint::black_box(&bytes);
@@ -7346,6 +7394,9 @@ fn handle_document_file(input: &HtmlInputElement) {
                 announce("Documento selecionado.");
             }
             Err(_) => {
+                if current_auth_epoch() != epoch {
+                    return;
+                }
                 clear_pending_document();
                 if !with_app(|app| app.is_authenticated()) {
                     return;

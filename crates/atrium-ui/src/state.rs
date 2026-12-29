@@ -1878,13 +1878,23 @@ impl App {
         self.auth_error = None;
     }
 
-    /// Aplica `GET /api/auth/status` sem presumir sessão.
-    pub fn apply_auth_status(&mut self, status: AuthStatus) {
+    /// Aplica `GET /api/auth/status` sem presumir sessão. Devolve `true`
+    /// quando a troca/ausência de sessão limpou o estado da sessão anterior.
+    pub fn apply_auth_status(&mut self, status: AuthStatus) -> bool {
         self.auth_checked = true;
         self.auth_configured = status.configured;
         self.auth_mfa_required = status.mfa_required.unwrap_or(false);
+        let mut session_reset = false;
         if status.authenticated {
             if let Some(user) = status.user {
+                let same_user = self
+                    .auth_user
+                    .as_ref()
+                    .is_some_and(|current| current.id == user.id);
+                if !same_user {
+                    self.scrub_session_state();
+                    session_reset = true;
+                }
                 self.auth_user = Some(user);
                 self.auth_trusted_device = status.trusted_device.unwrap_or(false);
                 self.auth_error = None;
@@ -1896,6 +1906,8 @@ impl App {
                     self.auth_mode = AuthMode::Login;
                 }
             } else {
+                self.scrub_session_state();
+                session_reset = true;
                 self.auth_user = None;
                 self.auth_trusted_device = false;
                 self.auth_error =
@@ -1905,8 +1917,9 @@ impl App {
                 self.csrf_token = Some(csrf);
             }
         } else {
+            self.scrub_session_state();
+            session_reset = true;
             self.auth_user = None;
-            self.csrf_token = None;
             self.auth_trusted_device = false;
             self.auth_revoke_busy = false;
             if !matches!(
@@ -1925,6 +1938,7 @@ impl App {
             }
         }
         self.auth_busy = false;
+        session_reset
     }
 
     /// Falha ao consultar o status de sessão (backend indisponível).
@@ -2558,13 +2572,20 @@ impl App {
 
     /// Backend ativo, mas sem sessão autenticada (401 em auth ou state).
     pub fn api_unauthenticated(&mut self, detail: impl Into<String>) {
+        let detail = detail.into();
+        let had_session = self.auth_user.is_some()
+            || self.csrf_token.is_some()
+            || !matches!(self.source, DataSource::Demo)
+            || self.raw_state.is_some();
+        if had_session {
+            self.auth_signed_out(None);
+        }
         self.api.authenticated = Some(false);
         self.api.state = None;
         self.raw_state = None;
         self.state_etag = None;
         self.state_save_busy = false;
         self.pending_state_snapshot = None;
-        let detail = detail.into();
         self.api.detail = Some(detail.clone());
         self.source = DataSource::Demo;
         self.data = DemoData::empty();
