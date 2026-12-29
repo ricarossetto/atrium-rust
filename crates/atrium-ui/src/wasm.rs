@@ -18,7 +18,7 @@
 //! - Nenhuma regra de permissão, prazo ou persistência é duplicada aqui: o
 //!   backend é a autoridade e 401/403/404/409/429 nunca viram sucesso.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
@@ -118,6 +118,12 @@ thread_local! {
     /// Últimos valores de odômetro vistos na UI alternativa Beta, para rolar
     /// números também quando a pessoa volta para a tela.
     static LAST_ODOMETERS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+    /// Geração da transição atual do ThemeReveal: limpezas antigas não apagam
+    /// a revelação de uma transição mais nova.
+    static THEME_REVEAL_GENERATION: Cell<u64> = const { Cell::new(0) };
+    /// `id` do controle focado antes de abrir/focar a busca beta, para devolver
+    /// o foco no Esc (fallback: `#page-title`).
+    static BETA_SEARCH_RETURN_FOCUS: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Timer de debounce (150 ms) para filtros de lista (`*-query`).
     static LIST_DEBOUNCE_TIMER: RefCell<Option<ListDebounce>> = const { RefCell::new(None) };
 }
@@ -515,28 +521,7 @@ fn enhance_beta_tree(root: &Element, snapshot: &BetaSnapshot) {
             }
         }
     }
-    if let Ok(list) = root.query_selector_all("[aria-busy=\"true\"]") {
-        for index in 0..list.length() {
-            let Some(element) = list
-                .item(index)
-                .and_then(|node| node.dyn_into::<Element>().ok())
-            else {
-                continue;
-            };
-            if element.tag_name().eq_ignore_ascii_case("BUTTON") {
-                continue;
-            }
-            let scope = element.closest("form").ok().flatten().unwrap_or(element);
-            if let Ok(Some(button)) = scope.query_selector(
-                ".button-primary:not([disabled]), button[type=\"submit\"]:not([disabled])",
-            ) {
-                if button.get_attribute("aria-busy").is_none() {
-                    let _ = button.set_attribute("aria-busy", "true");
-                }
-            }
-        }
-    }
-    if snapshot.was_app {
+    if snapshot.was_app && !reduced {
         if let Ok(list) = root.query_selector_all(".segmented .segmented-button.is-active") {
             for index in 0..list.length() {
                 let Some(element) = list
@@ -899,13 +884,35 @@ fn element_reveal_geometry(element: &Element) -> (f64, f64, f64) {
     (cx, cy, radius.max(1.0))
 }
 
+fn style_function(root: &Element, method: &str) -> Option<(JsValue, js_sys::Function)> {
+    let raw: &JsValue = root.unchecked_ref();
+    let style = js_sys::Reflect::get(raw, &JsValue::from_str("style")).ok()?;
+    let method_value = js_sys::Reflect::get(&style, &JsValue::from_str(method)).ok()?;
+    let method_fn = method_value.dyn_into::<js_sys::Function>().ok()?;
+    Some((style, method_fn))
+}
+
+fn set_style_property(root: &Element, name: &str, value: &str) {
+    if let Some((style, method)) = style_function(root, "setProperty") {
+        let _ = method.call2(&style, &JsValue::from_str(name), &JsValue::from_str(value));
+    }
+}
+
+fn remove_style_property(root: &Element, name: &str) {
+    if let Some((style, method)) = style_function(root, "removeProperty") {
+        let _ = method.call1(&style, &JsValue::from_str(name));
+    }
+}
+
+/// Aplica/remove somente o estado do ThemeReveal: classe `is-theme-revealing`
+/// e custom properties `--beta-reveal-*`, preservando qualquer outro estilo ou
+/// classe do elemento raiz.
 fn set_root_theme_reveal(root: &Element, geometry: Option<(f64, f64, f64)>) {
     match geometry {
         Some((x, y, radius)) => {
-            let _ = root.set_attribute(
-                "style",
-                &format!("--beta-reveal-x:{x}px;--beta-reveal-y:{y}px;--beta-reveal-r:{radius}px"),
-            );
+            set_style_property(root, "--beta-reveal-x", &format!("{x}px"));
+            set_style_property(root, "--beta-reveal-y", &format!("{y}px"));
+            set_style_property(root, "--beta-reveal-r", &format!("{radius}px"));
             let class = root.get_attribute("class").unwrap_or_default();
             if !class
                 .split_whitespace()
@@ -920,7 +927,13 @@ fn set_root_theme_reveal(root: &Element, geometry: Option<(f64, f64, f64)>) {
             }
         }
         None => {
-            let _ = root.remove_attribute("style");
+            remove_style_property(root, "--beta-reveal-x");
+            remove_style_property(root, "--beta-reveal-y");
+            remove_style_property(root, "--beta-reveal-r");
+            let style = root.get_attribute("style").unwrap_or_default();
+            if style.trim().is_empty() {
+                let _ = root.remove_attribute("style");
+            }
             let class = root.get_attribute("class").unwrap_or_default();
             let kept: Vec<&str> = class
                 .split_whitespace()
@@ -931,6 +944,26 @@ fn set_root_theme_reveal(root: &Element, geometry: Option<(f64, f64, f64)>) {
             } else {
                 let _ = root.set_attribute("class", &kept.join(" "));
             }
+        }
+    }
+}
+
+fn current_theme_reveal_generation() -> u64 {
+    THEME_REVEAL_GENERATION.with(|cell| cell.get())
+}
+
+fn next_theme_reveal_generation() -> u64 {
+    THEME_REVEAL_GENERATION.with(|cell| {
+        let next = cell.get().wrapping_add(1);
+        cell.set(next);
+        next
+    })
+}
+
+fn cleanup_theme_reveal_if_current(generation: u64) {
+    if current_theme_reveal_generation() == generation {
+        if let Some(root) = document().and_then(|doc| doc.document_element()) {
+            set_root_theme_reveal(&root, None);
         }
     }
 }
@@ -976,6 +1009,7 @@ fn toggle_theme_with_reveal(trigger: &Element) {
         apply_theme_choice(next);
         return;
     };
+    let generation = next_theme_reveal_generation();
     set_root_theme_reveal(&root, Some(element_reveal_geometry(trigger)));
     let callback = Closure::once_into_js(move || {
         apply_theme_choice(next);
@@ -989,22 +1023,14 @@ fn toggle_theme_with_reveal(trigger: &Element) {
                 Some(promise) => {
                     wasm_bindgen_futures::spawn_local(async move {
                         let _ = JsFuture::from(promise).await;
-                        if let Some(root) = document().and_then(|doc| doc.document_element()) {
-                            set_root_theme_reveal(&root, None);
-                        }
+                        cleanup_theme_reveal_if_current(generation);
                     });
                 }
-                None => {
-                    if let Some(root) = document().and_then(|doc| doc.document_element()) {
-                        set_root_theme_reveal(&root, None);
-                    }
-                }
+                None => cleanup_theme_reveal_if_current(generation),
             }
         }
         Err(_) => {
-            if let Some(root) = document().and_then(|doc| doc.document_element()) {
-                set_root_theme_reveal(&root, None);
-            }
+            cleanup_theme_reveal_if_current(generation);
             apply_theme_choice(next);
         }
     }
@@ -1012,6 +1038,19 @@ fn toggle_theme_with_reveal(trigger: &Element) {
 
 fn focus_global_search_beta() {
     let Some(doc) = document() else { return };
+    let previous = doc.active_element().and_then(|active| {
+        let id = active.id();
+        let tag = active.tag_name();
+        if id == "global-search-input" {
+            return BETA_SEARCH_RETURN_FOCUS.with(|cell| cell.borrow().clone());
+        }
+        if id.is_empty() || tag.eq_ignore_ascii_case("BODY") {
+            None
+        } else {
+            Some(id)
+        }
+    });
+    BETA_SEARCH_RETURN_FOCUS.with(|cell| *cell.borrow_mut() = previous);
     if window_metric("innerWidth", 1440.0) <= 860.0 && !with_app(|app| app.mobile_search_open) {
         with_app(|app| app.mobile_search_open = true);
         render_now();
@@ -1025,6 +1064,33 @@ fn focus_global_search_beta() {
     }
     input.scroll_into_view();
     announce("Busca focada.");
+}
+
+fn close_global_search_beta() {
+    let return_id = BETA_SEARCH_RETURN_FOCUS.with(|cell| cell.borrow_mut().take());
+    let closed_mobile = with_app(|app| {
+        if app.mobile_search_open {
+            app.mobile_search_open = false;
+            true
+        } else {
+            false
+        }
+    });
+    if closed_mobile {
+        render_now();
+    }
+    let restored = return_id
+        .filter(|id| !id.is_empty() && id != "global-search-input")
+        .and_then(|id| document().and_then(|doc| doc.get_element_by_id(&id)))
+        .map(|element| {
+            focus_element(&element);
+            true
+        })
+        .unwrap_or(false);
+    if !restored {
+        focus_page_title();
+    }
+    announce("Busca fechada.");
 }
 
 fn focus_page_title() {
@@ -3543,10 +3609,20 @@ fn handle_action(element: &Element, action: &str) {
             }
         }
         "toggle-mobile-search" => {
-            let opened = with_app(|app| {
+            let (opened, ui_beta) = with_app(|app| {
                 app.toggle_mobile_search();
-                app.mobile_search_open
+                (app.mobile_search_open, app.ui_beta)
             });
+            if ui_beta {
+                let id = element.id();
+                BETA_SEARCH_RETURN_FOCUS.with(|cell| {
+                    *cell.borrow_mut() = if opened && !id.is_empty() {
+                        Some(id)
+                    } else {
+                        None
+                    };
+                });
+            }
             render_now();
             if opened {
                 if let Some(doc) = document() {
@@ -3949,6 +4025,45 @@ fn handle_action(element: &Element, action: &str) {
     }
 }
 
+fn mark_beta_fold_opening(target: &Element) {
+    if !with_app(|app| app.ui_beta) {
+        return;
+    }
+    let Ok(Some(summary)) = target.closest("summary") else {
+        return;
+    };
+    let Some(details) = summary.parent_element() else {
+        return;
+    };
+    if !details.tag_name().eq_ignore_ascii_case("DETAILS") {
+        return;
+    }
+    let class = details.get_attribute("class").unwrap_or_default();
+    if details.get_attribute("open").is_some() {
+        let kept: Vec<&str> = class
+            .split_whitespace()
+            .filter(|token| *token != "is-fold-opening")
+            .collect();
+        if kept.is_empty() {
+            let _ = details.remove_attribute("class");
+        } else {
+            let _ = details.set_attribute("class", &kept.join(" "));
+        }
+        return;
+    }
+    if !class
+        .split_whitespace()
+        .any(|token| token == "is-fold-opening")
+    {
+        let next = if class.trim().is_empty() {
+            "is-fold-opening".to_string()
+        } else {
+            format!("{class} is-fold-opening")
+        };
+        let _ = details.set_attribute("class", &next);
+    }
+}
+
 fn install_listeners(doc: Document) -> Result<(), JsValue> {
     let click = Closure::<dyn Fn(Event)>::new(move |event: Event| {
         let Some(target) = event
@@ -3957,6 +4072,7 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
         else {
             return;
         };
+        mark_beta_fold_opening(&target);
         let Ok(Some(action_element)) = target.closest("[data-action]") else {
             return;
         };
@@ -4691,14 +4807,12 @@ fn install_listeners(doc: Document) -> Result<(), JsValue> {
                 return;
             }
             if key == "Escape" {
-                if let Some(element) = target
+                if let Some(_element) = target
                     .as_ref()
                     .filter(|element| element.id() == "global-search-input")
                 {
                     event.prevent_default();
-                    if let Ok(html) = element.clone().dyn_into::<HtmlElement>() {
-                        let _ = html.blur();
-                    }
+                    close_global_search_beta();
                     return;
                 }
             }

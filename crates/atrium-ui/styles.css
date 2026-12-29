@@ -2913,12 +2913,14 @@ html[data-ui-variant="beta"] .atrium-app [role="button"]:focus-visible,
 }
 
 /* Toggle explícito para voltar à interface padrão (visível só na UI Beta). */
-.ui-beta-toggle {
+html[data-ui-variant="beta"] .ui-beta-toggle,
+.atrium-app[data-ui-variant="beta"] .ui-beta-toggle {
   gap: 6px;
   flex: 0 0 auto;
 }
 
-.ui-beta-toggle .atrium-icon {
+html[data-ui-variant="beta"] .ui-beta-toggle .atrium-icon,
+.atrium-app[data-ui-variant="beta"] .ui-beta-toggle .atrium-icon {
   width: 15px;
   height: 15px;
 }
@@ -3057,9 +3059,11 @@ html[data-ui-variant="beta"] .atrium-app details[open] > summary::after,
   transform: rotate(-135deg);
 }
 
-html[data-ui-variant="beta"] .atrium-app details[open] > :not(summary),
-.atrium-app[data-ui-variant="beta"] details[open] > :not(summary) {
-  animation: atrium-beta-fold-in 280ms cubic-bezier(0.23, 1, 0.32, 1) both;
+/* Só a abertura real (clique/teclado) recebe a classe; detalhes restaurados
+   por re-render continuam abertos sem reanimar. */
+html[data-ui-variant="beta"] .atrium-app details.is-fold-opening[open] > :not(summary),
+.atrium-app[data-ui-variant="beta"] details.is-fold-opening[open] > :not(summary) {
+  animation: atrium-beta-fold-in 280ms cubic-bezier(0.23, 1, 0.32, 1);
 }
 
 @keyframes atrium-beta-fold-in {
@@ -3187,14 +3191,16 @@ html[data-ui-variant="beta"].is-theme-revealing::view-transition-new(root) {
 }
 
 @media (max-width: 860px) {
-  .ui-beta-toggle {
+  html[data-ui-variant="beta"] .ui-beta-toggle,
+  .atrium-app[data-ui-variant="beta"] .ui-beta-toggle {
     width: 44px;
     min-height: 44px;
     padding: 0;
     flex-basis: 44px;
   }
 
-  .ui-beta-toggle-label {
+  html[data-ui-variant="beta"] .ui-beta-toggle-label,
+  .atrium-app[data-ui-variant="beta"] .ui-beta-toggle-label {
     display: none;
   }
 }
@@ -3204,12 +3210,12 @@ html[data-ui-variant="beta"].is-theme-revealing::view-transition-new(root) {
   html[data-ui-variant="beta"] .button[aria-busy="true"]::after,
   html[data-ui-variant="beta"] .segmented-button.is-tab-expand,
   html[data-ui-variant="beta"] .app-main.is-screen-enter,
-  html[data-ui-variant="beta"] .atrium-app details[open] > :not(summary),
+  html[data-ui-variant="beta"] .atrium-app details.is-fold-opening[open] > :not(summary),
   .atrium-app[data-ui-variant="beta"] .ui-odometer-digit.is-rolling::before,
   .atrium-app[data-ui-variant="beta"] .button[aria-busy="true"]::after,
   .atrium-app[data-ui-variant="beta"] .segmented-button.is-tab-expand,
   .atrium-app[data-ui-variant="beta"] .app-main.is-screen-enter,
-  .atrium-app[data-ui-variant="beta"] details[open] > :not(summary) {
+  .atrium-app[data-ui-variant="beta"] details.is-fold-opening[open] > :not(summary) {
     animation: none !important;
   }
 

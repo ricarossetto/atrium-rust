@@ -255,7 +255,10 @@ pub fn strip_ui_query_param(search: &str) -> Option<String> {
 /// - `role` em `contatos`;
 /// - `filter` em `financeiro`.
 ///
-/// Valores desconhecidos, parâmetros extras ou em tela errada, duplicatas e
+/// O parâmetro `ui` (preferência local da UI alternativa Beta) é conhecido e
+/// ignorado na leitura do link direto, inclusive quando o `history.replaceState`
+/// não pôde removê-lo da URL (origem opaca/`file://`). Os demais parâmetros
+/// continuam estritos: valores desconhecidos, extras, duplicatas de rota e
 /// caracteres de controle retornam `None`.
 pub fn parse_deep_link(search: &str) -> Option<DeepLink> {
     let raw = search.strip_prefix('?').unwrap_or(search);
@@ -265,6 +268,9 @@ pub fn parse_deep_link(search: &str) -> Option<DeepLink> {
     let (mut screen, mut tab, mut filter, mut mode, mut role) = (None, None, None, None, None);
     for pair in raw.split('&') {
         let (key, value) = pair.split_once('=')?;
+        if key == "ui" {
+            continue;
+        }
         let slot = match key {
             "screen" => &mut screen,
             "tab" => &mut tab,

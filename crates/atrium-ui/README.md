@@ -19,7 +19,7 @@ A interface atual continua sendo a **padrão** e permanece 100% intacta por defa
 - Ou remova a chave manualmente (`localStorage.removeItem("atrium_ui_mode")`).
 - Reverter todo o recurso no código é apagar o bloco `UI alternativa Beta` no fim de `styles.css`, o campo `ui_beta`/`toggle_ui_beta` e este opt-in; a UI padrão não depende de nenhum desses elementos.
 
-A preferência é local, não dispara `Store` nem requisição, e não guarda segredos. Com `prefers-reduced-motion: reduce`, todas as animações da UI Beta (odômetro, Fold, abas, ThemeReveal e estado ocupado) são desligadas; a troca de tema cai para troca direta e o foco visível de 2 px continua em todos os controles, inclusive `<summary>`. O menu de acessibilidade e os fluxos existentes não mudam.
+A preferência é local, não dispara `Store` nem requisição, e não guarda segredos. Com `prefers-reduced-motion: reduce`, todas as animações da UI Beta (odômetro, Fold, abas, ThemeReveal e estado ocupado) são desligadas; a troca de tema cai para troca direta e o foco visível de 2 px continua em todos os controles, inclusive `<summary>`. Na busca, `Esc` fecha a busca mobile e devolve o foco ao controle anterior (ou a `#page-title`, se ele não existir mais); o estado ocupado é marcado no botão que originou a ação (por exemplo, **Ler código**), não em outro botão do formulário. O link direto tolera o parâmetro `ui` mesmo quando a URL não pode ser limpa, e o Fold só anima na abertura real. O menu de acessibilidade e os fluxos existentes não mudam.
 
 ## Stack escolhida
 
@@ -233,7 +233,7 @@ O `build-wasm.sh` usa `bootstrap.js` externo (`import init from "./atrium_ui.js"
 - `tests/wave3b_polish.rs` cobre preservação das 10 variantes de `Screen`, remoção de `"secretary"` de `ADMIN_ASSIGNABLE_ROLES`, aceite de convite (validação estrita, erros contextuais `401`/`409`/`404`/`501`/`429`, redação `Debug`), busca global (7 tipos + entidades de `SearchResult`, `results`, `404`/`501`, anti-stale, XSS), fila de coleta (`CollectorJob` incluindo `failed_permanent`), comunicações (`CommunicationRecord`), documentos (`UploadDocumentRequest` 5 MiB, limpeza explícita, preservação em falha de `DELETE`, redação `Debug`) e workspaces (`WorkspaceRecord` `displayName`/`isDefault`).
 - `tests/account_calc.rs`, `tests/qr_ux_polish.rs`, `tests/wave5_memorial_qr_audit.rs` e `tests/ui_beta_parity.rs` cobrem conta, cálculos, leitura de QR, memorial, auditoria, links diretos e os componentes visuais.
 - `tests/diretrizes.rs` protege as regras permanentes de texto e hierarquia da interface.
-- `tests/ui_alternativa_beta.rs` protege o modo Beta opt-in: default desligado, mesma estrutura/textos das telas, odômetro, atalho de busca, parâmetros `?ui=beta`/`?ui=padrao`, CSS escopado sem gradiente/roxo/caixa alta e `prefers-reduced-motion`.
+- `tests/ui_alternativa_beta.rs` protege o modo Beta opt-in: default desligado, mesma estrutura/textos das telas, odômetro, atalho de busca, parâmetros `?ui=beta`/`?ui=padrao`, link direto com `ui`, alvo real do BusyButton, CSS escopado sem gradiente/roxo/caixa alta e `prefers-reduced-motion`.
 - O DOM real não é testado pelo `cargo test`. Ele é coberto por `scripts/run-e2e-browser.sh`, que controla o Chromium contra o `atrium-server` real, sem respostas simuladas. Veja [`docs/TESTING.md`](../../docs/TESTING.md).
 
 ## Licenças e proveniência

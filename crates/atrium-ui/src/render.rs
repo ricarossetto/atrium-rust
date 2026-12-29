@@ -2493,6 +2493,7 @@ fn cnis_import_panel(app: &App) -> String {
     } else {
         ""
     };
+    let busy_attr = beta_busy_attr(app, busy);
     let sign_in = if app.is_authenticated() {
         String::new()
     } else {
@@ -2574,7 +2575,7 @@ fn cnis_import_panel(app: &App) -> String {
              spellcheck=\"false\"></textarea></div>\
          </div>\
          <div class=\"button-row\"><button type=\"submit\" id=\"cnis-import-submit\" \
-         class=\"button button-secondary\" data-action=\"cnis-import-submit\"{disabled}>\
+         class=\"button button-secondary\" data-action=\"cnis-import-submit\"{disabled}{busy_attr}>\
          Importar CNIS</button></div></form>{result_html}</section>",
         file_status = escape_html(file_status),
     )
@@ -2620,12 +2621,14 @@ fn calc_run_panel(app: &App) -> String {
     } else {
         ""
     };
+    let busy_attr = beta_busy_attr(app, busy);
     let memorial_busy = matches!(app.calc_memorial_state, CalcMemorialState::Generating);
     let memorial_disabled = if memorial_busy || !app.is_authenticated() {
         " disabled"
     } else {
         ""
     };
+    let memorial_busy_attr = beta_busy_attr(app, memorial_busy);
     let result_html = match &app.calc_run_state {
         CalcRunState::Idle => String::new(),
         CalcRunState::Running => {
@@ -2692,9 +2695,9 @@ fn calc_run_panel(app: &App) -> String {
              spellcheck=\"false\">{payload}</textarea></div></details>\
          <div class=\"button-row\">\
            <button type=\"submit\" id=\"calc-run-submit\" class=\"button button-secondary\" \
-             data-action=\"calc-run-submit\"{disabled}>Calcular benefício ou verba</button>\
+             data-action=\"calc-run-submit\"{disabled}{busy_attr}>Calcular benefício ou verba</button>\
            <button type=\"button\" id=\"calc-memorial-generate\" class=\"button button-secondary\" \
-             data-action=\"calc-memorial-generate\"{memorial_disabled}>Gerar memorial</button>\
+             data-action=\"calc-memorial-generate\"{memorial_disabled}{memorial_busy_attr}>Gerar memorial</button>\
          </div></form>{result_html}{memorial_html}</section>",
         payload = escape_html(&app.calc_run_payload),
         memorial_titulo = escape_html(&app.calc_memorial_titulo),
@@ -2806,6 +2809,7 @@ fn judicial_jobs_panel(app: &App) -> String {
     } else {
         ""
     };
+    let create_busy_attr = beta_busy_attr(app, app.judicial_job_busy);
     let list_html = remote_list(&app.judicial_jobs, 4, "Nenhuma coleta.", |jobs| {
         let rows: String = jobs
             .iter()
@@ -2826,6 +2830,7 @@ fn judicial_jobs_panel(app: &App) -> String {
                 } else {
                     ""
                 };
+                let run_busy_attr = beta_busy_attr(app, running_this);
                 format!(
                     "<tr>{}{}{}{}{}{}</tr>",
                     cell("Portal", portal_label(&job.portal.to_ascii_lowercase())),
@@ -2838,7 +2843,7 @@ fn judicial_jobs_panel(app: &App) -> String {
                         &format!(
                             "<button type=\"button\" id=\"job-run-{id}\" \
                              class=\"button button-secondary button-small\" \
-                             data-action=\"judicial-job-run\" data-id=\"{id}\"{run_disabled}>{label}</button>",
+                             data-action=\"judicial-job-run\" data-id=\"{id}\"{run_disabled}{run_busy_attr}>{label}</button>",
                             id = escape_html(&job.id),
                             label = if running_this { "Iniciando…" } else { "Coletar agora" },
                         )
@@ -2879,7 +2884,7 @@ fn judicial_jobs_panel(app: &App) -> String {
          <span class=\"sr-only\">. Não consulta o portal.</span></label>\
          <div class=\"button-row\">\
            <button type=\"submit\" id=\"job-create-submit\" class=\"button button-primary\" \
-           data-action=\"job-create-submit\"{disabled}>Agendar coleta</button>\
+           data-action=\"job-create-submit\"{disabled}{create_busy_attr}>Agendar coleta</button>\
          </div></form>{list_html}</section>",
         refresh_icon = icon("refresh"),
         messages = feedback(
@@ -3632,9 +3637,10 @@ fn session_card(app: &App) -> String {
         } else {
             ("", "Deixar de confiar neste navegador")
         };
+        let busy_attr = beta_busy_attr(app, app.auth_revoke_busy);
         format!(
             "<button type=\"button\" id=\"revoke-trusted-device\" class=\"button button-secondary\" \
-             data-action=\"revoke-trusted-device\"{disabled}>{label}</button>"
+             data-action=\"revoke-trusted-device\"{disabled}{busy_attr}>{label}</button>"
         )
     } else {
         String::new()
@@ -3739,6 +3745,7 @@ fn step_up_modal(app: &App) -> String {
         return String::new();
     }
     let disabled = if app.step_up_busy { " disabled" } else { "" };
+    let busy_attr = beta_busy_attr(app, app.step_up_busy);
     let prompt = app
         .step_up_modal_prompt
         .as_deref()
@@ -3768,7 +3775,7 @@ fn step_up_modal(app: &App) -> String {
            <button type=\"button\" id=\"step-up-cancel\" class=\"button button-ghost\" \
            data-action=\"close-step-up\">Cancelar</button>\
            <button type=\"submit\" id=\"step-up-submit\" class=\"button button-primary\" \
-           data-action=\"step-up-submit\"{disabled}>Confirmar identidade</button>\
+           data-action=\"step-up-submit\"{disabled}{busy_attr}>Confirmar identidade</button>\
          </div></form></section></div>",
         error = feedback(app.step_up_error.as_deref(), None),
         scope = escape_html(&app.step_up_modal_scope),
@@ -3864,6 +3871,7 @@ fn password_change_card(app: &App) -> String {
     } else {
         ""
     };
+    let busy_attr = beta_busy_attr(app, app.password_change_busy);
     // Um único botão preenchido por tela: durante a ativação do autenticador,
     // o principal é "Confirmar código".
     let tone = if app.mfa_enroll_challenge.is_some() {
@@ -3885,7 +3893,7 @@ fn password_change_card(app: &App) -> String {
          </div>\
          <div class=\"button-row\">\
            <button type=\"submit\" id=\"pwd-change-submit\" class=\"button {tone}\" \
-           data-action=\"password-change-submit\"{disabled}>Alterar senha</button>\
+           data-action=\"password-change-submit\"{disabled}{busy_attr}>Alterar senha</button>\
          </div></form></section>",
         messages = feedback(
             app.password_change_error.as_deref(),
@@ -4163,7 +4171,7 @@ fn credential_form(app: &App) -> String {
          {totp_attrs}></textarea>{totp_error}\
          <div class=\"button-row qr-action-row\">\
            <button type=\"button\" id=\"credential-qr-inspect\" class=\"button button-secondary\" \
-             data-action=\"credential-qr-inspect\"{inspect_disabled}>Ler código</button>\
+             data-action=\"credential-qr-inspect\"{inspect_disabled}{inspect_busy_attr}>Ler código</button>\
            <button type=\"button\" id=\"credential-qr-clear-btn\" class=\"button button-ghost\" \
              data-action=\"credential-qr-clear\">Remover código</button>\
          </div>\
@@ -4209,6 +4217,10 @@ fn credential_form(app: &App) -> String {
         } else {
             ""
         },
+        inspect_busy_attr = beta_busy_attr(
+            app,
+            matches!(app.qr_inspect_state, QrInspectState::Inspecting),
+        ),
         qr_inspect_html = qr_inspect_panel(app),
         busy = if app.credential_busy {
             "<span class=\"muted\" role=\"status\" aria-busy=\"true\">Salvando…</span>"
@@ -4476,6 +4488,7 @@ fn credential_item(app: &App, item: &crate::api::CredentialMetadata) -> String {
         } else {
             ""
         };
+        let busy_attr = beta_busy_attr(app, app.credential_totp_busy);
         format!(
             "<form class=\"totp-verify-form\" data-form=\"credential-totp-verify\" \
              data-id=\"{id}\" novalidate>\
@@ -4483,7 +4496,7 @@ fn credential_item(app: &App, item: &crate::api::CredentialMetadata) -> String {
              <input id=\"totp-verify-code-{id}\" name=\"code\" type=\"text\" \
              inputmode=\"numeric\" value=\"\" autocomplete=\"one-time-code\" \
              placeholder=\"000000\"></label>\
-             <button type=\"submit\" class=\"button button-secondary button-small\"{disabled}>\
+             <button type=\"submit\" class=\"button button-secondary button-small\"{disabled}{busy_attr}>\
              Verificar código</button>\
              <button type=\"button\" class=\"button button-ghost button-small\" \
              data-action=\"credential-cancel-totp-verify\">Cancelar</button></form>",
@@ -4647,6 +4660,7 @@ fn collector_diagnose_panel(app: &App) -> String {
     }
     let running = matches!(app.diagnose_state, DiagnoseState::Running);
     let disabled = if running { " disabled" } else { "" };
+    let busy_attr = beta_busy_attr(app, running);
     let mode = |id: &str, value: &str, label: &str, active: bool| {
         format!(
             "<label class=\"diagnose-mode-card{cls}\" for=\"{id}\">\
@@ -4696,7 +4710,7 @@ fn collector_diagnose_panel(app: &App) -> String {
          <p id=\"diagnose-mode-summary\" class=\"sr-only\" role=\"status\">{submit_title}</p>\
          <div class=\"button-row\"><button type=\"submit\" id=\"diagnose-submit\" \
          class=\"button button-primary\" data-action=\"diagnose-submit\" \
-         aria-describedby=\"diagnose-mode-summary\"{title}{disabled}>\
+         aria-describedby=\"diagnose-mode-summary\"{title}{disabled}{busy_attr}>\
          {submit_label}</button></div></form>{result}</section>",
         dry = mode(
             "diagnose-mode-dry-run",
