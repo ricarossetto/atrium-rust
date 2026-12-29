@@ -831,6 +831,7 @@ impl StateStore {
                 &self.app_version,
                 &decrypted,
                 &now_iso,
+                self.limits.max_backup_bytes,
             ) {
                 let details = RecoveryDetails::new(reasons::PRE_MIGRATION_BACKUP_FAILED, &now_iso)
                     .with_error(error.to_string());

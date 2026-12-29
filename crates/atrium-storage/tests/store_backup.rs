@@ -595,6 +595,29 @@ fn falha_no_backup_pre_migracao_bloqueia_com_recuperacao() {
         store.health().expect("health").store_status(),
         "RECOVERY_REQUIRED"
     );
+
+    // O estado legado ainda é legível: a restauração precisa preservá-lo em
+    // snapshot antes de sobrescrever.
+    let backup = store
+        .build_backup_payload(&synthetic_state("Restaurado"), "ator", None, None)
+        .expect("payload");
+    let restored = store
+        .restore_backup_payload(&backup, "ator")
+        .expect("restore sobre recuperação com estado legível");
+    let safety_name = restored
+        .safety_snapshot
+        .expect("snapshot do estado legível em recuperação");
+    let safety = EncryptedBackup::parse_json(
+        &fs::read_to_string(directory.path().join("backups").join(&safety_name)).expect("ler"),
+    )
+    .expect("parse snapshot");
+    let safety_state: Value = serde_json::from_slice(
+        &safety
+            .decrypt(&key(), Some("ws-default"))
+            .expect("abrir snapshot"),
+    )
+    .expect("json snapshot");
+    assert_eq!(safety_state, legacy_v1);
 }
 
 #[test]
@@ -788,6 +811,24 @@ fn schema_futuro_no_disco_422_sem_quarentena_e_restauracao_recupera() {
     assert_eq!(store.health().expect("health").store_status(), "READY");
     let loaded = store.load().expect("load").expect("estado");
     assert_eq!(loaded.state["settings"]["officeName"], "Restaurado");
+    let safety_name = restored
+        .safety_snapshot
+        .expect("snapshot de segurança do estado em schema futuro");
+    let safety_path = directory.path().join("backups").join(&safety_name);
+    let safety = EncryptedBackup::parse_json(&fs::read_to_string(&safety_path).expect("ler"))
+        .expect("parse snapshot");
+    assert_eq!(
+        safety.purpose.as_deref(),
+        Some(PRE_RESTORE_SNAPSHOT_PURPOSE)
+    );
+    let safety_state: Value = serde_json::from_slice(
+        &safety
+            .decrypt(&key(), Some("ws-default"))
+            .expect("abrir snapshot"),
+    )
+    .expect("json snapshot");
+    assert_eq!(safety_state["schemaVersion"], 13);
+    assert_eq!(safety_state["dataVersion"], 13);
 }
 
 #[test]
@@ -1958,4 +1999,88 @@ fn backup_listagem_e_restauracao_ignoram_os_arquivos_da_trava() {
     assert!(store.acquire_instance_lock().is_err());
     drop(lock);
     store.acquire_instance_lock().expect("trava livre de novo");
+}
+
+#[test]
+fn backup_grande_acima_do_limite_de_restauracao_e_recusado_na_criacao() {
+    let directory = TempDir::new().expect("tempdir");
+    let store = make_store(directory.path());
+    let mut large = minimal_state();
+    large["intimations"] = json!([{
+        "id": "intimation-backup-grande",
+        "externalId": "manual:backup-grande",
+        "text": "a".repeat(8_000_000)
+    }]);
+    store.save(&large, None).expect("estado de 8 MB aceito");
+    let error = store
+        .create_backup("advogada.teste")
+        .expect_err("backup acima do limite de restauração");
+    assert!(matches!(
+        error,
+        StorageError::PayloadTooLarge { limit_bytes } if limit_bytes == MAX_BACKUP_RESTORE_BYTES
+    ));
+    assert_eq!(error.status_code(), 413);
+    assert!(store.list_backups().expect("lista").is_empty());
+}
+
+#[test]
+fn backup_no_limite_exato_e_criado_e_restaurado() {
+    let measure_dir = TempDir::new().expect("tempdir medida");
+    let measure_store = make_store(measure_dir.path());
+    measure_store
+        .save(&synthetic_state("No limite"), None)
+        .expect("save medida");
+    let measured = measure_store
+        .create_backup("advogada.teste")
+        .expect("backup medida");
+    let limit = fs::read(&measured.path).expect("bytes medida").len();
+
+    let directory = TempDir::new().expect("tempdir");
+    let store = StateStore::new(
+        WorkspacePaths::default_workspace(directory.path()).expect("paths"),
+        key(),
+        APP_VERSION,
+    )
+    .expect("store")
+    .with_limits(StorageLimits {
+        max_state_bytes: MAX_STATE_PAYLOAD_BYTES,
+        max_backup_bytes: limit,
+    })
+    .with_clock(clock(NOW_ISO));
+    store
+        .save(&synthetic_state("No limite"), None)
+        .expect("save");
+    let record = store
+        .create_backup("advogada.teste")
+        .expect("backup no limite exato");
+    assert_eq!(fs::read(&record.path).expect("bytes").len(), limit);
+    let restored = store
+        .restore_backup_file(&record.file_name, "advogada.teste")
+        .expect("restauração no limite exato");
+    assert_eq!(restored.schema_version, 12);
+
+    let below = StateStore::new(
+        WorkspacePaths::default_workspace(directory.path()).expect("paths"),
+        key(),
+        APP_VERSION,
+    )
+    .expect("store")
+    .with_limits(StorageLimits {
+        max_state_bytes: MAX_STATE_PAYLOAD_BYTES,
+        max_backup_bytes: limit - 1,
+    })
+    .with_clock(clock(NOW_ISO));
+    let backups_before = below.list_backups().expect("lista").len();
+    let error = below
+        .create_backup("advogada.teste")
+        .expect_err("backup acima do limite");
+    assert!(matches!(
+        error,
+        StorageError::PayloadTooLarge { limit_bytes } if limit_bytes == limit - 1
+    ));
+    assert_eq!(
+        below.list_backups().expect("lista").len(),
+        backups_before,
+        "backup recusado não grava arquivo"
+    );
 }

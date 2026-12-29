@@ -136,11 +136,17 @@ fn write_unique_backup_json(
     directory: &Path,
     base: &str,
     value: &Value,
+    max_bytes: Option<usize>,
 ) -> Result<(String, PathBuf)> {
     let mut bytes = serde_json::to_vec_pretty(value).map_err(|error| {
         StorageError::InvalidState(format!("Falha ao serializar JSON: {error}"))
     })?;
     bytes.push(b'\n');
+    if let Some(limit_bytes) = max_bytes {
+        if bytes.len() > limit_bytes {
+            return Err(StorageError::PayloadTooLarge { limit_bytes });
+        }
+    }
     let stem = base.strip_suffix(BACKUP_SUFFIX).unwrap_or(base);
     for _ in 0..32 {
         let candidate = format!("{stem}-{}{BACKUP_SUFFIX}", hex_suffix(8));
@@ -171,6 +177,7 @@ pub(crate) fn write_pre_migration_envelope(
     app_version: &str,
     state_value: &Value,
     now_iso: &str,
+    max_backup_bytes: usize,
 ) -> Result<PathBuf> {
     let directory = paths.ensure_pre_migration_dir()?;
     let plaintext = serde_json::to_vec(state_value).map_err(|error| {
@@ -196,7 +203,7 @@ pub(crate) fn write_pre_migration_envelope(
         "{PRE_MIGRATION_PREFIX}{}{BACKUP_SUFFIX}",
         timestamp_slug(now_iso)
     );
-    let (_, target) = write_unique_backup_json(&directory, &base, &value)?;
+    let (_, target) = write_unique_backup_json(&directory, &base, &value, Some(max_backup_bytes))?;
     Ok(target)
 }
 
@@ -257,11 +264,13 @@ impl StateStore {
         directory: &Path,
         base_name: &str,
         payload: &EncryptedBackup,
+        max_bytes: Option<usize>,
     ) -> Result<BackupFileRecord> {
         let value = serde_json::to_value(payload).map_err(|error| {
             StorageError::InvalidState(format!("Falha ao serializar backup: {error}"))
         })?;
-        let (file_name, target) = write_unique_backup_json(directory, base_name, &value)?;
+        let (file_name, target) =
+            write_unique_backup_json(directory, base_name, &value, max_bytes)?;
         Ok(BackupFileRecord {
             file_name,
             path: target,
@@ -295,7 +304,12 @@ impl StateStore {
             "{BACKUP_FILE_PREFIX}{}{BACKUP_SUFFIX}",
             timestamp_slug(&now_iso)
         );
-        self.write_backup_record(&directory, &base, &payload)
+        self.write_backup_record(
+            &directory,
+            &base,
+            &payload,
+            Some(self.limits().max_backup_bytes),
+        )
     }
 
     fn create_safety_snapshot_locked(
@@ -317,7 +331,7 @@ impl StateStore {
             "{SAFETY_SNAPSHOT_PREFIX}{}{BACKUP_SUFFIX}",
             timestamp_slug(now_iso)
         );
-        self.write_backup_record(&directory, &base, &payload)
+        self.write_backup_record(&directory, &base, &payload, None)
     }
 
     /// Lista backups (`.atrium-backup`, incluindo snapshots de segurança)
@@ -531,25 +545,22 @@ impl StateStore {
     ) -> Result<RestoreOutcome> {
         let _guard = self.lock_mutation()?;
         let health = self.health()?;
-        let current = if health.is_write_blocked() {
-            None
-        } else {
-            match self.read_current_envelope_locked() {
-                Ok(value) => value,
-                Err(StorageError::StateUnreadable) => {
-                    let now_iso = self.now_iso();
-                    let raw = fs::read(self.paths().app_state_file()).unwrap_or_default();
-                    let details = self.quarantine_state_locked(
-                        &raw,
-                        reasons::DECRYPTION_ERROR,
-                        Some("O estado criptografado não pôde ser aberto.".to_string()),
-                        &now_iso,
-                    )?;
-                    self.set_health_recovery(details)?;
-                    None
-                }
-                Err(error) => return Err(error),
+        let current = match self.read_current_envelope_locked() {
+            Ok(value) => value,
+            Err(StorageError::StateUnreadable) if health.is_write_blocked() => None,
+            Err(StorageError::StateUnreadable) => {
+                let now_iso = self.now_iso();
+                let raw = fs::read(self.paths().app_state_file()).unwrap_or_default();
+                let details = self.quarantine_state_locked(
+                    &raw,
+                    reasons::DECRYPTION_ERROR,
+                    Some("O estado criptografado não pôde ser aberto.".to_string()),
+                    &now_iso,
+                )?;
+                self.set_health_recovery(details)?;
+                None
             }
+            Err(error) => return Err(error),
         };
         let now_iso = self.now_iso();
         let safety_snapshot = if let Some(current_ref) = current.as_ref() {
