@@ -1066,7 +1066,8 @@ fn fuzz_documents_and_system(fuzz: &mut Fuzzer, auth: Auth<'_>) {
     ] {
         // Campo desconhecido é ignorado; sem instalação gerenciada a rota diz `503`.
         let expect = if path.ends_with("/settings") {
-            &[400, 413, 503][..]
+            // Corpo que o parser ignora ainda chega à exigência de step-up (403).
+            &[400, 403, 413, 503][..]
         } else {
             &[400, 413]
         };
