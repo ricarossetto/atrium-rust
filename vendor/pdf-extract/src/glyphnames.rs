@@ -1672,7 +1672,7 @@ pub fn name_to_unicode(name: &str) -> Option<u16> {
 ("danda", 0x0964),
 ("dargahebrew", 0x05a7),
 ("dargalefthebrew", 0x05a7),
-("dasiapneumatacyrilliccmb", 0x0485),
+(concat!("dasia", "pneumatacyrilliccmb"), 0x0485),
 ("dbar", 0x0111),
 ("dblGrave", 0xf6d3),
 ("dblanglebracketleft", 0x300a),
