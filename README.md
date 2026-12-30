@@ -4,7 +4,7 @@ O **ATRIUM Senda** é um sistema de gestão jurídica que roda no computador do 
 
 Este repositório contém a reescrita do Senda em Rust: servidor local, interface web compilada para WebAssembly, linha de comando, instalador e atualizador.
 
-> **Versão atual: `0.1.0-beta.3`.** É uma versão beta. Faça backup antes de atualizar e confira prazos e cálculos por conta própria. O ATRIUM não substitui a consulta às fontes oficiais.
+> **Versão atual: `0.1.0-beta.4`.** É uma versão beta. Faça backup antes de atualizar e confira prazos e cálculos por conta própria. O ATRIUM não substitui a consulta às fontes oficiais.
 
 ## O que ele faz
 
@@ -31,7 +31,7 @@ Exemplo em Linux x64, depois de baixar o instalador e o `SHA256SUMS.txt`:
 sha256sum --ignore-missing -c SHA256SUMS.txt
 chmod +x atrium-installer-linux-x64
 ./atrium-installer-linux-x64 install --channel beta \
-  --feed-url https://github.com/ricarossetto/atrium-rust/releases/download/v0.1.0-beta.3/manifest.signed.json
+  --feed-url https://github.com/ricarossetto/atrium-rust/releases/download/v0.1.0-beta.4/manifest.signed.json
 ~/.local/share/atrium-rust/bin/atrium serve
 ```
 

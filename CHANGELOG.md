@@ -2,6 +2,32 @@
 
 Mudanças relevantes para quem usa ou compila o ATRIUM Senda em Rust. As versões seguem o [SemVer](https://semver.org/lang/pt-BR/).
 
+## [0.1.0-beta.4] — 2026-12-30
+
+### Adicionado
+- UI alternativa Beta opt-in, desligada por padrão: abra com `?ui=beta` (ou ative pela tela) e volte com `?ui=padrao` ou **Voltar ao padrão**. Aplica sobre a mesma estrutura, telas e textos o acabamento do conceito F (paleta AcertaPrev, Inter + Playfair offline, revelação de tema, números em odômetro, estado ocupado dos botões, animação das abas e atalho de busca), com `prefers-reduced-motion` respeitado. A interface padrão permanece intacta.
+
+### Corrigido
+- Correções da auditoria Ponytail — Must fix 1–12:
+  - LC 142 lê o salário manual em reais, não em centavos.
+  - TVM desconta a prestação (PMT) nos dois ramos ao calcular o valor futuro.
+  - Coeficiente previdenciário limitado a 100% do salário de benefício.
+  - Domicílio preserva sigilo, urgência e ciência, inclusive valores numéricos/fracionários e textuais, falhando fechado em entradas inválidas.
+  - eproc bloqueia página de processo restrito e DataJud trata nível de sigilo fracionário, texto e booleano falhando fechado.
+  - Leitores assíncronos de arquivo na interface conferem época/permissão da sessão e descartam dados da sessão anterior.
+  - Troca de sessão detectada por `/api/auth/status` limpa estado, caches e segredos pendentes.
+  - Backup de estado grande falha fechado ao exceder o limite em vez de gerar arquivo irrestaurável; restauração preserva os bytes originais em `recovery/` quando o schema é futuro ou o estado está em recuperação.
+  - Leitor de CNIS em PDF aceita imagens legítimas e bloqueia XObject malformado, não-Form e ciclos; a importação de planilha CNIS conserva competências de grupo CNPJ existente (com vendorização do `pdf-extract 0.12.1` corrigido).
+- Correções da auditoria Ponytail — Should fix 13–20 (o item 19 é do Senda original, fora deste repositório):
+  - `atrium.env` é restringido a `0600` e a higiene de segredos amplia a detecção de chaves/aliases em arquivos de ambiente.
+  - Atualização de lançamento financeiro aninhado valida vínculos e workspace.
+  - Anti-SSRF fixa a resolução DNS validada por hop e falha fechado em erro de resolução.
+  - Login limpa cookies legados e logout/revogação restringe o dispositivo confiável à conta da sessão.
+  - Mutações com corpo revalidam sessão/papel depois de ler o corpo; aplicar, reverter e configurar atualizações exigem step-up.
+  - Atualização preserva a release anterior até a promoção e restaura a substituída em queda ou retry antes de limpar o staging.
+  - A regra de privacidade foi unificada em `AccessPolicy` para projeção, busca, servidor e interface, incluindo termos monitorados, alias e escopo/workspace malformados.
+- Outras correções: locks e higiene de chaves no instalador, classificação privada cross-workspace e revalidação de sessão/papel judicial depois do corpo.
+
 ## [0.1.0-beta.3] — 2026-12-28
 
 ### Adicionado
@@ -99,6 +125,7 @@ Primeira versão publicada.
 ### Segurança
 - Proteção contra SSRF em conexões externas, limites contra arquivos e cálculos abusivos e limpeza da memória da interface ao sair.
 
+[0.1.0-beta.4]: https://github.com/ricarossetto/atrium-rust/releases/tag/v0.1.0-beta.4
 [0.1.0-beta.3]: https://github.com/ricarossetto/atrium-rust/releases/tag/v0.1.0-beta.3
 [0.1.0-beta.2]: https://github.com/ricarossetto/atrium-rust/releases/tag/v0.1.0-beta.2
 [0.1.0-beta.1]: https://github.com/ricarossetto/atrium-rust/releases/tag/v0.1.0-beta.1

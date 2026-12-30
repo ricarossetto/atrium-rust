@@ -23,8 +23,8 @@ Teste apenas na sua própria instalação. Não teste contra portais judiciais, 
 
 | Versão | Correções de segurança |
 |---|---|
-| `0.1.0-beta.3` | Sim |
-| `0.1.0-beta.2` | Não; atualize |
+| `0.1.0-beta.4` | Sim |
+| `0.1.0-beta.3` | Não; atualize |
 
 Durante a fase beta, só a versão mais recente recebe correções.
 
