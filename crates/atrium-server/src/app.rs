@@ -3575,7 +3575,7 @@ async fn inspect_judicial_credential_qr(
     let csrf = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
-    let (_, session) = require_mutation_session_async(&state, ctx, csrf).await?;
+    let (token, session) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
     require_judicial_admin(&state, &session)?;
 
     let bytes = read_body_limited(request, INSPECT_QR_BODY_LIMIT)
@@ -3585,6 +3585,8 @@ async fn inspect_judicial_credential_qr(
         parse_zeroized_json_body(bytes, "JSON de inspeção QR inválido.")?;
     let qr_secret = atrium_security::SecretString::new(std::mem::take(&mut body.qr_payload));
     drop(body);
+    let (_, session) = revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
+    require_judicial_admin(&state, &session)?;
 
     let inspected =
         tokio::task::spawn_blocking(move || inspect_qr_payload(qr_secret.expose_secret()))
@@ -3643,6 +3645,8 @@ async fn delete_judicial_credential(
         ensure_json_content_type(&headers)?;
     }
     let step_up_token = step_up_header_required(&headers)?;
+    let (ctx, session) = revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
+    require_judicial_admin(&state, &session)?;
 
     consume_step_up_async(&state, token, step_up_token, "vault:write", ctx).await?;
 
@@ -3699,12 +3703,14 @@ async fn verify_judicial_credential_totp(
     let csrf = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
-    let (_, session) = require_mutation_session_async(&state, ctx, csrf).await?;
+    let (token, session) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
     require_judicial_admin(&state, &session)?;
     let vault = require_vault(&state)?;
 
     let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
     let mut body: VerifyTotpRequest = parse_json_body(&bytes, "JSON inválido.")?;
+    let (_, session) = revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
+    require_judicial_admin(&state, &session)?;
     let workspace_id = session_workspace(&session);
     let actor = session.user.username.clone();
     let code = std::mem::take(&mut body.code);
@@ -3727,11 +3733,13 @@ async fn diagnose_judicial_collector(
     let csrf = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
-    let (_, session) = require_mutation_session_async(&state, ctx, csrf).await?;
+    let (token, session) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
     require_judicial_admin(&state, &session)?;
 
     let bytes = read_body_limited(request, DIAGNOSE_BODY_LIMIT).await?;
     let input: DiagnoseRequest = parse_json_body(&bytes, "JSON de diagnóstico inválido.")?;
+    let (_, session) = revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
+    require_judicial_admin(&state, &session)?;
     let workspace_id = session_workspace(&session);
     let actor = session.user.username.clone();
     let vault = state.inner.vault.clone();

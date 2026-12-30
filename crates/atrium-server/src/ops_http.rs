@@ -1617,7 +1617,7 @@ pub(crate) async fn enqueue_judicial_job(
     let csrf = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
-    let (_, session) = require_mutation_session_async(&state, ctx, csrf).await?;
+    let (token, session) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
     require_judicial_admin(&state, &session)?;
     let key = encryption_key_required(&state)?;
 
@@ -1638,6 +1638,8 @@ pub(crate) async fn enqueue_judicial_job(
         dry_run,
         is_tjrs,
     );
+    let (_, session) = revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
+    require_judicial_admin(&state, &session)?;
     let now_ms = now_ms_i64(&state);
     let workspace_id = session_workspace(&session);
     let data_dir = state.inner.config.data_dir.clone();
@@ -2095,7 +2097,7 @@ pub(crate) async fn run_judicial_job(
     let csrf = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
-    let (_, session) = require_mutation_session_async(&state, ctx, csrf).await?;
+    let (token, session) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
     require_judicial_admin(&state, &session)?;
     let queue_key = encryption_key_required(&state)?;
     let comms_key = encryption_key_required(&state)?;
@@ -2128,6 +2130,8 @@ pub(crate) async fn run_judicial_job(
     }
 
     let dry_run_override = body.dry_run;
+    let (_, session) = revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
+    require_judicial_admin(&state, &session)?;
     let workspace_id = session_workspace(&session);
     let data_dir = state.inner.config.data_dir.clone();
     let runtime = state.inner.collector_runtime.clone();

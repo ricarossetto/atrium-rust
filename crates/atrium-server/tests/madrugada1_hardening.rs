@@ -487,6 +487,31 @@ fn start_upload(addr: SocketAddr, cookie: &str, csrf: &str, length: usize) -> St
     stream
 }
 
+/// Abre `method path` com corpo pendente e para no `100 Continue` emitido
+/// quando o handler autoriza e começa a ler o corpo.
+fn start_body_upload(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    length: usize,
+) -> StdStream {
+    let mut stream = connect(addr);
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n\
+         Content-Type: application/json\r\nContent-Length: {length}\r\n\
+         Connection: close\r\nExpect: 100-continue\r\n"
+    )
+    .expect("cabeçalhos");
+    for (name, value) in headers {
+        write!(stream, "{name}: {value}\r\n").expect("cabeçalho");
+    }
+    write!(stream, "\r\n").expect("fim dos cabeçalhos");
+    assert!(read_until(&mut stream, "\r\n\r\n").starts_with("HTTP/1.1 100"));
+    stream
+}
+
 // ---------------------------------------------------------------------------
 // C5
 // ---------------------------------------------------------------------------
@@ -985,4 +1010,58 @@ async fn login_limpa_cookies_legados_e_logout_nao_apaga_dispositivo_de_outra_con
     )
     .await;
     assert_eq!(ana_status2.json()["trustedDevice"], true);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c5_rebaixamento_durante_corpo_impede_verificacao_de_credencial() {
+    let env = env();
+    let admin = setup_admin(&env.router).await;
+    let target_id = add_member(&env.router, &admin, "gestor.judicial", "office_manager").await;
+    let gestor_login = login(&env.router, "gestor.judicial", "UA/judicial", false).await;
+    let gestor = session_from(&gestor_login);
+    let limits = HttpLimits {
+        body_read_timeout: Duration::from_secs(120),
+        ..limits()
+    };
+    let addr = serve_tcp(env.router.clone(), limits).await;
+    let payload = json!({ "code": "123456" }).to_string();
+    let (cookie, csrf) = (gestor.cookie.clone(), gestor.csrf.clone());
+    let length = payload.len();
+    let mut upload = client(move || {
+        start_body_upload(
+            addr,
+            "POST",
+            "/api/judicial/credentials/cred-inexistente/totp/verify",
+            &[
+                ("Cookie", cookie.as_str()),
+                ("X-CSRF-Token", csrf.as_str()),
+                ("User-Agent", "UA/judicial"),
+            ],
+            length,
+        )
+    })
+    .await;
+
+    let uri = format!("/api/admin/users/{target_id}/role");
+    let changed = support::post_json_step_up(
+        &env.router,
+        &uri,
+        &admin,
+        "admin:users",
+        &json!({ "role": "intern" }),
+    )
+    .await;
+    assert_eq!(changed.status, StatusCode::OK, "{}", changed.text());
+
+    let payload = payload.clone();
+    let response = client(move || {
+        upload.write_all(payload.as_bytes()).expect("corpo");
+        read_to_close(&mut upload)
+    })
+    .await;
+    assert!(
+        response.starts_with("HTTP/1.1 401") || response.starts_with("HTTP/1.1 403"),
+        "credencial não pode executar após rebaixamento durante o corpo: {response}"
+    );
+    assert!(!response.contains("HTTP/1.1 404"), "{response}");
 }
