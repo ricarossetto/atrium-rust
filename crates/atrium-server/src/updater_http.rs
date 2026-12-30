@@ -24,9 +24,9 @@ use axum::Json;
 use serde::{Deserialize, Serialize};
 
 use crate::app::{
-    context_from_request, ensure_allowed_origin, ensure_json_content_type, parse_json_body,
-    read_body_limited, require_mutation_session_async, require_session_async, AppState,
-    AUTH_BODY_LIMIT,
+    consume_step_up_async, context_from_request, ensure_allowed_origin, ensure_json_content_type,
+    parse_json_body, read_body_limited, require_mutation_session_async, require_session_async,
+    revalidate_mutation_session_async, step_up_header_required, AppState, AUTH_BODY_LIMIT,
 };
 use crate::config::ServerConfig;
 use crate::error::ApiError;
@@ -35,6 +35,8 @@ use crate::timefmt::{format_iso8601_utc, now_unix, sanitize_iso8601_utc};
 
 /// Comprimento máximo de mensagem de erro sanitizada exposta na API JSON de atualizações.
 const MAX_PUBLIC_ERROR_LEN: usize = 200;
+/// Escopo de step-up para aplicar, reverter e configurar atualizações.
+pub const UPDATES_STEP_UP_SCOPE: &str = "updates:manage";
 
 #[derive(Debug, Default, Clone)]
 struct UpdateRuntimeState {
@@ -702,7 +704,7 @@ pub(crate) async fn apply_system_update(
     let csrf = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
-    let (_, session) = require_mutation_session_async(&state, ctx, csrf).await?;
+    let (token, session) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
     require_update_admin(&state, &session)?;
 
     let content_type_present = headers.contains_key(header::CONTENT_TYPE);
@@ -713,6 +715,11 @@ pub(crate) async fn apply_system_update(
             let _: serde_json::Value = parse_json_body(&bytes, "JSON inválido.")?;
         }
     }
+    let step_up_token = step_up_header_required(&headers)?;
+    let (ctx, session) =
+        revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
+    require_update_admin(&state, &session)?;
+    consume_step_up_async(&state, token, step_up_token, UPDATES_STEP_UP_SCOPE, ctx).await?;
 
     let manager = state.inner.updater.clone();
     let _guard = InProgressGuard::try_acquire(&manager.in_progress).ok_or_else(|| {
@@ -784,7 +791,7 @@ pub(crate) async fn rollback_system_update(
     let csrf = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
-    let (_, session) = require_mutation_session_async(&state, ctx, csrf).await?;
+    let (token, session) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
     require_update_admin(&state, &session)?;
 
     let content_type_present = headers.contains_key(header::CONTENT_TYPE);
@@ -795,6 +802,11 @@ pub(crate) async fn rollback_system_update(
             let _: serde_json::Value = parse_json_body(&bytes, "JSON inválido.")?;
         }
     }
+    let step_up_token = step_up_header_required(&headers)?;
+    let (ctx, session) =
+        revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
+    require_update_admin(&state, &session)?;
+    consume_step_up_async(&state, token, step_up_token, UPDATES_STEP_UP_SCOPE, ctx).await?;
 
     let manager = state.inner.updater.clone();
     let _guard = InProgressGuard::try_acquire(&manager.in_progress).ok_or_else(|| {
@@ -850,7 +862,7 @@ pub(crate) async fn save_system_update_settings(
     let csrf = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
-    let (_, session) = require_mutation_session_async(&state, ctx, csrf).await?;
+    let (token, session) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
     require_update_admin(&state, &session)?;
 
     ensure_json_content_type(&headers)?;
@@ -876,6 +888,12 @@ pub(crate) async fn save_system_update_settings(
             .with_code("INVALID_CHECK_INTERVAL"));
         }
     }
+
+    let step_up_token = step_up_header_required(&headers)?;
+    let (ctx, session) =
+        revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
+    require_update_admin(&state, &session)?;
+    consume_step_up_async(&state, token, step_up_token, UPDATES_STEP_UP_SCOPE, ctx).await?;
 
     let manager = state.inner.updater.clone();
     let _guard = InProgressGuard::try_acquire(&manager.in_progress).ok_or_else(|| {

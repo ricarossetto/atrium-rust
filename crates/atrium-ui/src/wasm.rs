@@ -1377,6 +1377,9 @@ enum PendingStepUpAction {
     OwnershipTransfer {
         target: String,
     },
+    SystemUpdateApply,
+    SystemUpdateRollback,
+    SystemUpdateSettings,
 }
 
 impl PendingStepUpAction {
@@ -1391,6 +1394,9 @@ impl PendingStepUpAction {
             Self::BackupRestore { .. } => "backup:restore",
             Self::MfaRotateStart | Self::MfaRecoveryCodes => "account:mfa",
             Self::OwnershipTransfer { .. } => "office:ownership",
+            Self::SystemUpdateApply
+            | Self::SystemUpdateRollback
+            | Self::SystemUpdateSettings => "updates:manage",
         }
     }
 
@@ -1414,6 +1420,13 @@ impl PendingStepUpAction {
             }
             Self::OwnershipTransfer { .. } => {
                 "Confirme sua identidade para transferir a titularidade."
+            }
+            Self::SystemUpdateApply => "Confirme sua identidade para aplicar a atualização.",
+            Self::SystemUpdateRollback => {
+                "Confirme sua identidade para restaurar a versão anterior."
+            }
+            Self::SystemUpdateSettings => {
+                "Confirme sua identidade para salvar as preferências de atualização."
             }
         }
     }
@@ -1485,6 +1498,15 @@ fn dispatch_pending_step_up_action(action: PendingStepUpAction, step_up_token: S
         }
         PendingStepUpAction::OwnershipTransfer { target } => {
             spawn_ownership_transfer(target, step_up_token);
+        }
+        PendingStepUpAction::SystemUpdateApply => {
+            apply_system_update(step_up_token);
+        }
+        PendingStepUpAction::SystemUpdateRollback => {
+            rollback_system_update(step_up_token);
+        }
+        PendingStepUpAction::SystemUpdateSettings => {
+            save_system_update_settings(step_up_token);
         }
     }
 }
@@ -3880,13 +3902,40 @@ fn handle_action(element: &Element, action: &str) {
             check_system_updates();
         }
         "system-updates-apply" => {
-            apply_system_update();
+            if !with_app(|app| app.is_admin()) {
+                return;
+            }
+            if let Some(step_up) =
+                with_app(|app| app.take_step_up_token("updates:manage", now_ms()))
+            {
+                apply_system_update(step_up);
+            } else {
+                prompt_step_up_for_action(PendingStepUpAction::SystemUpdateApply);
+            }
         }
         "system-updates-rollback" => {
-            rollback_system_update();
+            if !with_app(|app| app.is_admin()) {
+                return;
+            }
+            if let Some(step_up) =
+                with_app(|app| app.take_step_up_token("updates:manage", now_ms()))
+            {
+                rollback_system_update(step_up);
+            } else {
+                prompt_step_up_for_action(PendingStepUpAction::SystemUpdateRollback);
+            }
         }
         "system-updates-save-settings" => {
-            save_system_update_settings();
+            if !with_app(|app| app.is_admin()) {
+                return;
+            }
+            if let Some(step_up) =
+                with_app(|app| app.take_step_up_token("updates:manage", now_ms()))
+            {
+                save_system_update_settings(step_up);
+            } else {
+                prompt_step_up_for_action(PendingStepUpAction::SystemUpdateSettings);
+            }
         }
         "backup-create" => {
             if !with_app(|app| app.is_admin()) {
@@ -6012,8 +6061,9 @@ fn check_system_updates() {
     });
 }
 
-fn apply_system_update() {
+fn apply_system_update(mut step_up_token: String) {
     if !with_app(|app| app.is_admin()) {
+        scrub_string(&mut step_up_token);
         return;
     }
     let epoch = current_auth_epoch();
@@ -6023,13 +6073,16 @@ fn apply_system_update() {
     });
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
-        let result = http_request(
+        let result = http_request_full(
             "POST",
             SYSTEM_UPDATES_APPLY_PATH,
             Some("{}".to_string()),
             csrf.as_deref(),
+            None,
+            Some(&step_up_token),
         )
         .await;
+        scrub_string(&mut step_up_token);
         if current_auth_epoch() != epoch {
             return;
         }
@@ -6070,8 +6123,9 @@ fn apply_system_update() {
     });
 }
 
-fn rollback_system_update() {
+fn rollback_system_update(mut step_up_token: String) {
     if !with_app(|app| app.is_admin()) {
+        scrub_string(&mut step_up_token);
         return;
     }
     let epoch = current_auth_epoch();
@@ -6081,13 +6135,16 @@ fn rollback_system_update() {
     });
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
-        let result = http_request(
+        let result = http_request_full(
             "POST",
             SYSTEM_UPDATES_ROLLBACK_PATH,
             Some("{}".to_string()),
             csrf.as_deref(),
+            None,
+            Some(&step_up_token),
         )
         .await;
+        scrub_string(&mut step_up_token);
         if current_auth_epoch() != epoch {
             return;
         }
@@ -6128,8 +6185,9 @@ fn rollback_system_update() {
     });
 }
 
-fn save_system_update_settings() {
+fn save_system_update_settings(mut step_up_token: String) {
     if !with_app(|app| app.is_admin()) {
+        scrub_string(&mut step_up_token);
         return;
     }
     let (csrf, req) = with_app(|app| {
@@ -6144,6 +6202,7 @@ fn save_system_update_settings() {
     let payload = match serialize_system_update_settings(&req) {
         Ok(body) => body,
         Err(err) => {
+            scrub_string(&mut step_up_token);
             with_app(|app| app.system_update_mutation_failed(&err));
             render_preserving_focus();
             return;
@@ -6152,13 +6211,16 @@ fn save_system_update_settings() {
     let epoch = current_auth_epoch();
     render_preserving_focus();
     wasm_bindgen_futures::spawn_local(async move {
-        let result = http_request(
+        let result = http_request_full(
             "POST",
             SYSTEM_UPDATES_SETTINGS_PATH,
             Some(payload),
             csrf.as_deref(),
+            None,
+            Some(&step_up_token),
         )
         .await;
+        scrub_string(&mut step_up_token);
         if current_auth_epoch() != epoch {
             return;
         }

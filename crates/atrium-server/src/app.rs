@@ -860,6 +860,22 @@ pub(crate) async fn require_mutation_session_async(
     Ok((token, session))
 }
 
+/// Relê a sessão já aceita (somente o token que autenticou) depois de ler um
+/// corpo grande, para que suspensão/rebaixamento durante o envio valham antes da escrita.
+pub(crate) async fn revalidate_mutation_session_async(
+    state: &AppState,
+    token: &str,
+    ctx: &AuthContext,
+    csrf: Option<&str>,
+) -> Result<(AuthContext, SessionInfo), ApiError> {
+    let scoped = AuthContext {
+        session_tokens: vec![token.to_string()],
+        ..ctx.clone()
+    };
+    let (_, session) = require_mutation_session_async(state, scoped.clone(), csrf).await?;
+    Ok((scoped, session))
+}
+
 fn session_cookie_value(token: &str, secure: bool) -> String {
     format!(
         "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_COOKIE_MAX_AGE}{}",
@@ -3518,6 +3534,9 @@ async fn upsert_judicial_credential(
         .map_err(code_payload_too_large)?;
     let http_req: UpsertCredentialHttpRequest =
         parse_zeroized_json_body(bytes, "JSON de credencial inválido.")?;
+    let (ctx, session) =
+        revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
+    require_judicial_admin(&state, &session)?;
     consume_step_up_async(&state, token, step_up_token, "vault:write", ctx).await?;
     let (mut input, qr_account_index) = http_req.into_parts();
     let workspace_id = session_workspace(&session);

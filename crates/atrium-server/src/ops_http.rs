@@ -60,9 +60,10 @@ use serde_json::{json, Value};
 
 use crate::app::{
     consume_step_up_async, context_from_request, ensure_allowed_origin, ensure_json_content_type,
-    now_ms_i64, parse_json_body, principal_context_from_session, read_body_limited, repo_load,
-    require_judicial_admin, require_mutation_session_async, require_session_async, scrub_string,
-    session_workspace, step_up_header_required, AppState, AUTH_BODY_LIMIT,
+    now_ms_i64, parse_json_body, principal_context_from_session, read_body_limited,
+    revalidate_mutation_session_async, repo_load, require_judicial_admin,
+    require_mutation_session_async, require_session_async, scrub_string, session_workspace,
+    step_up_header_required, AppState, AUTH_BODY_LIMIT,
 };
 use crate::error::ApiError;
 use crate::judicial_diagnose::CollectorRuntime;
@@ -752,7 +753,10 @@ pub(crate) async fn create_system_backup(
         }
     }
     let step_up_token = step_up_header_required(&headers)?;
-
+    let (ctx, session) =
+        revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
+    require_office_admin(&state, &session)?;
+    ensure_backup_workspace(&state, &session)?;
     consume_step_up_async(
         &state,
         token,
@@ -803,6 +807,10 @@ pub(crate) async fn restore_system_backup(
     let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
     let body: BackupRestoreBody = parse_json_body(&bytes, "JSON de restauração inválido.")?;
     let backup_name = validate_backup_name(&body.name)?;
+    let (_, session) =
+        revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
+    require_office_admin(&state, &session)?;
+    ensure_backup_workspace(&state, &session)?;
 
     // Consome a prova de step-up (uso único, escopo `backup:restore`) antes de
     // consultar ou restaurar o arquivo em disco, evitando oráculo de existência.
@@ -2668,7 +2676,7 @@ pub(crate) async fn upload_document(
     let csrf = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
-    let (_, session) = require_mutation_session_async(&state, ctx, csrf).await?;
+    let (token, session) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
     let principal = principal_context_from_session(&session, now_ms_i64(&state));
     if principal.is_unknown() {
         return Err(
@@ -2683,6 +2691,15 @@ pub(crate) async fn upload_document(
         tokio::task::spawn_blocking(move || parse_json_body(&bytes, "JSON de documento inválido."))
             .await
             .map_err(|_| ApiError::internal())??;
+    let (_, session) =
+        revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
+    let principal = principal_context_from_session(&session, now_ms_i64(&state));
+    if principal.is_unknown() {
+        return Err(
+            ApiError::forbidden("Você não tem permissão para enviar documentos.")
+                .with_code("FORBIDDEN"),
+        );
+    }
     let name = validate_document_name(&body.name)?;
     let mime_type = body.mime_type.trim().to_string();
     let process_id = body
@@ -2812,7 +2829,7 @@ pub(crate) async fn delete_document(
     let csrf = headers
         .get("x-csrf-token")
         .and_then(|value| value.to_str().ok());
-    let (_, session) = require_mutation_session_async(&state, ctx, csrf).await?;
+    let (token, session) = require_mutation_session_async(&state, ctx.clone(), csrf).await?;
     let principal = principal_context_from_session(&session, now_ms_i64(&state));
     if principal.is_unknown() {
         return Err(
@@ -2826,6 +2843,15 @@ pub(crate) async fn delete_document(
     let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
     if !bytes.is_empty() || content_type_present {
         ensure_json_content_type(&headers)?;
+    }
+    let (_, session) =
+        revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
+    let principal = principal_context_from_session(&session, now_ms_i64(&state));
+    if principal.is_unknown() {
+        return Err(
+            ApiError::forbidden("Você não tem permissão para remover documentos.")
+                .with_code("FORBIDDEN"),
+        );
     }
     let doc_id = validate_document_id(&id).map_err(|_| {
         ApiError::bad_request("Identificador de documento inválido.")

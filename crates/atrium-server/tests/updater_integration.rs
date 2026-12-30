@@ -365,6 +365,29 @@ async fn updater_rbac_csrf_e_fluxo_completo_apply_rollback_settings() {
         );
     }
 
+    // 3b. Admin + CSRF sem prova de step-up não aplica/reverte/configura.
+    for path in [
+        "/api/system/updates/apply",
+        "/api/system/updates/rollback",
+        "/api/system/updates/settings",
+    ] {
+        let resp = post_json(
+            &router,
+            path,
+            Some(&admin.cookie),
+            Some(&admin.csrf),
+            &json!({}),
+        )
+        .await;
+        assert_eq!(
+            resp.status,
+            StatusCode::FORBIDDEN,
+            "POST {path} sem step-up deveria retornar 403: {}",
+            resp.text()
+        );
+        assert_eq!(resp.json()["code"], "STEP_UP_REQUIRED");
+    }
+
     // 4. GET /api/system/updates (admin autenticado).
     let status_resp = get(&router, "/api/system/updates", Some(&admin.cookie)).await;
     assert_eq!(status_resp.status, StatusCode::OK);
@@ -406,11 +429,11 @@ async fn updater_rbac_csrf_e_fluxo_completo_apply_rollback_settings() {
     );
 
     // 6. POST /api/system/updates/apply -> promove 0.2.0, preserva data_dir.
-    let apply_resp = post_json(
+    let apply_resp = support::post_json_step_up(
         &router,
         "/api/system/updates/apply",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "updates:manage",
         &json!({}),
     )
     .await;
@@ -425,11 +448,11 @@ async fn updater_rbac_csrf_e_fluxo_completo_apply_rollback_settings() {
     );
 
     // 7. POST /api/system/updates/rollback -> volta para 0.1.0, preserva data_dir.
-    let rollback_resp = post_json(
+    let rollback_resp = support::post_json_step_up(
         &router,
         "/api/system/updates/rollback",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "updates:manage",
         &json!({}),
     )
     .await;
@@ -449,11 +472,11 @@ async fn updater_rbac_csrf_e_fluxo_completo_apply_rollback_settings() {
     );
 
     // 8. POST /api/system/updates/settings -> persiste autoUpdateEnabled, checkIntervalMinutes e channel.
-    let settings_resp = post_json(
+    let settings_resp = support::post_json_step_up(
         &router,
         "/api/system/updates/settings",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "updates:manage",
         &json!({
             "autoUpdateEnabled": false,
             "checkIntervalMinutes": 1440,
@@ -497,11 +520,11 @@ async fn updater_rbac_csrf_e_fluxo_completo_apply_rollback_settings() {
         ("stable", Some(STABLE_FEED.to_string())),
         ("beta", beta_feed),
     ] {
-        let resp = post_json(
+        let resp = support::post_json_step_up(
             &router,
             "/api/system/updates/settings",
-            Some(&admin.cookie),
-            Some(&admin.csrf),
+            &admin,
+            "updates:manage",
             &json!({ "channel": channel }),
         )
         .await;
@@ -526,8 +549,14 @@ async fn updater_rbac_csrf_e_fluxo_completo_apply_rollback_settings() {
             ),
             ("/api/system/updates/rollback", json!({})),
         ] {
-            let resp =
-                post_json(&router, path, Some(&admin.cookie), Some(&admin.csrf), &body).await;
+            let resp = support::post_json_step_up(
+                &router,
+                path,
+                &admin,
+                "updates:manage",
+                &body,
+            )
+            .await;
             assert_eq!(resp.status, StatusCode::CONFLICT, "{path}: {}", resp.text());
             assert!(resp.text().contains("UPDATE_FOLDER_NOT_ALLOWED"));
             assert!(resp.text().contains("pasta própria") && !resp.text().contains("/home"));
@@ -647,11 +676,11 @@ async fn updater_fail_closed_rejeita_assinatura_adulterada_e_sha256_invalido() {
     *rel_state.manifest.lock().expect("lock") = bad_hash_manifest;
     *rel_state.bundle_bytes.lock().expect("lock") = bytes_v2;
 
-    let bad_hash_resp = post_json(
+    let bad_hash_resp = support::post_json_step_up(
         &router,
         "/api/system/updates/apply",
-        Some(&admin.cookie),
-        Some(&admin.csrf),
+        &admin,
+        "updates:manage",
         &json!({}),
     )
     .await;

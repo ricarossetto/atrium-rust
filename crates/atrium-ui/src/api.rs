@@ -156,6 +156,7 @@ pub const STEP_UP_SCOPES: &[&str] = &[
     "backup:restore",
     "admin:users",
     "backup:create",
+    "updates:manage",
 ];
 /// Status aceitos para atualização administrativa de usuários.
 pub const ADMIN_USER_STATUSES: &[&str] = &["active", "suspended", "inactive"];
@@ -3773,6 +3774,7 @@ pub fn step_up_scope_label(scope: &str) -> &'static str {
         "backup:restore" => "Restauração de backup",
         "admin:users" => "Gestão de usuários, papéis e convites",
         "backup:create" => "Criação de backup",
+        "updates:manage" => "Atualização do aplicativo",
         _ => "Ação sensível",
     }
 }
