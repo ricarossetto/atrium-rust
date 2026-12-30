@@ -124,7 +124,7 @@ pub struct UpdaterConfig {
     pub auto_update_enabled: bool,
     /// Intervalo periódico em minutos (limitado entre 15 e 10080).
     pub check_interval_minutes: u64,
-    /// Permite HTTP em loopback (`127.0.0.1` / `localhost` / `[::1]`) somente em testes.
+    /// Permite HTTP em loopback literal (`127.0.0.1` / `[::1]`) somente em testes.
     #[serde(default)]
     pub allow_insecure_loopback_for_tests: bool,
     /// Versão do atualizador para validar `min_updater_version` (padrão: `CARGO_PKG_VERSION`).
@@ -676,7 +676,69 @@ fn download_artifact_bytes_with_hosts(
     Ok(bytes)
 }
 
-fn build_http_agent(total_timeout: Duration) -> ureq::Agent {
+#[derive(Debug)]
+struct GuardedResolver {
+    allow_insecure_loopback_for_tests: bool,
+    allowed_release_hosts: Vec<String>,
+}
+
+fn resolver_error(message: String) -> ureq::Error {
+    ureq::Error::Io(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        message,
+    ))
+}
+
+fn host_for_match(host: &str) -> &str {
+    host.trim_start_matches('[').trim_end_matches(']')
+}
+
+impl ureq::unversioned::resolver::Resolver for GuardedResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> std::result::Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let raw_host = uri
+            .host()
+            .ok_or_else(|| ureq::Error::BadUri("URI sem host para resolução DNS".to_string()))?;
+        let host = host_for_match(raw_host);
+        if !self
+            .allowed_release_hosts
+            .iter()
+            .any(|allowed| host_for_match(allowed).eq_ignore_ascii_case(host))
+        {
+            return Err(resolver_error(format!(
+                "host '{host}' fora da allowlist de release permitida"
+            )));
+        }
+        let resolved = ureq::unversioned::resolver::DefaultResolver::default()
+            .resolve(uri, config, timeout)
+            .map_err(|err| match err {
+                ureq::Error::Timeout(t) => ureq::Error::Timeout(t),
+                other => resolver_error(format!(
+                    "falha ao resolver DNS para '{host}': {other}"
+                )),
+            })?;
+        let literal_loopback = matches!(host, "127.0.0.1" | "::1");
+        let allow_loopback =
+            self.allow_insecure_loopback_for_tests && literal_loopback;
+        validate_resolved_addrs(
+            &uri.to_string(),
+            host,
+            resolved.iter().copied(),
+            allow_loopback,
+        )
+        .map_err(|err| match err {
+            InstallerError::Network { reason, .. } => resolver_error(reason),
+            other => resolver_error(other.to_string()),
+        })?;
+        Ok(resolved)
+    }
+}
+
+fn build_http_agent(total_timeout: Duration, resolver: GuardedResolver) -> ureq::Agent {
     let provider = Arc::new(rustls_rustcrypto::provider());
     let tls = ureq::tls::TlsConfig::builder()
         .provider(ureq::tls::TlsProvider::Rustls)
@@ -697,7 +759,11 @@ fn build_http_agent(total_timeout: Duration) -> ureq::Agent {
         .max_response_header_size(64 * 1024)
         .build();
 
-    ureq::Agent::new_with_config(cfg)
+    ureq::Agent::with_parts(
+        cfg,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        resolver,
+    )
 }
 
 fn effective_allowed_release_hosts(
@@ -744,30 +810,18 @@ fn validate_resolved_addrs(
     Ok(())
 }
 
-fn validate_hop_dns_and_host(
-    url: &str,
-    allow_insecure_loopback_for_tests: bool,
-    allowed_release_hosts: &[String],
-) -> Result<()> {
-    use std::net::ToSocketAddrs;
-    let (host, port) = extract_url_host_and_port(url)?;
+fn validate_hop_host(url: &str, allowed_release_hosts: &[String]) -> Result<()> {
+    let (host, _) = extract_url_host_and_port(url)?;
     if !allowed_release_hosts
         .iter()
-        .any(|allowed| allowed.eq_ignore_ascii_case(&host))
+        .any(|allowed| host_for_match(allowed).eq_ignore_ascii_case(&host))
     {
         return Err(InstallerError::Network {
             url: url.to_string(),
             reason: format!("host '{host}' fora da allowlist de release permitida"),
         });
     }
-    let resolved =
-        (host.as_str(), port)
-            .to_socket_addrs()
-            .map_err(|e| InstallerError::Network {
-                url: url.to_string(),
-                reason: format!("falha ao resolver DNS para '{host}': {e}"),
-            })?;
-    validate_resolved_addrs(url, &host, resolved, allow_insecure_loopback_for_tests)
+    Ok(())
 }
 
 fn http_get_bytes(
@@ -777,19 +831,21 @@ fn http_get_bytes(
     allow_insecure_loopback_for_tests: bool,
     allowed_release_hosts: &[String],
 ) -> Result<Vec<u8>> {
-    let agent = build_http_agent(total_timeout);
     let mut current_url = url.to_string();
     validate_release_url(&current_url, allow_insecure_loopback_for_tests)?;
     let effective_hosts = effective_allowed_release_hosts(&current_url, allowed_release_hosts)?;
+    let agent = build_http_agent(
+        total_timeout,
+        GuardedResolver {
+            allow_insecure_loopback_for_tests,
+            allowed_release_hosts: effective_hosts.clone(),
+        },
+    );
     let mut hops: usize = 0;
 
     loop {
         validate_release_url(&current_url, allow_insecure_loopback_for_tests)?;
-        validate_hop_dns_and_host(
-            &current_url,
-            allow_insecure_loopback_for_tests,
-            &effective_hosts,
-        )?;
+        validate_hop_host(&current_url, &effective_hosts)?;
         let response = agent
             .get(&current_url)
             .call()
@@ -893,6 +949,43 @@ fn resolve_redirect_url(base_url: &str, location: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolver_so_permite_loopback_literal_e_falha_fechado_em_dns() {
+        use ureq::unversioned::resolver::Resolver;
+        let resolver = GuardedResolver {
+            allow_insecure_loopback_for_tests: true,
+            allowed_release_hosts: vec![
+                "localhost".to_string(),
+                "127.0.0.1".to_string(),
+                "nao-existe.invalid".to_string(),
+            ],
+        };
+        let cfg = ureq::config::Config::builder()
+            .timeout_resolve(Some(Duration::from_secs(2)))
+            .build();
+        let timeout = ureq::unversioned::transport::NextTimeout {
+            after: ureq::unversioned::transport::time::Duration::from_secs(2),
+            reason: ureq::Timeout::Resolve,
+            ..Default::default()
+        };
+        let uri_localhost: ureq::http::Uri = "http://localhost:80/".parse().unwrap();
+        let err = resolver
+            .resolve(&uri_localhost, &cfg, timeout)
+            .expect_err("hostname que resolve loopback não pode ser liberado como literal");
+        assert!(err.to_string().contains("anti-SSRF"), "{err}");
+
+        let uri_literal: ureq::http::Uri = "http://127.0.0.1:80/".parse().unwrap();
+        resolver
+            .resolve(&uri_literal, &cfg, timeout)
+            .expect("literal 127.0.0.1 continua permitido em teste");
+
+        let uri_dns: ureq::http::Uri = "http://nao-existe.invalid:80/".parse().unwrap();
+        let err = resolver
+            .resolve(&uri_dns, &cfg, timeout)
+            .expect_err("erro de DNS deve falhar fechado");
+        assert!(err.to_string().contains("falha ao resolver DNS"), "{err}");
+    }
 
     #[test]
     fn validate_resolved_addrs_rejeita_lista_dns_vazia_fail_closed() {

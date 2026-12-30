@@ -78,9 +78,19 @@ fn validate_release_url_bloqueia_ips_privados_e_hosts_locais_em_producao() {
     assert!(validate_release_url("https://1.1.1.1/feed.json", false).is_ok());
     assert!(validate_release_url("https://[2606:4700::1]/feed.json", false).is_ok());
     assert!(validate_release_url("http://127.0.0.1:8080/feed.json", true).is_ok());
+    assert!(validate_release_url("http://[::1]:8080/feed.json", true).is_ok());
+    assert!(
+        validate_release_url("http://localhost:8080/feed.json", true).is_err(),
+        "loopback só vale para literal 127.0.0.1/::1, nunca hostname"
+    );
+    assert!(
+        validate_release_url("https://localhost/feed.json", true).is_err(),
+        "localhost em HTTPS também não é loopback literal"
+    );
 }
 
-fn spawn_single_response_server(
+fn spawn_single_response_server_on(
+    bind_addr: &str,
     status_line: &'static str,
     extra_headers: String,
     body: Vec<u8>,
@@ -88,7 +98,7 @@ fn spawn_single_response_server(
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
+    let listener = TcpListener::bind(bind_addr).expect("bind servidor sintético");
     let port = listener.local_addr().expect("local_addr").port();
     std::thread::spawn(move || {
         if let Ok((mut stream, _)) = listener.accept() {
@@ -104,6 +114,14 @@ fn spawn_single_response_server(
         }
     });
     port
+}
+
+fn spawn_single_response_server(
+    status_line: &'static str,
+    extra_headers: String,
+    body: Vec<u8>,
+) -> u16 {
+    spawn_single_response_server_on("127.0.0.1:0", status_line, extra_headers, body)
 }
 
 fn build_signed_test_feed(artifact_url: String) -> (Vec<u8>, atrium_installer::TrustedPublicKey) {
@@ -155,7 +173,7 @@ fn redirect_cross_host_e_bloqueado_fail_closed_com_allowlist_vazia() {
 
     for target_location in [
         "https://evil.example.com/bundle.zip".to_string(),
-        "http://localhost:9/bundle.zip".to_string(),
+        "https://outro.example.com/bundle.zip".to_string(),
     ] {
         let port = spawn_single_response_server(
             "302 Found",
@@ -187,15 +205,16 @@ fn redirect_com_allowlist_explicita_permite_host_autorizado_e_bloqueia_nao_autor
 
     let (feed_body, trusted) = build_signed_test_feed("http://127.0.0.1:9/bundle.zip".to_string());
 
-    // 1. Redirect 127.0.0.1 -> localhost permitido quando ambos estão na allowlist explícita.
-    let target_port = spawn_single_response_server(
+    // 1. Redirect 127.0.0.1 -> [::1] permitido quando ambos estão na allowlist explícita.
+    let target_port = spawn_single_response_server_on(
+        "[::1]:0",
         "200 OK",
         "Content-Type: application/json\r\n".to_string(),
         feed_body,
     );
     let redirect_port = spawn_single_response_server(
         "302 Found",
-        format!("Location: http://localhost:{target_port}/feed.json\r\n"),
+        format!("Location: http://[::1]:{target_port}/feed.json\r\n"),
         Vec::new(),
     );
 
@@ -208,17 +227,17 @@ fn redirect_com_allowlist_explicita_permite_host_autorizado_e_bloqueia_nao_autor
         check_interval_minutes: 60,
         allow_insecure_loopback_for_tests: true,
         updater_version: None,
-        allowed_release_hosts: vec!["127.0.0.1".to_string(), "localhost".to_string()],
+        allowed_release_hosts: vec!["127.0.0.1".to_string(), "::1".to_string()],
     };
     let platform = TargetPlatform::current().expect("plataforma atual");
     let res = check_for_update("1.0.0", platform, &cfg_allowed)
         .expect("redirect autorizado na allowlist explícita deve funcionar");
     assert!(matches!(res, UpdateCheckResult::UpdateAvailable { .. }));
 
-    // 2. Redirect 127.0.0.1 -> localhost bloqueado quando apenas 127.0.0.1 está na allowlist explícita.
+    // 2. Redirect 127.0.0.1 -> [::1] bloqueado quando apenas 127.0.0.1 está na allowlist explícita.
     let blocked_redirect_port = spawn_single_response_server(
         "302 Found",
-        format!("Location: http://localhost:{target_port}/feed.json\r\n"),
+        format!("Location: http://[::1]:{target_port}/feed.json\r\n"),
         Vec::new(),
     );
     let cfg_blocked = UpdaterConfig {

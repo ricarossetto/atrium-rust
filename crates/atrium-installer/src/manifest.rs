@@ -121,7 +121,7 @@ pub struct SignedReleaseManifest {
 /// Opções de verificação do manifesto assinado.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct VerifyOptions {
-    /// Permite URLs `http://127.0.0.1` / `http://localhost` / `http://[::1]` exclusivamente em testes.
+    /// Permite URLs `http://127.0.0.1` / `http://[::1]` exclusivamente em testes.
     pub allow_insecure_loopback_for_tests: bool,
 }
 
@@ -647,5 +647,5 @@ fn is_valid_hostname(host: &str) -> bool {
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")
+    host == "127.0.0.1" || host == "::1"
 }

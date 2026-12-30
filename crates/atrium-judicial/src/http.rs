@@ -1139,7 +1139,7 @@ pub struct ConcreteHttpConfig {
     /// Proxy HTTP(S) de egresso explícito e opt-in (ex.: saída por IP brasileiro
     /// via `ATRIUM_JUDICIAL_EGRESS_PROXY`). Por padrão é `None` (fail-closed,
     /// ignorando `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` do ambiente). Nunca é
-    /// aplicado a destinos loopback (`127.0.0.1`/`localhost`/`::1`).
+    /// aplicado a destinos loopback literais (`127.0.0.1`/`[::1]`).
     pub egress_proxy_url: Option<String>,
 }
 
@@ -1346,7 +1346,7 @@ impl ConcreteHttpConfig {
     /// Configura proxy HTTP(S) de egresso explícito e opt-in.
     ///
     /// Deve iniciar com `http://` ou `https://`. Nunca é aplicado a destinos
-    /// loopback (`127.0.0.1`/`localhost`/`::1`) nem ao sidecar.
+    /// loopback literais (`127.0.0.1`/`[::1]`) nem ao sidecar.
     pub fn with_egress_proxy(mut self, proxy_url: impl Into<String>) -> Self {
         let trimmed = proxy_url.into().trim().to_string();
         self.egress_proxy_url = (!trimmed.is_empty()).then_some(trimmed);
@@ -1469,6 +1469,11 @@ fn mapear_erro_ureq(erro: ureq::Error) -> TransportError {
                 erro_estatico(
                     TransportErrorCode::TlsError,
                     "Falha de TLS/certificado ao consultar o endpoint.",
+                )
+            } else if io_err.kind() == std::io::ErrorKind::PermissionDenied {
+                TransportError::new(
+                    TransportErrorCode::HostNotAllowed,
+                    io_err.to_string(),
                 )
             } else {
                 erro_estatico(
@@ -1666,6 +1671,84 @@ fn validate_egress_proxy(raw: &str) -> Result<ureq::Proxy, TransportError> {
     })
 }
 
+#[derive(Debug)]
+struct JudicialGuardedResolver {
+    allowlist: BTreeSet<String>,
+    allow_insecure_loopback: bool,
+    test_root_certs: bool,
+    proxy_host: Option<String>,
+}
+
+fn resolver_error(message: &str) -> ureq::Error {
+    ureq::Error::Io(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        message.to_string(),
+    ))
+}
+
+fn host_matches_allowlist(host: &str, allowlist: &BTreeSet<String>) -> bool {
+    if host_is_allowed(host, allowlist) {
+        return true;
+    }
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    allowlist
+        .iter()
+        .any(|allowed| allowed.trim_start_matches('[').trim_end_matches(']') == bare)
+}
+
+impl ureq::unversioned::resolver::Resolver for JudicialGuardedResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> std::result::Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let raw_host = uri
+            .host()
+            .ok_or_else(|| ureq::Error::BadUri("URI sem host para resolução DNS".to_string()))?;
+        let host = raw_host.to_ascii_lowercase();
+        if self
+            .proxy_host
+            .as_deref()
+            .is_some_and(|proxy| proxy.eq_ignore_ascii_case(&host))
+        {
+            return ureq::unversioned::resolver::DefaultResolver::default()
+                .resolve(uri, config, timeout);
+        }
+        if !host_matches_allowlist(&host, &self.allowlist) {
+            return Err(resolver_error(&format!(
+                "Host {host} não pertence à allowlist do portal e foi bloqueado."
+            )));
+        }
+        let resolved = ureq::unversioned::resolver::DefaultResolver::default()
+            .resolve(uri, config, timeout)
+            .map_err(|err| match err {
+                ureq::Error::Timeout(t) => ureq::Error::Timeout(t),
+                other => resolver_error(&format!(
+                    "Falha ao resolver DNS para '{host}': {other}"
+                )),
+            })?;
+        let bare = host.trim_start_matches('[').trim_end_matches(']');
+        let literal_loopback = bare == "127.0.0.1" || bare == "::1";
+        let explicit_loopback = self.allowlist.iter().any(|h| {
+            let h = h.trim_start_matches('[').trim_end_matches(']');
+            h == "127.0.0.1" || h == "::1"
+        });
+        let allow_loopback = (literal_loopback
+            && (self.allow_insecure_loopback || explicit_loopback))
+            || (self.test_root_certs && bare == "127.0.0.1");
+        for addr in resolved.iter() {
+            let ip = addr.ip();
+            if is_forbidden_ip(ip) && !(allow_loopback && ip.is_loopback()) {
+                return Err(resolver_error(
+                    "Resolução DNS apontou para endereço IP privado ou reservado (bloqueado).",
+                ));
+            }
+        }
+        Ok(resolved)
+    }
+}
+
 fn build_agent(config: &ConcreteHttpConfig) -> Result<ureq::Agent, TransportError> {
     let resolved_proxy = match config.egress_proxy_url.as_deref() {
         Some(raw) => {
@@ -1683,6 +1766,13 @@ fn build_agent(config: &ConcreteHttpConfig) -> Result<ureq::Agent, TransportErro
         }
         None => None,
     };
+    let proxy_host = resolved_proxy.as_ref().and_then(|_| {
+        config
+            .egress_proxy_url
+            .as_deref()
+            .and_then(parse_url)
+            .map(|parts| parts.host.to_ascii_lowercase())
+    });
     let provider = Arc::new(rustls_rustcrypto::provider());
 
     let (root_certs_ureq, root_store) = if config.test_root_certs_der.is_empty() {
@@ -1759,7 +1849,17 @@ fn build_agent(config: &ConcreteHttpConfig) -> Result<ureq::Agent, TransportErro
         .timeout_per_call(Some(config.total_timeout))
         .max_response_header_size(64 * 1024)
         .build();
-    Ok(ureq::Agent::new_with_config(agente_cfg))
+    let resolver = JudicialGuardedResolver {
+        allowlist: normalize_allowlist(&config.allowlist),
+        allow_insecure_loopback: config.allow_insecure_loopback,
+        test_root_certs: !config.test_root_certs_der.is_empty(),
+        proxy_host,
+    };
+    Ok(ureq::Agent::with_parts(
+        agente_cfg,
+        ureq::unversioned::transport::DefaultConnector::default(),
+        resolver,
+    ))
 }
 
 /// Indica se um endereço IPv4 pertence a faixa privada, reservada, loopback,
@@ -1910,7 +2010,7 @@ impl ConcreteHttpClient {
             ));
         }
         let loopback_http = partes.scheme.eq_ignore_ascii_case("http")
-            && partes.host.eq_ignore_ascii_case("127.0.0.1")
+            && matches!(partes.host.as_str(), "127.0.0.1" | "[::1]" | "::1")
             && self.config.allow_insecure_loopback;
         if !partes.is_https() && !loopback_http {
             return Err(erro_estatico(
@@ -1953,21 +2053,6 @@ impl ConcreteHttpClient {
                     TransportErrorCode::HostNotAllowed,
                     "Endereço IP privado ou reservado bloqueado pela política anti-SSRF.",
                 ));
-            }
-        } else if !self.config.allow_insecure_loopback {
-            use std::net::ToSocketAddrs;
-            let port = partes
-                .port
-                .unwrap_or(if partes.is_https() { 443 } else { 80 });
-            if let Ok(addrs) = (raw_host, port).to_socket_addrs() {
-                for addr in addrs {
-                    if is_forbidden_ip(addr.ip()) {
-                        return Err(erro_estatico(
-                            TransportErrorCode::HostNotAllowed,
-                            "Resolução DNS apontou para endereço IP privado ou reservado (bloqueado).",
-                        ));
-                    }
-                }
             }
         }
         if self.config.a1_identity.is_some()
@@ -2180,7 +2265,10 @@ impl ConcreteHttpClient {
                         )
                     })?;
                     let loopback_permitido = proxima_partes.scheme.eq_ignore_ascii_case("http")
-                        && proxima_partes.host.eq_ignore_ascii_case("127.0.0.1")
+                        && matches!(
+                            proxima_partes.host.as_str(),
+                            "127.0.0.1" | "[::1]" | "::1"
+                        )
                         && self.config.allow_insecure_loopback;
                     let custom_roots_bloqueado = !self.config.test_root_certs_der.is_empty()
                         && !proxima_partes.host.eq_ignore_ascii_case("127.0.0.1");
