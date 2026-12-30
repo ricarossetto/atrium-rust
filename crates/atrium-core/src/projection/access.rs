@@ -8,12 +8,12 @@ use super::{
     INSIGHT_FINANCIAL_KEYS, MAX_ALIAS_HOPS, OPTIONAL_FINANCE_COLLECTIONS,
     SECRETARY_REDACTED_PROCESS_FIELDS, SECRETARY_RESTRICTED_COLLECTIONS,
 };
+use crate::access_policy::{AccessPolicy, AccessPrincipal, AccessReason, RecordAccess};
 use crate::calendar::{date_only_end_of_day_brt_ms, is_valid_date_only, parse_iso_timestamp_ms};
 use crate::cnj::clean_cnj;
 use crate::item_ids::same_id;
 use crate::links::{object_links, LinkKind, RELATED_PROCESS_FIELDS};
 use crate::office_insights::PROCESS_FINANCE_FIELDS;
-use crate::privacy::{is_private_scope, private_owner_of};
 use crate::roles::{
     PERM_AGENDA_READ_ALL, PERM_CLIENTS_READ_ALL, PERM_CRM_READ_ALL, PERM_DOCUMENTS_READ_ALL,
     PERM_FINANCE_READ, PERM_OFFICE_MANAGE, PERM_PROCESSES_READ_ALL, PERM_PUBLICATIONS_READ_ALL,
@@ -61,69 +61,43 @@ pub(crate) fn trimmed_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> 
         .filter(|s| !s.is_empty())
 }
 
-/// Truthiness compatível com `Boolean(record?.captureSuppressed)` do Senda e
-/// `monitoring_scope::js_truthy`.
-pub(crate) fn js_truthy(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(flag)) => *flag,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(_)) | Some(Value::Object(_)) => true,
-    }
+/// Visão normalizada de privacidade (adaptador da política única).
+pub(crate) fn record_access(record: &Value) -> RecordAccess<'_> {
+    RecordAccess::from_value(record)
 }
 
 pub(crate) fn is_suppressed(record: &Value) -> bool {
-    js_truthy(record.get("captureSuppressed"))
+    record_access(record).is_suppressed()
 }
 
 pub(crate) fn is_alias(record: &Value) -> bool {
-    trimmed_field(record, "mergedInto").is_some()
+    record_access(record).is_alias()
 }
 
-/// Verifica se o registro é particular e qual o dono efetivo.
-///
-/// Fonte única para leitura, `classify_visibility` e guarda de escrita:
-/// qualquer `scope == "private"` ou `privateOwnerUserId`/`ownerUserId` não vazio
-/// torna o registro particular.
+/// Verifica se o registro é particular e qual o dono efetivo usa a política única.
 pub(crate) fn record_private_info(record: &Value) -> (bool, Option<String>) {
-    let scope = str_field(record, "scope");
-    let private_owner = str_field(record, "privateOwnerUserId");
-    let owner = str_field(record, "ownerUserId");
-    let is_private = is_private_scope(scope, private_owner, owner);
-    let effective_owner = private_owner_of(private_owner, owner).or_else(|| {
-        if is_private {
-            trimmed_field(record, "createdByUserId").map(str::to_string)
-        } else {
-            None
-        }
-    });
-    (is_private, effective_owner)
+    let policy = AccessPolicy::new(record_access(record), None);
+    (
+        policy.is_private(),
+        policy.effective_owner().map(str::to_string),
+    )
 }
 
-/// Indica se `scope`, `privateOwnerUserId` ou `ownerUserId` possuem tipo não
-/// string/nulo (falha fechada contra coerção indevida).
+/// Indica se `scope`, `privateOwnerUserId`, `ownerUserId` ou `workspaceId`
+/// possuem tipo inválido (falha fechada contra coerção indevida).
 pub(crate) fn has_malformed_scope_fields(record: &Value) -> bool {
-    for key in ["scope", "privateOwnerUserId", "ownerUserId"] {
-        if let Some(v) = record.get(key) {
-            if !v.is_null() && !v.is_string() {
-                return true;
-            }
-        }
-    }
-    false
+    record_access(record).malformed_scope
 }
 
 /// Classifica o escopo de visibilidade de um registro individual.
 pub fn classify_visibility(record: &Value) -> VisibilityScope {
-    if is_suppressed(record) || is_alias(record) {
-        return VisibilityScope::Suppressed;
-    }
-    let (is_private, _) = record_private_info(record);
-    if is_private || has_malformed_scope_fields(record) {
-        VisibilityScope::Private
-    } else {
-        VisibilityScope::Office
+    match AccessPolicy::new(record_access(record), None)
+        .decision()
+        .reason
+    {
+        AccessReason::Suppressed | AccessReason::Alias => VisibilityScope::Suppressed,
+        AccessReason::Private | AccessReason::Malformed => VisibilityScope::Private,
+        AccessReason::Visible | AccessReason::ForeignWorkspace => VisibilityScope::Office,
     }
 }
 
@@ -131,19 +105,16 @@ pub(crate) fn check_private_access(
     record: &Value,
     principal: &PrincipalContext,
 ) -> Option<HideReason> {
-    if has_malformed_scope_fields(record) {
-        return Some(HideReason::Private);
-    }
-    let (is_private, owner) = record_private_info(record);
-    if !is_private {
-        return None;
-    }
-    if principal.is_unknown() || principal.is_secretary_restricted() {
-        return Some(HideReason::Private);
-    }
-    match owner.as_deref() {
-        Some(owner_id) if principal.matches_identity(owner_id) => None,
-        _ => Some(HideReason::Private),
+    let decision = AccessPolicy::new(
+        record_access(record),
+        Some(AccessPrincipal::Context(principal)),
+    )
+    .decision();
+    match decision.reason {
+        AccessReason::Visible | AccessReason::Alias => None,
+        AccessReason::Suppressed => Some(HideReason::Suppressed),
+        AccessReason::Private | AccessReason::Malformed => Some(HideReason::Private),
+        AccessReason::ForeignWorkspace => Some(HideReason::Unauthorized),
     }
 }
 

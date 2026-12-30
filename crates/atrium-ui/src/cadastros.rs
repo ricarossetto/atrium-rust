@@ -8,6 +8,7 @@ use atrium_core::calendar::is_valid_date_only;
 use atrium_core::cnj::{clean_cnj, format_cnj, is_valid_cnj};
 use atrium_core::item_ids::same_id;
 use atrium_core::links::{count_links, process_link_count, unlink_all, LinkTarget};
+use atrium_core::privacy::record_is_private;
 use atrium_core::record_rules::{finance_amount_cents, form_note_id, MAX_FINANCE_AMOUNT_CENTS};
 use serde_json::{json, Map, Value};
 
@@ -1019,7 +1020,7 @@ fn finance_destination(state: &Value, process: &Value) -> Option<FinanceDestinat
     let contact_id = first_text(process, &["contactId", "clientId"]);
     if let Some(contact) = find_record(state, "contacts", &contact_id) {
         // Contato particular esconderia do escritório o lançamento do escritório.
-        if !is_private(contact) || is_private(process) {
+        if !record_is_private(contact) || record_is_private(process) {
             return Some(FinanceDestination::Contact(contact_id));
         }
     }
@@ -1121,7 +1122,7 @@ pub fn delete_process(state: &mut Value, id: &str) -> Result<(), String> {
 
 /// O que era particular por estar em processo particular continua particular.
 fn keep_privacy(entry: &mut Value, process: &Value) {
-    if !is_private(process) || is_private(entry) {
+    if !record_is_private(process) || record_is_private(entry) {
         return;
     }
     if let Some(map) = entry.as_object_mut() {
@@ -1703,13 +1704,6 @@ fn set_optional(map: &mut Map<String, Value>, key: &str, value: &str) {
     } else {
         map.insert(key.to_string(), json!(value));
     }
-}
-
-fn is_private(record: &Value) -> bool {
-    text_field(record, "scope").eq_ignore_ascii_case("private")
-        || ["privateOwnerUserId", "ownerUserId"]
-            .iter()
-            .any(|key| !text_field(record, key).is_empty())
 }
 
 fn text_field(item: &Value, key: &str) -> String {

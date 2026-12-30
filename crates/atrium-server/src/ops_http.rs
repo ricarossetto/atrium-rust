@@ -15,11 +15,10 @@ use std::fmt;
 use std::path::Path;
 use std::time::Duration;
 
+use atrium_core::access_policy::{AccessPolicy, AccessPrincipal, AccessReason, RecordAccess};
 use atrium_core::entities::TreatmentStatus;
 use atrium_core::item_ids::id_key;
-use atrium_core::privacy::{
-    extra_is_secret, is_private_scope, mask_secret_value, private_owner_of, SEGREDO_PLACEHOLDER,
-};
+use atrium_core::privacy::{extra_is_secret, mask_secret_value, SEGREDO_PLACEHOLDER};
 use atrium_core::projection::{project_state_for_principal, AccessMode, PrincipalContext};
 use atrium_core::search::contains_secret_material;
 use atrium_core::text::{digits_only, strip_accents_lowercase};
@@ -60,10 +59,10 @@ use serde_json::{json, Value};
 
 use crate::app::{
     consume_step_up_async, context_from_request, ensure_allowed_origin, ensure_json_content_type,
-    now_ms_i64, parse_json_body, principal_context_from_session, read_body_limited,
-    revalidate_mutation_session_async, repo_load, require_judicial_admin,
-    require_mutation_session_async, require_session_async, scrub_string, session_workspace,
-    step_up_header_required, AppState, AUTH_BODY_LIMIT,
+    now_ms_i64, parse_json_body, principal_context_from_session, read_body_limited, repo_load,
+    require_judicial_admin, require_mutation_session_async, require_session_async,
+    revalidate_mutation_session_async, scrub_string, session_workspace, step_up_header_required,
+    AppState, AUTH_BODY_LIMIT,
 };
 use crate::error::ApiError;
 use crate::judicial_diagnose::CollectorRuntime;
@@ -367,49 +366,6 @@ fn record_process_identifiers(
     }
 }
 
-fn is_suppressed_value(record: &Value) -> bool {
-    match record.get("captureSuppressed") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(flag)) => *flag,
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|v| v != 0.0),
-        Some(Value::String(s)) => !s.is_empty(),
-        Some(Value::Array(_)) | Some(Value::Object(_)) => true,
-    }
-}
-
-fn process_is_hidden_private_for(process: &Value, principal: &PrincipalContext) -> bool {
-    let Some(obj) = process.as_object() else {
-        return false;
-    };
-    for key in ["scope", "privateOwnerUserId", "ownerUserId"] {
-        if let Some(value) = obj.get(key) {
-            if !value.is_null() && !value.is_string() {
-                return true;
-            }
-        }
-    }
-    let scope = obj.get("scope").and_then(Value::as_str);
-    let private_owner = obj.get("privateOwnerUserId").and_then(Value::as_str);
-    let owner = obj.get("ownerUserId").and_then(Value::as_str);
-    if !is_private_scope(scope, private_owner, owner) {
-        return false;
-    }
-    if principal.is_unknown() || principal.is_secretary_restricted() {
-        return true;
-    }
-    let effective_owner = private_owner_of(private_owner, owner).or_else(|| {
-        obj.get("createdByUserId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    });
-    match effective_owner.as_deref() {
-        Some(owner_id) => !principal.matches_identity(owner_id),
-        None => true,
-    }
-}
-
 fn build_terms_index(raw_state: Option<&Value>) -> HashMap<String, &Value> {
     let mut index = HashMap::new();
     let Some(terms) = raw_state
@@ -454,25 +410,16 @@ fn process_is_hidden_by_terms(
         let Some(term) = terms_by_id.get(&id_key(id)).copied() else {
             continue;
         };
-        if is_suppressed_value(term) {
-            saw_suppressed = true;
-            continue;
-        }
-        if !principal.workspace_allows(term) {
-            saw_cross_ws = true;
-            continue;
-        }
-        let scope = term.get("scope").and_then(Value::as_str);
-        let private_owner = term.get("privateOwnerUserId").and_then(Value::as_str);
-        let owner = term.get("ownerUserId").and_then(Value::as_str);
-        if is_private_scope(scope, private_owner, owner) {
-            if process_is_hidden_private_for(term, principal) {
-                saw_private_other = true;
-            } else {
-                saw_private_self = true;
-            }
-        } else {
-            saw_office = true;
+        let policy = AccessPolicy::new(
+            RecordAccess::from_value(term),
+            Some(AccessPrincipal::Context(principal)),
+        );
+        match policy.decision().reason {
+            AccessReason::Suppressed | AccessReason::Alias => saw_suppressed = true,
+            AccessReason::ForeignWorkspace => saw_cross_ws = true,
+            AccessReason::Private | AccessReason::Malformed => saw_private_other = true,
+            AccessReason::Visible if policy.is_private() => saw_private_self = true,
+            AccessReason::Visible => saw_office = true,
         }
     }
     if saw_office {
@@ -512,11 +459,12 @@ fn collect_process_access_sets(
                     &mut sets.secret_process_digits,
                 );
             }
-            if is_suppressed_value(process)
-                || !principal.workspace_allows(process)
-                || process_is_hidden_private_for(process, principal)
-                || process_is_hidden_by_terms(process, principal, &terms_by_id)
-            {
+            let privacy_hidden = !AccessPolicy::new(
+                RecordAccess::from_value(process),
+                Some(AccessPrincipal::Context(principal)),
+            )
+            .visible();
+            if privacy_hidden || process_is_hidden_by_terms(process, principal, &terms_by_id) {
                 record_process_identifiers(
                     process,
                     &mut sets.hidden_private_ids,
@@ -635,12 +583,30 @@ fn can_view_document_meta(
             return false;
         }
     }
+    let record = match meta.visibility_scope {
+        VisibilityScope::Private => RecordAccess {
+            scope: Some("private"),
+            private_owner_user_id: meta.owner_user_id.as_deref(),
+            owner_user_id: meta.owner_user_id.as_deref(),
+            workspace_id: Some(meta.workspace_id.as_str()),
+            ..RecordAccess::default()
+        },
+        VisibilityScope::Workspace => RecordAccess {
+            scope: Some("office"),
+            workspace_id: Some(meta.workspace_id.as_str()),
+            ..RecordAccess::default()
+        },
+    };
+    let policy = AccessPolicy::new(record, Some(AccessPrincipal::Context(principal)));
+    if !policy.visible() {
+        return false;
+    }
     let is_owner = meta
         .owner_user_id
         .as_deref()
         .is_some_and(|owner| principal.matches_identity(owner));
     match meta.visibility_scope {
-        VisibilityScope::Private => is_owner && !principal.is_secretary_restricted(),
+        VisibilityScope::Private => true,
         VisibilityScope::Workspace => {
             if is_owner
                 || has_all_read_permission(principal, "documents.read_all")
@@ -753,8 +719,7 @@ pub(crate) async fn create_system_backup(
         }
     }
     let step_up_token = step_up_header_required(&headers)?;
-    let (ctx, session) =
-        revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
+    let (ctx, session) = revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
     require_office_admin(&state, &session)?;
     ensure_backup_workspace(&state, &session)?;
     consume_step_up_async(
@@ -807,8 +772,7 @@ pub(crate) async fn restore_system_backup(
     let bytes = read_body_limited(request, AUTH_BODY_LIMIT).await?;
     let body: BackupRestoreBody = parse_json_body(&bytes, "JSON de restauração inválido.")?;
     let backup_name = validate_backup_name(&body.name)?;
-    let (_, session) =
-        revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
+    let (_, session) = revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
     require_office_admin(&state, &session)?;
     ensure_backup_workspace(&state, &session)?;
 
@@ -2691,8 +2655,7 @@ pub(crate) async fn upload_document(
         tokio::task::spawn_blocking(move || parse_json_body(&bytes, "JSON de documento inválido."))
             .await
             .map_err(|_| ApiError::internal())??;
-    let (_, session) =
-        revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
+    let (_, session) = revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
     let principal = principal_context_from_session(&session, now_ms_i64(&state));
     if principal.is_unknown() {
         return Err(
@@ -2844,8 +2807,7 @@ pub(crate) async fn delete_document(
     if !bytes.is_empty() || content_type_present {
         ensure_json_content_type(&headers)?;
     }
-    let (_, session) =
-        revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
+    let (_, session) = revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
     let principal = principal_context_from_session(&session, now_ms_i64(&state));
     if principal.is_unknown() {
         return Err(
@@ -3128,5 +3090,91 @@ mod tests {
             &mut seen,
         );
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn access_policy_unifica_documentos_e_processos_no_servidor() {
+        use atrium_core::projection::PrincipalRole;
+        use atrium_storage::{DocumentMetadata, VisibilityScope};
+
+        let meta = |id: &str,
+                    ws: &str,
+                    visibility_scope: VisibilityScope,
+                    owner: Option<&str>,
+                    process: Option<&str>| {
+            DocumentMetadata {
+                id: id.to_string(),
+                workspace_id: ws.to_string(),
+                process_id: process.map(str::to_string),
+                title: format!("{id}.pdf"),
+                mime_type: "application/pdf".to_string(),
+                size_bytes: 1,
+                sha256: "0".repeat(64),
+                created_at: "2026-01-01T00:00:00.000Z".to_string(),
+                visibility_scope,
+                owner_user_id: owner.map(str::to_string),
+                blob_file_name: None,
+                updated_at_ms: None,
+            }
+        };
+        let manager = PrincipalContext::with_permissions(
+            "u-mgr",
+            "manager",
+            PrincipalRole::OfficeManager,
+            [
+                "documents.read_all",
+                "office.manage",
+                "publications.read_all",
+            ],
+        )
+        .with_workspace("ws-A");
+        let alice = PrincipalContext::with_permissions(
+            "u-alice",
+            "alice",
+            PrincipalRole::Associate,
+            std::iter::empty::<String>(),
+        )
+        .with_workspace("ws-A");
+        let access = ProcessAccessSets::default();
+
+        assert!(can_view_document_meta(
+            &meta("ok", "ws-A", VisibilityScope::Workspace, None, None),
+            &manager,
+            &access
+        ));
+        assert!(
+            !can_view_document_meta(
+                &meta("outra-ws", "ws-B", VisibilityScope::Workspace, None, None),
+                &manager,
+                &access
+            ),
+            "documento de outro workspace deve falhar fechado"
+        );
+        let private_doc = meta(
+            "priv",
+            "ws-A",
+            VisibilityScope::Private,
+            Some("u-alice"),
+            None,
+        );
+        assert!(!can_view_document_meta(&private_doc, &manager, &access));
+        assert!(can_view_document_meta(&private_doc, &alice, &access));
+
+        let raw = json!({
+            "processes": [
+                { "id": "p-sup", "captureSuppressed": 1, "workspaceId": "ws-A" },
+                { "id": "p-priv", "scope": "private", "privateOwnerUserId": "u-alice", "workspaceId": "ws-A" },
+                { "id": "p-ws", "workspaceId": "ws-B" },
+                { "id": "p-ok", "scope": "office", "workspaceId": "ws-A" }
+            ]
+        });
+        let sets = collect_process_access_sets(Some(&raw), &json!({"processes": []}), &manager);
+        for hidden in ["p-sup", "p-priv", "p-ws"] {
+            assert!(
+                sets.hidden_private_ids.contains(&id_key(hidden)),
+                "{hidden} deveria estar oculto no servidor"
+            );
+        }
+        assert!(!sets.hidden_private_ids.contains(&id_key("p-ok")));
     }
 }

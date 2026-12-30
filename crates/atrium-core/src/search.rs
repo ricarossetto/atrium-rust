@@ -15,13 +15,14 @@
 //!   justiça antes de indexar;
 //! - nunca persiste nada nem altera o estado.
 
+use crate::access_policy::{AccessPolicy, AccessPrincipal, RecordAccess};
 use crate::cnj::clean_cnj;
 use crate::privacy::{
     blocked_by_hidden_process, can_access_agenda, can_access_calculation, can_access_contact,
     can_access_financial_entry, can_access_process, can_access_publication, can_access_task,
-    can_manage_finance, extra_is_secret, is_private_scope, mask_process_secret, mask_secret_value,
-    owner_matches, private_owner_matches, process_for_record, process_is_secret,
-    publication_is_secret, SEGREDO_PLACEHOLDER,
+    can_manage_finance, contact_access, extra_is_secret, mask_process_secret, mask_secret_value,
+    owner_matches, process_access, process_for_record, process_is_secret, publication_is_secret,
+    SEGREDO_PLACEHOLDER,
 };
 use crate::roles::{
     TeamRef, UserAccess, PERM_AUDIT_READ, PERM_CLIENTS_READ_ALL, PERM_CRM_READ_ALL,
@@ -541,56 +542,12 @@ fn date_part(value: &str) -> String {
     String::new()
 }
 
-fn value_is_suppressed(item: &Value) -> bool {
-    item.get("captureSuppressed")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-        || item
-            .get("suppressed")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-        || item
-            .get("deletedAt")
-            .is_some_and(|v| !v.is_null() && v.as_str().is_none_or(|s| !s.trim().is_empty()))
-}
-
-fn workspace_allows_value(options: &SearchOptions<'_>, item: &Value) -> bool {
-    let Some(user) = options.user else {
-        return true;
-    };
-    let Some(user_ws) = user
-        .workspace_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return true;
-    };
-    match obj_str(item, "workspaceId")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(item_ws) => item_ws.eq_ignore_ascii_case(user_ws),
-        None => true,
-    }
-}
-
-fn private_value_allows_user(options: &SearchOptions<'_>, item: &Value) -> bool {
-    let scope = obj_str(item, "scope");
-    let private_owner = obj_str(item, "privateOwnerUserId");
-    let owner = obj_str(item, "ownerUserId");
-    let created_by = obj_str(item, "createdByUserId");
-    if !scope_allows(options, scope, private_owner, owner) {
+fn value_allows_search(options: &SearchOptions<'_>, item: &Value) -> bool {
+    let record = RecordAccess::from_value(item);
+    if !scope_allows_record(options, &record) {
         return false;
     }
-    if is_private_scope(scope, private_owner, owner) {
-        match options.user {
-            Some(user) => private_owner_matches(scope, private_owner, owner, created_by, user),
-            None => false,
-        }
-    } else {
-        true
-    }
+    AccessPolicy::new(record, options.user.map(AccessPrincipal::User)).visible()
 }
 
 /// Contatos vinculados por `contactId` e por `clientContactId`. Os dois são
@@ -736,13 +693,8 @@ fn audit_links_allowed(
     true
 }
 
-fn scope_allows(
-    options: &SearchOptions<'_>,
-    scope: Option<&str>,
-    private_owner: Option<&str>,
-    owner: Option<&str>,
-) -> bool {
-    let private = is_private_scope(scope, private_owner, owner);
+fn scope_allows_record(options: &SearchOptions<'_>, record: &RecordAccess<'_>) -> bool {
+    let private = record.is_private();
     if private && options.user.is_none() {
         return false;
     }
@@ -751,6 +703,16 @@ fn scope_allows(
         SearchScopeFilter::Office => !private,
         SearchScopeFilter::Private => private,
     }
+}
+
+fn scope_allows(
+    options: &SearchOptions<'_>,
+    scope: Option<&str>,
+    private_owner: Option<&str>,
+    owner: Option<&str>,
+) -> bool {
+    let record = RecordAccess::from_scope_owner(scope, private_owner, owner);
+    scope_allows_record(options, &record)
 }
 
 fn process_context(process: Option<&crate::entities::Processo>) -> String {
@@ -838,34 +800,19 @@ fn can_access_document_value(
     document: &Value,
     state: &AppState,
 ) -> bool {
-    if document.get("captureSuppressed").and_then(Value::as_bool) == Some(true) {
-        return false;
-    }
-    let private = is_private_scope(
-        obj_str(document, "scope"),
-        obj_str(document, "privateOwnerUserId"),
-        obj_str(document, "ownerUserId"),
-    );
+    let record = RecordAccess::from_value(document);
+    let owner_type = obj_str(document, "ownerType");
+    let owner_id = obj_str(document, "ownerId");
     let Some(user) = options.user else {
-        if private {
+        if !AccessPolicy::new(record, None).visible() {
             return false;
         }
-        // Sem usuário, ainda bloqueia vínculo explícito com processo/contato
-        // privado ou suprimido.
-        let owner_type = obj_str(document, "ownerType");
-        let owner_id = obj_str(document, "ownerId");
         if owner_type == Some("process") {
             if let Some(id) = owner_id {
                 let Some(process) = process_for_record(&state.processes, Some(id), "") else {
                     return false;
                 };
-                if process.capture_suppressed
-                    || is_private_scope(
-                        process.scope.as_deref(),
-                        process.private_owner_user_id.as_deref(),
-                        process.owner_user_id.as_deref(),
-                    )
-                {
+                if !AccessPolicy::new(process_access(process), None).visible() {
                     return false;
                 }
             }
@@ -875,30 +822,18 @@ fn can_access_document_value(
                 let Some(contact) = state.contacts.iter().find(|c| c.id.trim() == id) else {
                     return false;
                 };
-                if contact.capture_suppressed
-                    || is_private_scope(
-                        contact.scope.as_deref(),
-                        contact.private_owner_user_id.as_deref(),
-                        contact.owner_user_id.as_deref(),
-                    )
-                {
+                if !AccessPolicy::new(contact_access(contact), None).visible() {
                     return false;
                 }
             }
         }
         return true;
     };
-    let owned_private = is_private_scope(
-        obj_str(document, "scope"),
-        obj_str(document, "privateOwnerUserId"),
-        obj_str(document, "ownerUserId"),
-    ) && (owner_matches(obj_str(document, "privateOwnerUserId"), user)
-        || owner_matches(obj_str(document, "ownerUserId"), user));
-    if private && !owned_private {
+    let policy = AccessPolicy::new(record, Some(AccessPrincipal::User(user)));
+    if !policy.visible() {
         return false;
     }
-    let owner_type = obj_str(document, "ownerType");
-    let owner_id = obj_str(document, "ownerId");
+    let owned_private = policy.is_private();
     let explicit_process = if owner_type == Some("process") && owner_id.is_some() {
         let id = owner_id.unwrap_or("");
         let found = process_for_record(&state.processes, Some(id), "");
@@ -933,15 +868,7 @@ fn can_access_document_value(
         }
     }
     if let Some(contact) = explicit_contact {
-        if contact.capture_suppressed {
-            return false;
-        }
-        if is_private_scope(
-            contact.scope.as_deref(),
-            contact.private_owner_user_id.as_deref(),
-            contact.owner_user_id.as_deref(),
-        ) && !(owner_matches(contact.private_owner_user_id.as_deref(), user)
-            || owner_matches(contact.owner_user_id.as_deref(), user))
+        if !AccessPolicy::new(contact_access(contact), Some(AccessPrincipal::User(user))).visible()
         {
             return false;
         }
@@ -974,68 +901,34 @@ fn can_access_document_value(
 }
 
 fn can_access_lead_value(options: &SearchOptions<'_>, lead: &Value, state: &AppState) -> bool {
-    if lead.get("captureSuppressed").and_then(Value::as_bool) == Some(true) {
-        return false;
-    }
-    let private = is_private_scope(
-        obj_str(lead, "scope"),
-        obj_str(lead, "privateOwnerUserId"),
-        obj_str(lead, "ownerUserId"),
-    );
-    let Some(user) = options.user else {
-        if private {
-            return false;
-        }
-        let process_number = obj_str(lead, "process")
-            .or_else(|| obj_str(lead, "processNumber"))
-            .unwrap_or("");
-        let process =
-            process_for_record(&state.processes, obj_str(lead, "processId"), process_number);
-        for contact in linked_contacts(lead, state) {
-            if contact.capture_suppressed
-                || is_private_scope(
-                    contact.scope.as_deref(),
-                    contact.private_owner_user_id.as_deref(),
-                    contact.owner_user_id.as_deref(),
-                )
-            {
-                return false;
-            }
-        }
-        return process
-            .map(|p| {
-                !p.capture_suppressed
-                    && !is_private_scope(
-                        p.scope.as_deref(),
-                        p.private_owner_user_id.as_deref(),
-                        p.owner_user_id.as_deref(),
-                    )
-            })
-            .unwrap_or(true);
-    };
-    let owned_private = private
-        && (owner_matches(obj_str(lead, "privateOwnerUserId"), user)
-            || owner_matches(obj_str(lead, "ownerUserId"), user));
-    if private && !owned_private {
-        return false;
-    }
+    let record = RecordAccess::from_value(lead);
     let process_number = obj_str(lead, "process")
         .or_else(|| obj_str(lead, "processNumber"))
         .unwrap_or("");
     let process = process_for_record(&state.processes, obj_str(lead, "processId"), process_number);
+    let Some(user) = options.user else {
+        if !AccessPolicy::new(record, None).visible() {
+            return false;
+        }
+        for contact in linked_contacts(lead, state) {
+            if !AccessPolicy::new(contact_access(contact), None).visible() {
+                return false;
+            }
+        }
+        return process
+            .map(|p| AccessPolicy::new(process_access(p), None).visible())
+            .unwrap_or(true);
+    };
+    let policy = AccessPolicy::new(record, Some(AccessPrincipal::User(user)));
+    if !policy.visible() {
+        return false;
+    }
+    let owned_private = policy.is_private();
     if blocked_by_hidden_process(user, process) {
         return false;
     }
     for contact in linked_contacts(lead, state) {
-        if contact.capture_suppressed {
-            return false;
-        }
-        if is_private_scope(
-            contact.scope.as_deref(),
-            contact.private_owner_user_id.as_deref(),
-            contact.owner_user_id.as_deref(),
-        ) && !(owner_matches(contact.private_owner_user_id.as_deref(), user)
-            || owner_matches(contact.owner_user_id.as_deref(), user))
+        if !AccessPolicy::new(contact_access(contact), Some(AccessPrincipal::User(user))).visible()
         {
             return false;
         }
@@ -2220,11 +2113,7 @@ pub fn build_search_entries(state: &AppState, options: &SearchOptions<'_>) -> Ve
     // Prompts personalizados.
     if allow_type(options, SearchEntityType::Prompt) {
         for prompt in &state.custom_prompts {
-            if value_is_secret(prompt)
-                || value_is_suppressed(prompt)
-                || !workspace_allows_value(options, prompt)
-                || !private_value_allows_user(options, prompt)
-            {
+            if value_is_secret(prompt) || !value_allows_search(options, prompt) {
                 continue;
             }
             let id = obj_text(prompt, "id");
@@ -2305,9 +2194,7 @@ pub fn build_search_entries(state: &AppState, options: &SearchOptions<'_>) -> Ve
         if allowed {
             for (index, item) in state.audit.iter().enumerate() {
                 if value_is_secret(item)
-                    || value_is_suppressed(item)
-                    || !workspace_allows_value(options, item)
-                    || !private_value_allows_user(options, item)
+                    || !value_allows_search(options, item)
                     || !audit_links_allowed(options, item, state, teams, now_ms)
                 {
                     continue;

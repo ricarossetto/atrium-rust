@@ -75,6 +75,7 @@
 /// Nome lógico do crate, usado em diagnósticos e na rota `/api/version`.
 pub const CRATE_NAME: &str = "atrium-core";
 
+pub mod access_policy;
 pub mod act_remedies;
 pub mod calculations;
 pub mod calendar;
@@ -111,6 +112,9 @@ pub mod task_triage_suggestions;
 pub mod tasks;
 pub mod text;
 
+pub use access_policy::{
+    AccessDecision, AccessPolicy, AccessPrincipal, AccessReason, RecordAccess,
+};
 pub use act_remedies::{
     act_kind_label, build_act_remedies, classify_act, detect_branch, find_model,
     related_base_titles, ActClassification, ActRemedies, ActRemedyItem,
@@ -189,7 +193,7 @@ pub use privacy::{
     can_write_financial, extra_is_secret, is_owned_by, is_private_scope, mask_process_secret,
     mask_publication_secret, mask_secret_value, owner_matches, pending_publications_for,
     private_owner_of, process_for_record, process_is_secret, publication_is_secret,
-    scope_partition, SECRET_MASK_KEYS, SEGREDO_PLACEHOLDER,
+    record_is_private, scope_partition, SECRET_MASK_KEYS, SEGREDO_PLACEHOLDER,
 };
 pub use process_rows::collapse_duplicate_process_rows;
 pub use projection::{

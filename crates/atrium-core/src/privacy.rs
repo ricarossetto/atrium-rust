@@ -18,6 +18,9 @@
 //! conta para o dono e nunca vira falta/pendência para outros usuários
 //! (ver [`pending_publications_for`]).
 
+use crate::access_policy::{
+    first_non_empty, trimmed_str, AccessPolicy, AccessPrincipal, RecordAccess,
+};
 use crate::calendar::{date_only_end_of_day_brt_ms, parse_iso_timestamp_ms};
 use crate::cnj::clean_cnj;
 use crate::entities::{
@@ -112,42 +115,148 @@ pub fn scope_partition(
     }
 }
 
-fn first_non_empty<'a>(values: &[Option<&'a str>]) -> Option<&'a str> {
-    values
-        .iter()
-        .flatten()
-        .find(|s| !s.trim().is_empty())
-        .map(|s| s.trim())
+pub use crate::access_policy::{is_private_scope, owner_matches, private_owner_of};
+
+fn extra_workspace<'a>(
+    extra: &'a Map<String, Value>,
+    explicit: Option<&'a str>,
+) -> (Option<&'a str>, bool) {
+    let explicit = explicit.map(str::trim).filter(|s| !s.is_empty());
+    match extra.get("workspaceId") {
+        None | Some(Value::Null) => (explicit, false),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            (
+                explicit.or_else(|| (!trimmed.is_empty()).then_some(trimmed)),
+                false,
+            )
+        }
+        Some(_) => (explicit, true),
+    }
 }
 
-/// Verdadeiro quando o registro é particular: escopo `private` declarado
-/// ou dono informado (mesma regra conservadora adotada no ATRIUM: qualquer
-/// dono declarado torna o registro particular e visível só ao dono, sem
-/// confundir `restricted`/segredo com privacidade de dono).
-pub fn is_private_scope(
-    scope: Option<&str>,
-    private_owner: Option<&str>,
-    owner: Option<&str>,
-) -> bool {
-    scope
-        .map(|s| s.trim().eq_ignore_ascii_case("private"))
-        .unwrap_or(false)
-        || first_non_empty(&[private_owner, owner]).is_some()
+fn typed_access<'a>(
+    scope: Option<&'a str>,
+    private_owner: Option<&'a str>,
+    owner: Option<&'a str>,
+    created_by: Option<&'a str>,
+    extra: &'a Map<String, Value>,
+    workspace_explicit: Option<&'a str>,
+    capture_suppressed: bool,
+    merged_into: Option<&'a str>,
+) -> RecordAccess<'a> {
+    let (workspace_id, malformed_workspace) = extra_workspace(extra, workspace_explicit);
+    RecordAccess {
+        scope,
+        private_owner_user_id: private_owner,
+        owner_user_id: owner,
+        created_by_user_id: created_by.or_else(|| trimmed_str(extra, "createdByUserId")),
+        workspace_id,
+        malformed_scope: false,
+        malformed_workspace,
+        capture_suppressed,
+        merged_into: merged_into.or_else(|| trimmed_str(extra, "mergedInto")),
+    }
 }
 
-/// Dono efetivo do registro particular, quando houver.
-pub fn private_owner_of(private_owner: Option<&str>, owner: Option<&str>) -> Option<String> {
-    first_non_empty(&[private_owner, owner]).map(str::to_string)
+pub(crate) fn process_access(p: &Processo) -> RecordAccess<'_> {
+    typed_access(
+        p.scope.as_deref(),
+        p.private_owner_user_id.as_deref(),
+        p.owner_user_id.as_deref(),
+        None,
+        &p.extra,
+        p.workspace_id.as_deref(),
+        p.capture_suppressed,
+        None,
+    )
 }
 
-/// O dono informado corresponde ao usuário (por id ou nome de usuário)?
-pub fn owner_matches(owner: Option<&str>, user: &UserAccess) -> bool {
-    let Some(owner) = first_non_empty(&[owner]) else {
-        return false;
-    };
-    owner == user.identity()
-        || (!user.username.is_empty() && owner == user.username)
-        || (!user.user_id.is_empty() && owner == user.user_id)
+pub(crate) fn publication_access(p: &Publicacao) -> RecordAccess<'_> {
+    typed_access(
+        p.scope.as_deref(),
+        p.private_owner_user_id.as_deref(),
+        p.owner_user_id.as_deref(),
+        None,
+        &p.extra,
+        None,
+        p.capture_suppressed,
+        p.merged_into.as_deref(),
+    )
+}
+
+pub(crate) fn task_access(t: &Tarefa) -> RecordAccess<'_> {
+    typed_access(
+        t.scope.as_deref(),
+        t.private_owner_user_id.as_deref(),
+        t.owner_user_id.as_deref(),
+        None,
+        &t.extra,
+        None,
+        t.capture_suppressed,
+        None,
+    )
+}
+
+pub(crate) fn contact_access(c: &Contato) -> RecordAccess<'_> {
+    typed_access(
+        c.scope.as_deref(),
+        c.private_owner_user_id.as_deref(),
+        c.owner_user_id.as_deref(),
+        None,
+        &c.extra,
+        None,
+        c.capture_suppressed,
+        None,
+    )
+}
+
+pub(crate) fn agenda_access(e: &Compromisso) -> RecordAccess<'_> {
+    typed_access(
+        e.scope.as_deref(),
+        e.private_owner_user_id.as_deref(),
+        e.owner_user_id.as_deref(),
+        None,
+        &e.extra,
+        None,
+        e.capture_suppressed,
+        None,
+    )
+}
+
+pub(crate) fn financial_access(e: &LancamentoFinanceiro) -> RecordAccess<'_> {
+    typed_access(
+        e.scope.as_deref(),
+        e.private_owner_user_id.as_deref(),
+        e.owner_user_id.as_deref(),
+        e.created_by_user_id.as_deref(),
+        &e.extra,
+        None,
+        e.capture_suppressed,
+        None,
+    )
+}
+
+pub(crate) fn calculation_access(c: &CalculoSalvo) -> RecordAccess<'_> {
+    typed_access(
+        c.scope.as_deref(),
+        c.private_owner_user_id.as_deref(),
+        c.owner_user_id.as_deref(),
+        c.created_by_user_id.as_deref(),
+        &c.extra,
+        None,
+        c.capture_suppressed,
+        None,
+    )
+}
+
+fn policy_for<'a>(record: RecordAccess<'a>, user: &'a UserAccess) -> AccessPolicy<'a> {
+    AccessPolicy::new(record, Some(AccessPrincipal::User(user)))
+}
+
+/// Verdadeiro quando o registro JSON é particular pela regra única.
+pub fn record_is_private(record: &Value) -> bool {
+    RecordAccess::from_value(record).is_private()
 }
 
 /// Verdadeiro quando o escopo particular pertence ao usuário.
@@ -157,27 +266,11 @@ pub fn is_owned_by(
     owner: Option<&str>,
     user: &UserAccess,
 ) -> bool {
-    if !is_private_scope(scope, private_owner, owner) {
-        return false;
-    }
-    owner_matches(private_owner.or(owner), user)
-}
-
-/// Verdadeiro quando o registro particular pertence ao usuário, usando a
-/// ordem do Senda para o dono: `privateOwnerUserId` → `ownerUserId` →
-/// `createdByUserId`. O criador só vale como dono quando não há dono
-/// particular declarado; nunca o sobrescreve.
-pub(crate) fn private_owner_matches(
-    scope: Option<&str>,
-    private_owner: Option<&str>,
-    owner: Option<&str>,
-    creator: Option<&str>,
-    user: &UserAccess,
-) -> bool {
-    if !is_private_scope(scope, private_owner, owner) {
-        return false;
-    }
-    owner_matches(first_non_empty(&[private_owner, owner, creator]), user)
+    let policy = policy_for(
+        RecordAccess::from_scope_owner(scope, private_owner, owner),
+        user,
+    );
+    policy.is_private() && policy.visible()
 }
 
 /// Localiza o processo vinculado a um registro dependente, por id ou
@@ -297,27 +390,12 @@ pub fn can_access_process(
     teams: &[TeamRef],
     now_ms: i64,
 ) -> bool {
-    if process.capture_suppressed {
+    let policy = policy_for(process_access(process), user);
+    if !policy.visible() {
         return false;
     }
-    if let (Some(pw), Some(uw)) = (&process.workspace_id, &user.workspace_id) {
-        let pw = pw.trim();
-        let uw = uw.trim();
-        if !pw.is_empty() && !uw.is_empty() && pw != uw {
-            return false;
-        }
-    }
-    if is_private_scope(
-        process.scope.as_deref(),
-        process.private_owner_user_id.as_deref(),
-        process.owner_user_id.as_deref(),
-    ) {
-        return is_owned_by(
-            process.scope.as_deref(),
-            process.private_owner_user_id.as_deref(),
-            process.owner_user_id.as_deref(),
-            user,
-        );
+    if policy.is_private() {
+        return true;
     }
     if user.has_permission(PERM_OFFICE_MANAGE) || user.has_permission(PERM_PROCESSES_READ_ALL) {
         return true;
@@ -356,29 +434,7 @@ pub(crate) fn blocked_by_hidden_process(user: &UserAccess, process: Option<&Proc
     let Some(p) = process else {
         return false;
     };
-    if p.capture_suppressed {
-        return true;
-    }
-    if let (Some(pw), Some(uw)) = (&p.workspace_id, &user.workspace_id) {
-        let pw = pw.trim();
-        let uw = uw.trim();
-        if !pw.is_empty() && !uw.is_empty() && pw != uw {
-            return true;
-        }
-    }
-    if is_private_scope(
-        p.scope.as_deref(),
-        p.private_owner_user_id.as_deref(),
-        p.owner_user_id.as_deref(),
-    ) {
-        return !is_owned_by(
-            p.scope.as_deref(),
-            p.private_owner_user_id.as_deref(),
-            p.owner_user_id.as_deref(),
-            user,
-        );
-    }
-    false
+    !policy_for(process_access(p), user).visible()
 }
 
 /// Acesso a uma publicação (espelho de `canAccessPublication`).
@@ -392,23 +448,11 @@ pub fn can_access_publication(
     teams: &[TeamRef],
     now_ms: i64,
 ) -> bool {
-    if publication.capture_suppressed || publication.is_alias() {
+    let policy = policy_for(publication_access(publication), user);
+    if !policy.visible() {
         return false;
     }
-    let private = is_private_scope(
-        publication.scope.as_deref(),
-        publication.private_owner_user_id.as_deref(),
-        publication.owner_user_id.as_deref(),
-    );
-    let owned_private = is_owned_by(
-        publication.scope.as_deref(),
-        publication.private_owner_user_id.as_deref(),
-        publication.owner_user_id.as_deref(),
-        user,
-    );
-    if private && !owned_private {
-        return false;
-    }
+    let owned_private = policy.is_private();
     let process = process_for_record(
         processes,
         publication.process_id.as_deref(),
@@ -437,28 +481,16 @@ pub fn can_access_task(
     teams: &[TeamRef],
     now_ms: i64,
 ) -> bool {
-    if task.capture_suppressed {
+    let policy = policy_for(task_access(task), user);
+    if !policy.visible() {
         return false;
     }
-    let private = is_private_scope(
-        task.scope.as_deref(),
-        task.private_owner_user_id.as_deref(),
-        task.owner_user_id.as_deref(),
-    );
-    let owned_private = is_owned_by(
-        task.scope.as_deref(),
-        task.private_owner_user_id.as_deref(),
-        task.owner_user_id.as_deref(),
-        user,
-    );
-    if private && !owned_private {
-        return false;
-    }
+    let owned_private = policy.is_private();
     let process = process_for_record(processes, task.process_id.as_deref(), &task.process);
     if blocked_by_hidden_process(user, process) {
         return false;
     }
-    if private && owned_private {
+    if owned_private {
         return true;
     }
     if let Some(p) = process {
@@ -485,23 +517,11 @@ pub fn can_access_contact(
     teams: &[TeamRef],
     now_ms: i64,
 ) -> bool {
-    if contact.capture_suppressed {
+    let policy = policy_for(contact_access(contact), user);
+    if !policy.visible() {
         return false;
     }
-    let private = is_private_scope(
-        contact.scope.as_deref(),
-        contact.private_owner_user_id.as_deref(),
-        contact.owner_user_id.as_deref(),
-    );
-    let owned_private = is_owned_by(
-        contact.scope.as_deref(),
-        contact.private_owner_user_id.as_deref(),
-        contact.owner_user_id.as_deref(),
-        user,
-    );
-    if private && !owned_private {
-        return false;
-    }
+    let owned_private = policy.is_private();
     let extra_process = contact
         .extra
         .get("process")
@@ -521,7 +541,7 @@ pub fn can_access_contact(
             return false;
         }
     }
-    if private && owned_private {
+    if owned_private {
         return true;
     }
     if user.has_permission(PERM_CLIENTS_READ_ALL)
@@ -547,28 +567,16 @@ pub fn can_access_agenda(
     teams: &[TeamRef],
     now_ms: i64,
 ) -> bool {
-    if event.capture_suppressed {
+    let policy = policy_for(agenda_access(event), user);
+    if !policy.visible() {
         return false;
     }
-    let private = is_private_scope(
-        event.scope.as_deref(),
-        event.private_owner_user_id.as_deref(),
-        event.owner_user_id.as_deref(),
-    );
-    let owned_private = is_owned_by(
-        event.scope.as_deref(),
-        event.private_owner_user_id.as_deref(),
-        event.owner_user_id.as_deref(),
-        user,
-    );
-    if private && !owned_private {
-        return false;
-    }
+    let owned_private = policy.is_private();
     let process = process_for_record(processes, event.process_id.as_deref(), &event.process);
     if blocked_by_hidden_process(user, process) {
         return false;
     }
-    if private && owned_private {
+    if owned_private {
         return true;
     }
     if user.has_permission(PERM_AGENDA_READ_ALL) || user.has_permission(PERM_OFFICE_MANAGE) {
@@ -628,10 +636,10 @@ pub fn can_access_financial_entry(
     _teams: &[TeamRef],
     _now_ms: i64,
 ) -> bool {
-    if entry.capture_suppressed {
+    if !can_manage_finance(user) {
         return false;
     }
-    if !can_manage_finance(user) {
+    if !policy_for(financial_access(entry), user).visible() {
         return false;
     }
     let process_number = entry
@@ -658,19 +666,6 @@ pub fn can_access_financial_entry(
     if blocked_by_hidden_process(user, process) {
         return false;
     }
-    if is_private_scope(
-        entry.scope.as_deref(),
-        entry.private_owner_user_id.as_deref(),
-        entry.owner_user_id.as_deref(),
-    ) {
-        return private_owner_matches(
-            entry.scope.as_deref(),
-            entry.private_owner_user_id.as_deref(),
-            entry.owner_user_id.as_deref(),
-            entry.created_by_user_id.as_deref(),
-            user,
-        );
-    }
     true
 }
 
@@ -682,24 +677,11 @@ pub fn can_access_calculation(
     teams: &[TeamRef],
     now_ms: i64,
 ) -> bool {
-    if calc.capture_suppressed {
+    let policy = policy_for(calculation_access(calc), user);
+    if !policy.visible() {
         return false;
     }
-    let private = is_private_scope(
-        calc.scope.as_deref(),
-        calc.private_owner_user_id.as_deref(),
-        calc.owner_user_id.as_deref(),
-    );
-    let owned_private = private_owner_matches(
-        calc.scope.as_deref(),
-        calc.private_owner_user_id.as_deref(),
-        calc.owner_user_id.as_deref(),
-        calc.created_by_user_id.as_deref(),
-        user,
-    );
-    if private && !owned_private {
-        return false;
-    }
+    let owned_private = policy.is_private();
     let process_number = map_str(&calc.extra, "process").unwrap_or("");
     let process_number = if process_number.is_empty() {
         map_str(&calc.extra, "processNumber").unwrap_or("")
@@ -721,7 +703,7 @@ pub fn can_access_calculation(
     if blocked_by_hidden_process(user, process) {
         return false;
     }
-    if private && owned_private {
+    if owned_private {
         return true;
     }
     if let Some(p) = process {

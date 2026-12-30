@@ -532,28 +532,11 @@ impl PrincipalContext {
     /// Quando o registro não declara `workspaceId`, é tratado como acervo de
     /// workspace único. Quando declara, exige `principal.workspace_id` igual.
     pub fn workspace_allows(&self, record: &Value) -> bool {
-        let Some(raw_ws) = record.get("workspaceId") else {
-            return true;
-        };
-        if raw_ws.is_null() {
-            return true;
-        }
-        let Some(rec_ws) = raw_ws.as_str().map(str::trim) else {
-            // Valor não-string para workspaceId falha fechado.
-            return false;
-        };
-        if rec_ws.is_empty() {
-            return true;
-        }
-        match self
-            .workspace_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(user_ws) => rec_ws == user_ws,
-            None => false,
-        }
+        crate::access_policy::AccessPolicy::new(
+            crate::access_policy::RecordAccess::from_value(record),
+            Some(crate::access_policy::AccessPrincipal::Context(self)),
+        )
+        .workspace_allows()
     }
 
     /// Tag determinística do principal para composição do `ETag` de `/api/state`.
