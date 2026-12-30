@@ -566,6 +566,21 @@ run_hygiene_fail_case "ATRIUM_ENCRYPTION_KEY em texto" \
 run_hygiene_fail_case "ATRIUM_SESSION_SECRET em texto" \
   "python3 -c 'from pathlib import Path; Path(\"sessao.txt\").write_text(\"ATRIUM_SESSION_SECRET=\" + \"b2\" * 32 + \"\\n\")'" \
   "git rm -q -f sessao.txt"
+run_hygiene_fail_case "ATRIUM_ENCRYPTION_KEY entre aspas" \
+  "python3 -c 'from pathlib import Path; Path(\"aspas.txt\").write_text(\"ATRIUM_ENCRYPTION_KEY=\\\"\" + \"ab\" * 32 + \"\\\"\\n\")'" \
+  "git rm -q -f aspas.txt"
+run_hygiene_fail_case "ATRIUM_SESSION_SECRET com espaços ao redor do igual" \
+  "python3 -c 'from pathlib import Path; Path(\"espacos.txt\").write_text(\"ATRIUM_SESSION_SECRET = \" + \"cd\" * 32 + \"\\n\")'" \
+  "git rm -q -f espacos.txt"
+run_hygiene_fail_case "AUTH_ENCRYPTION_KEY alias em texto" \
+  "python3 -c 'from pathlib import Path; Path(\"auth-chave.txt\").write_text(\"AUTH_ENCRYPTION_KEY=\" + \"ef\" * 32 + \"\\n\")'" \
+  "git rm -q -f auth-chave.txt"
+run_hygiene_fail_case "AUTH_SESSION_SECRET alias entre aspas" \
+  "python3 -c 'from pathlib import Path; Path(\"auth-sessao.txt\").write_text(\"AUTH_SESSION_SECRET = \\\"\" + \"12\" * 32 + \"\\\"\\n\")'" \
+  "git rm -q -f auth-sessao.txt"
+run_hygiene_ok_case "exemplo de atribuição curta de ambiente" \
+  "printf 'ATRIUM_ENCRYPTION_KEY=\"valor-sintetico-curto\"\\nAUTH_SESSION_SECRET=\"curto\"\\n' > exemplo.txt" \
+  "git rm -q -f exemplo.txt"
 run_hygiene_fail_case "chave .pem versionada" "printf 'sintetico\n' > chave.pem" "git rm -q -f chave.pem"
 run_hygiene_fail_case "cabeçalho PEM de chave privada em texto" \
   "python3 -c 'from pathlib import Path; Path(\"cabecalho.txt\").write_text(\"-----BE\" + \"GIN RSA PRIVATE KEY-----\\n\", encoding=\"utf-8\")'" \

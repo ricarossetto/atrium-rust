@@ -42,7 +42,7 @@ Verifica os arquivos versionados (git ls-files) e falha (código 1) se encontrar
   - arquivo acima de 5 MiB (exceção: ícones em desktop/src-tauri/icons/ com
     extensão .png, .ico, .icns, .jpg, .jpeg ou .webp);
   - diretório target/ ou node_modules/ versionado;
-  - tokens óbvios em arquivo texto;
+  - tokens óbvios e atribuições de chave/segredo de ambiente (ATRIUM_*/AUTH_*) em arquivo texto;
   - termo proibido derivado da raiz `can[oô]nic` (regex) em arquivo ou caminho;
   - identificador real bloqueado (comparado por prefixo de SHA-256);
   - caminho interno da máquina de desenvolvimento.
@@ -90,7 +90,8 @@ done < <(git ls-files -z)
 LARGE_LIMIT=$((5 * 1024 * 1024))
 FORBIDDEN_TERM_REGEX='can[oô]nic'
 PRIVATE_KEY_HEADER_REGEX='-----BEGIN ([A-Z]+ )?PRIVATE KEY-----'
-TOKEN_REGEX='(ATRIUM_(ENCRYPTION_KEY|SESSION_SECRET)=[A-Za-z0-9+/=_-]{32,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}|pypi-[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})'
+ENV_SECRET_REGEX="(ATRIUM|AUTH)_(ENCRYPTION_KEY|SESSION_SECRET)[[:space:]]*=[[:space:]]*[\"']?[A-Za-z0-9+/=_-]{32,}"
+TOKEN_REGEX='(gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}|pypi-[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})'
 
 # Colchetes evitam que o próprio script contenha o caminho vetado.
 INTERNAL_PATH_REGEX='/home/[o]rca'
@@ -200,6 +201,7 @@ done
 
 scan_content "cabeçalho de chave privada PEM" "$PRIVATE_KEY_HEADER_REGEX"
 scan_content "token/segredo óbvio" "$TOKEN_REGEX"
+scan_content "chave/segredo de ambiente" "$ENV_SECRET_REGEX"
 # A API padrão de resolução final de caminho do Rust contém a raiz vetada por
 # coincidência. Só essa chamada exata é permitida; o resto da linha continua
 # sujeito à mesma regra. O token é montado em duas partes para o próprio script

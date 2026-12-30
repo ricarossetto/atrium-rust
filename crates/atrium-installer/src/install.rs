@@ -1590,7 +1590,7 @@ fn ensure_initial_env_file(env_path: &Path, install_dir: &Path, data_dir: &Path)
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o077 != 0 {
+            if meta.permissions().mode() & 0o7777 != 0o600 {
                 crate::fs_safe::set_unix_permissions(env_path, 0o600)?;
             }
         }
@@ -1701,19 +1701,22 @@ mod tests {
     #[test]
     fn env_existente_com_permissao_aberta_e_restrito_a_0600() {
         use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().unwrap();
-        let env = tmp.path().join("atrium.env");
         let original = "ATRIUM_ENCRYPTION_KEY=valor-sintetico\n";
-        fs::write(&env, original).unwrap();
-        fs::set_permissions(&env, fs::Permissions::from_mode(0o644)).unwrap();
+        for mode in [0o644, 0o666, 0o700, 0o400, 0o1600] {
+            let tmp = tempfile::tempdir().unwrap();
+            let env = tmp.path().join("atrium.env");
+            fs::write(&env, original).unwrap();
+            fs::set_permissions(&env, fs::Permissions::from_mode(mode)).unwrap();
 
-        let created = ensure_initial_env_file(&env, tmp.path(), tmp.path()).unwrap();
-        assert!(!created);
-        assert_eq!(fs::read_to_string(&env).unwrap(), original);
-        assert_eq!(
-            fs::metadata(&env).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
+            let created = ensure_initial_env_file(&env, tmp.path(), tmp.path()).unwrap();
+            assert!(!created);
+            assert_eq!(fs::read_to_string(&env).unwrap(), original);
+            assert_eq!(
+                fs::metadata(&env).unwrap().permissions().mode() & 0o7777,
+                0o600,
+                "modo inicial {mode:o}"
+            );
+        }
     }
 
     #[cfg(unix)]
