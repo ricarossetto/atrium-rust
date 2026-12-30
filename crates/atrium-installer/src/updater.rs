@@ -347,6 +347,21 @@ pub fn check_for_update(
     })
 }
 
+/// Remove a release nova (se existir) e devolve ao lugar a pasta que ela substituiu.
+/// Retorna `true` quando é seguro apagar o workdir de staging.
+fn restore_replaced_release(discarded: Option<&Path>, release_dir: &Path) -> bool {
+    match discarded {
+        Some(saved) => {
+            let _ = remove_dir_all_with_retry(release_dir);
+            rename_with_retry(saved, release_dir).is_ok()
+        }
+        None => {
+            let _ = remove_dir_all_with_retry(release_dir);
+            true
+        }
+    }
+}
+
 /// Baixa, verifica SHA-256, extrai em `releases/<new_version>`, executa `health_probe`
 /// e promove atomicamente. Em caso de falha na sonda de saúde, mantém a versão atual
 /// ativa (rollback automático) e registra o erro em `install-state.json`. No Windows, os
@@ -433,26 +448,32 @@ where
 
     // 4. Move para `install_dir/releases/<new_version>/` e executa health_probe antes de promover.
     let release_dir = release_dir_for(&config.install_dir, new_version);
+    let mut discarded = None;
     if release_dir.exists() {
         reject_symlinks_in_path(&release_dir)?;
         // Sai inteira, por `rename`: ela pode ser a versão anterior, usada no rollback.
-        let discarded = staging_dir.join("substituida");
-        rename_with_retry(&release_dir, &discarded)
+        let saved = staging_dir.join("substituida");
+        rename_with_retry(&release_dir, &saved)
             .map_err(|e| InstallerError::io(&release_dir, e))?;
+        discarded = Some(saved);
     }
     recovery::step();
     ensure_dir_no_symlink(&config.install_dir.join("releases"), None)?;
     if let Err(err) = rename_with_retry(&extract_dir, &release_dir) {
-        recovery::remove_workdir(&staging_dir);
+        if restore_replaced_release(discarded.as_deref(), &release_dir) {
+            recovery::remove_workdir(&staging_dir);
+        }
         return Err(InstallerError::io(&release_dir, err));
     }
     recovery::step();
-    recovery::clean_updates(&checked);
 
     let new_binary_path = release_dir.join(&artifact.binary_rel_path);
     if let Err(probe_err) = health_probe(&new_binary_path) {
-        // Rollback automático: mantém active_version anterior, remove release reprovada e registra motivo sanitizado.
-        let _ = remove_dir_all_with_retry(&release_dir);
+        // Rollback automático: mantém active_version anterior, remove release reprovada,
+        // restaura a pasta substituída (se havia) e registra motivo sanitizado.
+        if restore_replaced_release(discarded.as_deref(), &release_dir) {
+            recovery::remove_workdir(&staging_dir);
+        }
         let sanitized_reason = format!(
             "A versão {new_version} não passou na verificação de inicialização; a versão anterior foi mantida."
         );
@@ -476,7 +497,9 @@ where
     let (plan, undo) = match committed {
         Ok(done) => done,
         Err(error) => {
-            let _ = remove_dir_all_with_retry(&release_dir);
+            if restore_replaced_release(discarded.as_deref(), &release_dir) {
+                recovery::remove_workdir(&staging_dir);
+            }
             return Err(error);
         }
     };
@@ -501,11 +524,14 @@ where
         ));
         state.rolled_back_from = Some(new_version.clone());
         let _ = write_install_state(&config.install_dir, &state);
-        let _ = remove_dir_all_with_retry(&release_dir);
+        if restore_replaced_release(discarded.as_deref(), &release_dir) {
+            recovery::remove_workdir(&staging_dir);
+        }
         return Err(save_err);
     }
 
     let pruned_versions = prune_old_releases(&config.install_dir, &state)?;
+    recovery::clean_updates(&checked);
 
     Ok(UpdateApplyReport {
         previous_version: previous,

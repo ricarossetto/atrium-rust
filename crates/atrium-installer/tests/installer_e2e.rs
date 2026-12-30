@@ -487,6 +487,11 @@ fn end_to_end_install_reinstall_autoupdate_rollback_and_uninstall() {
     let mut updater_v3 = updater_v2.clone();
     updater_v3.feed_url = format!("{}/feed-v3.json", feed_server.base_url);
     let check_v3 = check_for_update("0.2.0", platform, &updater_v3).unwrap();
+    // Pasta 0.3.0 já existente (ex.: sobra de rollback anterior) deve ser preservada se a sonda falhar.
+    let release_v3_antiga = paths.install_dir.join("releases").join("0.3.0");
+    fs::create_dir_all(&release_v3_antiga).unwrap();
+    fs::write(release_v3_antiga.join("marca-versao-anterior.txt"), "anterior").unwrap();
+
     let failing_probe = |_bin: &Path| -> atrium_installer::Result<()> {
         Err(InstallerError::HealthProbeFailed {
             version: "0.3.0".to_string(),
@@ -500,6 +505,11 @@ fn end_to_end_install_reinstall_autoupdate_rollback_and_uninstall() {
     assert_eq!(state_after_fail.active_version, "0.2.0");
     assert_eq!(state_after_fail.rolled_back_from.as_deref(), Some("0.3.0"));
     assert!(state_after_fail.last_error.is_some());
+    assert_eq!(
+        fs::read_to_string(release_v3_antiga.join("marca-versao-anterior.txt")).unwrap(),
+        "anterior",
+        "pasta substituída deve ser restaurada quando a sonda falha"
+    );
 
     // Cenário 3: rollback manual explícito v0.2.0 -> v0.1.0.
     let rb = rollback_to_previous(&paths.install_dir, Some("reversão manual de teste")).unwrap();
@@ -864,7 +874,10 @@ fn b5_validate_release_url_rejects_userinfo_and_malformed_authorities() {
         validate_release_url("https://releases.atrium.adv.br:443/manifest.json", false).is_ok()
     );
     assert!(validate_release_url("http://127.0.0.1:8080/feed.json", true).is_ok());
-    assert!(validate_release_url("http://localhost:8080/feed.json", true).is_ok());
+    assert!(
+        validate_release_url("http://localhost:8080/feed.json", true).is_err(),
+        "loopback só para literal 127.0.0.1/::1"
+    );
     assert!(validate_release_url("http://[::1]:8080/feed.json", true).is_ok());
     assert!(validate_release_url("http://127.0.0.1:8080/feed.json", false).is_err());
 }
