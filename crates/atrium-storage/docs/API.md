@@ -267,7 +267,11 @@ auditoria registrado em `RestoreOutcome::legacy_v1_warning`:
   payload sem tocar em disco (para a rota devolver `backupData`).
 - `create_backup(created_by)` grava em `backups/atrium-backup-<timestamp>.atrium-backup`
   (0600) o estado vigente; em `NEW_INSTALL` usa o estado vazio oficial com
-  defaults; em modo de recuperação/schema futuro recusa com 423. Retorna
+  defaults; em modo de recuperação/schema futuro recusa com 423. O JSON final
+  (base64 + envelope, incluindo `\n`) é validado contra
+  `StorageLimits::max_backup_bytes` antes de gravar; acima do limite ⇒
+  `PayloadTooLarge` (413) sem criar arquivo. O mesmo limite vale para o backup
+  pré-migração e para o snapshot de segurança pré-restauração. Retorna
   `BackupFileRecord`.
 - `list_backups()` lista `.atrium-backup` em `backups/` (inclui snapshots
   pré-restauração), ordenados por nome; `read_backup_file(nome)` valida forma
@@ -292,9 +296,11 @@ auditoria registrado em `RestoreOutcome::legacy_v1_warning`:
      criam o snapshot `safety-snapshot-pre-restore-<timestamp>-<8hex>.atrium-backup`
      com `purpose = pre-restore-safety-snapshot` e `sourceRevision` da revisão
      atual (quando há estado legível), e gravam o estado restaurado com a
-     revisão atual capturada (escrita atômica, nova revisão); em modo de
-     recuperação/schema futuro a gravação degradada é permitida (sem snapshot,
-     pois não há estado legível) e a saúde volta a `READY`.
+     revisão atual capturada (escrita atômica, nova revisão). Em modo de
+     recuperação/schema futuro com arquivo legível, os bytes brutos do
+     `app-state.json` também são copiados para `recovery/` antes da gravação
+     degradada; estado ausente/ilegível não gera snapshot e a saúde volta a
+     `READY`.
   5. Qualquer recusa ocorre antes de qualquer escrita: bytes, revisão e
      snapshots permanecem intactos.
 - `restore_pre_migration_backup(nome, actor)` aceita o envelope bruto gravado
@@ -440,10 +446,13 @@ Senda); rotas de processo podem usar `atrium_security::REVISION_CONFLICT_CODE`.
   `pre-migration-*.atrium-backup` contém o **envelope cifrado bruto** do
   estado anterior (não o formato `.atrium-backup` v2). A restauração
   dedicada reconhece esse envelope e também um `.atrium-backup` padrão.
-- **Limite de restauração:** um backup criado de um estado grande pode
-  exceder 10 MB no arquivo externo e ser recusado na restauração por limite de
-  transporte, como na rota HTTP do Senda (limite configurável em
-  `StorageLimits`); isso vale também para `restore_pre_migration_backup`
+- **Limite de restauração:** `max_backup_bytes` (padrão 10 MB, limite de
+  transporte do restore no Senda) limita a leitura/restauração e também a
+  criação de backups, snapshots de segurança e backups pré-migração. Um estado
+  válido próximo de 16 MB gera backup em JSON acima de 10 MB; nesse caso o
+  cofre falha fechado com `PayloadTooLarge` (413) sem gravar arquivo nem
+  sobrescrever o estado. Ajuste `StorageLimits::max_backup_bytes` se precisar
+  de backups maiores; isso vale também para `restore_pre_migration_backup`
   (`pre-migration-*.atrium-backup`).
 - **Ordem de `audit`:** a ordenação usa timestamps ISO 8601 parseáveis; `at`
   numérico/ inválido cai em 0 (o Senda usa `new Date(valor || 0)`).

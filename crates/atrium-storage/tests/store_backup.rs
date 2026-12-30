@@ -618,6 +618,12 @@ fn falha_no_backup_pre_migracao_bloqueia_com_recuperacao() {
     )
     .expect("json snapshot");
     assert_eq!(safety_state, legacy_v1);
+    let recovery_files = store.list_recovery_files().expect("recovery");
+    assert_eq!(recovery_files.len(), 1);
+    assert_eq!(
+        fs::read(directory.path().join("recovery").join(&recovery_files[0])).expect("cópia bruta"),
+        original_bytes
+    );
 }
 
 #[test]
@@ -829,6 +835,12 @@ fn schema_futuro_no_disco_422_sem_quarentena_e_restauracao_recupera() {
     .expect("json snapshot");
     assert_eq!(safety_state["schemaVersion"], 13);
     assert_eq!(safety_state["dataVersion"], 13);
+    let recovery_files = store.list_recovery_files().expect("recovery");
+    assert_eq!(recovery_files.len(), 1);
+    assert_eq!(
+        fs::read(directory.path().join("recovery").join(&recovery_files[0])).expect("cópia bruta"),
+        original
+    );
 }
 
 #[test]
@@ -2054,8 +2066,22 @@ fn backup_no_limite_exato_e_criado_e_restaurado() {
         .create_backup("advogada.teste")
         .expect("backup no limite exato");
     assert_eq!(fs::read(&record.path).expect("bytes").len(), limit);
-    let restored = store
-        .restore_backup_file(&record.file_name, "advogada.teste")
+    let backup_text = fs::read_to_string(&record.path).expect("texto");
+    let fresh_dir = TempDir::new().expect("tempdir restauração");
+    let fresh = StateStore::new(
+        WorkspacePaths::default_workspace(fresh_dir.path()).expect("paths"),
+        key(),
+        APP_VERSION,
+    )
+    .expect("store")
+    .with_limits(StorageLimits {
+        max_state_bytes: MAX_STATE_PAYLOAD_BYTES,
+        max_backup_bytes: limit,
+    })
+    .with_clock(clock(NOW_ISO));
+    fresh.init().expect("init");
+    let restored = fresh
+        .restore_backup_text(&backup_text, "advogada.teste")
         .expect("restauração no limite exato");
     assert_eq!(restored.schema_version, 12);
 
@@ -2083,4 +2109,79 @@ fn backup_no_limite_exato_e_criado_e_restaurado() {
         backups_before,
         "backup recusado não grava arquivo"
     );
+}
+
+#[test]
+fn restauracao_recusa_snapshot_de_seguranca_acima_do_limite_sem_sobrescrever() {
+    let directory = TempDir::new().expect("tempdir");
+    let base = make_store(directory.path());
+    base.save(&synthetic_state("Original"), None).expect("save");
+    let app_state = directory.path().join("app-state.json");
+    let original_bytes = fs::read(&app_state).expect("bytes");
+    let backup = base
+        .build_backup_payload(&synthetic_state("Novo"), "ator", None, None)
+        .expect("payload");
+    let limited = StateStore::new(
+        WorkspacePaths::default_workspace(directory.path()).expect("paths"),
+        key(),
+        APP_VERSION,
+    )
+    .expect("store")
+    .with_limits(StorageLimits {
+        max_state_bytes: MAX_STATE_PAYLOAD_BYTES,
+        max_backup_bytes: 64,
+    })
+    .with_clock(clock(NOW_ISO));
+    limited.init().expect("init");
+    let error = limited
+        .restore_backup_payload(&backup, "ator")
+        .expect_err("snapshot acima do limite");
+    assert!(matches!(
+        error,
+        StorageError::PayloadTooLarge { limit_bytes: 64 }
+    ));
+    assert_eq!(fs::read(&app_state).expect("bytes"), original_bytes);
+    assert!(limited.list_backups().expect("lista").is_empty());
+    assert_eq!(limited.health().expect("health").store_status(), "READY");
+}
+
+#[test]
+fn backup_pre_migracao_acima_do_limite_falha_fechado_sem_tocar_estado() {
+    let directory = TempDir::new().expect("tempdir");
+    let app_state = directory.path().join("app-state.json");
+    let legacy_v1 = json!({
+        "version": 1,
+        "terms": [],
+        "sources": [],
+        "intimations": [],
+        "tasks": [],
+        "processes": [],
+        "contacts": [],
+        "agenda": [],
+        "audit": [],
+        "settings": {}
+    });
+    write_encrypted_state_file(&app_state, &key(), &legacy_v1, 1, "2.0.0", NOW_ISO);
+    let original_bytes = fs::read(&app_state).expect("bytes");
+    let store = StateStore::new(
+        WorkspacePaths::default_workspace(directory.path()).expect("paths"),
+        key(),
+        APP_VERSION,
+    )
+    .expect("store")
+    .with_limits(StorageLimits {
+        max_state_bytes: MAX_STATE_PAYLOAD_BYTES,
+        max_backup_bytes: 64,
+    })
+    .with_clock(clock(NOW_ISO));
+    let outcome = store.init().expect("init");
+    assert_eq!(outcome.status, StoreStatus::RecoveryRequired);
+    let details = outcome.recovery_details.expect("detalhes");
+    assert_eq!(details.reason, reasons::PRE_MIGRATION_BACKUP_FAILED);
+    assert!(details.error.is_some());
+    assert_eq!(fs::read(&app_state).expect("bytes"), original_bytes);
+    assert!(store
+        .list_pre_migration_backups()
+        .expect("lista")
+        .is_empty());
 }

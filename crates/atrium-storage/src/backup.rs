@@ -331,7 +331,12 @@ impl StateStore {
             "{SAFETY_SNAPSHOT_PREFIX}{}{BACKUP_SUFFIX}",
             timestamp_slug(now_iso)
         );
-        self.write_backup_record(&directory, &base, &payload, None)
+        self.write_backup_record(
+            &directory,
+            &base,
+            &payload,
+            Some(self.limits().max_backup_bytes),
+        )
     }
 
     /// Lista backups (`.atrium-backup`, incluindo snapshots de segurança)
@@ -563,6 +568,20 @@ impl StateStore {
             Err(error) => return Err(error),
         };
         let now_iso = self.now_iso();
+        if health.is_write_blocked() && current.is_some() {
+            let raw = fs::read(self.paths().app_state_file())?;
+            let reason = health
+                .recovery_details
+                .as_ref()
+                .map(|details| details.reason.as_str())
+                .unwrap_or(reasons::FUTURE_SCHEMA);
+            let _ = self.quarantine_state_locked(
+                &raw,
+                reason,
+                Some("Cópia bruta do estado anterior à restauração.".to_string()),
+                &now_iso,
+            )?;
+        }
         let safety_snapshot = if let Some(current_ref) = current.as_ref() {
             let record = self.create_safety_snapshot_locked(
                 &current_ref.state,
