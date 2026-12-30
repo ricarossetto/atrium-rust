@@ -716,8 +716,7 @@ pub(crate) async fn apply_system_update(
         }
     }
     let step_up_token = step_up_header_required(&headers)?;
-    let (ctx, session) =
-        revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
+    let (ctx, session) = revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
     require_update_admin(&state, &session)?;
     consume_step_up_async(&state, token, step_up_token, UPDATES_STEP_UP_SCOPE, ctx).await?;
 
@@ -803,8 +802,7 @@ pub(crate) async fn rollback_system_update(
         }
     }
     let step_up_token = step_up_header_required(&headers)?;
-    let (ctx, session) =
-        revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
+    let (ctx, session) = revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
     require_update_admin(&state, &session)?;
     consume_step_up_async(&state, token, step_up_token, UPDATES_STEP_UP_SCOPE, ctx).await?;
 
@@ -890,8 +888,7 @@ pub(crate) async fn save_system_update_settings(
     }
 
     let step_up_token = step_up_header_required(&headers)?;
-    let (ctx, session) =
-        revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
+    let (ctx, session) = revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
     require_update_admin(&state, &session)?;
     consume_step_up_async(&state, token, step_up_token, UPDATES_STEP_UP_SCOPE, ctx).await?;
 

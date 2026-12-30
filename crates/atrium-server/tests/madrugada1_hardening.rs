@@ -894,7 +894,6 @@ async fn cookies_sao_limpos_na_redefinicao_e_na_troca_de_senha() {
     assert_eq!(state.status, StatusCode::UNAUTHORIZED);
 }
 
-
 #[tokio::test]
 async fn login_limpa_cookies_legados_e_logout_nao_apaga_dispositivo_de_outra_conta() {
     let env = env();
@@ -906,7 +905,9 @@ async fn login_limpa_cookies_legados_e_logout_nao_apaga_dispositivo_de_outra_con
     let sem_confiavel = login(&env.router, USERNAME, ua, false).await;
     assert!(clears(&sem_confiavel, "keller_session"));
     assert!(clears(&sem_confiavel, "keller_trusted"));
-    assert!(sem_confiavel.session_cookie().starts_with("atrium_session="));
+    assert!(sem_confiavel
+        .session_cookie()
+        .starts_with("atrium_session="));
 
     // Login com dispositivo confiável novo limpa o legado, mas não o recém-emitido.
     let com_confiavel = login(&env.router, USERNAME, ua, true).await;

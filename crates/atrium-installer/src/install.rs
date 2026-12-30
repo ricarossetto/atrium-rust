@@ -1710,7 +1710,10 @@ mod tests {
         let created = ensure_initial_env_file(&env, tmp.path(), tmp.path()).unwrap();
         assert!(!created);
         assert_eq!(fs::read_to_string(&env).unwrap(), original);
-        assert_eq!(fs::metadata(&env).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::metadata(&env).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 
     #[cfg(unix)]

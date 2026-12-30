@@ -1394,9 +1394,9 @@ impl PendingStepUpAction {
             Self::BackupRestore { .. } => "backup:restore",
             Self::MfaRotateStart | Self::MfaRecoveryCodes => "account:mfa",
             Self::OwnershipTransfer { .. } => "office:ownership",
-            Self::SystemUpdateApply
-            | Self::SystemUpdateRollback
-            | Self::SystemUpdateSettings => "updates:manage",
+            Self::SystemUpdateApply | Self::SystemUpdateRollback | Self::SystemUpdateSettings => {
+                "updates:manage"
+            }
         }
     }
 

@@ -936,7 +936,10 @@ fn login_response(state: &AppState, outcome: &LoginOutcome) -> Response {
     let mut response = Json(Value::Object(body)).into_response();
     let secure = state.inner.config.secure_cookie;
     append_set_cookie(&mut response, &session_cookie_value(&outcome.token, secure));
-    append_set_cookie(&mut response, &clear_cookie_value(LEGACY_SESSION_COOKIE_NAME, secure));
+    append_set_cookie(
+        &mut response,
+        &clear_cookie_value(LEGACY_SESSION_COOKIE_NAME, secure),
+    );
     if let Some(trusted_token) = &outcome.trusted_token {
         append_set_cookie(
             &mut response,
@@ -3534,8 +3537,7 @@ async fn upsert_judicial_credential(
         .map_err(code_payload_too_large)?;
     let http_req: UpsertCredentialHttpRequest =
         parse_zeroized_json_body(bytes, "JSON de credencial inválido.")?;
-    let (ctx, session) =
-        revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
+    let (ctx, session) = revalidate_mutation_session_async(&state, &token, &ctx, csrf).await?;
     require_judicial_admin(&state, &session)?;
     consume_step_up_async(&state, token, step_up_token, "vault:write", ctx).await?;
     let (mut input, qr_account_index) = http_req.into_parts();

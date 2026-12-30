@@ -490,7 +490,11 @@ fn end_to_end_install_reinstall_autoupdate_rollback_and_uninstall() {
     // Pasta 0.3.0 já existente (ex.: sobra de rollback anterior) deve ser preservada se a sonda falhar.
     let release_v3_antiga = paths.install_dir.join("releases").join("0.3.0");
     fs::create_dir_all(&release_v3_antiga).unwrap();
-    fs::write(release_v3_antiga.join("marca-versao-anterior.txt"), "anterior").unwrap();
+    fs::write(
+        release_v3_antiga.join("marca-versao-anterior.txt"),
+        "anterior",
+    )
+    .unwrap();
 
     let failing_probe = |_bin: &Path| -> atrium_installer::Result<()> {
         Err(InstallerError::HealthProbeFailed {

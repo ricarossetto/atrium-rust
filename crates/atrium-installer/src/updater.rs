@@ -453,8 +453,7 @@ where
         reject_symlinks_in_path(&release_dir)?;
         // Sai inteira, por `rename`: ela pode ser a versão anterior, usada no rollback.
         let saved = staging_dir.join("substituida");
-        rename_with_retry(&release_dir, &saved)
-            .map_err(|e| InstallerError::io(&release_dir, e))?;
+        rename_with_retry(&release_dir, &saved).map_err(|e| InstallerError::io(&release_dir, e))?;
         discarded = Some(saved);
     }
     recovery::step();
@@ -743,13 +742,10 @@ impl ureq::unversioned::resolver::Resolver for GuardedResolver {
             .resolve(uri, config, timeout)
             .map_err(|err| match err {
                 ureq::Error::Timeout(t) => ureq::Error::Timeout(t),
-                other => resolver_error(format!(
-                    "falha ao resolver DNS para '{host}': {other}"
-                )),
+                other => resolver_error(format!("falha ao resolver DNS para '{host}': {other}")),
             })?;
         let literal_loopback = matches!(host, "127.0.0.1" | "::1");
-        let allow_loopback =
-            self.allow_insecure_loopback_for_tests && literal_loopback;
+        let allow_loopback = self.allow_insecure_loopback_for_tests && literal_loopback;
         validate_resolved_addrs(
             &uri.to_string(),
             host,

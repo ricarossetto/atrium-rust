@@ -549,14 +549,8 @@ async fn updater_rbac_csrf_e_fluxo_completo_apply_rollback_settings() {
             ),
             ("/api/system/updates/rollback", json!({})),
         ] {
-            let resp = support::post_json_step_up(
-                &router,
-                path,
-                &admin,
-                "updates:manage",
-                &body,
-            )
-            .await;
+            let resp =
+                support::post_json_step_up(&router, path, &admin, "updates:manage", &body).await;
             assert_eq!(resp.status, StatusCode::CONFLICT, "{path}: {}", resp.text());
             assert!(resp.text().contains("UPDATE_FOLDER_NOT_ALLOWED"));
             assert!(resp.text().contains("pasta própria") && !resp.text().contains("/home"));

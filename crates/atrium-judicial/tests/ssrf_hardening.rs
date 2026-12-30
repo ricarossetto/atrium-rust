@@ -83,7 +83,11 @@ fn judicial_http_resolver_bloqueia_hostname_loopback_e_falha_fechado_em_dns() {
         .execute(&HttpRequest::get(format!("https://localhost:{port}/")))
         .expect_err("hostname que resolve para loopback deve ser bloqueado");
     assert_eq!(err.codigo, TransportErrorCode::HostNotAllowed, "{err}");
-    assert_eq!(hits.load(Ordering::SeqCst), 0, "não pode conectar ao loopback");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "não pode conectar ao loopback"
+    );
 
     let err = client
         .execute(&HttpRequest::get(

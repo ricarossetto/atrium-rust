@@ -1471,10 +1471,7 @@ fn mapear_erro_ureq(erro: ureq::Error) -> TransportError {
                     "Falha de TLS/certificado ao consultar o endpoint.",
                 )
             } else if io_err.kind() == std::io::ErrorKind::PermissionDenied {
-                TransportError::new(
-                    TransportErrorCode::HostNotAllowed,
-                    io_err.to_string(),
-                )
+                TransportError::new(TransportErrorCode::HostNotAllowed, io_err.to_string())
             } else {
                 erro_estatico(
                     TransportErrorCode::NetworkError,
@@ -1724,9 +1721,7 @@ impl ureq::unversioned::resolver::Resolver for JudicialGuardedResolver {
             .resolve(uri, config, timeout)
             .map_err(|err| match err {
                 ureq::Error::Timeout(t) => ureq::Error::Timeout(t),
-                other => resolver_error(&format!(
-                    "Falha ao resolver DNS para '{host}': {other}"
-                )),
+                other => resolver_error(&format!("Falha ao resolver DNS para '{host}': {other}")),
             })?;
         let bare = host.trim_start_matches('[').trim_end_matches(']');
         let literal_loopback = bare == "127.0.0.1" || bare == "::1";
@@ -2265,10 +2260,7 @@ impl ConcreteHttpClient {
                         )
                     })?;
                     let loopback_permitido = proxima_partes.scheme.eq_ignore_ascii_case("http")
-                        && matches!(
-                            proxima_partes.host.as_str(),
-                            "127.0.0.1" | "[::1]" | "::1"
-                        )
+                        && matches!(proxima_partes.host.as_str(), "127.0.0.1" | "[::1]" | "::1")
                         && self.config.allow_insecure_loopback;
                     let custom_roots_bloqueado = !self.config.test_root_certs_der.is_empty()
                         && !proxima_partes.host.eq_ignore_ascii_case("127.0.0.1");
