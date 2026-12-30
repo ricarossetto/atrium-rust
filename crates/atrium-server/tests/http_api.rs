@@ -274,7 +274,7 @@ async fn setup_validacao_status_login_logout_e_arquivo_de_auth() {
     assert!(!serialized.contains("password_hash"));
     assert!(!serialized.contains("salt"));
     let set_cookies = verify.set_cookies();
-    assert!(set_cookies.len() >= 1);
+    assert!(!set_cookies.is_empty());
     let cookie_header = set_cookies
         .iter()
         .find(|cookie| cookie.starts_with("atrium_session="))

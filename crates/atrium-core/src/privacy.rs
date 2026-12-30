@@ -136,15 +136,14 @@ fn extra_workspace<'a>(
 }
 
 fn typed_access<'a>(
-    scope: Option<&'a str>,
-    private_owner: Option<&'a str>,
-    owner: Option<&'a str>,
+    scope_owner: (Option<&'a str>, Option<&'a str>, Option<&'a str>),
     created_by: Option<&'a str>,
     extra: &'a Map<String, Value>,
     workspace_explicit: Option<&'a str>,
     capture_suppressed: bool,
     merged_into: Option<&'a str>,
 ) -> RecordAccess<'a> {
+    let (scope, private_owner, owner) = scope_owner;
     let (workspace_id, malformed_workspace) = extra_workspace(extra, workspace_explicit);
     RecordAccess {
         scope,
@@ -161,9 +160,11 @@ fn typed_access<'a>(
 
 pub(crate) fn process_access(p: &Processo) -> RecordAccess<'_> {
     typed_access(
-        p.scope.as_deref(),
-        p.private_owner_user_id.as_deref(),
-        p.owner_user_id.as_deref(),
+        (
+            p.scope.as_deref(),
+            p.private_owner_user_id.as_deref(),
+            p.owner_user_id.as_deref(),
+        ),
         None,
         &p.extra,
         p.workspace_id.as_deref(),
@@ -174,9 +175,11 @@ pub(crate) fn process_access(p: &Processo) -> RecordAccess<'_> {
 
 pub(crate) fn publication_access(p: &Publicacao) -> RecordAccess<'_> {
     typed_access(
-        p.scope.as_deref(),
-        p.private_owner_user_id.as_deref(),
-        p.owner_user_id.as_deref(),
+        (
+            p.scope.as_deref(),
+            p.private_owner_user_id.as_deref(),
+            p.owner_user_id.as_deref(),
+        ),
         None,
         &p.extra,
         None,
@@ -187,9 +190,11 @@ pub(crate) fn publication_access(p: &Publicacao) -> RecordAccess<'_> {
 
 pub(crate) fn task_access(t: &Tarefa) -> RecordAccess<'_> {
     typed_access(
-        t.scope.as_deref(),
-        t.private_owner_user_id.as_deref(),
-        t.owner_user_id.as_deref(),
+        (
+            t.scope.as_deref(),
+            t.private_owner_user_id.as_deref(),
+            t.owner_user_id.as_deref(),
+        ),
         None,
         &t.extra,
         None,
@@ -200,9 +205,11 @@ pub(crate) fn task_access(t: &Tarefa) -> RecordAccess<'_> {
 
 pub(crate) fn contact_access(c: &Contato) -> RecordAccess<'_> {
     typed_access(
-        c.scope.as_deref(),
-        c.private_owner_user_id.as_deref(),
-        c.owner_user_id.as_deref(),
+        (
+            c.scope.as_deref(),
+            c.private_owner_user_id.as_deref(),
+            c.owner_user_id.as_deref(),
+        ),
         None,
         &c.extra,
         None,
@@ -213,9 +220,11 @@ pub(crate) fn contact_access(c: &Contato) -> RecordAccess<'_> {
 
 pub(crate) fn agenda_access(e: &Compromisso) -> RecordAccess<'_> {
     typed_access(
-        e.scope.as_deref(),
-        e.private_owner_user_id.as_deref(),
-        e.owner_user_id.as_deref(),
+        (
+            e.scope.as_deref(),
+            e.private_owner_user_id.as_deref(),
+            e.owner_user_id.as_deref(),
+        ),
         None,
         &e.extra,
         None,
@@ -226,9 +235,11 @@ pub(crate) fn agenda_access(e: &Compromisso) -> RecordAccess<'_> {
 
 pub(crate) fn financial_access(e: &LancamentoFinanceiro) -> RecordAccess<'_> {
     typed_access(
-        e.scope.as_deref(),
-        e.private_owner_user_id.as_deref(),
-        e.owner_user_id.as_deref(),
+        (
+            e.scope.as_deref(),
+            e.private_owner_user_id.as_deref(),
+            e.owner_user_id.as_deref(),
+        ),
         e.created_by_user_id.as_deref(),
         &e.extra,
         None,
@@ -239,9 +250,11 @@ pub(crate) fn financial_access(e: &LancamentoFinanceiro) -> RecordAccess<'_> {
 
 pub(crate) fn calculation_access(c: &CalculoSalvo) -> RecordAccess<'_> {
     typed_access(
-        c.scope.as_deref(),
-        c.private_owner_user_id.as_deref(),
-        c.owner_user_id.as_deref(),
+        (
+            c.scope.as_deref(),
+            c.private_owner_user_id.as_deref(),
+            c.owner_user_id.as_deref(),
+        ),
         c.created_by_user_id.as_deref(),
         &c.extra,
         None,
@@ -663,10 +676,7 @@ pub fn can_access_financial_entry(
         .as_deref()
         .or_else(|| entry.extra.get("processId").and_then(Value::as_str));
     let process = process_for_record(processes, process_id, process_number);
-    if blocked_by_hidden_process(user, process) {
-        return false;
-    }
-    true
+    !blocked_by_hidden_process(user, process)
 }
 
 /// Acesso a um cálculo salvo (espelho reduzido de `canAccessCalculation`).

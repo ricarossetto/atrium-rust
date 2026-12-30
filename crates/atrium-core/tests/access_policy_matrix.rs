@@ -193,8 +193,10 @@ fn matriz_publicacao_cross_workspace_e_criador_nos_quatro_caminhos() {
     );
 
     // 4. Busca (search_state).
-    let mut state = AppState::default();
-    state.intimations = vec![creator_private, cross, office_other_ws.clone(), owned];
+    let state = AppState {
+        intimations: vec![creator_private, cross, office_other_ws.clone(), owned],
+        ..AppState::default()
+    };
     let types = [SearchEntityType::Publication];
     fn options_for<'a>(
         user: &'a UserAccess,
@@ -238,7 +240,7 @@ fn matriz_publicacao_cross_workspace_e_criador_nos_quatro_caminhos() {
     assert!(!ui_is_private(
         &serde_json::to_value(&office_other_ws).unwrap()
     ));
-    assert_eq!(record_is_private(&json_cross), true);
+    assert!(record_is_private(&json_cross));
 }
 
 #[test]
@@ -301,8 +303,10 @@ fn matriz_supressao_truthy_e_escopo_malformado_projecao_busca_e_ui() {
         .collect();
     assert_eq!(visible_ids, vec!["doc-ok"]);
 
-    let mut state = AppState::default();
-    state.documents = docs;
+    let state = AppState {
+        documents: docs,
+        ..AppState::default()
+    };
     let options = SearchOptions {
         user: Some(&manager),
         teams: &teams,
