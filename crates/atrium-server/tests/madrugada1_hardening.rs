@@ -893,3 +893,95 @@ async fn cookies_sao_limpos_na_redefinicao_e_na_troca_de_senha() {
     let state = get(&env.router, "/api/state", Some(&fresh.cookie)).await;
     assert_eq!(state.status, StatusCode::UNAUTHORIZED);
 }
+
+
+#[tokio::test]
+async fn login_limpa_cookies_legados_e_logout_nao_apaga_dispositivo_de_outra_conta() {
+    let env = env();
+    let admin = setup_admin(&env.router).await;
+    add_member(&env.router, &admin, "ana", "associate").await;
+    let ua = "UA/compartilhado";
+
+    // Login sem dispositivo confiável novo limpa o legado e o keller_trusted antigo.
+    let sem_confiavel = login(&env.router, USERNAME, ua, false).await;
+    assert!(clears(&sem_confiavel, "keller_session"));
+    assert!(clears(&sem_confiavel, "keller_trusted"));
+    assert!(sem_confiavel.session_cookie().starts_with("atrium_session="));
+
+    // Login com dispositivo confiável novo limpa o legado, mas não o recém-emitido.
+    let com_confiavel = login(&env.router, USERNAME, ua, true).await;
+    assert!(clears(&com_confiavel, "keller_session"));
+    assert!(!clears(&com_confiavel, "keller_trusted"));
+
+    let ana_login = login(&env.router, "ana", ua, true).await;
+    let ana_trusted = trusted_cookie(&ana_login);
+    let admin_login = login(&env.router, USERNAME, ua, true).await;
+    let admin_session = session_from(&admin_login);
+    let admin_trusted = trusted_cookie(&admin_login);
+    assert_ne!(ana_trusted, admin_trusted);
+
+    // Logout do admin com o cookie confiável da Ana no mesmo navegador não apaga o da Ana.
+    let logout = send(
+        &env.router,
+        "POST",
+        "/api/auth/logout",
+        &[
+            ("content-type".to_string(), "application/json".to_string()),
+            ("user-agent".to_string(), ua.to_string()),
+            (
+                "cookie".to_string(),
+                format!("{}; {}", admin_session.cookie, ana_trusted),
+            ),
+            ("x-csrf-token".to_string(), admin_session.csrf.clone()),
+        ],
+        b"{}".to_vec(),
+    )
+    .await;
+    assert_eq!(logout.status, StatusCode::OK, "{}", logout.text());
+    let ana_status = send(
+        &env.router,
+        "GET",
+        "/api/auth/status",
+        &[
+            ("user-agent".to_string(), ua.to_string()),
+            ("cookie".to_string(), ana_trusted.clone()),
+        ],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(ana_status.json()["trustedDevice"], true);
+
+    // Revogação do dispositivo apresentado também só remove o da sessão autenticada.
+    let admin_login2 = login(&env.router, USERNAME, ua, true).await;
+    let admin_session2 = session_from(&admin_login2);
+    let revoke = send(
+        &env.router,
+        "POST",
+        "/api/auth/trusted-device/revoke",
+        &[
+            ("content-type".to_string(), "application/json".to_string()),
+            ("user-agent".to_string(), ua.to_string()),
+            (
+                "cookie".to_string(),
+                format!("{}; {}", admin_session2.cookie, ana_trusted),
+            ),
+            ("x-csrf-token".to_string(), admin_session2.csrf.clone()),
+        ],
+        b"{}".to_vec(),
+    )
+    .await;
+    assert_eq!(revoke.status, StatusCode::OK, "{}", revoke.text());
+    assert_eq!(revoke.json()["revoked"], false);
+    let ana_status2 = send(
+        &env.router,
+        "GET",
+        "/api/auth/status",
+        &[
+            ("user-agent".to_string(), ua.to_string()),
+            ("cookie".to_string(), ana_trusted),
+        ],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(ana_status2.json()["trustedDevice"], true);
+}

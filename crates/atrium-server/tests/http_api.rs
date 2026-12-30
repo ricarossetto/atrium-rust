@@ -274,8 +274,11 @@ async fn setup_validacao_status_login_logout_e_arquivo_de_auth() {
     assert!(!serialized.contains("password_hash"));
     assert!(!serialized.contains("salt"));
     let set_cookies = verify.set_cookies();
-    assert_eq!(set_cookies.len(), 1);
-    let cookie_header = &set_cookies[0];
+    assert!(set_cookies.len() >= 1);
+    let cookie_header = set_cookies
+        .iter()
+        .find(|cookie| cookie.starts_with("atrium_session="))
+        .expect("cookie de sessão novo");
     assert!(cookie_header.contains("atrium_session="));
     assert!(cookie_header.contains("HttpOnly"));
     assert!(cookie_header.contains("SameSite=Strict"));

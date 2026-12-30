@@ -918,15 +918,16 @@ fn login_response(state: &AppState, outcome: &LoginOutcome) -> Response {
         body.insert("recoveryCodes".to_string(), json!(outcome.recovery_codes));
     }
     let mut response = Json(Value::Object(body)).into_response();
-    append_set_cookie(
-        &mut response,
-        &session_cookie_value(&outcome.token, state.inner.config.secure_cookie),
-    );
+    let secure = state.inner.config.secure_cookie;
+    append_set_cookie(&mut response, &session_cookie_value(&outcome.token, secure));
+    append_set_cookie(&mut response, &clear_cookie_value(LEGACY_SESSION_COOKIE_NAME, secure));
     if let Some(trusted_token) = &outcome.trusted_token {
         append_set_cookie(
             &mut response,
-            &trusted_device_cookie_header(trusted_token, state.inner.config.secure_cookie),
+            &trusted_device_cookie_header(trusted_token, secure),
         );
+    } else {
+        append_set_cookie(&mut response, &clear_trusted_device_cookie_header(secure));
     }
     response
 }

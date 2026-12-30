@@ -1923,14 +1923,23 @@ impl AuthService for SecurityAuthService {
         let mut inner = self.lock_inner()?;
         let now = self.now_ms();
         let mut next_sessions = clone_session_store(&inner.sessions, now);
+        let session = next_sessions.authenticate(session_token, now);
         next_sessions.revoke(session_token);
         let mut next_state = inner.state.clone();
-        if let Some(index) = Self::find_trusted_index(
-            &inner.state,
-            ctx.trusted_token.as_deref(),
-            &ctx.user_agent,
-            now,
-        ) {
+        let device_index = session.as_ref().and_then(|session| {
+            Self::find_trusted_index(
+                &inner.state,
+                ctx.trusted_token.as_deref(),
+                &ctx.user_agent,
+                now,
+            )
+            .filter(|&index| {
+                inner.state.trusted_devices[index]
+                    .to_device()
+                    .belongs_to(&session.workspace_id, &session.username)
+            })
+        });
+        if let Some(index) = device_index {
             next_state.trusted_devices.remove(index);
             next_state.updated_at = Some(self.iso_now());
             self.persist_both(&next_state, &inner.attempts, &next_sessions, now)?;
@@ -1949,12 +1958,30 @@ impl AuthService for SecurityAuthService {
     fn try_revoke_trusted_device(&self, ctx: &AuthContext) -> Result<bool, AuthError> {
         let mut inner = self.lock_inner()?;
         let now = self.now_ms();
+        let session = {
+            let mut found = None;
+            for token in &ctx.session_tokens {
+                if let Some(session) = inner.sessions.authenticate(token, now) {
+                    found = Some(session);
+                    break;
+                }
+            }
+            found
+        };
+        let Some(session) = session else {
+            return Ok(false);
+        };
         let Some(index) = Self::find_trusted_index(
             &inner.state,
             ctx.trusted_token.as_deref(),
             &ctx.user_agent,
             now,
-        ) else {
+        )
+        .filter(|&index| {
+            inner.state.trusted_devices[index]
+                .to_device()
+                .belongs_to(&session.workspace_id, &session.username)
+        }) else {
             return Ok(false);
         };
         let mut next_state = inner.state.clone();

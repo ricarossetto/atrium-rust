@@ -749,7 +749,12 @@ async fn dispositivo_confiavel_ponta_a_ponta_e_falha_de_persistencia_propaga_500
     let csrf = login_body["csrfToken"].as_str().expect("csrf").to_string();
     assert_eq!(login_body["trustedDevice"], true);
     let set_cookies = login.set_cookies();
-    assert_eq!(set_cookies.len(), 2);
+    assert!(
+        set_cookies
+            .iter()
+            .any(|cookie| cookie.starts_with("keller_session=;") && cookie.contains("Max-Age=0")),
+        "login deve limpar o cookie legado: {set_cookies:?}"
+    );
     let trusted_header = set_cookies
         .iter()
         .find(|cookie| cookie.starts_with("keller_trusted="))
