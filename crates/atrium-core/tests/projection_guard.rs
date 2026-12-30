@@ -2775,3 +2775,78 @@ fn regressao_r2_i_r2_1_e_i_r2_2_contato_outra_equipe_e_publicacao_oculta() {
     assert!(by_id(&admin_proj.state, "documents", "doc-via-ct-priv-pub").is_none());
     assert!(by_id(&admin_proj.state, "calculations", "calc-linked-priv-pub").is_none());
 }
+
+
+#[test]
+fn item_14_nested_finance_existente_valida_vinculos_e_workspace() {
+    let persisted = json!({
+        "schemaVersion": CURRENT_SCHEMA_VERSION,
+        "dataVersion": CURRENT_SCHEMA_VERSION,
+        "processes": [
+            {
+                "id": "p-own",
+                "number": "0000101-11.2024.8.21.0001",
+                "client": "Cliente Próprio",
+                "scope": "office",
+                "workspaceId": "ws-alpha",
+                "expenses": [
+                    { "id": "exp-1", "description": "Custas", "amount": 100, "scope": "office" }
+                ]
+            },
+            {
+                "id": "p-alice",
+                "number": "0000201-22.2024.8.21.0001",
+                "client": "Cliente Alheio",
+                "scope": "private",
+                "privateOwnerUserId": "u-alice",
+                "workspaceId": "ws-alpha"
+            },
+            {
+                "id": "p-beta",
+                "number": "0000301-33.2024.8.21.0001",
+                "client": "Cliente Outro",
+                "scope": "office",
+                "workspaceId": "ws-beta"
+            }
+        ]
+    });
+    let fin = PrincipalContext::with_permissions(
+        "u-fin",
+        "financeiro.teste",
+        PrincipalRole::Associate,
+        ["finance.write", "clients.read_all", "crm.read_all", "processes.read_all"],
+    )
+    .with_workspace("ws-alpha")
+    .with_now_ms(NOW_MS);
+
+    let view = project_state_for_principal(&persisted, &fin)
+        .expect("projeção")
+        .state;
+    let mut by_hidden = view.clone();
+    by_hidden["processes"][0]["expenses"][0]["processId"] = json!("p-alice");
+    let err = merge_projected_write(&persisted, &by_hidden, &fin, &WriteMergePolicy::default())
+        .expect_err("vínculo com processo privado alheio deve ser recusado");
+    assert!(err.to_string().contains("processo"), "{err}");
+
+    let mut by_other_ws = view.clone();
+    by_other_ws["processes"][0]["expenses"][0]["workspaceId"] = json!("ws-beta");
+    let err = merge_projected_write(
+        &persisted,
+        &by_other_ws,
+        &fin,
+        &WriteMergePolicy::default(),
+    )
+    .expect_err("mover lançamento para outro workspace deve ser recusado");
+    assert!(err.to_string().contains("workspace"), "{err}");
+
+    let mut by_beta_proc = view;
+    by_beta_proc["processes"][0]["expenses"][0]["processId"] = json!("p-beta");
+    let err = merge_projected_write(
+        &persisted,
+        &by_beta_proc,
+        &fin,
+        &WriteMergePolicy::default(),
+    )
+    .expect_err("vínculo com processo de outro workspace deve ser recusado");
+    assert!(err.to_string().contains("processo"), "{err}");
+}

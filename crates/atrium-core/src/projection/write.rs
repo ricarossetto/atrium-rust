@@ -543,8 +543,24 @@ fn preserve_and_guard_nested_finance(
                             prev_map,
                             ctx.principal,
                         )?;
+                        match prev_map.get("createdByUserId") {
+                            Some(author) => {
+                                updated.insert("createdByUserId".into(), author.clone());
+                            }
+                            None => {
+                                updated.remove("createdByUserId");
+                            }
+                        }
                     }
-                    merged.push(Value::Object(updated));
+                    let updated_val = Value::Object(updated);
+                    if !ctx.principal.workspace_allows(&updated_val) {
+                        return Err(ProjectionError::unauthorized(
+                            &target,
+                            "não é permitido mover lançamento financeiro aninhado para outro workspace.",
+                        ));
+                    }
+                    ctx.validate_record_links(&target, &updated_val, true, false)?;
+                    merged.push(updated_val);
                 }
             }
         }
