@@ -2162,7 +2162,7 @@ fn pdf_objstm_id_duplicado_entre_containers_e_rejeitado() {
     );
 }
 
-fn montar_pdf_com_imagem(imagem_comprimida: &[u8]) -> Vec<u8> {
+fn montar_pdf_com_imagem(imagem_comprimida: &[u8], largura: u32, altura: u32) -> Vec<u8> {
     let mut pdf = b"%PDF-1.4\n".to_vec();
     let mut mapa = HashMap::new();
     mapa.insert(
@@ -2206,7 +2206,9 @@ fn montar_pdf_com_imagem(imagem_comprimida: &[u8]) -> Vec<u8> {
             &mut pdf,
             6,
             &corpo_stream_pdf(
-                "/Type /XObject /Subtype /Image /Width 1000 /Height 401 /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode",
+                &format!(
+                    "/Type /XObject /Subtype /Image /Width {largura} /Height {altura} /ColorSpace /DeviceGray /BitsPerComponent 8 /Filter /FlateDecode"
+                ),
                 imagem_comprimida,
             ),
         ),
@@ -2217,13 +2219,166 @@ fn montar_pdf_com_imagem(imagem_comprimida: &[u8]) -> Vec<u8> {
     pdf
 }
 
+fn montar_pdf_com_xobject_6(
+    recursos_pagina: &str,
+    conteudo_pagina: &[u8],
+    dict_objeto_6: &str,
+    conteudo_objeto_6: &[u8],
+) -> Vec<u8> {
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut mapa = HashMap::new();
+    mapa.insert(
+        1,
+        anexar_objeto(&mut pdf, 1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+    );
+    mapa.insert(
+        2,
+        anexar_objeto(&mut pdf, 2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+    );
+    mapa.insert(
+        3,
+        anexar_objeto(
+            &mut pdf,
+            3,
+            format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << {recursos_pagina} >> /Contents 4 0 R >>"
+            )
+            .as_bytes(),
+        ),
+    );
+    mapa.insert(
+        4,
+        anexar_objeto(&mut pdf, 4, &corpo_stream_pdf("", conteudo_pagina)),
+    );
+    mapa.insert(
+        6,
+        anexar_objeto(
+            &mut pdf,
+            6,
+            &corpo_stream_pdf(dict_objeto_6, conteudo_objeto_6),
+        ),
+    );
+    let entradas: Vec<(u32, usize, u32)> =
+        mapa.iter().map(|(&id, &offset)| (id, offset, 0)).collect();
+    montar_xref_classica(&mut pdf, 7, &entradas, None, None, Some(1));
+    pdf
+}
+
+fn montar_pdf_ciclo_form_imagem_form() -> Vec<u8> {
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut mapa = HashMap::new();
+    mapa.insert(
+        1,
+        anexar_objeto(&mut pdf, 1, b"<< /Type /Catalog /Pages 2 0 R >>"),
+    );
+    mapa.insert(
+        2,
+        anexar_objeto(&mut pdf, 2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+    );
+    mapa.insert(
+        3,
+        anexar_objeto(
+            &mut pdf,
+            3,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /XObject << /XA 6 0 R >> >> /Contents 4 0 R >>",
+        ),
+    );
+    mapa.insert(
+        4,
+        anexar_objeto(&mut pdf, 4, &corpo_stream_pdf("", b"/XA Do")),
+    );
+    mapa.insert(
+        6,
+        anexar_objeto(
+            &mut pdf,
+            6,
+            &corpo_stream_pdf(
+                "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject << /Im 7 0 R /XA 6 0 R >> >>",
+                b"/Im Do",
+            ),
+        ),
+    );
+    mapa.insert(
+        7,
+        anexar_objeto(
+            &mut pdf,
+            7,
+            &corpo_stream_pdf(
+                "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Resources << /XObject << /XA 6 0 R >> >>",
+                b"/XA Do",
+            ),
+        ),
+    );
+    let entradas: Vec<(u32, usize, u32)> =
+        mapa.iter().map(|(&id, &offset)| (id, offset, 0)).collect();
+    montar_xref_classica(&mut pdf, 8, &entradas, None, None, Some(1));
+    pdf
+}
+
+#[test]
+fn pdf_xobject_imagem_autorreferente_e_rejeitado() {
+    let pdf = montar_pdf_com_xobject_6(
+        "/XObject << /X1 6 0 R >>",
+        b"/X1 Do",
+        "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Resources << /XObject << /X1 6 0 R >> >>",
+        b"/X1 Do",
+    );
+    let erro = extrair_texto_pdf_base64(&STANDARD.encode(&pdf)).unwrap_err();
+    assert!(erro.0.contains("ciclo de XObject"), "{}", erro.0);
+}
+
+#[test]
+fn pdf_ciclo_indireto_form_imagem_form_e_rejeitado() {
+    let pdf = montar_pdf_ciclo_form_imagem_form();
+    let erro = extrair_texto_pdf_base64(&STANDARD.encode(&pdf)).unwrap_err();
+    assert!(erro.0.contains("ciclo de XObject"), "{}", erro.0);
+}
+
+#[test]
+fn pdf_xobject_sem_subtype_ou_subtype_invalido_e_rejeitado() {
+    let sem_subtype = montar_pdf_com_xobject_6(
+        "/XObject << /X1 6 0 R >>",
+        b"/X1 Do",
+        "/Type /XObject /Width 1 /Height 1",
+        b"",
+    );
+    let erro = extrair_texto_pdf_base64(&STANDARD.encode(&sem_subtype)).unwrap_err();
+    assert!(erro.0.contains("/Subtype"), "{}", erro.0);
+
+    let invalido = montar_pdf_com_xobject_6(
+        "/XObject << /X1 6 0 R >>",
+        b"/X1 Do",
+        "/Type /XObject /Subtype /Bogus /Width 1 /Height 1",
+        b"",
+    );
+    let erro = extrair_texto_pdf_base64(&STANDARD.encode(&invalido)).unwrap_err();
+    assert!(erro.0.contains("/Subtype inválido"), "{}", erro.0);
+}
+
+#[test]
+fn pdf_imagem_com_operadores_pdf_nao_e_extraida_como_texto() {
+    let pixels =
+        b"BT /F1 12 Tf 72 720 Td (TEXTO FALSO DA IMAGEM) Tj ET\nq 1 0 0 1 0 0 cm Q\n/NaoExiste Do";
+    let imagem = zlib_compress(pixels);
+    let pdf = montar_pdf_com_imagem(&imagem, pixels.len() as u32, 1);
+    let extraido = extrair_texto_pdf_base64(&STANDARD.encode(&pdf))
+        .expect("imagem com bytes de operadores deve ser ignorada");
+    assert!(extraido.texto.contains("01/2024"));
+    assert!(extraido.texto.contains("1.234,56"));
+    assert!(
+        !extraido.texto.contains("TEXTO FALSO DA IMAGEM"),
+        "conteúdo da imagem não pode virar texto: {}",
+        extraido.texto
+    );
+}
+
 #[test]
 fn pdf_valido_com_imagem_xobject_e_aceito() {
     // Pixels 1000x401 em tons de cinza (401.000 bytes), comprimidos em Flate.
     // O conteúdo binário da imagem tem mais tokens que um stream de conteúdo
     // e não pode ser decodificado como operadores PDF.
     let imagem = zlib_compress(&b"A ".repeat(200_500));
-    let pdf = montar_pdf_com_imagem(&imagem);
+    let pdf = montar_pdf_com_imagem(&imagem, 1000, 401);
     let extraido = extrair_texto_pdf_base64(&STANDARD.encode(&pdf))
         .expect("PDF legítimo com imagem deve ser aceito");
     assert!(extraido.texto.contains("01/2024"));

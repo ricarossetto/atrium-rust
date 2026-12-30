@@ -3704,6 +3704,52 @@ fn cobrar_stream_xobject(
     estado.orcamento.cobrar(tamanho)
 }
 
+fn verificar_ciclo_xobject_nao_form(
+    doc: &Document,
+    id_stream: Option<ObjectId>,
+    stream: &lopdf::Stream,
+    conteudos: &HashMap<ObjectId, Vec<u8>>,
+    recursos_pai: &Dictionary,
+    xobject_stack: &[ObjectId],
+) -> Result<(), CnisPdfError> {
+    let bytes = conteudo_efetivo_stream(doc, id_stream, stream, conteudos);
+    if bytes.len() > 256 * 1024 || !bytes.windows(2).any(|par| par == b"Do") {
+        return Ok(());
+    }
+    let Ok(content) = lopdf::content::Content::decode(bytes) else {
+        return Ok(());
+    };
+    let recursos = recursos_do_form(doc, stream, Some(recursos_pai));
+    for operation in &content.operations {
+        if operation.operator != "Do" {
+            continue;
+        }
+        let Some(nome) = operation
+            .operands
+            .first()
+            .and_then(|operand| operand.as_name().ok())
+        else {
+            continue;
+        };
+        let Some(recursos) = recursos else {
+            continue;
+        };
+        let Some(xobjects) = dicionario_recurso(doc, recursos, b"XObject") else {
+            continue;
+        };
+        let Ok(objeto) = xobjects.get(nome) else {
+            continue;
+        };
+        let Ok((id_alvo, _)) = resolver_stream_recursos(doc, objeto) else {
+            continue;
+        };
+        if id_alvo.is_some_and(|id| xobject_stack.contains(&id)) {
+            return Err(CnisPdfError::new("PDF com ciclo de XObject."));
+        }
+    }
+    Ok(())
+}
+
 fn recursos_do_form<'a>(
     doc: &'a Document,
     stream: &'a lopdf::Stream,
@@ -3795,9 +3841,14 @@ fn processar_stream_recursos<'a>(
                     .get(b"Subtype")
                     .ok()
                     .and_then(|valor| objeto_resolvido(doc, valor))
-                    .and_then(|valor| valor.as_name().ok());
-                if subtipo != Some(b"Form".as_slice()) {
-                    continue;
+                    .and_then(|valor| valor.as_name().ok())
+                    .ok_or_else(|| {
+                        CnisPdfError::new("PDF malformado: XObject sem /Subtype válido.")
+                    })?;
+                if subtipo != b"Form".as_slice() && subtipo != b"Image".as_slice() {
+                    return Err(CnisPdfError::new(
+                        "PDF malformado: /Subtype inválido em XObject.",
+                    ));
                 }
                 if let Some(id) = id_stream {
                     if xobject_stack.contains(&id) {
@@ -3806,6 +3857,24 @@ fn processar_stream_recursos<'a>(
                 }
                 if profundidade >= MAX_PROFUNDIDADE_RECURSOS_PDF {
                     return Err(CnisPdfError::new("PDF excede a profundidade de XObject."));
+                }
+                if subtipo == b"Image".as_slice() {
+                    if let Some(id) = id_stream {
+                        xobject_stack.push(id);
+                    }
+                    let resultado = verificar_ciclo_xobject_nao_form(
+                        doc,
+                        id_stream,
+                        stream,
+                        conteudos,
+                        recursos,
+                        xobject_stack,
+                    );
+                    if id_stream.is_some() {
+                        xobject_stack.pop();
+                    }
+                    resultado?;
+                    continue;
                 }
                 let conteudo_xf = conteudo_efetivo_stream(doc, id_stream, stream, conteudos);
                 let prox_recursos = recursos_do_form(doc, stream, Some(recursos));

@@ -3,6 +3,9 @@ resolver = "2"
 members = ["crates/*"]
 exclude = ["desktop"]
 
+[patch.crates-io]
+pdf-extract = { path = "vendor/pdf-extract" }
+
 [workspace.package]
 version = "0.1.0-beta.3"
 edition = "2021"
