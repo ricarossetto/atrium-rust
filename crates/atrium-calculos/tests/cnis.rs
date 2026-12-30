@@ -368,6 +368,86 @@ fn cnis_planilha_mescla_competencias_quando_cnpj_aparece_apos_nome() {
 }
 
 #[test]
+fn cnis_planilha_deduplica_competencia_entre_grupo_nome_e_cnpj() {
+    let csv = [
+        "Competência;Remuneração;CNPJ;Empregador",
+        "01/2024;1.000,00;11.111.111/0001-11;Empresa Alfa",
+        "02/2024;2.000,00;;Beta",
+        "02/2024;2.500,00;11.111.111/0001-11;Beta",
+    ]
+    .join("\n");
+    let extrato = parse_cnis_planilha(
+        &CnisPlanilhaInput {
+            content: Some(csv),
+            base64: None,
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(extrato.vinculos.len(), 1);
+    let vinculo = &extrato.vinculos[0];
+    let competencias: Vec<(&str, &str)> = vinculo
+        .competencias
+        .iter()
+        .map(|item| (item.competencia.as_str(), item.salario.as_str()))
+        .collect();
+    assert_eq!(
+        competencias,
+        vec![("2024-01", "1000.00"), ("2024-02", "2000.00")]
+    );
+    assert!(extrato
+        .avisos
+        .iter()
+        .any(|aviso| aviso.contains("Competência duplicada 2024-02")));
+}
+
+#[test]
+fn cnis_planilha_mesma_empresa_em_dois_cnpjs_mantem_competencias() {
+    let csv = [
+        "Competência;Remuneração;CNPJ;Empregador",
+        "01/2024;1.000,00;;Gama",
+        "02/2024;2.000,00;33.333.333/0001-33;Gama",
+        "03/2024;3.000,00;;Gama",
+        "04/2024;4.000,00;44.444.444/0001-44;Gama",
+    ]
+    .join("\n");
+    let extrato = parse_cnis_planilha(
+        &CnisPlanilhaInput {
+            content: Some(csv),
+            base64: None,
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(extrato.vinculos.len(), 2);
+    let por_cnpj: Vec<(Option<&str>, Vec<&str>)> = extrato
+        .vinculos
+        .iter()
+        .map(|vinculo| {
+            (
+                vinculo.cnpj.as_deref(),
+                vinculo
+                    .competencias
+                    .iter()
+                    .map(|item| item.competencia.as_str())
+                    .collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        por_cnpj,
+        vec![
+            (
+                Some("33333333000133"),
+                vec!["2024-01", "2024-02", "2024-03"]
+            ),
+            (Some("44444444000144"), vec!["2024-04"]),
+        ]
+    );
+    assert_eq!(extrato.resumo.competencias, 4);
+}
+
+#[test]
 fn cnis_pdf_metricas_unicode_utf16() {
     let emoji = "😀".repeat(300);
     let qualidade = avaliar_qualidade_texto(Some(&emoji));
