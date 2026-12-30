@@ -3265,8 +3265,7 @@ mod test {
         ));
         assert!(!mentions_parenthesized_cell_id("()", ""));
 
-        // Grande volume de IDs distintos não cresce o cache global de Regex.
-        let antes = REGEX_CACHE.lock().map(|guard| guard.len()).unwrap_or(0);
+        // Grande volume de IDs distintos não cria Regex por cell_id no cache global.
         let candidatos: Vec<PjeExpedienteCandidate> = (10_000..10_500)
             .map(|id| PjeExpedienteCandidate {
                 row_id: format!("formExpedientes:tbExpedientes:{id}:col"),
@@ -3277,10 +3276,15 @@ mod test {
         let selection = select_expediente_cells(&candidatos);
         assert_eq!(selection.rows.len(), 400);
         assert_eq!(selection.stats.sem_vinculo, 0);
-        let depois = REGEX_CACHE.lock().map(|guard| guard.len()).unwrap_or(0);
+        let guard = REGEX_CACHE.lock().expect("cache de regex");
+        let ids: Vec<String> = (10_000..10_500).map(|id| id.to_string()).collect();
+        let dinamicos: Vec<&String> = guard
+            .keys()
+            .filter(|padrao| ids.iter().any(|id| padrao.contains(id.as_str())))
+            .collect();
         assert!(
-            depois <= antes + 4,
-            "cache global de regex não pode crescer proporcionalmente aos cell_id (antes={antes}, depois={depois})"
+            dinamicos.is_empty(),
+            "cache global de regex não pode conter cell_id dinâmico: {dinamicos:?}"
         );
     }
 
