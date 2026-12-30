@@ -554,6 +554,18 @@ run_hygiene_fail_case ".env versionado" "printf 'X=1\n' > .env" "git rm -q -f .e
 run_hygiene_fail_case ".env.* aninhado" \
   "mkdir -p config && printf 'X=1\n' > config/.env.production" \
   "git rm -q -f config/.env.production; rmdir config 2>/dev/null || true"
+run_hygiene_fail_case "atrium.env versionado" \
+  "printf 'X=1\n' > atrium.env" "git rm -q -f atrium.env"
+run_hygiene_fail_case "runtime.env versionado" \
+  "printf 'X=1\n' > runtime.env" "git rm -q -f runtime.env"
+run_hygiene_fail_case "secrets.env versionado" \
+  "printf 'X=1\n' > secrets.env" "git rm -q -f secrets.env"
+run_hygiene_fail_case "ATRIUM_ENCRYPTION_KEY em texto" \
+  "python3 -c 'from pathlib import Path; Path(\"chave.txt\").write_text(\"ATRIUM_ENCRYPTION_KEY=\" + \"a1\" * 32 + \"\\n\")'" \
+  "git rm -q -f chave.txt"
+run_hygiene_fail_case "ATRIUM_SESSION_SECRET em texto" \
+  "python3 -c 'from pathlib import Path; Path(\"sessao.txt\").write_text(\"ATRIUM_SESSION_SECRET=\" + \"b2\" * 32 + \"\\n\")'" \
+  "git rm -q -f sessao.txt"
 run_hygiene_fail_case "chave .pem versionada" "printf 'sintetico\n' > chave.pem" "git rm -q -f chave.pem"
 run_hygiene_fail_case "cabeçalho PEM de chave privada em texto" \
   "python3 -c 'from pathlib import Path; Path(\"cabecalho.txt\").write_text(\"-----BE\" + \"GIN RSA PRIVATE KEY-----\\n\", encoding=\"utf-8\")'" \

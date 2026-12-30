@@ -7,7 +7,7 @@
 #
 # Verificações (somente arquivos versionados; conteúdo e tamanho conferidos
 # tanto no índice quanto no working tree):
-#   1. `.env` ou `.env.*` versionado;
+#   1. `.env`, `.env.*`, `atrium.env`, `runtime.env` ou `*.env` versionado;
 #   2. chaves/certificados privados: extensões .pem, .key, .pfx, .p12, .p8,
 #      .pkcs8, .jks, .keystore e cabeçalho de chave privada PEM em arquivo texto;
 #   3. arquivo versionado maior que 5 MiB (5.242.880 bytes). Exceção explícita:
@@ -36,7 +36,7 @@ usage() {
 Uso: bash scripts/check-hygiene.sh [--help]
 
 Verifica os arquivos versionados (git ls-files) e falha (código 1) se encontrar:
-  - .env ou .env.* versionado;
+  - .env, .env.*, atrium.env, runtime.env ou *.env versionado;
   - chave/certificado privado (.pem, .key, .pfx, .p12, .p8, .pkcs8, .jks,
     .keystore ou cabeçalho PEM de chave privada);
   - arquivo acima de 5 MiB (exceção: ícones em desktop/src-tauri/icons/ com
@@ -90,7 +90,7 @@ done < <(git ls-files -z)
 LARGE_LIMIT=$((5 * 1024 * 1024))
 FORBIDDEN_TERM_REGEX='can[oô]nic'
 PRIVATE_KEY_HEADER_REGEX='-----BEGIN ([A-Z]+ )?PRIVATE KEY-----'
-TOKEN_REGEX='(gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}|pypi-[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})'
+TOKEN_REGEX='(ATRIUM_(ENCRYPTION_KEY|SESSION_SECRET)=[A-Za-z0-9+/=_-]{32,}|gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|xox[baprs]-[A-Za-z0-9-]{10,}|sk-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{36}|pypi-[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})'
 
 # Colchetes evitam que o próprio script contenha o caminho vetado.
 INTERNAL_PATH_REGEX='/home/[o]rca'
@@ -156,7 +156,7 @@ for file in "${TRACKED_FILES[@]}"; do
   base="${lower##*/}"
 
   case "$base" in
-    .env|.env.*)
+    .env|.env.*|*.env)
       fail "arquivo de ambiente versionado: $file"
       ;;
   esac

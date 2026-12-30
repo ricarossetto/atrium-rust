@@ -1581,6 +1581,19 @@ fn ensure_initial_env_file(env_path: &Path, install_dir: &Path, data_dir: &Path)
                 reason: "atrium.env não pode ser um link simbólico".to_string(),
             });
         }
+        if !meta.is_file() {
+            return Err(InstallerError::UnsafePath {
+                path: env_path.display().to_string(),
+                reason: "atrium.env existente não é um arquivo regular".to_string(),
+            });
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                crate::fs_safe::set_unix_permissions(env_path, 0o600)?;
+            }
+        }
         // Já existe: preserva chaves e cofre existentes sem sobrescrever!
         return Ok(false);
     }
@@ -1682,5 +1695,41 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let ausente = tmp.path().join("ja-foi");
         assert!(remove_install_dir(&ausente).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_existente_com_permissao_aberta_e_restrito_a_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let env = tmp.path().join("atrium.env");
+        let original = "ATRIUM_ENCRYPTION_KEY=valor-sintetico\n";
+        fs::write(&env, original).unwrap();
+        fs::set_permissions(&env, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let created = ensure_initial_env_file(&env, tmp.path(), tmp.path()).unwrap();
+        assert!(!created);
+        assert_eq!(fs::read_to_string(&env).unwrap(), original);
+        assert_eq!(fs::metadata(&env).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_existente_que_e_symlink_e_recusado() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real.env");
+        fs::write(&real, "ATRIUM_ENCRYPTION_KEY=valor-sintetico\n").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o644)).unwrap();
+        let link = tmp.path().join("atrium.env");
+        symlink(&real, &link).unwrap();
+
+        let err = ensure_initial_env_file(&link, tmp.path(), tmp.path())
+            .expect_err("symlink deve ser recusado");
+        assert!(matches!(err, InstallerError::UnsafePath { .. }), "{err:?}");
+        assert_eq!(
+            fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
     }
 }

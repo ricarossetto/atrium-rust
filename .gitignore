@@ -6,6 +6,8 @@ Cargo.lock.bak
 # Segredos e dados locais (nunca versionar)
 .env
 .env.*
+*.env
+!*.env.example
 *.pem
 *.key
 *.pfx

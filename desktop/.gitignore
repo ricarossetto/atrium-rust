@@ -5,6 +5,8 @@ resources/app/
 ui-dist/
 runtime.env
 secrets.env
+atrium.env
+*.env
 
 # Saída do Tauri gerada no build
 src-tauri/gen/
