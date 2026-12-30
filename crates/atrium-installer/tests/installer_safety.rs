@@ -2384,3 +2384,87 @@ fn purge_com_a_pasta_de_dados_ausente_nao_cita_avisos() {
     assert!(text.contains("já não existia"), "{text}");
     assert!(!text.contains("avisos"), "{text}");
 }
+
+#[test]
+fn filho_da_atualizacao_com_queda() {
+    let Ok(root) = std::env::var("ATRIUM_TEST_UPDATE_ROOT") else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let platform = current();
+    let paths = shared_paths(&root, "a");
+    let (check, updater) = update_to_beta3(&root, platform, &paths);
+    atrium_installer::apply_update(&check, &updater, |_| Ok(())).unwrap();
+}
+
+#[test]
+fn queda_antes_da_promocao_restaura_release_substituida_e_retry_funciona() {
+    let platform = current();
+    let mut covered = false;
+    for step in 1..=80 {
+        let tmp = TempDir::new().unwrap();
+        let paths = shared_paths(tmp.path(), "a");
+        plant_beta2(platform, &paths);
+        let release = paths.install_dir.join("releases").join(BETA3);
+        fs::create_dir_all(&release).unwrap();
+        fs::write(release.join("anterior.txt"), "anterior").unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "filho_da_atualizacao_com_queda", "--nocapture"])
+            .env("ATRIUM_TEST_UPDATE_ROOT", tmp.path())
+            .env("ATRIUM_TEST_ABORT_AT", step.to_string())
+            .output()
+            .unwrap();
+        if output.status.code() == Some(0) {
+            break;
+        }
+        assert_eq!(
+            output.status.code(),
+            Some(86),
+            "passo {step}: {}",
+            combined(&output)
+        );
+        let updates = paths.install_dir.join("updates");
+        let has_substituida = fs::read_dir(&updates).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| entry.path().join("substituida").is_dir())
+        });
+        let state = load_install_state(&paths.install_dir).unwrap();
+        if has_substituida && state.active_version == BETA2 {
+            // A release antiga está preservada no staging; a recuperação precisa
+            // devolvê-la antes de qualquer limpeza (aqui via rollback sem anterior,
+            // que adquire trava, roda recover() e retorna InvalidState).
+            let err = atrium_installer::rollback_to_previous(&paths.install_dir, None).unwrap_err();
+            assert!(matches!(err, InstallerError::InvalidState(_)), "{err:?}");
+            assert_eq!(
+                fs::read_to_string(release.join("anterior.txt")).unwrap(),
+                "anterior",
+                "release substituída deve ser restaurada na recuperação (passo {step})"
+            );
+            let still_saved = fs::read_dir(&updates).is_ok_and(|entries| {
+                entries
+                    .flatten()
+                    .any(|entry| entry.path().join("substituida").is_dir())
+            });
+            assert!(!still_saved, "staging restaurado deve ser limpo");
+
+            // Retry completo após a queda funciona e promove a versão nova.
+            let (check, updater) = update_to_beta3(tmp.path(), platform, &paths);
+            atrium_installer::apply_update(&check, &updater, |_| Ok(())).unwrap();
+            let final_state = load_install_state(&paths.install_dir).unwrap();
+            assert_eq!(final_state.active_version, BETA3);
+            assert!(paths
+                .install_dir
+                .join("releases")
+                .join(BETA3)
+                .join(platform.default_binary_rel_path())
+                .is_file());
+            covered = true;
+            break;
+        }
+    }
+    assert!(
+        covered,
+        "nenhum passo de queda cobriu staging com substituída antes da promoção"
+    );
+}

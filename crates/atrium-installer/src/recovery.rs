@@ -16,7 +16,9 @@ use crate::fs_safe::{
     remove_dir_with_retry, remove_file_with_retry, rename_with_retry,
 };
 use crate::guard::Checked;
-use crate::install::{restore_interrupted_state, CURRENT_VERSION_FILE, INSTALL_STATE_FILE};
+use crate::install::{
+    load_install_state, restore_interrupted_state, CURRENT_VERSION_FILE, INSTALL_STATE_FILE,
+};
 use crate::os_integration::WINDOWS_SCRIPTS;
 use crate::vault_files::is_hex;
 
@@ -247,6 +249,7 @@ pub(crate) fn recover(checked: &Checked) -> Result<()> {
         }
     }
     restore_replaced(install_dir)?;
+    restore_replaced_update(install_dir)?;
     clean_updates(checked);
 
     let known = [CURRENT_VERSION_FILE, INSTALL_STATE_FILE, "current"];
@@ -272,6 +275,39 @@ fn restore_replaced(install_dir: &Path) -> Result<()> {
             create_dir_all_with_retry(&releases).map_err(|e| InstallerError::io(&releases, e))?;
             rename_with_retry(&saved, &release).map_err(|e| InstallerError::io(&saved, e))?;
         }
+    }
+    Ok(())
+}
+
+/// Uma atualização que substituiu `releases/<versao>` guarda a pasta anterior em
+/// `staging-<versao>-<hex>/substituida`. Se o processo caiu antes de confirmar a
+/// promoção (`install-state.json` ainda não tem a versão ativa), devolve a pasta
+/// anterior; só a promoção confirmada permite descartá-la na limpeza.
+fn restore_replaced_update(install_dir: &Path) -> Result<()> {
+    for path in children(&install_dir.join("updates")) {
+        let Some(Workdir::Update(version)) = Workdir::parse(name_of(&path)) else {
+            continue;
+        };
+        if !is_marked(&path) {
+            continue;
+        }
+        let saved = path.join("substituida");
+        if !fs::symlink_metadata(&saved).is_ok_and(|meta| meta.is_dir()) {
+            continue;
+        }
+        let promoted = load_install_state(install_dir)
+            .map(|state| state.active_version == version)
+            .unwrap_or(false);
+        if promoted {
+            continue;
+        }
+        let release = install_dir.join("releases").join(version);
+        if fs::symlink_metadata(&release).is_ok() {
+            remove_dir_all_with_retry(&release).map_err(|e| InstallerError::io(&release, e))?;
+        }
+        let releases = install_dir.join("releases");
+        create_dir_all_with_retry(&releases).map_err(|e| InstallerError::io(&releases, e))?;
+        rename_with_retry(&saved, &release).map_err(|e| InstallerError::io(&saved, e))?;
     }
     Ok(())
 }
