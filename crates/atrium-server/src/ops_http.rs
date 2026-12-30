@@ -15,7 +15,9 @@ use std::fmt;
 use std::path::Path;
 use std::time::Duration;
 
-use atrium_core::access_policy::{AccessPolicy, AccessPrincipal, AccessReason, RecordAccess};
+use atrium_core::access_policy::{
+    classify_monitored_terms, AccessPolicy, AccessPrincipal, MonitoredTermsOutcome, RecordAccess,
+};
 use atrium_core::entities::TreatmentStatus;
 use atrium_core::item_ids::id_key;
 use atrium_core::privacy::{extra_is_secret, mask_secret_value, SEGREDO_PLACEHOLDER};
@@ -397,35 +399,15 @@ fn process_is_hidden_by_terms(
     let Some(ids) = process.get("monitoredTermIds").and_then(Value::as_array) else {
         return false;
     };
-    let mut saw_office = false;
-    let mut saw_suppressed = false;
-    let mut saw_cross_ws = false;
-    let mut saw_private_other = false;
-    let mut saw_private_self = false;
-
-    for raw in ids {
-        let Some(id) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let Some(term) = terms_by_id.get(&id_key(id)).copied() else {
-            continue;
-        };
-        let policy = AccessPolicy::new(
-            RecordAccess::from_value(term),
-            Some(AccessPrincipal::Context(principal)),
-        );
-        match policy.decision().reason {
-            AccessReason::Suppressed | AccessReason::Alias => saw_suppressed = true,
-            AccessReason::ForeignWorkspace => saw_cross_ws = true,
-            AccessReason::Private | AccessReason::Malformed => saw_private_other = true,
-            AccessReason::Visible if policy.is_private() => saw_private_self = true,
-            AccessReason::Visible => saw_office = true,
+    let terms = ids.iter().filter_map(|raw| {
+        let id = raw.as_str()?.trim();
+        if id.is_empty() {
+            return None;
         }
-    }
-    if saw_office {
-        return false;
-    }
-    saw_suppressed || saw_cross_ws || (saw_private_other && !saw_private_self)
+        terms_by_id.get(&id_key(id)).copied()
+    });
+    classify_monitored_terms(terms, AccessPrincipal::Context(principal))
+        != MonitoredTermsOutcome::Visible
 }
 
 fn collect_process_access_sets(
@@ -3161,20 +3143,35 @@ mod tests {
         assert!(can_view_document_meta(&private_doc, &alice, &access));
 
         let raw = json!({
+            "terms": [
+                { "id": "term-alias", "scope": "office", "workspaceId": "ws-A", "mergedInto": "term-outro" },
+                { "id": "term-malformed", "scope": 1, "workspaceId": "ws-A" },
+                { "id": "term-office", "scope": "office", "workspaceId": "ws-A" }
+            ],
             "processes": [
                 { "id": "p-sup", "captureSuppressed": 1, "workspaceId": "ws-A" },
                 { "id": "p-priv", "scope": "private", "privateOwnerUserId": "u-alice", "workspaceId": "ws-A" },
                 { "id": "p-ws", "workspaceId": "ws-B" },
+                { "id": "p-term-alias", "workspaceId": "ws-A", "monitoredTermIds": ["term-alias"] },
+                { "id": "p-term-malformed", "workspaceId": "ws-A", "monitoredTermIds": ["term-malformed"] },
+                { "id": "p-term-office", "workspaceId": "ws-A", "monitoredTermIds": ["term-office"] },
                 { "id": "p-ok", "scope": "office", "workspaceId": "ws-A" }
             ]
         });
         let sets = collect_process_access_sets(Some(&raw), &json!({"processes": []}), &manager);
-        for hidden in ["p-sup", "p-priv", "p-ws"] {
+        for hidden in [
+            "p-sup",
+            "p-priv",
+            "p-ws",
+            "p-term-alias",
+            "p-term-malformed",
+        ] {
             assert!(
                 sets.hidden_private_ids.contains(&id_key(hidden)),
                 "{hidden} deveria estar oculto no servidor"
             );
         }
         assert!(!sets.hidden_private_ids.contains(&id_key("p-ok")));
+        assert!(!sets.hidden_private_ids.contains(&id_key("p-term-office")));
     }
 }

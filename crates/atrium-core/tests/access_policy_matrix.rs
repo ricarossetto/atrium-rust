@@ -7,7 +7,10 @@ use atrium_core::entities::{Publicacao, TreatmentStatus};
 use atrium_core::privacy::{
     can_access_publication, record_is_private, record_is_private as ui_is_private,
 };
-use atrium_core::projection::{project_state_for_principal, PrincipalContext, PrincipalRole};
+use atrium_core::projection::{
+    classify_visibility, project_state_for_principal, PrincipalContext, PrincipalRole,
+    VisibilityScope,
+};
 use atrium_core::roles::{TeamRef, UserAccess};
 use atrium_core::search::{search_state, SearchEntityType, SearchOptions};
 use atrium_core::state::AppState;
@@ -336,4 +339,52 @@ fn matriz_supressao_truthy_e_escopo_malformado_projecao_busca_e_ui() {
     assert!(record_is_private(&ui_private));
     assert!(record_is_private(&ui_owner));
     assert!(!record_is_private(&ui_creator_only));
+}
+
+#[test]
+fn matriz_termos_monitorados_alias_malformado_e_classify_visibility() {
+    let manager = manager();
+    let persisted = json!({
+        "schemaVersion": 12,
+        "dataVersion": 12,
+        "terms": [
+            { "id": "term-alias", "name": "Alias de termo", "scope": "office", "workspaceId": "ws-A", "mergedInto": "term-outro" },
+            { "id": "term-malformed", "name": "Termo malformado", "scope": 1, "workspaceId": "ws-A" },
+            { "id": "term-office", "name": "Termo do escritório", "scope": "office", "workspaceId": "ws-A" }
+        ],
+        "processes": [
+            { "id": "p-term-alias", "number": "0000101-11.2024.8.21.0001", "client": "Um", "workspaceId": "ws-A", "monitoredTermIds": ["term-alias"] },
+            { "id": "p-term-malformed", "number": "0000102-22.2024.8.21.0001", "client": "Dois", "workspaceId": "ws-A", "monitoredTermIds": ["term-malformed"] },
+            { "id": "p-term-office", "number": "0000103-33.2024.8.21.0001", "client": "Três", "workspaceId": "ws-A", "monitoredTermIds": ["term-office"] }
+        ]
+    });
+    let projected = project_state_for_principal(&persisted, &context_for(&manager))
+        .expect("projeção")
+        .state;
+    let ids: Vec<&str> = projected["processes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|p| p["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec!["p-term-office"]);
+
+    let record_cross_ws_private = json!({
+        "scope": "private",
+        "privateOwnerUserId": "u-alice",
+        "workspaceId": "ws-B"
+    });
+    assert_eq!(
+        classify_visibility(&record_cross_ws_private),
+        VisibilityScope::Private,
+        "particular de outro workspace continua privado na classificação"
+    );
+    assert_eq!(
+        classify_visibility(&json!({ "captureSuppressed": 1 })),
+        VisibilityScope::Suppressed
+    );
+    assert_eq!(
+        classify_visibility(&json!({ "scope": "office", "workspaceId": "ws-A" })),
+        VisibilityScope::Office
+    );
 }

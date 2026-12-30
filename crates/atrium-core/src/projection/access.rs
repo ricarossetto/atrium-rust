@@ -8,7 +8,10 @@ use super::{
     INSIGHT_FINANCIAL_KEYS, MAX_ALIAS_HOPS, OPTIONAL_FINANCE_COLLECTIONS,
     SECRETARY_REDACTED_PROCESS_FIELDS, SECRETARY_RESTRICTED_COLLECTIONS,
 };
-use crate::access_policy::{AccessPolicy, AccessPrincipal, AccessReason, RecordAccess};
+use crate::access_policy::{
+    classify_monitored_terms, AccessPolicy, AccessPrincipal, AccessReason, MonitoredTermsOutcome,
+    RecordAccess,
+};
 use crate::calendar::{date_only_end_of_day_brt_ms, is_valid_date_only, parse_iso_timestamp_ms};
 use crate::cnj::clean_cnj;
 use crate::item_ids::same_id;
@@ -91,12 +94,11 @@ pub(crate) fn has_malformed_scope_fields(record: &Value) -> bool {
 
 /// Classifica o escopo de visibilidade de um registro individual.
 pub fn classify_visibility(record: &Value) -> VisibilityScope {
-    match AccessPolicy::new(record_access(record), None)
-        .decision()
-        .reason
-    {
+    let access = record_access(record);
+    match AccessPolicy::new(access, None).decision().reason {
         AccessReason::Suppressed | AccessReason::Alias => VisibilityScope::Suppressed,
         AccessReason::Private | AccessReason::Malformed => VisibilityScope::Private,
+        AccessReason::ForeignWorkspace if access.is_private() => VisibilityScope::Private,
         AccessReason::Visible | AccessReason::ForeignWorkspace => VisibilityScope::Office,
     }
 }
@@ -1660,51 +1662,19 @@ fn eval_monitored_terms_map(
     terms_by_id: &BTreeMap<String, &Value>,
 ) -> Option<HideReason> {
     let ids = record.get("monitoredTermIds")?.as_array()?;
-    let mut saw_office = false;
-    let mut saw_suppressed = false;
-    let mut saw_cross_ws = false;
-    let mut saw_private_other = false;
-    let mut saw_private_self = false;
-
-    for raw in ids {
-        let Some(id) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let Some(term) = terms_by_id.get(&normalize_collision_key(id)).copied() else {
-            continue;
-        };
-        if is_suppressed(term) {
-            saw_suppressed = true;
-            continue;
+    let terms = ids.iter().filter_map(|raw| {
+        let id = raw.as_str()?.trim();
+        if id.is_empty() {
+            return None;
         }
-        if !principal.workspace_allows(term) {
-            saw_cross_ws = true;
-            continue;
-        }
-        let (is_private, _) = record_private_info(term);
-        if is_private {
-            if check_private_access(term, principal).is_some() {
-                saw_private_other = true;
-            } else {
-                saw_private_self = true;
-            }
-        } else {
-            saw_office = true;
-        }
+        terms_by_id.get(&normalize_collision_key(id)).copied()
+    });
+    match classify_monitored_terms(terms, AccessPrincipal::Context(principal)) {
+        MonitoredTermsOutcome::Visible => None,
+        MonitoredTermsOutcome::HiddenSuppressed => Some(HideReason::Suppressed),
+        MonitoredTermsOutcome::HiddenCrossWorkspace => Some(HideReason::Cascade),
+        MonitoredTermsOutcome::HiddenPrivate => Some(HideReason::Private),
     }
-    if saw_office {
-        return None;
-    }
-    if saw_suppressed {
-        return Some(HideReason::Suppressed);
-    }
-    if saw_cross_ws {
-        return Some(HideReason::Cascade);
-    }
-    if saw_private_other && !saw_private_self {
-        return Some(HideReason::Private);
-    }
-    None
 }
 
 fn eval_process_access_with_terms(

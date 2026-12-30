@@ -349,6 +349,49 @@ impl<'a> AccessPolicy<'a> {
     }
 }
 
+/// Resultado unificado da classificação de `monitoredTermIds` de um registro.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MonitoredTermsOutcome {
+    Visible,
+    HiddenSuppressed,
+    HiddenCrossWorkspace,
+    HiddenPrivate,
+}
+
+/// Classifica os termos monitorados referenciados por um registro usando a
+/// mesma `AccessPolicy` para projeção, busca e servidor.
+pub fn classify_monitored_terms<'a>(
+    terms: impl IntoIterator<Item = &'a Value>,
+    principal: AccessPrincipal<'_>,
+) -> MonitoredTermsOutcome {
+    let mut saw_office = false;
+    let mut saw_suppressed = false;
+    let mut saw_cross_ws = false;
+    let mut saw_private_other = false;
+    let mut saw_private_self = false;
+    for term in terms {
+        let policy = AccessPolicy::new(RecordAccess::from_value(term), Some(principal));
+        match policy.decision().reason {
+            AccessReason::Suppressed | AccessReason::Alias => saw_suppressed = true,
+            AccessReason::ForeignWorkspace => saw_cross_ws = true,
+            AccessReason::Private | AccessReason::Malformed => saw_private_other = true,
+            AccessReason::Visible if policy.is_private() => saw_private_self = true,
+            AccessReason::Visible => saw_office = true,
+        }
+    }
+    if saw_office {
+        MonitoredTermsOutcome::Visible
+    } else if saw_suppressed {
+        MonitoredTermsOutcome::HiddenSuppressed
+    } else if saw_cross_ws {
+        MonitoredTermsOutcome::HiddenCrossWorkspace
+    } else if saw_private_other && !saw_private_self {
+        MonitoredTermsOutcome::HiddenPrivate
+    } else {
+        MonitoredTermsOutcome::Visible
+    }
+}
+
 /// Verdadeiro quando o registro é particular (escopo `private` declarado ou
 /// dono não vazio em `privateOwnerUserId`/`ownerUserId`).
 pub fn is_private_scope(
