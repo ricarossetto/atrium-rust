@@ -132,10 +132,19 @@ duplo clique, sem PowerShell, sem flags e sem terminal:
    reconhecida (inclusive em atualização silenciosa); em falha de promoção,
    validação ou marcador, restaura os arquivos anteriores (ou remove os novos
    em instalação nova) e relança o aplicativo anterior somente se a restauração
-   for confirmada. Se a restauração falhar, o backup fica preservado em
-   `%TEMP%\atrium-rust-backup-*`; a gravação de `rollback-failed.txt` é
-   conferida (em disco cheio pode falhar e o erro é registrado sem apagar o
-   backup), o aplicativo não é relançado e a recuperação é manual. Em modo
+   for confirmada. Se a restauração falhar, o instalador preserva o que restou
+   do backup em `%TEMP%\atrium-rust-backup-*`, indica o arquivo afetado
+   (`rollback_file`) e o motivo (`rollback_reason`) no log de falha e não
+   relança o aplicativo. Os casos são distinguidos: diretório de backup
+   ausente (não há cópia conferida para restaurar e o ativo não é substituído);
+   conteúdo não confiável (marcador/cópia ausente, divergente ou truncado: a
+   cópia rejeitada não é aplicada e não deve ser restaurada manualmente sem
+   conferir marcador e hash); e falha de cópia/restauração com fonte validada
+   (o backup conferido permanece e a orientação é refazer a cópia manualmente
+   somente a partir dele, após fechar programas que usem o arquivo). A
+   gravação de `rollback-failed.txt` é conferida (em diretório ausente ou disco
+   cheio pode falhar e o erro fica só no log de falha, sem apagar o backup nem
+   afirmar que ele está íntegro). Em modo
    silencioso (`/S`) o motivo/caminhos são registrados quando possível em
    `%TEMP%\atrium-rust-install-failure.log` (o arquivo é truncado a cada
    falha, mantendo só o último evento; `modification` é capturado antes do
@@ -158,8 +167,11 @@ duplo clique, sem PowerShell, sem flags e sem terminal:
    forma verificada e conserva a presença original em memória; marcador trocado
    (ex.: `P→A`), hash divergente/cópia truncada, marcador/cópia/diretório
    ausente ou inventário inconsistente são rejeitados antes de alterar o
-   destino: o rollback preserva ativo e backup, sinaliza código `3` e não
-   relança. O relançamento valida o token de elevação antes do plugin: usa
+   destino: o rollback preserva ativo e o que restou do backup, registra
+   `rollback_reason` e `rollback_file`, sinaliza código `3` e não relança.
+   Restauração manual só é orientada quando há cópia validada por marcador e
+   hash; diretório ausente ou conteúdo rejeitado não geram orientação para
+   restaurar o backup. O relançamento valida o token de elevação antes do plugin: usa
    `RunAsUser` e, apenas após consulta completa com processo não elevado,
    tenta `Exec` direto como fallback se o plugin retornar falha; consulta
    inconclusiva (`unknown`), falha elevada ou setup elevado sem shell
@@ -223,10 +235,13 @@ item **Verificar atualizações** do menu da bandeja:
   limpa staging/backup e reabre o app anterior sem reescrever os ativos; em
   falha de promoção/validação/marcador, tenta restaurar os destinos a partir do
   backup e só relança o aplicativo anterior se a restauração for confirmada. Se
-  a restauração falhar, preserva o backup em `%TEMP%\atrium-rust-backup-*`; a
-  escrita de `rollback-failed.txt` é conferida e pode faltar em disco cheio
-  (registrada no erro, sem apagar o backup), e o app não é relançado
-  (recuperação manual). A extração ocorre antes em `.atrium-rust-stage-*`
+  a restauração falhar, preserva o que restou do backup em
+  `%TEMP%\atrium-rust-backup-*`, distingue diretório ausente, conteúdo não
+  confiável e falha de cópia com fonte validada no log (`rollback_reason`) e na
+  mensagem, indica o arquivo afetado e não relança o app; a escrita de
+  `rollback-failed.txt` é conferida e pode faltar em disco cheio/diretório
+  ausente (registrada no erro, sem apagar o backup), e só há orientação de
+  restauração manual para cópia conferida por marcador/hash. A extração ocorre antes em `.atrium-rust-stage-*`
   (mesmo volume), então erro de escrita nativo não trunca os arquivos ativos;
   falha na preparação do backup antes de alterar arquivos reabre a instalação
   anterior reconhecida. O cofre em `%APPDATA%\atrium-rust` fica fora desse

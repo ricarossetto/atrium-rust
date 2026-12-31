@@ -127,6 +127,8 @@ for marker in (
     "AtriumMarkerV1Match",
     "AtriumStageCleanupFailed",
     "AtriumDiagnosticFailed",
+    "AtriumRollbackReason",
+    "AtriumRollbackDiagText",
     "AtriumBackupCleanupFailed",
     "AtriumRuntimeTmpCleanupFailed",
     "AtriumModificationObserved",
@@ -345,6 +347,28 @@ assert 'Call AtriumHex64Check' in restore_path
 assert restore_path.index('Call AtriumHex64Check') < restore_path.index('CopyFiles /SILENT "$AtriumBackupDir\\b-$AtriumRestoreSeq')
 assert restore_path.index('$AtriumHashValue != $AtriumStoredHash') < restore_path.index('CopyFiles /SILENT "$AtriumBackupDir\\b-$AtriumRestoreSeq')
 assert '!insertmacro AtriumMarkRollbackFailed "${PATH}"' in restore_path
+for _reason in ("backup_absent", "source_untrusted", "copy_failed"):
+    assert f'!insertmacro AtriumMarkRollbackFailed "${{PATH}}" "{_reason}"' in restore_path, (
+        f"restauração deve distinguir o motivo {_reason}"
+    )
+assert '"backup_absent"' in restore_path and '"source_untrusted"' in restore_path
+assert '"copy_failed"' in restore_path
+assert '"inventory_mismatch"' in rollback_body
+assert '"backup_absent"' in rollback_body and '"source_untrusted"' in rollback_body and '"copy_failed"' in rollback_body
+assert 'Falha ao restaurar arquivo: $AtriumRollbackFailedPath' in rollback_body
+assert 'diretório de backup ausente' in rollback_body
+assert 'marcador ou cópia de backup ausente, divergente ou não confiável' in rollback_body
+assert 'a cópia de origem foi validada pelo marcador/hash' in rollback_body
+assert 'Backup preservado para recuperação manual' not in template_text
+assert 'backup íntegro' not in template_text
+assert 'rollback_reason=$AtriumRollbackReason' in log_body
+assert 'rollback_file=$AtriumRollbackFailedPath' in log_body
+assert 'diretório de backup $AtriumBackupDir ausente' in fail_body
+assert 'conteúdo de backup rejeitado' in fail_body
+assert 'fonte validada pelo marcador/hash' in fail_body
+assert 'não restaure cópia sem conferir marcador e hash' in fail_body
+assert 'refaça a cópia manualmente só a partir dessa cópia conferida' in fail_body
+assert 'diagnóstico no log de falha' in fail_body
 assert '$AtriumBackupSeq <> $AtriumRestoreSeq' in template_text.split("Function AtriumRollbackInstall", 1)[1].split("FunctionEnd", 1)[0]
 assert 'AtriumMarkerV1ExpectedAnsi' in template_text
 for loop_name in ("resources_dirs", "resources_ancestors"):
@@ -488,6 +512,459 @@ assert _events == [] and _fallback == 0 and _elev == "unknown", (
 )
 print("NSIS elevation negative check OK: falha de token desconhecida, ensaio elevado sem shell e fallback apenas em 0")
 
+import re
+from pathlib import Path
+
+HEX = set("0123456789abcdefABCDEF")
+VALID_HASH = "a" * 64
+
+TOKEN_RE = re.compile(r'"(?:[^"]*)"|\'(?:[^\']*)\'|\S+')
+CTL_RE = re.compile(r'^\s*\$\{(If|IfNot|ElseIf|Else|EndIf|AndIf|OrIf|AndIfNot|OrIfNot)\}\s*(.*)$')
+
+def extract_function(text, name):
+    marker = f"Function {name}"
+    start = text.index(marker)
+    body_start = text.index("\n", start) + 1
+    end = text.index("\nFunctionEnd", body_start)
+    return text[body_start:end]
+
+def parse_block(lines, i, stop_set):
+    nodes = []
+    while i < len(lines):
+        line = lines[i].strip()
+        if not line or line.startswith(';'):
+            i += 1
+            continue
+        m = CTL_RE.match(line)
+        if m:
+            kind, arg = m.group(1), m.group(2).strip()
+            if kind in stop_set:
+                return nodes, i, kind, arg
+            if kind in ('If', 'IfNot'):
+                conds, i = parse_chain(lines, i, kind, arg)
+                branches = []
+                body, i, ek, earg = parse_block(lines, i, {'ElseIf', 'Else', 'EndIf'})
+                branches.append((conds, body))
+                else_body = []
+                while ek == 'ElseIf':
+                    conds2, i = parse_chain(lines, i, 'If', earg)
+                    body2, i, ek, earg = parse_block(lines, i, {'ElseIf', 'Else', 'EndIf'})
+                    branches.append((conds2, body2))
+                if ek == 'Else':
+                    else_body, i, ek, earg = parse_block(lines, i + 1, {'EndIf'})
+                assert ek == 'EndIf', f"EndIf ausente: {line}"
+                nodes.append(('if', branches, else_body))
+                i += 1
+                continue
+        if re.match(r'^[A-Za-z_][A-Za-z0-9_]*:$', line):
+            nodes.append(('label', line[:-1]))
+            i += 1
+            continue
+        nodes.append(('stmt', line))
+        i += 1
+    return nodes, i, None, None
+
+def parse_chain(lines, i, first_kind, first_arg):
+    neg = first_kind in ('IfNot',)
+    conds = [('and', neg, first_arg)]
+    i += 1
+    while i < len(lines):
+        line = lines[i].strip()
+        m = CTL_RE.match(line)
+        if m and m.group(1) in ('AndIf', 'OrIf', 'AndIfNot', 'OrIfNot'):
+            kind = m.group(1)
+            op = 'or' if kind.startswith('Or') else 'and'
+            conds.append((op, kind.endswith('Not'), m.group(2).strip()))
+            i += 1
+        else:
+            break
+    return conds, i
+
+def compile_ins(nodes, ins, labels):
+    for node in nodes:
+        if node[0] == 'label':
+            labels[node[1]] = len(ins)
+        elif node[0] == 'stmt':
+            ins.append(('stmt', node[1]))
+        else:
+            _, branches, else_body = node
+            end_jumps = []
+            for conds, body in branches:
+                jf = len(ins)
+                ins.append(['condjump', conds, None])
+                compile_ins(body, ins, labels)
+                je = len(ins)
+                ins.append(['jmp', None])
+                end_jumps.append(je)
+                ins[jf][2] = len(ins)
+            compile_ins(else_body, ins, labels)
+            end = len(ins)
+            for je in end_jumps:
+                ins[je][1] = end
+
+def compile_function(body):
+    lines = body.splitlines()
+    nodes, _, _, _ = parse_block(lines, 0, set())
+    ins = []
+    labels = {}
+    compile_ins(nodes, ins, labels)
+    return {'ins': ins, 'labels': labels}
+
+def funcs_from_text(text):
+    return {name: compile_function(extract_function(text, name))
+            for name in ('AtriumHex64Check', 'AtriumHashLineCheck', 'AtriumHashFile',
+                         'AtriumIsElevated', 'AtriumLaunch')}
+
+class Interp:
+    def __init__(self, funcs, scen=None):
+        self.funcs = funcs
+        self.scen = scen or {}
+        self.vars = {'TEMP': r'C:\Temp', 'SYSDIR': r'C:\Windows\System32'}
+        self.stack = []
+        self.errors = False
+        self.events = []
+        self.files = {}
+        self.handles = {}
+        self.call_depth = 0
+
+    def expand(self, text):
+        text = text.replace('$\\r', '\r').replace('$\\n', '\n').replace('$\\t', '\t')
+        def repl(m):
+            name = m.group(1)
+            return str(self.vars.get(name, ''))
+        return re.sub(r'\$([A-Za-z_][A-Za-z0-9_]*|[0-9])', repl, text)
+
+    @staticmethod
+    def tokens(line):
+        out = []
+        for tok in TOKEN_RE.findall(line):
+            if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'"):
+                out.append(tok[1:-1])
+            else:
+                out.append(tok)
+        return out
+
+    def eval_condition(self, expr):
+        expr = expr.strip()
+        if expr == '${Errors}':
+            return bool(self.errors)
+        if expr == '${Silent}':
+            return bool(self.scen.get('silent', False))
+        m = re.match(r'^(\S+)\s*(==|!=|<>|>=|<=|=|>|<)\s*(.+)$', expr)
+        assert m, f"condição não suportada: {expr!r}"
+        left_raw, op, right_raw = m.group(1), m.group(2), m.group(3).strip()
+        right_quoted = len(right_raw) >= 2 and right_raw[0] == right_raw[-1] and right_raw[0] in ('"', "'")
+        if right_quoted:
+            right_raw = right_raw[1:-1]
+        left = self.expand(left_raw)
+        right = self.expand(right_raw)
+        if right_quoted:
+            if op in ('==', '='):
+                return left == right
+            if op in ('!=', '<>'):
+                return left != right
+            raise AssertionError(f"operador inválido para string: {expr!r}")
+        try:
+            lv = int(left) if left.strip() != '' else 0
+            rv = int(right) if right.strip() != '' else 0
+        except ValueError:
+            lv, rv = left, right
+        return {
+            '==': lv == rv, '=': lv == rv, '!=': lv != rv, '<>': lv != rv,
+            '>=': lv >= rv, '<=': lv <= rv, '>': lv > rv, '<': lv < rv,
+        }[op]
+
+    def eval_conds(self, conds):
+        result = None
+        for op, neg, expr in conds:
+            val = self.eval_condition(expr)
+            if neg:
+                val = not val
+            if result is None:
+                result = val
+            elif op == 'and':
+                result = result and val
+            else:
+                result = result or val
+        return bool(result)
+
+    def run_func(self, name):
+        fn = self.funcs[name]
+        ins = fn['ins']
+        labels = fn['labels']
+        pc = 0
+        steps = 0
+        while pc < len(ins):
+            steps += 1
+            assert steps < 200000, f"loop infinito em {name}"
+            inst = ins[pc]
+            kind = inst[0]
+            if kind == 'condjump':
+                if not self.eval_conds(inst[1]):
+                    pc = inst[2]
+                    continue
+                pc += 1
+                continue
+            if kind == 'jmp':
+                pc = inst[1]
+                continue
+            line = inst[1]
+            if line.startswith('Return'):
+                return
+            if line.startswith('Goto '):
+                target = line.split(None, 1)[1].strip()
+                pc = labels[target]
+                continue
+            self.exec_line(line)
+            pc += 1
+
+    def exec_line(self, line):
+        if line.startswith('Call '):
+            self.run_func(line.split(None, 1)[1].strip())
+            return
+        if line.startswith('Goto '):
+            raise AssertionError('Goto resolvido no laço')
+        if line.startswith('nsExec::ExecToStack '):
+            args = self.tokens(line)[1:]
+            cmd = self.expand(args[0] if args else '')
+            self.events.append(('nsExec', cmd))
+            code, out = self.scen['nsexec'](cmd)
+            self.stack.append(str(out))
+            self.stack.append(str(code))
+            return
+        if line.startswith('nsis_tauri_utils::RunAsUser '):
+            args = self.tokens(line)[1:]
+            expanded = [self.expand(a) for a in args]
+            self.events.append(('RunAsUser', expanded))
+            result = self.scen.get('plugin_result', 0)
+            if self.scen.get('plugin_errors', False):
+                self.errors = True
+            self.stack.append(str(result))
+            return
+        if line.startswith('Exec '):
+            args = self.tokens(line)[1:]
+            cmd = self.expand(args[0] if args else '')
+            self.events.append(('Exec', cmd))
+            self.errors = bool(self.scen.get('exec_fail', False))
+            return
+        if line.startswith('System::Call '):
+            call = self.expand(self.tokens(line)[1])
+            self.events.append(('SystemCall', call))
+            regs = re.findall(r'\.r(\d+)', call)
+            if 'GetCurrentProcess' in call:
+                self.vars[regs[0]] = '100'
+            elif 'OpenProcessToken' in call:
+                ok = bool(self.scen.get('open_ok', False))
+                # *p.r1 handle e .r2 retorno
+                if len(regs) >= 2:
+                    self.vars[regs[0]] = '200' if ok else ''
+                    self.vars[regs[1]] = '1' if ok else '0'
+                elif regs:
+                    self.vars[regs[0]] = '1' if ok else '0'
+            elif 'GetTokenInformation' in call:
+                info_ok = bool(self.scen.get('info_ok', False))
+                length = self.scen.get('return_length', 4)
+                # *i.r4 (ReturnLength) e .r5 (retorno)
+                if len(regs) >= 2:
+                    self.vars[regs[0]] = str(length)
+                    self.vars[regs[1]] = '1' if info_ok else '0'
+                elif regs:
+                    self.vars[regs[0]] = '1' if info_ok else '0'
+            elif call.startswith('*'):
+                if regs:
+                    self.vars[regs[0]] = str(self.scen.get('token_value', 0))
+            elif 'CloseHandle' in call:
+                pass
+            elif 'GetCurrentProcess' in call:
+                pass
+            else:
+                raise AssertionError(f"System::Call não modelado: {call!r}")
+            return
+        if line.startswith('System::Alloc '):
+            self.stack.append('0x1000' if self.scen.get('alloc_ok', True) else '0')
+            return
+        if line.startswith('System::Free '):
+            return
+        if line.startswith('FileOpen '):
+            toks = self.tokens(line)
+            handle, path, mode = toks[1], self.expand(toks[2]), toks[3] if len(toks) > 3 else 'r'
+            if self.scen.get('fail_open', False):
+                self.errors = True
+                return
+            self.errors = False
+            self.vars[handle.lstrip('$')] = path
+            self.handles[path] = mode
+            if mode == 'w':
+                self.files[path] = ''
+            else:
+                self.files.setdefault(path, self.scen.get('file_content', ''))
+            return
+        if line.startswith('FileWriteUTF16LE '):
+            toks = self.tokens(line)
+            handle = toks[1].lstrip('$')
+            path = self.vars.get(handle, '')
+            text = self.expand(toks[2])
+            if self.scen.get('fail_write', False):
+                self.errors = True
+                return
+            self.errors = False
+            self.files[path] = self.files.get(path, '') + text
+            return
+        if line.startswith('FileClose '):
+            self.errors = False
+            return
+        if line.startswith('StrCpy '):
+            toks = self.tokens(line)
+            dst = toks[1].lstrip('$')
+            val = self.expand(toks[2] if len(toks) > 2 else '')
+            if len(toks) > 4:
+                off = int(self.expand(toks[4]) or 0)
+                val = val[off:]
+            if len(toks) > 3:
+                maxlen = self.expand(toks[3])
+                if maxlen != '':
+                    val = val[:int(maxlen)]
+            self.vars[dst] = val
+            return
+        if line.startswith('StrLen '):
+            toks = self.tokens(line)
+            dst = toks[1].lstrip('$')
+            src = self.expand(toks[2] if len(toks) > 2 else '')
+            self.vars[dst] = str(len(src))
+            return
+        if line.startswith('IntOp '):
+            toks = self.tokens(line)
+            dst = toks[1].lstrip('$')
+            a = int(self.expand(toks[2]) or 0)
+            op = toks[3]
+            b = int(self.expand(toks[4]) or 0)
+            self.vars[dst] = str(a + b if op == '+' else a - b)
+            return
+        if line.startswith('Push '):
+            self.stack.append(self.expand(self.tokens(line)[1]))
+            return
+        if line.startswith('Pop '):
+            dst = self.tokens(line)[1].lstrip('$')
+            self.vars[dst] = self.stack.pop() if self.stack else ''
+            return
+        if line.startswith('ClearErrors'):
+            self.errors = False
+            return
+        if line.startswith('SetErrors'):
+            self.errors = True
+            return
+        if line.startswith('Return'):
+            return
+        raise AssertionError(f"instrução NSIS não modelada: {line!r}")
+
+def run(name, funcs, scen=None, initial=None):
+    it = Interp(funcs, scen)
+    if initial:
+        it.vars.update({k.lstrip('$'): v for k, v in initial.items()})
+    it.run_func(name)
+    return it
+
+def hash_suite(funcs):
+    cases = [
+        ("valido", 0, "SHA256 hash of file C:\\x:\n" + VALID_HASH + "\nCertUtil: -hashfile command completed successfully.\n", VALID_HASH),
+        ("produtor em erro com linha valida", 1, VALID_HASH + "\n", ""),
+        ("mensagem localizada", 0, "Hash SHA256 do arquivo C:\\x:\n" + VALID_HASH.upper() + "\nCertUtil: -hashfile concluido\n", VALID_HASH.upper()),
+        ("linha longa 65 hex", 0, "b" * 65 + "\n", ""),
+        ("linha 64 hex com sufixo", 0, VALID_HASH + "f\n", ""),
+        ("diagnostico CertUtil FAILED", 0, "CertUtil: -hashfile command FAILED: 0x80070002 (WIN32: 2 ERROR_FILE_NOT_FOUND)\n", ""),
+        ("duas linhas candidatas", 0, VALID_HASH + "\n" + "b" * 64 + "\n", ""),
+        ("diagnostico antes de hash valido", 0, "CertUtil: -hashfile command FAILED: 0x80070002 (WIN32: 2 ERROR_FILE_NOT_FOUND)\n" + VALID_HASH + "\n", VALID_HASH),
+    ]
+    for name, code, out, expected in cases:
+        it = run('AtriumHashFile', funcs, {'nsexec': lambda cmd, c=code, o=out: (c, o)})
+        assert it.vars.get('AtriumHashValue', '') == expected, (
+            f"NSIS AtriumHashFile divergiu em {name!r}: {it.vars.get('AtriumHashValue')!r} != {expected!r}"
+        )
+    for value, expected in [
+        (VALID_HASH, '1'),
+        (VALID_HASH.upper(), '1'),
+        ('a' * 63 + 'g', '0'),
+        ('g' + 'a' * 63, '0'),
+        ('a' * 65, '0'),
+        ('a' * 63, '0'),
+        ('', '0'),
+    ]:
+        it = run('AtriumHex64Check', funcs, initial={'AtriumHexValue': value})
+        assert it.vars.get('AtriumHexOk') == expected, (
+            f"NSIS AtriumHex64Check divergiu para {value[:8]!r}...: {it.vars.get('AtriumHexOk')!r} != {expected!r}"
+        )
+
+def elevation_suite(funcs):
+    cases = [
+        ({'open_ok': False, 'info_ok': True, 'return_length': 4, 'token_value': 1}, 'unknown'),
+        ({'open_ok': True, 'info_ok': False, 'return_length': 4, 'token_value': 1}, 'unknown'),
+        ({'open_ok': True, 'info_ok': True, 'return_length': 2, 'token_value': 1}, 'unknown'),
+        ({'open_ok': True, 'info_ok': True, 'return_length': 4, 'token_value': 0}, '0'),
+        ({'open_ok': True, 'info_ok': True, 'return_length': 4, 'token_value': 1}, '1'),
+        ({'open_ok': True, 'info_ok': True, 'return_length': 4, 'token_value': 2}, 'unknown'),
+    ]
+    for scen, expected in cases:
+        it = run('AtriumIsElevated', funcs, scen)
+        got = it.vars.get('AtriumIsElevated')
+        assert got == expected, f"NSIS AtriumIsElevated divergiu {scen}: {got!r} != {expected!r}"
+        if expected == 'unknown':
+            names = [e[0] for e in it.events]
+            assert 'RunAsUser' not in names and 'Exec' not in names
+    launch_cases = [
+        ({'open_ok': True, 'info_ok': True, 'return_length': 4, 'token_value': 0, 'plugin_result': 0}, [('RunAsUser',)], '0', '0', '0'),
+        ({'open_ok': True, 'info_ok': True, 'return_length': 4, 'token_value': 0, 'plugin_result': 1}, [('RunAsUser',), ('Exec',)], '0', '1', '1'),
+        ({'open_ok': True, 'info_ok': True, 'return_length': 4, 'token_value': 1, 'plugin_result': 1}, [('RunAsUser',)], '1', '1', '0'),
+        ({'open_ok': False, 'info_ok': True, 'return_length': 4, 'token_value': 1, 'plugin_result': 0}, [], 'unknown', 'unknown', '0'),
+    ]
+    for scen, expected_events, expected_elev, expected_result, expected_fallback in launch_cases:
+        it = run('AtriumLaunch', funcs, scen, initial={
+            'AtriumLaunchExe': r'C:\App\atrium-rust-desktop.exe', 'AtriumLaunchArgs': '--x'})
+        names = [e[0] for e in it.events if e[0] in ('RunAsUser', 'Exec')]
+        assert names == [e[0] for e in expected_events], f"eventos divergiram {scen}: {names} != {expected_events}"
+        assert it.vars.get('AtriumIsElevated') == expected_elev
+        assert it.vars.get('AtriumLaunchResult') == expected_result
+        assert it.vars.get('AtriumLaunchFallbackUsed') == expected_fallback
+        log_path = it.vars['TEMP'] + r'\atrium-rust-launch-failure.log'
+        if names == ['RunAsUser'] and expected_result == '0' and expected_elev == '0':
+            # plugin sucesso retorna antes do log
+            assert log_path not in it.files
+        else:
+            assert log_path in it.files, f"log de falha ausente: {it.files}"
+            text = it.files[log_path]
+            assert f"elevated={expected_elev}" in text
+            assert f"fallback_exec={expected_fallback}" in text
+        if expected_elev == 'unknown':
+            assert 'RunAsUser' not in names and 'Exec' not in names, "unknown não pode chamar plugin/Exec"
+
+def nsis_suite(funcs):
+    hash_suite(funcs)
+    elevation_suite(funcs)
+
+orig_funcs = funcs_from_text(template_text)
+nsis_suite(orig_funcs)
+
+def mutated(name, old, new):
+    body = extract_function(template_text, name)
+    assert old in body, f"trecho não encontrado em {name}: {old!r}"
+    mbody = body.replace(old, new, 1)
+    mfuncs = dict(orig_funcs)
+    mfuncs[name] = compile_function(mbody)
+    return mfuncs
+
+muts = [
+    ('hash Return->ClearErrors', 'AtriumHashFile', '  ${If} $AtriumHashCode != "0"\n    Return', '  ${If} $AtriumHashCode != "0"\n    ClearErrors'),
+    ('hex Return->StrCpy HexOk 1', 'AtriumHex64Check', '    ${Else}\n      Return\n    ${EndIf}', '    ${Else}\n      StrCpy $AtriumHexOk 1\n    ${EndIf}'),
+    ('elevacao inverter OpenProcessToken', 'AtriumIsElevated', '  ${If} $2 <> 0', '  ${If} $2 = 0'),
+]
+for label, name, old, new in muts:
+    mf = mutated(name, old, new)
+    rejected = False
+    try:
+        nsis_suite(mf)
+    except AssertionError:
+        rejected = True
+    assert rejected, f'mutação NSIS não detectada: {label}'
+print("NSIS helper execution check OK: hash/elevação/launch executados do template e 3 mutações detectadas")
 print(f"Configuração desktop válida: {conf['productName']} {conf['version']} ({conf['identifier']})")
 PY
 

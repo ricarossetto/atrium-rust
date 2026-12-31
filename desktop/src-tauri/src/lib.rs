@@ -19,6 +19,7 @@ mod desktop_settings;
 mod desktop_updater;
 mod runtime_env;
 mod startup;
+mod stop_flow;
 
 // SAFETY: o único módulo do desktop autorizado a usar `unsafe` é o
 // `process_guard` (FFI de Job Object/kill/proc_pidpath); o lint do Cargo nega
@@ -41,9 +42,10 @@ use tauri::menu::MenuBuilder;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::Manager;
 
-use boot_gate::{BootGate, ServerRecordState};
+use boot_gate::ServerRecordState;
 use runtime_env::{DesktopPaths, RuntimeEnv, SecretRedactor, SecretString};
 use startup::{Attempt, Decision, Failure, RetryBudget, ServerRecord, StartupStatus};
+use stop_flow::{remove_owned_record_checked, ShellState};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -61,38 +63,6 @@ const MAX_LOG_LINE_BYTES: usize = 4096;
 /// Teto de leitura da resposta de `/api/health`.
 const MAX_HEALTH_RESPONSE_BYTES: u64 = 4096;
 
-/// Estado da abertura e do servidor local desta sessão.
-struct ShellState {
-    child: Option<Child>,
-    /// Token de criação do filho atual em `child` (usado se a parada falhar).
-    child_creation: Option<u64>,
-    /// Handle de filho cujo término não foi confirmado; preserva a identidade
-    /// exata (evita matar PID reciclado) até o retry/limpeza.
-    pending_child: Option<Child>,
-    /// Token de criação do PID pendente vindo de server.pid ou do filho atual
-    /// (sem handle em memória, ex.: após reabrir o app ou perder o handle).
-    pending_creation: Option<u64>,
-    /// Porta do filho pendente quando conhecida (para persistir recuperação).
-    pending_port: Option<u16>,
-    /// Registro de server.pid correspondente ao nosso filho/órfão assumido;
-    /// só removemos o arquivo se ele ainda corresponder a este registro.
-    owned_record: Option<ServerRecord>,
-    status: StartupStatus,
-    /// Porta da tentativa atual, quando há um servidor iniciado.
-    port: Option<u16>,
-    /// Token efêmero gerado por tentativa via CSPRNG e exigido no corpo de
-    /// `/api/health` (nunca gravado em disco nem exibido em `Debug`).
-    boot_token: Option<SecretString>,
-    /// Coordenação testável de geração/busy/boot em andamento/bloqueio de update.
-    gate: BootGate,
-    /// Preferência do instalador: fechar a janela apenas esconde para a bandeja.
-    minimize_to_tray: bool,
-    /// `true` quando "Sair de verdade" foi pedido (não minimizar ao fechar).
-    quitting: bool,
-    /// `true` depois que a parada/persistência foi confirmada para sair.
-    exit_prepared: bool,
-}
-
 /// Estado gerenciado pelo Tauri.
 struct Shell {
     paths: DesktopPaths,
@@ -107,25 +77,11 @@ struct Shell {
 impl Shell {
     fn new() -> Self {
         let paths = DesktopPaths::resolve();
-        let log_path = paths.server_log_path().display().to_string();
-        let gate = BootGate::with_record_path(&paths.server_record_path);
+        let mut state = ShellState::with_paths(&paths);
+        state.minimize_to_tray = desktop_settings::minimize_to_tray_on_close();
         Self {
             paths,
-            state: Mutex::new(ShellState {
-                child: None,
-                child_creation: None,
-                pending_child: None,
-                pending_creation: None,
-                pending_port: None,
-                owned_record: None,
-                status: StartupStatus::starting(log_path, 0),
-                port: None,
-                boot_token: None,
-                gate,
-                minimize_to_tray: desktop_settings::minimize_to_tray_on_close(),
-                quitting: false,
-                exit_prepared: false,
-            }),
+            state: Mutex::new(state),
             #[cfg(windows)]
             job: process_guard::JobObject::kill_on_close(),
         }
@@ -540,25 +496,22 @@ fn log_path_text(paths: &DesktopPaths) -> String {
     paths.server_log_path().display().to_string()
 }
 
-/// Associa o servidor ao Job Object (Windows). Falha não impede o uso, mas fica no log.
-fn attach_to_job(app: &tauri::AppHandle, paths: &DesktopPaths, child: &Child) {
+/// Associa o servidor ao Job Object (Windows). Falha é fechada: o chamador
+/// encerra o filho em vez de deixá-lo fora da garantia de término do shell.
+fn attach_to_job(app: &tauri::AppHandle, child: &Child) -> Result<(), String> {
     #[cfg(windows)]
     {
         match &app.state::<Shell>().inner().job {
-            Ok(job) => {
-                if let Err(error) = job.assign(child) {
-                    shell_log(
-                        paths,
-                        &format!("Aviso: o servidor não entrou no Job Object ({error})."),
-                    );
-                }
-            }
-            Err(error) => shell_log(paths, &format!("Aviso: Job Object indisponível ({error}).")),
+            Ok(job) => job
+                .assign(child)
+                .map_err(|error| format!("Job Object: {error}")),
+            Err(error) => Err(format!("Job Object indisponível: {error}")),
         }
     }
     #[cfg(not(windows))]
     {
-        let _ = (app, paths, child);
+        let _ = (app, child);
+        Ok(())
     }
 }
 
@@ -593,31 +546,6 @@ fn clear_orphan_pending_if(app: &tauri::AppHandle, pid: u32) {
         {
             guard.owned_record = None;
         }
-    }
-}
-
-fn remove_record_checked(path: &Path) -> bool {
-    match fs::remove_file(path) {
-        Ok(()) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-        Err(_) => false,
-    }
-}
-
-/// Remove server.pid somente se a ausência for confirmada ou se o conteúdo ainda
-/// corresponder exatamente ao registro que este shell gravou/assumiu.
-fn remove_owned_record_checked(path: &Path, expected: Option<ServerRecord>) -> bool {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
-        Err(_) => return false,
-    };
-    let Some(expected) = expected else {
-        return false;
-    };
-    match ServerRecord::parse_strict(&text) {
-        Ok(found) if found == expected => remove_record_checked(path),
-        _ => false,
     }
 }
 
@@ -943,7 +871,52 @@ fn run_boot(app: &tauri::AppHandle, generation: u64) {
         };
         let pid = child.id();
         let creation_token = process_guard::process_creation_token(pid);
-        attach_to_job(app, &paths, &child);
+        if let Err(error) = attach_to_job(app, &child) {
+            shell_log(
+                &paths,
+                &format!(
+                    "Aviso: não foi possível associar o servidor (processo {pid}) ao Job Object ({error}); encerrando o processo iniciado."
+                ),
+            );
+            let mut child = child;
+            let confirmed = process_guard::terminate_child(&mut child);
+            if confirmed {
+                let mut guard = lock_state(app);
+                guard.gate.record_state = ServerRecordState::ConfirmedAbsent;
+                guard.owned_record = None;
+                guard.child_creation = None;
+                guard.pending_port = None;
+                drop(guard);
+                return finish_failed(
+                    app,
+                    generation,
+                    Failure::Spawn(format!(
+                        "Não foi possível associar o servidor local ao Job Object ({error}); o processo iniciado foi encerrado."
+                    )),
+                );
+            }
+            let mut guard = lock_state(app);
+            guard.gate.on_record_persist_failure(pid, false);
+            guard.pending_child = Some(child);
+            guard.pending_creation = creation_token;
+            guard.pending_port = Some(port);
+            guard.child_creation = None;
+            guard.owned_record = None;
+            drop(guard);
+            shell_log(
+                &paths,
+                &format!(
+                    "Aviso: Job Object falhou para o processo {pid} e o término não foi confirmado; pendência preservada e atualização/abertura bloqueadas."
+                ),
+            );
+            return finish_failed(
+                app,
+                generation,
+                Failure::Spawn(format!(
+                    "Não foi possível associar o servidor local ao Job Object ({error}) nem confirmar o término do processo {pid}; a pendência foi preservada."
+                )),
+            );
+        }
         let record = ServerRecord {
             pid,
             port,
@@ -1321,390 +1294,61 @@ fn server_health(app: tauri::AppHandle) -> ServerHealth {
 }
 
 /// Reconfirma e tenta encerrar o filho pendente usando o handle preservado (ou,
-/// na falta dele, identidade do executável). Lê o PID sem manter o mutex durante
-/// a espera e só limpa o registro se o PID verificado ainda for o mesmo.
+/// na falta dele, identidade do executável).
 fn retry_pending_child(app: &tauri::AppHandle) -> bool {
-    boot_gate::confirm_unterminated_child(
-        || lock_state(app).gate.unterminated_child(),
-        |pid| {
-            let pending_child = { lock_state(app).pending_child.take() };
-            match pending_child {
-                Some(mut child) => {
-                    let ok = process_guard::terminate_child(&mut child);
-                    if !ok {
-                        lock_state(app).pending_child = Some(child);
-                    }
-                    ok
-                }
-                None => {
-                    let creation_token = lock_state(app).pending_creation;
-                    match bundled_server(app) {
-                        Ok(server) => process_guard::terminate_bundled_server_if_alive(
-                            pid,
-                            &server,
-                            creation_token,
-                            Duration::from_secs(2),
-                        ),
-                        Err(_) => false,
-                    }
-                }
-            }
-        },
-        |pid| {
-            let mut guard = lock_state(app);
-            if guard.gate.unterminated_child() == Some(pid) {
-                guard.gate.clear_unterminated_child();
-                guard.pending_creation = None;
-                guard.pending_port = None;
-                guard.gate.record_state = ServerRecordState::ConfirmedAbsent;
-                true
-            } else {
-                false
-            }
+    let shell = app.state::<Shell>();
+    let state = &shell.inner().state;
+    stop_flow::retry_pending_child_core(
+        state,
+        &mut |child| process_guard::terminate_child(child),
+        &mut |pid, creation_token| match bundled_server(app) {
+            Ok(server) => process_guard::terminate_bundled_server_if_alive(
+                pid,
+                &server,
+                creation_token,
+                Duration::from_secs(2),
+            ),
+            Err(_) => false,
         },
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct StopOutcome {
-    all_stopped: bool,
-    boot_worker_running: bool,
-}
-
-fn stop_server_internal(
+fn finish_exit_call(
     app: &tauri::AppHandle,
-    lock_update: bool,
-    wait_boot_worker: bool,
-) -> StopOutcome {
+    core: fn(
+        &Mutex<ShellState>,
+        &DesktopPaths,
+        &mut dyn FnMut(&mut Child) -> bool,
+        &mut dyn FnMut() -> bool,
+        &dyn Fn(&str),
+    ) -> bool,
+) -> bool {
     let paths = shell_paths(app).clone();
-    let (child, child_creation, child_port) = {
-        let mut guard = lock_state(app);
-        if lock_update {
-            if !guard.gate.begin_update_install() {
-                return StopOutcome {
-                    all_stopped: false,
-                    boot_worker_running: guard.gate.boot_running,
-                };
-            }
-        } else {
-            guard.gate.reserve_exit();
-        }
-        guard.boot_token = None;
-        let port = guard.port.take();
-        (guard.child.take(), guard.child_creation.take(), port)
-    };
-    let mut all_stopped = true;
-    if let Some(mut child) = child {
-        let pid = child.id();
-        if !process_guard::terminate_child(&mut child) {
-            all_stopped = false;
-            let mut guard = lock_state(app);
-            guard.gate.record_unterminated_child(pid);
-            guard.pending_child = Some(child);
-            guard.pending_creation = child_creation.or(guard.pending_creation);
-            guard.pending_port = child_port.or(guard.pending_port);
-            drop(guard);
-            shell_log(
-                &paths,
-                &format!("Aviso: o servidor local (processo {pid}) não confirmou término."),
-            );
-        }
-    }
-    if wait_boot_worker {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let running = lock_state(app).gate.boot_running;
-            if !running {
-                break;
-            }
-            if Instant::now() >= deadline {
-                all_stopped = false;
-                shell_log(
-                    &paths,
-                    "Aviso: worker de abertura não terminou em 10 s após cancelamento para saída/atualização.",
-                );
-                break;
-            }
-            thread::sleep(Duration::from_millis(25));
-        }
-        // Um worker cancelado não deve mais deixar filho; garante a limpeza caso
-        // tenha atribuído o filho pouco antes da troca de geração.
-        let (late_child, late_creation, late_port) = {
-            let mut guard = lock_state(app);
-            (
-                guard.child.take(),
-                guard.child_creation.take(),
-                guard.port.take(),
-            )
-        };
-        if let Some(mut child) = late_child {
-            let pid = child.id();
-            if !process_guard::terminate_child(&mut child) {
-                all_stopped = false;
-                let mut guard = lock_state(app);
-                guard.gate.record_unterminated_child(pid);
-                guard.pending_child = Some(child);
-                guard.pending_creation = late_creation.or(guard.pending_creation);
-                guard.pending_port = late_port.or(guard.pending_port);
-                drop(guard);
-                shell_log(
-                    &paths,
-                    &format!("Aviso: servidor tardio (processo {pid}) não confirmou término."),
-                );
-            }
-        }
-    }
-    // Se o worker terminou depois do timeout, recolhe filho tardio que tenha
-    // sido atribuído nesse intervalo antes de avaliar a parada.
-    if !lock_state(app).gate.boot_running {
-        let (late_child, late_creation, late_port) = {
-            let mut guard = lock_state(app);
-            (
-                guard.child.take(),
-                guard.child_creation.take(),
-                guard.port.take(),
-            )
-        };
-        if let Some(mut child) = late_child {
-            let pid = child.id();
-            if !process_guard::terminate_child(&mut child) {
-                all_stopped = false;
-                let mut guard = lock_state(app);
-                guard.gate.record_unterminated_child(pid);
-                guard.pending_child = Some(child);
-                guard.pending_creation = late_creation.or(guard.pending_creation);
-                guard.pending_port = late_port.or(guard.pending_port);
-                drop(guard);
-                shell_log(
-                    &paths,
-                    &format!("Aviso: servidor tardio (processo {pid}) não confirmou término."),
-                );
-            }
-        }
-    }
-    // Se algum cancelamento não confirmou término, tenta novamente usando o
-    // handle preservado/identidade, sem reter o mutex durante a espera.
-    if lock_state(app).gate.unterminated_child().is_some() && !retry_pending_child(app) {
-        all_stopped = false;
-        shell_log(
-            &paths,
-            "Aviso: processo pendente da parada anterior não confirmou término.",
-        );
-    }
-    let (record_state, owned_record, boot_worker_running) = {
-        let guard = lock_state(app);
-        (
-            guard.gate.record_state,
-            guard.owned_record,
-            guard.gate.boot_running,
-        )
-    };
-    if record_state.blocks_stop_and_update() {
-        all_stopped = false;
-        shell_log(
-            &paths,
-            match record_state {
-                ServerRecordState::Unexamined => {
-                    "Aviso: server.pid ainda não foi examinado/confirmado; registro preservado e saída/atualização não liberadas."
-                }
-                ServerRecordState::Pending => {
-                    "Aviso: server.pid pendente não pôde ser validado/encerrado; registro preservado."
-                }
-                ServerRecordState::ConfirmedAbsent => unreachable!(),
-            },
-        );
-    }
-    if boot_worker_running {
-        all_stopped = false;
-        shell_log(
-            &paths,
-            "Aviso: worker de abertura ainda em execução; saída/atualização bloqueadas até concluir.",
-        );
-    }
-    let may_remove_record =
-        !boot_worker_running && !record_state.blocks_stop_and_update() && all_stopped;
-    if may_remove_record {
-        if remove_owned_record_checked(&paths.server_record_path, owned_record) {
-            lock_state(app).owned_record = None;
-            shell_log(&paths, "ATRIUM encerrado; servidor local finalizado.");
-        } else {
-            all_stopped = false;
-            shell_log(
-                &paths,
-                "Aviso: server.pid não corresponde ao filho encerrado ou não pôde ser removido; registro preservado.",
-            );
-        }
-    }
-    if !all_stopped {
-        shell_log(
-            &paths,
-            "Aviso: servidor local não confirmou término; registro de PID preservado.",
-        );
-    }
-    StopOutcome {
-        all_stopped,
-        boot_worker_running,
-    }
-}
-
-/// Grava em server.pid o PID/token do filho pendente quando não há confirmação
-/// de término nem registro correspondente em disco; só retorna true após
-/// confirmar que o arquivo existe e corresponde à pendência (ou que uma
-/// pendência opaca já estava preservada em disco).
-fn persist_pending_recovery(app: &tauri::AppHandle, paths: &DesktopPaths) -> bool {
-    let (pid, creation, port, record_state, boot_worker_running) = {
-        let guard = lock_state(app);
-        (
-            guard.gate.unterminated_child(),
-            guard.pending_creation.or(guard.child_creation),
-            guard.pending_port.or(guard.port),
-            guard.gate.record_state,
-            guard.gate.boot_running,
-        )
-    };
-    if boot_worker_running {
-        return false;
-    }
-    if let Some(pid) = pid {
-        let record = ServerRecord {
-            pid,
-            port: port.unwrap_or(0),
-            creation_token: creation,
-        };
-        let expected = record.to_text();
-        let ok = boot_gate::ensure_pending_record(
-            &paths.server_record_path,
-            &expected,
-            |text| {
-                matches!(
-                    ServerRecord::parse_strict(text),
-                    Ok(existing) if existing.pid == pid && existing.creation_token == creation
-                )
-            },
-            |path, bytes| runtime_env::write_private_file_atomic(path, bytes).is_ok(),
-        );
-        if ok {
-            let adopted = fs::read_to_string(&paths.server_record_path)
-                .ok()
-                .and_then(|text| ServerRecord::parse_strict(&text).ok())
-                .unwrap_or(record);
-            let mut guard = lock_state(app);
-            guard.owned_record = Some(adopted);
-            guard.pending_port = Some(adopted.port);
-            guard.gate.record_state = ServerRecordState::Pending;
-        }
-        ok
-    } else {
-        match record_state {
-            ServerRecordState::Pending | ServerRecordState::Unexamined => {
-                fs::metadata(&paths.server_record_path).is_ok()
-            }
-            ServerRecordState::ConfirmedAbsent => true,
-        }
-    }
-}
-
-/// Reserva a saída sob o mesmo lock que impede novo boot, antes de qualquer
-/// parada; idempotente enquanto a reserva está ativa.
-fn reserve_exit(app: &tauri::AppHandle) {
-    let mut guard = lock_state(app);
-    guard.quitting = true;
-    guard.exit_prepared = false;
-    guard.gate.reserve_exit();
-}
-
-/// Libera a reserva de saída quando a parada/persistência é vetada.
-fn release_exit_reservation(app: &tauri::AppHandle) {
-    let mut guard = lock_state(app);
-    guard.quitting = false;
-    guard.exit_prepared = false;
-    guard.gate.release_exit_reservation();
+    let shell = app.state::<Shell>();
+    let state = &shell.inner().state;
+    let mut terminate = |child: &mut Child| process_guard::terminate_child(child);
+    let mut retry = || retry_pending_child(app);
+    let log = |message: &str| shell_log(&paths, message);
+    core(state, &paths, &mut terminate, &mut retry, &log)
 }
 
 /// Reserva a saída, executa a parada/persistência e, em veto, libera a reserva
 /// para o app voltar a abrir o servidor local.
 fn prepare_exit_with_reservation(app: &tauri::AppHandle) -> bool {
-    reserve_exit(app);
-    if prepare_voluntary_exit(app) {
-        lock_state(app).exit_prepared = true;
-        true
-    } else {
-        release_exit_reservation(app);
-        false
-    }
-}
-
-/// Prepara saída voluntária (bandeja/fechar): aguarda o worker, tenta encerrar
-/// o servidor/pendência e persiste PID/token em server.pid se não confirmar.
-/// Retorna false somente quando não é seguro sair (pendência sem recuperação).
-pub(crate) fn prepare_voluntary_exit(app: &tauri::AppHandle) -> bool {
-    let paths = shell_paths(app).clone();
-    let outcome = stop_server_internal(app, false, true);
-    if outcome.all_stopped {
-        return true;
-    }
-    if outcome.boot_worker_running {
-        shell_log(
-            &paths,
-            "ERRO: worker de abertura ainda ativo; saída voluntária bloqueada até o worker concluir.",
-        );
-        return false;
-    }
-    let persisted = persist_pending_recovery(app, &paths);
-    if boot_gate::exit_recovery_allowed(outcome.all_stopped, outcome.boot_worker_running, persisted)
-    {
-        shell_log(
-            &paths,
-            "Aviso: saída solicitada com pendência de servidor; PID/token persistentes em server.pid para recuperação na próxima abertura.",
-        );
-        true
-    } else {
-        shell_log(
-            &paths,
-            "ERRO: não foi possível confirmar o término do servidor nem persistir a pendência em server.pid; saída bloqueada.",
-        );
-        false
-    }
+    finish_exit_call(app, stop_flow::prepare_exit_with_reservation_core)
 }
 
 /// Encerramento final (RunEvent::Exit). Não descarta falha: registra e tenta
 /// persistir a recuperação; devolve false se nem isso foi confirmado.
 pub(crate) fn shutdown_server(app: &tauri::AppHandle) -> bool {
-    let paths = shell_paths(app).clone();
-    let outcome = stop_server_internal(app, false, true);
-    if outcome.all_stopped {
-        return true;
-    }
-    if outcome.boot_worker_running {
-        shell_log(
-            &paths,
-            "ERRO: encerramento final com worker de abertura ainda ativo; não há garantia de recuperação.",
-        );
-        return false;
-    }
-    let persisted = persist_pending_recovery(app, &paths);
-    if boot_gate::exit_recovery_allowed(outcome.all_stopped, outcome.boot_worker_running, persisted)
-    {
-        shell_log(
-            &paths,
-            "Aviso: encerramento com pendência de servidor persistida em server.pid para recuperação na próxima abertura.",
-        );
-        true
-    } else {
-        shell_log(
-            &paths,
-            "ERRO: encerramento sem confirmação de término do servidor e sem persistir a pendência em server.pid.",
-        );
-        false
-    }
+    finish_exit_call(app, stop_flow::shutdown_server_core)
 }
 
 /// Serializa a instalação de atualização com o boot: bloqueia nova abertura,
-/// cancela a geração atual, encerra o servidor e aguarda o worker de abertura
-/// terminar. Devolve `false` se algo não confirmou término.
+/// cancela a geração atual, encerra o servidor, aguarda o worker de abertura
+/// terminar e decide sob o lock se pode prosseguir para o spawn do setup.
 pub(crate) fn prepare_for_update_install(app: &tauri::AppHandle) -> bool {
-    let outcome = stop_server_internal(app, true, true);
-    outcome.all_stopped && !outcome.boot_worker_running
+    finish_exit_call(app, stop_flow::prepare_for_update_install_core)
 }
 
 /// Libera o bloqueio de atualização depois de falha anterior ao início do

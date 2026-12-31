@@ -167,6 +167,8 @@ Var AtriumModificationStarted
 Var AtriumRelaunchOld
 Var AtriumRollbackFailed
 Var AtriumRollbackFailedPath
+Var AtriumRollbackReason
+Var AtriumRollbackDiagText
 Var AtriumDiagnosticFailed
 Var AtriumStageCleanupFailed
 Var AtriumBackupCleanupFailed
@@ -592,9 +594,10 @@ FunctionEnd
   ${EndIf}
 !macroend
 
-!macro AtriumMarkRollbackFailed PATH
+!macro AtriumMarkRollbackFailed PATH REASON
   ${If} $AtriumRollbackFailed = 0
     StrCpy $AtriumRollbackFailedPath "${PATH}"
+    StrCpy $AtriumRollbackReason "${REASON}"
   ${EndIf}
   StrCpy $AtriumRollbackFailed 1
 !macroend
@@ -607,18 +610,18 @@ FunctionEnd
   ${If} $AtriumBackupDir == ""
     ; Sem diretório/inventário de backup não há como saber se o destino
     ; existia: preserva o ativo e o que restar do backup.
-    !insertmacro AtriumMarkRollbackFailed "${PATH}"
+    !insertmacro AtriumMarkRollbackFailed "${PATH}" "backup_absent"
   ${Else}
     ${IfNot} ${FileExists} "$AtriumBackupDir"
-      !insertmacro AtriumMarkRollbackFailed "${PATH}"
+      !insertmacro AtriumMarkRollbackFailed "${PATH}" "backup_absent"
     ${Else}
       ${IfNot} ${FileExists} "$AtriumBackupDir\m-$AtriumRestoreSeq"
-        !insertmacro AtriumMarkRollbackFailed "${PATH}"
+        !insertmacro AtriumMarkRollbackFailed "${PATH}" "source_untrusted"
       ${Else}
         ClearErrors
         FileOpen $AtriumMarkerHandle "$AtriumBackupDir\m-$AtriumRestoreSeq" r
         ${If} ${Errors}
-          !insertmacro AtriumMarkRollbackFailed "${PATH}"
+          !insertmacro AtriumMarkRollbackFailed "${PATH}" "source_untrusted"
         ${Else}
           StrCpy $AtriumPresenceExtra ""
           FileRead $AtriumMarkerHandle $AtriumPresenceLine
@@ -632,17 +635,17 @@ FunctionEnd
           StrCpy $AtriumExpectedPresence $AtriumPresenceMap 1 $AtriumRestoreOffset
           ${If} $AtriumPresenceExtra != ""
             ; Conteúdo extra após a linha do marcador não é aceito.
-            !insertmacro AtriumMarkRollbackFailed "${PATH}"
+            !insertmacro AtriumMarkRollbackFailed "${PATH}" "source_untrusted"
           ${ElseIf} $AtriumExpectedPresence == ""
             ; Inventário em memória ausente/incompleto.
-            !insertmacro AtriumMarkRollbackFailed "${PATH}"
+            !insertmacro AtriumMarkRollbackFailed "${PATH}" "source_untrusted"
           ${ElseIf} $AtriumPresence != $AtriumExpectedPresence
             ; Marcador contradiz a presença original conservada em memória.
-            !insertmacro AtriumMarkRollbackFailed "${PATH}"
+            !insertmacro AtriumMarkRollbackFailed "${PATH}" "source_untrusted"
           ${ElseIf} $AtriumPresence == "P"
             ${If} $AtriumPresenceLen != 66
             ${OrIf} $AtriumPresencePrefix != "P|"
-              !insertmacro AtriumMarkRollbackFailed "${PATH}"
+              !insertmacro AtriumMarkRollbackFailed "${PATH}" "source_untrusted"
             ${Else}
               StrCpy $AtriumStoredHash $AtriumPresenceLine "" 2
               StrCpy $AtriumHexValue "$AtriumStoredHash"
@@ -653,28 +656,28 @@ FunctionEnd
               ${If} $AtriumHexOk != 1
               ${OrIf} $AtriumStoredHashLen != 64
               ${OrIfNot} ${FileExists} "$AtriumBackupDir\b-$AtriumRestoreSeq\$AtriumRestoreLeaf"
-                !insertmacro AtriumMarkRollbackFailed "${PATH}"
+                !insertmacro AtriumMarkRollbackFailed "${PATH}" "source_untrusted"
               ${Else}
                 StrCpy $AtriumHashPath "$AtriumBackupDir\b-$AtriumRestoreSeq\$AtriumRestoreLeaf"
                 Call AtriumHashFile
                 ${If} $AtriumHashValue == ""
                 ${OrIf} $AtriumHashValue != $AtriumStoredHash
                   ; Cópia de backup ausente/truncada/adulterada: não toca no ativo.
-                  !insertmacro AtriumMarkRollbackFailed "${PATH}"
+                  !insertmacro AtriumMarkRollbackFailed "${PATH}" "source_untrusted"
                 ${Else}
                   ClearErrors
                   CopyFiles /SILENT "$AtriumBackupDir\b-$AtriumRestoreSeq\$AtriumRestoreLeaf" "$AtriumRestoreParent"
                   ${If} ${Errors}
-                    !insertmacro AtriumMarkRollbackFailed "${PATH}"
+                    !insertmacro AtriumMarkRollbackFailed "${PATH}" "copy_failed"
                   ${EndIf}
                   ${IfNot} ${FileExists} "${PATH}"
-                    !insertmacro AtriumMarkRollbackFailed "${PATH}"
+                    !insertmacro AtriumMarkRollbackFailed "${PATH}" "copy_failed"
                   ${Else}
                     StrCpy $AtriumCompareA "${PATH}"
                     StrCpy $AtriumCompareB "$AtriumBackupDir\b-$AtriumRestoreSeq\$AtriumRestoreLeaf"
                     Call AtriumCompareFiles
                     ${If} $AtriumCompareOk <> 1
-                      !insertmacro AtriumMarkRollbackFailed "${PATH}"
+                      !insertmacro AtriumMarkRollbackFailed "${PATH}" "copy_failed"
                     ${EndIf}
                   ${EndIf}
                 ${EndIf}
@@ -682,18 +685,18 @@ FunctionEnd
             ${EndIf}
           ${ElseIf} $AtriumPresence == "A"
             ${If} $AtriumPresenceLine != "A"
-              !insertmacro AtriumMarkRollbackFailed "${PATH}"
+              !insertmacro AtriumMarkRollbackFailed "${PATH}" "source_untrusted"
             ${Else}
               ; Destino comprovadamente ausente antes da transação: remove só o
               ; arquivo novo criado pela promoção.
               Delete "${PATH}"
               ${If} ${FileExists} "${PATH}"
-                !insertmacro AtriumMarkRollbackFailed "${PATH}"
+                !insertmacro AtriumMarkRollbackFailed "${PATH}" "remove_failed"
               ${EndIf}
             ${EndIf}
           ${Else}
             ; Marcador vazio/desconhecido: informação de presença perdida.
-            !insertmacro AtriumMarkRollbackFailed "${PATH}"
+            !insertmacro AtriumMarkRollbackFailed "${PATH}" "source_untrusted"
           ${EndIf}
         ${EndIf}
       ${EndIf}
@@ -1226,6 +1229,7 @@ Function AtriumRollbackInstall
   StrCpy $AtriumRestoreSeq 0
   StrCpy $AtriumRollbackFailed 0
   StrCpy $AtriumRollbackFailedPath ""
+  StrCpy $AtriumRollbackReason ""
   !insertmacro AtriumRestorePath "$INSTDIR\${MAINBINARYNAME}.exe"
   !insertmacro AtriumRestorePath "$INSTDIR\uninstall.exe"
   !insertmacro AtriumRestorePath "$INSTDIR\.atrium-rust-install"
@@ -1258,6 +1262,7 @@ Function AtriumRollbackInstall
   ${If} $AtriumBackupSeq <> $AtriumRestoreSeq
     ${If} $AtriumRollbackFailed = 0
       StrCpy $AtriumRollbackFailedPath "inventário de backup inconsistente ($AtriumBackupSeq destinos no backup, $AtriumRestoreSeq na restauração)"
+      StrCpy $AtriumRollbackReason "inventory_mismatch"
     ${EndIf}
     StrCpy $AtriumRollbackFailed 1
   ${EndIf}
@@ -1271,16 +1276,30 @@ Function AtriumRollbackInstall
     {{/if}}
     {{/each}}
   ${Else}
-    ; Preserva o backup íntegro e tenta escrever um diagnóstico; em disco cheio
-    ; a escrita pode falhar e isso é registrado sem apagar o backup.
-    ${If} $AtriumBackupDir != ""
+    ; Preserva o que restou do backup e tenta escrever um diagnóstico fiel ao
+    ; motivo; em disco cheio/diretório ausente a escrita pode falhar e isso é
+    ; registrado sem apagar o backup nem prometer cópia íntegra.
+    ${If} $AtriumBackupDir == ""
+      StrCpy $AtriumDiagnosticFailed 1
+    ${Else}
+      ${If} $AtriumRollbackReason == "backup_absent"
+        StrCpy $AtriumRollbackDiagText "Falha ao restaurar arquivo: $AtriumRollbackFailedPath$\r$\nMotivo: diretório de backup ausente ($AtriumBackupDir); não há cópia conferida para restauração.$\r$\nPasta de instalação: $INSTDIR$\r$\nO arquivo ativo não foi substituído por cópia não conferida."
+      ${ElseIf} $AtriumRollbackReason == "source_untrusted"
+        StrCpy $AtriumRollbackDiagText "Falha ao restaurar arquivo: $AtriumRollbackFailedPath$\r$\nMotivo: marcador ou cópia de backup ausente, divergente ou não confiável; a cópia rejeitada não foi aplicada.$\r$\nPasta de instalação: $INSTDIR$\r$\nBackup restante em $AtriumBackupDir; não restaure sem conferir marcador e hash."
+      ${ElseIf} $AtriumRollbackReason == "copy_failed"
+        StrCpy $AtriumRollbackDiagText "Falha ao restaurar arquivo: $AtriumRollbackFailedPath$\r$\nMotivo: a cópia de origem foi validada pelo marcador/hash, mas a cópia para o destino falhou.$\r$\nPasta de instalação: $INSTDIR$\r$\nBackup conferido em $AtriumBackupDir; feche programas que usem o arquivo e refaça a cópia manualmente a partir dessa cópia conferida."
+      ${ElseIf} $AtriumRollbackReason == "inventory_mismatch"
+        StrCpy $AtriumRollbackDiagText "Falha ao restaurar: $AtriumRollbackFailedPath$\r$\nMotivo: inventário de backup inconsistente; confira os marcadores antes de usar qualquer cópia.$\r$\nPasta de instalação: $INSTDIR$\r$\nBackup restante em $AtriumBackupDir."
+      ${Else}
+        StrCpy $AtriumRollbackDiagText "Falha ao restaurar arquivo: $AtriumRollbackFailedPath$\r$\nMotivo: a remoção do arquivo novo de destino ausente falhou após marcador validado.$\r$\nPasta de instalação: $INSTDIR$\r$\nBackup restante em $AtriumBackupDir; feche programas que usem o arquivo e conclua a restauração manualmente."
+      ${EndIf}
       ClearErrors
       FileOpen $AtriumMarkerHandle "$AtriumBackupDir\rollback-failed.txt" w
       ${If} ${Errors}
         StrCpy $AtriumDiagnosticFailed 1
       ${Else}
         ClearErrors
-        FileWriteUTF16LE $AtriumMarkerHandle "Falha ao restaurar arquivo: $AtriumRollbackFailedPath$\r$\nPasta de instalação: $INSTDIR$\r$\nBackup preservado para recuperação manual."
+        FileWriteUTF16LE $AtriumMarkerHandle "$AtriumRollbackDiagText"
         ${If} ${Errors}
           StrCpy $AtriumDiagnosticFailed 1
         ${EndIf}
@@ -1330,7 +1349,7 @@ Function AtriumWriteFailureLog
     Return
   ${EndIf}
   ClearErrors
-  FileWriteUTF16LE $AtriumMarkerHandle "code=$AtriumExitCode modification=$AtriumModificationObserved rollback_failed=$AtriumRollbackFailed diagnostic_failed=$AtriumDiagnosticFailed stage_cleanup_failed=$AtriumStageCleanupFailed backup_cleanup_failed=$AtriumBackupCleanupFailed runtime_tmp_cleanup_failed=$AtriumRuntimeTmpCleanupFailed backup=$AtriumBackupDir stage=$AtriumStageDir runtime_tmp=$AtriumRuntimeTmpDir error=$AtriumErrorText$\r$\n"
+  FileWriteUTF16LE $AtriumMarkerHandle "code=$AtriumExitCode modification=$AtriumModificationObserved rollback_failed=$AtriumRollbackFailed rollback_reason=$AtriumRollbackReason rollback_file=$AtriumRollbackFailedPath diagnostic_failed=$AtriumDiagnosticFailed stage_cleanup_failed=$AtriumStageCleanupFailed backup_cleanup_failed=$AtriumBackupCleanupFailed runtime_tmp_cleanup_failed=$AtriumRuntimeTmpCleanupFailed backup=$AtriumBackupDir stage=$AtriumStageDir runtime_tmp=$AtriumRuntimeTmpDir error=$AtriumErrorText$\r$\n"
   FileClose $AtriumMarkerHandle
 FunctionEnd
 
@@ -1341,6 +1360,7 @@ Function AtriumFailInstall
   ; restaura o backup e relança apenas se a restauração for confirmada.
   StrCpy $AtriumRollbackFailed 0
   StrCpy $AtriumRollbackFailedPath ""
+  StrCpy $AtriumRollbackReason ""
   StrCpy $AtriumDiagnosticFailed 0
   StrCpy $AtriumModificationObserved $AtriumModificationStarted
   ${If} $AtriumModificationStarted = 1
@@ -1353,9 +1373,19 @@ Function AtriumFailInstall
         Call AtriumLaunch
       ${EndIf}
     ${Else}
-      StrCpy $AtriumErrorText "$AtriumErrorText Não foi possível restaurar todos os arquivos ($AtriumRollbackFailedPath). O backup foi preservado em $AtriumBackupDir; o aplicativo não foi relançado. Feche programas que estejam usando os arquivos e restaure o backup manualmente."
+      ${If} $AtriumRollbackReason == "backup_absent"
+        StrCpy $AtriumErrorText "$AtriumErrorText Não foi possível restaurar ($AtriumRollbackFailedPath): diretório de backup $AtriumBackupDir ausente; não há cópia conferida para restaurar e o ativo não foi substituído. O aplicativo não foi relançado."
+      ${ElseIf} $AtriumRollbackReason == "source_untrusted"
+        StrCpy $AtriumErrorText "$AtriumErrorText Não foi possível restaurar ($AtriumRollbackFailedPath): conteúdo de backup rejeitado (marcador/cópia ausente, divergente ou truncado); não restaure cópia sem conferir marcador e hash; o ativo não foi substituído pelo backup rejeitado. Backup restante em $AtriumBackupDir. O aplicativo não foi relançado."
+      ${ElseIf} $AtriumRollbackReason == "copy_failed"
+        StrCpy $AtriumErrorText "$AtriumErrorText Não foi possível restaurar ($AtriumRollbackFailedPath): fonte validada pelo marcador/hash, mas a cópia ao destino falhou. Backup conferido em $AtriumBackupDir; feche programas que usem o arquivo e refaça a cópia manualmente só a partir dessa cópia conferida. O aplicativo não foi relançado."
+      ${ElseIf} $AtriumRollbackReason == "inventory_mismatch"
+        StrCpy $AtriumErrorText "$AtriumErrorText Não foi possível restaurar ($AtriumRollbackFailedPath): inventário de backup inconsistente. Backup em $AtriumBackupDir; confira marcadores/hashes antes de qualquer restauração manual e não aplique cópia não conferida. O aplicativo não foi relançado."
+      ${Else}
+        StrCpy $AtriumErrorText "$AtriumErrorText Não foi possível restaurar ($AtriumRollbackFailedPath): remoção do destino novo falhou após marcador validado. Backup em $AtriumBackupDir; feche programas que usem o arquivo e conclua a restauração manualmente. O aplicativo não foi relançado."
+      ${EndIf}
       ${If} $AtriumDiagnosticFailed = 1
-        StrCpy $AtriumErrorText "$AtriumErrorText Não foi possível gravar rollback-failed.txt no backup (espaço/permissão); o backup íntegro permanece em $AtriumBackupDir."
+        StrCpy $AtriumErrorText "$AtriumErrorText rollback-failed.txt não pôde ser gravado (ausente/espaço/permissão); diagnóstico no log de falha."
       ${EndIf}
     ${EndIf}
   ${Else}
@@ -1388,7 +1418,7 @@ Function AtriumFailInstall
     StrCpy $AtriumExitCode 4
   ${EndIf}
   Call AtriumWriteFailureLog
-  StrCpy $AtriumErrorText "$AtriumErrorText Detalhes registrados em $TEMP\atrium-rust-install-failure.log quando possível."
+  StrCpy $AtriumErrorText "$AtriumErrorText Detalhes em $TEMP\atrium-rust-install-failure.log quando possível."
   ${IfNot} ${Silent}
     MessageBox MB_ICONSTOP "$AtriumErrorText"
   ${EndIf}

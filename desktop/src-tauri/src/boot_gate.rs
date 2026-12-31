@@ -32,6 +32,14 @@ impl ServerRecordState {
     }
 }
 
+/// Dono da posse exclusiva da parada do servidor local. Só um fluxo pode
+/// retirar o Child e esperar o término por vez; os demais aguardam ou vetam.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopOwner {
+    Update,
+    Exit,
+}
+
 /// Estado de coordenação entre boot do servidor e instalação de atualização.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct BootGate {
@@ -47,6 +55,12 @@ pub(crate) struct BootGate {
     unterminated_child: Option<u32>,
     /// Exame de `server.pid`; novo shell começa Unexamined se o arquivo existe.
     pub record_state: ServerRecordState,
+    /// Posse exclusiva da parada: enquanto `Some`, outra parada não pode
+    /// retirar o Child nem declarar o servidor encerrado.
+    stop_owner: Option<StopOwner>,
+    /// Atualização já decidiu prosseguir para o spawn do setup sob o lock; a
+    /// partir daí uma saída concorrente é vetada em vez de cancelar no meio.
+    update_launch_committed: bool,
 }
 
 impl BootGate {
@@ -92,7 +106,12 @@ impl BootGate {
 
     /// Inicia uma geração de abertura se não houver boot/instalação/saída em curso.
     pub fn try_begin_boot(&mut self) -> Option<u64> {
-        if self.busy || self.boot_running || self.update_locked || self.exit_reserved {
+        if self.busy
+            || self.boot_running
+            || self.update_locked
+            || self.exit_reserved
+            || self.stop_owner.is_some()
+        {
             return None;
         }
         self.busy = true;
@@ -121,37 +140,91 @@ impl BootGate {
         true
     }
 
-    /// Cancela a geração em andamento e bloqueia novas aberturas enquanto a
-    /// instalação silenciosa é preparada/executada.
+    /// Cancela a geração em andamento, bloqueia novas aberturas e toma a posse
+    /// exclusiva da parada enquanto a instalação silenciosa é preparada.
     pub fn begin_update_install(&mut self) -> bool {
-        if self.update_locked || self.exit_reserved {
+        if self.update_locked || self.exit_reserved || self.stop_owner.is_some() {
             return false;
         }
         self.generation = self.generation.wrapping_add(1);
         self.busy = false;
         self.update_locked = true;
+        self.update_launch_committed = false;
+        self.stop_owner = Some(StopOwner::Update);
         true
+    }
+
+    /// Decide, sob o lock, que a atualização pode prosseguir para o spawn do
+    /// instalador; depois disso uma saída concorrente é vetada.
+    pub fn commit_update_launch(&mut self) -> bool {
+        if !self.update_locked || self.stop_owner != Some(StopOwner::Update) || self.exit_reserved {
+            return false;
+        }
+        self.update_launch_committed = true;
+        true
+    }
+
+    pub fn update_launch_committed(&self) -> bool {
+        self.update_launch_committed
     }
 
     /// Libera o bloqueio de atualização (usado quando o spawn do instalador
     /// falha antes de o app sair, permitindo religar o servidor local).
     pub fn end_update_install(&mut self) {
+        if self.stop_owner == Some(StopOwner::Update) {
+            self.stop_owner = None;
+        }
         self.update_locked = false;
+        self.update_launch_committed = false;
     }
 
     /// Reserva a saída antes da parada: cancela a geração, libera busy e
     /// impede novo boot/update até a saída ou liberação explícita em veto.
-    pub fn reserve_exit(&mut self) {
+    /// Devolve false quando a atualização já foi autorizada a iniciar o setup.
+    pub fn reserve_exit(&mut self) -> bool {
+        if self.update_launch_committed {
+            return false;
+        }
         if !self.exit_reserved {
             self.generation = self.generation.wrapping_add(1);
         }
         self.busy = false;
-        self.update_locked = false;
+        if self.stop_owner != Some(StopOwner::Update) {
+            self.update_locked = false;
+        }
         self.exit_reserved = true;
+        true
+    }
+
+    /// Toma a posse exclusiva da parada de saída, se ninguém a detiver.
+    pub fn try_acquire_exit_stop(&mut self) -> bool {
+        if self.update_launch_committed || !self.exit_reserved {
+            return false;
+        }
+        if self.stop_owner.is_none() {
+            self.stop_owner = Some(StopOwner::Exit);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Libera a posse exclusiva da parada detida por `owner`.
+    pub fn release_stop(&mut self, owner: StopOwner) {
+        if self.stop_owner == Some(owner) {
+            self.stop_owner = None;
+        }
+    }
+
+    pub fn stop_owner(&self) -> Option<StopOwner> {
+        self.stop_owner
     }
 
     /// Libera a reserva de saída quando a parada/persistência é vetada.
     pub fn release_exit_reservation(&mut self) {
+        if self.stop_owner == Some(StopOwner::Exit) {
+            self.stop_owner = None;
+        }
         self.exit_reserved = false;
     }
 

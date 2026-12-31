@@ -71,10 +71,14 @@ em `desktop/src-tauri/Cargo.toml`; por isso não entra no CI básico do workspac
   primeiro `Delete` da promoção. A limpeza do staging sai do diretório
   corrente, confere se sumiu e registra falha. Em falha de promoção tenta
   restaurar o backup e só relança o app anterior se a restauração for
-  confirmada. Se a restauração falhar, o backup é preservado em
-  `%TEMP%\atrium-rust-backup-*`, a gravação de `rollback-failed.txt` é
-  conferida (pode falhar em disco cheio sem apagar o backup), o app não é
-  relançado e a recuperação é manual; falha na preparação do backup reabre a
+  confirmada. Se a restauração falhar, o que restou do backup é preservado em
+  `%TEMP%\atrium-rust-backup-*`, o log registra `rollback_reason`
+  (`backup_absent`, `source_untrusted`, `copy_failed`, `inventory_mismatch` ou
+  `remove_failed`) e `rollback_file`, a gravação de `rollback-failed.txt` é
+  conferida (pode falhar em diretório ausente ou disco cheio sem apagar o
+  backup), o app não é relançado e a orientação distingue diretório ausente,
+  conteúdo não confiável e falha de cópia com fonte validada; só há orientação
+  de restauração manual de cópia conferida por marcador/hash. Falha na preparação do backup reabre a
   versão atual quando havia instalação reconhecida, inclusive em atualização
   silenciosa; `.onInstFailed` aciona o fluxo de falha nativo. Em `/S` o
   motivo/caminhos tentam ser registrados em
@@ -401,8 +405,11 @@ reconhecida; o rollback é armado antes do primeiro `Delete` da promoção. Em
 falha de promoção, validação ou marcador ele restaura o backup (ou remove os
 novos em instalação nova) e relança o exe anterior somente se a restauração foi
 confirmada; `.onInstFailed` cobre aborto nativo. Falha na restauração preserva
-`%TEMP%\atrium-rust-backup-*`; `rollback-failed.txt` é conferido e pode faltar
-em disco cheio (sem apagar o backup), e o app não é relançado. A garantia para
+o que restou do backup em `%TEMP%\atrium-rust-backup-*`, registra
+`rollback_reason`/`rollback_file` e distingue diretório ausente, conteúdo não
+confiável e falha de cópia com fonte validada; `rollback-failed.txt` é
+conferido e pode faltar em diretório ausente/disco cheio (sem apagar o backup),
+e o app não é relançado; só se orienta restauração de cópia conferida. A garantia para
 erro de escrita durante a extração é o staging isolado; o cenário real de
 disco cheio no Windows ainda será ensaiado no Sandbox. O desinstalador de uma pasta antiga
 A executado depois de migrar para B compara `InstallLocation` com seu
@@ -489,9 +496,15 @@ por identidade `dev`+`ino`).
   Windows via `QueryFullProcessImageNameW`. `same_executable` compara `dev`+`ino`
   em Unix e normaliza symlinks/`\\?\`/caixa no Windows.
 - **Encerramento**: Windows usa `%SystemRoot%\System32\taskkill.exe /PID <pid> /T /F`
-  com fallback `TerminateProcess` e Job Object `KILL_ON_JOB_CLOSE`; Unix
+  com fallback `TerminateProcess` e Job Object `KILL_ON_JOB_CLOSE` (falha ao
+  associar o filho ao Job encerra o servidor iniciado e falha a abertura em vez
+  de tolerar processo sem a garantia); Unix
   sinaliza o grupo de processos (`-pid`, SIGTERM → SIGKILL). `terminate_child`
   faz `try_wait` com timeout (2 s + fallback `child.kill()` + 2 s).
+- **Posse da parada**: `stop_flow.rs` serializa quem retira o `Child` e espera
+  o término (inclusive com `taskkill` fora do mutex); saída e atualização
+  concorrentes aguardam a posse ou são vetadas sem remover `server.pid`, e a
+  atualização só é autorizada a iniciar o setup sob o lock.
 - **Dados/logs**: `config_root`, `logs/` e `data/` em `0700` no Unix;
   `runtime.env`, `server.log`, `server.pid` e `startup-error.log` em `0600`
   (gravação atômica para `runtime.env`, `server.pid` e `startup-error.log`).
