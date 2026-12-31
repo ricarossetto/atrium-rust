@@ -295,10 +295,9 @@ struct StopFinalize {
 /// (e única) emissão do sucesso para o ciclo atual. Chamado sob o lock que
 /// decide saída/atualização, depois de confirmar o término.
 fn finalize_confirmed_stop_locked(guard: &mut ShellState, paths: &DesktopPaths) -> StopFinalize {
-    let record_ok = match guard.owned_record {
-        Some(record) => remove_owned_record_checked(&paths.server_record_path, Some(record)),
-        None => true,
-    };
+    // Com owned_record=None a ausência precisa ser reconfirmada (NotFound):
+    // registro inesperado ou ilegível surgido depois veta a atualização/saída.
+    let record_ok = remove_owned_record_checked(&paths.server_record_path, guard.owned_record);
     if !record_ok {
         return StopFinalize {
             ok: false,
@@ -384,7 +383,10 @@ pub(crate) fn persist_pending_recovery_core(
             ServerRecordState::Pending | ServerRecordState::Unexamined => {
                 fs::metadata(&paths.server_record_path).is_ok()
             }
-            ServerRecordState::ConfirmedAbsent => true,
+            ServerRecordState::ConfirmedAbsent => matches!(
+                fs::metadata(&paths.server_record_path),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            ),
         }
     }
 }
@@ -959,6 +961,106 @@ mod tests {
         assert!(process_guard::process_alive(fixture.record.pid));
         assert!(lock(&fixture.state).pending_child.is_some());
         fixture.cleanup();
+    }
+
+    #[test]
+    fn confirmado_ausente_sem_arquivo_autoriza_e_registro_tardio_veta() {
+        let temp = TempDirGuard::new("late-record");
+        let paths = temp.paths();
+        let log_lines = Arc::new(Mutex::new(Vec::new()));
+        let log = Fixture::log_fn(&log_lines);
+
+        // Ausência real: atualização e saída autorizam, com um único sucesso.
+        let state = Arc::new(Mutex::new(ShellState::with_paths(&paths)));
+        let mut terminate = |_child: &mut Child| panic!("sem filho para parar");
+        let mut retry = || panic!("sem pendência para persistir");
+        assert_eq!(
+            lock(&state).gate.record_state,
+            ServerRecordState::ConfirmedAbsent
+        );
+        assert!(prepare_for_update_install_core(
+            &state,
+            &paths,
+            &mut terminate,
+            &mut retry,
+            &log,
+        ));
+        lock(&state).gate.end_update_install();
+        assert!(prepare_exit_with_reservation_core(
+            &state,
+            &paths,
+            &mut terminate,
+            &mut retry,
+            &log,
+        ));
+        let success = |lines: &Arc<Mutex<Vec<String>>>| {
+            lines
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|line| line.contains("ATRIUM encerrado; servidor local finalizado."))
+                .count()
+        };
+        assert_eq!(success(&log_lines), 1);
+        assert!(!paths.server_record_path.exists());
+
+        // Registro inválido inesperado após ConfirmedAbsent veta ambos e fica intacto.
+        for invalid in [b"invalido\n".as_slice(), b"999999 51515\n".as_slice()] {
+            let state = Arc::new(Mutex::new(ShellState::with_paths(&paths)));
+            assert_eq!(
+                lock(&state).gate.record_state,
+                ServerRecordState::ConfirmedAbsent
+            );
+            fs::write(&paths.server_record_path, invalid).unwrap();
+            let moved = {
+                let state = Arc::clone(&state);
+                let paths = paths.clone();
+                let log_lines = Arc::clone(&log_lines);
+                let log = Fixture::log_fn(&log_lines);
+                let mut terminate = |_child: &mut Child| panic!("sem filho para parar");
+                let mut retry = || panic!("sem pendência para persistir");
+                prepare_for_update_install_core(&state, &paths, &mut terminate, &mut retry, &log)
+            };
+            assert!(!moved, "atualização deve vetar registro inesperado");
+            assert_eq!(fs::read(&paths.server_record_path).unwrap(), invalid);
+            let exited = {
+                let state = Arc::clone(&state);
+                let paths = paths.clone();
+                let log_lines = Arc::clone(&log_lines);
+                let log = Fixture::log_fn(&log_lines);
+                let mut terminate = |_child: &mut Child| panic!("sem filho para parar");
+                let mut retry = || panic!("sem pendência para persistir");
+                prepare_exit_with_reservation_core(&state, &paths, &mut terminate, &mut retry, &log)
+            };
+            assert!(!exited, "saída deve vetar registro inesperado");
+            assert_eq!(fs::read(&paths.server_record_path).unwrap(), invalid);
+            assert!(!lock(&state).gate.exit_reserved);
+            fs::remove_file(&paths.server_record_path).unwrap();
+        }
+
+        // Leitura impossível (diretório no lugar do arquivo) também veta e preserva.
+        let state = Arc::new(Mutex::new(ShellState::with_paths(&paths)));
+        fs::create_dir(&paths.server_record_path).unwrap();
+        let mut terminate = |_child: &mut Child| panic!("sem filho para parar");
+        let mut retry = || panic!("sem pendência para persistir");
+        assert!(!prepare_for_update_install_core(
+            &state,
+            &paths,
+            &mut terminate,
+            &mut retry,
+            &log,
+        ));
+        lock(&state).gate.end_update_install();
+        assert!(!prepare_exit_with_reservation_core(
+            &state,
+            &paths,
+            &mut terminate,
+            &mut retry,
+            &log,
+        ));
+        assert!(paths.server_record_path.is_dir());
+        fs::remove_dir(&paths.server_record_path).unwrap();
+        assert_eq!(success(&log_lines), 1);
     }
 
     #[test]

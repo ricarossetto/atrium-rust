@@ -145,6 +145,8 @@ Var AtriumExpectedLocation
 Var AtriumDllError
 Var AtriumCurrentDll
 Var AtriumErrorText
+Var AtriumRollbackErrorText
+Var AtriumErrorNotesText
 Var AtriumMarkerHandle
 Var AtriumMarkerLine
 Var AtriumMarkerExpected
@@ -1316,6 +1318,8 @@ FunctionEnd
 
 Function AtriumCommitInstall
   StrCpy $AtriumModificationObserved $AtriumModificationStarted
+  StrCpy $AtriumRollbackErrorText ""
+  StrCpy $AtriumErrorNotesText ""
   Call AtriumCleanupRuntimeTmp
   Call AtriumCleanupStage
   Call AtriumCleanupBackupDir
@@ -1330,7 +1334,7 @@ Function AtriumCommitInstall
       FileWriteUTF16LE $AtriumMarkerHandle "instalacao_confirmada_com_sobras code=4 stage=$AtriumStageDir backup=$AtriumBackupDir runtime_tmp=$AtriumRuntimeTmpDir stage_failed=$AtriumStageCleanupFailed backup_failed=$AtriumBackupCleanupFailed runtime_tmp_failed=$AtriumRuntimeTmpCleanupFailed$\r$\n"
       FileClose $AtriumMarkerHandle
     ${EndIf}
-    StrCpy $AtriumErrorText "Instalação concluída, mas sobras temporárias não puderam ser removidas (stage=$AtriumStageDir backup=$AtriumBackupDir runtime_tmp=$AtriumRuntimeTmpDir). Remova-as manualmente; a instalação ativa foi preservada."
+    StrCpy $AtriumErrorText "Instalação concluída, mas sobras temporárias não puderam ser removidas; remova-as manualmente (caminhos no log de falha). A instalação ativa foi preservada."
     Call AtriumWriteFailureLog
     SetErrorLevel 4
   ${EndIf}
@@ -1355,6 +1359,8 @@ Function AtriumWriteFailureLog
   FileWriteUTF16LE $AtriumMarkerHandle "diagnostic_failed=$AtriumDiagnosticFailed stage_cleanup_failed=$AtriumStageCleanupFailed backup_cleanup_failed=$AtriumBackupCleanupFailed runtime_tmp_cleanup_failed=$AtriumRuntimeTmpCleanupFailed$\r$\n"
   FileWriteUTF16LE $AtriumMarkerHandle "backup=$AtriumBackupDir stage=$AtriumStageDir runtime_tmp=$AtriumRuntimeTmpDir$\r$\n"
   FileWriteUTF16LE $AtriumMarkerHandle "error=$AtriumErrorText$\r$\n"
+  FileWriteUTF16LE $AtriumMarkerHandle "rollback_error=$AtriumRollbackErrorText$\r$\n"
+  FileWriteUTF16LE $AtriumMarkerHandle "error_notes=$AtriumErrorNotesText$\r$\n"
   FileClose $AtriumMarkerHandle
 FunctionEnd
 
@@ -1367,6 +1373,8 @@ Function AtriumFailInstall
   StrCpy $AtriumRollbackFailedPath ""
   StrCpy $AtriumRollbackReason ""
   StrCpy $AtriumDiagnosticFailed 0
+  StrCpy $AtriumRollbackErrorText ""
+  StrCpy $AtriumErrorNotesText ""
   StrCpy $AtriumModificationObserved $AtriumModificationStarted
   ${If} $AtriumModificationStarted = 1
     Call AtriumRollbackInstall
@@ -1379,18 +1387,18 @@ Function AtriumFailInstall
       ${EndIf}
     ${Else}
       ${If} $AtriumRollbackReason == "backup_absent"
-        StrCpy $AtriumErrorText "$AtriumErrorText Não foi possível restaurar ($AtriumRollbackFailedPath): diretório de backup $AtriumBackupDir ausente; não há cópia conferida para restaurar. O rollback não restaurou o arquivo e a pasta pode conter versões misturadas. O aplicativo não foi relançado."
+        StrCpy $AtriumRollbackErrorText "Não foi possível restaurar ($AtriumRollbackFailedPath): diretório de backup $AtriumBackupDir ausente; não há cópia conferida para restaurar. O rollback não restaurou o arquivo e a pasta pode conter versões misturadas. O aplicativo não foi relançado."
       ${ElseIf} $AtriumRollbackReason == "source_untrusted"
-        StrCpy $AtriumErrorText "$AtriumErrorText Não foi possível restaurar ($AtriumRollbackFailedPath): conteúdo de backup rejeitado (marcador/cópia ausente, divergente ou truncado); não restaure cópia sem conferir marcador e hash; a pasta pode conter versões misturadas. Backup restante em $AtriumBackupDir. O aplicativo não foi relançado."
+        StrCpy $AtriumRollbackErrorText "Não foi possível restaurar ($AtriumRollbackFailedPath): conteúdo de backup rejeitado (marcador/cópia ausente, divergente ou truncado); não restaure cópia sem conferir marcador e hash; a pasta pode conter versões misturadas. Backup restante em $AtriumBackupDir. O aplicativo não foi relançado."
       ${ElseIf} $AtriumRollbackReason == "copy_failed"
-        StrCpy $AtriumErrorText "$AtriumErrorText Não foi possível restaurar ($AtriumRollbackFailedPath): fonte validada pelo marcador/hash, mas a cópia ao destino falhou; a pasta pode conter versões misturadas. Backup conferido em $AtriumBackupDir; feche programas que usem o arquivo e refaça a cópia manualmente só a partir dessa cópia conferida. O aplicativo não foi relançado."
+        StrCpy $AtriumRollbackErrorText "Não foi possível restaurar ($AtriumRollbackFailedPath): fonte validada pelo marcador/hash, mas a cópia ao destino falhou; a pasta pode conter versões misturadas. Backup conferido em $AtriumBackupDir; feche programas que usem o arquivo e refaça a cópia manualmente só a partir dessa cópia conferida. O aplicativo não foi relançado."
       ${ElseIf} $AtriumRollbackReason == "inventory_mismatch"
-        StrCpy $AtriumErrorText "$AtriumErrorText Não foi possível restaurar ($AtriumRollbackFailedPath): inventário de backup inconsistente. Backup em $AtriumBackupDir; confira marcadores/hashes antes de qualquer restauração manual e não aplique cópia não conferida. O aplicativo não foi relançado."
+        StrCpy $AtriumRollbackErrorText "Não foi possível restaurar ($AtriumRollbackFailedPath): inventário de backup inconsistente. Backup em $AtriumBackupDir; confira marcadores/hashes antes de qualquer restauração manual e não aplique cópia não conferida. O aplicativo não foi relançado."
       ${Else}
-        StrCpy $AtriumErrorText "$AtriumErrorText Não foi possível restaurar ($AtriumRollbackFailedPath): remoção do destino novo falhou após marcador validado. Backup em $AtriumBackupDir; feche programas que usem o arquivo e conclua a restauração manualmente. O aplicativo não foi relançado."
+        StrCpy $AtriumRollbackErrorText "Não foi possível restaurar ($AtriumRollbackFailedPath): remoção do destino novo falhou após marcador validado. Backup em $AtriumBackupDir; feche programas que usem o arquivo e conclua a restauração manualmente. O aplicativo não foi relançado."
       ${EndIf}
       ${If} $AtriumDiagnosticFailed = 1
-        StrCpy $AtriumErrorText "$AtriumErrorText rollback-failed.txt não pôde ser gravado (ausente/espaço/permissão); diagnóstico no log de falha."
+        StrCpy $AtriumErrorNotesText "rollback-failed.txt não pôde ser gravado (ausente/espaço/permissão); diagnóstico no log de falha."
       ${EndIf}
     ${EndIf}
   ${Else}
@@ -1406,13 +1414,13 @@ Function AtriumFailInstall
     ${EndIf}
   ${EndIf}
   ${If} $AtriumStageCleanupFailed = 1
-    StrCpy $AtriumErrorText "$AtriumErrorText A área temporária $AtriumStageDir não pôde ser removida; remova-a manualmente."
+    StrCpy $AtriumErrorNotesText "$AtriumErrorNotesText A área temporária do staging não pôde ser removida; remova-a manualmente."
   ${EndIf}
   ${If} $AtriumBackupCleanupFailed = 1
-    StrCpy $AtriumErrorText "$AtriumErrorText O backup temporário $AtriumBackupDir não pôde ser removido; remova-o manualmente."
+    StrCpy $AtriumErrorNotesText "$AtriumErrorNotesText O backup temporário não pôde ser removido; remova-o manualmente."
   ${EndIf}
   ${If} $AtriumRuntimeTmpCleanupFailed = 1
-    StrCpy $AtriumErrorText "$AtriumErrorText O temporário de runtime $AtriumRuntimeTmpDir não pôde ser removido; remova-o manualmente."
+    StrCpy $AtriumErrorNotesText "$AtriumErrorNotesText O temporário de runtime não pôde ser removido; remova-o manualmente."
   ${EndIf}
   StrCpy $AtriumExitCode 2
   ${If} $AtriumRollbackFailed = 1
@@ -1423,7 +1431,7 @@ Function AtriumFailInstall
     StrCpy $AtriumExitCode 4
   ${EndIf}
   Call AtriumWriteFailureLog
-  StrCpy $AtriumErrorText "$AtriumErrorText Detalhes em $TEMP\atrium-rust-install-failure.log quando possível."
+  StrCpy $AtriumErrorText "$AtriumErrorText $AtriumRollbackErrorText $AtriumErrorNotesText Detalhes em $TEMP\atrium-rust-install-failure.log quando possível."
   ${IfNot} ${Silent}
     MessageBox MB_ICONSTOP "$AtriumErrorText"
   ${EndIf}

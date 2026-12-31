@@ -240,8 +240,9 @@ assert rollback_body2.count('FileWriteUTF16LE') == 1 and 'StrCpy $AtriumDiagnost
 fail_body2 = fail_body
 assert 'Call AtriumCleanupStage' in fail_body2 and 'Call AtriumCleanupBackupDir' in fail_body2
 assert 'RMDir /r "$AtriumBackupDir"' not in fail_body2
-assert '$AtriumBackupCleanupFailed = 1' in fail_body2 and 'O backup temporário $AtriumBackupDir' in fail_body2
-assert '$AtriumRuntimeTmpCleanupFailed = 1' in fail_body2 and 'O temporário de runtime $AtriumRuntimeTmpDir' in fail_body2
+assert '$AtriumBackupCleanupFailed = 1' in fail_body2 and 'O backup temporário não pôde ser removido; remova-o manualmente.' in fail_body2
+assert '$AtriumRuntimeTmpCleanupFailed = 1' in fail_body2 and 'O temporário de runtime não pôde ser removido; remova-o manualmente.' in fail_body2
+assert '$AtriumStageCleanupFailed = 1' in fail_body2 and 'A área temporária do staging não pôde ser removida' in fail_body2
 assert 'Call AtriumWriteFailureLog' in fail_body2 and 'SetErrorLevel $AtriumExitCode' in fail_body2
 assert 'StrCpy $AtriumModificationStarted 1' not in fail_body2
 assert fail_body2.index('StrCpy $AtriumExitCode 2') < fail_body2.index('StrCpy $AtriumExitCode 3') < fail_body2.index('StrCpy $AtriumExitCode 4')
@@ -382,6 +383,157 @@ assert 'O rollback não restaurou este arquivo; a pasta pode conter versões mis
 _log_writes = _re.findall(r'FileWriteUTF16LE \$AtriumMarkerHandle "([^"]*)"', log_body)
 assert len(_log_writes) >= 5, 'log de falha deve usar escritas separadas'
 assert all(len(_w) <= 400 for _w in _log_writes), 'escrita do log de falha longa demais para NSIS'
+assert _log_writes[0].endswith('rollback_failed=$AtriumRollbackFailed$\\r$\\n'), (
+    'rollback_failed deve permanecer na primeira escrita com CRLF'
+)
+assert 'runtime_tmp_cleanup_failed=$AtriumRuntimeTmpCleanupFailed$\\r$\\n' in _log_writes[2], (
+    'runtime_tmp_cleanup_failed deve permanecer na terceira escrita com CRLF'
+)
+assert 'error_notes=$AtriumErrorNotesText' in log_body
+assert 'rollback_error=$AtriumRollbackErrorText' in log_body
+
+def _expand_nsis_text(text, env):
+    text = text.replace('$\\r', '\r').replace('$\\n', '\n').replace('$\\t', '\t')
+    return _re.sub(
+        r'\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))',
+        lambda m: str(env.get(m.group(1) or m.group(2), '')),
+        text,
+    )
+
+_long_inst = 'C:\\' + 'i' * 177
+_long_temp = 'C:\\' + 't' * 177
+_long_backup = _long_temp + '\\atrium-rust-backup-1234-1234567-0'
+_long_stage = _long_inst + '\\.atrium-rust-stage-1234-1234567-0'
+_long_runtime = _long_inst + '\\bin\\.atrium-rust-rt-1234-1234567-0'
+_long_file = _long_inst + '\\' + 'f' * (242 - len(_long_inst) - 1)
+assert len(_long_inst) == 180 and len(_long_temp) == 180
+assert len(_long_backup) >= 214 and len(_long_file) == 242
+_long_env = {
+    'INSTDIR': _long_inst,
+    'TEMP': _long_temp,
+    'SYSDIR': 'C:\\Windows\\System32',
+    'AtriumBackupDir': _long_backup,
+    'AtriumStageDir': _long_stage,
+    'AtriumRuntimeTmpDir': _long_runtime,
+    'AtriumRollbackFailedPath': _long_file,
+    'AtriumCollisionFile': _long_file,
+    'AtriumBackupFailed': _long_file,
+    'DEST': _long_file,
+    'PATH': _long_file,
+    'AtriumExitCode': '3',
+    'AtriumModificationObserved': '1',
+    'AtriumRollbackFailed': '1',
+    'AtriumRollbackReason': 'copy_failed',
+    'AtriumDiagnosticFailed': '1',
+    'AtriumStageCleanupFailed': '1',
+    'AtriumBackupCleanupFailed': '1',
+    'AtriumRuntimeTmpCleanupFailed': '1',
+    'AtriumPresenceLine': 'P|' + 'a' * 64,
+    'AtriumPresenceExtra': '',
+    'AtriumPresencePrefix': 'P|',
+    'AtriumPresence': 'P',
+    'AtriumExpectedPresence': 'P',
+    'AtriumStoredHash': 'a' * 64,
+    'AtriumHashValue': 'a' * 64,
+    'AtriumHashPath': _long_file,
+    'AtriumCompareA': _long_file,
+    'AtriumCompareB': _long_file,
+    'AtriumRollbackDiagText': '',
+    'AtriumErrorText': '',
+    'AtriumRollbackErrorText': '',
+    'AtriumErrorNotesText': '',
+    'AtriumDllError': 'diretório temporário exclusivo ' + _long_runtime,
+    'AtriumCurrentDll': 'vcruntime140_threads.dll',
+    'AtriumMarkerValue': 'P|' + 'a' * 64,
+    'AtriumLaunchExe': _long_file,
+    'AtriumLaunchArgs': '--x',
+    'AtriumLaunchResult': '1',
+    'AtriumIsElevated': '0',
+    'AtriumLaunchFallbackUsed': '0',
+    'AtriumShortcutPath': _long_file,
+    'MAINBINARYNAME': 'atrium-rust-desktop',
+    'PRODUCTNAME': 'ATRIUM Rust',
+    'BUNDLEID': 'br.adv.atrium.rust',
+    'VERSION': '0.1.0-beta.4',
+}
+# Mensagens de erro: mensagem inicial, motivo do rollback e notas ficam em
+# variáveis distintas; calcula o pior caso expandido dos próprios literais.
+_error_assign = _re.findall(
+    r'StrCpy \$(AtriumErrorText|AtriumRollbackErrorText|AtriumErrorNotesText|AtriumRollbackDiagText) "([^"]*)"',
+    template_text,
+)
+_error_max = {}
+for _var in ('AtriumErrorText', 'AtriumRollbackErrorText', 'AtriumErrorNotesText', 'AtriumRollbackDiagText'):
+    _directs = []
+    _appends = []
+    for _target, _rhs in _error_assign:
+        if _target != _var:
+            continue
+        if _rhs.startswith('$' + _var):
+            _appends.append(_expand_nsis_text(_rhs[len(_var) + 1:], _long_env))
+        else:
+            _directs.append(_expand_nsis_text(_rhs, _long_env))
+    _best = max(_directs, key=len, default='')
+    if _appends:
+        _joined = ''.join(_appends)
+        if len(_joined) > len(_best):
+            _best = _joined
+    _error_max[_var] = _best
+    _long_env[_var] = _best
+for _var in ('AtriumErrorText', 'AtriumRollbackErrorText', 'AtriumErrorNotesText'):
+    assert _error_max[_var], f'mensagem de {_var} não encontrada no template'
+_all_file_writes = _re.findall(r'FileWriteUTF16LE\s+\$[A-Za-z0-9_]+\s+"([^"]*)"', template_text)
+assert len(_all_file_writes) >= 5
+_expanded_write_max = 0
+for _write in _all_file_writes:
+    _expanded = _expand_nsis_text(_write, _long_env)
+    _expanded_write_max = max(_expanded_write_max, len(_expanded))
+    assert len(_expanded) < 1024, (
+        f'escrita NSIS excede NSIS_MAX_STRLEN com caminhos longos ({len(_expanded)}): {_expanded[:80]!r}...'
+    )
+assert len(_expand_nsis_text(_log_writes[-1], _long_env)) < 1024
+# Contrato de leitura do log: campos no fim da linha (CRLF real do NSIS e LF)
+# aceitam delimitador de espaço/fim e rejeitam prefixos como 10; o padrão
+# antigo com espaço rígido não casa com o CRLF real.
+def _log_sample(eol, rollback_failed, runtime_tmp_failed):
+    vals = dict(_long_env)
+    vals['AtriumRollbackFailed'] = str(rollback_failed)
+    vals['AtriumRuntimeTmpCleanupFailed'] = str(runtime_tmp_failed)
+    text = ''.join(_expand_nsis_text(_w, vals) for _w in _log_writes)
+    return text.replace('\r\n', eol)
+for _eol_name, _eol in (('CRLF', '\r\n'), ('LF', '\n')):
+    for _field in ('rollback_failed', 'runtime_tmp_cleanup_failed'):
+        for _val in (0, 1):
+            _rollback = _val if _field == 'rollback_failed' else 0
+            _runtime = _val if _field == 'runtime_tmp_cleanup_failed' else 0
+            _sample = _log_sample(_eol, _rollback, _runtime)
+            _pattern = _field + '=' + str(_val) + r'(?:\s|$)'
+            assert _re.search(_pattern, _sample), (
+                f'{_field}={_val} não casou com delimitador em {_eol_name}'
+            )
+            assert not _re.search(_field + '=' + str(_val) + ' ', _sample), (
+                f'delimitador rígido de espaço deveria falhar em {_eol_name}'
+            )
+            _divergent = _log_sample(_eol, 1 - _val, 1 - _val)
+            assert not _re.search(_pattern, _divergent), (
+                f'{_field}={_val} aceitou valor divergente em {_eol_name}'
+            )
+            _prefixed = _sample.replace(
+                _field + '=' + str(_val),
+                _field + '=' + str(_val) + '0',
+                1,
+            )
+            assert not _re.search(_pattern, _prefixed), (
+                f'{_field}={_val} aceitou prefixo numérico em {_eol_name}'
+            )
+assert not _re.search(
+    r'rollback_failed=1(?:\s|$)',
+    _log_sample('\r\n', 1, 0).replace('rollback_failed=1', 'rollback_failed=10'),
+)
+print(
+    f"NSIS failure log contract OK: 5 escritas originais + detalhes separados, delimitador CRLF/LF, prefixo rejeitado, "
+    f"maior escrita expandida {_expanded_write_max} < 1024"
+)
 assert '$AtriumBackupSeq <> $AtriumRestoreSeq' in template_text.split("Function AtriumRollbackInstall", 1)[1].split("FunctionEnd", 1)[0]
 assert 'AtriumMarkerV1ExpectedAnsi' in template_text
 for loop_name in ("resources_dirs", "resources_ancestors"):
@@ -642,6 +794,9 @@ class Interp:
         self.process_handle = ""
         self.token_handle = ""
         self.alloc_ptr = ""
+        self.alloc_size = None
+        self.alloc_live = False
+        self.info_ready = False
 
     def expand(self, text):
         text = text.replace('$\\r', '\r').replace('$\\n', '\n').replace('$\\t', '\t')
@@ -704,6 +859,12 @@ class Interp:
                 result = result or val
         return bool(result)
 
+    def assert_handles_released(self, name):
+        assert self.token_handle == '', (
+            f"{name}: CloseHandle ausente ou handle de token não fechado"
+        )
+        assert not self.alloc_live, f"{name}: System::Free ausente ou buffer não liberado"
+
     def run_func(self, name):
         fn = self.funcs[name]
         ins = fn['ins']
@@ -726,6 +887,7 @@ class Interp:
                 continue
             line = inst[1]
             if line.startswith('Return'):
+                self.assert_handles_released(name)
                 return
             if line.startswith('Goto '):
                 target = line.split(None, 1)[1].strip()
@@ -733,6 +895,7 @@ class Interp:
                 continue
             self.exec_line(line)
             pc += 1
+        self.assert_handles_released(name)
 
     def exec_line(self, line):
         if line.startswith('Call '):
@@ -780,8 +943,12 @@ class Interp:
                     f"OpenProcessToken sem o handle do processo atual: {call!r}"
                 )
                 assert access & 0x8 == 0x8, f"OpenProcessToken exige TOKEN_QUERY (8): {call!r}"
+                assert self.token_handle == '', (
+                    f"OpenProcessToken sem CloseHandle anterior: {call!r}"
+                )
                 ok = bool(self.scen.get('open_ok', False))
                 self.token_handle = '200' if ok else ''
+                self.info_ready = False
                 self.vars[token_reg] = self.token_handle
                 self.vars[ret_reg] = '1' if ok else '0'
             elif 'GetTokenInformation' in call:
@@ -793,19 +960,24 @@ class Interp:
                 assert self.token_handle != '' and self.vars.get(tok_reg) == self.token_handle, (
                     f"GetTokenInformation sem o handle do token aberto: {call!r}"
                 )
-                assert self.alloc_ptr != '' and self.vars.get(buf_reg) == self.alloc_ptr, (
-                    f"GetTokenInformation sem buffer alocado: {call!r}"
+                assert self.alloc_live and self.alloc_size == 4 and self.alloc_ptr != '' and self.vars.get(buf_reg) == self.alloc_ptr, (
+                    f"GetTokenInformation sem buffer de 4 bytes alocado: {call!r}"
                 )
                 info_ok = bool(self.scen.get('info_ok', False))
+                self.info_ready = info_ok
                 self.vars[retlen_reg] = str(self.scen.get('return_length', 4))
                 self.vars[ret_reg] = '1' if info_ok else '0'
             elif call.startswith('*'):
                 m = re.match(r'^\*([^\s(]+)\(\s*i\s+\.r(\d+)\s*\)$', call)
                 assert m, f"contrato de leitura DWORD inválido: {call!r}"
                 ptr, reg = m.groups()
-                assert self.alloc_ptr != '' and ptr == self.alloc_ptr, (
+                assert self.alloc_live and self.alloc_ptr != '' and ptr == self.alloc_ptr, (
                     f"leitura de token sem o buffer alocado: {call!r}"
                 )
+                assert self.info_ready, (
+                    f"leitura de token antes de GetTokenInformation válido: {call!r}"
+                )
+                self.info_ready = False
                 self.vars[reg] = str(self.scen.get('token_value', 0))
             elif 'CloseHandle' in call:
                 m = re.match(r'.*CloseHandle\(\s*p\s+r(\d+)\s*\).*', call)
@@ -813,14 +985,41 @@ class Interp:
                 assert self.token_handle != '' and self.vars.get(m.group(1)) == self.token_handle, (
                     f"CloseHandle sem o token aberto: {call!r}"
                 )
+                assert not self.alloc_live, (
+                    f"CloseHandle antes de System::Free do buffer: {call!r}"
+                )
+                self.token_handle = ''
+                self.info_ready = False
             else:
                 raise AssertionError(f"System::Call não modelado: {call!r}")
             return
         if line.startswith('System::Alloc '):
-            self.alloc_ptr = '0x1000' if self.scen.get('alloc_ok', True) else '0'
-            self.stack.append(self.alloc_ptr)
+            toks = self.tokens(line)
+            assert len(toks) == 2, f"System::Alloc sem tamanho explícito: {line!r}"
+            size_text = self.expand(toks[1])
+            assert size_text.isdigit() and int(size_text) == 4, (
+                f"System::Alloc deve alocar 4 bytes para TokenElevation: {line!r}"
+            )
+            assert not self.alloc_live, f"System::Alloc sem System::Free anterior: {line!r}"
+            self.alloc_size = int(size_text)
+            self.info_ready = False
+            if self.scen.get('alloc_ok', True):
+                self.alloc_ptr = '0x1000'
+                self.alloc_live = True
+            else:
+                self.alloc_ptr = ''
+            self.stack.append(self.alloc_ptr if self.alloc_live else '0')
             return
         if line.startswith('System::Free '):
+            toks = self.tokens(line)
+            assert len(toks) == 2, f"System::Free sem ponteiro: {line!r}"
+            operand_value = self.expand(toks[1])
+            assert self.alloc_live and self.alloc_ptr != '' and operand_value == self.alloc_ptr, (
+                f"System::Free sem o buffer alocado correspondente: {line!r}"
+            )
+            self.alloc_live = False
+            self.alloc_ptr = ''
+            self.info_ready = False
             return
         if line.startswith('FileOpen '):
             toks = self.tokens(line)
@@ -1004,6 +1203,9 @@ muts = [
     ('OpenProcessToken i 8->i 0', 'AtriumIsElevated', 'OpenProcessToken(p r0, i 8, *p.r1)', 'OpenProcessToken(p r0, i 0, *p.r1)'),
     ('GetTokenInformation p r1->p r0', 'AtriumIsElevated', 'GetTokenInformation(p r1, i 20, p r3, i 4, *i.r4)', 'GetTokenInformation(p r0, i 20, p r3, i 4, *i.r4)'),
     ('alocacao <> 0->>= 0', 'AtriumIsElevated', '    ${If} $3 <> 0', '    ${If} $3 >= 0'),
+    ('System::Alloc 4->1', 'AtriumIsElevated', 'System::Alloc 4', 'System::Alloc 1'),
+    ('System::Free $3->$0', 'AtriumIsElevated', 'System::Free $3', 'System::Free $0'),
+    ('CloseHandle->ClearErrors', 'AtriumIsElevated', "    System::Call 'kernel32::CloseHandle(p r1)'", '    ClearErrors'),
 ]
 for label, name, old, new in muts:
     mf = mutated(name, old, new)
