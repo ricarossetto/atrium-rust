@@ -5,7 +5,8 @@ use std::process::ExitCode;
 
 use atrium_installer::{
     apply_update, check_for_update, clamp_check_interval_minutes, default_binary_health_probe,
-    load_install_state, resolve_default_install_dir, rollback_to_previous,
+    default_update_feed_url, is_official_update_feed_url, load_install_state,
+    resolve_default_install_dir, resolve_latest_release_manifest_url, rollback_to_previous,
     with_embedded_release_keys, InstallerError, TargetPlatform, TrustedPublicKey,
     UpdateCheckResult, UpdaterConfig,
 };
@@ -130,15 +131,36 @@ fn build_updater_config(
 ) -> Result<(TargetPlatform, String, UpdaterConfig), InstallerError> {
     let state = load_install_state(&install_dir)?;
     let (env_feed, env_keys, allow_loopback) = env_update_config()?;
-    let feed_url = explicit_feed_url
-        .or(env_feed)
-        .or_else(|| state.update_feed_url.clone())
-        .ok_or_else(|| {
-            InstallerError::Config(
-                "feed de atualização não configurado (use --feed-url ou ATRIUM_UPDATE_FEED_URL)"
-                    .to_string(),
-            )
-        })?;
+    let explicit = explicit_feed_url.or(env_feed);
+    let feed_url = if let Some(url) = explicit {
+        // Override explícito do usuário (CLI/avançado) é sempre respeitado.
+        url
+    } else if let Some(url) = state
+        .update_feed_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty() && !is_official_update_feed_url(url))
+    {
+        url.to_string()
+    } else if state.channel == "beta" {
+        resolve_latest_release_manifest_url(allow_loopback).map_err(|err| {
+            InstallerError::Config(format!(
+                "não foi possível descobrir o manifesto beta oficial: {err}"
+            ))
+        })?
+    } else {
+        state
+            .update_feed_url
+            .clone()
+            .filter(|url| !url.trim().is_empty())
+            .or_else(|| default_update_feed_url(&state.channel, &state.active_version))
+            .ok_or_else(|| {
+                InstallerError::Config(
+                    "feed de atualização não configurado (use --feed-url ou ATRIUM_UPDATE_FEED_URL)"
+                        .to_string(),
+                )
+            })?
+    };
     let mut keys = env_keys;
     for key in &state.trusted_public_keys {
         if !keys.iter().any(|existing| existing.key_id == key.key_id) {

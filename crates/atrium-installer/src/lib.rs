@@ -26,10 +26,11 @@ pub use archive::{
     BUNDLE_META_FILE, MAX_ARCHIVE_ENTRIES, MAX_EXTRACTED_BYTES,
 };
 pub use desktop_update::{
-    check_for_desktop_update, default_desktop_update_feed_url, desktop_channel_for_version,
-    stage_desktop_installer, DesktopUpdateCheck, DesktopUpdaterConfig, DESKTOP_INSTALLER_FILE_NAME,
+    check_for_desktop_update, desktop_channel_for_version, resolve_desktop_update_feed_url,
+    resolve_desktop_update_feed_url_with_api, stage_desktop_installer, DesktopUpdateCheck,
+    DesktopUpdaterConfig, DESKTOP_INSTALLER_FILE_NAME,
 };
-pub use error::{InstallerError, Result};
+pub use error::{sanitize_url_for_display, sanitize_urls_in_text, InstallerError, Result};
 pub use install::{
     build_install_plan, has_installation, install, load_install_state, orphan_legacy_data_dir,
     refresh_installed_scripts, release_dir_for, resolve_default_install_dir, resolve_install_paths,
@@ -55,9 +56,11 @@ pub use platform::{same_path, OsFamily, PlatformPaths, TargetPlatform};
 pub use updater::{
     apply_update, check_for_update, clamp_check_interval_minutes, default_binary_health_probe,
     default_update_feed_url, download_artifact_bytes, fetch_and_verify_manifest,
-    is_official_update_feed_url, prune_old_releases, rollback_to_previous, update_feed_for_channel,
-    RollbackReport, UpdateApplyReport, UpdateCheckResult, UpdaterConfig,
-    DEFAULT_CHECK_INTERVAL_MINUTES, DEFAULT_STABLE_UPDATE_FEED_URL, MAX_CHECK_INTERVAL_MINUTES,
-    MIN_CHECK_INTERVAL_MINUTES,
+    is_official_update_feed_url, parse_latest_release_manifest_url, prune_old_releases,
+    resolve_latest_release_manifest_url, resolve_latest_release_manifest_url_from_api,
+    rollback_to_previous, update_feed_for_channel, RollbackReport, UpdateApplyReport,
+    UpdateCheckResult, UpdaterConfig, DEFAULT_CHECK_INTERVAL_MINUTES,
+    DEFAULT_STABLE_UPDATE_FEED_URL, MAX_CHECK_INTERVAL_MINUTES, MIN_CHECK_INTERVAL_MINUTES,
+    OFFICIAL_RELEASES_API_URL,
 };
 pub use vault_files::{unrecognized_data_files, VaultOrigin};

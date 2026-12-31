@@ -4,7 +4,7 @@ Esta lista mostra a direção do projeto depois da `0.1.0-beta.4`. A ordem refle
 
 ## Antes da versão estável
 
-1. **Atualização automática completa.** O desktop Windows x64 já atualiza pelo mesmo manifesto Ed25519 do CLI; faltam um endereço fixo de manifesto para o canal beta (o instalador já configura `ATRIUM_INSTALL_DIR` automaticamente) e updater para macOS/Linux/ARM64.
+1. **Atualização automática completa.** Desktop Windows x64, CLI e servidor já descobrem a beta mais recente pela API de releases do GitHub (estável em `releases/latest`) e verificam Ed25519 antes de baixar; faltam updater para macOS/Linux/ARM64 e, para resiliência, um endpoint/mirror próprio de feed beta que não dependa da API pública nem de seus limites de requisição.
 2. **Assinatura do sistema operacional.** Authenticode no Windows e notarização no macOS.
 3. **Cadeia de publicação.** Fixar as GitHub Actions por SHA e exigir aprovação manual para usar a chave de assinatura.
 4. **Teste em navegador no GitHub Actions.** Hoje ele roda localmente.

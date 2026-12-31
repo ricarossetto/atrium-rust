@@ -14,6 +14,7 @@
 //! `http://127.0.0.1:<porta>/` roda fora da origem local do Tauri e, por padrão,
 //! não recebe IPC/capabilities do shell.
 
+mod boot_gate;
 mod desktop_settings;
 mod desktop_updater;
 mod runtime_env;
@@ -40,6 +41,7 @@ use tauri::menu::MenuBuilder;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::Manager;
 
+use boot_gate::BootGate;
 use runtime_env::{DesktopPaths, RuntimeEnv, SecretRedactor, SecretString};
 use startup::{Attempt, Decision, Failure, RetryBudget, ServerRecord, StartupStatus};
 
@@ -68,10 +70,8 @@ struct ShellState {
     /// Token efêmero gerado por tentativa via CSPRNG e exigido no corpo de
     /// `/api/health` (nunca gravado em disco nem exibido em `Debug`).
     boot_token: Option<SecretString>,
-    /// Cada abertura (inclusive "Tentar de novo") ganha uma geração nova; threads
-    /// de aberturas antigas param ao perceber a troca.
-    generation: u64,
-    busy: bool,
+    /// Coordenação testável de geração/busy/boot em andamento/bloqueio de update.
+    gate: BootGate,
     /// Preferência do instalador: fechar a janela apenas esconde para a bandeja.
     minimize_to_tray: bool,
     /// `true` quando "Sair de verdade" foi pedido (não minimizar ao fechar).
@@ -100,8 +100,7 @@ impl Shell {
                 status: StartupStatus::starting(log_path, 0),
                 port: None,
                 boot_token: None,
-                generation: 0,
-                busy: false,
+                gate: BootGate::default(),
                 minimize_to_tray: desktop_settings::minimize_to_tray_on_close(),
                 quitting: false,
             }),
@@ -577,12 +576,9 @@ fn cleanup_recorded_orphan(paths: &DesktopPaths, server: &Path) {
 pub(crate) fn start_boot(app: &tauri::AppHandle) -> StartupStatus {
     let paths = shell_paths(app).clone();
     let mut guard = lock_state(app);
-    if guard.busy {
+    let Some(generation) = guard.gate.try_begin_boot() else {
         return guard.status.clone();
-    }
-    guard.busy = true;
-    guard.generation += 1;
-    let generation = guard.generation;
+    };
     guard.port = None;
     guard.boot_token = None;
     guard.status = StartupStatus::starting(log_path_text(&paths), generation as u32);
@@ -593,22 +589,31 @@ pub(crate) fn start_boot(app: &tauri::AppHandle) -> StartupStatus {
     let app = app.clone();
     thread::spawn(move || {
         if let Some(mut child) = previous {
+            let pid = child.id();
             shell_log(
                 &paths,
-                &format!(
-                    "Encerrando o servidor da tentativa anterior (processo {}).",
-                    child.id()
-                ),
+                &format!("Encerrando o servidor da tentativa anterior (processo {pid})."),
             );
-            process_guard::terminate_child(&mut child);
+            if !process_guard::terminate_child(&mut child) {
+                shell_log(
+                    &paths,
+                    &format!(
+                        "Aviso: o processo {pid} não confirmou término ao iniciar nova abertura."
+                    ),
+                );
+            }
             let _ = fs::remove_file(&paths.server_record_path);
         }
         run_boot(&app, generation);
+        lock_state(&app).gate.finish_boot_worker();
     });
     status
 }
 
 fn run_boot(app: &tauri::AppHandle, generation: u64) {
+    if !lock_state(app).gate.is_current(generation) {
+        return;
+    }
     let paths = shell_paths(app).clone();
     let started = Instant::now();
     shell_log(
@@ -679,6 +684,9 @@ fn run_boot(app: &tauri::AppHandle, generation: u64) {
 
     let mut budget = RetryBudget::default();
     loop {
+        if !lock_state(app).gate.is_current(generation) {
+            return;
+        }
         let Some(port) = find_free_port() else {
             return finish_failed(app, generation, Failure::NoPort);
         };
@@ -717,10 +725,15 @@ fn run_boot(app: &tauri::AppHandle, generation: u64) {
         );
         {
             let mut guard = lock_state(app);
-            if guard.generation != generation {
+            if !guard.gate.is_current(generation) {
                 drop(guard);
                 let mut child = child;
-                process_guard::terminate_child(&mut child);
+                if !process_guard::terminate_child(&mut child) {
+                    shell_log(
+                        &paths,
+                        "Aviso: servidor de geração cancelada não confirmou término.",
+                    );
+                }
                 return;
             }
             guard.child = Some(child);
@@ -802,7 +815,7 @@ fn wait_for_attempt(
     loop {
         {
             let mut guard = lock_state(app);
-            if guard.generation != generation {
+            if !guard.gate.is_current(generation) {
                 return None;
             }
             let exited = guard
@@ -837,12 +850,11 @@ fn finish_ready(app: &tauri::AppHandle, generation: u64, port: u16) {
     let paths = shell_paths(app).clone();
     {
         let mut guard = lock_state(app);
-        if guard.generation != generation {
+        if !guard.gate.finish_attempt(generation) {
             return;
         }
         guard.status = StartupStatus::ready(log_path_text(&paths), generation as u32);
         guard.port = Some(port);
-        guard.busy = false;
     }
     if let Some(window) = app.get_webview_window("main") {
         if let Ok(url) = tauri::Url::parse(&format!("http://127.0.0.1:{port}/")) {
@@ -869,11 +881,10 @@ fn finish_failed(app: &tauri::AppHandle, generation: u64, failure: Failure) {
     let reason = failure.reason();
     {
         let mut guard = lock_state(app);
-        if guard.generation != generation {
+        if !guard.gate.finish_attempt(generation) {
             return;
         }
         guard.status = StartupStatus::failed(&failure, log_path_text(&paths), generation as u32);
-        guard.busy = false;
     }
     shell_log(&paths, &format!("Falha na abertura: {reason}"));
     write_startup_error(&paths, &failure);
@@ -888,7 +899,7 @@ fn watch_late_ready(app: &tauri::AppHandle, generation: u64, port: u16, boot_tok
         thread::sleep(Duration::from_millis(500));
         {
             let mut guard = lock_state(app);
-            if guard.generation != generation || guard.busy {
+            if !guard.gate.is_current(generation) || guard.gate.busy {
                 return;
             }
             let exited = guard
@@ -940,7 +951,7 @@ fn retry_startup(app: tauri::AppHandle) -> StartupStatus {
     let paths = shell_paths(&app).clone();
     {
         let guard = lock_state(&app);
-        if guard.busy || guard.status.phase != "failed" {
+        if guard.gate.busy || guard.gate.update_locked || guard.status.phase != "failed" {
             return guard.status.clone();
         }
     }
@@ -982,20 +993,143 @@ fn server_health(app: tauri::AppHandle) -> ServerHealth {
     }
 }
 
-pub(crate) fn shutdown_server(app: &tauri::AppHandle) {
+fn stop_server_internal(app: &tauri::AppHandle, lock_update: bool, wait_boot_worker: bool) -> bool {
     let paths = shell_paths(app).clone();
     let child = {
         let mut guard = lock_state(app);
-        guard.generation += 1;
+        if lock_update {
+            if !guard.gate.begin_update_install() {
+                return false;
+            }
+        } else {
+            guard.gate.shutdown();
+        }
         guard.port = None;
         guard.boot_token = None;
         guard.child.take()
     };
+    let mut all_stopped = true;
     if let Some(mut child) = child {
-        process_guard::terminate_child(&mut child);
+        let pid = child.id();
+        if !process_guard::terminate_child(&mut child) {
+            all_stopped = false;
+            shell_log(
+                &paths,
+                &format!("Aviso: o servidor local (processo {pid}) não confirmou término."),
+            );
+        }
+    }
+    if wait_boot_worker {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let running = lock_state(app).gate.boot_running;
+            if !running {
+                break;
+            }
+            if Instant::now() >= deadline {
+                all_stopped = false;
+                shell_log(
+                    &paths,
+                    "Aviso: worker de abertura não terminou em 10 s após cancelamento para atualização.",
+                );
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        // Um worker cancelado não deve mais deixar filho; garante a limpeza caso
+        // tenha atribuído o filho pouco antes da troca de geração.
+        let late_child = { lock_state(app).child.take() };
+        if let Some(mut child) = late_child {
+            let pid = child.id();
+            if !process_guard::terminate_child(&mut child) {
+                all_stopped = false;
+                shell_log(
+                    &paths,
+                    &format!("Aviso: servidor tardio (processo {pid}) não confirmou término."),
+                );
+            }
+        }
     }
     let _ = fs::remove_file(&paths.server_record_path);
     shell_log(&paths, "ATRIUM encerrado; servidor local finalizado.");
+    all_stopped
+}
+
+pub(crate) fn shutdown_server(app: &tauri::AppHandle) {
+    let _ = stop_server_internal(app, false, false);
+}
+
+/// Serializa a instalação de atualização com o boot: bloqueia nova abertura,
+/// cancela a geração atual, encerra o servidor e aguarda o worker de abertura
+/// terminar. Devolve `false` se algo não confirmou término.
+pub(crate) fn prepare_for_update_install(app: &tauri::AppHandle) -> bool {
+    stop_server_internal(app, true, true)
+}
+
+/// Libera o bloqueio de atualização depois de falha anterior ao início do
+/// instalador e religa o servidor local (aguardando eventual worker antigo).
+pub(crate) fn abort_update_install(app: &tauri::AppHandle) {
+    let paths = shell_paths(app).clone();
+    {
+        let mut guard = lock_state(app);
+        guard.gate.end_update_install();
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let (running, locked, quitting) = {
+            let guard = lock_state(app);
+            (
+                guard.gate.boot_running,
+                guard.gate.update_locked,
+                guard.quitting,
+            )
+        };
+        if locked || quitting {
+            return;
+        }
+        if !running {
+            let _ = start_boot(app);
+            return;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    shell_log(
+        &paths,
+        "Aviso: worker de abertura ainda ativo após falha da atualização; religando o servidor quando terminar.",
+    );
+    let app = app.clone();
+    thread::spawn(move || {
+        let paths = DesktopPaths::resolve();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let (running, locked, quitting) = {
+                let guard = lock_state(&app);
+                (
+                    guard.gate.boot_running,
+                    guard.gate.update_locked,
+                    guard.quitting,
+                )
+            };
+            if locked || quitting {
+                return;
+            }
+            if !running {
+                let _ = start_boot(&app);
+                return;
+            }
+            if Instant::now() >= deadline {
+                shell_log(
+                    &paths,
+                    "Aviso: não foi possível religar o servidor local após cancelamento da atualização.",
+                );
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
 }
 
 fn show_main_window(app: &tauri::AppHandle) {

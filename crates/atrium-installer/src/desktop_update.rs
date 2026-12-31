@@ -18,8 +18,9 @@ use crate::error::{InstallerError, Result};
 use crate::fs_safe::{ensure_dir_no_symlink, write_file_atomic};
 use crate::manifest::{DesktopArtifact, TrustedPublicKey};
 use crate::updater::{
-    default_update_feed_url, download_artifact_bytes, fetch_and_verify_manifest,
-    manifest_version_for_current,
+    download_artifact_bytes, fetch_and_verify_manifest, manifest_version_for_current,
+    resolve_latest_release_manifest_url, resolve_latest_release_manifest_url_from_api,
+    DEFAULT_STABLE_UPDATE_FEED_URL, OFFICIAL_RELEASES_API_URL,
 };
 
 /// Nome fixo do instalador baixado no diretório privado de atualizações do desktop.
@@ -73,12 +74,45 @@ pub fn desktop_channel_for_version(version: &str) -> Result<&'static str> {
     })
 }
 
-/// Feed oficial padrão para a versão atual (mesma regra do CLI: estável em
-/// `releases/latest/download/manifest.signed.json`; beta preso à tag atual).
-pub fn default_desktop_update_feed_url(version: &str) -> Result<String> {
+/// Feed oficial móvel para a versão atual: estável em
+/// `releases/latest/download/manifest.signed.json`; beta (pré-release) resolve
+/// a release publicada mais recente pela API de releases do GitHub, para que
+/// uma beta nova em outra tag seja encontrada sem editar configuração. A
+/// assinatura Ed25519 do manifesto continua obrigatória.
+pub fn resolve_desktop_update_feed_url(
+    version: &str,
+    allow_insecure_loopback_for_tests: bool,
+) -> Result<String> {
+    resolve_desktop_update_feed_url_with_api(
+        version,
+        OFFICIAL_RELEASES_API_URL,
+        allow_insecure_loopback_for_tests,
+    )
+}
+
+/// Variante testável com URL da API de releases (loopback somente em testes).
+pub fn resolve_desktop_update_feed_url_with_api(
+    version: &str,
+    api_url: &str,
+    allow_insecure_loopback_for_tests: bool,
+) -> Result<String> {
     let channel = desktop_channel_for_version(version)?;
-    default_update_feed_url(channel, version)
-        .ok_or_else(|| InstallerError::Config(format!("canal '{channel}' sem feed oficial padrão")))
+    match channel {
+        "stable" => Ok(DEFAULT_STABLE_UPDATE_FEED_URL.to_string()),
+        "beta" => {
+            if api_url == OFFICIAL_RELEASES_API_URL {
+                resolve_latest_release_manifest_url(allow_insecure_loopback_for_tests)
+            } else {
+                resolve_latest_release_manifest_url_from_api(
+                    api_url,
+                    allow_insecure_loopback_for_tests,
+                )
+            }
+        }
+        other => Err(InstallerError::Config(format!(
+            "canal '{other}' sem feed oficial padrão"
+        ))),
+    }
 }
 
 /// Consulta o feed assinado, verifica Ed25519/canal/versão (anti-downgrade) e

@@ -570,15 +570,51 @@ fn wait_child_timeout(child: &mut Child, timeout: std::time::Duration) -> bool {
     }
 }
 
+fn terminate_child_with<F, W, K, A>(
+    child: &mut Child,
+    mut terminate: F,
+    mut wait: W,
+    mut kill: K,
+    mut alive: A,
+) -> bool
+where
+    F: FnMut(&mut Child),
+    W: FnMut(&mut Child, std::time::Duration) -> bool,
+    K: FnMut(&mut Child),
+    A: FnMut(u32) -> bool,
+{
+    let pid = child.id();
+    terminate(child);
+    if wait(child, std::time::Duration::from_secs(2)) {
+        return true;
+    }
+    kill(child);
+    if wait(child, std::time::Duration::from_secs(2)) {
+        return true;
+    }
+    // Último esforço e confirmação explícita: não retorna sucesso só porque o
+    // timeout anterior expirou.
+    terminate(child);
+    kill(child);
+    if wait(child, std::time::Duration::from_secs(1)) {
+        return true;
+    }
+    !alive(pid)
+}
+
 /// Mantido para o encerramento normal: mesma rotina para filho próprio e órfão,
 /// sem `wait()` bloqueante indefinidamente se o `taskkill`/sinal falhar.
-pub fn terminate_child(child: &mut Child) {
-    let pid = child.id();
-    terminate_tree(pid);
-    if !wait_child_timeout(child, std::time::Duration::from_secs(2)) {
-        let _ = child.kill();
-        let _ = wait_child_timeout(child, std::time::Duration::from_secs(2));
-    }
+/// Devolve `true` somente após confirmar o término (reap ou processo ausente).
+pub fn terminate_child(child: &mut Child) -> bool {
+    terminate_child_with(
+        child,
+        |c| terminate_tree(c.id()),
+        |c, timeout| wait_child_timeout(c, timeout),
+        |c| {
+            let _ = c.kill();
+        },
+        process_alive,
+    )
 }
 
 #[cfg(test)]
@@ -682,9 +718,35 @@ mod tests {
     fn terminate_child_stops_and_reaps_process() {
         let mut child = long_running_child();
         let pid = child.id();
-        terminate_child(&mut child);
+        assert!(terminate_child(&mut child));
         assert!(wait_until_gone(pid, Duration::from_secs(5)));
         assert!(!process_alive(pid));
+    }
+
+    #[test]
+    fn terminate_child_confirma_termino_apos_ultimo_timeout() {
+        let mut child = long_running_child();
+        let still_alive = terminate_child_with(
+            &mut child,
+            |_c: &mut Child| {},
+            |_c: &mut Child, _timeout| false,
+            |_c: &mut Child| {},
+            |_pid: u32| true,
+        );
+        assert!(
+            !still_alive,
+            "timeout final não pode ser tratado como término confirmado"
+        );
+        let confirmed_gone = terminate_child_with(
+            &mut child,
+            |_c: &mut Child| {},
+            |_c: &mut Child, _timeout| false,
+            |_c: &mut Child| {},
+            |_pid: u32| false,
+        );
+        assert!(confirmed_gone);
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[cfg(unix)]

@@ -98,6 +98,16 @@ for marker in (
     "AtriumInstallRuntimeDlls",
     "AtriumCheckInstallDir",
     "AtriumDetectOwnRun",
+    "AtriumMarkerIsOwn",
+    "ATRIUM_RUST_INSTALL_V1",
+    "AtriumBackupExisting",
+    "AtriumRollbackInstall",
+    "AtriumCompareFiles",
+    "nsExec::ExecToStack",
+    "AtriumIsActiveInstall",
+    "!insertmacro AtriumCheckCollisionPath \"$INSTDIR\\{{this.[1]}}\"",
+    "!insertmacro AtriumBackupPath \"$INSTDIR\\{{this.[1]}}\"",
+    "!insertmacro AtriumRestorePath \"$INSTDIR\\{{this.[1]}}\"",
     "vcruntime140.dll",
     "msvcp140_atomic_wait.dll",
 ):
@@ -105,6 +115,8 @@ for marker in (
 for forbidden in (
     "CopyFiles /SILENT \"$INSTDIR\\*.dll\" \"$INSTDIR\\bin\"",
     "Delete \"$INSTDIR\\bin\\*.dll\"",
+    "AtriumDeleteTempRuntimeDll",
+    ".atrium-tmp",
 ):
     assert forbidden not in template_text, f"template NSIS ainda usa operação ampla em DLLs: {forbidden}"
 

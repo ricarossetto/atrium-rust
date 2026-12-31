@@ -11,9 +11,9 @@ use std::sync::Mutex;
 use std::thread;
 
 use atrium_installer::{
-    check_for_desktop_update, default_desktop_update_feed_url, desktop_channel_for_version,
-    stage_desktop_installer, with_embedded_release_keys, DesktopArtifact, DesktopUpdateCheck,
-    DesktopUpdaterConfig, DESKTOP_INSTALLER_FILE_NAME,
+    check_for_desktop_update, desktop_channel_for_version, resolve_desktop_update_feed_url,
+    sanitize_urls_in_text, stage_desktop_installer, with_embedded_release_keys, DesktopArtifact,
+    DesktopUpdateCheck, DesktopUpdaterConfig, DESKTOP_INSTALLER_FILE_NAME,
 };
 use tauri::Manager;
 
@@ -86,7 +86,11 @@ fn short_text(text: &str, max_chars: usize) -> String {
 }
 
 fn show_dialog(message: &str, kind: MessageKind) -> bool {
-    crate::process_guard::show_message(DIALOG_TITLE, message, kind)
+    crate::process_guard::show_message(DIALOG_TITLE, &sanitize_urls_in_text(message), kind)
+}
+
+fn sanitized_error(error: impl ToString) -> String {
+    sanitize_urls_in_text(&error.to_string())
 }
 
 fn build_config(current_version: &str) -> Result<DesktopUpdaterConfig, String> {
@@ -97,7 +101,8 @@ fn build_config(current_version: &str) -> Result<DesktopUpdaterConfig, String> {
         .filter(|value| !value.is_empty());
     let feed_url = match override_url {
         Some(url) => url,
-        None => default_desktop_update_feed_url(current_version).map_err(|err| err.to_string())?,
+        None => resolve_desktop_update_feed_url(current_version, false)
+            .map_err(|err| sanitized_error(err))?,
     };
     Ok(DesktopUpdaterConfig {
         feed_url,
@@ -217,6 +222,7 @@ pub(crate) fn start_check(app: &tauri::AppHandle, manual: bool) {
             }
             Err(error) => {
                 release_busy(&app);
+                let error = sanitized_error(error);
                 crate::shell_log(
                     &paths,
                     &format!("Atualização: falha na verificação: {error}"),
@@ -308,6 +314,7 @@ fn install_verified_update(app: &tauri::AppHandle, pending: &PendingUpdate, path
         Err(error) => {
             release_busy(app);
             crate::refresh_tray_menu(app, Some(pending.new_version.as_str()));
+            let error = sanitized_error(error);
             crate::shell_log(
                 paths,
                 &format!(
@@ -319,7 +326,7 @@ fn install_verified_update(app: &tauri::AppHandle, pending: &PendingUpdate, path
                 &format!(
                     "Não foi possível baixar ou verificar a atualização v{}.\n\n{}\n\nNada foi instalado; o ATRIUM continua na versão {}.\nLog: {}",
                     pending.new_version,
-                    short_text(&error.to_string(), 500),
+                    short_text(&error, 500),
                     pending.current_version,
                     paths.server_log_path().display()
                 ),
@@ -336,8 +343,27 @@ fn install_verified_update(app: &tauri::AppHandle, pending: &PendingUpdate, path
             pending.new_version, pending.artifact.sha256
         ),
     );
-    // Para o servidor antes de o NSIS sobrescrever bin\atrium-server.exe.
-    crate::shutdown_server(app);
+    // Serializa instalação e boot: bloqueia novo boot, cancela a geração em
+    // andamento, encerra o servidor e espera o worker de abertura terminar antes
+    // de o NSIS substituir bin\atrium-server.exe.
+    if !crate::prepare_for_update_install(app) {
+        release_busy(app);
+        crate::refresh_tray_menu(app, Some(pending.new_version.as_str()));
+        crate::shell_log(
+            paths,
+            "Atualização: não foi possível encerrar o servidor/abertura com segurança; atualização cancelada.",
+        );
+        crate::abort_update_install(app);
+        show_dialog(
+            &format!(
+                "Não foi possível encerrar o servidor local com segurança; a atualização foi cancelada e o ATRIUM continua na versão {}.\nLog: {}",
+                pending.current_version,
+                paths.server_log_path().display()
+            ),
+            MessageKind::Error,
+        );
+        return;
+    }
     match launch_installer(&installer_path) {
         Ok(()) => {
             crate::shell_log(
@@ -349,19 +375,22 @@ fn install_verified_update(app: &tauri::AppHandle, pending: &PendingUpdate, path
             );
             // Igual ao updater oficial do Tauri: sai imediatamente para liberar o
             // executável antes de o instalador copiar os arquivos; o servidor já
-            // foi encerrado e o cofre em %APPDATA%\atrium-rust não é tocado.
+            // foi encerrado, o bloqueio de boot está ativo e o cofre em
+            // %APPDATA%\atrium-rust não é tocado. Falhas do próprio NSIS são
+            // recuperadas pelo instalador (rollback dos arquivos e relançamento).
             std::process::exit(0);
         }
         Err(error) => {
             release_busy(app);
             crate::refresh_tray_menu(app, Some(pending.new_version.as_str()));
+            let error = sanitized_error(error);
             crate::shell_log(
                 paths,
                 &format!(
                     "Atualização: falha ao iniciar o instalador: {error}; religando o servidor local."
                 ),
             );
-            crate::start_boot(app);
+            crate::abort_update_install(app);
             show_dialog(
                 &format!(
                     "Não foi possível iniciar o instalador verificado.\n\n{}\n\nO ATRIUM continua aberto na versão {}.\nLog: {}",

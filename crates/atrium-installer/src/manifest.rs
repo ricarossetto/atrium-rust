@@ -11,7 +11,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::error::{InstallerError, Result};
+use crate::error::{sanitize_url_for_display, InstallerError, Result};
 use crate::fs_safe::validate_safe_rel_path;
 use crate::platform::TargetPlatform;
 
@@ -457,33 +457,34 @@ pub fn validate_release_url(url: &str, allow_insecure_loopback_for_tests: bool) 
             "URL contém caracteres de controle, espaços ou barra invertida".to_string(),
         ));
     }
+    let display_url = sanitize_url_for_display(trimmed);
     if let Some(rest) = trimmed.strip_prefix("https://") {
-        let host = parse_and_validate_authority(rest, trimmed)?;
+        let host = parse_and_validate_authority(rest, &display_url)?;
         if let Ok(ip) = host.parse::<IpAddr>() {
             if is_forbidden_ip(ip) && !(allow_insecure_loopback_for_tests && ip.is_loopback()) {
                 return Err(InstallerError::InvalidManifest(format!(
-                    "URL aponta para endereço IP privado ou reservado (bloqueado): {trimmed}"
+                    "URL aponta para endereço IP privado ou reservado (bloqueado): {display_url}"
                 )));
             }
         } else if is_forbidden_hostname(host)
             && !(allow_insecure_loopback_for_tests && is_loopback_host(host))
         {
             return Err(InstallerError::InvalidManifest(format!(
-                "URL aponta para host local reservado (bloqueado): {trimmed}"
+                "URL aponta para host local reservado (bloqueado): {display_url}"
             )));
         }
         return Ok(());
     }
     if allow_insecure_loopback_for_tests {
         if let Some(rest) = trimmed.strip_prefix("http://") {
-            let host = parse_and_validate_authority(rest, trimmed)?;
+            let host = parse_and_validate_authority(rest, &display_url)?;
             if is_loopback_host(host) {
                 return Ok(());
             }
         }
     }
     Err(InstallerError::InvalidManifest(format!(
-        "URL não utiliza HTTPS seguro: {trimmed}"
+        "URL não utiliza HTTPS seguro: {display_url}"
     )))
 }
 

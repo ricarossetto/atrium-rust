@@ -786,6 +786,26 @@ if [[ -f "$RELEASE_WF" ]]; then
     "template NSIS detecta colisão em pasta de outro produto"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumDetectOwnRun" \
     "template NSIS reconhece comando próprio anterior no autostart"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumMarkerIsOwn" \
+    "template NSIS valida posse/conteúdo do marcador de instalação"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumBackupExisting" \
+    "template NSIS faz backup dos destinos antes de alterar arquivos"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumRollbackInstall" \
+    "template NSIS restaura backup em falha de instalação"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumCompareFiles" \
+    "template NSIS compara conteúdo dos runtimes/backup"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" '!insertmacro AtriumCheckCollisionPath "$INSTDIR\{{this.[1]}}"' \
+    "template NSIS gera checagem de colisão para todos os destinos renderizados"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" '!insertmacro AtriumBackupPath "$INSTDIR\{{this.[1]}}"' \
+    "template NSIS inclui todos os destinos renderizados no backup"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" '!insertmacro AtriumRestorePath "$INSTDIR\{{this.[1]}}"' \
+    "template NSIS inclui todos os destinos renderizados no rollback"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumIsActiveInstall" \
+    "template NSIS protege registro/preferências/cofre na desinstalação de instalação inativa"
+  assert_output_lacks "desktop/src-tauri/nsis/installer.nsi" "AtriumDeleteTempRuntimeDll" \
+    "template NSIS não usa temporário fixo .atrium-tmp"
+  assert_output_lacks "desktop/src-tauri/nsis/installer.nsi" "bin\.atrium-tmp" \
+    "template NSIS não referencia bin\.atrium-tmp fixo"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "vcruntime140.dll" \
     "template NSIS lista vcruntime140.dll do bundle"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "msvcp140_atomic_wait.dll" \

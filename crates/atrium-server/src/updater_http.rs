@@ -12,7 +12,8 @@ use std::time::Duration;
 pub use atrium_installer::EMBEDDED_RELEASE_PUBLIC_KEYS;
 use atrium_installer::{
     apply_update, check_for_update, clamp_check_interval_minutes, default_binary_health_probe,
-    has_installation, load_install_state, refresh_installed_scripts, rollback_to_previous,
+    default_update_feed_url, has_installation, is_official_update_feed_url, load_install_state,
+    refresh_installed_scripts, resolve_latest_release_manifest_url, rollback_to_previous,
     save_install_state_atomic, update_feed_for_channel, validate_release_url, InstallState,
     InstallerError, TargetPlatform, TrustedPublicKey, UpdateCheckResult, UpdaterConfig,
     DEFAULT_CHECK_INTERVAL_MINUTES, MAX_CHECK_INTERVAL_MINUTES, MIN_CHECK_INTERVAL_MINUTES,
@@ -169,6 +170,13 @@ impl UpdateManager {
     fn build_updater_config(
         &self,
     ) -> Result<(TargetPlatform, InstallState, UpdaterConfig), ApiError> {
+        self.build_updater_config_with_mobile(true)
+    }
+
+    fn build_updater_config_with_mobile(
+        &self,
+        resolve_mobile_beta: bool,
+    ) -> Result<(TargetPlatform, InstallState, UpdaterConfig), ApiError> {
         let Some(install_dir) = self.install_dir.clone() else {
             return Err(ApiError::new(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -183,12 +191,43 @@ impl UpdateManager {
             )
             .with_code("UPDATES_NOT_MANAGED")
         })?;
-        let Some(feed_url) = self.effective_feed_url(Some(&state)) else {
-            return Err(ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Endereço de atualizações não configurado.",
-            )
-            .with_code("UPDATE_FEED_NOT_CONFIGURED"));
+        let configured_feed = self
+            .feed_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_string);
+        let state_feed = state
+            .update_feed_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(str::to_string);
+        let state_feed_custom = state_feed
+            .as_deref()
+            .is_some_and(|url| !is_official_update_feed_url(url));
+        let feed_url = if let Some(url) = configured_feed {
+            url
+        } else if state_feed_custom {
+            state_feed.unwrap_or_default()
+        } else if state.channel == "beta" && resolve_mobile_beta {
+            resolve_latest_release_manifest_url(self.allow_loopback_http).map_err(|_| {
+                ApiError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Não foi possível descobrir a release oficial mais recente.",
+                )
+                .with_code("UPDATE_FEED_RESOLVE_FAILED")
+            })?
+        } else {
+            state_feed
+                .or_else(|| default_update_feed_url(&state.channel, &state.active_version))
+                .ok_or_else(|| {
+                    ApiError::new(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "Endereço de atualizações não configurado.",
+                    )
+                    .with_code("UPDATE_FEED_NOT_CONFIGURED")
+                })?
         };
         if validate_release_url(&feed_url, self.allow_loopback_http).is_err() {
             return Err(ApiError::new(
@@ -305,7 +344,7 @@ impl UpdateManager {
     /// Inicia o loop automático de verificação/aplicação em background somente
     /// quando há instalação gerenciada, feed válido e chaves públicas configuradas.
     pub fn spawn_auto_update_loop(self: &Arc<Self>) -> Option<tokio::task::JoinHandle<()>> {
-        let Ok((_, initial_state, _)) = self.build_updater_config() else {
+        let Ok((_, initial_state, _)) = self.build_updater_config_with_mobile(false) else {
             return None;
         };
         let manager = Arc::clone(self);
@@ -321,7 +360,8 @@ impl UpdateManager {
                 let Ok(Ok((platform, state, cfg))) =
                     tokio::task::spawn_blocking(move || cfg_manager.build_updater_config()).await
                 else {
-                    break;
+                    // Falha transitória (ex.: API de releases/limite) não encerra o loop.
+                    continue;
                 };
                 next_minutes = clamp_check_interval_minutes(state.check_interval_minutes);
                 if notified || !state.auto_update_enabled {

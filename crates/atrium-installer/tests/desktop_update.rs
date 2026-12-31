@@ -12,8 +12,10 @@ use std::thread;
 use std::time::Duration;
 
 use atrium_installer::{
-    check_for_desktop_update, default_desktop_update_feed_url, desktop_channel_for_version,
-    generate_release_keypair, sha256_hex, sign_manifest, stage_desktop_installer,
+    check_for_desktop_update, desktop_channel_for_version, fetch_and_verify_manifest,
+    generate_release_keypair, parse_latest_release_manifest_url, resolve_desktop_update_feed_url,
+    resolve_desktop_update_feed_url_with_api, resolve_latest_release_manifest_url_from_api,
+    sha256_hex, sign_manifest, stage_desktop_installer, validate_release_url,
     verify_signed_manifest, verify_signed_manifest_with_options, with_embedded_release_keys,
     ArtifactEntry, DesktopArtifact, DesktopUpdateCheck, DesktopUpdaterConfig, InstallerError,
     ReleaseManifest, SignedReleaseManifest, TrustedPublicKey, VerifyOptions,
@@ -421,15 +423,75 @@ fn canal_padrao_e_chave_embutida_sao_reaproveitados_do_cli() {
     assert_eq!(desktop_channel_for_version("0.1.0-beta.4").unwrap(), "beta");
     assert!(desktop_channel_for_version("nao-semver").is_err());
     assert_eq!(
-        default_desktop_update_feed_url("0.2.0").unwrap(),
+        resolve_desktop_update_feed_url("0.2.0", false).unwrap(),
         "https://github.com/ricarossetto/atrium-rust/releases/latest/download/manifest.signed.json"
-    );
-    assert_eq!(
-        default_desktop_update_feed_url("0.1.0-beta.4").unwrap(),
-        "https://github.com/ricarossetto/atrium-rust/releases/download/v0.1.0-beta.4/manifest.signed.json"
     );
     let keys = with_embedded_release_keys(Vec::new());
     assert_eq!(keys.len(), EMBEDDED_RELEASE_PUBLIC_KEYS.len());
     assert_eq!(keys[0].key_id, EMBEDDED_RELEASE_PUBLIC_KEYS[0].0);
     assert_eq!(keys[0].public_key_base64, EMBEDDED_RELEASE_PUBLIC_KEYS[0].1);
+}
+
+#[test]
+fn resolvedor_movel_beta_escolhe_maior_semver_ignora_rascunhos_e_tags_invalidas() {
+    let body = br#"[
+        {"tag_name":"v0.1.0-beta.4","draft":false},
+        {"tag_name":"v0.1.0-beta.10","draft":false},
+        {"tag_name":"v0.1.0-beta.5","draft":false},
+        {"tag_name":"v0.1.0-beta.99","draft":true},
+        {"tag_name":"nao-semver","draft":false},
+        {"tag_name":"0.2.0","draft":false}
+    ]"#;
+    assert_eq!(
+        parse_latest_release_manifest_url(body).unwrap(),
+        "https://github.com/ricarossetto/atrium-rust/releases/download/v0.1.0-beta.10/manifest.signed.json"
+    );
+    assert!(parse_latest_release_manifest_url(b"[]").is_err());
+    assert!(parse_latest_release_manifest_url(b"{").is_err());
+
+    let server = ReleaseServer::start();
+    let api_url = server.publish(
+        "/releases",
+        br#"[{"tag_name":"v0.1.0-beta.4","draft":false},{"tag_name":"v0.1.0-beta.5","draft":false}]"#
+            .to_vec(),
+    );
+    assert_eq!(
+        resolve_desktop_update_feed_url_with_api("0.1.0-beta.4", &api_url, true).unwrap(),
+        "https://github.com/ricarossetto/atrium-rust/releases/download/v0.1.0-beta.5/manifest.signed.json"
+    );
+    let err = resolve_latest_release_manifest_url_from_api(
+        &server.publish("/empty", b"[]".to_vec()),
+        true,
+    )
+    .expect_err("lista vazia deve falhar");
+    assert!(err.to_string().contains("SemVer válida"), "{err}");
+    assert!(resolve_latest_release_manifest_url_from_api(
+        &server.publish("/quebrado", b"{".to_vec()),
+        true
+    )
+    .is_err());
+    assert!(
+        resolve_latest_release_manifest_url_from_api("http://example.com/releases", true).is_err()
+    );
+}
+
+#[test]
+fn erro_de_rede_nao_expoe_query_fragmento_ou_userinfo() {
+    let server = ReleaseServer::start();
+    let feed_url = format!(
+        "{}/manifest.signed.json?token=SEGREDO#frag",
+        server.base_url
+    );
+    let err = fetch_and_verify_manifest(&feed_url, &[], true).expect_err("404 deve falhar");
+    let text = err.to_string();
+    assert!(text.contains("/manifest.signed.json"), "{text}");
+    assert!(!text.contains("SEGREDO"), "{text}");
+    assert!(!text.contains("frag"), "{text}");
+
+    let userinfo = "https://user:senha@example.com/feed.json?token=SEGREDO#frag";
+    let err = validate_release_url(userinfo, false).expect_err("userinfo/URL inválida");
+    let text = err.to_string();
+    assert!(!text.contains("senha"), "{text}");
+    assert!(!text.contains("SEGREDO"), "{text}");
+    assert!(!text.contains("frag"), "{text}");
 }

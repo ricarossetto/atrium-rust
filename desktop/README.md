@@ -51,14 +51,19 @@ em `desktop/src-tauri/Cargo.toml`; por isso não entra no CI básico do workspac
   navegador/terminal): baixa por HTTPS com anti-SSRF/timeout, confere tamanho e
   SHA-256 determinístico contra o manifesto assinado, grava em
   `%APPDATA%\atrium-rust\updates\atrium-desktop-windows-x64-setup.exe`,
-  encerra o servidor local, executa o NSIS silencioso
-  (`/S /UPDATE /R /ARGS`) e sai para o instalador reiniciar o app. O cofre em
-  `%APPDATA%\atrium-rust\data` e as preferências são preservados; falhas
-  mantêm a versão atual (e religam o servidor se necessário). Nenhuma chave ou
-  segredo novo foi criado; o `tauri-plugin-updater` do Senda continua fora.
-  Limite beta herdado do CLI: o feed padrão beta é preso à tag instalada; use
-  um manifesto HTTPS atualizado ou `ATRIUM_DESKTOP_UPDATE_FEED_URL` (mesma
-  chave embutida) para acompanhar a próxima beta.
+  encerra o servidor local (serializando instalação e boot: bloqueia nova
+  abertura, cancela a geração e aguarda o worker), executa o NSIS silencioso
+  (`/S /UPDATE /R /ARGS`) e sai para o instalador reiniciar o app. O feed é
+  móvel: estável em `releases/latest`; beta resolve a release publicada mais
+  recente pela API de releases do GitHub e depois exige o manifesto Ed25519
+  oficial. O cofre em `%APPDATA%\atrium-rust\data` e as preferências são
+  preservados. Falhas antes do spawn do NSIS (ou do encerramento do
+  servidor/boot) mantêm o app/servidor na versão atual e religam o servidor;
+  se o NSIS já iniciou e falhar na cópia/validação, ele restaura os arquivos
+  anteriores do backup e relança o app anterior (interrupção abrupta do
+  instalador/power loss não é transacional). URLs em erros/logs são
+  sanitizadas (sem query/fragmento/userinfo). Nenhuma chave ou segredo novo
+  foi criado; o `tauri-plugin-updater` do Senda continua fora.
 - **Instalador de janela Windows x64:** o job `desktop-windows-x64` de
   `.github/workflows/release-installers.yml` compila `atrium-server`, sincroniza
   a UI WASM, gera o instalador NSIS one-click (`currentUser`) e o publica como
@@ -324,14 +329,25 @@ VC++ do bundle (`concrt140`, `msvcp140*`, `vccorlib140`, `vcruntime140*`),
 nunca `*.dll` da raiz, e aborta com código não-zero se a cópia falhar; a
 remoção no desinstalador também usa essa lista explícita (sem
 `bin\*.dll`), preservando sentinelas/`bin\terceiro.dll` de pasta personalizada.
-A pasta escolhida é checada antes de gravar: arquivos alheios que não colidem
-são preservados, mas conflitos com nomes instalados pelo ATRIUM/runtimes em
-pasta não reconhecida (marcador `.atrium-rust-install` ou registro
-`InstallLocation`) abortam sem sobrescrever nem apagar nada. A caixa **Remover
-dados do programa** apaga também `%APPDATA%\atrium-rust` (sem tocar
-`%LOCALAPPDATA%\atrium-rust` do CLI), e sem ela o cofre é preservado. No
-autostart o shell inicia oculto e mostra a janela como fallback se a bandeja
-não puder ser criada. Não há `tauri-plugin-updater`
+A pasta escolhida é checada antes de gravar contra **todos** os destinos
+renderizados do bundle (recursos como `ui-dist\styles.css`,
+`ui-dist\bootstrap.js`, `bin\README.md`, executáveis, runtimes, marcador) —
+não só alguns nomes. O marcador `.atrium-rust-install` precisa conter
+`ATRIUM_RUST_INSTALL_V1|br.adv.atrium.rust|<pasta>` (vazio/adulterado é
+colisão); em pasta não reconhecida, qualquer destino existente aborta sem
+sobrescrever nem apagar nada, enquanto arquivos alheios fora dos destinos
+(inclusive `bin\.atrium-tmp*`) são preservados. O temporário de runtime é
+exclusivo por execução (`bin\.atrium-rust-rt-<pid>-<tick>-<n>`). Antes de
+alterar arquivos o instalador grava backup dos destinos existentes e, em
+falha de cópia/validação/marcador, restaura o backup (ou remove os novos em
+instalação nova) e relança o exe anterior. O desinstalador de uma pasta antiga
+A executado depois de migrar para B compara `InstallLocation` com seu
+`$INSTDIR` e remove apenas arquivos próprios de A, sem desregistrar B nem
+tocar preferências/Run/associações/cofre (mesmo com remover dados em A); só a
+instalação ativa remove integrações compartilhadas, e a caixa **Remover dados
+do programa** apaga também `%APPDATA%\atrium-rust` (sem tocar
+`%LOCALAPPDATA%\atrium-rust` do CLI). No autostart o shell inicia oculto e
+mostra a janela como fallback se a bandeja não puder ser criada. Não há `tauri-plugin-updater`
 nem Authenticode configurados (sem segredos inventados): o updater próprio usa
 o manifesto Ed25519 e a chave embutida do `atrium-installer` CLI, com campo
 aditivo opcional `desktop_windows_x64`; o `SHA256SUMS.txt` cobre o instalador e
@@ -350,7 +366,7 @@ confira que as preferências foram preservadas; desinstale (sem **Remover
 dados do programa**) e confira atalhos/executável/`Run`/preferências removidos
 e `%APPDATA%\atrium-rust` preservado, sem alterar `%LOCALAPPDATA%\ATRIUM` do
 legado/Pro. Detalhes em
-[`docs/INSTALL.md`](../docs/INSTALL.md#teste-rápido-no-windows-autostart-bandeja-e-desinstalação).
+[`docs/INSTALL.md`](../docs/INSTALL.md#teste-rápido-no-windows-autostart-bandeja-atualização-e-desinstalação).
 
 Localização do binário do servidor pelo shell, em ordem: variável
 `ATRIUM_SERVER_BIN` (**somente builds debug**), `resource_dir/bin/atrium-server(.exe)`
@@ -457,6 +473,7 @@ bash scripts/test-ci-scripts.sh
 # Unix sem GTK. No Windows, `runtime_env.rs` usa `crate::process_guard::fill_os_random`
 # e precisa ser testado via `cargo test --manifest-path desktop/src-tauri/Cargo.toml`.
 rustc --edition 2021 --test desktop/src-tauri/src/desktop_settings.rs -o /tmp/test_desktop_settings && /tmp/test_desktop_settings
+rustc --edition 2021 --test desktop/src-tauri/src/boot_gate.rs -o /tmp/test_boot_gate && /tmp/test_boot_gate
 rustc --edition 2021 --test desktop/src-tauri/src/runtime_env.rs -o /tmp/test_runtime_env && /tmp/test_runtime_env
 rustc --edition 2021 --test desktop/src-tauri/src/process_guard.rs -o /tmp/test_process_guard && /tmp/test_process_guard
 
@@ -492,11 +509,14 @@ cargo test --manifest-path desktop/src-tauri/Cargo.toml
   `ATRIUM_DESKTOP_UPDATE_FEED_URL`). O job `desktop-windows-x64` precisa
   recompilar o shell com a nova dependência `atrium-installer`.
 - [ ] Revalidar no Sandbox novo (com atualizar `$ExpectedSha`/`$ExpectedSize`):
-  verificações `6B.1`–`6B.9` para colisão em pasta alheia, sentinelas
-  raiz/`bin\terceiro.dll` em instalação/reinstalação/desinstalação, troca A → B
-  do `Run` com `Autostart` 0/1, preservação de comando externo e ícone do
+  verificações `6B.1`–`6B.15` para colisão completa (inclusive
+  `ui-dist\styles.css`, `ui-dist\bootstrap.js`, `bin\README.md` e marcador
+  vazio), sentinelas raiz/`bin\terceiro.dll`/`.atrium-tmp*` em
+  instalação/reinstalação/desinstalação, rollback em falha de cópia/lock,
+  remoção da pasta antiga A com B ativa preservando registro/preferências/Run/
+  cofre, troca A → B do `Run` com `Autostart` 0/1, comando externo e ícone do
   `setup.exe`/exe/atalhos/`DisplayIcon`; e o teste real do updater com manifesto
-  `desktop_windows_x64` de versão maior.
+  `desktop_windows_x64` de versão maior/feed beta móvel.
 - [ ] Adaptar/expor autostart em macOS/Linux (o tray e o fechar-para-bandeja já
   estão no shell; falta instalador/UI para gravar LaunchAgent/XDG autostart).
 - [ ] Estender o job desktop e o updater para Windows ARM64, macOS

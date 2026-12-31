@@ -143,8 +143,34 @@ Var AtriumInstallRecognized
 Var AtriumRegLocation
 Var AtriumExpectedLocation
 Var AtriumDllError
+Var AtriumCurrentDll
 Var AtriumErrorText
 Var AtriumMarkerHandle
+Var AtriumMarkerLine
+Var AtriumMarkerExpected
+Var AtriumMarkerPrefix
+Var AtriumMarkerRest
+Var AtriumMarkerOwn
+Var AtriumRuntimeTmpDir
+Var AtriumBackupDir
+Var AtriumUniqueTry
+Var AtriumBackupSeq
+Var AtriumRestoreSeq
+Var AtriumBackupFailed
+Var AtriumBackupActive
+Var AtriumModificationStarted
+Var AtriumRelaunchOld
+Var AtriumRollbackFailed
+Var AtriumBackupLeaf
+Var AtriumRestoreParent
+Var AtriumRestoreLeaf
+Var AtriumCompareA
+Var AtriumCompareB
+Var AtriumCompareOk
+Var AtriumCompareCode
+Var AtriumCompareOutput
+Var AtriumIsActiveInstall
+Var AtriumActiveLocation
 
 ; Macros and variables only, with no instructions and no dependency on installer
 ; state, so that they stay safe to include from anywhere in a template
@@ -349,10 +375,6 @@ FunctionEnd
   Delete "$INSTDIR\bin\${DLL}"
 !macroend
 
-!macro AtriumDeleteTempRuntimeDll DLL
-  Delete "$INSTDIR\bin\.atrium-tmp\${DLL}"
-!macroend
-
 !macro AtriumCheckCollisionPath PATH
   ${If} $AtriumCollisionFile == ""
   ${AndIf} ${FileExists} "${PATH}"
@@ -365,36 +387,168 @@ FunctionEnd
   !insertmacro AtriumCheckCollisionPath "$INSTDIR\bin\${DLL}"
 !macroend
 
-!macro AtriumCopyRuntimeDll DLL
-  ${If} ${FileExists} "$INSTDIR\${DLL}"
-    Delete "$INSTDIR\bin\.atrium-tmp\${DLL}"
+!macro AtriumBackupPath PATH
+  IntOp $AtriumBackupSeq $AtriumBackupSeq + 1
+  ${If} $AtriumBackupFailed == ""
+  ${AndIf} ${FileExists} "${PATH}"
+    ${GetFileName} "${PATH}" $AtriumBackupLeaf
+    CreateDirectory "$AtriumBackupDir\b-$AtriumBackupSeq"
     ClearErrors
-    CopyFiles /SILENT "$INSTDIR\${DLL}" "$INSTDIR\bin\.atrium-tmp"
+    CopyFiles /SILENT "${PATH}" "$AtriumBackupDir\b-$AtriumBackupSeq"
     ${If} ${Errors}
-      StrCpy $AtriumDllError "${DLL}"
-      Return
-    ${EndIf}
-    ${IfNot} ${FileExists} "$INSTDIR\bin\.atrium-tmp\${DLL}"
-      StrCpy $AtriumDllError "${DLL}"
-      Return
-    ${EndIf}
-    ClearErrors
-    Delete "$INSTDIR\bin\${DLL}"
-    Rename "$INSTDIR\bin\.atrium-tmp\${DLL}" "$INSTDIR\bin\${DLL}"
-    ${If} ${Errors}
-      StrCpy $AtriumDllError "${DLL}"
-      Return
-    ${EndIf}
-    ${If} ${FileExists} "$INSTDIR\bin\.atrium-tmp\${DLL}"
-      StrCpy $AtriumDllError "${DLL}"
-      Return
-    ${EndIf}
-    ${IfNot} ${FileExists} "$INSTDIR\bin\${DLL}"
-      StrCpy $AtriumDllError "${DLL}"
-      Return
+      StrCpy $AtriumBackupFailed "${PATH}"
+    ${Else}
+      ${IfNot} ${FileExists} "$AtriumBackupDir\b-$AtriumBackupSeq\$AtriumBackupLeaf"
+        StrCpy $AtriumBackupFailed "${PATH}"
+      ${Else}
+        StrCpy $AtriumCompareA "${PATH}"
+        StrCpy $AtriumCompareB "$AtriumBackupDir\b-$AtriumBackupSeq\$AtriumBackupLeaf"
+        Call AtriumCompareFiles
+        ${If} $AtriumCompareOk <> 1
+          StrCpy $AtriumBackupFailed "${PATH}"
+        ${Else}
+          ClearErrors
+          FileOpen $AtriumMarkerHandle "$AtriumBackupDir\m-$AtriumBackupSeq" w
+          ${If} ${Errors}
+            StrCpy $AtriumBackupFailed "${PATH}"
+          ${Else}
+            FileWrite $AtriumMarkerHandle "1"
+            FileClose $AtriumMarkerHandle
+          ${EndIf}
+        ${EndIf}
+      ${EndIf}
     ${EndIf}
   ${EndIf}
 !macroend
+
+!macro AtriumRestorePath PATH
+  IntOp $AtriumRestoreSeq $AtriumRestoreSeq + 1
+  ${If} ${FileExists} "$AtriumBackupDir\m-$AtriumRestoreSeq"
+    ${GetFileName} "${PATH}" $AtriumRestoreLeaf
+    ${GetParent} "${PATH}" $AtriumRestoreParent
+    ClearErrors
+    CopyFiles /SILENT "$AtriumBackupDir\b-$AtriumRestoreSeq\$AtriumRestoreLeaf" "$AtriumRestoreParent"
+    ${If} ${Errors}
+      StrCpy $AtriumRollbackFailed 1
+    ${EndIf}
+    ${IfNot} ${FileExists} "${PATH}"
+      StrCpy $AtriumRollbackFailed 1
+    ${Else}
+      StrCpy $AtriumCompareA "${PATH}"
+      StrCpy $AtriumCompareB "$AtriumBackupDir\b-$AtriumRestoreSeq\$AtriumRestoreLeaf"
+      Call AtriumCompareFiles
+      ${If} $AtriumCompareOk <> 1
+        StrCpy $AtriumRollbackFailed 1
+      ${EndIf}
+    ${EndIf}
+  ${Else}
+    Delete "${PATH}"
+  ${EndIf}
+!macroend
+
+!macro AtriumInstallOneRuntimeDll DLL
+  StrCpy $AtriumCurrentDll "${DLL}"
+  ${IfNot} ${FileExists} "$INSTDIR\${DLL}"
+    StrCpy $AtriumDllError "${DLL} (ausente na raiz)"
+    Return
+  ${EndIf}
+  Delete "$AtriumRuntimeTmpDir\old-${DLL}"
+  ClearErrors
+  CopyFiles /SILENT "$INSTDIR\${DLL}" "$AtriumRuntimeTmpDir"
+  ${If} ${Errors}
+    StrCpy $AtriumDllError "${DLL}"
+    Return
+  ${EndIf}
+  ${IfNot} ${FileExists} "$AtriumRuntimeTmpDir\${DLL}"
+    StrCpy $AtriumDllError "${DLL}"
+    Return
+  ${EndIf}
+  StrCpy $AtriumCompareA "$INSTDIR\${DLL}"
+  StrCpy $AtriumCompareB "$AtriumRuntimeTmpDir\${DLL}"
+  Call AtriumCompareFiles
+  ${If} $AtriumCompareOk <> 1
+    StrCpy $AtriumDllError "${DLL} (conteúdo divergente na cópia)"
+    Return
+  ${EndIf}
+  ${If} ${FileExists} "$INSTDIR\bin\${DLL}"
+    ClearErrors
+    Rename "$INSTDIR\bin\${DLL}" "$AtriumRuntimeTmpDir\old-${DLL}"
+    ${If} ${Errors}
+      StrCpy $AtriumDllError "${DLL} (arquivo em uso; o anterior foi mantido)"
+      Return
+    ${EndIf}
+  ${EndIf}
+  ClearErrors
+  Rename "$AtriumRuntimeTmpDir\${DLL}" "$INSTDIR\bin\${DLL}"
+  ${If} ${Errors}
+    ${If} ${FileExists} "$AtriumRuntimeTmpDir\old-${DLL}"
+      Rename "$AtriumRuntimeTmpDir\old-${DLL}" "$INSTDIR\bin\${DLL}"
+    ${EndIf}
+    StrCpy $AtriumDllError "${DLL} (falha ao promover)"
+    Return
+  ${EndIf}
+  StrCpy $AtriumCompareA "$INSTDIR\${DLL}"
+  StrCpy $AtriumCompareB "$INSTDIR\bin\${DLL}"
+  Call AtriumCompareFiles
+  ${If} $AtriumCompareOk <> 1
+    Delete "$INSTDIR\bin\${DLL}"
+    ${If} ${FileExists} "$AtriumRuntimeTmpDir\old-${DLL}"
+      Rename "$AtriumRuntimeTmpDir\old-${DLL}" "$INSTDIR\bin\${DLL}"
+    ${EndIf}
+    StrCpy $AtriumDllError "${DLL} (conteúdo divergente após promover)"
+    Return
+  ${EndIf}
+  Delete "$AtriumRuntimeTmpDir\old-${DLL}"
+!macroend
+
+Function AtriumCompareFiles
+  ; Compara conteúdo byte a byte (fc /b) sem janela; usado para validar backup,
+  ; cópia dos runtimes e restauração.
+  StrCpy $AtriumCompareOk 0
+  nsExec::ExecToStack '"$SYSDIR\fc.exe" /b "$AtriumCompareA" "$AtriumCompareB"'
+  Pop $AtriumCompareCode
+  Pop $AtriumCompareOutput
+  ${If} $AtriumCompareCode == "0"
+    StrCpy $AtriumCompareOk 1
+  ${EndIf}
+FunctionEnd
+
+Function AtriumMarkerIsOwn
+  ; Valida posse do marcador pela identidade do produto e caminho da instalação;
+  ; marcador vazio/adulterado não é aceito. Compatibilidade: marcador antigo
+  ; "ATRIUM Rust" só vale quando o registro aponta para esta mesma pasta.
+  StrCpy $AtriumMarkerOwn 0
+  ${IfNot} ${FileExists} "$INSTDIR\.atrium-rust-install"
+    Return
+  ${EndIf}
+  ClearErrors
+  FileOpen $AtriumMarkerHandle "$INSTDIR\.atrium-rust-install" r
+  ${If} ${Errors}
+    Return
+  ${EndIf}
+  StrCpy $AtriumMarkerLine ""
+  FileRead $AtriumMarkerHandle $AtriumMarkerLine
+  FileClose $AtriumMarkerHandle
+  StrCpy $AtriumMarkerExpected "ATRIUM_RUST_INSTALL_V1|${BUNDLEID}|$INSTDIR"
+  ${If} $AtriumMarkerLine == $AtriumMarkerExpected
+    StrCpy $AtriumMarkerOwn 1
+    Return
+  ${EndIf}
+  StrCpy $AtriumMarkerPrefix $AtriumMarkerLine 11
+  ${If} $AtriumMarkerPrefix == "${PRODUCTNAME}"
+    ; Aceita só o marcador legado exato ("ATRIUM Rust", com ou sem CRLF),
+    ; nunca um prefixo adulterado.
+    StrCpy $AtriumMarkerRest $AtriumMarkerLine -1 11
+    ${If} $AtriumMarkerRest == ""
+    ${OrIf} $AtriumMarkerRest == "$\r"
+      ReadRegStr $AtriumRegLocation SHCTX "${UNINSTKEY}" "InstallLocation"
+      StrCpy $AtriumExpectedLocation "$\"$INSTDIR$\""
+      ${If} $AtriumRegLocation == $AtriumExpectedLocation
+        StrCpy $AtriumMarkerOwn 1
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
 
 Function AtriumCapturePreviousInstall
   ; Captura a pasta da instalação anterior antes de qualquer reinstall/upgrade
@@ -411,20 +565,25 @@ Function AtriumCapturePreviousInstall
 FunctionEnd
 
 Function AtriumCheckInstallDir
-  ; Detecta colisão com pasta de outro produto sem impedir sentinelas/arquivos
-  ; alheios que não colidem com os nomes instalados pelo ATRIUM.
+  ; Detecta colisão com qualquer destino renderizado do bundle (recursos,
+  ; binários, executáveis, runtimes e marcador) em pasta não reconhecida como
+  ; instalação ATRIUM. Arquivos alheios fora desses destinos são preservados.
   StrCpy $AtriumCollisionFile ""
   StrCpy $AtriumInstallRecognized 0
-  ${If} ${FileExists} "$INSTDIR\.atrium-rust-install"
+  Call AtriumMarkerIsOwn
+  ${If} $AtriumMarkerOwn = 1
     StrCpy $AtriumInstallRecognized 1
-  ${Else}
-    ReadRegStr $AtriumRegLocation SHCTX "${UNINSTKEY}" "InstallLocation"
-    StrCpy $AtriumExpectedLocation "$\"$INSTDIR$\""
-    ${If} $AtriumRegLocation == $AtriumExpectedLocation
-      StrCpy $AtriumInstallRecognized 1
-    ${EndIf}
+    Return
   ${EndIf}
-  ${If} $AtriumInstallRecognized = 1
+  ${If} ${FileExists} "$INSTDIR\.atrium-rust-install"
+    ; Marcador existe mas é vazio/estranho: não é nosso; não sobrescrever.
+    StrCpy $AtriumCollisionFile "$INSTDIR\.atrium-rust-install"
+    Return
+  ${EndIf}
+  ReadRegStr $AtriumRegLocation SHCTX "${UNINSTKEY}" "InstallLocation"
+  StrCpy $AtriumExpectedLocation "$\"$INSTDIR$\""
+  ${If} $AtriumRegLocation == $AtriumExpectedLocation
+    StrCpy $AtriumInstallRecognized 1
     Return
   ${EndIf}
 
@@ -442,42 +601,193 @@ Function AtriumCheckInstallDir
   !insertmacro AtriumCheckRuntimeCollision "vcruntime140.dll"
   !insertmacro AtriumCheckRuntimeCollision "vcruntime140_1.dll"
   !insertmacro AtriumCheckRuntimeCollision "vcruntime140_threads.dll"
+  {{#each resources}}
+  !insertmacro AtriumCheckCollisionPath "$INSTDIR\{{this.[1]}}"
+  {{/each}}
+  {{#each binaries}}
+  !insertmacro AtriumCheckCollisionPath "$INSTDIR\{{this}}"
+  {{/each}}
+FunctionEnd
+
+Function AtriumInitTransaction
+  Push $0
+  Push $1
+  System::Call 'kernel32::GetCurrentProcessId() i .r0'
+  System::Call 'kernel32::GetTickCount() i .r1'
+  StrCpy $AtriumBackupFailed ""
+  StrCpy $AtriumModificationStarted 0
+  StrCpy $AtriumRelaunchOld 0
+  StrCpy $AtriumBackupActive 0
+  StrCpy $AtriumUniqueTry 0
+  atrium_unique_loop:
+    StrCpy $AtriumRuntimeTmpDir "$INSTDIR\bin\.atrium-rust-rt-$0-$1-$AtriumUniqueTry"
+    StrCpy $AtriumBackupDir "$TEMP\atrium-rust-backup-$0-$1-$AtriumUniqueTry"
+    ${If} ${FileExists} "$AtriumRuntimeTmpDir"
+    ${OrIf} ${FileExists} "$AtriumBackupDir"
+      IntOp $AtriumUniqueTry $AtriumUniqueTry + 1
+      Goto atrium_unique_loop
+    ${EndIf}
+  Pop $1
+  Pop $0
+  StrCpy $AtriumBackupSeq 0
+  StrCpy $AtriumRestoreSeq 0
+  ClearErrors
+  CreateDirectory "$AtriumBackupDir"
+  ${IfNot} ${FileExists} "$AtriumBackupDir"
+    StrCpy $AtriumBackupFailed "$AtriumBackupDir"
+    StrCpy $AtriumBackupDir ""
+    Return
+  ${EndIf}
+  StrCpy $AtriumBackupActive 1
+FunctionEnd
+
+Function AtriumBackupExisting
+  Call AtriumInitTransaction
+  ${If} $AtriumBackupFailed != ""
+    Return
+  ${EndIf}
+  !insertmacro AtriumBackupPath "$INSTDIR\${MAINBINARYNAME}.exe"
+  !insertmacro AtriumBackupPath "$INSTDIR\uninstall.exe"
+  !insertmacro AtriumBackupPath "$INSTDIR\.atrium-rust-install"
+  !insertmacro AtriumBackupPath "$INSTDIR\concrt140.dll"
+  !insertmacro AtriumBackupPath "$INSTDIR\msvcp140.dll"
+  !insertmacro AtriumBackupPath "$INSTDIR\msvcp140_1.dll"
+  !insertmacro AtriumBackupPath "$INSTDIR\msvcp140_2.dll"
+  !insertmacro AtriumBackupPath "$INSTDIR\msvcp140_atomic_wait.dll"
+  !insertmacro AtriumBackupPath "$INSTDIR\msvcp140_codecvt_ids.dll"
+  !insertmacro AtriumBackupPath "$INSTDIR\vccorlib140.dll"
+  !insertmacro AtriumBackupPath "$INSTDIR\vcruntime140.dll"
+  !insertmacro AtriumBackupPath "$INSTDIR\vcruntime140_1.dll"
+  !insertmacro AtriumBackupPath "$INSTDIR\vcruntime140_threads.dll"
+  !insertmacro AtriumBackupPath "$INSTDIR\bin\concrt140.dll"
+  !insertmacro AtriumBackupPath "$INSTDIR\bin\msvcp140.dll"
+  !insertmacro AtriumBackupPath "$INSTDIR\bin\msvcp140_1.dll"
+  !insertmacro AtriumBackupPath "$INSTDIR\bin\msvcp140_2.dll"
+  !insertmacro AtriumBackupPath "$INSTDIR\bin\msvcp140_atomic_wait.dll"
+  !insertmacro AtriumBackupPath "$INSTDIR\bin\msvcp140_codecvt_ids.dll"
+  !insertmacro AtriumBackupPath "$INSTDIR\bin\vccorlib140.dll"
+  !insertmacro AtriumBackupPath "$INSTDIR\bin\vcruntime140.dll"
+  !insertmacro AtriumBackupPath "$INSTDIR\bin\vcruntime140_1.dll"
+  !insertmacro AtriumBackupPath "$INSTDIR\bin\vcruntime140_threads.dll"
+  {{#each resources}}
+  !insertmacro AtriumBackupPath "$INSTDIR\{{this.[1]}}"
+  {{/each}}
+  {{#each binaries}}
+  !insertmacro AtriumBackupPath "$INSTDIR\{{this}}"
+  {{/each}}
+FunctionEnd
+
+Function AtriumCleanupRuntimeTmp
+  ${If} $AtriumRuntimeTmpDir != ""
+    RMDir /r "$AtriumRuntimeTmpDir"
+    StrCpy $AtriumRuntimeTmpDir ""
+  ${EndIf}
 FunctionEnd
 
 Function AtriumInstallRuntimeDlls
   StrCpy $AtriumDllError ""
   CreateDirectory "$INSTDIR\bin"
-  CreateDirectory "$INSTDIR\bin\.atrium-tmp"
-  !insertmacro AtriumCopyRuntimeDll "concrt140.dll"
-  !insertmacro AtriumCopyRuntimeDll "msvcp140.dll"
-  !insertmacro AtriumCopyRuntimeDll "msvcp140_1.dll"
-  !insertmacro AtriumCopyRuntimeDll "msvcp140_2.dll"
-  !insertmacro AtriumCopyRuntimeDll "msvcp140_atomic_wait.dll"
-  !insertmacro AtriumCopyRuntimeDll "msvcp140_codecvt_ids.dll"
-  !insertmacro AtriumCopyRuntimeDll "vccorlib140.dll"
-  !insertmacro AtriumCopyRuntimeDll "vcruntime140.dll"
-  !insertmacro AtriumCopyRuntimeDll "vcruntime140_1.dll"
-  !insertmacro AtriumCopyRuntimeDll "vcruntime140_threads.dll"
-  RMDir "$INSTDIR\bin\.atrium-tmp"
+  ClearErrors
+  CreateDirectory "$AtriumRuntimeTmpDir"
+  ${IfNot} ${FileExists} "$AtriumRuntimeTmpDir"
+    StrCpy $AtriumDllError "diretório temporário exclusivo $AtriumRuntimeTmpDir"
+    Return
+  ${EndIf}
+  !insertmacro AtriumInstallOneRuntimeDll "concrt140.dll"
+  !insertmacro AtriumInstallOneRuntimeDll "msvcp140.dll"
+  !insertmacro AtriumInstallOneRuntimeDll "msvcp140_1.dll"
+  !insertmacro AtriumInstallOneRuntimeDll "msvcp140_2.dll"
+  !insertmacro AtriumInstallOneRuntimeDll "msvcp140_atomic_wait.dll"
+  !insertmacro AtriumInstallOneRuntimeDll "msvcp140_codecvt_ids.dll"
+  !insertmacro AtriumInstallOneRuntimeDll "vccorlib140.dll"
+  !insertmacro AtriumInstallOneRuntimeDll "vcruntime140.dll"
+  !insertmacro AtriumInstallOneRuntimeDll "vcruntime140_1.dll"
+  !insertmacro AtriumInstallOneRuntimeDll "vcruntime140_threads.dll"
+  Call AtriumCleanupRuntimeTmp
 FunctionEnd
 
-Function AtriumCleanupRuntimeTmp
-  !insertmacro AtriumDeleteTempRuntimeDll "concrt140.dll"
-  !insertmacro AtriumDeleteTempRuntimeDll "msvcp140.dll"
-  !insertmacro AtriumDeleteTempRuntimeDll "msvcp140_1.dll"
-  !insertmacro AtriumDeleteTempRuntimeDll "msvcp140_2.dll"
-  !insertmacro AtriumDeleteTempRuntimeDll "msvcp140_atomic_wait.dll"
-  !insertmacro AtriumDeleteTempRuntimeDll "msvcp140_codecvt_ids.dll"
-  !insertmacro AtriumDeleteTempRuntimeDll "vccorlib140.dll"
-  !insertmacro AtriumDeleteTempRuntimeDll "vcruntime140.dll"
-  !insertmacro AtriumDeleteTempRuntimeDll "vcruntime140_1.dll"
-  !insertmacro AtriumDeleteTempRuntimeDll "vcruntime140_threads.dll"
-  RMDir "$INSTDIR\bin\.atrium-tmp"
+Function AtriumWriteMarker
+  StrCpy $AtriumErrorText ""
+  ClearErrors
+  FileOpen $AtriumMarkerHandle "$INSTDIR\.atrium-rust-install" w
+  ${If} ${Errors}
+    StrCpy $AtriumErrorText "Não foi possível gravar o marcador de instalação em $INSTDIR."
+    Return
+  ${EndIf}
+  FileWrite $AtriumMarkerHandle "ATRIUM_RUST_INSTALL_V1|${BUNDLEID}|$INSTDIR"
+  FileClose $AtriumMarkerHandle
+  Call AtriumMarkerIsOwn
+  ${If} $AtriumMarkerOwn <> 1
+    StrCpy $AtriumErrorText "Não foi possível confirmar o marcador de instalação em $INSTDIR."
+  ${EndIf}
+FunctionEnd
+
+Function AtriumRollbackInstall
+  ${If} $AtriumModificationStarted <> 1
+    Return
+  ${EndIf}
+  StrCpy $AtriumRestoreSeq 0
+  StrCpy $AtriumRollbackFailed 0
+  !insertmacro AtriumRestorePath "$INSTDIR\${MAINBINARYNAME}.exe"
+  !insertmacro AtriumRestorePath "$INSTDIR\uninstall.exe"
+  !insertmacro AtriumRestorePath "$INSTDIR\.atrium-rust-install"
+  !insertmacro AtriumRestorePath "$INSTDIR\concrt140.dll"
+  !insertmacro AtriumRestorePath "$INSTDIR\msvcp140.dll"
+  !insertmacro AtriumRestorePath "$INSTDIR\msvcp140_1.dll"
+  !insertmacro AtriumRestorePath "$INSTDIR\msvcp140_2.dll"
+  !insertmacro AtriumRestorePath "$INSTDIR\msvcp140_atomic_wait.dll"
+  !insertmacro AtriumRestorePath "$INSTDIR\msvcp140_codecvt_ids.dll"
+  !insertmacro AtriumRestorePath "$INSTDIR\vccorlib140.dll"
+  !insertmacro AtriumRestorePath "$INSTDIR\vcruntime140.dll"
+  !insertmacro AtriumRestorePath "$INSTDIR\vcruntime140_1.dll"
+  !insertmacro AtriumRestorePath "$INSTDIR\vcruntime140_threads.dll"
+  !insertmacro AtriumRestorePath "$INSTDIR\bin\concrt140.dll"
+  !insertmacro AtriumRestorePath "$INSTDIR\bin\msvcp140.dll"
+  !insertmacro AtriumRestorePath "$INSTDIR\bin\msvcp140_1.dll"
+  !insertmacro AtriumRestorePath "$INSTDIR\bin\msvcp140_2.dll"
+  !insertmacro AtriumRestorePath "$INSTDIR\bin\msvcp140_atomic_wait.dll"
+  !insertmacro AtriumRestorePath "$INSTDIR\bin\msvcp140_codecvt_ids.dll"
+  !insertmacro AtriumRestorePath "$INSTDIR\bin\vccorlib140.dll"
+  !insertmacro AtriumRestorePath "$INSTDIR\bin\vcruntime140.dll"
+  !insertmacro AtriumRestorePath "$INSTDIR\bin\vcruntime140_1.dll"
+  !insertmacro AtriumRestorePath "$INSTDIR\bin\vcruntime140_threads.dll"
+  {{#each resources}}
+  !insertmacro AtriumRestorePath "$INSTDIR\{{this.[1]}}"
+  {{/each}}
+  {{#each binaries}}
+  !insertmacro AtriumRestorePath "$INSTDIR\{{this}}"
+  {{/each}}
+  Call AtriumCleanupRuntimeTmp
+  ${If} $AtriumBackupDir != ""
+    RMDir /r "$AtriumBackupDir"
+    StrCpy $AtriumBackupDir ""
+  ${EndIf}
+  {{#each resources_dirs}}
+  RMDir "$INSTDIR\{{this}}"
+  {{/each}}
+  StrCpy $AtriumModificationStarted 0
+  StrCpy $AtriumBackupActive 0
+FunctionEnd
+
+Function AtriumCommitInstall
+  Call AtriumCleanupRuntimeTmp
+  ${If} $AtriumBackupDir != ""
+    RMDir /r "$AtriumBackupDir"
+    StrCpy $AtriumBackupDir ""
+  ${EndIf}
+  StrCpy $AtriumModificationStarted 0
+  StrCpy $AtriumBackupActive 0
 FunctionEnd
 
 Function AtriumFailInstall
-  ; Falha fechada: não prossegue, não chama .onInstSuccess e devolve código
-  ; não-zero (silencioso não exibe UI).
+  ; Falha fechada: restaura os arquivos anteriores (ou remove os novos em
+  ; instalação nova), relança o app anterior quando havia instalação existente,
+  ; não chama .onInstSuccess e devolve código não-zero (silencioso sem UI).
+  Call AtriumRollbackInstall
+  ${If} $AtriumRelaunchOld = 1
+  ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+    nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
+  ${EndIf}
   ${IfNot} ${Silent}
     MessageBox MB_ICONSTOP "$AtriumErrorText"
   ${EndIf}
@@ -691,6 +1001,20 @@ Section Install
 
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
+  ; Prepara backup transacional de todos os destinos antes de alterar qualquer
+  ; arquivo; falha aqui não modifica a instalação existente.
+  Call AtriumBackupExisting
+  ${If} $AtriumBackupFailed != ""
+    ${If} $AtriumBackupDir != ""
+      RMDir /r "$AtriumBackupDir"
+      StrCpy $AtriumBackupDir ""
+    ${EndIf}
+    StrCpy $AtriumErrorText "Não foi possível preparar o backup seguro dos arquivos atuais ($AtriumBackupFailed). A instalação foi interrompida antes de alterar qualquer arquivo."
+    Call AtriumFailInstall
+  ${EndIf}
+  StrCpy $AtriumModificationStarted 1
+  StrCpy $AtriumRelaunchOld $AtriumInstallRecognized
+
   ; Copy main executable
   File "${MAINBINARYSRCPATH}"
 
@@ -707,27 +1031,20 @@ Section Install
     File /a "/oname={{this}}" "{{no-escape @key}}"
   {{/each}}
 
-  ; O atrium-server.exe fica em bin\; copia para bin\ somente a lista explícita
-  ; dos runtimes VC++ do bundle (nunca terceiro.dll/outras DLLs da pasta) e
-  ; aborta se a cópia falhar. Executado depois de resources/binaries para que
-  ; os runtimes da raiz já estejam extraídos.
+  ; O atrium-server.exe fica em bin\; exige o conjunto obrigatório dos runtimes
+  ; VC++ do bundle na raiz, copia para temp exclusivo, compara conteúdo, preserva
+  ; o anterior até a promoção confirmada e aborta com rollback em qualquer falha.
   Call AtriumInstallRuntimeDlls
   ${If} $AtriumDllError != ""
-    Call AtriumCleanupRuntimeTmp
-    StrCpy $AtriumErrorText "Não foi possível copiar o runtime $AtriumDllError para $INSTDIR\bin. A instalação foi interrompida sem continuar silenciosamente; verifique permissões, antivírus ou arquivos em uso e tente de novo."
+    StrCpy $AtriumErrorText "Não foi possível instalar o runtime $AtriumDllError em $INSTDIR\bin. A instalação foi interrompida e os arquivos anteriores serão restaurados; verifique permissões, antivírus ou arquivos em uso e tente de novo."
     Call AtriumFailInstall
   ${EndIf}
 
-  ; Marcador próprio usado para reconhecer reinstalações/upgrades na mesma
-  ; pasta sem confundir arquivos de outro produto.
-  ClearErrors
-  FileOpen $AtriumMarkerHandle "$INSTDIR\.atrium-rust-install" w
-  ${If} ${Errors}
-    StrCpy $AtriumErrorText "Não foi possível gravar o marcador de instalação em $INSTDIR. A instalação foi interrompida."
+  ; Marcador próprio com identidade/caminho validados; falha restaura o backup.
+  Call AtriumWriteMarker
+  ${If} $AtriumErrorText != ""
     Call AtriumFailInstall
   ${EndIf}
-  FileWrite $AtriumMarkerHandle "ATRIUM Rust$\r$\n"
-  FileClose $AtriumMarkerHandle
 
   ; Create file associations
   {{#each file_associations as |association| ~}}
@@ -806,6 +1123,7 @@ Section Install
   !endif
 
   Call AtriumApplyOptions
+  Call AtriumCommitInstall
 
   ; Auto close this page for passive mode
   ${If} $PassiveMode = 1
@@ -871,32 +1189,32 @@ Section Uninstall
     !insertmacro NSIS_HOOK_PREUNINSTALL
   !endif
 
-  !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  ; Identifica se ESTE diretório é a instalação ativa registrada. Depois de uma
+  ; migração A -> B, o uninstall.exe antigo de A pode ser executado com B ativa:
+  ; nesse caso remove apenas os arquivos próprios de A e não desregistra B nem
+  ; toca preferências/Run/cofre/associações compartilhadas.
+  StrCpy $AtriumIsActiveInstall 0
+  ReadRegStr $AtriumActiveLocation SHCTX "${UNINSTKEY}" "InstallLocation"
+  StrCpy $AtriumExpectedLocation "$\"$INSTDIR$\""
+  ${If} $AtriumActiveLocation == $AtriumExpectedLocation
+    StrCpy $AtriumIsActiveInstall 1
+  ${EndIf}
 
-  ; Delete the app directory and its content from disk
-  ; Copy main executable
+  ${If} $AtriumIsActiveInstall = 1
+    !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
+  ${EndIf}
+
+  ; Remove os arquivos próprios deste diretório (sempre, ativo ou migrado).
   Delete "$INSTDIR\${MAINBINARYNAME}.exe"
   Delete "$INSTDIR\.atrium-rust-install"
 
   ; Delete resources
   {{#each resources}}
-    Delete "$INSTDIR\\{{this.[1]}}"
+    Delete "$INSTDIR\{{this.[1]}}"
   {{/each}}
   ; DLLs do VC runtime copiadas para junto do atrium-server.exe: somente os
   ; nomes explícitos do bundle (preserva bin\terceiro.dll e outros arquivos
-  ; alheios de pasta personalizada). Remove também eventual temporário próprio
-  ; apenas pelos nomes explícitos.
-  !insertmacro AtriumDeleteTempRuntimeDll "concrt140.dll"
-  !insertmacro AtriumDeleteTempRuntimeDll "msvcp140.dll"
-  !insertmacro AtriumDeleteTempRuntimeDll "msvcp140_1.dll"
-  !insertmacro AtriumDeleteTempRuntimeDll "msvcp140_2.dll"
-  !insertmacro AtriumDeleteTempRuntimeDll "msvcp140_atomic_wait.dll"
-  !insertmacro AtriumDeleteTempRuntimeDll "msvcp140_codecvt_ids.dll"
-  !insertmacro AtriumDeleteTempRuntimeDll "vccorlib140.dll"
-  !insertmacro AtriumDeleteTempRuntimeDll "vcruntime140.dll"
-  !insertmacro AtriumDeleteTempRuntimeDll "vcruntime140_1.dll"
-  !insertmacro AtriumDeleteTempRuntimeDll "vcruntime140_threads.dll"
-  RMDir "$INSTDIR\bin\.atrium-tmp"
+  ; alheios de pasta personalizada).
   !insertmacro AtriumDeleteRuntimeDll "concrt140.dll"
   !insertmacro AtriumDeleteRuntimeDll "msvcp140.dll"
   !insertmacro AtriumDeleteRuntimeDll "msvcp140_1.dll"
@@ -910,35 +1228,38 @@ Section Uninstall
 
   ; Delete external binaries
   {{#each binaries}}
-    Delete "$INSTDIR\\{{this}}"
+    Delete "$INSTDIR\{{this}}"
   {{/each}}
 
-  ; Delete app associations
-  {{#each file_associations as |association| ~}}
-    {{#each association.ext as |ext| ~}}
-      !insertmacro APP_UNASSOCIATE "{{ext}}" "{{or association.name ext}}"
+  ; Integrações compartilhadas de SO só são removidas pela instalação ativa.
+  ${If} $AtriumIsActiveInstall = 1
+    ; Delete app associations
+    {{#each file_associations as |association| ~}}
+      {{#each association.ext as |ext| ~}}
+        !insertmacro APP_UNASSOCIATE "{{ext}}" "{{or association.name ext}}"
+      {{/each}}
     {{/each}}
-  {{/each}}
 
-  ; Delete deep links
-  {{#each deep_link_protocols as |protocol| ~}}
-    ReadRegStr $DeepLinkCommand SHCTX "Software\Classes\\{{protocol}}\shell\open\command" ""
-    ${If} $DeepLinkCommand == "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
-      DeleteRegKey SHCTX "Software\Classes\\{{protocol}}"
-    ${EndIf}
-  {{/each}}
-
+    ; Delete deep links
+    {{#each deep_link_protocols as |protocol| ~}}
+      ReadRegStr $DeepLinkCommand SHCTX "Software\Classes\\{{protocol}}\shell\open\command" ""
+      ${If} $DeepLinkCommand == "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" $\"%1$\""
+        DeleteRegKey SHCTX "Software\Classes\\{{protocol}}"
+      ${EndIf}
+    {{/each}}
+  ${EndIf}
 
   ; Delete uninstaller
   Delete "$INSTDIR\uninstall.exe"
 
   {{#each resources_ancestors}}
-  RMDir /REBOOTOK "$INSTDIR\\{{this}}"
+  RMDir /REBOOTOK "$INSTDIR\{{this}}"
   {{/each}}
   RMDir "$INSTDIR"
 
   ; Remove shortcuts if not updating
   ${If} $UpdateMode <> 1
+  ${AndIf} $AtriumIsActiveInstall = 1
     !insertmacro DeleteAppUserModelId
 
     ; Remove start menu shortcut
@@ -966,20 +1287,23 @@ Section Uninstall
     ${EndIf}
   ${EndIf}
 
-  ; Remove registry information for add/remove programs
-  !if "${INSTALLMODE}" == "both"
-    DeleteRegKey SHCTX "${UNINSTKEY}"
-  !else if "${INSTALLMODE}" == "perMachine"
-    DeleteRegKey HKLM "${UNINSTKEY}"
-  !else
-    DeleteRegKey HKCU "${UNINSTKEY}"
-  !endif
+  ; Remove registry information for add/remove programs only when this is the
+  ; active installation registered.
+  ${If} $AtriumIsActiveInstall = 1
+    !if "${INSTALLMODE}" == "both"
+      DeleteRegKey SHCTX "${UNINSTKEY}"
+    !else if "${INSTALLMODE}" == "perMachine"
+      DeleteRegKey HKLM "${UNINSTKEY}"
+    !else
+      DeleteRegKey HKCU "${UNINSTKEY}"
+    !endif
+  ${EndIf}
 
-  ; Removes the Autostart entry for ${PRODUCTNAME} from the HKCU Run key if it exists.
-  ; This ensures the program does not launch automatically after uninstallation if it exists.
-  ; If it doesn't exist, it does nothing.
-  ; We do this when not updating (to preserve the registry value on updates)
+  ; Removes the Autostart entry for ${PRODUCTNAME} from the HKCU Run key if it
+  ; exists. Comando externo no mesmo valor é preservado. Só a instalação ativa
+  ; mexe nas preferências/Run compartilhados.
   ${If} $UpdateMode <> 1
+  ${AndIf} $AtriumIsActiveInstall = 1
     ReadRegStr $AtriumRunValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}"
     !insertmacro AtriumDetectOwnRun
     ${If} $AtriumRunOwn = 1
@@ -992,10 +1316,11 @@ Section Uninstall
     DeleteRegKey /ifempty HKCU "Software\br.adv.atrium.rust"
   ${EndIf}
 
-  ; Delete app data if the checkbox is selected
-  ; and if not updating
+  ; Delete app data if the checkbox is selected, only for the active install
+  ; and not updating.
   ${If} $DeleteAppDataCheckboxState = 1
   ${AndIf} $UpdateMode <> 1
+  ${AndIf} $AtriumIsActiveInstall = 1
     ; Clear the install location $INSTDIR from registry
     DeleteRegKey SHCTX "${MANUPRODUCTKEY}"
     DeleteRegKey /ifempty SHCTX "${MANUKEY}"

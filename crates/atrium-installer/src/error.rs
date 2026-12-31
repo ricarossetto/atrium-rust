@@ -1,85 +1,175 @@
 //! Tipos de erro do instalador e do auto-updater do ATRIUM.
 
+use std::fmt;
 use std::path::PathBuf;
-
-use thiserror::Error;
 
 /// Resultado padrão das operações do crate `atrium-installer`.
 pub type Result<T> = std::result::Result<T, InstallerError>;
 
+/// Remove userinfo, query e fragmento de uma URL antes de exibir/registrar.
+/// Serve para não vazar parâmetros temporários (ex.: tokens de redirecionamentos
+/// do GitHub Releases) em logs ou caixas de diálogo.
+pub fn sanitize_url_for_display(raw: &str) -> String {
+    let cleaned: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
+    let without_query_or_fragment = cleaned.split(['?', '#']).next().unwrap_or("");
+    if let Some(scheme_end) = without_query_or_fragment.find("://") {
+        let authority_start = scheme_end + 3;
+        let rest = &without_query_or_fragment[authority_start..];
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        if let Some(at) = authority.rfind('@') {
+            let host = &authority[at + 1..];
+            return format!(
+                "{}{}{}",
+                &without_query_or_fragment[..authority_start],
+                host,
+                &rest[authority_end..]
+            );
+        }
+    }
+    without_query_or_fragment.to_string()
+}
+
+/// Sanitiza URLs embutidas em texto livre (ex.: mensagens de erro de rede),
+/// removendo userinfo, query e fragmento antes de log/exibição.
+pub fn sanitize_urls_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let next_http = rest.find("http://");
+        let next_https = rest.find("https://");
+        let start = match (next_http, next_https) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => break,
+        };
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let end = tail
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}' | ',')
+            })
+            .unwrap_or(tail.len());
+        let url = &tail[..end];
+        out.push_str(&sanitize_url_for_display(url));
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Erros estruturados de instalação, empacotamento, verificação e atualização.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum InstallerError {
     /// Erro de entrada/saída de sistema de arquivos.
-    #[error("erro de E/S em {path}: {source}")]
     Io {
         path: PathBuf,
-        #[source]
         source: std::io::Error,
     },
 
     /// Erro de serialização ou desserialização JSON.
-    #[error("erro ao processar JSON ({context}): {source}")]
     Json {
         context: String,
-        #[source]
         source: serde_json::Error,
     },
 
     /// Caminho inseguro (symlink, travessia `..`, caminho absoluto em arquivo compactado, etc.).
-    #[error("caminho inseguro rejeitado ({reason}): {path}")]
     UnsafePath { path: String, reason: String },
 
     /// Falha na validação de manifesto de release (fail-closed).
-    #[error("manifesto de release inválido: {0}")]
     InvalidManifest(String),
 
     /// Falha criptográfica (geração de chaves, assinatura ou verificação Ed25519).
-    #[error("falha criptográfica: {0}")]
     Crypto(String),
 
     /// Falha de integridade SHA-256 ou formato de pacote `.zip`.
-    #[error("pacote de release inválido: {0}")]
     Archive(String),
 
     /// Erro de rede/HTTP durante consulta de manifesto ou download de artefato.
-    #[error("erro de rede ao acessar {url}: {reason}")]
     Network { url: String, reason: String },
 
     /// Plataforma não suportada ou identificador desconhecido.
-    #[error("plataforma não suportada: {0}")]
     UnsupportedPlatform(String),
 
     /// Estado de instalação ausente, corrompido ou incompatível.
-    #[error("estado de instalação inválido: {0}")]
     InvalidState(String),
 
     /// Trava de instância existente impediu a operação com segurança (falha fechada).
-    #[error("trava de instância em {data_dir}: {reason}. Nada foi alterado")]
     InstanceLock { data_dir: PathBuf, reason: String },
 
     /// Nenhuma instalação do ATRIUM encontrada no diretório informado.
-    #[error(
-        "Nenhuma instalação do ATRIUM encontrada em {0}. Instale o ATRIUM antes de continuar."
-    )]
     NotInstalled(PathBuf),
 
     /// Falha na sonda de saúde (health-probe) da nova versão antes da promoção.
-    #[error("sonda de saúde da versão {version} falhou: {reason}")]
     HealthProbeFailed { version: String, reason: String },
 
     /// Instalação antiga em uma pasta em que o instalador não grava. Nada foi alterado.
-    #[error(
-        "{reason}. Esta instalação não será alterada: nada foi mudado e o ATRIUM continua \
-         abrindo na versão atual. Para voltar a atualizar, feche o ATRIUM, copie os arquivos do \
-         cofre, inclusive o atrium.env, para uma pasta própria e instale em outra pasta própria, \
-         informando as duas com --data-dir e --install-dir"
-    )]
     ProtectedInstallation { reason: String },
 
     /// Falha de configuração ou argumentos inválidos.
-    #[error("configuração inválida: {0}")]
     Config(String),
+}
+
+impl fmt::Display for InstallerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InstallerError::Io { path, source } => {
+                write!(f, "erro de E/S em {}: {source}", path.display())
+            }
+            InstallerError::Json { context, source } => {
+                write!(f, "erro ao processar JSON ({context}): {source}")
+            }
+            InstallerError::UnsafePath { path, reason } => {
+                write!(f, "caminho inseguro rejeitado ({reason}): {path}")
+            }
+            InstallerError::InvalidManifest(message) => {
+                write!(f, "manifesto de release inválido: {message}")
+            }
+            InstallerError::Crypto(message) => write!(f, "falha criptográfica: {message}"),
+            InstallerError::Archive(message) => {
+                write!(f, "pacote de release inválido: {message}")
+            }
+            InstallerError::Network { url, reason } => write!(
+                f,
+                "erro de rede ao acessar {}: {reason}",
+                sanitize_url_for_display(url)
+            ),
+            InstallerError::UnsupportedPlatform(platform) => {
+                write!(f, "plataforma não suportada: {platform}")
+            }
+            InstallerError::InvalidState(message) => {
+                write!(f, "estado de instalação inválido: {message}")
+            }
+            InstallerError::InstanceLock { data_dir, reason } => write!(
+                f,
+                "trava de instância em {}: {reason}. Nada foi alterado",
+                data_dir.display()
+            ),
+            InstallerError::NotInstalled(path) => write!(
+                f,
+                "Nenhuma instalação do ATRIUM encontrada em {}. Instale o ATRIUM antes de continuar.",
+                path.display()
+            ),
+            InstallerError::HealthProbeFailed { version, reason } => {
+                write!(f, "sonda de saúde da versão {version} falhou: {reason}")
+            }
+            InstallerError::ProtectedInstallation { reason } => write!(
+                f,
+                "{reason}. Esta instalação não será alterada: nada foi mudado e o ATRIUM continua abrindo na versão atual. Para voltar a atualizar, feche o ATRIUM, copie os arquivos do cofre, inclusive o atrium.env, para uma pasta própria e instale em outra pasta própria, informando as duas com --data-dir e --install-dir"
+            ),
+            InstallerError::Config(message) => write!(f, "configuração inválida: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for InstallerError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            InstallerError::Io { source, .. } => Some(source),
+            InstallerError::Json { source, .. } => Some(source),
+            _ => None,
+        }
+    }
 }
 
 impl InstallerError {
@@ -97,5 +187,61 @@ impl InstallerError {
             context: context.into(),
             source,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_url_remove_userinfo_query_e_fragmento() {
+        assert_eq!(
+            sanitize_url_for_display(
+                "https://user:senha@example.com:8443/path/blob?token=segredo&x=1#frag"
+            ),
+            "https://example.com:8443/path/blob"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://github.com/org/repo/releases/download/v1/a?X-Amz=1"),
+            "https://github.com/org/repo/releases/download/v1/a"
+        );
+        assert_eq!(
+            sanitize_url_for_display("http://127.0.0.1:8080/feed.json?token=abc#x"),
+            "http://127.0.0.1:8080/feed.json"
+        );
+        assert_eq!(
+            sanitize_url_for_display("sem-esquema/caminho?token=1#frag"),
+            "sem-esquema/caminho"
+        );
+        assert_eq!(
+            sanitize_url_for_display("https://example.com"),
+            "https://example.com"
+        );
+    }
+
+    #[test]
+    fn sanitize_urls_in_text_remove_query_fragmento_e_userinfo() {
+        let text = "falha em https://user:pw@example.com/a/b?token=abc#x e em http://127.0.0.1:9/c?k=v: fim";
+        let out = sanitize_urls_in_text(text);
+        assert!(out.contains("https://example.com/a/b"), "{out}");
+        assert!(out.contains("http://127.0.0.1:9/c"), "{out}");
+        assert!(!out.contains("pw"), "{out}");
+        assert!(!out.contains("token"), "{out}");
+        assert!(!out.contains("abc"), "{out}");
+        assert!(!out.contains("k=v"), "{out}");
+    }
+
+    #[test]
+    fn display_de_network_sanitiza_url_e_nao_vaza_query() {
+        let err = InstallerError::Network {
+            url: "https://user:senha@example.com/feed.json?token=segredo#frag".to_string(),
+            reason: "HTTP 500".to_string(),
+        };
+        let text = err.to_string();
+        assert!(text.contains("https://example.com/feed.json"), "{text}");
+        assert!(!text.contains("senha"), "{text}");
+        assert!(!text.contains("segredo"), "{text}");
+        assert!(!text.contains("frag"), "{text}");
     }
 }

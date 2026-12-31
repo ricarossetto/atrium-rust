@@ -12,7 +12,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 
 use crate::archive::extract_verified_bundle;
-use crate::error::{InstallerError, Result};
+use crate::error::{sanitize_url_for_display, sanitize_urls_in_text, InstallerError, Result};
 use crate::fs_safe::{
     ensure_dir_no_symlink, reject_symlinks_in_path, remove_dir_all_with_retry, rename_with_retry,
     utc_now_iso8601, write_file_atomic,
@@ -42,6 +42,16 @@ pub const DEFAULT_CHECK_INTERVAL_MINUTES: u64 = 360;
 /// Feed fixo do canal estável (aponta para o último release estável publicado).
 pub const DEFAULT_STABLE_UPDATE_FEED_URL: &str =
     "https://github.com/ricarossetto/atrium-rust/releases/latest/download/manifest.signed.json";
+
+/// API pública de releases do GitHub usada para descobrir a release móvel mais
+/// recente (em especial pré-releases beta, sem pinar a tag instalada). A resposta
+/// da API é apenas usada para escolher uma tag SemVer e montar a URL oficial do
+/// manifesto; a autenticidade continua vindo da assinatura Ed25519 do manifesto.
+pub const OFFICIAL_RELEASES_API_URL: &str =
+    "https://api.github.com/repos/ricarossetto/atrium-rust/releases?per_page=20";
+
+const MAX_RELEASES_API_BYTES: u64 = 512 * 1024;
+const RELEASES_API_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Feed oficial da versão/canal instalado. No canal beta (pré-release), o
 /// manifesto fica preso à tag da versão; no estável, usa o endereço fixo
@@ -83,6 +93,79 @@ pub fn update_feed_for_channel(
         Some(url) if !is_official_update_feed_url(url) => Some(url.to_string()),
         _ => default_update_feed_url(channel, version),
     }
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct GitHubReleaseEntry {
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+}
+
+/// Interpreta a lista JSON de releases do GitHub e devolve a URL oficial do
+/// `manifest.signed.json` da release publicada com maior versão SemVer (ignora
+/// rascunhos e tags fora do padrão `v<SemVer>`). A lista não é assinada; serve
+/// só para descoberta — o manifesto baixado depois ainda precisa de Ed25519.
+pub fn parse_latest_release_manifest_url(body: &[u8]) -> Result<String> {
+    let entries: Vec<GitHubReleaseEntry> = serde_json::from_slice(body)
+        .map_err(|e| InstallerError::json("API de releases do GitHub", e))?;
+    let mut best: Option<(Version, String)> = None;
+    for entry in entries {
+        if entry.draft {
+            continue;
+        }
+        let Some(version_str) = entry.tag_name.strip_prefix('v') else {
+            continue;
+        };
+        let Ok(version) = Version::parse(version_str) else {
+            continue;
+        };
+        if best
+            .as_ref()
+            .is_none_or(|(best_version, _)| version > *best_version)
+        {
+            best = Some((version, entry.tag_name));
+        }
+    }
+    let Some((_, tag)) = best else {
+        return Err(InstallerError::InvalidManifest(
+            "API de releases não retornou nenhuma release publicada com tag SemVer válida"
+                .to_string(),
+        ));
+    };
+    let url = format!(
+        "https://github.com/ricarossetto/atrium-rust/releases/download/{tag}/manifest.signed.json"
+    );
+    validate_release_url(&url, false)?;
+    Ok(url)
+}
+
+/// Resolve o manifesto da release publicada mais recente a partir de uma URL de
+/// API compatível com a lista de releases do GitHub (loopback só em testes).
+pub fn resolve_latest_release_manifest_url_from_api(
+    api_url: &str,
+    allow_insecure_loopback_for_tests: bool,
+) -> Result<String> {
+    validate_release_url(api_url, allow_insecure_loopback_for_tests)?;
+    let bytes = http_get_bytes(
+        api_url,
+        MAX_RELEASES_API_BYTES,
+        RELEASES_API_TIMEOUT,
+        allow_insecure_loopback_for_tests,
+        &[],
+    )?;
+    parse_latest_release_manifest_url(&bytes)
+}
+
+/// Feed móvel oficial: resolve a release publicada mais recente via API de
+/// releases do GitHub (o canal estável continua usando `releases/latest`).
+pub fn resolve_latest_release_manifest_url(
+    allow_insecure_loopback_for_tests: bool,
+) -> Result<String> {
+    resolve_latest_release_manifest_url_from_api(
+        OFFICIAL_RELEASES_API_URL,
+        allow_insecure_loopback_for_tests,
+    )
 }
 
 /// Timeout de conexão HTTP/HTTPS (10 segundos).
@@ -837,14 +920,14 @@ fn validate_resolved_addrs(
         let ip = addr.ip();
         if is_forbidden_ip(ip) && !(allow_insecure_loopback_for_tests && ip.is_loopback()) {
             return Err(InstallerError::Network {
-                url: url.to_string(),
+                url: sanitize_url_for_display(url),
                 reason: format!("IP de destino bloqueado por política anti-SSRF: {ip}"),
             });
         }
     }
     if count == 0 {
         return Err(InstallerError::Network {
-            url: url.to_string(),
+            url: sanitize_url_for_display(url),
             reason: format!("resolução DNS para '{host}' retornou zero endereços"),
         });
     }
@@ -858,7 +941,7 @@ fn validate_hop_host(url: &str, allowed_release_hosts: &[String]) -> Result<()> 
         .any(|allowed| host_for_match(allowed).eq_ignore_ascii_case(&host))
     {
         return Err(InstallerError::Network {
-            url: url.to_string(),
+            url: sanitize_url_for_display(url),
             reason: format!("host '{host}' fora da allowlist de release permitida"),
         });
     }
@@ -891,15 +974,15 @@ fn http_get_bytes(
             .get(&current_url)
             .call()
             .map_err(|e| InstallerError::Network {
-                url: current_url.clone(),
-                reason: e.to_string(),
+                url: sanitize_url_for_display(&current_url),
+                reason: sanitize_urls_in_text(&e.to_string()),
             })?;
 
         let status = response.status().as_u16();
         if matches!(status, 301 | 302 | 303 | 307 | 308) {
             if hops >= MAX_REDIRECTS {
                 return Err(InstallerError::Network {
-                    url: current_url,
+                    url: sanitize_url_for_display(&current_url),
                     reason: format!(
                         "número máximo de redirecionamentos ({MAX_REDIRECTS}) excedido"
                     ),
@@ -912,7 +995,7 @@ fn http_get_bytes(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| InstallerError::Network {
-                    url: current_url.clone(),
+                    url: sanitize_url_for_display(&current_url),
                     reason: format!("redirecionamento HTTP {status} sem cabeçalho Location válido"),
                 })?;
             let next_url = resolve_redirect_url(&current_url, location)?;
@@ -924,7 +1007,7 @@ fn http_get_bytes(
 
         if status != 200 {
             return Err(InstallerError::Network {
-                url: current_url,
+                url: sanitize_url_for_display(&current_url),
                 reason: format!("resposta HTTP inesperada: {status}"),
             });
         }
@@ -937,13 +1020,13 @@ fn http_get_bytes(
         reader
             .read_to_end(&mut buf)
             .map_err(|e| InstallerError::Network {
-                url: current_url.clone(),
+                url: sanitize_url_for_display(&current_url),
                 reason: format!("erro ao ler corpo da resposta: {e}"),
             })?;
 
         if buf.len() as u64 > max_bytes {
             return Err(InstallerError::Network {
-                url: current_url,
+                url: sanitize_url_for_display(&current_url),
                 reason: format!("corpo da resposta excedeu o limite máximo de {max_bytes} bytes"),
             });
         }
@@ -961,7 +1044,8 @@ fn resolve_redirect_url(base_url: &str, location: &str) -> Result<String> {
     }
     let Some(scheme_end) = base_url.find("://") else {
         return Err(InstallerError::InvalidManifest(format!(
-            "URL base inválida ao resolver redirecionamento: {base_url}"
+            "URL base inválida ao resolver redirecionamento: {}",
+            sanitize_url_for_display(base_url)
         )));
     };
     let scheme = &base_url[..scheme_end];
