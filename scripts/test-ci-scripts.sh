@@ -812,6 +812,8 @@ if [[ -f "$RELEASE_WF" ]]; then
     "template NSIS grava IconFile/IconIndex explícitos nos atalhos"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumCheckShortcutTarget" \
     "template NSIS só atualiza atalho cujo alvo é próprio"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "Function AtriumLaunch" \
+    "template NSIS relança com fallback Exec quando RunAsUser falha"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "IShellLink::SetIconLocation" \
     "template NSIS preserva alvo/argumentos ao definir o ícone via COM"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumWritePresence" \

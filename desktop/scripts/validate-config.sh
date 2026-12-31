@@ -115,6 +115,7 @@ for marker in (
     "AtriumCreateDesktopShortcut",
     "AtriumCheckShortcutTarget",
     "AtriumWritePresence",
+    "AtriumLaunch",
     "AtriumStageDir",
     "AtriumCleanupStage",
     ".onInstFailed",
@@ -185,7 +186,7 @@ assert 'Call AtriumCleanupBackupDir' in rollback_body and "rollback-failed.txt" 
 assert rollback_body.index('$AtriumRollbackFailed = 0') < rollback_body.index('Call AtriumCleanupBackupDir')
 assert rollback_body.index('Call AtriumCleanupBackupDir') < rollback_body.index("rollback-failed.txt")
 fail_body = template_text.split("Function AtriumFailInstall", 1)[1].split("FunctionEnd", 1)[0]
-assert fail_body.index('$AtriumRollbackFailed = 0') < fail_body.index("RunAsUser")
+assert fail_body.index('$AtriumRollbackFailed = 0') < fail_body.index("Call AtriumLaunch")
 assert '$AtriumRelaunchOld = 1' in fail_body
 assert fail_body.index('StrCpy $AtriumModificationObserved $AtriumModificationStarted') < fail_body.index('Call AtriumRollbackInstall')
 commit_body = template_text.split("Function AtriumCommitInstall", 1)[1].split("FunctionEnd", 1)[0]
@@ -260,6 +261,10 @@ assert section_install.index('Call AtriumCreateOrUpdateStartMenuShortcutOwn') < 
 assert 'Call AtriumCreateDesktopShortcut' in section_install
 assert 'AtriumRefreshAllShortcutIcons' not in template_text
 assert 'MUI_FINISHPAGE_SHOWREADME_FUNCTION AtriumCreateDesktopShortcut' in template_text
+launch_body = template_text.split("Function AtriumLaunch", 1)[1].split("FunctionEnd", 1)[0]
+assert 'nsis_tauri_utils::RunAsUser' in launch_body and 'Exec ' in launch_body
+assert 'Pop $AtriumLaunchResult' in launch_body
+assert template_text.count('Call AtriumLaunch') >= 4
 desktop_refresh = template_text.split("Function AtriumCreateDesktopShortcut", 1)[1].split("FunctionEnd", 1)[0]
 assert '$UpdateMode = 1' in desktop_refresh and '$NoShortcutMode = 1' in desktop_refresh
 assert '$AtriumShortcutTargetOwn = 0' in desktop_refresh

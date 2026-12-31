@@ -91,7 +91,9 @@ em `desktop/src-tauri/Cargo.toml`; por isso não entra no CI básico do workspac
   backup registra presença/ausência verificada de cada destino e estado
   inconclusivo preserva ativo+backup com código 3 sem relançar. Atalhos só são
   criados/atualizados se o alvo for o próprio exe (ou nome legado reconhecido),
-  preservando argumentos, e `/UPDATE`/`/NS` não alteram `.lnk` algum. A
+  preservando argumentos, e `/UPDATE`/`/NS` não alteram `.lnk` algum; o
+  relançamento tenta `RunAsUser` e cai para `Exec` direto se o plugin falhar
+  (sem depender de escrita no executável). A
   remoção de `MainBinaryName` legado só ocorre na mesma pasta reconhecida e
   para `ATRIUM Rust.exe`. `server.pid` de servidor anterior não confirmado
   permanece preservado e bloqueia nova abertura/atualização até reconfirmação

@@ -184,6 +184,9 @@ Var AtriumCompareOutput
 Var AtriumPresence
 Var AtriumShortcutTargetOwn
 Var AtriumShortcutTargetCurrent
+Var AtriumLaunchExe
+Var AtriumLaunchArgs
+Var AtriumLaunchResult
 Var AtriumIsActiveInstall
 Var AtriumActiveLocation
 Var AtriumShortcutPath
@@ -360,8 +363,21 @@ Page custom AtriumOptionsPage AtriumOptionsPageLeave
 !endif
 !insertmacro MUI_PAGE_FINISH
 
+; Relança pelo plugin RunAsUser e, se ele falhar (ex.: ShellExecute/ACL sem
+; depender de escrita no exe), cai para Exec/CreateProcess direto do instalador.
+Function AtriumLaunch
+  nsis_tauri_utils::RunAsUser "$AtriumLaunchExe" "$AtriumLaunchArgs"
+  Pop $AtriumLaunchResult
+  ${If} $AtriumLaunchResult <> 0
+    ClearErrors
+    Exec '"$AtriumLaunchExe" $AtriumLaunchArgs'
+  ${EndIf}
+FunctionEnd
+
 Function RunMainBinary
-  nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
+  StrCpy $AtriumLaunchExe "$INSTDIR\${MAINBINARYNAME}.exe"
+  StrCpy $AtriumLaunchArgs ""
+  Call AtriumLaunch
 FunctionEnd
 
 ; O comando de autostart próprio é sempre
@@ -1079,7 +1095,9 @@ Function AtriumFailInstall
     ${If} $AtriumRollbackFailed = 0
       ${If} $AtriumRelaunchOld = 1
       ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
-        nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
+        StrCpy $AtriumLaunchExe "$INSTDIR\${MAINBINARYNAME}.exe"
+        StrCpy $AtriumLaunchArgs ""
+        Call AtriumLaunch
       ${EndIf}
     ${Else}
       StrCpy $AtriumErrorText "$AtriumErrorText Não foi possível restaurar todos os arquivos ($AtriumRollbackFailedPath). O backup foi preservado em $AtriumBackupDir; o aplicativo não foi relançado. Feche programas que estejam usando os arquivos e restaure o backup manualmente."
@@ -1094,7 +1112,9 @@ Function AtriumFailInstall
     Call AtriumCleanupBackupDir
     ${If} $AtriumRelaunchOld = 1
     ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
-      nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
+      StrCpy $AtriumLaunchExe "$INSTDIR\${MAINBINARYNAME}.exe"
+      StrCpy $AtriumLaunchArgs ""
+      Call AtriumLaunch
     ${EndIf}
   ${EndIf}
   ${If} $AtriumStageCleanupFailed = 1
@@ -1662,7 +1682,9 @@ Function .onInstSuccess
     ${GetOptions} $InstallerArgs "/R" $LaunchArgs
     ${IfNot} ${Errors}
       ${GetOptions} $InstallerArgs "/ARGS" $LaunchArgs
-      nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" "$LaunchArgs"
+      StrCpy $AtriumLaunchExe "$INSTDIR\${MAINBINARYNAME}.exe"
+      StrCpy $AtriumLaunchArgs "$LaunchArgs"
+      Call AtriumLaunch
     ${EndIf}
   ${EndIf}
 FunctionEnd
