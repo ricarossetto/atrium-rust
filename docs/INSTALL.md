@@ -30,56 +30,70 @@ instala por duplo clique, sem PowerShell, sem flags e sem terminal:
    ```
 
 2. Dê duplo clique no instalador. Ele instala na sua conta
-   (`%LOCALAPPDATA%\ATRIUM`), sem pedir administrador, cria o atalho no Menu
-   Iniciar (a tela final oferece também o atalho na Área de Trabalho) e
-   registra o desinstalador em **Aplicativos instalados**. No wizard, a página
+   (`%LOCALAPPDATA%\ATRIUM Rust`), sem pedir administrador, cria o atalho
+   `ATRIUM Rust` no Menu Iniciar (a tela final oferece também o atalho na Área
+   de Trabalho), o executável `atrium-rust-desktop.exe` e o desinstalador em
+   **Aplicativos instalados**. A identidade `ATRIUM Rust`/`br.adv.atrium.rust`
+   é própria do desktop e não usa `%LOCALAPPDATA%\ATRIUM`, `Run\ATRIUM` nem
+   `Software\ATRIUM\ATRIUM` do ATRIUM legado/ATRIUM Pro. No wizard, a página
    **Opções do ATRIUM** traz duas caixas marcadas por padrão:
    - **Iniciar com o Windows (abrir na bandeja ao entrar)** — grava o valor
-     `ATRIUM` em `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` com
-     `--autostart`;
+     `ATRIUM Rust` em `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` com
+     `"…\atrium-rust-desktop.exe" --autostart`;
    - **Manter na bandeja ao fechar a janela** — define o comportamento do
      botão fechar da janela.
 
    Desmarcar e concluir a instalação remove o autostart/ajusta o
-   comportamento; as escolhas ficam em `HKCU\Software\ATRIUM\ATRIUM`
-   (`Autostart` e `MinimizeToTray`). Atualizações preservam/relêem essas
-   escolhas.
+   comportamento; as escolhas ficam em
+   `HKCU\Software\br.adv.atrium.rust\Desktop` (`Autostart` e
+   `MinimizeToTray`). Atualizações preservam/relêem essas escolhas, inclusive
+   no fluxo interativo de desinstalar antes de instalar.
 3. Abra o ATRIUM pelo atalho. A janela própria do Tauri sobe o servidor local
-   `atrium-server` embutido e serve a UI WASM; não abre console nem navegador.
-   Uma segunda abertura apenas foca a janela já aberta (instância única).
-   Fechar a janela (X) apenas a esconde para a bandeja; o servidor continua
-   ativo. O ícone da bandeja abre a janela com clique esquerdo/duplo clique e
-   tem o menu **Abrir ATRIUM** / **Sair de verdade** (o segundo encerra o
-   servidor). Se a opção de bandeja for desmarcada, fechar a janela encerra o
-   ATRIUM normalmente. No autostart (`--autostart`), o app inicia direto na
-   bandeja, sem mostrar janela, com o servidor ativo; se a bandeja não puder
-   ser criada, a janela aparece como fallback.
+   `atrium-server` embutido (com as DLLs do VC++ também em `bin\`) e serve a
+   UI WASM; não abre console nem navegador. Uma segunda abertura apenas foca a
+   janela já aberta (instância única). Fechar a janela (X) apenas a esconde
+   para a bandeja; o servidor continua ativo. O ícone da bandeja abre a janela
+   com clique esquerdo/duplo clique e tem o menu **Abrir ATRIUM** / **Sair de
+   verdade** (o segundo encerra o servidor). Se a opção de bandeja for
+   desmarcada, fechar a janela encerra o ATRIUM normalmente. No autostart
+   (`--autostart`), o app inicia direto na bandeja, sem mostrar janela, com o
+   servidor ativo; se a bandeja não puder ser criada, a janela aparece como
+   fallback.
 4. O cofre fica isolado em `%APPDATA%\atrium-rust` (`data\`, `runtime.env` e
    `logs\server.log`), separado do Atrium-Senda e da instalação CLI. O primeiro
    acesso é o mesmo da [seção 4](#4-primeiro-acesso).
 5. Para desinstalar, use **Aplicativos instalados** ou o desinstalador do Menu
    Iniciar. O desinstalador remove o aplicativo, atalhos, registro de
-   desinstalação e o valor de autostart `ATRIUM`; os dados em
-   `%APPDATA%\atrium-rust` são preservados. Apague essa pasta à mão somente se
-   quiser remover o cofre e a chave.
+   desinstalação, o valor de autostart `ATRIUM Rust` (somente se apontar para
+   este executável) e as preferências próprias em
+   `HKCU\Software\br.adv.atrium.rust\Desktop`; os dados em
+   `%APPDATA%\atrium-rust` são preservados por padrão. A caixa **Remover dados
+   do programa** do desinstalador apaga também `%APPDATA%\atrium-rust` (cofre
+   e chave, sem recuperação) e os dados do WebView2; não toca
+   `%LOCALAPPDATA%\atrium-rust` do instalador CLI nem o registro/atalhos do
+   ATRIUM legado/ATRIUM Pro. Para preservar o cofre, deixe essa caixa
+   desmarcada.
 
 ### Teste rápido no Windows (autostart, bandeja e desinstalação)
 
 1. Instale aceitando as duas opções e confirme:
-   `reg query HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v ATRIUM`
-   (deve mostrar `"…\ATRIUM.exe" --autostart`) e
-   `reg query HKCU\Software\ATRIUM\ATRIUM` (`Autostart` e `MinimizeToTray` = 1).
+   `reg query HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v "ATRIUM Rust"`
+   (deve mostrar `"…\atrium-rust-desktop.exe" --autostart`) e
+   `reg query HKCU\Software\br.adv.atrium.rust\Desktop` (`Autostart` e
+   `MinimizeToTray` = 1).
 2. Abra pelo atalho, feche a janela pelo X e confira que o ícone permanece na
    bandeja e que o servidor continua respondendo em `logs\server.log`; use
    **Abrir ATRIUM** e depois **Sair de verdade** e confirme que o processo
    `atrium-server.exe` também terminou.
-3. Saia, execute `ATRIUM.exe --autostart` (ou reinicie o Windows) e confira
-   que não aparece janela nem console, apenas o ícone da bandeja; abra pelo
-   ícone.
+3. Saia, execute `"%LOCALAPPDATA%\ATRIUM Rust\atrium-rust-desktop.exe"
+   --autostart` (ou reinicie o Windows) e confira que não aparece janela nem
+   console, apenas o ícone da bandeja; abra pelo ícone.
 4. Reinstale desmarcando **Iniciar com o Windows** e confirme que o valor
-   `ATRIUM` saiu do `Run`. Desinstale pelos **Aplicativos instalados** e
-   confirme que atalhos, executável e `Run` foram removidos e que
-   `%APPDATA%\atrium-rust` permaneceu.
+   `ATRIUM Rust` saiu do `Run`. Desinstale pelos **Aplicativos instalados**
+   (sem marcar **Remover dados do programa**) e confirme que atalhos,
+   executável, `Run` e as preferências próprias foram removidos, que
+   `%APPDATA%\atrium-rust` permaneceu e que `%LOCALAPPDATA%\ATRIUM`/registro
+   do ATRIUM legado/Pro não foram alterados.
 
 Limitações desta versão do instalador de janela:
 

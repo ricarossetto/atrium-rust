@@ -7,13 +7,25 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DESKTOP_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 SRC_TAURI="${DESKTOP_DIR}/src-tauri"
 
-echo "== python3 -m json.tool: tauri.conf.json =="
-python3 -m json.tool "${SRC_TAURI}/tauri.conf.json" >/dev/null
+PYTHON=()
+if command -v python3 >/dev/null 2>&1; then
+  PYTHON=(python3)
+elif command -v python >/dev/null 2>&1; then
+  PYTHON=(python)
+elif command -v py >/dev/null 2>&1; then
+  PYTHON=(py -3)
+else
+  echo "ERRO: python3/python/py não encontrado para validar o config desktop." >&2
+  exit 1
+fi
 
-echo "== python3 -m json.tool: capabilities/default.json =="
-python3 -m json.tool "${SRC_TAURI}/capabilities/default.json" >/dev/null
+echo "== ${PYTHON[*]} -m json.tool: tauri.conf.json =="
+"${PYTHON[@]}" -m json.tool "${SRC_TAURI}/tauri.conf.json" >/dev/null
 
-python3 - "${SRC_TAURI}" <<'PY'
+echo "== ${PYTHON[*]} -m json.tool: capabilities/default.json =="
+"${PYTHON[@]}" -m json.tool "${SRC_TAURI}/capabilities/default.json" >/dev/null
+
+"${PYTHON[@]}" - "${SRC_TAURI}" <<'PY'
 import json
 import sys
 from pathlib import Path
@@ -22,9 +34,12 @@ src_tauri = Path(sys.argv[1])
 conf = json.loads((src_tauri / "tauri.conf.json").read_text(encoding="utf-8"))
 cap = json.loads((src_tauri / "capabilities" / "default.json").read_text(encoding="utf-8"))
 
-assert conf["productName"] == "ATRIUM", "productName deve ser ATRIUM"
+assert conf["productName"] == "ATRIUM Rust", "productName próprio deve ser ATRIUM Rust (não colidir com ATRIUM legado/Pro)"
+assert conf.get("mainBinaryName") == "atrium-rust-desktop", "mainBinaryName deve ser atrium-rust-desktop"
 assert conf["version"], "version ausente"
 assert conf["identifier"] and conf["identifier"] != "br.adv.atriumsenda", "identifier próprio obrigatório"
+assert conf["identifier"] == "br.adv.atrium.rust", "identifier deve ser br.adv.atrium.rust"
+assert conf["bundle"].get("publisher") == "ATRIUM Rust", "publisher deve ser ATRIUM Rust (evita Software\\ATRIUM legado/Pro)"
 
 frontend = (src_tauri / conf["build"]["frontendDist"]).resolve()
 assert frontend.is_dir(), f"frontendDist inexistente: {frontend}"
@@ -40,13 +55,26 @@ csp = conf["app"]["security"].get("csp", "")
 for directive in ("object-src 'none'", "base-uri 'self'", "frame-ancestors 'none'"):
     assert directive in csp, f"CSP deve incluir {directive}"
 
-nsis = conf["bundle"].get("windows", {}).get("nsis", {})
+windows_cfg = conf["bundle"].get("windows", {})
+assert windows_cfg.get("bundleVCRuntime") is True, "bundle.windows.bundleVCRuntime deve ser true"
+nsis = windows_cfg.get("nsis", {})
+assert nsis.get("installMode") == "currentUser", "NSIS installMode deve ser currentUser"
+assert "PortugueseBR" in nsis.get("languages", []), "NSIS deve incluir PortugueseBR"
 template = nsis.get("template")
 assert template == "nsis/installer.nsi", "bundle.windows.nsis.template deve apontar para nsis/installer.nsi"
 template_path = (src_tauri / template).resolve()
 assert template_path.is_file(), f"template NSIS ausente: {template}"
-template_text = template_path.read_text(encoding="utf-8-sig")
-for marker in ("AtriumOptionsPage", "Autostart", "MinimizeToTray", "--autostart"):
+template_raw = template_path.read_bytes()
+assert not template_raw.startswith(b"\xef\xbb\xbf"), "template NSIS deve ser UTF-8 sem BOM (Tauri adiciona o BOM ao renderizar)"
+template_text = template_raw.decode("utf-8")
+for marker in (
+    "AtriumOptionsPage",
+    "Autostart",
+    "MinimizeToTray",
+    "--autostart",
+    "Software\\br.adv.atrium.rust\\Desktop",
+    "CopyFiles /SILENT \"$INSTDIR\\*.dll\" \"$INSTDIR\\bin\"",
+):
     assert marker in template_text, f"template NSIS não contém {marker}"
 
 resources = conf["bundle"].get("resources", {})

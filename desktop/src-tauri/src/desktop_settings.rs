@@ -1,7 +1,8 @@
 //! Preferências do aplicativo desktop gravadas pelo instalador NSIS.
 //!
 //! O instalador grava `Autostart` e `MinimizeToTray` em
-//! `HKCU\Software\ATRIUM\ATRIUM` (mesmo caminho lido aqui). O shell só precisa
+//! `HKCU\Software\br.adv.atrium.rust\Desktop` (mesmo caminho lido aqui),
+//! separado do registro legado do ATRIUM/ATRIUM Pro. O shell só precisa
 //! consultar `MinimizeToTray` e detectar o argumento `--autostart` usado pelo
 //! atalho de inicialização automática; não há dependência externa nem código
 //! inseguro.
@@ -12,7 +13,7 @@ use std::ffi::OsStr;
 pub const AUTOSTART_ARG: &str = "--autostart";
 
 #[cfg(windows)]
-const REGISTRY_KEY: &str = r"Software\ATRIUM\ATRIUM";
+const REGISTRY_KEY: &str = r"Software\br.adv.atrium.rust\Desktop";
 #[cfg(windows)]
 const MINIMIZE_VALUE: &str = "MinimizeToTray";
 #[cfg(windows)]
@@ -51,9 +52,15 @@ pub fn minimize_to_tray_on_close() -> bool {
 #[cfg(windows)]
 fn query_reg_dword(key: &str, value_name: &str) -> Option<u32> {
     use std::os::windows::process::CommandExt;
+    use std::path::PathBuf;
     use std::process::Command;
 
-    let output = Command::new("reg.exe")
+    let reg_exe = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("System32")
+        .join("reg.exe");
+    let output = Command::new(reg_exe)
         .args(["query", key, "/v", value_name])
         .creation_flags(CREATE_NO_WINDOW)
         .output()
@@ -72,8 +79,12 @@ fn parse_reg_dword(output: &str, value_name: &str) -> Option<u32> {
         if parts.next() != Some(value_name) {
             continue;
         }
-        let _kind = parts.next()?;
-        let raw = parts.next()?;
+        if parts.next() != Some("REG_DWORD") {
+            continue;
+        }
+        let Some(raw) = parts.next() else {
+            continue;
+        };
         if let Some(hex) = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
             return u32::from_str_radix(hex, 16).ok();
         }
@@ -101,7 +112,7 @@ mod tests {
 
     #[test]
     fn parses_reg_dword_hex_and_decimal() {
-        let output = "\r\nHKEY_CURRENT_USER\\Software\\ATRIUM\\ATRIUM\r\n    MinimizeToTray    REG_DWORD    0x1\r\n";
+        let output = "\r\nHKEY_CURRENT_USER\\Software\\br.adv.atrium.rust\\Desktop\r\n    MinimizeToTray    REG_DWORD    0x1\r\n";
         assert_eq!(parse_reg_dword(output, "MinimizeToTray"), Some(1));
         assert_eq!(
             parse_reg_dword(
@@ -116,6 +127,20 @@ mod tests {
         );
         assert_eq!(
             parse_reg_dword("    Outro    REG_DWORD    0x1\r\n", "Autostart"),
+            None
+        );
+        assert_eq!(
+            parse_reg_dword(
+                "    MinimizeToTray\r\n    MinimizeToTray    REG_DWORD    0x1\r\n",
+                "MinimizeToTray"
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            parse_reg_dword(
+                "    MinimizeToTray    REG_SZ    texto\r\n",
+                "MinimizeToTray"
+            ),
             None
         );
         assert_eq!(parse_reg_dword("", "Autostart"), None);

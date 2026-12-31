@@ -29,10 +29,14 @@ em `desktop/src-tauri/Cargo.toml`; por isso não entra no CI básico do workspac
   encerra o `atrium-server`); fechar a janela esconde para a bandeja quando a
   preferência `MinimizeToTray` está ligada. O instalador NSIS customizado
   (`src-tauri/nsis/installer.nsi`) pergunta **Iniciar com o Windows** e
-  **Manter na bandeja ao fechar** e grava `HKCU\Software\ATRIUM\ATRIUM`
-  (`Autostart`/`MinimizeToTray`) e o valor `ATRIUM` em `Run` com
-  `--autostart`. No macOS/Linux o tray/fechar-para-bandeja está no shell, mas
-  sem instalador/autostart gerado nesta entrega.
+  **Manter na bandeja ao fechar** e grava
+  `HKCU\Software\br.adv.atrium.rust\Desktop` (`Autostart`/`MinimizeToTray`) e
+  o valor `ATRIUM Rust` em `Run` com `"…\atrium-rust-desktop.exe"
+  --autostart`. A instalação usa identidade própria (`ATRIUM Rust`,
+  `%LOCALAPPDATA%\ATRIUM Rust`, atalhos `ATRIUM Rust.lnk`), sem tocar
+  `%LOCALAPPDATA%\ATRIUM`, `Run\ATRIUM` nem `Software\ATRIUM\ATRIUM` do
+  ATRIUM legado/ATRIUM Pro. No macOS/Linux o tray/fechar-para-bandeja está no
+  shell, mas sem instalador/autostart gerado nesta entrega.
 - **Instalador de janela Windows x64:** o job `desktop-windows-x64` de
   `.github/workflows/release-installers.yml` compila `atrium-server`, sincroniza
   a UI WASM, gera o instalador NSIS one-click (`currentUser`) e o publica como
@@ -63,7 +67,7 @@ desktop/
     ├── Cargo.toml            projeto Cargo independente (workspace vazio próprio)
     ├── Cargo.lock            dependências travadas (Tauri 2.13.1/tauri-build 2.8.1)
     ├── build.rs              tauri_build::build()
-    ├── tauri.conf.json       productName ATRIUM, identifier br.adv.atrium.rust
+    ├── tauri.conf.json       productName ATRIUM Rust, mainBinaryName atrium-rust-desktop, identifier br.adv.atrium.rust
     ├── capabilities/default.json
     ├── nsis/installer.nsi   template NSIS 2.13.1 com página de opções/autostart
     ├── icons/                ícones herdados do Atrium-Senda (mesmo projeto ATRIUM)
@@ -277,26 +281,38 @@ O workflow `.github/workflows/release-installers.yml` gera o NSIS em
 CLI se falhar; `desktop/resources/bin/atrium-server.exe` e `desktop/ui-dist/`
 nunca são versionados.
 
-O NSIS instala por usuário em `%LOCALAPPDATA%\ATRIUM`, cria atalho no Menu
-Iniciar (e oferece o da Área de Trabalho na tela final), registra o
-desinstalador e mantém os dados em `%APPDATA%\atrium-rust`. A página **Opções
-do ATRIUM** do template `nsis/installer.nsi` grava `Autostart` e
-`MinimizeToTray` em `HKCU\Software\ATRIUM\ATRIUM` e cria/remove o valor
-`ATRIUM` em `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
-(`"…\ATRIUM.exe" --autostart`); o desinstalador remove o valor de autostart e
-os atalhos, preservando o cofre. No autostart o shell inicia oculto e mostra a
-janela como fallback se a bandeja não puder ser criada. Não há updater Tauri
-nem Authenticode configurados (sem segredos inventados): o `SHA256SUMS.txt`
-cobre o instalador e o SmartScreen pode avisar até haver assinatura. O
+O NSIS instala por usuário em `%LOCALAPPDATA%\ATRIUM Rust` com o executável
+`atrium-rust-desktop.exe` (`mainBinaryName`), cria atalhos `ATRIUM Rust.lnk`
+no Menu Iniciar (e oferece o da Área de Trabalho na tela final), registra o
+desinstalador e mantém os dados em `%APPDATA%\atrium-rust`. A identidade
+`ATRIUM Rust`/`br.adv.atrium.rust` não colide com `%LOCALAPPDATA%\ATRIUM`,
+`Run\ATRIUM` nem `Software\ATRIUM\ATRIUM` do ATRIUM legado/ATRIUM Pro. A
+página **Opções do ATRIUM** do template `nsis/installer.nsi` grava
+`Autostart`/`MinimizeToTray` em `HKCU\Software\br.adv.atrium.rust\Desktop` e
+cria/remove o valor `ATRIUM Rust` em
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+(`"…\atrium-rust-desktop.exe" --autostart`), somente quando aponta para este
+executável; `.onInit` captura as preferências antes do fluxo interativo de
+reinstalação para preservá-las no upgrade. O template copia as DLLs do VC++
+da raiz também para `bin\` (junto do `atrium-server.exe`) e o desinstalador
+remove essas cópias; a caixa **Remover dados do programa** apaga também
+`%APPDATA%\atrium-rust` (sem tocar `%LOCALAPPDATA%\atrium-rust` do CLI), e sem
+ela o cofre é preservado. No autostart o shell inicia oculto e mostra a janela
+como fallback se a bandeja não puder ser criada. Não há updater Tauri nem
+Authenticode configurados (sem segredos inventados): o `SHA256SUMS.txt` cobre
+o instalador e o SmartScreen pode avisar até haver assinatura. O
 `atrium-installer` CLI e o manifesto Ed25519 continuam inalterados.
 
-Teste no Windows: instale com as duas opções marcadas; confira `Run` e
-`HKCU\Software\ATRIUM\ATRIUM`; feche a janela pelo X e veja o ícone da
-bandeja/`server.log`; use **Abrir ATRIUM** e **Sair de verdade** (processo
-`atrium-server.exe` termina); rode `ATRIUM.exe --autostart` e confirme início
-sem janela; reinstale desmarcando o autostart e confira a remoção do `Run`;
-desinstale e confira atalhos/executável/`Run` removidos e
-`%APPDATA%\atrium-rust` preservado. Detalhes em
+Teste no Windows: instale com as duas opções marcadas; confira `Run\ATRIUM
+Rust` e `HKCU\Software\br.adv.atrium.rust\Desktop`; feche a janela pelo X e
+veja o ícone da bandeja/`server.log`; use **Abrir ATRIUM** e **Sair de
+verdade** (processo `atrium-server.exe` termina); rode
+`atrium-rust-desktop.exe --autostart` e confirme início sem janela; reinstale
+desmarcando o autostart e confira a remoção do `Run`; atualize por cima e
+confira que as preferências foram preservadas; desinstale (sem **Remover
+dados do programa**) e confira atalhos/executável/`Run`/preferências removidos
+e `%APPDATA%\atrium-rust` preservado, sem alterar `%LOCALAPPDATA%\ATRIUM` do
+legado/Pro. Detalhes em
 [`docs/INSTALL.md`](../docs/INSTALL.md#teste-rápido-no-windows-autostart-bandeja-e-desinstalação).
 
 Localização do binário do servidor pelo shell, em ordem: variável
@@ -307,8 +323,10 @@ por identidade `dev`+`ino`).
 
 ## Configuração Tauri e segurança
 
-- `productName`: `ATRIUM`; versão `0.1.0` no config (o release sobrescreve com
-  a versão SemVer da tag via `--config`, e o shell usa essa versão em
+- `productName`: `ATRIUM Rust` e `mainBinaryName`: `atrium-rust-desktop`
+  (identidade própria para instalação/atalhos/registro e executável real
+  `atrium-rust-desktop.exe`); versão `0.1.0` no config (o release sobrescreve
+  com a versão SemVer da tag via `--config`, e o shell usa essa versão em
   `app_version`).
 - `identifier`: `br.adv.atrium.rust` (distinto do `br.adv.atriumsenda` do
   Senda) e `upgradeCode` WiX próprio (`9458D92A-0691-4D51-9B13-4FC2F64D3B02`).
@@ -427,9 +445,9 @@ cargo test --manifest-path desktop/src-tauri/Cargo.toml
 - [ ] Avaliar se a janela deve compartilhar o cofre do instalador CLI (hoje o
   desktop usa `%APPDATA%\atrium-rust` com `runtime.env`; o CLI usa
   `%LOCALAPPDATA%\atrium-rust` com `atrium.env`).
-- [ ] Decidir se `productName` deve ganhar sufixo próprio (ex.: `ATRIUM Rust`)
-  para diferenciar atalhos de menu durante a coexistência com o Senda (os
-  diretórios de dados, `identifier` e `upgradeCode` já estão separados).
+- [x] `productName` próprio `ATRIUM Rust` e `mainBinaryName`
+  `atrium-rust-desktop`, separando atalhos/instalação/registro do ATRIUM
+  legado/ATRIUM Pro.
 - [ ] Avaliar se a UI principal (`http://127.0.0.1:<porta>/`) precisará de
   alguma capability remota restrita no futuro.
 

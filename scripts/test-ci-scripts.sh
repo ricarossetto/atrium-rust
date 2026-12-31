@@ -760,6 +760,22 @@ if [[ -f "$RELEASE_WF" ]]; then
     "template NSIS grava autostart com --autostart"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "MinimizeToTray" \
     "template NSIS grava preferência de bandeja"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "Software\\br.adv.atrium.rust\\Desktop" \
+    "template NSIS usa chave própria do desktop atrium-rust"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" 'CopyFiles /SILENT "$INSTDIR\*.dll" "$INSTDIR\bin"' \
+    "template NSIS copia VC runtime para bin do servidor"
+  assert_output_contains "desktop/src-tauri/tauri.conf.json" '"mainBinaryName": "atrium-rust-desktop"' \
+    "config fixa mainBinaryName atrium-rust-desktop"
+  assert_output_contains "desktop/src-tauri/tauri.conf.json" '"productName": "ATRIUM Rust"' \
+    "config usa productName próprio ATRIUM Rust"
+  python3 - <<'PY' && pass "template NSIS sem BOM UTF-8" || fail_test "template NSIS contém BOM UTF-8"
+from pathlib import Path
+assert not Path("desktop/src-tauri/nsis/installer.nsi").read_bytes().startswith(b"\xef\xbb\xbf")
+PY
+  assert_output_contains "$RELEASE_WF" "rm -rf desktop/src-tauri/target/release/bundle/nsis" \
+    "release-installers.yml limpa bundle NSIS antes de gerar"
+  assert_output_contains "$RELEASE_WF" 'COUNT="$(find "$NSIS_DIR"' \
+    "release-installers.yml exige exatamente um instalador NSIS"
   # Executa o comando real de SHA256SUMS.txt do workflow sobre arquivos sintéticos.
   SUMS_ROOT="$TMP_DIR/sums"
   mkdir -p "$SUMS_ROOT/final-release"

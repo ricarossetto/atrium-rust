@@ -262,6 +262,7 @@ jobs:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
         run: |
           set -euo pipefail
+          rm -rf desktop/src-tauri/target/release/bundle/nsis
           cd desktop/src-tauri
           cargo tauri build --bundles nsis --config "{\"version\":\"${RELEASE_VERSION}\"}"
 
@@ -270,9 +271,16 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release-out
-          SETUP_EXE="$(find desktop/src-tauri/target/release/bundle/nsis -maxdepth 1 -type f -name '*-setup.exe' | head -n 1)"
+          NSIS_DIR="desktop/src-tauri/target/release/bundle/nsis"
+          COUNT="$(find "$NSIS_DIR" -maxdepth 1 -type f -name '*-setup.exe' 2>/dev/null | wc -l | tr -d ' ')"
+          if [[ "$COUNT" != "1" ]]; then
+            echo "Erro: esperado exatamente 1 instalador NSIS em $NSIS_DIR; encontrado $COUNT." >&2
+            find "$NSIS_DIR" -maxdepth 1 -type f -print >&2 || true
+            exit 1
+          fi
+          SETUP_EXE="$(find "$NSIS_DIR" -maxdepth 1 -type f -name '*-setup.exe' 2>/dev/null | sort | head -n 1)"
           if [[ -z "$SETUP_EXE" || ! -f "$SETUP_EXE" ]]; then
-            echo "Erro: instalador NSIS não encontrado em desktop/src-tauri/target/release/bundle/nsis." >&2
+            echo "Erro: instalador NSIS não encontrado em $NSIS_DIR." >&2
             exit 1
           fi
           cp "$SETUP_EXE" release-out/atrium-desktop-windows-x64-setup.exe

@@ -1,4 +1,4 @@
-﻿; Adaptado do template NSIS do Tauri 2.13.1 (Apache-2.0 OR MIT) para incluir
+; Adaptado do template NSIS do Tauri 2.13.1 (Apache-2.0 OR MIT) para incluir
 ; a página de opções do ATRIUM (autostart e bandeja). Ver desktop/NOTICE.md.
 Target {{installer_target}}
 Unicode {{unicode}}
@@ -125,14 +125,15 @@ Var ExistingVersion
 ; 0 if equal, 1 if we are upgrading and -1 if we are downgrading
 Var VersionCompareResult
 
-; Opções do ATRIUM gravadas em HKCU\Software\ATRIUM\ATRIUM
-; (mesmo caminho lido pelo shell desktop em desktop_settings.rs).
-!define ATRIUM_SETTINGS_KEY "Software\ATRIUM\ATRIUM"
+; Opções do desktop atrium-rust gravadas em chave própria (mesmo caminho lido
+; pelo shell em desktop_settings.rs). Não usa Software\ATRIUM\ATRIUM legado.
+!define ATRIUM_SETTINGS_KEY "Software\br.adv.atrium.rust\Desktop"
 Var AtriumAutostartCheckbox
 Var AtriumTrayCheckbox
 Var AtriumAutostartState
 Var AtriumTrayState
 Var AtriumOptionsInitialized
+Var AtriumRunValue
 
 ; Macros and variables only, with no instructions and no dependency on installer
 ; state, so that they stay safe to include from anywhere in a template
@@ -349,10 +350,16 @@ Function AtriumApplyOptions
   Call AtriumReadOptions
   WriteRegDWORD HKCU "${ATRIUM_SETTINGS_KEY}" "Autostart" $AtriumAutostartState
   WriteRegDWORD HKCU "${ATRIUM_SETTINGS_KEY}" "MinimizeToTray" $AtriumTrayState
+  ReadRegStr $AtriumRunValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}"
   ${If} $AtriumAutostartState = 1
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" --autostart"
+    ${If} $AtriumRunValue == ""
+    ${OrIf} $AtriumRunValue == "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" --autostart"
+      WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}" "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" --autostart"
+    ${EndIf}
   ${Else}
-    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}"
+    ${If} $AtriumRunValue == "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" --autostart"
+      DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}"
+    ${EndIf}
   ${EndIf}
 FunctionEnd
 
@@ -384,6 +391,9 @@ LangString choowHowToInstall 0 ""
 {{/each}}
 
 Function .onInit
+  ; Captura as preferências antes de qualquer desinstalação do fluxo de
+  ; reinstall/upgrade interativo (o desinstalador antigo pode removê-las).
+  Call AtriumReadOptions
   ${GetParameters} $InstallerArgs
   ${GetOptions} $InstallerArgs "/P" $PassiveMode
   ${IfNot} ${Errors}
@@ -494,6 +504,10 @@ Section Install
   {{#each resources}}
     File /a "/oname={{this.[1]}}" "{{no-escape @key}}"
   {{/each}}
+
+  ; O atrium-server.exe fica em bin\; copia o VC runtime (raiz) para bin\ também,
+  ; para o loader do processo filho encontrá-lo em Windows limpo.
+  CopyFiles /SILENT "$INSTDIR\*.dll" "$INSTDIR\bin"
 
   ; Copy external binaries
   {{#each binaries}}
@@ -652,6 +666,8 @@ Section Uninstall
   {{#each resources}}
     Delete "$INSTDIR\\{{this.[1]}}"
   {{/each}}
+  ; DLLs do VC runtime copiadas para junto do atrium-server.exe
+  Delete "$INSTDIR\bin\*.dll"
 
   ; Delete external binaries
   {{#each binaries}}
@@ -725,9 +741,14 @@ Section Uninstall
   ; If it doesn't exist, it does nothing.
   ; We do this when not updating (to preserve the registry value on updates)
   ${If} $UpdateMode <> 1
-    DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}"
+    ReadRegStr $AtriumRunValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}"
+    ${If} $AtriumRunValue == "$\"$INSTDIR\${MAINBINARYNAME}.exe$\" --autostart"
+      DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${PRODUCTNAME}"
+    ${EndIf}
     DeleteRegValue HKCU "${ATRIUM_SETTINGS_KEY}" "Autostart"
     DeleteRegValue HKCU "${ATRIUM_SETTINGS_KEY}" "MinimizeToTray"
+    DeleteRegKey /ifempty HKCU "${ATRIUM_SETTINGS_KEY}"
+    DeleteRegKey /ifempty HKCU "Software\br.adv.atrium.rust"
   ${EndIf}
 
   ; Delete app data if the checkbox is selected
@@ -746,6 +767,9 @@ Section Uninstall
     SetShellVarContext current
     RmDir /r "$APPDATA\${BUNDLEID}"
     RmDir /r "$LOCALAPPDATA\${BUNDLEID}"
+    ; Cofre/arquivos próprios do desktop atrium-rust (não toca
+    ; $LOCALAPPDATA\atrium-rust do instalador CLI).
+    RmDir /r "$APPDATA\atrium-rust"
   ${EndIf}
 
   !ifmacrodef NSIS_HOOK_POSTUNINSTALL
