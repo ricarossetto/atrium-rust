@@ -100,14 +100,21 @@ for marker in (
     "AtriumDetectOwnRun",
     "AtriumMarkerIsOwn",
     "ATRIUM_RUST_INSTALL_V1",
+    "ATRIUM_RUST_INSTALL_V2",
+    "FileReadUTF16LE",
+    "FileWriteUTF16LE",
     "AtriumBackupExisting",
     "AtriumRollbackInstall",
+    "AtriumRollbackFailedPath",
+    "AtriumMarkRollbackFailed",
+    "rollback-failed.txt",
     "AtriumCompareFiles",
+    "SetOverwrite try",
     "nsExec::ExecToStack",
     "AtriumIsActiveInstall",
-    "!insertmacro AtriumCheckCollisionPath \"$INSTDIR\\{{this.[1]}}\"",
-    "!insertmacro AtriumBackupPath \"$INSTDIR\\{{this.[1]}}\"",
-    "!insertmacro AtriumRestorePath \"$INSTDIR\\{{this.[1]}}\"",
+    "!insertmacro AtriumCheckCollisionPath \"$INSTDIR\\\\{{this.[1]}}\"",
+    "!insertmacro AtriumBackupPath \"$INSTDIR\\\\{{this.[1]}}\"",
+    "!insertmacro AtriumRestorePath \"$INSTDIR\\\\{{this.[1]}}\"",
     "vcruntime140.dll",
     "msvcp140_atomic_wait.dll",
 ):
@@ -119,6 +126,21 @@ for forbidden in (
     ".atrium-tmp",
 ):
     assert forbidden not in template_text, f"template NSIS ainda usa operação ampla em DLLs: {forbidden}"
+import re as _re
+assert not _re.search(r"(?<!\\)\\\{\{", template_text), (
+    "expressão Handlebars escapada com barra única no template; use barra dupla"
+)
+rollback_body = template_text.split("Function AtriumRollbackInstall", 1)[1].split("FunctionEnd", 1)[0]
+assert '$AtriumRollbackFailed = 0' in rollback_body, "rollback deve condicionar limpeza ao sucesso"
+assert 'RMDir /r "$AtriumBackupDir"' in rollback_body and "rollback-failed.txt" in rollback_body
+assert rollback_body.index('$AtriumRollbackFailed = 0') < rollback_body.index('RMDir /r "$AtriumBackupDir"')
+assert rollback_body.index('RMDir /r "$AtriumBackupDir"') < rollback_body.index("rollback-failed.txt")
+fail_body = template_text.split("Function AtriumFailInstall", 1)[1].split("FunctionEnd", 1)[0]
+assert fail_body.index('$AtriumRollbackFailed = 0') < fail_body.index("RunAsUser")
+assert '$AtriumRelaunchOld = 1' in fail_body
+section_install = template_text.split("Section Install", 1)[1].split("SectionEnd", 1)[0]
+assert section_install.index('StrCpy $AtriumRelaunchOld $AtriumInstallRecognized') < section_install.index('Call AtriumBackupExisting')
+assert section_install.count('Call AtriumFailInstall') >= 5, "falhas nativas de File/WriteUninstaller devem chamar AtriumFailInstall"
 
 resources = conf["bundle"].get("resources", {})
 assert resources, "bundle.resources ausente"
@@ -149,3 +171,6 @@ else:
 
 print(f"Configuração desktop válida: {conf['productName']} {conf['version']} ({conf['identifier']})")
 PY
+
+echo "== Handlebars 6.3.0: renderização de installer.nsi =="
+bash "${SCRIPT_DIR}/check-nsis-render.sh"

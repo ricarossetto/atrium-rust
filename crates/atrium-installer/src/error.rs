@@ -30,28 +30,37 @@ pub fn sanitize_url_for_display(raw: &str) -> String {
     without_query_or_fragment.to_string()
 }
 
+fn find_http_url_start(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    for index in 0..bytes.len() {
+        for scheme in [b"http://".as_slice(), b"https://".as_slice()] {
+            if index + scheme.len() <= bytes.len()
+                && bytes[index..index + scheme.len()].eq_ignore_ascii_case(scheme)
+            {
+                return Some(index);
+            }
+        }
+    }
+    None
+}
+
+fn is_url_text_delimiter(c: char) -> bool {
+    // Vírgula e colchete podem fazer parte da URL (path/query e IPv6), então
+    // não delimitam; o corte de query/fragmento remove o segredo no fim.
+    c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | '}')
+}
+
 /// Sanitiza URLs embutidas em texto livre (ex.: mensagens de erro de rede),
-/// removendo userinfo, query e fragmento antes de log/exibição.
+/// removendo userinfo, query e fragmento antes de log/exibição. Reconhece
+/// esquemas em qualquer caixa e URLs com pontuação/IPv6.
 pub fn sanitize_urls_in_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    loop {
-        let next_http = rest.find("http://");
-        let next_https = rest.find("https://");
-        let start = match (next_http, next_https) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) | (None, Some(a)) => a,
-            (None, None) => break,
-        };
+    while let Some(start) = find_http_url_start(rest) {
         out.push_str(&rest[..start]);
         let tail = &rest[start..];
-        let end = tail
-            .find(|c: char| {
-                c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | ']' | '}' | ',')
-            })
-            .unwrap_or(tail.len());
-        let url = &tail[..end];
-        out.push_str(&sanitize_url_for_display(url));
+        let end = tail.find(is_url_text_delimiter).unwrap_or(tail.len());
+        out.push_str(&sanitize_url_for_display(&tail[..end]));
         rest = &tail[end..];
     }
     out.push_str(rest);
@@ -230,6 +239,26 @@ mod tests {
         assert!(!out.contains("token"), "{out}");
         assert!(!out.contains("abc"), "{out}");
         assert!(!out.contains("k=v"), "{out}");
+    }
+
+    #[test]
+    fn sanitize_urls_in_text_cobre_virgula_ipv6_e_caixa_do_esquema() {
+        let text = "falha em https://example.test/a,b?token=TESTE#frag, e HTTPS://user:senha@[2001:db8::1]:8443/x,y?k=SEGREDO#z; HTTP://host/p?z=OUTRO.";
+        let out = sanitize_urls_in_text(text);
+        assert!(out.contains("https://example.test/a,b"), "{out}");
+        assert!(out.contains("HTTPS://[2001:db8::1]:8443/x,y"), "{out}");
+        assert!(out.contains("HTTP://host/p"), "{out}");
+        for secret in ["TESTE", "frag", "senha", "SEGREDO", "OUTRO", "token", "k="] {
+            assert!(!out.contains(secret), "vazou {secret}: {out}");
+        }
+    }
+
+    #[test]
+    fn sanitize_url_for_display_cobre_esquema_maiusculo_e_ipv6() {
+        assert_eq!(
+            sanitize_url_for_display("HTTPS://user:senha@[2001:db8::1]:8443/a,b?token=TESTE#frag"),
+            "HTTPS://[2001:db8::1]:8443/a,b"
+        );
     }
 
     #[test]

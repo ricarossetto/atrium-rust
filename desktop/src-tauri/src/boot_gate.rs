@@ -12,6 +12,9 @@ pub(crate) struct BootGate {
     pub boot_running: bool,
     pub update_locked: bool,
     pub generation: u64,
+    /// PID de filho cujo término não foi confirmado; impede relatar parada limpa
+    /// e apagar o registro de PID enquanto o processo pode continuar vivo.
+    unterminated_child: Option<u32>,
 }
 
 impl BootGate {
@@ -70,6 +73,24 @@ impl BootGate {
         self.busy = false;
         self.update_locked = false;
     }
+
+    /// Registra que um filho cancelado não confirmou término; a rotina de
+    /// parada deve tentar novamente e só então limpar o registro.
+    pub fn record_unterminated_child(&mut self, pid: u32) {
+        self.unterminated_child = Some(pid);
+    }
+
+    pub fn unterminated_child(&self) -> Option<u32> {
+        self.unterminated_child
+    }
+
+    pub fn clear_unterminated_child(&mut self) {
+        self.unterminated_child = None;
+    }
+
+    pub fn termination_confirmed(&self) -> bool {
+        self.unterminated_child.is_none()
+    }
 }
 
 #[cfg(test)]
@@ -127,5 +148,27 @@ mod tests {
         assert!(!gate.finish_attempt(generation));
         gate.finish_boot_worker();
         assert!(gate.try_begin_boot().is_some());
+    }
+
+    #[test]
+    fn cancelamento_entre_spawn_e_registro_preserva_filho_nao_confirmado() {
+        let mut gate = BootGate::default();
+        let generation = gate.try_begin_boot().unwrap();
+        assert!(gate.begin_update_install());
+        // Cancelamento chega depois do spawn e antes do registro; terminate_child
+        // falhou e o worker termina sem o handle no estado.
+        gate.record_unterminated_child(4242);
+        gate.finish_boot_worker();
+        assert!(!gate.boot_running);
+        assert!(!gate.termination_confirmed());
+        assert_eq!(gate.unterminated_child(), Some(4242));
+
+        // A rotina de parada não pode considerar all_stopped enquanto o PID não
+        // for confirmado ausente; só depois de confirmar limpa o registro.
+        gate.clear_unterminated_child();
+        assert!(gate.termination_confirmed());
+        gate.end_update_install();
+        let restarted = gate.try_begin_boot().expect("novo boot após limpar");
+        assert_ne!(generation, restarted);
     }
 }

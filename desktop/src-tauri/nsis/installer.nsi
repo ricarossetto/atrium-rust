@@ -148,7 +148,9 @@ Var AtriumErrorText
 Var AtriumMarkerHandle
 Var AtriumMarkerLine
 Var AtriumMarkerExpected
+Var AtriumMarkerExpectedPrefix
 Var AtriumMarkerPrefix
+Var AtriumMarkerPrefixLen
 Var AtriumMarkerRest
 Var AtriumMarkerOwn
 Var AtriumRuntimeTmpDir
@@ -161,6 +163,7 @@ Var AtriumBackupActive
 Var AtriumModificationStarted
 Var AtriumRelaunchOld
 Var AtriumRollbackFailed
+Var AtriumRollbackFailedPath
 Var AtriumBackupLeaf
 Var AtriumRestoreParent
 Var AtriumRestoreLeaf
@@ -421,6 +424,13 @@ FunctionEnd
   ${EndIf}
 !macroend
 
+!macro AtriumMarkRollbackFailed PATH
+  ${If} $AtriumRollbackFailed = 0
+    StrCpy $AtriumRollbackFailedPath "${PATH}"
+  ${EndIf}
+  StrCpy $AtriumRollbackFailed 1
+!macroend
+
 !macro AtriumRestorePath PATH
   IntOp $AtriumRestoreSeq $AtriumRestoreSeq + 1
   ${If} ${FileExists} "$AtriumBackupDir\m-$AtriumRestoreSeq"
@@ -429,20 +439,23 @@ FunctionEnd
     ClearErrors
     CopyFiles /SILENT "$AtriumBackupDir\b-$AtriumRestoreSeq\$AtriumRestoreLeaf" "$AtriumRestoreParent"
     ${If} ${Errors}
-      StrCpy $AtriumRollbackFailed 1
+      !insertmacro AtriumMarkRollbackFailed "${PATH}"
     ${EndIf}
     ${IfNot} ${FileExists} "${PATH}"
-      StrCpy $AtriumRollbackFailed 1
+      !insertmacro AtriumMarkRollbackFailed "${PATH}"
     ${Else}
       StrCpy $AtriumCompareA "${PATH}"
       StrCpy $AtriumCompareB "$AtriumBackupDir\b-$AtriumRestoreSeq\$AtriumRestoreLeaf"
       Call AtriumCompareFiles
       ${If} $AtriumCompareOk <> 1
-        StrCpy $AtriumRollbackFailed 1
+        !insertmacro AtriumMarkRollbackFailed "${PATH}"
       ${EndIf}
     ${EndIf}
   ${Else}
     Delete "${PATH}"
+    ${If} ${FileExists} "${PATH}"
+      !insertmacro AtriumMarkRollbackFailed "${PATH}"
+    ${EndIf}
   ${EndIf}
 !macroend
 
@@ -515,12 +528,27 @@ FunctionEnd
 
 Function AtriumMarkerIsOwn
   ; Valida posse do marcador pela identidade do produto e caminho da instalação;
-  ; marcador vazio/adulterado não é aceito. Compatibilidade: marcador antigo
-  ; "ATRIUM Rust" só vale quando o registro aponta para esta mesma pasta.
+  ; marcador vazio/adulterado não é aceito. O marcador atual (V2) usa UTF-16LE
+  ; explícito para preservar caminhos Unicode; V1/legado ANSI são aceitos para
+  ; migração, com exigência de registro coincidente quando o caminho não puder
+  ; ser confirmado byte a byte.
   StrCpy $AtriumMarkerOwn 0
   ${IfNot} ${FileExists} "$INSTDIR\.atrium-rust-install"
     Return
   ${EndIf}
+  StrCpy $AtriumMarkerExpected "ATRIUM_RUST_INSTALL_V2|${BUNDLEID}|$INSTDIR"
+  ClearErrors
+  FileOpen $AtriumMarkerHandle "$INSTDIR\.atrium-rust-install" r
+  ${IfNot} ${Errors}
+    StrCpy $AtriumMarkerLine ""
+    FileReadUTF16LE $AtriumMarkerHandle $AtriumMarkerLine
+    FileClose $AtriumMarkerHandle
+    ${If} $AtriumMarkerLine == $AtriumMarkerExpected
+      StrCpy $AtriumMarkerOwn 1
+      Return
+    ${EndIf}
+  ${EndIf}
+  StrCpy $AtriumMarkerExpected "ATRIUM_RUST_INSTALL_V1|${BUNDLEID}|$INSTDIR"
   ClearErrors
   FileOpen $AtriumMarkerHandle "$INSTDIR\.atrium-rust-install" r
   ${If} ${Errors}
@@ -529,7 +557,6 @@ Function AtriumMarkerIsOwn
   StrCpy $AtriumMarkerLine ""
   FileRead $AtriumMarkerHandle $AtriumMarkerLine
   FileClose $AtriumMarkerHandle
-  StrCpy $AtriumMarkerExpected "ATRIUM_RUST_INSTALL_V1|${BUNDLEID}|$INSTDIR"
   ${If} $AtriumMarkerLine == $AtriumMarkerExpected
     StrCpy $AtriumMarkerOwn 1
     Return
@@ -545,7 +572,20 @@ Function AtriumMarkerIsOwn
       StrCpy $AtriumExpectedLocation "$\"$INSTDIR$\""
       ${If} $AtriumRegLocation == $AtriumExpectedLocation
         StrCpy $AtriumMarkerOwn 1
+        Return
       ${EndIf}
+    ${EndIf}
+  ${EndIf}
+  ; V1 antigo com diretório não representável na página ANSI: mesmo prefixo de
+  ; identidade + registro apontando para esta pasta.
+  StrCpy $AtriumMarkerExpectedPrefix "ATRIUM_RUST_INSTALL_V1|${BUNDLEID}|"
+  StrLen $AtriumMarkerPrefixLen $AtriumMarkerExpectedPrefix
+  StrCpy $AtriumMarkerPrefix $AtriumMarkerLine $AtriumMarkerPrefixLen
+  ${If} $AtriumMarkerPrefix == $AtriumMarkerExpectedPrefix
+    ReadRegStr $AtriumRegLocation SHCTX "${UNINSTKEY}" "InstallLocation"
+    StrCpy $AtriumExpectedLocation "$\"$INSTDIR$\""
+    ${If} $AtriumRegLocation == $AtriumExpectedLocation
+      StrCpy $AtriumMarkerOwn 1
     ${EndIf}
   ${EndIf}
 FunctionEnd
@@ -602,10 +642,10 @@ Function AtriumCheckInstallDir
   !insertmacro AtriumCheckRuntimeCollision "vcruntime140_1.dll"
   !insertmacro AtriumCheckRuntimeCollision "vcruntime140_threads.dll"
   {{#each resources}}
-  !insertmacro AtriumCheckCollisionPath "$INSTDIR\{{this.[1]}}"
+  !insertmacro AtriumCheckCollisionPath "$INSTDIR\\{{this.[1]}}"
   {{/each}}
   {{#each binaries}}
-  !insertmacro AtriumCheckCollisionPath "$INSTDIR\{{this}}"
+  !insertmacro AtriumCheckCollisionPath "$INSTDIR\\{{this}}"
   {{/each}}
 FunctionEnd
 
@@ -616,7 +656,6 @@ Function AtriumInitTransaction
   System::Call 'kernel32::GetTickCount() i .r1'
   StrCpy $AtriumBackupFailed ""
   StrCpy $AtriumModificationStarted 0
-  StrCpy $AtriumRelaunchOld 0
   StrCpy $AtriumBackupActive 0
   StrCpy $AtriumUniqueTry 0
   atrium_unique_loop:
@@ -670,10 +709,10 @@ Function AtriumBackupExisting
   !insertmacro AtriumBackupPath "$INSTDIR\bin\vcruntime140_1.dll"
   !insertmacro AtriumBackupPath "$INSTDIR\bin\vcruntime140_threads.dll"
   {{#each resources}}
-  !insertmacro AtriumBackupPath "$INSTDIR\{{this.[1]}}"
+  !insertmacro AtriumBackupPath "$INSTDIR\\{{this.[1]}}"
   {{/each}}
   {{#each binaries}}
-  !insertmacro AtriumBackupPath "$INSTDIR\{{this}}"
+  !insertmacro AtriumBackupPath "$INSTDIR\\{{this}}"
   {{/each}}
 FunctionEnd
 
@@ -714,7 +753,13 @@ Function AtriumWriteMarker
     StrCpy $AtriumErrorText "Não foi possível gravar o marcador de instalação em $INSTDIR."
     Return
   ${EndIf}
-  FileWrite $AtriumMarkerHandle "ATRIUM_RUST_INSTALL_V1|${BUNDLEID}|$INSTDIR"
+  ClearErrors
+  FileWriteUTF16LE $AtriumMarkerHandle "ATRIUM_RUST_INSTALL_V2|${BUNDLEID}|$INSTDIR"
+  ${If} ${Errors}
+    FileClose $AtriumMarkerHandle
+    StrCpy $AtriumErrorText "Não foi possível gravar o marcador de instalação em $INSTDIR."
+    Return
+  ${EndIf}
   FileClose $AtriumMarkerHandle
   Call AtriumMarkerIsOwn
   ${If} $AtriumMarkerOwn <> 1
@@ -728,6 +773,7 @@ Function AtriumRollbackInstall
   ${EndIf}
   StrCpy $AtriumRestoreSeq 0
   StrCpy $AtriumRollbackFailed 0
+  StrCpy $AtriumRollbackFailedPath ""
   !insertmacro AtriumRestorePath "$INSTDIR\${MAINBINARYNAME}.exe"
   !insertmacro AtriumRestorePath "$INSTDIR\uninstall.exe"
   !insertmacro AtriumRestorePath "$INSTDIR\.atrium-rust-install"
@@ -752,19 +798,31 @@ Function AtriumRollbackInstall
   !insertmacro AtriumRestorePath "$INSTDIR\bin\vcruntime140_1.dll"
   !insertmacro AtriumRestorePath "$INSTDIR\bin\vcruntime140_threads.dll"
   {{#each resources}}
-  !insertmacro AtriumRestorePath "$INSTDIR\{{this.[1]}}"
+  !insertmacro AtriumRestorePath "$INSTDIR\\{{this.[1]}}"
   {{/each}}
   {{#each binaries}}
-  !insertmacro AtriumRestorePath "$INSTDIR\{{this}}"
+  !insertmacro AtriumRestorePath "$INSTDIR\\{{this}}"
   {{/each}}
   Call AtriumCleanupRuntimeTmp
-  ${If} $AtriumBackupDir != ""
-    RMDir /r "$AtriumBackupDir"
-    StrCpy $AtriumBackupDir ""
+  ${If} $AtriumRollbackFailed = 0
+    ${If} $AtriumBackupDir != ""
+      RMDir /r "$AtriumBackupDir"
+      StrCpy $AtriumBackupDir ""
+    ${EndIf}
+    {{#each resources_dirs}}
+    RMDir "$INSTDIR\\{{this}}"
+    {{/each}}
+  ${Else}
+    ; Preserva o backup íntegro e um diagnóstico quando a restauração falha.
+    ${If} $AtriumBackupDir != ""
+      ClearErrors
+      FileOpen $AtriumMarkerHandle "$AtriumBackupDir\rollback-failed.txt" w
+      ${IfNot} ${Errors}
+        FileWriteUTF16LE $AtriumMarkerHandle "Falha ao restaurar arquivo: $AtriumRollbackFailedPath$\r$\nPasta de instalação: $INSTDIR$\r$\nBackup preservado para recuperação manual."
+        FileClose $AtriumMarkerHandle
+      ${EndIf}
+    ${EndIf}
   ${EndIf}
-  {{#each resources_dirs}}
-  RMDir "$INSTDIR\{{this}}"
-  {{/each}}
   StrCpy $AtriumModificationStarted 0
   StrCpy $AtriumBackupActive 0
 FunctionEnd
@@ -781,12 +839,19 @@ FunctionEnd
 
 Function AtriumFailInstall
   ; Falha fechada: restaura os arquivos anteriores (ou remove os novos em
-  ; instalação nova), relança o app anterior quando havia instalação existente,
-  ; não chama .onInstSuccess e devolve código não-zero (silencioso sem UI).
+  ; instalação nova), relança o app anterior somente se a restauração foi
+  ; confirmada, preserva backup/diagnóstico em falha de restauração, não chama
+  ; .onInstSuccess e devolve código não-zero (silencioso sem UI).
+  StrCpy $AtriumRollbackFailed 0
+  StrCpy $AtriumRollbackFailedPath ""
   Call AtriumRollbackInstall
-  ${If} $AtriumRelaunchOld = 1
-  ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
-    nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
+  ${If} $AtriumRollbackFailed = 0
+    ${If} $AtriumRelaunchOld = 1
+    ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+      nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
+    ${EndIf}
+  ${Else}
+    StrCpy $AtriumErrorText "$AtriumErrorText Não foi possível restaurar todos os arquivos ($AtriumRollbackFailedPath). O backup foi preservado em $AtriumBackupDir; o aplicativo não foi relançado. Feche programas que estejam usando os arquivos e restaure o backup manualmente."
   ${EndIf}
   ${IfNot} ${Silent}
     MessageBox MB_ICONSTOP "$AtriumErrorText"
@@ -988,6 +1053,7 @@ Var InstalledDirCount
 
 Section Install
   Call AtriumReadOptions
+  StrCpy $AtriumRelaunchOld 0
   Call AtriumCheckInstallDir
   ${If} $AtriumCollisionFile != ""
     StrCpy $AtriumErrorText "A pasta de instalação escolhida já contém arquivos de outro programa ($AtriumCollisionFile). Para não sobrescrever nem remover arquivos alheios, escolha uma pasta vazia ou a pasta própria do ATRIUM Rust. Nada foi alterado."
@@ -998,6 +1064,12 @@ Section Install
   !ifmacrodef NSIS_HOOK_PREINSTALL
     !insertmacro NSIS_HOOK_PREINSTALL
   !endif
+
+  ; Salva o sinalizador antes do backup: em atualização silenciosa o app já foi
+  ; fechado e uma falha de preparação do backup precisa reabrir a versão atual.
+  StrCpy $AtriumRelaunchOld $AtriumInstallRecognized
+  StrCpy $AtriumRollbackFailed 0
+  StrCpy $AtriumRollbackFailedPath ""
 
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
@@ -1013,23 +1085,43 @@ Section Install
     Call AtriumFailInstall
   ${EndIf}
   StrCpy $AtriumModificationStarted 1
-  StrCpy $AtriumRelaunchOld $AtriumInstallRecognized
+
+  ; Em modo try, falha ao sobrescrever arquivo (lock/ACL/disco) apenas marca o
+  ; error flag em vez de abortar o NSIS sem rollback; cada File confere em seguida.
+  SetOverwrite try
 
   ; Copy main executable
+  ClearErrors
   File "${MAINBINARYSRCPATH}"
+  ${If} ${Errors}
+    StrCpy $AtriumErrorText "Não foi possível copiar ${MAINBINARYNAME}.exe para $INSTDIR. A instalação foi interrompida e os arquivos anteriores serão restaurados."
+    Call AtriumFailInstall
+  ${EndIf}
 
   ; Copy resources
   {{#each resources_dirs}}
     CreateDirectory "$INSTDIR\\{{this}}"
   {{/each}}
   {{#each resources}}
+    ClearErrors
     File /a "/oname={{this.[1]}}" "{{no-escape @key}}"
+    ${If} ${Errors}
+      StrCpy $AtriumErrorText "Não foi possível copiar os recursos para $INSTDIR. A instalação foi interrompida e os arquivos anteriores serão restaurados."
+      Call AtriumFailInstall
+    ${EndIf}
   {{/each}}
 
   ; Copy external binaries
   {{#each binaries}}
+    ClearErrors
     File /a "/oname={{this}}" "{{no-escape @key}}"
+    ${If} ${Errors}
+      StrCpy $AtriumErrorText "Não foi possível copiar os binários para $INSTDIR. A instalação foi interrompida e os arquivos anteriores serão restaurados."
+      Call AtriumFailInstall
+    ${EndIf}
   {{/each}}
+
+  SetOverwrite on
 
   ; O atrium-server.exe fica em bin\; exige o conjunto obrigatório dos runtimes
   ; VC++ do bundle na raiz, copia para temp exclusivo, compara conteúdo, preserva
@@ -1064,7 +1156,14 @@ Section Install
   {{/each}}
 
   ; Create uninstaller
+  SetOverwrite try
+  ClearErrors
   WriteUninstaller "$INSTDIR\uninstall.exe"
+  ${If} ${Errors}
+    StrCpy $AtriumErrorText "Não foi possível gravar uninstall.exe em $INSTDIR. A instalação foi interrompida e os arquivos anteriores serão restaurados."
+    Call AtriumFailInstall
+  ${EndIf}
+  SetOverwrite on
 
   ; Save $INSTDIR in registry for future installations
   WriteRegStr SHCTX "${MANUPRODUCTKEY}" "" $INSTDIR
@@ -1210,7 +1309,7 @@ Section Uninstall
 
   ; Delete resources
   {{#each resources}}
-    Delete "$INSTDIR\{{this.[1]}}"
+    Delete "$INSTDIR\\{{this.[1]}}"
   {{/each}}
   ; DLLs do VC runtime copiadas para junto do atrium-server.exe: somente os
   ; nomes explícitos do bundle (preserva bin\terceiro.dll e outros arquivos
@@ -1228,7 +1327,7 @@ Section Uninstall
 
   ; Delete external binaries
   {{#each binaries}}
-    Delete "$INSTDIR\{{this}}"
+    Delete "$INSTDIR\\{{this}}"
   {{/each}}
 
   ; Integrações compartilhadas de SO só são removidas pela instalação ativa.
@@ -1253,7 +1352,7 @@ Section Uninstall
   Delete "$INSTDIR\uninstall.exe"
 
   {{#each resources_ancestors}}
-  RMDir /REBOOTOK "$INSTDIR\{{this}}"
+  RMDir /REBOOTOK "$INSTDIR\\{{this}}"
   {{/each}}
   RMDir "$INSTDIR"
 

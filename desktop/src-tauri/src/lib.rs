@@ -601,6 +601,7 @@ pub(crate) fn start_boot(app: &tauri::AppHandle) -> StartupStatus {
                         "Aviso: o processo {pid} não confirmou término ao iniciar nova abertura."
                     ),
                 );
+                lock_state(&app).gate.record_unterminated_child(pid);
             }
             let _ = fs::remove_file(&paths.server_record_path);
         }
@@ -731,8 +732,11 @@ fn run_boot(app: &tauri::AppHandle, generation: u64) {
                 if !process_guard::terminate_child(&mut child) {
                     shell_log(
                         &paths,
-                        "Aviso: servidor de geração cancelada não confirmou término.",
+                        &format!(
+                            "Aviso: servidor de geração cancelada (processo {pid}) não confirmou término."
+                        ),
                     );
+                    lock_state(app).gate.record_unterminated_child(pid);
                 }
                 return;
             }
@@ -1013,6 +1017,7 @@ fn stop_server_internal(app: &tauri::AppHandle, lock_update: bool, wait_boot_wor
         let pid = child.id();
         if !process_guard::terminate_child(&mut child) {
             all_stopped = false;
+            lock_state(app).gate.record_unterminated_child(pid);
             shell_log(
                 &paths,
                 &format!("Aviso: o servidor local (processo {pid}) não confirmou término."),
@@ -1043,6 +1048,7 @@ fn stop_server_internal(app: &tauri::AppHandle, lock_update: bool, wait_boot_wor
             let pid = child.id();
             if !process_guard::terminate_child(&mut child) {
                 all_stopped = false;
+                lock_state(app).gate.record_unterminated_child(pid);
                 shell_log(
                     &paths,
                     &format!("Aviso: servidor tardio (processo {pid}) não confirmou término."),
@@ -1050,8 +1056,29 @@ fn stop_server_internal(app: &tauri::AppHandle, lock_update: bool, wait_boot_wor
             }
         }
     }
-    let _ = fs::remove_file(&paths.server_record_path);
-    shell_log(&paths, "ATRIUM encerrado; servidor local finalizado.");
+    // Se algum cancelamento não confirmou término, tenta novamente pelo PID
+    // registrado no gate antes de dizer que a parada foi limpa.
+    if let Some(pid) = lock_state(app).gate.unterminated_child() {
+        process_guard::terminate_tree(pid);
+        if process_guard::wait_until_gone(pid, Duration::from_secs(2)) {
+            lock_state(app).gate.clear_unterminated_child();
+        } else {
+            all_stopped = false;
+            shell_log(
+                &paths,
+                &format!("Aviso: processo {pid} permanece vivo após tentativa de encerramento."),
+            );
+        }
+    }
+    if all_stopped {
+        let _ = fs::remove_file(&paths.server_record_path);
+        shell_log(&paths, "ATRIUM encerrado; servidor local finalizado.");
+    } else {
+        shell_log(
+            &paths,
+            "Aviso: servidor local não confirmou término; registro de PID preservado.",
+        );
+    }
     all_stopped
 }
 

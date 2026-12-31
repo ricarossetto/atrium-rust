@@ -1,0 +1,30 @@
+[package]
+name = "handlebars"
+version = "6.3.0"
+edition = "2021"
+rust-version = "1.73"
+license = "MIT"
+description = "Handlebars templating implemented in Rust (vendored for the NSIS render check)."
+repository = "https://github.com/sunng87/handlebars-rust"
+
+[lib]
+name = "handlebars"
+path = "src/lib.rs"
+
+[dependencies]
+derive_builder = "0.20.2"
+log = "0.4.0"
+num-order = "1.2.0"
+pest = "=2.7.15"
+pest_derive = "=2.7.15"
+serde = "1.0.0"
+serde_json = "1.0.39"
+thiserror = "2"
+
+[features]
+default = []
+dir_source = []
+no_logging = []
+rust-embed = []
+script_helper = []
+string_helpers = []

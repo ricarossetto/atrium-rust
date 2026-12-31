@@ -792,14 +792,30 @@ if [[ -f "$RELEASE_WF" ]]; then
     "template NSIS faz backup dos destinos antes de alterar arquivos"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumRollbackInstall" \
     "template NSIS restaura backup em falha de instalação"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumMarkRollbackFailed" \
+    "template NSIS registra arquivo cuja restauração falhou"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "rollback-failed.txt" \
+    "template NSIS preserva backup e diagnóstico quando a restauração falha"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "FileReadUTF16LE" \
+    "template NSIS lê marcador V2 em UTF-16LE"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumCompareFiles" \
     "template NSIS compara conteúdo dos runtimes/backup"
-  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" '!insertmacro AtriumCheckCollisionPath "$INSTDIR\{{this.[1]}}"' \
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" '!insertmacro AtriumCheckCollisionPath "$INSTDIR\\{{this.[1]}}"' \
     "template NSIS gera checagem de colisão para todos os destinos renderizados"
-  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" '!insertmacro AtriumBackupPath "$INSTDIR\{{this.[1]}}"' \
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" '!insertmacro AtriumBackupPath "$INSTDIR\\{{this.[1]}}"' \
     "template NSIS inclui todos os destinos renderizados no backup"
-  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" '!insertmacro AtriumRestorePath "$INSTDIR\{{this.[1]}}"' \
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" '!insertmacro AtriumRestorePath "$INSTDIR\\{{this.[1]}}"' \
     "template NSIS inclui todos os destinos renderizados no rollback"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "ATRIUM_RUST_INSTALL_V2" \
+    "template NSIS grava marcador V2 em UTF-16LE"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "FileWriteUTF16LE" \
+    "template NSIS usa codificação explícita no marcador"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "SetOverwrite try" \
+    "template NSIS captura falhas nativas de File para acionar rollback"
+  assert_output_contains "desktop/scripts/validate-config.sh" "check-nsis-render.sh" \
+    "validate-config renderiza o template com Handlebars e valida caminhos"
+  assert_output_lacks "desktop/src-tauri/nsis/installer.nsi" '!insertmacro AtriumCheckCollisionPath "$INSTDIR\{{this.[1]}}"' \
+    "template NSIS não usa barra única que escapa a expressão Handlebars"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumIsActiveInstall" \
     "template NSIS protege registro/preferências/cofre na desinstalação de instalação inativa"
   assert_output_lacks "desktop/src-tauri/nsis/installer.nsi" "AtriumDeleteTempRuntimeDll" \

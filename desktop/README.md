@@ -54,16 +54,23 @@ em `desktop/src-tauri/Cargo.toml`; por isso não entra no CI básico do workspac
   encerra o servidor local (serializando instalação e boot: bloqueia nova
   abertura, cancela a geração e aguarda o worker), executa o NSIS silencioso
   (`/S /UPDATE /R /ARGS`) e sai para o instalador reiniciar o app. O feed é
-  móvel: estável em `releases/latest`; beta resolve a release publicada mais
-  recente pela API de releases do GitHub e depois exige o manifesto Ed25519
-  oficial. O cofre em `%APPDATA%\atrium-rust\data` e as preferências são
-  preservados. Falhas antes do spawn do NSIS (ou do encerramento do
+  móvel: estável em `releases/latest`; beta resolve, entre as releases
+  publicadas (não rascunho) retornadas pela API de releases do GitHub em
+  páginas pequenas e limitadas, a de maior versão SemVer elegível `v<versão>`
+  (não necessariamente a mais recente por data), e depois exige o manifesto
+  Ed25519 oficial. O cofre em `%APPDATA%\atrium-rust\data` e as preferências
+  são preservados. Falhas antes do spawn do NSIS (ou do encerramento do
   servidor/boot) mantêm o app/servidor na versão atual e religam o servidor;
-  se o NSIS já iniciou e falhar na cópia/validação, ele restaura os arquivos
-  anteriores do backup e relança o app anterior (interrupção abrupta do
-  instalador/power loss não é transacional). URLs em erros/logs são
-  sanitizadas (sem query/fragmento/userinfo). Nenhuma chave ou segredo novo
-  foi criado; o `tauri-plugin-updater` do Senda continua fora.
+  se o NSIS já iniciou e falhar na cópia/validação, ele tenta restaurar os
+  arquivos anteriores do backup e só relança o app anterior se a restauração
+  for confirmada. Se a restauração falhar, o backup é preservado em
+  `%TEMP%\atrium-rust-backup-*` com `rollback-failed.txt`, o app não é
+  relançado e a recuperação é manual; falha na preparação do backup (antes de
+  alterar arquivos) reabre a versão atual quando havia instalação reconhecida,
+  inclusive em atualização silenciosa. Interrupção abrupta do
+  instalador/power loss não é transacional. URLs em erros/logs são sanitizadas
+  (sem query/fragmento/userinfo). Nenhuma chave ou segredo novo foi criado; o
+  `tauri-plugin-updater` do Senda continua fora.
 - **Instalador de janela Windows x64:** o job `desktop-windows-x64` de
   `.github/workflows/release-installers.yml` compila `atrium-server`, sincroniza
   a UI WASM, gera o instalador NSIS one-click (`currentUser`) e o publica como
@@ -332,15 +339,20 @@ remoção no desinstalador também usa essa lista explícita (sem
 A pasta escolhida é checada antes de gravar contra **todos** os destinos
 renderizados do bundle (recursos como `ui-dist\styles.css`,
 `ui-dist\bootstrap.js`, `bin\README.md`, executáveis, runtimes, marcador) —
-não só alguns nomes. O marcador `.atrium-rust-install` precisa conter
-`ATRIUM_RUST_INSTALL_V1|br.adv.atrium.rust|<pasta>` (vazio/adulterado é
-colisão); em pasta não reconhecida, qualquer destino existente aborta sem
-sobrescrever nem apagar nada, enquanto arquivos alheios fora dos destinos
-(inclusive `bin\.atrium-tmp*`) são preservados. O temporário de runtime é
-exclusivo por execução (`bin\.atrium-rust-rt-<pid>-<tick>-<n>`). Antes de
-alterar arquivos o instalador grava backup dos destinos existentes e, em
-falha de cópia/validação/marcador, restaura o backup (ou remove os novos em
-instalação nova) e relança o exe anterior. O desinstalador de uma pasta antiga
+não só alguns nomes. O marcador `.atrium-rust-install` atual contém
+`ATRIUM_RUST_INSTALL_V2|br.adv.atrium.rust|<pasta>` em UTF-16LE explícito
+(caminhos Unicode preservados; marcadores antigos V1/`ATRIUM Rust` são aceitos
+para migração quando o registro coincide; vazio/adulterado é colisão); em
+pasta não reconhecida, qualquer destino existente aborta sem sobrescrever nem
+apagar nada, enquanto arquivos alheios fora dos destinos (inclusive
+`bin\.atrium-tmp*`) são preservados. O temporário de runtime é exclusivo por
+execução (`bin\.atrium-rust-rt-<pid>-<tick>-<n>`). Antes de alterar arquivos
+o instalador grava backup dos destinos existentes; em falha de cópia nativa
+(`File`), validação ou marcador ele restaura o backup (ou remove os novos em
+instalação nova) e relança o exe anterior somente se a restauração foi
+confirmada. Falha na restauração preserva `%TEMP%\atrium-rust-backup-*` e
+`rollback-failed.txt` sem relançar o app; falha na preparação do backup não
+altera arquivos e reabre a instalação anterior. O desinstalador de uma pasta antiga
 A executado depois de migrar para B compara `InstallLocation` com seu
 `$INSTDIR` e remove apenas arquivos próprios de A, sem desregistrar B nem
 tocar preferências/Run/associações/cofre (mesmo com remover dados em A); só a
@@ -509,12 +521,14 @@ cargo test --manifest-path desktop/src-tauri/Cargo.toml
   `ATRIUM_DESKTOP_UPDATE_FEED_URL`). O job `desktop-windows-x64` precisa
   recompilar o shell com a nova dependência `atrium-installer`.
 - [ ] Revalidar no Sandbox novo (com atualizar `$ExpectedSha`/`$ExpectedSize`):
-  verificações `6B.1`–`6B.15` para colisão completa (inclusive
+  verificações `6B.1`–`6B.20` para colisão completa (inclusive
   `ui-dist\styles.css`, `ui-dist\bootstrap.js`, `bin\README.md` e marcador
   vazio), sentinelas raiz/`bin\terceiro.dll`/`.atrium-tmp*` em
   instalação/reinstalação/desinstalação, rollback em falha de cópia/lock,
+  restauração que falha preservando backup/diagnóstico sem relançar,
   remoção da pasta antiga A com B ativa preservando registro/preferências/Run/
-  cofre, troca A → B do `Run` com `Autostart` 0/1, comando externo e ícone do
+  cofre, troca A → B do `Run` com `Autostart` 0/1, comando externo, marcador
+  V2 em caminho Unicode com compatibilidade legado e ícone do
   `setup.exe`/exe/atalhos/`DisplayIcon`; e o teste real do updater com manifesto
   `desktop_windows_x64` de versão maior/feed beta móvel.
 - [ ] Adaptar/expor autostart em macOS/Linux (o tray e o fechar-para-bandeja já

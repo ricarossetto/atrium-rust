@@ -48,9 +48,12 @@ pub const DEFAULT_STABLE_UPDATE_FEED_URL: &str =
 /// da API é apenas usada para escolher uma tag SemVer e montar a URL oficial do
 /// manifesto; a autenticidade continua vindo da assinatura Ed25519 do manifesto.
 pub const OFFICIAL_RELEASES_API_URL: &str =
-    "https://api.github.com/repos/ricarossetto/atrium-rust/releases?per_page=20";
+    "https://api.github.com/repos/ricarossetto/atrium-rust/releases?per_page=5";
 
-const MAX_RELEASES_API_BYTES: u64 = 512 * 1024;
+const RELEASES_API_PAGE_SIZE: usize = 5;
+const MAX_RELEASES_API_PAGES: usize = 6;
+const MAX_RELEASES_API_PAGE_BYTES: u64 = 1024 * 1024;
+const MAX_RELEASES_API_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
 const RELEASES_API_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Feed oficial da versão/canal instalado. No canal beta (pré-release), o
@@ -102,14 +105,10 @@ struct GitHubReleaseEntry {
     draft: bool,
 }
 
-/// Interpreta a lista JSON de releases do GitHub e devolve a URL oficial do
-/// `manifest.signed.json` da release publicada com maior versão SemVer (ignora
-/// rascunhos e tags fora do padrão `v<SemVer>`). A lista não é assinada; serve
-/// só para descoberta — o manifesto baixado depois ainda precisa de Ed25519.
-pub fn parse_latest_release_manifest_url(body: &[u8]) -> Result<String> {
+fn release_best_from_body(body: &[u8], best: &mut Option<(Version, String)>) -> Result<usize> {
     let entries: Vec<GitHubReleaseEntry> = serde_json::from_slice(body)
         .map_err(|e| InstallerError::json("API de releases do GitHub", e))?;
-    let mut best: Option<(Version, String)> = None;
+    let count = entries.len();
     for entry in entries {
         if entry.draft {
             continue;
@@ -124,9 +123,13 @@ pub fn parse_latest_release_manifest_url(body: &[u8]) -> Result<String> {
             .as_ref()
             .is_none_or(|(best_version, _)| version > *best_version)
         {
-            best = Some((version, entry.tag_name));
+            *best = Some((version, entry.tag_name));
         }
     }
+    Ok(count)
+}
+
+fn best_release_manifest_url(best: Option<(Version, String)>) -> Result<String> {
     let Some((_, tag)) = best else {
         return Err(InstallerError::InvalidManifest(
             "API de releases não retornou nenhuma release publicada com tag SemVer válida"
@@ -140,23 +143,79 @@ pub fn parse_latest_release_manifest_url(body: &[u8]) -> Result<String> {
     Ok(url)
 }
 
-/// Resolve o manifesto da release publicada mais recente a partir de uma URL de
-/// API compatível com a lista de releases do GitHub (loopback só em testes).
+/// Interpreta a lista JSON de releases de uma página e devolve a URL oficial do
+/// `manifest.signed.json` da release publicada com maior versão SemVer elegível
+/// (ignora rascunhos e tags fora do padrão `v<SemVer>`). A lista não é
+/// assinada; serve só para descoberta — o manifesto baixado depois ainda
+/// precisa de Ed25519.
+pub fn parse_latest_release_manifest_url(body: &[u8]) -> Result<String> {
+    let mut best = None;
+    release_best_from_body(body, &mut best)?;
+    best_release_manifest_url(best)
+}
+
+fn releases_api_page_url(api_url: &str, page: usize) -> String {
+    if page <= 1 {
+        return api_url.to_string();
+    }
+    let (base, query) = match api_url.split_once('?') {
+        Some((base, query)) => (base, query),
+        None => (api_url, ""),
+    };
+    let mut pairs: Vec<&str> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty() && !pair.starts_with("page="))
+        .collect();
+    let page_pair = format!("page={page}");
+    pairs.push(&page_pair);
+    format!("{base}?{}", pairs.join("&"))
+}
+
+/// Resolve o manifesto da release publicada com maior SemVer elegível a partir
+/// de uma URL de API compatível com a lista de releases do GitHub (loopback só
+/// em testes). A listagem é paginada em lotes pequenos com tetos por página,
+/// total e tempo, para não falhar com descrições/anexos volumosos.
 pub fn resolve_latest_release_manifest_url_from_api(
     api_url: &str,
     allow_insecure_loopback_for_tests: bool,
 ) -> Result<String> {
     validate_release_url(api_url, allow_insecure_loopback_for_tests)?;
-    let bytes = http_get_bytes(
-        api_url,
-        MAX_RELEASES_API_BYTES,
-        RELEASES_API_TIMEOUT,
-        allow_insecure_loopback_for_tests,
-        &[],
-    )?;
-    parse_latest_release_manifest_url(&bytes)
+    let deadline = Instant::now() + RELEASES_API_TIMEOUT;
+    let mut best: Option<(Version, String)> = None;
+    let mut total_bytes: u64 = 0;
+    for page in 1..=MAX_RELEASES_API_PAGES {
+        let page_url = releases_api_page_url(api_url, page);
+        validate_release_url(&page_url, allow_insecure_loopback_for_tests)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(InstallerError::Network {
+                url: sanitize_url_for_display(&page_url),
+                reason: "tempo limite esgotado ao paginar a lista de releases".to_string(),
+            });
+        }
+        let bytes = http_get_bytes(
+            &page_url,
+            MAX_RELEASES_API_PAGE_BYTES,
+            remaining,
+            allow_insecure_loopback_for_tests,
+            &[],
+        )?;
+        total_bytes = total_bytes.saturating_add(bytes.len() as u64);
+        if total_bytes > MAX_RELEASES_API_TOTAL_BYTES {
+            return Err(InstallerError::Network {
+                url: sanitize_url_for_display(&page_url),
+                reason: format!(
+                    "listagem de releases excedeu o limite total de {MAX_RELEASES_API_TOTAL_BYTES} bytes"
+                ),
+            });
+        }
+        let count = release_best_from_body(&bytes, &mut best)?;
+        if count < RELEASES_API_PAGE_SIZE {
+            break;
+        }
+    }
+    best_release_manifest_url(best)
 }
-
 /// Feed móvel oficial: resolve a release publicada mais recente via API de
 /// releases do GitHub (o canal estável continua usando `releases/latest`).
 pub fn resolve_latest_release_manifest_url(
@@ -948,6 +1007,22 @@ fn validate_hop_host(url: &str, allowed_release_hosts: &[String]) -> Result<()> 
     Ok(())
 }
 
+fn ureq_error_reason(error: &ureq::Error) -> String {
+    // Não reutiliza o Display de BadUri: ele pode carregar a URL completa com
+    // query/fragmento. Os demais erros também passam pelo sanitizador.
+    match error {
+        ureq::Error::Timeout(_) => "tempo limite esgotado".to_string(),
+        ureq::Error::HostNotFound => "host não encontrado".to_string(),
+        ureq::Error::ConnectionFailed => "falha de conexão".to_string(),
+        ureq::Error::BadUri(_) => "URL inválida para requisição HTTP".to_string(),
+        ureq::Error::TooManyRedirects => "redirecionamentos demais".to_string(),
+        ureq::Error::Io(err) => format!("erro de E/S de rede: {err}"),
+        ureq::Error::Protocol(err) => sanitize_urls_in_text(&format!("erro de protocolo: {err}")),
+        ureq::Error::Tls(message) => format!("erro de TLS: {message}"),
+        other => sanitize_urls_in_text(&other.to_string()),
+    }
+}
+
 fn http_get_bytes(
     url: &str,
     max_bytes: u64,
@@ -975,7 +1050,7 @@ fn http_get_bytes(
             .call()
             .map_err(|e| InstallerError::Network {
                 url: sanitize_url_for_display(&current_url),
-                reason: sanitize_urls_in_text(&e.to_string()),
+                reason: ureq_error_reason(&e),
             })?;
 
         let status = response.status().as_u16();
@@ -1110,6 +1185,15 @@ mod tests {
             .resolve(&uri_dns, &cfg, timeout)
             .expect_err("erro de DNS deve falhar fechado");
         assert!(err.to_string().contains("falha ao resolver DNS"), "{err}");
+    }
+
+    #[test]
+    fn erro_de_uri_nao_propaga_url_com_query_para_a_mensagem() {
+        let err = ureq::Error::BadUri("HTTPS://example.test/a,b?token=TESTE#frag".to_string());
+        let reason = ureq_error_reason(&err);
+        assert!(!reason.contains("TESTE"), "{reason}");
+        assert!(!reason.contains("example.test"), "{reason}");
+        assert_eq!(reason, "URL inválida para requisição HTTP");
     }
 
     #[test]

@@ -95,18 +95,25 @@ duplo clique, sem PowerShell, sem flags e sem terminal:
    renderizados do bundle (a lista de `ui-dist`, `bin`, executáveis, runtimes
    VC++ explícitos, recursos e binários — inclusive arquivos como
    `ui-dist\styles.css`, `ui-dist\bootstrap.js` e `bin\README.md`), além do
-   marcador `.atrium-rust-install`. O marcador só é aceito se tiver a
-   identidade/caminho válidos (`ATRIUM_RUST_INSTALL_V1|br.adv.atrium.rust|pasta`;
-   marcador vazio/adulterado é tratado como colisão); pasta não reconhecida
-   com qualquer destino já existente é recusada sem sobrescrever nem apagar
-   nada. O instalador só copia para `bin\` e remove de lá a lista explícita
-   dos 10 runtimes VC++ do bundle, usando diretório temporário exclusivo por
-   execução (não `bin\.atrium-tmp` fixo), validando o conjunto obrigatório e
-   comparando o conteúdo byte a byte antes e depois de promover. O instalador faz backup
-   dos destinos existentes antes de alterar arquivos: se uma cópia/validação
-   falhar, restaura os arquivos anteriores (ou remove os novos em instalação
-   nova) e relança o aplicativo anterior; falhas antes do backup não alteram
-   nada. Ao trocar de pasta personalizada (A → B) com **Iniciar com o Windows**
+   marcador `.atrium-rust-install`. O marcador atual é
+   `ATRIUM_RUST_INSTALL_V2|br.adv.atrium.rust|pasta` gravado/lido em UTF-16LE
+   explícito (preserva caminhos Unicode; marcadores antigos
+   `ATRIUM_RUST_INSTALL_V1`/`ATRIUM Rust` são aceitos para migração quando o
+   registro aponta para a mesma pasta; vazio/adulterado é tratado como
+   colisão); pasta não reconhecida com qualquer destino já existente é
+   recusada sem sobrescrever nem apagar nada. O instalador só copia para `bin\`
+   e remove de lá a lista explícita dos 10 runtimes VC++ do bundle, usando
+   diretório temporário exclusivo por execução (não `bin\.atrium-tmp` fixo),
+   validando o conjunto obrigatório e comparando o conteúdo byte a byte antes e
+   depois de promover. O instalador faz backup dos destinos existentes antes de
+   alterar arquivos: falha na preparação do backup não altera nada e reabre a
+   instalação anterior reconhecida (inclusive em atualização silenciosa); em
+   falha de cópia nativa (`File`), validação ou marcador, restaura os arquivos
+   anteriores (ou remove os novos em instalação nova) e relança o aplicativo
+   anterior somente se a restauração for confirmada. Se a restauração falhar,
+   o backup fica preservado em `%TEMP%\atrium-rust-backup-*` com
+   `rollback-failed.txt`, o aplicativo não é relançado e a recuperação é
+   manual. Ao trocar de pasta personalizada (A → B) com **Iniciar com o Windows**
    marcado, o instalador corrige o valor `Run\ATRIUM Rust` para a pasta B; se
    desmarcado, o instalador remove o comando próprio de A; comandos de outros
    programas não são tocados. O desinstalador apenas remove o comando próprio
@@ -139,9 +146,11 @@ item **Verificar atualizações** do menu da bandeja:
 - O feed padrão é móvel: no canal estável,
   `releases/latest/download/manifest.signed.json`; na beta (versão
   pré-release), o aplicativo consulta a lista pública de releases do GitHub
-  (`api.github.com/repos/ricarossetto/atrium-rust/releases`) e escolhe a
-  release publicada (não rascunho) com maior versão SemVer `v<versão>`,
-  baixando depois o `manifest.signed.json` oficial daquela tag. A resposta da
+  (`api.github.com/repos/ricarossetto/atrium-rust/releases`) em páginas
+  pequenas com limites de tamanho/tempo e escolhe, entre as releases
+  publicadas (não rascunho) retornadas, a de maior versão SemVer elegível
+  `v<versão>` (não necessariamente a mais recente por data), baixando depois o
+  `manifest.signed.json` oficial daquela tag. A resposta da
   API serve só para descoberta; a assinatura Ed25519 do manifesto, o canal, o
   anti-downgrade e o SHA-256 do instalador continuam obrigatórios. Se a API
   falhar/limitar ou não houver release válida, a verificação mostra erro e
@@ -153,12 +162,16 @@ item **Verificar atualizações** do menu da bandeja:
   servidor/abertura) mantém o ATRIUM na versão atual e religa o servidor local;
   o motivo fica no `logs\server.log` (URLs são sanitizadas sem query/fragmento/
   userinfo). Se o NSIS já iniciou e falhar na cópia/validação dos arquivos, ele
-  faz rollback dos destinos a partir do backup e relança o aplicativo anterior;
-  o cofre em `%APPDATA%\atrium-rust` fica fora desse fluxo. Uma interrupção
-  abrupta do processo do instalador (queda de energia/morte forçada) não é
-  transacional; nesse caso reinstale o setup ou use o backup do cofre. O
-  instalador NSIS continua sem Authenticode; o SmartScreen pode avisar também
-  na execução silenciosa do atualizador.
+  tenta fazer rollback dos destinos a partir do backup e só relança o aplicativo
+  anterior se a restauração for confirmada; se a restauração falhar, preserva o
+  backup em `%TEMP%\atrium-rust-backup-*` com `rollback-failed.txt` e não
+  relança o app (recuperação manual). Falha na preparação do backup antes de
+  alterar arquivos reabre a instalação anterior reconhecida. O cofre em
+  `%APPDATA%\atrium-rust` fica fora desse fluxo. Uma interrupção abrupta do
+  processo do instalador (queda de energia/morte forçada) não é transacional;
+  nesse caso reinstale o setup ou use o backup do cofre. O instalador NSIS
+  continua sem Authenticode; o SmartScreen pode avisar também na execução
+  silenciosa do atualizador.
 
 ### Teste rápido no Windows (autostart, bandeja, atualização e desinstalação)
 
@@ -200,8 +213,9 @@ Limitações desta versão do instalador de janela:
   antes da execução.
 - O atualizador do desktop cobre Windows x64 e depende do campo aditivo
   `desktop_windows_x64` no manifesto assinado (gerado quando o job
-  `desktop-windows-x64` conclui). No canal beta, o feed padrão resolve a
-  release publicada mais recente pela API de releases do GitHub e baixa o
+  `desktop-windows-x64` conclui). No canal beta, o feed padrão resolve, em
+  páginas limitadas da API de releases do GitHub, a release publicada de maior
+  SemVer elegível (não necessariamente a mais recente por data) e baixa o
   `manifest.signed.json` oficial daquela tag (como no CLI);
   `ATRIUM_DESKTOP_UPDATE_FEED_URL` continua como override HTTPS opcional.
   Não há atualização automática de janela para Windows ARM64, macOS ou Linux.
@@ -461,7 +475,7 @@ Uma versão antiga pode ter sido instalada, ou guardar os dados, em uma pasta qu
 
 ### Pela linha de comando
 
-No canal beta, o fluxo padrão descobre a release publicada mais recente pela API de releases do GitHub e baixa o `manifest.signed.json` assinado daquela tag:
+No canal beta, o fluxo padrão resolve, em páginas limitadas da API de releases do GitHub, a release publicada de maior SemVer elegível (não necessariamente a mais recente por data) e baixa o `manifest.signed.json` assinado daquela tag:
 
 ```bash
 ~/.local/share/atrium-rust/bin/atrium update check
@@ -484,7 +498,7 @@ No Windows, a atualização também renova o desinstalador e os scripts de regis
 
 ### Automática
 
-O servidor pode verificar e aplicar atualizações em segundo plano, a cada seis horas por padrão. O instalador grava `ATRIUM_INSTALL_DIR` no `atrium.env` e nos lançadores/serviços do sistema, e uma instalação feita pelos comandos oficiais da release já fica com um manifesto assinado configurado, inclusive quando instalada com `--bundle` sem `--feed-url` (no canal estável, `releases/latest/download/manifest.signed.json`; na beta, o endereço de tag é mantido como referência, mas a verificação padrão resolve pela API de releases do GitHub a release publicada mais recente, como no desktop). A tela **Integrações e fontes**, no cartão **Atualizações do aplicativo**, mostra a versão, o canal, a frequência e os botões de verificar, atualizar e reverter. Uma atualização aplicada só entra em uso depois de reiniciar. A assinatura Ed25519 do manifesto continua obrigatória.
+O servidor pode verificar e aplicar atualizações em segundo plano, a cada seis horas por padrão. O instalador grava `ATRIUM_INSTALL_DIR` no `atrium.env` e nos lançadores/serviços do sistema, e uma instalação feita pelos comandos oficiais da release já fica com um manifesto assinado configurado, inclusive quando instalada com `--bundle` sem `--feed-url` (no canal estável, `releases/latest/download/manifest.signed.json`; na beta, o endereço de tag é mantido como referência, mas a verificação padrão resolve em páginas limitadas da API de releases do GitHub a release publicada de maior SemVer elegível, como no desktop; com a atualização automática desligada ou em aviso de preferência o loop não consulta a API). A tela **Integrações e fontes**, no cartão **Atualizações do aplicativo**, mostra a versão, o canal, a frequência e os botões de verificar, atualizar e reverter. Uma atualização aplicada só entra em uso depois de reiniciar. A assinatura Ed25519 do manifesto continua obrigatória.
 
 **Beta e override de feed:** no fluxo padrão beta, a descoberta usa a API pública de releases do GitHub e depois baixa o `manifest.signed.json` oficial da tag escolhida, sempre conferindo Ed25519/anti-downgrade/limites; não é preciso fixar a tag manualmente. Falhas da API (rede/limite de requisições) viram erro de verificação sem trocar a versão. `--feed-url` na linha de comando e `ATRIUM_UPDATE_FEED_URL` no `atrium.env` continuam tendo precedência como override explícito (inclusive para um manifesto fixo).
 

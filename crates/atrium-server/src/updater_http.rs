@@ -102,6 +102,14 @@ impl Drop for InProgressGuard {
     }
 }
 
+fn auto_update_should_check(notified: bool, state: &InstallState) -> bool {
+    !notified && state.auto_update_enabled
+}
+
+fn auto_update_interval_minutes(state: &InstallState) -> u64 {
+    clamp_check_interval_minutes(state.check_interval_minutes)
+}
+
 /// Gerenciador thread-safe de atualizações do aplicativo.
 pub struct UpdateManager {
     running_version: String,
@@ -173,6 +181,23 @@ impl UpdateManager {
         self.build_updater_config_with_mobile(true)
     }
 
+    fn load_local_install_state(&self) -> Result<InstallState, ApiError> {
+        let Some(install_dir) = self.install_dir.clone() else {
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Instalação manual sem diretório de atualizações configurado.",
+            )
+            .with_code("UPDATES_NOT_CONFIGURED"));
+        };
+        load_install_state(&install_dir).map_err(|_| {
+            ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Instalação gerenciada não encontrada neste servidor.",
+            )
+            .with_code("UPDATES_NOT_MANAGED")
+        })
+    }
+
     fn build_updater_config_with_mobile(
         &self,
         resolve_mobile_beta: bool,
@@ -184,13 +209,7 @@ impl UpdateManager {
             )
             .with_code("UPDATES_NOT_CONFIGURED"));
         };
-        let state = load_install_state(&install_dir).map_err(|_| {
-            ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Instalação gerenciada não encontrada neste servidor.",
-            )
-            .with_code("UPDATES_NOT_MANAGED")
-        })?;
+        let state = self.load_local_install_state()?;
         let configured_feed = self
             .feed_url
             .as_deref()
@@ -356,6 +375,21 @@ impl UpdateManager {
                     () = tokio::time::sleep(Duration::from_secs(next_minutes.saturating_mul(60))) => false,
                     () = manager.settings_notify.notified() => true,
                 };
+                // Primeiro lê apenas o estado local: mudança de preferência ou
+                // atualização desligada não pode consultar a API de releases.
+                let local_manager = Arc::clone(&manager);
+                let Ok(Ok(local_state)) =
+                    tokio::task::spawn_blocking(move || local_manager.load_local_install_state())
+                        .await
+                else {
+                    continue;
+                };
+                next_minutes = auto_update_interval_minutes(&local_state);
+                if !auto_update_should_check(notified, &local_state) {
+                    continue;
+                }
+                // Só depois da decisão de verificar resolve o feed (inclusive a
+                // API beta móvel) e confirma o estado mais recente.
                 let cfg_manager = Arc::clone(&manager);
                 let Ok(Ok((platform, state, cfg))) =
                     tokio::task::spawn_blocking(move || cfg_manager.build_updater_config()).await
@@ -363,8 +397,8 @@ impl UpdateManager {
                     // Falha transitória (ex.: API de releases/limite) não encerra o loop.
                     continue;
                 };
-                next_minutes = clamp_check_interval_minutes(state.check_interval_minutes);
-                if notified || !state.auto_update_enabled {
+                next_minutes = auto_update_interval_minutes(&state);
+                if !auto_update_should_check(notified, &state) {
                     continue;
                 }
                 let Some(_guard) = InProgressGuard::try_acquire(&manager.in_progress) else {
@@ -980,8 +1014,59 @@ pub(crate) async fn save_system_update_settings(
 
 #[cfg(test)]
 mod tests {
-    use super::managed_install_dir_of;
+    use super::{
+        auto_update_interval_minutes, auto_update_should_check, managed_install_dir_of,
+        InstallState, TargetPlatform,
+    };
     use std::fs;
+
+    fn install_state_for_schedule(enabled: bool, minutes: u64) -> InstallState {
+        InstallState {
+            schema_version: 1,
+            platform: TargetPlatform::WindowsX64,
+            active_version: "0.1.0-beta.4".to_string(),
+            previous_version: None,
+            channel: "beta".to_string(),
+            auto_update_enabled: enabled,
+            update_feed_url: None,
+            check_interval_minutes: minutes,
+            trusted_public_keys: Vec::new(),
+            install_dir: std::path::PathBuf::from("/tmp/atrium-teste"),
+            data_dir: std::path::PathBuf::from("/tmp/atrium-dados"),
+            installed_at: "2026-12-31T00:00:00Z".to_string(),
+            updated_at: "2026-12-31T00:00:00Z".to_string(),
+            last_error: None,
+            rolled_back_from: None,
+            managed_files: Vec::new(),
+            applications_dir: None,
+            service_dir: None,
+            vault_origin: None,
+        }
+    }
+
+    #[test]
+    fn agendador_nao_consulta_api_com_preferencia_desligada_ou_aviso_e_respeita_intervalo() {
+        let disabled = install_state_for_schedule(false, 15);
+        assert!(!auto_update_should_check(false, &disabled));
+        assert!(!auto_update_should_check(true, &disabled));
+        let enabled = install_state_for_schedule(true, 15);
+        assert!(auto_update_should_check(false, &enabled));
+        assert!(
+            !auto_update_should_check(true, &enabled),
+            "aviso de mudança de preferência recarrega o estado sem verificar"
+        );
+        // Expiração do intervalo e mudança de preferência refletem no próximo ciclo.
+        let changed = install_state_for_schedule(true, 240);
+        assert_eq!(auto_update_interval_minutes(&changed), 240);
+        assert_eq!(
+            auto_update_interval_minutes(&install_state_for_schedule(true, 5)),
+            15
+        );
+        assert_eq!(
+            auto_update_interval_minutes(&install_state_for_schedule(false, 99_999)),
+            10_080
+        );
+    }
 
     #[test]
     fn pasta_da_instalacao_e_deduzida_do_executavel_da_versao() {

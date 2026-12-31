@@ -476,6 +476,38 @@ fn resolvedor_movel_beta_escolhe_maior_semver_ignora_rascunhos_e_tags_invalidas(
 }
 
 #[test]
+fn resolvedor_beta_pagina_listagem_volumosa_e_escolhe_maior_semver() {
+    let server = ReleaseServer::start();
+    // Cada página tem 5 releases completas (~600 KiB); a listagem total passa
+    // do antigo limite de 512 KiB e só é encontrada paginando.
+    let padding = "x".repeat(120_000);
+    let page1 = serde_json::json!([
+        {"tag_name": "v0.1.0-beta.4", "draft": false, "body": padding.clone()},
+        {"tag_name": "v0.1.0-beta.3", "draft": false, "body": padding.clone()},
+        {"tag_name": "v0.1.0-beta.2", "draft": false, "body": padding.clone()},
+        {"tag_name": "v0.1.0-beta.1", "draft": false, "body": padding.clone()},
+        {"tag_name": "v0.0.9", "draft": false, "body": padding.clone()}
+    ])
+    .to_string();
+    assert!(
+        page1.len() > 512 * 1024,
+        "página 1 precisa exceder o limite antigo"
+    );
+    let page2 = serde_json::json!([
+        {"tag_name": "v0.1.0-beta.5", "draft": false},
+        {"tag_name": "v9.9.9", "draft": true}
+    ])
+    .to_string();
+    server.publish("/releases?per_page=5", page1.into_bytes());
+    server.publish("/releases?per_page=5&page=2", page2.into_bytes());
+    let api_url = format!("{}/releases?per_page=5", server.base_url);
+    assert_eq!(
+        resolve_latest_release_manifest_url_from_api(&api_url, true).unwrap(),
+        "https://github.com/ricarossetto/atrium-rust/releases/download/v0.1.0-beta.5/manifest.signed.json"
+    );
+}
+
+#[test]
 fn erro_de_rede_nao_expoe_query_fragmento_ou_userinfo() {
     let server = ReleaseServer::start();
     let feed_url = format!(
