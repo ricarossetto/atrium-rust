@@ -588,6 +588,7 @@ pub(crate) fn start_boot(app: &tauri::AppHandle) -> StartupStatus {
 
     let app = app.clone();
     thread::spawn(move || {
+        let mut previous_unconfirmed: Option<u32> = None;
         if let Some(mut child) = previous {
             let pid = child.id();
             shell_log(
@@ -602,10 +603,55 @@ pub(crate) fn start_boot(app: &tauri::AppHandle) -> StartupStatus {
                     ),
                 );
                 lock_state(&app).gate.record_unterminated_child(pid);
+                previous_unconfirmed = Some(pid);
+            } else {
+                let _ = fs::remove_file(&paths.server_record_path);
             }
-            let _ = fs::remove_file(&paths.server_record_path);
         }
-        run_boot(&app, generation);
+        if let Some(pid) = previous_unconfirmed {
+            // Não inicia outro servidor nem sobrescreve server.pid enquanto o
+            // anterior não confirmou término.
+            finish_failed(
+                &app,
+                generation,
+                Failure::Spawn(format!(
+                    "O servidor anterior (processo {pid}) não confirmou término; o registro de PID foi preservado."
+                )),
+            );
+        } else {
+            // PID pendente de cancelamento anterior também é reconferido por
+            // identidade antes de qualquer nova abertura.
+            let pending_pid = lock_state(&app).gate.unterminated_child();
+            let pending_resolved = match pending_pid {
+                Some(pid) => match bundled_server(&app) {
+                    Ok(server) => process_guard::terminate_bundled_server_if_alive(
+                        pid,
+                        &server,
+                        Duration::from_secs(2),
+                    ),
+                    Err(_) => false,
+                },
+                None => true,
+            };
+            if pending_resolved {
+                if let Some(pid) = pending_pid {
+                    let mut guard = lock_state(&app);
+                    if guard.gate.unterminated_child() == Some(pid) {
+                        guard.gate.clear_unterminated_child();
+                    }
+                }
+                run_boot(&app, generation);
+            } else {
+                finish_failed(
+                    &app,
+                    generation,
+                    Failure::Spawn(
+                        "O servidor anterior ainda não confirmou término; o registro de PID foi preservado."
+                            .to_string(),
+                    ),
+                );
+            }
+        }
         lock_state(&app).gate.finish_boot_worker();
     });
     status
@@ -1057,18 +1103,34 @@ fn stop_server_internal(app: &tauri::AppHandle, lock_update: bool, wait_boot_wor
         }
     }
     // Se algum cancelamento não confirmou término, tenta novamente pelo PID
-    // registrado no gate antes de dizer que a parada foi limpa.
-    if let Some(pid) = lock_state(app).gate.unterminated_child() {
-        process_guard::terminate_tree(pid);
-        if process_guard::wait_until_gone(pid, Duration::from_secs(2)) {
-            lock_state(app).gate.clear_unterminated_child();
-        } else {
-            all_stopped = false;
-            shell_log(
-                &paths,
-                &format!("Aviso: processo {pid} permanece vivo após tentativa de encerramento."),
-            );
-        }
+    // registrado no gate, conferindo o executável e sem reter o mutex durante
+    // a espera (a limpeza reacquire o lock com segurança).
+    let pending_confirmed = boot_gate::confirm_unterminated_child(
+        || lock_state(app).gate.unterminated_child(),
+        |pid| match bundled_server(app) {
+            Ok(server) => process_guard::terminate_bundled_server_if_alive(
+                pid,
+                &server,
+                Duration::from_secs(2),
+            ),
+            Err(_) => false,
+        },
+        |pid| {
+            let mut guard = lock_state(app);
+            if guard.gate.unterminated_child() == Some(pid) {
+                guard.gate.clear_unterminated_child();
+                true
+            } else {
+                false
+            }
+        },
+    );
+    if !pending_confirmed {
+        all_stopped = false;
+        shell_log(
+            &paths,
+            "Aviso: processo pendente da parada anterior não confirmou término.",
+        );
     }
     if all_stopped {
         let _ = fs::remove_file(&paths.server_record_path);

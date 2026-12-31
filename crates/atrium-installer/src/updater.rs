@@ -1016,9 +1016,9 @@ fn ureq_error_reason(error: &ureq::Error) -> String {
         ureq::Error::ConnectionFailed => "falha de conexão".to_string(),
         ureq::Error::BadUri(_) => "URL inválida para requisição HTTP".to_string(),
         ureq::Error::TooManyRedirects => "redirecionamentos demais".to_string(),
-        ureq::Error::Io(err) => format!("erro de E/S de rede: {err}"),
-        ureq::Error::Protocol(err) => sanitize_urls_in_text(&format!("erro de protocolo: {err}")),
-        ureq::Error::Tls(message) => format!("erro de TLS: {message}"),
+        ureq::Error::Io(_) => "erro de E/S de rede".to_string(),
+        ureq::Error::Protocol(_) => "erro de protocolo HTTP".to_string(),
+        ureq::Error::Tls(_) => "erro de TLS".to_string(),
         other => sanitize_urls_in_text(&other.to_string()),
     }
 }
@@ -1194,6 +1194,19 @@ mod tests {
         assert!(!reason.contains("TESTE"), "{reason}");
         assert!(!reason.contains("example.test"), "{reason}");
         assert_eq!(reason, "URL inválida para requisição HTTP");
+
+        let io = ureq::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "falha em https://example.test/x(y)?token=TESTE",
+        ));
+        let reason = ureq_error_reason(&io);
+        assert_eq!(reason, "erro de E/S de rede");
+        assert!(!reason.contains("TESTE"), "{reason}");
+
+        let tls = ureq::Error::Tls("https://example.test/x(y)?token=TESTE");
+        let reason = ureq_error_reason(&tls);
+        assert_eq!(reason, "erro de TLS");
+        assert!(!reason.contains("TESTE"), "{reason}");
     }
 
     #[test]

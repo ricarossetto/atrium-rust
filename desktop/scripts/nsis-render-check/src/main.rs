@@ -70,6 +70,10 @@ fn fixture() -> Value {
             json!(["bin", "bin\\atrium-server.exe"]),
         ),
         (
+            "desktop/resources/bin/atrium-rust-desktop.exe",
+            json!(["bin", "bin\\atrium-rust-desktop.exe"]),
+        ),
+        (
             "desktop/ui-dist/styles.css",
             json!(["ui-dist", "ui-dist\\styles.css"]),
         ),
@@ -184,6 +188,7 @@ fn main() {
         "ui-dist\\index.html",
         "bin\\README.md",
         "bin\\atrium-server.exe",
+        "bin\\atrium-rust-desktop.exe",
         "vcruntime140.dll",
         "atrium-sidecar.exe",
     ];
@@ -195,6 +200,7 @@ fn main() {
             format!("!insertmacro AtriumBackupPath \"{full}\""),
             format!("!insertmacro AtriumRestorePath \"{full}\""),
             format!("Delete \"{full}\""),
+            format!("!insertmacro AtriumPromotePath \"$AtriumStageDir\\{path}\" \"{full}\""),
         ] {
             assert!(
                 lines.iter().any(|line| *line == expected),
@@ -206,6 +212,12 @@ fn main() {
             "File /oname ausente/incorreto para {path}"
         );
     }
+    assert!(rendered.contains("SetOutPath \"$AtriumStageDir\""));
+    assert!(
+        lines.iter().any(|line| *line
+            == "!insertmacro AtriumPromotePath \"$AtriumStageDir\\${MAINBINARYNAME}.exe\" \"$INSTDIR\\${MAINBINARYNAME}.exe\""),
+        "promoção do executável principal ausente/incorreta"
+    );
     assert!(rendered.contains("\"desktop/resources/bin/atrium-server.exe\""));
     println!(
         "NSIS render OK: Handlebars 6.3.0; {} caminhos reais verificados",

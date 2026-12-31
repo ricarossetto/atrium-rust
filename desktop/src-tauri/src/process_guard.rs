@@ -543,6 +543,32 @@ pub fn terminate_tree(pid: u32) {
     }
 }
 
+/// Encerra o PID somente se ele ainda for o servidor empacotado desta
+/// instalação (protege contra PID reciclado por outro executável em uma nova
+/// tentativa de término). Devolve `true` quando o processo deixou de ser o nosso
+/// servidor — seja por já ter saído, por ter sido encerrado, ou porque o número
+/// foi reciclado por outro executável.
+pub fn terminate_bundled_server_if_alive(
+    pid: u32,
+    bundled_server: &Path,
+    timeout: std::time::Duration,
+) -> bool {
+    if !is_bundled_server(pid, bundled_server) {
+        return true;
+    }
+    terminate_tree(pid);
+    let start = std::time::Instant::now();
+    loop {
+        if !is_bundled_server(pid, bundled_server) {
+            return true;
+        }
+        if start.elapsed() >= timeout {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 /// Espera o processo sumir, por no máximo `timeout`.
 pub fn wait_until_gone(pid: u32, timeout: std::time::Duration) -> bool {
     let start = std::time::Instant::now();
@@ -712,6 +738,33 @@ mod tests {
         terminate_tree(pid);
         assert!(wait_until_reaped(&mut child, Duration::from_secs(5)));
         assert!(wait_until_gone(pid, Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn retry_de_termino_confere_identidade_do_executavel() {
+        let mut child = long_running_child();
+        let pid = child.id();
+        let foreign = std::env::temp_dir().join("atrium-outro-programa.exe");
+        assert!(
+            terminate_bundled_server_if_alive(pid, &foreign, Duration::from_millis(100)),
+            "PID de outro executável é tratado como já ausente"
+        );
+        assert!(
+            process_alive(pid),
+            "processo de outro executável não pode ser encerrado pelo retry"
+        );
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        {
+            let image = process_image_path(pid).unwrap();
+            assert!(terminate_bundled_server_if_alive(
+                pid,
+                &image,
+                Duration::from_secs(3)
+            ));
+            assert!(wait_until_gone(pid, Duration::from_secs(3)));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]

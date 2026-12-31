@@ -45,9 +45,10 @@ fn find_http_url_start(text: &str) -> Option<usize> {
 }
 
 fn is_url_text_delimiter(c: char) -> bool {
-    // Vírgula e colchete podem fazer parte da URL (path/query e IPv6), então
-    // não delimitam; o corte de query/fragmento remove o segredo no fim.
-    c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | '}')
+    // Parêntese, apóstrofo, vírgula e colchete podem fazer parte do path/query
+    // ou de IPv6; só whitespace e delimitadores fortes encerram a URL. O corte
+    // de query/fragmento remove o segredo mesmo que a URL continue no texto.
+    c.is_whitespace() || matches!(c, '"' | '<' | '>')
 }
 
 /// Sanitiza URLs embutidas em texto livre (ex.: mensagens de erro de rede),
@@ -140,8 +141,9 @@ impl fmt::Display for InstallerError {
             }
             InstallerError::Network { url, reason } => write!(
                 f,
-                "erro de rede ao acessar {}: {reason}",
-                sanitize_url_for_display(url)
+                "erro de rede ao acessar {}: {}",
+                sanitize_url_for_display(url),
+                sanitize_urls_in_text(reason)
             ),
             InstallerError::UnsupportedPlatform(platform) => {
                 write!(f, "plataforma não suportada: {platform}")
@@ -250,6 +252,33 @@ mod tests {
         assert!(out.contains("HTTP://host/p"), "{out}");
         for secret in ["TESTE", "frag", "senha", "SEGREDO", "OUTRO", "token", "k="] {
             assert!(!out.contains(secret), "vazou {secret}: {out}");
+        }
+    }
+
+    #[test]
+    fn sanitize_urls_in_text_cobre_parenteses_apostrofo_ipv6_e_caixa() {
+        let text = "erro https://example.test/x(y)?token=TESTE e https://example.test/o'reilly?k=SEGREDO#f e HTTPS://[2001:db8::1]/a(b)?z=OUTRO";
+        let out = sanitize_urls_in_text(text);
+        assert!(out.contains("https://example.test/x(y)"), "{out}");
+        assert!(out.contains("https://example.test/o'reilly"), "{out}");
+        assert!(out.contains("HTTPS://[2001:db8::1]/a(b)"), "{out}");
+        for secret in ["TESTE", "SEGREDO", "OUTRO", "token", "k=", "z=", "#f"] {
+            assert!(!out.contains(secret), "vazou {secret}: {out}");
+        }
+    }
+
+    #[test]
+    fn display_de_network_sanitiza_reason_com_url() {
+        let err = InstallerError::Network {
+            url: "https://example.test/feed?token=URLSEGREDO".to_string(),
+            reason: "falhou em https://example.test/x(y)?token=TESTE e https://example.test/o'reilly?k=SEGREDO"
+                .to_string(),
+        };
+        let text = err.to_string();
+        assert!(text.contains("https://example.test/feed"), "{text}");
+        assert!(text.contains("https://example.test/x(y)"), "{text}");
+        for secret in ["URLSEGREDO", "TESTE", "SEGREDO"] {
+            assert!(!text.contains(secret), "vazou {secret}: {text}");
         }
     }
 

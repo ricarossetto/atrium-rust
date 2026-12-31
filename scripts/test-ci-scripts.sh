@@ -792,6 +792,12 @@ if [[ -f "$RELEASE_WF" ]]; then
     "template NSIS faz backup dos destinos antes de alterar arquivos"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumRollbackInstall" \
     "template NSIS restaura backup em falha de instalação"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumPromotePath" \
+    "template NSIS extrai em staging e promove destinos com Rename"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" ".onInstFailed" \
+    "template NSIS captura aborto nativo de instalação para rollback"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumMarkerV1ExpectedAnsi" \
+    "template NSIS restringe compatibilidade V1 à conversão ANSI esperada"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumMarkRollbackFailed" \
     "template NSIS registra arquivo cuja restauração falhou"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "rollback-failed.txt" \

@@ -93,9 +93,30 @@ impl BootGate {
     }
 }
 
+/// Confirma o término de um PID pendente sem manter o mutex durante a espera.
+/// `read_pid` roda com qualquer lock interno liberado ao retornar; `resolve`
+/// tenta encerrar/confirmar o processo; `clear_if` só limpa se o PID ainda for o
+/// mesmo verificado. Devolve `true` somente quando o registro foi resolvido.
+pub(crate) fn confirm_unterminated_child<R, E, C>(read_pid: R, resolve: E, clear_if: C) -> bool
+where
+    R: FnOnce() -> Option<u32>,
+    E: FnOnce(u32) -> bool,
+    C: FnOnce(u32) -> bool,
+{
+    let Some(pid) = read_pid() else {
+        return true;
+    };
+    if !resolve(pid) {
+        return false;
+    }
+    clear_if(pid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::Duration;
 
     #[test]
     fn boot_lento_cancelado_por_update_e_falha_de_spawn_religa_servidor() {
@@ -170,5 +191,83 @@ mod tests {
         gate.end_update_install();
         let restarted = gate.try_begin_boot().expect("novo boot após limpar");
         assert_ne!(generation, restarted);
+    }
+
+    #[test]
+    fn confirmacao_repetida_libera_mutex_antes_de_esperar_e_so_limpa_pid_verificado() {
+        let state = Arc::new(Mutex::new(BootGate::default()));
+        state.lock().unwrap().record_unterminated_child(4242);
+
+        let state_read = Arc::clone(&state);
+        let state_resolve = Arc::clone(&state);
+        let state_clear = Arc::clone(&state);
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let ok = confirm_unterminated_child(
+                || state_read.lock().unwrap().unterminated_child(),
+                |pid| {
+                    // Simula a espera pela saída do processo enquanto o mutex
+                    // precisa estar livre para a limpeza posterior.
+                    assert_eq!(pid, 4242);
+                    assert!(
+                        state_resolve.try_lock().is_ok(),
+                        "mutex não pode ficar retido durante a confirmação"
+                    );
+                    std::thread::sleep(Duration::from_millis(20));
+                    true
+                },
+                |pid| {
+                    let mut gate = state_clear.lock().unwrap();
+                    if gate.unterminated_child() == Some(pid) {
+                        gate.clear_unterminated_child();
+                        true
+                    } else {
+                        false
+                    }
+                },
+            );
+            tx.send(ok).unwrap();
+        });
+        let ok = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("confirmação de término não pode travar no mutex");
+        assert!(ok);
+        handle.join().unwrap();
+        assert!(state.lock().unwrap().termination_confirmed());
+
+        // Se outro PID substituir o registro durante a confirmação, não limpa o
+        // PID novo nem informa parada limpa.
+        state.lock().unwrap().record_unterminated_child(7);
+        let state_read = Arc::clone(&state);
+        let state_clear = Arc::clone(&state);
+        let ok = confirm_unterminated_child(
+            || state_read.lock().unwrap().unterminated_child(),
+            |_pid| {
+                state_clear.lock().unwrap().record_unterminated_child(99);
+                true
+            },
+            |pid| {
+                let mut gate = state_clear.lock().unwrap();
+                if gate.unterminated_child() == Some(pid) {
+                    gate.clear_unterminated_child();
+                    true
+                } else {
+                    false
+                }
+            },
+        );
+        assert!(!ok);
+        assert_eq!(state.lock().unwrap().unterminated_child(), Some(99));
+
+        // Falha ao resolver mantém o PID intacto.
+        assert!(!confirm_unterminated_child(
+            || Some(99),
+            |_pid| false,
+            |_pid| {
+                state.lock().unwrap().clear_unterminated_child();
+                true
+            },
+        ));
+        assert_eq!(state.lock().unwrap().unterminated_child(), Some(99));
     }
 }
