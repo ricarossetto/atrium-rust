@@ -17,3 +17,30 @@ CARGO_TARGET_DIR="${TARGET_DIR}" \
   cargo run --quiet --locked \
   --manifest-path "${SCRIPT_DIR}/nsis-render-check/Cargo.toml" -- \
   "${REPO_ROOT}/desktop/src-tauri/nsis/installer.nsi"
+
+# Prova negativa: sem o guard {{#if this}} o recurso raiz gera resources_dirs
+# vazio e o renderizador precisa recusar o caminho terminado em barra.
+TMP_BAD="$(mktemp -t atrium-nsis-bad-XXXXXX.nsi)"
+trap 'rm -f "${TMP_BAD}"' EXIT
+python3 - "${REPO_ROOT}/desktop/src-tauri/nsis/installer.nsi" "${TMP_BAD}" <<'PYBAD'
+from pathlib import Path
+import sys
+src = Path(sys.argv[1]).read_text(encoding="utf-8")
+old = '''    {{#each resources_dirs}}
+    {{#if this}}
+    RMDir "$INSTDIR\\\\{{this}}"
+    {{/if}}
+    {{/each}}'''
+new = '''    {{#each resources_dirs}}
+    RMDir "$INSTDIR\\\\{{this}}"
+    {{/each}}'''
+assert old in src, "bloco resources_dirs de rollback não encontrado para prova negativa"
+Path(sys.argv[2]).write_text(src.replace(old, new, 1), encoding="utf-8")
+PYBAD
+if CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}" CARGO_TARGET_DIR="${TARGET_DIR}" \
+  cargo run --quiet --locked --manifest-path "${SCRIPT_DIR}/nsis-render-check/Cargo.toml" -- \
+  "${TMP_BAD}" >/dev/null 2>&1; then
+  echo "ERRO: renderizador aceitou resources_dirs vazio sem guard (barra final)." >&2
+  exit 1
+fi
+echo "NSIS render negative check OK: resources_dirs vazio sem guard rejeitado"

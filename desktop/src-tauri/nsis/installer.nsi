@@ -905,7 +905,9 @@ Function AtriumRollbackInstall
       StrCpy $AtriumBackupDir ""
     ${EndIf}
     {{#each resources_dirs}}
+    {{#if this}}
     RMDir "$INSTDIR\\{{this}}"
+    {{/if}}
     {{/each}}
   ${Else}
     ; Preserva o backup íntegro e tenta escrever um diagnóstico; em disco cheio
@@ -1229,7 +1231,9 @@ Section Install
   ${EndIf}
   SetOutPath "$AtriumStageDir"
   {{#each resources_dirs}}
+    {{#if this}}
     CreateDirectory "$AtriumStageDir\\{{this}}"
+    {{/if}}
   {{/each}}
 
   ; Em modo try, falha de abertura ao sobrescrever arquivo apenas marca o error
@@ -1271,12 +1275,14 @@ Section Install
   SetOutPath "$INSTDIR"
   CreateDirectory "$INSTDIR"
   {{#each resources_dirs}}
+    {{#if this}}
     ClearErrors
     CreateDirectory "$INSTDIR\\{{this}}"
     ${IfNot} ${FileExists} "$INSTDIR\\{{this}}"
       StrCpy $AtriumErrorText "Não foi possível preparar a pasta de destino $INSTDIR\\{{this}}. A instalação foi interrompida antes de alterar arquivos ativos."
       Call AtriumFailInstall
     ${EndIf}
+    {{/if}}
   {{/each}}
 
   ; Arma o rollback imediatamente antes do primeiro Delete da promoção.
@@ -1535,7 +1541,9 @@ Section Uninstall
   Delete "$INSTDIR\uninstall.exe"
 
   {{#each resources_ancestors}}
+  {{#if this}}
   RMDir /REBOOTOK "$INSTDIR\\{{this}}"
+  {{/if}}
   {{/each}}
   RMDir "$INSTDIR"
 

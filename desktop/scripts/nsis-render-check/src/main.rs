@@ -1,7 +1,7 @@
 //! Renderiza o template NSIS customizado com a mesma versão/escape/helpers do
 //! tauri-bundler 2.11.1 (handlebars 6.3.0) e confere os caminhos gerados.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use handlebars::{
@@ -91,6 +91,19 @@ fn fixture() -> Value {
         ),
     ]);
     let binaries = BTreeMap::from([("desktop/resources/atrium-sidecar.exe", "atrium-sidecar.exe")]);
+    // Reproduz o tauri-bundler real: resources_dirs = diretórios pais dos
+    // destinos dos resources; recurso na raiz (ex.: vcruntime140.dll) gera "".
+    let mut derived_dirs = BTreeSet::new();
+    for target in resources.values() {
+        let path = target
+            .as_array()
+            .and_then(|pair| pair.get(1))
+            .and_then(Value::as_str)
+            .expect("destino de resource ausente");
+        let parent = path.rsplit_once('\\').map(|(p, _)| p).unwrap_or("");
+        derived_dirs.insert(parent.to_string());
+    }
+    let resources_dirs: Vec<String> = derived_dirs.into_iter().collect();
     json!({
         "installer_target": "x86_64-pc-windows-msvc",
         "unicode": "true",
@@ -126,7 +139,7 @@ fn fixture() -> Value {
         "estimated_size": 1024,
         "start_menu_folder": "",
         "resources": resources,
-        "resources_dirs": ["bin", "ui-dist"],
+        "resources_dirs": resources_dirs,
         "resources_ancestors": ["bin", "ui-dist"],
         "binaries": binaries,
         "file_associations": [],
@@ -182,6 +195,25 @@ fn main() {
             .join("\n")
     );
 
+    let data = fixture();
+    assert!(
+        data["resources_dirs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value.as_str() == Some("")),
+        "fixture deve conter resources_dirs vazio (recurso na raiz)"
+    );
+    for line in rendered.lines() {
+        assert!(
+            !line.contains(r#""$INSTDIR\""#),
+            "caminho com barra final em $INSTDIR: {line}"
+        );
+        assert!(
+            !line.contains(r#""$AtriumStageDir\""#),
+            "caminho com barra final em $AtriumStageDir: {line}"
+        );
+    }
     let paths = [
         "ui-dist\\styles.css",
         "ui-dist\\bootstrap.js",

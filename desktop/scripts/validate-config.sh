@@ -179,6 +179,17 @@ assert r'!insertmacro AtriumPromotePath "$AtriumStageDir\${MAINBINARYNAME}.exe" 
 assert 'Call AtriumCleanupStage' in template_text
 assert '.onInstFailed' in template_text
 assert 'AtriumMarkerV1ExpectedAnsi' in template_text
+for loop_name in ("resources_dirs", "resources_ancestors"):
+    loop_blocks = _re.findall(
+        r"\{\{#each " + loop_name + r"\}\}(.*?)\{\{/each\}\}",
+        template_text,
+        _re.S,
+    )
+    assert loop_blocks, f"loop {loop_name} ausente no template"
+    for block in loop_blocks:
+        assert "{{#if this}}" in block, (
+            f"loop {loop_name} deve ignorar entrada vazia (barra final em $INSTDIR/$AtriumStageDir)"
+        )
 
 resources = conf["bundle"].get("resources", {})
 assert resources, "bundle.resources ausente"
