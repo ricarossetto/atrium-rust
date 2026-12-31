@@ -88,12 +88,16 @@ em `desktop/src-tauri/Cargo.toml`; por isso não entra no CI básico do workspac
   já saiu; a remoção manual depende dos logs), preservando a instalação ativa.
   Falha ao remover staging após a promoção, antes do commit, aciona rollback da
   versão anterior (relança só se confirmado; código 4/3 com caminho no log); o
-  backup registra presença/ausência verificada de cada destino e estado
-  inconclusivo preserva ativo+backup com código 3 sem relançar. Atalhos só são
-  criados/atualizados se o alvo for o próprio exe (ou nome legado reconhecido),
-  preservando argumentos, e `/UPDATE`/`/NS` não alteram `.lnk` algum; o
-  relançamento tenta `RunAsUser` e cai para `Exec` direto se o plugin falhar
-  (sem depender de escrita no executável). A
+  backup registra presença `P|hash-sha256`/ausência `A` verificada de cada
+  destino, conserva a presença original em memória e rejeita marcador trocado,
+  cópia truncada/hash divergente ou inventário inconsistente antes de alterar o
+  ativo (preserva ativo+backup, código 3, sem relançar). Atalhos só são
+  criados/atualizados se o alvo for o próprio exe (ou `ATRIUM Rust.exe` legado
+  reconhecido, com `MainBinaryName` sanitizado), preservando argumentos, e
+  `/UPDATE`/`/NS` não alteram `.lnk` algum; o relançamento usa `RunAsUser` e só
+  cai para `Exec` direto em processo não elevado se o plugin falhar
+  (`%TEMP%\atrium-rust-launch-failure.log`; setup elevado não usa fallback
+  elevado). A
   remoção de `MainBinaryName` legado só ocorre na mesma pasta reconhecida e
   para `ATRIUM Rust.exe`. `server.pid` de servidor anterior não confirmado
   permanece preservado e bloqueia nova abertura/atualização até reconfirmação
@@ -566,7 +570,7 @@ cargo test --manifest-path desktop/src-tauri/Cargo.toml
   `ATRIUM_DESKTOP_UPDATE_FEED_URL`). O job `desktop-windows-x64` precisa
   recompilar o shell com a nova dependência `atrium-installer`.
 - [ ] Revalidar no Sandbox novo (com atualizar `$ExpectedSha`/`$ExpectedSize`):
-  verificações `6B.1`–`6B.36` para colisão completa (inclusive
+  verificações `6B.1`–`6B.38` para colisão completa (inclusive
   `ui-dist\styles.css`, `ui-dist\bootstrap.js`, `bin\README.md` e marcador
   vazio), sentinelas raiz/`bin\terceiro.dll`/`.atrium-tmp*` em
   instalação/reinstalação/desinstalação, rollback em falha de cópia/lock,
@@ -578,8 +582,10 @@ cargo test --manifest-path desktop/src-tauri/Cargo.toml
   de limpeza bloqueadas nas rotas de preparação do backup, commit e runtime
   tmp (`6B.29`–`6B.31`, código `4` sem rollback no sucesso), perda de `b-N`/
   `m-N`/backup inteiro (`6B.16`, `6B.32`, `6B.33`) com controle intacto
-  (`6B.34`), atalhos alheios em `/UPDATE`, `/NS` e wrapper da tela final
-  (`6B.35`) e preservação de argumentos/ícone de atalho próprio (`6B.36`), e teste
+  (`6B.34`), marcador trocado `P→A` (`6B.37`) e cópia truncada (`6B.38`),
+  atalhos alheios em `/UPDATE`, `/NS`, wrapper da tela final e
+  `MainBinaryName=terceiro.exe` (`6B.35`) e preservação de argumentos/ícone de
+  atalho próprio (`6B.36`), e teste
   real de falta de espaço em disco durante a extração; e o teste real do
   updater com manifesto `desktop_windows_x64` de versão maior/feed beta móvel.
 - [ ] Adaptar/expor autostart em macOS/Linux (o tray e o fechar-para-bandeja já

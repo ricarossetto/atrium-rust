@@ -116,6 +116,9 @@ for marker in (
     "AtriumCheckShortcutTarget",
     "AtriumWritePresence",
     "AtriumLaunch",
+    "AtriumIsElevated",
+    "AtriumPresenceMap",
+    "AtriumHashFile",
     "AtriumStageDir",
     "AtriumCleanupStage",
     ".onInstFailed",
@@ -132,6 +135,8 @@ for marker in (
     "AtriumWriteFailureLog",
     "atrium-rust-install-failure.log",
     "atrium-rust-commit-leftover.log",
+    "atrium-rust-launch-failure.log",
+    "atrium-rust-shortcut-refresh.log",
     "instalacao_confirmada_com_sobras",
     "AtriumPromotePath",
     "SetOverwrite try",
@@ -234,6 +239,8 @@ assert 'Call AtriumWriteFailureLog' in fail_body2 and 'SetErrorLevel $AtriumExit
 assert 'StrCpy $AtriumModificationStarted 1' not in fail_body2
 assert fail_body2.index('StrCpy $AtriumExitCode 2') < fail_body2.index('StrCpy $AtriumExitCode 3') < fail_body2.index('StrCpy $AtriumExitCode 4')
 legacy_bin = template_text.split('ReadRegStr $OldMainBinaryName', 1)[1].split('WriteRegStr SHCTX "${UNINSTKEY}" "MainBinaryName"', 1)[0]
+assert '$OldMainBinaryName != "${PRODUCTNAME}.exe"' in legacy_bin
+assert legacy_bin.index('$OldMainBinaryName != "${PRODUCTNAME}.exe"') < legacy_bin.index('StrCpy $OldMainBinaryName ""')
 assert '$AtriumInstallRecognized = 1' in legacy_bin
 assert '$AtriumPreviousInstallDir == $INSTDIR' in legacy_bin
 assert '$OldMainBinaryName == "${PRODUCTNAME}.exe"' in legacy_bin
@@ -254,6 +261,10 @@ shortcut_refresh = template_text.split("Function AtriumRefreshShortcutIcon", 1)[
 assert 'Call AtriumCheckShortcutTarget' in shortcut_refresh
 assert '${IShellLink::SetIconLocation}' in shortcut_refresh and '${IPersistFile::Save}' in shortcut_refresh
 assert 'CreateShortcut' not in shortcut_refresh
+assert "${IPersistFile::Load} $1 '(s, ${STGM_READWRITE}).r2'" in shortcut_refresh
+assert shortcut_refresh.index('${If} $2 = 0') < shortcut_refresh.index('${IShellLink::SetIconLocation}')
+assert shortcut_refresh.index('${If} $3 = 0') < shortcut_refresh.index('${IPersistFile::Save}')
+assert 'atrium-rust-shortcut-refresh.log' in shortcut_refresh
 start_wrapper = template_text.split("Function AtriumCreateOrUpdateStartMenuShortcutOwn", 1)[1].split("FunctionEnd", 1)[0]
 assert '$UpdateMode = 1' in start_wrapper and '$NoShortcutMode = 1' in start_wrapper
 assert '$AtriumShortcutTargetOwn = 0' in start_wrapper and 'Call AtriumRefreshShortcutIcon' in start_wrapper
@@ -264,17 +275,34 @@ assert 'MUI_FINISHPAGE_SHOWREADME_FUNCTION AtriumCreateDesktopShortcut' in templ
 launch_body = template_text.split("Function AtriumLaunch", 1)[1].split("FunctionEnd", 1)[0]
 assert 'nsis_tauri_utils::RunAsUser' in launch_body and 'Exec ' in launch_body
 assert 'Pop $AtriumLaunchResult' in launch_body
+assert 'Call AtriumIsElevated' in launch_body
+assert launch_body.index('${If} $AtriumIsElevated <> 1') < launch_body.index('Exec ')
+assert 'atrium-rust-launch-failure.log' in launch_body
 assert template_text.count('Call AtriumLaunch') >= 4
+elev_body = template_text.split("Function AtriumIsElevated", 1)[1].split("FunctionEnd", 1)[0]
+assert 'OpenProcessToken' in elev_body and 'GetTokenInformation' in elev_body and 'i 20' in elev_body
 desktop_refresh = template_text.split("Function AtriumCreateDesktopShortcut", 1)[1].split("FunctionEnd", 1)[0]
 assert '$UpdateMode = 1' in desktop_refresh and '$NoShortcutMode = 1' in desktop_refresh
 assert '$AtriumShortcutTargetOwn = 0' in desktop_refresh
 assert 'Call CreateOrUpdateDesktopShortcut' in desktop_refresh and 'Call AtriumRefreshShortcutIcon' in desktop_refresh
 backup_path = template_text.split("!macro AtriumBackupPath PATH", 1)[1].split("!macroend", 1)[0]
-assert '!insertmacro AtriumWritePresence "${PATH}" "P"' in backup_path
-assert '!insertmacro AtriumWritePresence "${PATH}" "A"' in backup_path
+assert 'Call AtriumHashFile' in backup_path
+assert 'StrCpy $AtriumMarkerValue "P|$AtriumHashValue"' in backup_path
+assert '!insertmacro AtriumWritePresence "${PATH}" "$AtriumMarkerValue" "P"' in backup_path
+assert '!insertmacro AtriumWritePresence "${PATH}" "A" "A"' in backup_path
+presence_macro = template_text.split("!macro AtriumWritePresence PATH VALUE STATE", 1)[1].split("!macroend", 1)[0]
+assert 'StrCpy $AtriumPresenceMap "$AtriumPresenceMap${STATE}"' in presence_macro
+hash_body = template_text.split("Function AtriumHashFile", 1)[1].split("FunctionEnd", 1)[0]
+assert 'certutil.exe' in hash_body and 'SHA256' in hash_body and 'findstr.exe' in hash_body
+assert 'StrLen $AtriumHashLen "$AtriumHashValue"' in hash_body and '$AtriumHashLen != 64' in hash_body
 restore_path = template_text.split("!macro AtriumRestorePath PATH", 1)[1].split("!macroend", 1)[0]
 assert '$AtriumPresence == "P"' in restore_path and '$AtriumPresence == "A"' in restore_path
+assert 'StrCpy $AtriumExpectedPresence $AtriumPresenceMap 1 $AtriumRestoreOffset' in restore_path
+assert restore_path.index('$AtriumExpectedPresence == ""') < restore_path.index('Delete "${PATH}"')
+assert restore_path.index('$AtriumPresence != $AtriumExpectedPresence') < restore_path.index('Delete "${PATH}"')
 assert restore_path.index('$AtriumPresence == "A"') < restore_path.index('Delete "${PATH}"')
+assert '$AtriumPresenceLen != 66' in restore_path and '$AtriumStoredHashLen != 64' in restore_path
+assert restore_path.index('$AtriumHashValue != $AtriumStoredHash') < restore_path.index('CopyFiles /SILENT "$AtriumBackupDir\\b-$AtriumRestoreSeq')
 assert '!insertmacro AtriumMarkRollbackFailed "${PATH}"' in restore_path
 assert '$AtriumBackupSeq <> $AtriumRestoreSeq' in template_text.split("Function AtriumRollbackInstall", 1)[1].split("FunctionEnd", 1)[0]
 assert 'AtriumMarkerV1ExpectedAnsi' in template_text

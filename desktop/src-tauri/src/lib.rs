@@ -583,12 +583,16 @@ fn set_orphan_pending(app: &tauri::AppHandle, record: Option<ServerRecord>) {
 
 fn clear_orphan_pending_if(app: &tauri::AppHandle, pid: u32) {
     let mut guard = lock_state(app);
-    if guard.gate.unterminated_child() == Some(pid) {
-        guard.gate.clear_unterminated_child();
+    if guard.gate.confirm_record_absent(pid) {
         guard.pending_creation = None;
         guard.pending_port = None;
-        guard.owned_record = None;
-        guard.gate.record_state = ServerRecordState::ConfirmedAbsent;
+        if guard
+            .owned_record
+            .map(|record| record.pid == pid)
+            .unwrap_or(true)
+        {
+            guard.owned_record = None;
+        }
     }
 }
 
@@ -1024,6 +1028,7 @@ fn run_boot(app: &tauri::AppHandle, generation: u64) {
             guard.child = Some(child);
             guard.child_creation = creation_token;
             guard.owned_record = Some(record);
+            guard.gate.record_state = ServerRecordState::ConfirmedAbsent;
             guard.port = Some(port);
             guard.boot_token = Some(boot_token.clone());
         }
@@ -1347,13 +1352,26 @@ fn retry_pending_child(app: &tauri::AppHandle) -> bool {
     )
 }
 
-fn stop_server_internal(app: &tauri::AppHandle, lock_update: bool, wait_boot_worker: bool) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StopOutcome {
+    all_stopped: bool,
+    boot_worker_running: bool,
+}
+
+fn stop_server_internal(
+    app: &tauri::AppHandle,
+    lock_update: bool,
+    wait_boot_worker: bool,
+) -> StopOutcome {
     let paths = shell_paths(app).clone();
     let (child, child_creation, child_port) = {
         let mut guard = lock_state(app);
         if lock_update {
             if !guard.gate.begin_update_install() {
-                return false;
+                return StopOutcome {
+                    all_stopped: false,
+                    boot_worker_running: guard.gate.boot_running,
+                };
             }
         } else {
             guard.gate.shutdown();
@@ -1423,6 +1441,34 @@ fn stop_server_internal(app: &tauri::AppHandle, lock_update: bool, wait_boot_wor
             }
         }
     }
+    // Se o worker terminou depois do timeout, recolhe filho tardio que tenha
+    // sido atribuído nesse intervalo antes de avaliar a parada.
+    if !lock_state(app).gate.boot_running {
+        let (late_child, late_creation, late_port) = {
+            let mut guard = lock_state(app);
+            (
+                guard.child.take(),
+                guard.child_creation.take(),
+                guard.port.take(),
+            )
+        };
+        if let Some(mut child) = late_child {
+            let pid = child.id();
+            if !process_guard::terminate_child(&mut child) {
+                all_stopped = false;
+                let mut guard = lock_state(app);
+                guard.gate.record_unterminated_child(pid);
+                guard.pending_child = Some(child);
+                guard.pending_creation = late_creation.or(guard.pending_creation);
+                guard.pending_port = late_port.or(guard.pending_port);
+                drop(guard);
+                shell_log(
+                    &paths,
+                    &format!("Aviso: servidor tardio (processo {pid}) não confirmou término."),
+                );
+            }
+        }
+    }
     // Se algum cancelamento não confirmou término, tenta novamente usando o
     // handle preservado/identidade, sem reter o mutex durante a espera.
     if lock_state(app).gate.unterminated_child().is_some() && !retry_pending_child(app) {
@@ -1432,12 +1478,12 @@ fn stop_server_internal(app: &tauri::AppHandle, lock_update: bool, wait_boot_wor
             "Aviso: processo pendente da parada anterior não confirmou término.",
         );
     }
-    let (record_state, owned_record, may_remove_record) = {
+    let (record_state, owned_record, boot_worker_running) = {
         let guard = lock_state(app);
         (
             guard.gate.record_state,
             guard.owned_record,
-            guard.gate.may_remove_record_on_stop(all_stopped),
+            guard.gate.boot_running,
         )
     };
     if record_state.blocks_stop_and_update() {
@@ -1455,6 +1501,15 @@ fn stop_server_internal(app: &tauri::AppHandle, lock_update: bool, wait_boot_wor
             },
         );
     }
+    if boot_worker_running {
+        all_stopped = false;
+        shell_log(
+            &paths,
+            "Aviso: worker de abertura ainda em execução; saída/atualização bloqueadas até concluir.",
+        );
+    }
+    let may_remove_record =
+        !boot_worker_running && !record_state.blocks_stop_and_update() && all_stopped;
     if may_remove_record {
         if remove_owned_record_checked(&paths.server_record_path, owned_record) {
             lock_state(app).owned_record = None;
@@ -1473,7 +1528,10 @@ fn stop_server_internal(app: &tauri::AppHandle, lock_update: bool, wait_boot_wor
             "Aviso: servidor local não confirmou término; registro de PID preservado.",
         );
     }
-    all_stopped
+    StopOutcome {
+        all_stopped,
+        boot_worker_running,
+    }
 }
 
 /// Grava em server.pid o PID/token do filho pendente quando não há confirmação
@@ -1481,15 +1539,19 @@ fn stop_server_internal(app: &tauri::AppHandle, lock_update: bool, wait_boot_wor
 /// confirmar que o arquivo existe e corresponde à pendência (ou que uma
 /// pendência opaca já estava preservada em disco).
 fn persist_pending_recovery(app: &tauri::AppHandle, paths: &DesktopPaths) -> bool {
-    let (pid, creation, port, record_state) = {
+    let (pid, creation, port, record_state, boot_worker_running) = {
         let guard = lock_state(app);
         (
             guard.gate.unterminated_child(),
             guard.pending_creation.or(guard.child_creation),
             guard.pending_port.or(guard.port),
             guard.gate.record_state,
+            guard.gate.boot_running,
         )
     };
+    if boot_worker_running {
+        return false;
+    }
     if let Some(pid) = pid {
         let record = ServerRecord {
             pid,
@@ -1534,10 +1596,20 @@ fn persist_pending_recovery(app: &tauri::AppHandle, paths: &DesktopPaths) -> boo
 /// Retorna false somente quando não é seguro sair (pendência sem recuperação).
 pub(crate) fn prepare_voluntary_exit(app: &tauri::AppHandle) -> bool {
     let paths = shell_paths(app).clone();
-    if stop_server_internal(app, false, true) {
+    let outcome = stop_server_internal(app, false, true);
+    if outcome.all_stopped {
         return true;
     }
-    if persist_pending_recovery(app, &paths) {
+    if outcome.boot_worker_running {
+        shell_log(
+            &paths,
+            "ERRO: worker de abertura ainda ativo; saída voluntária bloqueada até o worker concluir.",
+        );
+        return false;
+    }
+    let persisted = persist_pending_recovery(app, &paths);
+    if boot_gate::exit_recovery_allowed(outcome.all_stopped, outcome.boot_worker_running, persisted)
+    {
         shell_log(
             &paths,
             "Aviso: saída solicitada com pendência de servidor; PID/token persistentes em server.pid para recuperação na próxima abertura.",
@@ -1556,10 +1628,20 @@ pub(crate) fn prepare_voluntary_exit(app: &tauri::AppHandle) -> bool {
 /// persistir a recuperação; devolve false se nem isso foi confirmado.
 pub(crate) fn shutdown_server(app: &tauri::AppHandle) -> bool {
     let paths = shell_paths(app).clone();
-    if stop_server_internal(app, false, true) {
+    let outcome = stop_server_internal(app, false, true);
+    if outcome.all_stopped {
         return true;
     }
-    if persist_pending_recovery(app, &paths) {
+    if outcome.boot_worker_running {
+        shell_log(
+            &paths,
+            "ERRO: encerramento final com worker de abertura ainda ativo; não há garantia de recuperação.",
+        );
+        return false;
+    }
+    let persisted = persist_pending_recovery(app, &paths);
+    if boot_gate::exit_recovery_allowed(outcome.all_stopped, outcome.boot_worker_running, persisted)
+    {
         shell_log(
             &paths,
             "Aviso: encerramento com pendência de servidor persistida em server.pid para recuperação na próxima abertura.",
@@ -1578,7 +1660,8 @@ pub(crate) fn shutdown_server(app: &tauri::AppHandle) -> bool {
 /// cancela a geração atual, encerra o servidor e aguarda o worker de abertura
 /// terminar. Devolve `false` se algo não confirmou término.
 pub(crate) fn prepare_for_update_install(app: &tauri::AppHandle) -> bool {
-    stop_server_internal(app, true, true)
+    let outcome = stop_server_internal(app, true, true);
+    outcome.all_stopped && !outcome.boot_worker_running
 }
 
 /// Libera o bloqueio de atualização depois de falha anterior ao início do

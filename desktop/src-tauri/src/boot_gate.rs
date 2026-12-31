@@ -73,6 +73,20 @@ impl BootGate {
         all_stopped && !self.record_state.blocks_stop_and_update()
     }
 
+    /// Confirma ausência do registro do PID recém-removido, inclusive quando
+    /// não havia PID pendente em memória. Se houver pendência de OUTRO PID,
+    /// preserva esse estado e devolve false.
+    pub fn confirm_record_absent(&mut self, pid: u32) -> bool {
+        if let Some(pending) = self.unterminated_child {
+            if pending != pid {
+                return false;
+            }
+            self.unterminated_child = None;
+        }
+        self.record_state = ServerRecordState::ConfirmedAbsent;
+        true
+    }
+
     /// Inicia uma geração de abertura se não houver boot/instalação em curso.
     pub fn try_begin_boot(&mut self) -> Option<u64> {
         if self.busy || self.boot_running || self.update_locked {
@@ -191,6 +205,22 @@ where
                 .unwrap_or(false)
         }
         Err(_) => false,
+    }
+}
+
+/// Decide se a saída pode prosseguir: exige parada completa OU uma pendência
+/// de filho conhecida efetivamente persistida, nunca com worker ainda ativo.
+pub(crate) fn exit_recovery_allowed(
+    all_stopped: bool,
+    boot_worker_running: bool,
+    persisted: bool,
+) -> bool {
+    if all_stopped {
+        true
+    } else if boot_worker_running {
+        false
+    } else {
+        persisted
     }
 }
 
@@ -507,5 +537,68 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn limpeza_sem_pendencia_confirma_ausencia_e_libera_update_sem_apagar_outro_pid() {
+        use std::fs;
+        let path =
+            std::env::temp_dir().join(format!("atrium-r9-clean-absent-{}.pid", std::process::id()));
+        let _ = fs::remove_file(&path);
+        fs::write(&path, "pid=42\nport=51515\ncreation=345\n").unwrap();
+        let mut gate = BootGate::with_record_path(&path);
+        assert_eq!(gate.record_state, ServerRecordState::Unexamined);
+        assert!(gate.unterminated_child().is_none());
+        fs::remove_file(&path).unwrap();
+        // Primeira limpeza com gate recriado e sem PID pendente em memória.
+        assert!(gate.confirm_record_absent(42));
+        assert_eq!(gate.record_state, ServerRecordState::ConfirmedAbsent);
+        assert!(!gate.record_state.blocks_stop_and_update());
+        assert!(gate.may_remove_record_on_stop(true));
+        // Falha de boot posterior não pode reintroduzir bloqueio.
+        let generation = gate.try_begin_boot().unwrap();
+        assert!(gate.finish_attempt(generation));
+        gate.finish_boot_worker();
+        assert!(gate.may_remove_record_on_stop(true));
+        // Novo filho registrado mantém ConfirmedAbsent e permite preparar update.
+        assert!(gate.begin_update_install());
+        assert!(gate.may_remove_record_on_stop(true));
+        gate.end_update_install();
+        // Boot normal até atualizar continua liberado.
+        let generation = gate.try_begin_boot().unwrap();
+        assert!(gate.finish_attempt(generation));
+        gate.finish_boot_worker();
+        assert!(gate.begin_update_install());
+        assert_eq!(gate.record_state, ServerRecordState::ConfirmedAbsent);
+
+        // Pendência de PID distinto não pode ser limpa por engano.
+        let mut other = BootGate::default();
+        other.on_record_persist_failure(77, false);
+        assert_eq!(other.record_state, ServerRecordState::Pending);
+        assert!(!other.confirm_record_absent(42));
+        assert_eq!(other.record_state, ServerRecordState::Pending);
+        assert_eq!(other.unterminated_child(), Some(77));
+        assert!(other.confirm_record_absent(77));
+        assert_eq!(other.record_state, ServerRecordState::ConfirmedAbsent);
+        assert_eq!(other.unterminated_child(), None);
+    }
+
+    #[test]
+    fn timeout_do_worker_bloqueia_saida_mesmo_com_recuperacao() {
+        let mut gate = BootGate::default();
+        let generation = gate.try_begin_boot().unwrap();
+        gate.shutdown();
+        assert!(!gate.is_current(generation));
+        assert!(gate.boot_running, "worker simulado ainda ativo");
+        // Mesmo que houvesse arquivo persistido, worker ativo veta a saída.
+        assert!(!exit_recovery_allowed(false, gate.boot_running, true));
+        assert!(!exit_recovery_allowed(false, gate.boot_running, false));
+        gate.finish_boot_worker();
+        assert!(!gate.boot_running);
+        // Sem worker ativo, pendência persistida permite; sem persistência não.
+        assert!(exit_recovery_allowed(false, false, true));
+        assert!(!exit_recovery_allowed(false, false, false));
+        assert!(exit_recovery_allowed(true, false, false));
+        assert!(!exit_recovery_allowed(false, true, false));
     }
 }

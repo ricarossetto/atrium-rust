@@ -182,11 +182,28 @@ Var AtriumCompareOk
 Var AtriumCompareCode
 Var AtriumCompareOutput
 Var AtriumPresence
+Var AtriumPresenceLine
+Var AtriumPresenceLen
+Var AtriumPresenceMap
+Var AtriumExpectedPresence
+Var AtriumRestoreOffset
+Var AtriumStoredHash
+Var AtriumStoredHashLen
+Var AtriumBackupState
+Var AtriumMarkerValue
+Var AtriumHashPath
+Var AtriumHashValue
+Var AtriumHashCode
+Var AtriumHashOutput
+Var AtriumHashLen
 Var AtriumShortcutTargetOwn
 Var AtriumShortcutTargetCurrent
+Var AtriumShortcutRefreshFailed
 Var AtriumLaunchExe
 Var AtriumLaunchArgs
 Var AtriumLaunchResult
+Var AtriumIsElevated
+Var AtriumLaunchFallbackUsed
 Var AtriumIsActiveInstall
 Var AtriumActiveLocation
 Var AtriumShortcutPath
@@ -363,14 +380,65 @@ Page custom AtriumOptionsPage AtriumOptionsPageLeave
 !endif
 !insertmacro MUI_PAGE_FINISH
 
-; Relança pelo plugin RunAsUser e, se ele falhar (ex.: ShellExecute/ACL sem
-; depender de escrita no exe), cai para Exec/CreateProcess direto do instalador.
+; TokenElevation (TokenElevation=20) do processo atual: 1 se elevado.
+Function AtriumIsElevated
+  StrCpy $AtriumIsElevated 0
+  Push $0
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  System::Call 'kernel32::GetCurrentProcess() p.r0'
+  System::Call 'advapi32::OpenProcessToken(p r0, i 8, *p.r1) i .r2'
+  ${If} $2 <> 0
+    System::Alloc 4
+    Pop $3
+    StrCpy $4 0
+    System::Call 'advapi32::GetTokenInformation(p r1, i 20, p r3, i 4, *i.r4) i .r5'
+    ${If} $5 <> 0
+      System::Call '*$3(i .r6)'
+      ${If} $6 <> 0
+        StrCpy $AtriumIsElevated 1
+      ${EndIf}
+    ${EndIf}
+    System::Free $3
+    System::Call 'kernel32::CloseHandle(p r1)'
+  ${EndIf}
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Pop $0
+FunctionEnd
+
+; Relança pelo plugin RunAsUser (caminho principal, que tenta o token do shell
+; também quando elevado). O fallback Exec direto só é permitido com processo
+; não elevado; falhas são registradas em %TEMP%\atrium-rust-launch-failure.log.
 Function AtriumLaunch
   nsis_tauri_utils::RunAsUser "$AtriumLaunchExe" "$AtriumLaunchArgs"
   Pop $AtriumLaunchResult
+  StrCpy $AtriumLaunchFallbackUsed 0
   ${If} $AtriumLaunchResult <> 0
+    Call AtriumIsElevated
+    ${If} $AtriumIsElevated <> 1
+      ClearErrors
+      Exec '"$AtriumLaunchExe" $AtriumLaunchArgs'
+      StrCpy $AtriumLaunchFallbackUsed 1
+      ${If} ${Errors}
+        StrCpy $AtriumLaunchFallbackUsed 2
+      ${EndIf}
+    ${EndIf}
     ClearErrors
-    Exec '"$AtriumLaunchExe" $AtriumLaunchArgs'
+    FileOpen $AtriumMarkerHandle "$TEMP\atrium-rust-launch-failure.log" w
+    ${IfNot} ${Errors}
+      ClearErrors
+      FileWriteUTF16LE $AtriumMarkerHandle "runasuser_falhou result=$AtriumLaunchResult elevated=$AtriumIsElevated fallback_exec=$AtriumLaunchFallbackUsed exe=$AtriumLaunchExe args=$AtriumLaunchArgs$\r$\n"
+      FileClose $AtriumMarkerHandle
+    ${EndIf}
   ${EndIf}
 FunctionEnd
 
@@ -419,10 +487,10 @@ FunctionEnd
   !insertmacro AtriumCheckCollisionPath "$INSTDIR\bin\${DLL}"
 !macroend
 
-; Registra de forma verificada se o destino existia ("P", com cópia em b-N) ou
-; não existia ("A") antes da transação. Sem um marcador válido, o rollback não
-; pode presumir ausência nem apagar o ativo.
-!macro AtriumWritePresence PATH VALUE
+; Registra de forma verificada se o destino existia ("P", com hash SHA-256 da
+; origem) ou não existia ("A") antes da transação. A presença original também
+; fica em $AtriumPresenceMap (memória) para detectar troca do marcador.
+!macro AtriumWritePresence PATH VALUE STATE
   ClearErrors
   FileOpen $AtriumMarkerHandle "$AtriumBackupDir\m-$AtriumBackupSeq" w
   ${If} ${Errors}
@@ -449,6 +517,9 @@ FunctionEnd
       ${EndIf}
     ${EndIf}
   ${EndIf}
+  ${If} $AtriumBackupFailed == ""
+    StrCpy $AtriumPresenceMap "$AtriumPresenceMap${STATE}"
+  ${EndIf}
 !macroend
 
 !macro AtriumBackupPath PATH
@@ -474,10 +545,18 @@ FunctionEnd
         ${EndIf}
       ${EndIf}
       ${If} $AtriumBackupFailed == ""
-        !insertmacro AtriumWritePresence "${PATH}" "P"
+        StrCpy $AtriumHashPath "${PATH}"
+        Call AtriumHashFile
+        ${If} $AtriumHashValue == ""
+          StrCpy $AtriumBackupFailed "${PATH}"
+        ${Else}
+          StrCpy $AtriumBackupState "P"
+          StrCpy $AtriumMarkerValue "P|$AtriumHashValue"
+          !insertmacro AtriumWritePresence "${PATH}" "$AtriumMarkerValue" "P"
+        ${EndIf}
       ${EndIf}
     ${Else}
-      !insertmacro AtriumWritePresence "${PATH}" "A"
+      !insertmacro AtriumWritePresence "${PATH}" "A" "A"
     ${EndIf}
   ${EndIf}
 !macroend
@@ -492,6 +571,8 @@ FunctionEnd
 !macro AtriumRestorePath PATH
   IntOp $AtriumRestoreSeq $AtriumRestoreSeq + 1
   StrCpy $AtriumPresence ""
+  StrCpy $AtriumPresenceLine ""
+  StrCpy $AtriumExpectedPresence ""
   ${If} $AtriumBackupDir == ""
     ; Sem diretório/inventário de backup não há como saber se o destino
     ; existia: preserva o ativo e o que restar do backup.
@@ -508,36 +589,65 @@ FunctionEnd
         ${If} ${Errors}
           !insertmacro AtriumMarkRollbackFailed "${PATH}"
         ${Else}
-          FileRead $AtriumMarkerHandle $AtriumPresence
+          FileRead $AtriumMarkerHandle $AtriumPresenceLine
           FileClose $AtriumMarkerHandle
-          ${If} $AtriumPresence == "P"
-            ${GetFileName} "${PATH}" $AtriumRestoreLeaf
-            ${GetParent} "${PATH}" $AtriumRestoreParent
-            ${IfNot} ${FileExists} "$AtriumBackupDir\b-$AtriumRestoreSeq\$AtriumRestoreLeaf"
+          StrLen $AtriumPresenceLen "$AtriumPresenceLine"
+          StrCpy $AtriumPresence $AtriumPresenceLine 1
+          IntOp $AtriumRestoreOffset $AtriumRestoreSeq - 1
+          StrCpy $AtriumExpectedPresence $AtriumPresenceMap 1 $AtriumRestoreOffset
+          ${If} $AtriumExpectedPresence == ""
+            ; Inventário em memória ausente/incompleto.
+            !insertmacro AtriumMarkRollbackFailed "${PATH}"
+          ${ElseIf} $AtriumPresence != $AtriumExpectedPresence
+            ; Marcador contradiz a presença original conservada em memória.
+            !insertmacro AtriumMarkRollbackFailed "${PATH}"
+          ${ElseIf} $AtriumPresence == "P"
+            ${If} $AtriumPresenceLen != 66
               !insertmacro AtriumMarkRollbackFailed "${PATH}"
             ${Else}
-              ClearErrors
-              CopyFiles /SILENT "$AtriumBackupDir\b-$AtriumRestoreSeq\$AtriumRestoreLeaf" "$AtriumRestoreParent"
-              ${If} ${Errors}
-                !insertmacro AtriumMarkRollbackFailed "${PATH}"
-              ${EndIf}
-              ${IfNot} ${FileExists} "${PATH}"
+              StrCpy $AtriumStoredHash $AtriumPresenceLine "" 2
+              StrLen $AtriumStoredHashLen "$AtriumStoredHash"
+              ${GetFileName} "${PATH}" $AtriumRestoreLeaf
+              ${GetParent} "${PATH}" $AtriumRestoreParent
+              ${If} $AtriumStoredHashLen != 64
+              ${OrIfNot} ${FileExists} "$AtriumBackupDir\b-$AtriumRestoreSeq\$AtriumRestoreLeaf"
                 !insertmacro AtriumMarkRollbackFailed "${PATH}"
               ${Else}
-                StrCpy $AtriumCompareA "${PATH}"
-                StrCpy $AtriumCompareB "$AtriumBackupDir\b-$AtriumRestoreSeq\$AtriumRestoreLeaf"
-                Call AtriumCompareFiles
-                ${If} $AtriumCompareOk <> 1
+                StrCpy $AtriumHashPath "$AtriumBackupDir\b-$AtriumRestoreSeq\$AtriumRestoreLeaf"
+                Call AtriumHashFile
+                ${If} $AtriumHashValue == ""
+                ${OrIf} $AtriumHashValue != $AtriumStoredHash
+                  ; Cópia de backup ausente/truncada/adulterada: não toca no ativo.
                   !insertmacro AtriumMarkRollbackFailed "${PATH}"
+                ${Else}
+                  ClearErrors
+                  CopyFiles /SILENT "$AtriumBackupDir\b-$AtriumRestoreSeq\$AtriumRestoreLeaf" "$AtriumRestoreParent"
+                  ${If} ${Errors}
+                    !insertmacro AtriumMarkRollbackFailed "${PATH}"
+                  ${EndIf}
+                  ${IfNot} ${FileExists} "${PATH}"
+                    !insertmacro AtriumMarkRollbackFailed "${PATH}"
+                  ${Else}
+                    StrCpy $AtriumCompareA "${PATH}"
+                    StrCpy $AtriumCompareB "$AtriumBackupDir\b-$AtriumRestoreSeq\$AtriumRestoreLeaf"
+                    Call AtriumCompareFiles
+                    ${If} $AtriumCompareOk <> 1
+                      !insertmacro AtriumMarkRollbackFailed "${PATH}"
+                    ${EndIf}
+                  ${EndIf}
                 ${EndIf}
               ${EndIf}
             ${EndIf}
           ${ElseIf} $AtriumPresence == "A"
-            ; Destino comprovadamente ausente antes da transação: remove só o
-            ; arquivo novo criado pela promoção.
-            Delete "${PATH}"
-            ${If} ${FileExists} "${PATH}"
+            ${If} $AtriumPresenceLine != "A"
               !insertmacro AtriumMarkRollbackFailed "${PATH}"
+            ${Else}
+              ; Destino comprovadamente ausente antes da transação: remove só o
+              ; arquivo novo criado pela promoção.
+              Delete "${PATH}"
+              ${If} ${FileExists} "${PATH}"
+                !insertmacro AtriumMarkRollbackFailed "${PATH}"
+              ${EndIf}
             ${EndIf}
           ${Else}
             ; Marcador vazio/desconhecido: informação de presença perdida.
@@ -622,6 +732,24 @@ FunctionEnd
   ${EndIf}
   Delete "$AtriumRuntimeTmpDir\old-${DLL}"
 !macroend
+
+Function AtriumHashFile
+  ; SHA-256 (64 hex) do arquivo em $AtriumHashPath via certutil+findstr; vazio
+  ; em qualquer falha. O cmd é chamado com aspas externas duplas padrão /s /c.
+  StrCpy $AtriumHashValue ""
+  StrCpy $AtriumHashCode ""
+  ClearErrors
+  nsExec::ExecToStack '"$SYSDIR\cmd.exe" /d /s /c ""$SYSDIR\certutil.exe" -hashfile "$AtriumHashPath" SHA256 | "$SYSDIR\findstr.exe" /r "^[0-9A-Fa-f][0-9A-Fa-f]*""'
+  Pop $AtriumHashCode
+  Pop $AtriumHashOutput
+  ${If} $AtriumHashCode == "0"
+    StrCpy $AtriumHashValue "$AtriumHashOutput" 64
+    StrLen $AtriumHashLen "$AtriumHashValue"
+    ${If} $AtriumHashLen != 64
+      StrCpy $AtriumHashValue ""
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
 
 Function AtriumCompareFiles
   ; Compara conteúdo byte a byte (fc /b) sem janela; usado para validar backup,
@@ -836,6 +964,7 @@ Function AtriumInitTransaction
   Pop $0
   StrCpy $AtriumBackupSeq 0
   StrCpy $AtriumRestoreSeq 0
+  StrCpy $AtriumPresenceMap ""
   ClearErrors
   CreateDirectory "$AtriumBackupDir"
   ${IfNot} ${FileExists} "$AtriumBackupDir"
@@ -1359,7 +1488,7 @@ FunctionEnd
 
 ; Define apenas IconFile/IconIndex (próprio exe, índice 0) em atalho próprio já
 ; existente, via IShellLink::SetIconLocation + IPersistFile::Save, preservando
-; alvo, argumentos e AppUserModelID.
+; alvo, argumentos e AppUserModelID; só salva se Load/SetIconLocation derem 0.
 Function AtriumRefreshShortcutIcon
   ${IfNot} ${FileExists} "$AtriumShortcutPath"
     Return
@@ -1368,19 +1497,47 @@ Function AtriumRefreshShortcutIcon
   ${If} $AtriumShortcutTargetOwn <> 1
     Return
   ${EndIf}
+  StrCpy $AtriumShortcutRefreshFailed 0
+  StrCpy $2 0
+  StrCpy $3 0
+  StrCpy $4 0
   !insertmacro ComHlpr_CreateInProcInstance ${CLSID_ShellLink} ${IID_IShellLink} r0 ""
   ${If} $0 P<> 0
     ${IUnknown::QueryInterface} $0 '("${IID_IPersistFile}", .r1)'
     ${If} $1 P<> 0
       Push "$AtriumShortcutPath"
-      ${IPersistFile::Load} $1 '(s, ${STGM_READWRITE})'
-      Push "$INSTDIR\${MAINBINARYNAME}.exe"
-      ${IShellLink::SetIconLocation} $0 '(s, 0).r2'
-      Push "$AtriumShortcutPath"
-      ${IPersistFile::Save} $1 '(s, 1)'
+      ${IPersistFile::Load} $1 '(s, ${STGM_READWRITE}).r2'
+      ${If} $2 = 0
+        Push "$INSTDIR\${MAINBINARYNAME}.exe"
+        ${IShellLink::SetIconLocation} $0 '(s, 0).r3'
+        ${If} $3 = 0
+          Push "$AtriumShortcutPath"
+          ${IPersistFile::Save} $1 '(s, 1).r4'
+          ${If} $4 <> 0
+            StrCpy $AtriumShortcutRefreshFailed 1
+          ${EndIf}
+        ${Else}
+          StrCpy $AtriumShortcutRefreshFailed 1
+        ${EndIf}
+      ${Else}
+        StrCpy $AtriumShortcutRefreshFailed 1
+      ${EndIf}
       ${IUnknown::Release} $1 ""
+    ${Else}
+      StrCpy $AtriumShortcutRefreshFailed 1
     ${EndIf}
     ${IUnknown::Release} $0 ""
+  ${Else}
+    StrCpy $AtriumShortcutRefreshFailed 1
+  ${EndIf}
+  ${If} $AtriumShortcutRefreshFailed = 1
+    ClearErrors
+    FileOpen $AtriumMarkerHandle "$TEMP\atrium-rust-shortcut-refresh.log" w
+    ${IfNot} ${Errors}
+      ClearErrors
+      FileWriteUTF16LE $AtriumMarkerHandle "falha ao atualizar icone: $AtriumShortcutPath (load=$2 seticon=$3 save=$4)$\r$\n"
+      FileClose $AtriumMarkerHandle
+    ${EndIf}
   ${EndIf}
 FunctionEnd
 
@@ -1614,6 +1771,11 @@ Section Install
   ; mesma pasta reconhecida da instalação anterior (nunca apaga nome alheio em
   ; pasta nova/reutilizada).
   ReadRegStr $OldMainBinaryName SHCTX "${UNINSTKEY}" "MainBinaryName"
+  ; Só nomes próprios conhecidos podem migrar/limpar atalhos; valor arbitrário
+  ; do registro (ex.: terceiro.exe) nunca autoriza redirecionar .lnk alheio.
+  ${If} $OldMainBinaryName != "${PRODUCTNAME}.exe"
+    StrCpy $OldMainBinaryName ""
+  ${EndIf}
   ${If} $AtriumInstallRecognized = 1
   ${AndIf} $AtriumPreviousInstallDir == $INSTDIR
   ${AndIf} $OldMainBinaryName == "${PRODUCTNAME}.exe"

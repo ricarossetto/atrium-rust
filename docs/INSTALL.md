@@ -45,7 +45,8 @@ duplo clique, sem PowerShell, sem flags e sem terminal:
    Os atalhos gravam `IconFile`/`IconIndex` explícitos apontando para
    `atrium-rust-desktop.exe` (índice `0`), inclusive quando criados na tela
    final; o instalador só cria/migra/atualiza `.lnk` cujo alvo seja o próprio
-   executável (ou nome legado reconhecido na mesma pasta), preservando
+   executável (ou o nome legado reconhecido `ATRIUM Rust.exe` na mesma pasta,
+   com `MainBinaryName` sanitizado antes dos helpers Tauri), preservando
    argumentos de atalhos próprios, e não altera atalhos em `/UPDATE` ou `/NS`.
    A identidade `ATRIUM Rust`/`br.adv.atrium.rust`
    é própria do desktop e não usa `%LOCALAPPDATA%\ATRIUM`, `Run\ATRIUM` nem
@@ -153,9 +154,16 @@ duplo clique, sem PowerShell, sem flags e sem terminal:
    staging logo após a promoção, antes do commit, aciona a recuperação
    (rollback para a versão anterior pelo backup, relançamento só se confirmado
    e código `4`/`3`), preservando o caminho do staging no log. O backup registra
-   presença (`P`) ou ausência (`A`) de cada destino de forma verificada; se o
-   marcador ou a cópia estiverem ausentes/inconsistentes, o rollback preserva
-   ativo e backup, sinaliza código `3` e não relança.
+   presença (`P|hash-sha256-da-origem`) ou ausência (`A`) de cada destino de
+   forma verificada e conserva a presença original em memória; marcador trocado
+   (ex.: `P→A`), hash divergente/cópia truncada, marcador/cópia/diretório
+   ausente ou inventário inconsistente são rejeitados antes de alterar o
+   destino: o rollback preserva ativo e backup, sinaliza código `3` e não
+   relança. O relançamento usa `RunAsUser` e, apenas em processo não elevado,
+   tenta `Exec` direto como fallback se o plugin retornar falha; a falha é
+   registrada em `%TEMP%\atrium-rust-launch-failure.log` e, com setup elevado
+   sem shell disponível, não há fallback elevado (o instalador não troca de
+   identidade silenciosamente).
    A limpeza de `MainBinaryName` legado só ocorre na mesma pasta reconhecida da
    instalação anterior e para o nome próprio conhecido (`ATRIUM Rust.exe`). O cenário
    real de falta de espaço em disco no Windows ainda precisa ser ensaiado no

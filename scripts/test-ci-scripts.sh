@@ -814,6 +814,12 @@ if [[ -f "$RELEASE_WF" ]]; then
     "template NSIS só atualiza atalho cujo alvo é próprio"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "Function AtriumLaunch" \
     "template NSIS relança com fallback Exec quando RunAsUser falha"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "Function AtriumIsElevated" \
+    "template NSIS restringe fallback Exec a processo não elevado"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "Function AtriumHashFile" \
+    "template NSIS usa hash SHA-256 independente no inventário de backup"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumPresenceMap" \
+    "template NSIS conserva presença original em memória para validar marcador"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "IShellLink::SetIconLocation" \
     "template NSIS preserva alvo/argumentos ao definir o ícone via COM"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumWritePresence" \
