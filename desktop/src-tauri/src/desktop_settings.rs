@@ -12,8 +12,9 @@ use std::ffi::OsStr;
 /// Argumento passado pelo atalho de autostart do Windows (`Run`/atalho).
 pub const AUTOSTART_ARG: &str = "--autostart";
 
-#[cfg(windows)]
-const REGISTRY_KEY: &str = r"Software\br.adv.atrium.rust\Desktop";
+/// O `reg.exe` exige a colmeia explícita no nome da chave (`HKCU\...`).
+#[cfg(any(windows, test))]
+const REGISTRY_KEY: &str = r"HKCU\Software\br.adv.atrium.rust\Desktop";
 #[cfg(windows)]
 const MINIMIZE_VALUE: &str = "MinimizeToTray";
 #[cfg(windows)]
@@ -108,6 +109,11 @@ mod tests {
         assert!(!args_have_autostart(["--autostart=false"]));
         assert!(!args_have_autostart(["--sem-autostart"]));
         assert!(!args_have_autostart(Vec::<OsString>::new()));
+    }
+
+    #[test]
+    fn registry_key_includes_explicit_hive_for_reg_exe() {
+        assert_eq!(REGISTRY_KEY, r"HKCU\Software\br.adv.atrium.rust\Desktop");
     }
 
     #[test]

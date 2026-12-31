@@ -762,6 +762,8 @@ if [[ -f "$RELEASE_WF" ]]; then
     "template NSIS grava preferência de bandeja"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "Software\\br.adv.atrium.rust\\Desktop" \
     "template NSIS usa chave própria do desktop atrium-rust"
+  assert_output_contains "desktop/src-tauri/src/desktop_settings.rs" 'r"HKCU\Software\br.adv.atrium.rust\Desktop"' \
+    "desktop_settings consulta a chave própria com colmeia HKCU explícita no reg.exe"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" 'CopyFiles /SILENT "$INSTDIR\*.dll" "$INSTDIR\bin"' \
     "template NSIS copia VC runtime para bin do servidor"
   assert_output_contains "desktop/src-tauri/tauri.conf.json" '"mainBinaryName": "atrium-rust-desktop"' \
