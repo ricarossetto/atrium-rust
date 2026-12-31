@@ -135,7 +135,7 @@ O primeiro confere sintaxe, ajuda, argumentos inválidos, cada regra da higiene 
 ## GitHub Actions
 
 - `ci.yml` testa os scripts e executa `scripts/ci.sh` a cada push na `main` e em pull requests.
-- `release-installers.yml` compila os seis alvos, monta e assina o manifesto e publica os anexos quando uma tag `v*` é enviada.
+- `release-installers.yml` compila os seis alvos CLI, gera o instalador de janela Tauri/NSIS para Windows x64 (`atrium-desktop-windows-x64-setup.exe`) com `atrium-server` e UI WASM embutidos, monta e assina o manifesto e publica os anexos quando uma tag `v*` é enviada. O job desktop não impede a publicação dos seis pacotes CLI se falhar.
 
 `scripts/run-colab-rust-ci.sh` é um auxiliar opcional para executar a mesma verificação em uma sessão do Google Colab já aberta.
 
@@ -151,7 +151,7 @@ O primeiro confere sintaxe, ajuda, argumentos inválidos, cada regra da higiene 
 
 - O teste em navegador não roda no GitHub Actions.
 - As Actions usam tags móveis, ainda não fixadas por SHA.
-- O aplicativo desktop completo precisa ser compilado em cada sistema operacional.
+- O aplicativo desktop é compilado no release apenas para Windows x64; macOS, Linux e Windows ARM64 ainda precisam de jobs e validação em máquinas reais.
 - O fuzz usa invariantes e não é guiado por cobertura.
 
 ## Credenciais reais

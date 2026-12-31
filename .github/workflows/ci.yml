@@ -25,5 +25,6 @@ jobs:
           bash -n scripts/ci.sh scripts/check-hygiene.sh scripts/run-colab-rust-ci.sh scripts/test-ci-scripts.sh
           PYTHONPYCACHEPREFIX="$(mktemp -d)" python3 -m py_compile scripts/colab-rust-ci.py
           bash scripts/test-ci-scripts.sh
+          bash desktop/scripts/validate-config.sh
       - name: Verificação completa
         run: bash scripts/ci.sh

@@ -174,9 +174,121 @@ jobs:
             release-out/atrium-installer-${{ matrix.extra_platform }}${{ matrix.exe_ext }}
           if-no-files-found: error
 
+  desktop-windows-x64:
+    name: Build Desktop Windows x64 (NSIS)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolver versão da release
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            VER="$INPUT_VERSION"
+          else
+            VER="${REF_NAME#v}"
+          fi
+          if [[ "$VER" == *$'\n'* || "$VER" == *$'\r'* ]] || [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Erro: versão SemVer inválida: '$VER'" >&2
+            exit 1
+          fi
+          CARGO_VER="$(awk '
+            /^\[workspace\.package\]/ { in_pkg = 1; next }
+            /^\[/ { in_pkg = 0 }
+            in_pkg && /^version[[:space:]]*=/ { gsub(/"/, "", $3); print $3; exit }
+          ' Cargo.toml | tr -d '\r')"
+          if [[ "$VER" != "$CARGO_VER" ]]; then
+            echo "Erro: versão da release ('$VER') diverge de [workspace.package] version em Cargo.toml ('$CARGO_VER')." >&2
+            exit 1
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Instalar Rust toolchain e alvo WASM
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop-windows-x64
+          workspaces: |
+            . -> target
+            desktop/src-tauri -> target
+
+      - name: Instalar wasm-bindgen-cli compatível com Cargo.lock
+        shell: bash
+        run: |
+          WBG_VER="$(awk '/^name = "wasm-bindgen"$/{f=1;next} f && /^version = /{gsub(/"/,"",$3); print $3; exit}' Cargo.lock | tr -d '\r')"
+          CURRENT_WBG=""
+          if command -v wasm-bindgen >/dev/null 2>&1; then
+            CURRENT_WBG="$(wasm-bindgen --version | awk '{print $2}' | tr -d '\r')"
+          fi
+          if [[ "$CURRENT_WBG" != "$WBG_VER" ]]; then
+            cargo install wasm-bindgen-cli --version "$WBG_VER" --locked
+          fi
+
+      - name: Compilar UI WASM
+        shell: bash
+        run: bash crates/atrium-ui/build-wasm.sh
+
+      - name: Preparar recursos do bundle desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash desktop/scripts/build-ui.sh --sync-only
+          cargo build --release --locked -p atrium-server
+          mkdir -p desktop/resources/bin
+          cp target/release/atrium-server.exe desktop/resources/bin/atrium-server.exe
+          test -f desktop/resources/bin/atrium-server.exe
+          test -f desktop/ui-dist/index.html
+          bash desktop/scripts/validate-config.sh
+
+      - name: Instalar Tauri CLI 2
+        shell: bash
+        run: cargo install tauri-cli --version "^2"
+
+      - name: Gerar instalador NSIS (Windows x64)
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          cd desktop/src-tauri
+          cargo tauri build --bundles nsis --config "{\"version\":\"${RELEASE_VERSION}\"}"
+
+      - name: Preparar artefato do instalador desktop
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release-out
+          SETUP_EXE="$(find desktop/src-tauri/target/release/bundle/nsis -maxdepth 1 -type f -name '*-setup.exe' | head -n 1)"
+          if [[ -z "$SETUP_EXE" || ! -f "$SETUP_EXE" ]]; then
+            echo "Erro: instalador NSIS não encontrado em desktop/src-tauri/target/release/bundle/nsis." >&2
+            exit 1
+          fi
+          cp "$SETUP_EXE" release-out/atrium-desktop-windows-x64-setup.exe
+          ls -lh release-out/atrium-desktop-windows-x64-setup.exe
+
+      - name: Upload instalador desktop Windows x64
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-desktop-windows-x64
+          path: release-out/atrium-desktop-windows-x64-setup.exe
+          if-no-files-found: error
+
   assemble-and-sign:
     name: Montar e assinar manifesto (6 alvos)
-    needs: build
+    needs: [build, desktop-windows-x64]
+    if: always() && needs.build.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -309,8 +421,11 @@ jobs:
 
           (
             cd final-release
+            shopt -s nullglob
+            desktop_installers=(atrium-desktop-*)
             sha256sum atrium-*.zip atrium-installer-* artifact-*.json LICENSE NOTICE.md manifest.json \
-              $(test -f manifest.signed.json && echo manifest.signed.json) > SHA256SUMS.txt
+              $(test -f manifest.signed.json && echo manifest.signed.json) \
+              ${desktop_installers[@]+"${desktop_installers[@]}"} > SHA256SUMS.txt
           )
 
       - name: Upload pacote final de release
@@ -339,5 +454,5 @@ jobs:
           else
             gh release create "$TAG" final-release/* "${PRERELEASE_FLAGS[@]}" \
               --title "ATRIUM ${TAG}" \
-              --notes "Release multiplataforma assinada Ed25519 (6 alvos: Windows x64/ARM64, macOS ARM64/x64, Linux x64/ARM64)."
+              --notes "Release multiplataforma assinada Ed25519 (6 alvos: Windows x64/ARM64, macOS ARM64/x64, Linux x64/ARM64). No Windows x64, o instalador de janela one-click (ATRIUM Tauri/NSIS) acompanha os anexos quando o job desktop-windows-x64 conclui."
           fi

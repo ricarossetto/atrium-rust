@@ -16,7 +16,7 @@ Esta matriz compara o ATRIUM Senda em Rust (`0.1.0-beta.4`) com o [Atrium-Senda]
 | Interface | Portado (escopo básico) | Telas dos recursos ainda não portados |
 | Linha de comando | Portado e ampliado | — |
 | Instalador e atualizador | Novo, em Rust | Assinatura do sistema operacional |
-| Aplicativo desktop | Código pronto | Compilação e instaladores em cada sistema |
+| Aplicativo desktop | Código pronto; instalador Windows x64 no release | Instaladores macOS, Linux e Windows ARM64; assinatura Authenticode |
 
 ## Detalhes
 

@@ -23,12 +23,17 @@ em `desktop/src-tauri/Cargo.toml`; por isso não entra no CI básico do workspac
   o isolamento de diretórios em relação ao Atrium-Senda, a validação em tempo
   constante de `bootToken`, a redação defensiva de segredos em logs e a
   resolução automática de `ATRIUM_STATIC_DIR`.
-- **O aplicativo completo ainda não tem instaladores publicados.** A compilação
-  exige as bibliotecas nativas de cada sistema (ver
-  [Pré-requisitos de build](#pré-requisitos-de-build)). Os módulos sem Tauri
+- **Instalador de janela Windows x64:** o job `desktop-windows-x64` de
+  `.github/workflows/release-installers.yml` compila `atrium-server`, sincroniza
+  a UI WASM, gera o instalador NSIS one-click (`currentUser`) e o publica como
+  `atrium-desktop-windows-x64-setup.exe` junto aos artefatos da release. O
+  instalador CLI (`atrium-installer`) continua sendo publicado nos seis alvos
+  como opção avançada/headless. Os instaladores de janela para Windows ARM64,
+  macOS e Linux ainda não são gerados. A compilação local do Tauri exige as
+  bibliotecas nativas de cada sistema (ver
+  [Pré-requisitos de build](#pré-requisitos-de-build)); os módulos sem Tauri
   (`runtime_env.rs`, `startup.rs` e `process_guard.rs`) têm testes que rodam sem
-  elas. Para instalar o ATRIUM hoje, use o
-  [`atrium-installer`](../docs/INSTALL.md).
+  elas. Para instalar, veja [`docs/INSTALL.md`](../docs/INSTALL.md).
 
 ## Estrutura
 
@@ -200,13 +205,9 @@ desktop/scripts/build-ui.sh --sync-only  # apenas sincroniza crates/atrium-ui/di
 
 Em desenvolvimento, o shell desktop detecta `desktop/ui-dist` (ou
 `crates/atrium-ui/dist`) automaticamente e repassa `ATRIUM_STATIC_DIR` ao
-`atrium-server`. Para empacotar `desktop/ui-dist` em `resource_dir/ui-dist`
-mantendo `desktop/www` em `frontendDist`:
-
-```bash
-cd desktop/src-tauri
-cargo tauri build --config '{"bundle":{"resources":{"../resources/bin":"bin","../ui-dist":"ui-dist"}}}'
-```
+`atrium-server`. O `tauri.conf.json` já mapeia `../resources/bin` → `bin` e
+`../ui-dist` → `ui-dist` em `bundle.resources`, mantendo `desktop/www` em
+`frontendDist`; basta rodar o build Tauri depois destes dois passos.
 
 ### 2. Servidor local (`crates/atrium-server`)
 
@@ -243,9 +244,32 @@ ATRIUM_SERVER_BIN="$PWD/target/release/atrium-server" \
   cargo run --manifest-path desktop/src-tauri/Cargo.toml
 
 # instaladores (Windows NSIS/MSI, Linux deb/AppImage, macOS dmg), em cada sistema
+# A versão do config é sobrescrita pela versão SemVer da release.
 cd desktop/src-tauri
-cargo tauri build --config '{"bundle":{"resources":{"../resources/bin":"bin","../ui-dist":"ui-dist"}}}'
+cargo tauri build --config '{"version":"0.1.0-beta.4"}'
+# No Windows, o instalador one-click é o NSIS:
+cargo tauri build --bundles nsis --config '{"version":"0.1.0-beta.4"}'
 ```
+
+### 4. Instalador de janela no release (Windows x64)
+
+O workflow `.github/workflows/release-installers.yml` gera o NSIS em
+`windows-latest` com `cargo tauri build --bundles nsis --config
+'{"version":"<versão-da-release>"}'`, usando `atrium-server.exe` copiado para
+`desktop/resources/bin/` e `desktop/ui-dist/` sincronizado de
+`crates/atrium-ui/dist`. O instalador resultante é renomeado para
+`atrium-desktop-windows-x64-setup.exe`, entra em `SHA256SUMS.txt` e é anexado
+à release. O job desktop não bloqueia a montagem/publicação dos seis pacotes
+CLI se falhar; `desktop/resources/bin/atrium-server.exe` e `desktop/ui-dist/`
+nunca são versionados.
+
+O NSIS instala por usuário em `%LOCALAPPDATA%\ATRIUM`, cria atalho no Menu
+Iniciar (e oferece o da Área de Trabalho na tela final), registra o
+desinstalador e mantém os dados em `%APPDATA%\atrium-rust`. Não há updater
+Tauri nem Authenticode configurados (sem segredos inventados): o
+`SHA256SUMS.txt` cobre o instalador e o SmartScreen pode avisar até haver
+assinatura. O `atrium-installer` CLI e o manifesto Ed25519 continuam
+inalterados.
 
 Localização do binário do servidor pelo shell, em ordem: variável
 `ATRIUM_SERVER_BIN` (**somente builds debug**), `resource_dir/bin/atrium-server(.exe)`
@@ -255,16 +279,20 @@ por identidade `dev`+`ino`).
 
 ## Configuração Tauri e segurança
 
-- `productName`: `ATRIUM`; versão `0.1.0` (base do workspace Rust, sem o
-  sufixo de pré-release).
+- `productName`: `ATRIUM`; versão `0.1.0` no config (o release sobrescreve com
+  a versão SemVer da tag via `--config`, e o shell usa essa versão em
+  `app_version`).
 - `identifier`: `br.adv.atrium.rust` (distinto do `br.adv.atriumsenda` do
   Senda) e `upgradeCode` WiX próprio (`9458D92A-0691-4D51-9B13-4FC2F64D3B02`).
   Somados à pasta `atrium-rust`, evitam colisão de instalador, lock e dados
   com o Senda.
 - `capabilities/default.json`: janela `main` apenas com `core:default`. A UI
   principal em `http://127.0.0.1:<porta>/` não recebe IPC do shell por padrão.
-- `bundle.resources`: `../resources/bin` → `bin` (placeholder versionado em
-  clone limpo; `ui-dist` opcional é anexado via `--config` após `build-ui.sh`).
+- `bundle.resources`: `../resources/bin` → `bin` e `../ui-dist` → `ui-dist`
+  (o binário do servidor e a UI são gerados antes do build; só o placeholder
+  `resources/bin/README.md` é versionado).
+- `bundle.windows.bundleVCRuntime`: `true`, para levar o runtime VC++ ao lado
+  do `atrium-server.exe` empacotado.
 - CSP local: `default-src 'self' tauri://localhost; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'`.
   A CSP da aplicação principal vem do `atrium-server`.
 - Alvos de bundle: `"all"` (NSIS/MSI no Windows, deb/AppImage no Linux, dmg no macOS).
@@ -329,6 +357,7 @@ bash desktop/scripts/validate-config.sh
 bash -n desktop/scripts/*.sh
 cargo metadata --manifest-path desktop/src-tauri/Cargo.toml --no-deps --offline
 bash scripts/check-hygiene.sh
+bash scripts/test-ci-scripts.sh
 
 # Módulos puros sem dependências externas (executa testes reais):
 # Observação: o atalho isolado de `runtime_env.rs` abaixo aplica-se a hosts
@@ -352,11 +381,16 @@ cargo test --manifest-path desktop/src-tauri/Cargo.toml
 - [ ] Rodar `cargo check`, `cargo test`, `cargo build --release --locked` e
   `cargo tauri build` em máquinas com as bibliotecas GTK/WebKit2GTK (Linux),
   MSVC/WebView2 (Windows) e Xcode (macOS) para validar compilação ponta a ponta
-  do crate Tauri completo e geração dos instaladores.
+  do crate Tauri completo e geração dos instaladores (o workflow já exercita
+  Windows x64 na CI).
 - [ ] Validar em Windows e macOS reais `BCryptGenRandom`, `taskkill`/Job Object
-  e `proc_pidpath`.
-- [ ] Avaliar empacotamento automático de `ui-dist` no CI de release, atualização pelo
-  `atrium-installer` e assinatura de instaladores (Authenticode/notarização).
+  e `proc_pidpath`, e testar instalação/desinstalação/atualização do NSIS.
+- [ ] Estender o job desktop para Windows ARM64, macOS (dmg/notarização) e
+  Linux (deb/AppImage), e ligar atualização/assinatura Authenticode quando
+  houver certificado e segredo próprios.
+- [ ] Avaliar se a janela deve compartilhar o cofre do instalador CLI (hoje o
+  desktop usa `%APPDATA%\atrium-rust` com `runtime.env`; o CLI usa
+  `%LOCALAPPDATA%\atrium-rust` com `atrium.env`).
 - [ ] Decidir se `productName` deve ganhar sufixo próprio (ex.: `ATRIUM Rust`)
   para diferenciar atalhos de menu durante a coexistência com o Senda (os
   diretórios de dados, `identifier` e `upgradeCode` já estão separados).

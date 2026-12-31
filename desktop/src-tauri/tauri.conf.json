@@ -46,6 +46,7 @@
       "../ui-dist": "ui-dist"
     },
     "windows": {
+      "bundleVCRuntime": true,
       "wix": {
         "language": ["pt-BR"],
         "upgradeCode": "9458D92A-0691-4D51-9B13-4FC2F64D3B02"

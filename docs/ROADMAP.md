@@ -13,7 +13,7 @@ Esta lista mostra a direção do projeto depois da `0.1.0-beta.4`. A ordem refle
 ## Recursos
 
 - Envio de e-mail para redefinição de senha.
-- Instaladores do aplicativo desktop em Windows, macOS e Linux.
+- Instaladores do aplicativo desktop em macOS, Linux e Windows ARM64 (Windows x64 já é gerado no release).
 - Mais de um workspace por sessão.
 - Acesso real a PJe e Domicílio com componente local.
 - OCR opcional para PDFs escaneados e os métodos restantes da Fábrica de Cálculos.

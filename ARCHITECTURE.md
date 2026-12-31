@@ -106,7 +106,7 @@ Instala, atualiza, reverte e remove o aplicativo nos seis alvos. Também empacot
 
 ### `desktop`
 
-Aplicativo Tauri 2 que cria as chaves locais, inicia o servidor e abre a janela. Fica fora do workspace Cargo e usa um diretório de dados próprio. Ainda não há instaladores publicados. Detalhes em [`desktop/README.md`](desktop/README.md).
+Aplicativo Tauri 2 que cria as chaves locais, inicia o servidor e abre a janela. Fica fora do workspace Cargo e usa um diretório de dados próprio (`atrium-rust`). O release gera instalador NSIS one-click para Windows x64 com `atrium-server` e UI WASM embutidos; macOS, Linux e Windows ARM64 ainda não têm instalador de janela. Detalhes em [`desktop/README.md`](desktop/README.md).
 
 ## Fluxos principais
 

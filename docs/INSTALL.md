@@ -2,6 +2,7 @@
 
 Este guia cobre a instalação do ATRIUM Senda `0.1.0-beta.4` em Windows, macOS e Linux. A instalação é feita na sua conta de usuário e não exige administrador.
 
+- [Aplicativo de janela (Windows x64)](#aplicativo-de-janela-windows-x64)
 - [1. Baixar](#1-baixar)
 - [2. Verificar os arquivos](#2-verificar-os-arquivos)
 - [3. Instalar](#3-instalar)
@@ -12,9 +13,54 @@ Este guia cobre a instalação do ATRIUM Senda `0.1.0-beta.4` em Windows, macOS 
 - [8. Desinstalar](#8-desinstalar)
 - [9. Problemas comuns](#9-problemas-comuns)
 
+## Aplicativo de janela (Windows x64)
+
+No Windows 64 bits (Intel/AMD), a release inclui o instalador de janela
+`atrium-desktop-windows-x64-setup.exe`, gerado a partir da casca Tauri 2. Ele
+instala por duplo clique, sem PowerShell, sem flags e sem terminal:
+
+1. Baixe `atrium-desktop-windows-x64-setup.exe` na
+   [página de Releases](https://github.com/ricarossetto/atrium-rust/releases).
+   Para conferir o download, compare o SHA-256 com a linha do arquivo em
+   `SHA256SUMS.txt` (opcional):
+
+   ```powershell
+   (Get-FileHash .\atrium-desktop-windows-x64-setup.exe -Algorithm SHA256).Hash.ToLower()
+   Select-String 'atrium-desktop-windows-x64-setup.exe' .\SHA256SUMS.txt
+   ```
+
+2. Dê duplo clique no instalador. Ele instala na sua conta
+   (`%LOCALAPPDATA%\ATRIUM`), sem pedir administrador, cria o atalho no Menu
+   Iniciar (a tela final oferece também o atalho na Área de Trabalho) e
+   registra o desinstalador em **Aplicativos instalados**.
+3. Abra o ATRIUM pelo atalho. A janela própria do Tauri sobe o servidor local
+   `atrium-server` embutido e serve a UI WASM; não abre console nem navegador.
+   Uma segunda abertura apenas foca a janela já aberta (instância única).
+4. O cofre fica isolado em `%APPDATA%\atrium-rust` (`data\`, `runtime.env` e
+   `logs\server.log`), separado do Atrium-Senda e da instalação CLI. O primeiro
+   acesso é o mesmo da [seção 4](#4-primeiro-acesso).
+5. Para desinstalar, use **Aplicativos instalados** ou o desinstalador do Menu
+   Iniciar. Os dados em `%APPDATA%\atrium-rust` são preservados; apague essa
+   pasta à mão somente se quiser remover o cofre e a chave.
+
+Limitações desta versão do instalador de janela:
+
+- Ainda não há assinatura Authenticode, então o Windows SmartScreen pode exibir
+  um aviso na primeira execução. Confira o SHA-256 e escolha **Mais
+  informações → Executar assim mesmo** somente se o hash conferir.
+- A atualização é feita baixando e executando o instalador de uma versão mais
+  nova (o cofre é preservado); o atualizador automático do instalador CLI ainda
+  não está ligado à janela.
+- Por enquanto só há instalador de janela para Windows x64. Windows ARM64,
+  macOS e Linux continuam usando o instalador CLI abaixo; o instalador CLI
+  permanece disponível em todos os seis alvos como opção avançada/headless
+  (servidor, linha de comando e atualização automática).
+
 ## 1. Baixar
 
-Abra a [página de Releases](https://github.com/ricarossetto/atrium-rust/releases) e escolha o seu alvo:
+Para o **instalador CLI** (opção avançada/headless), abra a
+[página de Releases](https://github.com/ricarossetto/atrium-rust/releases) e
+escolha o seu alvo:
 
 | Computador | Alvo | Instalador |
 |---|---|---|

@@ -17,7 +17,13 @@ O ATRIUM **não** peticiona, **não** registra ciência e **não** deduz prazo a
 
 ## Instalação
 
-Há pacotes para seis alvos, publicados em [Releases](https://github.com/ricarossetto/atrium-rust/releases):
+### Aplicativo de janela (Windows x64)
+
+Baixe `atrium-desktop-windows-x64-setup.exe` em [Releases](https://github.com/ricarossetto/atrium-rust/releases), dê duplo clique e abra o ATRIUM pelo atalho. O instalador Tauri 2 instala na conta do usuário, sem PowerShell e sem terminal, cria o atalho e o desinstalador, e abre a janela própria com o servidor local e a UI WASM embutidos. O cofre fica em `%APPDATA%\atrium-rust`; o SmartScreen pode avisar porque o instalador ainda não tem assinatura Authenticode (confira o SHA-256 em `SHA256SUMS.txt`). Detalhes em [docs/INSTALL.md](docs/INSTALL.md#aplicativo-de-janela-windows-x64).
+
+### Instalador CLI (avançado/headless)
+
+O instalador CLI continua disponível para os seis alvos, com servidor, linha de comando e atualização automática:
 
 | Sistema | Alvos |
 |---|---|
@@ -91,7 +97,7 @@ O projeto tem 11 pacotes Rust: dez crates no workspace e o aplicativo desktop, c
 | [`atrium-cli`](crates/atrium-cli) | Comando `atrium`: servidor, backup, chaves, contas e atualização |
 | [`atrium-installer`](crates/atrium-installer) | Instalação, atualização assinada e rollback |
 | [`atrium-qa`](crates/atrium-qa) | Testes de propriedades, fuzz e benchmarks |
-| [`desktop`](desktop) | Aplicativo de janela em Tauri 2, ainda sem instaladores publicados |
+| [`desktop`](desktop) | Aplicativo de janela em Tauri 2 (instalador Windows x64 no release; demais alvos pendentes) |
 
 Mais detalhes em [ARCHITECTURE.md](ARCHITECTURE.md).
 

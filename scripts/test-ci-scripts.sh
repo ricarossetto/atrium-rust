@@ -53,7 +53,7 @@ assert_output_contains() {
 
 # 1. Sintaxe dos scripts shell e compilação do script Python.
 assert_exit 0 "bash -n dos scripts shell" \
-  bash -n scripts/ci.sh scripts/check-hygiene.sh scripts/run-colab-rust-ci.sh scripts/test-ci-scripts.sh scripts/start-test-env.sh scripts/run-e2e-browser.sh scripts/build-release-bundle.sh desktop/scripts/build-desktop.sh
+  bash -n scripts/ci.sh scripts/check-hygiene.sh scripts/run-colab-rust-ci.sh scripts/test-ci-scripts.sh scripts/start-test-env.sh scripts/run-e2e-browser.sh scripts/build-release-bundle.sh desktop/scripts/build-desktop.sh desktop/scripts/build-server.sh desktop/scripts/build-ui.sh desktop/scripts/validate-config.sh
 PYTHONPYCACHEPREFIX="$TMP_DIR/pycache" python3 -m py_compile scripts/colab-rust-ci.py
 pass "py_compile de scripts/colab-rust-ci.py"
 
@@ -744,19 +744,31 @@ if [[ -f "$RELEASE_WF" ]]; then
     "release-installers.yml assina manifesto com atrium-installer release-sign"
   assert_output_contains "$RELEASE_WF" "--use-embedded-keys" \
     "release-installers.yml verifica o manifesto com a chave embutida"
+  assert_output_contains "$RELEASE_WF" "desktop-windows-x64:" \
+    "release-installers.yml declara job desktop-windows-x64"
+  assert_output_contains "$RELEASE_WF" "cargo tauri build --bundles nsis" \
+    "release-installers.yml gera instalador NSIS Windows x64"
+  assert_output_contains "$RELEASE_WF" "atrium-server.exe desktop/resources/bin/atrium-server.exe" \
+    "release-installers.yml empacota atrium-server no desktop"
+  assert_output_contains "$RELEASE_WF" "desktop/scripts/build-ui.sh --sync-only" \
+    "release-installers.yml empacota a UI WASM no desktop"
   # Executa o comando real de SHA256SUMS.txt do workflow sobre arquivos sintéticos.
   SUMS_ROOT="$TMP_DIR/sums"
   mkdir -p "$SUMS_ROOT/final-release"
-  for name in atrium-linux-x64.zip atrium-installer-linux-x64 artifact-linux-x64.json LICENSE NOTICE.md manifest.json manifest.signed.json; do
+  for name in atrium-linux-x64.zip atrium-installer-linux-x64 artifact-linux-x64.json LICENSE NOTICE.md manifest.json manifest.signed.json atrium-desktop-windows-x64-setup.exe; do
     printf '%s\n' "$name" >"$SUMS_ROOT/final-release/$name"
   done
   sed -n '/^          ($/,/^          )$/p' "$RELEASE_WF" >"$SUMS_ROOT/sums.sh"
   assert_exit 0 "release-installers.yml gera SHA256SUMS.txt" \
     env -C "$SUMS_ROOT" bash -euo pipefail sums.sh
-  for name in atrium-linux-x64.zip atrium-installer-linux-x64 artifact-linux-x64.json LICENSE NOTICE.md manifest.json manifest.signed.json; do
+  for name in atrium-linux-x64.zip atrium-installer-linux-x64 artifact-linux-x64.json LICENSE NOTICE.md manifest.json manifest.signed.json atrium-desktop-windows-x64-setup.exe; do
     assert_output_contains "$SUMS_ROOT/final-release/SHA256SUMS.txt" "  $name" \
       "SHA256SUMS.txt cobre $name"
   done
+  # Sem o instalador desktop (job desktop falhou), o CLI continua gerando SHA256SUMS.
+  rm -f "$SUMS_ROOT/final-release/atrium-desktop-windows-x64-setup.exe"
+  assert_exit 0 "release-installers.yml gera SHA256SUMS.txt sem instalador desktop" \
+    env -C "$SUMS_ROOT" bash -euo pipefail sums.sh
 else
   fail_test "workflow $RELEASE_WF não encontrado"
 fi
