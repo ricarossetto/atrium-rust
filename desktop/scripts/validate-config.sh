@@ -85,7 +85,12 @@ template_path = (src_tauri / template).resolve()
 assert template_path.is_file(), f"template NSIS ausente: {template}"
 template_raw = template_path.read_bytes()
 assert not template_raw.startswith(b"\xef\xbb\xbf"), "template NSIS deve ser UTF-8 sem BOM (Tauri adiciona o BOM ao renderizar)"
-template_text = template_raw.decode("utf-8")
+def _normalize_nsis_newlines(text):
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+# No Windows o checkout pode trazer CRLF (sem eol=lf para .nsi); toda a
+# análise e o interpretador abaixo comparam literais multi-linha em LF.
+template_text = _normalize_nsis_newlines(template_raw.decode("utf-8"))
+assert "\r" not in template_text, "template NSIS deve ser normalizado para LF antes da análise"
 for marker in (
     "AtriumOptionsPage",
     "Autostart",
@@ -964,7 +969,27 @@ for label, name, old, new in muts:
     except AssertionError:
         rejected = True
     assert rejected, f'mutação NSIS não detectada: {label}'
+# Regressão de checkout Windows (CRLF): normalização + parser/helpers e as
+# três mutações precisam continuar funcionando com o template convertido.
+_template_crlf = template_text.replace("\n", "\r\n")
+assert "\r\n" in _template_crlf and _template_crlf != template_text
+_crlf_normalized = _normalize_nsis_newlines(_template_crlf)
+assert _crlf_normalized == template_text
+_crlf_funcs = funcs_from_text(_crlf_normalized)
+nsis_suite(_crlf_funcs)
+for label, name, old, new in muts:
+    _crlf_body = extract_function(_crlf_normalized, name)
+    assert old in _crlf_body, f'trecho CRLF não encontrado em {name}: {old!r}'
+    _mfuncs = dict(orig_funcs)
+    _mfuncs[name] = compile_function(_crlf_body.replace(old, new, 1))
+    _rejected = False
+    try:
+        nsis_suite(_mfuncs)
+    except AssertionError:
+        _rejected = True
+    assert _rejected, f'mutação NSIS CRLF não detectada: {label}'
 print("NSIS helper execution check OK: hash/elevação/launch executados do template e 3 mutações detectadas")
+print("NSIS CRLF regression check OK: template convertido para CRLF normaliza e passa no interpretador/mutações")
 print(f"Configuração desktop válida: {conf['productName']} {conf['version']} ({conf['identifier']})")
 PY
 

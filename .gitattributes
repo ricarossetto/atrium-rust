@@ -1,1 +1,2 @@
 *.sh text eol=lf
+desktop/src-tauri/nsis/installer.nsi text eol=lf
