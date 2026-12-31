@@ -1011,6 +1011,7 @@ fn run_boot(app: &tauri::AppHandle, generation: u64) {
             guard.gate.record_state = ServerRecordState::ConfirmedAbsent;
             guard.port = Some(port);
             guard.boot_token = Some(boot_token.clone());
+            guard.stop_reported = false;
         }
 
         // Cada tentativa tem seu próprio prazo; retries/limpeza de órfão não

@@ -136,10 +136,11 @@ duplo clique, sem PowerShell, sem flags e sem terminal:
    do backup em `%TEMP%\atrium-rust-backup-*`, indica o arquivo afetado
    (`rollback_file`) e o motivo (`rollback_reason`) no log de falha e não
    relança o aplicativo. Os casos são distinguidos: diretório de backup
-   ausente (não há cópia conferida para restaurar e o ativo não é substituído);
-   conteúdo não confiável (marcador/cópia ausente, divergente ou truncado: a
-   cópia rejeitada não é aplicada e não deve ser restaurada manualmente sem
-   conferir marcador e hash); e falha de cópia/restauração com fonte validada
+   ausente (não há cópia conferida para restaurar; o rollback não repõe o
+   destino e a pasta pode conter versões misturadas); conteúdo não confiável
+   (marcador/cópia ausente, divergente ou truncado: a cópia rejeitada não é
+   aplicada e não deve ser restaurada manualmente sem conferir marcador e
+   hash); e falha de cópia/restauração com fonte validada
    (o backup conferido permanece e a orientação é refazer a cópia manualmente
    somente a partir dele, após fechar programas que usem o arquivo). A
    gravação de `rollback-failed.txt` é conferida (em diretório ausente ou disco
@@ -149,7 +150,7 @@ duplo clique, sem PowerShell, sem flags e sem terminal:
    `%TEMP%\atrium-rust-install-failure.log` (o arquivo é truncado a cada
    falha, mantendo só o último evento; `modification` é capturado antes do
    rollback); o código de saída diferencia falha comum (`2`), falha de
-   restauração com backup preservado (`3`) e sobra de limpeza
+   restauração (`3`, preservando o que restou do backup quando existir) e sobra de limpeza
    (`4`, com prioridade para `3` quando a restauração falhou). A remoção de
    staging, runtime tmp e backup é conferida pela mesma rotina nas três rotas
    (falha na preparação do backup, `AtriumCommitInstall`/rollback e limpeza do
@@ -167,8 +168,9 @@ duplo clique, sem PowerShell, sem flags e sem terminal:
    forma verificada e conserva a presença original em memória; marcador trocado
    (ex.: `P→A`), hash divergente/cópia truncada, marcador/cópia/diretório
    ausente ou inventário inconsistente são rejeitados antes de alterar o
-   destino: o rollback preserva ativo e o que restou do backup, registra
-   `rollback_reason` e `rollback_file`, sinaliza código `3` e não relança.
+   destino: o rollback não aplica a cópia rejeitada, mantém o que restou do
+   backup, registra `rollback_reason` e `rollback_file`, sinaliza código `3` e
+   não relança; a pasta pode conter versões misturadas.
    Restauração manual só é orientada quando há cópia validada por marcador e
    hash; diretório ausente ou conteúdo rejeitado não geram orientação para
    restaurar o backup. O relançamento valida o token de elevação antes do plugin: usa

@@ -77,14 +77,16 @@ em `desktop/src-tauri/Cargo.toml`; por isso não entra no CI básico do workspac
   `remove_failed`) e `rollback_file`, a gravação de `rollback-failed.txt` é
   conferida (pode falhar em diretório ausente ou disco cheio sem apagar o
   backup), o app não é relançado e a orientação distingue diretório ausente,
-  conteúdo não confiável e falha de cópia com fonte validada; só há orientação
+  conteúdo não confiável e falha de cópia com fonte validada (a pasta pode
+  conter versões misturadas); só há orientação
   de restauração manual de cópia conferida por marcador/hash. Falha na preparação do backup reabre a
   versão atual quando havia instalação reconhecida, inclusive em atualização
   silenciosa; `.onInstFailed` aciona o fluxo de falha nativo. Em `/S` o
   motivo/caminhos tentam ser registrados em
   `%TEMP%\atrium-rust-install-failure.log`, truncado a cada falha e com
   `modification` capturado antes do rollback; códigos de saída distinguem falha
-  comum (`2`), restauração falha com backup preservado (`3`) e sobra de
+  comum (`2`), falha de restauração (`3`, preservando o que restou do backup
+  quando existir) e sobra de
   limpeza (`4`, prioridade de `3`); a remoção de staging, runtime tmp e backup
   é conferida pela mesma rotina nas três rotas (preparação de backup,
   commit/rollback e runtime tmp), mantendo o caminho na mensagem/log em falha.

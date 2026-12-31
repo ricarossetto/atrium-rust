@@ -46,6 +46,8 @@ pub(crate) struct ShellState {
     pub quitting: bool,
     /// `true` depois que a parada/persistência foi confirmada para sair.
     pub exit_prepared: bool,
+    /// Sucesso da parada atual já emitido (uma única linha por ciclo do filho).
+    pub stop_reported: bool,
 }
 
 impl ShellState {
@@ -66,6 +68,7 @@ impl ShellState {
             minimize_to_tray: true,
             quitting: false,
             exit_prepared: false,
+            stop_reported: false,
         }
     }
 }
@@ -149,12 +152,10 @@ pub(crate) fn retry_pending_child_core(
 }
 
 /// Para o servidor com a posse exclusiva já adquirida pelo chamador. Retira o
-/// Child sob o lock, confirma o término fora dele e só remove `server.pid`/
-/// registra sucesso depois de confirmar parada completa.
+/// Child sob o lock, confirma o término fora dele e só então deixa a decisão
+/// final remover `server.pid` e emitir a linha de sucesso.
 pub(crate) fn stop_server_owned_core(
     state: &Mutex<ShellState>,
-    paths: &DesktopPaths,
-    lock_update: bool,
     wait_boot_worker: bool,
     terminate: &mut dyn FnMut(&mut Child) -> bool,
     retry_pending: &mut dyn FnMut() -> bool,
@@ -255,13 +256,9 @@ pub(crate) fn stop_server_owned_core(
         all_stopped = false;
         log("Aviso: processo pendente da parada anterior não confirmou término.");
     }
-    let (record_state, owned_record, boot_worker_running) = {
+    let (record_state, boot_worker_running) = {
         let guard = lock(state);
-        (
-            guard.gate.record_state,
-            guard.owned_record,
-            guard.gate.boot_running,
-        )
+        (guard.gate.record_state, guard.gate.boot_running)
     };
     if record_state.blocks_stop_and_update() {
         all_stopped = false;
@@ -279,31 +276,56 @@ pub(crate) fn stop_server_owned_core(
         all_stopped = false;
         log("Aviso: worker de abertura ainda em execução; saída/atualização bloqueadas até concluir.");
     }
-    // Se a saída foi pedida durante a parada do updater, o updater não remove o
-    // registro nem registra sucesso: a saída aguarda a posse e conclui uma vez.
-    let update_cancelled = lock_update && {
-        let guard = lock(state);
-        guard.gate.exit_reserved || guard.quitting || guard.exit_prepared
-    };
-    let may_remove_record = !boot_worker_running
-        && !record_state.blocks_stop_and_update()
-        && all_stopped
-        && !update_cancelled;
-    if may_remove_record {
-        if remove_owned_record_checked(&paths.server_record_path, owned_record) {
-            lock(state).owned_record = None;
-            log("ATRIUM encerrado; servidor local finalizado.");
-        } else {
-            all_stopped = false;
-            log("Aviso: server.pid não corresponde ao filho encerrado ou não pôde ser removido; registro preservado.");
-        }
-    }
     if !all_stopped {
         log("Aviso: servidor local não confirmou término; registro de PID preservado.");
     }
     StopOutcome {
         all_stopped,
         boot_worker_running,
+    }
+}
+
+struct StopFinalize {
+    ok: bool,
+    emit_success: bool,
+    warning: Option<&'static str>,
+}
+
+/// Remove o registro de uma parada já confirmada e decide se esta é a primeira
+/// (e única) emissão do sucesso para o ciclo atual. Chamado sob o lock que
+/// decide saída/atualização, depois de confirmar o término.
+fn finalize_confirmed_stop_locked(guard: &mut ShellState, paths: &DesktopPaths) -> StopFinalize {
+    let record_ok = match guard.owned_record {
+        Some(record) => remove_owned_record_checked(&paths.server_record_path, Some(record)),
+        None => true,
+    };
+    if !record_ok {
+        return StopFinalize {
+            ok: false,
+            emit_success: false,
+            warning: Some(
+                "Aviso: server.pid não corresponde ao filho encerrado ou não pôde ser removido; registro preservado.",
+            ),
+        };
+    }
+    let _ = guard.owned_record.take();
+    let emit_success = !guard.stop_reported;
+    if emit_success {
+        guard.stop_reported = true;
+    }
+    StopFinalize {
+        ok: true,
+        emit_success,
+        warning: None,
+    }
+}
+
+fn emit_stop_finalize(result: StopFinalize, log: &dyn Fn(&str)) {
+    if let Some(warning) = result.warning {
+        log(warning);
+    }
+    if result.ok && result.emit_success {
+        log("ATRIUM encerrado; servidor local finalizado.");
     }
 }
 
@@ -411,9 +433,19 @@ fn finish_exit_stop(
     log: &dyn Fn(&str),
     final_shutdown: bool,
 ) -> bool {
-    let outcome = stop_server_owned_core(state, paths, false, true, terminate, retry_pending, log);
+    let mut outcome = stop_server_owned_core(state, true, terminate, retry_pending, log);
     if outcome.all_stopped {
-        return true;
+        let finalized = {
+            let mut guard = lock(state);
+            finalize_confirmed_stop_locked(&mut guard, paths)
+        };
+        let ok = finalized.ok;
+        emit_stop_finalize(finalized, log);
+        if ok {
+            return true;
+        }
+        log("Aviso: servidor local não confirmou término; registro de PID preservado.");
+        outcome.all_stopped = false;
     }
     if outcome.boot_worker_running {
         if final_shutdown {
@@ -537,29 +569,25 @@ pub(crate) fn prepare_for_update_install_core(
             return false;
         }
     }
-    let outcome = stop_server_owned_core(state, paths, true, true, terminate, retry_pending, log);
+    let outcome = stop_server_owned_core(state, true, terminate, retry_pending, log);
     let mut guard = lock(state);
     let confirmed = outcome.all_stopped && !outcome.boot_worker_running;
     let cancelled = guard.gate.exit_reserved || guard.quitting || guard.exit_prepared;
     let mut authorized = false;
+    let mut finalized = None;
     if confirmed && !cancelled {
-        let record_ok = match guard.owned_record {
-            Some(record) => remove_owned_record_checked(&paths.server_record_path, Some(record)),
-            None => true,
-        };
-        if record_ok {
-            if guard.owned_record.take().is_some() {
-                log("ATRIUM encerrado; servidor local finalizado.");
-            }
-            authorized = guard.gate.commit_update_launch();
-        } else {
-            drop(guard);
-            log("Aviso: server.pid não corresponde ao filho encerrado ou não pôde ser removido; registro preservado e atualização cancelada.");
-            guard = lock(state);
+        let result = finalize_confirmed_stop_locked(&mut guard, paths);
+        if result.ok && guard.gate.commit_update_launch() {
+            authorized = true;
         }
+        finalized = Some(result);
     }
     if !authorized {
         guard.gate.release_stop(StopOwner::Update);
+    }
+    drop(guard);
+    if let Some(result) = finalized {
+        emit_stop_finalize(result, log);
     }
     authorized
 }
@@ -930,6 +958,45 @@ mod tests {
         assert_eq!(fixture.record_pid(), Some(fixture.record.pid));
         assert!(process_guard::process_alive(fixture.record.pid));
         assert!(lock(&fixture.state).pending_child.is_some());
+        fixture.cleanup();
+    }
+
+    #[test]
+    fn saida_apos_parada_confirmada_nao_duplica_log_de_sucesso() {
+        let fixture = Fixture::new("no-dup-log");
+        let state = Arc::clone(&fixture.state);
+        let paths = fixture.paths.clone();
+        let log_lines = Arc::clone(&fixture.log_lines);
+        let log = Fixture::log_fn(&log_lines);
+        let mut terminate = |child: &mut Child| process_guard::terminate_child(child);
+        let mut retry = || false;
+        assert!(prepare_for_update_install_core(
+            &state,
+            &paths,
+            &mut terminate,
+            &mut retry,
+            &log,
+        ));
+        assert_eq!(fixture.success_logs(), 1);
+        assert!(!fixture.record_exists());
+        // Simula o bloqueio de atualização encerrado sem novo filho: a saída
+        // encontra o registro já removido e não pode repetir a linha de sucesso.
+        lock(&state).gate.end_update_install();
+        let mut terminate_exit = |_child: &mut Child| panic!("sem filho para parar");
+        let mut retry_exit = || panic!("sem pendência para persistir");
+        assert!(prepare_exit_with_reservation_core(
+            &state,
+            &paths,
+            &mut terminate_exit,
+            &mut retry_exit,
+            &log,
+        ));
+        assert_eq!(
+            fixture.success_logs(),
+            1,
+            "sucesso final emitido uma única vez"
+        );
+        assert!(!fixture.record_exists());
         fixture.cleanup();
     }
 

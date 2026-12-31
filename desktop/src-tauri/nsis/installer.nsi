@@ -708,17 +708,17 @@ FunctionEnd
   ClearErrors
   Delete "${DEST}"
   ${If} ${FileExists} "${DEST}"
-    StrCpy $AtriumErrorText "Não foi possível substituir ${DEST} (arquivo em uso ou sem permissão). A instalação foi interrompida e os arquivos anteriores serão restaurados."
+    StrCpy $AtriumErrorText "Não foi possível substituir ${DEST} (arquivo em uso ou sem permissão). A instalação foi interrompida; o rollback será executado."
     Call AtriumFailInstall
   ${EndIf}
   ClearErrors
   Rename "${SRC}" "${DEST}"
   ${If} ${Errors}
-    StrCpy $AtriumErrorText "Não foi possível promover ${DEST}. A instalação foi interrompida e os arquivos anteriores serão restaurados."
+    StrCpy $AtriumErrorText "Não foi possível promover ${DEST}. A instalação foi interrompida; o rollback será executado."
     Call AtriumFailInstall
   ${EndIf}
   ${IfNot} ${FileExists} "${DEST}"
-    StrCpy $AtriumErrorText "Não foi possível confirmar ${DEST} após a promoção. A instalação foi interrompida e os arquivos anteriores serão restaurados."
+    StrCpy $AtriumErrorText "Não foi possível confirmar ${DEST} após a promoção. A instalação foi interrompida; o rollback será executado."
     Call AtriumFailInstall
   ${EndIf}
 !macroend
@@ -1283,11 +1283,11 @@ Function AtriumRollbackInstall
       StrCpy $AtriumDiagnosticFailed 1
     ${Else}
       ${If} $AtriumRollbackReason == "backup_absent"
-        StrCpy $AtriumRollbackDiagText "Falha ao restaurar arquivo: $AtriumRollbackFailedPath$\r$\nMotivo: diretório de backup ausente ($AtriumBackupDir); não há cópia conferida para restauração.$\r$\nPasta de instalação: $INSTDIR$\r$\nO arquivo ativo não foi substituído por cópia não conferida."
+        StrCpy $AtriumRollbackDiagText "Falha ao restaurar arquivo: $AtriumRollbackFailedPath$\r$\nMotivo: diretório de backup ausente ($AtriumBackupDir); não há cópia conferida para restaurar.$\r$\nPasta de instalação: $INSTDIR$\r$\nO rollback não restaurou este arquivo; a pasta pode conter versões misturadas."
       ${ElseIf} $AtriumRollbackReason == "source_untrusted"
-        StrCpy $AtriumRollbackDiagText "Falha ao restaurar arquivo: $AtriumRollbackFailedPath$\r$\nMotivo: marcador ou cópia de backup ausente, divergente ou não confiável; a cópia rejeitada não foi aplicada.$\r$\nPasta de instalação: $INSTDIR$\r$\nBackup restante em $AtriumBackupDir; não restaure sem conferir marcador e hash."
+        StrCpy $AtriumRollbackDiagText "Falha ao restaurar arquivo: $AtriumRollbackFailedPath$\r$\nMotivo: marcador ou cópia de backup ausente, divergente ou não confiável; a cópia rejeitada não foi aplicada e a pasta pode conter versões misturadas.$\r$\nPasta de instalação: $INSTDIR$\r$\nBackup restante em $AtriumBackupDir; não restaure sem conferir marcador e hash."
       ${ElseIf} $AtriumRollbackReason == "copy_failed"
-        StrCpy $AtriumRollbackDiagText "Falha ao restaurar arquivo: $AtriumRollbackFailedPath$\r$\nMotivo: a cópia de origem foi validada pelo marcador/hash, mas a cópia para o destino falhou.$\r$\nPasta de instalação: $INSTDIR$\r$\nBackup conferido em $AtriumBackupDir; feche programas que usem o arquivo e refaça a cópia manualmente a partir dessa cópia conferida."
+        StrCpy $AtriumRollbackDiagText "Falha ao restaurar arquivo: $AtriumRollbackFailedPath$\r$\nMotivo: a cópia de origem foi validada pelo marcador/hash, mas a cópia para o destino falhou; a pasta pode conter versões misturadas.$\r$\nPasta de instalação: $INSTDIR$\r$\nBackup conferido em $AtriumBackupDir; feche programas que usem o arquivo e refaça a cópia manualmente a partir dessa cópia conferida."
       ${ElseIf} $AtriumRollbackReason == "inventory_mismatch"
         StrCpy $AtriumRollbackDiagText "Falha ao restaurar: $AtriumRollbackFailedPath$\r$\nMotivo: inventário de backup inconsistente; confira os marcadores antes de usar qualquer cópia.$\r$\nPasta de instalação: $INSTDIR$\r$\nBackup restante em $AtriumBackupDir."
       ${Else}
@@ -1349,7 +1349,12 @@ Function AtriumWriteFailureLog
     Return
   ${EndIf}
   ClearErrors
-  FileWriteUTF16LE $AtriumMarkerHandle "code=$AtriumExitCode modification=$AtriumModificationObserved rollback_failed=$AtriumRollbackFailed rollback_reason=$AtriumRollbackReason rollback_file=$AtriumRollbackFailedPath diagnostic_failed=$AtriumDiagnosticFailed stage_cleanup_failed=$AtriumStageCleanupFailed backup_cleanup_failed=$AtriumBackupCleanupFailed runtime_tmp_cleanup_failed=$AtriumRuntimeTmpCleanupFailed backup=$AtriumBackupDir stage=$AtriumStageDir runtime_tmp=$AtriumRuntimeTmpDir error=$AtriumErrorText$\r$\n"
+  ; Escritas separadas para nenhuma string chegar perto do limite do NSIS.
+  FileWriteUTF16LE $AtriumMarkerHandle "code=$AtriumExitCode modification=$AtriumModificationObserved rollback_failed=$AtriumRollbackFailed$\r$\n"
+  FileWriteUTF16LE $AtriumMarkerHandle "rollback_reason=$AtriumRollbackReason rollback_file=$AtriumRollbackFailedPath$\r$\n"
+  FileWriteUTF16LE $AtriumMarkerHandle "diagnostic_failed=$AtriumDiagnosticFailed stage_cleanup_failed=$AtriumStageCleanupFailed backup_cleanup_failed=$AtriumBackupCleanupFailed runtime_tmp_cleanup_failed=$AtriumRuntimeTmpCleanupFailed$\r$\n"
+  FileWriteUTF16LE $AtriumMarkerHandle "backup=$AtriumBackupDir stage=$AtriumStageDir runtime_tmp=$AtriumRuntimeTmpDir$\r$\n"
+  FileWriteUTF16LE $AtriumMarkerHandle "error=$AtriumErrorText$\r$\n"
   FileClose $AtriumMarkerHandle
 FunctionEnd
 
@@ -1374,11 +1379,11 @@ Function AtriumFailInstall
       ${EndIf}
     ${Else}
       ${If} $AtriumRollbackReason == "backup_absent"
-        StrCpy $AtriumErrorText "$AtriumErrorText Não foi possível restaurar ($AtriumRollbackFailedPath): diretório de backup $AtriumBackupDir ausente; não há cópia conferida para restaurar e o ativo não foi substituído. O aplicativo não foi relançado."
+        StrCpy $AtriumErrorText "$AtriumErrorText Não foi possível restaurar ($AtriumRollbackFailedPath): diretório de backup $AtriumBackupDir ausente; não há cópia conferida para restaurar. O rollback não restaurou o arquivo e a pasta pode conter versões misturadas. O aplicativo não foi relançado."
       ${ElseIf} $AtriumRollbackReason == "source_untrusted"
-        StrCpy $AtriumErrorText "$AtriumErrorText Não foi possível restaurar ($AtriumRollbackFailedPath): conteúdo de backup rejeitado (marcador/cópia ausente, divergente ou truncado); não restaure cópia sem conferir marcador e hash; o ativo não foi substituído pelo backup rejeitado. Backup restante em $AtriumBackupDir. O aplicativo não foi relançado."
+        StrCpy $AtriumErrorText "$AtriumErrorText Não foi possível restaurar ($AtriumRollbackFailedPath): conteúdo de backup rejeitado (marcador/cópia ausente, divergente ou truncado); não restaure cópia sem conferir marcador e hash; a pasta pode conter versões misturadas. Backup restante em $AtriumBackupDir. O aplicativo não foi relançado."
       ${ElseIf} $AtriumRollbackReason == "copy_failed"
-        StrCpy $AtriumErrorText "$AtriumErrorText Não foi possível restaurar ($AtriumRollbackFailedPath): fonte validada pelo marcador/hash, mas a cópia ao destino falhou. Backup conferido em $AtriumBackupDir; feche programas que usem o arquivo e refaça a cópia manualmente só a partir dessa cópia conferida. O aplicativo não foi relançado."
+        StrCpy $AtriumErrorText "$AtriumErrorText Não foi possível restaurar ($AtriumRollbackFailedPath): fonte validada pelo marcador/hash, mas a cópia ao destino falhou; a pasta pode conter versões misturadas. Backup conferido em $AtriumBackupDir; feche programas que usem o arquivo e refaça a cópia manualmente só a partir dessa cópia conferida. O aplicativo não foi relançado."
       ${ElseIf} $AtriumRollbackReason == "inventory_mismatch"
         StrCpy $AtriumErrorText "$AtriumErrorText Não foi possível restaurar ($AtriumRollbackFailedPath): inventário de backup inconsistente. Backup em $AtriumBackupDir; confira marcadores/hashes antes de qualquer restauração manual e não aplique cópia não conferida. O aplicativo não foi relançado."
       ${Else}
@@ -1875,7 +1880,7 @@ Section Install
   ; o anterior até a promoção confirmada e aborta com rollback em qualquer falha.
   Call AtriumInstallRuntimeDlls
   ${If} $AtriumDllError != ""
-    StrCpy $AtriumErrorText "Não foi possível instalar o runtime $AtriumDllError em $INSTDIR\bin. A instalação foi interrompida e os arquivos anteriores serão restaurados; verifique permissões, antivírus ou arquivos em uso e tente de novo."
+    StrCpy $AtriumErrorText "Não foi possível instalar o runtime $AtriumDllError em $INSTDIR\bin. A instalação foi interrompida; o rollback será executado; verifique permissões, antivírus ou arquivos em uso e tente de novo."
     Call AtriumFailInstall
   ${EndIf}
 
@@ -1907,7 +1912,7 @@ Section Install
   ClearErrors
   WriteUninstaller "$INSTDIR\uninstall.exe"
   ${If} ${Errors}
-    StrCpy $AtriumErrorText "Não foi possível gravar uninstall.exe em $INSTDIR. A instalação foi interrompida e os arquivos anteriores serão restaurados."
+    StrCpy $AtriumErrorText "Não foi possível gravar uninstall.exe em $INSTDIR. A instalação foi interrompida; o rollback será executado."
     Call AtriumFailInstall
   ${EndIf}
   SetOverwrite on
@@ -2009,7 +2014,7 @@ Function .onInstFailed
   ; Aborto nativo (ex.: erro de escrita/extração do NSIS): antes da promoção
   ; apenas limpa staging/backup e reabre o app; depois restaura o backup.
   ${If} $AtriumModificationStarted = 1
-    StrCpy $AtriumErrorText "A instalação foi interrompida por um erro nativo durante a cópia dos arquivos. Os arquivos anteriores serão restaurados."
+    StrCpy $AtriumErrorText "A instalação foi interrompida por um erro nativo durante a cópia dos arquivos. O rollback será executado."
   ${Else}
     StrCpy $AtriumErrorText "A instalação foi interrompida por um erro nativo durante a preparação dos arquivos. Os arquivos ativos não foram alterados."
   ${EndIf}

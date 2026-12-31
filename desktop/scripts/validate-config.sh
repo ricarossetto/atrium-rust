@@ -374,6 +374,14 @@ assert 'fonte validada pelo marcador/hash' in fail_body
 assert 'não restaure cópia sem conferir marcador e hash' in fail_body
 assert 'refaça a cópia manualmente só a partir dessa cópia conferida' in fail_body
 assert 'diagnóstico no log de falha' in fail_body
+assert 'O rollback não restaurou o arquivo e a pasta pode conter versões misturadas' in fail_body
+assert 'o ativo não foi substituído' not in template_text
+assert 'os arquivos anteriores serão restaurados' not in template_text
+assert 'o rollback será executado' in template_text
+assert 'O rollback não restaurou este arquivo; a pasta pode conter versões misturadas.' in rollback_body
+_log_writes = _re.findall(r'FileWriteUTF16LE \$AtriumMarkerHandle "([^"]*)"', log_body)
+assert len(_log_writes) >= 5, 'log de falha deve usar escritas separadas'
+assert all(len(_w) <= 400 for _w in _log_writes), 'escrita do log de falha longa demais para NSIS'
 assert '$AtriumBackupSeq <> $AtriumRestoreSeq' in template_text.split("Function AtriumRollbackInstall", 1)[1].split("FunctionEnd", 1)[0]
 assert 'AtriumMarkerV1ExpectedAnsi' in template_text
 for loop_name in ("resources_dirs", "resources_ancestors"):
@@ -631,6 +639,9 @@ class Interp:
         self.files = {}
         self.handles = {}
         self.call_depth = 0
+        self.process_handle = ""
+        self.token_handle = ""
+        self.alloc_ptr = ""
 
     def expand(self, text):
         text = text.replace('$\\r', '\r').replace('$\\n', '\n').replace('$\\t', '\t')
@@ -755,38 +766,59 @@ class Interp:
         if line.startswith('System::Call '):
             call = self.expand(self.tokens(line)[1])
             self.events.append(('SystemCall', call))
-            regs = re.findall(r'\.r(\d+)', call)
             if 'GetCurrentProcess' in call:
-                self.vars[regs[0]] = '100'
-            elif 'OpenProcessToken' in call:
-                ok = bool(self.scen.get('open_ok', False))
-                # *p.r1 handle e .r2 retorno
-                if len(regs) >= 2:
-                    self.vars[regs[0]] = '200' if ok else ''
-                    self.vars[regs[1]] = '1' if ok else '0'
-                elif regs:
-                    self.vars[regs[0]] = '1' if ok else '0'
-            elif 'GetTokenInformation' in call:
-                info_ok = bool(self.scen.get('info_ok', False))
-                length = self.scen.get('return_length', 4)
-                # *i.r4 (ReturnLength) e .r5 (retorno)
-                if len(regs) >= 2:
-                    self.vars[regs[0]] = str(length)
-                    self.vars[regs[1]] = '1' if info_ok else '0'
-                elif regs:
-                    self.vars[regs[0]] = '1' if info_ok else '0'
-            elif call.startswith('*'):
+                regs = re.findall(r'\.r(\d+)', call)
+                self.process_handle = '100'
                 if regs:
-                    self.vars[regs[0]] = str(self.scen.get('token_value', 0))
+                    self.vars[regs[0]] = '100'
+            elif 'OpenProcessToken' in call:
+                m = re.match(r'.*OpenProcessToken\(\s*p\s+r(\d+)\s*,\s*i\s+(\d+)\s*,\s*\*p\.r(\d+)\s*\)\s*i\s+\.r(\d+).*', call)
+                assert m, f"contrato OpenProcessToken inválido: {call!r}"
+                proc_reg, access_s, token_reg, ret_reg = m.groups()
+                access = int(access_s)
+                assert self.process_handle != '' and self.vars.get(proc_reg) == self.process_handle, (
+                    f"OpenProcessToken sem o handle do processo atual: {call!r}"
+                )
+                assert access & 0x8 == 0x8, f"OpenProcessToken exige TOKEN_QUERY (8): {call!r}"
+                ok = bool(self.scen.get('open_ok', False))
+                self.token_handle = '200' if ok else ''
+                self.vars[token_reg] = self.token_handle
+                self.vars[ret_reg] = '1' if ok else '0'
+            elif 'GetTokenInformation' in call:
+                m = re.match(r'.*GetTokenInformation\(\s*p\s+r(\d+)\s*,\s*i\s+(\d+)\s*,\s*p\s+r(\d+)\s*,\s*i\s+(\d+)\s*,\s*\*i\.r(\d+)\s*\)\s*i\s+\.r(\d+).*', call)
+                assert m, f"contrato GetTokenInformation inválido: {call!r}"
+                tok_reg, cls_s, buf_reg, len_s, retlen_reg, ret_reg = m.groups()
+                assert cls_s == '20', f"GetTokenInformation fora de TokenElevation: {call!r}"
+                assert len_s == '4', f"GetTokenInformation com tamanho divergente: {call!r}"
+                assert self.token_handle != '' and self.vars.get(tok_reg) == self.token_handle, (
+                    f"GetTokenInformation sem o handle do token aberto: {call!r}"
+                )
+                assert self.alloc_ptr != '' and self.vars.get(buf_reg) == self.alloc_ptr, (
+                    f"GetTokenInformation sem buffer alocado: {call!r}"
+                )
+                info_ok = bool(self.scen.get('info_ok', False))
+                self.vars[retlen_reg] = str(self.scen.get('return_length', 4))
+                self.vars[ret_reg] = '1' if info_ok else '0'
+            elif call.startswith('*'):
+                m = re.match(r'^\*([^\s(]+)\(\s*i\s+\.r(\d+)\s*\)$', call)
+                assert m, f"contrato de leitura DWORD inválido: {call!r}"
+                ptr, reg = m.groups()
+                assert self.alloc_ptr != '' and ptr == self.alloc_ptr, (
+                    f"leitura de token sem o buffer alocado: {call!r}"
+                )
+                self.vars[reg] = str(self.scen.get('token_value', 0))
             elif 'CloseHandle' in call:
-                pass
-            elif 'GetCurrentProcess' in call:
-                pass
+                m = re.match(r'.*CloseHandle\(\s*p\s+r(\d+)\s*\).*', call)
+                assert m, f"contrato CloseHandle inválido: {call!r}"
+                assert self.token_handle != '' and self.vars.get(m.group(1)) == self.token_handle, (
+                    f"CloseHandle sem o token aberto: {call!r}"
+                )
             else:
                 raise AssertionError(f"System::Call não modelado: {call!r}")
             return
         if line.startswith('System::Alloc '):
-            self.stack.append('0x1000' if self.scen.get('alloc_ok', True) else '0')
+            self.alloc_ptr = '0x1000' if self.scen.get('alloc_ok', True) else '0'
+            self.stack.append(self.alloc_ptr)
             return
         if line.startswith('System::Free '):
             return
@@ -907,6 +939,7 @@ def elevation_suite(funcs):
         ({'open_ok': True, 'info_ok': True, 'return_length': 4, 'token_value': 0}, '0'),
         ({'open_ok': True, 'info_ok': True, 'return_length': 4, 'token_value': 1}, '1'),
         ({'open_ok': True, 'info_ok': True, 'return_length': 4, 'token_value': 2}, 'unknown'),
+        ({'open_ok': True, 'info_ok': True, 'return_length': 4, 'token_value': 1, 'alloc_ok': False}, 'unknown'),
     ]
     for scen, expected in cases:
         it = run('AtriumIsElevated', funcs, scen)
@@ -920,12 +953,20 @@ def elevation_suite(funcs):
         ({'open_ok': True, 'info_ok': True, 'return_length': 4, 'token_value': 0, 'plugin_result': 1}, [('RunAsUser',), ('Exec',)], '0', '1', '1'),
         ({'open_ok': True, 'info_ok': True, 'return_length': 4, 'token_value': 1, 'plugin_result': 1}, [('RunAsUser',)], '1', '1', '0'),
         ({'open_ok': False, 'info_ok': True, 'return_length': 4, 'token_value': 1, 'plugin_result': 0}, [], 'unknown', 'unknown', '0'),
+        ({'open_ok': True, 'info_ok': True, 'return_length': 4, 'token_value': 1, 'alloc_ok': False, 'plugin_result': 0}, [], 'unknown', 'unknown', '0'),
     ]
+    exe = r'C:\App\atrium-rust-desktop.exe'
+    args = '--x'
     for scen, expected_events, expected_elev, expected_result, expected_fallback in launch_cases:
         it = run('AtriumLaunch', funcs, scen, initial={
-            'AtriumLaunchExe': r'C:\App\atrium-rust-desktop.exe', 'AtriumLaunchArgs': '--x'})
+            'AtriumLaunchExe': exe, 'AtriumLaunchArgs': args})
         names = [e[0] for e in it.events if e[0] in ('RunAsUser', 'Exec')]
         assert names == [e[0] for e in expected_events], f"eventos divergiram {scen}: {names} != {expected_events}"
+        for ev in it.events:
+            if ev[0] == 'RunAsUser':
+                assert ev[1] == [exe, args], f"RunAsUser sem argumentos esperados: {ev}"
+            if ev[0] == 'Exec':
+                assert ev[1] == f'"{exe}" {args}', f"Exec com comando divergente: {ev}"
         assert it.vars.get('AtriumIsElevated') == expected_elev
         assert it.vars.get('AtriumLaunchResult') == expected_result
         assert it.vars.get('AtriumLaunchFallbackUsed') == expected_fallback
@@ -960,6 +1001,9 @@ muts = [
     ('hash Return->ClearErrors', 'AtriumHashFile', '  ${If} $AtriumHashCode != "0"\n    Return', '  ${If} $AtriumHashCode != "0"\n    ClearErrors'),
     ('hex Return->StrCpy HexOk 1', 'AtriumHex64Check', '    ${Else}\n      Return\n    ${EndIf}', '    ${Else}\n      StrCpy $AtriumHexOk 1\n    ${EndIf}'),
     ('elevacao inverter OpenProcessToken', 'AtriumIsElevated', '  ${If} $2 <> 0', '  ${If} $2 = 0'),
+    ('OpenProcessToken i 8->i 0', 'AtriumIsElevated', 'OpenProcessToken(p r0, i 8, *p.r1)', 'OpenProcessToken(p r0, i 0, *p.r1)'),
+    ('GetTokenInformation p r1->p r0', 'AtriumIsElevated', 'GetTokenInformation(p r1, i 20, p r3, i 4, *i.r4)', 'GetTokenInformation(p r0, i 20, p r3, i 4, *i.r4)'),
+    ('alocacao <> 0->>= 0', 'AtriumIsElevated', '    ${If} $3 <> 0', '    ${If} $3 >= 0'),
 ]
 for label, name, old, new in muts:
     mf = mutated(name, old, new)
@@ -988,7 +1032,7 @@ for label, name, old, new in muts:
     except AssertionError:
         _rejected = True
     assert _rejected, f'mutação NSIS CRLF não detectada: {label}'
-print("NSIS helper execution check OK: hash/elevação/launch executados do template e 3 mutações detectadas")
+print(f"NSIS helper execution check OK: hash/elevação/launch executados do template e {len(muts)} mutações detectadas")
 print("NSIS CRLF regression check OK: template convertido para CRLF normaliza e passa no interpretador/mutações")
 print(f"Configuração desktop válida: {conf['productName']} {conf['version']} ({conf['identifier']})")
 PY
