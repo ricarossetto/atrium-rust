@@ -314,14 +314,24 @@ página **Opções do ATRIUM** do template `nsis/installer.nsi` grava
 `Autostart`/`MinimizeToTray` em `HKCU\Software\br.adv.atrium.rust\Desktop` e
 cria/remove o valor `ATRIUM Rust` em
 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
-(`"…\atrium-rust-desktop.exe" --autostart`), somente quando aponta para este
-executável; `.onInit` captura as preferências antes do fluxo interativo de
-reinstalação para preservá-las no upgrade. O template copia as DLLs do VC++
-da raiz também para `bin\` (junto do `atrium-server.exe`) e o desinstalador
-remove essas cópias; a caixa **Remover dados do programa** apaga também
-`%APPDATA%\atrium-rust` (sem tocar `%LOCALAPPDATA%\atrium-rust` do CLI), e sem
-ela o cofre é preservado. No autostart o shell inicia oculto e mostra a janela
-como fallback se a bandeja não puder ser criada. Não há `tauri-plugin-updater`
+(`"…\atrium-rust-desktop.exe" --autostart`), somente quando vazio ou apontando
+para o comando próprio do ATRIUM (pasta atual ou pasta anterior capturada em
+`.onInit` antes da reinstalação), corrigindo-o na troca de pasta A → B;
+comandos externos no mesmo valor de `Run` são preservados. `.onInit` captura
+as preferências antes do fluxo interativo de reinstalação para preservá-las no
+upgrade. O template copia para `bin\` somente a lista explícita dos 10 runtimes
+VC++ do bundle (`concrt140`, `msvcp140*`, `vccorlib140`, `vcruntime140*`),
+nunca `*.dll` da raiz, e aborta com código não-zero se a cópia falhar; a
+remoção no desinstalador também usa essa lista explícita (sem
+`bin\*.dll`), preservando sentinelas/`bin\terceiro.dll` de pasta personalizada.
+A pasta escolhida é checada antes de gravar: arquivos alheios que não colidem
+são preservados, mas conflitos com nomes instalados pelo ATRIUM/runtimes em
+pasta não reconhecida (marcador `.atrium-rust-install` ou registro
+`InstallLocation`) abortam sem sobrescrever nem apagar nada. A caixa **Remover
+dados do programa** apaga também `%APPDATA%\atrium-rust` (sem tocar
+`%LOCALAPPDATA%\atrium-rust` do CLI), e sem ela o cofre é preservado. No
+autostart o shell inicia oculto e mostra a janela como fallback se a bandeja
+não puder ser criada. Não há `tauri-plugin-updater`
 nem Authenticode configurados (sem segredos inventados): o updater próprio usa
 o manifesto Ed25519 e a chave embutida do `atrium-installer` CLI, com campo
 aditivo opcional `desktop_windows_x64`; o `SHA256SUMS.txt` cobre o instalador e
@@ -369,6 +379,12 @@ por identidade `dev`+`ino`).
 - `bundle.windows.nsis.template`: `nsis/installer.nsi` (cópia adaptada do
   template do Tauri 2.13.1 com a página de opções/autostart); a janela `main`
   usa `visible: false` e o shell mostra quando não é `--autostart`.
+- `bundle.windows.nsis.installerIcon`/`uninstallerIcon`: ambos apontam para
+  `icons/icon.ico` (ICO com 16/24/32/48/64/256, PNG interno). O template exige
+  os placeholders `{{installer_icon}}`/`{{uninstaller_icon}}` preenchidos
+  (`MUI_ICON`/`MUI_UNICON`); o mesmo `icon.ico` de `bundle.icon` é usado pelo
+  `tauri-build` no executável/janela e pelo `default_window_icon` da bandeja,
+  e `DisplayIcon` aponta para `atrium-rust-desktop.exe`.
 - CSP local: `default-src 'self' tauri://localhost; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'`.
   A CSP da aplicação principal vem do `atrium-server`.
 - Alvos de bundle: `"all"` (NSIS/MSI no Windows, deb/AppImage no Linux, dmg no macOS).
@@ -475,6 +491,12 @@ cargo test --manifest-path desktop/src-tauri/Cargo.toml
   um manifesto assinado publicado (ou feed HTTPS assinado apontado por
   `ATRIUM_DESKTOP_UPDATE_FEED_URL`). O job `desktop-windows-x64` precisa
   recompilar o shell com a nova dependência `atrium-installer`.
+- [ ] Revalidar no Sandbox novo (com atualizar `$ExpectedSha`/`$ExpectedSize`):
+  verificações `6B.1`–`6B.9` para colisão em pasta alheia, sentinelas
+  raiz/`bin\terceiro.dll` em instalação/reinstalação/desinstalação, troca A → B
+  do `Run` com `Autostart` 0/1, preservação de comando externo e ícone do
+  `setup.exe`/exe/atalhos/`DisplayIcon`; e o teste real do updater com manifesto
+  `desktop_windows_x64` de versão maior.
 - [ ] Adaptar/expor autostart em macOS/Linux (o tray e o fechar-para-bandeja já
   estão no shell; falta instalador/UI para gravar LaunchAgent/XDG autostart).
 - [ ] Estender o job desktop e o updater para Windows ARM64, macOS

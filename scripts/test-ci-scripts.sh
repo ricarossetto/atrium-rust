@@ -51,9 +51,25 @@ assert_output_contains() {
   fi
 }
 
-# 1. Sintaxe dos scripts shell e compilação do script Python.
-assert_exit 0 "bash -n dos scripts shell" \
-  bash -n scripts/ci.sh scripts/check-hygiene.sh scripts/run-colab-rust-ci.sh scripts/test-ci-scripts.sh scripts/start-test-env.sh scripts/run-e2e-browser.sh scripts/build-release-bundle.sh desktop/scripts/build-desktop.sh desktop/scripts/build-server.sh desktop/scripts/build-ui.sh desktop/scripts/validate-config.sh
+assert_output_lacks() {
+  local file="$1"
+  local needle="$2"
+  local label="$3"
+  if grep -Fq -- "$needle" "$file"; then
+    fail_test "$label (encontrado indevidamente: $needle em $file)"
+  else
+    pass "$label"
+  fi
+}
+
+# 1. Sintaxe dos scripts shell (um `bash -n` por arquivo) e compilação do Python.
+for script in scripts/*.sh desktop/scripts/*.sh; do
+  assert_exit 0 "bash -n $script" bash -n "$script"
+done
+assert_output_contains "scripts/test-ci-scripts.sh" "for script in scripts/*.sh desktop/scripts/*.sh" \
+  "test-ci-scripts valida bash -n arquivo por arquivo em loop"
+assert_output_contains ".github/workflows/ci.yml" "for f in scripts/*.sh desktop/scripts/*.sh" \
+  "ci.yml valida bash -n arquivo por arquivo em loop"
 PYTHONPYCACHEPREFIX="$TMP_DIR/pycache" python3 -m py_compile scripts/colab-rust-ci.py
 pass "py_compile de scripts/colab-rust-ci.py"
 
@@ -764,8 +780,28 @@ if [[ -f "$RELEASE_WF" ]]; then
     "template NSIS usa chave própria do desktop atrium-rust"
   assert_output_contains "desktop/src-tauri/src/desktop_settings.rs" 'r"HKCU\Software\br.adv.atrium.rust\Desktop"' \
     "desktop_settings consulta a chave própria com colmeia HKCU explícita no reg.exe"
-  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" 'CopyFiles /SILENT "$INSTDIR\*.dll" "$INSTDIR\bin"' \
-    "template NSIS copia VC runtime para bin do servidor"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumInstallRuntimeDlls" \
+    "template NSIS copia VC runtime por lista explícita com verificação"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumCheckInstallDir" \
+    "template NSIS detecta colisão em pasta de outro produto"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumDetectOwnRun" \
+    "template NSIS reconhece comando próprio anterior no autostart"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "vcruntime140.dll" \
+    "template NSIS lista vcruntime140.dll do bundle"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "msvcp140_atomic_wait.dll" \
+    "template NSIS lista os demais runtimes VC++ do bundle"
+  assert_output_lacks "desktop/src-tauri/nsis/installer.nsi" 'CopyFiles /SILENT "$INSTDIR\*.dll" "$INSTDIR\bin"' \
+    "template NSIS não copia curinga *.dll da raiz para bin"
+  assert_output_lacks "desktop/src-tauri/nsis/installer.nsi" 'Delete "$INSTDIR\bin\*.dll"' \
+    "template NSIS não apaga curinga bin\\*.dll"
+  assert_output_contains "desktop/src-tauri/tauri.conf.json" '"installerIcon": "icons/icon.ico"' \
+    "config define installerIcon do NSIS"
+  assert_output_contains "desktop/src-tauri/tauri.conf.json" '"uninstallerIcon": "icons/icon.ico"' \
+    "config define uninstallerIcon do NSIS"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" 'MUI_ICON "${INSTALLERICON}"' \
+    "template NSIS usa MUI_ICON do instalador"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" 'MUI_UNICON "${UNINSTALLERICON}"' \
+    "template NSIS usa MUI_UNICON do desinstalador"
   assert_output_contains "desktop/src-tauri/tauri.conf.json" '"mainBinaryName": "atrium-rust-desktop"' \
     "config fixa mainBinaryName atrium-rust-desktop"
   assert_output_contains "desktop/src-tauri/tauri.conf.json" '"productName": "ATRIUM Rust"' \

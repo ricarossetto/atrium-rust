@@ -22,7 +22,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Validar scripts de CI/QA
         run: |
-          bash -n scripts/ci.sh scripts/check-hygiene.sh scripts/run-colab-rust-ci.sh scripts/test-ci-scripts.sh
+          for f in scripts/*.sh desktop/scripts/*.sh; do
+            bash -n "$f"
+          done
           PYTHONPYCACHEPREFIX="$(mktemp -d)" python3 -m py_compile scripts/colab-rust-ci.py
           bash scripts/test-ci-scripts.sh
           bash desktop/scripts/validate-config.sh

@@ -62,6 +62,25 @@ assert nsis.get("installMode") == "currentUser", "NSIS installMode deve ser curr
 assert "PortugueseBR" in nsis.get("languages", []), "NSIS deve incluir PortugueseBR"
 template = nsis.get("template")
 assert template == "nsis/installer.nsi", "bundle.windows.nsis.template deve apontar para nsis/installer.nsi"
+assert nsis.get("installerIcon") == "icons/icon.ico", "NSIS installerIcon deve ser icons/icon.ico"
+assert nsis.get("uninstallerIcon") == "icons/icon.ico", "NSIS uninstallerIcon deve ser icons/icon.ico"
+for icon_key in ("installerIcon", "uninstallerIcon"):
+    icon_path = (src_tauri / nsis[icon_key]).resolve()
+    assert icon_path.is_file(), f"{icon_key} inexistente: {nsis[icon_key]}"
+
+ico = (src_tauri / "icons" / "icon.ico").read_bytes()
+assert len(ico) >= 6 and ico[:2] == b"\x00\x00" and ico[2:4] == b"\x01\x00", "icon.ico inválido"
+ico_count = int.from_bytes(ico[4:6], "little")
+assert ico_count >= 6, f"icon.ico deve ter tamanhos múltiplos (16/24/32/48/64/256); encontrado {ico_count}"
+ico_sizes = set()
+for idx in range(ico_count):
+    entry = ico[6 + idx * 16 : 6 + (idx + 1) * 16]
+    assert len(entry) == 16, "entrada ICO truncada"
+    width = entry[0] or 256
+    height = entry[1] or 256
+    ico_sizes.add((width, height))
+for required in ((16, 16), (32, 32), (48, 48), (256, 256)):
+    assert required in ico_sizes, f"icon.ico sem tamanho {required[0]}x{required[1]}: {sorted(ico_sizes)}"
 template_path = (src_tauri / template).resolve()
 assert template_path.is_file(), f"template NSIS ausente: {template}"
 template_raw = template_path.read_bytes()
@@ -74,9 +93,20 @@ for marker in (
     "CheckUpdatesOnStartup",
     "--autostart",
     "Software\\br.adv.atrium.rust\\Desktop",
-    "CopyFiles /SILENT \"$INSTDIR\\*.dll\" \"$INSTDIR\\bin\"",
+    'MUI_ICON "${INSTALLERICON}"',
+    'MUI_UNICON "${UNINSTALLERICON}"',
+    "AtriumInstallRuntimeDlls",
+    "AtriumCheckInstallDir",
+    "AtriumDetectOwnRun",
+    "vcruntime140.dll",
+    "msvcp140_atomic_wait.dll",
 ):
     assert marker in template_text, f"template NSIS não contém {marker}"
+for forbidden in (
+    "CopyFiles /SILENT \"$INSTDIR\\*.dll\" \"$INSTDIR\\bin\"",
+    "Delete \"$INSTDIR\\bin\\*.dll\"",
+):
+    assert forbidden not in template_text, f"template NSIS ainda usa operação ampla em DLLs: {forbidden}"
 
 resources = conf["bundle"].get("resources", {})
 assert resources, "bundle.resources ausente"

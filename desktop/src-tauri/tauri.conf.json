@@ -56,7 +56,9 @@
         "installMode": "currentUser",
         "displayLanguageSelector": false,
         "languages": ["PortugueseBR"],
-        "template": "nsis/installer.nsi"
+        "template": "nsis/installer.nsi",
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico"
       }
     },
     "macOS": {

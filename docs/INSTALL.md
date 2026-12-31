@@ -15,14 +15,18 @@ Este guia cobre a instalação do ATRIUM Senda `0.1.0-beta.4` em Windows, macOS 
 
 ## Aplicativo de janela (Windows x64)
 
-No Windows 64 bits (Intel/AMD), a release inclui o instalador de janela
-`atrium-desktop-windows-x64-setup.exe`, gerado a partir da casca Tauri 2. Ele
-instala por duplo clique, sem PowerShell, sem flags e sem terminal:
+No Windows 64 bits (Intel/AMD), o job `desktop-windows-x64` gera o instalador
+de janela `atrium-desktop-windows-x64-setup.exe` a partir da casca Tauri 2; ele
+acompanha a release **quando o anexo desktop estiver disponível na release**
+(na `0.1.0-beta.4` publicada pode não haver esse anexo; nesse caso use o
+instalador CLI abaixo ou aguarde a próxima publicação). O setup instala por
+duplo clique, sem PowerShell, sem flags e sem terminal:
 
-1. Baixe `atrium-desktop-windows-x64-setup.exe` na
-   [página de Releases](https://github.com/ricarossetto/atrium-rust/releases).
-   Para conferir o download, compare o SHA-256 com a linha do arquivo em
-   `SHA256SUMS.txt` (opcional):
+1. Quando o anexo `atrium-desktop-windows-x64-setup.exe` estiver disponível,
+   baixe-o na [página de Releases](https://github.com/ricarossetto/atrium-rust/releases).
+   A conferência do SHA-256 com a linha do arquivo em `SHA256SUMS.txt` é
+   opcional no fluxo normal, mas **recomendada antes de prosseguir** se o
+   Windows exibir o alerta do SmartScreen:
 
    ```powershell
    (Get-FileHash .\atrium-desktop-windows-x64-setup.exe -Algorithm SHA256).Hash.ToLower()
@@ -32,8 +36,13 @@ instala por duplo clique, sem PowerShell, sem flags e sem terminal:
 2. Dê duplo clique no instalador. Ele instala na sua conta
    (`%LOCALAPPDATA%\ATRIUM Rust`), sem pedir administrador, cria o atalho
    `ATRIUM Rust` no Menu Iniciar (a tela final oferece também o atalho na Área
-   de Trabalho), o executável `atrium-rust-desktop.exe` e o desinstalador em
-   **Aplicativos instalados**. A identidade `ATRIUM Rust`/`br.adv.atrium.rust`
+   de Trabalho), o executável `atrium-rust-desktop.exe` e registra o
+   desinstalador em **Aplicativos instalados** (não há atalho de desinstalador
+   no Menu Iniciar). O ícone do ATRIUM (`icons/icon.ico`, tamanhos 16/24/32/48/
+   64/256) é usado no `setup.exe`, no wizard (inclusive na página de opções
+   **Opções do ATRIUM**), no desinstalador, no executável, nos atalhos, na
+   janela/taskbar, na bandeja e no `DisplayIcon` de **Aplicativos instalados**.
+   A identidade `ATRIUM Rust`/`br.adv.atrium.rust`
    é própria do desktop e não usa `%LOCALAPPDATA%\ATRIUM`, `Run\ATRIUM` nem
    `Software\ATRIUM\ATRIUM` do ATRIUM legado/ATRIUM Pro. No wizard, a página
    **Opções do ATRIUM** traz duas caixas marcadas por padrão:
@@ -62,17 +71,31 @@ instala por duplo clique, sem PowerShell, sem flags e sem terminal:
 4. O cofre fica isolado em `%APPDATA%\atrium-rust` (`data\`, `runtime.env` e
    `logs\server.log`), separado do Atrium-Senda e da instalação CLI. O primeiro
    acesso é o mesmo da [seção 4](#4-primeiro-acesso).
-5. Para desinstalar, use **Aplicativos instalados** ou o desinstalador do Menu
-   Iniciar. O desinstalador remove o aplicativo, atalhos, registro de
+5. Para desinstalar, use **Aplicativos instalados** (ou execute
+   `uninstall.exe` da pasta de instalação; não há atalho de desinstalador no
+   Menu Iniciar). O desinstalador remove o aplicativo, atalhos, registro de
    desinstalação, o valor de autostart `ATRIUM Rust` (somente se apontar para
-   este executável) e as preferências próprias em
-   `HKCU\Software\br.adv.atrium.rust\Desktop`; os dados em
+   este executável, reconhecendo também o comando próprio de uma pasta
+   anterior após troca de pasta) e as preferências próprias em
+   `HKCU\Software\br.adv.atrium.rust\Desktop`; comandos externos de outros
+   programas no `Run` são preservados. Os dados em
    `%APPDATA%\atrium-rust` são preservados por padrão. A caixa **Remover dados
    do programa** do desinstalador apaga também `%APPDATA%\atrium-rust` (cofre
    e chave, sem recuperação) e os dados do WebView2; não toca
    `%LOCALAPPDATA%\atrium-rust` do instalador CLI nem o registro/atalhos do
    ATRIUM legado/ATRIUM Pro. Para preservar o cofre, deixe essa caixa
    desmarcada.
+6. A pasta de instalação pode ser personalizada (`/D=...` ou página de
+   diretório). Arquivos de terceiros que não colidam com os nomes do ATRIUM
+   (por exemplo, `sentinela.txt` na raiz ou `bin\terceiro.dll`) são preservados
+   na instalação, reinstalação e desinstalação; o instalador só copia para
+   `bin\` e remove de lá a lista explícita de DLLs do VC++ do bundle. Se a
+   pasta escolhida já contiver um arquivo do próprio ATRIUM (ou um runtime com
+   o mesmo nome) sem ser a instalação registrada, o instalador recusa a
+   operação sem sobrescrever nem apagar nada. Ao trocar de pasta personalizada
+   (A → B) com **Iniciar com o Windows** marcado, o valor `Run\ATRIUM Rust` é
+   corrigido para a pasta B; se desmarcado, o comando próprio de A é removido;
+   comandos de outros programas não são tocados.
 
 ### Atualização automática (Windows x64)
 
