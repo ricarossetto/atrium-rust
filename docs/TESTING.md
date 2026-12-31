@@ -56,6 +56,7 @@ Alguns alvos úteis:
 | `cargo test -p atrium-server --test soak_fuzz_http` | Requisições hostis e carga sobre TCP real |
 | `cargo test -p atrium-server --test updater_integration` | Atualização pelo servidor |
 | `cargo test -p atrium-installer --test e2e_upgrade_beta` | Atualização da beta.1 para a beta.2, adulterações e rollback |
+| `cargo test -p atrium-installer --test desktop_update` | Updater do desktop: campo aditivo do manifesto, Ed25519, anti-downgrade, feed inválido e SHA-256 do instalador NSIS |
 | `cargo test -p atrium-ui --test diretrizes` | Regras permanentes da interface |
 
 Três testes de `atrium-judicial` aparecem como ignorados. Eles são executados em subprocesso por outros testes da mesma suíte.

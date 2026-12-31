@@ -38,8 +38,11 @@ tauri = { version = "2", features = ["image-ico", "image-png", "tray-icon"] }
 #   a UI precisar de comando nativo de abertura de links (ver README/TODO).
 # O atualizador do Senda foi removido de propósito: a chave pública e o
 # endpoint dele apontam para os releases do Atrium-Senda e não podem
-# assinar atualizações do atrium-rust. Ver desktop/README.md (TODO).
+# assinar atualizações do atrium-rust. O desktop reutiliza a biblioteca do
+# instalador CLI (`atrium-installer`): mesmo manifesto Ed25519, mesma chave
+# pública embutida, verificação de SHA-256 e download HTTPS com anti-SSRF.
 tauri-plugin-single-instance = "2"
+atrium-installer = { path = "../../crates/atrium-installer" }
 serde = { version = "1", features = ["derive"] }
 # Usado também em produção para validar o corpo JSON de /api/health.
 serde_json = "1"

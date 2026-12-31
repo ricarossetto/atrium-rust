@@ -12,11 +12,17 @@ use std::ffi::OsStr;
 /// Argumento passado pelo atalho de autostart do Windows (`Run`/atalho).
 pub const AUTOSTART_ARG: &str = "--autostart";
 
+/// Variável de ambiente opcional para desligar/ligar a checagem no início
+/// (`0`/`false`/`off` desliga; ausente usa o registro ou o padrão ligado).
+pub const UPDATE_CHECK_ENV: &str = "ATRIUM_DESKTOP_UPDATE_CHECK";
+
 /// O `reg.exe` exige a colmeia explícita no nome da chave (`HKCU\...`).
 #[cfg(any(windows, test))]
 const REGISTRY_KEY: &str = r"HKCU\Software\br.adv.atrium.rust\Desktop";
 #[cfg(windows)]
 const MINIMIZE_VALUE: &str = "MinimizeToTray";
+#[cfg(any(windows, test))]
+const CHECK_UPDATES_VALUE: &str = "CheckUpdatesOnStartup";
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -47,6 +53,38 @@ pub fn minimize_to_tray_on_close() -> bool {
     #[cfg(not(windows))]
     {
         true
+    }
+}
+
+/// Lê a preferência "Verificar atualizações ao iniciar" (padrão: ligada).
+/// Variável `ATRIUM_DESKTOP_UPDATE_CHECK` tem precedência; no Windows o valor
+/// `CheckUpdatesOnStartup` (REG_DWORD) em `HKCU\Software\br.adv.atrium.rust\Desktop`
+/// permite desligar sem editar o app. Ausente/erro mantém ligado.
+pub fn check_updates_on_startup() -> bool {
+    if let Some(value) = std::env::var(UPDATE_CHECK_ENV).ok() {
+        if let Some(parsed) = parse_env_bool(&value) {
+            return parsed;
+        }
+    }
+    #[cfg(windows)]
+    {
+        query_reg_dword(REGISTRY_KEY, CHECK_UPDATES_VALUE)
+            .map(|value| value != 0)
+            .unwrap_or(true)
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// Converte `1/true/sim/yes/on` e `0/false/nao/não/no/off`; outros valores
+/// são ignorados (mantém o padrão/registro).
+pub(crate) fn parse_env_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "sim" | "yes" | "on" => Some(true),
+        "0" | "false" | "nao" | "não" | "no" | "off" => Some(false),
+        _ => None,
     }
 }
 
@@ -114,6 +152,20 @@ mod tests {
     #[test]
     fn registry_key_includes_explicit_hive_for_reg_exe() {
         assert_eq!(REGISTRY_KEY, r"HKCU\Software\br.adv.atrium.rust\Desktop");
+        assert_eq!(CHECK_UPDATES_VALUE, "CheckUpdatesOnStartup");
+    }
+
+    #[test]
+    fn parses_update_check_env_bool() {
+        for raw in ["1", "true", "TRUE", "sim", "yes", "on", " 1 "] {
+            assert_eq!(parse_env_bool(raw), Some(true), "{raw}");
+        }
+        for raw in ["0", "false", "False", "nao", "não", "no", "off"] {
+            assert_eq!(parse_env_bool(raw), Some(false), "{raw}");
+        }
+        for raw in ["", "talvez", "2"] {
+            assert_eq!(parse_env_bool(raw), None, "{raw}");
+        }
     }
 
     #[test]

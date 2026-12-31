@@ -262,6 +262,55 @@ pub fn default_binary_health_probe(binary_path: &Path) -> Result<()> {
     }
 }
 
+/// Valida canal, `min_updater_version`, pré-release no canal estável e
+/// anti-downgrade; devolve `Some(candidate)` apenas quando há versão estritamente
+/// superior à atual. Compartilhado pelo atualizador CLI e pelo desktop.
+pub(crate) fn manifest_version_for_current(
+    manifest: &ReleaseManifest,
+    channel: &str,
+    current_semver: &Version,
+    updater_version: Option<&str>,
+) -> Result<Option<Version>> {
+    // Quem está no canal beta também recebe versões estáveis. O contrário é recusado.
+    let channel_matches = channel.is_empty()
+        || manifest.channel == channel
+        || (channel == "beta" && manifest.channel == "stable");
+    if !channel_matches {
+        return Err(InstallerError::InvalidManifest(format!(
+            "canal do manifesto ('{}') diverge do canal configurado ('{}')",
+            manifest.channel, channel
+        )));
+    }
+
+    if let Some(min_updater) = manifest.min_updater_version.as_deref() {
+        let required = Version::parse(min_updater).map_err(|e| {
+            InstallerError::InvalidManifest(format!("min_updater_version inválida: {e}"))
+        })?;
+        let self_ver_str = updater_version.unwrap_or(env!("CARGO_PKG_VERSION"));
+        let self_ver = Version::parse(self_ver_str).map_err(|e| {
+            InstallerError::Config(format!("updater_version inválida '{self_ver_str}': {e}"))
+        })?;
+        if self_ver < required {
+            return Err(InstallerError::InvalidManifest(format!(
+                "atualizador versão {self_ver} é inferior ao mínimo exigido ({required})"
+            )));
+        }
+    }
+
+    let candidate_semver = manifest.parsed_version()?;
+    if manifest.channel == "stable" && !candidate_semver.pre.is_empty() {
+        return Err(InstallerError::InvalidManifest(format!(
+            "versão pré-release '{}' não é permitida no canal 'stable'",
+            manifest.version
+        )));
+    }
+    if candidate_semver <= *current_semver {
+        Ok(None)
+    } else {
+        Ok(Some(candidate_semver))
+    }
+}
+
 /// Consulta o feed de atualizações, verifica a assinatura Ed25519 em modo fail-closed
 /// e decide se há atualização disponível (rejeitando downgrades estritamente).
 pub fn check_for_update(
@@ -281,50 +330,20 @@ pub fn check_for_update(
         config.allow_insecure_loopback_for_tests,
         &config.allowed_release_hosts,
     )?;
-
-    // Quem está no canal beta também recebe versões estáveis. O contrário é recusado.
-    let channel_matches = config.channel.is_empty()
-        || manifest.channel == config.channel
-        || (config.channel == "beta" && manifest.channel == "stable");
-    if !channel_matches {
-        return Err(InstallerError::InvalidManifest(format!(
-            "canal do manifesto ('{}') diverge do canal configurado ('{}')",
-            manifest.channel, config.channel
-        )));
-    }
-
-    if let Some(min_updater) = manifest.min_updater_version.as_deref() {
-        let required = Version::parse(min_updater).map_err(|e| {
-            InstallerError::InvalidManifest(format!("min_updater_version inválida: {e}"))
-        })?;
-        let self_ver_str = config
-            .updater_version
-            .as_deref()
-            .unwrap_or(env!("CARGO_PKG_VERSION"));
-        let self_ver = Version::parse(self_ver_str).map_err(|e| {
-            InstallerError::Config(format!("updater_version inválida '{self_ver_str}': {e}"))
-        })?;
-        if self_ver < required {
-            return Err(InstallerError::InvalidManifest(format!(
-                "atualizador versão {self_ver} é inferior ao mínimo exigido ({required})"
-            )));
-        }
-    }
-
-    let candidate_semver = manifest.parsed_version()?;
-    if manifest.channel == "stable" && !candidate_semver.pre.is_empty() {
-        return Err(InstallerError::InvalidManifest(format!(
-            "versão pré-release '{}' não é permitida no canal 'stable'",
-            manifest.version
-        )));
-    }
     // Anti-downgrade estrito: somente promove quando candidate > current.
-    if candidate_semver <= current_semver {
+    let Some(candidate_semver) = manifest_version_for_current(
+        &manifest,
+        &config.channel,
+        &current_semver,
+        config.updater_version.as_deref(),
+    )?
+    else {
+        let latest_version = manifest.parsed_version()?.to_string();
         return Ok(UpdateCheckResult::UpToDate {
             current_version: current_semver.to_string(),
-            latest_version: candidate_semver.to_string(),
+            latest_version,
         });
-    }
+    };
 
     let artifact = manifest
         .artifact_for(platform)

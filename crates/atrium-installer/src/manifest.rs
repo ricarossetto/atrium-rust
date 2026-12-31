@@ -85,6 +85,17 @@ pub struct ArtifactEntry {
     pub ui_dir_rel_path: String,
 }
 
+/// Artefato opcional do aplicativo desktop (instalador NSIS Windows x64).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopArtifact {
+    /// URL de download do instalador (HTTPS obrigatório em produção).
+    pub url: String,
+    /// Digest SHA-256 esperado (64 caracteres hexadecimais).
+    pub sha256: String,
+    /// Tamanho exato esperado do instalador em bytes (`1..=MAX_ARTIFACT_BYTES`).
+    pub size_bytes: u64,
+}
+
 /// Manifesto estruturado de uma release do ATRIUM.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReleaseManifest {
@@ -103,6 +114,10 @@ pub struct ReleaseManifest {
     pub min_updater_version: Option<String>,
     /// Mapa determinístico `platform_id -> ArtifactEntry`.
     pub artifacts: BTreeMap<String, ArtifactEntry>,
+    /// Instalador NSIS opcional do desktop Windows x64 (campo aditivo; clientes
+    /// CLI anteriores ignoram o campo e continuam aceitando o manifesto).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_windows_x64: Option<DesktopArtifact>,
 }
 
 /// Envelope assinado entregue pelo feed de atualizações.
@@ -537,6 +552,17 @@ fn validate_manifest_contents(manifest: &ReleaseManifest, options: VerifyOptions
         }
         validate_safe_rel_path(&artifact.binary_rel_path)?;
         validate_safe_rel_path(&artifact.ui_dir_rel_path)?;
+    }
+
+    if let Some(desktop) = &manifest.desktop_windows_x64 {
+        validate_release_url(&desktop.url, options.allow_insecure_loopback_for_tests)?;
+        validate_sha256_hex(&desktop.sha256)?;
+        if desktop.size_bytes == 0 || desktop.size_bytes > MAX_ARTIFACT_BYTES {
+            return Err(InstallerError::InvalidManifest(format!(
+                "size_bytes fora do limite permitido (1..={MAX_ARTIFACT_BYTES}) para 'desktop_windows_x64': {}",
+                desktop.size_bytes
+            )));
+        }
     }
     Ok(())
 }

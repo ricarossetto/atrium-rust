@@ -358,7 +358,7 @@ jobs:
           BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
 
           python3 - "$VERSION" "$CHANNEL" "$BASE_URL" <<'PY'
-          import datetime, json, pathlib, sys
+          import datetime, hashlib, json, pathlib, sys
           version, channel, base_url = sys.argv[1], sys.argv[2], sys.argv[3]
           platforms = [
               "windows-x64",
@@ -387,6 +387,17 @@ jobs:
               "release_notes": f"ATRIUM v{version} ({channel})",
               "artifacts": artifacts,
           }
+          # Campo aditivo opcional: o instalador desktop NSIS entra no mesmo
+          # manifesto assinado quando o job desktop-windows-x64 conclui. Clientes
+          # CLI antigos ignoram o campo; se o job desktop falhar, o campo fica
+          # ausente e o updater desktop falha fechado.
+          desktop_setup = pathlib.Path("final-release/atrium-desktop-windows-x64-setup.exe")
+          if desktop_setup.is_file():
+              manifest["desktop_windows_x64"] = {
+                  "url": f"{base_url}/atrium-desktop-windows-x64-setup.exe",
+                  "sha256": hashlib.sha256(desktop_setup.read_bytes()).hexdigest(),
+                  "size_bytes": desktop_setup.stat().st_size,
+              }
           pathlib.Path("final-release/manifest.json").write_text(
               json.dumps(manifest, indent=2, sort_keys=True) + "\n",
               encoding="utf-8",

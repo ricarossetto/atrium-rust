@@ -5,6 +5,7 @@
 extern crate self as atrium_installer;
 
 pub mod archive;
+pub mod desktop_update;
 pub mod error;
 pub mod fs_safe;
 mod guard;
@@ -24,6 +25,10 @@ pub use archive::{
     sha256_hex, verify_sha256_bytes, BundleMetadata, ExtractedBundle, PackedArtifact,
     BUNDLE_META_FILE, MAX_ARCHIVE_ENTRIES, MAX_EXTRACTED_BYTES,
 };
+pub use desktop_update::{
+    check_for_desktop_update, default_desktop_update_feed_url, desktop_channel_for_version,
+    stage_desktop_installer, DesktopUpdateCheck, DesktopUpdaterConfig, DESKTOP_INSTALLER_FILE_NAME,
+};
 pub use error::{InstallerError, Result};
 pub use install::{
     build_install_plan, has_installation, install, load_install_state, orphan_legacy_data_dir,
@@ -35,9 +40,10 @@ pub use install::{
 pub use manifest::{
     compute_key_id, generate_release_keypair, is_forbidden_ip, sign_manifest, validate_release_url,
     validate_sha256_hex, verify_signed_manifest, verify_signed_manifest_with_options,
-    with_embedded_release_keys, ArtifactEntry, GeneratedReleaseKeypair, ReleaseManifest,
-    SignedReleaseManifest, TrustedPublicKey, VerifyOptions, EMBEDDED_RELEASE_PUBLIC_KEYS,
-    MANIFEST_SCHEMA_VERSION, MANIFEST_SIGNATURE_DOMAIN, MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES,
+    with_embedded_release_keys, ArtifactEntry, DesktopArtifact, GeneratedReleaseKeypair,
+    ReleaseManifest, SignedReleaseManifest, TrustedPublicKey, VerifyOptions,
+    EMBEDDED_RELEASE_PUBLIC_KEYS, MANIFEST_SCHEMA_VERSION, MANIFEST_SIGNATURE_DOMAIN,
+    MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES,
 };
 pub use os_integration::{
     apply_os_integration, installation_id, render_os_integration, GeneratedIntegrationFile,

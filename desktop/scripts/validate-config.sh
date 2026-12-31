@@ -71,6 +71,7 @@ for marker in (
     "AtriumOptionsPage",
     "Autostart",
     "MinimizeToTray",
+    "CheckUpdatesOnStartup",
     "--autostart",
     "Software\\br.adv.atrium.rust\\Desktop",
     "CopyFiles /SILENT \"$INSTDIR\\*.dll\" \"$INSTDIR\\bin\"",

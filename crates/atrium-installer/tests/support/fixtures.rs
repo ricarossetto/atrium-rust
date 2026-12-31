@@ -217,6 +217,7 @@ pub fn update_to_beta3(
         release_notes: String::new(),
         min_updater_version: None,
         artifacts: BTreeMap::from([(platform.id().to_string(), artifact.clone())]),
+        desktop_windows_x64: None,
     };
     let check = UpdateCheckResult::UpdateAvailable {
         current_version: BETA2.to_string(),

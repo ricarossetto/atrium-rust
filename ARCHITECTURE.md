@@ -161,6 +161,8 @@ O atualizador segue esta ordem e para no primeiro erro:
 
 O servidor repete esse processo em segundo plano quando `ATRIUM_INSTALL_DIR` está definido e há um endereço de manifesto. A versão nova só entra em uso depois de reiniciar.
 
+O aplicativo desktop Windows x64 reutiliza o mesmo `manifest.signed.json`, a mesma chave Ed25519 embutida e o mesmo feed do CLI. Quando o job `desktop-windows-x64` conclui, o manifesto recebe o campo aditivo opcional `desktop_windows_x64` (URL HTTPS, tamanho e SHA-256 do `atrium-desktop-windows-x64-setup.exe`), coberto pela assinatura; clientes CLI antigos ignoram o campo. O shell (`desktop/src-tauri/src/desktop_updater.rs`) verifica o manifesto no início (configurável) e pelo menu da bandeja, avisa/atualiza o menu sem instalar sozinho, e só após o aceite do usuário baixa com timeout para `%APPDATA%\atrium-rust\updates\`, confere tamanho/SHA-256, encerra o `atrium-server`, executa o NSIS em modo silencioso (`/S /UPDATE /R /ARGS`) e sai para o instalador reiniciar o app. O cofre em `%APPDATA%\atrium-rust\data` e as preferências são preservados; falhas mantêm a versão atual. Nenhuma chave ou servidor novo é usado.
+
 ## Dados em disco
 
 | Arquivo | Conteúdo |

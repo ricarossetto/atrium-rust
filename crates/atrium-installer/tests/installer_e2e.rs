@@ -71,6 +71,7 @@ fn sample_manifest(
         release_notes: format!("Release {version}"),
         min_updater_version: Some("0.1.0".to_string()),
         artifacts,
+        desktop_windows_x64: None,
     }
 }
 

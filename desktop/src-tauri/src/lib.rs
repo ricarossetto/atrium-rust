@@ -15,6 +15,7 @@
 //! não recebe IPC/capabilities do shell.
 
 mod desktop_settings;
+mod desktop_updater;
 mod runtime_env;
 mod startup;
 
@@ -218,7 +219,7 @@ fn open_log_with_retry(paths: &DesktopPaths) -> Option<fs::File> {
 }
 
 /// Registra uma linha do shell no `server.log`, com data e hora (UTC).
-fn shell_log(paths: &DesktopPaths, message: &str) {
+pub(crate) fn shell_log(paths: &DesktopPaths, message: &str) {
     if let Some(mut file) = open_log_with_retry(paths) {
         let _ = writeln!(file, "[shell] {} {}", startup::now_utc_timestamp(), message);
         let _ = file.flush();
@@ -573,7 +574,7 @@ fn cleanup_recorded_orphan(paths: &DesktopPaths, server: &Path) {
 }
 
 /// Inicia uma abertura em segundo plano. Devolve o estado inicial.
-fn start_boot(app: &tauri::AppHandle) -> StartupStatus {
+pub(crate) fn start_boot(app: &tauri::AppHandle) -> StartupStatus {
     let paths = shell_paths(app).clone();
     let mut guard = lock_state(app);
     if guard.busy {
@@ -981,7 +982,7 @@ fn server_health(app: tauri::AppHandle) -> ServerHealth {
     }
 }
 
-fn shutdown_server(app: &tauri::AppHandle) {
+pub(crate) fn shutdown_server(app: &tauri::AppHandle) {
     let paths = shell_paths(app).clone();
     let child = {
         let mut guard = lock_state(app);
@@ -1005,13 +1006,44 @@ fn show_main_window(app: &tauri::AppHandle) {
     }
 }
 
-fn setup_tray(app: &tauri::AppHandle, paths: &DesktopPaths) -> bool {
-    let menu = match MenuBuilder::new(app)
+const TRAY_ICON_ID: &str = "main";
+
+fn build_tray_menu(
+    app: &tauri::AppHandle,
+    pending_update: Option<&str>,
+) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    let mut builder = MenuBuilder::new(app)
         .text("open", "Abrir ATRIUM")
-        .separator()
-        .text("quit", "Sair de verdade")
-        .build()
+        .text("check-updates", "Verificar atualizações");
+    if let Some(version) = pending_update {
+        builder = builder.text("install-update", format!("Instalar atualização v{version}"));
+    }
+    builder.separator().text("quit", "Sair de verdade").build()
+}
+
+pub(crate) fn refresh_tray_menu(app: &tauri::AppHandle, pending_update: Option<&str>) {
+    let Some(tray) = app.tray_by_id(TRAY_ICON_ID) else {
+        return;
+    };
+    if let Err(error) =
+        build_tray_menu(app, pending_update).and_then(|menu| tray.set_menu(Some(menu)))
     {
+        let paths = shell_paths(app).clone();
+        shell_log(
+            &paths,
+            &format!("Aviso: não foi possível atualizar o menu da bandeja ({error})."),
+        );
+        return;
+    }
+    let tooltip = match pending_update {
+        Some(version) => format!("ATRIUM — atualização v{version} disponível"),
+        None => "ATRIUM".to_string(),
+    };
+    let _ = tray.set_tooltip(Some(tooltip));
+}
+
+fn setup_tray(app: &tauri::AppHandle, paths: &DesktopPaths) -> bool {
+    let menu = match build_tray_menu(app, None) {
         Ok(menu) => menu,
         Err(error) => {
             shell_log(
@@ -1021,12 +1053,14 @@ fn setup_tray(app: &tauri::AppHandle, paths: &DesktopPaths) -> bool {
             return false;
         }
     };
-    let mut builder = TrayIconBuilder::new()
+    let mut builder = TrayIconBuilder::with_id(TRAY_ICON_ID)
         .tooltip("ATRIUM")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "open" => show_main_window(app),
+            "check-updates" => desktop_updater::start_check(app, true),
+            "install-update" => desktop_updater::start_install_pending(app),
             "quit" => {
                 {
                     let shell = app.state::<Shell>();
@@ -1079,6 +1113,7 @@ pub fn run() {
             show_main_window(app);
         }))
         .manage(Shell::new())
+        .manage(desktop_updater::UpdaterState::default())
         .invoke_handler(tauri::generate_handler![
             startup_status,
             retry_startup,
@@ -1120,6 +1155,7 @@ pub fn run() {
                 show_main_window(app.handle());
             }
             start_boot(app.handle());
+            desktop_updater::start_startup_check(app.handle());
             Ok(())
         })
         .build(tauri::generate_context!());

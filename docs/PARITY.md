@@ -16,7 +16,7 @@ Esta matriz compara o ATRIUM Senda em Rust (`0.1.0-beta.4`) com o [Atrium-Senda]
 | Interface | Portado (escopo básico) | Telas dos recursos ainda não portados |
 | Linha de comando | Portado e ampliado | — |
 | Instalador e atualizador | Novo, em Rust | Assinatura do sistema operacional |
-| Aplicativo desktop | Código pronto; instalador Windows x64 no release | Instaladores macOS, Linux e Windows ARM64; assinatura Authenticode |
+| Aplicativo desktop | Código pronto; instalador Windows x64 e updater Ed25519 no release | Instaladores e updater para macOS, Linux e Windows ARM64; assinatura Authenticode |
 
 ## Detalhes
 
@@ -41,7 +41,7 @@ Esta matriz compara o ATRIUM Senda em Rust (`0.1.0-beta.4`) com o [Atrium-Senda]
 | DJEN e DataJud | `atrium-judicial`: `djen.rs`, `datajud.rs` | Portado; o DJEN exige acesso do Brasil |
 | eproc | `atrium-judicial`: `eproc.rs` | 21 portais cadastrados; acesso autenticado implementado para o TJRS |
 | PJe e Domicílio | `atrium-judicial`: `pje.rs`, `domicilio.rs`, `sidecar.rs` | Leitores e proteções portados; acesso real parcial |
-| Atualização do aplicativo | `atrium-installer`; `/api/system/updates*`; `atrium update` | Novo |
+| Atualização do aplicativo | `atrium-installer`; `/api/system/updates*`; `atrium update`; updater do desktop Windows x64 (`desktop_windows_x64` no manifesto Ed25519) | Novo |
 
 ## Diferença deliberada
 

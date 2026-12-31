@@ -25,7 +25,8 @@ em `desktop/src-tauri/Cargo.toml`; por isso não entra no CI básico do workspac
   resolução automática de `ATRIUM_STATIC_DIR`.
 - **Bandeja e autostart:** a janela nasce oculta (`visible: false`), é exibida
   no início normal e permanece oculta quando iniciada com `--autostart`. O
-  ícone na bandeja tem menu **Abrir ATRIUM** / **Sair de verdade** (o segundo
+  ícone na bandeja tem menu **Abrir ATRIUM** / **Verificar atualizações** /
+  **Instalar atualização vX** (quando pendente) / **Sair de verdade** (o último
   encerra o `atrium-server`); fechar a janela esconde para a bandeja quando a
   preferência `MinimizeToTray` está ligada. O instalador NSIS customizado
   (`src-tauri/nsis/installer.nsi`) pergunta **Iniciar com o Windows** e
@@ -37,6 +38,27 @@ em `desktop/src-tauri/Cargo.toml`; por isso não entra no CI básico do workspac
   `%LOCALAPPDATA%\ATRIUM`, `Run\ATRIUM` nem `Software\ATRIUM\ATRIUM` do
   ATRIUM legado/ATRIUM Pro. No macOS/Linux o tray/fechar-para-bandeja está no
   shell, mas sem instalador/autostart gerado nesta entrega.
+- **Atualização automática verificável (Windows x64):** o shell depende de
+  `atrium-installer` (path `../../crates/atrium-installer`) e reaproveita o
+  mesmo manifesto assinado Ed25519, a mesma chave pública embutida
+  (`8db4df2b017c9837`) e o mesmo feed do CLI. O instalador desktop entra no
+  campo aditivo opcional `desktop_windows_x64` do `manifest.signed.json` e no
+  `SHA256SUMS.txt`; clientes CLI antigos ignoram o campo. No app, a checagem no
+  início é configurável (registro `CheckUpdatesOnStartup` ou
+  `ATRIUM_DESKTOP_UPDATE_CHECK=0`) e o menu da bandeja tem **Verificar
+  atualizações**. Quando há versão nova, o app avisa/atualiza o menu e só
+  baixa/instala depois do aceite do usuário (`MessageBox` nativo, sem abrir
+  navegador/terminal): baixa por HTTPS com anti-SSRF/timeout, confere tamanho e
+  SHA-256 determinístico contra o manifesto assinado, grava em
+  `%APPDATA%\atrium-rust\updates\atrium-desktop-windows-x64-setup.exe`,
+  encerra o servidor local, executa o NSIS silencioso
+  (`/S /UPDATE /R /ARGS`) e sai para o instalador reiniciar o app. O cofre em
+  `%APPDATA%\atrium-rust\data` e as preferências são preservados; falhas
+  mantêm a versão atual (e religam o servidor se necessário). Nenhuma chave ou
+  segredo novo foi criado; o `tauri-plugin-updater` do Senda continua fora.
+  Limite beta herdado do CLI: o feed padrão beta é preso à tag instalada; use
+  um manifesto HTTPS atualizado ou `ATRIUM_DESKTOP_UPDATE_FEED_URL` (mesma
+  chave embutida) para acompanhar a próxima beta.
 - **Instalador de janela Windows x64:** o job `desktop-windows-x64` de
   `.github/workflows/release-installers.yml` compila `atrium-server`, sincroniza
   a UI WASM, gera o instalador NSIS one-click (`currentUser`) e o publica como
@@ -74,10 +96,11 @@ desktop/
     └── src/
         ├── main.rs           ponto de entrada do binário
         ├── lib.rs            janela, single-instance, bandeja, ciclo do servidor, comandos
-        ├── desktop_settings.rs preferências do instalador e detecção de --autostart
+        ├── desktop_updater.rs updater Ed25519/SHA-256 via atrium-installer, aviso na bandeja e NSIS silencioso
+        ├── desktop_settings.rs preferências do instalador, --autostart e checagem no início
         ├── runtime_env.rs    diretórios isolados, chaves 0600, bootToken, static dir e redação
         ├── startup.rs        decisões de abertura e validação constant-time de bootToken
-        └── process_guard.rs  Job Object/BCryptGenRandom (Windows), sinais/órfãos e imagem
+        └── process_guard.rs  Job Object/BCryptGenRandom e MessageBox (Windows), sinais/órfãos e imagem
 ```
 
 ## Isolamento de diretórios
@@ -298,10 +321,14 @@ da raiz também para `bin\` (junto do `atrium-server.exe`) e o desinstalador
 remove essas cópias; a caixa **Remover dados do programa** apaga também
 `%APPDATA%\atrium-rust` (sem tocar `%LOCALAPPDATA%\atrium-rust` do CLI), e sem
 ela o cofre é preservado. No autostart o shell inicia oculto e mostra a janela
-como fallback se a bandeja não puder ser criada. Não há updater Tauri nem
-Authenticode configurados (sem segredos inventados): o `SHA256SUMS.txt` cobre
-o instalador e o SmartScreen pode avisar até haver assinatura. O
-`atrium-installer` CLI e o manifesto Ed25519 continuam inalterados.
+como fallback se a bandeja não puder ser criada. Não há `tauri-plugin-updater`
+nem Authenticode configurados (sem segredos inventados): o updater próprio usa
+o manifesto Ed25519 e a chave embutida do `atrium-installer` CLI, com campo
+aditivo opcional `desktop_windows_x64`; o `SHA256SUMS.txt` cobre o instalador e
+o SmartScreen pode avisar até haver assinatura. A assinatura cobre o URL,
+tamanho e SHA-256 do instalador desktop no manifesto; o executável NSIS em si
+continua sem Authenticode. O `atrium-installer` CLI continua compatível com
+manifestos sem o campo novo e com o schema v1.
 
 Teste no Windows: instale com as duas opções marcadas; confira `Run\ATRIUM
 Rust` e `HKCU\Software\br.adv.atrium.rust\Desktop`; feche a janela pelo X e
@@ -389,9 +416,10 @@ por identidade `dev`+`ino`).
   atômica com `ATRIUM_ENCRYPTION_KEY` (32 bytes) e `ATRIUM_SESSION_SECRET`
   (48 bytes), sem reutilizar nomes/segredos do Senda e sem persistir
   `ATRIUM_BOOT_TOKEN`.
-- **Sem updater herdado e sem `tauri-plugin-shell`**: removidos por segurança
-  (updater do Senda não assina releases do `atrium-rust`; plugin shell seria
-  inerte fora da origem local).
+- **Sem updater herdado e sem `tauri-plugin-shell`**: o updater do Senda foi
+  removido (não assina releases do `atrium-rust`); o updater próprio reutiliza
+  `atrium-installer`/manifesto Ed25519 do projeto, sem chave nova. O
+  `tauri-plugin-shell` seria inerte fora da origem local.
 - **Validação de saúde em tempo constante**: `ATRIUM_BOOT_TOKEN` efêmero via
   CSPRNG, conferido em `GET /api/health` com `"ok": true` e `constant_time_eq`.
 - **Multiplataforma**: bundle habilitado para Windows, Linux e macOS.
@@ -415,6 +443,9 @@ bash scripts/test-ci-scripts.sh
 rustc --edition 2021 --test desktop/src-tauri/src/desktop_settings.rs -o /tmp/test_desktop_settings && /tmp/test_desktop_settings
 rustc --edition 2021 --test desktop/src-tauri/src/runtime_env.rs -o /tmp/test_runtime_env && /tmp/test_runtime_env
 rustc --edition 2021 --test desktop/src-tauri/src/process_guard.rs -o /tmp/test_process_guard && /tmp/test_process_guard
+
+# Updater compartilhado (manifesto Ed25519 aditivo + SHA-256 do instalador):
+CARGO_BUILD_JOBS=2 cargo test -p atrium-installer --test desktop_update --offline
 ```
 
 Para rodar também os testes de `startup.rs` (que usa `serde`/`serde_json`) sem
@@ -437,11 +468,18 @@ cargo test --manifest-path desktop/src-tauri/Cargo.toml
   e `proc_pidpath`, e testar instalação/desinstalação/atualização do NSIS,
   incluindo a página de opções, autostart (`Run`/`--autostart`), bandeja e
   "Sair de verdade".
+- [ ] Rebuild do instalador a partir deste commit e teste do updater no Windows
+  real/Sandbox: verificar no início, item **Verificar atualizações**, aviso na
+  bandeja, download/checagem SHA-256, instalação NSIS silenciosa e reinício
+  preservando `%APPDATA%\atrium-rust`; o teste fim a fim com versão nova exige
+  um manifesto assinado publicado (ou feed HTTPS assinado apontado por
+  `ATRIUM_DESKTOP_UPDATE_FEED_URL`). O job `desktop-windows-x64` precisa
+  recompilar o shell com a nova dependência `atrium-installer`.
 - [ ] Adaptar/expor autostart em macOS/Linux (o tray e o fechar-para-bandeja já
   estão no shell; falta instalador/UI para gravar LaunchAgent/XDG autostart).
-- [ ] Estender o job desktop para Windows ARM64, macOS (dmg/notarização) e
-  Linux (deb/AppImage), e ligar atualização/assinatura Authenticode quando
-  houver certificado e segredo próprios.
+- [ ] Estender o job desktop e o updater para Windows ARM64, macOS
+  (dmg/notarização) e Linux (deb/AppImage), e ligar assinatura Authenticode
+  quando houver certificado e segredo próprios.
 - [ ] Avaliar se a janela deve compartilhar o cofre do instalador CLI (hoje o
   desktop usa `%APPDATA%\atrium-rust` com `runtime.env`; o CLI usa
   `%LOCALAPPDATA%\atrium-rust` com `atrium.env`).

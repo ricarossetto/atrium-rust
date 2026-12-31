@@ -53,12 +53,12 @@ instala por duplo clique, sem PowerShell, sem flags e sem terminal:
    UI WASM; não abre console nem navegador. Uma segunda abertura apenas foca a
    janela já aberta (instância única). Fechar a janela (X) apenas a esconde
    para a bandeja; o servidor continua ativo. O ícone da bandeja abre a janela
-   com clique esquerdo/duplo clique e tem o menu **Abrir ATRIUM** / **Sair de
-   verdade** (o segundo encerra o servidor). Se a opção de bandeja for
-   desmarcada, fechar a janela encerra o ATRIUM normalmente. No autostart
-   (`--autostart`), o app inicia direto na bandeja, sem mostrar janela, com o
-   servidor ativo; se a bandeja não puder ser criada, a janela aparece como
-   fallback.
+   com clique esquerdo/duplo clique e tem o menu **Abrir ATRIUM**,
+   **Verificar atualizações** e **Sair de verdade** (o último encerra o
+   servidor). Se a opção de bandeja for desmarcada, fechar a janela encerra o
+   ATRIUM normalmente. No autostart (`--autostart`), o app inicia direto na
+   bandeja, sem mostrar janela, com o servidor ativo; se a bandeja não puder
+   ser criada, a janela aparece como fallback.
 4. O cofre fica isolado em `%APPDATA%\atrium-rust` (`data\`, `runtime.env` e
    `logs\server.log`), separado do Atrium-Senda e da instalação CLI. O primeiro
    acesso é o mesmo da [seção 4](#4-primeiro-acesso).
@@ -74,7 +74,45 @@ instala por duplo clique, sem PowerShell, sem flags e sem terminal:
    ATRIUM legado/ATRIUM Pro. Para preservar o cofre, deixe essa caixa
    desmarcada.
 
-### Teste rápido no Windows (autostart, bandeja e desinstalação)
+### Atualização automática (Windows x64)
+
+O aplicativo de janela confere atualizações no início (configurável) e pelo
+item **Verificar atualizações** do menu da bandeja:
+
+- No início, a checagem é ligada por padrão e roda em segundo plano. Se houver
+  versão nova, o aplicativo apenas registra no `logs\server.log`, atualiza o
+  tooltip e acrescenta ao menu da bandeja o item **Instalar atualização vX**;
+  nada é instalado sem o seu aceite. Para desligar a checagem no início, crie
+  `CheckUpdatesOnStartup` (REG_DWORD `0`) em
+  `HKCU\Software\br.adv.atrium.rust\Desktop` ou defina
+  `ATRIUM_DESKTOP_UPDATE_CHECK=0`. A variável de ambiente
+  `ATRIUM_DESKTOP_UPDATE_FEED_URL` permite apontar outro endereço HTTPS de
+  manifesto assinado (a chave Ed25519 embutida continua sendo exigida).
+- **Verificar atualizações** pergunta/avisa em uma caixa nativa do Windows (sem
+  abrir navegador nem terminal). Ao aceitar, o aplicativo baixa o instalador
+  `atrium-desktop-windows-x64-setup.exe` por HTTPS, confere o tamanho e o
+  SHA-256 contra o manifesto assinado Ed25519 (mesma chave pública e mesmo
+  `manifest.signed.json` do instalador CLI; o campo aditivo opcional
+  `desktop_windows_x64` é coberto pela assinatura), grava o arquivo verificado
+  em `%APPDATA%\atrium-rust\updates\`, encerra o servidor local, executa o NSIS
+  em modo silencioso (`/S /UPDATE /R /ARGS`) e sai; o instalador reinicia o
+  ATRIUM na versão nova. O cofre em `%APPDATA%\atrium-rust\data` e as
+  preferências `Autostart`/`MinimizeToTray` são preservados.
+- O feed padrão é o mesmo do CLI: no canal estável,
+  `releases/latest/download/manifest.signed.json`; na beta (versão
+  pré-release), o manifesto preso à tag `v<versão instalada>`. O limite da fase
+  beta continua: para uma beta nova ser encontrada automaticamente, é preciso
+  um feed HTTPS estável atualizado (ou
+  `ATRIUM_DESKTOP_UPDATE_FEED_URL` apontando para o manifesto assinado da
+  versão nova).
+- Qualquer falha (feed inválido, assinatura Ed25519 inválida, ausência do
+  campo `desktop_windows_x64`, SHA-256/tamanho divergente, download expirado ou
+  falha ao iniciar o instalador) é tratada sem excluir dados: o ATRIUM continua
+  na versão atual (e o servidor local é religado se for preciso) e o motivo
+  fica no `logs\server.log`. O instalador NSIS continua sem Authenticode; o
+  SmartScreen pode avisar também na execução silenciosa do atualizador.
+
+### Teste rápido no Windows (autostart, bandeja, atualização e desinstalação)
 
 1. Instale aceitando as duas opções e confirme:
    `reg query HKCU\Software\Microsoft\Windows\CurrentVersion\Run /v "ATRIUM Rust"`
@@ -88,7 +126,16 @@ instala por duplo clique, sem PowerShell, sem flags e sem terminal:
 3. Saia, execute `"%LOCALAPPDATA%\ATRIUM Rust\atrium-rust-desktop.exe"
    --autostart` (ou reinicie o Windows) e confira que não aparece janela nem
    console, apenas o ícone da bandeja; abra pelo ícone.
-4. Reinstale desmarcando **Iniciar com o Windows** e confirme que o valor
+4. Clique em **Verificar atualizações** no menu da bandeja. Sem versão nova,
+   confirme o aviso de que já está atualizado e o registro
+   `Atualização: já está atualizado` no `logs\server.log`. Com um manifesto
+   assinado de versão mais nova (release publicada ou
+   `ATRIUM_DESKTOP_UPDATE_FEED_URL`), aceite a instalação e confira que o
+   instalador é baixado em `%APPDATA%\atrium-rust\updates\` com o SHA-256 do
+   manifesto, o app reinicia na versão nova e o cofre/preferências continuam
+   iguais. Um feed inválido ou assinatura adulterada deve mostrar erro e manter
+   a versão atual.
+5. Reinstale desmarcando **Iniciar com o Windows** e confirme que o valor
    `ATRIUM Rust` saiu do `Run`. Desinstale pelos **Aplicativos instalados**
    (sem marcar **Remover dados do programa**) e confirme que atalhos,
    executável, `Run` e as preferências próprias foram removidos, que
@@ -99,10 +146,16 @@ Limitações desta versão do instalador de janela:
 
 - Ainda não há assinatura Authenticode, então o Windows SmartScreen pode exibir
   um aviso na primeira execução. Confira o SHA-256 e escolha **Mais
-  informações → Executar assim mesmo** somente se o hash conferir.
-- A atualização é feita baixando e executando o instalador de uma versão mais
-  nova (o cofre é preservado); o atualizador automático do instalador CLI ainda
-  não está ligado à janela.
+  informações → Executar assim mesmo** somente se o hash conferir. O
+  instalador baixado pelo atualizador também não tem Authenticode; a
+  autenticidade vem da assinatura Ed25519 do manifesto e do SHA-256 conferido
+  antes da execução.
+- O atualizador do desktop cobre Windows x64 e depende do campo aditivo
+  `desktop_windows_x64` no manifesto assinado (gerado quando o job
+  `desktop-windows-x64` conclui). No canal beta, o feed padrão continua preso à
+  tag instalada, como no CLI; use um feed HTTPS atualizado (ou
+  `ATRIUM_DESKTOP_UPDATE_FEED_URL`) para receber a próxima beta. Não há
+  atualização automática de janela para Windows ARM64, macOS ou Linux.
 - A página de opções/autostart do instalador é específica do Windows x64. O
   shell Tauri já tem bandeja e "fechar para a bandeja" no código para
   macOS/Linux, mas esses alvos ainda não têm instalador de janela gerado.
@@ -163,7 +216,11 @@ O SHA-256 detecta download corrompido. Ele não prova a autoria, porque o `SHA25
 
 ### Assinatura Ed25519
 
-O `manifest.signed.json` contém o SHA-256 dos seis pacotes `.zip` e é assinado pela chave oficial:
+O `manifest.signed.json` contém o SHA-256 dos seis pacotes `.zip` e, quando o
+job `desktop-windows-x64` conclui, também o SHA-256 e o tamanho do instalador
+desktop Windows x64 no campo aditivo opcional `desktop_windows_x64` (clientes
+CLI antigos ignoram o campo e continuam aceitando o manifesto). O manifesto é
+assinado pela chave oficial:
 
 - `key_id`: `8db4df2b017c9837`
 - chave pública: `Bi962fvdA5ZqQbsJhfT0EEIunBl2xQweK1kk95o8WUk=`
@@ -189,15 +246,18 @@ open("sig.bin", "wb").write(base64.b64decode(s["signature_base64"]))
 key = base64.b64decode("Bi962fvdA5ZqQbsJhfT0EEIunBl2xQweK1kk95o8WUk=")
 open("pub.der", "wb").write(bytes.fromhex("302a300506032b6570032100") + key)
 print("key_id:", s["key_id"])
-for name, item in json.loads(s["manifest_json"])["artifacts"].items():
+manifest = json.loads(s["manifest_json"])
+for name, item in manifest["artifacts"].items():
     print(item["sha256"], f"atrium-{name}.zip")
+if "desktop_windows_x64" in manifest:
+    print(manifest["desktop_windows_x64"]["sha256"], "atrium-desktop-windows-x64-setup.exe")
 PY
 openssl pkeyutl -verify -pubin -inkey pub.der -keyform DER -rawin -in msg.bin -sigfile sig.bin
 ```
 
 O esperado é `Signature Verified Successfully`. Os hashes impressos são os dos pacotes `.zip` oficiais. O OpenSSL que acompanha o macOS pode não aceitar esses argumentos; nesse caso, instale o OpenSSL 3.
 
-A assinatura cobre os pacotes `.zip`, não o executável do instalador. Baixe-o sempre da página oficial.
+A assinatura cobre os pacotes `.zip` e, quando presente no manifesto, o instalador desktop Windows x64 (`desktop_windows_x64`); ela não cobre o executável do instalador CLI. Baixe-o sempre da página oficial.
 
 ## 3. Instalar
 

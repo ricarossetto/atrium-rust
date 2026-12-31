@@ -770,6 +770,40 @@ if [[ -f "$RELEASE_WF" ]]; then
     "config fixa mainBinaryName atrium-rust-desktop"
   assert_output_contains "desktop/src-tauri/tauri.conf.json" '"productName": "ATRIUM Rust"' \
     "config usa productName próprio ATRIUM Rust"
+  assert_output_contains "$RELEASE_WF" "desktop_windows_x64" \
+    "release-installers.yml inclui o instalador desktop no manifesto assinado"
+  assert_output_contains "$RELEASE_WF" "hashlib.sha256(desktop_setup.read_bytes())" \
+    "release-installers.yml calcula SHA-256 do instalador desktop para o manifesto"
+  assert_output_contains "desktop/src-tauri/Cargo.toml" 'atrium-installer = { path = "../../crates/atrium-installer" }' \
+    "desktop reutiliza a biblioteca atrium-installer (manifesto Ed25519)"
+  assert_output_contains "crates/atrium-installer/src/manifest.rs" "pub desktop_windows_x64: Option<DesktopArtifact>" \
+    "manifesto tem campo aditivo opcional desktop_windows_x64"
+  assert_output_contains "crates/atrium-installer/src/desktop_update.rs" "pub fn check_for_desktop_update" \
+    "atrium-installer expõe verificação de atualização do desktop"
+  assert_output_contains "crates/atrium-installer/src/desktop_update.rs" "pub fn stage_desktop_installer" \
+    "atrium-installer expõe download/verificação SHA-256 do instalador desktop"
+  assert_output_contains "desktop/src-tauri/src/lib.rs" "Verificar atualizações" \
+    "bandeja do desktop tem item Verificar atualizações"
+  assert_output_contains "desktop/src-tauri/src/lib.rs" "Instalar atualização v" \
+    "bandeja do desktop oferece instalar atualização pendente"
+  assert_output_contains "desktop/src-tauri/src/lib.rs" "start_startup_check" \
+    "desktop checa atualização no início"
+  assert_output_contains "desktop/src-tauri/src/desktop_updater.rs" "check_for_desktop_update" \
+    "updater do desktop usa a verificação Ed25519 compartilhada"
+  assert_output_contains "desktop/src-tauri/src/desktop_updater.rs" "stage_desktop_installer" \
+    "updater do desktop usa o staging com SHA-256 compartilhado"
+  assert_output_contains "desktop/src-tauri/src/desktop_updater.rs" "with_embedded_release_keys" \
+    "updater do desktop usa a chave Ed25519 embutida existente"
+  assert_output_contains "desktop/src-tauri/src/desktop_updater.rs" "ATRIUM_DESKTOP_UPDATE_FEED_URL" \
+    "updater do desktop aceita feed HTTPS próprio para validação"
+  assert_output_contains "desktop/src-tauri/src/desktop_updater.rs" '"/S", "/UPDATE", "/R", "/ARGS"' \
+    "updater executa o NSIS em modo silencioso com /UPDATE e /R"
+  assert_output_contains "desktop/src-tauri/src/desktop_settings.rs" "CheckUpdatesOnStartup" \
+    "checagem no início é configurável no registro próprio do desktop"
+  assert_output_contains "desktop/src-tauri/src/desktop_settings.rs" "ATRIUM_DESKTOP_UPDATE_CHECK" \
+    "checagem no início pode ser desligada por variável de ambiente"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" 'DeleteRegValue HKCU "${ATRIUM_SETTINGS_KEY}" "CheckUpdatesOnStartup"' \
+    "desinstalador remove configuração CheckUpdatesOnStartup"
   python3 - <<'PY' && pass "template NSIS sem BOM UTF-8" || fail_test "template NSIS contém BOM UTF-8"
 from pathlib import Path
 assert not Path("desktop/src-tauri/nsis/installer.nsi").read_bytes().startswith(b"\xef\xbb\xbf")
@@ -795,6 +829,56 @@ PY
   rm -f "$SUMS_ROOT/final-release/atrium-desktop-windows-x64-setup.exe"
   assert_exit 0 "release-installers.yml gera SHA256SUMS.txt sem instalador desktop" \
     env -C "$SUMS_ROOT" bash -euo pipefail sums.sh
+
+  # Executa o gerador real de manifest.json do workflow: campo desktop aditivo
+  # quando o instalador existe e ausente quando o job desktop falha.
+  MANIFEST_ROOT="$TMP_DIR/manifest"
+  mkdir -p "$MANIFEST_ROOT/final-release"
+  for plat in windows-x64 windows-arm64 macos-arm64 macos-x64 linux-x64 linux-arm64; do
+    python3 - "$MANIFEST_ROOT/final-release/artifact-$plat.json" "$plat" <<'PY'
+import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+plat = sys.argv[2]
+path.write_text(json.dumps({
+    "sha256": "a" * 64,
+    "size_bytes": 123,
+    "binary_rel_path": "bin/atrium.exe" if plat.startswith("windows") else "bin/atrium",
+    "ui_dir_rel_path": "ui-dist",
+}), encoding="utf-8")
+PY
+  done
+  sed -n '/^          python3 - "\$VERSION" "\$CHANNEL" "\$BASE_URL" <<.PY./,/^          PY$/p' "$RELEASE_WF" \
+    | sed 's/^          //' > "$MANIFEST_ROOT/manifest_gen.sh"
+  printf 'setup desktop sintetico\n' > "$MANIFEST_ROOT/final-release/atrium-desktop-windows-x64-setup.exe"
+  assert_exit 0 "release-installers.yml gera manifest.json com desktop" \
+    env -C "$MANIFEST_ROOT" VERSION=0.2.0 CHANNEL=stable BASE_URL=https://github.com/ricarossetto/atrium-rust/releases/download/v0.2.0 \
+    bash -euo pipefail manifest_gen.sh
+  python3 - "$MANIFEST_ROOT/final-release/manifest.json" "$MANIFEST_ROOT/final-release/atrium-desktop-windows-x64-setup.exe" <<'PY' \
+    && pass "manifest.json inclui desktop_windows_x64 com URL, SHA-256 e tamanho" \
+    || fail_test "manifest.json sem desktop_windows_x64 correto"
+import hashlib, json, pathlib, sys
+manifest = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+setup = pathlib.Path(sys.argv[2]).read_bytes()
+assert manifest["schema_version"] == 1
+assert len(manifest["artifacts"]) == 6
+assert manifest["desktop_windows_x64"] == {
+    "url": "https://github.com/ricarossetto/atrium-rust/releases/download/v0.2.0/atrium-desktop-windows-x64-setup.exe",
+    "sha256": hashlib.sha256(setup).hexdigest(),
+    "size_bytes": len(setup),
+}
+PY
+  rm -f "$MANIFEST_ROOT/final-release/atrium-desktop-windows-x64-setup.exe"
+  assert_exit 0 "release-installers.yml gera manifest.json sem desktop" \
+    env -C "$MANIFEST_ROOT" VERSION=0.2.0 CHANNEL=stable BASE_URL=https://github.com/ricarossetto/atrium-rust/releases/download/v0.2.0 \
+    bash -euo pipefail manifest_gen.sh
+  python3 - "$MANIFEST_ROOT/final-release/manifest.json" <<'PY' \
+    && pass "manifest.json sem job desktop não contém desktop_windows_x64" \
+    || fail_test "manifest.json sem job desktop contém desktop_windows_x64"
+import json, pathlib, sys
+manifest = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+assert "desktop_windows_x64" not in manifest
+assert len(manifest["artifacts"]) == 6
+PY
 else
   fail_test "workflow $RELEASE_WF não encontrado"
 fi

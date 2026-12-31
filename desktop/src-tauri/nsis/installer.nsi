@@ -747,6 +747,7 @@ Section Uninstall
     ${EndIf}
     DeleteRegValue HKCU "${ATRIUM_SETTINGS_KEY}" "Autostart"
     DeleteRegValue HKCU "${ATRIUM_SETTINGS_KEY}" "MinimizeToTray"
+    DeleteRegValue HKCU "${ATRIUM_SETTINGS_KEY}" "CheckUpdatesOnStartup"
     DeleteRegKey /ifempty HKCU "${ATRIUM_SETTINGS_KEY}"
     DeleteRegKey /ifempty HKCU "Software\br.adv.atrium.rust"
   ${EndIf}

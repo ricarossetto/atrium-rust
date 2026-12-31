@@ -179,6 +179,7 @@ fn manifest(version: &str, url: &str, packed: &PackedArtifact) -> ReleaseManifes
                 ui_dir_rel_path: "ui-dist".to_string(),
             },
         )]),
+        desktop_windows_x64: None,
     }
 }
 

@@ -12,7 +12,21 @@ use std::path::{Path, PathBuf};
 use std::process::Child;
 
 #[cfg(windows)]
-pub use windows_impl::{fill_os_random, JobObject};
+pub use windows_impl::{fill_os_random, show_message, JobObject, MessageKind};
+
+/// Fallback fora do Windows: o updater do instalador desktop é Windows x64.
+#[cfg(not(windows))]
+#[derive(Clone, Copy)]
+pub enum MessageKind {
+    Info,
+    Error,
+    Question,
+}
+
+#[cfg(not(windows))]
+pub fn show_message(_title: &str, _message: &str, _kind: MessageKind) -> bool {
+    false
+}
 
 #[cfg(windows)]
 mod windows_impl {
@@ -73,6 +87,64 @@ mod windows_impl {
             cb_buffer: u32,
             dw_flags: u32,
         ) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(
+            hwnd: *mut c_void,
+            text: *const u16,
+            caption: *const u16,
+            box_type: u32,
+        ) -> i32;
+    }
+
+    #[derive(Clone, Copy)]
+    pub enum MessageKind {
+        Info,
+        Error,
+        Question,
+    }
+
+    /// Exibe uma caixa de mensagem nativa (sem console/navegador) e devolve
+    /// `true` para OK/Sim; em pergunta, `false` para Não/fechar.
+    pub fn show_message(title: &str, message: &str, kind: MessageKind) -> bool {
+        fn wide(text: &str) -> Vec<u16> {
+            let mut units: Vec<u16> = text
+                .encode_utf16()
+                .map(|unit| if unit == 0 { b' ' as u16 } else { unit })
+                .collect();
+            units.push(0);
+            units
+        }
+        const MB_YESNO: u32 = 0x0000_0004;
+        const MB_ICONERROR: u32 = 0x0000_0010;
+        const MB_ICONINFORMATION: u32 = 0x0000_0040;
+        const MB_SETFOREGROUND: u32 = 0x0001_0000;
+        const MB_TOPMOST: u32 = 0x0004_0000;
+        const IDYES: i32 = 6;
+        let (flags, question) = match kind {
+            MessageKind::Info => (MB_ICONINFORMATION, false),
+            MessageKind::Error => (MB_ICONERROR, false),
+            MessageKind::Question => (MB_YESNO | MB_ICONINFORMATION, true),
+        };
+        let title_w = wide(title);
+        let message_w = wide(message);
+        // SAFETY: ambos os buffers são UTF-16 terminados em NUL e vivem até o
+        // retorno da chamada; `MessageBoxW` não retém os ponteiros.
+        let result = unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                message_w.as_ptr(),
+                title_w.as_ptr(),
+                flags | MB_SETFOREGROUND | MB_TOPMOST,
+            )
+        };
+        if question {
+            result == IDYES
+        } else {
+            result != 0
+        }
     }
 
     /// Preenche `buffer` com bytes aleatórios criptográficos via

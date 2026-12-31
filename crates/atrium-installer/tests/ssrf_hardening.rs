@@ -157,6 +157,7 @@ fn build_signed_test_feed(artifact_url: String) -> (Vec<u8>, atrium_installer::T
         release_notes: "Teste redirect".to_string(),
         min_updater_version: None,
         artifacts,
+        desktop_windows_x64: None,
     };
     let signed = sign_manifest(&manifest, &pkcs8, &kp.key_id).expect("assina manifesto");
     let body = serde_json::to_vec(&signed).expect("serializa envelope assinado");

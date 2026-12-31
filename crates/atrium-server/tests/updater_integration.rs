@@ -210,6 +210,7 @@ fn build_signed_v020(
         release_notes: "Correções de estabilidade e melhorias de desempenho.".to_string(),
         min_updater_version: None,
         artifacts,
+        desktop_windows_x64: None,
     };
     let pkcs8_der = STANDARD
         .decode(private_pkcs8_b64)
