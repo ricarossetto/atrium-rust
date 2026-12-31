@@ -746,20 +746,21 @@ fn cleanup_recorded_orphan(
     }
 }
 
-/// Inicia uma abertura em segundo plano. Devolve o estado inicial.
-pub(crate) fn start_boot(app: &tauri::AppHandle) -> StartupStatus {
+/// Inicia uma abertura em segundo plano sob o lock já adquirido. Recusa quando
+/// a saída está em curso/reservada (quitting/exit_prepared/exit_reserved) ou o
+/// gate não permite nova geração; impede boot concorrente no mesmo lock.
+fn start_boot_locked(app: &tauri::AppHandle, guard: &mut ShellState) -> Option<StartupStatus> {
+    if guard.quitting || guard.exit_prepared || guard.gate.exit_reserved {
+        return None;
+    }
     let paths = shell_paths(app).clone();
-    let mut guard = lock_state(app);
-    let Some(generation) = guard.gate.try_begin_boot() else {
-        return guard.status.clone();
-    };
+    let generation = guard.gate.try_begin_boot()?;
     let previous_port = guard.port.take();
     guard.boot_token = None;
     guard.status = StartupStatus::starting(log_path_text(&paths), generation as u32);
     let previous = guard.child.take();
     let previous_creation = guard.child_creation.take();
     let status = guard.status.clone();
-    drop(guard);
 
     let app = app.clone();
     thread::spawn(move || {
@@ -825,7 +826,13 @@ pub(crate) fn start_boot(app: &tauri::AppHandle) -> StartupStatus {
         }
         lock_state(&app).gate.finish_boot_worker();
     });
-    status
+    Some(status)
+}
+
+/// Inicia uma abertura em segundo plano. Devolve o estado inicial.
+pub(crate) fn start_boot(app: &tauri::AppHandle) -> StartupStatus {
+    let mut guard = lock_state(app);
+    start_boot_locked(app, &mut guard).unwrap_or_else(|| guard.status.clone())
 }
 
 fn run_boot(app: &tauri::AppHandle, generation: u64) {
@@ -1265,7 +1272,13 @@ fn retry_startup(app: tauri::AppHandle) -> StartupStatus {
     let paths = shell_paths(&app).clone();
     {
         let guard = lock_state(&app);
-        if guard.gate.busy || guard.gate.update_locked || guard.status.phase != "failed" {
+        if guard.quitting
+            || guard.exit_prepared
+            || guard.gate.exit_reserved
+            || guard.gate.busy
+            || guard.gate.update_locked
+            || guard.status.phase != "failed"
+        {
             return guard.status.clone();
         }
     }
@@ -1374,7 +1387,7 @@ fn stop_server_internal(
                 };
             }
         } else {
-            guard.gate.shutdown();
+            guard.gate.reserve_exit();
         }
         guard.boot_token = None;
         let port = guard.port.take();
@@ -1591,6 +1604,36 @@ fn persist_pending_recovery(app: &tauri::AppHandle, paths: &DesktopPaths) -> boo
     }
 }
 
+/// Reserva a saída sob o mesmo lock que impede novo boot, antes de qualquer
+/// parada; idempotente enquanto a reserva está ativa.
+fn reserve_exit(app: &tauri::AppHandle) {
+    let mut guard = lock_state(app);
+    guard.quitting = true;
+    guard.exit_prepared = false;
+    guard.gate.reserve_exit();
+}
+
+/// Libera a reserva de saída quando a parada/persistência é vetada.
+fn release_exit_reservation(app: &tauri::AppHandle) {
+    let mut guard = lock_state(app);
+    guard.quitting = false;
+    guard.exit_prepared = false;
+    guard.gate.release_exit_reservation();
+}
+
+/// Reserva a saída, executa a parada/persistência e, em veto, libera a reserva
+/// para o app voltar a abrir o servidor local.
+fn prepare_exit_with_reservation(app: &tauri::AppHandle) -> bool {
+    reserve_exit(app);
+    if prepare_voluntary_exit(app) {
+        lock_state(app).exit_prepared = true;
+        true
+    } else {
+        release_exit_reservation(app);
+        false
+    }
+}
+
 /// Prepara saída voluntária (bandeja/fechar): aguarda o worker, tenta encerrar
 /// o servidor/pendência e persiste PID/token em server.pid se não confirmar.
 /// Retorna false somente quando não é seguro sair (pendência sem recuperação).
@@ -1666,32 +1709,40 @@ pub(crate) fn prepare_for_update_install(app: &tauri::AppHandle) -> bool {
 
 /// Libera o bloqueio de atualização depois de falha anterior ao início do
 /// instalador e religa o servidor local (aguardando eventual worker antigo).
+/// A decisão de religar e o início do boot ocorrem sob o mesmo lock, então uma
+/// saída concorrente que reserve a parada não pode ser atravessada por um boot
+/// iniciado depois da consulta.
 pub(crate) fn abort_update_install(app: &tauri::AppHandle) {
     let paths = shell_paths(app).clone();
     {
         let mut guard = lock_state(app);
         guard.gate.end_update_install();
+        if guard.quitting || guard.exit_prepared || guard.gate.exit_reserved {
+            return;
+        }
+        if !guard.gate.boot_running {
+            let _ = start_boot_locked(app, &mut guard);
+            return;
+        }
     }
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let (running, locked, quitting) = {
-            let guard = lock_state(app);
-            (
-                guard.gate.boot_running,
-                guard.gate.update_locked,
-                guard.quitting,
-            )
-        };
-        if locked || quitting {
+        let mut guard = lock_state(app);
+        if guard.gate.update_locked
+            || guard.quitting
+            || guard.exit_prepared
+            || guard.gate.exit_reserved
+        {
             return;
         }
-        if !running {
-            let _ = start_boot(app);
+        if !guard.gate.boot_running {
+            let _ = start_boot_locked(app, &mut guard);
             return;
         }
         if Instant::now() >= deadline {
             break;
         }
+        drop(guard);
         thread::sleep(Duration::from_millis(25));
     }
     shell_log(
@@ -1703,28 +1754,27 @@ pub(crate) fn abort_update_install(app: &tauri::AppHandle) {
         let paths = DesktopPaths::resolve();
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            let (running, locked, quitting) = {
-                let guard = lock_state(&app);
-                (
-                    guard.gate.boot_running,
-                    guard.gate.update_locked,
-                    guard.quitting,
-                )
-            };
-            if locked || quitting {
+            let mut guard = lock_state(&app);
+            if guard.gate.update_locked
+                || guard.quitting
+                || guard.exit_prepared
+                || guard.gate.exit_reserved
+            {
                 return;
             }
-            if !running {
-                let _ = start_boot(&app);
+            if !guard.gate.boot_running {
+                let _ = start_boot_locked(&app, &mut guard);
                 return;
             }
             if Instant::now() >= deadline {
+                drop(guard);
                 shell_log(
                     &paths,
                     "Aviso: não foi possível religar o servidor local após cancelamento da atualização.",
                 );
                 return;
             }
+            drop(guard);
             thread::sleep(Duration::from_millis(50));
         }
     });
@@ -1794,32 +1844,14 @@ fn setup_tray(app: &tauri::AppHandle, paths: &DesktopPaths) -> bool {
             "check-updates" => desktop_updater::start_check(app, true),
             "install-update" => desktop_updater::start_install_pending(app),
             "quit" => {
-                {
-                    let shell = app.state::<Shell>();
-                    let mut guard = shell
-                        .state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    guard.quitting = true;
-                    guard.exit_prepared = false;
-                }
                 let paths = shell_paths(app).clone();
                 shell_log(
                     &paths,
                     "Saída solicitada pela bandeja; confirmando o encerramento do servidor local.",
                 );
-                if prepare_voluntary_exit(app) {
-                    lock_state(app).exit_prepared = true;
+                if prepare_exit_with_reservation(app) {
                     app.exit(0);
                 } else {
-                    {
-                        let shell = app.state::<Shell>();
-                        let mut guard = shell
-                            .state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        guard.quitting = false;
-                    }
                     shell_log(
                         &paths,
                         "Saída cancelada: pendência do servidor local não confirmada nem persistida.",
@@ -1887,31 +1919,20 @@ pub fn run() {
                     let paths = shell_paths(app).clone();
                     shell_log(&paths, "Janela fechada; ATRIUM continua ativo na bandeja.");
                 } else {
-                    let already_prepared = { lock_state(app).exit_prepared };
-                    if !already_prepared && !prepare_voluntary_exit(app) {
-                        {
-                            let shell = app.state::<Shell>();
-                            let mut guard = shell
-                                .state
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            guard.quitting = false;
-                        }
+                    let already_prepared = {
+                        let guard = lock_state(app);
+                        guard.exit_prepared
+                            && guard.quitting
+                            && guard.gate.exit_reserved
+                            && !guard.gate.boot_running
+                    };
+                    if !already_prepared && !prepare_exit_with_reservation(app) {
                         shell_log(
                             &shell_paths(app),
                             "Fechamento bloqueado: pendência do servidor local não confirmada nem persistida em server.pid.",
                         );
                         api.prevent_close();
                         return;
-                    }
-                    {
-                        let shell = app.state::<Shell>();
-                        let mut guard = shell
-                            .state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        guard.quitting = true;
-                        guard.exit_prepared = true;
                     }
                 }
             }
@@ -1939,18 +1960,17 @@ pub fn run() {
     match result {
         Ok(app) => app.run(|app, event| match event {
             tauri::RunEvent::ExitRequested { api, .. } => {
-                let already_prepared = { lock_state(app).exit_prepared };
-                if already_prepared || prepare_voluntary_exit(app) {
-                    lock_state(app).exit_prepared = true;
-                } else {
-                    {
-                        let shell = app.state::<Shell>();
-                        let mut guard = shell
-                            .state
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        guard.quitting = false;
-                    }
+                // Revalida também o caso já preparado: exige reserva ativa e
+                // worker de abertura ausente sob o mesmo lock; se um worker
+                // aparecer, passa pela parada/espera como qualquer saída.
+                let already_prepared = {
+                    let guard = lock_state(app);
+                    guard.exit_prepared
+                        && guard.quitting
+                        && guard.gate.exit_reserved
+                        && !guard.gate.boot_running
+                };
+                if !already_prepared && !prepare_exit_with_reservation(app) {
                     shell_log(
                         &shell_paths(app),
                         "Saída bloqueada: pendência do servidor local não confirmada nem persistida em server.pid.",

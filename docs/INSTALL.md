@@ -159,11 +159,13 @@ duplo clique, sem PowerShell, sem flags e sem terminal:
    (ex.: `P→A`), hash divergente/cópia truncada, marcador/cópia/diretório
    ausente ou inventário inconsistente são rejeitados antes de alterar o
    destino: o rollback preserva ativo e backup, sinaliza código `3` e não
-   relança. O relançamento usa `RunAsUser` e, apenas em processo não elevado,
-   tenta `Exec` direto como fallback se o plugin retornar falha; a falha é
-   registrada em `%TEMP%\atrium-rust-launch-failure.log` e, com setup elevado
-   sem shell disponível, não há fallback elevado (o instalador não troca de
-   identidade silenciosamente).
+   relança. O relançamento valida o token de elevação antes do plugin: usa
+   `RunAsUser` e, apenas após consulta completa com processo não elevado,
+   tenta `Exec` direto como fallback se o plugin retornar falha; consulta
+   inconclusiva (`unknown`), falha elevada ou setup elevado sem shell
+   disponível não usam fallback elevado (o instalador não troca de identidade
+   silenciosamente). A falha é registrada em
+   `%TEMP%\atrium-rust-launch-failure.log`.
    A limpeza de `MainBinaryName` legado só ocorre na mesma pasta reconhecida da
    instalação anterior e para o nome próprio conhecido (`ATRIUM Rust.exe`). O cenário
    real de falta de espaço em disco no Windows ainda precisa ser ensaiado no

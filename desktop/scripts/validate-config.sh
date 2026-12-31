@@ -276,11 +276,24 @@ launch_body = template_text.split("Function AtriumLaunch", 1)[1].split("Function
 assert 'nsis_tauri_utils::RunAsUser' in launch_body and 'Exec ' in launch_body
 assert 'Pop $AtriumLaunchResult' in launch_body
 assert 'Call AtriumIsElevated' in launch_body
-assert launch_body.index('${If} $AtriumIsElevated <> 1') < launch_body.index('Exec ')
+assert launch_body.index('Call AtriumIsElevated') < launch_body.index('nsis_tauri_utils::RunAsUser'), (
+    "AtriumLaunch deve validar a elevação antes de chamar o plugin RunAsUser"
+)
+assert launch_body.index('nsis_tauri_utils::RunAsUser') < launch_body.index('Exec ')
+assert '$AtriumIsElevated == "unknown"' in launch_body
+assert '$AtriumIsElevated == "0"' in launch_body
+assert '$AtriumIsElevated <> 1' not in launch_body, "fallback não pode aceitar elevação desconhecida"
+assert launch_body.index('${If} $AtriumIsElevated == "0"') < launch_body.index('Exec ')
 assert 'atrium-rust-launch-failure.log' in launch_body
 assert template_text.count('Call AtriumLaunch') >= 4
 elev_body = template_text.split("Function AtriumIsElevated", 1)[1].split("FunctionEnd", 1)[0]
 assert 'OpenProcessToken' in elev_body and 'GetTokenInformation' in elev_body and 'i 20' in elev_body
+assert 'StrCpy $AtriumIsElevated "unknown"' in elev_body
+assert elev_body.index('StrCpy $AtriumIsElevated "unknown"') < elev_body.index('OpenProcessToken')
+assert 'StrCpy $AtriumIsElevated 0' not in elev_body, "consulta inconclusiva não pode virar não elevado"
+assert '${If} $5 <> 0' in elev_body and '${AndIf} $4 >= 4' in elev_body
+assert '${If} $6 == 0' in elev_body and '${ElseIf} $6 == 1' in elev_body
+assert 'StrCpy $AtriumIsElevated "0"' in elev_body and 'StrCpy $AtriumIsElevated "1"' in elev_body
 desktop_refresh = template_text.split("Function AtriumCreateDesktopShortcut", 1)[1].split("FunctionEnd", 1)[0]
 assert '$UpdateMode = 1' in desktop_refresh and '$NoShortcutMode = 1' in desktop_refresh
 assert '$AtriumShortcutTargetOwn = 0' in desktop_refresh
@@ -293,8 +306,28 @@ assert '!insertmacro AtriumWritePresence "${PATH}" "A" "A"' in backup_path
 presence_macro = template_text.split("!macro AtriumWritePresence PATH VALUE STATE", 1)[1].split("!macroend", 1)[0]
 assert 'StrCpy $AtriumPresenceMap "$AtriumPresenceMap${STATE}"' in presence_macro
 hash_body = template_text.split("Function AtriumHashFile", 1)[1].split("FunctionEnd", 1)[0]
-assert 'certutil.exe' in hash_body and 'SHA256' in hash_body and 'findstr.exe' in hash_body
-assert 'StrLen $AtriumHashLen "$AtriumHashValue"' in hash_body and '$AtriumHashLen != 64' in hash_body
+assert 'certutil.exe' in hash_body and 'SHA256' in hash_body
+assert 'cmd.exe' not in hash_body and 'findstr.exe' not in hash_body, (
+    "hash deve chamar certutil direto no nsExec, sem interpolar caminho em cmd.exe"
+)
+assert "nsExec::ExecToStack '\"$SYSDIR\\certutil.exe\" -hashfile \"$AtriumHashPath\" SHA256'" in hash_body
+assert '${If} $AtriumHashCode != "0"' in hash_body
+assert hash_body.index('Pop $AtriumHashCode') < hash_body.index('${If} $AtriumHashCode != "0"'), (
+    "retorno do produtor certutil deve ser conferido separadamente"
+)
+assert 'StrCpy $AtriumHashValue "$AtriumHashOutput" 64' not in hash_body
+assert 'StrCpy $AtriumHashValue "$AtriumHashOutput" 64' not in template_text, (
+    "não pode truncar a saída antes de validar a linha completa"
+)
+assert 'Call AtriumHashLineCheck' in hash_body
+assert 'Call AtriumHex64Check' in template_text.split("Function AtriumHashLineCheck", 1)[1].split("FunctionEnd", 1)[0]
+assert 'StrCpy $AtriumHashLine "$AtriumHashLine$AtriumHashChar"' in hash_body
+assert '$AtriumHashCandidates != 1' in hash_body and '$AtriumHashCandidates > 1' in hash_body
+hex_body = template_text.split("Function AtriumHex64Check", 1)[1].split("FunctionEnd", 1)[0]
+assert 'StrLen $AtriumHashLen "$AtriumHexValue"' in hex_body and '$AtriumHashLen != 64' in hex_body
+for hex_char in "0123456789abcdefABCDEF":
+    assert f'$AtriumHashChar == "{hex_char}"' in hex_body, f"validacão hex sem {hex_char}"
+assert 'StrCpy $AtriumHexOk 0' in hex_body and 'StrCpy $AtriumHexOk 1' in hex_body
 restore_path = template_text.split("!macro AtriumRestorePath PATH", 1)[1].split("!macroend", 1)[0]
 assert '$AtriumPresence == "P"' in restore_path and '$AtriumPresence == "A"' in restore_path
 assert 'StrCpy $AtriumExpectedPresence $AtriumPresenceMap 1 $AtriumRestoreOffset' in restore_path
@@ -302,6 +335,14 @@ assert restore_path.index('$AtriumExpectedPresence == ""') < restore_path.index(
 assert restore_path.index('$AtriumPresence != $AtriumExpectedPresence') < restore_path.index('Delete "${PATH}"')
 assert restore_path.index('$AtriumPresence == "A"') < restore_path.index('Delete "${PATH}"')
 assert '$AtriumPresenceLen != 66' in restore_path and '$AtriumStoredHashLen != 64' in restore_path
+assert '$AtriumPresencePrefix != "P|"' in restore_path, "restauração deve conferir o token P| completo"
+assert 'FileRead $AtriumMarkerHandle $AtriumPresenceExtra' in restore_path
+assert restore_path.index('FileRead $AtriumMarkerHandle $AtriumPresenceExtra') > restore_path.index('FileRead $AtriumMarkerHandle $AtriumPresenceLine')
+assert restore_path.index('$AtriumPresenceExtra != ""') < restore_path.index('Delete "${PATH}"'), (
+    "conteúdo extra no marcador deve ser rejeitado antes de tocar no ativo"
+)
+assert 'Call AtriumHex64Check' in restore_path
+assert restore_path.index('Call AtriumHex64Check') < restore_path.index('CopyFiles /SILENT "$AtriumBackupDir\\b-$AtriumRestoreSeq')
 assert restore_path.index('$AtriumHashValue != $AtriumStoredHash') < restore_path.index('CopyFiles /SILENT "$AtriumBackupDir\\b-$AtriumRestoreSeq')
 assert '!insertmacro AtriumMarkRollbackFailed "${PATH}"' in restore_path
 assert '$AtriumBackupSeq <> $AtriumRestoreSeq' in template_text.split("Function AtriumRollbackInstall", 1)[1].split("FunctionEnd", 1)[0]
@@ -344,6 +385,108 @@ if found_ui is not None:
     print(f"UI WASM pronta para ATRIUM_STATIC_DIR: {found_ui}")
 else:
     print("Info: nenhum bundle UI WASM encontrado ainda (desktop/ui-dist ou crates/atrium-ui/dist); rode desktop/scripts/build-ui.sh quando precisar servir a UI.")
+
+# Provas negativas novas: modelo fiel do contrato implementado no NSIS.
+import re as _re_neg
+
+_HEX = set("0123456789abcdefABCDEF")
+
+def _robust_hash(exit_code, output):
+    if exit_code != 0:
+        return ""
+    candidates = []
+    for line in output.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        if len(line) == 64 and all(ch in _HEX for ch in line):
+            candidates.append(line)
+    return candidates[0] if len(candidates) == 1 else ""
+
+def _old_nsis_hash(exit_code, output):
+    if exit_code != 0:
+        return ""
+    selected = "\n".join(
+        line for line in output.splitlines() if line and line[0] in _HEX
+    )
+    value = selected[:64]
+    return value if len(value) == 64 else ""
+
+_valid_hash = "a" * 64
+_hash_cases = (
+    ("valido", 0, "SHA256 hash of file C:\\x:\n" + _valid_hash + "\nCertUtil: -hashfile command completed successfully.\n", _valid_hash),
+    ("produtor em erro com linha valida", 1, _valid_hash + "\n", ""),
+    ("mensagem localizada", 0, "Hash SHA256 do arquivo C:\\x:\n" + _valid_hash.upper() + "\nCertUtil: -hashfile concluido\n", _valid_hash.upper()),
+    ("linha longa 65 hex", 0, "b" * 65 + "\n", ""),
+    ("linha 64 hex com sufixo", 0, _valid_hash + "f\n", ""),
+    ("diagnostico CertUtil FAILED", 0, "CertUtil: -hashfile command FAILED: 0x80070002 (WIN32: 2 ERROR_FILE_NOT_FOUND)\n", ""),
+    ("duas linhas candidatas", 0, _valid_hash + "\n" + "b" * 64 + "\n", ""),
+    ("diagnostico antes de hash valido", 0, "CertUtil: -hashfile command FAILED: 0x80070002 (WIN32: 2 ERROR_FILE_NOT_FOUND)\n" + _valid_hash + "\n", _valid_hash),
+)
+for _name, _code, _out, _expected in _hash_cases:
+    assert _robust_hash(_code, _out) == _expected, (
+        f"prova negativa de hash falhou em '{_name}': {_robust_hash(_code, _out)!r} != {_expected!r}"
+    )
+# O parser antigo (findstr + corte em 64) aceitava o diagnóstico e truncava linha longa:
+assert _old_nsis_hash(0, _hash_cases[5][2]).startswith("CertUtil: -hashfile command FAILED")
+assert _old_nsis_hash(0, "b" * 65) == "b" * 64
+# Caminho com %VAR% literal não passa por cmd.exe (/d /s /c) — certutil direto acima.
+assert "/d /s /c" not in hash_body and "cmd.exe" not in hash_body
+
+def _marker_parse(line, extra=""):
+    if extra != "":
+        return None
+    if line == "A":
+        return ("A", None)
+    if len(line) == 66 and line.startswith("P|") and all(ch in _HEX for ch in line[2:]):
+        return ("P", line[2:])
+    return None
+
+assert _marker_parse("P|" + _valid_hash) == ("P", _valid_hash)
+assert _marker_parse("A") == ("A", None)
+assert _marker_parse("PX" + _valid_hash) is None, "separador P| incompleto deve ser rejeitado"
+assert _marker_parse("P|" + _valid_hash + "f") is None, "conteúdo extra deve ser rejeitado"
+assert _marker_parse("P|" + _valid_hash, "EXTRA") is None, "linha extra no marcador deve ser rejeitada"
+assert _marker_parse("P|" + "g" * 64) is None
+print("NSIS hash negative check OK: produtor em erro, mensagens localizadas, linha longa, separador invalido e %VAR% literal")
+
+def _elevated_model(open_ok, info_ok, length_ok, token_value):
+    if not open_ok:
+        return "unknown"
+    if not info_ok or not length_ok:
+        return "unknown"
+    if token_value == 0:
+        return "0"
+    if token_value == 1:
+        return "1"
+    return "unknown"
+
+def _launch_model(elevation, plugin_result):
+    events = []
+    fallback = 0
+    if elevation == "unknown":
+        return events, fallback, "unknown"
+    events.append("RunAsUser")
+    if plugin_result == 0:
+        return events, fallback, None
+    if elevation == "0":
+        events.append("Exec")
+        fallback = 1
+    return events, fallback, elevation
+
+assert _elevated_model(False, True, True, 1) == "unknown", "falha em OpenProcessToken deve ser desconhecida"
+assert _elevated_model(True, False, True, 1) == "unknown", "falha em GetTokenInformation deve ser desconhecida"
+assert _elevated_model(True, True, False, 1) == "unknown", "ReturnLength inválido deve ser desconhecido"
+assert _elevated_model(True, True, True, 0) == "0"
+assert _elevated_model(True, True, True, 1) == "1"
+_events, _fallback, _elev = _launch_model("1", 1)
+assert _events == ["RunAsUser"] and _fallback == 0 and _elev == "1", (
+    "ensaio elevado sem shell não pode cair para Exec nem registrar elevated=0"
+)
+_events, _fallback, _elev = _launch_model("0", 1)
+assert _events == ["RunAsUser", "Exec"] and _fallback == 1 and _elev == "0"
+_events, _fallback, _elev = _launch_model("unknown", 0)
+assert _events == [] and _fallback == 0 and _elev == "unknown", (
+    "elevação desconhecida não pode chamar o plugin nem Exec"
+)
+print("NSIS elevation negative check OK: falha de token desconhecida, ensaio elevado sem shell e fallback apenas em 0")
 
 print(f"Configuração desktop válida: {conf['productName']} {conf['version']} ({conf['identifier']})")
 PY

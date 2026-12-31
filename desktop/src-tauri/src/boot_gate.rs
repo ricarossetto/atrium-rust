@@ -38,6 +38,9 @@ pub(crate) struct BootGate {
     pub busy: bool,
     pub boot_running: bool,
     pub update_locked: bool,
+    /// Reserva ativa de saída: cancela a geração e bloqueia novo boot/update
+    /// enquanto a parada é preparada; liberada apenas se a saída for vetada.
+    pub exit_reserved: bool,
     pub generation: u64,
     /// PID de filho cujo término não foi confirmado; impede relatar parada limpa
     /// e apagar o registro de PID enquanto o processo pode continuar vivo.
@@ -87,9 +90,9 @@ impl BootGate {
         true
     }
 
-    /// Inicia uma geração de abertura se não houver boot/instalação em curso.
+    /// Inicia uma geração de abertura se não houver boot/instalação/saída em curso.
     pub fn try_begin_boot(&mut self) -> Option<u64> {
-        if self.busy || self.boot_running || self.update_locked {
+        if self.busy || self.boot_running || self.update_locked || self.exit_reserved {
             return None;
         }
         self.busy = true;
@@ -121,7 +124,7 @@ impl BootGate {
     /// Cancela a geração em andamento e bloqueia novas aberturas enquanto a
     /// instalação silenciosa é preparada/executada.
     pub fn begin_update_install(&mut self) -> bool {
-        if self.update_locked {
+        if self.update_locked || self.exit_reserved {
             return false;
         }
         self.generation = self.generation.wrapping_add(1);
@@ -136,11 +139,20 @@ impl BootGate {
         self.update_locked = false;
     }
 
-    /// Encerramento normal/forçado do app: cancela a geração e libera busy.
-    pub fn shutdown(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
+    /// Reserva a saída antes da parada: cancela a geração, libera busy e
+    /// impede novo boot/update até a saída ou liberação explícita em veto.
+    pub fn reserve_exit(&mut self) {
+        if !self.exit_reserved {
+            self.generation = self.generation.wrapping_add(1);
+        }
         self.busy = false;
         self.update_locked = false;
+        self.exit_reserved = true;
+    }
+
+    /// Libera a reserva de saída quando a parada/persistência é vetada.
+    pub fn release_exit_reservation(&mut self) {
+        self.exit_reserved = false;
     }
 
     /// Registra que um filho cancelado não confirmou término; a rotina de
@@ -271,15 +283,71 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_cancela_geracao_e_nao_deixa_busy() {
+    fn reserva_de_saida_cancela_geracao_bloqueia_boot_e_libera_no_veto() {
         let mut gate = BootGate::default();
         let generation = gate.try_begin_boot().unwrap();
-        gate.shutdown();
+        gate.reserve_exit();
         assert!(!gate.busy);
         assert!(!gate.update_locked);
+        assert!(gate.exit_reserved);
         assert!(!gate.is_current(generation));
         assert!(!gate.finish_attempt(generation));
+        assert_eq!(
+            gate.try_begin_boot(),
+            None,
+            "saída reservada não pode abrir nova geração"
+        );
+        assert!(
+            !gate.begin_update_install(),
+            "saída reservada não pode iniciar atualização"
+        );
         gate.finish_boot_worker();
+        assert_eq!(
+            gate.try_begin_boot(),
+            None,
+            "worker antigo terminar não abre gate durante reserva de saída"
+        );
+        // Veto da saída libera a reserva e permite reabrir normalmente.
+        gate.release_exit_reservation();
+        assert!(gate.try_begin_boot().is_some());
+    }
+
+    #[test]
+    fn religamento_concorrente_do_updater_e_bloqueado_pela_reserva_de_saida() {
+        let mut gate = BootGate::default();
+        // Updater bloqueou o boot e terminou a tentativa sem iniciar o setup.
+        assert!(gate.begin_update_install());
+        gate.end_update_install();
+        // Uma saída concorrente reserva a parada antes do religamento.
+        gate.reserve_exit();
+        assert_eq!(
+            gate.try_begin_boot(),
+            None,
+            "religamento do updater não pode abrir boot após reserva de saída"
+        );
+        // Se a reserva for vetada, o religamento deixa de ser bloqueado.
+        gate.release_exit_reservation();
+        let relaunch = gate
+            .try_begin_boot()
+            .expect("religamento após veto da saída");
+        assert!(gate.finish_attempt(relaunch));
+        gate.finish_boot_worker();
+
+        // Ordem inversa: updater religa primeiro; a saída reserva depois e
+        // cancela a geração sem permitir outro boot até o veto/liberação.
+        assert!(gate.begin_update_install());
+        gate.end_update_install();
+        let updater_generation = gate.try_begin_boot().expect("religamento do updater");
+        gate.reserve_exit();
+        assert!(!gate.is_current(updater_generation));
+        assert_eq!(gate.try_begin_boot(), None);
+        gate.finish_boot_worker();
+        assert_eq!(
+            gate.try_begin_boot(),
+            None,
+            "mesmo após o worker do updater terminar, a reserva mantém o boot fechado"
+        );
+        gate.release_exit_reservation();
         assert!(gate.try_begin_boot().is_some());
     }
 
@@ -387,11 +455,13 @@ mod tests {
     fn pendencia_de_orfao_externo_sobrevive_shutdown_reabertura_e_update() {
         let mut gate = BootGate::default();
         gate.record_unterminated_child(4242);
-        // Saída normal não pode descartar a pendência.
-        gate.shutdown();
+        // Saída normal não pode descartar a pendência nem abrir boot concorrente.
+        gate.reserve_exit();
         assert!(!gate.termination_confirmed());
         assert_eq!(gate.unterminated_child(), Some(4242));
-        // Reabertura falha e worker termina sem limpar a pendência.
+        assert_eq!(gate.try_begin_boot(), None);
+        // Veto/liberação permite reabertura que falha e termina sem limpar a pendência.
+        gate.release_exit_reservation();
         let generation = gate.try_begin_boot().expect("reabertura");
         assert!(gate.finish_attempt(generation));
         gate.finish_boot_worker();
@@ -593,7 +663,7 @@ mod tests {
     fn timeout_do_worker_bloqueia_saida_mesmo_com_recuperacao() {
         let mut gate = BootGate::default();
         let generation = gate.try_begin_boot().unwrap();
-        gate.shutdown();
+        gate.reserve_exit();
         assert!(!gate.is_current(generation));
         assert!(gate.boot_running, "worker simulado ainda ativo");
         // Mesmo que houvesse arquivo persistido, worker ativo veta a saída.

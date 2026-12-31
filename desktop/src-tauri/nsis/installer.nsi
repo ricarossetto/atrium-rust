@@ -183,6 +183,8 @@ Var AtriumCompareCode
 Var AtriumCompareOutput
 Var AtriumPresence
 Var AtriumPresenceLine
+Var AtriumPresenceExtra
+Var AtriumPresencePrefix
 Var AtriumPresenceLen
 Var AtriumPresenceMap
 Var AtriumExpectedPresence
@@ -196,6 +198,14 @@ Var AtriumHashValue
 Var AtriumHashCode
 Var AtriumHashOutput
 Var AtriumHashLen
+Var AtriumHashOutLen
+Var AtriumHashIdx
+Var AtriumHashChar
+Var AtriumHashLine
+Var AtriumHashCandidates
+Var AtriumHashCheckIdx
+Var AtriumHexValue
+Var AtriumHexOk
 Var AtriumShortcutTargetOwn
 Var AtriumShortcutTargetCurrent
 Var AtriumShortcutRefreshFailed
@@ -380,9 +390,12 @@ Page custom AtriumOptionsPage AtriumOptionsPageLeave
 !endif
 !insertmacro MUI_PAGE_FINISH
 
-; TokenElevation (TokenElevation=20) do processo atual: 1 se elevado.
+; TokenElevation (TokenElevation=20) do processo atual: "0" não elevado, "1"
+; elevado e "unknown" quando OpenProcessToken/GetTokenInformation/leitura do
+; DWORD falham. Consulta inconclusiva nunca autoriza executar com a identidade
+; do instalador.
 Function AtriumIsElevated
-  StrCpy $AtriumIsElevated 0
+  StrCpy $AtriumIsElevated "unknown"
   Push $0
   Push $1
   Push $2
@@ -395,15 +408,23 @@ Function AtriumIsElevated
   ${If} $2 <> 0
     System::Alloc 4
     Pop $3
-    StrCpy $4 0
-    System::Call 'advapi32::GetTokenInformation(p r1, i 20, p r3, i 4, *i.r4) i .r5'
-    ${If} $5 <> 0
-      System::Call '*$3(i .r6)'
-      ${If} $6 <> 0
-        StrCpy $AtriumIsElevated 1
+    ${If} $3 <> 0
+      StrCpy $4 0
+      StrCpy $5 0
+      StrCpy $6 0
+      ClearErrors
+      System::Call 'advapi32::GetTokenInformation(p r1, i 20, p r3, i 4, *i.r4) i .r5'
+      ${If} $5 <> 0
+      ${AndIf} $4 >= 4
+        System::Call '*$3(i .r6)'
+        ${If} $6 == 0
+          StrCpy $AtriumIsElevated "0"
+        ${ElseIf} $6 == 1
+          StrCpy $AtriumIsElevated "1"
+        ${EndIf}
       ${EndIf}
+      System::Free $3
     ${EndIf}
-    System::Free $3
     System::Call 'kernel32::CloseHandle(p r1)'
   ${EndIf}
   Pop $6
@@ -416,15 +437,25 @@ Function AtriumIsElevated
 FunctionEnd
 
 ; Relança pelo plugin RunAsUser (caminho principal, que tenta o token do shell
-; também quando elevado). O fallback Exec direto só é permitido com processo
-; não elevado; falhas são registradas em %TEMP%\atrium-rust-launch-failure.log.
+; também quando elevado). O fallback Exec direto só é permitido após consulta
+; completa do token com resultado "0" (não elevado); qualquer outro resultado
+; (incluindo "unknown") registra o motivo em
+; %TEMP%\atrium-rust-launch-failure.log sem Exec.
 Function AtriumLaunch
-  nsis_tauri_utils::RunAsUser "$AtriumLaunchExe" "$AtriumLaunchArgs"
-  Pop $AtriumLaunchResult
+  StrCpy $AtriumLaunchResult ""
   StrCpy $AtriumLaunchFallbackUsed 0
-  ${If} $AtriumLaunchResult <> 0
-    Call AtriumIsElevated
-    ${If} $AtriumIsElevated <> 1
+  ; Valida a elevação antes do plugin: o plugin também devolve is_elevated=false
+  ; quando a consulta falha e poderia iniciar o app com a identidade do setup.
+  Call AtriumIsElevated
+  ${If} $AtriumIsElevated == "unknown"
+    StrCpy $AtriumLaunchResult "unknown"
+  ${Else}
+    nsis_tauri_utils::RunAsUser "$AtriumLaunchExe" "$AtriumLaunchArgs"
+    Pop $AtriumLaunchResult
+    ${If} $AtriumLaunchResult == 0
+      Return
+    ${EndIf}
+    ${If} $AtriumIsElevated == "0"
       ClearErrors
       Exec '"$AtriumLaunchExe" $AtriumLaunchArgs'
       StrCpy $AtriumLaunchFallbackUsed 1
@@ -432,13 +463,13 @@ Function AtriumLaunch
         StrCpy $AtriumLaunchFallbackUsed 2
       ${EndIf}
     ${EndIf}
+  ${EndIf}
+  ClearErrors
+  FileOpen $AtriumMarkerHandle "$TEMP\atrium-rust-launch-failure.log" w
+  ${IfNot} ${Errors}
     ClearErrors
-    FileOpen $AtriumMarkerHandle "$TEMP\atrium-rust-launch-failure.log" w
-    ${IfNot} ${Errors}
-      ClearErrors
-      FileWriteUTF16LE $AtriumMarkerHandle "runasuser_falhou result=$AtriumLaunchResult elevated=$AtriumIsElevated fallback_exec=$AtriumLaunchFallbackUsed exe=$AtriumLaunchExe args=$AtriumLaunchArgs$\r$\n"
-      FileClose $AtriumMarkerHandle
-    ${EndIf}
+    FileWriteUTF16LE $AtriumMarkerHandle "runasuser_falhou result=$AtriumLaunchResult elevated=$AtriumIsElevated fallback_exec=$AtriumLaunchFallbackUsed exe=$AtriumLaunchExe args=$AtriumLaunchArgs$\r$\n"
+    FileClose $AtriumMarkerHandle
   ${EndIf}
 FunctionEnd
 
@@ -589,13 +620,20 @@ FunctionEnd
         ${If} ${Errors}
           !insertmacro AtriumMarkRollbackFailed "${PATH}"
         ${Else}
+          StrCpy $AtriumPresenceExtra ""
           FileRead $AtriumMarkerHandle $AtriumPresenceLine
+          ; Qualquer conteúdo além da primeira linha invalida o marcador.
+          FileRead $AtriumMarkerHandle $AtriumPresenceExtra
           FileClose $AtriumMarkerHandle
           StrLen $AtriumPresenceLen "$AtriumPresenceLine"
           StrCpy $AtriumPresence $AtriumPresenceLine 1
+          StrCpy $AtriumPresencePrefix $AtriumPresenceLine 2
           IntOp $AtriumRestoreOffset $AtriumRestoreSeq - 1
           StrCpy $AtriumExpectedPresence $AtriumPresenceMap 1 $AtriumRestoreOffset
-          ${If} $AtriumExpectedPresence == ""
+          ${If} $AtriumPresenceExtra != ""
+            ; Conteúdo extra após a linha do marcador não é aceito.
+            !insertmacro AtriumMarkRollbackFailed "${PATH}"
+          ${ElseIf} $AtriumExpectedPresence == ""
             ; Inventário em memória ausente/incompleto.
             !insertmacro AtriumMarkRollbackFailed "${PATH}"
           ${ElseIf} $AtriumPresence != $AtriumExpectedPresence
@@ -603,13 +641,17 @@ FunctionEnd
             !insertmacro AtriumMarkRollbackFailed "${PATH}"
           ${ElseIf} $AtriumPresence == "P"
             ${If} $AtriumPresenceLen != 66
+            ${OrIf} $AtriumPresencePrefix != "P|"
               !insertmacro AtriumMarkRollbackFailed "${PATH}"
             ${Else}
               StrCpy $AtriumStoredHash $AtriumPresenceLine "" 2
+              StrCpy $AtriumHexValue "$AtriumStoredHash"
+              Call AtriumHex64Check
               StrLen $AtriumStoredHashLen "$AtriumStoredHash"
               ${GetFileName} "${PATH}" $AtriumRestoreLeaf
               ${GetParent} "${PATH}" $AtriumRestoreParent
-              ${If} $AtriumStoredHashLen != 64
+              ${If} $AtriumHexOk != 1
+              ${OrIf} $AtriumStoredHashLen != 64
               ${OrIfNot} ${FileExists} "$AtriumBackupDir\b-$AtriumRestoreSeq\$AtriumRestoreLeaf"
                 !insertmacro AtriumMarkRollbackFailed "${PATH}"
               ${Else}
@@ -733,21 +775,103 @@ FunctionEnd
   Delete "$AtriumRuntimeTmpDir\old-${DLL}"
 !macroend
 
+Function AtriumHex64Check
+  ; Entrada $AtriumHexValue; $AtriumHexOk=1 apenas se a string inteira tiver
+  ; exatamente 64 dígitos hexadecimais. Não corta nem aceita sufixo.
+  StrCpy $AtriumHexOk 0
+  StrLen $AtriumHashLen "$AtriumHexValue"
+  ${If} $AtriumHashLen != 64
+    Return
+  ${EndIf}
+  StrCpy $AtriumHashCheckIdx 0
+  atrium_hex_check_loop:
+    StrCpy $AtriumHashChar "$AtriumHexValue" 1 $AtriumHashCheckIdx
+    IntOp $AtriumHashCheckIdx $AtriumHashCheckIdx + 1
+    ${If} $AtriumHashChar == "0"
+    ${OrIf} $AtriumHashChar == "1"
+    ${OrIf} $AtriumHashChar == "2"
+    ${OrIf} $AtriumHashChar == "3"
+    ${OrIf} $AtriumHashChar == "4"
+    ${OrIf} $AtriumHashChar == "5"
+    ${OrIf} $AtriumHashChar == "6"
+    ${OrIf} $AtriumHashChar == "7"
+    ${OrIf} $AtriumHashChar == "8"
+    ${OrIf} $AtriumHashChar == "9"
+    ${OrIf} $AtriumHashChar == "a"
+    ${OrIf} $AtriumHashChar == "b"
+    ${OrIf} $AtriumHashChar == "c"
+    ${OrIf} $AtriumHashChar == "d"
+    ${OrIf} $AtriumHashChar == "e"
+    ${OrIf} $AtriumHashChar == "f"
+    ${OrIf} $AtriumHashChar == "A"
+    ${OrIf} $AtriumHashChar == "B"
+    ${OrIf} $AtriumHashChar == "C"
+    ${OrIf} $AtriumHashChar == "D"
+    ${OrIf} $AtriumHashChar == "E"
+    ${OrIf} $AtriumHashChar == "F"
+    ${Else}
+      Return
+    ${EndIf}
+    ${If} $AtriumHashCheckIdx < 64
+      Goto atrium_hex_check_loop
+    ${EndIf}
+  StrCpy $AtriumHexOk 1
+FunctionEnd
+
+Function AtriumHashLineCheck
+  ; Conta linhas candidatas em $AtriumHashLine e guarda só a primeira; o
+  ; chamador exige exatamente um candidato ao final.
+  StrCpy $AtriumHexValue "$AtriumHashLine"
+  Call AtriumHex64Check
+  ${If} $AtriumHexOk == 1
+    IntOp $AtriumHashCandidates $AtriumHashCandidates + 1
+    ${If} $AtriumHashCandidates == 1
+      StrCpy $AtriumHashValue "$AtriumHexValue"
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
 Function AtriumHashFile
-  ; SHA-256 (64 hex) do arquivo em $AtriumHashPath via certutil+findstr; vazio
-  ; em qualquer falha. O cmd é chamado com aspas externas duplas padrão /s /c.
+  ; SHA-256 (64 hex) do arquivo em $AtriumHashPath via certutil direto no
+  ; nsExec (sem shell intermediário: caminho com %VAR% literal não é
+  ; expandido). Vazio em qualquer falha: exige código 0 do produtor e
+  ; exatamente uma linha integral de 64 hex, sem cortar a saída antes de validar.
   StrCpy $AtriumHashValue ""
   StrCpy $AtriumHashCode ""
+  StrCpy $AtriumHashOutput ""
   ClearErrors
-  nsExec::ExecToStack '"$SYSDIR\cmd.exe" /d /s /c ""$SYSDIR\certutil.exe" -hashfile "$AtriumHashPath" SHA256 | "$SYSDIR\findstr.exe" /r "^[0-9A-Fa-f][0-9A-Fa-f]*""'
+  nsExec::ExecToStack '"$SYSDIR\certutil.exe" -hashfile "$AtriumHashPath" SHA256'
   Pop $AtriumHashCode
   Pop $AtriumHashOutput
-  ${If} $AtriumHashCode == "0"
-    StrCpy $AtriumHashValue "$AtriumHashOutput" 64
-    StrLen $AtriumHashLen "$AtriumHashValue"
-    ${If} $AtriumHashLen != 64
-      StrCpy $AtriumHashValue ""
+  ${If} $AtriumHashCode != "0"
+    Return
+  ${EndIf}
+  StrCpy $AtriumHashCandidates 0
+  StrCpy $AtriumHashLine ""
+  StrLen $AtriumHashOutLen "$AtriumHashOutput"
+  StrCpy $AtriumHashIdx 0
+  atrium_hash_scan_loop:
+    ${If} $AtriumHashIdx >= $AtriumHashOutLen
+      Goto atrium_hash_scan_end
     ${EndIf}
+    StrCpy $AtriumHashChar "$AtriumHashOutput" 1 $AtriumHashIdx
+    IntOp $AtriumHashIdx $AtriumHashIdx + 1
+    ${If} $AtriumHashChar == "$\r"
+    ${OrIf} $AtriumHashChar == "$\n"
+      Call AtriumHashLineCheck
+      StrCpy $AtriumHashLine ""
+      ${If} $AtriumHashCandidates > 1
+        StrCpy $AtriumHashValue ""
+        Return
+      ${EndIf}
+      Goto atrium_hash_scan_loop
+    ${EndIf}
+    StrCpy $AtriumHashLine "$AtriumHashLine$AtriumHashChar"
+    Goto atrium_hash_scan_loop
+  atrium_hash_scan_end:
+  Call AtriumHashLineCheck
+  ${If} $AtriumHashCandidates != 1
+    StrCpy $AtriumHashValue ""
   ${EndIf}
 FunctionEnd
 
