@@ -985,7 +985,10 @@ def _dialog_scenario(name, inst, temp, error_literal, overrides):
         'AtriumDialogText': '',
         'AtriumRollbackFailed': '0',
         'AtriumExitCode': '2',
-        'AtriumModificationStarted': '1',
+        # O rollback já zerou Started. Observed preserva o estado anterior.
+        'AtriumModificationStarted': '0',
+        'AtriumModificationObserved': '1',
+        'AtriumCollisionFile': '',
         'AtriumRollbackReason': 'copy_failed',
         'AtriumDiagnosticFailed': '0',
         'AtriumStageCleanupFailed': '0',
@@ -1048,8 +1051,11 @@ _scenarios = [
     }, ['rollback confirmou a restauração dos arquivos ativos']),
     ('falha antes de alterar ativos', _long_inst, _long_temp, _runtime_err, {
         'AtriumRollbackFailed': '0', 'AtriumExitCode': '2',
-        'AtriumModificationStarted': '0',
-    }, ['antes de alterar os arquivos ativos', 'a pasta não foi modificada']),
+        'AtriumModificationObserved': '0',
+    }, ['antes de alterar os arquivos ativos']),
+    ('colisão', _long_inst, _long_temp, _runtime_err, {
+        'AtriumModificationObserved': '0', 'AtriumCollisionFile': _long_file,
+    }, ['arquivos de outro programa', 'Escolha uma pasta vazia']),
     ('sobras após instalação preservada', _long_inst, _long_temp, _runtime_err, {
         'AtriumRollbackFailed': '0', 'AtriumExitCode': '4',
         'AtriumBackupCleanupFailed': '1',

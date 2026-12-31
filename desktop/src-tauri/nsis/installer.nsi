@@ -1448,10 +1448,12 @@ Function AtriumFailInstall
     ${EndIf}
   ${ElseIf} $AtriumExitCode = 4
     StrCpy $AtriumDialogText "Falha na instalação com sobras temporárias: a instalação anterior foi preservada. Detalhes e caminhos no log: $TEMP\atrium-rust-install-failure.log (quando possível)."
-  ${ElseIf} $AtriumModificationStarted = 1
+  ${ElseIf} $AtriumModificationObserved = 1
     StrCpy $AtriumDialogText "Falha na instalação: o rollback confirmou a restauração dos arquivos ativos. Detalhes e caminhos no log: $TEMP\atrium-rust-install-failure.log (quando possível)."
+  ${ElseIf} $AtriumCollisionFile != ""
+    StrCpy $AtriumDialogText "Falha na instalação: a pasta contém arquivos de outro programa. Escolha uma pasta vazia ou a pasta própria do ATRIUM Rust. Detalhes e caminhos no log: $TEMP\atrium-rust-install-failure.log (quando possível)."
   ${Else}
-    StrCpy $AtriumDialogText "Falha na instalação antes de alterar os arquivos ativos; a pasta não foi modificada. Detalhes e caminhos no log: $TEMP\atrium-rust-install-failure.log (quando possível)."
+    StrCpy $AtriumDialogText "Falha na instalação antes de alterar os arquivos ativos. Detalhes e caminhos no log: $TEMP\atrium-rust-install-failure.log (quando possível)."
   ${EndIf}
   ${If} $AtriumStageCleanupFailed = 1
   ${OrIf} $AtriumBackupCleanupFailed = 1
