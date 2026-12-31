@@ -456,84 +456,8 @@ _long_env = {
     'BUNDLEID': 'br.adv.atrium.rust',
     'VERSION': '0.1.0-beta.4',
 }
-# Mensagens de erro: mensagem inicial, motivo do rollback e notas ficam em
-# variáveis distintas; calcula o pior caso expandido dos próprios literais.
-_error_assign = _re.findall(
-    r'StrCpy \$(AtriumErrorText|AtriumRollbackErrorText|AtriumErrorNotesText|AtriumRollbackDiagText) "([^"]*)"',
-    template_text,
-)
-_error_max = {}
-for _var in ('AtriumErrorText', 'AtriumRollbackErrorText', 'AtriumErrorNotesText', 'AtriumRollbackDiagText'):
-    _directs = []
-    _appends = []
-    for _target, _rhs in _error_assign:
-        if _target != _var:
-            continue
-        if _rhs.startswith('$' + _var):
-            _appends.append(_expand_nsis_text(_rhs[len(_var) + 1:], _long_env))
-        else:
-            _directs.append(_expand_nsis_text(_rhs, _long_env))
-    _best = max(_directs, key=len, default='')
-    if _appends:
-        _joined = ''.join(_appends)
-        if len(_joined) > len(_best):
-            _best = _joined
-    _error_max[_var] = _best
-    _long_env[_var] = _best
-for _var in ('AtriumErrorText', 'AtriumRollbackErrorText', 'AtriumErrorNotesText'):
-    assert _error_max[_var], f'mensagem de {_var} não encontrada no template'
-_all_file_writes = _re.findall(r'FileWriteUTF16LE\s+\$[A-Za-z0-9_]+\s+"([^"]*)"', template_text)
-assert len(_all_file_writes) >= 5
-_expanded_write_max = 0
-for _write in _all_file_writes:
-    _expanded = _expand_nsis_text(_write, _long_env)
-    _expanded_write_max = max(_expanded_write_max, len(_expanded))
-    assert len(_expanded) < 1024, (
-        f'escrita NSIS excede NSIS_MAX_STRLEN com caminhos longos ({len(_expanded)}): {_expanded[:80]!r}...'
-    )
-assert len(_expand_nsis_text(_log_writes[-1], _long_env)) < 1024
-# Contrato de leitura do log: campos no fim da linha (CRLF real do NSIS e LF)
-# aceitam delimitador de espaço/fim e rejeitam prefixos como 10; o padrão
-# antigo com espaço rígido não casa com o CRLF real.
-def _log_sample(eol, rollback_failed, runtime_tmp_failed):
-    vals = dict(_long_env)
-    vals['AtriumRollbackFailed'] = str(rollback_failed)
-    vals['AtriumRuntimeTmpCleanupFailed'] = str(runtime_tmp_failed)
-    text = ''.join(_expand_nsis_text(_w, vals) for _w in _log_writes)
-    return text.replace('\r\n', eol)
-for _eol_name, _eol in (('CRLF', '\r\n'), ('LF', '\n')):
-    for _field in ('rollback_failed', 'runtime_tmp_cleanup_failed'):
-        for _val in (0, 1):
-            _rollback = _val if _field == 'rollback_failed' else 0
-            _runtime = _val if _field == 'runtime_tmp_cleanup_failed' else 0
-            _sample = _log_sample(_eol, _rollback, _runtime)
-            _pattern = _field + '=' + str(_val) + r'(?:\s|$)'
-            assert _re.search(_pattern, _sample), (
-                f'{_field}={_val} não casou com delimitador em {_eol_name}'
-            )
-            assert not _re.search(_field + '=' + str(_val) + ' ', _sample), (
-                f'delimitador rígido de espaço deveria falhar em {_eol_name}'
-            )
-            _divergent = _log_sample(_eol, 1 - _val, 1 - _val)
-            assert not _re.search(_pattern, _divergent), (
-                f'{_field}={_val} aceitou valor divergente em {_eol_name}'
-            )
-            _prefixed = _sample.replace(
-                _field + '=' + str(_val),
-                _field + '=' + str(_val) + '0',
-                1,
-            )
-            assert not _re.search(_pattern, _prefixed), (
-                f'{_field}={_val} aceitou prefixo numérico em {_eol_name}'
-            )
-assert not _re.search(
-    r'rollback_failed=1(?:\s|$)',
-    _log_sample('\r\n', 1, 0).replace('rollback_failed=1', 'rollback_failed=10'),
-)
-print(
-    f"NSIS failure log contract OK: 5 escritas originais + detalhes separados, delimitador CRLF/LF, prefixo rejeitado, "
-    f"maior escrita expandida {_expanded_write_max} < 1024"
-)
+# Mensagens de erro e diálogo: análise sequencial em unidades UTF-16 até cada
+# FileWriteUTF16LE e janela final medida separadamente (após o parser de blocos).
 assert '$AtriumBackupSeq <> $AtriumRestoreSeq' in template_text.split("Function AtriumRollbackInstall", 1)[1].split("FunctionEnd", 1)[0]
 assert 'AtriumMarkerV1ExpectedAnsi' in template_text
 for loop_name in ("resources_dirs", "resources_ancestors"):
@@ -779,6 +703,389 @@ def funcs_from_text(text):
     return {name: compile_function(extract_function(text, name))
             for name in ('AtriumHex64Check', 'AtriumHashLineCheck', 'AtriumHashFile',
                          'AtriumIsElevated', 'AtriumLaunch')}
+
+def _u16_len(text):
+    return len(text.encode('utf-16-le')) // 2
+
+_NSIS_MAX_STRLEN = 1024
+
+def _parse_len_nodes(text, name):
+    body = extract_function(text, name)
+    nodes, _, _, _ = parse_block(body.splitlines(), 0, set())
+    return nodes
+
+def _merge_len_env(states):
+    keys = set()
+    for st in states:
+        keys.update(st)
+    return {
+        key: max((st.get(key, '') for st in states), key=_u16_len)
+        for key in keys
+    }
+
+_LEN_FUNCS = (
+    'AtriumWriteFailureLog', 'AtriumRollbackInstall', 'AtriumCleanupRuntimeTmp',
+    'AtriumCleanupStage', 'AtriumCleanupBackupDir', 'AtriumFailInstall',
+    'AtriumCommitInstall', 'AtriumLaunch', 'AtriumWriteMarker',
+)
+
+# Macros de restauração não estão expandidos no template; para o pior caso,
+# caminhos atribuídos por macro/limpeza nunca encurtam o valor já modelado.
+_STICKY_PATH_VARS = {
+    'INSTDIR', 'TEMP', 'AtriumBackupDir', 'AtriumStageDir',
+    'AtriumRuntimeTmpDir', 'AtriumRollbackFailedPath', 'AtriumCollisionFile',
+    'AtriumBackupFailed', 'AtriumHashPath', 'AtriumCompareA', 'AtriumCompareB',
+    'AtriumLaunchExe', 'AtriumShortcutPath',
+}
+
+def _seed_failure_env(text, base):
+    env = dict(base)
+    best = ''
+    for rhs in re.findall(r'StrCpy \$AtriumErrorText "([^"]*)"', text):
+        if rhs.startswith('$AtriumErrorText'):
+            continue
+        expanded = _expand_nsis_text(rhs, env)
+        if _u16_len(expanded) > _u16_len(best):
+            best = expanded
+    assert best, 'mensagem inicial de AtriumErrorText não encontrada no template'
+    env['AtriumErrorText'] = best
+    for name in ('AtriumRollbackErrorText', 'AtriumErrorNotesText',
+                 'AtriumRollbackDiagText', 'AtriumDialogText'):
+        env[name] = ''
+    return env
+
+def _simulate_len_nodes(nodes, env, funcs, seen, state):
+    env = dict(env)
+    for node in nodes:
+        kind = node[0]
+        if kind == 'label':
+            continue
+        if kind == 'if':
+            branch_envs = [
+                _simulate_len_nodes(body, env, funcs, seen, state)
+                for _conds, body in node[1]
+            ]
+            branch_envs.append(_simulate_len_nodes(node[2], env, funcs, seen, state))
+            env = _merge_len_env(branch_envs)
+            continue
+        line = node[1].strip()
+        if line.startswith('Call '):
+            target = line.split(None, 1)[1].strip()
+            if target in funcs and target not in seen:
+                env = _simulate_len_nodes(funcs[target], env, funcs, seen | {target}, state)
+            continue
+        if line == 'Return' or line.startswith('Return '):
+            return env
+        m = re.match(r'^FileWriteUTF16LE\s+\$[A-Za-z0-9_]+\s+"([^"]*)"\s*$', line)
+        if m:
+            expanded = _expand_nsis_text(m.group(1), env)
+            state['writes'].append(expanded)
+            assert _u16_len(expanded) < _NSIS_MAX_STRLEN, (
+                f'escrita NSIS excede NSIS_MAX_STRLEN ({_u16_len(expanded)}): {expanded[:120]!r}...'
+            )
+            continue
+        m = re.match(r'^MessageBox\s+\S+\s+"([^"]*)"\s*$', line)
+        if m:
+            expanded = _expand_nsis_text(m.group(1), env)
+            state['dialogs'].append(expanded)
+            assert _u16_len(expanded) < _NSIS_MAX_STRLEN, (
+                f'janela NSIS excede NSIS_MAX_STRLEN ({_u16_len(expanded)}): {expanded[:120]!r}...'
+            )
+            continue
+        m = re.match(r'^StrCpy\s+\$([A-Za-z_][A-Za-z0-9_]*)\s+"([^"]*)"\s*$', line)
+        if m:
+            var, rhs = m.groups()
+            expanded = _expand_nsis_text(rhs, env)
+            if var not in _STICKY_PATH_VARS or _u16_len(expanded) >= _u16_len(env.get(var, '')):
+                env[var] = expanded
+            continue
+    return env
+
+def _length_analysis(text):
+    seed_env = _seed_failure_env(text, _long_env)
+    funcs = {name: _parse_len_nodes(text, name) for name in _LEN_FUNCS}
+    state = {'writes': [], 'dialogs': []}
+    final_envs = {}
+    for entry in ('AtriumFailInstall', 'AtriumCommitInstall',
+                  'AtriumRollbackInstall', 'AtriumLaunch', 'AtriumWriteMarker'):
+        final_envs[entry] = _simulate_len_nodes(
+            funcs[entry], seed_env, funcs, {entry}, state
+        )
+    max_write = max((_u16_len(w) for w in state['writes']), default=0)
+    for write in re.findall(r'FileWriteUTF16LE\s+\$[A-Za-z0-9_]+\s+"([^"]*)"', text):
+        expanded = _expand_nsis_text(write, seed_env)
+        max_write = max(max_write, _u16_len(expanded))
+        assert _u16_len(expanded) < _NSIS_MAX_STRLEN, (
+            f'escrita NSIS excede NSIS_MAX_STRLEN ({_u16_len(expanded)}): {expanded[:120]!r}...'
+        )
+    max_dialog = max((_u16_len(d) for d in state['dialogs']), default=0)
+    return {
+        'max_write': max_write,
+        'max_dialog': max_dialog,
+        'writes': state['writes'],
+        'dialogs': state['dialogs'],
+        'env': final_envs['AtriumFailInstall'],
+    }
+
+def _eval_len_condition(expr, env):
+    expr = expr.strip()
+    if expr == '${Silent}':
+        return False
+    if expr == '${Errors}':
+        return False
+    m = re.match(r'^(\S+)\s*(==|!=|<>|>=|<=|=|>|<)\s*(.+)$', expr)
+    assert m, f'condição não suportada no diálogo: {expr!r}'
+    left_raw, op, right_raw = m.group(1), m.group(2), m.group(3).strip()
+    right_quoted = (
+        len(right_raw) >= 2 and right_raw[0] == right_raw[-1]
+        and right_raw[0] in ('"', "'")
+    )
+    if right_quoted:
+        right_raw = right_raw[1:-1]
+    left = _expand_nsis_text(left_raw, env)
+    right = _expand_nsis_text(right_raw, env)
+    if right_quoted:
+        if op in ('==', '='):
+            return left == right
+        if op in ('!=', '<>'):
+            return left != right
+        raise AssertionError(f'operador inválido para string no diálogo: {expr!r}')
+    try:
+        lv = int(left) if left.strip() != '' else 0
+        rv = int(right) if right.strip() != '' else 0
+    except ValueError:
+        lv, rv = left, right
+    return {
+        '==': lv == rv, '=': lv == rv, '!=': lv != rv, '<>': lv != rv,
+        '>=': lv >= rv, '<=': lv <= rv, '>': lv > rv, '<': lv < rv,
+    }[op]
+
+def _eval_len_conds(conds, env):
+    result = None
+    for op, neg, expr in conds:
+        val = _eval_len_condition(expr, env)
+        if neg:
+            val = not val
+        if result is None:
+            result = val
+        elif op == 'and':
+            result = result and val
+        else:
+            result = result or val
+    return bool(result)
+
+def _run_dialog_nodes(nodes, env, messages):
+    env = dict(env)
+    for node in nodes:
+        if node[0] == 'label':
+            continue
+        if node[0] == 'if':
+            chosen = node[2]
+            for conds, body in node[1]:
+                if _eval_len_conds(conds, env):
+                    chosen = body
+                    break
+            env = _run_dialog_nodes(chosen, env, messages)
+            continue
+        line = node[1].strip()
+        m = re.match(r'^StrCpy\s+\$([A-Za-z_][A-Za-z0-9_]*)\s+"([^"]*)"\s*$', line)
+        if m:
+            var, rhs = m.groups()
+            env[var] = _expand_nsis_text(rhs, env)
+            continue
+        m = re.match(r'^MessageBox\s+\S+\s+"([^"]*)"\s*$', line)
+        if m:
+            messages.append(_expand_nsis_text(m.group(1), env))
+            continue
+    return env
+
+_len_result = _length_analysis(template_text)
+for _var in ('AtriumErrorText', 'AtriumRollbackErrorText', 'AtriumErrorNotesText',
+             'AtriumRollbackDiagText', 'AtriumDialogText'):
+    _long_env[_var] = _len_result['env'].get(_var, '')
+
+_all_file_writes = _re.findall(r'FileWriteUTF16LE\s+\$[A-Za-z0-9_]+\s+"([^"]*)"', template_text)
+assert len(_all_file_writes) >= 5
+_expanded_write_max = _len_result['max_write']
+for _write in _all_file_writes:
+    _expanded = _expand_nsis_text(_write, _long_env)
+    _expanded_write_max = max(_expanded_write_max, _u16_len(_expanded))
+    assert _u16_len(_expanded) < _NSIS_MAX_STRLEN, (
+        f'escrita NSIS excede NSIS_MAX_STRLEN com caminhos longos ({_u16_len(_expanded)}): {_expanded[:80]!r}...'
+    )
+assert _u16_len(_expand_nsis_text(_log_writes[-1], _long_env)) < _NSIS_MAX_STRLEN
+# Contrato de leitura do log: campos no fim da linha (CRLF real do NSIS e LF)
+# aceitam delimitador de espaço/fim e rejeitam prefixos como 10; o padrão
+# antigo com espaço rígido não casa com o CRLF real.
+def _log_sample(eol, rollback_failed, runtime_tmp_failed):
+    vals = dict(_long_env)
+    vals['AtriumRollbackFailed'] = str(rollback_failed)
+    vals['AtriumRuntimeTmpCleanupFailed'] = str(runtime_tmp_failed)
+    text = ''.join(_expand_nsis_text(_w, vals) for _w in _log_writes)
+    return text.replace('\r\n', eol)
+for _eol_name, _eol in (('CRLF', '\r\n'), ('LF', '\n')):
+    for _field in ('rollback_failed', 'runtime_tmp_cleanup_failed'):
+        for _val in (0, 1):
+            _rollback = _val if _field == 'rollback_failed' else 0
+            _runtime = _val if _field == 'runtime_tmp_cleanup_failed' else 0
+            _sample = _log_sample(_eol, _rollback, _runtime)
+            _pattern = _field + '=' + str(_val) + r'(?:\s|$)'
+            assert _re.search(_pattern, _sample), (
+                f'{_field}={_val} não casou com delimitador em {_eol_name}'
+            )
+            assert not _re.search(_field + '=' + str(_val) + ' ', _sample), (
+                f'delimitador rígido de espaço deveria falhar em {_eol_name}'
+            )
+            _divergent = _log_sample(_eol, 1 - _val, 1 - _val)
+            assert not _re.search(_pattern, _divergent), (
+                f'{_field}={_val} aceitou valor divergente em {_eol_name}'
+            )
+            _prefixed = _sample.replace(
+                _field + '=' + str(_val),
+                _field + '=' + str(_val) + '0',
+                1,
+            )
+            assert not _re.search(_pattern, _prefixed), (
+                f'{_field}={_val} aceitou prefixo numérico em {_eol_name}'
+            )
+assert not _re.search(
+    r'rollback_failed=1(?:\s|$)',
+    _log_sample('\r\n', 1, 0).replace('rollback_failed=1', 'rollback_failed=10'),
+)
+
+# Diálogo final: mede a composição pós-log com as mesmas expansões longas nos
+# cenários runtime tmp/backup ausente (6B.33), styles.css/backup ausente etc.
+_fail_body_len = extract_function(template_text, 'AtriumFailInstall')
+assert _fail_body_len.count('Call AtriumWriteFailureLog') == 1
+_post_log_body = _fail_body_len.split('Call AtriumWriteFailureLog', 1)[1]
+_post_log_nodes, _, _, _ = parse_block(_post_log_body.splitlines(), 0, set())
+
+def _error_literal(text, needle):
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith('StrCpy $AtriumErrorText') and needle in stripped:
+            m = re.search(r'"(.*)"', stripped)
+            assert m, stripped
+            return m.group(1)
+    raise AssertionError(f'mensagem inicial não encontrada: {needle!r}')
+
+def _dialog_scenario(name, inst, temp, error_literal, overrides):
+    env = dict(_long_env)
+    backup = temp + '\\atrium-rust-backup-1234-1234567-0'
+    env.update({
+        'INSTDIR': inst,
+        'TEMP': temp,
+        'AtriumBackupDir': backup,
+        'AtriumStageDir': inst + '\\.atrium-rust-stage-1234-1234567-0',
+        'AtriumRuntimeTmpDir': inst + '\\bin\\.atrium-rust-rt-1234-1234567-0',
+        'AtriumRollbackFailedPath': _long_file,
+        'AtriumErrorText': _expand_nsis_text(error_literal, env),
+        'AtriumRollbackErrorText': '',
+        'AtriumErrorNotesText': '',
+        'AtriumDialogText': '',
+        'AtriumRollbackFailed': '0',
+        'AtriumExitCode': '2',
+        'AtriumModificationStarted': '1',
+        'AtriumRollbackReason': 'copy_failed',
+        'AtriumDiagnosticFailed': '0',
+        'AtriumStageCleanupFailed': '0',
+        'AtriumBackupCleanupFailed': '0',
+        'AtriumRuntimeTmpCleanupFailed': '0',
+    })
+    env.update(overrides)
+    messages = []
+    _run_dialog_nodes(_post_log_nodes, env, messages)
+    assert len(messages) == 1, f'{name}: janela deveria ser única, obtido {len(messages)}'
+    msg = messages[0]
+    assert _u16_len(msg) < _NSIS_MAX_STRLEN, (
+        f'{name}: janela final excede NSIS_MAX_STRLEN ({_u16_len(msg)}): {msg[:120]!r}...'
+    )
+    assert msg.startswith('Falha na instalação'), f'{name}: janela deve começar pelo resultado: {msg[:60]!r}'
+    log_path = temp + '\\atrium-rust-install-failure.log'
+    assert log_path in msg, f'{name}: janela deve indicar o log'
+    assert inst not in msg, f'{name}: janela não deve concatenar INSTDIR'
+    assert env['AtriumBackupDir'] not in msg, f'{name}: janela não deve concatenar o backup'
+    if env['AtriumRollbackFailedPath'] != _long_file or '_long_file' in name:
+        assert env['AtriumRollbackFailedPath'] not in msg, f'{name}: janela não deve concatenar o arquivo'
+    else:
+        assert _long_file not in msg, f'{name}: janela não deve concatenar o arquivo'
+    return msg
+
+_runtime_err = _error_literal(template_text, 'Não foi possível instalar o runtime')
+_styles_err = _error_literal(template_text, 'Não foi possível substituir')
+_scenarios = [
+    ('6B.33 runtime tmp backup ausente', _long_inst, _long_temp, _runtime_err, {
+        'AtriumRollbackFailed': '1', 'AtriumExitCode': '3',
+        'AtriumRollbackReason': 'backup_absent', 'AtriumDiagnosticFailed': '1',
+        'AtriumRollbackFailedPath': _long_file,
+    }, ['diretório de backup está ausente', 'versões misturadas', 'não foi relançado']),
+    ('styles.css backup ausente', _long_inst, _long_temp, _styles_err, {
+        'AtriumRollbackFailed': '1', 'AtriumExitCode': '3',
+        'AtriumRollbackReason': 'backup_absent', 'AtriumDiagnosticFailed': '1',
+        'AtriumRollbackFailedPath': _long_inst + '\\ui-dist\\styles.css',
+    }, ['diretório de backup está ausente', 'versões misturadas', 'não foi relançado']),
+    ('styles.css source_untrusted', _long_inst, _long_temp, _styles_err, {
+        'AtriumRollbackFailed': '1', 'AtriumExitCode': '3',
+        'AtriumRollbackReason': 'source_untrusted',
+        'AtriumRollbackFailedPath': _long_inst + '\\ui-dist\\styles.css',
+    }, ['conteúdo de backup não confiável', 'versões misturadas', 'não foi relançado']),
+    ('runtime copy_failed com sobras', _long_inst, _long_temp, _runtime_err, {
+        'AtriumRollbackFailed': '1', 'AtriumExitCode': '3',
+        'AtriumRollbackReason': 'copy_failed',
+        'AtriumStageCleanupFailed': '1', 'AtriumBackupCleanupFailed': '1',
+        'AtriumRuntimeTmpCleanupFailed': '1',
+    }, ['copiar o backup validado', 'versões misturadas', 'sobras temporárias', 'remova-as manualmente']),
+    ('inventory_mismatch', _long_inst, _long_temp, _runtime_err, {
+        'AtriumRollbackFailed': '1', 'AtriumExitCode': '3',
+        'AtriumRollbackReason': 'inventory_mismatch',
+    }, ['inventário de backup está inconsistente', 'versões misturadas']),
+    ('remove_failed', _long_inst, _long_temp, _runtime_err, {
+        'AtriumRollbackFailed': '1', 'AtriumExitCode': '3',
+        'AtriumRollbackReason': 'remove_failed',
+    }, ['rollback não concluiu a restauração', 'versões misturadas']),
+    ('rollback confirmado', _long_inst, _long_temp, _runtime_err, {
+        'AtriumRollbackFailed': '0', 'AtriumExitCode': '2',
+    }, ['rollback confirmou a restauração dos arquivos ativos']),
+    ('falha antes de alterar ativos', _long_inst, _long_temp, _runtime_err, {
+        'AtriumRollbackFailed': '0', 'AtriumExitCode': '2',
+        'AtriumModificationStarted': '0',
+    }, ['antes de alterar os arquivos ativos', 'a pasta não foi modificada']),
+    ('sobras após instalação preservada', _long_inst, _long_temp, _runtime_err, {
+        'AtriumRollbackFailed': '0', 'AtriumExitCode': '4',
+        'AtriumBackupCleanupFailed': '1',
+    }, ['sobras temporárias', 'instalação anterior foi preservada', 'remova-as manualmente']),
+]
+_max_dialog = 0
+for _name, _inst, _temp, _err, _overrides, _expected in _scenarios:
+    _msg = _dialog_scenario(_name, _inst, _temp, _err, _overrides)
+    _max_dialog = max(_max_dialog, _u16_len(_msg))
+    for _needle in _expected:
+        assert _needle in _msg, f'{_name}: janela sem {_needle!r}: {_msg!r}'
+    if _overrides.get('AtriumRollbackFailed') != '1':
+        assert 'versões misturadas' not in _msg, f'{_name}: risco indevido de versões misturadas'
+
+# Regressão obrigatória: concatenação encadeada antes do log estoura error=.
+_concat_anchor = '  Call AtriumWriteFailureLog\n  ; A janela interativa usa'
+assert _concat_anchor in template_text
+_mutated_concat = template_text.replace(
+    _concat_anchor,
+    '  StrCpy $AtriumErrorText "$AtriumErrorText $AtriumRollbackErrorText $AtriumErrorNotesText"\n'
+    + _concat_anchor,
+    1,
+)
+assert _mutated_concat != template_text
+try:
+    _length_analysis(_mutated_concat)
+except AssertionError as _exc:
+    assert 'NSIS_MAX_STRLEN' in str(_exc), f'regressão de concatenação falhou por outro motivo: {_exc}'
+else:
+    raise AssertionError('mutação de concatenação antes do log deveria ser rejeitada')
+
+print(
+    f"NSIS failure log contract OK: 5 escritas originais + detalhes separados, delimitador CRLF/LF, prefixo rejeitado, "
+    f"maior escrita expandida {_expanded_write_max} < 1024; janela final máxima {_max_dialog} < 1024; "
+    f"concatenação encadeada antes do log rejeitada"
+)
 
 class Interp:
     def __init__(self, funcs, scen=None):

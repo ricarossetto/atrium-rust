@@ -147,6 +147,7 @@ Var AtriumCurrentDll
 Var AtriumErrorText
 Var AtriumRollbackErrorText
 Var AtriumErrorNotesText
+Var AtriumDialogText
 Var AtriumMarkerHandle
 Var AtriumMarkerLine
 Var AtriumMarkerExpected
@@ -1431,9 +1432,34 @@ Function AtriumFailInstall
     StrCpy $AtriumExitCode 4
   ${EndIf}
   Call AtriumWriteFailureLog
-  StrCpy $AtriumErrorText "$AtriumErrorText $AtriumRollbackErrorText $AtriumErrorNotesText Detalhes em $TEMP\atrium-rust-install-failure.log quando possível."
+  ; A janela interativa usa só o resultado curto, o risco e o log; os
+  ; caminhos completos ficam nos campos estruturados gravados acima.
+  ${If} $AtriumRollbackFailed = 1
+    ${If} $AtriumRollbackReason == "backup_absent"
+      StrCpy $AtriumDialogText "Falha na instalação: o rollback não restaurou os arquivos porque o diretório de backup está ausente; a pasta pode conter versões misturadas. O aplicativo não foi relançado. Detalhes e caminhos no log: $TEMP\atrium-rust-install-failure.log (quando possível)."
+    ${ElseIf} $AtriumRollbackReason == "source_untrusted"
+      StrCpy $AtriumDialogText "Falha na instalação: o rollback rejeitou conteúdo de backup não confiável e a pasta pode conter versões misturadas. O aplicativo não foi relançado. Detalhes e caminhos no log: $TEMP\atrium-rust-install-failure.log (quando possível)."
+    ${ElseIf} $AtriumRollbackReason == "copy_failed"
+      StrCpy $AtriumDialogText "Falha na instalação: o rollback não conseguiu copiar o backup validado e a pasta pode conter versões misturadas. O aplicativo não foi relançado. Detalhes e caminhos no log: $TEMP\atrium-rust-install-failure.log (quando possível)."
+    ${ElseIf} $AtriumRollbackReason == "inventory_mismatch"
+      StrCpy $AtriumDialogText "Falha na instalação: o inventário de backup está inconsistente e a pasta pode conter versões misturadas. O aplicativo não foi relançado. Detalhes e caminhos no log: $TEMP\atrium-rust-install-failure.log (quando possível)."
+    ${Else}
+      StrCpy $AtriumDialogText "Falha na instalação: o rollback não concluiu a restauração e a pasta pode conter versões misturadas. O aplicativo não foi relançado. Detalhes e caminhos no log: $TEMP\atrium-rust-install-failure.log (quando possível)."
+    ${EndIf}
+  ${ElseIf} $AtriumExitCode = 4
+    StrCpy $AtriumDialogText "Falha na instalação com sobras temporárias: a instalação anterior foi preservada. Detalhes e caminhos no log: $TEMP\atrium-rust-install-failure.log (quando possível)."
+  ${ElseIf} $AtriumModificationStarted = 1
+    StrCpy $AtriumDialogText "Falha na instalação: o rollback confirmou a restauração dos arquivos ativos. Detalhes e caminhos no log: $TEMP\atrium-rust-install-failure.log (quando possível)."
+  ${Else}
+    StrCpy $AtriumDialogText "Falha na instalação antes de alterar os arquivos ativos; a pasta não foi modificada. Detalhes e caminhos no log: $TEMP\atrium-rust-install-failure.log (quando possível)."
+  ${EndIf}
+  ${If} $AtriumStageCleanupFailed = 1
+  ${OrIf} $AtriumBackupCleanupFailed = 1
+  ${OrIf} $AtriumRuntimeTmpCleanupFailed = 1
+    StrCpy $AtriumDialogText "$AtriumDialogText Há sobras temporárias que não puderam ser removidas; remova-as manualmente (caminhos no log)."
+  ${EndIf}
   ${IfNot} ${Silent}
-    MessageBox MB_ICONSTOP "$AtriumErrorText"
+    MessageBox MB_ICONSTOP "$AtriumDialogText"
   ${EndIf}
   SetErrorLevel $AtriumExitCode
   Quit

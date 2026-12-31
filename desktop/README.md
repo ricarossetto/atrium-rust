@@ -89,8 +89,10 @@ em `desktop/src-tauri/Cargo.toml`; por isso não entra no CI básico do workspac
   quando existir) e sobra de
   limpeza (`4`, prioridade de `3`); a remoção de staging, runtime tmp e backup
   é conferida pela mesma rotina nas três rotas (preparação de backup,
-  commit/rollback e runtime tmp), mantendo o caminho na mensagem/log em falha.
-  Sucesso com sobras não faz rollback: grava
+  commit/rollback e runtime tmp), mantendo o caminho nos campos estruturados
+  do log em falha; a janela interativa mostra só o resultado curto, o risco de
+  versões misturadas quando houver e a indicação do log, sem concatenar
+  caminhos. Sucesso com sobras não faz rollback: grava
   `%TEMP%\atrium-rust-commit-leftover.log` e o log de falha com `code=4` e
   retorna `4` no processo (sem janela/mensagem e sem consumo pelo updater, que
   já saiu; a remoção manual depende dos logs), preservando a instalação ativa.
@@ -588,7 +590,7 @@ cargo test --manifest-path desktop/src-tauri/Cargo.toml
   `ATRIUM_DESKTOP_UPDATE_FEED_URL`). O job `desktop-windows-x64` precisa
   recompilar o shell com a nova dependência `atrium-installer`.
 - [ ] Revalidar no Sandbox novo (com atualizar `$ExpectedSha`/`$ExpectedSize`):
-  verificações `6B.1`–`6B.38` para colisão completa (inclusive
+  verificações `6B.1`–`6B.41` para colisão completa (inclusive
   `ui-dist\styles.css`, `ui-dist\bootstrap.js`, `bin\README.md` e marcador
   vazio), sentinelas raiz/`bin\terceiro.dll`/`.atrium-tmp*` em
   instalação/reinstalação/desinstalação, rollback em falha de cópia/lock,
@@ -601,7 +603,9 @@ cargo test --manifest-path desktop/src-tauri/Cargo.toml
   tmp (`6B.29`–`6B.31`, código `4` sem rollback no sucesso), perda de `b-N`/
   `m-N`/backup inteiro (`6B.16`, `6B.32`, `6B.33`) com controle intacto
   (`6B.34`), marcador trocado `P→A` (`6B.37`) e cópia truncada (`6B.38`),
-  atalhos alheios em `/UPDATE`, `/NS`, wrapper da tela final e
+  erro de leitura do marcador bloqueado sem compartilhamento (`6B.39`),
+  caminho com `%VAR%` literal via `certutil` direto sem `cmd` (`6B.40`–
+  `6B.41`), atalhos alheios em `/UPDATE`, `/NS`, wrapper da tela final e
   `MainBinaryName=terceiro.exe` (`6B.35`) e preservação de argumentos/ícone de
   atalho próprio (`6B.36`), e teste
   real de falta de espaço em disco durante a extração; e o teste real do

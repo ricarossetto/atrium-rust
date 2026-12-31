@@ -151,11 +151,15 @@ duplo clique, sem PowerShell, sem flags e sem terminal:
    falha, mantendo só o último evento; `modification` é capturado antes do
    rollback); o código de saída diferencia falha comum (`2`), falha de
    restauração (`3`, preservando o que restou do backup quando existir) e sobra de limpeza
-   (`4`, com prioridade para `3` quando a restauração falhou). A remoção de
-   staging, runtime tmp e backup é conferida pela mesma rotina nas três rotas
-   (falha na preparação do backup, `AtriumCommitInstall`/rollback e limpeza do
-   runtime tmp); se a remoção falhar, o caminho permanece na mensagem/log e o
-   código é `4`. Se a instalação já foi confirmada mas sobrou algum
+   (`4`, com prioridade para `3` quando a restauração falhou). Em modo
+   interativo a janela de falha mostra só o resultado curto (rollback
+   confirmado, risco de versões misturadas conforme o motivo ou falha antes de
+   alterar ativos), eventual sobra e a indicação do log, sem concatenar
+   caminhos; os caminhos completos ficam nos campos estruturados do log. A
+   remoção de staging, runtime tmp e backup é conferida pela mesma rotina nas
+   três rotas (falha na preparação do backup, `AtriumCommitInstall`/rollback e
+   limpeza do runtime tmp); se a remoção falhar, o caminho permanece nos campos
+   estruturados do log e o código é `4`. Se a instalação já foi confirmada mas sobrou algum
    temporário/backup, o instalador não faz rollback nem invalida os arquivos
    ativos: grava `%TEMP%\atrium-rust-commit-leftover.log` e o log de falha com
    `code=4`/`modification=1` e retorna código `4` no processo; não exibe
