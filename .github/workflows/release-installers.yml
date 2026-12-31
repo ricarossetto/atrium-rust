@@ -254,7 +254,7 @@ jobs:
 
       - name: Instalar Tauri CLI 2
         shell: bash
-        run: cargo install tauri-cli --version "^2"
+        run: cargo install tauri-cli --version "2.13.1"
 
       - name: Gerar instalador NSIS (Windows x64)
         shell: bash

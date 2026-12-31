@@ -23,6 +23,16 @@ em `desktop/src-tauri/Cargo.toml`; por isso não entra no CI básico do workspac
   o isolamento de diretórios em relação ao Atrium-Senda, a validação em tempo
   constante de `bootToken`, a redação defensiva de segredos em logs e a
   resolução automática de `ATRIUM_STATIC_DIR`.
+- **Bandeja e autostart:** a janela nasce oculta (`visible: false`), é exibida
+  no início normal e permanece oculta quando iniciada com `--autostart`. O
+  ícone na bandeja tem menu **Abrir ATRIUM** / **Sair de verdade** (o segundo
+  encerra o `atrium-server`); fechar a janela esconde para a bandeja quando a
+  preferência `MinimizeToTray` está ligada. O instalador NSIS customizado
+  (`src-tauri/nsis/installer.nsi`) pergunta **Iniciar com o Windows** e
+  **Manter na bandeja ao fechar** e grava `HKCU\Software\ATRIUM\ATRIUM`
+  (`Autostart`/`MinimizeToTray`) e o valor `ATRIUM` em `Run` com
+  `--autostart`. No macOS/Linux o tray/fechar-para-bandeja está no shell, mas
+  sem instalador/autostart gerado nesta entrega.
 - **Instalador de janela Windows x64:** o job `desktop-windows-x64` de
   `.github/workflows/release-installers.yml` compila `atrium-server`, sincroniza
   a UI WASM, gera o instalador NSIS one-click (`currentUser`) e o publica como
@@ -55,10 +65,12 @@ desktop/
     ├── build.rs              tauri_build::build()
     ├── tauri.conf.json       productName ATRIUM, identifier br.adv.atrium.rust
     ├── capabilities/default.json
+    ├── nsis/installer.nsi   template NSIS 2.13.1 com página de opções/autostart
     ├── icons/                ícones herdados do Atrium-Senda (mesmo projeto ATRIUM)
     └── src/
         ├── main.rs           ponto de entrada do binário
-        ├── lib.rs            janela, single-instance, ciclo do servidor, comandos
+        ├── lib.rs            janela, single-instance, bandeja, ciclo do servidor, comandos
+        ├── desktop_settings.rs preferências do instalador e detecção de --autostart
         ├── runtime_env.rs    diretórios isolados, chaves 0600, bootToken, static dir e redação
         ├── startup.rs        decisões de abertura e validação constant-time de bootToken
         └── process_guard.rs  Job Object/BCryptGenRandom (Windows), sinais/órfãos e imagem
@@ -169,7 +181,9 @@ executado ou `ATRIUM_STATIC_DIR` seja informado).
   `rustfmt`/`clippy` recomendados.
 - **Alvo WASM** (`wasm32-unknown-unknown`) + `trunk` ou `wasm-bindgen-cli`
   na versão travada no `Cargo.lock` raiz para gerar `crates/atrium-ui/dist`.
-- **Tauri CLI 2** apenas para gerar instaladores (`cargo install tauri-cli --version "^2"`).
+- **Tauri CLI 2** apenas para gerar instaladores (`cargo install tauri-cli --version "2.13.1"`,
+  versão alinhada ao template NSIS vendorizado e ao `tauri` 2.13.1 do
+  `Cargo.lock`).
 - **Linux (Debian/Ubuntu)**:
 
   ```bash
@@ -265,11 +279,25 @@ nunca são versionados.
 
 O NSIS instala por usuário em `%LOCALAPPDATA%\ATRIUM`, cria atalho no Menu
 Iniciar (e oferece o da Área de Trabalho na tela final), registra o
-desinstalador e mantém os dados em `%APPDATA%\atrium-rust`. Não há updater
-Tauri nem Authenticode configurados (sem segredos inventados): o
-`SHA256SUMS.txt` cobre o instalador e o SmartScreen pode avisar até haver
-assinatura. O `atrium-installer` CLI e o manifesto Ed25519 continuam
-inalterados.
+desinstalador e mantém os dados em `%APPDATA%\atrium-rust`. A página **Opções
+do ATRIUM** do template `nsis/installer.nsi` grava `Autostart` e
+`MinimizeToTray` em `HKCU\Software\ATRIUM\ATRIUM` e cria/remove o valor
+`ATRIUM` em `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
+(`"…\ATRIUM.exe" --autostart`); o desinstalador remove o valor de autostart e
+os atalhos, preservando o cofre. No autostart o shell inicia oculto e mostra a
+janela como fallback se a bandeja não puder ser criada. Não há updater Tauri
+nem Authenticode configurados (sem segredos inventados): o `SHA256SUMS.txt`
+cobre o instalador e o SmartScreen pode avisar até haver assinatura. O
+`atrium-installer` CLI e o manifesto Ed25519 continuam inalterados.
+
+Teste no Windows: instale com as duas opções marcadas; confira `Run` e
+`HKCU\Software\ATRIUM\ATRIUM`; feche a janela pelo X e veja o ícone da
+bandeja/`server.log`; use **Abrir ATRIUM** e **Sair de verdade** (processo
+`atrium-server.exe` termina); rode `ATRIUM.exe --autostart` e confirme início
+sem janela; reinstale desmarcando o autostart e confira a remoção do `Run`;
+desinstale e confira atalhos/executável/`Run` removidos e
+`%APPDATA%\atrium-rust` preservado. Detalhes em
+[`docs/INSTALL.md`](../docs/INSTALL.md#teste-rápido-no-windows-autostart-bandeja-e-desinstalação).
 
 Localização do binário do servidor pelo shell, em ordem: variável
 `ATRIUM_SERVER_BIN` (**somente builds debug**), `resource_dir/bin/atrium-server(.exe)`
@@ -293,6 +321,9 @@ por identidade `dev`+`ino`).
   `resources/bin/README.md` é versionado).
 - `bundle.windows.bundleVCRuntime`: `true`, para levar o runtime VC++ ao lado
   do `atrium-server.exe` empacotado.
+- `bundle.windows.nsis.template`: `nsis/installer.nsi` (cópia adaptada do
+  template do Tauri 2.13.1 com a página de opções/autostart); a janela `main`
+  usa `visible: false` e o shell mostra quando não é `--autostart`.
 - CSP local: `default-src 'self' tauri://localhost; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'`.
   A CSP da aplicação principal vem do `atrium-server`.
 - Alvos de bundle: `"all"` (NSIS/MSI no Windows, deb/AppImage no Linux, dmg no macOS).
@@ -363,6 +394,7 @@ bash scripts/test-ci-scripts.sh
 # Observação: o atalho isolado de `runtime_env.rs` abaixo aplica-se a hosts
 # Unix sem GTK. No Windows, `runtime_env.rs` usa `crate::process_guard::fill_os_random`
 # e precisa ser testado via `cargo test --manifest-path desktop/src-tauri/Cargo.toml`.
+rustc --edition 2021 --test desktop/src-tauri/src/desktop_settings.rs -o /tmp/test_desktop_settings && /tmp/test_desktop_settings
 rustc --edition 2021 --test desktop/src-tauri/src/runtime_env.rs -o /tmp/test_runtime_env && /tmp/test_runtime_env
 rustc --edition 2021 --test desktop/src-tauri/src/process_guard.rs -o /tmp/test_process_guard && /tmp/test_process_guard
 ```
@@ -384,7 +416,11 @@ cargo test --manifest-path desktop/src-tauri/Cargo.toml
   do crate Tauri completo e geração dos instaladores (o workflow já exercita
   Windows x64 na CI).
 - [ ] Validar em Windows e macOS reais `BCryptGenRandom`, `taskkill`/Job Object
-  e `proc_pidpath`, e testar instalação/desinstalação/atualização do NSIS.
+  e `proc_pidpath`, e testar instalação/desinstalação/atualização do NSIS,
+  incluindo a página de opções, autostart (`Run`/`--autostart`), bandeja e
+  "Sair de verdade".
+- [ ] Adaptar/expor autostart em macOS/Linux (o tray e o fechar-para-bandeja já
+  estão no shell; falta instalador/UI para gravar LaunchAgent/XDG autostart).
 - [ ] Estender o job desktop para Windows ARM64, macOS (dmg/notarização) e
   Linux (deb/AppImage), e ligar atualização/assinatura Authenticode quando
   houver certificado e segredo próprios.

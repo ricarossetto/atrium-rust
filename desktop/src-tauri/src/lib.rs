@@ -14,6 +14,7 @@
 //! `http://127.0.0.1:<porta>/` roda fora da origem local do Tauri e, por padrão,
 //! não recebe IPC/capabilities do shell.
 
+mod desktop_settings;
 mod runtime_env;
 mod startup;
 
@@ -34,6 +35,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use tauri::menu::MenuBuilder;
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::Manager;
 
 use runtime_env::{DesktopPaths, RuntimeEnv, SecretRedactor, SecretString};
@@ -68,6 +71,10 @@ struct ShellState {
     /// de aberturas antigas param ao perceber a troca.
     generation: u64,
     busy: bool,
+    /// Preferência do instalador: fechar a janela apenas esconde para a bandeja.
+    minimize_to_tray: bool,
+    /// `true` quando "Sair de verdade" foi pedido (não minimizar ao fechar).
+    quitting: bool,
 }
 
 /// Estado gerenciado pelo Tauri.
@@ -94,6 +101,8 @@ impl Shell {
                 boot_token: None,
                 generation: 0,
                 busy: false,
+                minimize_to_tray: desktop_settings::minimize_to_tray_on_close(),
+                quitting: false,
             }),
             #[cfg(windows)]
             job: process_guard::JobObject::kill_on_close(),
@@ -988,14 +997,86 @@ fn shutdown_server(app: &tauri::AppHandle) {
     shell_log(&paths, "ATRIUM encerrado; servidor local finalizado.");
 }
 
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn setup_tray(app: &tauri::AppHandle, paths: &DesktopPaths) -> bool {
+    let menu = match MenuBuilder::new(app)
+        .text("open", "Abrir ATRIUM")
+        .separator()
+        .text("quit", "Sair de verdade")
+        .build()
+    {
+        Ok(menu) => menu,
+        Err(error) => {
+            shell_log(
+                paths,
+                &format!("Aviso: não foi possível criar o menu da bandeja ({error})."),
+            );
+            return false;
+        }
+    };
+    let mut builder = TrayIconBuilder::new()
+        .tooltip("ATRIUM")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "open" => show_main_window(app),
+            "quit" => {
+                {
+                    let shell = app.state::<Shell>();
+                    let mut guard = shell
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.quitting = true;
+                }
+                let paths = shell_paths(app).clone();
+                shell_log(
+                    &paths,
+                    "Saída solicitada pela bandeja; encerrando o ATRIUM.",
+                );
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            let open = matches!(
+                event,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } | TrayIconEvent::DoubleClick { .. }
+            );
+            if open {
+                show_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = app.default_window_icon().cloned() {
+        builder = builder.icon(icon);
+    }
+    match builder.build(app) {
+        Ok(_) => true,
+        Err(error) => {
+            shell_log(
+                paths,
+                &format!("Aviso: ícone da bandeja indisponível ({error})."),
+            );
+            false
+        }
+    }
+}
+
 pub fn run() {
     let result = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
+            show_main_window(app);
         }))
         .manage(Shell::new())
         .invoke_handler(tauri::generate_handler![
@@ -1004,9 +1085,39 @@ pub fn run() {
             app_version,
             server_health
         ])
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle();
+                let keep_in_tray = {
+                    let shell = app.state::<Shell>();
+                    let guard = shell
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.minimize_to_tray && !guard.quitting
+                };
+                if keep_in_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                    let paths = shell_paths(app).clone();
+                    shell_log(&paths, "Janela fechada; ATRIUM continua ativo na bandeja.");
+                }
+            }
+        })
         .setup(|app| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
+            let start_hidden = desktop_settings::launched_by_autostart();
+            let paths = shell_paths(app.handle()).clone();
+            let tray_ok = setup_tray(app.handle(), &paths);
+            if !tray_ok {
+                let shell = app.state::<Shell>();
+                let mut guard = shell
+                    .state
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.minimize_to_tray = false;
+            }
+            if !start_hidden || !tray_ok {
+                show_main_window(app.handle());
             }
             start_boot(app.handle());
             Ok(())

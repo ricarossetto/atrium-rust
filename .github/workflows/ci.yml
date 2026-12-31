@@ -26,5 +26,9 @@ jobs:
           PYTHONPYCACHEPREFIX="$(mktemp -d)" python3 -m py_compile scripts/colab-rust-ci.py
           bash scripts/test-ci-scripts.sh
           bash desktop/scripts/validate-config.sh
+      - name: Testar preferências desktop sem Tauri
+        run: |
+          rustc --edition 2021 --test desktop/src-tauri/src/desktop_settings.rs -o /tmp/test_desktop_settings
+          /tmp/test_desktop_settings
       - name: Verificação completa
         run: bash scripts/ci.sh

@@ -16,6 +16,10 @@ arquivo `LICENSE` da raiz).
 - `src-tauri/src/process_guard.rs` e `src-tauri/src/startup.rs`: lógica de
   ciclo de vida do processo/servidor adaptada da casca do Senda para o binário
   Rust `atrium-server` (sem dependência de Node/`server.mjs`).
+- `src-tauri/nsis/installer.nsi`: template NSIS do Tauri 2.13.1
+  (`tauri-apps/tauri`, licença Apache-2.0 OR MIT), adaptado para incluir a
+  página de opções do ATRIUM (autostart e bandeja). O restante do instalador
+  continua sendo gerado pelo Tauri.
 
 Nenhum arquivo `.env`, segredo, certificado, chave de assinatura ou dado real
 foi copiado do Senda ou de terceiros.

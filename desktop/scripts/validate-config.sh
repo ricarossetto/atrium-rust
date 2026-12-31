@@ -40,6 +40,15 @@ csp = conf["app"]["security"].get("csp", "")
 for directive in ("object-src 'none'", "base-uri 'self'", "frame-ancestors 'none'"):
     assert directive in csp, f"CSP deve incluir {directive}"
 
+nsis = conf["bundle"].get("windows", {}).get("nsis", {})
+template = nsis.get("template")
+assert template == "nsis/installer.nsi", "bundle.windows.nsis.template deve apontar para nsis/installer.nsi"
+template_path = (src_tauri / template).resolve()
+assert template_path.is_file(), f"template NSIS ausente: {template}"
+template_text = template_path.read_text(encoding="utf-8-sig")
+for marker in ("AtriumOptionsPage", "Autostart", "MinimizeToTray", "--autostart"):
+    assert marker in template_text, f"template NSIS não contém {marker}"
+
 resources = conf["bundle"].get("resources", {})
 assert resources, "bundle.resources ausente"
 assert "../resources/bin" in resources, "bundle.resources deve mapear ../resources/bin"

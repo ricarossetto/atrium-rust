@@ -15,7 +15,7 @@
         "height": 860,
         "minWidth": 1024,
         "minHeight": 680,
-        "visible": true,
+        "visible": false,
         "resizable": true,
         "fullscreen": false
       }
@@ -54,7 +54,8 @@
       "nsis": {
         "installMode": "currentUser",
         "displayLanguageSelector": false,
-        "languages": ["PortugueseBR"]
+        "languages": ["PortugueseBR"],
+        "template": "nsis/installer.nsi"
       }
     },
     "macOS": {

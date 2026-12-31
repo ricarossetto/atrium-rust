@@ -19,7 +19,7 @@ O ATRIUM **não** peticiona, **não** registra ciência e **não** deduz prazo a
 
 ### Aplicativo de janela (Windows x64)
 
-Baixe `atrium-desktop-windows-x64-setup.exe` em [Releases](https://github.com/ricarossetto/atrium-rust/releases), dê duplo clique e abra o ATRIUM pelo atalho. O instalador Tauri 2 instala na conta do usuário, sem PowerShell e sem terminal, cria o atalho e o desinstalador, e abre a janela própria com o servidor local e a UI WASM embutidos. O cofre fica em `%APPDATA%\atrium-rust`; o SmartScreen pode avisar porque o instalador ainda não tem assinatura Authenticode (confira o SHA-256 em `SHA256SUMS.txt`). Detalhes em [docs/INSTALL.md](docs/INSTALL.md#aplicativo-de-janela-windows-x64).
+Baixe `atrium-desktop-windows-x64-setup.exe` em [Releases](https://github.com/ricarossetto/atrium-rust/releases), dê duplo clique e abra o ATRIUM pelo atalho. O instalador Tauri 2 instala na conta do usuário, sem PowerShell e sem terminal, cria atalhos e desinstalador, oferece no wizard **Iniciar com o Windows** e **Manter na bandeja ao fechar**, e abre a janela própria com o servidor local e a UI WASM embutidos. Fechar a janela minimiza para a bandeja (menu **Abrir ATRIUM** / **Sair de verdade**), sem console nem navegador; o autostart inicia direto na bandeja. O cofre fica em `%APPDATA%\atrium-rust`; o SmartScreen pode avisar porque o instalador ainda não tem assinatura Authenticode (confira o SHA-256 em `SHA256SUMS.txt`). Detalhes em [docs/INSTALL.md](docs/INSTALL.md#aplicativo-de-janela-windows-x64).
 
 ### Instalador CLI (avançado/headless)
 

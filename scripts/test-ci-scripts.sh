@@ -752,6 +752,14 @@ if [[ -f "$RELEASE_WF" ]]; then
     "release-installers.yml empacota atrium-server no desktop"
   assert_output_contains "$RELEASE_WF" "desktop/scripts/build-ui.sh --sync-only" \
     "release-installers.yml empacota a UI WASM no desktop"
+  assert_output_contains "$RELEASE_WF" 'cargo install tauri-cli --version "2.13.1"' \
+    "release-installers.yml fixa Tauri CLI compatível com o template NSIS"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumOptionsPage" \
+    "template NSIS inclui página de opções do ATRIUM"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "--autostart" \
+    "template NSIS grava autostart com --autostart"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "MinimizeToTray" \
+    "template NSIS grava preferência de bandeja"
   # Executa o comando real de SHA256SUMS.txt do workflow sobre arquivos sintéticos.
   SUMS_ROOT="$TMP_DIR/sums"
   mkdir -p "$SUMS_ROOT/final-release"

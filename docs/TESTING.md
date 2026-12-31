@@ -130,7 +130,7 @@ bash scripts/test-ci-scripts.sh
 bash desktop/scripts/validate-config.sh
 ```
 
-O primeiro confere sintaxe, ajuda, argumentos inválidos, cada regra da higiene em um repositório temporário e o fluxo de publicação. O segundo valida a configuração do aplicativo desktop.
+O primeiro confere sintaxe, ajuda, argumentos inválidos, cada regra da higiene em um repositório temporário, o template NSIS com as opções de autostart/bandeja e o fluxo de publicação. O segundo valida a configuração do aplicativo desktop (inclusive o template NSIS). O CI também compila e roda os testes puros de `desktop/src-tauri/src/desktop_settings.rs` sem Tauri.
 
 ## GitHub Actions
 
