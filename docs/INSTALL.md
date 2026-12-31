@@ -245,7 +245,9 @@ item **Verificar atualizações** do menu da bandeja:
 2. Abra pelo atalho, feche a janela pelo X e confira que o ícone permanece na
    bandeja e que o servidor continua respondendo em `logs\server.log`; use
    **Abrir ATRIUM** e depois **Sair de verdade** e confirme que o processo
-   `atrium-server.exe` também terminou.
+   `atrium-server.exe` terminou, que `server.pid` foi removido e que o log
+   registra `ATRIUM encerrado; servidor local finalizado.` (o mesmo vale ao
+   fechar a janela com `MinimizeToTray=0`).
 3. Saia, execute `"%LOCALAPPDATA%\ATRIUM Rust\atrium-rust-desktop.exe"
    --autostart` (ou reinicie o Windows) e confira que não aparece janela nem
    console, apenas o ícone da bandeja; abra pelo ícone.

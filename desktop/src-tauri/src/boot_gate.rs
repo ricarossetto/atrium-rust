@@ -549,6 +549,10 @@ mod tests {
         let mut gate = BootGate::with_record_path(&path);
         assert_eq!(gate.record_state, ServerRecordState::Unexamined);
         assert!(gate.unterminated_child().is_none());
+        // Sem a limpeza confirmada (regressão R9 #1/5.6), a parada normal
+        // ficava bloqueada e não removia server.pid nem registrava o sucesso.
+        assert!(gate.record_state.blocks_stop_and_update());
+        assert!(!gate.may_remove_record_on_stop(true));
         fs::remove_file(&path).unwrap();
         // Primeira limpeza com gate recriado e sem PID pendente em memória.
         assert!(gate.confirm_record_absent(42));
@@ -568,6 +572,8 @@ mod tests {
         let generation = gate.try_begin_boot().unwrap();
         assert!(gate.finish_attempt(generation));
         gate.finish_boot_worker();
+        assert_eq!(gate.record_state, ServerRecordState::ConfirmedAbsent);
+        assert!(gate.may_remove_record_on_stop(true));
         assert!(gate.begin_update_install());
         assert_eq!(gate.record_state, ServerRecordState::ConfirmedAbsent);
 

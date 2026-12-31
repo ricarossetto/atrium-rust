@@ -27,8 +27,10 @@ em `desktop/src-tauri/Cargo.toml`; por isso não entra no CI básico do workspac
   no início normal e permanece oculta quando iniciada com `--autostart`. O
   ícone na bandeja tem menu **Abrir ATRIUM** / **Verificar atualizações** /
   **Instalar atualização vX** (quando pendente) / **Sair de verdade** (o último
-  encerra o `atrium-server`); fechar a janela esconde para a bandeja quando a
-  preferência `MinimizeToTray` está ligada. O instalador NSIS customizado
+  encerra o `atrium-server`, remove `server.pid` e registra
+  `ATRIUM encerrado; servidor local finalizado.`); fechar a janela esconde
+  para a bandeja quando a preferência `MinimizeToTray` está ligada (com
+  `MinimizeToTray=0` encerra o app/servidor pelo mesmo caminho gracioso). O instalador NSIS customizado
   (`src-tauri/nsis/installer.nsi`) pergunta **Iniciar com o Windows** e
   **Manter na bandeja ao fechar** e grava
   `HKCU\Software\br.adv.atrium.rust\Desktop` (`Autostart`/`MinimizeToTray`) e
