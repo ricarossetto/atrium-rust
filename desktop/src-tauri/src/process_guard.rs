@@ -188,7 +188,49 @@ mod windows_impl {
             name: *mut u16,
             size: *mut u32,
         ) -> i32;
-        fn GetLastError() -> u32;
+        pub(super) fn GetLastError() -> u32;
+        pub(super) fn GetProcessTimes(
+            process: Handle,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    pub(super) struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    pub(super) const ERROR_INVALID_PARAMETER: u32 = 87;
+    pub(super) const ERROR_ACCESS_DENIED: u32 = 5;
+
+    pub(super) fn process_creation_token(pid: u32) -> Option<u64> {
+        if pid == 0 {
+            return None;
+        }
+        // SAFETY: handle válido ou nulo; FILETIME locais vivos durante a chamada
+        // e handle fechado em seguida.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let mut creation = FileTime::default();
+            let mut exit = FileTime::default();
+            let mut kernel = FileTime::default();
+            let mut user = FileTime::default();
+            let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
+            CloseHandle(handle);
+            if ok == 0 {
+                None
+            } else {
+                Some(((creation.high as u64) << 32) | creation.low as u64)
+            }
+        }
     }
 
     /// Job Object com `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: quando o último handle
@@ -306,6 +348,221 @@ fn macos_process_is_zombie(pid: u32) -> bool {
         }
         _ => false,
     }
+}
+
+/// Resultado da consulta de identidade de um PID em relação ao executável do
+/// servidor empacotado desta instalação.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessIdentity {
+    /// Não existe processo vivo com este PID (ou é zumbi).
+    Gone,
+    /// Existe processo vivo, porém não é o executável esperado (ou é outra
+    /// instância/outro executável).
+    Foreign,
+    /// Processo vivo e é o executável esperado (confirmado).
+    OurServer,
+    /// Não foi possível consultar com segurança (permissão/erro); não prova
+    /// ausência nem término.
+    Unknown,
+}
+
+/// Classifica a identidade combinando a consulta do executável com a identidade
+/// de criação do processo, quando disponível, para distinguir reutilização do
+/// mesmo PID por outra instância do mesmo executável.
+pub fn classify_process_identity(
+    identity: ProcessIdentity,
+    expected_creation: Option<u64>,
+    actual_creation: Option<u64>,
+) -> ProcessIdentity {
+    match identity {
+        ProcessIdentity::OurServer => match expected_creation {
+            None => ProcessIdentity::OurServer,
+            Some(expected) => match actual_creation {
+                Some(actual) if actual == expected => ProcessIdentity::OurServer,
+                Some(_) => ProcessIdentity::Foreign,
+                None => ProcessIdentity::Unknown,
+            },
+        },
+        other => other,
+    }
+}
+
+/// Consulta se `pid` é o servidor empacotado desta instalação, distinguindo
+/// ausência confirmada (`Gone`) de falha de consulta (`Unknown`).
+pub fn query_process_identity(pid: u32, bundled_server: &Path) -> ProcessIdentity {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_impl::*;
+        if pid == 0 || pid == std::process::id() {
+            return ProcessIdentity::Foreign;
+        }
+        // SAFETY: handle válido ou nulo; buffers locais vivos durante as chamadas
+        // e handle sempre fechado antes de retornar.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                let error = GetLastError();
+                return if error == ERROR_INVALID_PARAMETER {
+                    ProcessIdentity::Gone
+                } else {
+                    ProcessIdentity::Unknown
+                };
+            }
+            let mut code = 0u32;
+            if GetExitCodeProcess(handle, &mut code) == 0 {
+                CloseHandle(handle);
+                return ProcessIdentity::Unknown;
+            }
+            if code != STILL_ACTIVE {
+                CloseHandle(handle);
+                return ProcessIdentity::Gone;
+            }
+            let mut buffer = vec![0u16; 32_768];
+            let mut size = buffer.len() as u32;
+            let ok = QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size);
+            CloseHandle(handle);
+            if ok == 0 {
+                return ProcessIdentity::Unknown;
+            }
+            let len = if size as usize <= buffer.len() {
+                size as usize
+            } else {
+                buffer.len()
+            };
+            let image = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len]));
+            if same_executable(&image, bundled_server) {
+                ProcessIdentity::OurServer
+            } else {
+                ProcessIdentity::Foreign
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        if pid == 0 || pid > i32::MAX as u32 || pid == std::process::id() {
+            return ProcessIdentity::Foreign;
+        }
+        if unix_kill(pid as i32, 0) != 0 {
+            return match std::io::Error::last_os_error().raw_os_error() {
+                Some(3) => ProcessIdentity::Gone,
+                _ => ProcessIdentity::Unknown,
+            };
+        }
+        #[cfg(target_os = "linux")]
+        {
+            match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => {
+                    if let Some(state) = parse_proc_stat_state(&stat) {
+                        if matches!(state, 'Z' | 'X' | 'x') {
+                            return ProcessIdentity::Gone;
+                        }
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return if unix_kill(pid as i32, 0) != 0 {
+                        ProcessIdentity::Gone
+                    } else {
+                        ProcessIdentity::Unknown
+                    };
+                }
+                Err(_) => return ProcessIdentity::Unknown,
+            }
+            match std::fs::read_link(format!("/proc/{pid}/exe")) {
+                Ok(image) => {
+                    return if same_executable(&image, bundled_server) {
+                        ProcessIdentity::OurServer
+                    } else {
+                        ProcessIdentity::Foreign
+                    };
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return if unix_kill(pid as i32, 0) != 0 {
+                        ProcessIdentity::Gone
+                    } else {
+                        ProcessIdentity::Unknown
+                    };
+                }
+                Err(_) => return ProcessIdentity::Unknown,
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some(image) = process_image_path(pid) {
+                return if same_executable(&image, bundled_server) {
+                    ProcessIdentity::OurServer
+                } else {
+                    ProcessIdentity::Foreign
+                };
+            }
+            if unix_kill(pid as i32, 0) != 0 {
+                return match std::io::Error::last_os_error().raw_os_error() {
+                    Some(3) => ProcessIdentity::Gone,
+                    _ => ProcessIdentity::Unknown,
+                };
+            }
+            return if process_alive(pid) {
+                ProcessIdentity::Unknown
+            } else {
+                ProcessIdentity::Gone
+            };
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = bundled_server;
+            ProcessIdentity::Unknown
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (pid, bundled_server);
+        ProcessIdentity::Unknown
+    }
+}
+
+/// Token de criação do processo (quando o SO permite), usado para distinguir
+/// reutilização do PID por outra instância do mesmo executável.
+pub fn process_creation_token(pid: u32) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        windows_impl::process_creation_token(pid)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let close = stat.rfind(')')?;
+        stat.get(close + 1..)?
+            .split_whitespace()
+            .nth(19)?
+            .parse::<u64>()
+            .ok()
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        let _ = pid;
+        None
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Resolve a identidade esperada do servidor confrontando executável e, quando
+/// fornecido, o token de criação.
+pub fn identity_for_server(
+    pid: u32,
+    bundled_server: &Path,
+    expected_creation: Option<u64>,
+) -> ProcessIdentity {
+    let identity = query_process_identity(pid, bundled_server);
+    let actual_creation = if identity == ProcessIdentity::OurServer && expected_creation.is_some() {
+        process_creation_token(pid)
+    } else {
+        None
+    };
+    classify_process_identity(identity, expected_creation, actual_creation)
 }
 
 /// Indica se o processo `pid` ainda está em execução. Em Unix, processos
@@ -485,13 +742,7 @@ pub fn same_executable(a: &Path, b: &Path) -> bool {
 /// servidor empacotado desta instalação. Assim um PID reciclado por outro
 /// programa nunca é encerrado.
 pub fn is_bundled_server(pid: u32, bundled_server: &Path) -> bool {
-    if pid == 0 || pid == std::process::id() || !process_alive(pid) {
-        return false;
-    }
-    match process_image_path(pid) {
-        Some(image) => same_executable(&image, bundled_server),
-        None => false,
-    }
+    query_process_identity(pid, bundled_server) == ProcessIdentity::OurServer
 }
 
 /// Encerra a árvore do processo do servidor.
@@ -543,30 +794,53 @@ pub fn terminate_tree(pid: u32) {
     }
 }
 
-/// Encerra o PID somente se ele ainda for o servidor empacotado desta
-/// instalação (protege contra PID reciclado por outro executável em uma nova
-/// tentativa de término). Devolve `true` quando o processo deixou de ser o nosso
-/// servidor — seja por já ter saído, por ter sido encerrado, ou porque o número
-/// foi reciclado por outro executável.
-pub fn terminate_bundled_server_if_alive(
+fn terminate_bundled_server_with<Q, T>(
     pid: u32,
-    bundled_server: &Path,
     timeout: std::time::Duration,
-) -> bool {
-    if !is_bundled_server(pid, bundled_server) {
-        return true;
+    mut query: Q,
+    mut terminate: T,
+) -> bool
+where
+    Q: FnMut(u32) -> ProcessIdentity,
+    T: FnMut(u32),
+{
+    match query(pid) {
+        ProcessIdentity::Gone | ProcessIdentity::Foreign => return true,
+        ProcessIdentity::Unknown => return false,
+        ProcessIdentity::OurServer => {}
     }
-    terminate_tree(pid);
+    terminate(pid);
     let start = std::time::Instant::now();
     loop {
-        if !is_bundled_server(pid, bundled_server) {
-            return true;
-        }
-        if start.elapsed() >= timeout {
-            return false;
+        match query(pid) {
+            ProcessIdentity::Gone | ProcessIdentity::Foreign => return true,
+            ProcessIdentity::OurServer | ProcessIdentity::Unknown => {
+                if start.elapsed() >= timeout {
+                    return false;
+                }
+            }
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+}
+
+/// Encerra o PID somente se ele ainda for o servidor empacotado desta
+/// instalação (e, quando fornecido, tiver o token de criação esperado). Devolve
+/// `true` somente quando o processo deixou de ser o nosso servidor; identidade
+/// inconclusiva (`Unknown`) ou timeout mantêm o resultado falso para preservar
+/// o registro e impedir nova abertura.
+pub fn terminate_bundled_server_if_alive(
+    pid: u32,
+    bundled_server: &Path,
+    expected_creation: Option<u64>,
+    timeout: std::time::Duration,
+) -> bool {
+    terminate_bundled_server_with(
+        pid,
+        timeout,
+        |target| identity_for_server(target, bundled_server, expected_creation),
+        terminate_tree,
+    )
 }
 
 /// Espera o processo sumir, por no máximo `timeout`.
@@ -746,7 +1020,7 @@ mod tests {
         let pid = child.id();
         let foreign = std::env::temp_dir().join("atrium-outro-programa.exe");
         assert!(
-            terminate_bundled_server_if_alive(pid, &foreign, Duration::from_millis(100)),
+            terminate_bundled_server_if_alive(pid, &foreign, None, Duration::from_millis(100)),
             "PID de outro executável é tratado como já ausente"
         );
         assert!(
@@ -759,12 +1033,91 @@ mod tests {
             assert!(terminate_bundled_server_if_alive(
                 pid,
                 &image,
+                None,
                 Duration::from_secs(3)
             ));
             assert!(wait_until_gone(pid, Duration::from_secs(3)));
         }
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn identidade_desconhecida_ou_timeout_nao_confirma_termino() {
+        let mut called = 0;
+        assert!(!terminate_bundled_server_with(
+            42,
+            Duration::from_millis(120),
+            |_| ProcessIdentity::Unknown,
+            |_| called += 1,
+        ));
+        assert_eq!(called, 0, "identidade desconhecida não pode encerrar");
+
+        let mut queries = 0;
+        assert!(!terminate_bundled_server_with(
+            42,
+            Duration::from_millis(220),
+            |_| {
+                queries += 1;
+                ProcessIdentity::OurServer
+            },
+            |_| {},
+        ));
+        assert!(queries >= 1, "timeout deve ter consultado o processo");
+
+        assert!(terminate_bundled_server_with(
+            42,
+            Duration::from_millis(100),
+            |_| ProcessIdentity::Gone,
+            |_| called += 1,
+        ));
+        assert_eq!(called, 0);
+
+        assert!(terminate_bundled_server_with(
+            42,
+            Duration::from_secs(1),
+            |_| ProcessIdentity::Foreign,
+            |_| called += 1,
+        ));
+        assert_eq!(called, 0);
+
+        let mut steps = 0;
+        assert!(terminate_bundled_server_with(
+            42,
+            Duration::from_secs(1),
+            |_| {
+                steps += 1;
+                if steps == 1 {
+                    ProcessIdentity::OurServer
+                } else {
+                    ProcessIdentity::Gone
+                }
+            },
+            |_| called += 1,
+        ));
+        assert_eq!(called, 1, "nosso processo pode ser encerrado");
+    }
+
+    #[test]
+    fn identidade_distingue_reuso_do_mesmo_executavel_por_criacao() {
+        assert_eq!(
+            classify_process_identity(ProcessIdentity::OurServer, Some(10), Some(10)),
+            ProcessIdentity::OurServer
+        );
+        assert_eq!(
+            classify_process_identity(ProcessIdentity::OurServer, Some(10), Some(11)),
+            ProcessIdentity::Foreign,
+            "outra instância do mesmo executável não é o nosso processo"
+        );
+        assert_eq!(
+            classify_process_identity(ProcessIdentity::OurServer, Some(10), None),
+            ProcessIdentity::Unknown,
+            "sem token de criação a identidade fica inconclusiva"
+        );
+        assert_eq!(
+            classify_process_identity(ProcessIdentity::Unknown, None, None),
+            ProcessIdentity::Unknown
+        );
     }
 
     #[test]

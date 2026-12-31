@@ -64,6 +64,9 @@ const MAX_HEALTH_RESPONSE_BYTES: u64 = 4096;
 /// Estado da abertura e do servidor local desta sessão.
 struct ShellState {
     child: Option<Child>,
+    /// Handle de filho cujo término não foi confirmado; preserva a identidade
+    /// exata (evita matar PID reciclado) até o retry/limpeza.
+    pending_child: Option<Child>,
     status: StartupStatus,
     /// Porta da tentativa atual, quando há um servidor iniciado.
     port: Option<u16>,
@@ -97,6 +100,7 @@ impl Shell {
             paths,
             state: Mutex::new(ShellState {
                 child: None,
+                pending_child: None,
                 status: StartupStatus::starting(log_path, 0),
                 port: None,
                 boot_token: None,
@@ -542,34 +546,62 @@ fn attach_to_job(app: &tauri::AppHandle, paths: &DesktopPaths, child: &Child) {
 
 /// Encerra um servidor órfão registrado em `server.pid` por uma abertura anterior,
 /// somente se o processo for de fato o binário `atrium-server` desta instalação.
-fn cleanup_recorded_orphan(paths: &DesktopPaths, server: &Path) {
+fn cleanup_recorded_orphan(paths: &DesktopPaths, server: &Path) -> Result<(), Failure> {
     let path = &paths.server_record_path;
     let Some(record) = fs::read_to_string(path)
         .ok()
         .and_then(|text| ServerRecord::parse(&text))
     else {
-        return;
+        return Ok(());
     };
-    if process_guard::is_bundled_server(record.pid, server) {
-        shell_log(
-            paths,
-            &format!(
-                "Servidor de uma abertura anterior ainda em execução (processo {}, porta {}); encerrando antes de abrir um novo.",
-                record.pid, record.port
-            ),
-        );
-        process_guard::terminate_tree(record.pid);
-        if !process_guard::wait_until_gone(record.pid, Duration::from_secs(5)) {
+    let identity = process_guard::identity_for_server(record.pid, server, record.creation_token);
+    match identity {
+        process_guard::ProcessIdentity::Gone | process_guard::ProcessIdentity::Foreign => {
+            let _ = fs::remove_file(path);
+            Ok(())
+        }
+        process_guard::ProcessIdentity::Unknown => {
             shell_log(
                 paths,
                 &format!(
-                    "Aviso: o processo {} não encerrou em 5 segundos.",
+                    "Aviso: não foi possível confirmar a identidade do processo {} registrado em server.pid; registro preservado e nova abertura cancelada.",
                     record.pid
                 ),
             );
+            Err(Failure::Spawn(
+                "Não foi possível confirmar com segurança se o servidor anterior ainda está em execução; o registro de PID foi preservado. Feche o ATRIUM e tente de novo."
+                    .to_string(),
+            ))
+        }
+        process_guard::ProcessIdentity::OurServer => {
+            shell_log(
+                paths,
+                &format!(
+                    "Servidor de uma abertura anterior ainda em execução (processo {}, porta {}); encerrando antes de abrir um novo.",
+                    record.pid, record.port
+                ),
+            );
+            let confirmed = process_guard::terminate_bundled_server_if_alive(
+                record.pid,
+                server,
+                record.creation_token,
+                Duration::from_secs(5),
+            );
+            if confirmed {
+                let _ = fs::remove_file(path);
+                Ok(())
+            } else {
+                shell_log(
+                    paths,
+                    &format!(
+                        "Aviso: o processo {} não confirmou término em 5 segundos (ou identidade inconclusiva); server.pid preservado e abertura cancelada.",
+                        record.pid
+                    ),
+                );
+                Err(Failure::LockHeld { pid: record.pid })
+            }
         }
     }
-    let _ = fs::remove_file(path);
 }
 
 /// Inicia uma abertura em segundo plano. Devolve o estado inicial.
@@ -602,7 +634,9 @@ pub(crate) fn start_boot(app: &tauri::AppHandle) -> StartupStatus {
                         "Aviso: o processo {pid} não confirmou término ao iniciar nova abertura."
                     ),
                 );
-                lock_state(&app).gate.record_unterminated_child(pid);
+                let mut guard = lock_state(&app);
+                guard.gate.record_unterminated_child(pid);
+                guard.pending_child = Some(child);
                 previous_unconfirmed = Some(pid);
             } else {
                 let _ = fs::remove_file(&paths.server_record_path);
@@ -619,27 +653,11 @@ pub(crate) fn start_boot(app: &tauri::AppHandle) -> StartupStatus {
                 )),
             );
         } else {
-            // PID pendente de cancelamento anterior também é reconferido por
-            // identidade antes de qualquer nova abertura.
+            // PID/filho pendente de cancelamento anterior também é reconferido
+            // por identidade/handle antes de qualquer nova abertura.
             let pending_pid = lock_state(&app).gate.unterminated_child();
-            let pending_resolved = match pending_pid {
-                Some(pid) => match bundled_server(&app) {
-                    Ok(server) => process_guard::terminate_bundled_server_if_alive(
-                        pid,
-                        &server,
-                        Duration::from_secs(2),
-                    ),
-                    Err(_) => false,
-                },
-                None => true,
-            };
+            let pending_resolved = pending_pid.is_none() || retry_pending_child(&app);
             if pending_resolved {
-                if let Some(pid) = pending_pid {
-                    let mut guard = lock_state(&app);
-                    if guard.gate.unterminated_child() == Some(pid) {
-                        guard.gate.clear_unterminated_child();
-                    }
-                }
                 run_boot(&app, generation);
             } else {
                 finish_failed(
@@ -727,7 +745,9 @@ fn run_boot(app: &tauri::AppHandle, generation: u64) {
             "Aviso: diretório de estáticos da UI WASM não encontrado (rode desktop/scripts/build-ui.sh ou defina ATRIUM_STATIC_DIR).",
         ),
     }
-    cleanup_recorded_orphan(&paths, &server);
+    if let Err(failure) = cleanup_recorded_orphan(&paths, &server) {
+        return finish_failed(app, generation, failure);
+    }
 
     let mut budget = RetryBudget::default();
     loop {
@@ -761,10 +781,17 @@ fn run_boot(app: &tauri::AppHandle, generation: u64) {
             Err(message) => return finish_failed(app, generation, Failure::Spawn(message)),
         };
         let pid = child.id();
+        let creation_token = process_guard::process_creation_token(pid);
         attach_to_job(app, &paths, &child);
         let _ = runtime_env::write_private_file_atomic(
             &paths.server_record_path,
-            ServerRecord { pid, port }.to_text().as_bytes(),
+            ServerRecord {
+                pid,
+                port,
+                creation_token,
+            }
+            .to_text()
+            .as_bytes(),
         );
         shell_log(
             &paths,
@@ -782,7 +809,9 @@ fn run_boot(app: &tauri::AppHandle, generation: u64) {
                             "Aviso: servidor de geração cancelada (processo {pid}) não confirmou término."
                         ),
                     );
-                    lock_state(app).gate.record_unterminated_child(pid);
+                    let mut guard = lock_state(app);
+                    guard.gate.record_unterminated_child(pid);
+                    guard.pending_child = Some(child);
                 }
                 return;
             }
@@ -828,8 +857,12 @@ fn run_boot(app: &tauri::AppHandle, generation: u64) {
                         "Um servidor anterior do ATRIUM (processo {orphan}) ainda segura os dados; encerrando esse processo e abrindo um servidor limpo."
                     ),
                 );
-                process_guard::terminate_tree(orphan);
-                if !process_guard::wait_until_gone(orphan, Duration::from_secs(5)) {
+                if !process_guard::terminate_bundled_server_if_alive(
+                    orphan,
+                    &server,
+                    None,
+                    Duration::from_secs(5),
+                ) {
                     return finish_failed(app, generation, Failure::LockHeld { pid: orphan });
                 }
             }
@@ -1043,6 +1076,45 @@ fn server_health(app: tauri::AppHandle) -> ServerHealth {
     }
 }
 
+/// Reconfirma e tenta encerrar o filho pendente usando o handle preservado (ou,
+/// na falta dele, identidade do executável). Lê o PID sem manter o mutex durante
+/// a espera e só limpa o registro se o PID verificado ainda for o mesmo.
+fn retry_pending_child(app: &tauri::AppHandle) -> bool {
+    boot_gate::confirm_unterminated_child(
+        || lock_state(app).gate.unterminated_child(),
+        |pid| {
+            let pending_child = { lock_state(app).pending_child.take() };
+            match pending_child {
+                Some(mut child) => {
+                    let ok = process_guard::terminate_child(&mut child);
+                    if !ok {
+                        lock_state(app).pending_child = Some(child);
+                    }
+                    ok
+                }
+                None => match bundled_server(app) {
+                    Ok(server) => process_guard::terminate_bundled_server_if_alive(
+                        pid,
+                        &server,
+                        None,
+                        Duration::from_secs(2),
+                    ),
+                    Err(_) => false,
+                },
+            }
+        },
+        |pid| {
+            let mut guard = lock_state(app);
+            if guard.gate.unterminated_child() == Some(pid) {
+                guard.gate.clear_unterminated_child();
+                true
+            } else {
+                false
+            }
+        },
+    )
+}
+
 fn stop_server_internal(app: &tauri::AppHandle, lock_update: bool, wait_boot_worker: bool) -> bool {
     let paths = shell_paths(app).clone();
     let child = {
@@ -1063,7 +1135,10 @@ fn stop_server_internal(app: &tauri::AppHandle, lock_update: bool, wait_boot_wor
         let pid = child.id();
         if !process_guard::terminate_child(&mut child) {
             all_stopped = false;
-            lock_state(app).gate.record_unterminated_child(pid);
+            let mut guard = lock_state(app);
+            guard.gate.record_unterminated_child(pid);
+            guard.pending_child = Some(child);
+            drop(guard);
             shell_log(
                 &paths,
                 &format!("Aviso: o servidor local (processo {pid}) não confirmou término."),
@@ -1094,7 +1169,10 @@ fn stop_server_internal(app: &tauri::AppHandle, lock_update: bool, wait_boot_wor
             let pid = child.id();
             if !process_guard::terminate_child(&mut child) {
                 all_stopped = false;
-                lock_state(app).gate.record_unterminated_child(pid);
+                let mut guard = lock_state(app);
+                guard.gate.record_unterminated_child(pid);
+                guard.pending_child = Some(child);
+                drop(guard);
                 shell_log(
                     &paths,
                     &format!("Aviso: servidor tardio (processo {pid}) não confirmou término."),
@@ -1102,30 +1180,9 @@ fn stop_server_internal(app: &tauri::AppHandle, lock_update: bool, wait_boot_wor
             }
         }
     }
-    // Se algum cancelamento não confirmou término, tenta novamente pelo PID
-    // registrado no gate, conferindo o executável e sem reter o mutex durante
-    // a espera (a limpeza reacquire o lock com segurança).
-    let pending_confirmed = boot_gate::confirm_unterminated_child(
-        || lock_state(app).gate.unterminated_child(),
-        |pid| match bundled_server(app) {
-            Ok(server) => process_guard::terminate_bundled_server_if_alive(
-                pid,
-                &server,
-                Duration::from_secs(2),
-            ),
-            Err(_) => false,
-        },
-        |pid| {
-            let mut guard = lock_state(app);
-            if guard.gate.unterminated_child() == Some(pid) {
-                guard.gate.clear_unterminated_child();
-                true
-            } else {
-                false
-            }
-        },
-    );
-    if !pending_confirmed {
+    // Se algum cancelamento não confirmou término, tenta novamente usando o
+    // handle preservado/identidade, sem reter o mutex durante a espera.
+    if lock_state(app).gate.unterminated_child().is_some() && !retry_pending_child(app) {
         all_stopped = false;
         shell_log(
             &paths,

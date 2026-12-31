@@ -97,32 +97,43 @@ duplo clique, sem PowerShell, sem flags e sem terminal:
    `ui-dist\styles.css`, `ui-dist\bootstrap.js` e `bin\README.md`), além do
    marcador `.atrium-rust-install`. O marcador atual é
    `ATRIUM_RUST_INSTALL_V2|br.adv.atrium.rust|pasta` gravado/lido em UTF-16LE
-   explícito (preserva caminhos Unicode; o V1 antigo só é aceito quando o
-   conteúdo é exatamente a conversão ANSI esperada do caminho atual e o
-   registro aponta para a mesma pasta; o legado `ATRIUM Rust` só é aceito
-   exatamente, removendo apenas CR/LF finais, com registro coincidente;
-   vazio/adulterado é tratado como colisão); pasta não reconhecida com qualquer
-   destino já existente é recusada sem sobrescrever nem apagar nada. O
-   instalador só copia para `bin\` e remove de lá a lista explícita dos 10
-   runtimes VC++ do bundle, usando diretório temporário exclusivo por execução
-   (não `bin\.atrium-tmp` fixo), validando o conjunto obrigatório e
-   comparando o conteúdo byte a byte antes e depois de promover. O instalador
-   faz backup dos destinos existentes antes de alterar arquivos e extrai
-   primeiro todos os `File` para uma área temporária exclusiva no mesmo volume
-   (`.atrium-rust-stage-*`); só depois promove cada destino por `Rename`
-   verificado. Assim falha de abertura/escrita nativa durante a extração
-   (ex.: disco cheio/truncamento) fica no staging e não trunca os arquivos
-   ativos; `.onInstFailed` também aciona rollback/limpeza em aborto nativo.
-   Falha na preparação do backup não altera nada e reabre a instalação anterior
+   explícito (preserva caminhos Unicode; qualquer marcador V1 — texto exato ou
+   conversão ANSI esperada do caminho — só é aceito com o registro
+   `InstallLocation` apontando para a mesma pasta; o legado `ATRIUM Rust` só é
+   aceito exatamente, sem segunda linha/conteúdo adicional e removendo apenas
+   CR/LF finais, também com registro coincidente; vazio/adulterado é tratado
+   como colisão). Sem marcador, um `InstallLocation` remanescente só é aceito
+   como instalação ATRIUM com evidência dos arquivos próprios principais
+   (`atrium-rust-desktop.exe`, `uninstall.exe`, `bin\atrium-server.exe`,
+   `ui-dist\index.html`); senão as checagens de colisão completas rodam e
+   recusam qualquer destino do bundle já existente. O instalador só copia para
+   `bin\` e remove de lá a lista explícita dos 10 runtimes VC++ do bundle,
+   usando diretório temporário exclusivo por execução (não `bin\.atrium-tmp`
+   fixo), validando o conjunto obrigatório e comparando o conteúdo byte a byte
+   antes e depois de promover. O instalador faz backup dos destinos existentes
+   antes de alterar arquivos e extrai primeiro todos os `File` para uma área
+   temporária exclusiva no mesmo volume (`.atrium-rust-stage-*`); só então
+   promove cada destino por `Rename` verificado. Assim falha de abertura/escrita
+   nativa durante a extração (ex.: disco cheio/truncamento) fica no staging e
+   não trunca os arquivos ativos; `.onInstFailed` também aciona limpeza/aborto
+   nativo. Até a primeira promoção (`AtriumModificationStarted=0`) nenhum
+   arquivo ativo é reescrito: o fluxo sai do staging, remove apenas
+   temporários/backup próprio e reabre a versão anterior reconhecida sem
+   `CopyFiles` sobre os ativos; o rollback é armado imediatamente antes do
+   primeiro `Delete` da promoção. A limpeza do staging muda para diretório
+   seguro antes do `RMDir`, confere se a pasta sumiu e registra falha. Falha na
+   preparação do backup não altera nada e reabre a instalação anterior
    reconhecida (inclusive em atualização silenciosa); em falha de promoção,
    validação ou marcador, restaura os arquivos anteriores (ou remove os novos
    em instalação nova) e relança o aplicativo anterior somente se a restauração
    for confirmada. Se a restauração falhar, o backup fica preservado em
-   `%TEMP%\atrium-rust-backup-*` com `rollback-failed.txt`, o aplicativo não é
-   relançado e a recuperação é manual. O cenário real de falta de espaço em
-   disco no Windows ainda precisa ser ensaiado no Sandbox/Windows (até lá, a
-   garantia cobre staging isolado e promoção verificada; interrupção abrupta do
-   processo instalador não é transacional). Ao trocar de pasta personalizada (A → B) com **Iniciar com o Windows**
+   `%TEMP%\atrium-rust-backup-*`; a gravação de `rollback-failed.txt` é
+   conferida (em disco cheio pode falhar e o erro é registrado sem apagar o
+   backup), o aplicativo não é relançado e a recuperação é manual. O cenário
+   real de falta de espaço em disco no Windows ainda precisa ser ensaiado no
+   Sandbox/Windows (até lá, a garantia cobre staging isolado, ausência de
+   escrita nos ativos antes da promoção e promoção verificada; interrupção
+   abrupta do processo instalador não é transacional). Ao trocar de pasta personalizada (A → B) com **Iniciar com o Windows**
    marcado, o instalador corrige o valor `Run\ATRIUM Rust` para a pasta B; se
    desmarcado, o instalador remove o comando próprio de A; comandos de outros
    programas não são tocados. O desinstalador apenas remove o comando próprio
@@ -170,18 +181,21 @@ item **Verificar atualizações** do menu da bandeja:
   divergente, download expirado, falha de spawn do NSIS ou falha ao encerrar o
   servidor/abertura) mantém o ATRIUM na versão atual e religa o servidor local;
   o motivo fica no `logs\server.log` (URLs são sanitizadas sem query/fragmento/
-  userinfo). Se o NSIS já iniciou e falhar na extração/promoção/validação dos
-  arquivos, ele tenta fazer rollback dos destinos a partir do backup e só
-  relança o aplicativo anterior se a restauração for confirmada; se a
-  restauração falhar, preserva o backup em `%TEMP%\atrium-rust-backup-*` com
-  `rollback-failed.txt` e não relança o app (recuperação manual). A extração
-  ocorre antes em `.atrium-rust-stage-*` (mesmo volume), então erro de escrita
-  nativo não trunca os arquivos ativos; falha na preparação do backup antes de
-  alterar arquivos reabre a instalação anterior reconhecida. O cofre em
-  `%APPDATA%\atrium-rust` fica fora desse fluxo. Uma interrupção abrupta do
-  processo do instalador (queda de energia/morte forçada) não é transacional;
-  nesse caso reinstale o setup ou use o backup do cofre. Falta validar em
-  Windows/Sandbox o cenário real de falta de espaço durante a extração. O
+  userinfo). Se o NSIS já iniciou e falhar na extração antes da promoção, ele
+  limpa staging/backup e reabre o app anterior sem reescrever os ativos; em
+  falha de promoção/validação/marcador, tenta restaurar os destinos a partir do
+  backup e só relança o aplicativo anterior se a restauração for confirmada. Se
+  a restauração falhar, preserva o backup em `%TEMP%\atrium-rust-backup-*`; a
+  escrita de `rollback-failed.txt` é conferida e pode faltar em disco cheio
+  (registrada no erro, sem apagar o backup), e o app não é relançado
+  (recuperação manual). A extração ocorre antes em `.atrium-rust-stage-*`
+  (mesmo volume), então erro de escrita nativo não trunca os arquivos ativos;
+  falha na preparação do backup antes de alterar arquivos reabre a instalação
+  anterior reconhecida. O cofre em `%APPDATA%\atrium-rust` fica fora desse
+  fluxo. Uma interrupção abrupta do processo do instalador (queda de
+  energia/morte forçada) não é transacional; nesse caso reinstale o setup ou
+  use o backup do cofre. Falta validar em Windows/Sandbox o cenário real de
+  falta de espaço durante a extração e a restauração sob disco cheio. O
   instalador NSIS continua sem Authenticode; o SmartScreen pode avisar também
   na execução silenciosa do atualizador.
 

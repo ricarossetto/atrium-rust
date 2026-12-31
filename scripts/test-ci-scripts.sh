@@ -798,6 +798,12 @@ if [[ -f "$RELEASE_WF" ]]; then
     "template NSIS captura aborto nativo de instalação para rollback"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumMarkerV1ExpectedAnsi" \
     "template NSIS restringe compatibilidade V1 à conversão ANSI esperada"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumMarkerExtra" \
+    "template NSIS rejeita conteúdo adicional no marcador legado"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumStageCleanupFailed" \
+    "template NSIS verifica e registra falha ao remover staging"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumDiagnosticFailed" \
+    "template NSIS verifica retorno de FileWriteUTF16LE do diagnóstico"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumMarkRollbackFailed" \
     "template NSIS registra arquivo cuja restauração falhou"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "rollback-failed.txt" \

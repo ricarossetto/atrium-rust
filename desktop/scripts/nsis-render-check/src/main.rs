@@ -214,6 +214,23 @@ fn main() {
     }
     assert!(rendered.contains("SetOutPath \"$AtriumStageDir\""));
     assert!(
+        rendered.find("SetOutPath \"$AtriumStageDir\"").unwrap()
+            < rendered.find("\"/oname=").unwrap(),
+        "SetOutPath do staging deve preceder os File"
+    );
+    assert!(
+        rendered.rfind("\"/oname=").unwrap()
+            < rendered.rfind("!insertmacro AtriumPromotePath").unwrap(),
+        "todos os File devem ocorrer antes da promoção"
+    );
+    assert!(
+        rendered
+            .find("StrCpy $AtriumModificationStarted 1")
+            .unwrap()
+            < rendered.find("!insertmacro AtriumPromotePath").unwrap(),
+        "rollback deve ser armado imediatamente antes da promoção"
+    );
+    assert!(
         lines.iter().any(|line| *line
             == "!insertmacro AtriumPromotePath \"$AtriumStageDir\\${MAINBINARYNAME}.exe\" \"$INSTDIR\\${MAINBINARYNAME}.exe\""),
         "promoção do executável principal ausente/incorreta"

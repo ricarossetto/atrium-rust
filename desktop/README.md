@@ -63,16 +63,21 @@ em `desktop/src-tauri/Cargo.toml`; por isso não entra no CI básico do workspac
   servidor/boot) mantêm o app/servidor na versão atual e religam o servidor;
   se o NSIS já iniciou e falhar, ele extrai os arquivos primeiro para
   `.atrium-rust-stage-*` (mesmo volume) e só promove destinos por `Rename`
-  verificado, tentando restaurar o backup e só relançando o app anterior se a
-  restauração for confirmada. Se a restauração falhar, o backup é preservado em
-  `%TEMP%\atrium-rust-backup-*` com `rollback-failed.txt`, o app não é
-  relançado e a recuperação é manual; falha na preparação do backup (antes de
-  alterar arquivos) reabre a versão atual quando havia instalação reconhecida,
-  inclusive em atualização silenciosa; `.onInstFailed` aciona
-  rollback/limpeza em aborto nativo. Erro de escrita durante a extração fica no
-  staging e não trunca os ativos, mas o cenário real de disco cheio no Windows
-  ainda precisa ser ensaiado; interrupção abrupta do instalador/power loss não é
-  transacional. URLs em erros/logs são sanitizadas
+  verificado. Até a primeira promoção nenhum arquivo ativo é reescrito: falha
+  na extração/criação do staging apenas limpa temporários/backup e reabre a
+  versão anterior reconhecida; o rollback é armado imediatamente antes do
+  primeiro `Delete` da promoção. A limpeza do staging sai do diretório
+  corrente, confere se sumiu e registra falha. Em falha de promoção tenta
+  restaurar o backup e só relança o app anterior se a restauração for
+  confirmada. Se a restauração falhar, o backup é preservado em
+  `%TEMP%\atrium-rust-backup-*`, a gravação de `rollback-failed.txt` é
+  conferida (pode falhar em disco cheio sem apagar o backup), o app não é
+  relançado e a recuperação é manual; falha na preparação do backup reabre a
+  versão atual quando havia instalação reconhecida, inclusive em atualização
+  silenciosa; `.onInstFailed` aciona o fluxo de falha nativo. Erro de escrita
+  durante a extração fica no staging e não trunca os ativos, mas o cenário real
+  de disco cheio no Windows ainda precisa ser ensaiado; interrupção abrupta do
+  instalador/power loss não é transacional. URLs em erros/logs são sanitizadas
   (sem query/fragmento/userinfo). Nenhuma chave ou segredo novo foi criado; o
   `tauri-plugin-updater` do Senda continua fora.
 - **Instalador de janela Windows x64:** o job `desktop-windows-x64` de
@@ -345,24 +350,29 @@ renderizados do bundle (recursos como `ui-dist\styles.css`,
 `ui-dist\bootstrap.js`, `bin\README.md`, executáveis, runtimes, marcador) —
 não só alguns nomes. O marcador `.atrium-rust-install` atual contém
 `ATRIUM_RUST_INSTALL_V2|br.adv.atrium.rust|<pasta>` em UTF-16LE explícito
-(caminhos Unicode preservados; o V1 só é aceito como a conversão ANSI esperada
-exata do caminho atual com registro coincidente e o legado `ATRIUM Rust` só
-exato após remover apenas CR/LF finais, também com registro coincidente;
-vazio/adulterado é colisão); em pasta não reconhecida, qualquer destino
-existente aborta sem sobrescrever nem apagar nada, enquanto arquivos alheios
-fora dos destinos (inclusive `bin\.atrium-tmp*`) são preservados. O temporário
-de runtime é exclusivo por execução (`bin\.atrium-rust-rt-<pid>-<tick>-<n>`).
-Antes de alterar arquivos o instalador grava backup dos destinos existentes e
-extrai os `File` para `.atrium-rust-stage-*` no mesmo volume; só então promove
-cada destino por `Rename` verificado. Em falha de promoção, validação ou
-marcador ele restaura o backup (ou remove os novos em instalação nova) e
-relança o exe anterior somente se a restauração foi confirmada; `.onInstFailed`
-cobre aborto nativo. Falha na restauração preserva
-`%TEMP%\atrium-rust-backup-*` e `rollback-failed.txt` sem relançar o app;
-falha na preparação do backup não altera arquivos e reabre a instalação
-anterior. A garantia para erro de escrita durante a extração é o staging
-isolado; o cenário real de disco cheio no Windows ainda será ensaiado no
-Sandbox. O desinstalador de uma pasta antiga
+(caminhos Unicode preservados; qualquer V1, exato ou conversão ANSI esperada
+do caminho, exige registro `InstallLocation` coincidente; o legado `ATRIUM
+Rust` só exato, sem segunda linha/conteúdo adicional e removendo apenas CR/LF
+finais, também com registro coincidente; vazio/adulterado é colisão). Sem
+marcador, `InstallLocation` só reconhece instalação antiga com evidência de
+`atrium-rust-desktop.exe`, `uninstall.exe`, `bin\atrium-server.exe` e
+`ui-dist\index.html`; senão as checagens de colisão completas rodam. Em pasta
+não reconhecida, qualquer destino existente aborta sem sobrescrever nem apagar
+nada, enquanto arquivos alheios fora dos destinos (inclusive
+`bin\.atrium-tmp*`) são preservados. O temporário de runtime é exclusivo por
+execução (`bin\.atrium-rust-rt-<pid>-<tick>-<n>`). Antes de alterar arquivos o
+instalador grava backup dos destinos existentes e extrai os `File` para
+`.atrium-rust-stage-*` no mesmo volume; só então promove cada destino por
+`Rename` verificado. Falha antes da promoção (criação/extração do staging) não
+reescreve ativos: limpa temporários/backup e reabre a versão anterior
+reconhecida; o rollback é armado antes do primeiro `Delete` da promoção. Em
+falha de promoção, validação ou marcador ele restaura o backup (ou remove os
+novos em instalação nova) e relança o exe anterior somente se a restauração foi
+confirmada; `.onInstFailed` cobre aborto nativo. Falha na restauração preserva
+`%TEMP%\atrium-rust-backup-*`; `rollback-failed.txt` é conferido e pode faltar
+em disco cheio (sem apagar o backup), e o app não é relançado. A garantia para
+erro de escrita durante a extração é o staging isolado; o cenário real de
+disco cheio no Windows ainda será ensaiado no Sandbox. O desinstalador de uma pasta antiga
 A executado depois de migrar para B compara `InstallLocation` com seu
 `$INSTDIR` e remove apenas arquivos próprios de A, sem desregistrar B nem
 tocar preferências/Run/associações/cofre (mesmo com remover dados em A); só a
@@ -531,7 +541,7 @@ cargo test --manifest-path desktop/src-tauri/Cargo.toml
   `ATRIUM_DESKTOP_UPDATE_FEED_URL`). O job `desktop-windows-x64` precisa
   recompilar o shell com a nova dependência `atrium-installer`.
 - [ ] Revalidar no Sandbox novo (com atualizar `$ExpectedSha`/`$ExpectedSize`):
-  verificações `6B.1`–`6B.23` para colisão completa (inclusive
+  verificações `6B.1`–`6B.27` para colisão completa (inclusive
   `ui-dist\styles.css`, `ui-dist\bootstrap.js`, `bin\README.md` e marcador
   vazio), sentinelas raiz/`bin\terceiro.dll`/`.atrium-tmp*` em
   instalação/reinstalação/desinstalação, rollback em falha de cópia/lock,

@@ -114,6 +114,11 @@ for marker in (
     "AtriumCleanupStage",
     ".onInstFailed",
     "AtriumMarkerV1ExpectedAnsi",
+    "AtriumMarkerExtra",
+    "AtriumMarkerV1Match",
+    "AtriumStageCleanupFailed",
+    "AtriumDiagnosticFailed",
+    "AtriumPromotePath",
     "SetOverwrite try",
     "nsExec::ExecToStack",
     "AtriumIsActiveInstall",
@@ -146,13 +151,30 @@ assert '$AtriumRelaunchOld = 1' in fail_body
 section_install = template_text.split("Section Install", 1)[1].split("SectionEnd", 1)[0]
 assert section_install.index('StrCpy $AtriumRelaunchOld $AtriumInstallRecognized') < section_install.index('Call AtriumBackupExisting')
 assert section_install.count('Call AtriumFailInstall') >= 5, "falhas nativas de File/WriteUninstaller devem chamar AtriumFailInstall"
+assert section_install.count('StrCpy $AtriumModificationStarted 1') == 1
+arm_pos = section_install.index('StrCpy $AtriumModificationStarted 1')
 assert section_install.index('SetOutPath "$AtriumStageDir"') < section_install.index('!insertmacro AtriumPromotePath')
-assert section_install.index('SetOutPath "$AtriumStageDir"') < section_install.index('CreateDirectory "$INSTDIR"')
 assert section_install.index('SetOutPath "$AtriumStageDir"') < section_install.index('File /oname=${MAINBINARYNAME}.exe')
-assert section_install.index('File /oname=${MAINBINARYNAME}.exe') < section_install.index('!insertmacro AtriumPromotePath')
-assert section_install.index('!insertmacro AtriumPromotePath') < section_install.index('SetOutPath "$INSTDIR"')
+assert section_install.index('File /oname=${MAINBINARYNAME}.exe') < arm_pos
+assert section_install.rfind('File /a "/oname=') < arm_pos
+assert arm_pos < section_install.index('!insertmacro AtriumPromotePath')
+assert section_install.index('StrCpy $AtriumModificationStarted 1') < section_install.index('!insertmacro AtriumPromotePath')
 failed_body = template_text.split("Function .onInstFailed", 1)[1].split("FunctionEnd", 1)[0]
-assert 'Call AtriumFailInstall' in failed_body and 'Call AtriumCleanupStage' in failed_body
+assert 'Call AtriumFailInstall' in failed_body
+cleanup_body = template_text.split("Function AtriumCleanupStage", 1)[1].split("FunctionEnd", 1)[0]
+assert 'SetOutPath "$TEMP"' in cleanup_body and cleanup_body.index('SetOutPath "$TEMP"') < cleanup_body.index('RMDir /r "$AtriumStageDir"')
+assert '${If} ${FileExists} "$AtriumStageDir"' in cleanup_body and '$AtriumStageCleanupFailed 1' in cleanup_body
+rollback_body2 = rollback_body
+assert rollback_body2.count('FileWriteUTF16LE') == 1 and 'StrCpy $AtriumDiagnosticFailed 1' in rollback_body2
+fail_body2 = fail_body
+assert 'Call AtriumCleanupStage' in fail_body2 and 'RMDir /r "$AtriumBackupDir"' in fail_body2
+assert 'StrCpy $AtriumModificationStarted 1' not in fail_body2
+marker_body = template_text.split("Function AtriumMarkerIsOwn", 1)[1].split("FunctionEnd", 1)[0]
+assert 'FileRead $AtriumMarkerHandle $AtriumMarkerExtra' in marker_body
+assert marker_body.count('ReadRegStr $AtriumRegLocation SHCTX "${UNINSTKEY}" "InstallLocation"') >= 2
+checkdir_body = template_text.split("Function AtriumCheckInstallDir", 1)[1].split("FunctionEnd", 1)[0]
+assert checkdir_body.index('ReadRegStr $AtriumRegLocation') < checkdir_body.index('FileExists} "$INSTDIR\\uninstall.exe"')
+assert checkdir_body.index('FileExists} "$INSTDIR\\uninstall.exe"') < checkdir_body.index('AtriumCheckCollisionPath "$INSTDIR\\${MAINBINARYNAME}.exe"')
 assert r'!insertmacro AtriumPromotePath "$AtriumStageDir\${MAINBINARYNAME}.exe" "$INSTDIR\${MAINBINARYNAME}.exe"' in section_install
 assert 'Call AtriumCleanupStage' in template_text
 assert '.onInstFailed' in template_text

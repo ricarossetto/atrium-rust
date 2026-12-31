@@ -86,26 +86,36 @@ pub fn now_utc_timestamp() -> String {
 pub struct ServerRecord {
     pub pid: u32,
     pub port: u16,
+    /// Token de criação do processo (SO-dependente); distingue reutilização do
+    /// PID por outra instância do mesmo executável. Ausente em registros antigos.
+    pub creation_token: Option<u64>,
 }
 
 impl ServerRecord {
     pub fn to_text(self) -> String {
-        format!("pid={}\nport={}\n", self.pid, self.port)
+        let mut text = format!("pid={}\nport={}\n", self.pid, self.port);
+        if let Some(token) = self.creation_token {
+            text.push_str(&format!("creation={token}\n"));
+        }
+        text
     }
 
     pub fn parse(text: &str) -> Option<Self> {
         let mut pid = None;
         let mut port = None;
+        let mut creation_token = None;
         for line in text.lines() {
             match line.trim().split_once('=') {
                 Some(("pid", value)) => pid = value.trim().parse::<u32>().ok().filter(|p| *p > 0),
                 Some(("port", value)) => port = value.trim().parse::<u16>().ok(),
+                Some(("creation", value)) => creation_token = value.trim().parse::<u64>().ok(),
                 _ => {}
             }
         }
         Some(Self {
             pid: pid?,
             port: port?,
+            creation_token,
         })
     }
 }
@@ -362,8 +372,17 @@ mod tests {
         let record = ServerRecord {
             pid: 1234,
             port: 51515,
+            creation_token: Some(987_654_321),
         };
         assert_eq!(ServerRecord::parse(&record.to_text()), Some(record));
+        assert_eq!(
+            ServerRecord::parse("pid=1234\nport=51515\n"),
+            Some(ServerRecord {
+                pid: 1234,
+                port: 51515,
+                creation_token: None,
+            })
+        );
         assert_eq!(ServerRecord::parse("pid=abc\nport=1"), None);
         assert_eq!(ServerRecord::parse(""), None);
     }
