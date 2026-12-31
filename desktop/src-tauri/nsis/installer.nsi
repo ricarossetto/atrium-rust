@@ -169,6 +169,8 @@ Var AtriumRollbackFailed
 Var AtriumRollbackFailedPath
 Var AtriumDiagnosticFailed
 Var AtriumStageCleanupFailed
+Var AtriumBackupCleanupFailed
+Var AtriumExitCode
 Var AtriumBackupLeaf
 Var AtriumRestoreParent
 Var AtriumRestoreLeaf
@@ -734,6 +736,7 @@ Function AtriumInitTransaction
   StrCpy $AtriumBackupActive 0
   StrCpy $AtriumStageCleanupFailed 0
   StrCpy $AtriumDiagnosticFailed 0
+  StrCpy $AtriumBackupCleanupFailed 0
   StrCpy $AtriumUniqueTry 0
   atrium_unique_loop:
     StrCpy $AtriumRuntimeTmpDir "$INSTDIR\bin\.atrium-rust-rt-$0-$1-$AtriumUniqueTry"
@@ -902,7 +905,11 @@ Function AtriumRollbackInstall
   ${If} $AtriumRollbackFailed = 0
     ${If} $AtriumBackupDir != ""
       RMDir /r "$AtriumBackupDir"
-      StrCpy $AtriumBackupDir ""
+      ${If} ${FileExists} "$AtriumBackupDir"
+        StrCpy $AtriumBackupCleanupFailed 1
+      ${Else}
+        StrCpy $AtriumBackupDir ""
+      ${EndIf}
     ${EndIf}
     {{#each resources_dirs}}
     {{#if this}}
@@ -939,10 +946,27 @@ Function AtriumCommitInstall
   Call AtriumCleanupStage
   ${If} $AtriumBackupDir != ""
     RMDir /r "$AtriumBackupDir"
-    StrCpy $AtriumBackupDir ""
+    ${If} ${FileExists} "$AtriumBackupDir"
+      StrCpy $AtriumBackupCleanupFailed 1
+    ${Else}
+      StrCpy $AtriumBackupDir ""
+    ${EndIf}
   ${EndIf}
   StrCpy $AtriumModificationStarted 0
   StrCpy $AtriumBackupActive 0
+FunctionEnd
+
+Function AtriumWriteFailureLog
+  ; Em modo silencioso a MessageBox não aparece; registra motivo/caminhos no
+  ; TEMP quando possível (falha de disco/permissão é simplesmente ignorada).
+  ClearErrors
+  FileOpen $AtriumMarkerHandle "$TEMP\atrium-rust-install-failure.log" a
+  ${If} ${Errors}
+    Return
+  ${EndIf}
+  ClearErrors
+  FileWriteUTF16LE $AtriumMarkerHandle "code=$AtriumExitCode modification=$AtriumModificationStarted rollback_failed=$AtriumRollbackFailed diagnostic_failed=$AtriumDiagnosticFailed stage_cleanup_failed=$AtriumStageCleanupFailed backup_cleanup_failed=$AtriumBackupCleanupFailed backup=$AtriumBackupDir stage=$AtriumStageDir error=$AtriumErrorText$\r$\n"
+  FileClose $AtriumMarkerHandle
 FunctionEnd
 
 Function AtriumFailInstall
@@ -972,7 +996,11 @@ Function AtriumFailInstall
     Call AtriumCleanupStage
     ${If} $AtriumBackupDir != ""
       RMDir /r "$AtriumBackupDir"
-      StrCpy $AtriumBackupDir ""
+      ${If} ${FileExists} "$AtriumBackupDir"
+        StrCpy $AtriumBackupCleanupFailed 1
+      ${Else}
+        StrCpy $AtriumBackupDir ""
+      ${EndIf}
     ${EndIf}
     ${If} $AtriumRelaunchOld = 1
     ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
@@ -982,10 +1010,22 @@ Function AtriumFailInstall
   ${If} $AtriumStageCleanupFailed = 1
     StrCpy $AtriumErrorText "$AtriumErrorText A área temporária $AtriumStageDir não pôde ser removida; remova-a manualmente."
   ${EndIf}
+  ${If} $AtriumBackupCleanupFailed = 1
+    StrCpy $AtriumErrorText "$AtriumErrorText O backup temporário $AtriumBackupDir não pôde ser removido; remova-o manualmente."
+  ${EndIf}
+  StrCpy $AtriumExitCode 2
+  ${If} $AtriumRollbackFailed = 1
+    StrCpy $AtriumExitCode 3
+  ${ElseIf} $AtriumStageCleanupFailed = 1
+  ${OrIf} $AtriumBackupCleanupFailed = 1
+    StrCpy $AtriumExitCode 4
+  ${EndIf}
+  Call AtriumWriteFailureLog
+  StrCpy $AtriumErrorText "$AtriumErrorText Detalhes registrados em $TEMP\atrium-rust-install-failure.log quando possível."
   ${IfNot} ${Silent}
     MessageBox MB_ICONSTOP "$AtriumErrorText"
   ${EndIf}
-  SetErrorLevel 2
+  SetErrorLevel $AtriumExitCode
   Quit
 FunctionEnd
 
@@ -1186,6 +1226,7 @@ Section Install
   StrCpy $AtriumModificationStarted 0
   StrCpy $AtriumStageCleanupFailed 0
   StrCpy $AtriumDiagnosticFailed 0
+  StrCpy $AtriumBackupCleanupFailed 0
   Call AtriumCheckInstallDir
   ${If} $AtriumCollisionFile != ""
     StrCpy $AtriumErrorText "A pasta de instalação escolhida já contém arquivos de outro programa ($AtriumCollisionFile). Para não sobrescrever nem remover arquivos alheios, escolha uma pasta vazia ou a pasta própria do ATRIUM Rust. Nada foi alterado."
@@ -1352,10 +1393,13 @@ Section Install
     WriteRegStr SHCTX "${UNINSTKEY}" $MultiUser.InstallMode 1
   !endif
 
-  ; Remove old main binary if it doesn't match new main binary name
+  ; Remove o executável legado conhecido apenas quando a instalação atual é a
+  ; mesma pasta reconhecida da instalação anterior (nunca apaga nome alheio em
+  ; pasta nova/reutilizada).
   ReadRegStr $OldMainBinaryName SHCTX "${UNINSTKEY}" "MainBinaryName"
-  ${If} $OldMainBinaryName != ""
-  ${AndIf} $OldMainBinaryName != "${MAINBINARYNAME}.exe"
+  ${If} $AtriumInstallRecognized = 1
+  ${AndIf} $AtriumPreviousInstallDir == $INSTDIR
+  ${AndIf} $OldMainBinaryName == "${PRODUCTNAME}.exe"
     Delete "$INSTDIR\$OldMainBinaryName"
   ${EndIf}
 

@@ -118,6 +118,10 @@ for marker in (
     "AtriumMarkerV1Match",
     "AtriumStageCleanupFailed",
     "AtriumDiagnosticFailed",
+    "AtriumBackupCleanupFailed",
+    "AtriumExitCode",
+    "AtriumWriteFailureLog",
+    "atrium-rust-install-failure.log",
     "AtriumPromotePath",
     "SetOverwrite try",
     "nsExec::ExecToStack",
@@ -168,7 +172,15 @@ rollback_body2 = rollback_body
 assert rollback_body2.count('FileWriteUTF16LE') == 1 and 'StrCpy $AtriumDiagnosticFailed 1' in rollback_body2
 fail_body2 = fail_body
 assert 'Call AtriumCleanupStage' in fail_body2 and 'RMDir /r "$AtriumBackupDir"' in fail_body2
+assert 'StrCpy $AtriumBackupCleanupFailed 1' in fail_body2
+assert fail_body2.index('RMDir /r "$AtriumBackupDir"') < fail_body2.index('FileExists} "$AtriumBackupDir"')
+assert 'Call AtriumWriteFailureLog' in fail_body2 and 'SetErrorLevel $AtriumExitCode' in fail_body2
 assert 'StrCpy $AtriumModificationStarted 1' not in fail_body2
+legacy_bin = template_text.split('ReadRegStr $OldMainBinaryName', 1)[1].split('WriteRegStr SHCTX "${UNINSTKEY}" "MainBinaryName"', 1)[0]
+assert '$AtriumInstallRecognized = 1' in legacy_bin
+assert '$AtriumPreviousInstallDir == $INSTDIR' in legacy_bin
+assert '$OldMainBinaryName == "${PRODUCTNAME}.exe"' in legacy_bin
+assert legacy_bin.index('$AtriumInstallRecognized = 1') < legacy_bin.index('Delete "$INSTDIR\\$OldMainBinaryName"')
 marker_body = template_text.split("Function AtriumMarkerIsOwn", 1)[1].split("FunctionEnd", 1)[0]
 assert 'FileRead $AtriumMarkerHandle $AtriumMarkerExtra' in marker_body
 assert marker_body.count('ReadRegStr $AtriumRegLocation SHCTX "${UNINSTKEY}" "InstallLocation"') >= 2

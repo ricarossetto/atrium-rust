@@ -91,6 +91,23 @@ pub struct ServerRecord {
     pub creation_token: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerRecordError {
+    MissingField(&'static str),
+    InvalidField(&'static str),
+    DuplicateField(&'static str),
+}
+
+impl std::fmt::Display for ServerRecordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingField(field) => write!(f, "campo obrigatório ausente: {field}"),
+            Self::InvalidField(field) => write!(f, "campo inválido: {field}"),
+            Self::DuplicateField(field) => write!(f, "campo duplicado: {field}"),
+        }
+    }
+}
+
 impl ServerRecord {
     pub fn to_text(self) -> String {
         let mut text = format!("pid={}\nport={}\n", self.pid, self.port);
@@ -100,23 +117,68 @@ impl ServerRecord {
         text
     }
 
-    pub fn parse(text: &str) -> Option<Self> {
+    /// Parser estrito: separa registro legado (sem `creation`) de token de
+    /// criação malformado/duplicado. Formato inválido não pode virar `None`
+    /// silencioso e habilitar identificação apenas por caminho.
+    pub fn parse_strict(text: &str) -> Result<Self, ServerRecordError> {
         let mut pid = None;
         let mut port = None;
         let mut creation_token = None;
+        let mut creation_seen = false;
         for line in text.lines() {
-            match line.trim().split_once('=') {
-                Some(("pid", value)) => pid = value.trim().parse::<u32>().ok().filter(|p| *p > 0),
-                Some(("port", value)) => port = value.trim().parse::<u16>().ok(),
-                Some(("creation", value)) => creation_token = value.trim().parse::<u64>().ok(),
-                _ => {}
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                return Err(ServerRecordError::InvalidField("linha"));
+            };
+            let value = value.trim();
+            match key.trim() {
+                "pid" => {
+                    if pid.is_some() {
+                        return Err(ServerRecordError::DuplicateField("pid"));
+                    }
+                    let parsed = value
+                        .parse::<u32>()
+                        .ok()
+                        .filter(|p| *p > 0)
+                        .ok_or(ServerRecordError::InvalidField("pid"))?;
+                    pid = Some(parsed);
+                }
+                "port" => {
+                    if port.is_some() {
+                        return Err(ServerRecordError::DuplicateField("port"));
+                    }
+                    let parsed = value
+                        .parse::<u16>()
+                        .ok()
+                        .ok_or(ServerRecordError::InvalidField("port"))?;
+                    port = Some(parsed);
+                }
+                "creation" => {
+                    if creation_seen {
+                        return Err(ServerRecordError::DuplicateField("creation"));
+                    }
+                    creation_seen = true;
+                    let parsed = value
+                        .parse::<u64>()
+                        .ok()
+                        .ok_or(ServerRecordError::InvalidField("creation"))?;
+                    creation_token = Some(parsed);
+                }
+                _ => return Err(ServerRecordError::InvalidField("chave desconhecida")),
             }
         }
-        Some(Self {
-            pid: pid?,
-            port: port?,
+        Ok(Self {
+            pid: pid.ok_or(ServerRecordError::MissingField("pid"))?,
+            port: port.ok_or(ServerRecordError::MissingField("port"))?,
             creation_token,
         })
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::parse_strict(text).ok()
     }
 }
 
@@ -385,6 +447,33 @@ mod tests {
         );
         assert_eq!(ServerRecord::parse("pid=abc\nport=1"), None);
         assert_eq!(ServerRecord::parse(""), None);
+        assert_eq!(
+            ServerRecord::parse_strict("pid=42\nport=51515\n"),
+            Ok(ServerRecord {
+                pid: 42,
+                port: 51515,
+                creation_token: None,
+            }),
+            "legado sem campo creation continua válido com token ausente"
+        );
+        assert_eq!(
+            ServerRecord::parse_strict("pid=42\nport=51515\ncreation=invalid\n"),
+            Err(ServerRecordError::InvalidField("creation")),
+            "token malformado não pode ser aceito como legado"
+        );
+        assert_eq!(
+            ServerRecord::parse("pid=42\nport=51515\ncreation=\n"),
+            None,
+            "creation vazio é inválido"
+        );
+        assert_eq!(
+            ServerRecord::parse_strict("pid=42\nport=51515\ncreation=1\ncreation=2\n"),
+            Err(ServerRecordError::DuplicateField("creation"))
+        );
+        assert_eq!(
+            ServerRecord::parse_strict("pid=42\nport=51515\n???\n"),
+            Err(ServerRecordError::InvalidField("linha"))
+        );
     }
 
     #[test]

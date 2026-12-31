@@ -74,7 +74,15 @@ em `desktop/src-tauri/Cargo.toml`; por isso não entra no CI básico do workspac
   conferida (pode falhar em disco cheio sem apagar o backup), o app não é
   relançado e a recuperação é manual; falha na preparação do backup reabre a
   versão atual quando havia instalação reconhecida, inclusive em atualização
-  silenciosa; `.onInstFailed` aciona o fluxo de falha nativo. Erro de escrita
+  silenciosa; `.onInstFailed` aciona o fluxo de falha nativo. Em `/S` o
+  motivo/caminhos tentam ser registrados em
+  `%TEMP%\atrium-rust-install-failure.log`; códigos de saída distinguem falha
+  comum (`2`), restauração falha com backup preservado (`3`) e limpeza
+  pendente (`4`); falha ao remover backup temporário mantém o caminho
+  registrado. A remoção de `MainBinaryName` legado só ocorre na mesma pasta
+  reconhecida e para `ATRIUM Rust.exe`. `server.pid` de servidor anterior não
+  confirmado permanece preservado e bloqueia nova abertura/atualização até
+  reconfirmação real, inclusive após sair/reabrir. Erro de escrita
   durante a extração fica no staging e não trunca os ativos, mas o cenário real
   de disco cheio no Windows ainda precisa ser ensaiado; interrupção abrupta do
   instalador/power loss não é transacional. URLs em erros/logs são sanitizadas

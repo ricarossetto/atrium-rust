@@ -881,9 +881,10 @@ where
     F: FnMut(&mut Child),
     W: FnMut(&mut Child, std::time::Duration) -> bool,
     K: FnMut(&mut Child),
-    A: FnMut(u32) -> bool,
+    // `Some(false)` = término confirmado pelo handle; `Some(true)` = ainda
+    // vivo; `None` = consulta inconclusiva (não pode ser tratada como saída).
+    A: FnMut(&mut Child) -> Option<bool>,
 {
-    let pid = child.id();
     terminate(child);
     if wait(child, std::time::Duration::from_secs(2)) {
         return true;
@@ -892,14 +893,14 @@ where
     if wait(child, std::time::Duration::from_secs(2)) {
         return true;
     }
-    // Último esforço e confirmação explícita: não retorna sucesso só porque o
-    // timeout anterior expirou.
+    // Último esforço e confirmação explícita pelo handle do filho (não por
+    // OpenProcess/PID, que confunde saída com erro de consulta).
     terminate(child);
     kill(child);
     if wait(child, std::time::Duration::from_secs(1)) {
         return true;
     }
-    !alive(pid)
+    matches!(alive(child), Some(false))
 }
 
 /// Mantido para o encerramento normal: mesma rotina para filho próprio e órfão,
@@ -913,7 +914,11 @@ pub fn terminate_child(child: &mut Child) -> bool {
         |c| {
             let _ = c.kill();
         },
-        process_alive,
+        |c| match c.try_wait() {
+            Ok(Some(_)) => Some(false),
+            Ok(None) => Some(true),
+            Err(_) => None,
+        },
     )
 }
 
@@ -1137,18 +1142,29 @@ mod tests {
             |_c: &mut Child| {},
             |_c: &mut Child, _timeout| false,
             |_c: &mut Child| {},
-            |_pid: u32| true,
+            |_c: &mut Child| Some(true),
         );
         assert!(
             !still_alive,
             "timeout final não pode ser tratado como término confirmado"
+        );
+        let unknown = terminate_child_with(
+            &mut child,
+            |_c: &mut Child| {},
+            |_c: &mut Child, _timeout| false,
+            |_c: &mut Child| {},
+            |_c: &mut Child| None,
+        );
+        assert!(
+            !unknown,
+            "falha de consulta pelo handle não pode ser tratada como saída confirmada"
         );
         let confirmed_gone = terminate_child_with(
             &mut child,
             |_c: &mut Child| {},
             |_c: &mut Child, _timeout| false,
             |_c: &mut Child| {},
-            |_pid: u32| false,
+            |_c: &mut Child| Some(false),
         );
         assert!(confirmed_gone);
         let _ = child.kill();

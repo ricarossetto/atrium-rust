@@ -804,6 +804,12 @@ if [[ -f "$RELEASE_WF" ]]; then
     "template NSIS verifica e registra falha ao remover staging"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumDiagnosticFailed" \
     "template NSIS verifica retorno de FileWriteUTF16LE do diagnóstico"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumWriteFailureLog" \
+    "template NSIS registra falha de instalação em log no TEMP"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumBackupCleanupFailed" \
+    "template NSIS verifica remoção do backup temporário"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" '$AtriumPreviousInstallDir == $INSTDIR' \
+    "template NSIS limita limpeza de MainBinaryName legado à pasta reconhecida"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" '{{#if this}}' \
     "template NSIS ignora resources_dirs/resources_ancestors vazios (sem barra final)"
   assert_output_contains "desktop/scripts/check-nsis-render.sh" "NSIS render negative check" \

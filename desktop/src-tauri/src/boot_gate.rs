@@ -270,4 +270,27 @@ mod tests {
         ));
         assert_eq!(state.lock().unwrap().unterminated_child(), Some(99));
     }
+
+    #[test]
+    fn pendencia_de_orfao_externo_sobrevive_shutdown_reabertura_e_update() {
+        let mut gate = BootGate::default();
+        gate.record_unterminated_child(4242);
+        // Saída normal não pode descartar a pendência.
+        gate.shutdown();
+        assert!(!gate.termination_confirmed());
+        assert_eq!(gate.unterminated_child(), Some(4242));
+        // Reabertura falha e worker termina sem limpar a pendência.
+        let generation = gate.try_begin_boot().expect("reabertura");
+        assert!(gate.finish_attempt(generation));
+        gate.finish_boot_worker();
+        gate.end_update_install();
+        assert_eq!(gate.unterminated_child(), Some(4242));
+        // Preparação de atualização também mantém o registro até confirmação.
+        assert!(gate.begin_update_install());
+        assert_eq!(gate.unterminated_child(), Some(4242));
+        assert!(!gate.termination_confirmed());
+        // Só a limpeza após reconfirmação real remove o PID.
+        gate.clear_unterminated_child();
+        assert!(gate.termination_confirmed());
+    }
 }

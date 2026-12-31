@@ -129,7 +129,14 @@ duplo clique, sem PowerShell, sem flags e sem terminal:
    for confirmada. Se a restauração falhar, o backup fica preservado em
    `%TEMP%\atrium-rust-backup-*`; a gravação de `rollback-failed.txt` é
    conferida (em disco cheio pode falhar e o erro é registrado sem apagar o
-   backup), o aplicativo não é relançado e a recuperação é manual. O cenário
+   backup), o aplicativo não é relançado e a recuperação é manual. Em modo
+   silencioso (`/S`) o motivo/caminhos são registrados quando possível em
+   `%TEMP%\atrium-rust-install-failure.log`; o código de saída diferencia
+   falha comum (`2`), falha de restauração com backup preservado (`3`) e falha
+   de limpeza de temporários/backup (`4`). A remoção do backup redundante é
+   conferida e, se falhar, o caminho não é apagado da mensagem/log. A limpeza
+   de `MainBinaryName` legado só ocorre na mesma pasta reconhecida da
+   instalação anterior e para o nome próprio conhecido (`ATRIUM Rust.exe`). O cenário
    real de falta de espaço em disco no Windows ainda precisa ser ensaiado no
    Sandbox/Windows (até lá, a garantia cobre staging isolado, ausência de
    escrita nos ativos antes da promoção e promoção verificada; interrupção
