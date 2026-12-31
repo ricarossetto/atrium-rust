@@ -84,7 +84,14 @@ em `desktop/src-tauri/Cargo.toml`; por isso não entra no CI básico do workspac
   commit/rollback e runtime tmp), mantendo o caminho na mensagem/log em falha.
   Sucesso com sobras não faz rollback: grava
   `%TEMP%\atrium-rust-commit-leftover.log` e o log de falha com `code=4` e
-  retorna `4`, preservando a instalação ativa e indicando remoção manual. A
+  retorna `4` no processo (sem janela/mensagem e sem consumo pelo updater, que
+  já saiu; a remoção manual depende dos logs), preservando a instalação ativa.
+  Falha ao remover staging após a promoção, antes do commit, aciona rollback da
+  versão anterior (relança só se confirmado; código 4/3 com caminho no log); o
+  backup registra presença/ausência verificada de cada destino e estado
+  inconclusivo preserva ativo+backup com código 3 sem relançar. Atalhos só são
+  criados/atualizados se o alvo for o próprio exe (ou nome legado reconhecido),
+  preservando argumentos, e `/UPDATE`/`/NS` não alteram `.lnk` algum. A
   remoção de `MainBinaryName` legado só ocorre na mesma pasta reconhecida e
   para `ATRIUM Rust.exe`. `server.pid` de servidor anterior não confirmado
   permanece preservado e bloqueia nova abertura/atualização até reconfirmação
@@ -557,7 +564,7 @@ cargo test --manifest-path desktop/src-tauri/Cargo.toml
   `ATRIUM_DESKTOP_UPDATE_FEED_URL`). O job `desktop-windows-x64` precisa
   recompilar o shell com a nova dependência `atrium-installer`.
 - [ ] Revalidar no Sandbox novo (com atualizar `$ExpectedSha`/`$ExpectedSize`):
-  verificações `6B.1`–`6B.31` para colisão completa (inclusive
+  verificações `6B.1`–`6B.36` para colisão completa (inclusive
   `ui-dist\styles.css`, `ui-dist\bootstrap.js`, `bin\README.md` e marcador
   vazio), sentinelas raiz/`bin\terceiro.dll`/`.atrium-tmp*` em
   instalação/reinstalação/desinstalação, rollback em falha de cópia/lock,
@@ -567,7 +574,10 @@ cargo test --manifest-path desktop/src-tauri/Cargo.toml
   V2 em caminho Unicode com compatibilidade V1/legado restrita (rejeitando
   sufixos adulterados), ícone do `setup.exe`/exe/atalhos/`DisplayIcon`, sobras
   de limpeza bloqueadas nas rotas de preparação do backup, commit e runtime
-  tmp (`6B.29`–`6B.31`, código `4` sem rollback no sucesso), e teste
+  tmp (`6B.29`–`6B.31`, código `4` sem rollback no sucesso), perda de `b-N`/
+  `m-N`/backup inteiro (`6B.16`, `6B.32`, `6B.33`) com controle intacto
+  (`6B.34`), atalhos alheios em `/UPDATE`, `/NS` e wrapper da tela final
+  (`6B.35`) e preservação de argumentos/ícone de atalho próprio (`6B.36`), e teste
   real de falta de espaço em disco durante a extração; e o teste real do
   updater com manifesto `desktop_windows_x64` de versão maior/feed beta móvel.
 - [ ] Adaptar/expor autostart em macOS/Linux (o tray e o fechar-para-bandeja já

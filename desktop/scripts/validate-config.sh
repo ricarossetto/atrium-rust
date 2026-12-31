@@ -111,8 +111,10 @@ for marker in (
     "AtriumCompareFiles",
     "AtriumPromotePath",
     "AtriumRefreshShortcutIcon",
-    "AtriumRefreshAllShortcutIcons",
+    "AtriumCreateOrUpdateStartMenuShortcutOwn",
     "AtriumCreateDesktopShortcut",
+    "AtriumCheckShortcutTarget",
+    "AtriumWritePresence",
     "AtriumStageDir",
     "AtriumCleanupStage",
     ".onInstFailed",
@@ -244,13 +246,32 @@ assert checkdir_body.index('FileExists} "$INSTDIR\\uninstall.exe"') < checkdir_b
 assert r'!insertmacro AtriumPromotePath "$AtriumStageDir\${MAINBINARYNAME}.exe" "$INSTDIR\${MAINBINARYNAME}.exe"' in section_install
 assert 'Call AtriumCleanupStage' in template_text
 assert '.onInstFailed' in template_text
+shortcut_target = template_text.split("Function AtriumCheckShortcutTarget", 1)[1].split("FunctionEnd", 1)[0]
+assert '!insertmacro IsShortcutTarget "$AtriumShortcutPath" "$INSTDIR\\${MAINBINARYNAME}.exe"' in shortcut_target
+assert '$OldMainBinaryName' in shortcut_target
 shortcut_refresh = template_text.split("Function AtriumRefreshShortcutIcon", 1)[1].split("FunctionEnd", 1)[0]
-assert 'CreateShortcut "$AtriumShortcutPath" "$INSTDIR\\${MAINBINARYNAME}.exe" "" "$INSTDIR\\${MAINBINARYNAME}.exe" 0' in shortcut_refresh
-assert '!insertmacro SetLnkAppUserModelId "$AtriumShortcutPath"' in shortcut_refresh
-assert section_install.index('Call AtriumRefreshAllShortcutIcons') < section_install.index('!ifmacrodef NSIS_HOOK_POSTINSTALL')
+assert 'Call AtriumCheckShortcutTarget' in shortcut_refresh
+assert '${IShellLink::SetIconLocation}' in shortcut_refresh and '${IPersistFile::Save}' in shortcut_refresh
+assert 'CreateShortcut' not in shortcut_refresh
+start_wrapper = template_text.split("Function AtriumCreateOrUpdateStartMenuShortcutOwn", 1)[1].split("FunctionEnd", 1)[0]
+assert '$UpdateMode = 1' in start_wrapper and '$NoShortcutMode = 1' in start_wrapper
+assert '$AtriumShortcutTargetOwn = 0' in start_wrapper and 'Call AtriumRefreshShortcutIcon' in start_wrapper
+assert section_install.index('Call AtriumCreateOrUpdateStartMenuShortcutOwn') < section_install.index('!ifmacrodef NSIS_HOOK_POSTINSTALL')
+assert 'Call AtriumCreateDesktopShortcut' in section_install
+assert 'AtriumRefreshAllShortcutIcons' not in template_text
 assert 'MUI_FINISHPAGE_SHOWREADME_FUNCTION AtriumCreateDesktopShortcut' in template_text
 desktop_refresh = template_text.split("Function AtriumCreateDesktopShortcut", 1)[1].split("FunctionEnd", 1)[0]
+assert '$UpdateMode = 1' in desktop_refresh and '$NoShortcutMode = 1' in desktop_refresh
+assert '$AtriumShortcutTargetOwn = 0' in desktop_refresh
 assert 'Call CreateOrUpdateDesktopShortcut' in desktop_refresh and 'Call AtriumRefreshShortcutIcon' in desktop_refresh
+backup_path = template_text.split("!macro AtriumBackupPath PATH", 1)[1].split("!macroend", 1)[0]
+assert '!insertmacro AtriumWritePresence "${PATH}" "P"' in backup_path
+assert '!insertmacro AtriumWritePresence "${PATH}" "A"' in backup_path
+restore_path = template_text.split("!macro AtriumRestorePath PATH", 1)[1].split("!macroend", 1)[0]
+assert '$AtriumPresence == "P"' in restore_path and '$AtriumPresence == "A"' in restore_path
+assert restore_path.index('$AtriumPresence == "A"') < restore_path.index('Delete "${PATH}"')
+assert '!insertmacro AtriumMarkRollbackFailed "${PATH}"' in restore_path
+assert '$AtriumBackupSeq <> $AtriumRestoreSeq' in template_text.split("Function AtriumRollbackInstall", 1)[1].split("FunctionEnd", 1)[0]
 assert 'AtriumMarkerV1ExpectedAnsi' in template_text
 for loop_name in ("resources_dirs", "resources_ancestors"):
     loop_blocks = _re.findall(

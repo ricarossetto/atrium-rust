@@ -64,12 +64,19 @@ const MAX_HEALTH_RESPONSE_BYTES: u64 = 4096;
 /// Estado da abertura e do servidor local desta sessão.
 struct ShellState {
     child: Option<Child>,
+    /// Token de criação do filho atual em `child` (usado se a parada falhar).
+    child_creation: Option<u64>,
     /// Handle de filho cujo término não foi confirmado; preserva a identidade
     /// exata (evita matar PID reciclado) até o retry/limpeza.
     pending_child: Option<Child>,
-    /// Token de criação do PID pendente vindo de server.pid (sem handle em
-    /// memória, ex.: após reabrir o app).
+    /// Token de criação do PID pendente vindo de server.pid ou do filho atual
+    /// (sem handle em memória, ex.: após reabrir o app ou perder o handle).
     pending_creation: Option<u64>,
+    /// Porta do filho pendente quando conhecida (para persistir recuperação).
+    pending_port: Option<u16>,
+    /// Registro de server.pid correspondente ao nosso filho/órfão assumido;
+    /// só removemos o arquivo se ele ainda corresponder a este registro.
+    owned_record: Option<ServerRecord>,
     status: StartupStatus,
     /// Porta da tentativa atual, quando há um servidor iniciado.
     port: Option<u16>,
@@ -82,6 +89,8 @@ struct ShellState {
     minimize_to_tray: bool,
     /// `true` quando "Sair de verdade" foi pedido (não minimizar ao fechar).
     quitting: bool,
+    /// `true` depois que a parada/persistência foi confirmada para sair.
+    exit_prepared: bool,
 }
 
 /// Estado gerenciado pelo Tauri.
@@ -104,14 +113,18 @@ impl Shell {
             paths,
             state: Mutex::new(ShellState {
                 child: None,
+                child_creation: None,
                 pending_child: None,
                 pending_creation: None,
+                pending_port: None,
+                owned_record: None,
                 status: StartupStatus::starting(log_path, 0),
                 port: None,
                 boot_token: None,
                 gate,
                 minimize_to_tray: desktop_settings::minimize_to_tray_on_close(),
                 quitting: false,
+                exit_prepared: false,
             }),
             #[cfg(windows)]
             job: process_guard::JobObject::kill_on_close(),
@@ -551,11 +564,19 @@ fn attach_to_job(app: &tauri::AppHandle, paths: &DesktopPaths, child: &Child) {
 
 /// Encerra um servidor órfão registrado em `server.pid` por uma abertura anterior,
 /// somente se o processo for de fato o binário `atrium-server` desta instalação.
-fn set_orphan_pending(app: &tauri::AppHandle, pid: Option<u32>, creation_token: Option<u64>) {
+fn set_orphan_pending(app: &tauri::AppHandle, record: Option<ServerRecord>) {
     let mut guard = lock_state(app);
-    if let Some(pid) = pid {
-        guard.gate.record_unterminated_child(pid);
-        guard.pending_creation = creation_token;
+    match record {
+        Some(record) => {
+            guard.gate.record_unterminated_child(record.pid);
+            guard.pending_creation = record.creation_token;
+            guard.pending_port = Some(record.port);
+            guard.owned_record = Some(record);
+        }
+        None => {
+            guard.owned_record = None;
+            guard.pending_port = None;
+        }
     }
     guard.gate.record_state = ServerRecordState::Pending;
 }
@@ -565,8 +586,10 @@ fn clear_orphan_pending_if(app: &tauri::AppHandle, pid: u32) {
     if guard.gate.unterminated_child() == Some(pid) {
         guard.gate.clear_unterminated_child();
         guard.pending_creation = None;
+        guard.pending_port = None;
+        guard.owned_record = None;
+        guard.gate.record_state = ServerRecordState::ConfirmedAbsent;
     }
-    guard.gate.record_state = ServerRecordState::ConfirmedAbsent;
 }
 
 fn remove_record_checked(path: &Path) -> bool {
@@ -574,6 +597,23 @@ fn remove_record_checked(path: &Path) -> bool {
         Ok(()) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
         Err(_) => false,
+    }
+}
+
+/// Remove server.pid somente se a ausência for confirmada ou se o conteúdo ainda
+/// corresponder exatamente ao registro que este shell gravou/assumiu.
+fn remove_owned_record_checked(path: &Path, expected: Option<ServerRecord>) -> bool {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    let Some(expected) = expected else {
+        return false;
+    };
+    match ServerRecord::parse_strict(&text) {
+        Ok(found) if found == expected => remove_record_checked(path),
+        _ => false,
     }
 }
 
@@ -586,11 +626,14 @@ fn cleanup_recorded_orphan(
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            lock_state(app).gate.record_state = ServerRecordState::ConfirmedAbsent;
+            let mut guard = lock_state(app);
+            guard.gate.record_state = ServerRecordState::ConfirmedAbsent;
+            guard.owned_record = None;
+            guard.pending_port = None;
             return Ok(());
         }
         Err(error) => {
-            set_orphan_pending(app, None, None);
+            set_orphan_pending(app, None);
             shell_log(
                 paths,
                 &format!(
@@ -606,7 +649,7 @@ fn cleanup_recorded_orphan(
     let record = match ServerRecord::parse_strict(&text) {
         Ok(record) => record,
         Err(error) => {
-            set_orphan_pending(app, None, None);
+            set_orphan_pending(app, None);
             shell_log(
                 paths,
                 &format!(
@@ -622,8 +665,8 @@ fn cleanup_recorded_orphan(
     let identity = process_guard::identity_for_server(record.pid, server, record.creation_token);
     match identity {
         process_guard::ProcessIdentity::Gone | process_guard::ProcessIdentity::Foreign => {
-            if !remove_record_checked(path) {
-                set_orphan_pending(app, Some(record.pid), record.creation_token);
+            if !remove_owned_record_checked(path, Some(record)) {
+                set_orphan_pending(app, Some(record));
                 shell_log(
                     paths,
                     &format!(
@@ -640,7 +683,7 @@ fn cleanup_recorded_orphan(
             Ok(())
         }
         process_guard::ProcessIdentity::Unknown => {
-            set_orphan_pending(app, Some(record.pid), record.creation_token);
+            set_orphan_pending(app, Some(record));
             shell_log(
                 paths,
                 &format!(
@@ -668,8 +711,8 @@ fn cleanup_recorded_orphan(
                 Duration::from_secs(5),
             );
             if confirmed {
-                if !remove_record_checked(path) {
-                    set_orphan_pending(app, Some(record.pid), record.creation_token);
+                if !remove_owned_record_checked(path, Some(record)) {
+                    set_orphan_pending(app, Some(record));
                     shell_log(
                         paths,
                         &format!(
@@ -685,7 +728,7 @@ fn cleanup_recorded_orphan(
                 clear_orphan_pending_if(app, record.pid);
                 Ok(())
             } else {
-                set_orphan_pending(app, Some(record.pid), record.creation_token);
+                set_orphan_pending(app, Some(record));
                 shell_log(
                     paths,
                     &format!(
@@ -706,10 +749,11 @@ pub(crate) fn start_boot(app: &tauri::AppHandle) -> StartupStatus {
     let Some(generation) = guard.gate.try_begin_boot() else {
         return guard.status.clone();
     };
-    guard.port = None;
+    let previous_port = guard.port.take();
     guard.boot_token = None;
     guard.status = StartupStatus::starting(log_path_text(&paths), generation as u32);
     let previous = guard.child.take();
+    let previous_creation = guard.child_creation.take();
     let status = guard.status.clone();
     drop(guard);
 
@@ -732,10 +776,19 @@ pub(crate) fn start_boot(app: &tauri::AppHandle) -> StartupStatus {
                 let mut guard = lock_state(&app);
                 guard.gate.record_unterminated_child(pid);
                 guard.pending_child = Some(child);
-                guard.pending_creation = None;
+                guard.pending_creation = previous_creation;
+                guard.pending_port = previous_port;
                 previous_unconfirmed = Some(pid);
             } else {
-                let _ = fs::remove_file(&paths.server_record_path);
+                let owned = lock_state(&app).owned_record;
+                if remove_owned_record_checked(&paths.server_record_path, owned) {
+                    lock_state(&app).owned_record = None;
+                } else {
+                    shell_log(
+                        &paths,
+                        "Aviso: server.pid não corresponde ao filho encerrado; arquivo preservado.",
+                    );
+                }
             }
         }
         if let Some(pid) = previous_unconfirmed {
@@ -880,15 +933,14 @@ fn run_boot(app: &tauri::AppHandle, generation: u64) {
         let pid = child.id();
         let creation_token = process_guard::process_creation_token(pid);
         attach_to_job(app, &paths, &child);
+        let record = ServerRecord {
+            pid,
+            port,
+            creation_token,
+        };
         if let Err(error) = runtime_env::write_private_file_atomic(
             &paths.server_record_path,
-            ServerRecord {
-                pid,
-                port,
-                creation_token,
-            }
-            .to_text()
-            .as_bytes(),
+            record.to_text().as_bytes(),
         ) {
             shell_log(
                 &paths,
@@ -901,6 +953,9 @@ fn run_boot(app: &tauri::AppHandle, generation: u64) {
             if confirmed {
                 let mut guard = lock_state(app);
                 guard.gate.record_state = ServerRecordState::ConfirmedAbsent;
+                guard.owned_record = None;
+                guard.child_creation = None;
+                guard.pending_port = None;
                 drop(guard);
                 return finish_failed(
                     app,
@@ -913,7 +968,12 @@ fn run_boot(app: &tauri::AppHandle, generation: u64) {
             let mut guard = lock_state(app);
             guard.gate.on_record_persist_failure(pid, false);
             guard.pending_child = Some(child);
-            guard.pending_creation = None;
+            // Sem arquivo persistido, o handle e o token de criação ficam no
+            // estado e podem ser gravados em server.pid na saída/recovery.
+            guard.pending_creation = creation_token;
+            guard.pending_port = Some(port);
+            guard.child_creation = None;
+            guard.owned_record = None;
             drop(guard);
             shell_log(
                 &paths,
@@ -948,11 +1008,22 @@ fn run_boot(app: &tauri::AppHandle, generation: u64) {
                     let mut guard = lock_state(app);
                     guard.gate.record_unterminated_child(pid);
                     guard.pending_child = Some(child);
-                    guard.pending_creation = None;
+                    guard.pending_creation = creation_token;
+                    guard.pending_port = Some(port);
+                    guard.owned_record = Some(record);
+                } else if remove_owned_record_checked(&paths.server_record_path, Some(record)) {
+                    lock_state(app).owned_record = None;
+                } else {
+                    shell_log(
+                        &paths,
+                        "Aviso: server.pid de geração cancelada não pôde ser removido; arquivo preservado.",
+                    );
                 }
                 return;
             }
             guard.child = Some(child);
+            guard.child_creation = creation_token;
+            guard.owned_record = Some(record);
             guard.port = Some(port);
             guard.boot_token = Some(boot_token.clone());
         }
@@ -1044,10 +1115,19 @@ fn wait_for_attempt(
                 .and_then(|child| child.try_wait().ok().flatten());
             if let Some(status) = exited {
                 guard.child = None;
+                guard.child_creation = None;
                 guard.port = None;
                 guard.boot_token = None;
+                let owned = guard.owned_record;
                 drop(guard);
-                let _ = fs::remove_file(&paths.server_record_path);
+                if remove_owned_record_checked(&paths.server_record_path, owned) {
+                    lock_state(app).owned_record = None;
+                } else {
+                    shell_log(
+                        &paths,
+                        "Aviso: server.pid do filho encerrado não pôde ser removido/confirmado; arquivo preservado.",
+                    );
+                }
                 // Dá tempo para os drenos gravarem as últimas linhas do processo.
                 thread::sleep(Duration::from_millis(250));
                 return Some(Attempt::Exited {
@@ -1129,6 +1209,7 @@ fn watch_late_ready(app: &tauri::AppHandle, generation: u64, port: u16, boot_tok
             match (exited, guard.child.is_some()) {
                 (Some(status), _) => {
                     guard.child = None;
+                    guard.child_creation = None;
                     guard.port = None;
                     guard.boot_token = None;
                     let failure = Failure::Exited {
@@ -1137,8 +1218,16 @@ fn watch_late_ready(app: &tauri::AppHandle, generation: u64, port: u16, boot_tok
                     };
                     guard.status =
                         StartupStatus::failed(&failure, log_path_text(&paths), generation as u32);
+                    let owned = guard.owned_record;
                     drop(guard);
-                    let _ = fs::remove_file(&paths.server_record_path);
+                    if remove_owned_record_checked(&paths.server_record_path, owned) {
+                        lock_state(app).owned_record = None;
+                    } else {
+                        shell_log(
+                            &paths,
+                            "Aviso: server.pid do filho encerrado não pôde ser removido/confirmado; arquivo preservado.",
+                        );
+                    }
                     shell_log(&paths, &format!("Falha na abertura: {}", failure.reason()));
                     write_startup_error(&paths, &failure);
                     return;
@@ -1248,6 +1337,7 @@ fn retry_pending_child(app: &tauri::AppHandle) -> bool {
             if guard.gate.unterminated_child() == Some(pid) {
                 guard.gate.clear_unterminated_child();
                 guard.pending_creation = None;
+                guard.pending_port = None;
                 guard.gate.record_state = ServerRecordState::ConfirmedAbsent;
                 true
             } else {
@@ -1259,7 +1349,7 @@ fn retry_pending_child(app: &tauri::AppHandle) -> bool {
 
 fn stop_server_internal(app: &tauri::AppHandle, lock_update: bool, wait_boot_worker: bool) -> bool {
     let paths = shell_paths(app).clone();
-    let child = {
+    let (child, child_creation, child_port) = {
         let mut guard = lock_state(app);
         if lock_update {
             if !guard.gate.begin_update_install() {
@@ -1268,9 +1358,9 @@ fn stop_server_internal(app: &tauri::AppHandle, lock_update: bool, wait_boot_wor
         } else {
             guard.gate.shutdown();
         }
-        guard.port = None;
         guard.boot_token = None;
-        guard.child.take()
+        let port = guard.port.take();
+        (guard.child.take(), guard.child_creation.take(), port)
     };
     let mut all_stopped = true;
     if let Some(mut child) = child {
@@ -1280,7 +1370,8 @@ fn stop_server_internal(app: &tauri::AppHandle, lock_update: bool, wait_boot_wor
             let mut guard = lock_state(app);
             guard.gate.record_unterminated_child(pid);
             guard.pending_child = Some(child);
-            guard.pending_creation = None;
+            guard.pending_creation = child_creation.or(guard.pending_creation);
+            guard.pending_port = child_port.or(guard.pending_port);
             drop(guard);
             shell_log(
                 &paths,
@@ -1299,7 +1390,7 @@ fn stop_server_internal(app: &tauri::AppHandle, lock_update: bool, wait_boot_wor
                 all_stopped = false;
                 shell_log(
                     &paths,
-                    "Aviso: worker de abertura não terminou em 10 s após cancelamento para atualização.",
+                    "Aviso: worker de abertura não terminou em 10 s após cancelamento para saída/atualização.",
                 );
                 break;
             }
@@ -1307,7 +1398,14 @@ fn stop_server_internal(app: &tauri::AppHandle, lock_update: bool, wait_boot_wor
         }
         // Um worker cancelado não deve mais deixar filho; garante a limpeza caso
         // tenha atribuído o filho pouco antes da troca de geração.
-        let late_child = { lock_state(app).child.take() };
+        let (late_child, late_creation, late_port) = {
+            let mut guard = lock_state(app);
+            (
+                guard.child.take(),
+                guard.child_creation.take(),
+                guard.port.take(),
+            )
+        };
         if let Some(mut child) = late_child {
             let pid = child.id();
             if !process_guard::terminate_child(&mut child) {
@@ -1315,7 +1413,8 @@ fn stop_server_internal(app: &tauri::AppHandle, lock_update: bool, wait_boot_wor
                 let mut guard = lock_state(app);
                 guard.gate.record_unterminated_child(pid);
                 guard.pending_child = Some(child);
-                guard.pending_creation = None;
+                guard.pending_creation = late_creation.or(guard.pending_creation);
+                guard.pending_port = late_port.or(guard.pending_port);
                 drop(guard);
                 shell_log(
                     &paths,
@@ -1333,10 +1432,11 @@ fn stop_server_internal(app: &tauri::AppHandle, lock_update: bool, wait_boot_wor
             "Aviso: processo pendente da parada anterior não confirmou término.",
         );
     }
-    let (record_state, may_remove_record) = {
+    let (record_state, owned_record, may_remove_record) = {
         let guard = lock_state(app);
         (
             guard.gate.record_state,
+            guard.owned_record,
             guard.gate.may_remove_record_on_stop(all_stopped),
         )
     };
@@ -1356,13 +1456,14 @@ fn stop_server_internal(app: &tauri::AppHandle, lock_update: bool, wait_boot_wor
         );
     }
     if may_remove_record {
-        if remove_record_checked(&paths.server_record_path) {
+        if remove_owned_record_checked(&paths.server_record_path, owned_record) {
+            lock_state(app).owned_record = None;
             shell_log(&paths, "ATRIUM encerrado; servidor local finalizado.");
         } else {
             all_stopped = false;
             shell_log(
                 &paths,
-                "Aviso: não foi possível remover/confirmar a ausência de server.pid; registro preservado.",
+                "Aviso: server.pid não corresponde ao filho encerrado ou não pôde ser removido; registro preservado.",
             );
         }
     }
@@ -1375,8 +1476,102 @@ fn stop_server_internal(app: &tauri::AppHandle, lock_update: bool, wait_boot_wor
     all_stopped
 }
 
-pub(crate) fn shutdown_server(app: &tauri::AppHandle) {
-    let _ = stop_server_internal(app, false, false);
+/// Grava em server.pid o PID/token do filho pendente quando não há confirmação
+/// de término nem registro correspondente em disco; só retorna true após
+/// confirmar que o arquivo existe e corresponde à pendência (ou que uma
+/// pendência opaca já estava preservada em disco).
+fn persist_pending_recovery(app: &tauri::AppHandle, paths: &DesktopPaths) -> bool {
+    let (pid, creation, port, record_state) = {
+        let guard = lock_state(app);
+        (
+            guard.gate.unterminated_child(),
+            guard.pending_creation.or(guard.child_creation),
+            guard.pending_port.or(guard.port),
+            guard.gate.record_state,
+        )
+    };
+    if let Some(pid) = pid {
+        let record = ServerRecord {
+            pid,
+            port: port.unwrap_or(0),
+            creation_token: creation,
+        };
+        let expected = record.to_text();
+        let ok = boot_gate::ensure_pending_record(
+            &paths.server_record_path,
+            &expected,
+            |text| {
+                matches!(
+                    ServerRecord::parse_strict(text),
+                    Ok(existing) if existing.pid == pid && existing.creation_token == creation
+                )
+            },
+            |path, bytes| runtime_env::write_private_file_atomic(path, bytes).is_ok(),
+        );
+        if ok {
+            let adopted = fs::read_to_string(&paths.server_record_path)
+                .ok()
+                .and_then(|text| ServerRecord::parse_strict(&text).ok())
+                .unwrap_or(record);
+            let mut guard = lock_state(app);
+            guard.owned_record = Some(adopted);
+            guard.pending_port = Some(adopted.port);
+            guard.gate.record_state = ServerRecordState::Pending;
+        }
+        ok
+    } else {
+        match record_state {
+            ServerRecordState::Pending | ServerRecordState::Unexamined => {
+                fs::metadata(&paths.server_record_path).is_ok()
+            }
+            ServerRecordState::ConfirmedAbsent => true,
+        }
+    }
+}
+
+/// Prepara saída voluntária (bandeja/fechar): aguarda o worker, tenta encerrar
+/// o servidor/pendência e persiste PID/token em server.pid se não confirmar.
+/// Retorna false somente quando não é seguro sair (pendência sem recuperação).
+pub(crate) fn prepare_voluntary_exit(app: &tauri::AppHandle) -> bool {
+    let paths = shell_paths(app).clone();
+    if stop_server_internal(app, false, true) {
+        return true;
+    }
+    if persist_pending_recovery(app, &paths) {
+        shell_log(
+            &paths,
+            "Aviso: saída solicitada com pendência de servidor; PID/token persistentes em server.pid para recuperação na próxima abertura.",
+        );
+        true
+    } else {
+        shell_log(
+            &paths,
+            "ERRO: não foi possível confirmar o término do servidor nem persistir a pendência em server.pid; saída bloqueada.",
+        );
+        false
+    }
+}
+
+/// Encerramento final (RunEvent::Exit). Não descarta falha: registra e tenta
+/// persistir a recuperação; devolve false se nem isso foi confirmado.
+pub(crate) fn shutdown_server(app: &tauri::AppHandle) -> bool {
+    let paths = shell_paths(app).clone();
+    if stop_server_internal(app, false, true) {
+        return true;
+    }
+    if persist_pending_recovery(app, &paths) {
+        shell_log(
+            &paths,
+            "Aviso: encerramento com pendência de servidor persistida em server.pid para recuperação na próxima abertura.",
+        );
+        true
+    } else {
+        shell_log(
+            &paths,
+            "ERRO: encerramento sem confirmação de término do servidor e sem persistir a pendência em server.pid.",
+        );
+        false
+    }
 }
 
 /// Serializa a instalação de atualização com o boot: bloqueia nova abertura,
@@ -1523,13 +1718,31 @@ fn setup_tray(app: &tauri::AppHandle, paths: &DesktopPaths) -> bool {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     guard.quitting = true;
+                    guard.exit_prepared = false;
                 }
                 let paths = shell_paths(app).clone();
                 shell_log(
                     &paths,
-                    "Saída solicitada pela bandeja; encerrando o ATRIUM.",
+                    "Saída solicitada pela bandeja; confirmando o encerramento do servidor local.",
                 );
-                app.exit(0);
+                if prepare_voluntary_exit(app) {
+                    lock_state(app).exit_prepared = true;
+                    app.exit(0);
+                } else {
+                    {
+                        let shell = app.state::<Shell>();
+                        let mut guard = shell
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.quitting = false;
+                    }
+                    shell_log(
+                        &paths,
+                        "Saída cancelada: pendência do servidor local não confirmada nem persistida.",
+                    );
+                    show_main_window(app);
+                }
             }
             _ => {}
         })
@@ -1590,6 +1803,33 @@ pub fn run() {
                     let _ = window.hide();
                     let paths = shell_paths(app).clone();
                     shell_log(&paths, "Janela fechada; ATRIUM continua ativo na bandeja.");
+                } else {
+                    let already_prepared = { lock_state(app).exit_prepared };
+                    if !already_prepared && !prepare_voluntary_exit(app) {
+                        {
+                            let shell = app.state::<Shell>();
+                            let mut guard = shell
+                                .state
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            guard.quitting = false;
+                        }
+                        shell_log(
+                            &shell_paths(app),
+                            "Fechamento bloqueado: pendência do servidor local não confirmada nem persistida em server.pid.",
+                        );
+                        api.prevent_close();
+                        return;
+                    }
+                    {
+                        let shell = app.state::<Shell>();
+                        let mut guard = shell
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.quitting = true;
+                        guard.exit_prepared = true;
+                    }
                 }
             }
         })
@@ -1614,10 +1854,37 @@ pub fn run() {
         })
         .build(tauri::generate_context!());
     match result {
-        Ok(app) => app.run(|app, event| {
-            if let tauri::RunEvent::Exit = event {
-                shutdown_server(app);
+        Ok(app) => app.run(|app, event| match event {
+            tauri::RunEvent::ExitRequested { api, .. } => {
+                let already_prepared = { lock_state(app).exit_prepared };
+                if already_prepared || prepare_voluntary_exit(app) {
+                    lock_state(app).exit_prepared = true;
+                } else {
+                    {
+                        let shell = app.state::<Shell>();
+                        let mut guard = shell
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.quitting = false;
+                    }
+                    shell_log(
+                        &shell_paths(app),
+                        "Saída bloqueada: pendência do servidor local não confirmada nem persistida em server.pid.",
+                    );
+                    api.prevent_exit();
+                    show_main_window(app);
+                }
             }
+            tauri::RunEvent::Exit => {
+                if !shutdown_server(app) {
+                    shell_log(
+                        &shell_paths(app),
+                        "ERRO: saída final sem confirmação de término do servidor nem persistência de server.pid.",
+                    );
+                }
+            }
+            _ => {}
         }),
         Err(error) => {
             eprintln!("Falha ao montar o aplicativo ATRIUM: {error}");
@@ -1666,6 +1933,58 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.path);
         }
+    }
+
+    #[test]
+    fn confirmed_absent_so_remove_registro_se_corresponder_ao_filho() {
+        let temp = TempDirGuard::new("owned-record");
+        let paths = temp.paths();
+        let record = ServerRecord {
+            pid: 42,
+            port: 51515,
+            creation_token: Some(777),
+        };
+        // Arquivo ausente: confirmado.
+        assert!(remove_owned_record_checked(&paths.server_record_path, None));
+        assert!(remove_owned_record_checked(
+            &paths.server_record_path,
+            Some(record)
+        ));
+        // Arquivo correspondente é removido.
+        fs::write(&paths.server_record_path, record.to_text()).unwrap();
+        assert!(remove_owned_record_checked(
+            &paths.server_record_path,
+            Some(record)
+        ));
+        assert!(!paths.server_record_path.exists());
+        // Arquivo diferente/inválido é preservado mesmo com ConfirmedAbsent.
+        let foreign = ServerRecord {
+            pid: 43,
+            port: 51515,
+            creation_token: Some(777),
+        };
+        fs::write(&paths.server_record_path, foreign.to_text()).unwrap();
+        assert!(!remove_owned_record_checked(
+            &paths.server_record_path,
+            Some(record)
+        ));
+        assert!(!remove_owned_record_checked(
+            &paths.server_record_path,
+            None
+        ));
+        assert_eq!(
+            fs::read_to_string(&paths.server_record_path).unwrap(),
+            foreign.to_text()
+        );
+        fs::write(&paths.server_record_path, b"invalido\n").unwrap();
+        assert!(!remove_owned_record_checked(
+            &paths.server_record_path,
+            Some(record)
+        ));
+        assert_eq!(
+            fs::read_to_string(&paths.server_record_path).unwrap(),
+            "invalido\n"
+        );
     }
 
     #[test]

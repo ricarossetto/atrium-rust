@@ -44,7 +44,9 @@ duplo clique, sem PowerShell, sem flags e sem terminal:
    janela/taskbar, na bandeja e no `DisplayIcon` de **Aplicativos instalados**.
    Os atalhos gravam `IconFile`/`IconIndex` explícitos apontando para
    `atrium-rust-desktop.exe` (índice `0`), inclusive quando criados na tela
-   final.
+   final; o instalador só cria/migra/atualiza `.lnk` cujo alvo seja o próprio
+   executável (ou nome legado reconhecido na mesma pasta), preservando
+   argumentos de atalhos próprios, e não altera atalhos em `/UPDATE` ou `/NS`.
    A identidade `ATRIUM Rust`/`br.adv.atrium.rust`
    é própria do desktop e não usa `%LOCALAPPDATA%\ATRIUM`, `Run\ATRIUM` nem
    `Software\ATRIUM\ATRIUM` do ATRIUM legado/ATRIUM Pro. No wizard, a página
@@ -145,7 +147,15 @@ duplo clique, sem PowerShell, sem flags e sem terminal:
    código é `4`. Se a instalação já foi confirmada mas sobrou algum
    temporário/backup, o instalador não faz rollback nem invalida os arquivos
    ativos: grava `%TEMP%\atrium-rust-commit-leftover.log` e o log de falha com
-   `code=4`/`modification=1`, retorna código `4` e pede remoção manual da sobra.
+   `code=4`/`modification=1` e retorna código `4` no processo; não exibe
+   janela/mensagem e o atualizador já saiu, então não consome esse código — a
+   remoção manual da sobra depende de conferir esses logs. Falha ao remover o
+   staging logo após a promoção, antes do commit, aciona a recuperação
+   (rollback para a versão anterior pelo backup, relançamento só se confirmado
+   e código `4`/`3`), preservando o caminho do staging no log. O backup registra
+   presença (`P`) ou ausência (`A`) de cada destino de forma verificada; se o
+   marcador ou a cópia estiverem ausentes/inconsistentes, o rollback preserva
+   ativo e backup, sinaliza código `3` e não relança.
    A limpeza de `MainBinaryName` legado só ocorre na mesma pasta reconhecida da
    instalação anterior e para o nome próprio conhecido (`ATRIUM Rust.exe`). O cenário
    real de falta de espaço em disco no Windows ainda precisa ser ensaiado no

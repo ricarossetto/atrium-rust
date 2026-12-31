@@ -167,6 +167,33 @@ where
     clear_if(pid)
 }
 
+/// Garante que `path` contenha um registro que satisfaça `matches` (pid/token
+/// da pendência); se ausente, grava `expected` via `write` e relê para
+/// confirmar. Registro existente diferente/inválido não é sobrescrito.
+pub(crate) fn ensure_pending_record<M, W>(
+    path: &std::path::Path,
+    expected: &str,
+    matches: M,
+    write: W,
+) -> bool
+where
+    M: Fn(&str) -> bool,
+    W: FnOnce(&std::path::Path, &[u8]) -> bool,
+{
+    match std::fs::read_to_string(path) {
+        Ok(text) => matches(&text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if !write(path, expected.as_bytes()) {
+                return false;
+            }
+            std::fs::read_to_string(path)
+                .map(|text| matches(&text))
+                .unwrap_or(false)
+        }
+        Err(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,5 +437,75 @@ mod tests {
         assert_eq!(confirmed.unterminated_child(), None);
         assert_eq!(confirmed.record_state, ServerRecordState::ConfirmedAbsent);
         assert!(!confirmed.record_state.blocks_stop_and_update());
+    }
+
+    #[test]
+    fn recuperacao_de_saida_persiste_registro_e_proximo_gate_bloqueia() {
+        use std::fs;
+        use std::process::{Command, Stdio};
+        let path =
+            std::env::temp_dir().join(format!("atrium-r8-exit-record-{}.pid", std::process::id()));
+        let _ = fs::remove_file(&path);
+        #[cfg(windows)]
+        let mut child = Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("inicia filho real de teste");
+        #[cfg(not(windows))]
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("inicia filho real de teste");
+        let pid = child.id();
+        assert!(child.try_wait().unwrap().is_none());
+        let mut gate = BootGate::with_record_path(&path);
+        assert_eq!(gate.record_state, ServerRecordState::ConfirmedAbsent);
+        gate.on_record_persist_failure(pid, false);
+        assert_eq!(gate.record_state, ServerRecordState::Pending);
+        assert_eq!(gate.unterminated_child(), Some(pid));
+
+        // Shutdown/exit persiste PID/token em arquivo real quando não confirma término.
+        let expected = format!("pid={pid}\nport=51515\ncreation=987654321\n");
+        assert!(ensure_pending_record(
+            &path,
+            &expected,
+            |text| text == expected,
+            |p, bytes| fs::write(p, bytes).is_ok()
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+
+        // Próxima abertura vê o arquivo (Unexamined), não ausência confirmada.
+        let next = BootGate::with_record_path(&path);
+        assert_eq!(next.record_state, ServerRecordState::Unexamined);
+        assert!(next.record_state.blocks_stop_and_update());
+        assert!(!next.may_remove_record_on_stop(true));
+
+        // Reexecução com mesmo registro é idempotente e não reescreve.
+        assert!(ensure_pending_record(
+            &path,
+            &expected,
+            |text| text == expected,
+            |_, _| panic!("não deve reescrever registro correspondente")
+        ));
+        assert!(child.try_wait().unwrap().is_none());
+
+        // Registro diferente preservado (não é sobrescrito pelo exit).
+        fs::write(&path, "pid=99\nport=1\n").unwrap();
+        assert!(!ensure_pending_record(
+            &path,
+            &expected,
+            |text| text == expected,
+            |_, _| panic!("não deve sobrescrever registro alheio")
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "pid=99\nport=1\n");
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::remove_file(&path);
     }
 }

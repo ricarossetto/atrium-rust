@@ -810,6 +810,14 @@ if [[ -f "$RELEASE_WF" ]]; then
     "template NSIS verifica remoção do backup temporário"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumRefreshShortcutIcon" \
     "template NSIS grava IconFile/IconIndex explícitos nos atalhos"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumCheckShortcutTarget" \
+    "template NSIS só atualiza atalho cujo alvo é próprio"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "IShellLink::SetIconLocation" \
+    "template NSIS preserva alvo/argumentos ao definir o ícone via COM"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumWritePresence" \
+    "template NSIS registra presença/ausência verificada no backup"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumCreateOrUpdateStartMenuShortcutOwn" \
+    "template NSIS respeita /UPDATE /NS e atalho alheio no Menu Iniciar"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumCreateDesktopShortcut" \
     "template NSIS atualiza o ícone do atalho de área de trabalho criado na tela final"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumCleanupBackupDir" \

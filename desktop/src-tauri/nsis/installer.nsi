@@ -181,6 +181,9 @@ Var AtriumCompareB
 Var AtriumCompareOk
 Var AtriumCompareCode
 Var AtriumCompareOutput
+Var AtriumPresence
+Var AtriumShortcutTargetOwn
+Var AtriumShortcutTargetCurrent
 Var AtriumIsActiveInstall
 Var AtriumActiveLocation
 Var AtriumShortcutPath
@@ -400,36 +403,65 @@ FunctionEnd
   !insertmacro AtriumCheckCollisionPath "$INSTDIR\bin\${DLL}"
 !macroend
 
+; Registra de forma verificada se o destino existia ("P", com cópia em b-N) ou
+; não existia ("A") antes da transação. Sem um marcador válido, o rollback não
+; pode presumir ausência nem apagar o ativo.
+!macro AtriumWritePresence PATH VALUE
+  ClearErrors
+  FileOpen $AtriumMarkerHandle "$AtriumBackupDir\m-$AtriumBackupSeq" w
+  ${If} ${Errors}
+    StrCpy $AtriumBackupFailed "${PATH}"
+  ${Else}
+    ClearErrors
+    FileWrite $AtriumMarkerHandle "${VALUE}"
+    ${If} ${Errors}
+      StrCpy $AtriumBackupFailed "${PATH}"
+    ${EndIf}
+    FileClose $AtriumMarkerHandle
+    ${If} $AtriumBackupFailed == ""
+      StrCpy $AtriumPresence ""
+      ClearErrors
+      FileOpen $AtriumMarkerHandle "$AtriumBackupDir\m-$AtriumBackupSeq" r
+      ${If} ${Errors}
+        StrCpy $AtriumBackupFailed "${PATH}"
+      ${Else}
+        FileRead $AtriumMarkerHandle $AtriumPresence
+        FileClose $AtriumMarkerHandle
+        ${If} $AtriumPresence != "${VALUE}"
+          StrCpy $AtriumBackupFailed "${PATH}"
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+!macroend
+
 !macro AtriumBackupPath PATH
   IntOp $AtriumBackupSeq $AtriumBackupSeq + 1
   ${If} $AtriumBackupFailed == ""
-  ${AndIf} ${FileExists} "${PATH}"
-    ${GetFileName} "${PATH}" $AtriumBackupLeaf
-    CreateDirectory "$AtriumBackupDir\b-$AtriumBackupSeq"
-    ClearErrors
-    CopyFiles /SILENT "${PATH}" "$AtriumBackupDir\b-$AtriumBackupSeq"
-    ${If} ${Errors}
-      StrCpy $AtriumBackupFailed "${PATH}"
-    ${Else}
-      ${IfNot} ${FileExists} "$AtriumBackupDir\b-$AtriumBackupSeq\$AtriumBackupLeaf"
+    ${If} ${FileExists} "${PATH}"
+      ${GetFileName} "${PATH}" $AtriumBackupLeaf
+      CreateDirectory "$AtriumBackupDir\b-$AtriumBackupSeq"
+      ClearErrors
+      CopyFiles /SILENT "${PATH}" "$AtriumBackupDir\b-$AtriumBackupSeq"
+      ${If} ${Errors}
         StrCpy $AtriumBackupFailed "${PATH}"
       ${Else}
-        StrCpy $AtriumCompareA "${PATH}"
-        StrCpy $AtriumCompareB "$AtriumBackupDir\b-$AtriumBackupSeq\$AtriumBackupLeaf"
-        Call AtriumCompareFiles
-        ${If} $AtriumCompareOk <> 1
+        ${IfNot} ${FileExists} "$AtriumBackupDir\b-$AtriumBackupSeq\$AtriumBackupLeaf"
           StrCpy $AtriumBackupFailed "${PATH}"
         ${Else}
-          ClearErrors
-          FileOpen $AtriumMarkerHandle "$AtriumBackupDir\m-$AtriumBackupSeq" w
-          ${If} ${Errors}
+          StrCpy $AtriumCompareA "${PATH}"
+          StrCpy $AtriumCompareB "$AtriumBackupDir\b-$AtriumBackupSeq\$AtriumBackupLeaf"
+          Call AtriumCompareFiles
+          ${If} $AtriumCompareOk <> 1
             StrCpy $AtriumBackupFailed "${PATH}"
-          ${Else}
-            FileWrite $AtriumMarkerHandle "1"
-            FileClose $AtriumMarkerHandle
           ${EndIf}
         ${EndIf}
       ${EndIf}
+      ${If} $AtriumBackupFailed == ""
+        !insertmacro AtriumWritePresence "${PATH}" "P"
+      ${EndIf}
+    ${Else}
+      !insertmacro AtriumWritePresence "${PATH}" "A"
     ${EndIf}
   ${EndIf}
 !macroend
@@ -443,28 +475,60 @@ FunctionEnd
 
 !macro AtriumRestorePath PATH
   IntOp $AtriumRestoreSeq $AtriumRestoreSeq + 1
-  ${If} ${FileExists} "$AtriumBackupDir\m-$AtriumRestoreSeq"
-    ${GetFileName} "${PATH}" $AtriumRestoreLeaf
-    ${GetParent} "${PATH}" $AtriumRestoreParent
-    ClearErrors
-    CopyFiles /SILENT "$AtriumBackupDir\b-$AtriumRestoreSeq\$AtriumRestoreLeaf" "$AtriumRestoreParent"
-    ${If} ${Errors}
-      !insertmacro AtriumMarkRollbackFailed "${PATH}"
-    ${EndIf}
-    ${IfNot} ${FileExists} "${PATH}"
+  StrCpy $AtriumPresence ""
+  ${If} $AtriumBackupDir == ""
+    ; Sem diretório/inventário de backup não há como saber se o destino
+    ; existia: preserva o ativo e o que restar do backup.
+    !insertmacro AtriumMarkRollbackFailed "${PATH}"
+  ${Else}
+    ${IfNot} ${FileExists} "$AtriumBackupDir"
       !insertmacro AtriumMarkRollbackFailed "${PATH}"
     ${Else}
-      StrCpy $AtriumCompareA "${PATH}"
-      StrCpy $AtriumCompareB "$AtriumBackupDir\b-$AtriumRestoreSeq\$AtriumRestoreLeaf"
-      Call AtriumCompareFiles
-      ${If} $AtriumCompareOk <> 1
+      ${IfNot} ${FileExists} "$AtriumBackupDir\m-$AtriumRestoreSeq"
         !insertmacro AtriumMarkRollbackFailed "${PATH}"
+      ${Else}
+        ClearErrors
+        FileOpen $AtriumMarkerHandle "$AtriumBackupDir\m-$AtriumRestoreSeq" r
+        ${If} ${Errors}
+          !insertmacro AtriumMarkRollbackFailed "${PATH}"
+        ${Else}
+          FileRead $AtriumMarkerHandle $AtriumPresence
+          FileClose $AtriumMarkerHandle
+          ${If} $AtriumPresence == "P"
+            ${GetFileName} "${PATH}" $AtriumRestoreLeaf
+            ${GetParent} "${PATH}" $AtriumRestoreParent
+            ${IfNot} ${FileExists} "$AtriumBackupDir\b-$AtriumRestoreSeq\$AtriumRestoreLeaf"
+              !insertmacro AtriumMarkRollbackFailed "${PATH}"
+            ${Else}
+              ClearErrors
+              CopyFiles /SILENT "$AtriumBackupDir\b-$AtriumRestoreSeq\$AtriumRestoreLeaf" "$AtriumRestoreParent"
+              ${If} ${Errors}
+                !insertmacro AtriumMarkRollbackFailed "${PATH}"
+              ${EndIf}
+              ${IfNot} ${FileExists} "${PATH}"
+                !insertmacro AtriumMarkRollbackFailed "${PATH}"
+              ${Else}
+                StrCpy $AtriumCompareA "${PATH}"
+                StrCpy $AtriumCompareB "$AtriumBackupDir\b-$AtriumRestoreSeq\$AtriumRestoreLeaf"
+                Call AtriumCompareFiles
+                ${If} $AtriumCompareOk <> 1
+                  !insertmacro AtriumMarkRollbackFailed "${PATH}"
+                ${EndIf}
+              ${EndIf}
+            ${EndIf}
+          ${ElseIf} $AtriumPresence == "A"
+            ; Destino comprovadamente ausente antes da transação: remove só o
+            ; arquivo novo criado pela promoção.
+            Delete "${PATH}"
+            ${If} ${FileExists} "${PATH}"
+              !insertmacro AtriumMarkRollbackFailed "${PATH}"
+            ${EndIf}
+          ${Else}
+            ; Marcador vazio/desconhecido: informação de presença perdida.
+            !insertmacro AtriumMarkRollbackFailed "${PATH}"
+          ${EndIf}
+        ${EndIf}
       ${EndIf}
-    ${EndIf}
-  ${Else}
-    Delete "${PATH}"
-    ${If} ${FileExists} "${PATH}"
-      !insertmacro AtriumMarkRollbackFailed "${PATH}"
     ${EndIf}
   ${EndIf}
 !macroend
@@ -922,6 +986,12 @@ Function AtriumRollbackInstall
   {{#each binaries}}
   !insertmacro AtriumRestorePath "$INSTDIR\\{{this}}"
   {{/each}}
+  ${If} $AtriumBackupSeq <> $AtriumRestoreSeq
+    ${If} $AtriumRollbackFailed = 0
+      StrCpy $AtriumRollbackFailedPath "inventário de backup inconsistente ($AtriumBackupSeq destinos no backup, $AtriumRestoreSeq na restauração)"
+    ${EndIf}
+    StrCpy $AtriumRollbackFailed 1
+  ${EndIf}
   Call AtriumCleanupRuntimeTmp
   Call AtriumCleanupStage
   ${If} $AtriumRollbackFailed = 0
@@ -1244,32 +1314,105 @@ Var InstalledSize
 Var InstalledFileCount
 Var InstalledDirCount
 
-; Garante IconFile/IconIndex explícitos (o próprio executável, índice 0) nos
-; atalhos existentes; o CreateShortcut do shortcuts.nsh não define ícone e o
-; WScript.Shell devolve IconLocation vazio (,0) nesse caso.
+; Verifica se o .lnk aponta para o nosso exe atual ou para o nome legado
+; reconhecido na mesma pasta. Atalhos de outro programa/pasta nunca são
+; alterados nem removidos.
+Function AtriumCheckShortcutTarget
+  StrCpy $AtriumShortcutTargetOwn 0
+  StrCpy $AtriumShortcutTargetCurrent 0
+  !insertmacro IsShortcutTarget "$AtriumShortcutPath" "$INSTDIR\${MAINBINARYNAME}.exe"
+  Pop $ShortcutTargetMatches
+  ${If} $ShortcutTargetMatches = 1
+    StrCpy $AtriumShortcutTargetOwn 1
+    StrCpy $AtriumShortcutTargetCurrent 1
+    Return
+  ${EndIf}
+  ${If} $OldMainBinaryName != ""
+  ${AndIf} $AtriumPreviousInstallDir == $INSTDIR
+    !insertmacro IsShortcutTarget "$AtriumShortcutPath" "$INSTDIR\$OldMainBinaryName"
+    Pop $ShortcutTargetMatches
+    ${If} $ShortcutTargetMatches = 1
+      StrCpy $AtriumShortcutTargetOwn 1
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+; Define apenas IconFile/IconIndex (próprio exe, índice 0) em atalho próprio já
+; existente, via IShellLink::SetIconLocation + IPersistFile::Save, preservando
+; alvo, argumentos e AppUserModelID.
 Function AtriumRefreshShortcutIcon
   ${IfNot} ${FileExists} "$AtriumShortcutPath"
     Return
   ${EndIf}
-  CreateShortcut "$AtriumShortcutPath" "$INSTDIR\${MAINBINARYNAME}.exe" "" "$INSTDIR\${MAINBINARYNAME}.exe" 0
-  !insertmacro SetLnkAppUserModelId "$AtriumShortcutPath"
+  Call AtriumCheckShortcutTarget
+  ${If} $AtriumShortcutTargetOwn <> 1
+    Return
+  ${EndIf}
+  !insertmacro ComHlpr_CreateInProcInstance ${CLSID_ShellLink} ${IID_IShellLink} r0 ""
+  ${If} $0 P<> 0
+    ${IUnknown::QueryInterface} $0 '("${IID_IPersistFile}", .r1)'
+    ${If} $1 P<> 0
+      Push "$AtriumShortcutPath"
+      ${IPersistFile::Load} $1 '(s, ${STGM_READWRITE})'
+      Push "$INSTDIR\${MAINBINARYNAME}.exe"
+      ${IShellLink::SetIconLocation} $0 '(s, 0).r2'
+      Push "$AtriumShortcutPath"
+      ${IPersistFile::Save} $1 '(s, 1)'
+      ${IUnknown::Release} $1 ""
+    ${EndIf}
+    ${IUnknown::Release} $0 ""
+  ${EndIf}
 FunctionEnd
 
-Function AtriumRefreshAllShortcutIcons
+Function AtriumCreateOrUpdateStartMenuShortcutOwn
+  ; /UPDATE e /NS não criam, migram nem alteram atalhos.
+  ${If} $UpdateMode = 1
+  ${OrIf} $NoShortcutMode = 1
+    Return
+  ${EndIf}
   !if "${STARTMENUFOLDER}" != ""
     StrCpy $AtriumShortcutPath "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
-    Call AtriumRefreshShortcutIcon
-    StrCpy $AtriumShortcutPath "$SMPROGRAMS\${PRODUCTNAME}.lnk"
-    Call AtriumRefreshShortcutIcon
   !else
     StrCpy $AtriumShortcutPath "$SMPROGRAMS\${PRODUCTNAME}.lnk"
-    Call AtriumRefreshShortcutIcon
   !endif
-  StrCpy $AtriumShortcutPath "$DESKTOP\${PRODUCTNAME}.lnk"
+  ${If} ${FileExists} "$AtriumShortcutPath"
+    Call AtriumCheckShortcutTarget
+    ${If} $AtriumShortcutTargetOwn = 0
+      Return
+    ${EndIf}
+    ${If} $AtriumShortcutTargetCurrent = 1
+      ; Já é nosso e aponta para o exe atual: preserva argumentos e só ajusta ícone.
+      Call AtriumRefreshShortcutIcon
+      Return
+    ${EndIf}
+  ${EndIf}
+  Call CreateOrUpdateStartMenuShortcut
+  !if "${STARTMENUFOLDER}" != ""
+    StrCpy $AtriumShortcutPath "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
+  !else
+    StrCpy $AtriumShortcutPath "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+  !endif
   Call AtriumRefreshShortcutIcon
 FunctionEnd
 
 Function AtriumCreateDesktopShortcut
+  ; Usada pela seção (silencioso/passivo) e pela tela final (opção marcada);
+  ; respeita /UPDATE, /NS e preserva .lnk homônimo de outro programa/pasta.
+  ${If} $UpdateMode = 1
+  ${OrIf} $NoShortcutMode = 1
+    Return
+  ${EndIf}
+  StrCpy $AtriumShortcutPath "$DESKTOP\${PRODUCTNAME}.lnk"
+  ${If} ${FileExists} "$AtriumShortcutPath"
+    Call AtriumCheckShortcutTarget
+    ${If} $AtriumShortcutTargetOwn = 0
+      Return
+    ${EndIf}
+    ${If} $AtriumShortcutTargetCurrent = 1
+      Call AtriumRefreshShortcutIcon
+      Return
+    ${EndIf}
+  ${EndIf}
   Call CreateOrUpdateDesktopShortcut
   StrCpy $AtriumShortcutPath "$DESKTOP\${PRODUCTNAME}.lnk"
   Call AtriumRefreshShortcutIcon
@@ -1481,18 +1624,17 @@ Section Install
     WriteRegStr SHCTX "${UNINSTKEY}" "HelpLink" "${HOMEPAGE}"
   !endif
 
-  ; Create start menu shortcut
+  ; Create start menu shortcut (somente atalho próprio; cria/ migra ou ajusta ícone)
   !insertmacro MUI_STARTMENU_WRITE_BEGIN Application
-    Call CreateOrUpdateStartMenuShortcut
+    Call AtriumCreateOrUpdateStartMenuShortcutOwn
   !insertmacro MUI_STARTMENU_WRITE_END
 
   ; Create desktop shortcut for silent and passive installers
   ; because finish page will be skipped
   ${If} $PassiveMode = 1
   ${OrIf} ${Silent}
-    Call CreateOrUpdateDesktopShortcut
+    Call AtriumCreateDesktopShortcut
   ${EndIf}
-  Call AtriumRefreshAllShortcutIcons
 
   !ifmacrodef NSIS_HOOK_POSTINSTALL
     !insertmacro NSIS_HOOK_POSTINSTALL
