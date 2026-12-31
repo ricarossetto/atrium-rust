@@ -808,6 +808,10 @@ if [[ -f "$RELEASE_WF" ]]; then
     "template NSIS registra falha de instalação em log no TEMP"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumBackupCleanupFailed" \
     "template NSIS verifica remoção do backup temporário"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumRefreshShortcutIcon" \
+    "template NSIS grava IconFile/IconIndex explícitos nos atalhos"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumCreateDesktopShortcut" \
+    "template NSIS atualiza o ícone do atalho de área de trabalho criado na tela final"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumCleanupBackupDir" \
     "template NSIS centraliza verificação de remoção do backup nas rotas"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumRuntimeTmpCleanupFailed" \

@@ -110,6 +110,9 @@ for marker in (
     "rollback-failed.txt",
     "AtriumCompareFiles",
     "AtriumPromotePath",
+    "AtriumRefreshShortcutIcon",
+    "AtriumRefreshAllShortcutIcons",
+    "AtriumCreateDesktopShortcut",
     "AtriumStageDir",
     "AtriumCleanupStage",
     ".onInstFailed",
@@ -241,6 +244,13 @@ assert checkdir_body.index('FileExists} "$INSTDIR\\uninstall.exe"') < checkdir_b
 assert r'!insertmacro AtriumPromotePath "$AtriumStageDir\${MAINBINARYNAME}.exe" "$INSTDIR\${MAINBINARYNAME}.exe"' in section_install
 assert 'Call AtriumCleanupStage' in template_text
 assert '.onInstFailed' in template_text
+shortcut_refresh = template_text.split("Function AtriumRefreshShortcutIcon", 1)[1].split("FunctionEnd", 1)[0]
+assert 'CreateShortcut "$AtriumShortcutPath" "$INSTDIR\\${MAINBINARYNAME}.exe" "" "$INSTDIR\\${MAINBINARYNAME}.exe" 0' in shortcut_refresh
+assert '!insertmacro SetLnkAppUserModelId "$AtriumShortcutPath"' in shortcut_refresh
+assert section_install.index('Call AtriumRefreshAllShortcutIcons') < section_install.index('!ifmacrodef NSIS_HOOK_POSTINSTALL')
+assert 'MUI_FINISHPAGE_SHOWREADME_FUNCTION AtriumCreateDesktopShortcut' in template_text
+desktop_refresh = template_text.split("Function AtriumCreateDesktopShortcut", 1)[1].split("FunctionEnd", 1)[0]
+assert 'Call CreateOrUpdateDesktopShortcut' in desktop_refresh and 'Call AtriumRefreshShortcutIcon' in desktop_refresh
 assert 'AtriumMarkerV1ExpectedAnsi' in template_text
 for loop_name in ("resources_dirs", "resources_ancestors"):
     loop_blocks = _re.findall(

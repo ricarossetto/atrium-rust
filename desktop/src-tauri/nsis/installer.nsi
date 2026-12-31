@@ -183,6 +183,7 @@ Var AtriumCompareCode
 Var AtriumCompareOutput
 Var AtriumIsActiveInstall
 Var AtriumActiveLocation
+Var AtriumShortcutPath
 
 ; Macros and variables only, with no instructions and no dependency on installer
 ; state, so that they stay safe to include from anywhere in a template
@@ -345,7 +346,7 @@ Page custom AtriumOptionsPage AtriumOptionsPageLeave
 ; Use show readme button in the finish page as a button create a desktop shortcut
 !define MUI_FINISHPAGE_SHOWREADME
 !define MUI_FINISHPAGE_SHOWREADME_TEXT "$(createDesktop)"
-!define MUI_FINISHPAGE_SHOWREADME_FUNCTION CreateOrUpdateDesktopShortcut
+!define MUI_FINISHPAGE_SHOWREADME_FUNCTION AtriumCreateDesktopShortcut
 ; Show run app after installation.
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_FUNCTION RunMainBinary
@@ -1243,6 +1244,37 @@ Var InstalledSize
 Var InstalledFileCount
 Var InstalledDirCount
 
+; Garante IconFile/IconIndex explícitos (o próprio executável, índice 0) nos
+; atalhos existentes; o CreateShortcut do shortcuts.nsh não define ícone e o
+; WScript.Shell devolve IconLocation vazio (,0) nesse caso.
+Function AtriumRefreshShortcutIcon
+  ${IfNot} ${FileExists} "$AtriumShortcutPath"
+    Return
+  ${EndIf}
+  CreateShortcut "$AtriumShortcutPath" "$INSTDIR\${MAINBINARYNAME}.exe" "" "$INSTDIR\${MAINBINARYNAME}.exe" 0
+  !insertmacro SetLnkAppUserModelId "$AtriumShortcutPath"
+FunctionEnd
+
+Function AtriumRefreshAllShortcutIcons
+  !if "${STARTMENUFOLDER}" != ""
+    StrCpy $AtriumShortcutPath "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
+    Call AtriumRefreshShortcutIcon
+    StrCpy $AtriumShortcutPath "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+    Call AtriumRefreshShortcutIcon
+  !else
+    StrCpy $AtriumShortcutPath "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+    Call AtriumRefreshShortcutIcon
+  !endif
+  StrCpy $AtriumShortcutPath "$DESKTOP\${PRODUCTNAME}.lnk"
+  Call AtriumRefreshShortcutIcon
+FunctionEnd
+
+Function AtriumCreateDesktopShortcut
+  Call CreateOrUpdateDesktopShortcut
+  StrCpy $AtriumShortcutPath "$DESKTOP\${PRODUCTNAME}.lnk"
+  Call AtriumRefreshShortcutIcon
+FunctionEnd
+
 Section Install
   Call AtriumReadOptions
   StrCpy $AtriumRelaunchOld 0
@@ -1460,6 +1492,7 @@ Section Install
   ${OrIf} ${Silent}
     Call CreateOrUpdateDesktopShortcut
   ${EndIf}
+  Call AtriumRefreshAllShortcutIcons
 
   !ifmacrodef NSIS_HOOK_POSTINSTALL
     !insertmacro NSIS_HOOK_POSTINSTALL

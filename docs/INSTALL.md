@@ -42,6 +42,9 @@ duplo clique, sem PowerShell, sem flags e sem terminal:
    64/256) é usado no `setup.exe`, no wizard (inclusive na página de opções
    **Opções do ATRIUM**), no desinstalador, no executável, nos atalhos, na
    janela/taskbar, na bandeja e no `DisplayIcon` de **Aplicativos instalados**.
+   Os atalhos gravam `IconFile`/`IconIndex` explícitos apontando para
+   `atrium-rust-desktop.exe` (índice `0`), inclusive quando criados na tela
+   final.
    A identidade `ATRIUM Rust`/`br.adv.atrium.rust`
    é própria do desktop e não usa `%LOCALAPPDATA%\ATRIUM`, `Run\ATRIUM` nem
    `Software\ATRIUM\ATRIUM` do ATRIUM legado/ATRIUM Pro. No wizard, a página
