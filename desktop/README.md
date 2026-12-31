@@ -76,13 +76,21 @@ em `desktop/src-tauri/Cargo.toml`; por isso não entra no CI básico do workspac
   versão atual quando havia instalação reconhecida, inclusive em atualização
   silenciosa; `.onInstFailed` aciona o fluxo de falha nativo. Em `/S` o
   motivo/caminhos tentam ser registrados em
-  `%TEMP%\atrium-rust-install-failure.log`; códigos de saída distinguem falha
-  comum (`2`), restauração falha com backup preservado (`3`) e limpeza
-  pendente (`4`); falha ao remover backup temporário mantém o caminho
-  registrado. A remoção de `MainBinaryName` legado só ocorre na mesma pasta
-  reconhecida e para `ATRIUM Rust.exe`. `server.pid` de servidor anterior não
-  confirmado permanece preservado e bloqueia nova abertura/atualização até
-  reconfirmação real, inclusive após sair/reabrir. Erro de escrita
+  `%TEMP%\atrium-rust-install-failure.log`, truncado a cada falha e com
+  `modification` capturado antes do rollback; códigos de saída distinguem falha
+  comum (`2`), restauração falha com backup preservado (`3`) e sobra de
+  limpeza (`4`, prioridade de `3`); a remoção de staging, runtime tmp e backup
+  é conferida pela mesma rotina nas três rotas (preparação de backup,
+  commit/rollback e runtime tmp), mantendo o caminho na mensagem/log em falha.
+  Sucesso com sobras não faz rollback: grava
+  `%TEMP%\atrium-rust-commit-leftover.log` e o log de falha com `code=4` e
+  retorna `4`, preservando a instalação ativa e indicando remoção manual. A
+  remoção de `MainBinaryName` legado só ocorre na mesma pasta reconhecida e
+  para `ATRIUM Rust.exe`. `server.pid` de servidor anterior não confirmado
+  permanece preservado e bloqueia nova abertura/atualização até reconfirmação
+  real, inclusive após sair/reabrir e quando o boot falha antes de examinar o
+  registro; falha ao gravar o `server.pid` de um novo filho encerra o processo
+  pelo handle e mantém a pendência se o término não for confirmado. Erro de escrita
   durante a extração fica no staging e não trunca os ativos, mas o cenário real
   de disco cheio no Windows ainda precisa ser ensaiado; interrupção abrupta do
   instalador/power loss não é transacional. URLs em erros/logs são sanitizadas
@@ -549,7 +557,7 @@ cargo test --manifest-path desktop/src-tauri/Cargo.toml
   `ATRIUM_DESKTOP_UPDATE_FEED_URL`). O job `desktop-windows-x64` precisa
   recompilar o shell com a nova dependência `atrium-installer`.
 - [ ] Revalidar no Sandbox novo (com atualizar `$ExpectedSha`/`$ExpectedSize`):
-  verificações `6B.1`–`6B.27` para colisão completa (inclusive
+  verificações `6B.1`–`6B.31` para colisão completa (inclusive
   `ui-dist\styles.css`, `ui-dist\bootstrap.js`, `bin\README.md` e marcador
   vazio), sentinelas raiz/`bin\terceiro.dll`/`.atrium-tmp*` em
   instalação/reinstalação/desinstalação, rollback em falha de cópia/lock,
@@ -557,7 +565,9 @@ cargo test --manifest-path desktop/src-tauri/Cargo.toml
   remoção da pasta antiga A com B ativa preservando registro/preferências/Run/
   cofre, troca A → B do `Run` com `Autostart` 0/1, comando externo, marcador
   V2 em caminho Unicode com compatibilidade V1/legado restrita (rejeitando
-  sufixos adulterados), ícone do `setup.exe`/exe/atalhos/`DisplayIcon`, e teste
+  sufixos adulterados), ícone do `setup.exe`/exe/atalhos/`DisplayIcon`, sobras
+  de limpeza bloqueadas nas rotas de preparação do backup, commit e runtime
+  tmp (`6B.29`–`6B.31`, código `4` sem rollback no sucesso), e teste
   real de falta de espaço em disco durante a extração; e o teste real do
   updater com manifesto `desktop_windows_x64` de versão maior/feed beta móvel.
 - [ ] Adaptar/expor autostart em macOS/Linux (o tray e o fechar-para-bandeja já

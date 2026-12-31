@@ -104,6 +104,9 @@ fn fixture() -> Value {
         derived_dirs.insert(parent.to_string());
     }
     let resources_dirs: Vec<String> = derived_dirs.into_iter().collect();
+    // Inclui o pai vazio também em resources_ancestors para exercitar o guard
+    // do loop de RMDir /REBOOTOK do desinstalador.
+    let resources_ancestors = resources_dirs.clone();
     json!({
         "installer_target": "x86_64-pc-windows-msvc",
         "unicode": "true",
@@ -140,7 +143,7 @@ fn fixture() -> Value {
         "start_menu_folder": "",
         "resources": resources,
         "resources_dirs": resources_dirs,
-        "resources_ancestors": ["bin", "ui-dist"],
+        "resources_ancestors": resources_ancestors,
         "binaries": binaries,
         "file_associations": [],
         "deep_link_protocols": ["atrium"],
@@ -203,6 +206,14 @@ fn main() {
             .iter()
             .any(|value| value.as_str() == Some("")),
         "fixture deve conter resources_dirs vazio (recurso na raiz)"
+    );
+    assert!(
+        data["resources_ancestors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|value| value.as_str() == Some("")),
+        "fixture deve conter resources_ancestors vazio (recurso na raiz)"
     );
     for line in rendered.lines() {
         assert!(

@@ -170,6 +170,8 @@ Var AtriumRollbackFailedPath
 Var AtriumDiagnosticFailed
 Var AtriumStageCleanupFailed
 Var AtriumBackupCleanupFailed
+Var AtriumRuntimeTmpCleanupFailed
+Var AtriumModificationObserved
 Var AtriumExitCode
 Var AtriumBackupLeaf
 Var AtriumRestoreParent
@@ -737,6 +739,7 @@ Function AtriumInitTransaction
   StrCpy $AtriumStageCleanupFailed 0
   StrCpy $AtriumDiagnosticFailed 0
   StrCpy $AtriumBackupCleanupFailed 0
+  StrCpy $AtriumRuntimeTmpCleanupFailed 0
   StrCpy $AtriumUniqueTry 0
   atrium_unique_loop:
     StrCpy $AtriumRuntimeTmpDir "$INSTDIR\bin\.atrium-rust-rt-$0-$1-$AtriumUniqueTry"
@@ -802,7 +805,12 @@ FunctionEnd
 Function AtriumCleanupRuntimeTmp
   ${If} $AtriumRuntimeTmpDir != ""
     RMDir /r "$AtriumRuntimeTmpDir"
-    StrCpy $AtriumRuntimeTmpDir ""
+    ${If} ${FileExists} "$AtriumRuntimeTmpDir"
+      StrCpy $AtriumRuntimeTmpCleanupFailed 1
+    ${Else}
+      StrCpy $AtriumRuntimeTmpDir ""
+      StrCpy $AtriumRuntimeTmpCleanupFailed 0
+    ${EndIf}
   ${EndIf}
 FunctionEnd
 
@@ -816,6 +824,19 @@ Function AtriumCleanupStage
       StrCpy $AtriumStageCleanupFailed 1
     ${Else}
       StrCpy $AtriumStageDir ""
+      StrCpy $AtriumStageCleanupFailed 0
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+Function AtriumCleanupBackupDir
+  ${If} $AtriumBackupDir != ""
+    RMDir /r "$AtriumBackupDir"
+    ${If} ${FileExists} "$AtriumBackupDir"
+      StrCpy $AtriumBackupCleanupFailed 1
+    ${Else}
+      StrCpy $AtriumBackupDir ""
+      StrCpy $AtriumBackupCleanupFailed 0
     ${EndIf}
   ${EndIf}
 FunctionEnd
@@ -903,14 +924,7 @@ Function AtriumRollbackInstall
   Call AtriumCleanupRuntimeTmp
   Call AtriumCleanupStage
   ${If} $AtriumRollbackFailed = 0
-    ${If} $AtriumBackupDir != ""
-      RMDir /r "$AtriumBackupDir"
-      ${If} ${FileExists} "$AtriumBackupDir"
-        StrCpy $AtriumBackupCleanupFailed 1
-      ${Else}
-        StrCpy $AtriumBackupDir ""
-      ${EndIf}
-    ${EndIf}
+    Call AtriumCleanupBackupDir
     {{#each resources_dirs}}
     {{#if this}}
     RMDir "$INSTDIR\\{{this}}"
@@ -942,15 +956,24 @@ Function AtriumRollbackInstall
 FunctionEnd
 
 Function AtriumCommitInstall
+  StrCpy $AtriumModificationObserved $AtriumModificationStarted
   Call AtriumCleanupRuntimeTmp
   Call AtriumCleanupStage
-  ${If} $AtriumBackupDir != ""
-    RMDir /r "$AtriumBackupDir"
-    ${If} ${FileExists} "$AtriumBackupDir"
-      StrCpy $AtriumBackupCleanupFailed 1
-    ${Else}
-      StrCpy $AtriumBackupDir ""
+  Call AtriumCleanupBackupDir
+  ${If} $AtriumStageCleanupFailed = 1
+  ${OrIf} $AtriumBackupCleanupFailed = 1
+  ${OrIf} $AtriumRuntimeTmpCleanupFailed = 1
+    StrCpy $AtriumExitCode 4
+    ClearErrors
+    FileOpen $AtriumMarkerHandle "$TEMP\atrium-rust-commit-leftover.log" w
+    ${IfNot} ${Errors}
+      ClearErrors
+      FileWriteUTF16LE $AtriumMarkerHandle "instalacao_confirmada_com_sobras code=4 stage=$AtriumStageDir backup=$AtriumBackupDir runtime_tmp=$AtriumRuntimeTmpDir stage_failed=$AtriumStageCleanupFailed backup_failed=$AtriumBackupCleanupFailed runtime_tmp_failed=$AtriumRuntimeTmpCleanupFailed$\r$\n"
+      FileClose $AtriumMarkerHandle
     ${EndIf}
+    StrCpy $AtriumErrorText "Instalação concluída, mas sobras temporárias não puderam ser removidas (stage=$AtriumStageDir backup=$AtriumBackupDir runtime_tmp=$AtriumRuntimeTmpDir). Remova-as manualmente; a instalação ativa foi preservada."
+    Call AtriumWriteFailureLog
+    SetErrorLevel 4
   ${EndIf}
   StrCpy $AtriumModificationStarted 0
   StrCpy $AtriumBackupActive 0
@@ -960,12 +983,14 @@ Function AtriumWriteFailureLog
   ; Em modo silencioso a MessageBox não aparece; registra motivo/caminhos no
   ; TEMP quando possível (falha de disco/permissão é simplesmente ignorada).
   ClearErrors
-  FileOpen $AtriumMarkerHandle "$TEMP\atrium-rust-install-failure.log" a
+  ; Modo w trunca o log a cada falha (mantém só o último erro, sem misturar
+  ; cauda antiga); o campo modification usa o valor observado antes do rollback.
+  FileOpen $AtriumMarkerHandle "$TEMP\atrium-rust-install-failure.log" w
   ${If} ${Errors}
     Return
   ${EndIf}
   ClearErrors
-  FileWriteUTF16LE $AtriumMarkerHandle "code=$AtriumExitCode modification=$AtriumModificationStarted rollback_failed=$AtriumRollbackFailed diagnostic_failed=$AtriumDiagnosticFailed stage_cleanup_failed=$AtriumStageCleanupFailed backup_cleanup_failed=$AtriumBackupCleanupFailed backup=$AtriumBackupDir stage=$AtriumStageDir error=$AtriumErrorText$\r$\n"
+  FileWriteUTF16LE $AtriumMarkerHandle "code=$AtriumExitCode modification=$AtriumModificationObserved rollback_failed=$AtriumRollbackFailed diagnostic_failed=$AtriumDiagnosticFailed stage_cleanup_failed=$AtriumStageCleanupFailed backup_cleanup_failed=$AtriumBackupCleanupFailed runtime_tmp_cleanup_failed=$AtriumRuntimeTmpCleanupFailed backup=$AtriumBackupDir stage=$AtriumStageDir runtime_tmp=$AtriumRuntimeTmpDir error=$AtriumErrorText$\r$\n"
   FileClose $AtriumMarkerHandle
 FunctionEnd
 
@@ -977,6 +1002,7 @@ Function AtriumFailInstall
   StrCpy $AtriumRollbackFailed 0
   StrCpy $AtriumRollbackFailedPath ""
   StrCpy $AtriumDiagnosticFailed 0
+  StrCpy $AtriumModificationObserved $AtriumModificationStarted
   ${If} $AtriumModificationStarted = 1
     Call AtriumRollbackInstall
     ${If} $AtriumRollbackFailed = 0
@@ -994,14 +1020,7 @@ Function AtriumFailInstall
     ; Preparação/extração em staging: nenhum arquivo ativo foi alterado.
     Call AtriumCleanupRuntimeTmp
     Call AtriumCleanupStage
-    ${If} $AtriumBackupDir != ""
-      RMDir /r "$AtriumBackupDir"
-      ${If} ${FileExists} "$AtriumBackupDir"
-        StrCpy $AtriumBackupCleanupFailed 1
-      ${Else}
-        StrCpy $AtriumBackupDir ""
-      ${EndIf}
-    ${EndIf}
+    Call AtriumCleanupBackupDir
     ${If} $AtriumRelaunchOld = 1
     ${AndIf} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
       nsis_tauri_utils::RunAsUser "$INSTDIR\${MAINBINARYNAME}.exe" ""
@@ -1013,11 +1032,15 @@ Function AtriumFailInstall
   ${If} $AtriumBackupCleanupFailed = 1
     StrCpy $AtriumErrorText "$AtriumErrorText O backup temporário $AtriumBackupDir não pôde ser removido; remova-o manualmente."
   ${EndIf}
+  ${If} $AtriumRuntimeTmpCleanupFailed = 1
+    StrCpy $AtriumErrorText "$AtriumErrorText O temporário de runtime $AtriumRuntimeTmpDir não pôde ser removido; remova-o manualmente."
+  ${EndIf}
   StrCpy $AtriumExitCode 2
   ${If} $AtriumRollbackFailed = 1
     StrCpy $AtriumExitCode 3
   ${ElseIf} $AtriumStageCleanupFailed = 1
   ${OrIf} $AtriumBackupCleanupFailed = 1
+  ${OrIf} $AtriumRuntimeTmpCleanupFailed = 1
     StrCpy $AtriumExitCode 4
   ${EndIf}
   Call AtriumWriteFailureLog
@@ -1227,6 +1250,8 @@ Section Install
   StrCpy $AtriumStageCleanupFailed 0
   StrCpy $AtriumDiagnosticFailed 0
   StrCpy $AtriumBackupCleanupFailed 0
+  StrCpy $AtriumRuntimeTmpCleanupFailed 0
+  StrCpy $AtriumModificationObserved 0
   Call AtriumCheckInstallDir
   ${If} $AtriumCollisionFile != ""
     StrCpy $AtriumErrorText "A pasta de instalação escolhida já contém arquivos de outro programa ($AtriumCollisionFile). Para não sobrescrever nem remover arquivos alheios, escolha uma pasta vazia ou a pasta própria do ATRIUM Rust. Nada foi alterado."
@@ -1250,10 +1275,7 @@ Section Install
   ; arquivo; falha aqui não modifica a instalação existente.
   Call AtriumBackupExisting
   ${If} $AtriumBackupFailed != ""
-    ${If} $AtriumBackupDir != ""
-      RMDir /r "$AtriumBackupDir"
-      StrCpy $AtriumBackupDir ""
-    ${EndIf}
+    Call AtriumCleanupBackupDir
     StrCpy $AtriumStageDir ""
     StrCpy $AtriumErrorText "Não foi possível preparar o backup seguro dos arquivos atuais ($AtriumBackupFailed). A instalação foi interrompida antes de alterar qualquer arquivo."
     Call AtriumFailInstall

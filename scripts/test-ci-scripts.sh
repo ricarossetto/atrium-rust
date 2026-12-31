@@ -808,12 +808,24 @@ if [[ -f "$RELEASE_WF" ]]; then
     "template NSIS registra falha de instalação em log no TEMP"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumBackupCleanupFailed" \
     "template NSIS verifica remoção do backup temporário"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumCleanupBackupDir" \
+    "template NSIS centraliza verificação de remoção do backup nas rotas"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumRuntimeTmpCleanupFailed" \
+    "template NSIS verifica remoção do runtime tmp e registra sobra"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "atrium-rust-commit-leftover.log" \
+    "template NSIS registra sobra após sucesso sem invalidar a instalação"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" 'modification=$AtriumModificationObserved' \
+    "template NSIS captura modification antes do rollback no log"
+  assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "install-failure.log\" w" \
+    "template NSIS trunca o log a cada falha em vez de anexar no início"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" '$AtriumPreviousInstallDir == $INSTDIR' \
     "template NSIS limita limpeza de MainBinaryName legado à pasta reconhecida"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" '{{#if this}}' \
     "template NSIS ignora resources_dirs/resources_ancestors vazios (sem barra final)"
   assert_output_contains "desktop/scripts/check-nsis-render.sh" "NSIS render negative check" \
     "render check tem prova negativa para resources_dirs vazio sem guard"
+  assert_output_contains "desktop/scripts/check-nsis-render.sh" "resources_ancestors vazio sem guard" \
+    "render check tem prova negativa para resources_ancestors vazio sem guard"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "AtriumMarkRollbackFailed" \
     "template NSIS registra arquivo cuja restauração falhou"
   assert_output_contains "desktop/src-tauri/nsis/installer.nsi" "rollback-failed.txt" \

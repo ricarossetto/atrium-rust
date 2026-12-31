@@ -131,11 +131,19 @@ duplo clique, sem PowerShell, sem flags e sem terminal:
    conferida (em disco cheio pode falhar e o erro é registrado sem apagar o
    backup), o aplicativo não é relançado e a recuperação é manual. Em modo
    silencioso (`/S`) o motivo/caminhos são registrados quando possível em
-   `%TEMP%\atrium-rust-install-failure.log`; o código de saída diferencia
-   falha comum (`2`), falha de restauração com backup preservado (`3`) e falha
-   de limpeza de temporários/backup (`4`). A remoção do backup redundante é
-   conferida e, se falhar, o caminho não é apagado da mensagem/log. A limpeza
-   de `MainBinaryName` legado só ocorre na mesma pasta reconhecida da
+   `%TEMP%\atrium-rust-install-failure.log` (o arquivo é truncado a cada
+   falha, mantendo só o último evento; `modification` é capturado antes do
+   rollback); o código de saída diferencia falha comum (`2`), falha de
+   restauração com backup preservado (`3`) e sobra de limpeza
+   (`4`, com prioridade para `3` quando a restauração falhou). A remoção de
+   staging, runtime tmp e backup é conferida pela mesma rotina nas três rotas
+   (falha na preparação do backup, `AtriumCommitInstall`/rollback e limpeza do
+   runtime tmp); se a remoção falhar, o caminho permanece na mensagem/log e o
+   código é `4`. Se a instalação já foi confirmada mas sobrou algum
+   temporário/backup, o instalador não faz rollback nem invalida os arquivos
+   ativos: grava `%TEMP%\atrium-rust-commit-leftover.log` e o log de falha com
+   `code=4`/`modification=1`, retorna código `4` e pede remoção manual da sobra.
+   A limpeza de `MainBinaryName` legado só ocorre na mesma pasta reconhecida da
    instalação anterior e para o nome próprio conhecido (`ATRIUM Rust.exe`). O cenário
    real de falta de espaço em disco no Windows ainda precisa ser ensaiado no
    Sandbox/Windows (até lá, a garantia cobre staging isolado, ausência de

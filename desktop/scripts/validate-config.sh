@@ -119,9 +119,14 @@ for marker in (
     "AtriumStageCleanupFailed",
     "AtriumDiagnosticFailed",
     "AtriumBackupCleanupFailed",
+    "AtriumRuntimeTmpCleanupFailed",
+    "AtriumModificationObserved",
+    "AtriumCleanupBackupDir",
     "AtriumExitCode",
     "AtriumWriteFailureLog",
     "atrium-rust-install-failure.log",
+    "atrium-rust-commit-leftover.log",
+    "instalacao_confirmada_com_sobras",
     "AtriumPromotePath",
     "SetOverwrite try",
     "nsExec::ExecToStack",
@@ -144,14 +149,58 @@ import re as _re
 assert not _re.search(r"(?<!\\)\\\{\{", template_text), (
     "expressão Handlebars escapada com barra única no template; use barra dupla"
 )
+cleanup_backup_body = template_text.split("Function AtriumCleanupBackupDir", 1)[1].split("FunctionEnd", 1)[0]
+assert 'RMDir /r "$AtriumBackupDir"' in cleanup_backup_body
+assert r'${If} ${FileExists} "$AtriumBackupDir"' in cleanup_backup_body
+assert '$AtriumBackupCleanupFailed 1' in cleanup_backup_body
+assert 'StrCpy $AtriumBackupDir ""' in cleanup_backup_body
+assert 'StrCpy $AtriumBackupCleanupFailed 0' in cleanup_backup_body
+assert (
+    cleanup_backup_body.index('RMDir /r "$AtriumBackupDir"')
+    < cleanup_backup_body.index(r'${If} ${FileExists} "$AtriumBackupDir"')
+    < cleanup_backup_body.index('StrCpy $AtriumBackupDir ""')
+), "remoção do backup deve conferir existência antes de limpar o caminho"
+assert template_text.count('RMDir /r "$AtriumBackupDir"') == 1, (
+    "remoção do backup deve ficar centralizada em AtriumCleanupBackupDir"
+)
+cleanup_rt_body = template_text.split("Function AtriumCleanupRuntimeTmp", 1)[1].split("FunctionEnd", 1)[0]
+assert 'RMDir /r "$AtriumRuntimeTmpDir"' in cleanup_rt_body
+assert r'${If} ${FileExists} "$AtriumRuntimeTmpDir"' in cleanup_rt_body
+assert '$AtriumRuntimeTmpCleanupFailed 1' in cleanup_rt_body
+assert 'StrCpy $AtriumRuntimeTmpDir ""' in cleanup_rt_body
+assert 'StrCpy $AtriumRuntimeTmpCleanupFailed 0' in cleanup_rt_body
+assert (
+    cleanup_rt_body.index('RMDir /r "$AtriumRuntimeTmpDir"')
+    < cleanup_rt_body.index(r'${If} ${FileExists} "$AtriumRuntimeTmpDir"')
+    < cleanup_rt_body.index('StrCpy $AtriumRuntimeTmpDir ""')
+), "remoção do runtime tmp deve conferir existência antes de limpar o caminho"
 rollback_body = template_text.split("Function AtriumRollbackInstall", 1)[1].split("FunctionEnd", 1)[0]
 assert '$AtriumRollbackFailed = 0' in rollback_body, "rollback deve condicionar limpeza ao sucesso"
-assert 'RMDir /r "$AtriumBackupDir"' in rollback_body and "rollback-failed.txt" in rollback_body
-assert rollback_body.index('$AtriumRollbackFailed = 0') < rollback_body.index('RMDir /r "$AtriumBackupDir"')
-assert rollback_body.index('RMDir /r "$AtriumBackupDir"') < rollback_body.index("rollback-failed.txt")
+assert 'Call AtriumCleanupBackupDir' in rollback_body and "rollback-failed.txt" in rollback_body
+assert rollback_body.index('$AtriumRollbackFailed = 0') < rollback_body.index('Call AtriumCleanupBackupDir')
+assert rollback_body.index('Call AtriumCleanupBackupDir') < rollback_body.index("rollback-failed.txt")
 fail_body = template_text.split("Function AtriumFailInstall", 1)[1].split("FunctionEnd", 1)[0]
 assert fail_body.index('$AtriumRollbackFailed = 0') < fail_body.index("RunAsUser")
 assert '$AtriumRelaunchOld = 1' in fail_body
+assert fail_body.index('StrCpy $AtriumModificationObserved $AtriumModificationStarted') < fail_body.index('Call AtriumRollbackInstall')
+commit_body = template_text.split("Function AtriumCommitInstall", 1)[1].split("FunctionEnd", 1)[0]
+assert commit_body.index('StrCpy $AtriumModificationObserved $AtriumModificationStarted') < commit_body.index('Call AtriumCleanupRuntimeTmp')
+assert 'Call AtriumCleanupRuntimeTmp' in commit_body and 'Call AtriumCleanupStage' in commit_body and 'Call AtriumCleanupBackupDir' in commit_body
+assert 'instalacao_confirmada_com_sobras' in commit_body and 'atrium-rust-commit-leftover.log' in commit_body
+assert 'Call AtriumWriteFailureLog' in commit_body and 'SetErrorLevel 4' in commit_body
+assert 'Call AtriumFailInstall' not in commit_body and 'AtriumRollbackInstall' not in commit_body, (
+    "sobras após sucesso não podem acionar rollback nem invalidar a instalação confirmada"
+)
+assert commit_body.index('Call AtriumCleanupBackupDir') < commit_body.index('StrCpy $AtriumExitCode 4') < commit_body.index('Call AtriumWriteFailureLog')
+log_body = template_text.split("Function AtriumWriteFailureLog", 1)[1].split("FunctionEnd", 1)[0]
+assert r'FileOpen $AtriumMarkerHandle "$TEMP\atrium-rust-install-failure.log" w' in log_body
+assert 'modification=$AtriumModificationObserved' in log_body
+assert 'runtime_tmp_cleanup_failed=$AtriumRuntimeTmpCleanupFailed' in log_body
+assert 'backup=$AtriumBackupDir' in log_body and 'stage=$AtriumStageDir' in log_body and 'runtime_tmp=$AtriumRuntimeTmpDir' in log_body
+prep_fail_body = template_text.split('Call AtriumBackupExisting', 1)[1].split('Call AtriumFailInstall', 1)[0]
+assert 'Call AtriumCleanupBackupDir' in prep_fail_body
+assert 'RMDir /r "$AtriumBackupDir"' not in prep_fail_body
+assert prep_fail_body.index('Call AtriumCleanupBackupDir') < prep_fail_body.index('StrCpy $AtriumStageDir ""')
 section_install = template_text.split("Section Install", 1)[1].split("SectionEnd", 1)[0]
 assert section_install.index('StrCpy $AtriumRelaunchOld $AtriumInstallRecognized') < section_install.index('Call AtriumBackupExisting')
 assert section_install.count('Call AtriumFailInstall') >= 5, "falhas nativas de File/WriteUninstaller devem chamar AtriumFailInstall"
@@ -171,11 +220,13 @@ assert '${If} ${FileExists} "$AtriumStageDir"' in cleanup_body and '$AtriumStage
 rollback_body2 = rollback_body
 assert rollback_body2.count('FileWriteUTF16LE') == 1 and 'StrCpy $AtriumDiagnosticFailed 1' in rollback_body2
 fail_body2 = fail_body
-assert 'Call AtriumCleanupStage' in fail_body2 and 'RMDir /r "$AtriumBackupDir"' in fail_body2
-assert 'StrCpy $AtriumBackupCleanupFailed 1' in fail_body2
-assert fail_body2.index('RMDir /r "$AtriumBackupDir"') < fail_body2.index('FileExists} "$AtriumBackupDir"')
+assert 'Call AtriumCleanupStage' in fail_body2 and 'Call AtriumCleanupBackupDir' in fail_body2
+assert 'RMDir /r "$AtriumBackupDir"' not in fail_body2
+assert '$AtriumBackupCleanupFailed = 1' in fail_body2 and 'O backup temporário $AtriumBackupDir' in fail_body2
+assert '$AtriumRuntimeTmpCleanupFailed = 1' in fail_body2 and 'O temporário de runtime $AtriumRuntimeTmpDir' in fail_body2
 assert 'Call AtriumWriteFailureLog' in fail_body2 and 'SetErrorLevel $AtriumExitCode' in fail_body2
 assert 'StrCpy $AtriumModificationStarted 1' not in fail_body2
+assert fail_body2.index('StrCpy $AtriumExitCode 2') < fail_body2.index('StrCpy $AtriumExitCode 3') < fail_body2.index('StrCpy $AtriumExitCode 4')
 legacy_bin = template_text.split('ReadRegStr $OldMainBinaryName', 1)[1].split('WriteRegStr SHCTX "${UNINSTKEY}" "MainBinaryName"', 1)[0]
 assert '$AtriumInstallRecognized = 1' in legacy_bin
 assert '$AtriumPreviousInstallDir == $INSTDIR' in legacy_bin

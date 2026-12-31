@@ -5,6 +5,33 @@
 //! bloqueio de atualização impede nova abertura até que o spawn do instalador
 //! falhe (quando o bloqueio é liberado e o boot é reiniciado) ou o app saia.
 
+/// Estado de exame do registro `server.pid` nesta instância do shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ServerRecordState {
+    /// Ainda não examinado (ex.: boot falhou antes de cleanup_recorded_orphan)
+    /// ou falha de metadata; um arquivo existente não pode ser apagado.
+    #[default]
+    Unexamined,
+    /// Ausência/remoção confirmada nesta instância.
+    ConfirmedAbsent,
+    /// Órfão/registro conhecido porém ainda pendente de término/revalidação.
+    Pending,
+}
+
+impl ServerRecordState {
+    pub fn initial_from_path(path: &std::path::Path) -> Self {
+        match std::fs::metadata(path) {
+            Ok(_) => Self::Unexamined,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::ConfirmedAbsent,
+            Err(_) => Self::Unexamined,
+        }
+    }
+
+    pub fn blocks_stop_and_update(self) -> bool {
+        !matches!(self, Self::ConfirmedAbsent)
+    }
+}
+
 /// Estado de coordenação entre boot do servidor e instalação de atualização.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct BootGate {
@@ -15,9 +42,37 @@ pub(crate) struct BootGate {
     /// PID de filho cujo término não foi confirmado; impede relatar parada limpa
     /// e apagar o registro de PID enquanto o processo pode continuar vivo.
     unterminated_child: Option<u32>,
+    /// Exame de `server.pid`; novo shell começa Unexamined se o arquivo existe.
+    pub record_state: ServerRecordState,
 }
 
 impl BootGate {
+    /// Cria o gate de um novo shell distinguindo ausência confirmada de um
+    /// `server.pid` ainda não examinado.
+    pub fn with_record_path(path: &std::path::Path) -> Self {
+        Self {
+            record_state: ServerRecordState::initial_from_path(path),
+            ..Self::default()
+        }
+    }
+
+    /// Transição quando a persistência de `server.pid` para um novo filho falha:
+    /// se o término pelo handle não foi confirmado, mantém o PID pendente.
+    pub fn on_record_persist_failure(&mut self, pid: u32, termination_confirmed: bool) {
+        if termination_confirmed {
+            self.record_state = ServerRecordState::ConfirmedAbsent;
+        } else {
+            self.record_unterminated_child(pid);
+            self.record_state = ServerRecordState::Pending;
+        }
+    }
+
+    /// Só remove `server.pid` na parada quando os filhos pararam e o registro
+    /// não está unexamined/pending (evita usar exists() como prova de ausência).
+    pub fn may_remove_record_on_stop(&self, all_stopped: bool) -> bool {
+        all_stopped && !self.record_state.blocks_stop_and_update()
+    }
+
     /// Inicia uma geração de abertura se não houver boot/instalação em curso.
     pub fn try_begin_boot(&mut self) -> Option<u64> {
         if self.busy || self.boot_running || self.update_locked {
@@ -292,5 +347,68 @@ mod tests {
         // Só a limpeza após reconfirmação real remove o PID.
         gate.clear_unterminated_child();
         assert!(gate.termination_confirmed());
+    }
+
+    #[test]
+    fn falha_de_bootstrap_antes_da_consulta_preserva_registro_em_saida_e_update() {
+        use std::fs;
+        let path =
+            std::env::temp_dir().join(format!("atrium-r7-record-{}.pid", std::process::id()));
+        let _ = fs::remove_file(&path);
+        fs::write(&path, "pid=42\nport=51515\ncreation=345\n").unwrap();
+        let mut gate = BootGate::with_record_path(&path);
+        assert_eq!(gate.record_state, ServerRecordState::Unexamined);
+        assert!(gate.record_state.blocks_stop_and_update());
+        assert!(!gate.may_remove_record_on_stop(true));
+
+        // Boot falha antes de cleanup_recorded_orphan: tenta e encerra worker
+        // sem consultar/remover server.pid. A parada não pode apagar o arquivo.
+        let generation = gate.try_begin_boot().unwrap();
+        assert!(gate.finish_attempt(generation));
+        gate.finish_boot_worker();
+        assert!(gate.record_state.blocks_stop_and_update());
+        assert!(!gate.may_remove_record_on_stop(true));
+        assert!(path.exists(), "registro deve permanecer no disco");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "pid=42\nport=51515\ncreation=345\n"
+        );
+
+        // Preparação de atualização também precisa recusar enquanto não examinado.
+        assert!(gate.begin_update_install());
+        assert!(gate.record_state.blocks_stop_and_update());
+        assert!(!gate.may_remove_record_on_stop(true));
+
+        // Reabertura cria um novo shell/gate com o mesmo arquivo real ainda
+        // presente: continua não confirmado (não é ausência provada).
+        assert!(path.exists());
+        let reopened = BootGate::with_record_path(&path);
+        assert_eq!(reopened.record_state, ServerRecordState::Unexamined);
+        assert!(reopened.record_state.blocks_stop_and_update());
+        assert!(!reopened.may_remove_record_on_stop(true));
+        assert!(path.exists(), "reabertura não pode apagar o registro");
+
+        // Só depois de remover/confirmar a ausência o estado libera stop/update.
+        fs::remove_file(&path).unwrap();
+        let confirmed = BootGate::with_record_path(&path);
+        assert_eq!(confirmed.record_state, ServerRecordState::ConfirmedAbsent);
+        assert!(!confirmed.record_state.blocks_stop_and_update());
+        assert!(confirmed.may_remove_record_on_stop(true));
+        assert!(!confirmed.may_remove_record_on_stop(false));
+    }
+
+    #[test]
+    fn falha_ao_persistir_registro_mantem_pendencia_se_handle_nao_confirmar() {
+        let mut gate = BootGate::default();
+        gate.on_record_persist_failure(77, false);
+        assert_eq!(gate.unterminated_child(), Some(77));
+        assert_eq!(gate.record_state, ServerRecordState::Pending);
+        assert!(gate.record_state.blocks_stop_and_update());
+
+        let mut confirmed = BootGate::default();
+        confirmed.on_record_persist_failure(77, true);
+        assert_eq!(confirmed.unterminated_child(), None);
+        assert_eq!(confirmed.record_state, ServerRecordState::ConfirmedAbsent);
+        assert!(!confirmed.record_state.blocks_stop_and_update());
     }
 }

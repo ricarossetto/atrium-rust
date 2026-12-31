@@ -1245,6 +1245,7 @@ fn decode_base64_with(input: &str, url_safe: bool) -> Result<Vec<u8>, ()> {
 mod tests {
     use super::*;
     use std::collections::HashMap;
+    use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1606,6 +1607,51 @@ mod tests {
             assert_eq!(err.kind(), ErrorKind::AlreadyExists);
             assert!(!dangling_target.exists());
         }
+    }
+
+    #[test]
+    fn write_private_file_atomic_fails_with_running_child_and_keeps_target_absent() {
+        let temp = TempDirGuard::new("write-fail-running-child");
+        let blocker = temp.path().join("nao-e-diretorio");
+        fs::write(&blocker, b"arquivo comum").unwrap();
+        let target = blocker.join("server.pid");
+        #[cfg(windows)]
+        let mut child = Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("inicia processo de teste");
+        #[cfg(not(windows))]
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("inicia processo de teste");
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "processo de teste precisa estar em execução"
+        );
+        let error = write_private_file_atomic(&target, b"pid=42\n")
+            .expect_err("destino sob arquivo comum deve falhar");
+        assert!(
+            matches!(
+                error.kind(),
+                ErrorKind::NotADirectory | ErrorKind::AlreadyExists
+            ) || error.raw_os_error().is_some(),
+            "erro inesperado: {error:?}"
+        );
+        assert!(!target.exists(), "registro não pode existir após falha");
+        assert_eq!(fs::read(&blocker).unwrap(), b"arquivo comum");
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "falha de escrita não encerra o filho por si só"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[test]
