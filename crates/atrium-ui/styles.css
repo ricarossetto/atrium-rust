@@ -2780,6 +2780,139 @@ textarea.is-invalid {
 }
 
 /* ============================================================================
+   Alinhamento óptico, só no computador (acima do corte de 860px do celular):
+   texto, campos e botões preenchidos começam na linha do título.
+   ============================================================================ */
+
+@media (min-width: 861px) {
+  .atrium-app {
+    /* Onde começa o texto de um cartão: padding + borda. */
+    --v2-optical-inset: calc(var(--v2-space-4) + 1px);
+  }
+
+  .brand {
+    padding-left: calc(var(--v2-space-3) + 1px);
+  }
+
+  .sidebar-user {
+    padding-inline: calc(var(--v2-space-3) + 1px);
+  }
+
+  .nav-item .atrium-icon {
+    margin-left: -2px;
+  }
+
+  /* A seta de saída pesa para a esquerda na caixa do ícone. */
+  #logout .atrium-icon {
+    transform: translateX(.75px);
+  }
+
+  .topbar-search input[type="search"] {
+    padding-inline: var(--v2-space-4);
+  }
+
+  .page-head,
+  .toolbar,
+  .empty-state,
+  .tasks-closed summary,
+  .kanban-column h2 {
+    padding-inline: var(--v2-optical-inset);
+  }
+
+  .card .empty-state {
+    padding-inline: 0;
+  }
+
+  .kanban-column .task-card {
+    padding-inline: var(--v2-space-4);
+  }
+
+  /* Trilha de abas no início da linha: vale o rótulo, não a borda. */
+  .toolbar > .segmented:first-child {
+    margin-inline: calc(-1 * var(--v2-optical-inset));
+  }
+
+  .segmented-button {
+    padding-inline: calc(var(--v2-space-3) - 1px);
+  }
+
+  .button:has(> .atrium-icon:first-child) {
+    padding-left: calc(var(--v2-space-4) - 2px);
+  }
+
+  .button-small:has(> .atrium-icon:first-child) {
+    padding-left: calc(var(--v2-space-3) - 2px);
+  }
+
+  /* Sem forma visível, quem fica na linha é o rótulo; o hover passa dela. */
+  .button-ghost {
+    padding-inline: var(--v2-space-3);
+  }
+
+  .button-row > .button-ghost:first-child,
+  .auth-options > .button-ghost,
+  td > .button-ghost:first-child {
+    margin-left: calc(-1 * var(--v2-space-3) - 1px);
+  }
+
+  .card-head > .button-ghost:last-child,
+  .credential-item .button-ghost:last-child {
+    margin-right: calc(-1 * var(--v2-space-3) - 1px);
+  }
+
+  .banner-dismiss {
+    margin-right: -7px;
+  }
+
+  .card .banner,
+  .modal-dialog .banner {
+    margin-inline: calc(-1 * var(--v2-space-2) - 1px);
+    padding-inline: var(--v2-space-2);
+  }
+
+  .data-table:not(.is-compact) :is(th, td):first-child {
+    padding-left: var(--v2-space-4);
+  }
+
+  .data-table.is-compact {
+    width: calc(100% + 2 * var(--v2-space-2));
+    margin-inline: calc(-1 * var(--v2-space-2));
+  }
+
+  .card .table-wrap {
+    margin-inline: calc(-1 * var(--v2-space-4));
+  }
+
+  .auth-form + .table-wrap,
+  .auth-challenge + .table-wrap {
+    margin-top: var(--v2-space-4);
+  }
+
+  .row-link {
+    width: calc(100% + 2 * var(--v2-space-2));
+    margin-inline: calc(-1 * var(--v2-space-2));
+    padding-left: var(--v2-space-2);
+  }
+
+  .row-link::after {
+    right: var(--v2-space-2);
+  }
+
+  .field-check input,
+  .qr-account-item input[type="radio"] {
+    margin: 0;
+  }
+
+  .diagnose-mode-card input[type="radio"] {
+    margin: 3px 0 0;
+  }
+
+  .source-card > .atrium-icon {
+    margin-left: -3px;
+  }
+}
+
+/* ============================================================================
    UI alternativa Beta — acabamento do conceito F (v2), opt-in (?ui=beta).
    Escopo estrito: html[data-ui-variant="beta"] / .atrium-app[data-ui-variant="beta"].
    A UI padrão continua sem nenhuma destas regras (default desligado).

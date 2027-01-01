@@ -2,6 +2,11 @@
 
 Mudanças relevantes para quem usa ou compila o ATRIUM Senda em Rust. As versões seguem o [SemVer](https://semver.org/lang/pt-BR/).
 
+## [Não lançado]
+
+### Alterado
+- No computador, textos, ícones e botões ficaram mais bem alinhados em todas as telas. No celular nada muda.
+
 ## [0.1.0-beta.5] — 2027-01-01
 
 ### Adicionado
