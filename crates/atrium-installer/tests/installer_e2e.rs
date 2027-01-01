@@ -1143,11 +1143,23 @@ fn b6_parent_dir_symlink_traversal_is_rejected() {
     assert!(!real_target.join("sub").exists());
 }
 
+fn zip_stored_entry(name: &str, payload: &[u8]) -> Vec<u8> {
+    let mut cur = Cursor::new(Vec::new());
+    {
+        let mut w = ZipWriter::new(&mut cur);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        w.start_file(name, opts).unwrap();
+        w.write_all(payload).unwrap();
+        w.finish().unwrap();
+    }
+    cur.into_inner()
+}
+
 #[test]
-fn b6_and_s2_bundle_meta_traversal_and_duplicate_zip_entries_rejected() {
+fn b6_bundle_meta_traversal_rejected() {
     let tmp = TempDir::new().unwrap();
 
-    // 1. bundle-meta.json com binary_rel_path "../../../bin/sh" é rejeitado.
+    // bundle-meta.json com binary_rel_path "../../../bin/sh" é rejeitado.
     let mut cur = Cursor::new(Vec::new());
     {
         let mut w = ZipWriter::new(&mut cur);
@@ -1164,8 +1176,13 @@ fn b6_and_s2_bundle_meta_traversal_and_duplicate_zip_entries_rejected() {
     let err = extract_verified_bundle(&bad_meta_zip, &bad_meta_sha, &tmp.path().join("bad-meta"))
         .unwrap_err();
     assert!(matches!(err, InstallerError::UnsafePath { .. }));
+}
 
-    // 2. S-2: entradas duplicadas no .zip são rejeitadas.
+#[test]
+fn s2_duplicate_zip_entries_rejected() {
+    let tmp = TempDir::new().unwrap();
+
+    // S-2: entradas duplicadas no .zip são rejeitadas.
     // zip 9.x já recusa duplicatas no ZipWriter; forjamos o .zip com duas
     // entradas de mesmo tamanho e renomeamos a segunda nos cabeçalhos local e central.
     let mut dup_cur = Cursor::new(Vec::new());
@@ -1193,8 +1210,13 @@ fn b6_and_s2_bundle_meta_traversal_and_duplicate_zip_entries_rejected() {
     let dup_sha = sha256_hex(&dup_zip);
     let dup_err = extract_verified_bundle(&dup_zip, &dup_sha, &tmp.path().join("dup")).unwrap_err();
     assert!(matches!(dup_err, InstallerError::Archive(_)));
+}
 
-    // 3. Regressão CVE-2026-115905 (Zip Cloaking): divergência entre nome no
+#[test]
+fn zip_cloaking_dual_header_name_mismatch_rejected() {
+    let tmp = TempDir::new().unwrap();
+
+    // Regressão CVE-2026-115905 (Zip Cloaking): divergência entre nome no
     // cabeçalho local (`PK\x03\x04`) e cabeçalho central (`PK\x01\x02`) é rejeitada
     // sem extrair nenhum arquivo.
     let mut cloak_cur = Cursor::new(Vec::new());
@@ -1226,6 +1248,126 @@ fn b6_and_s2_bundle_meta_traversal_and_duplicate_zip_entries_rejected() {
     assert!(matches!(cloak_unchecked_err, InstallerError::Archive(_)));
     assert!(!cloak_unchecked_dir.join("ui-dist/ok.txt").exists());
     assert!(!cloak_unchecked_dir.join("bin/evil-x.bin").exists());
+}
+
+#[test]
+fn zip_global_unlisted_local_header_and_overlap_rejected() {
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Entrada local oculta fora do diretório central (em gap antes do CD).
+    let base_zip = zip_stored_entry("ui-dist/index.html", b"<!doctype html>");
+    let eocd = base_zip.len() - 22;
+    assert_eq!(&base_zip[eocd..eocd + 4], b"PK\x05\x06");
+    let cd_offset = u32::from_le_bytes(base_zip[eocd + 16..eocd + 20].try_into().unwrap()) as usize;
+    let hidden_zip = zip_stored_entry("bin/oculto", b"hidden");
+    let hidden_cd = hidden_zip
+        .windows(4)
+        .position(|w| w == b"PK\x01\x02")
+        .unwrap();
+    let hidden_lfh = &hidden_zip[..hidden_cd];
+    let mut with_hidden = Vec::with_capacity(base_zip.len() + hidden_lfh.len());
+    with_hidden.extend_from_slice(&base_zip[..cd_offset]);
+    with_hidden.extend_from_slice(hidden_lfh);
+    with_hidden.extend_from_slice(&base_zip[cd_offset..]);
+    let new_eocd = with_hidden.len() - 22;
+    let new_cd_offset = (cd_offset + hidden_lfh.len()) as u32;
+    with_hidden[new_eocd + 16..new_eocd + 20].copy_from_slice(&new_cd_offset.to_le_bytes());
+    let hidden_sha = sha256_hex(&with_hidden);
+    let hidden_dir = tmp.path().join("hidden");
+    let hidden_err = extract_verified_bundle(&with_hidden, &hidden_sha, &hidden_dir).unwrap_err();
+    assert!(matches!(hidden_err, InstallerError::Archive(_)));
+    assert!(!hidden_dir.join("ui-dist/index.html").exists());
+
+    // 2. Entradas com faixas sobrepostas (entrada interna aninhada no payload Stored da externa).
+    let inner_zip = zip_stored_entry("ui-dist/interna.txt", b"interno");
+    let inner_cd = inner_zip
+        .windows(4)
+        .position(|w| w == b"PK\x01\x02")
+        .unwrap();
+    let inner_eocd = inner_zip.len() - 22;
+    let inner_lfh = &inner_zip[..inner_cd];
+    let mut inner_cdfh = inner_zip[inner_cd..inner_eocd].to_vec();
+
+    let prefix = b"PREFIXO:";
+    let mut outer_payload = Vec::with_capacity(prefix.len() + inner_lfh.len());
+    outer_payload.extend_from_slice(prefix);
+    outer_payload.extend_from_slice(inner_lfh);
+    let outer_zip = zip_stored_entry("ui-dist/externa.txt", &outer_payload);
+    let outer_cd = outer_zip
+        .windows(4)
+        .position(|w| w == b"PK\x01\x02")
+        .unwrap();
+    let outer_eocd = outer_zip.len() - 22;
+    let outer_lfh = &outer_zip[..outer_cd];
+    let mut outer_cdfh = outer_zip[outer_cd..outer_eocd].to_vec();
+
+    let outer_lfh_len = 30
+        + u16::from_le_bytes([outer_zip[26], outer_zip[27]]) as usize
+        + u16::from_le_bytes([outer_zip[28], outer_zip[29]]) as usize;
+    outer_cdfh[42..46].copy_from_slice(&0u32.to_le_bytes());
+    inner_cdfh[42..46].copy_from_slice(&((outer_lfh_len + prefix.len()) as u32).to_le_bytes());
+
+    let mut overlap_zip = Vec::new();
+    overlap_zip.extend_from_slice(outer_lfh);
+    let overlap_cd_offset = overlap_zip.len() as u32;
+    overlap_zip.extend_from_slice(&outer_cdfh);
+    overlap_zip.extend_from_slice(&inner_cdfh);
+    let overlap_cd_size = (outer_cdfh.len() + inner_cdfh.len()) as u32;
+    let mut overlap_eocd = outer_zip[outer_eocd..].to_vec();
+    overlap_eocd[8..10].copy_from_slice(&2u16.to_le_bytes());
+    overlap_eocd[10..12].copy_from_slice(&2u16.to_le_bytes());
+    overlap_eocd[12..16].copy_from_slice(&overlap_cd_size.to_le_bytes());
+    overlap_eocd[16..20].copy_from_slice(&overlap_cd_offset.to_le_bytes());
+    overlap_zip.extend_from_slice(&overlap_eocd);
+
+    let overlap_sha = sha256_hex(&overlap_zip);
+    let overlap_dir = tmp.path().join("overlap");
+    let overlap_err =
+        extract_verified_bundle(&overlap_zip, &overlap_sha, &overlap_dir).unwrap_err();
+    assert!(matches!(overlap_err, InstallerError::Archive(_)));
+    assert!(!overlap_dir.join("ui-dist/externa.txt").exists());
+}
+
+#[test]
+fn zip_false_declared_uncompressed_size_rejected() {
+    let tmp = TempDir::new().unwrap();
+
+    // Constrói um .zip deflate cujo payload real tem 64 KiB.
+    let mut cur = Cursor::new(Vec::new());
+    {
+        let mut w = ZipWriter::new(&mut cur);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        w.start_file("ui-dist/falso.txt", opts).unwrap();
+        w.write_all(&vec![b'A'; 64 * 1024]).unwrap();
+        w.finish().unwrap();
+    }
+    let original = cur.into_inner();
+    let cd_pos = original
+        .windows(4)
+        .position(|w| w == b"PK\x01\x02")
+        .unwrap();
+
+    // 1. Divergência de tamanho declarado apenas no LFH (LFH != CDFH).
+    let mut lfh_mismatch = original.clone();
+    lfh_mismatch[22..26].copy_from_slice(&16u32.to_le_bytes());
+    let lfh_sha = sha256_hex(&lfh_mismatch);
+    let lfh_dir = tmp.path().join("lfh-size");
+    let lfh_err = extract_verified_bundle(&lfh_mismatch, &lfh_sha, &lfh_dir).unwrap_err();
+    assert!(matches!(lfh_err, InstallerError::Archive(_)));
+    assert!(!lfh_dir.join("ui-dist/falso.txt").exists());
+
+    // 2. Tamanho declarado falsamente pequeno (16 bytes) em AMBOS LFH e CDFH,
+    // enquanto a descompressão real produz 64 KiB (acima do declarado e do teto de 4 KiB).
+    let mut both_forged = original;
+    both_forged[22..26].copy_from_slice(&16u32.to_le_bytes());
+    both_forged[cd_pos + 24..cd_pos + 28].copy_from_slice(&16u32.to_le_bytes());
+    let forged_sha = sha256_hex(&both_forged);
+    let forged_dir = tmp.path().join("forged-size");
+    let forged_err =
+        extract_bundle_with_limits(&both_forged, &forged_sha, &forged_dir, 64, 4 * 1024)
+            .unwrap_err();
+    assert!(matches!(forged_err, InstallerError::Archive(_)));
+    assert!(!forged_dir.join("ui-dist/falso.txt").exists());
 }
 
 #[test]

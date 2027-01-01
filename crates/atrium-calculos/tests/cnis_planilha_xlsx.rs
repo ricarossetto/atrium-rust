@@ -142,16 +142,119 @@ fn xlsx_aceita_base64_com_quebras_e_prefere_base64_sobre_content() {
     assert_eq!(planilha.vinculos.len(), 2);
 }
 
+fn ler_u16_le(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+}
+
+fn ler_u32_le(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}
+
+fn empacotar_entrada_stored(nome: &str, conteudo: &[u8]) -> Vec<u8> {
+    let cursor = Cursor::new(Vec::new());
+    let mut escritor = zip::ZipWriter::new(cursor);
+    let opcoes =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    escritor.start_file(nome, opcoes).unwrap();
+    escritor.write_all(conteudo).unwrap();
+    escritor.finish().unwrap().into_inner()
+}
+
+fn inserir_entrada_local_oculta_em_gap(original: &[u8]) -> Vec<u8> {
+    let eocd = original.len() - 22;
+    assert_eq!(&original[eocd..eocd + 4], b"PK\x05\x06");
+    let cd_offset = ler_u32_le(original, eocd + 16) as usize;
+
+    let oculto_zip = empacotar_entrada_stored("oculto.txt", b"payload-oculto");
+    let oculto_cd = oculto_zip
+        .windows(4)
+        .position(|w| w == b"PK\x01\x02")
+        .unwrap();
+    let oculto_lfh_e_dados = &oculto_zip[..oculto_cd];
+
+    let mut out = Vec::with_capacity(original.len() + oculto_lfh_e_dados.len());
+    out.extend_from_slice(&original[..cd_offset]);
+    out.extend_from_slice(oculto_lfh_e_dados);
+    out.extend_from_slice(&original[cd_offset..]);
+
+    let novo_eocd = out.len() - 22;
+    let novo_cd_offset = (cd_offset + oculto_lfh_e_dados.len()) as u32;
+    out[novo_eocd + 16..novo_eocd + 20].copy_from_slice(&novo_cd_offset.to_le_bytes());
+    out
+}
+
+fn anexar_entradas_sobrepostas(original: &[u8]) -> Vec<u8> {
+    let eocd = original.len() - 22;
+    assert_eq!(&original[eocd..eocd + 4], b"PK\x05\x06");
+    let cd_offset = ler_u32_le(original, eocd + 16) as usize;
+    let cd_size = ler_u32_le(original, eocd + 12) as usize;
+    let total_entries = ler_u16_le(original, eocd + 10);
+
+    // Entrada interna Stored válida com LFH + payload + CDFH coerentes.
+    let inner_zip = empacotar_entrada_stored("xl/media/sobreposta_interna.txt", b"interno");
+    let inner_cd = inner_zip
+        .windows(4)
+        .position(|w| w == b"PK\x01\x02")
+        .unwrap();
+    let inner_eocd = inner_zip.len() - 22;
+    let inner_lfh_e_dados = &inner_zip[..inner_cd];
+    let mut inner_cdfh = inner_zip[inner_cd..inner_eocd].to_vec();
+
+    // Entrada externa Stored cujo payload contém integralmente a entrada interna.
+    let prefixo = b"PREFIXO:";
+    let mut outer_payload = Vec::with_capacity(prefixo.len() + inner_lfh_e_dados.len());
+    outer_payload.extend_from_slice(prefixo);
+    outer_payload.extend_from_slice(inner_lfh_e_dados);
+    let outer_zip = empacotar_entrada_stored("xl/media/sobreposta_externa.txt", &outer_payload);
+    let outer_cd = outer_zip
+        .windows(4)
+        .position(|w| w == b"PK\x01\x02")
+        .unwrap();
+    let outer_eocd = outer_zip.len() - 22;
+    let outer_lfh_e_dados = &outer_zip[..outer_cd];
+    let mut outer_cdfh = outer_zip[outer_cd..outer_eocd].to_vec();
+
+    let outer_lfh_len =
+        30 + ler_u16_le(&outer_zip, 26) as usize + ler_u16_le(&outer_zip, 28) as usize;
+    let outer_offset = cd_offset as u32;
+    let inner_offset = (cd_offset + outer_lfh_len + prefixo.len()) as u32;
+    outer_cdfh[42..46].copy_from_slice(&outer_offset.to_le_bytes());
+    inner_cdfh[42..46].copy_from_slice(&inner_offset.to_le_bytes());
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&original[..cd_offset]);
+    out.extend_from_slice(outer_lfh_e_dados);
+    let novo_cd_offset = out.len() as u32;
+    out.extend_from_slice(&original[cd_offset..eocd]);
+    out.extend_from_slice(&outer_cdfh);
+    out.extend_from_slice(&inner_cdfh);
+    let novo_cd_size = (cd_size + outer_cdfh.len() + inner_cdfh.len()) as u32;
+    let novo_total = total_entries + 2;
+
+    let mut novo_eocd = original[eocd..].to_vec();
+    novo_eocd[8..10].copy_from_slice(&novo_total.to_le_bytes());
+    novo_eocd[10..12].copy_from_slice(&novo_total.to_le_bytes());
+    novo_eocd[12..16].copy_from_slice(&novo_cd_size.to_le_bytes());
+    novo_eocd[16..20].copy_from_slice(&novo_cd_offset.to_le_bytes());
+    out.extend_from_slice(&novo_eocd);
+    out
+}
+
 #[test]
-fn xlsx_com_cabecalhos_local_e_central_divergentes_eh_rejeitado() {
+fn xlsx_com_nome_local_e_central_divergente_eh_rejeitado() {
     let original = STANDARD.decode(XLSX_MODELO).unwrap();
     assert!(parse_cnis_xlsx_base64(XLSX_MODELO).is_ok());
 
     // Altera apenas o nome da primeira entrada no Local File Header (`PK\x03\x04`,
     // offset +30), mantendo o Central Directory íntegro (Zip Cloaking / CVE-2026-115905).
-    let mut divergente = original.clone();
+    let mut divergente = original;
     assert_eq!(&divergente[0..4], b"PK\x03\x04");
-    let nome_len = u16::from_le_bytes([divergente[26], divergente[27]]) as usize;
+    let nome_len = ler_u16_le(&divergente, 26) as usize;
     assert_eq!(&divergente[30..30 + nome_len], b"[Content_Types].xml");
     divergente[30..30 + nome_len].copy_from_slice(b"[Content_Tapes].xml");
 
@@ -161,10 +264,84 @@ fn xlsx_com_cabecalhos_local_e_central_divergentes_eh_rejeitado() {
         "erro inesperado: {}",
         erro.0
     );
+}
 
-    // Compatibilidade com planilhas geradas pelo Excel cujo mtime do LFH difere do CDFH.
-    let mut mtime_diff = original;
+#[test]
+fn xlsx_com_divergencia_apenas_de_horario_dos_eh_aceito() {
+    // Compatibilidade com planilhas reais abertas pelo Excel cujo DOS timestamp
+    // no LFH difere do CDFH (calamine#844 / zip-rs/zip2#1382).
+    let mut mtime_diff = STANDARD.decode(XLSX_MODELO).unwrap();
     mtime_diff[10] ^= 0x02;
     let planilha = parse_cnis_xlsx_base64(&STANDARD.encode(&mtime_diff)).unwrap();
     assert_eq!(planilha.resumo.competencias, 3);
+}
+
+#[test]
+fn xlsx_com_entrada_oculta_fora_do_diretorio_central_eh_rejeitado() {
+    let original = STANDARD.decode(XLSX_MODELO).unwrap();
+    let com_oculta = inserir_entrada_local_oculta_em_gap(&original);
+    let erro = parse_cnis_xlsx_base64(&STANDARD.encode(&com_oculta)).unwrap_err();
+    assert!(
+        erro.0.contains("inconsistente"),
+        "esperava erro de inconsistência global, obtido: {}",
+        erro.0
+    );
+
+    // Mesmo quando a primeira entrada também tem divergência de horário DOS,
+    // a varredura global de cabeçalhos ocultos precisa concluir e rejeitar.
+    let mut com_oculta_e_mtime = com_oculta;
+    com_oculta_e_mtime[10] ^= 0x02;
+    let erro_mtime = parse_cnis_xlsx_base64(&STANDARD.encode(&com_oculta_e_mtime)).unwrap_err();
+    assert!(
+        erro_mtime.0.contains("inconsistente"),
+        "esperava rejeição global mesmo com divergência de horário, obtido: {}",
+        erro_mtime.0
+    );
+}
+
+#[test]
+fn xlsx_com_entradas_sobrepostas_eh_rejeitado() {
+    let original = STANDARD.decode(XLSX_MODELO).unwrap();
+    let sobreposto = anexar_entradas_sobrepostas(&original);
+    let erro = parse_cnis_xlsx_base64(&STANDARD.encode(&sobreposto)).unwrap_err();
+    assert!(
+        erro.0.contains("inconsistente") || erro.0.contains("sobreposta"),
+        "esperava erro de sobreposição global, obtido: {}",
+        erro.0
+    );
+
+    // Mesmo com divergência de horário DOS na entrada 0, a sobreposição global
+    // não pode ser pulada.
+    let mut sobreposto_e_mtime = sobreposto;
+    sobreposto_e_mtime[10] ^= 0x02;
+    let erro_mtime = parse_cnis_xlsx_base64(&STANDARD.encode(&sobreposto_e_mtime)).unwrap_err();
+    assert!(
+        erro_mtime.0.contains("inconsistente") || erro_mtime.0.contains("sobreposta"),
+        "esperava rejeição de sobreposição mesmo com divergência de horário, obtido: {}",
+        erro_mtime.0
+    );
+}
+
+#[test]
+fn xlsx_com_tamanho_declarado_falso_eh_rejeitado() {
+    // 1. Divergência de tamanho descomprimido apenas no LFH (LFH != CDFH).
+    let mut lfh_size_diff = STANDARD.decode(XLSX_MODELO).unwrap();
+    let tamanho_lfh = ler_u32_le(&lfh_size_diff, 22);
+    lfh_size_diff[22..26].copy_from_slice(&(tamanho_lfh + 1).to_le_bytes());
+    assert!(parse_cnis_xlsx_base64(&STANDARD.encode(&lfh_size_diff)).is_err());
+
+    // 2. Tamanho descomprimido falsamente pequeno em AMBOS os cabeçalhos (LFH e CDFH
+    // declaram 16 bytes, enquanto o fluxo deflate descomprime 64 KiB).
+    let cursor = Cursor::new(Vec::new());
+    let mut escritor = zip::ZipWriter::new(cursor);
+    let opcoes = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    escritor.start_file("xl/media/falso.bin", opcoes).unwrap();
+    escritor.write_all(&vec![b'A'; 64 * 1024]).unwrap();
+    let mut falso = escritor.finish().unwrap().into_inner();
+    let cd_pos = falso.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    let falso_tamanho = 16u32.to_le_bytes();
+    falso[22..26].copy_from_slice(&falso_tamanho);
+    falso[cd_pos + 24..cd_pos + 28].copy_from_slice(&falso_tamanho);
+    assert!(parse_cnis_xlsx_base64(&STANDARD.encode(&falso)).is_err());
 }

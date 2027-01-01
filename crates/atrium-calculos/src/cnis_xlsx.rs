@@ -542,35 +542,98 @@ fn ler_entrada_xml(
     Ok(Some(conteudo))
 }
 
-fn is_zip_time_mismatch(error: &zip::result::ZipError) -> bool {
-    matches!(
-        error,
-        zip::result::ZipError::InvalidArchive(message)
-            if message.starts_with("header inconsistency detected: last modified time mismatch")
-    )
-}
+/// Alinha em memória apenas os 4 bytes de horário/data MS-DOS do Local File
+/// Header (offset +10..+14) para os do Central Directory (offset +12..+16) em
+/// entradas não criptografadas quando há divergência real de timestamp.
+///
+/// Motivo: planilhas XLSX legítimas abertas pelo Excel (ex.: issue calamine
+/// #844 / PR zip-rs/zip2 #1382, ainda aberto na 9.10.1) podem gravar um DOS
+/// timestamp diferente entre LFH e CDFH (tipicamente em `_rels/.rels`) sem
+/// divergir em nome, flags, compressão, tamanhos ou CRC. Alinhar só esses
+/// 4 bytes dentro dos cabeçalhos já validados sem sobreposição permite rodar
+/// `ZipArchive::validate_header_consistency()` até o fim — incluindo todos os
+/// campos das demais entradas, detecção de sobreposição e varredura de
+/// cabeçalhos locais ocultos fora do diretório central — sem depender de texto
+/// de mensagem de erro.
+fn alinhar_horarios_dos_lfh(
+    bytes: &[u8],
+    archive: &zip::ZipArchive<Cursor<&[u8]>>,
+) -> Option<Vec<u8>> {
+    const LFH_MAGIC: &[u8; 4] = b"PK\x03\x04";
+    const CDFH_MAGIC: &[u8; 4] = b"PK\x01\x02";
+    const LFH_FIXED_LEN: usize = 30;
+    const LFH_TIME_RANGE: std::ops::Range<usize> = 10..14;
+    const CDFH_TIME_RANGE: std::ops::Range<usize> = 12..16;
 
-fn abrir_entrada_zip_consistente<'a, 'b>(
-    archive: &'a mut zip::ZipArchive<Cursor<&'b [u8]>>,
-    indice: usize,
-) -> Result<zip::read::ZipFile<'a, Cursor<&'b [u8]>>, CnisExtratoError> {
-    let opcoes = zip::read::ZipReadOptions::new().enforce_header_consistency(true);
-    if let Err(erro) = archive.by_index_with_options(indice, opcoes) {
-        if !is_zip_time_mismatch(&erro) {
-            return Err(erro_xlsx_invalido(
-                "entrada ZIP corrompida ou inconsistente",
-            ));
+    let dir_start = usize::try_from(archive.central_directory_start()).ok()?;
+    let mut patches: Vec<(usize, [u8; 4])> = Vec::new();
+
+    for indice in 0..archive.len() {
+        let entrada = archive.by_index_data(indice).ok()?;
+        // Nunca alinha entradas criptografadas (ZipCrypto usa byte do DOS time).
+        if entrada.encrypted() {
+            continue;
+        }
+        let lfh = usize::try_from(entrada.header_start()).ok()?;
+        let cdfh = usize::try_from(entrada.central_header_start()).ok()?;
+        let lfh_end = lfh.checked_add(LFH_FIXED_LEN)?;
+        if lfh_end > dir_start || cdfh < dir_start {
+            return None;
+        }
+        if bytes.get(lfh..lfh + 4)? != LFH_MAGIC || bytes.get(cdfh..cdfh + 4)? != CDFH_MAGIC {
+            return None;
+        }
+        let lfh_time = bytes.get(lfh + LFH_TIME_RANGE.start..lfh + LFH_TIME_RANGE.end)?;
+        let cdfh_time = bytes.get(cdfh + CDFH_TIME_RANGE.start..cdfh + CDFH_TIME_RANGE.end)?;
+        if lfh_time != cdfh_time {
+            let novo: [u8; 4] = cdfh_time.try_into().ok()?;
+            patches.push((lfh + LFH_TIME_RANGE.start, novo));
         }
     }
-    archive
-        .by_index(indice)
-        .map_err(|_| erro_xlsx_invalido("entrada ZIP corrompida ou truncada"))
+
+    if patches.is_empty() {
+        return None;
+    }
+
+    let mut alinhado = bytes.to_vec();
+    for (offset, novo) in patches {
+        alinhado[offset..offset + 4].copy_from_slice(&novo);
+    }
+    Some(alinhado)
 }
 
-/// Valida o contêiner ZIP (entradas, consistência entre cabeçalho local e
-/// central, tamanho declarado/efetivo, descompressão total) e o conteúdo das
-/// planilhas antes de entregar os bytes ao calamine, impedindo panics/OOM por
-/// dimensão invertida, células extremas, zip bomb ou sharedStrings fora de faixa.
+/// Executa a validação global completa de consistência de cabeçalhos ZIP
+/// (duplicatas, paridade LFH/CDFH, sobreposição de faixas e cabeçalhos locais
+/// ocultos fora do diretório central), tolerando apenas divergência de horário
+/// MS-DOS em entradas não criptografadas sem interromper os controles globais.
+fn validar_consistencia_zip_xlsx(
+    bytes: &[u8],
+    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+) -> Result<(), CnisExtratoError> {
+    if archive.validate_header_consistency().is_ok() {
+        return Ok(());
+    }
+    if archive.has_duplicate_names() {
+        return Err(erro_xlsx_invalido("entrada ZIP duplicada"));
+    }
+    if archive.has_overlapping_entries().unwrap_or(true) {
+        return Err(erro_xlsx_invalido("entradas ZIP sobrepostas"));
+    }
+    let Some(alinhado) = alinhar_horarios_dos_lfh(bytes, archive) else {
+        return Err(erro_xlsx_invalido("cabeçalhos ZIP inconsistentes"));
+    };
+    let mut archive_alinhado = zip::ZipArchive::new(Cursor::new(alinhado.as_slice()))
+        .map_err(|_| erro_xlsx_invalido("arquivo ZIP corrompido ou truncado"))?;
+    archive_alinhado
+        .validate_header_consistency()
+        .map_err(|_| erro_xlsx_invalido("cabeçalhos ZIP inconsistentes"))
+}
+
+/// Valida o contêiner ZIP (entradas, consistência global entre cabeçalho local
+/// e central, sobreposição, entradas ocultas fora do diretório central, tamanho
+/// declarado/efetivo e descompressão total) e o conteúdo das planilhas antes de
+/// entregar os bytes ao calamine, impedindo panics/OOM por dimensão invertida,
+/// células extremas, zip bomb ou sharedStrings fora de faixa.
 fn validar_xlsx_com_limites(bytes: &[u8]) -> Result<(), CnisExtratoError> {
     let cursor = Cursor::new(bytes);
     let mut archive = zip::ZipArchive::new(cursor)
@@ -580,17 +643,15 @@ fn validar_xlsx_com_limites(bytes: &[u8]) -> Result<(), CnisExtratoError> {
             "XLSX excede o limite de entradas do ZIP.",
         ));
     }
-    if let Err(erro) = archive.validate_header_consistency() {
-        if !is_zip_time_mismatch(&erro) {
-            return Err(erro_xlsx_invalido("cabeçalhos ZIP inconsistentes"));
-        }
-    }
+    validar_consistencia_zip_xlsx(bytes, &mut archive)?;
     let mut nomes: Vec<String> = Vec::with_capacity(archive.len());
     let mut vistos: HashSet<String> = HashSet::new();
     let mut total_descompactado: u64 = 0;
     let limite_total = MAX_BYTES_XLSX_DESCOMPRIMIDOS as u64;
     for indice in 0..archive.len() {
-        let arquivo = abrir_entrada_zip_consistente(&mut archive, indice)?;
+        let arquivo = archive
+            .by_index(indice)
+            .map_err(|_| erro_xlsx_invalido("entrada ZIP corrompida ou truncada"))?;
         let nome = arquivo
             .name()
             .map_err(|_| erro_xlsx_invalido("nome de entrada ZIP inválido"))?

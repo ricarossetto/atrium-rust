@@ -28,7 +28,7 @@ flate2 = "1"
 lopdf = { version = "0.42", default-features = false, features = ["chrono", "jiff", "time"] }
 pdf-extract = "0.12"
 quick-xml = "0.31"
-zip = { version = "9.10.1", default-features = false, features = ["deflate"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]
 proptest = "1"

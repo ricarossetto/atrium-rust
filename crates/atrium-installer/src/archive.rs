@@ -305,6 +305,12 @@ fn extract_bundle_inner(
         )));
     }
 
+    if archive.has_duplicate_names() {
+        return Err(InstallerError::Archive(
+            "entrada duplicada detectada no diretório central do pacote .zip".to_string(),
+        ));
+    }
+
     archive.validate_header_consistency().map_err(|e| {
         InstallerError::Archive(format!(
             "inconsistência entre cabeçalhos local e central do .zip: {e}"
