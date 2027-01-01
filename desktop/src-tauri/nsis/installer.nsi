@@ -1447,11 +1447,11 @@ Function AtriumFailInstall
       StrCpy $AtriumDialogText "Falha na instalação: o rollback não concluiu a restauração e a pasta pode conter versões misturadas. O aplicativo não foi relançado. Detalhes e caminhos no log: $TEMP\atrium-rust-install-failure.log (quando possível)."
     ${EndIf}
   ${ElseIf} $AtriumExitCode = 4
-    StrCpy $AtriumDialogText "Falha na instalação com sobras temporárias: a instalação anterior foi preservada. Detalhes e caminhos no log: $TEMP\atrium-rust-install-failure.log (quando possível)."
+    StrCpy $AtriumDialogText "Falha na instalação com sobras temporárias: a instalação anterior, se havia, foi preservada. Detalhes e caminhos no log: $TEMP\atrium-rust-install-failure.log (quando possível)."
   ${ElseIf} $AtriumModificationObserved = 1
     StrCpy $AtriumDialogText "Falha na instalação: o rollback confirmou a restauração dos arquivos ativos. Detalhes e caminhos no log: $TEMP\atrium-rust-install-failure.log (quando possível)."
   ${ElseIf} $AtriumCollisionFile != ""
-    StrCpy $AtriumDialogText "Falha na instalação: a pasta contém arquivos de outro programa. Escolha uma pasta vazia ou a pasta própria do ATRIUM Rust. Detalhes e caminhos no log: $TEMP\atrium-rust-install-failure.log (quando possível)."
+    StrCpy $AtriumDialogText "Falha na instalação: a pasta contém arquivos não reconhecidos como instalação do ATRIUM Rust. Escolha uma pasta vazia ou a pasta própria do ATRIUM Rust. Detalhes e caminhos no log: $TEMP\atrium-rust-install-failure.log (quando possível)."
   ${Else}
     StrCpy $AtriumDialogText "Falha na instalação antes de alterar os arquivos ativos. Detalhes e caminhos no log: $TEMP\atrium-rust-install-failure.log (quando possível)."
   ${EndIf}
@@ -1801,7 +1801,7 @@ Section Install
   StrCpy $AtriumModificationObserved 0
   Call AtriumCheckInstallDir
   ${If} $AtriumCollisionFile != ""
-    StrCpy $AtriumErrorText "A pasta de instalação escolhida já contém arquivos de outro programa ($AtriumCollisionFile). Para não sobrescrever nem remover arquivos alheios, escolha uma pasta vazia ou a pasta própria do ATRIUM Rust. Nada foi alterado."
+    StrCpy $AtriumErrorText "A pasta de instalação escolhida já contém arquivos não reconhecidos como instalação do ATRIUM Rust ($AtriumCollisionFile). Para não sobrescrever nem remover arquivos alheios, escolha uma pasta vazia ou a pasta própria do ATRIUM Rust. Nada foi alterado."
     Call AtriumFailInstall
   ${EndIf}
   SetOutPath $INSTDIR

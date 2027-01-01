@@ -115,7 +115,7 @@ fn fixture() -> Value {
         "tauri_dir": "desktop/src-tauri",
         "manufacturer": "ATRIUM Rust",
         "product_name": "ATRIUM Rust",
-        "version": "0.1.0-beta.4",
+        "version": "0.1.0-beta.5",
         "version_with_build": "0.1.0.4",
         "homepage": "https://github.com/ricarossetto/atrium-rust",
         "install_mode": "currentUser",

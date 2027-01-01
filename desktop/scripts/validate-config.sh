@@ -454,7 +454,7 @@ _long_env = {
     'MAINBINARYNAME': 'atrium-rust-desktop',
     'PRODUCTNAME': 'ATRIUM Rust',
     'BUNDLEID': 'br.adv.atrium.rust',
-    'VERSION': '0.1.0-beta.4',
+    'VERSION': '0.1.0-beta.5',
 }
 # Mensagens de erro e diálogo: análise sequencial em unidades UTF-16 até cada
 # FileWriteUTF16LE e janela final medida separadamente (após o parser de blocos).
@@ -1055,11 +1055,11 @@ _scenarios = [
     }, ['antes de alterar os arquivos ativos']),
     ('colisão', _long_inst, _long_temp, _runtime_err, {
         'AtriumModificationObserved': '0', 'AtriumCollisionFile': _long_file,
-    }, ['arquivos de outro programa', 'Escolha uma pasta vazia']),
+    }, ['não reconhecidos como instalação do ATRIUM Rust', 'Escolha uma pasta vazia']),
     ('sobras após instalação preservada', _long_inst, _long_temp, _runtime_err, {
         'AtriumRollbackFailed': '0', 'AtriumExitCode': '4',
         'AtriumBackupCleanupFailed': '1',
-    }, ['sobras temporárias', 'instalação anterior foi preservada', 'remova-as manualmente']),
+    }, ['sobras temporárias', 'instalação anterior, se havia, foi preservada', 'remova-as manualmente']),
 ]
 _max_dialog = 0
 for _name, _inst, _temp, _err, _overrides, _expected in _scenarios:

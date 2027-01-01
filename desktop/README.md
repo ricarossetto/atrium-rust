@@ -348,9 +348,9 @@ ATRIUM_SERVER_BIN="$PWD/target/release/atrium-server" \
 # instaladores (Windows NSIS/MSI, Linux deb/AppImage, macOS dmg), em cada sistema
 # A versão do config é sobrescrita pela versão SemVer da release.
 cd desktop/src-tauri
-cargo tauri build --config '{"version":"0.1.0-beta.4"}'
+cargo tauri build --config '{"version":"0.1.0-beta.5"}'
 # No Windows, o instalador one-click é o NSIS:
-cargo tauri build --bundles nsis --config '{"version":"0.1.0-beta.4"}'
+cargo tauri build --bundles nsis --config '{"version":"0.1.0-beta.5"}'
 ```
 
 ### 4. Instalador de janela no release (Windows x64)

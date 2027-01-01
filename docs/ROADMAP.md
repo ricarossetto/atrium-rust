@@ -1,6 +1,6 @@
 # Próximos passos
 
-Esta lista mostra a direção do projeto depois da `0.1.0-beta.4`. A ordem reflete prioridade e dependência, não prazo. O que já está pronto aparece no [CHANGELOG](../CHANGELOG.md) e na [matriz de paridade](PARITY.md).
+Esta lista mostra a direção do projeto depois da `0.1.0-beta.5`. A ordem reflete prioridade e dependência, não prazo. O que já está pronto aparece no [CHANGELOG](../CHANGELOG.md) e na [matriz de paridade](PARITY.md).
 
 ## Antes da versão estável
 

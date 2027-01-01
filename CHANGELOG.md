@@ -2,6 +2,21 @@
 
 Mudanças relevantes para quem usa ou compila o ATRIUM Senda em Rust. As versões seguem o [SemVer](https://semver.org/lang/pt-BR/).
 
+## [0.1.0-beta.5] — 2027-01-01
+
+### Adicionado
+- Instalador de janela para Windows x64 (`atrium-desktop-windows-x64-setup.exe`): baixe, dê duplo clique e abra o ATRIUM pelo atalho. Não pede administrador nem terminal, e o ATRIUM abre em janela própria, sem navegador.
+- Ícone na bandeja, perto do relógio. Fechar a janela deixa o ATRIUM rodando ali; **Sair de verdade** encerra tudo. Dá para desligar isso na instalação.
+- Início com o Windows, opcional na instalação: o ATRIUM abre direto na bandeja quando você entra no computador.
+- Atualização automática do aplicativo de janela: ele avisa quando há versão nova e só instala depois do seu aceite. A assinatura e o SHA-256 são conferidos antes, e os dados são preservados. Também há **Verificar atualizações** no menu da bandeja.
+
+### Alterado
+- No canal beta, a linha de comando e o servidor passam a encontrar sozinhos a beta mais nova. Quem está na beta.4 ou anterior precisa informar o endereço da beta.5 uma vez; veja [docs/INSTALL.md](docs/INSTALL.md#6-atualizar).
+
+### Limites conhecidos
+- O instalador ainda não tem certificado de assinatura do Windows, e o SmartScreen deve exibir um aviso. Confira o SHA-256 antes de continuar.
+- O aplicativo de janela guarda os dados em `%APPDATA%\atrium-rust`, separado da instalação por linha de comando. Ele não importa o cofre dela.
+
 ## [0.1.0-beta.4] — 2026-12-30
 
 ### Adicionado
@@ -125,6 +140,7 @@ Primeira versão publicada.
 ### Segurança
 - Proteção contra SSRF em conexões externas, limites contra arquivos e cálculos abusivos e limpeza da memória da interface ao sair.
 
+[0.1.0-beta.5]: https://github.com/ricarossetto/atrium-rust/releases/tag/v0.1.0-beta.5
 [0.1.0-beta.4]: https://github.com/ricarossetto/atrium-rust/releases/tag/v0.1.0-beta.4
 [0.1.0-beta.3]: https://github.com/ricarossetto/atrium-rust/releases/tag/v0.1.0-beta.3
 [0.1.0-beta.2]: https://github.com/ricarossetto/atrium-rust/releases/tag/v0.1.0-beta.2

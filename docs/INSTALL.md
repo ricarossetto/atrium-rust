@@ -1,6 +1,6 @@
 # Instalação e atualização
 
-Este guia cobre a instalação do ATRIUM Senda `0.1.0-beta.4` em Windows, macOS e Linux. A instalação é feita na sua conta de usuário e não exige administrador.
+Este guia cobre a instalação do ATRIUM Senda `0.1.0-beta.5` em Windows, macOS e Linux. A instalação é feita na sua conta de usuário e não exige administrador.
 
 - [Aplicativo de janela (Windows x64)](#aplicativo-de-janela-windows-x64)
 - [1. Baixar](#1-baixar)
@@ -17,21 +17,22 @@ Este guia cobre a instalação do ATRIUM Senda `0.1.0-beta.4` em Windows, macOS 
 
 No Windows 64 bits (Intel/AMD), o job `desktop-windows-x64` gera o instalador
 de janela `atrium-desktop-windows-x64-setup.exe` a partir da casca Tauri 2; ele
-acompanha a release **quando o anexo desktop estiver disponível na release**
-(na `0.1.0-beta.4` publicada pode não haver esse anexo; nesse caso use o
-instalador CLI abaixo ou aguarde a próxima publicação). O setup instala por
-duplo clique, sem PowerShell, sem flags e sem terminal:
+acompanha a release a partir da `0.1.0-beta.5` (a `0.1.0-beta.4` não o tem). O
+setup instala por duplo clique, sem PowerShell, sem flags e sem terminal:
 
-1. Quando o anexo `atrium-desktop-windows-x64-setup.exe` estiver disponível,
-   baixe-o na [página de Releases](https://github.com/ricarossetto/atrium-rust/releases).
-   A conferência do SHA-256 com a linha do arquivo em `SHA256SUMS.txt` é
-   opcional no fluxo normal, mas **recomendada antes de prosseguir** se o
-   Windows exibir o alerta do SmartScreen:
+1. Baixe o `atrium-desktop-windows-x64-setup.exe` na
+   [página da `0.1.0-beta.5`](https://github.com/ricarossetto/atrium-rust/releases/tag/v0.1.0-beta.5).
+   O instalador ainda não tem certificado de assinatura (Authenticode), por
+   isso o SmartScreen deve avisar que o aplicativo não é reconhecido. Antes de
+   prosseguir, baixe também o `SHA256SUMS.txt` e confira o SHA-256:
 
    ```powershell
    (Get-FileHash .\atrium-desktop-windows-x64-setup.exe -Algorithm SHA256).Hash.ToLower()
    Select-String 'atrium-desktop-windows-x64-setup.exe' .\SHA256SUMS.txt
    ```
+
+   Se os valores forem iguais, clique em **Mais informações** > **Executar
+   assim mesmo**. Se forem diferentes, apague o arquivo e não o execute.
 
 2. Dê duplo clique no instalador. Ele instala na sua conta
    (`%LOCALAPPDATA%\ATRIUM Rust`), sem pedir administrador, cria o atalho
@@ -420,7 +421,7 @@ O instalador baixa o manifesto, confere a assinatura, baixa o pacote do seu sist
 ```bash
 chmod +x atrium-installer-linux-x64
 ./atrium-installer-linux-x64 install --channel beta \
-  --feed-url https://github.com/ricarossetto/atrium-rust/releases/download/v0.1.0-beta.4/manifest.signed.json
+  --feed-url https://github.com/ricarossetto/atrium-rust/releases/download/v0.1.0-beta.5/manifest.signed.json
 ```
 
 **macOS** (em Intel, troque `arm64` por `x64`)
@@ -429,7 +430,7 @@ chmod +x atrium-installer-linux-x64
 chmod +x atrium-installer-macos-arm64
 xattr -d com.apple.quarantine atrium-installer-macos-arm64 2>/dev/null || true
 ./atrium-installer-macos-arm64 install --channel beta \
-  --feed-url https://github.com/ricarossetto/atrium-rust/releases/download/v0.1.0-beta.4/manifest.signed.json
+  --feed-url https://github.com/ricarossetto/atrium-rust/releases/download/v0.1.0-beta.5/manifest.signed.json
 ```
 
 O binário ainda não é notarizado pela Apple. O comando `xattr` retira o bloqueio do arquivo; execute-o somente depois da verificação do passo 2.
@@ -438,7 +439,7 @@ O binário ainda não é notarizado pela Apple. O comando `xattr` retira o bloqu
 
 ```powershell
 .\atrium-installer-windows-x64.exe install --channel beta `
-  --feed-url https://github.com/ricarossetto/atrium-rust/releases/download/v0.1.0-beta.4/manifest.signed.json
+  --feed-url https://github.com/ricarossetto/atrium-rust/releases/download/v0.1.0-beta.5/manifest.signed.json
 ```
 
 O executável ainda não tem assinatura Authenticode, e o SmartScreen pode exibir um aviso. Prossiga somente se o SHA-256 conferir.
@@ -568,6 +569,8 @@ No canal beta, o fluxo padrão resolve, em páginas limitadas da API de releases
 ~/.local/share/atrium-rust/bin/atrium update check
 ~/.local/share/atrium-rust/bin/atrium update apply
 ```
+
+**Quem está na `0.1.0-beta.4` ou anterior** precisa informar o endereço uma vez, com `--feed-url`, como abaixo: essas versões só consultam a própria tag e respondem que não há atualização. Depois de chegar à `0.1.0-beta.5`, a busca da próxima beta é automática.
 
 Para fixar um manifesto específico (override explícito), use `--feed-url` com o endereço HTTPS do `manifest.signed.json` da versão desejada:
 

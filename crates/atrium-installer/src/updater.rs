@@ -1195,8 +1195,7 @@ mod tests {
         assert!(!reason.contains("example.test"), "{reason}");
         assert_eq!(reason, "URL inválida para requisição HTTP");
 
-        let io = ureq::Error::Io(std::io::Error::new(
-            std::io::ErrorKind::Other,
+        let io = ureq::Error::Io(std::io::Error::other(
             "falha em https://example.test/x(y)?token=TESTE",
         ));
         let reason = ureq_error_reason(&io);
