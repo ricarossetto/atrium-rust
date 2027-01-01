@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use zip::write::FileOptions;
+use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, DateTime, ZipArchive, ZipWriter};
 
 use crate::error::{InstallerError, Result};
@@ -211,7 +211,7 @@ pub fn pack_release_bundle_with_files(
             .unwrap_or_else(|_| DateTime::default());
 
         for (rel_name, (data, mode)) in &entries {
-            let options = FileOptions::default()
+            let options = SimpleFileOptions::default()
                 .compression_method(CompressionMethod::Deflated)
                 .unix_permissions(*mode)
                 .last_modified_time(fixed_time);
@@ -305,6 +305,12 @@ fn extract_bundle_inner(
         )));
     }
 
+    archive.validate_header_consistency().map_err(|e| {
+        InstallerError::Archive(format!(
+            "inconsistência entre cabeçalhos local e central do .zip: {e}"
+        ))
+    })?;
+
     // Pré-validação completa de todas as entradas antes de gravar em disco (fail-closed).
     let mut declared_total: u64 = 0;
     let mut seen_entries: BTreeSet<String> = BTreeSet::new();
@@ -313,7 +319,10 @@ fn extract_bundle_inner(
             .by_index(idx)
             .map_err(|e| InstallerError::Archive(format!("falha ao ler entrada #{idx}: {e}")))?;
         validate_zip_entry_header(&entry)?;
-        let normalized = entry.name().trim_end_matches('/');
+        let entry_name = entry.name().map_err(|e| {
+            InstallerError::Archive(format!("nome de entrada inválido na entrada #{idx}: {e}"))
+        })?;
+        let normalized = entry_name.trim_end_matches('/');
         if !normalized.is_empty() && !seen_entries.insert(normalized.to_string()) {
             return Err(InstallerError::Archive(format!(
                 "entrada duplicada detectada no pacote .zip: '{normalized}'"
@@ -335,7 +344,12 @@ fn extract_bundle_inner(
         let mut entry = archive
             .by_index(idx)
             .map_err(|e| InstallerError::Archive(format!("falha ao abrir entrada #{idx}: {e}")))?;
-        let raw_name = entry.name().to_string();
+        let raw_name = entry
+            .name()
+            .map_err(|e| {
+                InstallerError::Archive(format!("nome de entrada inválido na entrada #{idx}: {e}"))
+            })?
+            .into_owned();
         let is_dir = entry.is_dir() || raw_name.ends_with('/');
         let normalized_name = raw_name.trim_end_matches('/');
         if normalized_name.is_empty() {
@@ -435,13 +449,21 @@ fn extract_bundle_inner(
     })
 }
 
-fn validate_zip_entry_header(entry: &zip::read::ZipFile<'_>) -> Result<()> {
-    let raw_name = entry.name();
+fn validate_zip_entry_header<R: Read>(entry: &zip::read::ZipFile<'_, R>) -> Result<()> {
+    let raw_name = entry.name().map_err(|e| {
+        InstallerError::Archive(format!("nome de entrada inválido no arquivo .zip: {e}"))
+    })?;
+    if entry.is_symlink() {
+        return Err(InstallerError::UnsafePath {
+            path: raw_name.into_owned(),
+            reason: "entrada symlink dentro do arquivo .zip é proibida".to_string(),
+        });
+    }
     if let Some(mode) = entry.unix_mode() {
         // S_IFLNK = 0o120000 sob máscara S_IFMT = 0o170000.
         if (mode & 0o170000) == 0o120000 {
             return Err(InstallerError::UnsafePath {
-                path: raw_name.to_string(),
+                path: raw_name.into_owned(),
                 reason: "entrada symlink dentro do arquivo .zip é proibida".to_string(),
             });
         }

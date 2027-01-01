@@ -95,9 +95,9 @@ completa e as versões exatas estão em `Cargo.lock`. Principais dependências d
 cálculo e de integração judicial:
 
 - `crates/atrium-calculos`: `base64` (`0.23.1`, MIT OR Apache-2.0), `calamine`
-  (`0.24.0`, MIT), `chrono` (`0.4.46`, MIT OR Apache-2.0), `flate2` (`1.1.11`,
+  (`0.41.0`, MIT), `chrono` (`0.4.46`, MIT OR Apache-2.0), `flate2` (`1.1.11`,
   MIT OR Apache-2.0), `lopdf` (`0.42.0`, MIT, compilado sem a feature `rayon`),
-  `pdf-extract` (`0.12.1`, MIT), `quick-xml` (`0.31.0`, MIT) e `zip` (`0.6.6`,
+  `pdf-extract` (`0.12.1`, MIT), `quick-xml` (`0.31.0`, MIT) e `zip` (`9.10.1`,
   MIT).
 - `crates/atrium-judicial`: `x509-cert` (`0.3.2`, Apache-2.0 OR MIT), `der`
   (`0.8.3`, Apache-2.0 OR MIT), `pkcs12` (`0.2.0-rc.0`, Apache-2.0 OR MIT),
@@ -129,7 +129,7 @@ Para gerar e ler QR Code, `crates/atrium-ui` usa:
 Na árvore normal Linux (`cargo tree --workspace --locked -e normal --target
 x86_64-unknown-linux-gnu`), não há presença ativa de `cc`, `ring`,
 `aws-lc-sys`, `openssl-sys`, `rayon`, `rayon-core`, `crossbeam-deque`,
-`crossbeam-epoch` ou `either`. No `Cargo.lock` completo (355 pacotes), `aws-lc-sys`, `openssl-sys`,
+`crossbeam-epoch` ou `either`. No `Cargo.lock` completo (365 pacotes), `aws-lc-sys`, `openssl-sys`,
 `rayon`, `rayon-core`, `crossbeam-deque`, `crossbeam-epoch` e `either` estão ausentes;
 `cc` (`1.2.8`) e `ring` (`0.17.14`) constam apenas como entradas opcionais/de
 alvo inativas (`iana-time-zone-haiku` e a feature opcional `ring` de

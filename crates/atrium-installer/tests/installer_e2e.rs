@@ -11,18 +11,18 @@ use std::thread;
 
 use atrium_installer::{
     apply_update, check_for_update, default_binary_health_probe, download_artifact_bytes,
-    extract_bundle_with_limits, extract_verified_bundle, generate_release_keypair, install,
-    load_install_state, pack_release_bundle_with_version, render_os_integration,
-    rollback_to_previous, sha256_hex, sign_manifest, uninstall, validate_release_url,
-    verify_signed_manifest, verify_signed_manifest_with_options, ArtifactEntry, InstallConfig,
-    InstallSource, InstallerError, IntegrationKind, IntegrationSpec, PlatformPaths,
-    ReleaseManifest, TargetPlatform, TrustedPublicKey, UpdateCheckResult, UpdaterConfig,
-    VerifyOptions, MANIFEST_SCHEMA_VERSION,
+    extract_bundle_unchecked_hash, extract_bundle_with_limits, extract_verified_bundle,
+    generate_release_keypair, install, load_install_state, pack_release_bundle_with_version,
+    render_os_integration, rollback_to_previous, sha256_hex, sign_manifest, uninstall,
+    validate_release_url, verify_signed_manifest, verify_signed_manifest_with_options,
+    ArtifactEntry, InstallConfig, InstallSource, InstallerError, IntegrationKind, IntegrationSpec,
+    PlatformPaths, ReleaseManifest, TargetPlatform, TrustedPublicKey, UpdateCheckResult,
+    UpdaterConfig, VerifyOptions, MANIFEST_SCHEMA_VERSION,
 };
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
 use tempfile::TempDir;
-use zip::write::FileOptions;
+use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
 fn sample_ui_dist(root: &Path) -> PathBuf {
@@ -242,7 +242,7 @@ fn archive_security_sha256_zip_slip_symlink_and_zip_bomb() {
     let mut slip_cursor = Cursor::new(Vec::new());
     {
         let mut w = ZipWriter::new(&mut slip_cursor);
-        w.start_file("../../evil.txt", FileOptions::default())
+        w.start_file("../../evil.txt", SimpleFileOptions::default())
             .unwrap();
         w.write_all(b"pwn").unwrap();
         w.finish().unwrap();
@@ -257,13 +257,13 @@ fn archive_security_sha256_zip_slip_symlink_and_zip_bomb() {
     let mut sym_cursor = Cursor::new(Vec::new());
     {
         let mut w = ZipWriter::new(&mut sym_cursor);
-        let opts = FileOptions::default().unix_permissions(0o777);
+        let opts = SimpleFileOptions::default().unix_permissions(0o777);
         w.start_file("bin/link", opts).unwrap();
         w.write_all(b"/etc/passwd").unwrap();
         w.finish().unwrap();
     }
     let mut sym_bytes = sym_cursor.into_inner();
-    // zip 0.6 força S_IFREG em FileOptions::unix_permissions; ajustamos o campo
+    // zip força S_IFREG em SimpleFileOptions::unix_permissions; ajustamos o campo
     // external_file_attributes (offset +38 do Central Directory Header `PK\x01\x02`)
     // para simular um .zip real com entrada symlink (0o120777 << 16).
     let cd_pos = sym_bytes
@@ -280,7 +280,7 @@ fn archive_security_sha256_zip_slip_symlink_and_zip_bomb() {
     let mut bomb_cursor = Cursor::new(Vec::new());
     {
         let mut w = ZipWriter::new(&mut bomb_cursor);
-        let opts = FileOptions::default().compression_method(CompressionMethod::Deflated);
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
         w.start_file("ui-dist/huge.txt", opts).unwrap();
         w.write_all(&vec![b'A'; 64 * 1024]).unwrap();
         w.finish().unwrap();
@@ -1151,7 +1151,7 @@ fn b6_and_s2_bundle_meta_traversal_and_duplicate_zip_entries_rejected() {
     let mut cur = Cursor::new(Vec::new());
     {
         let mut w = ZipWriter::new(&mut cur);
-        w.start_file("bundle-meta.json", FileOptions::default())
+        w.start_file("bundle-meta.json", SimpleFileOptions::default())
             .unwrap();
         w.write_all(
             br#"{"platform":"linux-x64","version":"0.2.0","binary_rel_path":"../../../bin/sh","ui_dir_rel_path":"ui-dist"}"#,
@@ -1166,21 +1166,66 @@ fn b6_and_s2_bundle_meta_traversal_and_duplicate_zip_entries_rejected() {
     assert!(matches!(err, InstallerError::UnsafePath { .. }));
 
     // 2. S-2: entradas duplicadas no .zip são rejeitadas.
+    // zip 9.x já recusa duplicatas no ZipWriter; forjamos o .zip com duas
+    // entradas de mesmo tamanho e renomeamos a segunda nos cabeçalhos local e central.
     let mut dup_cur = Cursor::new(Vec::new());
     {
         let mut w = ZipWriter::new(&mut dup_cur);
-        w.start_file("ui-dist/index.html", FileOptions::default())
+        w.start_file("ui-dist/index.html", SimpleFileOptions::default())
             .unwrap();
         w.write_all(b"v1").unwrap();
-        w.start_file("ui-dist/index.html", FileOptions::default())
+        w.start_file("ui-dist/ind2x.html", SimpleFileOptions::default())
             .unwrap();
         w.write_all(b"v2").unwrap();
         w.finish().unwrap();
     }
-    let dup_zip = dup_cur.into_inner();
+    let mut dup_zip = dup_cur.into_inner();
+    let needle = b"ui-dist/ind2x.html";
+    let replacement = b"ui-dist/index.html";
+    let mut patched = 0usize;
+    for idx in 0..=dup_zip.len().saturating_sub(needle.len()) {
+        if &dup_zip[idx..idx + needle.len()] == needle {
+            dup_zip[idx..idx + needle.len()].copy_from_slice(replacement);
+            patched += 1;
+        }
+    }
+    assert_eq!(patched, 2);
     let dup_sha = sha256_hex(&dup_zip);
     let dup_err = extract_verified_bundle(&dup_zip, &dup_sha, &tmp.path().join("dup")).unwrap_err();
     assert!(matches!(dup_err, InstallerError::Archive(_)));
+
+    // 3. Regressão CVE-2026-115905 (Zip Cloaking): divergência entre nome no
+    // cabeçalho local (`PK\x03\x04`) e cabeçalho central (`PK\x01\x02`) é rejeitada
+    // sem extrair nenhum arquivo.
+    let mut cloak_cur = Cursor::new(Vec::new());
+    {
+        let mut w = ZipWriter::new(&mut cloak_cur);
+        w.start_file("bin/evil-x.bin", SimpleFileOptions::default())
+            .unwrap();
+        w.write_all(b"payload").unwrap();
+        w.finish().unwrap();
+    }
+    let mut cloak_zip = cloak_cur.into_inner();
+    let cd_pos = cloak_zip
+        .windows(4)
+        .position(|w| w == b"PK\x01\x02")
+        .unwrap();
+    assert_eq!(&cloak_zip[cd_pos + 46..cd_pos + 60], b"bin/evil-x.bin");
+    cloak_zip[cd_pos + 46..cd_pos + 60].copy_from_slice(b"ui-dist/ok.txt");
+    let cloak_sha = sha256_hex(&cloak_zip);
+    let cloak_verified_dir = tmp.path().join("cloak-verified");
+    let cloak_err =
+        extract_verified_bundle(&cloak_zip, &cloak_sha, &cloak_verified_dir).unwrap_err();
+    assert!(matches!(cloak_err, InstallerError::Archive(_)));
+    assert!(!cloak_verified_dir.join("ui-dist/ok.txt").exists());
+    assert!(!cloak_verified_dir.join("bin/evil-x.bin").exists());
+
+    let cloak_unchecked_dir = tmp.path().join("cloak-unchecked");
+    let cloak_unchecked_err =
+        extract_bundle_unchecked_hash(&cloak_zip, &cloak_unchecked_dir).unwrap_err();
+    assert!(matches!(cloak_unchecked_err, InstallerError::Archive(_)));
+    assert!(!cloak_unchecked_dir.join("ui-dist/ok.txt").exists());
+    assert!(!cloak_unchecked_dir.join("bin/evil-x.bin").exists());
 }
 
 #[test]

@@ -58,8 +58,8 @@ fn planilha_xlsx_sem_cabecalho_e_aba_vazia() {
 fn empacotar_xlsx(entradas: &[(&str, &str)]) -> String {
     let cursor = Cursor::new(Vec::new());
     let mut escritor = zip::ZipWriter::new(cursor);
-    let opcoes =
-        zip::write::FileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let opcoes = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
     for (nome, conteudo) in entradas {
         escritor.start_file(*nome, opcoes).unwrap();
         escritor.write_all(conteudo.as_bytes()).unwrap();
@@ -140,4 +140,31 @@ fn xlsx_aceita_base64_com_quebras_e_prefere_base64_sobre_content() {
     let planilha = parse_cnis_planilha(&input, false).unwrap();
     assert_eq!(planilha.resumo.competencias, 3);
     assert_eq!(planilha.vinculos.len(), 2);
+}
+
+#[test]
+fn xlsx_com_cabecalhos_local_e_central_divergentes_eh_rejeitado() {
+    let original = STANDARD.decode(XLSX_MODELO).unwrap();
+    assert!(parse_cnis_xlsx_base64(XLSX_MODELO).is_ok());
+
+    // Altera apenas o nome da primeira entrada no Local File Header (`PK\x03\x04`,
+    // offset +30), mantendo o Central Directory íntegro (Zip Cloaking / CVE-2026-115905).
+    let mut divergente = original.clone();
+    assert_eq!(&divergente[0..4], b"PK\x03\x04");
+    let nome_len = u16::from_le_bytes([divergente[26], divergente[27]]) as usize;
+    assert_eq!(&divergente[30..30 + nome_len], b"[Content_Types].xml");
+    divergente[30..30 + nome_len].copy_from_slice(b"[Content_Tapes].xml");
+
+    let erro = parse_cnis_xlsx_base64(&STANDARD.encode(&divergente)).unwrap_err();
+    assert!(
+        erro.0.contains("inconsistente") || erro.0.contains("XLSX válido"),
+        "erro inesperado: {}",
+        erro.0
+    );
+
+    // Compatibilidade com planilhas geradas pelo Excel cujo mtime do LFH difere do CDFH.
+    let mut mtime_diff = original;
+    mtime_diff[10] ^= 0x02;
+    let planilha = parse_cnis_xlsx_base64(&STANDARD.encode(&mtime_diff)).unwrap();
+    assert_eq!(planilha.resumo.competencias, 3);
 }
