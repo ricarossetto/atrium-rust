@@ -1,6 +1,6 @@
 # Instalação e atualização
 
-Este guia cobre a instalação do ATRIUM Senda `0.1.0-beta.5` em Windows, macOS e Linux. A instalação é feita na sua conta de usuário e não exige administrador.
+Este guia cobre a instalação do ATRIUM Senda `0.1.0-beta.6` em Windows, macOS e Linux. A instalação é feita na sua conta de usuário e não exige administrador.
 
 - [Aplicativo de janela (Windows x64)](#aplicativo-de-janela-windows-x64)
 - [1. Baixar](#1-baixar)
@@ -21,7 +21,7 @@ acompanha a release a partir da `0.1.0-beta.5` (a `0.1.0-beta.4` não o tem). O
 setup instala por duplo clique, sem PowerShell, sem flags e sem terminal:
 
 1. Baixe o `atrium-desktop-windows-x64-setup.exe` na
-   [página da `0.1.0-beta.5`](https://github.com/ricarossetto/atrium-rust/releases/tag/v0.1.0-beta.5).
+   [página da `0.1.0-beta.6`](https://github.com/ricarossetto/atrium-rust/releases/tag/v0.1.0-beta.6).
    O instalador ainda não tem certificado de assinatura (Authenticode), por
    isso o SmartScreen deve avisar que o aplicativo não é reconhecido. Antes de
    prosseguir, baixe também o `SHA256SUMS.txt` e confira o SHA-256:
@@ -421,7 +421,7 @@ O instalador baixa o manifesto, confere a assinatura, baixa o pacote do seu sist
 ```bash
 chmod +x atrium-installer-linux-x64
 ./atrium-installer-linux-x64 install --channel beta \
-  --feed-url https://github.com/ricarossetto/atrium-rust/releases/download/v0.1.0-beta.5/manifest.signed.json
+  --feed-url https://github.com/ricarossetto/atrium-rust/releases/download/v0.1.0-beta.6/manifest.signed.json
 ```
 
 **macOS** (em Intel, troque `arm64` por `x64`)
@@ -430,7 +430,7 @@ chmod +x atrium-installer-linux-x64
 chmod +x atrium-installer-macos-arm64
 xattr -d com.apple.quarantine atrium-installer-macos-arm64 2>/dev/null || true
 ./atrium-installer-macos-arm64 install --channel beta \
-  --feed-url https://github.com/ricarossetto/atrium-rust/releases/download/v0.1.0-beta.5/manifest.signed.json
+  --feed-url https://github.com/ricarossetto/atrium-rust/releases/download/v0.1.0-beta.6/manifest.signed.json
 ```
 
 O binário ainda não é notarizado pela Apple. O comando `xattr` retira o bloqueio do arquivo; execute-o somente depois da verificação do passo 2.
@@ -439,7 +439,7 @@ O binário ainda não é notarizado pela Apple. O comando `xattr` retira o bloqu
 
 ```powershell
 .\atrium-installer-windows-x64.exe install --channel beta `
-  --feed-url https://github.com/ricarossetto/atrium-rust/releases/download/v0.1.0-beta.5/manifest.signed.json
+  --feed-url https://github.com/ricarossetto/atrium-rust/releases/download/v0.1.0-beta.6/manifest.signed.json
 ```
 
 O executável ainda não tem assinatura Authenticode, e o SmartScreen pode exibir um aviso. Prossiga somente se o SHA-256 conferir.

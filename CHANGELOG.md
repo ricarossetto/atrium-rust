@@ -2,10 +2,13 @@
 
 Mudanças relevantes para quem usa ou compila o ATRIUM Senda em Rust. As versões seguem o [SemVer](https://semver.org/lang/pt-BR/).
 
-## [Não lançado]
+## [0.1.0-beta.6] — 2027-01-01
+
+### Segurança
+- Atualização de `zip` para `9.10.1` e `calamine` para `0.41.0`, corrigindo os 8 alertas do Dependabot (4 críticos de Zip Cloaking e 4 médios de bypass de HMAC em AES), com validação global obrigatória na importação de planilhas CNIS em XLSX.
 
 ### Alterado
-- No computador, textos, ícones e botões ficaram mais bem alinhados em todas as telas. No celular nada muda.
+- Alinhamento óptico nas telas no computador: textos, ícones e botões ficaram mais bem alinhados em todas as telas (`4a50343`). No celular nada muda.
 
 ## [0.1.0-beta.5] — 2027-01-01
 
@@ -145,6 +148,7 @@ Primeira versão publicada.
 ### Segurança
 - Proteção contra SSRF em conexões externas, limites contra arquivos e cálculos abusivos e limpeza da memória da interface ao sair.
 
+[0.1.0-beta.6]: https://github.com/ricarossetto/atrium-rust/releases/tag/v0.1.0-beta.6
 [0.1.0-beta.5]: https://github.com/ricarossetto/atrium-rust/releases/tag/v0.1.0-beta.5
 [0.1.0-beta.4]: https://github.com/ricarossetto/atrium-rust/releases/tag/v0.1.0-beta.4
 [0.1.0-beta.3]: https://github.com/ricarossetto/atrium-rust/releases/tag/v0.1.0-beta.3

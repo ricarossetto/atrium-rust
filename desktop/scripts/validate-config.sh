@@ -454,7 +454,7 @@ _long_env = {
     'MAINBINARYNAME': 'atrium-rust-desktop',
     'PRODUCTNAME': 'ATRIUM Rust',
     'BUNDLEID': 'br.adv.atrium.rust',
-    'VERSION': '0.1.0-beta.5',
+    'VERSION': '0.1.0-beta.6',
 }
 # Mensagens de erro e diálogo: análise sequencial em unidades UTF-16 até cada
 # FileWriteUTF16LE e janela final medida separadamente (após o parser de blocos).

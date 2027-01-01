@@ -1,6 +1,6 @@
 # Paridade com o Senda original
 
-Esta matriz compara o ATRIUM Senda em Rust (`0.1.0-beta.5`) com o [Atrium-Senda](https://github.com/ricarossetto/Atrium-Senda) original, v3.5.1, schema de estado 12. O que não aparece como portado não deve ser considerado disponível.
+Esta matriz compara o ATRIUM Senda em Rust (`0.1.0-beta.6`) com o [Atrium-Senda](https://github.com/ricarossetto/Atrium-Senda) original, v3.5.1, schema de estado 12. O que não aparece como portado não deve ser considerado disponível.
 
 ## Resumo
 

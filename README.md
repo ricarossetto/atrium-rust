@@ -4,7 +4,7 @@ O **ATRIUM Senda** é um sistema de gestão jurídica que roda no computador do 
 
 Este repositório contém a reescrita do Senda em Rust: servidor local, interface web compilada para WebAssembly, linha de comando, instalador e atualizador.
 
-> **Versão atual: `0.1.0-beta.5`.** É uma versão beta. Faça backup antes de atualizar e confira prazos e cálculos por conta própria. O ATRIUM não substitui a consulta às fontes oficiais.
+> **Versão atual: `0.1.0-beta.6`.** É uma versão beta. Faça backup antes de atualizar e confira prazos e cálculos por conta própria. O ATRIUM não substitui a consulta às fontes oficiais.
 
 ## O que ele faz
 
@@ -19,7 +19,7 @@ O ATRIUM **não** peticiona, **não** registra ciência e **não** deduz prazo a
 
 ### Aplicativo de janela (Windows x64)
 
-Baixe o [`atrium-desktop-windows-x64-setup.exe` da `0.1.0-beta.5`](https://github.com/ricarossetto/atrium-rust/releases/download/v0.1.0-beta.5/atrium-desktop-windows-x64-setup.exe), dê duplo clique e abra o ATRIUM pelo atalho. O instalador Tauri 2 instala na conta do usuário, sem PowerShell e sem terminal, cria os atalhos `ATRIUM Rust` (Menu Iniciar e, opcionalmente, Área de Trabalho) e registra o desinstalador em **Aplicativos instalados**; oferece no wizard **Iniciar com o Windows** e **Manter na bandeja ao fechar**, e abre a janela própria com o servidor local e a UI WASM embutidos. O instalador, o executável, os atalhos, a janela/bandeja e o `DisplayIcon` usam o ícone do ATRIUM. Fechar a janela minimiza para a bandeja (menu **Abrir ATRIUM** / **Verificar atualizações** / **Sair de verdade**), sem console nem navegador; o autostart inicia direto na bandeja. A atualização automática (Windows x64) usa o mesmo manifesto assinado Ed25519 e a mesma chave do CLI, descobre a beta publicada de maior SemVer elegível em páginas limitadas da API de releases do GitHub (estável em `releases/latest`), confere o SHA-256 do instalador NSIS e só instala depois do seu aceite, preservando o cofre; a checagem no início é configurável e o menu da bandeja traz **Verificar atualizações**. O cofre fica em `%APPDATA%\atrium-rust`; o SmartScreen deve avisar que o aplicativo não é reconhecido, porque o instalador ainda não tem certificado de assinatura (Authenticode): confira o SHA-256 em `SHA256SUMS.txt` e, se bater, use **Mais informações** > **Executar assim mesmo**. Detalhes em [docs/INSTALL.md](docs/INSTALL.md#aplicativo-de-janela-windows-x64).
+Baixe o [`atrium-desktop-windows-x64-setup.exe` da `0.1.0-beta.6`](https://github.com/ricarossetto/atrium-rust/releases/download/v0.1.0-beta.6/atrium-desktop-windows-x64-setup.exe), dê duplo clique e abra o ATRIUM pelo atalho. O instalador Tauri 2 instala na conta do usuário, sem PowerShell e sem terminal, cria os atalhos `ATRIUM Rust` (Menu Iniciar e, opcionalmente, Área de Trabalho) e registra o desinstalador em **Aplicativos instalados**; oferece no wizard **Iniciar com o Windows** e **Manter na bandeja ao fechar**, e abre a janela própria com o servidor local e a UI WASM embutidos. O instalador, o executável, os atalhos, a janela/bandeja e o `DisplayIcon` usam o ícone do ATRIUM. Fechar a janela minimiza para a bandeja (menu **Abrir ATRIUM** / **Verificar atualizações** / **Sair de verdade**), sem console nem navegador; o autostart inicia direto na bandeja. A atualização automática (Windows x64) usa o mesmo manifesto assinado Ed25519 e a mesma chave do CLI, descobre a beta publicada de maior SemVer elegível em páginas limitadas da API de releases do GitHub (estável em `releases/latest`), confere o SHA-256 do instalador NSIS e só instala depois do seu aceite, preservando o cofre; a checagem no início é configurável e o menu da bandeja traz **Verificar atualizações**. O cofre fica em `%APPDATA%\atrium-rust`; o SmartScreen deve avisar que o aplicativo não é reconhecido, porque o instalador ainda não tem certificado de assinatura (Authenticode): confira o SHA-256 em `SHA256SUMS.txt` e, se bater, use **Mais informações** > **Executar assim mesmo**. Detalhes em [docs/INSTALL.md](docs/INSTALL.md#aplicativo-de-janela-windows-x64).
 
 ### Instalador CLI (avançado/headless)
 
@@ -37,7 +37,7 @@ Exemplo em Linux x64, depois de baixar o instalador e o `SHA256SUMS.txt`:
 sha256sum --ignore-missing -c SHA256SUMS.txt
 chmod +x atrium-installer-linux-x64
 ./atrium-installer-linux-x64 install --channel beta \
-  --feed-url https://github.com/ricarossetto/atrium-rust/releases/download/v0.1.0-beta.5/manifest.signed.json
+  --feed-url https://github.com/ricarossetto/atrium-rust/releases/download/v0.1.0-beta.6/manifest.signed.json
 ~/.local/share/atrium-rust/bin/atrium serve
 ```
 
